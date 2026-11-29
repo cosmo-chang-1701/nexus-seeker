@@ -46,6 +46,10 @@ from cogs.embed_builders.market_embeds import build_market_macro_overview_embed
 from cogs.trading.admin_commands import AdminCommandsCog
 from cogs.unified_terminal.utils import get_macro_overview_data
 from database.connection import DatabaseWriteQueue, connect_db
+from market_analysis.trading_orchestration import (
+    RecessionWarningStatus,
+    evaluate_recession_warning,
+)
 from services.macro_refresh_service import MacroRefreshResult, refresh_macro_data
 
 # 設定 logging
@@ -97,10 +101,8 @@ def _read_calendar_events_count() -> int:
         conn.close()
 
 
-def _expected_recession_for_audit(macro_data: dict[str, Any]) -> Any:
+def _expected_recession_for_audit(macro_data: dict[str, Any]) -> RecessionWarningStatus:
     """依 `/market` 同一套三態時效閘門推導 Battery 6 預期衰退狀態。"""
-    from market_analysis.trading_orchestration import evaluate_recession_warning
-
     sahm_for_gate = (
         None if macro_data.get("sahm_is_expired") else macro_data.get("sahm_rule")
     )

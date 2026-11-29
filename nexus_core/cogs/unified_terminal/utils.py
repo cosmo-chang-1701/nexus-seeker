@@ -92,6 +92,7 @@ async def get_macro_overview_data(user_id: int) -> dict[str, Any]:
         MACRO_US10Y_CACHE_MAX_AGE_SECONDS,
         evaluate_recession_warning,
         get_safety_payout_threshold,
+        normalize_us10y_pct,
     )
     from services.market_data_service import get_quote
 
@@ -173,9 +174,8 @@ async def get_macro_overview_data(user_id: int) -> dict[str, Any]:
             spy_spot = round(float(spx) / ratio, 2)
             spy_spot_is_derived = True
 
-    # Normalize US10Y if needed
-    if us10y is not None and float(us10y) > 10.0:
-        us10y = float(us10y) / 10.0
+    # 僅於輸入端正規化 US10Y 一次（避免與 evaluate_recession_warning 重複除以 10）
+    us10y = normalize_us10y_pct(us10y)
 
     from datetime import datetime, timedelta
     from database.calendar_cache import get_macro_events_between
@@ -548,13 +548,23 @@ async def get_macro_overview_data(user_id: int) -> dict[str, Any]:
     us10y_is_expired = bool(
         us10y_is_cache
         and us10y is not None
-        and us10y_cache_age is not None
-        and us10y_cache_age > MACRO_US10Y_CACHE_MAX_AGE_SECONDS
+        and (
+            (
+                us10y_cache_age is not None
+                and us10y_cache_age > MACRO_US10Y_CACHE_MAX_AGE_SECONDS
+            )
+            or (us10y_cache_age is None and "macro_us10y" in kv_ages)
+        )
     )
     sahm_is_expired = bool(
         sahm_rule is not None
-        and sahm_cache_age is not None
-        and sahm_cache_age > MACRO_SAHM_CACHE_MAX_AGE_SECONDS
+        and (
+            (
+                sahm_cache_age is not None
+                and sahm_cache_age > MACRO_SAHM_CACHE_MAX_AGE_SECONDS
+            )
+            or (sahm_cache_age is None and "macro_sahm_rule" in kv_ages)
+        )
     )
     sahm_for_gate = None if sahm_is_expired else sahm_rule
     us10y_for_gate = None if us10y_is_expired else us10y

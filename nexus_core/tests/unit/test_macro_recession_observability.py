@@ -1,7 +1,8 @@
 """經濟衰退警告三態判定、觸發歸因、快取時效與 `/market`／CC 閘門一致性的測試。"""
 
+from collections.abc import Iterator, Mapping
 from contextlib import ExitStack
-from typing import Any, Iterator
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -11,8 +12,10 @@ from cogs.unified_terminal.utils import get_macro_overview_data
 from market_analysis.trading_orchestration import (
     MACRO_SAHM_CACHE_MAX_AGE_SECONDS,
     MACRO_US10Y_CACHE_MAX_AGE_SECONDS,
+    _optional_finite_float,
     evaluate_recession_warning,
     is_covered_call_unlock_allowed,
+    normalize_us10y_pct,
 )
 from scripts.audit_macro_market_live import _expected_recession_for_audit
 from tests.unit.network_guard import NetworkGuard
@@ -35,7 +38,7 @@ def _embed_text(embed: Any) -> str:
 def _overview_patches(
     quotes: dict[str, Any],
     kv: dict[str, Any],
-    ages: dict[str, float],
+    ages: Mapping[str, float | None],
     core: dict[str, Any] | None = None,
 ) -> list[Any]:
     async def _quote(sym: str) -> Any:
@@ -91,7 +94,7 @@ def _overview_patches(
 async def _run_overview(
     quotes: dict[str, Any],
     kv: dict[str, Any],
-    ages: dict[str, float],
+    ages: Mapping[str, float | None],
     core: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], Any]:
     with ExitStack() as stack:
@@ -546,3 +549,149 @@ def test_audit_battery6_matches_expiry_gated_recession_logic() -> None:
     assert st_warn.state == "WARNING"
     assert st_warn.is_warning is True
     assert st_warn.triggers == ("US10Y 4.94% > 4.5% & VIX 23.81 > 20",)
+
+
+# ---------------------------------------------------------------------------
+# 5. 邊界條件、非有限／布林防護、單次 US10Y 正規化與 age=None fail-closed
+# ---------------------------------------------------------------------------
+
+
+def test_evaluate_recession_warning_strict_inequality_boundaries() -> None:
+    # US10Y == 4.5 不滿足嚴格大於 (> 4.5)，應判 NORMAL
+    at_us10y_bound = evaluate_recession_warning(sahm_rule=0.0, us10y=4.5, vix=25.0)
+    assert at_us10y_bound.state == "NORMAL"
+    assert at_us10y_bound.cc_unlock_allowed is True
+
+    # VIX == 20.0 不滿足嚴格大於 (> 20.0)，應判 NORMAL
+    at_vix_bound = evaluate_recession_warning(sahm_rule=0.0, us10y=4.94, vix=20.0)
+    assert at_vix_bound.state == "NORMAL"
+    assert at_vix_bound.cc_unlock_allowed is True
+
+    # 薩姆規則 == 0.5 滿足 >= 0.50，應判 WARNING
+    at_sahm_bound = evaluate_recession_warning(sahm_rule=0.5, us10y=4.20, vix=15.0)
+    assert at_sahm_bound.state == "WARNING"
+    assert at_sahm_bound.triggers == ("薩姆規則 0.50 ≥ 0.50",)
+
+
+def test_evaluate_recession_warning_rejects_non_finite_and_bool_inputs() -> None:
+    bad_inputs: tuple[Any, ...] = (
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+    )
+    for bad in bad_inputs:
+        assert _optional_finite_float(bad) is None
+        assert normalize_us10y_pct(bad) is None
+
+        st_sahm = evaluate_recession_warning(
+            sahm_rule=cast(Any, bad), us10y=4.1, vix=15.0
+        )
+        assert st_sahm.state == "UNKNOWN"
+        assert st_sahm.missing == ("薩姆規則",)
+
+        st_us10y = evaluate_recession_warning(
+            sahm_rule=0.0, us10y=cast(Any, bad), vix=25.0
+        )
+        assert st_us10y.state == "UNKNOWN"
+        assert st_us10y.missing == ("US10Y",)
+
+        st_vix = evaluate_recession_warning(
+            sahm_rule=0.0, us10y=4.94, vix=cast(Any, bad)
+        )
+        assert st_vix.state == "UNKNOWN"
+        assert st_vix.missing == ("VIX",)
+
+
+@pytest.mark.asyncio
+async def test_tnx_above_100_normalized_once_across_overview_and_cc_gate() -> None:
+    """^TNX = 105.0 (10.50%) 只在輸入端除以 10 一次，不得於評估層再除以 10 變成 1.05%。"""
+    assert normalize_us10y_pct(105.0) == 10.5
+    assert normalize_us10y_pct(4.94) == 4.94
+    assert evaluate_recession_warning(0.0, 10.5, 25.0).state == "WARNING"
+
+    quotes = {
+        "^SPX": {"c": 5900.0},
+        "SPY": {"c": 588.0},
+        "^VIX": {"c": 25.0},
+        "^TNX": {"c": 105.0},
+        "CL=F": {"c": 72.0},
+    }
+    kv = {
+        "macro_rrp": 0.2,
+        "macro_fed_balance": 6.8,
+        "macro_fear_greed": 45.0,
+        "macro_uer": 4.1,
+        "macro_sahm_rule": 0.0,
+    }
+    ages = {k: 300.0 for k in kv}
+
+    data, _ = await _run_overview(quotes, kv, ages)
+    assert data["us10y"] == 10.5
+    assert data["recession_state"] == "WARNING"
+    assert data["recession_warning"] is True
+    assert data["recession_triggers"] == ["US10Y 10.50% > 4.5% & VIX 25.00 > 20"]
+
+    with (
+        patch("database.get_kv_cache_fresh", side_effect=lambda k, *_a: kv.get(k)),
+        patch(
+            "services.market_data_service.get_quote",
+            new_callable=AsyncMock,
+            return_value={"c": 105.0},
+        ),
+        patch(
+            "services.market_data_service.get_vix_spot_strict",
+            new_callable=AsyncMock,
+            return_value=25.0,
+        ),
+    ):
+        assert await is_covered_call_unlock_allowed() is False
+
+
+@pytest.mark.asyncio
+async def test_kv_rows_with_none_age_fail_closed_in_overview() -> None:
+    """SQLite KV 存在列但 updated_at 解析失敗 (age is None) 時，必須 fail-closed 視為過期。"""
+    base_kv: dict[str, Any] = {
+        "macro_us10y": 4.20,
+        "macro_rrp": 0.2,
+        "macro_fed_balance": 6.8,
+        "macro_fear_greed": 45.0,
+        "macro_uer": 4.1,
+        "macro_sahm_rule": 0.0,
+    }
+    base_ages: dict[str, float | None] = {k: 300.0 for k in base_kv}
+
+    # (A) macro_us10y 存在 KV 且 age is None (搭配 VIX > 20) -> us10y_is_expired=True -> UNKNOWN
+    quotes_no_tnx = {
+        "^SPX": {"c": 5900.0},
+        "SPY": {"c": 588.0},
+        "^VIX": {"c": 23.81},
+        "^TNX": {},
+        "CL=F": {"c": 72.0},
+    }
+    ages_none_us10y: dict[str, float | None] = {**base_ages, "macro_us10y": None}
+    data_us10y, _ = await _run_overview(quotes_no_tnx, base_kv, ages_none_us10y)
+    assert data_us10y["us10y_is_cache"] is True
+    assert data_us10y["us10y_is_expired"] is True
+    assert data_us10y["sahm_is_expired"] is False
+    assert data_us10y["recession_state"] == "UNKNOWN"
+    assert data_us10y["recession_missing"] == ["US10Y"]
+
+    # (B) macro_sahm_rule 存在 KV 且 age is None -> sahm_is_expired=True -> UNKNOWN
+    quotes_live_tnx = {
+        **quotes_no_tnx,
+        "^VIX": {"c": 15.0},
+        "^TNX": {"c": 4.20},
+    }
+    ages_none_sahm: dict[str, float | None] = {**base_ages, "macro_sahm_rule": None}
+    data_sahm, _ = await _run_overview(quotes_live_tnx, base_kv, ages_none_sahm)
+    assert data_sahm["sahm_is_expired"] is True
+    assert data_sahm["us10y_is_expired"] is False
+    assert data_sahm["recession_state"] == "UNKNOWN"
+    assert data_sahm["recession_missing"] == ["薩姆規則"]
+
+    # (C) 舊測試未 mock get_kv_cache_many (kv_ages 不含該鍵) 時，不得誤判過期
+    data_legacy, _ = await _run_overview(quotes_live_tnx, base_kv, {})
+    assert data_legacy["sahm_is_expired"] is False
+    assert data_legacy["recession_state"] == "NORMAL"
