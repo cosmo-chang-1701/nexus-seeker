@@ -169,6 +169,18 @@ _ZH_BEARISH_TERMS: tuple[str, ...] = (
 )
 
 _ZH_NEGATORS: tuple[str, ...] = ("不要", "沒有", "不", "沒", "別", "非", "未")
+_ZH_CLAUSE_BOUNDARY_RE = re.compile(r"[，,。！!？?；;：:\s]+")
+_ZH_NON_NEGATING_COMPOUNDS_RE = re.compile(
+    r"(?:不得不|非常|非凡|未來|不斷|不錯|不少|不只|不僅|別人)"
+)
+
+_EDGE_ERROR_CODE_MAP: dict[str, str] = {
+    "rate_limited": REDDIT_ERR_RATE_LIMITED,
+    "upstream_404": REDDIT_ERR_UPSTREAM_HTTP,
+    "upstream_403": REDDIT_ERR_UPSTREAM_HTTP,
+    "timeout": REDDIT_ERR_TIMEOUT,
+    "upstream_error": REDDIT_ERR_EDGE_GENERIC,
+}
 
 
 def is_reddit_error_text(text: Optional[str]) -> bool:
@@ -208,6 +220,13 @@ def _parse_cached_reddit_posts(cached_text: str) -> list[dict[str, str]]:
     return posts
 
 
+def _is_zh_negated(title: str, pos: int) -> bool:
+    """檢查中文情緒詞彙前方是否為同一子句內的真實否定詞，排除非否定複合詞。"""
+    clause = _ZH_CLAUSE_BOUNDARY_RE.split(title[:pos])[-1]
+    masked = _ZH_NON_NEGATING_COMPOUNDS_RE.sub(lambda m: "_" * len(m.group(0)), clause)
+    return any(neg in masked[-3:] for neg in _ZH_NEGATORS)
+
+
 def _score_title_sentiment(title: str) -> int:
     """以詞界金融詞庫與簡易否定視窗計算單一標題的方向淨分。"""
     score = 0
@@ -220,27 +239,15 @@ def _score_title_sentiment(title: str) -> int:
         elif token in _EN_BEARISH_TERMS:
             score += 1 if negated else -1
 
-    for term in _ZH_BULLISH_TERMS:
-        start = 0
-        while True:
-            pos = title.find(term, start)
-            if pos < 0:
-                break
-            prefix = title[max(0, pos - 3) : pos]
-            negated = any(neg in prefix for neg in _ZH_NEGATORS)
-            score += -1 if negated else 1
-            start = pos + len(term)
-
-    for term in _ZH_BEARISH_TERMS:
-        start = 0
-        while True:
-            pos = title.find(term, start)
-            if pos < 0:
-                break
-            prefix = title[max(0, pos - 3) : pos]
-            negated = any(neg in prefix for neg in _ZH_NEGATORS)
-            score += 1 if negated else -1
-            start = pos + len(term)
+    for terms, base_weight in ((_ZH_BULLISH_TERMS, 1), (_ZH_BEARISH_TERMS, -1)):
+        for term in terms:
+            start = 0
+            while True:
+                pos = title.find(term, start)
+                if pos < 0:
+                    break
+                score += -base_weight if _is_zh_negated(title, pos) else base_weight
+                start = pos + len(term)
 
     return score
 
@@ -309,15 +316,15 @@ def classify_reddit_sentiment(
 def _map_edge_error_message(response_json: Mapping[str, Any]) -> str:
     """依 edge JSON 回應的 error_code（並相容舊版 data 文字）挑選具體錯誤訊息。"""
     error_code = str(response_json.get("error_code") or "").strip().lower()
-    data_str = str(response_json.get("data") or "").lower()
+    if error_code in _EDGE_ERROR_CODE_MAP:
+        return _EDGE_ERROR_CODE_MAP[error_code]
 
-    if error_code == "rate_limited" or "429" in data_str:
+    data_str = str(response_json.get("data") or "").lower()
+    if "429" in data_str:
         return REDDIT_ERR_RATE_LIMITED
-    if error_code in ("upstream_404", "upstream_403") or (
-        "404" in data_str or "403" in data_str
-    ):
+    if "404" in data_str or "403" in data_str:
         return REDDIT_ERR_UPSTREAM_HTTP
-    if error_code == "timeout" or "timeout" in data_str or "超時" in data_str:
+    if "timeout" in data_str or "超時" in data_str or "逾時" in data_str:
         return REDDIT_ERR_TIMEOUT
     return REDDIT_ERR_EDGE_GENERIC
 
@@ -326,11 +333,15 @@ async def _try_kv_cache_fallback(
     symbol: str, limit: int
 ) -> Optional[tuple[str, list[dict[str, str]]]]:
     """當邊緣抓取失敗時，嘗試從 kv_cache 讀取 36 小時內有效的每日批次快取。"""
-    cached = await asyncio.to_thread(
-        get_kv_cache_fresh,
-        f"reddit_sentiment_{symbol.upper()}",
-        REDDIT_CACHE_FALLBACK_MAX_AGE_SECONDS,
-    )
+    try:
+        cached = await asyncio.to_thread(
+            get_kv_cache_fresh,
+            f"reddit_sentiment_{symbol.upper()}",
+            REDDIT_CACHE_FALLBACK_MAX_AGE_SECONDS,
+        )
+    except Exception as exc:
+        logger.warning(f"[{symbol}] 讀取 Reddit kv_cache 備援快取失敗: {exc}")
+        return None
     if not isinstance(cached, str):
         return None
     cleaned = cached.strip()
