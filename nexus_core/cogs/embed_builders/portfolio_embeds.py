@@ -3088,7 +3088,7 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
 
             _rsi_line = format_rsi_reentry_line(_rsi_reentry)
             if _rsi_line:
-                sqz_lines.append(f" └─ {_rsi_line}")
+                sqz_lines.append(f" 📊 {_rsi_line}")
 
         _matrix_lines = format_psq_matrix_lines(getattr(_sq_eval, "matrix", None))
         if _matrix_lines:
