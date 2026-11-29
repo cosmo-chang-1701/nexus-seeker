@@ -264,6 +264,90 @@ def test_sentiment_feeds_timeout_bullet_and_missing_resonance() -> None:
     assert "```" not in reddit_block
 
 
+def test_zh_sentiment_non_negating_compounds_and_clause_boundaries() -> None:
+    bullish_titles = (
+        "NVDA 前景非常樂觀",
+        "散戶非常看多",
+        "NVDA 未來看多",
+        "股價不斷突破",
+        "表現不錯，看多",
+        "不得不去買進",
+        "表現不好，看多",
+        "別恐慌",
+        "不要恐慌",
+    )
+    for title in bullish_titles:
+        assert (
+            reddit_service.classify_reddit_sentiment(None, [{"title": title}])
+            == "🚀 樂觀 (Bullish)"
+        ), title
+
+    bearish_titles = (
+        "市場非常恐慌",
+        "TSLA 未來看空",
+        "別人恐慌",
+        "不要看多",
+        "沒有突破",
+        "不看多",
+    )
+    for title in bearish_titles:
+        assert (
+            reddit_service.classify_reddit_sentiment(None, [{"title": title}])
+            == "💀 恐慌 (Bearish)"
+        ), title
+
+
+def test_map_edge_error_message_prioritizes_error_code_and_recognizes_yu_shi() -> None:
+    assert (
+        reddit_service._map_edge_error_message(
+            {"error_code": "timeout", "data": "HTTP 404"}
+        )
+        == reddit_service.REDDIT_ERR_TIMEOUT
+    )
+    assert (
+        reddit_service._map_edge_error_message(
+            {"error_code": "upstream_error", "data": "429"}
+        )
+        == reddit_service.REDDIT_ERR_EDGE_GENERIC
+    )
+    assert (
+        reddit_service._map_edge_error_message({"data": "連線逾時"})
+        == reddit_service.REDDIT_ERR_TIMEOUT
+    )
+
+
+def test_sentiment_feeds_collapses_cached_no_match_bullet() -> None:
+    embed = create_media_sentiment_embed(
+        "NVDA",
+        reddit_text="[快取]\n過去 24 小時內無相關討論。",
+        reddit_posts=[],
+    )
+    reddit_block = next(
+        str(f.value) for f in embed.fields if "熱門討論" in (f.name or "")
+    )
+    assert "• [快取] 過去 24 小時內無相關討論。" in reddit_block
+    assert "[快取]\n" not in reddit_block
+
+
+@pytest.mark.asyncio
+async def test_reddit_details_survives_kv_cache_read_exception() -> None:
+    client = _mock_http_client(side_effect=httpx.ReadTimeout("timed out"))
+    with (
+        patch("services.reddit_service.config") as mock_cfg,
+        patch("services.reddit_service.httpx.AsyncClient", return_value=client),
+        patch(
+            "services.reddit_service.get_kv_cache_fresh",
+            side_effect=RuntimeError("sqlite locked"),
+        ),
+    ):
+        mock_cfg.TUNNEL_URL = "http://localhost:8000"
+        assert await reddit_service._try_kv_cache_fallback("NVDA", 3) is None
+        text, posts = await reddit_service.get_reddit_details("NVDA")
+
+    assert text == reddit_service.REDDIT_ERR_TIMEOUT
+    assert posts == []
+
+
 @pytest.mark.asyncio
 async def test_symbol_deep_dive_attaches_rsi_reentry_from_df_fallback() -> None:
     class _Harness(SymbolDeepDiveMixin):
