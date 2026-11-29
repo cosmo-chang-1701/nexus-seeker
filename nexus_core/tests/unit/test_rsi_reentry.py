@@ -267,9 +267,77 @@ def test_compute_rsi_reentry_drops_today_bar() -> None:
     assert st.daily_rsi == pytest.approx(0.0)
 
 
+def test_compute_rsi_reentry_trailing_non_finite_daily_closes() -> None:
+    """末端確認日線 Close 為 NaN 或 inf 時，不得透過 dropna 回退至較早 K 棒。"""
+    base_df, _ = _series_with_tail_rsi(20, [14.0])
+    base_closes = base_df["Close"].tolist()
+
+    for bad_last in (np.nan, np.inf, -np.inf):
+        df_bad_last = _daily_df([*base_closes, bad_last], start="2025-06-02")
+        today_last = (df_bad_last.index[-1] + pd.Timedelta(days=3)).date()
+        st_last = compute_rsi_reentry(df_bad_last, today_last)
+        assert st_last.daily_rsi is None
+        assert st_last.daily_prev_rsi is None
+        assert st_last.daily_reentry_state == REENTRY_NO_DATA
+        assert st_last.daily_reentry_bars_since_oversold is None
+
+    df_bad_prev = _daily_df(
+        [*base_closes[:-1], np.nan, base_closes[-1]], start="2025-06-02"
+    )
+    today_prev = (df_bad_prev.index[-1] + pd.Timedelta(days=3)).date()
+    st_prev = compute_rsi_reentry(df_bad_prev, today_prev)
+    assert st_prev.daily_rsi is None
+    assert st_prev.daily_prev_rsi is None
+    assert st_prev.daily_reentry_state == REENTRY_NO_DATA
+    assert st_prev.daily_reentry_bars_since_oversold is None
+
+
+def test_compute_rsi_reentry_lookback_preserves_offset_across_nan() -> None:
+    """回看窗口中間存在 NaN 時，不得壓縮 offset 而把超窗的舊超賣誤算進 5 根內。"""
+    # tail[-6] 尚在 <= 30（之後連漲 6 根 → offset=6 超出 DAILY_REENTRY_LOOKBACK_BARS=5），
+    # 把中間第 -3 根設為 NaN；若未保留原始索引偏移，dropna 會將 offset=6 壓縮成 5 並誤觸發。
+    df_base, _ = _series_with_tail_rsi(20, [13.0, 0.5, 0.5, 0.5, 0.5, 0.5])
+    closes = df_base["Close"].tolist()
+    closes[-3] = np.nan
+    df_gap = _daily_df(closes, start="2025-06-02")
+    today = (df_gap.index[-1] + pd.Timedelta(days=3)).date()
+    st = compute_rsi_reentry(df_gap, today)
+    assert st.daily_reentry_state == REENTRY_NONE
+    assert st.daily_reentry_bars_since_oversold is None
+
+
 # ---------------------------------------------------------------------------
 # format_rsi_reentry_line 格式化測試
 # ---------------------------------------------------------------------------
+def test_format_rsi_reentry_line_boundary_precision() -> None:
+    """週線 RSI(14) 顯示精度須為小數點後兩位，與 2-dp 區段分類邊界一致。"""
+    cases = (
+        (30.02, WEEKLY_NEAR_OVERSOLD, "30.02 (🟡近超賣)"),
+        (30.00, WEEKLY_OVERSOLD, "30.00 (🟢超賣)"),
+        (35.02, WEEKLY_NORMAL, "35.02 │"),
+        (69.98, WEEKLY_NORMAL, "69.98 │"),
+        (70.00, WEEKLY_OVERBOUGHT, "70.00 (🔴過熱)"),
+    )
+    for w_val, w_state, expected_substr in cases:
+        line = format_rsi_reentry_line(
+            RsiReentryStatus(
+                weekly_rsi=w_val,
+                weekly_rsi_live=None,
+                weekly_state=w_state,
+                weekly_is_oversold=w_state == WEEKLY_OVERSOLD,
+                daily_rsi=40.0,
+                daily_prev_rsi=39.0,
+                daily_reentry_state=REENTRY_NONE,
+                daily_above_sma20=True,
+                daily_reentry_bars_since_oversold=None,
+            )
+        )
+        assert line is not None
+        assert expected_substr in line
+        assert "\x1b[" not in line
+        assert len(line) <= 65
+
+
 def test_format_rsi_reentry_line_formatting_and_budget() -> None:
     assert format_rsi_reentry_line(None) is None
     no_data = compute_rsi_reentry(None, date(2026, 2, 1))

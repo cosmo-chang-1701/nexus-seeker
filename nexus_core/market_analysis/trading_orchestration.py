@@ -512,6 +512,8 @@ async def filter_cc_recovery_targets(symbol: str) -> Optional[Dict[str, Any]]:
 
 
 def _optional_finite_float(val: Any) -> Optional[float]:
+    if isinstance(val, bool):
+        return None
     try:
         f = float(val)
     except (TypeError, ValueError):
@@ -522,6 +524,14 @@ def _optional_finite_float(val: Any) -> Optional[float]:
 def _optional_positive_float(val: Any) -> Optional[float]:
     f = _optional_finite_float(val)
     return f if f is not None and f > 0 else None
+
+
+def normalize_us10y_pct(val: Any) -> Optional[float]:
+    """將 ^TNX 報價或 KV 快取正規化為百分比點（大於 10.0 時僅於輸入端除以 10.0 一次）。"""
+    f = _optional_positive_float(val)
+    if f is None:
+        return None
+    return f / 10.0 if f > 10.0 else f
 
 
 RECESSION_SAHM_THRESHOLD: float = 0.5
@@ -555,6 +565,7 @@ def evaluate_recession_warning(
 ) -> RecessionWarningStatus:
     """三值 fail-closed 評估經濟衰退警告。
 
+    `us10y` 預期已於輸入端透過 `normalize_us10y_pct()` 正規化為百分比點（本函式不重複除以 10）。
     觸發條件：薩姆規則 >= 0.50，或 (US10Y > 4.5% 且 VIX > 20)。
     - 任一條件確定成立 → `WARNING`（附 triggers 明細）
     - 兩條件皆確定不成立 → `NORMAL`
@@ -562,8 +573,6 @@ def evaluate_recession_warning(
     """
     sahm = _optional_finite_float(sahm_rule)
     y10 = _optional_positive_float(us10y)
-    if y10 is not None and y10 > 10.0:
-        y10 = y10 / 10.0  # 確保百分比格式 (e.g. 43.5 -> 4.35)
     vix_val = _optional_positive_float(vix)
 
     triggers_list: list[str] = []
@@ -667,8 +676,7 @@ async def is_covered_call_unlock_allowed() -> bool:
                 get_kv_cache_fresh, "macro_us10y", MACRO_US10Y_CACHE_MAX_AGE_SECONDS
             )
         )
-    if us10y is not None and us10y > 10.0:
-        us10y = us10y / 10.0  # 確保百分比格式 (e.g. 43.5 -> 4.35)
+    us10y = normalize_us10y_pct(us10y)
 
     # 3. VIX 一律走嚴格即時抓取 (未知為 None)
     try:

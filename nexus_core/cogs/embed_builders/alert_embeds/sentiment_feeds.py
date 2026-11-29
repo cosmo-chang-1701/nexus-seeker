@@ -16,7 +16,7 @@ from market_analysis.sentiment.skew_taxonomy import (
     SKEW_BULLISH_PERCENTILE,
     SKEW_DEFENSIVE_PERCENTILE,
 )
-from services.reddit_service import is_reddit_error_text
+from services.reddit_service import REDDIT_CACHE_MARKER, is_reddit_error_text
 
 
 def create_news_scan_embed(symbol: Any, news_text: Any):  # type: ignore
@@ -218,9 +218,14 @@ def create_media_sentiment_embed(
                 or "抓取失敗" in reddit_str
                 or is_reddit_error_text(reddit_str)
             ):
+                bullet_text = re.sub(
+                    rf"^{re.escape(REDDIT_CACHE_MARKER)}[ \t]*\r?\n\s*",
+                    f"{REDDIT_CACHE_MARKER} ",
+                    reddit_str,
+                )
                 embed.add_field(
                     name="🔥 Reddit 社群熱門討論",
-                    value=f"• {reddit_str}\n\u200b",
+                    value=f"• {bullet_text}\n\u200b",
                     inline=False,
                 )
             else:

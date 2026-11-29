@@ -17,11 +17,6 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from market_analysis.squeeze_entry.timeframes import (
-    resample_weekly,
-    split_daily_confirmed,
-)
-
 # ---------------------------------------------------------------------------
 # 具名常數（PRE_CALIBRATION／僅呈現與前向紀錄，不參與判定）
 # ---------------------------------------------------------------------------
@@ -131,20 +126,33 @@ def _classify_weekly_state(weekly_rsi: float) -> str:
     return WEEKLY_NORMAL
 
 
-def _latest_finite_rsi(series: pd.Series) -> Optional[float]:
-    if series.empty:
+def _finite_rsi_at(series: pd.Series, idx: int) -> Optional[float]:
+    """從 RSI 序列指定位置取有限浮點數並四捨五入至小數點後兩位；越界或非有限值回傳 None。"""
+    n = len(series)
+    if idx < -n or idx >= n:
         return None
-    val = series.iloc[-1]
-    if not isinstance(val, (int, float, np.floating, np.integer)):
+    val = series.iloc[idx]
+    if isinstance(val, bool) or not isinstance(
+        val, (int, float, np.floating, np.integer)
+    ):
         return None
     f = float(val)
     return round(f, 2) if math.isfinite(f) else None
+
+
+def _latest_finite_rsi(series: pd.Series) -> Optional[float]:
+    return _finite_rsi_at(series, -1)
 
 
 def compute_rsi_reentry(
     df_daily: Optional[pd.DataFrame], today: date
 ) -> RsiReentryStatus:
     """從已抓好的日線 DataFrame 計算週線 RSI(14) 與日線重返狀態（零 I/O）。"""
+    from market_analysis.squeeze_entry.timeframes import (
+        resample_weekly,
+        split_daily_confirmed,
+    )
+
     if (
         df_daily is None
         or df_daily.empty
@@ -194,28 +202,29 @@ def compute_rsi_reentry(
     bars_since_oversold: Optional[int] = None
 
     if len(d_conf) >= RSI_LENGTH + 2:
-        d_rsi_valid = wilder_rsi_series(d_conf["Close"], RSI_LENGTH).dropna()
-        if len(d_rsi_valid) >= 2:
-            curr_rsi = round(float(d_rsi_valid.iloc[-1]), 2)
-            prev_rsi = round(float(d_rsi_valid.iloc[-2]), 2)
-            if math.isfinite(curr_rsi) and math.isfinite(prev_rsi):
-                daily_rsi = curr_rsi
-                daily_prev_rsi = prev_rsi
-                if curr_rsi <= DAILY_RSI_OVERSOLD:
-                    daily_reentry_state = REENTRY_OVERSOLD_WATCH
-                elif curr_rsi > prev_rsi:
-                    for offset in range(1, DAILY_REENTRY_LOOKBACK_BARS + 1):
-                        if offset + 1 > len(d_rsi_valid):
-                            break
-                        past_rsi = round(float(d_rsi_valid.iloc[-1 - offset]), 2)
-                        if past_rsi <= DAILY_RSI_OVERSOLD:
-                            daily_reentry_state = REENTRY_TRIGGERED
-                            bars_since_oversold = offset
-                            break
-                    if daily_reentry_state == REENTRY_NO_DATA:
-                        daily_reentry_state = REENTRY_NONE
-                else:
+        d_rsi_series = wilder_rsi_series(d_conf["Close"], RSI_LENGTH)
+        curr_rsi = _finite_rsi_at(d_rsi_series, -1)
+        prev_rsi = _finite_rsi_at(d_rsi_series, -2)
+        if curr_rsi is not None and prev_rsi is not None:
+            daily_rsi = curr_rsi
+            daily_prev_rsi = prev_rsi
+            if curr_rsi <= DAILY_RSI_OVERSOLD:
+                daily_reentry_state = REENTRY_OVERSOLD_WATCH
+            elif curr_rsi > prev_rsi:
+                for offset in range(1, DAILY_REENTRY_LOOKBACK_BARS + 1):
+                    if offset + 1 > len(d_rsi_series):
+                        break
+                    past_rsi = _finite_rsi_at(d_rsi_series, -1 - offset)
+                    if past_rsi is None:
+                        continue
+                    if past_rsi <= DAILY_RSI_OVERSOLD:
+                        daily_reentry_state = REENTRY_TRIGGERED
+                        bars_since_oversold = offset
+                        break
+                if daily_reentry_state == REENTRY_NO_DATA:
                     daily_reentry_state = REENTRY_NONE
+            else:
+                daily_reentry_state = REENTRY_NONE
 
     return RsiReentryStatus(
         weekly_rsi=weekly_rsi,
@@ -259,9 +268,9 @@ def format_rsi_reentry_line(status: Optional[RsiReentryStatus]) -> Optional[str]
     else:
         badge = _WEEKLY_BADGE.get(status.weekly_state)
         if badge:
-            weekly_part = f"週線 RSI(14): {status.weekly_rsi:.1f} ({badge})"
+            weekly_part = f"週線 RSI(14): {status.weekly_rsi:.2f} ({badge})"
         else:
-            weekly_part = f"週線 RSI(14): {status.weekly_rsi:.1f}"
+            weekly_part = f"週線 RSI(14): {status.weekly_rsi:.2f}"
 
     reentry_label = _REENTRY_LABEL.get(status.daily_reentry_state, "資料不足")
     return f"{weekly_part} │ 日線重返: {reentry_label}"

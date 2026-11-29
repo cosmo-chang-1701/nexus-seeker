@@ -1,7 +1,8 @@
 """測試 Reddit RSS 多層降級、局部關鍵字過濾與結構化錯誤碼。"""
 
+import asyncio
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 import xml.etree.ElementTree as ET
 
 import httpx
@@ -322,10 +323,11 @@ def test_scrape_reddit_total_failure_returns_structured_error_code(
 def test_scrape_reddit_stops_within_deadline_budget() -> None:
     local_api._reddit_cache.clear()
     called_urls: list[str] = []
-    clock_ticks = iter([0.0, 35.0, 35.0, 35.0])
+    sim_now = [0.0]
 
     async def fake_get(self: Any, url: str, headers: Any = None) -> httpx.Response:
         called_urls.append(url)
+        sim_now[0] = 35.0
         req = httpx.Request("GET", url)
         raise httpx.ReadTimeout("slow upstream", request=req)
 
@@ -334,7 +336,7 @@ def test_scrape_reddit_stops_within_deadline_budget() -> None:
         patch("asyncio.sleep", new=_noop_sleep),
         patch(
             "local_api.reddit._now_monotonic",
-            side_effect=lambda: next(clock_ticks, 35.0),
+            side_effect=lambda: sim_now[0],
         ),
     ):
         resp = client.get("/api/v1/scrape/reddit/NVDA")
@@ -406,3 +408,114 @@ async def test_429_backoff_aborts_within_deadline_budget() -> None:
     assert e2e_calls >= 3
     assert sim_now[0] <= _TOTAL_FETCH_BUDGET_SEC
     assert sim_now[0] < 35.0
+
+
+@pytest.mark.asyncio
+async def test_fetch_reddit_rss_aborts_immediately_when_deadline_already_reached() -> (
+    None
+):
+    """首次請求前若牆鐘預算已耗盡（last_resp 為 None），必須直接拋出 httpx.ReadTimeout 且不發出請求。"""
+    mock_get = AsyncMock(
+        return_value=httpx.Response(
+            200, request=httpx.Request("GET", "https://example.com")
+        )
+    )
+    with (
+        patch("local_api.reddit._now_monotonic", return_value=30.0),
+        patch("httpx.AsyncClient.get", new=mock_get),
+    ):
+        async with httpx.AsyncClient() as http_client:
+            with pytest.raises(httpx.ReadTimeout):
+                await _fetch_reddit_rss(
+                    http_client,
+                    "https://example.com",
+                    max_retries=1,
+                    deadline=25.0,
+                )
+
+    assert mock_get.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_fetch_reddit_rss_aborts_when_jitter_exhausts_deadline() -> None:
+    """抖動休眠耗盡剩餘預算且尚未有回應時，不得再呼叫 client.get，應拋出 httpx.ReadTimeout。"""
+    ticks = iter([24.8, 25.1])
+    mock_get = AsyncMock(
+        return_value=httpx.Response(
+            200, request=httpx.Request("GET", "https://example.com")
+        )
+    )
+    with (
+        patch("local_api.reddit._now_monotonic", side_effect=lambda: next(ticks, 25.1)),
+        patch("asyncio.sleep", new=_noop_sleep),
+        patch("httpx.AsyncClient.get", new=mock_get),
+    ):
+        async with httpx.AsyncClient() as http_client:
+            with pytest.raises(httpx.ReadTimeout):
+                await _fetch_reddit_rss(
+                    http_client,
+                    "https://example.com",
+                    max_retries=1,
+                    deadline=25.0,
+                )
+
+    assert mock_get.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_fetch_reddit_rss_bounds_slow_request_to_remaining_budget() -> None:
+    """剩餘預算小於單次請求逾時上限時，慢速請求應受 asyncio.wait_for 截斷並拋出 httpx.ReadTimeout。"""
+
+    async def slow_get(self: Any, url: str, headers: Any = None) -> httpx.Response:
+        await asyncio.sleep(2.0)
+        return httpx.Response(200, request=httpx.Request("GET", url))
+
+    ticks = iter([24.9, 24.95])
+    with (
+        patch(
+            "local_api.reddit._now_monotonic", side_effect=lambda: next(ticks, 24.95)
+        ),
+        patch("random.uniform", return_value=0.0),
+        patch("httpx.AsyncClient.get", new=slow_get),
+    ):
+        async with httpx.AsyncClient() as http_client:
+            with pytest.raises(httpx.ReadTimeout):
+                await _fetch_reddit_rss(
+                    http_client,
+                    "https://example.com",
+                    max_retries=0,
+                    deadline=25.0,
+                )
+
+
+def test_scrape_reddit_preserves_rate_limited_when_fallback_hits_budget() -> None:
+    """主搜尋回傳 429 後，若備援層因總預算耗盡而中止，最終 error_code 應保留 rate_limited。"""
+    local_api._reddit_cache.clear()
+    sim_now = [0.0]
+    called_urls: list[str] = []
+
+    async def advancing_sleep(delay: float) -> None:
+        sim_now[0] += max(delay, 0.0)
+
+    async def fake_get(self: Any, url: str, headers: Any = None) -> httpx.Response:
+        called_urls.append(url)
+        req = httpx.Request("GET", url)
+        # 主搜尋在 24.9s 前取得 429，進入備援時因抖動休眠把預算推進至 >= 25.0s
+        if "r/wallstreetbets+stocks+options/search.rss" in url:
+            sim_now[0] = 24.9
+            return httpx.Response(429, request=req)
+        raise AssertionError(f"預算耗盡後不應發出備援請求: {url}")
+
+    with (
+        patch("local_api.reddit._now_monotonic", side_effect=lambda: sim_now[0]),
+        patch("asyncio.sleep", side_effect=advancing_sleep),
+        patch("random.uniform", return_value=0.5),
+        patch("httpx.AsyncClient.get", new=fake_get),
+    ):
+        resp = client.get("/api/v1/scrape/reddit/NVDA")
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "error"
+    assert body["error_code"] == "rate_limited"
+    assert len(called_urls) == 1

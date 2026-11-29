@@ -243,5 +243,5 @@ def test_mrvl_with_rsi_reentry_within_budget() -> None:
         (f.value or "" for f in embed.fields if "動能與擠壓狀態" in (f.name or "")),
         "",
     )
-    assert "週線 RSI(14): 28.4 (🟢超賣)" in sqz_field
+    assert " 📊 週線 RSI(14): 28.40 (🟢超賣)" in sqz_field
     assert "日線重返: 🟢觸發重返" in sqz_field
