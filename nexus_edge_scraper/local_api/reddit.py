@@ -44,6 +44,10 @@ def _now_monotonic() -> float:
     return time.monotonic()
 
 
+class _BudgetExhaustedError(httpx.ReadTimeout):
+    """超過總牆鐘請求預算時拋出的逾時例外，相容 httpx.ReadTimeout 呼叫端契約。"""
+
+
 def _classify_http_status(status_code: int) -> str:
     """將上游 HTTP 狀態碼對應至結構化錯誤代碼。"""
     if status_code == 429:
@@ -238,14 +242,24 @@ async def _fetch_reddit_rss(
             if remaining <= 0:
                 if last_resp is not None:
                     return last_resp
-            else:
-                await asyncio.sleep(min(jitter, remaining))
-                if last_resp is not None and _now_monotonic() >= deadline:
+                raise _BudgetExhaustedError("已超過總請求時間預算")
+            await asyncio.sleep(min(jitter, remaining))
+            req_remaining = deadline - _now_monotonic()
+            if req_remaining <= 0:
+                if last_resp is not None:
                     return last_resp
+                raise _BudgetExhaustedError("已超過總請求時間預算")
+            try:
+                resp = await asyncio.wait_for(
+                    client.get(url, headers=headers),
+                    timeout=min(_REQUEST_TIMEOUT_SEC, req_remaining),
+                )
+            except TimeoutError as exc:
+                raise _BudgetExhaustedError("請求超過剩餘牆鐘預算") from exc
         else:
             await asyncio.sleep(jitter)
+            resp = await client.get(url, headers=headers)
 
-        resp = await client.get(url, headers=headers)
         last_resp = resp
 
         if resp.status_code != 429:
@@ -283,42 +297,44 @@ async def _fetch_and_parse_url(
     limit: int,
     max_retries: int = 3,
     deadline: float | None = None,
-) -> tuple[list[dict[str, str]] | None, str | None, str | None]:
-    """抓取並解析單一 Atom RSS URL，回傳 ``(entries, error_code, error_detail)``。"""
+) -> tuple[list[dict[str, str]] | None, str | None, str | None, bool]:
+    """抓取並解析單一 Atom RSS URL，回傳 ``(entries, error_code, error_detail, is_budget_exhausted)``。"""
     try:
         resp = await _fetch_reddit_rss(
             client, url, max_retries=max_retries, deadline=deadline
         )
         if resp.status_code >= 400:
             code = _classify_http_status(resp.status_code)
-            return None, code, f"HTTP {resp.status_code} ({url})"
+            return None, code, f"HTTP {resp.status_code} ({url})", False
         entries = _parse_atom_entries(resp.text, limit=limit)
-        return entries, None, None
+        return entries, None, None, False
+    except _BudgetExhaustedError as e:
+        return None, "timeout", f"連線逾時: {e}", True
     except httpx.TimeoutException as e:
-        return None, "timeout", f"連線逾時: {e}"
+        return None, "timeout", f"連線逾時: {e}", False
     except httpx.HTTPStatusError as e:
         code = _classify_http_status(e.response.status_code)
-        return None, code, f"HTTP {e.response.status_code}: {e}"
+        return None, code, f"HTTP {e.response.status_code}: {e}", False
     except ET.ParseError as e:
-        return None, "upstream_error", f"Atom XML 解析失敗: {e}"
+        return None, "upstream_error", f"Atom XML 解析失敗: {e}", False
     except Exception as e:
-        return None, "upstream_error", str(e)
+        return None, "upstream_error", str(e), False
 
 
 async def _fetch_feed_entries(
     client: httpx.AsyncClient,
     limit: int,
     deadline: float | None = None,
-) -> tuple[list[dict[str, str]] | None, str | None, str | None]:
+) -> tuple[list[dict[str, str]] | None, str | None, str | None, bool]:
     """抓取版塊最新貼文清單，Multireddit 失敗時自動降級為逐版塊抓取並去重。"""
     multi_sub = "+".join(_TARGET_SUBREDDITS)
     multireddit_url = f"https://www.reddit.com/r/{multi_sub}/new.rss?limit={limit}"
 
-    entries, err_code, err_detail = await _fetch_and_parse_url(
+    entries, err_code, err_detail, err_budget = await _fetch_and_parse_url(
         client, multireddit_url, limit=limit, max_retries=2, deadline=deadline
     )
     if entries is not None:
-        return entries, None, None
+        return entries, None, None, False
 
     logger.warning(
         f"Multireddit new.rss 抓取失敗（{err_code}: {err_detail}），降級為逐版塊抓取..."
@@ -328,6 +344,7 @@ async def _fetch_feed_entries(
     any_succeeded = False
     last_code = err_code
     last_detail = err_detail
+    last_budget = err_budget
 
     for sub in _TARGET_SUBREDDITS:
         if deadline is not None and _now_monotonic() >= deadline:
@@ -335,20 +352,26 @@ async def _fetch_feed_entries(
             break
 
         sub_url = f"https://www.reddit.com/r/{sub}/new.rss?limit={limit}"
-        sub_entries, sub_code, sub_detail = await _fetch_and_parse_url(
+        sub_entries, sub_code, sub_detail, sub_budget = await _fetch_and_parse_url(
             client, sub_url, limit=limit, max_retries=1, deadline=deadline
         )
         if sub_entries is not None:
             any_succeeded = True
             merged_posts.extend(sub_entries)
-        else:
+        elif not sub_budget or last_code is None:
             last_code = sub_code
             last_detail = sub_detail
+            last_budget = sub_budget
 
     if any_succeeded:
-        return _deduplicate_posts(merged_posts, limit=limit), None, None
+        return _deduplicate_posts(merged_posts, limit=limit), None, None, False
 
-    return None, last_code or "upstream_error", last_detail or "所有版塊抓取均失敗"
+    return (
+        None,
+        last_code or "upstream_error",
+        last_detail or "所有版塊抓取均失敗",
+        last_budget,
+    )
 
 
 @router.get("/api/v1/scrape/reddit/feed")
@@ -376,7 +399,7 @@ async def scrape_reddit_feed(
         async with httpx.AsyncClient(
             timeout=_REQUEST_TIMEOUT_SEC, follow_redirects=True
         ) as client:
-            posts, err_code, err_detail = await _fetch_feed_entries(
+            posts, err_code, err_detail, _ = await _fetch_feed_entries(
                 client, limit=limit, deadline=deadline
             )
             if posts is not None:
@@ -447,7 +470,7 @@ async def scrape_reddit(
             timeout=_REQUEST_TIMEOUT_SEC, follow_redirects=True
         ) as client:
             # 第一層：Multireddit search.rss
-            entries, err_code, err_detail = await _fetch_and_parse_url(
+            entries, err_code, err_detail, _ = await _fetch_and_parse_url(
                 client, primary_url, limit=limit, max_retries=2, deadline=deadline
             )
             if entries is not None:
@@ -463,7 +486,7 @@ async def scrape_reddit(
 
             # 第二層：全站 search.rss
             if _now_monotonic() < deadline:
-                global_entries, g_code, g_detail = await _fetch_and_parse_url(
+                global_entries, g_code, g_detail, g_budget = await _fetch_and_parse_url(
                     client,
                     global_search_url,
                     limit=limit,
@@ -475,7 +498,8 @@ async def scrape_reddit(
                     _reddit_cache[cache_key] = (result, time.time() + _REDDIT_CACHE_TTL)
                     return result
 
-                last_code, last_detail = g_code, g_detail
+                if not g_budget or last_code is None:
+                    last_code, last_detail = g_code, g_detail
                 logger.warning(
                     f"[{symbol_clean}] 全站 search.rss 失敗"
                     f"（{g_code}: {g_detail}），降級為最新貼文清單本地比對..."
@@ -484,7 +508,7 @@ async def scrape_reddit(
             # 第三層：使用快取或最新抓取之 new.rss 清單並做本地關鍵字過濾
             feed_entries = _get_cached_feed_entries()
             if feed_entries is None and _now_monotonic() < deadline:
-                fetched_feed, f_code, f_detail = await _fetch_feed_entries(
+                fetched_feed, f_code, f_detail, f_budget = await _fetch_feed_entries(
                     client, limit=_FEED_CACHE_LIMIT, deadline=deadline
                 )
                 if fetched_feed is not None:
@@ -497,7 +521,7 @@ async def scrape_reddit(
                         feed_cache_payload,
                         time.time() + _REDDIT_CACHE_TTL,
                     )
-                else:
+                elif not f_budget or last_code is None:
                     last_code, last_detail = f_code, f_detail
 
             if feed_entries is not None:
