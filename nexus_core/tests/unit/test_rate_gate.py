@@ -469,6 +469,25 @@ def test_all_policies_valid_and_background_fits_reserve() -> None:
     assert fin.window_limit - fin.interactive_reserve == 35
     yh = rate_gate.POLICIES["yahoo"]
     assert yh.window_limit - yh.interactive_reserve == 30
+    rd = rate_gate.POLICIES["reddit"]
+    assert rd.window_limit == 10
+    assert rd.window_seconds == 60.0
+    assert rd.min_interval == 1.5
+    assert rd.max_concurrency == 2
+    assert rd.background_concurrency == 1
+    assert rd.interactive_reserve == 4
+    assert rd.max_wait_interactive == 12.0
+    assert rd.max_wait_background == 60.0
+    assert rd.cooldown_initial == 60.0
+    assert rd.cooldown_max == 600.0
+    assert rd.background_fail_fast_in_cooldown is True
+
+
+def test_current_lane_reflects_interactive_context() -> None:
+    assert rate_gate.current_lane() == "background"
+    with mark_interactive_request():
+        assert rate_gate.current_lane() == "interactive"
+    assert rate_gate.current_lane() == "background"
 
 
 def test_interactive_contextvar_is_shared_object_with_core() -> None:
