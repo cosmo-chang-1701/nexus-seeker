@@ -1,20 +1,32 @@
 import asyncio
 import logging
-import random
+import math
 import re
+import time
+import urllib.parse
 from typing import Any, Mapping, Optional, Sequence
 
 import httpx
 
 import config
-from database.cache import get_kv_cache_fresh
+from database.cache import get_kv_cache_fresh, save_kv_cache
+from services import api_budget, rate_gate
+from services.bounded_cache import BoundedCache
 from services.edge_auth import edge_client_kwargs
+from services.rate_gate import (
+    RateGateCooldownError,
+    RateGateQueueFullError,
+    RateGateTimeoutError,
+    get_gate,
+    parse_retry_after,
+)
+from services.single_flight import SingleFlightManager
 
 logger = logging.getLogger(__name__)
 
-# 限制同時透過 Cloudflare Tunnel 打向 edge scraper 的 Reddit 爬取請求數，
-# 避免多個標的同時掃描時讓 edge 端過載或 Tunnel 逾時。
-_reddit_sem = asyncio.Semaphore(2)
+# 記憶體短快取：避免同一輪分析或短時間內重複查詢相同標的的 Reddit 情緒
+_REDDIT_MEM_CACHE_TTL_SECONDS: float = 600.0
+_reddit_mem_cache: BoundedCache = BoundedCache(max_size=128)
 
 # 08:30 ET 每日批次快取的可用寬限上限（涵蓋交易日與隔夜）。
 REDDIT_CACHE_FALLBACK_MAX_AGE_SECONDS: float = 36 * 3600.0
@@ -329,6 +341,68 @@ def _map_edge_error_message(response_json: Mapping[str, Any]) -> str:
     return REDDIT_ERR_EDGE_GENERIC
 
 
+def _monotonic() -> float:
+    """單調時鐘包裝（測試應 patch 本函式，勿直接 patch 全域 time.monotonic）。"""
+    return time.monotonic()
+
+
+def clear_reddit_cache() -> None:
+    """清空 Reddit 記憶體短快取（主要供單元測試隔離使用）。"""
+    _reddit_mem_cache.clear()
+
+
+def is_reddit_rate_limited() -> bool:
+    """回傳 Reddit 對外限流閘門目前是否處於全域冷卻中。"""
+    return get_gate("reddit").in_cooldown()
+
+
+def _extract_retry_after(response_json: Mapping[str, Any]) -> Optional[float]:
+    """從 edge 回應 JSON 解析正有限數值 retry_after 秒數；無效時回傳 None。"""
+    raw = response_json.get("retry_after")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return val
+
+
+def _mem_cache_get(
+    sym_clean: str, limit: int
+) -> Optional[tuple[Optional[str], list[dict[str, str]]]]:
+    key = (sym_clean, limit)
+    if key not in _reddit_mem_cache:
+        return None
+    raw_data, posts, expires_at = _reddit_mem_cache[key]
+    if _monotonic() >= expires_at:
+        _reddit_mem_cache.pop(key, None)
+        return None
+    return raw_data, [dict(p) for p in posts]
+
+
+def _mem_cache_set(
+    sym_clean: str,
+    limit: int,
+    raw_data: Optional[str],
+    posts: list[dict[str, str]],
+) -> None:
+    _reddit_mem_cache[(sym_clean, limit)] = (
+        raw_data,
+        [dict(p) for p in posts],
+        _monotonic() + _REDDIT_MEM_CACHE_TTL_SECONDS,
+    )
+
+
+def _trip_reddit_rate_limit(
+    gate: rate_gate.RateGate, endpoint: str, retry_after: Optional[float]
+) -> None:
+    api_budget.record_rate_limited("reddit", endpoint)
+    gate.trip(retry_after=retry_after)
+
+
 async def _try_kv_cache_fallback(
     symbol: str, limit: int
 ) -> Optional[tuple[str, list[dict[str, str]]]]:
@@ -351,6 +425,139 @@ async def _try_kv_cache_fallback(
     return f"{REDDIT_CACHE_MARKER}\n{cleaned}", parsed_posts
 
 
+async def _fetch_reddit_details(
+    sym_clean: str, limit: int
+) -> tuple[Optional[str], list[dict[str, str]]]:
+    """經 RateGate 與 edge Tunnel 實際抓取單一標的 Reddit 情緒與貼文。"""
+    empty_posts: list[dict[str, str]] = []
+    gate = get_gate("reddit")
+
+    try:
+        logger.info(
+            f"[{sym_clean}] 啟動邊緣運算呼叫，透過 Tunnel 要求本地端爬取 Reddit..."
+        )
+
+        base_url = config.TUNNEL_URL.rstrip("/")
+
+        # 透過 StockAliasMatrix 取得別名與構建精準 Boolean Search Query
+        from market_analysis.stock_alias_matrix import StockAliasMatrix
+
+        aliases = await StockAliasMatrix.get_aliases_for_symbol(sym_clean)
+        custom_query = StockAliasMatrix.build_reddit_query(sym_clean, aliases)
+        sym_encoded = urllib.parse.quote(sym_clean, safe="")
+        query_encoded = urllib.parse.quote(custom_query, safe="")
+        req_url = (
+            f"{base_url}/api/v1/scrape/reddit/{sym_encoded}"
+            f"?limit={limit}&custom_query={query_encoded}"
+        )
+
+        async with gate.slot():
+            api_budget.record_call(
+                "reddit",
+                "scrape_symbol",
+                interactive=(rate_gate.current_lane() == "interactive"),
+            )
+            req_started_at = rate_gate.clock()
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(30.0, connect=10.0),
+                follow_redirects=True,
+                **edge_client_kwargs(),
+            ) as client:
+                res = await client.get(req_url)
+                res.raise_for_status()
+                response_json = res.json()
+
+        if response_json.get("status") == "success":
+            raw_data = response_json.get("data")
+            posts: list[dict[str, str]] = response_json.get("posts") or []
+            is_stale = response_json.get("stale") is True
+            if not is_stale:
+                gate.mark_ok(req_started_at)
+                _mem_cache_set(sym_clean, limit, raw_data, posts)
+                if (
+                    isinstance(raw_data, str)
+                    and raw_data.strip()
+                    and not is_reddit_error_text(raw_data)
+                    and (bool(posts) or raw_data.strip() != REDDIT_NO_MATCH_MESSAGE)
+                ):
+                    try:
+                        await save_kv_cache(f"reddit_sentiment_{sym_clean}", raw_data)
+                    except Exception as cache_exc:
+                        logger.debug(
+                            f"[{sym_clean}] 寫入 Reddit kv_cache 失敗（略過）: {cache_exc}"
+                        )
+            logger.info(
+                f"[{sym_clean}] 成功從本地端取得 Reddit 資料！"
+                + ("（edge 過期快取）" if is_stale else "")
+            )
+            return raw_data, [dict(p) for p in posts]
+
+        err_msg = _map_edge_error_message(response_json)
+        error_code = str(response_json.get("error_code") or "").strip().lower()
+        if error_code == "rate_limited" or err_msg == REDDIT_ERR_RATE_LIMITED:
+            _trip_reddit_rate_limit(
+                gate, "scrape_symbol", _extract_retry_after(response_json)
+            )
+        logger.warning(
+            f"[{sym_clean}] 本地端爬取發生內部錯誤 "
+            f"[{response_json.get('error_code', 'unknown')}]: {response_json.get('data')}"
+        )
+        fallback = await _try_kv_cache_fallback(sym_clean, limit)
+        if fallback is not None:
+            logger.info(f"[{sym_clean}] 已降級採用 kv_cache Reddit 情緒快取。")
+            return fallback
+        return err_msg, empty_posts
+
+    except RateGateCooldownError:
+        logger.warning(f"[{sym_clean}] Reddit 閘門冷卻中，跳過邊緣請求。")
+        fallback = await _try_kv_cache_fallback(sym_clean, limit)
+        if fallback is not None:
+            logger.info(f"[{sym_clean}] 冷卻中已降級採用 kv_cache Reddit 情緒快取。")
+            return fallback
+        return REDDIT_ERR_RATE_LIMITED, empty_posts
+    except (RateGateTimeoutError, RateGateQueueFullError) as e:
+        logger.warning(f"[{sym_clean}] Reddit 閘門排隊拒絕 ({e})，跳過邊緣請求。")
+        fallback = await _try_kv_cache_fallback(sym_clean, limit)
+        if fallback is not None:
+            logger.info(
+                f"[{sym_clean}] 閘門超時／滿載已降級採用 kv_cache Reddit 情緒快取。"
+            )
+            return fallback
+        return REDDIT_ERR_TIMEOUT, empty_posts
+    except httpx.TimeoutException:
+        logger.warning(f"[{sym_clean}] Tunnel 請求超時，本地端無回應。")
+        fallback = await _try_kv_cache_fallback(sym_clean, limit)
+        if fallback is not None:
+            logger.info(
+                f"[{sym_clean}] Tunnel 超時，已降級採用 kv_cache Reddit 情緒快取。"
+            )
+            return fallback
+        return REDDIT_ERR_TIMEOUT, empty_posts
+    except httpx.HTTPStatusError as e:
+        status_code = e.response.status_code if e.response is not None else 0
+        logger.warning(f"[{sym_clean}] 呼叫本地 Tunnel HTTP 錯誤 ({status_code}): {e}")
+        if status_code == 429:
+            headers = e.response.headers if e.response is not None else None
+            _trip_reddit_rate_limit(gate, "scrape_symbol", parse_retry_after(headers))
+        fallback = await _try_kv_cache_fallback(sym_clean, limit)
+        if fallback is not None:
+            return fallback
+        if status_code == 429:
+            return REDDIT_ERR_RATE_LIMITED, empty_posts
+        if status_code in (403, 404):
+            return REDDIT_ERR_UPSTREAM_HTTP, empty_posts
+        return REDDIT_ERR_CONNECTION, empty_posts
+    except Exception as e:
+        logger.warning(f"[{sym_clean}] 呼叫本地 Tunnel 失敗: {e}")
+        fallback = await _try_kv_cache_fallback(sym_clean, limit)
+        if fallback is not None:
+            logger.info(
+                f"[{sym_clean}] 連線異常，已降級採用 kv_cache Reddit 情緒快取。"
+            )
+            return fallback
+        return REDDIT_ERR_CONNECTION, empty_posts
+
+
 async def get_reddit_details(
     symbol: str, limit: int = 3, *, enable_tunnel: bool = True
 ) -> tuple[Optional[str], list[dict[str, str]]]:
@@ -365,88 +572,26 @@ async def get_reddit_details(
         logger.info(f"⏭️ [{symbol}] 呼叫端明確跳過本地 Tunnel (Reddit Scraper) 呼叫。")
         return None, empty_posts
 
+    sym_clean = symbol.replace("$", "").strip().upper()
+
     # ── Gate 2: TUNNEL_URL 配置檢查 ─────────────────────────────
     if not getattr(config, "TUNNEL_URL", ""):
-        fallback = await _try_kv_cache_fallback(symbol, limit)
+        fallback = await _try_kv_cache_fallback(sym_clean, limit)
         if fallback is not None:
             return fallback
         return REDDIT_ERR_TUNNEL_UNSET, empty_posts
 
-    try:
-        logger.info(
-            f"[{symbol}] 啟動邊緣運算呼叫，透過 Tunnel 要求本地端爬取 Reddit..."
-        )
+    cached_mem = _mem_cache_get(sym_clean, limit)
+    if cached_mem is not None:
+        return cached_mem
 
-        base_url = config.TUNNEL_URL.rstrip("/")
-
-        # 透過 StockAliasMatrix 取得別名與構建精準 Boolean Search Query
-        import urllib.parse
-        from market_analysis.stock_alias_matrix import StockAliasMatrix
-
-        aliases = await StockAliasMatrix.get_aliases_for_symbol(symbol)
-        custom_query = StockAliasMatrix.build_reddit_query(symbol, aliases)
-        query_encoded = urllib.parse.quote(custom_query)
-
-        # 45 秒超時，給予本地端 429 重試/退避足夠的時間預算
-        async with _reddit_sem:
-            # 併發呼叫（如 asyncio.gather 批次掃描）時加入隨機抖動，自然錯開對
-            # edge 端與 Reddit 的請求節奏，避免固定節奏被限流特徵辨識。
-            await asyncio.sleep(random.uniform(0.5, 1.5))
-
-            async with httpx.AsyncClient(
-                timeout=45.0, follow_redirects=True, **edge_client_kwargs()
-            ) as client:
-                req_url = f"{base_url}/api/v1/scrape/reddit/{symbol}?limit={limit}&custom_query={query_encoded}"
-
-                res = await client.get(req_url)
-                res.raise_for_status()
-
-                # 解析本地端回傳的 JSON
-                response_json = res.json()
-                if response_json.get("status") == "success":
-                    logger.info(f"[{symbol}] 成功從本地端取得 Reddit 資料！")
-                    raw_data = response_json.get("data")
-                    posts = response_json.get("posts") or []
-                    return raw_data, posts
-
-                err_msg = _map_edge_error_message(response_json)
-                logger.warning(
-                    f"[{symbol}] 本地端爬取發生內部錯誤 "
-                    f"[{response_json.get('error_code', 'unknown')}]: {response_json.get('data')}"
-                )
-                fallback = await _try_kv_cache_fallback(symbol, limit)
-                if fallback is not None:
-                    logger.info(f"[{symbol}] 已降級採用 kv_cache Reddit 情緒快取。")
-                    return fallback
-                return err_msg, empty_posts
-
-    except httpx.ReadTimeout:
-        logger.warning(f"[{symbol}] Tunnel 請求超時，本地端無回應。")
-        fallback = await _try_kv_cache_fallback(symbol, limit)
-        if fallback is not None:
-            logger.info(
-                f"[{symbol}] Tunnel 超時，已降級採用 kv_cache Reddit 情緒快取。"
-            )
-            return fallback
-        return REDDIT_ERR_TIMEOUT, empty_posts
-    except httpx.HTTPStatusError as e:
-        status_code = e.response.status_code if e.response is not None else 0
-        logger.warning(f"[{symbol}] 呼叫本地 Tunnel HTTP 錯誤 ({status_code}): {e}")
-        fallback = await _try_kv_cache_fallback(symbol, limit)
-        if fallback is not None:
-            return fallback
-        if status_code == 429:
-            return REDDIT_ERR_RATE_LIMITED, empty_posts
-        if status_code in (403, 404):
-            return REDDIT_ERR_UPSTREAM_HTTP, empty_posts
-        return REDDIT_ERR_CONNECTION, empty_posts
-    except Exception as e:
-        logger.warning(f"[{symbol}] 呼叫本地 Tunnel 失敗: {e}")
-        fallback = await _try_kv_cache_fallback(symbol, limit)
-        if fallback is not None:
-            logger.info(f"[{symbol}] 連線異常，已降級採用 kv_cache Reddit 情緒快取。")
-            return fallback
-        return REDDIT_ERR_CONNECTION, empty_posts
+    raw_data, posts = await SingleFlightManager.run(
+        f"reddit_details_{sym_clean}_{limit}",
+        _fetch_reddit_details,
+        sym_clean,
+        limit,
+    )
+    return raw_data, [dict(p) for p in posts]
 
 
 async def get_reddit_context(
@@ -459,6 +604,68 @@ async def get_reddit_context(
     """
     text, _ = await get_reddit_details(symbol, limit=limit, enable_tunnel=enable_tunnel)
     return text
+
+
+async def _fetch_reddit_feed_posts() -> Optional[list[dict[str, str]]]:
+    """透過 RateGate 抓取 edge 端 Reddit 最新貼文清單（供批次比對共用）。"""
+    gate = get_gate("reddit")
+    base_url = config.TUNNEL_URL.rstrip("/")
+    req_url = f"{base_url}/api/v1/scrape/reddit/feed?limit=100"
+
+    try:
+        async with gate.slot():
+            api_budget.record_call(
+                "reddit",
+                "feed",
+                interactive=(rate_gate.current_lane() == "interactive"),
+            )
+            req_started_at = rate_gate.clock()
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(30.0, connect=10.0),
+                follow_redirects=True,
+                **edge_client_kwargs(),
+            ) as client:
+                res = await client.get(req_url)
+                res.raise_for_status()
+                response_json = res.json()
+
+        if response_json.get("status") != "success":
+            error_code = str(response_json.get("error_code") or "").strip().lower()
+            err_msg = _map_edge_error_message(response_json)
+            if error_code == "rate_limited" or err_msg == REDDIT_ERR_RATE_LIMITED:
+                _trip_reddit_rate_limit(
+                    gate, "feed", _extract_retry_after(response_json)
+                )
+            logger.warning(
+                f"[批次] 本地端爬取發生內部錯誤 "
+                f"[{response_json.get('error_code', 'unknown')}]: "
+                f"{response_json.get('data')}"
+            )
+            return None
+
+        if response_json.get("stale") is not True:
+            gate.mark_ok(req_started_at)
+        posts: list[dict[str, str]] = response_json.get("data") or []
+        return posts
+    except RateGateCooldownError:
+        logger.warning("[批次] Reddit 閘門冷卻中，跳過邊緣請求。")
+        return None
+    except (RateGateTimeoutError, RateGateQueueFullError) as e:
+        logger.warning(f"[批次] Reddit 閘門排隊拒絕 ({e})，跳過邊緣請求。")
+        return None
+    except httpx.TimeoutException:
+        logger.warning("[批次] Tunnel 請求超時，本地端無回應。")
+        return None
+    except httpx.HTTPStatusError as e:
+        status_code = e.response.status_code if e.response is not None else 0
+        logger.warning(f"[批次] 呼叫本地 Tunnel HTTP 錯誤 ({status_code}): {e}")
+        if status_code == 429:
+            headers = e.response.headers if e.response is not None else None
+            _trip_reddit_rate_limit(gate, "feed", parse_retry_after(headers))
+        return None
+    except Exception as e:
+        logger.warning(f"[批次] 呼叫本地 Tunnel 失敗: {e}")
+        return None
 
 
 async def get_reddit_context_batch(
@@ -476,7 +683,6 @@ async def get_reddit_context_batch(
         被關閉，所有標的一律回傳 ``None``（維持與 ``get_reddit_context``
         一致的降級語意）。
     """
-    no_match_message = "過去 24 小時內無相關討論。"
     empty_result: dict[str, Optional[str]] = dict.fromkeys(symbols, None)
 
     if not symbols:
@@ -490,27 +696,12 @@ async def get_reddit_context_batch(
         logger.info(
             f"[批次] 啟動邊緣運算呼叫，一次抓取 Reddit 最新貼文清單（{len(symbols)} 個標的）..."
         )
-
-        base_url = config.TUNNEL_URL.rstrip("/")
-
-        async with _reddit_sem:
-            await asyncio.sleep(random.uniform(0.5, 1.5))
-
-            async with httpx.AsyncClient(
-                timeout=45.0, follow_redirects=True, **edge_client_kwargs()
-            ) as client:
-                req_url = f"{base_url}/api/v1/scrape/reddit/feed?limit=100"
-                res = await client.get(req_url)
-                res.raise_for_status()
-
-                response_json = res.json()
-                if response_json.get("status") != "success":
-                    logger.warning(
-                        f"[批次] 本地端爬取發生內部錯誤: {response_json.get('data')}"
-                    )
-                    return empty_result
-
-                posts: list[dict[str, str]] = response_json.get("data") or []
+        posts: Optional[list[dict[str, str]]] = await SingleFlightManager.run(
+            "reddit_batch_feed_100",
+            _fetch_reddit_feed_posts,
+        )
+        if posts is None:
+            return empty_result
 
         from market_analysis.stock_alias_matrix import StockAliasMatrix
 
@@ -526,7 +717,7 @@ async def get_reddit_context_batch(
             ][:limit_per_symbol]
 
             if not matched:
-                results[symbol] = no_match_message
+                results[symbol] = REDDIT_NO_MATCH_MESSAGE
                 continue
 
             posts_text = "".join(
@@ -540,9 +731,6 @@ async def get_reddit_context_batch(
         )
         return results
 
-    except httpx.ReadTimeout:
-        logger.warning("[批次] Tunnel 請求超時，本地端無回應。")
-        return empty_result
     except Exception as e:
-        logger.warning(f"[批次] 呼叫本地 Tunnel 失敗: {e}")
+        logger.warning(f"[批次] 處理 Reddit 批次情緒失敗: {e}")
         return empty_result

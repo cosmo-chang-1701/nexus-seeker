@@ -28,6 +28,7 @@ Source = Literal[
     "tpex",
     "polymarket",
     "alpaca_rest",
+    "reddit",
 ]
 
 # 摘要固定先列的來源；其餘來源有呼叫量（或閘門有活動）才列
@@ -41,6 +42,7 @@ _OPTIONAL_SOURCES: tuple[str, ...] = (
     "tpex",
     "polymarket",
     "alpaca_rest",
+    "reddit",
 )
 
 # 摘要窗口 1 小時：與 Finnhub 60 次/分的分鐘級配額相比，小時級足以看出

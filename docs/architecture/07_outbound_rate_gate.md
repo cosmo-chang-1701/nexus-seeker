@@ -119,6 +119,7 @@ Finnhub 429：`trip(retry_after)`；互動請求直接外拋，背景請求**離
 | `tsa`／`twse`／`tpex` | 各 20／60s | 無 | 2／2 | 0 | 15s／180s | 60→600s | 是 |
 | `polymarket` | 120／60s | 0.1s | 3／3 | 0 | 10s／180s | 30→300s | 是 |
 | `alpaca_rest` | 150／60s | 無 | 3／3 | 0 | 15s／180s | 30→300s | 是 |
+| `reddit` | 10／60s | 1.5s | 2／1 | 4 | 12s／60s | 60→600s | 是 |
 
 佇列深度上限（`max_queue_depth_interactive`／`max_queue_depth_background`）預設為 $50$／$200$。
 
@@ -143,6 +144,7 @@ LLM 用戶端另設 `AsyncOpenAI(timeout=120.0, max_retries=0)`：逾時由 SDK 
 | `tsa`／`twse`／`tpex` | `services/alt_data_service.py`（TSA 客流頁、TWSE／TPEx 月營收 OpenAPI，依來源各走一個閘門） | 各自獨立冷卻；取代原本三者共用的 `asyncio.Semaphore(3)`；失敗一律回空 dict，不中斷其他產業鏈 |
 | `polymarket` | `services/polymarket_service.py`（`public-search`、CLOB `book`、Gamma `markets` 分頁與單筆查詢）與 `market_analysis/analyst_runners/sector_runner.py` | HTTP 429 → `trip()`；`min_interval=0.1s` 取代原本 `_initialize_order_books` 內的 `asyncio.sleep(0.1)`；冷卻中既有 `except Exception` 路徑回空或沿用快取。WebSocket 不納管（有自己的重連退避） |
 | `alpaca_rest` | `services/alpaca_stream_service.py::fetch_historical_bars` 的分頁請求 | HTTP 429 → `trip()`；`fetch_historical_bars` 既有 `except Exception` 回傳 `None`。WebSocket 不納管 |
+| `reddit` | `services/reddit_service.py`（`get_reddit_details`、`get_reddit_context_batch`） | HTTP 429 或 edge `error_code == "rate_limited"` → `trip()`（採納 `retry_after`）；冷卻／逾時／滿載中 `get_reddit_details` 嘗試 `kv_cache` 降級後回傳 `REDDIT_ERR_RATE_LIMITED`／`REDDIT_ERR_TIMEOUT`；`stale=True` 不呼叫 `mark_ok` 與不覆寫快取；兩端點均經 `SingleFlightManager` 合併併發請求 |
 | `llm` | `services/llm_service.py` 的 `llm_parse`／`llm_create`（`attribution`、`fundamental_thesis`、`earnings_surprise_service`、`hedge_monitor_service` 與 `llm_service` 內 5 處皆已遷移） | `openai.RateLimitError` → `trip()`（Retry-After 取自回應標頭）；`RateLimitError`／`APIConnectionError`／`InternalServerError` 離開 slot 後重新排隊重試 1 次；`APITimeoutError` 不重試；送出前正規化參數（`max_tokens`→`max_completion_tokens`，下限 4096 以保留推理 token 空間）；`BadRequestError` 訊息含 temperature 時去除 temperature 立即重送一次並記住旗標（之後的請求直接不帶 temperature），其他 400 不重試；temperature 重送不消耗暫時性重試額度，故單一請求最壞 3 次呼叫，且「不支援 temperature」WARNING 每個程序只記一次 |
 
 ---
@@ -169,6 +171,7 @@ LLM 用戶端另設 `AsyncOpenAI(timeout=120.0, max_retries=0)`：逾時由 SDK 
 - `nexus_core/services/alt_data_service.py`
 - `nexus_core/services/polymarket_service.py`
 - `nexus_core/services/alpaca_stream_service.py`
+- `nexus_core/services/reddit_service.py`
 - `nexus_core/market_analysis/analyst_runners/sector_runner.py`
 - `nexus_core/config.py`
 - `nexus_core/services/market_data_service/_core.py`

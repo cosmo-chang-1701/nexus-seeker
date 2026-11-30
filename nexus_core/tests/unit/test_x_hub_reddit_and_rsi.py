@@ -23,7 +23,7 @@ from market_analysis.rsi_reentry import (
     RsiReentryStatus,
     WEEKLY_NEAR_OVERSOLD,
 )
-from services import reddit_service
+from services import rate_gate, reddit_service
 
 
 def _mock_http_client(
@@ -54,6 +54,8 @@ async def test_reddit_details_kv_cache_fallback_on_edge_429_404_timeout() -> Non
         ({"status": "error", "error_code": "upstream_404", "data": "404"}, None),
         (None, httpx.ReadTimeout("timeout")),
     ]:
+        rate_gate.reset_for_tests()
+        reddit_service.clear_reddit_cache()
         client = _mock_http_client(json_payload=err_payload, side_effect=side_fx)
         with (
             patch("services.reddit_service.config") as mock_cfg,
@@ -96,6 +98,8 @@ async def test_reddit_details_preserves_specific_error_when_cache_empty() -> Non
         (None, httpx.ReadTimeout("timed out"), reddit_service.REDDIT_ERR_TIMEOUT),
     ]
     for err_payload, side_fx, expected_msg in cases:
+        rate_gate.reset_for_tests()
+        reddit_service.clear_reddit_cache()
         client = _mock_http_client(json_payload=err_payload, side_effect=side_fx)
         with (
             patch("services.reddit_service.config") as mock_cfg,

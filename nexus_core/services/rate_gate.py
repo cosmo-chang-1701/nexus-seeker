@@ -64,6 +64,11 @@ def mark_interactive_request() -> Iterator[None]:
         _is_interactive_request.reset(token)
 
 
+def current_lane() -> Lane:
+    """回傳目前 context 對應的閘門通道（interactive 或 background）。"""
+    return "interactive" if _is_interactive_request.get() else "background"
+
+
 def interactive(func: Any) -> Any:
     """裝飾器版本的 `mark_interactive_request`：標記被裝飾的 async 方法整個執行
     期間（含其內部 asyncio.gather/create_task 產生的子協程）為互動請求來源，
@@ -281,6 +286,20 @@ POLICIES: dict[str, GatePolicy] = {
             max_concurrency=3,
             cooldown_initial=30.0,
             cooldown_max=300.0,
+        ),
+        GatePolicy(
+            name="reddit",
+            window_limit=10,
+            window_seconds=60.0,
+            min_interval=1.5,
+            max_concurrency=2,
+            background_concurrency=1,
+            interactive_reserve=4,
+            max_wait_interactive=12.0,
+            max_wait_background=60.0,
+            cooldown_initial=60.0,
+            cooldown_max=600.0,
+            background_fail_fast_in_cooldown=True,
         ),
     )
 }
@@ -607,7 +626,7 @@ class RateGate:
     # -- 取得／釋放名額 ----------------------------------------------------------
     @staticmethod
     def _current_lane() -> Lane:
-        return "interactive" if _is_interactive_request.get() else "background"
+        return current_lane()
 
     async def acquire(self) -> Ticket:
         """排隊取得一個名額；失敗拋 `RateGateError` 子類。成功後須呼叫 `release()`。"""

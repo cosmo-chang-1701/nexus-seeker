@@ -266,8 +266,10 @@ class IntelligenceCog(commands.Cog):
     ) -> Any:
         await interaction.response.defer(ephemeral=True)
         symbol = symbol.upper()
+        limit = max(1, min(limit, 20))
         try:
-            reddit_text = await reddit_service.get_reddit_context(symbol, limit)
+            with market_data_service.mark_interactive_request():
+                reddit_text = await reddit_service.get_reddit_context(symbol, limit)
             await interaction.followup.send(
                 embed=create_reddit_scan_embed(symbol, reddit_text), ephemeral=True
             )
