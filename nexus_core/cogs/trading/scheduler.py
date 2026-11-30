@@ -113,8 +113,12 @@ class SchedulerCog(commands.Cog):
             return
 
         logger.info("🕸️ [Daily Update] 開始非同步抓取 Reddit 情緒快取...")
-        all_watchlists = database.get_all_watchlist()
-        symbols = sorted(list(set(row[1] for row in all_watchlists)))
+        all_watchlists = await asyncio.to_thread(database.get_all_watchlist)
+        all_portfolio_rows = await asyncio.to_thread(database.get_all_portfolio)
+        symbols = sorted(
+            {row[1].upper() for row in all_watchlists if row[1]}
+            | {row[2].upper() for row in all_portfolio_rows if row[2]}
+        )
 
         from services.reddit_service import get_reddit_context_batch
         from database.cache import save_kv_cache
