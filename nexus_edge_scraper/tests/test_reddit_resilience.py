@@ -385,7 +385,7 @@ async def test_429_backoff_aborts_within_deadline_budget() -> None:
     assert sim_now[0] < 12.0
 
     # 端對端測試：在持續 429（0ms RTT、無 Retry-After）情境下，scrape_reddit 總耗時必須嚴格小於 35s
-    local_api._reddit_cache.clear()
+    local_api._reset_reddit_state()
     sim_now[0] = 0.0
     e2e_calls = 0
 
@@ -405,7 +405,7 @@ async def test_429_backoff_aborts_within_deadline_budget() -> None:
     body = api_resp.json()
     assert body["status"] == "error"
     assert body["error_code"] == "rate_limited"
-    assert e2e_calls >= 3
+    assert 1 <= e2e_calls <= 3
     assert sim_now[0] <= _TOTAL_FETCH_BUDGET_SEC
     assert sim_now[0] < 35.0
 

@@ -75,6 +75,7 @@ from .reddit import (  # noqa: F401,E402
     _fetch_reddit_rss,
     _reddit_cache,
     _REDDIT_CACHE_TTL,
+    _reset_reddit_state,
     REDDIT_USER_AGENT,
     scrape_reddit,
     scrape_reddit_feed,
