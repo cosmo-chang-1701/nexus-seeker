@@ -137,6 +137,7 @@ flowchart TB
 | 07b | [`08_regime_momentum_rotation.md`](strategies/08_regime_momentum_rotation.md) | 大盤三態切換 + 12-1 動能輪動（取代動態轉倉引擎的**候選**策略；2007–2025 日線回測**未通過**及格標準） | SPY 50／200 日均線三態＋連續 3 日確認, GOOD：動能前 5 名等權、VOO 0%, WEAK：防禦 ETF 前 2 名＋VOO, BAD：BOXX, 持有期間高點回落 25% 出場、不設停利 | `calibration/regime_momentum_backtest.py` |
 | 07c | [`09_static_allocation_rebalance.md`](strategies/09_static_allocation_rebalance.md) | 固定比例配置 + 定期再平衡（選項 A）：不擇時，股票／BOXX 固定比例，依可承受回撤查表挑比例（2007–2025 日線回測） | $w_{\text{TECH}} = E \cdot T$、$w_{\text{VOO}} = E(1-T)$、$w_{\text{BOXX}} = 1-E$；每年／每季／偏離 ≥5pp 再平衡；目標 MDD 查表；production 僅上線配置偏離提醒（§7，偏離 ≥5pp 推播） | `calibration/static_allocation_backtest.py`、`market_analysis/allocation_drift.py`、`services/allocation_drift_service.py`、`cogs/embed_builders/alert_embeds/allocation_alerts.py` |
 | 07d | [`10_multi_timeframe_squeeze_entry.md`](strategies/10_multi_timeframe_squeeze_entry.md) | 多時間框架擠壓進場與加碼（取代右側六重鐵律的多頭建倉判定與 `PYRAMID_ADD` 條件二～四；乾跑中，日線事件研究無顯著擇時優勢） | W／3D／D／65m／15m／5m PSQ 矩陣、只用已收盤 K 棒；T1 1%／T2 1.5%／T3 2.5%；壓力區 $\pm 0.5\times\text{ATR}_{1D}$ 群聚、衝擊未突破只標註、不擋 | `market_analysis/squeeze_entry/` |
+| 07e | [`11_push_engine_v22.md`](strategies/11_push_engine_v22.md) | 推播引擎 v2.2：第一層靜默防火牆、第二層 Regime A／B／C 體制路由、狀態表與 UTC+8／ET 排程對照（**乾跑中，僅寫日誌、不發 DM**；通道與出場後續階段補齊） | 緩衝 $(S-F)/F$；Regime C：緩衝 < −1.0% 且 VIX ≥ 22 且 VTS > 1.00；`unlock_full_cc` 緩衝 > 1.5%；每日 2 筆熔斷、冷卻 60 分鐘；Tier-1 黑窗 −8h／+30m | `market_analysis/push_engine/` |
 
 ---
 
