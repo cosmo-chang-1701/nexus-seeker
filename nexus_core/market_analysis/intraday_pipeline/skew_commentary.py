@@ -3,6 +3,7 @@
 from typing import Any, Optional
 
 from market_analysis.sentiment.skew_taxonomy import (
+    PRIORITY_TRACKING_BADGE,
     SKEW_BULLISH_PERCENTILE,
     SKEW_DEFENSIVE_PERCENTILE,
     SKEW_DIVERGENCE_HIGH_PERCENTILE,
@@ -10,6 +11,8 @@ from market_analysis.sentiment.skew_taxonomy import (
     SKEW_HIGH_DEFENSE_PERCENTILE,
     SKEW_STATE_BULLISH,
     SKEW_STATE_DEFENSIVE,
+    is_long_gamma_sqz_callwall_exempt,
+    priority_tracking_rank,
 )
 from market_analysis.intraday_pipeline.events import is_earnings_lockout
 from models.schemas import (
@@ -36,6 +39,9 @@ _SKEW_BADGE_BULLISH = ("[1;32m", "🟢", "偏多／賣方收租", "bullish")
 # 財報鎖定窗口（14 日內）的替代徽章：收租類判讀不得與事件日曆的禁賣指令打架
 _SKEW_BADGE_EARNINGS_LOCK = ("[1;31m", "🔴", "財報鎖定／禁收租", "bearish")
 _SKEW_BADGE_BULLISH_EARNINGS_LOCK = ("[1;32m", "🟢", "偏多（財報前禁收租）", "bullish")
+
+
+_SKEW_BADGE_EXEMPT = ("\x1b[1;32m", "🟢", "正 Gamma 強勢豁免（不恐慌賣出）", "neutral")
 
 
 def _optional_float(value: Any) -> Optional[float]:
@@ -137,6 +143,13 @@ def build_watchlist_skew_rule_commentary(
     metrics: EnhancedWatchlistMetrics,
     tactical: "WatchlistTacticalPlan | None" = None,
     event_context: "WatchlistEventContext | None" = None,
+    *,
+    symbol_gex: Optional[dict[str, Any]] = None,
+    net_gex: Optional[float] = None,
+    call_wall: Optional[float] = None,
+    previous_call_wall: Optional[float] = None,
+    call_wall_reanchored_up: bool = False,
+    market_regime: Optional[str] = None,
 ) -> str:
     """Deterministic skew diagnostics with a direction badge (no LLM).
 
@@ -164,6 +177,65 @@ def build_watchlist_skew_rule_commentary(
     # 財報 14 日內：收租類分支改為禁收租（僅文案，分支條件不變）
     earnings_lockout = is_earnings_lockout(event_context)
 
+    gex_dict = symbol_gex if isinstance(symbol_gex, dict) else {}
+    eff_net_gex = _optional_float(
+        net_gex
+        if net_gex is not None
+        else (
+            gex_dict.get("net_gex")
+            if "net_gex" in gex_dict
+            else getattr(metrics, "net_gex", None)
+        )
+    )
+    eff_sqz_mom = _optional_float(getattr(metrics, "squeeze_momentum", None))
+    eff_call_wall = _optional_float(
+        call_wall
+        if call_wall is not None
+        else (
+            gex_dict.get("call_wall")
+            if gex_dict.get("call_wall") is not None
+            else getattr(metrics, "gex_max_call_wall", None)
+        )
+    )
+    eff_prev_cw = _optional_float(
+        previous_call_wall
+        if previous_call_wall is not None
+        else (
+            gex_dict.get("previous_call_wall")
+            if gex_dict.get("previous_call_wall") is not None
+            else getattr(metrics, "previous_call_wall", None)
+        )
+    )
+    eff_reanchored_up = bool(
+        call_wall_reanchored_up
+        or gex_dict.get("call_wall_reanchored_up", False)
+        or getattr(metrics, "call_wall_reanchored_up", False)
+        or (
+            tactical is not None and getattr(tactical, "call_wall_reanchored_up", False)
+        )
+    )
+    eff_regime = (
+        market_regime
+        if market_regime is not None
+        else (
+            gex_dict.get("market_regime")
+            or getattr(metrics, "market_regime", None)
+            or (
+                getattr(tactical, "market_regime", None)
+                if tactical is not None
+                else None
+            )
+        )
+    )
+    is_skew_exempt = is_long_gamma_sqz_callwall_exempt(
+        eff_net_gex,
+        eff_sqz_mom,
+        call_wall=eff_call_wall,
+        previous_call_wall=eff_prev_cw,
+        call_wall_reanchored_up=eff_reanchored_up,
+        is_sqz_expanding=getattr(metrics, "is_sqz_expanding", None),
+    )
+
     # 分位數據本身缺失時不做任何方向判讀，避免把資料缺口誤報為常態。
     if skew_percentile is None:
         return _format_skew_commentary(
@@ -188,11 +260,29 @@ def build_watchlist_skew_rule_commentary(
     # [0.35, 0.4) 這 0.05 寬的窗。這個順序也與 evaluation.py 對同一組
     # 條件的判定結果一致（同一封 embed 不該自相矛盾）。
     if pcr is not None and (
-        (skew_percentile > SKEW_DIVERGENCE_HIGH_PERCENTILE and 0.0 < pcr < 0.4)
+        (
+            not is_skew_exempt
+            and skew_percentile > SKEW_DIVERGENCE_HIGH_PERCENTILE
+            and 0.0 < pcr < 0.4
+        )
         or (skew_percentile < SKEW_DIVERGENCE_LOW_PERCENTILE and pcr > 1.5)
     ):
         return _format_skew_commentary(
             _SKEW_BADGE_DIVERGENCE, _SKEW_PCR_DIVERGENCE_WARNING, metrics, tactical
+        )
+
+    if is_skew_exempt and skew_percentile >= SKEW_DEFENSIVE_PERCENTILE:
+        exempt_detail = (
+            "LONG_GAMMA + 日線 SQZ 擴張 + CallWall 上移，"
+            "高 Skew 僅反映結構性避險而非做市商助跌，豁免恐慌賣出／防守減碼警示。"
+        )
+        if priority_tracking_rank(is_skew_exempt, eff_regime) == 1:
+            exempt_detail += f" {PRIORITY_TRACKING_BADGE}"
+        return _format_skew_commentary(
+            _SKEW_BADGE_EXEMPT,
+            exempt_detail,
+            metrics,
+            tactical,
         )
 
     # Absolute tail-risk routes

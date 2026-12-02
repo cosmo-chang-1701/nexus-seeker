@@ -19,6 +19,11 @@ from market_analysis.option_guidance import (
 )
 
 from market_analysis.intraday_pipeline.evaluation import evaluate_watchlist_symbol
+from market_analysis.sentiment.skew_taxonomy import (
+    is_broad_market_positive,
+    is_long_gamma_sqz_callwall_exempt,
+    priority_tracking_rank,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -43,6 +48,49 @@ _MIN_SLOT_SLEEP_SECONDS = 60.0
 # 為什麼：開盤後或重啟後第一輪不在 :10/:40 時槽上，若結束後直接取「下一個時槽」，
 # 可能 1 分鐘內又跑一輪，使非 green 標的收到兩則相同的深度心跳 DM。
 _MIN_SCAN_GAP_SECONDS = 20 * 60.0
+
+
+def _is_evaluation_skew_exempt(
+    watchlist_eval: Optional[WatchlistEvaluation],
+) -> bool:
+    """檢查單筆評估是否符合 LONG_GAMMA + 日線 SQZ 擴張 + CallWall 上移豁免。"""
+    if watchlist_eval is None:
+        return False
+    gex = (
+        watchlist_eval.symbol_gex if isinstance(watchlist_eval.symbol_gex, dict) else {}
+    )
+    metrics = watchlist_eval.metrics
+    return is_long_gamma_sqz_callwall_exempt(
+        gex.get("net_gex"),
+        getattr(metrics, "squeeze_momentum", None),
+        call_wall=gex.get("call_wall") or getattr(metrics, "gex_max_call_wall", None),
+        previous_call_wall=(
+            gex.get("previous_call_wall")
+            or getattr(metrics, "previous_call_wall", None)
+        ),
+        call_wall_reanchored_up=bool(gex.get("call_wall_reanchored_up", False)),
+        is_sqz_expanding=getattr(metrics, "is_sqz_expanding", None),
+    )
+
+
+def _sort_watchlist_by_priority(
+    items: list[tuple[str, Optional[WatchlistEvaluation]]],
+    market_regime: Optional[str],
+) -> list[tuple[str, Optional[WatchlistEvaluation]]]:
+    """大盤轉正時將 #1 優先追蹤候選穩定排至最前；非正向體制維持原順序。"""
+    if not is_broad_market_positive(market_regime):
+        return list(items)
+    return sorted(
+        items,
+        key=lambda pair: (
+            0
+            if priority_tracking_rank(
+                _is_evaluation_skew_exempt(pair[1]), market_regime
+            )
+            == 1
+            else 1
+        ),
+    )
 
 
 def _seconds_until_next_slot(
@@ -338,10 +386,16 @@ class IntradayScanPipeline:
             build_watchlist_skew_rule_commentary,
         )
 
+        from market_analysis import index_microstructure
+
         skew_commentary = build_watchlist_skew_rule_commentary(
             evaluation.metrics,
             evaluation.tactical,
             event_context=evaluation.event_context,
+            symbol_gex=evaluation.symbol_gex,
+            market_regime=getattr(
+                index_microstructure, "_market_regime_cache_value", None
+            ),
         )
 
         # 取得 embed 所需的補充數據（均已快取，額外開銷極低）
@@ -538,8 +592,19 @@ class IntradayScanPipeline:
         任何一步失敗都只記錄警告，不影響同一輪其他標的的處理。
         """
         try:
-            if watchlist_eval is None or watchlist_eval.tactical.alert_level != "green":
+            if watchlist_eval is None:
                 return
+            if watchlist_eval.tactical.alert_level != "green":
+                sddm_route = str(
+                    getattr(watchlist_eval.tactical, "sddm_route", "") or ""
+                )
+                is_only_skew_red = (
+                    "機構避險背離" in sddm_route or "結構性情緒背離" in sddm_route
+                )
+                if not (
+                    is_only_skew_red and _is_evaluation_skew_exempt(watchlist_eval)
+                ):
+                    return
 
             import config
             import database
@@ -959,7 +1024,30 @@ class IntradayScanPipeline:
                     watchlist = await asyncio.to_thread(
                         database.get_user_watchlist, uid
                     )
-                    for ticker, _ in watchlist:
+                    from market_analysis import index_microstructure
+
+                    cached_regime: Optional[str] = getattr(
+                        index_microstructure, "_market_regime_cache_value", None
+                    )
+                    if is_broad_market_positive(cached_regime) and self._latest_evals:
+                        prioritized_pairs = _sort_watchlist_by_priority(
+                            [
+                                (
+                                    ticker,
+                                    self._latest_evals[ticker.upper()][1]
+                                    if ticker.upper() in self._latest_evals
+                                    else None,
+                                )
+                                for ticker, _ in watchlist
+                            ],
+                            cached_regime,
+                        )
+                        ordered_tickers = [t for t, _ in prioritized_pairs]
+                    else:
+                        ordered_tickers = [t for t, _ in watchlist]
+
+                    evaluated: list[tuple[str, Optional[WatchlistEvaluation]]] = []
+                    for ticker in ordered_tickers:
                         try:
                             watchlist_eval = await self.evaluate_watchlist_symbol(
                                 ticker
@@ -969,6 +1057,25 @@ class IntradayScanPipeline:
                                     datetime.now(ny_tz),
                                     watchlist_eval,
                                 )
+                            evaluated.append((ticker, watchlist_eval))
+                        except Exception as ticker_err:
+                            logger.error(
+                                f"❌ IntradayScanPipeline 處理標的 {ticker} 時發生錯誤: {ticker_err}",
+                                exc_info=True,
+                            )
+
+                    if any(_is_evaluation_skew_exempt(ev) for _, ev in evaluated):
+                        cycle_regime: Optional[str] = cached_regime
+                        try:
+                            cycle_regime = (
+                                await index_microstructure.get_market_regime()
+                            )
+                        except Exception:
+                            pass
+                        evaluated = _sort_watchlist_by_priority(evaluated, cycle_regime)
+
+                    for ticker, watchlist_eval in evaluated:
+                        try:
                             if (
                                 watchlist_eval is not None
                                 and watchlist_eval.tactical.alert_level != "green"
