@@ -68,7 +68,7 @@ $$\text{Structural Divergence} \iff \begin{cases} (\text{Skew Percentile} > 85.0
 
 **`/x` 呈現層（僅文案，觸發條件不動）**：
 - 結構性背離 overlay 依實際命中的分支描述：(a) Skew 避險分位極端（Put 貴）而 Volume PCR 極低（Call 量主導）；(b) Skew Call 溢價分位極端而 Volume PCR 極高（Put 量主導）；(c) 現價上漲但 Skew 避險分位 $>90$；(d) 現價大跌但 IV Rank 極低（留意快取異常）。(c)(d) 不檢查 PCR，文案亦不提 PCR；所用 PCR 一律為 Volume PCR。
-- 財報鎖定窗口（IV 事件旗標、日曆快取 14 日內，或事件日曆有 $0 \le$ 距財報 $\le 14$ 日的財報）內，「情緒背離偵測」建議覆寫：High Divergence 改為「嚴禁追價買權與賣方收租，僅限現貨防守減碼」，散戶恐慌＋權利金便宜的 CSP 建議改為「財報鎖定窗口：勿賣出賣權，待財報後再評估 CSP」。窗口外文案不變。
+- 財報鎖定窗口（IV 事件旗標、日曆快取 14 日內，或事件日曆有 $0 \le$ 距財報 $\le 14$ 日的財報）內，「情緒背離偵測」建議覆寫：High Divergence 改為「嚴禁追價買權與賣方收租，僅限現貨防守減碼」（**強結構高 Skew 豁免**：若標的同時處於 `LONG_GAMMA`（$\text{NetGEX} > 0$）、日線 `SQZ` 動能擴張且出現動態 `CallWall` 向上重錨定，現貨不因單純 High Skew 恐慌減碼，改依技術結構續抱或搭配保護性對沖，並於大盤轉正時晉升為**第一順位**追蹤標的；惟仍嚴禁追價買權與財報前賣方收租），散戶恐慌＋權利金便宜的 CSP 建議改為「財報鎖定窗口：勿賣出賣權，待財報後再評估 CSP」。窗口外文案不變。
 - 雷達／SDDM 路徑同樣接財報鎖定（`events.is_earnings_lockout()`：`0 < earnings_tte_hours ≤ 336`，即 14 日，已公布者 tte ≤ 0 自然排除）：`evaluation.py` 的結構背離與 IV 壓抑背離閘門在窗口內不再寫「僅允許小倉位收租」，改為嚴禁賣方收租；`skew_commentary.py` 的「IV 火山爆發 ── 收租主動路由」改為「財報鎖定／禁收租」，「偏多／賣方收租」徽章改為「偏多（財報前禁收租）」。僅文案，分支條件與 `risk_mode`（event-lock 72h／earnings-guard 168h）不變。
 
 **缺值不得呈現為「同步」**：Skew 分位或 Volume PCR 任一缺失時上式無從判定，`/x` 的「情緒背離偵測」改印灰色「資料不足（Skew 分位／PCR 缺失）」。舊版預設字串為「同步」，等於把「沒資料」說成「沒背離」。
@@ -79,9 +79,11 @@ $$\text{Structural Divergence} \iff \begin{cases} (\text{Skew Percentile} > 85.0
 
 ### 2.4 微觀結構背離閘道 (Micro-Divergence Gate)
 在動能交易體系中，PSQ (Pro Squeeze) 動能柱向上翻綠（$\text{SQZ Momentum} > 0$）通常被視為多頭突破信號。但若此時做市商避險情緒高漲（$\text{Skew Percentile} > 85.0\%$），該突破往往是做市商掩護出貨或假突破流動性獵殺：
-$$\text{Micro Divergence} \iff (\text{SQZ Momentum} > 0) \land (\text{Skew Percentile} > 85.0)$$
-輸出結果：
+$$\text{Micro Divergence} \iff (\text{SQZ Momentum} > 0) \land (\text{Skew Percentile} > 85.0) \land \neg \text{StrongStructureExempt}$$
+其中 $\text{StrongStructureExempt} \iff (\text{LONG\_GAMMA} \land \text{ExpandingDailySQZ} \land \text{DynamicCallWallUpwardReanchoring})$。
+常態輸出結果：
 $$\text{Status Label} = \text{🚫 偽突破 (嚴禁單腿看多)}$$
+- **強結構高 Skew 豁免與第一順位追蹤**：當標的同時處於 **`LONG_GAMMA`**（個股 $\text{NetGEX} > 0$）、**日線 `SQZ` 動能擴張**（expanding daily `SQZ`）與**動態 `CallWall` 向上重錨定**（Upward Re-anchoring）時，High Skew 屬於機構對多頭漲勢的保護性對沖而非單純出貨，**不得**僅因高 Skew 恐慌賣出或一概標記為偽突破；且一旦**大盤轉正**，該標的立即晉升為**第一順位**追蹤標的。
 
 ### 2.5 三重結構性風險合流複合邏輯 (Triple Structural Risk Confluence)
 定義三個正交的布林微觀結構命題：
@@ -126,13 +128,17 @@ flowchart TD
     end
 
     NormalSkewCheck --> HighSkewCheck{Skew Percentile > 90.0%?}
-    HighSkewCheck -- 是 --> SkewStop["🛑 防洗盤處置<br/>嚴守 15分鐘實體K線撤退線"]
+    HighSkewCheck -- 是 --> HighSkewExempt{"LONG_GAMMA + 日線 SQZ 擴張<br/>+ 動態 CallWall 向上重錨定?"}
+    HighSkewExempt -- 是 --> ExemptTrack["🛡️ 高 Skew 豁免：不因高 Skew 恐慌賣出<br/>大盤轉正即晉升第一順位追蹤"]
+    HighSkewExempt -- 否 --> SkewStop["🛑 防洗盤處置<br/>嚴守 15分鐘實體K線撤退線"]
     HighSkewCheck -- 否 --> DivergenceCheck{"Skew > 85% 且 PCR < 0.40?<br/>或 Skew < 15% 且 PCR > 1.50?"}
 
     DivergenceCheck -- 是 --> StructDiv["⚠️ 警告：結構性情緒背離<br/>市場籌碼嚴重撕裂，暫停開倉"]
     DivergenceCheck -- 否 --> FakeoutCheck{"SQZ Momentum > 0<br/>且 Skew Percentile > 85%?"}
 
-    FakeoutCheck -- 是 --> FakeoutAlert["🚫 偽突破 嚴禁單腿看多<br/>散戶追高但做市商買 Put 避險"]
+    FakeoutCheck -- 是 --> FakeoutExempt{"LONG_GAMMA + 日線 SQZ 擴張<br/>+ 動態 CallWall 向上重錨定?"}
+    FakeoutExempt -- 是 --> ExemptTrack
+    FakeoutExempt -- 否 --> FakeoutAlert["🚫 偽突破 嚴禁單腿看多<br/>散戶追高但做市商買 Put 避險"]
     FakeoutCheck -- 否 --> NormalTrade[進入一般期權策略匹配流程]
 ```
 
@@ -167,9 +173,12 @@ flowchart TD
 在代碼實作中，`Triple Structural Risk Confluence` 的條件集合在邏輯上是 `skew_percentile > 90.0` 的嚴例子集。若代碼先執行：
 ```python
 elif skew_percentile_val > 90.0:
-    tactical_adv = "🛑 防洗盤處置，嚴守 15 分鐘實體 K 線撤退線"
+    if is_strong_structure_exempt:  # LONG_GAMMA + expanding daily SQZ + dynamic CallWall upward re-anchoring
+        tactical_adv = "🛡️ 高 Skew 豁免：強結構續抱，大盤轉正晉升第一順位追蹤"
+    else:
+        tactical_adv = "🛑 防洗盤處置，嚴守 15 分鐘實體 K 線撤退線"
 ```
-則所有大於 98% 的三重合流情況將被該分支攔截，造成致命的**分流死碼（Dead Branch）**。因此在 `market_embeds.py:1263` 中，必須嚴格將三重合流判定置於 `> 90.0` 之前：
+則所有大於 98% 的三重合流情況將被該分支攔截，造成致命的**分流死碼（Dead Branch）**。因此在 `market_embeds.py:1263` 中，必須嚴格將三重合流判定置於 `> 90.0` 之前；且於 `> 90.0` 分支內部，亦須優先檢查 `LONG_GAMMA` ＋ 日線 `SQZ` 擴張 ＋ 動態 `CallWall` 向上重錨定之強結構豁免條件，命中豁免時不觸發恐慌防洗盤撤退指令，並於大盤轉正時列為**第一順位**追蹤：
 ```python
 elif (
     skew_percentile_val >= 98.0

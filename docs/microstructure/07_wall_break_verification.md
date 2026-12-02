@@ -65,10 +65,10 @@ $$
 |:---|:---|:---|
 | `body` | 陽線實體 | 陰線實體 |
 | `flow`（UOA） | 收盤上方有高信心 OTM `STO CALL` → FAIL（封頂）；否則有 `BTO CALL` → PASS；否則 UNKNOWN | 收盤下方有 OTM `STO PUT` → FAIL（承接）；否則有非 Whale_Hedge 的 `BTO PUT` → PASS；否則 UNKNOWN |
-| `skew`（$\text{IV}_{\text{OTM Put}} - \text{IV}_{\text{OTM Call}}$ 的百分位 $p$） | $p \le 50$ PASS；$p > 80$ FAIL；其餘 UNKNOWN | $p > 80$ PASS；$p \le 50$ FAIL；其餘 UNKNOWN |
+| `skew`（$\text{IV}_{\text{OTM Put}} - \text{IV}_{\text{OTM Call}}$ 的百分位 $p$） | $p \le 50$ PASS；$p > 80$ FAIL（惟同時滿足 `LONG_GAMMA`＋日線 `SQZ` 擴張＋動態 `CallWall` 向上重錨定時豁免，改判為 `UNKNOWN`（中性））；其餘 UNKNOWN | $p > 80$ PASS；$p \le 50$ FAIL；其餘 UNKNOWN |
 | `local_gex`（舊牆處淨 GEX） | $> 0$ PASS | $< 0$ PASS（助跌）；$\ge 0$ FAIL（正 GEX 托盤） |
 
-`flow` 的方向（兩個方向皆適用）由 UOA `action` 標籤以子字串辨識 BTO／STO（如 `買入開倉 (BTO - Ask)`），MIDPOINT 等無方向者忽略。價差的賣出腿（除非為收權利金結構）與跨式腿不計入 `flow`；已被穿越的價位亦排除。備援（過期）的 Skew 一律 UNKNOWN。
+`flow` 的方向（兩個方向皆適用）由 UOA `action` 標籤以子字串辨識 BTO／STO（如 `買入開倉 (BTO - Ask)`），MIDPOINT 等無方向者忽略。價差的賣出腿（除非為收權利金結構）與跨式腿不計入 `flow`；已被穿越的價位亦排除。備援（過期）的 Skew 一律 UNKNOWN。**`BREAKOUT` 高 `skew`（$p > 80$）強結構豁免**：當標的同時符合 `LONG_GAMMA`（$\text{NetGEX} > 0$）、日線 `SQZ` 動能擴張且出現動態 `CallWall` 向上重錨定時，`BREAKOUT` 方向之 `skew` 關卡由 `FAIL` 改判為 Kleene 三值中性 `UNKNOWN`（避免高 Skew 直接以 False 支配整條 AND 式而誤判為 `FAKE`，並可銜接 T+1 確認與大盤轉正後晉升第一順位追蹤；不記為 `PASS`，因高 Skew 仍屬保護性對沖而非低 Skew 確認）。
 
 ### 2.6 T+1 確認
 
@@ -161,7 +161,7 @@ flowchart TD
 | `RVOL_PASS_MIN` | `1.5` | 相對量能通過門檻 | `nexus_core/market_analysis/wall_break.py` |
 | `DAY_VOLUME_SMA_MULT` | `1.3` | 全日預估量須達日線 SMA20 量的倍數 | `nexus_core/market_analysis/wall_break.py` |
 | `SKEW_BULLISH_MAX_PCT` | `50.0` | 突破方向 Skew 百分位上限 | `nexus_core/market_analysis/wall_break.py` |
-| `SKEW_BEARISH_MIN_PCT` | `80.0` | 跌破方向 Skew 百分位下限 | `nexus_core/market_analysis/wall_break.py` |
+| `SKEW_BEARISH_MIN_PCT` | `80.0` | 跌破方向 Skew 百分位下限，亦為突破方向 `skew` FAIL 門檻（$p > 80$；惟同時滿足 `LONG_GAMMA`＋日線 `SQZ` 擴張＋動態 `CallWall` 向上重錨定時豁免改判為 `UNKNOWN`（中性）） | `nexus_core/market_analysis/wall_break.py` |
 | `GEX_HYSTERESIS_RATIO` | `1.10` | T+1 新牆 GEX 對舊牆 GEX 的遲滯倍數 | `nexus_core/market_analysis/wall_break.py` |
 | `RETEST_STOP_PCT_MIN` | `0.006` ($0.6\%$) | 劇本回測停損區間下緣 | `nexus_core/market_analysis/wall_break.py` |
 | `RETEST_STOP_PCT_MAX` | `0.010` ($1.0\%$) | 劇本回測停損區間上緣 | `nexus_core/market_analysis/wall_break.py` |
