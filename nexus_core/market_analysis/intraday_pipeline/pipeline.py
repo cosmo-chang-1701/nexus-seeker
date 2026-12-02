@@ -56,10 +56,11 @@ def _is_evaluation_skew_exempt(
     """檢查單筆評估是否符合 LONG_GAMMA + 日線 SQZ 擴張 + CallWall 上移豁免。"""
     if watchlist_eval is None:
         return False
-    gex = (
-        watchlist_eval.symbol_gex if isinstance(watchlist_eval.symbol_gex, dict) else {}
-    )
-    metrics = watchlist_eval.metrics
+    raw_gex = getattr(watchlist_eval, "symbol_gex", None)
+    gex = raw_gex if isinstance(raw_gex, dict) else {}
+    metrics = getattr(watchlist_eval, "metrics", None)
+    if metrics is None:
+        return False
     return is_long_gamma_sqz_callwall_exempt(
         gex.get("net_gex"),
         getattr(metrics, "squeeze_momentum", None),
@@ -392,7 +393,7 @@ class IntradayScanPipeline:
             evaluation.metrics,
             evaluation.tactical,
             event_context=evaluation.event_context,
-            symbol_gex=evaluation.symbol_gex,
+            symbol_gex=getattr(evaluation, "symbol_gex", None),
             market_regime=getattr(
                 index_microstructure, "_market_regime_cache_value", None
             ),

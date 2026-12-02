@@ -453,6 +453,15 @@ def test_sort_watchlist_by_priority_promotes_exempt_only_when_normal() -> None:
     assert [sym for sym, _ in sorted_crisis] == ["AAA", "BBB", "CCC"]
 
 
+def test_is_evaluation_skew_exempt_handles_lightweight_simple_namespace() -> None:
+    empty_stub: Any = SimpleNamespace()
+    partial_stub: Any = SimpleNamespace(
+        metrics=SimpleNamespace(squeeze_momentum=1.5),
+    )
+    assert _is_evaluation_skew_exempt(empty_stub) is False
+    assert _is_evaluation_skew_exempt(partial_stub) is False
+
+
 @pytest.mark.asyncio
 async def test_pipeline_run_loop_dispatches_exempt_first_and_keeps_advisor() -> None:
     pipe = IntradayScanPipeline(MagicMock())
