@@ -1,0 +1,294 @@
+"""push_engine.common 單元測試。"""
+
+import dataclasses
+from datetime import date, timedelta
+from typing import Any, Optional
+
+import pytest
+
+from market_analysis.push_engine.common import (
+    EARNINGS_LOCK_DAYS,
+    GEX_MAX_AGE_MINUTES,
+    MAX_PAIN_MAX_PREMIUM_PCT,
+    Channel,
+    DataQuality,
+    EntryEvaluation,
+    ExitDecision,
+    MomentumSnapshot,
+    evaluate_common_vetoes,
+    max_loss_pct_of_nav,
+    max_pain_premium_pct,
+    momentum_from_matrix,
+    risk_reward_ratio,
+    shares_for_capital_pct,
+)
+from market_analysis.dynamic_rollover.regime_hedge_sizing import EARNINGS_ISOLATION_DAYS
+from market_analysis.squeeze_entry.timeframes import TimeframeState
+
+TODAY = date(2026, 12, 2)
+GOOD = DataQuality(
+    max_pain_degraded=False,
+    using_cached_data=False,
+    gex_age_minutes=10.0,
+    micro_15m_available=True,
+)
+
+
+def _tf(key: str, value: float, color: str) -> TimeframeState:
+    return TimeframeState(
+        timeframe=key,
+        squeeze_level="Normal",
+        is_squeezing=False,
+        momentum_value=value,
+        momentum_color=color,
+        green_dot=False,
+        green_dot_bars_ago=None,
+        turbo=False,
+        squeeze_range_low=None,
+        sma_20=1.0,
+        last_close=1.0,
+        bar_ts="2026-12-02",
+    )
+
+
+def _veto(
+    channel: Channel = "CH1",
+    *,
+    spot: float = 100.0,
+    max_pain: Optional[float] = 100.0,
+    earnings: Optional[date] = None,
+    quality: DataQuality = GOOD,
+) -> "tuple[bool, tuple[str, ...]]":
+    r = evaluate_common_vetoes(
+        channel,
+        spot=spot,
+        max_pain=max_pain,
+        earnings_date=earnings,
+        today_et=TODAY,
+        quality=quality,
+    )
+    return r.passed, r.reasons
+
+
+def test_constants() -> None:
+    assert EARNINGS_LOCK_DAYS == EARNINGS_ISOLATION_DAYS == 2
+    assert GEX_MAX_AGE_MINUTES == 30.0
+    assert MAX_PAIN_MAX_PREMIUM_PCT == {"CH1": 15.0, "STAGE0": 15.0, "RS_LEADER": 25.0}
+
+
+def test_all_clear_passes() -> None:
+    assert _veto() == (True, ())
+
+
+@pytest.mark.parametrize(
+    "offset,vetoed", [(0, True), (1, True), (2, True), (3, False), (-1, False)]
+)
+def test_earnings_window(offset: int, vetoed: bool) -> None:
+    passed, reasons = _veto(earnings=TODAY + timedelta(days=offset))
+    assert passed is (not vetoed)
+    assert bool(reasons) is vetoed
+
+
+def test_earnings_unknown_passes_with_note() -> None:
+    r = evaluate_common_vetoes(
+        "CH1",
+        spot=100.0,
+        max_pain=100.0,
+        earnings_date=None,
+        today_et=TODAY,
+        quality=GOOD,
+    )
+    assert r.passed is True
+    assert r.reasons == ()
+    assert r.notes == ("財報日未知，放行（請自行確認）",)
+
+
+def test_known_earnings_no_note() -> None:
+    r = evaluate_common_vetoes(
+        "CH1",
+        spot=100.0,
+        max_pain=100.0,
+        earnings_date=TODAY + timedelta(days=10),
+        today_et=TODAY,
+        quality=GOOD,
+    )
+    assert r.notes == ()
+
+
+@pytest.mark.parametrize(
+    "channel,spot,mp",
+    [("CH1", 4.37, 3.8), ("STAGE0", 4.37, 3.8), ("RS_LEADER", 1.60, 1.28)],
+)
+def test_exact_boundary_float_noise_passes(
+    channel: Channel, spot: float, mp: float
+) -> None:
+    assert _veto(channel, spot=spot, max_pain=mp)[0] is True
+
+
+def test_invalid_spot_reason() -> None:
+    passed, reasons = _veto(spot=float("nan"))
+    assert passed is False
+    assert reasons == ("資料否決：現價無效",)
+
+
+@pytest.mark.parametrize(
+    "channel,mp_pct,vetoed",
+    [
+        ("CH1", 15.0, False),
+        ("CH1", 15.01, True),
+        ("STAGE0", 15.0, False),
+        ("STAGE0", 15.01, True),
+        ("RS_LEADER", 25.0, False),
+        ("RS_LEADER", 25.01, True),
+        ("RS_LEADER", 19.4, False),
+    ],
+)
+def test_max_pain_thresholds(channel: Channel, mp_pct: float, vetoed: bool) -> None:
+    spot = 100.0 + mp_pct
+    passed, reasons = _veto(channel, spot=spot)
+    assert passed is (not vetoed)
+    if vetoed:
+        assert "Max Pain 正乖離" in reasons[0]
+
+
+def test_max_pain_reason_text() -> None:
+    _, reasons = _veto("CH1", spot=119.4)
+    assert reasons == ("Max Pain 正乖離 +19.4%（通道 1 上限 15.0%）",)
+
+
+def test_max_pain_missing_and_degraded() -> None:
+    assert _veto(max_pain=None)[0] is False
+    assert _veto(max_pain=0.0)[0] is False
+    degraded = dataclasses.replace(GOOD, max_pain_degraded=True)
+    assert _veto(quality=degraded)[0] is False
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"using_cached_data": True},
+        {"gex_age_minutes": None},
+        {"gex_age_minutes": 30.01},
+        {"micro_15m_available": False},
+    ],
+)
+def test_data_vetoes(change: dict[str, Any]) -> None:
+    passed, reasons = _veto(quality=dataclasses.replace(GOOD, **change))
+    assert passed is False
+    assert len(reasons) == 1
+
+
+def test_gex_age_boundary_passes() -> None:
+    assert _veto(quality=dataclasses.replace(GOOD, gex_age_minutes=30.0))[0] is True
+
+
+def test_returns_every_reason() -> None:
+    bad = DataQuality(True, True, None, False)
+    passed, reasons = _veto("CH1", max_pain=None, earnings=TODAY, quality=bad)
+    assert passed is False
+    assert len(reasons) == 5  # Max Pain 降級與缺失互斥，只記一條
+
+
+def test_premium_in_result() -> None:
+    r = evaluate_common_vetoes(
+        "CH1",
+        spot=110.0,
+        max_pain=100.0,
+        earnings_date=None,
+        today_et=TODAY,
+        quality=GOOD,
+    )
+    assert r.max_pain_premium_pct == pytest.approx(10.0)
+    assert max_pain_premium_pct(100.0, None) is None
+    assert max_pain_premium_pct(90.0, 100.0) == pytest.approx(-10.0)
+
+
+def test_momentum_from_matrix_full() -> None:
+    m = momentum_from_matrix(
+        {
+            "W": _tf("W", 1.0, "LightBlue"),
+            "3D": _tf("3D", 2.0, "LightBlue"),
+            "D": _tf("D", 3.0, "LightBlue"),
+            "65m": _tf("65m", -4.0, "Red"),
+        }
+    )
+    assert (m.w, m.d3, m.d, m.m65, m.d_color) == (1.0, 2.0, 3.0, -4.0, "LightBlue")
+    assert m.all_positive("w", "d3", "d")
+    assert not m.all_positive("w", "m65")
+    assert m.d_expanding
+
+
+def test_momentum_from_matrix_missing_keys() -> None:
+    m = momentum_from_matrix({"W": _tf("W", 1.0, "DarkBlue")})
+    assert m.w == 1.0
+    assert m.d3 is None and m.d is None and m.m65 is None and m.d_color is None
+    assert not m.all_positive("w", "d")
+    assert not m.d_expanding
+    assert momentum_from_matrix({}) == MomentumSnapshot(None, None, None, None, None)
+
+
+def test_d_expanding_requires_positive_and_lightblue() -> None:
+    assert not MomentumSnapshot(d=1.0, d_color="DarkBlue").d_expanding
+    assert not MomentumSnapshot(d=-1.0, d_color="Golden").d_expanding
+    assert not MomentumSnapshot(d=-1.0, d_color="LightBlue").d_expanding
+
+
+def test_all_positive_no_fields_false() -> None:
+    assert not MomentumSnapshot(w=1.0).all_positive()
+
+
+def test_shares_for_capital_pct() -> None:
+    assert shares_for_capital_pct(100_000.0, 5.0, 33.0) == 151
+    assert shares_for_capital_pct(100.0, 1.0, 500.0) == 0
+    assert shares_for_capital_pct(0.0, 5.0, 10.0) == 0
+    assert shares_for_capital_pct(1000.0, -1.0, 10.0) == 0
+    assert shares_for_capital_pct(1000.0, 5.0, 0.0) == 0
+    assert shares_for_capital_pct(float("nan"), 5.0, 10.0) == 0
+
+
+def test_risk_reward_ratio() -> None:
+    assert risk_reward_ratio(6.0, 2.0) == pytest.approx(3.0)
+    assert risk_reward_ratio(6.0, 0.0) is None
+    assert risk_reward_ratio(6.0, -1.0) is None
+    assert risk_reward_ratio(0.0, 2.0) is None
+    assert risk_reward_ratio(-1.0, 2.0) is None
+
+
+def test_max_loss_pct_of_nav() -> None:
+    assert max_loss_pct_of_nav(100, 50.0, 48.0, 10_000.0) == pytest.approx(2.0)
+    assert max_loss_pct_of_nav(0, 50.0, 48.0, 10_000.0) == 0.0
+    assert max_loss_pct_of_nav(100, 50.0, 48.0, 0.0) == 0.0
+    assert max_loss_pct_of_nav(100, 50.0, 52.0, 10_000.0) == 0.0
+    assert max_loss_pct_of_nav(100, 50.0, 48.0, float("nan")) == 0.0
+
+
+def test_exit_decision_defaults() -> None:
+    d = ExitDecision("NVDA", "HOLD", "P3", False, ())
+    assert d.notes == ()
+    assert d.red_line is None
+    assert d.schedule_next_day is False
+
+
+def test_entry_evaluation_defaults_and_frozen() -> None:
+    e = EntryEvaluation(
+        channel="CH1",
+        symbol="NVDA",
+        status="WATCH",
+        priority="P2",
+        stage=None,
+        target_shares=0,
+        target_capital_pct=None,
+        entry_price=None,
+        stop_price=None,
+        risk_per_share=None,
+        reward_per_share=None,
+        rr=None,
+        max_loss_pct_nav=None,
+        max_pain_premium_pct=None,
+        breakout_wall=None,
+        new_call_wall=None,
+        reasons=(),
+    )
+    assert e.notes == () and e.risk_basis is None
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        e.symbol = "X"  # type: ignore[misc]

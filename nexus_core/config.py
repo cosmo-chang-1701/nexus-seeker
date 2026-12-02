@@ -137,6 +137,15 @@ REGIME_HEDGE_TIER1_DRY_RUN = (
     get_env_or_secret("REGIME_HEDGE_TIER1_DRY_RUN", "true").lower() == "true"
 )
 
+# 推播引擎 v2.2 乾跑日誌開關 (預設關閉)：開啟後由 cogs/trading/push_engine_dry_run.py
+# 每 5 分鐘輪詢體制路由與 STOP 觸價，並在 09:55／10:00／尾盤／收盤後 15 分等節點
+# 評估 −3x 清倉與排程動作，決策連同卡片內容只寫入 push_engine_dry_run_log。
+# 本旗標只控制「是否記錄」：刻意沒有任何旗標能啟用私訊推播，此 Cog 永遠不發送訊息。
+# 需讀取真實持倉，請先確認 v100 遷移已套用再開啟。
+PUSH_ENGINE_DRY_RUN_LOG_ENABLED = (
+    get_env_or_secret("PUSH_ENGINE_DRY_RUN_LOG_ENABLED", "false").lower() == "true"
+)
+
 # GEX 牆突破／跌破推播開關 (預設開啟)：只關閉推播，錨點與事件的資料蒐集照常進行。
 WALL_BREAK_ALERT_ENABLED = (
     get_env_or_secret("WALL_BREAK_ALERT_ENABLED", "true").lower() == "true"

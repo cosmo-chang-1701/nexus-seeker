@@ -1,0 +1,1387 @@
+"""推播引擎 v2.2 乾跑背景 Cog（只記錄、永不推播）。
+
+每 5 分鐘輪詢大盤體制路由與 STOP 觸價；在美東排程節點（09:55 提醒、10:00 執行與
+BOXX 歸集、尾盤核心、收盤後 15 分驗證）評估 −3x 清倉、排程動作與體制 C 分派。
+每個決策都經過靜默防火牆，並連同卡片內容寫入 `push_engine_dry_run_log`。
+
+安全邊界（刻意設計，不可放寬）：
+- 本模組沒有任何對外發送路徑：不碰通知派發、不碰私訊佇列，也沒有啟用推播的旗標。
+- 所有寫入只經 `database.push_engine_state` 的 async writer，且一律為乾跑模式。
+- 開關 `PUSH_ENGINE_DRY_RUN_LOG_ENABLED` 預設關閉；非 leader 或記憶體不安全時整輪略過。
+- 缺值／NaN／inf／未知旗標一律走保守路徑，不放行 −3x、不漏 CC 紅字、不把缺值當 0。
+- 時間判斷一律使用 America/New_York；顯示（卡片頁尾）才轉 Asia/Taipei。
+- 同一事件重啟後不重複：排程動作以狀態列去重、−3x 排程以 UNIQUE 去重、
+  其餘以當日乾跑日誌列回推（記憶體去重只是第一層）。
+
+行為說明與已知缺口：
+- 體制 C：每個交易日第一個 tick 視為「新觀測」，連續多日處於 C 時每日分派一次。
+  體制 UNKNOWN（輸入缺失或過期）視為「沒有觀測」：不覆蓋「上一個已知體制」，
+  C → UNKNOWN → C 不算再次轉入；C → UNKNOWN → A → C 才算第二次轉入。
+- 使用者清單讀取失敗（`get_all_user_ids` 吞例外回空清單）視為失敗而非「沒有使用者」：
+  不寫 REGIME 列、不標記節點完成，下一個 tick 重試。
+- 熔斷缺口：排程執行會呼叫 `increment_active_trades`（避險切換屬規格列舉的熔斷事件，
+  且隔離在乾跑命名空間）；規格也把「停損」算進熔斷，但 `mark_long_stopout` 不增加
+  `active_trades_today`。此缺口刻意不處理，留待翻轉實推前決定。
+- 總經日曆讀取失敗目前以「空事件＋日曆未知」交給防火牆；本模組所有請求皆為白名單，
+  不受影響。Stage 5 接入非白名單訊號前，必須先確認此處對日曆缺值 fail-closed。
+- 當日乾跑日誌讀取失敗（或筆數達 `LOG_SCAN_LIMIT`，視為讀取不完整）時不當成「沒有紀錄」：
+  體制階段整輪中止（不分派、不寫 REGIME 列、不更新記憶體）、BOXX 歸集記為失敗；
+  只會多寫 INFO 列的去重（STATE／逾期／資料無效）則改為跳過寫入（寧可少寫、不重複）。
+  失敗結果不快取，下一個 tick 重讀。已知限制：`log_dry_run` 自身寫入失敗會被
+  `push_engine_state` 吞掉，之後回推時可能使用較舊的 REGIME 基準。
+- 已知缺口（Stage 5 輸入轉接層前須處理）：`database/holdings.py` 的 `get_user_holdings`
+  會把缺少的 `quantity` 補成 0.0，本模組的 NaN 防護看不到，缺值會被讀成「沒有持倉」，
+  可能導向 PURE_SHORT；該檔不在本任務白名單內，故未修改。
+- 「無基差背離之系統性拋售」沒有資料來源，一律傳 None（未確認），−3x 保持禁止；
+  體制 C 分派日誌 payload 帶 `reason_tags` 供乾跑統計區分「沒有資料來源」。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import numbers
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Any, Optional
+
+import config
+import market_time
+from database import push_engine_state as push_state
+from database.calendar_cache import get_macro_events_between, get_macro_month_status
+from database.holdings import get_user_holdings
+from database.orders import get_all_active_orders
+from database.portfolio import get_user_portfolio
+from database.user_settings import get_all_user_ids, get_full_user_context
+from discord.ext import commands, tasks
+from market_analysis.dynamic_rollover.regime_hedge_sizing import (
+    MINUS1X_ETF_SYMBOLS,
+    MINUS3X_ETF_SYMBOLS,
+)
+from market_analysis.index_microstructure import (
+    MarketRegimeInputs,
+    get_market_regime_inputs,
+)
+from market_analysis.push_engine.card_payload import (
+    CardRefused,
+    build_p0_card,
+    build_regime_c_card,
+    build_schedule_card,
+)
+from market_analysis.push_engine.clock import (
+    ET_TZ,
+    EXECUTION_ET,
+    PRE_EXECUTION_REMINDER_ET,
+    post_close_scan_time,
+    tail_core_time,
+    to_et,
+)
+from market_analysis.push_engine.common import ExitDecision
+from market_analysis.push_engine.exits_hedge_cc import (
+    MINUS3X_UNDERLYING,
+    HoldingView,
+    compute_boxx_sweep,
+    dispatch_regime_c,
+    evaluate_minus3x_liquidation,
+)
+from market_analysis.push_engine.exits_positions import (
+    StopOrderView,
+    detect_long_stop_touches,
+)
+from market_analysis.push_engine.router import RegimeDecision, route_regime
+from market_analysis.push_engine.silence_gate import (
+    DAILY_CIRCUIT_BREAKER_MAX_TRADES,
+    CooldownRecord,
+    DailyCounters,
+    GateDecision,
+    MacroEvent,
+    SessionContext,
+    SignalRequest,
+    cooldown_key,
+    evaluate_silence_gate,
+)
+from market_analysis.squeeze_entry.timeframes import fetch_psq_matrix
+from market_analysis.trading_orchestration import (
+    SAFETY_PAYOUT_BASE,
+    get_safety_payout_threshold,
+    is_covered_call_unlock_allowed,
+)
+from services.bounded_cache import BoundedCache
+from services.llm_service import is_memory_safe
+from services.market_data_service.quote import get_quote
+
+logger = logging.getLogger(__name__)
+
+MODE = push_state.MODE_DRY_RUN
+
+# ── 節點視窗（皆為美東 ET，半開區間 [start, end)）──────────────────────
+# 09:55 提醒與 10:00 執行含 15 分鐘補跑寬限：以「節點時間之後的第一個 tick」為準，
+# 仍以 (node, trade_date) 去重，漏 tick 不得整日跳過。
+GRACE = timedelta(minutes=15)
+REMINDER_WINDOW_END = GRACE  # 09:55 起算 15 分鐘，至 10:10（不含）
+EXECUTION_WINDOW_END = GRACE + timedelta(minutes=5)  # 10:00 起算至 10:20（不含）
+# 尾盤 [close−30, close−15)、驗證 [close+15, close+30)；冪等由 _done 與 UNIQUE 保證
+TAIL_WINDOW = timedelta(minutes=15)
+VERIFY_WINDOW = timedelta(minutes=15)
+OVERDUE_LOOKBACK_DAYS = 7
+
+NODE_REMINDER = "REMINDER"
+NODE_EXECUTION = "EXECUTION"
+NODE_TAIL = "TAIL_CORE"
+NODE_VERIFY = "POST_CLOSE_VERIFY"
+
+# 乾跑日誌列的 event_kind
+EVENT_REGIME = "REGIME"
+EVENT_EXIT = "EXIT"
+EVENT_STATE = "STATE"
+EVENT_REMINDER = "REMINDER"
+EVENT_EXECUTION = "EXECUTION"
+EVENT_BOXX = "BOXX_SWEEP"
+EVENT_OVERDUE = "OVERDUE_ACTION"
+EVENT_DATA_GAP = "EXIT_DATA_INVALID"
+
+VERDICT_WOULD_PUSH = "WOULD_PUSH"
+VERDICT_SILENCED = "SILENCED"
+VERDICT_INFO = "INFO"
+
+# 體制 C 分派列的 channel 標記（重啟後以此回推當日是否已派發）
+CHANNEL_REGIME_C = "REGIME_C"
+
+CC_UNLOCK_CACHE_MINUTES = 30
+LOG_SCAN_LIMIT = 5000
+MAX_NEXT_DATE_LOOKAHEAD_DAYS = 10
+BOXX_SYMBOL = "BOXX"
+# 體制 C 分派只看現貨持倉：−1x／−3x 反向 ETF 與泊車用的 BOXX 不算核心持倉
+_NON_CORE_SYMBOLS: frozenset[str] = (
+    MINUS1X_ETF_SYMBOLS | MINUS3X_ETF_SYMBOLS | frozenset({BOXX_SYMBOL})
+)
+REGIME_C_REASON_TAGS: tuple[str, ...] = ("無基差背離資料來源",)
+
+_REMINDER_DEADLINE_NOTE = "今日 10:00 ET 開盤穩定後執行"
+
+
+# ── 小工具 ───────────────────────────────────────────────────────────
+def _finite(value: object) -> Optional[float]:
+    """有限數值轉 float；None、bool、NaN、inf 或非數值回傳 None。"""
+    if value is None or isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    result = float(value)
+    return result if math.isfinite(result) else None
+
+
+def _json_safe(value: object) -> Optional[float]:
+    """日誌 payload 用：非有限值一律寫 None（避免 NaN 進 JSON）。"""
+    return _finite(value)
+
+
+def _window(
+    trade_date: date, start: time, length: timedelta
+) -> tuple[datetime, datetime]:
+    """某交易日的 ET 視窗 [start, start + length)。"""
+    begin = datetime.combine(trade_date, start, tzinfo=ET_TZ)
+    return begin, begin + length
+
+
+def _in_window(now_et: datetime, window: tuple[datetime, datetime]) -> bool:
+    return window[0] <= now_et < window[1]
+
+
+def _utc_text_to_et_time(text: str) -> time:
+    parsed = datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    return to_et(parsed).time().replace(microsecond=0)
+
+
+def _month_keys(start: date, end: date) -> list[str]:
+    keys: list[str] = []
+    cursor = date(start.year, start.month, 1)
+    while cursor <= end:
+        keys.append(cursor.strftime("%Y-%m"))
+        cursor = (
+            date(cursor.year + 1, 1, 1)
+            if cursor.month == 12
+            else date(cursor.year, cursor.month + 1, 1)
+        )
+    return keys
+
+
+def _parse_acquired_date(raw: object) -> Optional[date]:
+    """持倉 acquired_at → 美東日期；無法解析回 None（不猜）。"""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        if isinstance(raw, datetime):
+            return to_et(raw).date() if raw.tzinfo is not None else raw.date()
+        if isinstance(raw, date):
+            return raw
+        if isinstance(raw, str):
+            text = raw.strip()
+            if len(text) < 10:
+                return None
+            try:
+                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return date.fromisoformat(text[:10])
+            return to_et(parsed).date() if parsed.tzinfo is not None else parsed.date()
+    except (ValueError, OverflowError):
+        return None
+    return None
+
+
+def _next_trading_date(trade_date: date) -> Optional[date]:
+    """trade_date 之後的下一個 NYSE 交易日（同步，須在執行緒中呼叫）。"""
+    for offset in range(1, MAX_NEXT_DATE_LOOKAHEAD_DAYS + 1):
+        candidate = trade_date + timedelta(days=offset)
+        if market_time.is_nyse_trading_day(candidate):
+            return candidate
+    return None
+
+
+def _holding_trading_days(acquired_at: object, trade_date: date) -> Optional[int]:
+    """已持有交易日數（同步，須在執行緒中呼叫）；acquired_at 無法解析回 None。"""
+    acquired = _parse_acquired_date(acquired_at)
+    if acquired is None:
+        return None
+    return market_time.count_nyse_sessions_after(acquired, trade_date)
+
+
+def _quantity(row: dict[str, Any]) -> float:
+    """持倉股數；缺失或無效回 NaN（不當成 0）。
+
+    注意：`get_user_holdings` 會先把缺少的 quantity 補成 0.0，此處無法分辨「真的 0」
+    與「缺值」，詳見模組 docstring 的已知缺口。
+    """
+    value = _finite(row.get("quantity"))
+    return float("nan") if value is None else value
+
+
+def _is_minus3x_held(row: dict[str, Any]) -> bool:
+    return str(row.get("symbol") or "").upper() in MINUS3X_UNDERLYING
+
+
+def _cc_flags_from_portfolio(rows: object) -> tuple[dict[str, Optional[bool]], bool]:
+    """自 get_user_portfolio 列推出各標的是否有進行中的 short call。
+
+    回傳 (旗標, 是否有無法解析的列)。quantity 無效的 call 列視為「未知」（None），
+    除非同標的已確認有 short call；任何無法解析的列（結構錯誤、call 列缺標的）
+    都使第二個回傳值為 True，呼叫端須把所有標的視為未知（不得當成沒有 CC）。
+    """
+    flags: dict[str, Optional[bool]] = {}
+    if not isinstance(rows, (list, tuple)):
+        return flags, True
+    had_error = False
+    for row in rows:
+        try:
+            symbol = str(row[1] or "").upper()
+            opt_type = str(row[2] or "").lower()
+            raw_qty = row[6]
+        except (IndexError, TypeError, KeyError):
+            had_error = True
+            continue
+        if opt_type != "call":
+            continue
+        if not symbol:
+            had_error = True
+            continue
+        qty = _finite(raw_qty)
+        if qty is None:
+            if flags.get(symbol) is not True:
+                flags[symbol] = None
+        elif qty < 0:
+            flags[symbol] = True
+        else:
+            flags.setdefault(symbol, False)
+    return flags, had_error
+
+
+class _LogUnavailable(Exception):
+    """當日乾跑日誌讀取失敗或不完整；呼叫端須 fail-closed（不得當成沒有紀錄）。"""
+
+
+@dataclass
+class _RegimeMemory:
+    """當日體制記憶：logged 為最近一筆 REGIME 列，known 為最近一個非 UNKNOWN 的體制。"""
+
+    date_text: str
+    logged: tuple[str, bool]
+    known: Optional[tuple[str, bool]]
+
+
+# ── 單輪 tick 的暫存狀態（所有外部讀取都在此惰性、單輪一次）──────────────
+@dataclass
+class _Tick:
+    now_et: datetime
+    trade_date: date
+    session: SessionContext
+    regime: str = "UNKNOWN"
+    inputs_loaded: bool = False
+    inputs: Optional[MarketRegimeInputs] = None
+    macro: Optional[tuple[list[MacroEvent], bool]] = None
+    log_rows: Optional[list[dict[str, Any]]] = None
+    log_failed: bool = False
+    momentum: dict[str, Optional[float]] = field(default_factory=dict)
+    quotes: dict[str, Optional[float]] = field(default_factory=dict)
+    daily: dict[int, DailyCounters] = field(default_factory=dict)
+
+    @property
+    def date_text(self) -> str:
+        return self.trade_date.isoformat()
+
+
+class PushEngineDryRunCog(commands.Cog):
+    """推播引擎 v2.2 乾跑 Cog：只記錄決策，不發送任何訊息。"""
+
+    def __init__(self, bot: Any) -> None:
+        self.bot = bot
+        self._done: BoundedCache = BoundedCache(max_size=128)
+        self._session_cache: BoundedCache = BoundedCache(max_size=16)
+        self._stopout_seen: BoundedCache = BoundedCache(max_size=512)
+        self._regime_state: Optional[_RegimeMemory] = None
+        self._overdue_seen: BoundedCache = BoundedCache(max_size=256)
+        self._cc_unlock: Optional[tuple[datetime, Optional[bool]]] = None
+        self.push_engine_task.start()
+
+    async def cog_unload(self) -> None:
+        self.push_engine_task.cancel()
+
+    @tasks.loop(minutes=5)
+    async def push_engine_task(self) -> None:
+        """每 5 分鐘輪詢一次（開關、leader、記憶體守衛都在 run_tick 內）。"""
+        try:
+            await self.run_tick(datetime.now(ET_TZ))
+        except Exception:
+            logger.exception("[PushEngineDryRun] 本輪 tick 發生未預期例外")
+
+    @push_engine_task.before_loop
+    async def before_push_engine_task(self) -> None:
+        await self.bot.wait_until_ready()
+
+    # ── 公開入口 ─────────────────────────────────────────────────────
+    async def run_tick(self, now_et: datetime) -> None:
+        """執行一輪乾跑評估；開關關閉、非 leader 或記憶體不安全時為 no-op。"""
+        if not getattr(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False):
+            return
+        if not getattr(self.bot, "_is_leader_instance", False):
+            return
+        if not is_memory_safe():
+            logger.warning("[PushEngineDryRun] VPS 記憶體使用率超標，跳過本輪乾跑")
+            return
+
+        now_et = to_et(now_et)
+        trade_date = now_et.date()
+        session = await self._load_session(trade_date)
+        if session is None or not session.is_trading_day:
+            return
+
+        tick = _Tick(now_et=now_et, trade_date=trade_date, session=session)
+        if (
+            self._regime_state is not None
+            and self._regime_state.date_text == tick.date_text
+        ):
+            tick.regime = self._regime_state.logged[0]
+        phases = (
+            self._phase_overdue,
+            self._phase_stop_touches,
+            self._phase_regime,
+            self._phase_reminder,
+            self._phase_execution,
+            self._phase_tail,
+            self._phase_verify,
+        )
+        for phase in phases:
+            try:
+                await phase(tick)
+            except Exception:
+                logger.exception(f"[PushEngineDryRun] 階段 {phase.__name__} 發生例外")
+
+    # ── 時段／行事曆 ─────────────────────────────────────────────────
+    async def _load_session(self, day: date) -> Optional[SessionContext]:
+        key = day.isoformat()
+        cached = self._session_cache.get(key)
+        if isinstance(cached, SessionContext):
+            return cached
+        try:
+            bounds = await asyncio.to_thread(
+                market_time.get_session_bounds_utc, day, day
+            )
+            if key in bounds:
+                open_utc, close_utc = bounds[key]
+                session = SessionContext(
+                    True,
+                    _utc_text_to_et_time(open_utc),
+                    _utc_text_to_et_time(close_utc),
+                )
+            else:
+                session = SessionContext(False, time(9, 30), time(16, 0))
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取 {key} 交易時段失敗，本輪略過: {exc}"
+            )
+            return None
+        self._session_cache[key] = session
+        return session
+
+    def _in_regular_session(self, tick: _Tick) -> bool:
+        t = tick.now_et.time()
+        return tick.session.session_open_et <= t < tick.session.session_close_et
+
+    # ── 外部資料（每個都包 try/except，失敗回保守值）───────────────────
+    async def _regime_inputs(self, tick: _Tick) -> Optional[MarketRegimeInputs]:
+        if not tick.inputs_loaded:
+            tick.inputs_loaded = True
+            try:
+                tick.inputs = await get_market_regime_inputs()
+            except Exception as exc:
+                logger.warning(f"[PushEngineDryRun] 取得體制輸入失敗: {exc}")
+                tick.inputs = None
+        return tick.inputs
+
+    async def _unlock_allowed(self, now_et: datetime) -> Optional[bool]:
+        """CC 解鎖許可（快取 30 分鐘）；查詢失敗回 None（視同被擋）。"""
+        cached = self._cc_unlock
+        if cached is not None and now_et - cached[0] < timedelta(
+            minutes=CC_UNLOCK_CACHE_MINUTES
+        ):
+            return cached[1]
+        try:
+            allowed: Optional[bool] = bool(await is_covered_call_unlock_allowed())
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] 查詢 CC 解鎖狀態失敗，視同被擋: {exc}")
+            return None
+        self._cc_unlock = (now_et, allowed)
+        return allowed
+
+    async def _last_price(self, tick: _Tick, symbol: str) -> Optional[float]:
+        key = symbol.upper()
+        if key not in tick.quotes:
+            price: Optional[float] = None
+            try:
+                quote = await get_quote(key)
+                value = _finite(quote.get("c")) if isinstance(quote, dict) else None
+                price = value if value is not None and value > 0 else None
+            except Exception as exc:
+                logger.warning(f"[PushEngineDryRun] 取得 {key} 報價失敗: {exc}")
+            tick.quotes[key] = price
+        return tick.quotes[key]
+
+    async def _underlying_momentum(
+        self, tick: _Tick, underlying: str
+    ) -> Optional[float]:
+        if underlying not in tick.momentum:
+            value: Optional[float] = None
+            try:
+                matrix, _ = await fetch_psq_matrix(underlying)
+                state = matrix.get("D")
+                value = _finite(state.momentum_value) if state is not None else None
+            except Exception as exc:
+                logger.warning(
+                    f"[PushEngineDryRun] 取得 {underlying} 日線動能失敗: {exc}"
+                )
+            tick.momentum[underlying] = value
+        return tick.momentum[underlying]
+
+    async def _macro_context(self, tick: _Tick) -> tuple[list[MacroEvent], bool]:
+        if tick.macro is not None:
+            return tick.macro
+        events: list[MacroEvent] = []
+        known = False
+        try:
+            lo = tick.trade_date - timedelta(days=1)
+            hi = tick.trade_date + timedelta(days=1)
+
+            def _read() -> tuple[list[dict[str, Any]], bool]:
+                months_ok = all(
+                    get_macro_month_status(key) is not None
+                    for key in _month_keys(lo, hi)
+                )
+                rows = get_macro_events_between(lo.isoformat(), hi.isoformat())
+                return rows, months_ok
+
+            rows, known = await asyncio.to_thread(_read)
+            for row in rows:
+                raw_time = row.get("event_time")
+                try:
+                    when = datetime.fromisoformat(str(raw_time).replace("Z", "+00:00"))
+                except ValueError:
+                    known = False  # 事件時間無法解析：無法確認黑窗，fail-closed
+                    continue
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=timezone.utc)
+                events.append(
+                    MacroEvent(
+                        name=str(row.get("event") or ""),
+                        event_time_utc=when,
+                        country=row.get("country"),
+                    )
+                )
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] 讀取總經日曆失敗，視為日曆未知: {exc}")
+            events, known = [], False
+        tick.macro = (events, known)
+        return tick.macro
+
+    async def _daily_counters(self, tick: _Tick, user_id: int) -> DailyCounters:
+        cached = tick.daily.get(user_id)
+        if cached is not None:
+            return cached
+        try:
+            state = await asyncio.to_thread(
+                push_state.get_daily_state, user_id, MODE, tick.date_text
+            )
+            counters = DailyCounters(
+                state.active_trades_today, state.has_long_stopout_today
+            )
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取使用者 {user_id} 每日計數失敗: {exc}"
+            )
+            # fail-closed：視為熔斷已滿且今日已停損
+            counters = DailyCounters(DAILY_CIRCUIT_BREAKER_MAX_TRADES, True)
+        tick.daily[user_id] = counters
+        return counters
+
+    async def _log_rows(self, tick: _Tick) -> Optional[list[dict[str, Any]]]:
+        """當日乾跑日誌（新到舊），每輪最多讀一次。
+
+        讀取失敗或筆數達上限（可能被截斷）回 None，且失敗結果只在本輪內記住、
+        不跨輪快取；呼叫端必須把 None 當成「未知」，不得當成「沒有紀錄」。
+        """
+        if tick.log_failed:
+            return None
+        if tick.log_rows is None:
+            try:
+                rows = await asyncio.to_thread(
+                    push_state.get_dry_run_log, tick.date_text, None, LOG_SCAN_LIMIT
+                )
+            except Exception as exc:
+                logger.warning(f"[PushEngineDryRun] 讀取當日乾跑日誌失敗: {exc}")
+                tick.log_failed = True
+                return None
+            if len(rows) >= LOG_SCAN_LIMIT:
+                logger.warning(
+                    f"[PushEngineDryRun] 當日乾跑日誌筆數達上限 {LOG_SCAN_LIMIT}，"
+                    "視為讀取不完整"
+                )
+                tick.log_failed = True
+                return None
+            tick.log_rows = rows
+        return tick.log_rows
+
+    async def _require_log_rows(self, tick: _Tick) -> list[dict[str, Any]]:
+        rows = await self._log_rows(tick)
+        if rows is None:
+            raise _LogUnavailable("當日乾跑日誌不可用")
+        return rows
+
+    async def _all_user_ids(self) -> Optional[list[int]]:
+        """使用者清單；讀取失敗或為空回 None（fail-closed，呼叫端須視為失敗並重試）。
+
+        `get_all_user_ids` 會吞掉例外並回空清單，因此空清單無法與「真的沒有使用者」
+        區分；視為失敗只會造成無害的重試。
+        """
+        try:
+            users = await asyncio.to_thread(get_all_user_ids)
+            ids = sorted({int(u) for u in users})
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] 讀取使用者清單失敗: {exc}")
+            return None
+        if not ids:
+            logger.warning(
+                "[PushEngineDryRun] 使用者清單為空，視為讀取失敗，下一輪重試"
+            )
+            return None
+        return ids
+
+    # ── 靜默防火牆＋冷卻＋日誌 ─────────────────────────────────────────
+    async def _gate(
+        self, tick: _Tick, user_id: int, request: SignalRequest
+    ) -> GateDecision:
+        """讀冷卻 → 評估靜默防火牆 → WOULD_PUSH 後寫回冷卻。"""
+        events, known = await self._macro_context(tick)
+        counters = await self._daily_counters(tick, user_id)
+        key = cooldown_key(request.symbol, request.channel)
+        cooldown: Optional[CooldownRecord] = None
+        if key is not None:
+            try:
+                entry = await asyncio.to_thread(
+                    push_state.get_cooldown, user_id, MODE, key
+                )
+                if entry is not None:
+                    cooldown = CooldownRecord(entry.rank, entry.until_utc)
+            except Exception as exc:
+                logger.warning(f"[PushEngineDryRun] 讀取冷卻失敗 ({key}): {exc}")
+                # fail-closed：讀不到冷卻就當作仍在最高階級冷卻內
+                cooldown = CooldownRecord(
+                    rank=10_000, until_utc=tick.now_et + timedelta(hours=1)
+                )
+        decision = evaluate_silence_gate(
+            request, tick.now_et, tick.session, events, known, counters, cooldown
+        )
+        if (
+            decision.allowed
+            and decision.new_cooldown is not None
+            and decision.cooldown_key
+        ):
+            try:
+                await push_state.set_cooldown(
+                    user_id,
+                    MODE,
+                    decision.cooldown_key,
+                    decision.new_cooldown.rank,
+                    decision.new_cooldown.until_utc,
+                )
+            except Exception as exc:
+                logger.warning(f"[PushEngineDryRun] 寫入冷卻失敗 ({key}): {exc}")
+        return decision
+
+    async def _record(
+        self,
+        tick: _Tick,
+        *,
+        user_id: Optional[int],
+        event_kind: str,
+        verdict: str,
+        reasons: tuple[str, ...],
+        symbol: Optional[str] = None,
+        priority: Optional[str] = None,
+        channel: Optional[str] = None,
+        payload: Optional[dict[str, Any]] = None,
+    ) -> None:
+        await push_state.log_dry_run(
+            push_state.DryRunLogEntry(
+                trade_date=tick.date_text,
+                event_kind=event_kind,
+                verdict=verdict,
+                reasons=reasons,
+                user_id=user_id,
+                channel=channel,
+                symbol=symbol,
+                priority=priority,
+                regime=tick.regime,
+                payload=payload,
+            )
+        )
+
+    async def _gate_and_record(
+        self,
+        tick: _Tick,
+        user_id: int,
+        request: SignalRequest,
+        *,
+        event_kind: str,
+        reasons: tuple[str, ...],
+        payload: dict[str, Any],
+        channel: Optional[str] = None,
+    ) -> GateDecision:
+        decision = await self._gate(tick, user_id, request)
+        verdict = VERDICT_WOULD_PUSH if decision.allowed else VERDICT_SILENCED
+        all_reasons = (*reasons, *decision.reasons)
+        await self._record(
+            tick,
+            user_id=user_id,
+            event_kind=event_kind,
+            verdict=verdict,
+            reasons=all_reasons,
+            symbol=request.symbol,
+            priority=request.priority,
+            channel=channel,
+            payload=payload,
+        )
+        return decision
+
+    # ── 第 2 項：STOP 觸價 → mark_long_stopout ──────────────────────────
+    async def _phase_stop_touches(self, tick: _Tick) -> None:
+        if not self._in_regular_session(tick):
+            return
+        orders = await asyncio.to_thread(get_all_active_orders)
+        views: list[StopOrderView] = []
+        stop_by_key: dict[tuple[int, str], float] = {}
+        skipped_buy = 0
+        for order in orders:
+            order_type = str(order.get("order_type") or "").upper()
+            side = str(order.get("side") or "").upper()
+            if order_type not in ("STOP", "STOP_LIMIT"):
+                continue
+            if side == "BUY":
+                # 只看多單停損（賣出方向；未知方向保守視為賣出）。active_orders.side
+                # 預設為 BUY，舊資料可能被略過，故只記數量供觀察（不寫資料庫）。
+                skipped_buy += 1
+                continue
+            stop = _finite(order.get("stop_price"))
+            symbol = str(order.get("symbol") or "").upper()
+            try:
+                user_id = int(order["user_id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not symbol or stop is None:
+                continue
+            views.append(StopOrderView(user_id, symbol, stop))
+            stop_by_key[(user_id, symbol)] = stop
+        if skipped_buy:
+            logger.info(
+                f"[PushEngineDryRun] 略過 {skipped_buy} 張 BUY 方向的 STOP 委託（不視為多單停損）"
+            )
+        if not views:
+            return
+
+        prices: dict[str, float] = {}
+        for symbol in sorted({v.symbol for v in views}):
+            price = await self._last_price(tick, symbol)
+            if price is not None:
+                prices[symbol] = price
+
+        for user_id, symbol in detect_long_stop_touches(views, prices):
+            seen_key = f"{tick.date_text}:{user_id}:{symbol}"
+            if self._stopout_seen.get(seen_key):
+                continue
+            try:
+                await push_state.mark_long_stopout(user_id, MODE, tick.date_text)
+                tick.daily.pop(user_id, None)
+                state_rows = await self._log_rows(tick)
+                if state_rows is None:
+                    continue  # 日誌未知：寧可少寫，不標記已處理，下一輪重試
+                already = any(
+                    row.get("event_kind") == EVENT_STATE
+                    and row.get("user_id") == user_id
+                    and row.get("symbol") == symbol
+                    for row in state_rows
+                )
+                if not already:
+                    await self._record(
+                        tick,
+                        user_id=user_id,
+                        event_kind=EVENT_STATE,
+                        verdict=VERDICT_INFO,
+                        reasons=("多單停損單觸價：今日 −3x 買入鎖定",),
+                        symbol=symbol,
+                        payload={
+                            "last_price": _json_safe(prices.get(symbol)),
+                            "stop_price": _json_safe(
+                                stop_by_key.get((user_id, symbol))
+                            ),
+                        },
+                    )
+                self._stopout_seen[seen_key] = True
+            except Exception:
+                logger.exception(
+                    f"[PushEngineDryRun] 處理使用者 {user_id} {symbol} 停損觸價失敗"
+                )
+
+    # ── 第 1 項：體制輪詢與轉入 C 分派 ──────────────────────────────────
+    async def _regime_memory(self, tick: _Tick) -> Optional[_RegimeMemory]:
+        """當日體制記憶；記憶體優先，重啟後由日誌回推（UNKNOWN 列不算已知體制）。"""
+        mem = self._regime_state
+        if mem is not None and mem.date_text == tick.date_text:
+            return mem
+        logged: Optional[tuple[str, bool]] = None
+        known: Optional[tuple[str, bool]] = None
+        for row in await self._require_log_rows(tick):  # 新到舊
+            if row.get("event_kind") != EVENT_REGIME:
+                continue
+            payload = row.get("payload")
+            if not (
+                isinstance(payload, dict) and isinstance(payload.get("regime"), str)
+            ):
+                continue
+            state = (str(payload["regime"]), payload.get("unlock_full_cc") is True)
+            if logged is None:
+                logged = state
+            if state[0] != "UNKNOWN":
+                known = state
+                break
+        if logged is None:
+            return None
+        return _RegimeMemory(tick.date_text, logged, known)
+
+    async def _phase_regime(self, tick: _Tick) -> None:
+        if not self._in_regular_session(tick):
+            return
+        inputs = await self._regime_inputs(tick)
+        unlock = await self._unlock_allowed(tick.now_et)
+        cc_open_blocked: Optional[bool] = None if unlock is None else (not unlock)
+        decision = route_regime(
+            inputs.spy_spot if inputs else None,
+            inputs.gamma_flip if inputs else None,
+            inputs.vix if inputs else None,
+            inputs.vts_ratio if inputs else None,
+            cc_open_blocked,
+        )
+        tick.regime = decision.regime
+        current = (decision.regime, decision.unlock_full_cc)
+        try:
+            mem = await self._regime_memory(tick)
+        except _LogUnavailable:
+            logger.warning(
+                "[PushEngineDryRun] 當日日誌不可用，體制階段本輪中止、下一輪重試"
+            )
+            return
+        previous_logged = mem.logged if mem is not None else None
+        previous_known = mem.known if mem is not None else None
+        known_now = current if decision.regime != "UNKNOWN" else previous_known
+        if previous_logged == current:
+            self._regime_state = _RegimeMemory(tick.date_text, current, known_now)
+            return
+
+        # 先分派、最後才寫 REGIME 列：中途崩潰時，重啟後仍會偵測到「尚未記錄的轉入」，
+        # 並以「晚於基準 REGIME 列的分派列」略過已處理的使用者。
+        # UNKNOWN 視為沒有觀測：以「上一個已知體制」判斷是否轉入 C。
+        entered_c = decision.regime == "C" and (
+            previous_known is None or previous_known[0] != "C"
+        )
+        if entered_c:
+            failures = await self._dispatch_regime_c_all(tick)
+            if failures:
+                logger.warning(
+                    f"[PushEngineDryRun] 體制 C 分派有 {failures} 位使用者失敗，下一輪重試"
+                )
+                return
+        await self._record(
+            tick,
+            user_id=None,
+            event_kind=EVENT_REGIME,
+            verdict=VERDICT_INFO,
+            reasons=decision.reasons,
+            priority=None,
+            payload=self._regime_payload(decision, inputs),
+        )
+        self._regime_state = _RegimeMemory(tick.date_text, current, known_now)
+
+    @staticmethod
+    def _regime_payload(
+        decision: RegimeDecision, inputs: Optional[MarketRegimeInputs]
+    ) -> dict[str, Any]:
+        return {
+            "regime": decision.regime,
+            "unlock_full_cc": decision.unlock_full_cc,
+            "spx_buffer_pct": _json_safe(decision.spx_buffer_pct),
+            "spot": _json_safe(inputs.spy_spot) if inputs else None,
+            "gamma_flip": _json_safe(inputs.gamma_flip) if inputs else None,
+            "vix": _json_safe(inputs.vix) if inputs else None,
+            "vts_ratio": _json_safe(inputs.vts_ratio) if inputs else None,
+        }
+
+    async def _users_already_dispatched(self, tick: _Tick) -> set[int]:
+        """本次進入 C 之後已有體制 C 分派列的使用者。
+
+        基準為最近一筆「非 C 且非 UNKNOWN」的 REGIME 列（即進入 C 之前的最後一個已知
+        體制），因此中間的 UNKNOWN 列或本次 C 的 REGIME 列都不會切斷判斷。
+        """
+        rows = await self._require_log_rows(tick)
+        baseline = 0
+        for row in rows:  # 新到舊
+            if row.get("event_kind") != EVENT_REGIME:
+                continue
+            payload = row.get("payload")
+            if not isinstance(payload, dict):
+                continue  # 與 _regime_memory 對齊：略過格式不符的列
+            regime = payload.get("regime")
+            if regime not in ("C", "UNKNOWN"):
+                baseline = int(row.get("id") or 0)
+                break
+        done: set[int] = set()
+        for row in rows:
+            if (
+                int(row.get("id") or 0) > baseline
+                and row.get("event_kind") == EVENT_EXIT
+                and row.get("channel") == CHANNEL_REGIME_C
+                and row.get("user_id") is not None
+            ):
+                done.add(int(row["user_id"]))
+        return done
+
+    async def _dispatch_regime_c_all(self, tick: _Tick) -> int:
+        """對所有使用者派發體制 C；回傳失敗數（使用者清單讀取失敗也算失敗）。"""
+        users = await self._all_user_ids()
+        if users is None:
+            return 1
+        try:
+            done = await self._users_already_dispatched(tick)
+        except _LogUnavailable:
+            logger.warning(
+                "[PushEngineDryRun] 日誌不可用，無法確認已分派名單，本輪不分派"
+            )
+            return 1
+        failures = 0
+        for user_id in users:
+            if user_id in done:
+                continue
+            try:
+                await self._dispatch_regime_c_user(tick, user_id)
+            except Exception:
+                failures += 1
+                logger.exception(f"[PushEngineDryRun] 使用者 {user_id} 體制 C 分派失敗")
+        return failures
+
+    async def _holding_views(self, user_id: int) -> list[HoldingView]:
+        """現貨持倉檢視；讀不到時回一筆「未知」持倉，讓分派走保守分支。"""
+        unknown = [HoldingView("?", float("nan"), float("nan"), None)]
+        try:
+            rows = await asyncio.to_thread(get_user_holdings, user_id)
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] 讀取使用者 {user_id} 持倉失敗: {exc}")
+            return unknown
+        try:
+            portfolio = await asyncio.to_thread(get_user_portfolio, user_id)
+            cc_flags, parse_error = _cc_flags_from_portfolio(portfolio)
+            portfolio_ok = not parse_error
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取使用者 {user_id} 期權部位失敗: {exc}"
+            )
+            cc_flags = {}
+            portfolio_ok = False
+        views: list[HoldingView] = []
+        for row in rows:
+            symbol = str(row.get("symbol") or "").upper()
+            if not symbol or symbol in _NON_CORE_SYMBOLS:
+                continue
+            shares = _quantity(row)
+            avg_cost = _finite(row.get("avg_cost"))
+            value = (
+                shares * avg_cost
+                if avg_cost is not None and math.isfinite(shares)
+                else float("nan")
+            )
+            has_cc: Optional[bool] = (
+                cc_flags.get(symbol, False) if portfolio_ok else None
+            )
+            views.append(HoldingView(symbol, shares, value, has_cc))
+        return views
+
+    async def _dispatch_regime_c_user(self, tick: _Tick, user_id: int) -> None:
+        views = await self._holding_views(user_id)
+        try:
+            state = await asyncio.to_thread(
+                push_state.get_daily_state, user_id, MODE, tick.date_text
+            )
+            stopout: object = state.has_long_stopout_today
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取使用者 {user_id} 停損旗標失敗: {exc}"
+            )
+            stopout = None  # 未知視同已停損（dispatch_regime_c 只放行明確 False）
+        # 「無基差背離之系統性拋售」目前沒有資料來源：一律傳 None（未確認），−3x 保持禁止
+        dispatch = dispatch_regime_c(views, stopout, None)
+        card = build_regime_c_card(
+            dispatch.branch, dispatch.lines, dispatch.red_line, tick.now_et
+        )
+        payload = card.to_dict()
+        payload["reason_tags"] = list(REGIME_C_REASON_TAGS)
+        await self._gate_and_record(
+            tick,
+            user_id,
+            SignalRequest(priority="P0", kind="EXIT"),
+            event_kind=EVENT_EXIT,
+            reasons=(f"體制 C 轉入，分派分支：{dispatch.branch}",),
+            payload=payload,
+            channel=CHANNEL_REGIME_C,
+        )
+
+    # ── 節點共通 ─────────────────────────────────────────────────────
+    def _node_done(self, node: str, tick: _Tick) -> bool:
+        return bool(self._done.get(f"{node}:{tick.date_text}"))
+
+    def _mark_node(self, node: str, tick: _Tick) -> None:
+        self._done[f"{node}:{tick.date_text}"] = True
+
+    # ── 第 3 項：09:55 提醒 ─────────────────────────────────────────────
+    async def _phase_reminder(self, tick: _Tick) -> None:
+        window = _window(
+            tick.trade_date, PRE_EXECUTION_REMINDER_ET, REMINDER_WINDOW_END
+        )
+        if not _in_window(tick.now_et, window) or self._node_done(NODE_REMINDER, tick):
+            return
+        actions = await asyncio.to_thread(
+            push_state.get_actions_for_date,
+            MODE,
+            tick.date_text,
+            (push_state.ACTION_STATUS_PENDING,),
+        )
+        failures = 0
+        for action in actions:
+            try:
+                updated = await push_state.update_action_status(
+                    action.id, push_state.ACTION_STATUS_REMINDED
+                )
+                if updated <= 0:
+                    continue
+                card = self._action_card(tick, action, "預執行提醒")
+                await self._gate_and_record(
+                    tick,
+                    action.user_id,
+                    SignalRequest(
+                        priority="P0",
+                        kind="PRE_EXECUTION_REMINDER",
+                        symbol=action.symbol,
+                    ),
+                    event_kind=EVENT_REMINDER,
+                    reasons=(f"排程動作 {action.action_kind} 預執行提醒",),
+                    payload=card,
+                )
+            except Exception:
+                failures += 1
+                logger.exception(f"[PushEngineDryRun] 排程動作 {action.id} 提醒失敗")
+        if failures == 0:
+            self._mark_node(NODE_REMINDER, tick)
+
+    @staticmethod
+    def _action_card(
+        tick: _Tick, action: push_state.ScheduledAction, label: str
+    ) -> dict[str, Any]:
+        reasons = [
+            f"排程動作 {action.action_kind}（建立於 {action.created_trade_date}）"
+        ]
+        if action.reason:
+            reasons.append(action.reason)
+        decision = ExitDecision(
+            symbol=action.symbol,
+            action=f"{action.action_kind}｜{label}",
+            priority="P0",
+            should_act=True,
+            reasons=tuple(reasons),
+            notes=(_REMINDER_DEADLINE_NOTE,),
+        )
+        return build_p0_card(decision, tick.now_et).to_dict()
+
+    # ── 第 4 項：10:00 執行與 BOXX 歸集 ─────────────────────────────────
+    async def _phase_execution(self, tick: _Tick) -> None:
+        window = _window(tick.trade_date, EXECUTION_ET, EXECUTION_WINDOW_END)
+        if not _in_window(tick.now_et, window) or self._node_done(NODE_EXECUTION, tick):
+            return
+        actions = await asyncio.to_thread(
+            push_state.get_actions_for_date,
+            MODE,
+            tick.date_text,
+            (push_state.ACTION_STATUS_PENDING, push_state.ACTION_STATUS_REMINDED),
+        )
+        failures = 0
+        for action in actions:
+            try:
+                await self._execute_action(tick, action)
+            except Exception:
+                failures += 1
+                logger.exception(f"[PushEngineDryRun] 排程動作 {action.id} 執行失敗")
+        failures += await self._boxx_sweep_all(tick)
+        if failures == 0:
+            self._mark_node(NODE_EXECUTION, tick)
+
+    async def _still_held(self, user_id: int, symbol: str) -> Optional[bool]:
+        """標的是否仍有持倉；讀取失敗或股數無效回 None（未知）。"""
+        try:
+            rows = await asyncio.to_thread(get_user_holdings, user_id)
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] 讀取使用者 {user_id} 持倉失敗: {exc}")
+            return None
+        for row in rows:
+            if str(row.get("symbol") or "").upper() == symbol.upper():
+                qty = _quantity(row)
+                return None if not math.isfinite(qty) else qty > 0
+        return False
+
+    async def _execute_action(
+        self, tick: _Tick, action: push_state.ScheduledAction
+    ) -> None:
+        if action.action_kind == push_state.ACTION_MINUS3X_LIQUIDATE:
+            held = await self._still_held(action.user_id, action.symbol)
+            if held is None:
+                # 持倉未知：不動排程狀態，留待下一個 tick（寬限內）重試
+                raise RuntimeError(f"無法確認 {action.symbol} 是否仍持有")
+            if held is False:
+                # CANCELLED 後同鍵無法重排（UNIQUE 不含 status），視為已處理
+                await push_state.update_action_status(
+                    action.id, push_state.ACTION_STATUS_CANCELLED
+                )
+                await self._record(
+                    tick,
+                    user_id=action.user_id,
+                    event_kind=EVENT_EXECUTION,
+                    verdict=VERDICT_INFO,
+                    reasons=(f"{action.symbol} 已不在持倉，取消排程的清倉動作",),
+                    symbol=action.symbol,
+                    priority="P0",
+                )
+                return
+        updated = await push_state.update_action_status(
+            action.id, push_state.ACTION_STATUS_EXECUTED
+        )
+        if updated <= 0:
+            return
+        await push_state.increment_active_trades(action.user_id, MODE, tick.date_text)
+        tick.daily.pop(action.user_id, None)
+        card = self._action_card(tick, action, "排程執行")
+        await self._gate_and_record(
+            tick,
+            action.user_id,
+            SignalRequest(
+                priority="P0", kind="SCHEDULED_EXECUTION", symbol=action.symbol
+            ),
+            event_kind=EVENT_EXECUTION,
+            reasons=(f"排程動作 {action.action_kind} 執行",),
+            payload=card,
+        )
+
+    async def _boxx_sweep_all(self, tick: _Tick) -> int:
+        """對每位使用者評估 BOXX 歸集；回傳失敗人數。"""
+        users = await self._all_user_ids()
+        if users is None:
+            return 1
+        rows = await self._log_rows(tick)
+        if rows is None:
+            return 1  # 日誌未知：無法去重，視為失敗，EXECUTION 節點不標記完成
+        done = {
+            int(r["user_id"])
+            for r in rows
+            if r.get("event_kind") == EVENT_BOXX and r.get("user_id") is not None
+        }
+        pending = [u for u in users if u not in done]
+        if not pending:
+            return 0
+        boxx_price = await self._last_price(tick, BOXX_SYMBOL)
+        dynamic_note = await self._dynamic_reserve_note()
+        failures = 0
+        for user_id in pending:
+            try:
+                await self._boxx_sweep_user(tick, user_id, boxx_price, dynamic_note)
+            except Exception:
+                failures += 1
+                logger.exception(
+                    f"[PushEngineDryRun] 使用者 {user_id} BOXX 歸集評估失敗"
+                )
+        return failures
+
+    async def _dynamic_reserve_note(self) -> Optional[str]:
+        """動態保留金僅供參考，寫入 payload 的 note，不作為門檻。"""
+        try:
+            value = _finite(await asyncio.to_thread(get_safety_payout_threshold))
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] 讀取動態保留金失敗: {exc}")
+            return None
+        if value is None:
+            return None
+        return f"動態保留金參考值 ${value:,.0f}（僅供參考，門檻固定為 ${SAFETY_PAYOUT_BASE:,.0f}）"
+
+    async def _boxx_sweep_user(
+        self,
+        tick: _Tick,
+        user_id: int,
+        boxx_price: Optional[float],
+        dynamic_note: Optional[str],
+    ) -> None:
+        ctx = await asyncio.to_thread(get_full_user_context, user_id)
+        if getattr(ctx, "load_failed", False):
+            # 計為失敗：EXECUTION 節點不標記完成，視窗內下一個 tick 重試
+            raise RuntimeError(f"使用者 {user_id} 帳戶設定讀取失敗，無法評估 BOXX 歸集")
+        sweep = compute_boxx_sweep(
+            _finite(getattr(ctx, "cash_reserve", None)), SAFETY_PAYOUT_BASE, boxx_price
+        )
+        if sweep is None:
+            return
+        card = build_schedule_card(
+            "[排程] BOXX 歸集",
+            (
+                f"超額現金 ${sweep.excess_cash:,.2f}"
+                f"（現金儲備扣除保留金 ${SAFETY_PAYOUT_BASE:,.0f}）",
+                f"限價買入 BOXX {sweep.shares} 股 @ ${sweep.limit_price:,.2f}",
+            ),
+            tick.now_et,
+        )
+        payload = card.to_dict()
+        if dynamic_note:
+            payload["note"] = dynamic_note
+        await self._gate_and_record(
+            tick,
+            user_id,
+            SignalRequest(priority="P2", kind="BOXX_SWEEP", symbol=BOXX_SYMBOL),
+            event_kind=EVENT_BOXX,
+            reasons=("閒置現金超過保留金，建議歸集至 BOXX",),
+            payload=payload,
+        )
+
+    # ── 第 5 項：尾盤核心與收盤後驗證的 −3x 清倉評估 ─────────────────────
+    async def _phase_tail(self, tick: _Tick) -> None:
+        start = tail_core_time(tick.session.session_close_et)
+        window = _window(tick.trade_date, start, TAIL_WINDOW)
+        if _in_window(tick.now_et, window):
+            await self._minus3x_node(tick, NODE_TAIL)
+
+    async def _phase_verify(self, tick: _Tick) -> None:
+        start = post_close_scan_time(tick.session.session_close_et)
+        window = _window(tick.trade_date, start, VERIFY_WINDOW)
+        if _in_window(tick.now_et, window):
+            await self._minus3x_node(tick, NODE_VERIFY)
+
+    async def _minus3x_node(self, tick: _Tick, node: str) -> None:
+        if self._node_done(node, tick):
+            return
+        next_date = await asyncio.to_thread(_next_trading_date, tick.trade_date)
+        if next_date is None:
+            logger.warning("[PushEngineDryRun] 找不到下一個交易日，略過 −3x 清倉排程")
+            return
+        users = await self._all_user_ids()
+        if users is None:
+            return  # 不標記節點完成，視窗內下一個 tick 重試
+        failures = 0
+        for user_id in users:
+            try:
+                await self._minus3x_user(tick, node, user_id, next_date)
+            except Exception:
+                failures += 1
+                logger.exception(
+                    f"[PushEngineDryRun] 使用者 {user_id} −3x 清倉評估失敗"
+                )
+        if failures == 0:
+            self._mark_node(node, tick)
+
+    async def _minus3x_user(
+        self, tick: _Tick, node: str, user_id: int, next_date: date
+    ) -> None:
+        rows = await asyncio.to_thread(get_user_holdings, user_id)
+        held: list[dict[str, Any]] = []
+        for row in rows:
+            if not _is_minus3x_held(row):
+                continue
+            qty = _quantity(row)
+            if not math.isfinite(qty):
+                logger.warning(
+                    f"[PushEngineDryRun] 使用者 {user_id} 的 {row.get('symbol')} 股數無效，略過"
+                )
+                continue
+            if qty > 0:
+                held.append(row)
+        if not held:
+            return
+        inputs = await self._regime_inputs(tick)
+        for row in held:
+            symbol = str(row["symbol"]).upper()
+            days = await asyncio.to_thread(
+                _holding_trading_days, row.get("acquired_at"), tick.trade_date
+            )
+            momentum = await self._underlying_momentum(tick, MINUS3X_UNDERLYING[symbol])
+            decision = evaluate_minus3x_liquidation(
+                symbol,
+                None if days is None else float(days),
+                inputs.vts_ratio if inputs else None,
+                inputs.spy_spot if inputs else None,
+                inputs.gamma_flip if inputs else None,
+                momentum,
+            )
+            if not decision.should_act:
+                await self._record_data_gap(tick, node, user_id, symbol, decision)
+                continue
+            # 先組卡：卡片被拒時不得留下沒有 EXIT 列的排程
+            try:
+                card = build_p0_card(decision, tick.now_et).to_dict()
+            except CardRefused as exc:
+                logger.warning(f"[PushEngineDryRun] −3x 清倉卡被拒絕 ({symbol}): {exc}")
+                continue
+            # 再排程：UNIQUE 鍵已存在（含重啟、兩個節點先後觸發、已 CANCELLED）視為已處理
+            scheduled = await push_state.schedule_action(
+                user_id,
+                MODE,
+                symbol,
+                push_state.ACTION_MINUS3X_LIQUIDATE,
+                "；".join(decision.reasons),
+                tick.date_text,
+                next_date.isoformat(),
+            )
+            if not scheduled:
+                continue
+            await self._gate_and_record(
+                tick,
+                user_id,
+                SignalRequest(priority="P0", kind="EXIT", symbol=symbol),
+                event_kind=EVENT_EXIT,
+                reasons=(*decision.reasons, f"排程於 {next_date.isoformat()} 清倉"),
+                payload=card,
+            )
+
+    async def _record_data_gap(
+        self,
+        tick: _Tick,
+        node: str,
+        user_id: int,
+        symbol: str,
+        decision: ExitDecision,
+    ) -> None:
+        """HOLD 不寫日誌；但決策帶「資料無效」註記時寫一筆 INFO，區分漏判與規則未觸發。"""
+        gaps = tuple(n for n in decision.notes if "資料無效" in n)
+        if not gaps:
+            return
+        gap_rows = await self._log_rows(tick)
+        if gap_rows is None:
+            return  # 日誌未知：寧可少寫，不重複
+        for row in gap_rows:
+            payload = row.get("payload")
+            if (
+                row.get("event_kind") == EVENT_DATA_GAP
+                and row.get("user_id") == user_id
+                and row.get("symbol") == symbol
+                and isinstance(payload, dict)
+                and payload.get("node") == node
+            ):
+                return
+        await self._record(
+            tick,
+            user_id=user_id,
+            event_kind=EVENT_DATA_GAP,
+            verdict=VERDICT_INFO,
+            reasons=gaps,
+            symbol=symbol,
+            payload={"node": node},
+        )
+
+    # ── 逾期排程動作：寬限期錯過不得永遠沉默 ─────────────────────────────
+    async def _phase_overdue(self, tick: _Tick) -> None:
+        statuses = (push_state.ACTION_STATUS_PENDING, push_state.ACTION_STATUS_REMINDED)
+
+        def _read() -> list[push_state.ScheduledAction]:
+            found: list[push_state.ScheduledAction] = []
+            for back in range(1, OVERDUE_LOOKBACK_DAYS + 1):
+                day = (tick.trade_date - timedelta(days=back)).isoformat()
+                found.extend(push_state.get_actions_for_date(MODE, day, statuses))
+            return found
+
+        for action in await asyncio.to_thread(_read):
+            warn_key = f"warn:{tick.date_text}:{action.id}"
+            if not self._overdue_seen.get(warn_key):  # 每筆每日一次 warning
+                logger.warning(
+                    f"[PushEngineDryRun] 排程動作 {action.id}（使用者 {action.user_id}、"
+                    f"{action.symbol}、{action.action_kind}）已逾期未處理："
+                    f"預定 {action.execute_trade_date}，狀態 {action.status}"
+                )
+                self._overdue_seen[warn_key] = True
+            row_key = f"row:{tick.date_text}:{action.id}"
+            if self._overdue_seen.get(row_key):
+                continue
+            overdue_rows = await self._log_rows(tick)
+            if overdue_rows is None:
+                continue  # 日誌未知：寧可少寫，下一輪再試
+            logged = any(
+                row.get("event_kind") == EVENT_OVERDUE
+                and isinstance(row.get("payload"), dict)
+                and row["payload"].get("action_id") == action.id
+                for row in overdue_rows
+            )
+            if not logged:
+                await self._record(
+                    tick,
+                    user_id=action.user_id,
+                    event_kind=EVENT_OVERDUE,
+                    verdict=VERDICT_INFO,
+                    reasons=(
+                        f"排程動作 {action.action_kind} 已逾期未處理"
+                        f"（預定 {action.execute_trade_date}，狀態 {action.status}）",
+                    ),
+                    symbol=action.symbol,
+                    priority="P0",
+                    payload={
+                        "action_id": action.id,
+                        "execute_trade_date": action.execute_trade_date,
+                        "status": action.status,
+                    },
+                )
+            self._overdue_seen[row_key] = True
+
+
+async def setup_push_engine_dry_run(bot: Any) -> None:
+    await bot.add_cog(PushEngineDryRunCog(bot))

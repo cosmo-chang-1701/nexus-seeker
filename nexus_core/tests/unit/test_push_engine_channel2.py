@@ -1,0 +1,281 @@
+"""通道 2（第 0 段左側超跌脈衝試單）評估器單元測試。"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import date, datetime
+from typing import Any
+
+import pytest
+
+from market_analysis.push_engine.channel2_stage0 import (
+    STAGE0_MAX_LOSS_PCT_NAV,
+    Ch2Inputs,
+    evaluate_channel2,
+)
+from market_analysis.push_engine.clock import ET_TZ
+from market_analysis.push_engine.common import DataQuality, MomentumSnapshot
+from market_analysis.push_engine.router import Regime, RegimeDecision
+
+
+def _regime(name: Regime = "B", allow: bool = True) -> RegimeDecision:
+    return RegimeDecision(
+        regime=name,
+        spx_buffer_pct=-1.0,
+        unlock_full_cc=False,
+        allow_channel1=False,
+        allow_channel2=allow,
+        allow_channel3=False,
+        allow_minus3x=False,
+        allow_inverse_etf=False,
+        minus1x_band_pct=None,
+        reasons=(),
+    )
+
+
+def _now(h: int = 15, m: int = 25, s: int = 0) -> datetime:
+    return datetime(2026, 12, 2, h, m, s, tzinfo=ET_TZ)
+
+
+def _inputs(**kw: Any) -> Ch2Inputs:
+    base = Ch2Inputs(
+        symbol="AAA",
+        spot=100.0,
+        nav=100_000.0,
+        prev_close=106.0,
+        today_open=105.0,
+        intraday_low=96.0,
+        atr_1d=4.0,
+        touched_support=True,
+        support_label="季線",
+        upper_target=115.0,
+        lvn_lower_edge=None,
+        session_vwap=99.0,
+        tail_reversal_candle=True,
+        momentum=MomentumSnapshot(w=1.0),
+        weekly_rsi=None,
+        is_fundamental_blowup=False,
+        max_pain=100.0,
+        earnings_date=date(2027, 1, 20),
+        quality=DataQuality(
+            max_pain_degraded=False,
+            using_cached_data=False,
+            gex_age_minutes=5.0,
+            micro_15m_available=True,
+        ),
+        active_stage0=(),
+    )
+    return replace(base, **kw)
+
+
+def test_happy_path_entry() -> None:
+    r = evaluate_channel2(_inputs(), _regime(), _now())
+    assert r.status == "ENTRY", r.reasons
+    assert r.priority == "P1" and r.stage == 0
+    # stop = 96*0.98 = 94.08；risk 5.92；0.2% NAV=200 → 33 股；封頂 15
+    assert r.target_shares == 15
+    assert r.stop_price == pytest.approx(94.08)
+    assert r.max_loss_pct_nav is not None
+    assert r.max_loss_pct_nav <= STAGE0_MAX_LOSS_PCT_NAV
+    assert r.target_capital_pct is not None and r.target_capital_pct <= 6.0
+    assert any("零股" in n for n in r.notes)
+
+
+@pytest.mark.parametrize(
+    ("h", "m", "s", "expected"),
+    [
+        (15, 19, 59, "BLOCKED"),
+        (15, 20, 0, "ENTRY"),
+        (15, 39, 59, "ENTRY"),
+        (15, 40, 0, "BLOCKED"),
+    ],
+)
+def test_window_edges(h: int, m: int, s: int, expected: str) -> None:
+    assert evaluate_channel2(_inputs(), _regime(), _now(h, m, s)).status == expected
+
+
+@pytest.mark.parametrize("name", ["A", "C", "UNKNOWN"])
+def test_other_regimes_blocked(name: Regime) -> None:
+    r = evaluate_channel2(_inputs(), _regime(name, allow=False), _now())
+    assert r.status == "BLOCKED"
+
+
+def test_held_symbol_blocked_no_averaging() -> None:
+    r = evaluate_channel2(_inputs(active_stage0=(("AAA", 1.0),)), _regime(), _now())
+    assert r.status == "BLOCKED"
+
+
+def test_third_ticker_blocked() -> None:
+    held = (("BBB", 1.0), ("CCC", 1.0))
+    assert (
+        evaluate_channel2(_inputs(active_stage0=held), _regime(), _now()).status
+        == "BLOCKED"
+    )
+
+
+def test_total_cap_limits_shares() -> None:
+    # 已用 11.9%，餘 0.1% NAV = 100 美元 → 1 股
+    r = evaluate_channel2(_inputs(active_stage0=(("BBB", 11.9),)), _regime(), _now())
+    assert r.status == "ENTRY"
+    assert r.target_shares == 1
+    assert any("低於目標下限" in n for n in r.notes)
+
+
+def test_total_cap_exhausted_vetoed() -> None:
+    r = evaluate_channel2(_inputs(active_stage0=(("BBB", 12.0),)), _regime(), _now())
+    assert r.status == "VETOED"
+
+
+def test_single_cap() -> None:
+    # NAV 2000：6% = 120 → 1 股；虧損上限 4 美元 < risk 5.92 → 0 股 → VETOED
+    r = evaluate_channel2(_inputs(nav=2000.0), _regime(), _now())
+    assert r.status == "VETOED"
+    r2 = evaluate_channel2(_inputs(nav=10_000.0, spot=100.0), _regime(), _now())
+    # 6% = 600 → 6 股；0.2% = 20 → 3 股
+    assert r2.status == "ENTRY" and r2.target_shares == 3
+
+
+def test_loss_cap_binds() -> None:
+    r = evaluate_channel2(_inputs(nav=50_000.0), _regime(), _now())
+    # 0.2% = 100 / 5.92 = 16 → 受 15 封頂；單筆 6%=3000/100=30
+    assert r.target_shares == 15
+    r = evaluate_channel2(_inputs(nav=20_000.0), _regime(), _now())
+    # 40/5.92 = 6 股
+    assert r.target_shares == 6
+    assert r.max_loss_pct_nav is not None and r.max_loss_pct_nav <= 0.2
+
+
+def test_lvn_lower_edge_lowers_stop() -> None:
+    r = evaluate_channel2(_inputs(lvn_lower_edge=94.0), _regime(), _now())
+    assert r.stop_price == pytest.approx(94.0 * 0.98)
+
+
+def test_lock1_requires_w_or_weekly_rsi() -> None:
+    weak = _inputs(momentum=MomentumSnapshot(w=-1.0))
+    assert evaluate_channel2(weak, _regime(), _now()).status == "VETOED"
+    assert (
+        evaluate_channel2(replace(weak, weekly_rsi=29.0), _regime(), _now()).status
+        == "ENTRY"
+    )
+    assert (
+        evaluate_channel2(replace(weak, weekly_rsi=31.0), _regime(), _now()).status
+        == "VETOED"
+    )
+
+
+def test_lock1_fundamental_blowup() -> None:
+    r = evaluate_channel2(_inputs(is_fundamental_blowup=True), _regime(), _now())
+    assert r.status == "VETOED"
+
+
+def test_lock2_drop_support_and_rr() -> None:
+    assert (
+        evaluate_channel2(
+            _inputs(prev_close=100.0, today_open=100.0), _regime(), _now()
+        ).status
+        == "VETOED"
+    )
+    assert (
+        evaluate_channel2(_inputs(touched_support=False), _regime(), _now()).status
+        == "VETOED"
+    )
+    assert (
+        evaluate_channel2(_inputs(upper_target=102.0), _regime(), _now()).status
+        == "VETOED"
+    )
+    assert (
+        evaluate_channel2(_inputs(upper_target=None), _regime(), _now()).status
+        == "VETOED"
+    )
+
+
+def test_lock3_candle_and_vwap() -> None:
+    assert (
+        evaluate_channel2(_inputs(tail_reversal_candle=False), _regime(), _now()).status
+        == "VETOED"
+    )
+    assert (
+        evaluate_channel2(_inputs(session_vwap=101.0), _regime(), _now()).status
+        == "VETOED"
+    )
+    assert (
+        evaluate_channel2(_inputs(session_vwap=None), _regime(), _now()).status
+        == "VETOED"
+    )
+
+
+def test_common_veto_earnings_and_notes() -> None:
+    r = evaluate_channel2(_inputs(earnings_date=date(2026, 12, 3)), _regime(), _now())
+    assert r.status == "VETOED"
+    r = evaluate_channel2(_inputs(earnings_date=None), _regime(), _now())
+    assert r.status == "ENTRY"
+    assert any("財報日未知" in n for n in r.notes)
+
+
+def test_max_pain_premium_veto() -> None:
+    assert (
+        evaluate_channel2(_inputs(max_pain=80.0), _regime(), _now()).status == "VETOED"
+    )
+
+
+def test_single_cap_decides_shares() -> None:
+    r = evaluate_channel2(_inputs(nav=20_000.0, intraday_low=99.0), _regime(), _now())
+    assert r.status == "ENTRY", r.reasons
+    assert r.target_shares == 12
+    assert r.target_capital_pct is not None and r.target_capital_pct <= 6.0
+
+
+def test_total_cap_decides_shares() -> None:
+    # 已用 9.0%，餘 3.0% NAV = 3000 → 30 股？受 15 封頂；改用較小餘額
+    r = evaluate_channel2(_inputs(active_stage0=(("BBB", 11.0),)), _regime(), _now())
+    assert r.status == "ENTRY"
+    assert r.target_shares == 10  # 餘 1% = 1000 / 100
+    assert r.target_capital_pct is not None
+    assert 11.0 + r.target_capital_pct <= 12.0 + 1e-9
+
+
+@pytest.mark.parametrize("bad", [float("nan"), -5.0, float("inf")])
+def test_invalid_active_pct_vetoed(bad: float) -> None:
+    r = evaluate_channel2(_inputs(active_stage0=(("BBB", bad),)), _regime(), _now())
+    assert r.status == "VETOED"
+
+
+def test_exact_thresholds_pass() -> None:
+    # drop = 102 - 96 = 6 = 1.5 × 4
+    assert (
+        evaluate_channel2(
+            _inputs(prev_close=102.0, today_open=101.0), _regime(), _now()
+        ).status
+        == "ENTRY"
+    )
+    weak = _inputs(momentum=MomentumSnapshot(w=-1.0), weekly_rsi=30.0)
+    assert evaluate_channel2(weak, _regime(), _now()).status == "ENTRY"
+    assert (
+        evaluate_channel2(_inputs(session_vwap=100.0), _regime(), _now()).status
+        == "ENTRY"
+    )
+    # risk 5.92 × 1.5 = 8.88 → upper_target 108.88
+    assert (
+        evaluate_channel2(_inputs(upper_target=108.88), _regime(), _now()).status
+        == "ENTRY"
+    )
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"weekly_rsi": float("nan"), "momentum": MomentumSnapshot(w=-1.0)},
+        {"momentum": MomentumSnapshot(w=float("nan"))},
+        {"session_vwap": float("nan")},
+        {"upper_target": float("nan")},
+        {"spot": float("nan")},
+    ],
+)
+def test_nan_fail_closed(kw: dict[str, Any]) -> None:
+    assert evaluate_channel2(_inputs(**kw), _regime(), _now()).status == "VETOED"
+
+
+def test_veto_has_no_position_notes() -> None:
+    r = evaluate_channel2(_inputs(is_fundamental_blowup=True), _regime(), _now())
+    assert r.status == "VETOED"
+    assert not any("零股" in n or "目標下限" in n for n in r.notes)
