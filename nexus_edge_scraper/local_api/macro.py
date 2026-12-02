@@ -1,7 +1,8 @@
 """local_api：總經 GEX/流動性/FedWatch Playwright 抓取，以及個股 GEX 端點。"""
 
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Optional
+import asyncio
 import logging
 import math
 
@@ -27,34 +28,58 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-async def _fetch_fred_series(series_id: str, context: Any) -> list[tuple[str, float]]:
-    """下載 FRED CSV，回傳 (日期, 值) 清單，新到舊排序；缺值列 ("." 等) 略過。"""
-    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
+_FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+
+
+async def _fetch_fred_series(
+    series_id: str,
+    client: httpx.AsyncClient | None = None,
+    *,
+    lookback_days: int = 365,
+) -> list[tuple[str, float]]:
+    """透過 httpx 下載 FRED CSV，回傳 (日期, 值) 清單，新到舊排序；缺值列 ("." 等) 略過。"""
+    start_date = date.today() - timedelta(days=lookback_days)
+    params = {"id": series_id, "cosd": start_date.isoformat()}
     data: list[tuple[str, float]] = []
+
+    async def _download(active_client: httpx.AsyncClient) -> list[tuple[str, float]]:
+        resp = await active_client.get(_FRED_CSV_URL, params=params)
+        if resp.status_code != 200:
+            logger.warning(f"FRED 序列 {series_id} 下載失敗：HTTP {resp.status_code}")
+            return []
+
+        parsed: list[tuple[str, float]] = []
+        for line in reversed(resp.text.splitlines()):
+            parts = line.strip().split(",")
+            if len(parts) < 2:
+                continue
+            obs_date = parts[0].strip()
+            raw_val = parts[1].strip()
+            if (
+                not obs_date
+                or obs_date.lower() in ("date", "observation_date")
+                or not raw_val
+                or raw_val == "."
+            ):
+                continue
+            try:
+                val = float(raw_val)
+            except ValueError:
+                continue
+            if not math.isfinite(val):
+                continue
+            parsed.append((obs_date, val))
+        return parsed
+
     try:
-        page = await context.new_page()
-        try:
-            async with page.expect_download(timeout=15000) as download_info:
-                try:
-                    await page.goto(url)
-                except Exception as e:
-                    if "Download is starting" not in str(e):
-                        raise e
-            download = await download_info.value
-            path = await download.path()
-            with open(path, "r") as f:
-                lines = f.readlines()
-                for line in reversed(lines):
-                    parts = line.strip().split(",")
-                    if len(parts) >= 2:
-                        try:
-                            data.append((parts[0].strip(), float(parts[1].strip())))
-                        except ValueError:
-                            continue
-        finally:
-            await page.close()
-    except Exception:
-        pass
+        if client is not None:
+            data = await _download(client)
+        else:
+            async with httpx.AsyncClient(timeout=15.0) as owned_client:
+                data = await _download(owned_client)
+    except Exception as e:
+        logger.warning(f"FRED 序列 {series_id} 抓取失敗：{e}")
+        return []
     return data
 
 
@@ -405,11 +430,6 @@ async def scrape_gex() -> dict[str, Any]:
 
 @router.get("/api/v1/scrape/macro/core_metrics")
 async def scrape_core_macro_metrics() -> dict[str, Any]:
-    import httpx
-    import asyncio
-    from playwright.async_api import async_playwright
-    from playwright_stealth import Stealth
-
     # 抓不到的欄位一律回 None (未知)，不以 sahm 0.35、fear_greed 48 之類的常數
     # 冒充真實值——core 端會把它們寫進 KV 並據以放行 Covered Call、判定市況。
     # 整批失敗時附 is_fallback=True，供 core 端整批視為未知。
@@ -424,8 +444,8 @@ async def scrape_core_macro_metrics() -> dict[str, Any]:
         "is_fallback": True,
     }
 
-    async def fetch_fred_csv(series_id: str, context: Any) -> float | None:
-        data = await _fetch_fred_series(series_id, context)
+    async def fetch_fred_csv(series_id: str, client: httpx.AsyncClient) -> float | None:
+        data = await _fetch_fred_series(series_id, client)
         return data[0][1] if data else None
 
     async def fetch_cnn_fgi() -> float | None:
@@ -442,31 +462,19 @@ async def scrape_core_macro_metrics() -> dict[str, Any]:
                 if res.status_code == 200:
                     data = res.json()
                     return float(data["fear_and_greed"]["score"])
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"CNN Fear & Greed 抓取失敗：{e}")
         return None
 
     try:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(
-                headless=True, args=["--no-sandbox", "--disable-setuid-sandbox"]
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            rrp_data, walcl, unrate, sahm_data, fgi = await asyncio.gather(
+                _fetch_fred_series("RRPONTSYD", client),
+                fetch_fred_csv("WALCL", client),
+                fetch_fred_csv("UNRATE", client),
+                _fetch_fred_series("SAHMREALTIME", client),
+                fetch_cnn_fgi(),
             )
-            try:
-                context = await browser.new_context(
-                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
-                    accept_downloads=True,
-                )
-                await Stealth().apply_stealth_async(context)
-
-                rrp_data, walcl, unrate, sahm_data, fgi = await asyncio.gather(
-                    _fetch_fred_series("RRPONTSYD", context),
-                    fetch_fred_csv("WALCL", context),
-                    fetch_fred_csv("UNRATE", context),
-                    _fetch_fred_series("SAHMREALTIME", context),
-                    fetch_cnn_fgi(),
-                )
-            finally:
-                await browser.close()
 
         # 薩姆規則為月頻序列：同時回傳最新觀測值與其所屬月份 (YYYY-MM)
         sahm = sahm_data[0][1] if sahm_data else None
@@ -504,10 +512,6 @@ async def scrape_core_macro_metrics() -> dict[str, Any]:
 
 @router.get("/api/v1/scrape/macro/liquidity")
 async def scrape_liquidity() -> dict[str, Any]:
-    import asyncio
-    from playwright.async_api import async_playwright
-    from playwright_stealth import Stealth
-
     # 同 core_metrics：抓不到就是未知 (None + is_fallback)，不以 TED 0.15 冒充
     # ——core 端的流動性危機三值邏輯會把它當成「已知未達警戒」。
     #
@@ -524,27 +528,19 @@ async def scrape_liquidity() -> dict[str, Any]:
     }
 
     try:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(
-                headless=True, args=["--no-sandbox", "--disable-setuid-sandbox"]
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            cp_series, tbill_series, hy_series = await asyncio.gather(
+                _fetch_fred_series("DCPF3M", client),
+                _fetch_fred_series("DTB3", client),
+                _fetch_fred_series("BAMLH0A0HYM2", client),
             )
-            try:
-                context = await browser.new_context(
-                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
-                    accept_downloads=True,
-                )
-                await Stealth().apply_stealth_async(context)
-
-                cp_series, tbill_series, hy_series = await asyncio.gather(
-                    _fetch_fred_series("DCPF3M", context),
-                    _fetch_fred_series("DTB3", context),
-                    _fetch_fred_series("BAMLH0A0HYM2", context),
-                )
-            finally:
-                await browser.close()
 
         common = _latest_common_observation(cp_series, tbill_series)
         if common is None:
+            logger.warning(
+                f"流動性指標缺少共同最新日期，改用 fallback"
+                f"（DCPF3M 筆數={len(cp_series)}，DTB3 筆數={len(tbill_series)}）"
+            )
             return {"status": "success", "data": fallback}
 
         obs_date, cp_fin_3m, dtb3 = common
