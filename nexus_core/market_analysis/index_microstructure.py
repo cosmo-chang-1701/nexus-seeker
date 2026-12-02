@@ -649,12 +649,76 @@ def _is_edge_fallback_payload(data: Dict[str, Any], legacy: Dict[str, float]) ->
     return all(data.get(k) == v for k, v in legacy.items())
 
 
-async def fetch_liquidity_metrics() -> dict:
+async def _fetch_liquidity_from_fred() -> Optional[dict[str, Any]]:
+    """直接向 FRED（經 rate_gate）抓取 DCPF3M 與 DTB3 計算 TED Spread。
+
+    BAMLH0A0HYM2（高收益債 OAS）採盡力抓取，失敗時不阻斷 TED Spread 計算。
+    """
+    import asyncio
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from services.macro_signal_service import fetch_fred_series
+
+    today = datetime.now(ZoneInfo("America/New_York")).date()
+    cp_res, dtb3_res, hy_res = await asyncio.gather(
+        fetch_fred_series("DCPF3M", today),
+        fetch_fred_series("DTB3", today),
+        fetch_fred_series("BAMLH0A0HYM2", today),
+        return_exceptions=True,
+    )
+    for res in (cp_res, dtb3_res, hy_res):
+        if isinstance(res, asyncio.CancelledError):
+            raise res
+
+    if isinstance(cp_res, BaseException):
+        logger.warning(f"直接從 FRED 獲取 DCPF3M 失敗: {cp_res}")
+        return None
+    if isinstance(dtb3_res, BaseException):
+        logger.warning(f"直接從 FRED 獲取 DTB3 失敗: {dtb3_res}")
+        return None
+
+    cp_by_date = {
+        obs.obs_date: float(obs.value) for obs in cp_res if math.isfinite(obs.value)
+    }
+    dtb3_by_date = {
+        obs.obs_date: float(obs.value) for obs in dtb3_res if math.isfinite(obs.value)
+    }
+    common_dates = set(cp_by_date) & set(dtb3_by_date)
+    if not common_dates:
+        logger.warning("FRED DCPF3M 與 DTB3 無共同有效觀測日期")
+        return None
+
+    latest_date = max(common_dates)
+    cp_val = cp_by_date[latest_date]
+    dtb3_val = dtb3_by_date[latest_date]
+    ted_spread = round(cp_val - dtb3_val, 4)
+
+    hy_val: Optional[float] = None
+    if isinstance(hy_res, BaseException):
+        logger.warning(
+            f"直接從 FRED 獲取 BAMLH0A0HYM2 失敗（略過高收益債利差）: {hy_res}"
+        )
+    else:
+        finite_hy = [obs for obs in hy_res if math.isfinite(obs.value)]
+        if finite_hy:
+            hy_val = float(max(finite_hy, key=lambda o: o.obs_date).value)
+
+    return {
+        "ted_spread": ted_spread,
+        "cp_fin_3m": cp_val,
+        "dtb3": dtb3_val,
+        "ted_as_of": latest_date.isoformat(),
+        "high_yield_spread": hy_val,
+        "is_fallback": False,
+    }
+
+
+async def fetch_liquidity_metrics() -> dict[str, Any]:
     """呼叫邊緣爬蟲獲取 TED Spread, 3M 金融商業本票 (DCPF3M), DTB3 與 High Yield Spread 等跨資產流動性指標。
 
     TED Spread 由 edge 端計算：DCPF3M − DTB3，取兩序列共同的最新日期。
-
-    無法取得即時數據時回傳靜態常數備援值，並附帶 `_is_fallback: True` 標記
+    當未設定 TUNNEL_URL 或 edge 失敗／回傳備援值時，改由 rate-gated 直接向 FRED 抓取
+    DCPF3M 與 DTB3 計算；兩者皆失敗才回傳靜態常數備援值並附帶 `_is_fallback: True` 標記
     （語意同 fetch_gex_metrics() 的 `_is_stale_cache`），讓需要如實呈現資料
     來源的呼叫端（如 /force_macro_update）不必以常數值比對猜測是否為備援值。
     僅讀取 `ted_spread` 等數值欄位的呼叫端不受影響。"""
@@ -666,31 +730,47 @@ async def fetch_liquidity_metrics() -> dict:
     }
     from database.cache import save_kv_cache
 
-    if not getattr(config, "TUNNEL_URL", ""):
-        await save_kv_cache("macro_liquidity_is_fallback", 1)
-        return {**fallback, "_is_fallback": True}
-    try:
-        async with httpx.AsyncClient(
-            timeout=_LIQUIDITY_SCRAPE_TIMEOUT_SECONDS, **edge_client_kwargs()
-        ) as client:
-            res = await client.get(f"{config.TUNNEL_URL}/api/v1/scrape/macro/liquidity")
-            if res.status_code == 200:
-                data = res.json()
-                liq_data = data.get("data") if data.get("status") == "success" else None
-                if (
-                    isinstance(liq_data, dict)
-                    and not _is_edge_fallback_payload(
-                        liq_data, _LEGACY_EDGE_LIQUIDITY_FALLBACK
+    tunnel_url = getattr(config, "TUNNEL_URL", "")
+    if tunnel_url:
+        try:
+            async with httpx.AsyncClient(
+                timeout=_LIQUIDITY_SCRAPE_TIMEOUT_SECONDS, **edge_client_kwargs()
+            ) as client:
+                res = await client.get(f"{tunnel_url}/api/v1/scrape/macro/liquidity")
+                if res.status_code == 200:
+                    data = res.json()
+                    liq_data = (
+                        data.get("data") if data.get("status") == "success" else None
                     )
-                    and liq_data.get("ted_spread") is not None
-                ):
-                    await save_kv_cache("macro_ted_spread", liq_data["ted_spread"])
-                    await save_kv_cache("macro_liquidity_is_fallback", 0)
-                    return liq_data
-                logger.warning("Tunnel Scraper 回傳流動性備援值，視為未知")
+                    if (
+                        isinstance(liq_data, dict)
+                        and not _is_edge_fallback_payload(
+                            liq_data, _LEGACY_EDGE_LIQUIDITY_FALLBACK
+                        )
+                        and liq_data.get("ted_spread") is not None
+                    ):
+                        await save_kv_cache("macro_ted_spread", liq_data["ted_spread"])
+                        await save_kv_cache("macro_liquidity_is_fallback", 0)
+                        return liq_data
+                    logger.warning(
+                        "Tunnel Scraper 回傳流動性備援值，改試直接從 FRED 獲取"
+                    )
+        except Exception as e:
+            err_detail = str(e) or type(e).__name__
+            logger.warning(f"無法從 Tunnel Scraper 獲取流動性數據: {err_detail}")
+
+    try:
+        fred_data = await _fetch_liquidity_from_fred()
     except Exception as e:
         err_detail = str(e) or type(e).__name__
-        logger.warning(f"無法從 Tunnel Scraper 獲取流動性數據: {err_detail}")
+        logger.warning(f"直接從 FRED 獲取流動性數據失敗: {err_detail}")
+        fred_data = None
+
+    if fred_data is not None:
+        await save_kv_cache("macro_ted_spread", fred_data["ted_spread"])
+        await save_kv_cache("macro_liquidity_is_fallback", 0)
+        return fred_data
+
     await save_kv_cache("macro_liquidity_is_fallback", 1)
     return {**fallback, "_is_fallback": True}
 

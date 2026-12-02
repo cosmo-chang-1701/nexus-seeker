@@ -481,6 +481,10 @@ async def test_fetch_liquidity_metrics_marks_fallback() -> None:
     with (
         patch.object(config, "TUNNEL_URL", ""),
         patch("database.cache.save_kv_cache", new_callable=AsyncMock),
+        patch(
+            "services.macro_signal_service.fetch_fred_series",
+            new=AsyncMock(side_effect=RuntimeError("fred down")),
+        ),
     ):
         result = await fetch_liquidity_metrics()
     assert result["_is_fallback"] is True
@@ -494,6 +498,179 @@ async def test_fetch_liquidity_metrics_marks_fallback() -> None:
             new_callable=AsyncMock,
             side_effect=RuntimeError("down"),
         ),
+        patch(
+            "services.macro_signal_service.fetch_fred_series",
+            new=AsyncMock(side_effect=RuntimeError("fred down")),
+        ),
     ):
         result = await fetch_liquidity_metrics()
     assert result["_is_fallback"] is True
+
+
+@pytest.mark.asyncio
+async def test_fetch_liquidity_metrics_fred_fallback_when_tunnel_unset() -> None:
+    from datetime import date
+    import config
+    from market_analysis.index_microstructure import fetch_liquidity_metrics
+    from market_analysis.macro_signals import Observation
+
+    async def fake_fred(series_id: str, today: date) -> list[Observation]:
+        mapping = {
+            "DCPF3M": [Observation(date(2026, 12, 1), 4.45, date(2026, 12, 2))],
+            "DTB3": [Observation(date(2026, 12, 1), 4.25, date(2026, 12, 2))],
+            "BAMLH0A0HYM2": [Observation(date(2026, 12, 1), 2.85, date(2026, 12, 2))],
+        }
+        return mapping[series_id]
+
+    save = AsyncMock()
+    with (
+        patch.object(config, "TUNNEL_URL", ""),
+        patch("database.cache.save_kv_cache", save),
+        patch("services.macro_signal_service.fetch_fred_series", side_effect=fake_fred),
+    ):
+        result = await fetch_liquidity_metrics()
+
+    assert not result.get("_is_fallback")
+    assert result["is_fallback"] is False
+    assert result["ted_spread"] == 0.2
+    assert result["cp_fin_3m"] == 4.45
+    assert result["dtb3"] == 4.25
+    assert result["ted_as_of"] == "2026-12-01"
+    assert result["high_yield_spread"] == 2.85
+    save.assert_any_await("macro_ted_spread", 0.2)
+    save.assert_any_await("macro_liquidity_is_fallback", 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edge_mode", ["error", "fallback"])
+async def test_fetch_liquidity_metrics_fred_fallback_when_edge_fails_or_fallback(
+    edge_mode: str,
+) -> None:
+    from datetime import date
+    import config
+    from market_analysis.index_microstructure import fetch_liquidity_metrics
+    from market_analysis.macro_signals import Observation
+
+    async def fake_fred(series_id: str, today: date) -> list[Observation]:
+        mapping = {
+            "DCPF3M": [Observation(date(2026, 12, 1), 4.6, date(2026, 12, 2))],
+            "DTB3": [Observation(date(2026, 12, 1), 4.35, date(2026, 12, 2))],
+            "BAMLH0A0HYM2": [Observation(date(2026, 12, 1), 3.05, date(2026, 12, 2))],
+        }
+        return mapping[series_id]
+
+    if edge_mode == "error":
+        get_mock = AsyncMock(side_effect=RuntimeError("edge down"))
+    else:
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "status": "success",
+            "data": {"ted_spread": 0.15, "is_fallback": True},
+        }
+        get_mock = AsyncMock(return_value=resp)
+
+    save = AsyncMock()
+    with (
+        patch.object(config, "TUNNEL_URL", "http://mock-tunnel"),
+        patch("database.cache.save_kv_cache", save),
+        patch("httpx.AsyncClient.get", new=get_mock),
+        patch("services.macro_signal_service.fetch_fred_series", side_effect=fake_fred),
+    ):
+        result = await fetch_liquidity_metrics()
+
+    assert not result.get("_is_fallback")
+    assert result["is_fallback"] is False
+    assert result["ted_spread"] == 0.25
+    assert result["ted_as_of"] == "2026-12-01"
+    save.assert_any_await("macro_ted_spread", 0.25)
+    save.assert_any_await("macro_liquidity_is_fallback", 0)
+
+
+@pytest.mark.asyncio
+async def test_fetch_liquidity_metrics_fred_fallback_aligns_common_date_and_ignores_hy_failure() -> (
+    None
+):
+    from datetime import date
+    import config
+    from market_analysis.index_microstructure import fetch_liquidity_metrics
+    from market_analysis.macro_signals import Observation
+
+    async def fake_fred(series_id: str, today: date) -> list[Observation]:
+        if series_id == "DCPF3M":
+            return [
+                Observation(date(2026, 11, 29), 4.40, date(2026, 12, 1)),
+                Observation(date(2026, 11, 30), 4.52, date(2026, 12, 1)),
+                Observation(date(2026, 12, 1), 4.60, date(2026, 12, 2)),
+            ]
+        if series_id == "DTB3":
+            return [
+                Observation(date(2026, 11, 29), 4.20, date(2026, 12, 1)),
+                Observation(date(2026, 11, 30), 4.30, date(2026, 12, 1)),
+                Observation(date(2026, 12, 1), float("nan"), date(2026, 12, 2)),
+            ]
+        raise RuntimeError("HY OAS down")
+
+    save = AsyncMock()
+    with (
+        patch.object(config, "TUNNEL_URL", ""),
+        patch("database.cache.save_kv_cache", save),
+        patch("services.macro_signal_service.fetch_fred_series", side_effect=fake_fred),
+    ):
+        result = await fetch_liquidity_metrics()
+
+    assert not result.get("_is_fallback")
+    assert result["ted_as_of"] == "2026-11-30"
+    assert result["cp_fin_3m"] == 4.52
+    assert result["dtb3"] == 4.30
+    assert result["ted_spread"] == 0.22
+    assert result["high_yield_spread"] is None
+    save.assert_any_await("macro_ted_spread", 0.22)
+    save.assert_any_await("macro_liquidity_is_fallback", 0)
+
+
+@pytest.mark.asyncio
+async def test_prefetch_monthly_macro_cache_succeeds_on_empty_future_month(
+    db_conn: Any,
+) -> None:
+    from datetime import datetime
+    import config
+    from database.calendar_cache import get_macro_month_status
+    from services.calendar_service import CalendarService
+
+    fixed_now = datetime(2026, 12, 2, 12, 0, 0)
+
+    async def fake_get(self_client: Any, url: str, **kwargs: Any) -> MagicMock:
+        resp = MagicMock()
+        resp.status_code = 200
+        if "year=2026&month=12" in url:
+            resp.json.return_value = [
+                {"event_name": "CPI", "date": "2026-12-10", "time": "08:30"}
+            ]
+        else:
+            resp.json.return_value = []
+        return resp
+
+    svc = CalendarService()
+    with (
+        patch.object(config, "TUNNEL_URL", "http://mock-tunnel"),
+        patch("services.calendar_service.datetime") as mock_datetime,
+        patch("httpx.AsyncClient.get", new=fake_get),
+    ):
+        mock_datetime.now.side_effect = (
+            lambda tz=None: fixed_now if tz is None else fixed_now.replace(tzinfo=tz)
+        )
+        mock_datetime.fromisoformat = datetime.fromisoformat
+        mock_datetime.strptime = datetime.strptime
+        mock_datetime.combine = datetime.combine
+        mock_datetime.min = datetime.min
+
+        ok = await svc.prefetch_monthly_macro_cache(
+            reference=fixed_now, months_ahead=1, force_fetch=True
+        )
+
+    assert ok is True
+    dec_status = get_macro_month_status("2026-12")
+    jan_status = get_macro_month_status("2027-01")
+    assert dec_status is not None and dec_status["event_count"] == 1
+    assert jan_status is not None and jan_status["event_count"] == 0
