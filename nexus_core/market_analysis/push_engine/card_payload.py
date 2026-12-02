@@ -1,0 +1,436 @@
+"""推播引擎第四層卡片內容（純資料）：P0／P1／P2／排程卡的文字組裝。
+
+純函式模組：不依賴 discord 套件、不做 I/O、不呼叫 `now()`；時間由呼叫端傳入，
+頁尾一律為「YYYY-MM-DD HH:MM UTC+8」。缺值或非有限數值不渲染成 nan，
+關鍵欄位（進場價、停損價、股數）缺失時直接拒絕出卡（fail-closed）。
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Literal, Optional
+
+from market_analysis.push_engine.channel2_stage0 import STAGE0_MAX_TICKERS
+from market_analysis.push_engine.channel3_rs_leader import RS_MAX_ACTIVE
+from market_analysis.push_engine.clock import format_utc8
+from market_analysis.push_engine.silence_gate import (
+    DAILY_CIRCUIT_BREAKER_MAX_TRADES,
+)
+from market_analysis.push_engine.common import (
+    MAX_PAIN_MAX_PREMIUM_PCT,
+    MAX_PAIN_PREMIUM_EPS,
+    EntryEvaluation,
+    ExitDecision,
+    max_loss_pct_of_nav,
+)
+
+# 成交後掛硬停損的時限（秒）
+STOP_PLACEMENT_SECONDS: int = 30
+# P1 固定項目數
+P1_ITEM_COUNT: int = 6
+
+CC_CANCEL_STOP_LINE: str = "先撤該批百股 STOP MARKET"
+ADD_ON_STOP_NOTE: str = "先撤舊單再合併掛單一張最新總股數 STOP MARKET"
+MISSING_TEXT: str = "缺值"
+
+_CHANNEL_LABEL: dict[str, str] = {
+    "CH1": "通道 1",
+    "STAGE0": "通道 2",
+    "RS_LEADER": "通道 3",
+}
+_BAD_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[+-]?(nan|inf|infinity)(?![A-Za-z0-9_])", re.I
+)
+
+
+class CardRefused(ValueError):
+    """資料不合規而拒絕出卡（fail-closed）；程式錯誤（如 naive datetime）仍為一般 ValueError。"""
+
+
+CardKind = Literal["P0", "P1_ENTRY", "P1_CC", "P2", "SCHEDULE"]
+
+
+def _finite(value: Optional[float]) -> bool:
+    return value is not None and math.isfinite(value)
+
+
+def _clean(text: str) -> str:
+    """把自由文字中的 nan／inf 字樣換成明確的缺值文字。"""
+    return _BAD_TOKEN_RE.sub(MISSING_TEXT, text)
+
+
+def _money(value: Optional[float]) -> str:
+    """價格格式 `$201.50`；缺值或非有限值為「缺值」。"""
+    if value is None or not math.isfinite(value):
+        return MISSING_TEXT
+    return f"${value:,.2f}"
+
+
+def _wall(value: Optional[float]) -> str:
+    """牆位格式：整數價位不帶小數（`$200`），否則兩位小數。"""
+    if value is None or not math.isfinite(value):
+        return MISSING_TEXT
+    if float(value).is_integer():
+        return f"${value:,.0f}"
+    return f"${value:,.2f}"
+
+
+@dataclass(frozen=True)
+class FundingInstruction:
+    """資金調度：賣出 BOXX 以限價買入標的。"""
+
+    boxx_shares_to_sell: int
+    boxx_price: float
+    buy_shares: int
+    limit_price: float
+
+
+@dataclass(frozen=True)
+class ComplianceSnapshot:
+    """合規檢核所需的帳戶現況。"""
+
+    is_odd_lot: bool
+    active_trades_today: int
+    has_long_stopout_today: bool
+    stage0_count: int
+    rs_leader_count: int
+
+
+@dataclass(frozen=True)
+class P0CardPayload:
+    """P0 緊急風控卡（紅色）；red_line 若有，為描述第一行。"""
+
+    title: str
+    red_line: Optional[str]
+    lines: tuple[str, ...]
+    footer: str
+    kind: CardKind = "P0"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tier": "P0",
+            "title": self.title,
+            "red_line": self.red_line,
+            "lines": list(self.lines),
+            "footer": self.footer,
+        }
+
+
+@dataclass(frozen=True)
+class P1CardPayload:
+    """P1 准入買點／CC 賣出卡；items 固定 6 項。"""
+
+    title: str
+    items: tuple[str, ...]
+    red_line: Optional[str]
+    footer: str
+    kind: CardKind = "P1_ENTRY"
+
+    def __post_init__(self) -> None:
+        if len(self.items) != P1_ITEM_COUNT:
+            raise ValueError(
+                f"P1 卡必須恰有 {P1_ITEM_COUNT} 項，實際 {len(self.items)}"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tier": "P1",
+            "kind": self.kind,
+            "title": self.title,
+            "items": list(self.items),
+            "red_line": self.red_line,
+            "footer": self.footer,
+        }
+
+
+@dataclass(frozen=True)
+class P2CardPayload:
+    """P2 逼近觀察卡（黃色，不下單）。"""
+
+    title: str
+    lines: tuple[str, ...]
+    footer: str
+    kind: CardKind = "P2"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tier": "P2",
+            "title": self.title,
+            "lines": list(self.lines),
+            "footer": self.footer,
+        }
+
+
+@dataclass(frozen=True)
+class ScheduleCardPayload:
+    """排程類卡片（如 BOXX 歸集）。"""
+
+    title: str
+    lines: tuple[str, ...]
+    footer: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tier": "SCHEDULE",
+            "title": self.title,
+            "lines": list(self.lines),
+            "footer": self.footer,
+        }
+
+
+def boxx_shares_to_fund(amount: float, boxx_price: float) -> int:
+    """籌措 amount 美元所需賣出的 BOXX 股數（無條件進位）。
+
+    amount ≤ 0 代表不需籌資，回 0；金額或 BOXX 價格非有限、或價格 ≤ 0 時
+    拋出 CardRefused（不可把缺值當成「不需賣出」）。
+    """
+    if not (math.isfinite(amount) and math.isfinite(boxx_price)):
+        raise CardRefused("籌資金額或 BOXX 價格無效，拒絕出卡")
+    if boxx_price <= 0:
+        raise CardRefused("BOXX 價格必須為正，拒絕出卡")
+    if amount <= 0:
+        return 0
+    return int(math.ceil(amount / boxx_price))
+
+
+def _compliance_line(
+    compliance: ComplianceSnapshot,
+    *,
+    channel: Optional[str],
+    premium_pct: Optional[float],
+) -> str:
+    parts: list[str] = []
+    if compliance.is_odd_lot:
+        parts.append("零股禁開 CC / 禁開 -3x")
+    else:
+        parts.append("整股：可評估 CC")
+    parts.append(
+        f"熔斷 {compliance.active_trades_today}/{DAILY_CIRCUIT_BREAKER_MAX_TRADES}"
+    )
+    parts.append(f"同日停損鎖：{compliance.has_long_stopout_today}")
+    parts.append(f"第 0 段持有 {compliance.stage0_count}/{STAGE0_MAX_TICKERS}")
+    parts.append(f"通道 3 持有 {compliance.rs_leader_count}/{RS_MAX_ACTIVE}")
+    if channel is not None and channel in MAX_PAIN_MAX_PREMIUM_PCT:
+        limit = MAX_PAIN_MAX_PREMIUM_PCT[channel]
+        if premium_pct is None or not math.isfinite(premium_pct):
+            parts.append(f"Max Pain 乖離 {MISSING_TEXT}（≤{limit:.0f}% 無法判定）")
+        else:
+            verdict = "PASS" if premium_pct <= limit + MAX_PAIN_PREMIUM_EPS else "FAIL"
+            parts.append(f"Max Pain 乖離 {premium_pct:+.1f}% (≤{limit:.0f}% {verdict})")
+    return " ｜ ".join(parts)
+
+
+def _funding_line(funding: FundingInstruction, symbol: str) -> str:
+    if funding.buy_shares <= 0 or funding.boxx_shares_to_sell < 0:
+        raise CardRefused("資金調度股數無效，拒絕出卡")
+    for v in (funding.boxx_price, funding.limit_price):
+        if not math.isfinite(v) or v <= 0:
+            raise CardRefused("資金調度價格無效，拒絕出卡")
+    buy = f"限價買入 {symbol} {funding.buy_shares} 股 @ {_money(funding.limit_price)}"
+    if funding.boxx_shares_to_sell == 0:
+        return f"無需賣出 BOXX → {buy}"
+    return f"賣出 BOXX {funding.boxx_shares_to_sell} 股 → {buy}"
+
+
+def build_p1_card(
+    evaluation: EntryEvaluation,
+    *,
+    generated_at: datetime,
+    funding: FundingInstruction,
+    compliance: ComplianceSnapshot,
+    nav: float,
+    is_add_on: bool,
+) -> P1CardPayload:
+    """組裝 P1 准入買點卡（固定 6 項）。
+
+    Raises:
+        CardRefused: 非 ENTRY、priority 非 P1、進場價／停損價缺失或不合理、
+            目標股數非正、資金調度無效，或 funding.buy_shares 與
+            evaluation.target_shares 不一致。
+    """
+    if evaluation.status != "ENTRY":
+        raise CardRefused(f"僅 ENTRY 評估可出 P1 卡，實際為 {evaluation.status}")
+    entry = evaluation.entry_price
+    stop = evaluation.stop_price
+    if (
+        entry is None
+        or stop is None
+        or not (math.isfinite(entry) and math.isfinite(stop))
+    ):
+        raise CardRefused("進場價或停損價缺失，拒絕出卡")
+    if entry <= 0 or stop <= 0 or stop >= entry:
+        raise CardRefused("停損價必須為正且低於進場價，拒絕出卡")
+    if evaluation.target_shares <= 0:
+        raise CardRefused("目標股數必須為正，拒絕出卡")
+
+    symbol = evaluation.symbol
+    channel_label = _CHANNEL_LABEL.get(evaluation.channel, evaluation.channel)
+    stage_text = (
+        f"第 {evaluation.stage} 段" if evaluation.stage is not None else "階段未定"
+    )
+    if evaluation.priority != "P1":
+        raise CardRefused(f"P1 卡要求 priority 為 P1，實際為 {evaluation.priority}")
+    if funding.buy_shares != evaluation.target_shares:
+        raise CardRefused(
+            f"資金調度買入股數 {funding.buy_shares} 與目標股數 "
+            f"{evaluation.target_shares} 不一致，拒絕出卡"
+        )
+    priority = evaluation.priority
+    item1 = (
+        f"{symbol}｜{channel_label}｜{stage_text}｜{priority}｜"
+        f"買入 {evaluation.target_shares} 股"
+    )
+
+    item2 = _funding_line(funding, symbol)
+
+    dist_pct = (entry - stop) / entry * 100.0
+    basis = f"／{_clean(evaluation.risk_basis)}" if evaluation.risk_basis else ""
+    item3 = (
+        f"成交後 {STOP_PLACEMENT_SECONDS} 秒內掛 STOP MARKET @ {_money(stop)}"
+        f"（距離 −{dist_pct:.2f}%{basis}）"
+    )
+
+    loss_usd = (entry - stop) * evaluation.target_shares
+    if evaluation.max_loss_pct_nav is not None and math.isfinite(
+        evaluation.max_loss_pct_nav
+    ):
+        loss_pct: Optional[float] = evaluation.max_loss_pct_nav
+    elif math.isfinite(nav) and nav > 0:
+        loss_pct = max_loss_pct_of_nav(evaluation.target_shares, entry, stop, nav)
+    else:
+        loss_pct = None
+    pct_text = MISSING_TEXT if loss_pct is None else f"{loss_pct:.2f}%"
+    rr = evaluation.rr
+    rr_text = (
+        f"R/R = {rr:.2f} : 1"
+        if rr is not None and math.isfinite(rr)
+        else f"R/R {MISSING_TEXT}"
+    )
+    item4 = f"{rr_text} ｜ 單筆最大止損 {_money(loss_usd)} ({pct_text})"
+
+    item5 = _compliance_line(
+        compliance,
+        channel=evaluation.channel,
+        premium_pct=evaluation.max_pain_premium_pct,
+    )
+
+    micro = [f"現價 {_money(entry)}"]
+    micro.append(f"原突破牆 {_wall(evaluation.breakout_wall)}")
+    micro.append(f"新頂牆 {_wall(evaluation.new_call_wall)}")
+    item6 = " / ".join(micro)
+    if _finite(evaluation.breakout_wall):
+        item6 += f" ｜ 尾盤防守線鎖定 {_wall(evaluation.breakout_wall)}"
+    if is_add_on:
+        item6 += f" ｜ {ADD_ON_STOP_NOTE}"
+
+    return P1CardPayload(
+        title=f"[P1 准入買點] {symbol}",
+        items=(item1, item2, item3, item4, item5, item6),
+        red_line=None,
+        footer=format_utc8(generated_at),
+    )
+
+
+def build_cc_sell_card(
+    decision: ExitDecision,
+    *,
+    generated_at: datetime,
+    compliance: ComplianceSnapshot,
+    spot: float,
+    call_wall: Optional[float],
+) -> P1CardPayload:
+    """組裝 P1 CC 賣出卡；第一行紅字為先撤該批百股停損單。
+
+    欄位為 CC 專屬六項（標的與動作／原因／先撤停損／備註／合規檢核／微結構），
+    與 P1 進場卡的六項不同（Lead 已接受此偏離）。
+
+    Raises:
+        CardRefused: 決策不可執行、priority 非 P1、動作非 CC、零股、或現價無效。
+    """
+    if not decision.should_act or decision.priority != "P1":
+        raise CardRefused("CC 賣出卡要求 should_act 為真且 priority 為 P1")
+    if "CC" not in decision.action.upper():
+        raise CardRefused(f"動作 {decision.action} 不是 CC 賣出，拒絕出卡")
+    if compliance.is_odd_lot:
+        raise CardRefused("零股禁開 CC，拒絕出卡")
+    if not math.isfinite(spot) or spot <= 0:
+        raise CardRefused("現價無效，拒絕出卡")
+    reasons = "；".join(_clean(r) for r in decision.reasons) or "無補充原因"
+    notes = "；".join(_clean(n) for n in decision.notes)
+    item1 = f"{decision.symbol}｜動作：{_clean(decision.action)}｜{decision.priority}"
+    item2 = f"原因：{reasons}"
+    item3 = f"{CC_CANCEL_STOP_LINE}，再賣出該批百股的 Covered Call"
+    item4 = f"備註：{notes}" if notes else "備註：無"
+    item5 = _compliance_line(compliance, channel=None, premium_pct=None)
+    item6 = f"現價 {_money(spot)} / Call 牆 {_wall(call_wall)}"
+    return P1CardPayload(
+        title=f"[P1 CC 賣出] {decision.symbol}",
+        items=(item1, item2, item3, item4, item5, item6),
+        red_line=CC_CANCEL_STOP_LINE,
+        footer=format_utc8(generated_at),
+        kind="P1_CC",
+    )
+
+
+def build_p0_card(decision: ExitDecision, generated_at: datetime) -> P0CardPayload:
+    """組裝 P0 緊急風控卡；red_line（若有）置於首行，其後為原因與備註。
+
+    Raises:
+        CardRefused: should_act 非真或 priority 非 P0。
+    """
+    if not decision.should_act or decision.priority != "P0":
+        raise CardRefused("P0 卡要求 should_act 為真且 priority 為 P0")
+    lines = tuple(_clean(t) for t in (*decision.reasons, *decision.notes))
+    return P0CardPayload(
+        title=f"[P0 緊急風控] {decision.symbol}｜{_clean(decision.action)}",
+        red_line=_clean(decision.red_line) if decision.red_line else None,
+        lines=lines,
+        footer=format_utc8(generated_at),
+    )
+
+
+def build_regime_c_card(
+    branch: str,
+    lines: Sequence[str],
+    red_line: Optional[str],
+    generated_at: datetime,
+) -> P0CardPayload:
+    """組裝體制 C 的 P0 卡；只吃基本型別，紅字置於首行。"""
+    return P0CardPayload(
+        title=f"[P0 緊急風控] 體制 C｜{_clean(branch)}",
+        red_line=_clean(red_line) if red_line else None,
+        lines=tuple(_clean(t) for t in lines),
+        footer=format_utc8(generated_at),
+    )
+
+
+def build_p2_card(evaluation: EntryEvaluation, generated_at: datetime) -> P2CardPayload:
+    """組裝 P2 逼近觀察卡（不下單）；文字取自 notes，缺則退回 reasons。
+
+    Raises:
+        CardRefused: status 非 WATCH。
+    """
+    if evaluation.status != "WATCH":
+        raise CardRefused(f"P2 卡要求 status 為 WATCH，實際為 {evaluation.status}")
+    source = evaluation.notes or evaluation.reasons
+    lines = tuple(_clean(t) for t in source) or ("無補充說明",)
+    return P2CardPayload(
+        title=f"[P2 逼近觀察] {evaluation.symbol}",
+        lines=lines,
+        footer=format_utc8(generated_at),
+    )
+
+
+def build_schedule_card(
+    title: str, lines: Sequence[str], generated_at: datetime
+) -> ScheduleCardPayload:
+    """組裝排程卡，例如「[排程] BOXX 歸集」。"""
+    return ScheduleCardPayload(
+        title=_clean(title),
+        lines=tuple(_clean(t) for t in lines),
+        footer=format_utc8(generated_at),
+    )
