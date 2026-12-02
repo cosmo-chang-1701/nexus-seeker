@@ -19,12 +19,19 @@ from ._shared import format_cash_impact, sum_gtc_buy_commitment
 from .constants import _FALLBACK_TARGET_PRICE_ESTIMATE, CORE_DEFENSE_ETF_SYMBOLS
 from .models import RolloverInstruction, RolloverScenario
 from .regime_hedge_sizing import (
+    BROAD_SP500_SYMBOLS,
     CASH_EQUIVALENT_SYMBOLS,
     INVERSE_ETF_LEVERAGE,
+    MINUS3X_ETF_SYMBOLS,
     HedgePlan,
     HedgePosition,
+    build_shallow_negative_gamma_plan,
     build_tier1_plan,
     build_tier2_plan,
+    equivalent_net_delta_pct,
+    evaluate_minus3x_exit,
+    is_shallow_negative_gamma,
+    is_within_net_delta_guard,
     minus3x_activation_block_reason,
 )
 from .regime_hedge_timing import (
@@ -34,7 +41,58 @@ from .regime_hedge_timing import (
 )
 
 _NY_TZ = ZoneInfo("America/New_York")
-_HEDGE_ETFS: tuple[str, ...] = ("PSQ", "SQQQ", "SOXS")
+_HEDGE_ETFS: tuple[str, ...] = ("PSQ", "SH", "SQQQ", "SPXU", "SOXS")
+
+
+def _resolve_holding_trading_days(
+    asset: Dict[str, Any], today_et: date
+) -> Optional[int]:
+    """解析持倉已持有交易日數（優先讀 holding_trading_days，否則由 acquired_at 推算）。"""
+    raw_days = asset.get("holding_trading_days")
+    if raw_days is not None and not isinstance(raw_days, bool):
+        try:
+            return int(raw_days)
+        except (TypeError, ValueError):
+            pass
+    acquired = asset.get("acquired_at")
+    if not acquired:
+        return None
+    try:
+        acq_date: Optional[date] = None
+        if isinstance(acquired, datetime):
+            acq_date = (
+                acquired.astimezone(_NY_TZ).date()
+                if acquired.tzinfo is not None
+                else acquired.date()
+            )
+        elif isinstance(acquired, date):
+            acq_date = acquired
+        elif isinstance(acquired, str):
+            s = acquired.strip()
+            if len(s) >= 10:
+                try:
+                    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                    acq_date = (
+                        dt.astimezone(_NY_TZ).date()
+                        if dt.tzinfo is not None
+                        else dt.date()
+                    )
+                except ValueError:
+                    acq_date = date.fromisoformat(s[:10])
+        if acq_date is None:
+            return None
+        from market_time import count_nyse_sessions_after
+
+        return count_nyse_sessions_after(acq_date, today_et)
+    except Exception:
+        return None
+
+
+def _pick_tier1_inverse_symbol(symbols: List[str]) -> str:
+    """標普 500 寬基持倉以 SH（-1x）對沖，其餘沿用 PSQ（-1x）。"""
+    if symbols and all(s.upper() in BROAD_SP500_SYMBOLS for s in symbols):
+        return "SH"
+    return "PSQ"
 
 
 def _is_option(asset: Dict[str, Any]) -> bool:
@@ -82,17 +140,35 @@ async def evaluate_regime_hedge_impl(
     already_flagged_symbols: Optional[set] = None,
 ) -> List[RolloverInstruction]:
     """兩級體制避險：依大盤 regime 產生至多一筆投資組合層級指令。"""
-    from market_analysis.index_microstructure import get_market_regime
+    from market_analysis.index_microstructure import (
+        get_market_regime,
+        get_market_regime_inputs,
+    )
 
     try:
         regime = await get_market_regime()
     except Exception as e:
         logger.error(f"取得市場 Regime 失敗: {e}")
         return []
-    if regime not in (
-        "NORMAL",
-        "SHORT_GAMMA_CRITICAL",
-        "SYSTEMIC_LIQUIDITY_CRISIS",
+
+    spot_assets: List[Dict[str, Any]] = [
+        a for a in portfolio_assets if not _is_option(a)
+    ]
+    held_minus3x = [
+        a
+        for a in spot_assets
+        if str(a.get("symbol", "")).upper() in MINUS3X_ETF_SYMBOLS
+        and float(a.get("quantity", 0.0) or 0.0) > 0.0
+    ]
+
+    if (
+        regime
+        not in (
+            "NORMAL",
+            "SHORT_GAMMA_CRITICAL",
+            "SYSTEMIC_LIQUIDITY_CRISIS",
+        )
+        and not held_minus3x
     ):
         return []
 
@@ -105,15 +181,25 @@ async def evaluate_regime_hedge_impl(
     cash_reserve = float(user_ctx.cash_reserve) if user_ctx else 0.0
 
     flagged = already_flagged_symbols or set()
-    spot_assets: List[Dict[str, Any]] = [
-        a for a in portfolio_assets if not _is_option(a)
-    ]
     positions: List[HedgePosition] = []
     for a in spot_assets:
         sym = str(a.get("symbol", "")).upper()
         if not sym:
             continue
-        positions.append(HedgePosition(sym, float(a.get("current_value", 0.0) or 0.0)))
+        raw_qty = a.get("quantity")
+        shares_val: Optional[float] = None
+        if raw_qty is not None:
+            try:
+                shares_val = float(raw_qty)
+            except (TypeError, ValueError):
+                shares_val = None
+        positions.append(
+            HedgePosition(
+                sym,
+                float(a.get("current_value", 0.0) or 0.0),
+                shares=shares_val,
+            )
+        )
 
     nav = sum(abs(p.market_value) for p in positions) + cash_reserve
     if nav <= 0:
@@ -133,6 +219,108 @@ async def evaluate_regime_hedge_impl(
     committed = sum_gtc_buy_commitment(orders)
     available = max(0.0, cash_equivalent_value - committed)
 
+    today_et = datetime.now(_NY_TZ).date()
+    inputs: Any = None
+    inputs_loaded = False
+
+    async def _load_inputs() -> Any:
+        nonlocal inputs, inputs_loaded
+        if inputs_loaded:
+            return inputs
+        inputs_loaded = True
+        try:
+            inputs = await get_market_regime_inputs()
+        except Exception as e:
+            logger.warning(f"[REGIME_HEDGE] 載入 −3x 啟動紅線輸入失敗: {e}")
+            inputs = None
+        return inputs
+
+    # 1. 新開對沖前優先檢查既有 −3x（SQQQ／SPXU／SOXS）波段出場紀律
+    if held_minus3x:
+        regime_inputs = await _load_inputs()
+        vts_val = getattr(regime_inputs, "vts_ratio", None) if regime_inputs else None
+        spot_val = getattr(regime_inputs, "spy_spot", None) if regime_inputs else None
+        flip_val = getattr(regime_inputs, "gamma_flip", None) if regime_inputs else None
+        exit_decisions = []
+        for a in held_minus3x:
+            sym = str(a.get("symbol", "")).upper()
+            days = _resolve_holding_trading_days(a, today_et)
+            dec = evaluate_minus3x_exit(sym, days, vts_val, spot_val, flip_val)
+            if dec.should_exit:
+                exit_decisions.append(dec)
+        if exit_decisions:
+            exit_syms_set = {d.symbol for d in exit_decisions}
+            exit_syms = tuple(sorted(exit_syms_set))
+            exit_value = sum(
+                float(a.get("current_value", 0.0) or 0.0)
+                for a in held_minus3x
+                if str(a.get("symbol", "")).upper() in exit_syms_set
+            )
+            before = equivalent_net_delta_pct(positions, nav)
+            after_positions = [
+                p for p in positions if p.symbol.upper() not in exit_syms_set
+            ] + [HedgePosition("BOXX", exit_value)]
+            after = equivalent_net_delta_pct(after_positions, nav)
+            exit_notes: List[str] = [
+                f"{d.symbol}：{'；'.join(d.reasons)}" for d in exit_decisions
+            ]
+            exit_notes.append(
+                "−3x 僅限 1–10 個交易日波段；觸發 VTS < 1.00、收復 Gamma Flip 或時間上限時須次日無條件平倉"
+            )
+            if committed > 0:
+                exit_notes.append(
+                    f"已預留 GTC 買單承諾 ${committed:,.0f}（BOXX 目標已含此保留額），"
+                    f"可動用現金等價物 ${available:,.0f}"
+                )
+            exit_plan = HedgePlan(
+                tier=2,
+                mode="EXIT_MINUS3X",
+                nav=nav,
+                net_delta_before_pct=before,
+                net_delta_after_pct=after,
+                legs=(),
+                liquidate_symbols=exit_syms,
+                liquidate_value=exit_value,
+                sell_for_funding_value=0.0,
+                boxx_target_value=cash_equivalent_value + exit_value,
+                within_guard=is_within_net_delta_guard(after),
+                minus3x_frozen_reason=None,
+                notes=tuple(exit_notes),
+            )
+            exit_reason = (
+                f"🛑 **−3x 波段出場紀律（次日無條件平倉）**\n"
+                f"大盤 Regime: `{regime}`；平倉標的：{'、'.join(exit_syms)}。"
+            )
+            exit_instruction: RolloverInstruction = {
+                "symbol": "PORTFOLIO",
+                "action": "EXIT_MINUS3X",
+                "sell_ratio": 0.0,
+                "target_core": "BOXX",
+                "reason": exit_reason,
+                "scenario": RolloverScenario.REGIME_HEDGE.value,
+                "instrument_type": "SPOT",
+                "is_manual_override_required": True,
+                "limit_price": None,
+                "hedge_plan": exit_plan,
+                "hedge_tier": 2,
+                "is_preliminary": is_preliminary_window(),
+                "market_regime": regime,
+                "suggested_strategy": (
+                    f"無條件次日平倉 −3x（{'、'.join(exit_syms)}）→ 轉入 BOXX"
+                ),
+                "sell_action": "STC",
+                "buy_action_label": "轉入 BOXX",
+                "cash_impact": format_cash_impact(exit_value),
+            }
+            return [exit_instruction]
+
+    if regime not in (
+        "NORMAL",
+        "SHORT_GAMMA_CRITICAL",
+        "SYSTEMIC_LIQUIDITY_CRISIS",
+    ):
+        return []
+
     longs = [
         a
         for a in spot_assets
@@ -149,13 +337,19 @@ async def evaluate_regime_hedge_impl(
         ]
         if not broken:
             return []
+        inv_sym = _pick_tier1_inverse_symbol(broken)
         prices = await _fetch_reference_prices(engine)
-        plan = build_tier1_plan(positions, nav, broken, available, prices)
+        plan = build_tier1_plan(
+            positions, nav, broken, available, prices, inverse_symbol=inv_sym
+        )
         if not plan.legs:
             return []
         tier = 1
         trigger_text = f"持股跌破 PutWall：{'、'.join(broken)}"
-        strategy = f"第一級：PSQ 局部對沖 {plan.legs[0].target_value / nav:.0%} NAV"
+        strategy = (
+            f"第一級：{plan.legs[0].symbol} 局部對沖 "
+            f"{plan.legs[0].target_value / nav:.0%} NAV"
+        )
     else:
         liquidate: List[str] = []
         for a in longs:
@@ -189,72 +383,101 @@ async def evaluate_regime_hedge_impl(
             if is_no_edge:
                 liquidate.append(symbol)
 
-        long_symbols = sorted(
-            {
-                str(a.get("symbol", "")).upper()
-                for a in spot_assets
-                if _is_hedgeable_long(a, str(a.get("symbol", "")).upper(), set())
-            }
-        )
-        earnings_dates: Dict[str, Optional[date]] = {}
-        try:
-            earnings_dates = await load_earnings_dates(long_symbols)
-        except Exception as e:
-            logger.warning(f"[REGIME_HEDGE] 載入財報日失敗: {e}")
-        frozen_reason: Optional[str] = None
-        try:
-            status = await load_macro_freeze_status()
-            if status.frozen:
-                frozen_reason = status.reason_text()
-        except Exception as e:
-            logger.warning(f"[REGIME_HEDGE] 載入總經凍結狀態失敗: {e}")
-            # fail-closed：讀取失敗時保守凍結新建 -3x
-            frozen_reason = "總經凍結狀態讀取失敗，保守凍結新建 −3x 反向 ETF"
-
-        # −3x 啟動紅線（fail-closed：資料不足視為未達）
-        redline_reason: Optional[str]
-        try:
-            from market_analysis.index_microstructure import get_market_regime_inputs
-
-            inputs = await get_market_regime_inputs()
-        except Exception as e:
-            logger.warning(f"[REGIME_HEDGE] 載入 −3x 啟動紅線輸入失敗: {e}")
-            inputs = None
-        if inputs is None:
-            redline_reason = (
-                "−3x 啟動紅線資料不足（VIX／VTS／Gamma Flip 無法取得），"
-                "保守凍結新建 −3x 反向 ETF"
-            )
-        else:
-            redline_reason = minus3x_activation_block_reason(
-                inputs.vix, inputs.vts_ratio, inputs.spy_spot, inputs.gamma_flip
-            )
-        frozen_reason = (
-            "；".join(r for r in (frozen_reason, redline_reason) if r) or None
-        )
-
+        regime_inputs = await _load_inputs()
         prices = await _fetch_reference_prices(engine)
-        today_et = datetime.now(_NY_TZ).date()
-        plan = build_tier2_plan(
-            positions,
-            nav,
-            liquidate,
-            available,
-            prices,
-            earnings_dates,
-            today_et,
-            frozen_reason,
-        )
-        if not plan.legs and not plan.liquidate_symbols:
-            return []
-        tier = 2
-        trigger_text = (
-            f"結構無勝率清倉：{'、'.join(plan.liquidate_symbols)}"
-            if plan.liquidate_symbols
-            else "無清倉標的"
-        )
-        mode_label = "止損轉空" if plan.mode == "STOP_SHORT" else "對沖"
-        strategy = f"第二級：{mode_label}（{_describe_legs(plan)}）"
+
+        if regime_inputs is not None and is_shallow_negative_gamma(
+            regime_inputs.spy_spot, regime_inputs.gamma_flip
+        ):
+            kept_broken = [
+                str(a.get("symbol", "")).upper()
+                for a in longs
+                if str(a.get("symbol", "")).upper() not in set(liquidate)
+                and float(a.get("put_wall", 0.0) or 0.0) > 0
+                and float(a.get("spot_price", 0.0) or 0.0) > 0
+                and float(a.get("spot_price", 0.0)) < float(a.get("put_wall", 0.0))
+            ]
+            inv_sym = _pick_tier1_inverse_symbol(kept_broken)
+            plan = build_shallow_negative_gamma_plan(
+                positions,
+                nav,
+                liquidate,
+                kept_broken,
+                available,
+                prices,
+                tier=2,
+                inverse_symbol=inv_sym,
+            )
+            if not plan.legs and not plan.liquidate_symbols:
+                return []
+            tier = 2
+            trigger_text = (
+                f"淺負 Gamma 區減碼清倉：{'、'.join(plan.liquidate_symbols)}"
+                if plan.liquidate_symbols
+                else f"淺負 Gamma 區局部 −1x 對沖：{'、'.join(kept_broken)}"
+            )
+            strategy = f"淺負 Gamma 區：優先直接減碼轉 BOXX（{_describe_legs(plan)}）"
+        else:
+            long_symbols = sorted(
+                {
+                    str(a.get("symbol", "")).upper()
+                    for a in spot_assets
+                    if _is_hedgeable_long(a, str(a.get("symbol", "")).upper(), set())
+                }
+            )
+            earnings_dates: Dict[str, Optional[date]] = {}
+            try:
+                earnings_dates = await load_earnings_dates(long_symbols)
+            except Exception as e:
+                logger.warning(f"[REGIME_HEDGE] 載入財報日失敗: {e}")
+            frozen_reason: Optional[str] = None
+            try:
+                status = await load_macro_freeze_status()
+                if status.frozen:
+                    frozen_reason = status.reason_text()
+            except Exception as e:
+                logger.warning(f"[REGIME_HEDGE] 載入總經凍結狀態失敗: {e}")
+                # fail-closed：讀取失敗時保守凍結新建 -3x
+                frozen_reason = "總經凍結狀態讀取失敗，保守凍結新建 −3x 反向 ETF"
+
+            # −3x 啟動紅線（fail-closed：資料不足視為未達）
+            redline_reason: Optional[str]
+            if regime_inputs is None:
+                redline_reason = (
+                    "−3x 啟動紅線資料不足（VIX／VTS／Gamma Flip 無法取得），"
+                    "保守凍結新建 −3x 反向 ETF"
+                )
+            else:
+                redline_reason = minus3x_activation_block_reason(
+                    regime_inputs.vix,
+                    regime_inputs.vts_ratio,
+                    regime_inputs.spy_spot,
+                    regime_inputs.gamma_flip,
+                )
+            frozen_reason = (
+                "；".join(r for r in (frozen_reason, redline_reason) if r) or None
+            )
+
+            plan = build_tier2_plan(
+                positions,
+                nav,
+                liquidate,
+                available,
+                prices,
+                earnings_dates,
+                today_et,
+                frozen_reason,
+            )
+            if not plan.legs and not plan.liquidate_symbols:
+                return []
+            tier = 2
+            trigger_text = (
+                f"結構無勝率清倉：{'、'.join(plan.liquidate_symbols)}"
+                if plan.liquidate_symbols
+                else "無清倉標的"
+            )
+            mode_label = "止損轉空" if plan.mode == "STOP_SHORT" else "對沖"
+            strategy = f"第二級：{mode_label}（{_describe_legs(plan)}）"
 
     if committed > 0:
         # 被 GTC 買單承諾的現金等價物必須留在 BOXX 目標內，避免使用者誤賣。

@@ -66,8 +66,8 @@ logger = logging.getLogger(__name__)
 def regime_hedge_dedup_suffix(ins: Mapping[str, Any]) -> str:
     """REGIME_HEDGE 去重鍵後綴：納入級別／模式／預警或確定版。
 
-    同日預警版與確定版各發一次；第二級由 HEDGE 轉 STOP_SHORT 亦視為新事件。
-    其他情境回傳空字串。
+    同日預警版與確定版各發一次；第二級由 HEDGE 轉 STOP_SHORT、SHALLOW_NEG_GAMMA
+    或 EXIT_MINUS3X 亦各自獨立去重。其他情境回傳空字串。
     """
     if ins.get("scenario") != "REGIME_HEDGE":
         return ""
@@ -75,10 +75,11 @@ def regime_hedge_dedup_suffix(ins: Mapping[str, Any]) -> str:
     tier = getattr(plan, "tier", ins.get("hedge_tier"))
     mode = getattr(plan, "mode", "NA")
     phase = "PRELIM" if ins.get("is_preliminary") else "FINAL"
-    # 含 −3x 腿（SQQQ／SOXS）者另加 _X3，避免「紅線未達→BOXX」卡片吞掉同日稍後的 −3x 卡片
+    # 含 −3x 腿（SQQQ／SPXU／SOXS）者另加 _X3，避免「紅線未達→BOXX」卡片吞掉同日稍後的 −3x 卡片
     legs = getattr(plan, "legs", ()) or ()
     x3 = any(
-        str(getattr(leg, "symbol", "")).upper() in ("SQQQ", "SOXS") for leg in legs
+        str(getattr(leg, "symbol", "")).upper() in ("SQQQ", "SPXU", "SOXS")
+        for leg in legs
     )
     return f"_T{tier}_{mode}_{phase}" + ("_X3" if x3 else "")
 

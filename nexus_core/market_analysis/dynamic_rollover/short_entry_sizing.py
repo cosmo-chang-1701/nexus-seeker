@@ -29,11 +29,14 @@ from market_analysis.room_threshold import compute_reference_stop
 from .anti_washout import resolve_short_anchor
 from .constants import (
     _MICROSTRUCTURE_SL_STRUCTURAL_ATR_MULT,
+    _PURE_SHORT_MAX_INVERSE_CAP_PCT,
     _SHORT_ENTRY_ACCOUNT_RISK_PCT,
     _SHORT_ENTRY_KELLY_CAP,
     _SHORT_ENTRY_KELLY_SCALE,
+    _SOXS_MAX_INVERSE_CAP_PCT,
 )
 from .models import ShortEntryEvaluation, ShortEntryPlan
+from .regime_hedge_sizing import SEMICONDUCTOR_SYMBOLS
 
 
 class ShortEntryLevels(NamedTuple):
@@ -136,12 +139,27 @@ def build_short_entry_levels(ev: ShortEntryEvaluation) -> Optional[ShortEntryLev
     )
 
 
+def _resolve_pure_short_cap_pct(symbol: Optional[str]) -> float:
+    """純空頭／反向 ETF 單筆曝險上限：半導體／SOXS ≤ 30%，一般標的 ≤ 40%。"""
+    if not symbol:
+        return _PURE_SHORT_MAX_INVERSE_CAP_PCT
+    sym = symbol.upper()
+    if sym == "SOXS" or sym in SEMICONDUCTOR_SYMBOLS:
+        return _SOXS_MAX_INVERSE_CAP_PCT
+    from market_analysis.risk_engine import SECTOR_BENCHMARK_MAP
+
+    if SECTOR_BENCHMARK_MAP.get(sym) == "SMH":
+        return _SOXS_MAX_INVERSE_CAP_PCT
+    return _PURE_SHORT_MAX_INVERSE_CAP_PCT
+
+
 def compute_short_entry_sizing(
     levels: ShortEntryLevels,
     capital: float,
     risk_limit_pct: float,
     vix_spot: Optional[float],
     rsi_15m: Optional[float],
+    symbol: Optional[str] = None,
 ) -> ShortEntrySizing:
     """計算做空倉位 (股數)。`share_qty < 1` 代表不應產生指令，原因見 binding_constraint。"""
     m_vix = get_short_vix_multiplier(vix_spot)
@@ -192,12 +210,14 @@ def compute_short_entry_sizing(
         risk_fraction, binding = _SHORT_ENTRY_ACCOUNT_RISK_PCT, "RISK_PCT"
     risk_usd = capital * risk_fraction * m_vix
 
-    qty_risk = int(math.floor(risk_usd / stop_distance))
-    qty_cap = (
-        int(math.floor(capital * max(risk_limit_pct, 0.0) / 100.0 / levels.entry_price))
+    pure_short_cap_pct = _resolve_pure_short_cap_pct(symbol)
+    effective_cap_pct = (
+        min(max(risk_limit_pct, 0.0), pure_short_cap_pct)
         if risk_limit_pct is not None
-        else qty_risk
+        else pure_short_cap_pct
     )
+    qty_risk = int(math.floor(risk_usd / stop_distance))
+    qty_cap = int(math.floor(capital * effective_cap_pct / 100.0 / levels.entry_price))
     if qty_cap < qty_risk:
         return _result(risk_usd, max(qty_cap, 0), kelly_f, "EXPOSURE_CAP")
     return _result(risk_usd, max(qty_risk, 0), kelly_f, binding)

@@ -125,7 +125,60 @@ def test_stop_short_mentions_40pct_cap() -> None:
         reason="測試",
     )
     assert "止損轉空" in str(embed.title)
-    assert "40%" in _field(embed, "等效淨 Delta")
+    delta_txt = _field(embed, "等效淨 Delta")
+    assert "SQQQ／SPXU 上限 40% NAV（60% 泊入 BOXX）" in delta_txt
+    assert "SOXS 上限 25%–30% NAV" in delta_txt
+    orders = _field(embed, "反向 ETF 委託")
+    assert "1–10 個交易日波段" in orders
+    assert "VTS < 1.00" in orders
+
+
+def test_shallow_neg_gamma_and_exit_minus3x_and_spxu_sh_embeds() -> None:
+    shallow = create_regime_hedge_embed(
+        _plan(tier=2, mode="SHALLOW_NEG_GAMMA", legs=(_leg("SH"),)),
+        market_regime="SHORT_GAMMA_CRITICAL",
+        is_preliminary=False,
+        reason="淺負 Gamma 測試",
+    )
+    assert "淺負 Gamma" in str(shallow.title)
+    assert "SH" in _field(shallow, "反向 ETF 委託")
+    assert "嚴禁 −3x" in _field(shallow, "等效淨 Delta")
+
+    exit_embed = create_regime_hedge_embed(
+        _plan(tier=2, mode="EXIT_MINUS3X", liquidate=("SQQQ", "SPXU")),
+        market_regime="NORMAL",
+        is_preliminary=False,
+        reason="收復 Flip",
+    )
+    assert "無條件次日平倉" in str(exit_embed.title)
+    liq = _field(exit_embed, "無條件次日平倉（−3x）")
+    assert "SQQQ、SPXU" in liq
+    assert "1–10 個交易日波段" in liq
+
+    hedge_plan = HedgePlan(
+        tier=2,
+        mode="HEDGE",
+        nav=100000.0,
+        net_delta_before_pct=80.0,
+        net_delta_after_pct=-10.0,
+        legs=(_leg("SPXU", stop_pct=7.0),),
+        liquidate_symbols=(),
+        liquidate_value=0.0,
+        sell_for_funding_value=0.0,
+        boxx_target_value=20000.0,
+        within_guard=True,
+        minus3x_frozen_reason=None,
+        notes=(),
+        core_hedge_priority_note="≥100 股核心持倉優先評估 BOXX／Protective Put",
+    )
+    hedge_embed = create_regime_hedge_embed(
+        hedge_plan,
+        market_regime="SHORT_GAMMA_CRITICAL",
+        is_preliminary=False,
+        reason="核心對沖測試",
+    )
+    assert "SPXU" in _field(hedge_embed, "反向 ETF 委託")
+    assert "BOXX／Protective Put" in _field(hedge_embed, "核心部位對沖順位（≥100 股）")
 
 
 def test_frozen_label_field_rendered() -> None:

@@ -166,3 +166,23 @@ class TestSizing:
         sizing = compute_short_entry_sizing(**params)
         assert sizing.binding_constraint == "INVALID_INPUT"
         assert sizing.share_qty == 0
+
+    def test_pure_short_lowered_caps_general_40_and_semis_30(self) -> None:
+        """高 risk_limit 情境下，一般標的上限定為 40%、半導體／SOXS 上限定為 30%。"""
+        tight_levels = _levels(entry_price=100.0, stop_price=100.2, target_price=98.0)
+        general = compute_short_entry_sizing(
+            tight_levels, 100_000.0, 80.0, 20.0, 40.0, symbol="MSFT"
+        )
+        semi = compute_short_entry_sizing(
+            tight_levels, 100_000.0, 80.0, 20.0, 40.0, symbol="NVDA"
+        )
+        soxs = compute_short_entry_sizing(
+            tight_levels, 100_000.0, 80.0, 20.0, 40.0, symbol="SOXS"
+        )
+        assert general.binding_constraint == "EXPOSURE_CAP"
+        assert general.share_qty == 400
+        assert general.notional_usd == pytest.approx(40_000.0)
+        assert semi.binding_constraint == "EXPOSURE_CAP"
+        assert semi.share_qty == 300
+        assert semi.notional_usd == pytest.approx(30_000.0)
+        assert soxs.share_qty == 300
