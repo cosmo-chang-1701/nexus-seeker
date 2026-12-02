@@ -104,12 +104,8 @@ def test_proxy_put_wall_displays_star_and_does_not_pollute_strategies() -> None:
         str(f.value) for f in embeds[0].fields if "雷達圖例" in (f.name or "")
     )
 
-    # 1. G/P-Wall 顯示 $90.0*，且極性維持 (+)
-    assert "$90.0*" in table
-    assert "(+) $120.0 / $90.0*" in table
-
-    # 2. Neg-GEX 欄位必須顯示 N/A（代理值不得計算距離）
-    assert "| N/A |" in table
+    # 1. G/P-Wall 顯示 $90.0*，且極性維持 (+)，2. Neg-GEX 欄位必須顯示 N/A（代理值不得計算距離）
+    assert "(+) $120.0 / $90.0* (N/A)" in table
 
     # 3. IV 策略為適宜賣方，不得誤判為 🔴禁賣Put
     assert "🟢適宜賣方" in table
@@ -381,7 +377,7 @@ def test_expected_move_recenter_priority_pc_then_ref_then_none() -> None:
         )
 
     # Z-Score 顯示 N/A
-    assert "| N/A |" in table_none
+    assert "/ N/A |" in table_none
     # 傳入 RiskInsightsContext 之 expected_move 為 None 而非 0.0
     assert len(captured_ctx) == 1
     assert captured_ctx[0].expected_move_lower is None

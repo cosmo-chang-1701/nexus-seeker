@@ -43,7 +43,11 @@ from cogs.embed_builders._core import (
 from cogs.embed_builders._radar_freshness import FIXED_INCOME_SYMBOLS, assess_radar_row
 from market_analysis.macro_signals import SAHM_THRESHOLD
 from market_analysis.macro_calendar_translator import translate_macro_event
-from market_analysis.index_microstructure import estimate_symbol_gamma_flip
+from market_analysis.index_microstructure import (
+    classify_gamma_flip_zone,
+    estimate_symbol_gamma_flip,
+    is_deep_breakdown_triple_lock,
+)
 from market_analysis.insight_generator import compute_realtime_insights
 from market_analysis.insights_engine import (
     InsightsEngine,
@@ -68,15 +72,21 @@ from market_analysis.dynamic_rollover.constants import (
     _MICROSTRUCTURE_SL_STRUCTURAL_ATR_MULT,
 )
 from market_analysis.sentiment.skew_taxonomy import (
+    PRIORITY_TRACKING_BADGE,
     SKEW_DIVERGENCE_HIGH_PERCENTILE,
     SKEW_HIGH_DEFENSE_PERCENTILE,
     SKEW_TRIPLE_CONFLUENCE_PERCENTILE,
+    is_broad_market_positive,
+    is_long_gamma_sqz_callwall_exempt,
+    priority_tracking_rank,
 )
 
 # 雷達表格不定長欄位的單元格上限：單列不得因上游異常字串撐破 1024 字元的
 # field，否則 _safe_clamp_field_value 會在 code block 內硬切，表格失去閉合 `|`。
 _RADAR_STO_CELL_MAX_CHARS = 24
+_RADAR_STO_UOA_CELL_MAX_CHARS = 56
 _RADAR_FREE_TEXT_CELL_MAX_CHARS = 72
+_RADAR_RR_MIN_THRESHOLD = 2.20
 
 
 # 薩姆規則早期預警水位 (低於觸發門檻 SAHM_THRESHOLD 的黃色警戒起點)
@@ -167,6 +177,394 @@ def _format_sto_cell(items: Any, price: float, max_items: int = 2) -> str:
     shown = " / ".join(f"{t}${k:.1f}" for t, k in unique[:max_items])
     extra = len(unique) - max_items
     return f"{shown} +{extra}" if extra > 0 else shown
+
+
+def _extract_daily_momentum_color(
+    psq_result: Dict[str, Any], psq_matrix: Any
+) -> Optional[str]:
+    """提取日線 PSQ 動能柱顏色（LightBlue／DarkBlue／Red／Golden／Neutral）。"""
+    mc = psq_result.get("momentum_color") if isinstance(psq_result, dict) else None
+    if isinstance(mc, str) and mc:
+        return mc
+    if isinstance(psq_matrix, dict):
+        d_entry = psq_matrix.get("D")
+        if isinstance(d_entry, dict):
+            d_mc = d_entry.get("momentum_color")
+            return str(d_mc) if isinstance(d_mc, str) and d_mc else None
+        if d_entry is not None:
+            d_mc = getattr(d_entry, "momentum_color", None)
+            return str(d_mc) if isinstance(d_mc, str) and d_mc else None
+    return None
+
+
+def _resolve_psq_state(
+    r: Dict[str, Any],
+) -> tuple[str, bool, float, bool, Optional[bool]]:
+    """統一解析雷達列的 PSQ 方向、擠壓狀態、動能數值、缺值旗標與擴張布林。"""
+    raw_psq = r.get("psq_result")
+    psq_result: Dict[str, Any] = raw_psq if isinstance(raw_psq, dict) else {}
+    radar_cache_raw = r.get("radar_cache")
+    radar_cache: Dict[str, Any] = (
+        radar_cache_raw if isinstance(radar_cache_raw, dict) else {}
+    )
+    psq_matrix = r.get("psq_matrix") or radar_cache.get("psq_matrix")
+
+    sqz_missing = not psq_result
+    if not psq_result:
+        sqz_dir = "⚪"
+        sqz_is_squeezing = False
+        sqz_mom = 0.0
+    else:
+        sqz_dir_raw = psq_result.get(
+            "direction", psq_result.get("signal_direction", "⚪")
+        )
+        if sqz_dir_raw == "Long":
+            sqz_dir = "🟢"
+        elif sqz_dir_raw == "Short":
+            sqz_dir = "🔴"
+        elif sqz_dir_raw == "Neutral":
+            sqz_dir = "⚪"
+        else:
+            sqz_dir = str(sqz_dir_raw or "⚪")
+        sqz_is_squeezing = bool(psq_result.get("is_squeezing", False))
+        mom_field = psq_result.get("momentum")
+        if mom_field is None:
+            mom_field = psq_result.get("momentum_value")
+        sqz_mom = _safe_float(mom_field, 0.0)
+        sqz_missing = _to_float_or_none(mom_field) is None
+
+    if sqz_missing and isinstance(psq_matrix, dict) and psq_matrix.get("D") is not None:
+        d_entry = psq_matrix.get("D")
+        d_mom = (
+            d_entry.get("momentum_value", d_entry.get("momentum"))
+            if isinstance(d_entry, dict)
+            else getattr(d_entry, "momentum_value", None)
+        )
+        d_mom_f = _to_float_or_none(d_mom)
+        if d_mom_f is not None:
+            sqz_mom = d_mom_f
+            sqz_missing = False
+            sqz_is_squeezing = bool(
+                d_entry.get("is_squeezing", False)
+                if isinstance(d_entry, dict)
+                else getattr(d_entry, "is_squeezing", False)
+            )
+            sqz_dir = "🟢" if d_mom_f > 0 else ("🔴" if d_mom_f < 0 else "⚪")
+
+    is_sqz_expanding: Optional[bool] = None
+    if isinstance(psq_result.get("is_sqz_expanding"), bool):
+        is_sqz_expanding = bool(psq_result["is_sqz_expanding"])
+    elif isinstance(radar_cache.get("is_sqz_expanding"), bool):
+        is_sqz_expanding = bool(radar_cache["is_sqz_expanding"])
+    else:
+        mom_color = _extract_daily_momentum_color(psq_result, psq_matrix)
+        if mom_color == "LightBlue":
+            is_sqz_expanding = True
+        elif mom_color == "DarkBlue":
+            is_sqz_expanding = False
+
+    return sqz_dir, sqz_is_squeezing, sqz_mom, sqz_missing, is_sqz_expanding
+
+
+def _extract_radar_gex_and_callwall_meta(
+    r: Dict[str, Any],
+) -> tuple[float, float, float, float, bool]:
+    """萃取 (net_gex, call_wall, previous_call_wall, put_wall, call_wall_reanchored_up)。"""
+    raw_gex_metrics = r.get("gex_metrics")
+    gex_metrics: Dict[str, Any] = (
+        raw_gex_metrics if isinstance(raw_gex_metrics, dict) else {}
+    )
+    raw_gex_prof = r.get("gex_profile_data")
+    gex_prof: Dict[str, Any] = raw_gex_prof if isinstance(raw_gex_prof, dict) else {}
+    raw_radar_cache = r.get("radar_cache")
+    radar_cache: Dict[str, Any] = (
+        raw_radar_cache if isinstance(raw_radar_cache, dict) else {}
+    )
+    iv_metrics = r.get("iv_metrics")
+
+    put_wall = _safe_float(gex_metrics.get("put_wall"))
+    if put_wall == 0.0:
+        put_wall = _safe_float(gex_prof.get("put_wall"))
+    if put_wall == 0.0 and "put_wall" in r:
+        put_wall = _safe_float(r.get("put_wall"))
+    if put_wall == 0.0 and iv_metrics and hasattr(iv_metrics, "gex_max_put_wall"):
+        val = getattr(iv_metrics, "gex_max_put_wall", 0.0)
+        if val is not None:
+            put_wall = _safe_float(val)
+
+    call_wall = _safe_float(gex_metrics.get("call_wall"))
+    if call_wall == 0.0:
+        call_wall = _safe_float(gex_prof.get("call_wall"))
+    if call_wall == 0.0 and "call_wall" in r:
+        call_wall = _safe_float(r.get("call_wall"))
+    if call_wall == 0.0 and iv_metrics and hasattr(iv_metrics, "gex_max_call_wall"):
+        val = getattr(iv_metrics, "gex_max_call_wall", 0.0)
+        if val is not None:
+            call_wall = _safe_float(val)
+
+    net_gex = 0.0
+    if gex_prof and gex_prof.get("net_gex") is not None:
+        net_gex = _safe_float(gex_prof.get("net_gex"))
+    elif gex_metrics and gex_metrics.get("net_gex") is not None:
+        net_gex = _safe_float(gex_metrics.get("net_gex"))
+    elif r.get("net_gex") is not None:
+        net_gex = _safe_float(r.get("net_gex"))
+
+    prev_call_wall = _safe_float(
+        r.get("previous_call_wall")
+        if r.get("previous_call_wall") is not None
+        else (
+            gex_prof.get("previous_call_wall")
+            if gex_prof.get("previous_call_wall") is not None
+            else (
+                gex_metrics.get("previous_call_wall")
+                if gex_metrics.get("previous_call_wall") is not None
+                else radar_cache.get("previous_call_wall")
+            )
+        ),
+        0.0,
+    )
+    reanchored_up = bool(
+        r.get("call_wall_reanchored_up")
+        or gex_prof.get("call_wall_reanchored_up")
+        or gex_metrics.get("call_wall_reanchored_up")
+    )
+    return net_gex, call_wall, prev_call_wall, put_wall, reanchored_up
+
+
+def _is_radar_row_skew_exempt(r: Dict[str, Any]) -> bool:
+    """判定單一雷達列是否符合 LONG_GAMMA + 日線 SQZ 擴張 + CallWall 上移高 Skew 豁免。"""
+    if not isinstance(r, dict):
+        return False
+    _, _, sqz_mom, sqz_missing, is_sqz_expanding = _resolve_psq_state(r)
+    net_gex, call_wall, prev_call_wall, _, reanchored_up = (
+        _extract_radar_gex_and_callwall_meta(r)
+    )
+    return is_long_gamma_sqz_callwall_exempt(
+        net_gex,
+        sqz_mom if not sqz_missing else None,
+        call_wall=call_wall if call_wall > 0 else None,
+        previous_call_wall=prev_call_wall if prev_call_wall > 0 else None,
+        call_wall_reanchored_up=reanchored_up,
+        is_sqz_expanding=is_sqz_expanding,
+    )
+
+
+def _psq_tf_light(entry: Any) -> str:
+    """將單一時間框架擠壓狀態對應為燈號（🟢/🔴/🟡/⚪）。"""
+    if entry is None:
+        return "⚪"
+    if isinstance(entry, dict):
+        mc = entry.get("momentum_color")
+        direction = entry.get("direction", entry.get("signal_direction"))
+        mom = _to_float_or_none(entry.get("momentum_value", entry.get("momentum")))
+    else:
+        mc = getattr(entry, "momentum_color", None)
+        direction = getattr(entry, "signal_direction", None)
+        mom = _to_float_or_none(getattr(entry, "momentum_value", None))
+
+    if mc == "LightBlue":
+        return "🟢"
+    if mc in ("DarkBlue", "Golden"):
+        return "🟡"
+    if mc == "Red":
+        return "🔴"
+    if mc == "Neutral":
+        return "⚪"
+
+    if direction in ("🟢", "Long"):
+        return "🟢"
+    if direction in ("🔴", "Short"):
+        return "🔴"
+    if direction == "🟡":
+        return "🟡"
+
+    if mom is not None:
+        if mom > 0:
+            return "🟢"
+        if mom < 0:
+            return "🔴"
+    return "⚪"
+
+
+def _format_mtf_resonance_cell(
+    r: Dict[str, Any],
+    radar_cache: Dict[str, Any],
+    sqz_dir: str,
+    sqz_is_squeezing: bool,
+    sqz_mom: float,
+    sqz_missing: bool,
+    uoa_dir_downgraded: bool,
+) -> str:
+    """組合 [W / 3D / D / 65m] 四燈號與日線 SQZ 動能值；缺多週期矩陣時降級顯示日線燈號。"""
+    raw_matrix = r.get("psq_matrix") or radar_cache.get("psq_matrix")
+    psq_matrix: Dict[str, Any] = raw_matrix if isinstance(raw_matrix, dict) else {}
+    has_matrix = bool(psq_matrix)
+    if sqz_missing and not has_matrix:
+        return "--"
+
+    w_light = _psq_tf_light(psq_matrix.get("W")) if has_matrix else "⚪"
+    d3_light = _psq_tf_light(psq_matrix.get("3D")) if has_matrix else "⚪"
+    m65_light = _psq_tf_light(psq_matrix.get("65m")) if has_matrix else "⚪"
+
+    if uoa_dir_downgraded:
+        d_light = "⚪"
+    elif has_matrix and psq_matrix.get("D") is not None:
+        d_light = _psq_tf_light(psq_matrix.get("D"))
+    else:
+        raw_psq = r.get("psq_result")
+        psq_dict: Dict[str, Any] = raw_psq if isinstance(raw_psq, dict) else {}
+        d_mc = psq_dict.get("momentum_color")
+        if d_mc in ("DarkBlue", "Golden"):
+            d_light = "🟡"
+        elif sqz_dir in ("🟢", "🔴", "🟡", "⚪"):
+            d_light = sqz_dir
+        else:
+            d_light = "⚪"
+
+    prefix = "⏱️" if sqz_is_squeezing else ""
+    mom_text = "--" if sqz_missing else f"{sqz_mom:+.1f}"
+    return f"{prefix}{w_light}{d3_light}{d_light}{m65_light} {mom_text}"
+
+
+def _format_rr_stop_cell(
+    price_val: float,
+    call_wall: float,
+    put_wall: float,
+    atr_15m_res: float,
+    sto_uoa_items: list[dict[str, Any]],
+    sto_strikes_filtered: Any,
+    uoa_barrier_cap: Optional[float],
+) -> str:
+    """計算上方目標空間對下方停損風險之 R/R 與停損價（>= 2.20x 標示 ✅）。"""
+    if price_val <= 0:
+        return "--"
+
+    overhead_caps: list[float] = []
+    for source in (
+        sto_uoa_items,
+        sto_strikes_filtered if isinstance(sto_strikes_filtered, list) else [],
+    ):
+        for item in source:
+            if not isinstance(item, dict):
+                continue
+            if not str(item.get("type", "")).upper().startswith("C"):
+                continue
+            strike = _safe_float(item.get("strike"), 0.0)
+            if math.isfinite(strike) and strike > price_val:
+                overhead_caps.append(strike)
+    if uoa_barrier_cap is not None and uoa_barrier_cap > price_val:
+        overhead_caps.append(uoa_barrier_cap)
+    hard_cap_sto: Optional[float] = min(overhead_caps) if overhead_caps else None
+
+    target_candidates = [v for v in (call_wall, hard_cap_sto) if v and v > price_val]
+    if not target_candidates:
+        return "--"
+    reward = min(target_candidates) - price_val
+    if reward <= 0:
+        return "--"
+
+    structural_invalidation_line = (
+        put_wall - _MICROSTRUCTURE_SL_STRUCTURAL_ATR_MULT * atr_15m_res
+        if put_wall > 0
+        else None
+    )
+    risk_candidates: list[float] = [2.5 * atr_15m_res, price_val * 0.02]
+    if (
+        structural_invalidation_line is not None
+        and structural_invalidation_line < price_val
+    ):
+        risk_candidates.append(price_val - structural_invalidation_line)
+    risk = max(risk_candidates)
+    if risk <= 0:
+        return "--"
+
+    stop_price = round(price_val - risk, 2)
+    rr = round(reward / risk, 2)
+    icon = "✅" if rr >= _RADAR_RR_MIN_THRESHOLD else "⛔"
+    stop_fmt = f"${stop_price:.2f}" if stop_price < 10 else f"${stop_price:.1f}"
+    return f"{icon}{rr:.2f}x ({stop_fmt})"
+
+
+def _format_event_max_pain_cell(
+    r: Dict[str, Any],
+    price_val: float,
+    max_pain_strike: float,
+    mp_data: Any,
+    month_max_pains: list[Any],
+    cb_triggered: bool,
+    is_fixed_income: bool,
+) -> str:
+    """組合「財報倒數 / 週五痛點偏離」單元格。"""
+    hours = _to_float_or_none(r.get("earnings_tte_hours"))
+    dte_er = _to_float_or_none(r.get("dte_er"))
+    if hours is not None and hours >= 0:
+        if hours <= 48.0:
+            er_part = f"E:{int(round(hours))}h🚨"
+        elif hours <= 168.0:
+            days = (
+                int(round(dte_er))
+                if (dte_er is not None and dte_er > 0)
+                else max(1, int(round(hours / 24.0)))
+            )
+            er_part = f"E:{days}d⚠️"
+        else:
+            days = (
+                int(round(dte_er))
+                if (dte_er is not None and dte_er > 0)
+                else int(round(hours / 24.0))
+            )
+            er_part = f"E:{days}d"
+    elif dte_er is not None and dte_er >= 0:
+        days = int(round(dte_er))
+        if days <= 2:
+            er_part = f"E:{days * 24}h🚨"
+        elif days <= 7:
+            er_part = f"E:{days}d⚠️"
+        else:
+            er_part = f"E:{days}d"
+    else:
+        er_part = "E:--"
+
+    mp_val: Optional[float] = None
+    if not is_fixed_income and price_val > 0 and not cb_triggered:
+        best_dte: Optional[int] = None
+        for entry in month_max_pains:
+            if not isinstance(entry, dict):
+                continue
+            exp_str = entry.get("expiry")
+            cand_mp = _to_float_or_none(entry.get("max_pain"))
+            if not exp_str or cand_mp is None or cand_mp <= 0:
+                continue
+            try:
+                exp_dt = datetime.strptime(str(exp_str)[:10], "%Y-%m-%d").date()
+                dte = market_time.days_to_expiry_et(exp_dt)
+            except Exception:
+                continue
+            if 0 <= dte <= 7 and (best_dte is None or dte < best_dte):
+                best_dte = dte
+                mp_val = cand_mp
+
+        if mp_val is None and max_pain_strike > 0:
+            mp_exp = mp_data.get("expiry") if isinstance(mp_data, dict) else None
+            if isinstance(mp_exp, str) and len(mp_exp) >= 10:
+                try:
+                    exp_dt = datetime.strptime(mp_exp[:10], "%Y-%m-%d").date()
+                    dte = market_time.days_to_expiry_et(exp_dt)
+                    if 0 <= dte <= 7:
+                        mp_val = max_pain_strike
+                except Exception:
+                    mp_val = max_pain_strike
+            else:
+                mp_val = max_pain_strike
+
+    if mp_val is not None and mp_val > 0 and price_val > 0:
+        mp_dev = (price_val - mp_val) / mp_val * 100.0
+        mp_part = f"MP+{mp_dev:.1f}%🚨" if mp_dev > 15.0 else f"MP{mp_dev:+.1f}%"
+    else:
+        mp_part = "MP:--"
+
+    return f"{er_part} / {mp_part}"
 
 
 def create_max_pain_embed(symbol: str, data: Dict[str, Any]) -> discord.Embed:
@@ -781,6 +1179,8 @@ def build_radar_scan_embed(
     scan_results: List[Dict[str, Any]],
     scan_type_name: str,
     user_id: int,
+    *,
+    market_regime: Optional[str] = None,
 ) -> List[discord.Embed]:
     """
     建構持倉/掛單/期權標的的批次掃描量化與情緒彙總 Embed 列表。
@@ -812,11 +1212,34 @@ def build_radar_scan_embed(
     # 使用者設定與投組 Greeks 對所有列相同，整個 Embed 建構只查一次
     ctx_db = database.get_full_user_context(user_id)
 
-    # 將 scan_results 分組，每組最多 10 個標的
+    effective_global_regime: Optional[str] = market_regime
+    if effective_global_regime is None:
+        for item in scan_results:
+            if isinstance(item, dict) and item.get("market_regime") is not None:
+                effective_global_regime = str(item["market_regime"])
+                break
+
+    ordered_results = list(scan_results)
+    if is_broad_market_positive(effective_global_regime):
+        ordered_results.sort(
+            key=lambda row: (
+                0
+                if priority_tracking_rank(
+                    _is_radar_row_skew_exempt(row),
+                    str(row["market_regime"])
+                    if isinstance(row, dict) and row.get("market_regime") is not None
+                    else effective_global_regime,
+                )
+                == 1
+                else 1
+            )
+        )
+
+    # 將 ordered_results 分組，每組最多 10 個標的
     chunk_size = 10
     chunks = [
-        scan_results[i : i + chunk_size]
-        for i in range(0, len(scan_results), chunk_size)
+        ordered_results[i : i + chunk_size]
+        for i in range(0, len(ordered_results), chunk_size)
     ]
     if not chunks:
         chunks = [[]]
@@ -843,6 +1266,7 @@ def build_radar_scan_embed(
         md_lines = []
         page_has_degraded_row = False
         page_has_proxy_put_wall = False
+        page_has_macro_backwardation = False
 
         for r in chunk:
             sym = r["symbol"]
@@ -1193,55 +1617,73 @@ def build_radar_scan_embed(
                             f"• 🚀 價格已極度逼近本週波動下緣 (${em_low:.2f})，且距離 Max Pain 有 {dist_pct:+.1f}% 的多頭磁吸引力，建議部署限價捕獵。"
                         )
 
-                # 穿透式 UOA 與偏離度聯動判定：當偏離度顯著時 (例如 |dist_pct| > 10%)
-                if abs(dist_pct) > 10.0:
-                    data = {
-                        "symbol": sym,
-                        "spot": price_val,
-                        "max_pain": max_pain_strike,
-                        "put_wall": put_wall,
-                        "gex_status": "NEGATIVE_GAMMA_ZONE"
-                        if is_neg_gamma
-                        else "POSITIVE_GAMMA",
-                        "uoa_calls_vol": uoa_calls_vol,
-                        "uoa_puts_vol": uoa_puts_vol,
-                        "skew_percentile": r.get("skew_percentile"),
-                        "iv_rank": iv_rank_val,
-                    }
-
-                    # Skew 分位未知時維持 None (insight_generator 跳過該指標)；
-                    # 過去依 skew 正負號捏造 75/25/50 分位。
-                    insight_str = _strip_sym_prefix(
-                        compute_realtime_insights(data), sym
-                    )
-                    if insight_str:
-                        insights.append(insight_str)
+            radar_cache = r.get("radar_cache")
+            if not isinstance(radar_cache, dict):
+                radar_cache = {}
 
             # 連動 SQZ MOM 擠壓蓄力 (Squeeze Momentum)
             psq_result = r.get("psq_result") or {}
-            sqz_missing = not psq_result
-            if not psq_result:
-                sqz_dir = "⚪"
-                sqz_is_squeezing = False
-                sqz_mom = 0.0
-            else:
-                sqz_dir_raw = psq_result.get(
-                    "direction", psq_result.get("signal_direction", "⚪")
-                )
-                if sqz_dir_raw == "Long":
-                    sqz_dir = "🟢"
-                elif sqz_dir_raw == "Short":
-                    sqz_dir = "🔴"
-                elif sqz_dir_raw == "Neutral":
-                    sqz_dir = "⚪"
-                else:
-                    sqz_dir = sqz_dir_raw
-                sqz_is_squeezing = bool(psq_result.get("is_squeezing", False))
-                mom_field = psq_result.get("momentum")
-                if mom_field is None:
-                    mom_field = psq_result.get("momentum_value")
-                sqz_mom = _safe_float(mom_field, 0.0)
-                sqz_missing = _to_float_or_none(mom_field) is None
+            (
+                sqz_dir,
+                sqz_is_squeezing,
+                sqz_mom,
+                sqz_missing,
+                is_sqz_expanding,
+            ) = _resolve_psq_state(r)
+            (
+                net_gex_meta,
+                call_wall_meta,
+                prev_call_wall_meta,
+                _,
+                reanchored_up_meta,
+            ) = _extract_radar_gex_and_callwall_meta(r)
+            row_regime = (
+                str(r["market_regime"])
+                if r.get("market_regime") is not None
+                else effective_global_regime
+            )
+            is_skew_exempt = is_long_gamma_sqz_callwall_exempt(
+                net_gex_meta,
+                sqz_mom if not sqz_missing else None,
+                call_wall=call_wall_meta if call_wall_meta > 0 else None,
+                previous_call_wall=(
+                    prev_call_wall_meta if prev_call_wall_meta > 0 else None
+                ),
+                call_wall_reanchored_up=reanchored_up_meta,
+                is_sqz_expanding=is_sqz_expanding,
+            )
+            is_priority_one = priority_tracking_rank(is_skew_exempt, row_regime) == 1
+
+            # 穿透式 UOA 與偏離度聯動判定：當偏離度顯著時 (例如 |dist_pct| > 10%)
+            if max_pain_strike > 0 and price_val > 0 and abs(dist_pct) > 10.0:
+                data = {
+                    "symbol": sym,
+                    "spot": price_val,
+                    "max_pain": max_pain_strike,
+                    "put_wall": put_wall,
+                    "call_wall": call_wall_meta if call_wall_meta > 0 else None,
+                    "previous_call_wall": (
+                        prev_call_wall_meta if prev_call_wall_meta > 0 else None
+                    ),
+                    "call_wall_reanchored_up": reanchored_up_meta,
+                    "net_gex": net_gex_meta,
+                    "sqz_momentum": sqz_mom if not sqz_missing else None,
+                    "is_sqz_expanding": is_sqz_expanding,
+                    "market_regime": row_regime,
+                    "gex_status": "NEGATIVE_GAMMA_ZONE"
+                    if is_neg_gamma
+                    else "POSITIVE_GAMMA",
+                    "uoa_calls_vol": uoa_calls_vol,
+                    "uoa_puts_vol": uoa_puts_vol,
+                    "skew_percentile": r.get("skew_percentile"),
+                    "iv_rank": iv_rank_val,
+                }
+
+                # Skew 分位未知時維持 None (insight_generator 跳過該指標)；
+                # 過去依 skew 正負號捏造 75/25/50 分位。
+                insight_str = _strip_sym_prefix(compute_realtime_insights(data), sym)
+                if insight_str:
+                    insights.append(insight_str)
 
             # --- 新增：UOA Barrier Index (做市商實質封頂/地板) ---
             # 封頂只認現價「上方」的 CALL、地板只認現價「下方」的 PUT，且取最近
@@ -1251,6 +1693,7 @@ def build_radar_scan_embed(
             uoa_list_safe = r.get("uoa") or []
             uoa_barrier_cap: Optional[float] = None
             uoa_barrier_floor: Optional[float] = None
+            uoa_dir_downgraded = False
 
             for u in uoa_list_safe:
                 u_vol = float(u.get("volume", 0) or 0)
@@ -1269,6 +1712,7 @@ def build_radar_scan_embed(
             if uoa_barrier_cap is not None and sqz_mom > 0:
                 if sqz_dir == "🟢":
                     sqz_dir = "⚪"
+                uoa_dir_downgraded = True
                 insights.append(
                     f"• 🧱 偵測到上方 ${uoa_barrier_cap:.2f} 存在實質硬封頂 (Volume > 5x OI)，SQZ 多頭動能方向已降級為中性。"
                 )
@@ -1276,6 +1720,7 @@ def build_radar_scan_embed(
             if uoa_barrier_floor is not None and sqz_mom < 0:
                 if sqz_dir == "🔴":
                     sqz_dir = "⚪"
+                uoa_dir_downgraded = True
                 insights.append(
                     f"• 🧱 偵測到下方 ${uoa_barrier_floor:.2f} 存在實質硬地板 (Volume > 5x OI)，SQZ 空頭動能方向已降級為中性。"
                 )
@@ -1331,7 +1776,8 @@ def build_radar_scan_embed(
             skew_percentile_val = float(skew_raw) if skew_raw is not None else None
 
             if (
-                sqz_mom > 0
+                not is_skew_exempt
+                and sqz_mom > 0
                 and skew_percentile_val is not None
                 and skew_percentile_val > SKEW_DIVERGENCE_HIGH_PERCENTILE
             ):
@@ -1340,10 +1786,17 @@ def build_radar_scan_embed(
                 insights.append(
                     f"• 🚨 SQZ 呈現多頭但 Skew 分位極端 ({skew_percentile_val:.1f}%)，判定為散戶追高/機構偷買 Put 防禦之偽突破，【已封鎖單腿看多建議】。"
                 )
-
-            radar_cache = r.get("radar_cache")
-            if not isinstance(radar_cache, dict):
-                radar_cache = {}
+            elif (
+                is_skew_exempt
+                and skew_percentile_val is not None
+                and skew_percentile_val > SKEW_DIVERGENCE_HIGH_PERCENTILE
+                and not (max_pain_strike > 0 and price_val > 0 and abs(dist_pct) > 10.0)
+            ):
+                insights.append(
+                    f"• 🟢 LONG_GAMMA + SQZ 擴張 + CallWall 上移，豁免高 Skew ({skew_percentile_val:.1f}%) 偽突破/防洗盤封鎖"
+                    + (f"（{PRIORITY_TRACKING_BADGE}）" if is_priority_one else "")
+                    + "。"
+                )
 
             # 訊號融合層嚴格布林 AND-gate (Entry Trigger)
             # 須在牆體警示之前算出：CallWall 軋空警示與下方灰階戰術建議共用同一個
@@ -1710,7 +2163,11 @@ def build_radar_scan_embed(
             is_iv_backwardation = term_structure > 1.05
             earnings_soon = _radar_earnings_within_window(r, iv_metrics)
             if is_iv_backwardation:
-                iv_strategy_str = "⚠️財報事件期" if earnings_soon else "⚠️總經事件防禦期"
+                if earnings_soon:
+                    iv_strategy_str = "⚠️財報事件期"
+                else:
+                    iv_strategy_str = "⚠️期限倒掛"
+                    page_has_macro_backwardation = True
             elif is_neg_gamma:
                 iv_strategy_str = "🔴禁賣Put"
             elif iv_rank_val is not None and iv_rank_val < 15.0:
@@ -1805,7 +2262,8 @@ def build_radar_scan_embed(
                     f"• 🚨 Skew 避險分位 {skew_percentile_val:.0f}% 極端背離，疊加 Max Pain 向下引力，且無 DTE≥7 機構買盤護航，結構性風險合流。"
                 )
             elif (
-                skew_percentile_val is not None
+                not is_skew_exempt
+                and skew_percentile_val is not None
                 and skew_percentile_val > SKEW_HIGH_DEFENSE_PERCENTILE
             ):
                 tactical_adv = "🛑 防洗盤處置，嚴守 15 分鐘實體 K 線撤退線"
@@ -1843,6 +2301,12 @@ def build_radar_scan_embed(
                 tactical_adv = f"🟢 超跌磁吸，預期向 ${max_pain_strike:.1f} 收斂"
             elif dist_pct >= 10.0:
                 tactical_adv = f"⚠️ 籌碼斷層，防範向 ${max_pain_strike:.1f} 壓回"
+            elif is_skew_exempt:
+                tactical_adv = (
+                    "🥇 #1 優先追蹤：高Skew豁免，現貨續抱"
+                    if is_priority_one
+                    else "🟢 高Skew豁免：正Gamma動能擴張，續抱追蹤"
+                )
 
             if price_missing:
                 price_str_md = "--"
@@ -1857,6 +2321,9 @@ def build_radar_scan_embed(
             g_p_wall_str = (
                 f"({gex_pol}) {g_p_wall_str}" if g_p_wall_str != "N/A" else "N/A"
             )
+            gp_neggex_str = (
+                f"{g_p_wall_str} ({neg_gex_str})" if g_p_wall_str != "N/A" else "N/A"
+            )
             sp_disp = (
                 f"{skew_percentile_val:.0f}%"
                 if skew_percentile_val is not None
@@ -1868,19 +2335,42 @@ def build_radar_scan_embed(
                 skew_pct_str = f"{sp_disp} ({skew_val:+.2f}%)"
             else:
                 skew_pct_str = sp_disp
-            # 與上方警示共用同一個 sqz_mom，不再從 psq_result 重新解析
-            sqz_vec_str = (
-                "--"
-                if sqz_missing
-                else f"{'⏱️' if sqz_is_squeezing else ''}{sqz_dir}{sqz_mom:+.1f}"
+
+            mtf_res_str = _format_mtf_resonance_cell(
+                r,
+                radar_cache,
+                sqz_dir,
+                sqz_is_squeezing,
+                sqz_mom,
+                sqz_missing,
+                uoa_dir_downgraded,
             )
+            rr_stop_str = _format_rr_stop_cell(
+                price_val,
+                call_wall,
+                put_wall,
+                atr_15m_res,
+                sto_uoa_items,
+                sto_strikes_filtered,
+                uoa_barrier_cap,
+            )
+            event_mp_str = _format_event_max_pain_cell(
+                r,
+                price_val,
+                max_pain_strike,
+                mp_data,
+                month_max_pains,
+                cb_triggered,
+                is_fixed_income,
+            )
+            iv_em_z_str = f"{iv_strategy_str} / {em_z_score_str}"
 
             # 標的異常與偏離度視覺強連動標示 (⚠️ 快速識別)
             is_high_risk_or_anomaly = (
                 abs(dist_pct) > 10.0
                 or is_neg_gamma
-                or bool(radar_cache.get("is_divergence"))
-                or bool(radar_cache.get("is_skew_extreme"))
+                or (bool(radar_cache.get("is_divergence")) and not is_skew_exempt)
+                or (bool(radar_cache.get("is_skew_extreme")) and not is_skew_exempt)
                 or any(mark in status_label for mark in ["⚠️", "🚨", "🛑"])
                 or cb_triggered
             )
@@ -1907,12 +2397,26 @@ def build_radar_scan_embed(
                 if freshness.is_stale
                 else ""
             )
-            sym_cell_md = f"{risk_prefix}{freshness_prefix} {sym}".strip()
+            priority_prefix = "🥇#1" if is_priority_one else ""
+            sym_cell_md = (
+                f"{priority_prefix}{risk_prefix}{freshness_prefix} {sym}".strip()
+            )
 
-            sto_cell_md = _clip_cell(sto_str, _RADAR_STO_CELL_MAX_CHARS)
-            top_uoa_cell_md = _clip_cell(top_uoa_str, _RADAR_FREE_TEXT_CELL_MAX_CHARS)
+            if sto_str != "N/A" and top_uoa_str != "N/A":
+                sto_top_uoa_str = f"{sto_str} · {top_uoa_str}"
+            elif sto_str != "N/A":
+                sto_top_uoa_str = sto_str
+            elif top_uoa_str != "N/A":
+                sto_top_uoa_str = top_uoa_str
+            else:
+                sto_top_uoa_str = "N/A"
+            sto_uoa_cell_md = _clip_cell(sto_top_uoa_str, _RADAR_STO_UOA_CELL_MAX_CHARS)
             tactical_cell_md = _clip_cell(tactical_adv, _RADAR_FREE_TEXT_CELL_MAX_CHARS)
-            md_line = f"| {sym_cell_md} | {price_str_md} | {g_p_wall_str} | {skew_pct_str} | {sqz_vec_str} | {neg_gex_str} | {sto_cell_md} | {iv_strategy_str} | {em_z_score_str} | {top_uoa_cell_md} | {tactical_cell_md} |"
+            md_line = (
+                f"| {sym_cell_md} | {price_str_md} | {gp_neggex_str} | {skew_pct_str} "
+                f"| {mtf_res_str} | {rr_stop_str} | {event_mp_str} | {iv_em_z_str} "
+                f"| {sto_uoa_cell_md} | {tactical_cell_md} |"
+            )
             md_lines.append(md_line)
             # ---- 產生 Markdown 行結束 ----
 
@@ -1920,7 +2424,10 @@ def build_radar_scan_embed(
             embed.title = f"{embed.title} [快取/降級]"
 
         radar_title = "🧠 核心 AI 暨持倉量化雷達"
-        md_table_header = "| 標的 | 現價 (漲跌%) | G/P-Wall(±) | Skw% | SQZ向量 | Neg-GEX | STO 鎖死 | IV 策略 | EM Z-Score | 單一最強巨鯨異動 (Top UOA) | 灰階戰術建議 |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+        md_table_header = (
+            "| 標的 | 現價 (漲跌%) | G/P-Wall / Neg-GEX | Skw% | MTF共振 | R/R (停損) | 事件/痛點 | IV / EM-Z | STO / Top UOA | 戰術建議 |\n"
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+        )
 
         # 動態安全分塊：確保單一 codeblock 不超過 900 字元 (通常容納 3~4 列)
         max_chunk_chars = 900
@@ -1962,7 +2469,11 @@ def build_radar_scan_embed(
                 inline=False,
             )
 
-        embed.description = ""
+        embed.description = (
+            "⚠️總經事件防禦期：偵測到標的 IV 期限結構倒掛 (>1.05x)，全域賣方策略降級防禦。"
+            if page_has_macro_backwardation
+            else ""
+        )
 
         # 獨立風控圖例與指標指引欄位 (避免擠佔表格 codeblock 字元數)
         legend_notes = (
@@ -2117,16 +2628,34 @@ def _spy_ratio_suspect(macro_data: Dict[str, Any]) -> bool:
     return not (lo <= spx / spot <= hi)
 
 
-def _gamma_unmet_reasons(macro_data: Dict[str, Any]) -> str:
-    """依實際資料組出 short_gamma_critical 尚未成立的原因（只描述已檢查的事實）。
+def _gamma_unmet_reasons(
+    macro_data: Dict[str, Any], *, triple_lock: bool = False
+) -> str:
+    """依實際資料組出 short_gamma_critical / 深層破位三重硬鎖尚未成立的原因（只描述已檢查的事實）。
 
-    閘門：VIX > 20 且 VTS 倒掛（VTS 缺值／過期時改依 VIX > 25），見 unified_terminal/utils.py。
+    - triple_lock=False（淺負 Gamma 區）：VIX > 20 且 VTS 倒掛（VTS 缺值／過期時改依 VIX > 25）。
+    - triple_lock=True（深層破位區 > 1.0%）：VIX >= 22.0 且 VTS > 1.00。
     """
     vix = _opt_float(macro_data.get("vix"))
-    vts = _opt_float(macro_data.get("vts_ratio"))
+    vts = (
+        None
+        if bool(macro_data.get("vts_is_expired", False))
+        else _opt_float(macro_data.get("vts_ratio"))
+    )
     vix_ok = vix is not None and vix > 0
     vts_ok = vts is not None and vts > 0
     reasons: List[str] = []
+    if triple_lock:
+        if not vix_ok:
+            reasons.append("VIX 缺值")
+        elif vix is not None and vix < 22.0:
+            reasons.append(f"VIX {vix:.2f} < 22.0")
+        if not vts_ok:
+            reasons.append("VTS 缺值")
+        elif vts is not None and vts <= 1.0:
+            reasons.append(f"VTS {vts:.2f} ≤ 1.00")
+        return "、".join(reasons)
+
     if not vix_ok:
         reasons.append("VIX 缺值")
     elif vix is not None and vix <= 20.0:
@@ -2271,16 +2800,37 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
     )
     is_recession_unknown = not is_recession_warning and recession_state_raw == "UNKNOWN"
 
+    gex_is_expired = bool(macro_data.get("gex_is_expired", False))
+    _spot_for_zone = None if gex_is_expired else _opt_float(macro_data.get("spy_spot"))
+    _flip_for_zone = (
+        None if gex_is_expired else _opt_float(macro_data.get("spy_gamma_flip"))
+    )
+    _flip_zone = classify_gamma_flip_zone(_spot_for_zone, _flip_for_zone)
+    _vix_for_lock = _opt_float(macro_data.get("vix"))
+    _vts_for_lock = (
+        None
+        if bool(macro_data.get("vts_is_expired", False))
+        else _opt_float(macro_data.get("vts_ratio"))
+    )
+    _triple_lock = (not gex_is_expired) and (
+        is_deep_breakdown_triple_lock(
+            _vix_for_lock, _vts_for_lock, _spot_for_zone, _flip_for_zone
+        )
+        or bool(macro_data.get("deep_breakdown_triple_lock", False))
+    )
+
     # 決定顏色
     color = discord.Color.green()
-    if is_recession_warning or macro_data.get("short_gamma_critical", False):
+    if (
+        is_recession_warning
+        or macro_data.get("short_gamma_critical", False)
+        or _triple_lock
+    ):
         color = discord.Color.red()
     elif is_degraded:
         color = discord.Color.orange()
     # 🟡 負 Gamma／臨界（非 CRITICAL）或衰退判定資料不足：邊框改 gold，優先於降級橘色以外的綠色預設
-    _pre_buf = _spy_flip_buffer_pct(
-        macro_data, bool(macro_data.get("gex_is_expired", False))
-    )
+    _pre_buf = _spy_flip_buffer_pct(macro_data, gex_is_expired)
     if color == discord.Color.green() and (
         is_recession_unknown
         or (_pre_buf is not None and _pre_buf < _FLIP_KNIFE_EDGE_PCT)
@@ -2318,7 +2868,6 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
 
     # 狀態標記
     gex_is_fallback = macro_data.get("gex_is_fallback", False)
-    gex_is_expired = bool(macro_data.get("gex_is_expired", False))
     if gex_is_expired:
         gex_age_text = _format_cache_age(macro_data.get("gex_cache_age_seconds"))
         gex_suffix = f" \u001b[1;33m[{gex_age_text}快取・不納入判定]\u001b[0m"
@@ -2332,15 +2881,30 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
     approx = "≈" if macro_data.get("spy_spot_is_derived") is True else ""
     spy_flip_px = _opt_float(macro_data.get("spy_gamma_flip")) or 0.0
     gamma_state: str  # CRITICAL／NEGATIVE／KNIFE_EDGE／NORMAL
-    if macro_data.get("short_gamma_critical", False):
+    if _triple_lock:
+        gamma_state = "CRITICAL"
+        buf_note = (
+            f"低於 Flip {approx}{flip_buf:+.2f}% > 1.0% 且 "
+            if flip_buf is not None
+            else ""
+        )
+        short_gamma_desc = f"🚨 CRITICAL｜深層破位三重硬鎖（{buf_note}VIX ≥ 22.0、VTS > 1.00，網格步長 1.5x 已生效）"
+    elif macro_data.get("short_gamma_critical", False):
         gamma_state = "CRITICAL"
         short_gamma_desc = "🚨 CRITICAL (網格步長 1.5x 已生效)"
+    elif _flip_zone == "SHALLOW_NEGATIVE_GAMMA" and flip_buf is not None:
+        gamma_state = "NEGATIVE"
+        unmet = _gamma_unmet_reasons(macro_data, triple_lock=False)
+        short_gamma_desc = (
+            f"🟡 淺負 Gamma 區 (0%~-1.0%)：嚴禁 -3x，減碼轉 BOXX／至多 -1x PSQ/SH"
+            f"（低於 Flip {approx}{flip_buf:+.2f}%，踩踏條件未全成立：{unmet or '未達危機門檻'}）"
+        )
     elif flip_buf is not None and flip_buf < 0:
         gamma_state = "NEGATIVE"
-        unmet = _gamma_unmet_reasons(macro_data)
+        unmet = _gamma_unmet_reasons(macro_data, triple_lock=True)
         short_gamma_desc = (
-            f"🟡 負 Gamma 區（低於 Flip {approx}{flip_buf:+.2f}%），"
-            f"踩踏條件未全成立（{unmet or '未達危機門檻'}），網格維持"
+            f"🟡 深層破位預警（低於 Flip {approx}{flip_buf:+.2f}% > 1.0%），"
+            f"三重硬鎖未全成立（{unmet or '未達 VIX ≥ 22.0 / VTS > 1.00'}），網格維持"
         )
     elif flip_buf is not None and flip_buf < _FLIP_KNIFE_EDGE_PCT:
         gamma_state = "KNIFE_EDGE"

@@ -215,8 +215,8 @@ def test_build_radar_scan_embed_top_uoa_clean_action() -> None:
     assert table_field.value is not None
     # 應包含精簡版 BTO 格式
     assert "🔥 08/28 $230.0C (BTO 15k)" in table_field.value
-    # 應包含 SQZ 向量 🟢+8.5
-    assert "🟢+8.5" in table_field.value
+    # 應包含 MTF 共振與 SQZ 動能 ⚪⚪🟢⚪ +8.5
+    assert "⚪⚪🟢⚪ +8.5" in table_field.value
 
 
 def _build_entry_trigger_scan_result(**overrides: Any) -> dict:

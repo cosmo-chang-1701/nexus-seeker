@@ -8,6 +8,7 @@ from typing import Any, Optional
 from market_analysis.sentiment.skew_taxonomy import (
     SKEW_DIVERGENCE_HIGH_PERCENTILE,
     SKEW_DIVERGENCE_LOW_PERCENTILE,
+    is_long_gamma_sqz_callwall_exempt,
 )
 from services.background_tasks import spawn_background
 
@@ -94,7 +95,89 @@ def _radar_kv_keys(sym: str, today_str: str) -> list[str]:
         f"month_mp_{up}",
         f"month_max_pains_{up}",
         f"ma20_{up}",
+        f"psq_matrix_{up}",
     ]
+
+
+_MTF_MATRIX_KEYS: tuple[str, ...] = ("W", "3D", "D", "65m", "15m", "5m")
+
+
+def _serialize_psq_matrix(matrix: Any) -> dict[str, dict[str, Any]]:
+    """將 PsqMatrix（TimeframeState 或 dict）序列化為精簡 JSON 字典供快取與雷達呈現。"""
+    if not isinstance(matrix, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for tf in _MTF_MATRIX_KEYS:
+        st = matrix.get(tf)
+        if st is None:
+            continue
+        if isinstance(st, dict):
+            mv = st.get("momentum_value", st.get("momentum"))
+            mc = st.get("momentum_color")
+            sq = st.get("is_squeezing")
+            lvl = st.get("squeeze_level")
+        else:
+            mv = getattr(st, "momentum_value", None)
+            mc = getattr(st, "momentum_color", None)
+            sq = getattr(st, "is_squeezing", None)
+            lvl = getattr(st, "squeeze_level", None)
+        entry: dict[str, Any] = {}
+        if mv is not None and not isinstance(mv, bool):
+            try:
+                mv_f = float(mv)
+                if math.isfinite(mv_f):
+                    entry["momentum_value"] = mv_f
+            except (TypeError, ValueError):
+                pass
+        if isinstance(mc, str) and mc:
+            entry["momentum_color"] = mc
+        if isinstance(sq, bool):
+            entry["is_squeezing"] = sq
+        if isinstance(lvl, str) and lvl:
+            entry["squeeze_level"] = lvl
+        if entry:
+            out[tf] = entry
+    return out
+
+
+def _has_cached_earnings_record(sym: str) -> bool:
+    """判斷 earnings_calendar_cache 是否已有該標的之財報日期紀錄（含已公布）。"""
+    try:
+        from database.calendar_cache import get_cached_earnings
+
+        earnings = get_cached_earnings(sym)
+        return bool(earnings and earnings.get("earnings_date"))
+    except Exception:
+        return False
+
+
+def _load_cached_earnings_timing(sym: str) -> tuple[Optional[int], Optional[float]]:
+    """從 SQLite earnings_calendar_cache 讀取快取財報日並換算 (dte_er, earnings_tte_hours)。"""
+    try:
+        import market_time
+        from database.calendar_cache import get_cached_earnings
+        from services.calendar_service import calendar_service
+
+        earnings = get_cached_earnings(sym)
+        if not earnings or not earnings.get("earnings_date"):
+            return None, None
+        earn_date_str = str(earnings["earnings_date"])[:10]
+        earn_date = datetime.strptime(earn_date_str, "%Y-%m-%d").date()
+        today_ny = datetime.now(market_time.ny_tz).date()
+        days = (earn_date - today_ny).days
+        if days < 0:
+            return None, None
+        ev = calendar_service._build_earnings_event(
+            sym.upper(), earn_date, earnings.get("hour")
+        )
+        if ev is not None and ev.is_released:
+            return None, None
+        tte_hours: Optional[float] = None
+        if ev is not None and ev.tte_hours >= 0:
+            tte_hours = float(ev.tte_hours)
+        return days, tte_hours
+    except Exception:
+        return None, None
 
 
 def _parse_iso_date(value: Any) -> Optional[str]:
@@ -648,6 +731,59 @@ class RadarDataMixin:
                 and uoa_age_seconds >= _EDGE_SNAPSHOT_MAX_AGE_SECONDS
             )
 
+        psq_matrix_raw = radar_cache.get("psq_matrix") or kv.get(
+            f"psq_matrix_{sym.upper()}"
+        )
+        psq_matrix_fast: Optional[dict[str, dict[str, Any]]] = (
+            _serialize_psq_matrix(psq_matrix_raw)
+            if isinstance(psq_matrix_raw, dict) and psq_matrix_raw
+            else None
+        )
+        if not psq_matrix_fast:
+            psq_matrix_fast = None
+
+        dte_er_fast, earnings_tte_hours_fast = await asyncio.to_thread(
+            _load_cached_earnings_timing, sym
+        )
+        if (
+            dte_er_fast is None
+            and earnings_tte_hours_fast is None
+            and not radar_is_stale
+            and (
+                radar_cache.get("dte_er") is not None
+                or radar_cache.get("earnings_tte_hours") is not None
+            )
+            and not await asyncio.to_thread(_has_cached_earnings_record, sym)
+        ):
+            dte_er_fast = radar_cache.get("dte_er")
+            earnings_tte_hours_fast = radar_cache.get("earnings_tte_hours")
+
+        prev_call_wall_fast = float(
+            gex_data.get("previous_call_wall")
+            or market_cache.get("previous_call_wall")
+            or radar_cache.get("previous_call_wall")
+            or 0.0
+        )
+        prev_put_wall_fast = float(
+            gex_data.get("previous_put_wall")
+            or market_cache.get("previous_put_wall")
+            or radar_cache.get("previous_put_wall")
+            or 0.0
+        )
+        d_entry_fast = (psq_matrix_fast or {}).get("D") or {}
+        d_mom_color_fast = radar_cache.get(
+            "squeeze_momentum_color"
+        ) or d_entry_fast.get("momentum_color")
+        is_sqz_exp_fast: Optional[bool] = (
+            radar_cache.get("is_sqz_expanding")
+            if isinstance(radar_cache.get("is_sqz_expanding"), bool)
+            else (
+                True
+                if d_mom_color_fast == "LightBlue"
+                else (False if d_mom_color_fast == "DarkBlue" else None)
+            )
+        )
+
         return {
             "_freshness": {
                 "mp_age_seconds": _mc_age,
@@ -690,6 +826,8 @@ class RadarDataMixin:
             },
             "iv_metrics": iv_metrics,
             "iv_data": iv_metrics,
+            "dte_er": dte_er_fast,
+            "earnings_tte_hours": earnings_tte_hours_fast,
             "uoa": uoa_data,
             "uoa_age_seconds": uoa_age_seconds,
             "atr_14": atr_14,
@@ -702,25 +840,20 @@ class RadarDataMixin:
                 "momentum_value": sqz_mom,
                 "signal_direction": sqz_dir,
                 "direction": sqz_dir,
+                **({"momentum_color": d_mom_color_fast} if d_mom_color_fast else {}),
+                **(
+                    {"is_sqz_expanding": is_sqz_exp_fast}
+                    if is_sqz_exp_fast is not None
+                    else {}
+                ),
             },
-            "previous_call_wall": float(
-                market_cache.get("previous_call_wall")
-                or radar_cache.get("previous_call_wall")
-                or 0.0
-            ),
-            "previous_put_wall": float(
-                market_cache.get("previous_put_wall")
-                or radar_cache.get("previous_put_wall")
-                or 0.0
-            ),
+            "psq_matrix": psq_matrix_fast,
+            "previous_call_wall": prev_call_wall_fast,
+            "previous_put_wall": prev_put_wall_fast,
             "gex_metrics": {
                 "put_wall": put_wall,
                 "call_wall": call_wall,
-                "previous_call_wall": float(
-                    market_cache.get("previous_call_wall")
-                    or radar_cache.get("previous_call_wall")
-                    or 0.0
-                ),
+                "previous_call_wall": prev_call_wall_fast,
                 "net_gex": net_gex,
                 "put_wall_gex": put_wall_gex,
                 "gamma_flip": gamma_flip,
@@ -729,11 +862,7 @@ class RadarDataMixin:
             "gex_profile_data": {
                 "put_wall": put_wall,
                 "call_wall": call_wall,
-                "previous_call_wall": float(
-                    market_cache.get("previous_call_wall")
-                    or radar_cache.get("previous_call_wall")
-                    or 0.0
-                ),
+                "previous_call_wall": prev_call_wall_fast,
                 "net_gex": net_gex,
                 "gex_profile": gex_data.get("gex_profile", {}),
                 "put_wall_gex": put_wall_gex,
@@ -946,29 +1075,17 @@ class RadarDataMixin:
             "iv_term_structure_status": iv_m.iv_term_structure_status if iv_m else None,
         }
 
-        # 取得 DTE-ER (距離財報天數)
-        dte_er = None
-        try:
-            from database.calendar_cache import get_cached_earnings
-
-            earnings = get_cached_earnings(sym)
-            if earnings and earnings.get("earnings_date"):
-                from datetime import datetime
-
-                earn_date_str = earnings["earnings_date"][:10]
-                earn_date = datetime.strptime(earn_date_str, "%Y-%m-%d").date()
-                today_dt = datetime.now().date()
-                days = (earn_date - today_dt).days
-                if days >= 0:
-                    dte_er = days
-        except Exception:
-            pass
+        # 取得 DTE-ER (距離財報天數) 與精確倒數小時
+        dte_er, earnings_tte_hours = await asyncio.to_thread(
+            _load_cached_earnings_timing, sym
+        )
 
         # 取得 PSQ 與真實 20 日 SMA
         from services.market_data_service import get_history_df
 
         df_hist = await get_history_df(sym, period="1y", interval="1d")
-        psq_res = {}
+        psq_res: dict[str, Any] = {}
+        psq_matrix_serialized: Optional[dict[str, dict[str, Any]]] = None
         ma20_val: Optional[float] = None
         atr_14 = 0.0
         if df_hist is not None and not df_hist.empty:
@@ -1006,6 +1123,14 @@ class RadarDataMixin:
                         if psq_obj.signal_direction == "Long"
                         else ("🔴" if psq_obj.signal_direction == "Short" else "⚪"),
                         "squeeze_level": psq_obj.squeeze_level,
+                        "momentum_color": psq_obj.momentum_color,
+                        "is_sqz_expanding": (
+                            True
+                            if psq_obj.momentum_color == "LightBlue"
+                            else (
+                                False if psq_obj.momentum_color == "DarkBlue" else None
+                            )
+                        ),
                     }
                     await save_squeeze_cache(
                         sym,
@@ -1013,6 +1138,72 @@ class RadarDataMixin:
                         psq_res["momentum_value"],
                         psq_res["signal_direction"],
                     )
+
+            try:
+                import pandas as pd
+
+                if isinstance(df_hist.index, pd.DatetimeIndex):
+                    import market_time
+                    from market_analysis.squeeze_entry.timeframes import (
+                        _session_ordinals,
+                        build_matrix,
+                    )
+                    from services.llm_service import is_memory_safe
+
+                    df_daily_naive = df_hist
+                    if df_daily_naive.index.tz is not None:
+                        df_daily_naive = df_daily_naive.copy()
+                        df_daily_naive.index = df_daily_naive.index.tz_convert(
+                            market_time.ny_tz
+                        ).tz_localize(None)
+                    now_ny = datetime.now(market_time.ny_tz).replace(tzinfo=None)
+                    df_5m_naive: Optional[pd.DataFrame] = None
+                    if is_memory_safe():
+                        try:
+                            raw_5m = await get_history_df(
+                                sym, period="1mo", interval="5m"
+                            )
+                            if (
+                                raw_5m is not None
+                                and not raw_5m.empty
+                                and isinstance(raw_5m.index, pd.DatetimeIndex)
+                            ):
+                                df_5m_naive = raw_5m
+                                if df_5m_naive.index.tz is not None:
+                                    df_5m_naive = df_5m_naive.copy()
+                                    df_5m_naive.index = df_5m_naive.index.tz_convert(
+                                        market_time.ny_tz
+                                    ).tz_localize(None)
+                        except Exception:
+                            df_5m_naive = None
+                    ordinals = await asyncio.to_thread(
+                        _session_ordinals,
+                        df_daily_naive.index[0].date(),
+                        now_ny.date(),
+                    )
+                    raw_matrix = await asyncio.to_thread(
+                        build_matrix,
+                        df_daily_naive,
+                        None,
+                        df_5m_naive,
+                        now_ny,
+                        ordinals,
+                    )
+                    serialized = _serialize_psq_matrix(raw_matrix)
+                    if serialized:
+                        psq_matrix_serialized = serialized
+                        d_entry = serialized.get("D") or {}
+                        if "momentum_color" not in psq_res and d_entry.get(
+                            "momentum_color"
+                        ):
+                            d_mc = d_entry["momentum_color"]
+                            psq_res["momentum_color"] = d_mc
+                            if d_mc == "LightBlue":
+                                psq_res["is_sqz_expanding"] = True
+                            elif d_mc == "DarkBlue":
+                                psq_res["is_sqz_expanding"] = False
+            except Exception as mtf_err:
+                logger.debug(f"[{sym}] Slow path PSQ matrix 計算失敗: {mtf_err}")
 
         # 重複利用 df_hist 計算 Volume Profile (HVN/LVN)
         from market_analysis.volume_profile import calculate_volume_profile_from_df
@@ -1054,6 +1245,7 @@ class RadarDataMixin:
             "quote": quote,
             "iv_metrics": mock_iv,
             "dte_er": dte_er,
+            "earnings_tte_hours": earnings_tte_hours,
             "expected_move_context": em_context,
             "skew": skew_val,
             "skew_percentile": skew_percentile,
@@ -1113,6 +1305,7 @@ class RadarDataMixin:
                 else False,
             },
             "psq_result": psq_res,
+            "psq_matrix": psq_matrix_serialized,
             "volume_poc": volume_poc,
             "dp_poc": volume_poc,
             "ma20": ma20_val,
@@ -1124,7 +1317,6 @@ class RadarDataMixin:
 
         # Save to kv_cache
         from database.cache import save_kv_cache, get_kv_cache_with_age
-        from datetime import datetime, timezone
 
         await save_kv_cache(f"uoa_{sym.upper()}", uoa_data or [])
         # 讀回剛寫入的 updated_at，必須是即時查詢（不可用前面的快照）。
@@ -1155,65 +1347,83 @@ class RadarDataMixin:
             except (TypeError, ValueError):
                 pass
 
-        await save_kv_cache(
-            f"radar_terminal_{sym.upper()}",
-            {
-                "put_wall_strike": gex_data.get("put_wall")
-                if isinstance(gex_data, dict)
-                else 0.0,
-                "call_wall_strike": gex_data.get("call_wall")
-                if isinstance(gex_data, dict)
-                else 0.0,
-                "previous_call_wall": prev_call_wall_val,
-                "previous_put_wall": prev_put_wall_val,
-                "net_gex": gex_data.get("net_gex")
-                if isinstance(gex_data, dict)
-                else 0.0,
-                "put_wall_gex": pw_gex,
-                "gamma_flip": gamma_flip,
-                "positive_gex_below": pos_gex_below,
-                "overhead_neg_gex_swamp": overhead_neg_swamp,
-                "volume_pcr": volume_pcr,
-                "oi_pcr": oi_pcr,
-                "sto_strikes": physical_cap_strikes,
-                "physical_cap_above_spot": physical_cap_above_spot,
-                "mp_near": mp_data.get("max_pain")
-                if isinstance(mp_data, dict)
-                else 0.0,
-                # 僅在到期日為真實日期時記錄；快取命中常回傳 "WEEKLY"，一律存 None。
-                "mp_near_expiry": _parse_iso_date(
-                    mp_data.get("expiry") if isinstance(mp_data, dict) else None
-                ),
-                # skew_percentile 可能為 None（樣本不足/期權鏈抓取失敗）；
-                # 分位缺失時這兩個極端旗標一律 False（fail-safe，不憑空觸發）。
-                "is_divergence": skew_percentile is not None
-                and skew_percentile > SKEW_DIVERGENCE_HIGH_PERCENTILE
-                and is_mom_positive,
-                "is_skew_extreme": skew_percentile is not None
-                and (
-                    skew_percentile > SKEW_DIVERGENCE_HIGH_PERCENTILE
-                    or skew_percentile < SKEW_DIVERGENCE_LOW_PERCENTILE
-                ),
-                "hvn_price": (vp_data or {}).get("hvn", 0.0),
-                "lvn_price": (vp_data or {}).get("lvn", 0.0),
-                "avg_vol_20d": vol_data.get("avg_volume_20", 0.0),
-                "skew": skew_val,
-                "skew_percentile": skew_percentile,
-                "ma20": ma20_val,
-                "atr_14": atr_14,
-                "atr_15m": atr_15m,
-                "iv_rank": iv_rank_val,
-                "term_structure_ratio": iv_m.term_structure_ratio if iv_m else None,
-                "iv_term_structure_status": iv_m.iv_term_structure_status
-                if iv_m
-                else None,
-                "squeeze_momentum": sqz_mom_val,
-                "is_squeezing": psq_res.get("is_squeezing", False),
-                "squeeze_direction": psq_res.get("signal_direction", "⚪"),
-                "uoa": uoa_data,
-                "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-            },
+        is_sqz_exp_val: Optional[bool] = (
+            psq_res.get("is_sqz_expanding")
+            if isinstance(psq_res, dict)
+            and isinstance(psq_res.get("is_sqz_expanding"), bool)
+            else None
         )
+        is_skew_exempt_val = is_long_gamma_sqz_callwall_exempt(
+            gex_data.get("net_gex") if isinstance(gex_data, dict) else 0.0,
+            sqz_mom_val if mom_val is not None else None,
+            call_wall=c_wall_val if c_wall_val > 0 else None,
+            previous_call_wall=prev_call_wall_val if prev_call_wall_val > 0 else None,
+            is_sqz_expanding=is_sqz_exp_val,
+        )
+
+        radar_terminal_payload: dict[str, Any] = {
+            "put_wall_strike": gex_data.get("put_wall")
+            if isinstance(gex_data, dict)
+            else 0.0,
+            "call_wall_strike": gex_data.get("call_wall")
+            if isinstance(gex_data, dict)
+            else 0.0,
+            "previous_call_wall": prev_call_wall_val,
+            "previous_put_wall": prev_put_wall_val,
+            "net_gex": gex_data.get("net_gex") if isinstance(gex_data, dict) else 0.0,
+            "put_wall_gex": pw_gex,
+            "gamma_flip": gamma_flip,
+            "positive_gex_below": pos_gex_below,
+            "overhead_neg_gex_swamp": overhead_neg_swamp,
+            "volume_pcr": volume_pcr,
+            "oi_pcr": oi_pcr,
+            "sto_strikes": physical_cap_strikes,
+            "physical_cap_above_spot": physical_cap_above_spot,
+            "mp_near": mp_data.get("max_pain") if isinstance(mp_data, dict) else 0.0,
+            # 僅在到期日為真實日期時記錄；快取命中常回傳 "WEEKLY"，一律存 None。
+            "mp_near_expiry": _parse_iso_date(
+                mp_data.get("expiry") if isinstance(mp_data, dict) else None
+            ),
+            # skew_percentile 可能為 None（樣本不足/期權鏈抓取失敗）；
+            # 分位缺失時這兩個極端旗標一律 False（fail-safe，不憑空觸發）；
+            # LONG_GAMMA + SQZ 擴張 + CallWall 上移豁免者不設 is_divergence。
+            "is_divergence": (not is_skew_exempt_val)
+            and skew_percentile is not None
+            and skew_percentile > SKEW_DIVERGENCE_HIGH_PERCENTILE
+            and is_mom_positive,
+            "is_skew_extreme": skew_percentile is not None
+            and (
+                skew_percentile > SKEW_DIVERGENCE_HIGH_PERCENTILE
+                or skew_percentile < SKEW_DIVERGENCE_LOW_PERCENTILE
+            ),
+            "hvn_price": (vp_data or {}).get("hvn", 0.0),
+            "lvn_price": (vp_data or {}).get("lvn", 0.0),
+            "avg_vol_20d": vol_data.get("avg_volume_20", 0.0),
+            "skew": skew_val,
+            "skew_percentile": skew_percentile,
+            "ma20": ma20_val,
+            "atr_14": atr_14,
+            "atr_15m": atr_15m,
+            "iv_rank": iv_rank_val,
+            "term_structure_ratio": iv_m.term_structure_ratio if iv_m else None,
+            "iv_term_structure_status": iv_m.iv_term_structure_status if iv_m else None,
+            "squeeze_momentum": sqz_mom_val,
+            "is_squeezing": psq_res.get("is_squeezing", False),
+            "squeeze_direction": psq_res.get("signal_direction", "⚪"),
+            "dte_er": dte_er,
+            "earnings_tte_hours": earnings_tte_hours,
+            "uoa": uoa_data,
+            "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        if psq_res.get("momentum_color"):
+            radar_terminal_payload["squeeze_momentum_color"] = psq_res["momentum_color"]
+        if is_sqz_exp_val is not None:
+            radar_terminal_payload["is_sqz_expanding"] = is_sqz_exp_val
+        if psq_matrix_serialized:
+            radar_terminal_payload["psq_matrix"] = psq_matrix_serialized
+            await save_kv_cache(f"psq_matrix_{sym.upper()}", psq_matrix_serialized)
+
+        await save_kv_cache(f"radar_terminal_{sym.upper()}", radar_terminal_payload)
 
         _mp_updated_str = (
             mp_data.get("updated_at") if isinstance(mp_data, dict) else None
@@ -1221,12 +1431,10 @@ class RadarDataMixin:
         _mp_age_s: float | None = None
         if _mp_updated_str:
             try:
-                from datetime import datetime, timezone as _tz
-
                 _mp_age_s = (
-                    datetime.now(_tz.utc)
+                    datetime.now(timezone.utc)
                     - datetime.strptime(_mp_updated_str, "%Y-%m-%d %H:%M:%S").replace(
-                        tzinfo=_tz.utc
+                        tzinfo=timezone.utc
                     )
                 ).total_seconds()
             except Exception:
