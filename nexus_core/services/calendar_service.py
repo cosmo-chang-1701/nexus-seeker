@@ -228,8 +228,6 @@ class CalendarService:
 
         import httpx
         import config
-        from datetime import datetime
-        import zoneinfo
 
         try:
             year_str, month_str = month_key.split("-")
@@ -249,6 +247,7 @@ class CalendarService:
 
         high_impact: list[dict[str, Any]] = []
         api_success = False
+        empty_valid_response = False
         try:
             async with httpx.AsyncClient(
                 timeout=30.0, **edge_client_kwargs()
@@ -256,64 +255,79 @@ class CalendarService:
                 res = await client.get(url)
                 if res.status_code == 200:
                     events = res.json()
-                    if isinstance(events, list) and len(events) > 0:
-                        ny_tz = zoneinfo.ZoneInfo("America/New_York")
-                        utc_tz = zoneinfo.ZoneInfo("UTC")
+                    if isinstance(events, list):
+                        if len(events) > 0:
+                            utc_tz = ZoneInfo("UTC")
 
-                        for ev in events:
-                            date_val = ev.get("date", f"{year}-{month:02d}-01")
-                            time_val = ev.get("time", "00:00")
-                            event_name = ev.get("event_name", "Unknown Event")
+                            for ev in events:
+                                date_val = ev.get("date", f"{year}-{month:02d}-01")
+                                time_val = ev.get("time", "00:00")
+                                event_name = ev.get("event_name", "Unknown Event")
 
-                            try:
-                                # Parse as US Eastern Time
-                                dt_naive = datetime.strptime(
-                                    f"{date_val} {time_val}", "%Y-%m-%d %H:%M"
-                                )
-                                dt_aware = dt_naive.replace(tzinfo=ny_tz)
-                                # Convert to UTC
-                                dt_utc = dt_aware.astimezone(utc_tz)
-                                iso_time = dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-                            except Exception as parse_e:
-                                logger.error(
-                                    f"Failed to parse time {date_val} {time_val}: {parse_e}"
-                                )
-                                iso_time = f"{date_val}T{time_val}:00Z"
+                                try:
+                                    # Parse as US Eastern Time
+                                    dt_naive = datetime.strptime(
+                                        f"{date_val} {time_val}", "%Y-%m-%d %H:%M"
+                                    )
+                                    dt_aware = dt_naive.replace(tzinfo=ny_tz)
+                                    # Convert to UTC
+                                    dt_utc = dt_aware.astimezone(utc_tz)
+                                    iso_time = dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+                                except Exception as parse_e:
+                                    logger.error(
+                                        f"Failed to parse time {date_val} {time_val}: {parse_e}"
+                                    )
+                                    iso_time = f"{date_val}T{time_val}:00Z"
 
-                            entry: dict[str, Any] = {
-                                "event": event_name,
-                                "time": iso_time,
-                                "impact": "high",
-                                "country": "US",
-                            }
-                            actual_val = ev.get("actual_value")
-                            if actual_val is not None:
-                                entry["actual_value"] = actual_val
-                            # 借用既有的 consensus_value 欄位存放 forecast，避免新增冗餘欄位
-                            forecast_val = ev.get("forecast_value")
-                            if forecast_val is not None:
-                                entry["consensus_value"] = str(forecast_val)
-                            high_impact.append(entry)
-                        api_success = True
+                                entry: dict[str, Any] = {
+                                    "event": event_name,
+                                    "time": iso_time,
+                                    "impact": "high",
+                                    "country": "US",
+                                }
+                                actual_val = ev.get("actual_value")
+                                if actual_val is not None:
+                                    entry["actual_value"] = actual_val
+                                # 借用既有的 consensus_value 欄位存放 forecast，避免新增冗餘欄位
+                                forecast_val = ev.get("forecast_value")
+                                if forecast_val is not None:
+                                    entry["consensus_value"] = str(forecast_val)
+                                high_impact.append(entry)
+                            api_success = True
+                        else:
+                            empty_valid_response = True
         except Exception as e:
             logger.error(f"Edge Scraper API request failed for macro calendar: {e}")
 
-        # SWR: Only replace cache if scraper explicitly returned a valid non-empty list of events
+        # SWR: Only replace cache if scraper explicitly returned a valid non-empty list of events,
+        # or if it returned an empty list for an unpopulated future month.
         if api_success and len(high_impact) > 0:
             await asyncio.to_thread(replace_macro_month_events, month_key, high_impact)
             return True, False
-        else:
-            # Fallback to existing SQLite cached events (if they exist)
-            if status is not None:
-                logger.warning(
-                    f"API request failed for macro calendar ({month_key}). Falling back to existing SQLite cache."
+
+        if empty_valid_response:
+            now_ny = datetime.now(ny_tz)
+            is_future_month = (year, month) > (now_ny.year, now_ny.month)
+            has_cached_events = (
+                status is not None and int(status.get("event_count") or 0) > 0
+            )
+            if is_future_month and not has_cached_events:
+                logger.info(
+                    f"未來月份 {month_key} 總經日曆尚無排定事件（HTTP 200 []），記錄空快取。"
                 )
-                return False, True
-            else:
-                logger.warning(
-                    f"API request failed for macro calendar ({month_key}) and no SQLite cache exists."
-                )
-                return False, False
+                await asyncio.to_thread(replace_macro_month_events, month_key, [])
+                return True, False
+
+        # Fallback to existing SQLite cached events (if they exist)
+        if status is not None:
+            logger.warning(
+                f"API request failed for macro calendar ({month_key}). Falling back to existing SQLite cache."
+            )
+            return False, True
+        logger.warning(
+            f"API request failed for macro calendar ({month_key}) and no SQLite cache exists."
+        )
+        return False, False
 
     async def prefetch_monthly_macro_cache(
         self,

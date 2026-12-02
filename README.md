@@ -66,7 +66,7 @@ Nexus Seeker 把做市商 GEX 結構、總經日曆、SEC 財報、輿情與預�
 - **`/market` 總經情報中心**：SPX、VIX 期限結構、US10Y、大盤 Gamma Flip、CME FedWatch、FRED 總經數據（含薩姆規則）、RRP 與 Fed 資產負債表。
 - **`/calendar` 總經與財報日曆**：150 多項總經事件與 30 多位聯準會官員名稱中文化，14 日前瞻。
 - **`/fa` 基本面雷達**：基本面事件、治理閘門與估值概覽。
-- **輿情與預測市場**：Polymarket 成交量加權看多勝率（VWBP）與巨鯨異動、Reddit 熱門討論、權威新聞。
+- **輿情與預測市場**：Polymarket 成交量加權看多勝率（VWBP）與巨鯨異動、權威新聞。
 - **WTI 原油警報**：絕對價位與 30 分鐘波動雙軌觸發，標註能源關聯持倉。
 - **個股價量突破警報**：自訂目標價與放量倍數，以 15 分鐘 K 棒收盤確認。
 
@@ -120,7 +120,7 @@ Nexus Seeker 使用免費或低成本數據源，以下限制在使用前應先�
 採雙服務架構，可部署於低記憶體 VPS：
 
 - **`nexus_core/`**：主 Discord Bot。負責 slash commands、背景排程、風控引擎、持久化推播佇列與 SQLite 資料庫。多使用者掃描以標的層級去重，盤前 08:45 ET 預熱快取。
-- **`nexus_edge_scraper/`**：邊緣爬蟲服務（FastAPI + Playwright）。隔離高耗能的網頁渲染與容易被封鎖的作業（Reddit、SEC 財報擷取、FedWatch），在核心端 yfinance 遭機房 IP 封鎖時代抓 K 線與期權鏈，並透過 Cloudflare Tunnel 提供給 Core 呼叫。
+- **`nexus_edge_scraper/`**：邊緣爬蟲服務（FastAPI + Playwright）。隔離高耗能的網頁渲染與容易被封鎖的作業（SEC 財報擷取、FedWatch），在核心端 yfinance 遭機房 IP 封鎖時代抓 K 線與期權鏈，並透過 Cloudflare Tunnel 提供給 Core 呼叫。
 
 ```mermaid
 graph TD
@@ -308,7 +308,7 @@ curl -s -o /dev/null -w "%{http_code}\n" \
 | 看板與掛單 | `/dash`、`/stress_test`、`/order_panel`、`/add_order`、`/edit_order`、`/remove_order`、`/list_orders`、`/telemetry_alert` |
 | 警報 | `/price_alert_set`、`/price_alert_list`、`/price_alert_remove` |
 | 對沖紀錄 | `/hedge_list`、`/settle_hedge`、`/rollover_history` |
-| 輿情 | `/scan_news`、`/scan_reddit`、`/poly_list` |
+| 輿情 | `/scan_news`、`/poly_list` |
 | 虛擬交易室 | `/vtr_stats`、`/vtr_list` |
 | 管理 | `/force_macro_update`、`/force_scan`、`/force_after_report`、`/sys_health` |
 

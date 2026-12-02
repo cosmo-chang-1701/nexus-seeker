@@ -7,14 +7,13 @@
 ### 1.1 核心哲學
 在資訊不對稱的美股金融市場中，不同群體的資金行為具有顯著的特徵差異：
 1. **去中心化預測市場（Prediction Markets，如 Polymarket）**：參與者以真金白銀在智能合約上下注離散二元事件（如「聯準會 9 月降息 2 碼？」、「輝達 Q3 營收超過 350 億？」）。因資金成本真實存在，其定價往往比賣方分析師研究報告更能反映聰明錢（Smart Money）與巨鯨的真實機率分佈。
-2. **社群論壇（Social Feeds，如 Reddit WSB/Stocks）**：反映了高度散戶化的群眾心理（Retail Sentiment），極易出現群聚效應（Herd Behavior）、非理性亢奮（FOMO）或集體恐慌（Panic Selling）。
-3. **做市商期權微觀結構（Option Microstructure，如 Skew 與 Volume PCR）**：反映了機構造市商對極端尾部風險的真實避險定價成本。
+2. **做市商期權微觀結構（Option Microstructure，如 Skew 與 Volume PCR）**：反映了機構造市商對極端尾部風險的真實避險定價成本，以及期權買賣雙方成交量的多空傾斜。
 
-Nexus Seeker 設計了**「多層別名矩陣（StockAliasMatrix）自動關聯 ＋ 成交量加權看多勝率（VWBP）數學模型 ＋ 雙頁籤互動架構 ＋ 四維共振雷達」**，將預測市場巨鯨、社群散戶與期權做市商的定價信號融合為一體，揭示多空背離（Divergence）或全域共振（Resonance）的關鍵交易契機。
+Nexus Seeker 設計了**「多層別名矩陣（StockAliasMatrix）自動關聯 ＋ 成交量加權看多勝率（VWBP）數學模型 ＋ 雙頁籤互動架構 ＋ 三維共振雷達」**，將預測市場巨鯨與期權做市商（25-Delta Skew 百分位、Volume PCR）的定價信號融合為一體，揭示多空背離（Divergence）或全域共振（Resonance）的關鍵交易契機。
 
 ### 1.2 適用市場環境與制度角色
-- **重大財報與產品發布會前夕**：比對預測市場對公司關鍵指標達標的機率與 Reddit 散戶情緒。
-- **極端情緒背離頂底捕捉**：當散戶極度樂觀但機構大舉購買 Put 避險（Skew > 80%）時發出逃頂警報；或散戶恐慌拋售但巨鯨在預測市場看多且 Skew 極度低廉（< 20%）時發出左側抄底指引。
+- **重大財報與產品發布會前夕**：比對預測市場對公司關鍵指標達標的機率與期權做市商對尾端風險的定價（Skew 與 Volume PCR）。
+- **極端情緒背離頂底捕捉**：當預測市場巨鯨看多但機構大舉購買 Put 避險（Skew > 80%）時發出追高警戒；或預測市場偏空但機構偏斜極度低廉（Skew < 20%）時發出左側反彈觀察指引。
 - **終端深度分析（Symbol Hub）**：於 `/x symbol:` 中提供秒級回應的雙頁籤切換體驗（`btn_home` 微結構主頁 vs `btn_sentiment` 輿情社群頁）。
 
 ---
@@ -68,32 +67,31 @@ Polymarket 合約問句鮮少直接使用 Ticker 代號，多使用高管姓名�
 3. **Tier 3（SQLite 持久化快取 `kv_cache`，鍵值前綴 `stock_aliases_{symbol}`）**：跨服務重啟仍保留已動態解析過的別名，避免每次啟動都重新打 API。
 4. **Tier 4（Finnhub / yfinance 公司檔案自動衍生）**：對完全陌生的標的（如 `RKLB`、`ASTS`、`SOFI`），即時抓取公司檔案，透過 `clean_company_name()` 清除法律尾綴（`Inc.`、`Corp.`、`Ltd.`、`Holdings`）並保留具辨識度的雙字品牌（如 `Super Micro`、`Taiwan Semiconductor`），寫回 Tier 2/3 供後續查詢命中。
 
-### 2.4 四維輿情共振雷達與五大情境判定矩陣
-共振雷達整合：
-- $Whale \in \{\text{Bullish}, \text{Bearish}, \text{Neutral}\}$（來自 VWBP）
-- $Retail \in \{\text{Bullish}, \text{Bearish}, \text{Neutral}\}$（來自 Reddit 貼文情感分析）
+### 2.4 三維輿情共振雷達與五大情境判定矩陣
+共振雷達整合以下三維訊號：
+- $Whale \in \{\text{Bullish}, \text{Bearish}, \text{Neutral}\}$（來自 VWBP 巨鯨標籤，偵測 `🟢`／`看多` 與 `🔴`／`偏空`）
 - $SkewPercentile \in [0, 100]\%$（25-Delta Put/Call 波動率偏斜百分位）
 - $PCR_{\text{volume}}$（期權成交量沽購比）
 
-五大共振情境判定準則：
-1. **情境 1：散戶極度 FOMO vs 機構買 Put 避險 (Skew > 80%)**
-   - 條件：$Retail = \text{Bullish} \land SkewPercentile > 80.0\%$
-   - 評級：`⚠️ 散戶極度 FOMO 但機構買 Put 避險 (Skew > 80%)`
+五大共振情境判定準則（依序匹配 `if / elif / else`）：
+1. **情境 1：預測市場看多 vs 機構買 Put 避險 (Skew > 80%)**
+   - 條件：$Whale = \text{Bullish} \land SkewPercentile > 80.0\%$
+   - 評級：`⚠️ 預測市場看多但機構買 Put 避險 (Skew > 80%)`
    - 指引：短線嚴禁追高買權；常態下現貨建議逢高落袋或建立保護性賣權。**強結構豁免**：若標的同時處於 `LONG_GAMMA`（$\text{NetGEX} > 0$）、日線 `SQZ` 動能擴張（expanding daily `SQZ`）且出現動態 `CallWall` 向上重錨定，則**豁免**於本情境之減碼建議——不得僅因 High Skew（$\text{Skew} > 80\%$）恐慌拋售持倉，且於大盤轉正時應提升為**第一順位**追蹤標的（見 [`../valuation_pricing/03_skew_pcr_divergence_confluence.md`](../valuation_pricing/03_skew_pcr_divergence_confluence.md) §2.4）。
-2. **情境 2：散戶恐慌拋售 vs 機構偏斜低廉/巨鯨護航**
-   - 條件：$Retail = \text{Bearish} \land (SkewPercentile < 20.0\% \lor Whale = \text{Bullish})$
-   - 評級：`💡 散戶恐慌拋售 vs 機構偏斜低廉/巨鯨護航`
+2. **情境 2：預測市場偏空 vs 機構偏斜低廉 (Skew < 20%)**
+   - 條件：$Whale = \text{Bearish} \land SkewPercentile < 20.0\%$
+   - 評級：`💡 預測市場偏空但機構偏斜低廉 (Skew < 20%)`
    - 指引：勿盲目殺跌；具左側反彈潛力，可評估逢低分批接刀或賣出 Put。
-3. **情境 3：巨鯨散戶同步看多且期權微結構健康**
-   - 條件：$Retail = \text{Bullish} \land (Whale = \text{Bullish} \lor SkewPercentile \le 80.0\%)$
-   - 評級：`💎 巨鯨散戶同步看多，期權結構健康`
+3. **情境 3：巨鯨看多且期權微結構健康**
+   - 條件：$Whale = \text{Bullish} \land \neg(SkewPercentile > 80.0\%)$（含 $SkewPercentile \le 80.0\%$ 或 Skew 缺值）
+   - 評級：`💎 巨鯨看多且期權微結構健康`
    - 指引：現貨續抱；做多期權優先選擇平值或順勢牛市價差策略。
 4. **情境 4：多重共振偏空，期權沽購比升溫**
-   - 條件：$Retail = \text{Bearish} \land (Whale = \text{Bearish} \lor PCR_{\text{volume}} > 1.2)$
+   - 條件：$Whale = \text{Bearish} \land (SkewPercentile > 80.0\% \lor PCR_{\text{volume}} > 1.2)$
    - 評級：`💀 多重共振偏空，期權沽購比升溫`
    - 指引：防守為上；降低多頭曝險，嚴守支撐位並配置保護性頭寸。
 5. **情境 5：輿情多空分歧**
-   - 條件：其他無明確共振之平衡狀態。
+   - 條件：其他無明確共振之平衡狀態（包含 $Whale = \text{Neutral}$ 或相關指標缺值）。
    - 評級：`⚖️ 輿情多空分歧，期權籌碼處於平衡區間`
    - 指引：保持觀察；等待催化事件或方向性共振突破。
 
@@ -109,11 +107,11 @@ flowchart TD
 
     subgraph TabSwitch ["雙頁籤狀態機 (In-Place Edit)"]
         TabHome["🌌 標的分析中心 (btn_home)<br/>15m K棒, GEX 拓撲, Greeks"]
-        TabSentiment["🎭 輿情社群 (btn_sentiment)<br/>Polymarket, Reddit, 即時新聞"]
+        TabSentiment["🎭 輿情社群 (btn_sentiment)<br/>Polymarket, 期權微結構, 即時新聞"]
     end
 
     RenderHub --> TabHome
-    TabHome -- 點擊 btn_sentiment --> FetchSentimentData[獲取社群與預測市場數據]
+    TabHome -- 點擊 btn_sentiment --> FetchSentimentData[獲取預測市場與新聞數據]
     TabSentiment -- 點擊 btn_home --> RenderHub
 
     FetchSentimentData --> AliasLookup[透過 StockAliasMatrix 4 層解析別名]
@@ -127,8 +125,7 @@ flowchart TD
     KeepProb --> ApplyWeight
 
     ApplyWeight --> ComputeVWBP["計算 VWBP 加權看多勝率與三階標籤"]
-    ComputeVWBP --> FetchReddit["讀取 Reddit Top 貼文與情感分數"]
-    FetchReddit --> FetchGreeks["讀取 Skew 百分位與 Volume PCR"]
+    ComputeVWBP --> FetchGreeks["讀取 Skew 百分位與 Volume PCR"]
 
     FetchGreeks --> ResonanceEngine{五大共振判定邏輯}
     ResonanceEngine --> BuildANSI["組裝 ANSI 共振雷達面板與預測事件清單"]
@@ -146,10 +143,10 @@ flowchart TD
 | `BULLISH_THRESHOLD_PCT` | `55.0%` | 巨鯨看多判定門檻 | `nexus_core/cogs/unified_terminal/utils.py:400` |
 | `BEARISH_THRESHOLD_PCT` | `45.0%` | 巨鯨偏空判定門檻 | `nexus_core/cogs/unified_terminal/utils.py:402` |
 | `BEARISH_KEYWORDS_COUNT`| `13` 組關鍵字 | 語義看跌反轉判定關鍵字庫總數 | `nexus_core/cogs/unified_terminal/utils.py:274` |
-| `SKEW_HIGH_PERCENTILE` | `80.0%` | 機構極度買 Put 避險警戒線 | `nexus_core/cogs/embed_builders/alert_embeds/sentiment_feeds.py:113` |
-| `SKEW_LOW_PERCENTILE`  | `20.0%` | 機構偏斜極度低廉/無看空踩踏線 | `nexus_core/cogs/embed_builders/alert_embeds/sentiment_feeds.py:114` |
-| `PCR_BEARISH_THRESHOLD` | `1.20` | Volume PCR 沽購比高於此值視為空頭顯著升溫 | `nexus_core/cogs/embed_builders/alert_embeds/sentiment_feeds.py:103` |
-| `PCR_BULLISH_THRESHOLD` | `0.70` | Volume PCR 沽購比低於此值視為多頭買氣旺盛 | `nexus_core/cogs/embed_builders/alert_embeds/sentiment_feeds.py:105` |
+| `SKEW_DEFENSIVE_PERCENTILE` | `80.0%` | 機構極度買 Put 避險警戒線 | `nexus_core/market_analysis/sentiment/skew_taxonomy.py:28`（於 `sentiment_feeds.py:58,74` 引用） |
+| `SKEW_BULLISH_PERCENTILE`  | `20.0%` | 機構偏斜極度低廉/無看空踩踏線 | `nexus_core/market_analysis/sentiment/skew_taxonomy.py:29`（於 `sentiment_feeds.py:77` 引用） |
+| `PCR_BEARISH_THRESHOLD` | `1.20` | Volume PCR 沽購比高於此值視為空頭顯著升溫（`pcr_val > 1.2`） | `nexus_core/cogs/embed_builders/alert_embeds/sentiment_feeds.py:63,95` |
+| `PCR_BULLISH_THRESHOLD` | `0.70` | Volume PCR 沽購比低於此值於面板標為多頭買氣偏強（`pcr_val < 0.7`） | `nexus_core/cogs/embed_builders/alert_embeds/sentiment_feeds.py:65` |
 
 ---
 
@@ -184,4 +181,6 @@ flowchart TD
 - `nexus_core/cogs/unified_terminal/symbol_view.py`
   - `SymbolHubView`: 雙頁籤互動視圖控制器（`btn_home` 與 `btn_sentiment`）
 - `nexus_core/cogs/embed_builders/alert_embeds/sentiment_feeds.py`
-  - `create_media_sentiment_embed`: 四維輿情與期權共振雷達 ANSI 面板建構器
+  - `create_media_sentiment_embed`: 三維輿情與期權共振雷達 ANSI 面板建構器
+- `nexus_core/market_analysis/sentiment/skew_taxonomy.py`
+  - `SKEW_DEFENSIVE_PERCENTILE` / `SKEW_BULLISH_PERCENTILE`: 25-Delta Skew 防禦／看多百分位門檻常數（單一來源）

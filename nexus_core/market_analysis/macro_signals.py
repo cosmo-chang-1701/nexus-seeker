@@ -120,6 +120,9 @@ FRED_SERIES: dict[str, SeriesKind] = {
     "DGS2": "daily",
     # 僅記錄：供盤前簡報計算 10Y−2Y 利差，不參與任何指標判定
     "DGS10": "daily",
+    # 僅記錄：供流動性指標計算 3M 金融商業本票與國庫券利差（DCPF3M − DTB3），不參與任何指標判定
+    "DCPF3M": "daily",
+    "DTB3": "daily",
     "BAA10Y": "daily",
     "BAMLH0A0HYM2": "daily",  # 高收益債 OAS（對照組，僅記錄）
     "BAMLC0A0CM": "daily",  # 投資級債 OAS（對照組，僅記錄）

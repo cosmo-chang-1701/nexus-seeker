@@ -22,7 +22,6 @@ from services.market_data_service import (
 from services.http_gate import gated_request
 from services.llm_service import generate_analyst_report
 from services.news_service import fetch_recent_news
-from services.reddit_service import get_reddit_context_batch
 
 logger = logging.getLogger(__name__)
 
@@ -208,31 +207,10 @@ async def run_deep_research() -> str:
 
         hist_tasks = [get_history_df(sym, period="3mo") for sym in sectors.values()]
         news_tasks = [fetch_recent_news(sym) for sym in sectors.values()]
-        import config
 
-        async def _fetch_reddit_batch() -> dict[str, str]:
-            if not getattr(config, "TUNNEL_URL", ""):
-                return {
-                    sym: "未配置 TUNNEL_URL，略過 Reddit 情緒。"
-                    for sym in sectors.values()
-                }
-            try:
-                batch_res = await get_reddit_context_batch(list(sectors.values()))
-            except Exception as reddit_err:
-                logger.warning(f"run_deep_research Reddit 批次抓取失敗: {reddit_err}")
-                return {sym: "無法獲取" for sym in sectors.values()}
-            if not isinstance(batch_res, dict):
-                return {sym: "無法獲取" for sym in sectors.values()}
-            resolved: dict[str, str] = {}
-            for sym in sectors.values():
-                val = batch_res.get(sym)
-                resolved[sym] = val if val is not None else "無法獲取"
-            return resolved
-
-        hist_results, news_results, reddit_map = await asyncio.gather(
+        hist_results, news_results = await asyncio.gather(
             asyncio.gather(*hist_tasks, return_exceptions=True),
             asyncio.gather(*news_tasks, return_exceptions=True),
-            _fetch_reddit_batch(),
         )
 
         research_data: dict = {}
@@ -252,7 +230,6 @@ async def run_deep_research() -> str:
                 "news": news_results[i]
                 if not isinstance(news_results[i], Exception)
                 else "無法獲取",
-                "reddit_sentiment": reddit_map.get(sym, "無法獲取"),
             }
 
         raw_data = {

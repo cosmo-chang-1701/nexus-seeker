@@ -28,7 +28,6 @@ def _raw(**extra: Any) -> dict[str, Any]:
         "sto_physical_cap_strikes": [],
         "max_pain_data": {},
         "iv_metrics": IVMetrics(symbol="NVDA", current_iv=0.5),
-        "reddit_text": "",
         "poly_markets": [],
         "ddp_report": {},
         "df_hist_1d": pd.DataFrame(),
@@ -99,7 +98,6 @@ async def test_fetch_raw_puts_detector_flag_into_raw_dict() -> None:
             new_callable=am,
         ) as gex,
         patch("market_analysis.volume_profile.calculate_volume_profile") as vp,
-        patch("services.reddit_service.get_reddit_details", new_callable=am) as reddit,
         patch(
             "market_analysis.ddp_inspector.DDPInspector.inspect_symbol", new_callable=am
         ) as ddp,
@@ -126,7 +124,6 @@ async def test_fetch_raw_puts_detector_flag_into_raw_dict() -> None:
         exp.return_value = [expiry]
         gex.return_value = {"put_wall": 100.0}
         vp.return_value = {"hvn": 0.0, "lvn": 0.0}
-        reddit.return_value = ("", [])
         ddp.return_value = {"is_ddp": False}
         skew.return_value = {"skew": 1.0}
         pcr.return_value = {"pcr": 0.9}

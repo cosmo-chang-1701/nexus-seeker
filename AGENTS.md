@@ -18,7 +18,7 @@ The codebase is optimized for:
 
 ### Services
 1. **`nexus_core`**: Main Discord bot container (`docker-compose.yml`). Owns all slash commands, background schedulers, embeds, portfolio risk engines, watchlist heartbeats, and DM queueing.
-2. **`nexus_edge_scraper`**: Optional FastAPI + Playwright edge container (`docker-compose.yml`). Handles Reddit scraping, SEC section extraction, and acts as a local proxy tunnel for `yfinance` to gracefully bypass datacenter IP blocks (HTTP 403/429).
+2. **`nexus_edge_scraper`**: Optional FastAPI + Playwright edge container (`docker-compose.yml`). Handles SEC section extraction and acts as a local proxy tunnel for `yfinance` to gracefully bypass datacenter IP blocks (HTTP 403/429).
 
 ### Watchlist & Pipeline Distinctions
 - **15-minute Intraday Patrol** (`dynamic_market_scanner` in `cogs/trading/scheduler.py`): macro cache + VIX tail-risk alert, edge watchlist sync (`_sync_edge_watchlist`, no-op without `TUNNEL_URL`), and NRO/DDP/IV option scan. The former watchlist radar DM (`heartbeat_watchlist`) and market-scenario alerts (`intel_market_scenario`) were removed; the radar panel is on-demand via `/x` only, and `bot._latest_radar_data_cache` has no writer (readers fall back to fetching).
@@ -46,7 +46,6 @@ All background schedules follow `US/Eastern` time. Heavy jobs require `_is_leade
 | **03:00** | `kv_cache_dedup_purge` & Maintenance | Purge stale dedup keys (3d), UOA history (10d), sentiment retention, SQLite checkpoint |
 | **03:30** | `regime_outcome_labeler` | Leader-only forward path labeling for `regime_evaluation_log` (5d) & notification dispatch (20d/60d) |
 | **08:00** | `fundamental_filing_scan` | Holdings-only SEC 10-K/10-Q/8-K automated scanning (Scenario 7: notify-only, no liquidation command) |
-| **08:30** | `daily_reddit_update` | Ingest Reddit market sentiment from edge scraper |
 | **08:45** | `pre_market_risk_monitor` | Pre-warm quant metrics, IV, Max Pain, Squeeze, and portfolio downside return series |
 | **09:00** | `pre_market_loop` | Analyst Agent pre-market outlook and macro briefings |
 | **09:30–16:00 (:00,:15,:30,:45)** | `dynamic_market_scanner` | 15m patrol: macro cache & VIX tail-risk alert, edge watchlist sync, NRO/DDP/IV option scan (no watchlist radar DM) |

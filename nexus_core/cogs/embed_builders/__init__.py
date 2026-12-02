@@ -8,7 +8,7 @@
   _ansi_utils.py      — ANSI/視覺工具函式
   _embed_helpers.py   — 通用 Embed 工具（欄位 helper、split_embed_by_fields 等）
   scan_embeds.py      — Sentiment Scan、Macro Scan、FOMC、Stress Test、Covered Call、Earnings、Sector Flow
-  alert_embeds.py     — Option Scan、PSQ、News/Reddit、Polymarket、Quote、各類警報、Execution Decision
+  alert_embeds.py     — Option Scan、PSQ、News、Polymarket、Quote、各類警報、Execution Decision
   portfolio_embeds.py — Holdings、Trades、Strategic Dash、Tactical Symbol/Hedge
   watchlist_embeds.py — Watchlist 清單、心跳 Signal、總覽
   report_embeds.py    — Portfolio Report、Transition、VTR、Scan Report、Rehedge、DDP、Volatility、AI Analysis
@@ -57,7 +57,6 @@ from cogs.embed_builders._embed_helpers import (
     get_embed_length,
     chunk_embeds,
     add_news_field,
-    add_reddit_field,
     _parse_and_format_positions_table,
     get_ema_signal_ui,
     _add_trend_and_support_fields,
@@ -96,7 +95,6 @@ from cogs.embed_builders.alert_embeds import (
     create_scan_embed,
     create_psq_embed,
     create_news_scan_embed,
-    create_reddit_scan_embed,
     create_media_sentiment_embed,
     create_polymarket_list_embed,
     create_polymarket_status_embed,
@@ -234,7 +232,6 @@ __all__ = [
     "get_embed_length",
     "chunk_embeds",
     "add_news_field",
-    "add_reddit_field",
     "_parse_and_format_positions_table",
     "get_ema_signal_ui",
     "_add_trend_and_support_fields",
@@ -266,7 +263,6 @@ __all__ = [
     "create_scan_embed",
     "create_psq_embed",
     "create_news_scan_embed",
-    "create_reddit_scan_embed",
     "create_media_sentiment_embed",
     "create_polymarket_list_embed",
     "create_polymarket_status_embed",

@@ -227,7 +227,6 @@ async def _run_hub(iv: IVMetrics, ctx: Any) -> tuple[dict[str, Any], dict[str, A
         "sto_physical_cap_strikes": [],
         "max_pain_data": {},
         "iv_metrics": iv,
-        "reddit_text": "",
         "poly_markets": [],
         "ddp_report": {},
         "df_hist_1d": pd.DataFrame(),

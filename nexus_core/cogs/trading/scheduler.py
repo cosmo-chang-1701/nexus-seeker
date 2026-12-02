@@ -2,7 +2,7 @@
 cogs/trading/scheduler.py
 
 [Controller] 主排程 Cog：盤中 15 分鐘巡邏（總經快取、VIX 黑天鵝警報、edge
-自選同步）、Reddit 每日更新、kv_cache 清理與 Regime 結果標註，以及 30 分鐘
+自選同步）、kv_cache 清理與 Regime 結果標註，以及 30 分鐘
 進場顧問管道 (IntradayScanPipeline) 的生命週期。
 """
 
@@ -82,7 +82,6 @@ class SchedulerCog(commands.Cog):
         self.intraday_pipeline.start()
 
         self.dynamic_market_scanner.start()
-        self.daily_reddit_update.start()
         self.kv_cache_dedup_purge.start()
         self.regime_outcome_labeler.start()
 
@@ -90,55 +89,10 @@ class SchedulerCog(commands.Cog):
 
     async def cog_unload(self) -> None:
         self.dynamic_market_scanner.cancel()
-        self.daily_reddit_update.cancel()
         self.kv_cache_dedup_purge.cancel()
         self.regime_outcome_labeler.cancel()
         self.intraday_pipeline.stop()
         logger.info("SchedulerCog unloaded. Background tasks cancelled.")
-
-    # ==========================================
-    # 🚀 Reddit 散戶情緒每日非同步更新 (08:30 ET)
-    # ==========================================
-    @tasks.loop(time=time(hour=8, minute=30, tzinfo=ny_tz))
-    async def daily_reddit_update(self) -> None:
-        if not getattr(self.bot, "_is_leader_instance", True):
-            return
-
-        import config
-
-        if not getattr(config, "TUNNEL_URL", ""):
-            logger.info(
-                "🕸️ [Daily Update] TUNNEL_URL 未配置，跳過 Reddit 情緒快取更新。"
-            )
-            return
-
-        logger.info("🕸️ [Daily Update] 開始非同步抓取 Reddit 情緒快取...")
-        all_watchlists = await asyncio.to_thread(database.get_all_watchlist)
-        all_portfolio_rows = await asyncio.to_thread(database.get_all_portfolio)
-        symbols = sorted(
-            {row[1].upper() for row in all_watchlists if row[1]}
-            | {row[2].upper() for row in all_portfolio_rows if row[2]}
-        )
-
-        from services.reddit_service import get_reddit_context_batch
-        from database.cache import save_kv_cache
-
-        # 一次抓取版塊最新貼文清單、本地端關鍵字比對，取代逐標的各打一次請求，
-        # 大幅降低對 Reddit 的請求數量與 429 風險。
-        results = await get_reddit_context_batch(symbols, limit_per_symbol=5)
-        for sym, sentiment in results.items():
-            if sentiment is None:
-                logger.info(f"⏭️ [{sym}] 本次 Reddit 批次無可用結果，保留既有快取。")
-                continue
-            try:
-                await save_kv_cache(f"reddit_sentiment_{sym}", sentiment)
-                logger.info(f"✅ [{sym}] Reddit 情緒快取已更新。")
-            except Exception as e:
-                logger.error(f"[{sym}] 每日 Reddit 更新失敗: {e}")
-
-    @daily_reddit_update.before_loop
-    async def before_daily_reddit_update(self) -> None:
-        await self.bot.wait_until_ready()
 
     # ==========================================
     # 🧹 kv_cache 每日去重旗標清理 (03:00 ET，離峰時段)
