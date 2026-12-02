@@ -90,7 +90,7 @@ $$
    \frac{\text{CallWall} - \text{CallWall}_{\text{prev}}}{\text{CallWall}_{\text{prev}}} \ge \text{\_TP1\_TREND\_EXEMPT\_MIGRATION\_PCT} = 1\%
    \;\wedge\; \text{NetGEX} > 0 \;\wedge\; \text{Spot} > \text{SessionVWAP}
    $$
-   豁免時的新棘輪停損為 $\max(\text{AvgCost}, \text{AnchorBase})$（兩者皆不可得時 fail-safe 退回正常 TP1 減碼，絕不在無法算出安全停損的情況下豁免）。
+   豁免時的新棘輪停損為 $\max(\text{AvgCost}, \text{AnchorBase})$（兩者皆不可得時 fail-safe 退回正常 TP1 減碼，絕不在無法算出安全停損的情況下豁免）。當標的同時處於 `LONG_GAMMA`（$\text{NetGEX} > 0$）、日線 `SQZ` 動能擴張且出現動態 `CallWall` 向上重錨定（包含本項牆體上移）時，亦同步豁免於高 Skew 恐慌賣出處置（不得僅因 High Skew 減碼，見 [`../valuation_pricing/03_skew_pcr_divergence_confluence.md`](../valuation_pricing/03_skew_pcr_divergence_confluence.md) §2.4／§5.1），且於大盤轉正時晉升為**第一順位**追蹤標的（[`10_multi_timeframe_squeeze_entry.md`](10_multi_timeframe_squeeze_entry.md) §2.4）。
 
    $\tau_{\text{mig}} = 1\%$ 刻意**低於**下方 TP2 的 $\text{\_MICROSTRUCTURE\_TP2\_WALL\_MIGRATION\_PCT} = 3\%$：兩者回答不同問題——$3\%$ 是「牆大幅擴展、值得主動鎖利」（TP2），$1\%$ 是「牆還在動、不該減碼」（TP1 豁免）。中間 $1\%\sim3\%$ 的灰帶即為「不 TP1、也不 TP2」的續抱區，是趨勢延伸的主戰場，也是本機制存在的直接動機。
 
@@ -190,7 +190,7 @@ flowchart TD
 
 ### 3.1 顧問模式後置轉換（B&H 持倉）
 
-矩陣產出 `ActTP1`/`ActTP2`/`ActTP3`/`ActSL1`（SL-結構失效）/`ActTrack2`（軌道二極端瞬時停損）/`ActReduce` 這六個分支後，若該持倉為**多頭現貨**（一律顧問化；原帳戶層 `portfolio_mode` COMMAND／ADVISORY 切換與單檔 `advisory_mode` 覆寫已移除，欄位與遷移 v079 保留但不再讀寫；空頭現貨與選擇權維持指令模式），指令會依 `exit_tier` 再轉換一次，**不**改動矩陣本身的判定邏輯：
+矩陣產出 `ActTP1`/`ActTP2`/`ActTP3`/`ActSL1`（SL-結構失效）/`ActTrack2`（軌道二極端瞬時停損）/`ActReduce` 這六個分支後，若該持倉為**一般 B&H 多頭現貨**（一律顧問化；原帳戶層 `portfolio_mode` COMMAND／ADVISORY 切換與單檔 `advisory_mode` 覆寫已移除，欄位與遷移 v079 保留但不再讀寫；空頭現貨與選擇權維持指令模式），指令會依 `exit_tier` 再轉換一次，**不**改動矩陣本身的判定邏輯；**惟 `-3x` 反向 ETF 多頭部位（`SQQQ`／`SPXU`／`SOXS`）豁免於 B&H `ADVISORY` 顧問化轉換**，因屬短期體制避險部位而非 B&H 核心資產，其強制退場紀律（`VTS < 1.00`、大盤收復 `Gamma Flip` 之次一交易日無條件清倉、超過 `1–10` 交易日波段上限，以及 `STOP MARKET -7.0%` 硬停損，見 [`04_dynamic_rollover_state_machine.md`](04_dynamic_rollover_state_machine.md) §2.12）**絕不可被顧問化轉換抑制**：
 
 | 觸發分支 / `exit_tier` | 顧問模式處置 |
 | :--- | :--- |

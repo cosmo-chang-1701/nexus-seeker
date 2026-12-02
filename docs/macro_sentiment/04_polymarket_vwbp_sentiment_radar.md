@@ -79,7 +79,7 @@ Polymarket 合約問句鮮少直接使用 Ticker 代號，多使用高管姓名�
 1. **情境 1：散戶極度 FOMO vs 機構買 Put 避險 (Skew > 80%)**
    - 條件：$Retail = \text{Bullish} \land SkewPercentile > 80.0\%$
    - 評級：`⚠️ 散戶極度 FOMO 但機構買 Put 避險 (Skew > 80%)`
-   - 指引：短線嚴禁追高買權；現貨建議逢高落袋或建立保護性賣權。
+   - 指引：短線嚴禁追高買權；常態下現貨建議逢高落袋或建立保護性賣權。**強結構豁免**：若標的同時處於 `LONG_GAMMA`（$\text{NetGEX} > 0$）、日線 `SQZ` 動能擴張（expanding daily `SQZ`）且出現動態 `CallWall` 向上重錨定，則**豁免**於本情境之減碼建議——不得僅因 High Skew（$\text{Skew} > 80\%$）恐慌拋售持倉，且於大盤轉正時應提升為**第一順位**追蹤標的（見 [`../valuation_pricing/03_skew_pcr_divergence_confluence.md`](../valuation_pricing/03_skew_pcr_divergence_confluence.md) §2.4）。
 2. **情境 2：散戶恐慌拋售 vs 機構偏斜低廉/巨鯨護航**
    - 條件：$Retail = \text{Bearish} \land (SkewPercentile < 20.0\% \lor Whale = \text{Bullish})$
    - 評級：`💡 散戶恐慌拋售 vs 機構偏斜低廉/巨鯨護航`

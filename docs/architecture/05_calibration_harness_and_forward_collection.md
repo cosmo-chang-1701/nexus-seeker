@@ -681,7 +681,7 @@ python -m calibration fetch-alpaca-1h --universe VOO,NVDA,META,GOOGL,TSLA,MU,PLT
 | 旗標鍵 | 成立條件 | 常數 |
 | :--- | :--- | :--- |
 | `sv_f_ceil` | `sv_cw_atr ≤ 1.5` 或 `sv_sw_atr ≤ 1.5`（CallWall／上方負 GEX 泥淖距現價 ≤ 1.5 ATR₁D）；兩者皆無資料時 `null` | `SHADOW_CEILING_ATR = 1.5` |
-| `sv_f_skew` | `skew_percentile ≥ 80`；無資料時 `null` | `SHADOW_SKEW_PCTL = 80.0` |
+| `sv_f_skew` | `skew_percentile ≥ 80`；無資料時 `null`（解讀與後續校準接線須適用 `LONG_GAMMA`＋日線 `SQZ` 擴張＋動態 `CallWall` 向上重錨定之高 Skew 豁免，該條件下不視高 Skew 為否決且於大盤轉正時晉升第一順位追蹤） | `SHADOW_SKEW_PCTL = 80.0` |
 | `sv_f_mp` | `sv_mp_dte ≤ 2` 且 `sv_ngex == 1` 且 `sv_mp_dist > 3.0`（Max Pain 距到期日近、淨 GEX 為正、現價高於 Max Pain 逾 3%）；任一輸入無資料時 `null` | `SHADOW_MP_MAX_DTE = 2`、`SHADOW_MP_DIST_PCT = 3.0` |
 | `sv_f_rr` | `sv_rr < 2.0`（牆位盈虧比：目標 `min(CallWall, 泥淖)`，停損 `PutWall − 0.5×ATR₁D`）；無資料時 `null` | `SHADOW_MIN_RR = 2.0` |
 | `sv_f_wide` | `sv_stop_pct > 10.0` 或 `sv_wstop_pct > 10.0`；兩者皆無資料時 `null` | `SHADOW_MAX_STOP_PCT = 10.0` |
