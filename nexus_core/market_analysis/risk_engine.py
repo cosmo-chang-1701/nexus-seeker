@@ -542,6 +542,7 @@ def optimize_position_risk(
     data_degraded_reasons: Optional[List[str]] = None,
     collateral_per_contract: Optional[float] = None,
     available_collateral: Optional[float] = None,
+    iv_ratio_adjust: bool = True,
 ) -> OptimizationResult:
     """NRO 風險優化器：根據宏觀環境與日曆事件計算安全持倉口數。
 
@@ -563,6 +564,8 @@ def optimize_position_risk(
         available_collateral: 可動用現金 (現金儲備 − 未平倉 Short Put 擔保金)。
             兩者皆給且僅限裸賣／現金擔保 Put 時，口數不得超過
             floor(available / per_contract)；價差與其他策略不受影響。
+        iv_ratio_adjust: 是否將單口 Delta 乘上 IV÷參考 IV 比。預設 True（既有行為）；
+            False 時僅用 β 加權 Delta，避免 Beta 與 IV 雙重計量，且不回傳 iv_ratio_*。
     """
     if spy_price <= 0:
         return OptimizationResult(suggested_contracts=0, exposure_pct=0.0)
@@ -667,9 +670,11 @@ def optimize_position_risk(
 
     # 資料降級縮減：必須在 All-in 模式重設 current_risk_limit 之後套用，否則會被覆寫。
     degraded = list(data_degraded_reasons or [])
+    degraded_haircut_applied: Optional[float] = None
     if stock_iv_unknown:
         degraded.insert(0, "個股 IV 缺失")
     if degraded:
+        degraded_haircut_applied = _DATA_DEGRADED_HAIRCUT
         current_risk_limit *= _DATA_DEGRADED_HAIRCUT
         warnings.append(f"期權數據降級（{'、'.join(degraded)}）：倉位減半")
 
@@ -688,7 +693,9 @@ def optimize_position_risk(
             )
 
     # ------------------ Hidden Delta Haircut ------------------
+    event_haircut_applied: Optional[float] = None
     if vanna_weight > 1.0:
+        event_haircut_applied = round(1.0 / vanna_weight, 4)
         # Conservative reduction of effective risk limit to account for Hidden Delta (Vanna)
         current_risk_limit *= 1.0 / vanna_weight
     # ---------------------------------------------------------
@@ -696,11 +703,14 @@ def optimize_position_risk(
     # 方向乘數：乘在帶號合約 Delta 上，回答「買進或賣出該工具」(見
     # position_delta_sign)。不可用 is_short_exposure_strategy——買進 Put 是淨
     # 空頭，但合約 Delta 已為負，再乘 -1 會被投影成多頭。
-    val_adj_unit_delta = (
-        unit_weighted_delta
-        * (stock_iv / max(spy_iv, 0.01))
-        * position_delta_sign(strategy)
-    )
+    if iv_ratio_adjust:
+        val_adj_unit_delta = (
+            unit_weighted_delta
+            * (stock_iv / max(spy_iv, 0.01))
+            * position_delta_sign(strategy)
+        )
+    else:
+        val_adj_unit_delta = unit_weighted_delta * position_delta_sign(strategy)
     # 賣 Put 無負 β 對沖折抵：β ≤ 0 時帶號 Delta 為負，原本會走 else 分支把既有
     # 多頭部位算進預算。賣方指派風險不被 ≈0／負 β 對沖，故一律取量值消耗多頭預算。
     is_short_put = is_short_put_strategy(strategy)
@@ -768,9 +778,13 @@ def optimize_position_risk(
         warnings=warnings,
         unit_adj_delta=round(abs(float(val_adj_unit_delta)), 2),
         risk_budget_shares=risk_budget_shares,
-        iv_ratio_stock_iv=None if stock_iv_unknown else float(stock_iv),
-        iv_ratio_ref_iv=float(max(spy_iv, 0.01)),
-        iv_ratio_ref_source=spy_iv_source,
+        iv_ratio_stock_iv=(
+            None if (stock_iv_unknown or not iv_ratio_adjust) else float(stock_iv)
+        ),
+        iv_ratio_ref_iv=float(max(spy_iv, 0.01)) if iv_ratio_adjust else None,
+        iv_ratio_ref_source=spy_iv_source if iv_ratio_adjust else None,
+        event_haircut=event_haircut_applied,
+        degraded_haircut=degraded_haircut_applied,
     )
 
 

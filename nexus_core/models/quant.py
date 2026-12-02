@@ -50,6 +50,9 @@ class OptimizationResult(BaseModel):
     iv_ratio_stock_iv: Optional[float] = None
     iv_ratio_ref_iv: Optional[float] = None
     iv_ratio_ref_source: Optional[str] = None
+    # 僅供呈現（不參與 sizing）：事件 Vanna 折價係數與資料降級縮減係數。
+    event_haircut: Optional[float] = None
+    degraded_haircut: Optional[float] = None
 
 
 class MacroRiskMetrics(BaseModel):
