@@ -241,6 +241,7 @@ def get_actions_for_date(
     placeholders = ",".join("?" for _ in statuses)
     conn = get_read_connection()
     try:
+        # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
         rows = conn.execute(
             f"""
             SELECT id, user_id, symbol, action_kind, reason,
