@@ -9,10 +9,17 @@ from cogs.embed_builders._ansi_utils import (
     _pad_string,
     _positive_float_or_none,
     _to_float_or_none,
+    _truncate_with_boundary,
     fmt_or_dash,
 )
 from cogs.embed_builders._core import NexusEmbed
-from cogs.embed_builders._embed_helpers import fedwatch_source_note
+from cogs.embed_builders._embed_helpers import (
+    _add_ansi_field_safely,
+    _ansi_tree_lines,
+    _safe_embed_codeblock_value,
+    _safe_embed_field_value,
+    fedwatch_source_note,
+)
 
 
 def create_macro_scan_embed(
@@ -123,6 +130,42 @@ def create_macro_scan_embed(
     return embed
 
 
+def _canonical_factor_key(name: str) -> str:
+    """將多因子監測與逃頂評分中的同一指標歸一化，避免重複顯示。"""
+    upper = name.upper()
+    if "FEDWATCH" in upper or "FOMC" in upper:
+        return "fedwatch"
+    if "VIX" in upper or "VTS" in upper or "恐慌期限" in name:
+        return "vts"
+    if "SPY GEX" in upper or "大盤微觀" in name:
+        return "spy_gex"
+    if "CPI" in upper or "WTI" in upper or "通膨" in name:
+        return "cpi_wti"
+    if "FEAR & GREED" in upper or "F&G" in upper or "市場情緒" in name:
+        return "fear_greed"
+    if "衛星持倉" in name:
+        return "satellite_euphoria"
+    return name.strip().lower()
+
+
+def _summarize_escape_factor_counts(factors: list[tuple[str, str]]) -> str:
+    """統計逃頂因子的觸發、常態與資料不足項數（不重複列出因子明細）。"""
+    triggered = 0
+    normal = 0
+    unknown = 0
+    for _name, val in factors:
+        if "🚨" in val or "⚠️" in val:
+            triggered += 1
+        elif "🟢" in val:
+            normal += 1
+        else:
+            unknown += 1
+    parts: list[str] = [f"🚨 觸發 {triggered} 項", f"🟢 常態 {normal} 項"]
+    if unknown:
+        parts.append(f"⚪ 資料不足 {unknown} 項")
+    return f"因子統計：{'｜'.join(parts)}（共 {len(factors)} 項）"
+
+
 def create_fomc_escape_window_embed(
     direction: str,
     reason: str,
@@ -158,61 +201,68 @@ def create_fomc_escape_window_embed(
     if tier_title:
         embed.add_field(
             name="🧭 宏觀流動性狀態",
-            value=f"**{tier_title}**",
+            value=_safe_embed_field_value(f"**{tier_title}**", "⚪ 未知狀態"),
             inline=False,
         )
 
-    # 2. 多因子看板 (ANSI format)
-    if factors_summary:
-        lines: list[str] = []
-        for name, val in factors_summary:
-            lines.append(f" ├─ {name}: {val}")
-        lines[-1] = lines[-1].replace("├─", "└─")
+    # 2. 多因子看板 (ANSI format)：合併監測因子與逃頂獨有因子，每項僅呈現一次
+    merged_factors: list[tuple[str, str]] = []
+    seen_keys: set[str] = set()
+    for name, val in (factors_summary or []) + (top_escape_factors or []):
+        key = _canonical_factor_key(name)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        merged_factors.append((name, val))
+
+    if merged_factors:
+        factor_rows: list[str] = [
+            _truncate_with_boundary(
+                f"{name.replace('**', '')}: {val.replace('**', '')}", 900
+            )
+            for name, val in merged_factors
+        ]
+        tree_lines = _ansi_tree_lines(factor_rows)
         source_note = fedwatch_source_note(fedwatch_source)
         if source_note:
-            lines.append("")
-            lines.append(" " + source_note)
-        panel = "```ansi\n" + "\n".join(lines) + "\n```"
-        embed.add_field(
-            name="📊 多因子監測結果",
-            value=panel,
-            inline=False,
-        )
+            tree_lines.extend(["", f" {source_note.replace('**', '')}"])
+        _add_ansi_field_safely(embed, "📊 多因子監測結果", tree_lines)
 
-    # 3. 宏觀逃頂綜合評分 (Top-Escape Composite Score)
+    # 3. 宏觀逃頂綜合評分 (Top-Escape Composite Score)：使用獨立前綴 🛡️，僅顯示分級總分與摘要計數
     if top_escape_tier is not None:
-        score_lines: list[str] = [f" ├─ {top_escape_tier} (綜合 {top_escape_score} 分)"]
+        score_text = (
+            f"{top_escape_score} 分" if top_escape_score is not None else "-- 分"
+        )
+        score_rows: list[str] = [
+            _truncate_with_boundary(
+                f"{top_escape_tier.replace('**', '')} (綜合 {score_text})", 900
+            )
+        ]
         if top_escape_factors:
-            for name, val in top_escape_factors:
-                score_lines.append(f" ├─ {name}: {val}")
-        score_lines[-1] = score_lines[-1].replace("├─", "└─")
-        score_panel = "```ansi\n" + "\n".join(score_lines) + "\n```"
-        embed.add_field(
-            name="🎯 宏觀逃頂綜合評分 (Top-Escape Composite Score)",
-            value=score_panel,
-            inline=False,
+            score_rows.append(_summarize_escape_factor_counts(top_escape_factors))
+        _add_ansi_field_safely(
+            embed,
+            "🛡️ 宏觀逃頂綜合評分 (Top-Escape Composite Score)",
+            _ansi_tree_lines(score_rows),
         )
 
     if tactical_directive:
-        clean_directive = tactical_directive.replace("**", "")
-        directive_lines = [
-            "```ansi",
-            f" └─ {clean_directive}",
-            "```",
-        ]
+        clean_directive = tactical_directive.replace("**", "").strip()
         embed.add_field(
             name="🎯 戰術行動指引",
-            value="\n".join(directive_lines),
+            value=_safe_embed_codeblock_value(
+                f"└─ {clean_directive}", "└─ 暫無戰術行動指引", lang="ansi"
+            ),
             inline=False,
         )
 
-    reason_lines = [
-        "```ansi",
-        f" └─ {reason}",
-        "```",
-    ]
+    clean_reason = reason.replace("**", "").strip()
     embed.add_field(
-        name="💡 推演邏輯與風控分析", value="\n".join(reason_lines), inline=False
+        name="💡 推演邏輯與風控分析",
+        value=_safe_embed_codeblock_value(
+            f"└─ {clean_reason}", "└─ 暫無推演分析", lang="ansi"
+        ),
+        inline=False,
     )
 
     embed.set_footer(text="Risk Engine | 宏觀流動性狀態與逃頂評分")
