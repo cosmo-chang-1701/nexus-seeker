@@ -68,7 +68,11 @@ def _render(**over: Any) -> str:
 
 def test_flip_buffer_negative_shows_negative_gamma_zone() -> None:
     text = _render(spy_spot=99.7, spy_gamma_flip=100.0)
-    assert "負 Gamma 區（低於 Flip -0.30%）" in text
+    assert "淺負 Gamma 區 (0%~-1.0%)" in text
+    assert "嚴禁 -3x" in text
+    assert "BOXX" in text
+    assert "PSQ/SH" in text
+    assert "低於 Flip -0.30%" in text
     assert "NORMAL (網格步長正常)" not in text
     assert "(SPY Flip $100.00，緩衝 -0.30%)" in text
 

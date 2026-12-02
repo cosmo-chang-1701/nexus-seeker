@@ -67,7 +67,7 @@ def test_sqz_value_identical_in_table_and_insights_when_capped() -> None:
     )
     table, insights = _build([row])
     assert "硬封頂" in insights
-    assert "⚪+101.9" in table
+    assert "⏱️⚪⚪⚪⚪ +101.9" in table
     assert "+101.9" in insights
     assert "+100.9" not in table + insights
 
@@ -83,7 +83,7 @@ def test_uoa_cap_ignores_strike_below_spot() -> None:
     )
     table, insights = _build([row])
     assert "硬封頂" not in insights
-    assert "🟢+10.0" in table
+    assert "⚪⚪🟢⚪ +10.0" in table
 
 
 def test_uoa_cap_picks_nearest_strike_above_spot() -> None:
@@ -210,7 +210,7 @@ def test_sto_uoa_items_deduped_across_expiries() -> None:
     )
     table, _ = _build([row])
     assert "C$300.0 / C$300.0" not in table
-    assert "| C$300.0 |" in table
+    assert "| C$300.0 · " in table
 
 
 def test_all_fields_within_limit_and_code_blocks_closed() -> None:
