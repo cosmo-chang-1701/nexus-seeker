@@ -20,7 +20,7 @@ import sys
 import time
 import tracemalloc
 from typing import Any, Dict, List, Optional, Tuple
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 
@@ -803,7 +803,12 @@ class BenchmarkSuite:
 
             # 2. 測試 Macro Liquidity 降級至常數 TED Spread 0.15
             t0 = time.perf_counter()
-            degraded_liq = await index_microstructure.fetch_liquidity_metrics()
+            with patch(
+                "services.macro_signal_service.fetch_fred_series",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("fred down"),
+            ):
+                degraded_liq = await index_microstructure.fetch_liquidity_metrics()
             elapsed = (time.perf_counter() - t0) * 1000
             is_liq_fallback = degraded_liq.get("ted_spread") == 0.15
             self.record(
