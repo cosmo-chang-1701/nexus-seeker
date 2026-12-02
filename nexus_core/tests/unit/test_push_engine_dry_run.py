@@ -1,0 +1,1992 @@
+"""單元測試：推播引擎乾跑 Cog (cogs/trading/push_engine_dry_run.py)。
+
+所有資料來源皆以 mock 取代；時段、半日市與 DST 則使用真實 NYSE 行事曆（離線可算）。
+每個邊界都成對測「恰好等於」與「剛好不足」，且確認該案例是由預期規則決定。
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import logging
+import math
+import pathlib
+from collections.abc import Generator
+from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
+from typing import Any, Optional
+from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
+
+import config
+import pytest
+from cogs.trading import push_engine_dry_run as mod
+from cogs.trading.push_engine_dry_run import PushEngineDryRunCog
+from database import push_engine_state as push_state
+from market_analysis.index_microstructure import MarketRegimeInputs
+from market_analysis.push_engine.card_payload import CardRefused
+from market_analysis.push_engine.silence_gate import (
+    CooldownRecord,
+    SignalRequest,
+)
+
+ET = ZoneInfo("America/New_York")
+WED = date(2026, 12, 2)  # 一般交易日（冬令）
+M = "cogs.trading.push_engine_dry_run"
+
+
+def at(d: date, hour: int, minute: int, second: int = 0, tz: Any = ET) -> datetime:
+    return datetime(d.year, d.month, d.day, hour, minute, second, tzinfo=tz)
+
+
+def regime_inputs(
+    spot: Optional[float] = 505.0,
+    flip: Optional[float] = 500.0,
+    vix: Optional[float] = 18.0,
+    vts: Optional[float] = 0.9,
+) -> MarketRegimeInputs:
+    return MarketRegimeInputs(
+        regime="X",
+        vix=vix,
+        vts_ratio=vts,
+        spy_spot=spot,
+        gamma_flip=flip,
+        computed_at=0.0,
+    )
+
+
+# 體制 A（緩衝 +1%，未達 CC 解鎖的 +1.5%）／ 體制 A 解鎖（+2%）／ 體制 C ／ 體制 B
+INPUTS_A = regime_inputs(505.0, 500.0)
+INPUTS_A_WIDE = regime_inputs(510.0, 500.0)
+INPUTS_C = regime_inputs(480.0, 500.0, vix=25.0, vts=1.1)
+INPUTS_B = regime_inputs(497.0, 500.0, vix=18.0, vts=0.9)
+
+
+class Harness:
+    """把所有外部依賴換成 mock，並用記憶體模擬日誌／排程動作／UNIQUE 約束。"""
+
+    def __init__(self) -> None:
+        self.bot = MagicMock()
+        self.bot._is_leader_instance = True
+        self.inputs: Optional[MarketRegimeInputs] = INPUTS_A
+        self.unlock_allowed: Any = True
+        self.orders: list[dict[str, Any]] = []
+        self.holdings: dict[int, Any] = {}
+        self.portfolio: dict[int, Any] = {}
+        self.user_ids: list[int] = [1]
+        self.cash: dict[int, Any] = {}
+        self.prices: dict[str, float] = {}
+        self.momentum: Optional[float] = -1.0
+        self.stopout: Any = False
+        self.cooldowns: dict[str, push_state.CooldownEntry] = {}
+        self.actions: dict[int, push_state.ScheduledAction] = {}
+        self.scheduled_keys: set[tuple[int, str, str, str]] = set()
+        self.db_rows: list[dict[str, Any]] = []
+        self.month_known = True
+        self.holding_days: Optional[int] = 2
+        self.mocks: dict[str, Any] = {}
+
+    # ── 日誌 ──
+    def log_entries(self, kind: Optional[str] = None) -> list[dict[str, Any]]:
+        rows = [r for r in self.db_rows if kind is None or r["event_kind"] == kind]
+        return rows
+
+    def add_action(
+        self,
+        action_id: int,
+        user_id: int = 1,
+        symbol: str = "SQQQ",
+        execute: date = WED,
+        status: str = push_state.ACTION_STATUS_PENDING,
+        kind: str = push_state.ACTION_MINUS3X_LIQUIDATE,
+    ) -> None:
+        self.actions[action_id] = push_state.ScheduledAction(
+            id=action_id,
+            user_id=user_id,
+            symbol=symbol,
+            action_kind=kind,
+            reason="測試原因",
+            created_trade_date="2026-12-01",
+            execute_trade_date=execute.isoformat(),
+            status=status,
+        )
+
+    def new_cog(self) -> PushEngineDryRunCog:
+        return PushEngineDryRunCog(self.bot)
+
+    # ── 被 patch 的實作 ──
+    def _get_actions(
+        self, mode: str, day: str, statuses: Any = ("PENDING",)
+    ) -> list[push_state.ScheduledAction]:
+        return [
+            a
+            for a in sorted(self.actions.values(), key=lambda a: a.id)
+            if a.execute_trade_date == day and a.status in statuses
+        ]
+
+    async def _update_status(self, action_id: int, status: str) -> int:
+        old = self.actions.get(action_id)
+        if old is None:
+            return 0
+        self.actions[action_id] = push_state.ScheduledAction(
+            old.id,
+            old.user_id,
+            old.symbol,
+            old.action_kind,
+            old.reason,
+            old.created_trade_date,
+            old.execute_trade_date,
+            status,
+        )
+        return 1
+
+    async def _schedule(
+        self,
+        user_id: int,
+        mode: str,
+        symbol: str,
+        kind: str,
+        reason: Optional[str],
+        created: str,
+        execute: str,
+    ) -> bool:
+        key = (user_id, symbol.upper(), kind, execute)
+        if key in self.scheduled_keys:
+            return False
+        self.scheduled_keys.add(key)
+        return True
+
+    async def _log(self, entry: push_state.DryRunLogEntry) -> None:
+        payload = (
+            json.loads(json.dumps(entry.payload, allow_nan=False))
+            if entry.payload
+            else None
+        )
+        self.db_rows.append(
+            {
+                "id": len(self.db_rows) + 1,
+                "user_id": entry.user_id,
+                "trade_date": entry.trade_date,
+                "event_kind": entry.event_kind,
+                "channel": entry.channel,
+                "symbol": entry.symbol.upper() if entry.symbol else None,
+                "priority": entry.priority,
+                "regime": entry.regime,
+                "verdict": entry.verdict,
+                "reasons": list(entry.reasons),
+                "payload": payload,
+            }
+        )
+
+    def _get_log(
+        self, trade_date: str, user_id: Optional[int] = None, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        rows = [
+            r
+            for r in self.db_rows
+            if r["trade_date"] == trade_date
+            and (user_id is None or r["user_id"] == user_id)
+        ]
+        return list(reversed(rows))[:limit]
+
+    def _get_cooldown(self, user_id: int, mode: str, key: str) -> Any:
+        return self.cooldowns.get(key)
+
+    def _get_daily(self, user_id: int, mode: str, day: str) -> Any:
+        if isinstance(self.stopout, Exception):
+            raise self.stopout
+        return push_state.DailyState(day, 0, self.stopout)
+
+    def _holdings(self, user_id: int) -> Any:
+        value = self.holdings.get(user_id, [])
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def _portfolio(self, user_id: int) -> Any:
+        value = self.portfolio.get(user_id, [])
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def _context(self, user_id: int) -> Any:
+        return SimpleNamespace(
+            cash_reserve=self.cash.get(user_id, 0.0), load_failed=False
+        )
+
+    async def _quote(self, symbol: str) -> dict[str, float]:
+        return {"c": self.prices.get(symbol.upper(), 0.0)}
+
+    async def _psq(self, symbol: str) -> Any:
+        if self.momentum is None:
+            return ({}, None)
+        return ({"D": SimpleNamespace(momentum_value=self.momentum)}, None)
+
+    async def _inputs(self) -> Optional[MarketRegimeInputs]:
+        return self.inputs
+
+    async def _unlock(self) -> Any:
+        if isinstance(self.unlock_allowed, Exception):
+            raise self.unlock_allowed
+        return self.unlock_allowed
+
+    def _month_status(self, key: str) -> Any:
+        return {"month_key": key} if self.month_known else None
+
+    def _holding_days(self, acquired: Any, trade_date: date) -> Optional[int]:
+        return self.holding_days
+
+
+@pytest.fixture
+def h() -> Generator[Harness, None, None]:
+    harness = Harness()
+    patches: list[Any] = [
+        patch.object(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", True, create=True),
+        patch(f"{M}.is_memory_safe", return_value=True),
+        patch(f"{M}.get_market_regime_inputs", side_effect=harness._inputs),
+        patch(f"{M}.is_covered_call_unlock_allowed", side_effect=harness._unlock),
+        patch(f"{M}.get_all_active_orders", side_effect=lambda: harness.orders),
+        patch(f"{M}.get_user_holdings", side_effect=harness._holdings),
+        patch(f"{M}.get_user_portfolio", side_effect=harness._portfolio),
+        patch(f"{M}.get_all_user_ids", side_effect=lambda: harness.user_ids),
+        patch(f"{M}.get_full_user_context", side_effect=harness._context),
+        patch(f"{M}.get_quote", side_effect=harness._quote),
+        patch(f"{M}.fetch_psq_matrix", side_effect=harness._psq),
+        patch(f"{M}.get_macro_events_between", return_value=[]),
+        patch(f"{M}.get_macro_month_status", side_effect=harness._month_status),
+        patch(f"{M}.get_safety_payout_threshold", return_value=13000.0),
+        patch(f"{M}._holding_trading_days", side_effect=harness._holding_days),
+        patch.object(push_state, "get_daily_state", side_effect=harness._get_daily),
+        patch.object(push_state, "get_cooldown", side_effect=harness._get_cooldown),
+        patch.object(
+            push_state, "get_actions_for_date", side_effect=harness._get_actions
+        ),
+        patch.object(push_state, "get_dry_run_log", side_effect=harness._get_log),
+        patch.object(push_state, "log_dry_run", side_effect=harness._log),
+        patch.object(
+            push_state, "update_action_status", side_effect=harness._update_status
+        ),
+        patch.object(push_state, "schedule_action", side_effect=harness._schedule),
+        patch.object(push_state, "mark_long_stopout", new_callable=AsyncMock),
+        patch.object(push_state, "increment_active_trades", new_callable=AsyncMock),
+        patch.object(push_state, "set_cooldown", new_callable=AsyncMock),
+    ]
+    started = [p.start() for p in patches]
+    harness.mocks = {
+        "inputs": started[2],
+        "unlock": started[3],
+        "orders": started[4],
+        "holdings": started[5],
+        "quote": started[9],
+        "mark_stopout": started[22],
+        "increment": started[23],
+        "set_cooldown": started[24],
+        "schedule": started[21],
+        "update_status": started[20],
+        "memory": started[1],
+    }
+    try:
+        yield harness
+    finally:
+        for p in reversed(patches):
+            p.stop()
+
+
+def assert_only_dry_run_modes(h: Harness) -> None:
+    """所有帶 mode 的寫入呼叫都必須是乾跑模式。"""
+    for call in h.mocks["mark_stopout"].call_args_list:
+        assert call.args[1] == push_state.MODE_DRY_RUN
+    for call in h.mocks["increment"].call_args_list:
+        assert call.args[1] == push_state.MODE_DRY_RUN
+    for call in h.mocks["set_cooldown"].call_args_list:
+        assert call.args[1] == push_state.MODE_DRY_RUN
+    for call in h.mocks["schedule"].call_args_list:
+        assert call.args[1] == push_state.MODE_DRY_RUN
+
+
+def minus3x_row(symbol: str = "SQQQ", qty: Any = 100.0) -> dict[str, Any]:
+    return {
+        "symbol": symbol,
+        "quantity": qty,
+        "avg_cost": 20.0,
+        "acquired_at": "2026-11-30",
+    }
+
+
+def stock_row(symbol: str, qty: Any, cost: Any = 100.0) -> dict[str, Any]:
+    return {
+        "symbol": symbol,
+        "quantity": qty,
+        "avg_cost": cost,
+        "acquired_at": "2026-01-02",
+    }
+
+
+# ════════════════════════════════════════════════════════════════════
+# 守衛與 no-op
+# ════════════════════════════════════════════════════════════════════
+async def test_flag_disabled_is_noop(h: Harness) -> None:
+    h.holdings[1] = [minus3x_row()]
+    with patch.object(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False):
+        await h.new_cog().run_tick(at(WED, 15, 30))
+    h.mocks["inputs"].assert_not_called()
+    h.mocks["orders"].assert_not_called()
+    h.mocks["holdings"].assert_not_called()
+    assert h.db_rows == []
+
+
+async def test_flag_disabled_when_config_attribute_missing_is_noop(h: Harness) -> None:
+    """旗標不存在（設定缺失）同樣 fail-closed 為 no-op。"""
+    with patch.object(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False):
+        delattr(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED")
+        await h.new_cog().run_tick(at(WED, 10, 0, 1))
+    h.mocks["inputs"].assert_not_called()
+    assert h.db_rows == []
+
+
+def test_flag_default_is_disabled() -> None:
+    """預設值為關閉：未設定環境變數時不得開啟乾跑。"""
+    source = pathlib.Path(config.__file__).read_text(encoding="utf-8")
+    assert 'get_env_or_secret("PUSH_ENGINE_DRY_RUN_LOG_ENABLED", "false")' in source
+
+
+async def test_non_leader_is_noop(h: Harness) -> None:
+    h.bot._is_leader_instance = False
+    await h.new_cog().run_tick(at(WED, 15, 30))
+    h.mocks["inputs"].assert_not_called()
+    assert h.db_rows == []
+
+
+async def test_non_leader_missing_attribute_is_noop(h: Harness) -> None:
+    bot = SimpleNamespace()  # 沒有 _is_leader_instance 屬性
+    await PushEngineDryRunCog(bot).run_tick(at(WED, 15, 30))
+    h.mocks["inputs"].assert_not_called()
+
+
+async def test_memory_unsafe_is_noop(h: Harness) -> None:
+    h.mocks["memory"].return_value = False
+    await h.new_cog().run_tick(at(WED, 15, 30))
+    h.mocks["inputs"].assert_not_called()
+    assert h.db_rows == []
+
+
+@pytest.mark.parametrize(
+    "day", [date(2026, 12, 5), date(2026, 12, 6), date(2026, 11, 26)]
+)
+async def test_non_trading_day_is_noop(h: Harness, day: date) -> None:
+    """週六、週日與感恩節都不評估任何節點。"""
+    h.add_action(1, execute=day)
+    h.holdings[1] = [minus3x_row()]
+    cog = h.new_cog()
+    for hh, mm in ((9, 55), (10, 0), (12, 30), (15, 30), (16, 15)):
+        await cog.run_tick(at(day, hh, mm, 1))
+    h.mocks["inputs"].assert_not_called()
+    assert h.db_rows == []
+    assert h.actions[1].status == push_state.ACTION_STATUS_PENDING
+
+
+async def test_naive_datetime_is_rejected(h: Harness) -> None:
+    with pytest.raises(ValueError):
+        await h.new_cog().run_tick(datetime(2026, 12, 2, 10, 0))
+
+
+# ════════════════════════════════════════════════════════════════════
+# 體制輪詢與轉入 C
+# ════════════════════════════════════════════════════════════════════
+async def test_regime_a_to_a_logs_once_only(h: Harness) -> None:
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 11, 0))
+    await cog.run_tick(at(WED, 11, 5))
+    await cog.run_tick(at(WED, 11, 10))
+    regimes = h.log_entries("REGIME")
+    assert len(regimes) == 1
+    assert regimes[0]["user_id"] is None and regimes[0]["verdict"] == "INFO"
+    assert regimes[0]["regime"] == "A"
+    assert h.log_entries("EXIT") == []
+
+
+async def test_regime_a_to_c_logs_and_dispatches_p0_exit(h: Harness) -> None:
+    h.user_ids = [1, 2]
+    h.holdings[1] = [stock_row("AAPL", 150.0)]
+    h.portfolio[1] = []
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 11, 0))
+    h.inputs = INPUTS_C
+    await cog.run_tick(at(WED, 11, 5))
+    exits = h.log_entries("EXIT")
+    assert sorted(r["user_id"] for r in exits) == [1, 2]
+    for row in exits:
+        assert row["priority"] == "P0" and row["verdict"] == "WOULD_PUSH"
+        assert row["channel"] == mod.CHANNEL_REGIME_C
+        assert row["payload"]["tier"] == "P0"
+    regimes = h.log_entries("REGIME")
+    assert [r["regime"] for r in regimes] == ["A", "C"]
+    # REGIME 列最後才寫入（在所有分派列之後）
+    assert regimes[-1]["id"] > max(r["id"] for r in exits)
+    # C → C 不再分派
+    await cog.run_tick(at(WED, 11, 10))
+    assert len(h.log_entries("EXIT")) == 2
+    assert_only_dry_run_modes(h)
+
+
+_SHORT_CALL = [(1, "AAPL", "call", 200.0, "2027-01-15", 1.0, -1.0, 100.0, 0, 0, 0, "X")]
+
+
+@pytest.mark.parametrize(
+    "branch,holdings,portfolio,stopout,has_red_line",
+    [
+        # 每個分支的紅字都必須渲染（含 BLOCKED_STOPOUT）
+        ("BLOCKED_STOPOUT", [stock_row("AAPL", 150.0)], _SHORT_CALL, True, True),
+        ("ODD_LOT_ONLY", [stock_row("AAPL", float("nan"))], _SHORT_CALL, False, True),
+        ("CORE_HEDGE", [stock_row("AAPL", 150.0)], _SHORT_CALL, False, True),
+        # 反向案例：核心持倉確認沒有 CC → 不得出現紅字
+        ("CORE_HEDGE", [stock_row("AAPL", 150.0)], [], False, False),
+        ("BLOCKED_STOPOUT", [stock_row("AAPL", 150.0)], [], True, False),
+        ("PURE_SHORT", [], [], False, False),
+    ],
+)
+async def test_regime_c_dispatch_red_line_per_branch(
+    h: Harness,
+    branch: str,
+    holdings: list[Any],
+    portfolio: list[Any],
+    stopout: bool,
+    has_red_line: bool,
+) -> None:
+    h.holdings[1] = holdings
+    h.portfolio[1] = portfolio
+    h.stopout = stopout
+    h.inputs = INPUTS_C
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    row = h.log_entries("EXIT")[0]
+    assert branch in " ".join(row["reasons"])
+    assert (row["payload"]["red_line"] is not None) is has_red_line
+
+
+async def test_regime_c_unparsable_portfolio_row_keeps_red_line(h: Harness) -> None:
+    """期權部位有無法解析的列：CC 狀態視為未知，核心持倉仍要紅字。"""
+    h.holdings[1] = [stock_row("AAPL", 150.0)]
+    h.portfolio[1] = [(1, "AAPL")]
+    h.inputs = INPUTS_C
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    assert h.log_entries("EXIT")[0]["payload"]["red_line"] is not None
+
+
+async def test_regime_c_payload_carries_reason_tags(h: Harness) -> None:
+    h.inputs = INPUTS_C
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    assert h.log_entries("EXIT")[0]["payload"]["reason_tags"] == ["無基差背離資料來源"]
+
+
+async def test_regime_c_stopout_unknown_blocks_and_keeps_red_line(h: Harness) -> None:
+    h.holdings[1] = [stock_row("AAPL", 150.0)]
+    h.portfolio[1] = [
+        (1, "AAPL", "call", 200.0, "2027-01-15", 1.0, -1.0, 100.0, 0, 0, 0, "X")
+    ]
+    h.stopout = RuntimeError("db down")  # 讀不到停損旗標 → 視為已停損
+    h.inputs = INPUTS_C
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    row = h.log_entries("EXIT")[0]
+    assert "BLOCKED_STOPOUT" in " ".join(row["reasons"])
+    assert row["payload"]["red_line"] is not None
+
+
+async def test_regime_c_unreadable_holdings_fail_closed(h: Harness) -> None:
+    """持倉讀不到：走資料未知分支、禁 −3x，且紅字不得漏。"""
+    h.holdings[1] = RuntimeError("boom")
+    h.inputs = INPUTS_C
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    row = h.log_entries("EXIT")[0]
+    assert "ODD_LOT_ONLY" in " ".join(row["reasons"])
+    assert any("資料未知" in line for line in row["payload"]["lines"])
+    assert row["payload"]["red_line"] is not None
+
+
+async def test_regime_c_pure_short_when_no_holdings_and_stopout_false(
+    h: Harness,
+) -> None:
+    h.holdings[1] = [stock_row("BOXX", 500.0, 110.0)]  # BOXX 不算核心持倉
+    h.inputs = INPUTS_C
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    row = h.log_entries("EXIT")[0]
+    assert "PURE_SHORT" in " ".join(row["reasons"])
+    assert row["payload"]["red_line"] is None
+
+
+async def test_regime_c_cc_flag_from_short_call_rows(h: Harness) -> None:
+    """有 short call 的核心持倉仍要紅字（須先平倉買回）；NaN 股數視為未知。"""
+    h.holdings[1] = [stock_row("AAPL", 100.0)]
+    h.portfolio[1] = [
+        (1, "AAPL", "call", 200.0, "2027-01-15", 1.0, -1.0, 100.0, 0, 0, 0, "X")
+    ]
+    h.inputs = INPUTS_C
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    row = h.log_entries("EXIT")[0]
+    assert "CORE_HEDGE" in " ".join(row["reasons"])
+    assert row["payload"]["red_line"] is not None
+    # −3x 因「未確認無基差背離」而禁止
+    assert any("−3x 禁止" in line for line in row["payload"]["lines"])
+
+
+async def test_regime_c_nan_shares_is_unknown_not_zero(h: Harness) -> None:
+    h.holdings[1] = [stock_row("AAPL", float("nan"))]
+    h.portfolio[1] = [
+        (1, "AAPL", "call", 200.0, "2027-01-15", 1.0, -1.0, 100.0, 0, 0, 0, "X")
+    ]
+    h.inputs = INPUTS_C
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    row = h.log_entries("EXIT")[0]
+    assert "ODD_LOT_ONLY" in " ".join(row["reasons"])
+    assert row["payload"]["red_line"] is not None
+
+
+async def test_regime_restart_seeds_from_log_without_duplicate(h: Harness) -> None:
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 11, 0))
+    assert len(h.log_entries("REGIME")) == 1
+    restarted = h.new_cog()  # 模擬重啟：記憶體狀態消失，日誌仍在
+    await restarted.run_tick(at(WED, 11, 5))
+    assert len(h.log_entries("REGIME")) == 1
+
+
+async def test_regime_restart_in_c_does_not_redispatch(h: Harness) -> None:
+    h.inputs = INPUTS_C
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    assert len(h.log_entries("EXIT")) == 1
+    await h.new_cog().run_tick(at(WED, 11, 5))
+    assert len(h.log_entries("EXIT")) == 1
+    assert len(h.log_entries("REGIME")) == 1
+
+
+async def test_regime_crash_between_dispatch_and_regime_row_skips_done_users(
+    h: Harness,
+) -> None:
+    """分派寫到一半崩潰（沒有 C 的 REGIME 列）：重啟後只補派尚未處理的使用者。"""
+    h.user_ids = [1, 2]
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 11, 0))  # A，寫入 REGIME(A)
+    h.inputs = INPUTS_C
+    original = cog._dispatch_regime_c_user
+    calls: list[int] = []
+
+    async def flaky(tick: Any, user_id: int) -> None:
+        calls.append(user_id)
+        if user_id == 2:
+            raise RuntimeError("第二位失敗")
+        await original(tick, user_id)
+
+    with patch.object(cog, "_dispatch_regime_c_user", side_effect=flaky):
+        await cog.run_tick(at(WED, 11, 5))
+    assert [r["user_id"] for r in h.log_entries("EXIT")] == [1]
+    assert [r["regime"] for r in h.log_entries("REGIME")] == ["A"]  # 失敗 → 不寫 C 的列
+    restarted = h.new_cog()
+    await restarted.run_tick(at(WED, 11, 10))
+    assert sorted(r["user_id"] for r in h.log_entries("EXIT")) == [1, 2]
+    assert [r["regime"] for r in h.log_entries("REGIME")] == ["A", "C"]
+
+
+async def test_regime_unlock_change_is_logged(h: Harness) -> None:
+    cog = h.new_cog()
+    h.inputs = INPUTS_A  # 緩衝 +1%：未達 +1.5%，不解鎖
+    await cog.run_tick(at(WED, 11, 0))
+    h.inputs = INPUTS_A_WIDE  # 緩衝 +2%，CC 未被擋 → 解鎖
+    await cog.run_tick(at(WED, 11, 5))
+    regimes = h.log_entries("REGIME")
+    assert [r["payload"]["unlock_full_cc"] for r in regimes] == [False, True]
+
+
+async def test_regime_unlock_unknown_is_treated_as_blocked(h: Harness) -> None:
+    h.unlock_allowed = RuntimeError("macro down")
+    h.inputs = INPUTS_A_WIDE
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    assert h.log_entries("REGIME")[0]["payload"]["unlock_full_cc"] is False
+
+
+async def test_cc_unlock_cached_for_thirty_minutes(h: Harness) -> None:
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 11, 0))
+    await cog.run_tick(at(WED, 11, 29, 59))
+    assert h.mocks["unlock"].call_count == 1
+    await cog.run_tick(at(WED, 11, 30, 0))  # 恰好 30 分鐘：快取失效
+    assert h.mocks["unlock"].call_count == 2
+
+
+async def test_regime_nan_inputs_route_unknown_and_payload_is_json_safe(
+    h: Harness,
+) -> None:
+    h.inputs = regime_inputs(float("nan"), float("inf"), float("nan"), float("nan"))
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    row = h.log_entries("REGIME")[0]
+    assert row["regime"] == "UNKNOWN"
+    assert row["payload"]["spot"] is None and row["payload"]["gamma_flip"] is None
+    assert row["payload"]["vix"] is None
+
+
+async def test_regime_inputs_none_routes_unknown(h: Harness) -> None:
+    h.inputs = None
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    assert h.log_entries("REGIME")[0]["regime"] == "UNKNOWN"
+    assert h.log_entries("EXIT") == []
+
+
+async def test_regime_only_polled_inside_regular_session(h: Harness) -> None:
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 9, 29, 59))
+    assert h.log_entries("REGIME") == []
+    await cog.run_tick(at(WED, 9, 30, 0))
+    assert len(h.log_entries("REGIME")) == 1
+
+
+async def test_regime_not_polled_at_or_after_close(h: Harness) -> None:
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 16, 0, 0))  # 收盤時刻（不含）
+    assert h.log_entries("REGIME") == []
+
+
+async def test_regime_half_day_stops_polling_at_one_pm(h: Harness) -> None:
+    half = date(2026, 11, 27)
+    cog = h.new_cog()
+    await cog.run_tick(at(half, 12, 59, 59))
+    assert len(h.log_entries("REGIME")) == 1
+    h.inputs = INPUTS_B
+    await cog.run_tick(at(half, 13, 0, 0))
+    assert len(h.log_entries("REGIME")) == 1  # 13:00 已收盤，不再輪詢
+
+
+# ════════════════════════════════════════════════════════════════════
+# 09:55／10:00 節點與 15 分鐘寬限
+# ════════════════════════════════════════════════════════════════════
+async def test_nodes_fire_once_at_boundary_ticks(h: Harness) -> None:
+    h.add_action(1)
+    h.holdings[1] = [minus3x_row()]
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 9, 54, 59))
+    assert h.log_entries("REMINDER") == []
+    assert h.actions[1].status == push_state.ACTION_STATUS_PENDING
+    await cog.run_tick(at(WED, 10, 0, 1))
+    assert len(h.log_entries("REMINDER")) == 1
+    assert len(h.log_entries("EXECUTION")) == 1
+    assert h.actions[1].status == push_state.ACTION_STATUS_EXECUTED
+    h.mocks["increment"].assert_awaited_once_with(
+        1, push_state.MODE_DRY_RUN, "2026-12-02"
+    )
+    await cog.run_tick(at(WED, 10, 5, 1))
+    assert len(h.log_entries("REMINDER")) == 1
+    assert len(h.log_entries("EXECUTION")) == 1
+    assert h.mocks["increment"].await_count == 1
+    assert_only_dry_run_modes(h)
+
+
+async def test_reminder_exact_start_fires_and_execution_waits(h: Harness) -> None:
+    h.add_action(1)
+    h.holdings[1] = [minus3x_row()]
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 9, 55, 0))  # 恰好等於 09:55
+    assert len(h.log_entries("REMINDER")) == 1
+    assert h.actions[1].status == push_state.ACTION_STATUS_REMINDED
+    assert h.log_entries("EXECUTION") == []
+    await cog.run_tick(at(WED, 9, 59, 59))  # 剛好不足 10:00
+    assert h.log_entries("EXECUTION") == []
+    await cog.run_tick(at(WED, 10, 0, 0))  # 恰好等於 10:00
+    assert len(h.log_entries("EXECUTION")) == 1
+    assert len(h.log_entries("REMINDER")) == 1
+
+
+async def test_grace_missed_ticks_catch_up_once_in_order(h: Harness) -> None:
+    """09:55 與 10:00 的 tick 都漏掉：首個 tick（10:03）補跑提醒再執行，各一次。"""
+    h.add_action(1)
+    h.holdings[1] = [minus3x_row()]
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 10, 3, 0))
+    reminder = h.log_entries("REMINDER")
+    execution = h.log_entries("EXECUTION")
+    assert len(reminder) == 1 and len(execution) == 1
+    assert reminder[0]["id"] < execution[0]["id"]
+    await cog.run_tick(at(WED, 10, 8, 0))
+    assert len(h.log_entries("REMINDER")) == 1 and len(h.log_entries("EXECUTION")) == 1
+
+
+async def test_grace_reminder_window_ends_at_ten_ten(h: Harness) -> None:
+    """提醒寬限到 10:10（不含）：10:09:59 補跑、10:10:00 不再補提醒（只剩執行）。"""
+    h.add_action(1)
+    h.add_action(2, symbol="SOXS")
+    h.holdings[1] = [minus3x_row(), minus3x_row("SOXS")]
+    late = h.new_cog()
+    await late.run_tick(at(WED, 10, 9, 59))
+    assert len(h.log_entries("REMINDER")) == 2
+
+    h2 = h.new_cog()
+    h.db_rows.clear()
+    h.add_action(1)
+    h.add_action(2, symbol="SOXS")
+    await h2.run_tick(at(WED, 10, 10, 0))
+    assert h.log_entries("REMINDER") == []  # 提醒視窗已結束
+    assert len(h.log_entries("EXECUTION")) == 2  # 執行仍在寬限內
+
+
+async def test_grace_execution_window_ends_at_ten_twenty(h: Harness) -> None:
+    h.add_action(1)
+    h.holdings[1] = [minus3x_row()]
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 10, 20, 0))  # 恰好等於寬限終點：已過期
+    assert h.log_entries("EXECUTION") == []
+    assert h.actions[1].status == push_state.ACTION_STATUS_PENDING
+    await cog.run_tick(at(WED, 10, 19, 59))  # 剛好未過期
+    assert len(h.log_entries("EXECUTION")) == 1
+
+
+async def test_reminder_restart_does_not_repeat_for_already_reminded(
+    h: Harness,
+) -> None:
+    h.add_action(1, status=push_state.ACTION_STATUS_REMINDED)
+    h.holdings[1] = [minus3x_row()]
+    await h.new_cog().run_tick(at(WED, 9, 56))
+    assert h.log_entries("REMINDER") == []
+    assert h.actions[1].status == push_state.ACTION_STATUS_REMINDED
+
+
+async def test_execution_restart_does_not_repeat_executed(h: Harness) -> None:
+    h.add_action(1)
+    h.holdings[1] = [minus3x_row()]
+    await h.new_cog().run_tick(at(WED, 10, 0, 1))
+    await h.new_cog().run_tick(at(WED, 10, 5, 1))  # 重啟後的新實例
+    assert len(h.log_entries("EXECUTION")) == 1
+    assert h.mocks["increment"].await_count == 1
+
+
+async def test_execution_cancels_when_position_gone(h: Harness) -> None:
+    h.add_action(1)
+    h.holdings[1] = []  # 已不再持有
+    await h.new_cog().run_tick(at(WED, 10, 0, 1))
+    assert h.actions[1].status == push_state.ACTION_STATUS_CANCELLED
+    row = h.log_entries("EXECUTION")[0]
+    assert row["verdict"] == "INFO"
+    h.mocks["increment"].assert_not_called()
+
+
+async def test_execution_unknown_holding_retries_next_tick(h: Harness) -> None:
+    h.add_action(1)
+    h.holdings[1] = RuntimeError("db")
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 10, 0, 1))
+    assert (
+        h.actions[1].status == push_state.ACTION_STATUS_REMINDED
+    )  # 提醒已做，執行未做
+    assert h.log_entries("EXECUTION") == []
+    h.holdings[1] = [minus3x_row()]
+    await cog.run_tick(at(WED, 10, 5, 1))
+    assert h.actions[1].status == push_state.ACTION_STATUS_EXECUTED
+    assert len(h.log_entries("EXECUTION")) == 1
+    assert len(h.log_entries("REMINDER")) == 1
+
+
+async def test_execution_one_failing_action_does_not_block_others(h: Harness) -> None:
+    h.add_action(1, user_id=1)
+    h.add_action(2, user_id=2, symbol="SPXU")
+    h.holdings[1] = RuntimeError("壞資料")
+    h.holdings[2] = [minus3x_row("SPXU")]
+    h.user_ids = [1, 2]
+    await h.new_cog().run_tick(at(WED, 10, 0, 1))
+    assert h.actions[2].status == push_state.ACTION_STATUS_EXECUTED
+    assert h.actions[1].status != push_state.ACTION_STATUS_EXECUTED
+
+
+async def test_execution_silence_gate_applies_and_cooldown_written(h: Harness) -> None:
+    h.add_action(1)
+    h.holdings[1] = [minus3x_row()]
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 10, 0, 1))
+    row = h.log_entries("EXECUTION")[0]
+    assert row["verdict"] == "WOULD_PUSH" and row["priority"] == "P0"
+    assert row["payload"]["tier"] == "P0"
+    call = h.mocks["set_cooldown"].await_args_list[-1]
+    assert call.args[2] == "SQQQ|"
+    assert call.args[3] == 30  # P0 階級 = 3*10 + 0
+
+
+# ════════════════════════════════════════════════════════════════════
+# BOXX 歸集
+# ════════════════════════════════════════════════════════════════════
+async def test_boxx_sweep_threshold_exactly_equal_and_just_short(h: Harness) -> None:
+    """超額現金 = 現金儲備 − 13000：恰好 500 歸集、499.99 不歸集（皆由超額門檻決定）。"""
+    h.prices["BOXX"] = 100.0
+    h.user_ids = [1, 2]
+    h.cash = {1: 13500.0, 2: 13499.99}
+    await h.new_cog().run_tick(at(WED, 10, 0, 1))
+    rows = h.log_entries("BOXX_SWEEP")
+    assert [r["user_id"] for r in rows] == [1]
+    assert rows[0]["payload"]["title"] == "[排程] BOXX 歸集"
+    assert any("5 股" in line for line in rows[0]["payload"]["lines"])
+    assert "13,000" in rows[0]["payload"]["note"]
+
+
+async def test_boxx_sweep_dynamic_threshold_is_note_only(h: Harness) -> None:
+    """動態保留金（例如 20000）不得改變門檻：仍以固定 13000 計算。"""
+    h.prices["BOXX"] = 100.0
+    h.cash = {1: 14000.0}
+    with patch(f"{M}.get_safety_payout_threshold", return_value=20000.0):
+        await h.new_cog().run_tick(at(WED, 10, 0, 1))
+    row = h.log_entries("BOXX_SWEEP")[0]
+    assert "20,000" in row["payload"]["note"]
+    assert any("10 股" in line for line in row["payload"]["lines"])
+
+
+async def test_boxx_sweep_missing_inputs_fail_closed(h: Harness) -> None:
+    h.user_ids = [1, 2, 3]
+    h.cash = {1: float("nan"), 2: None, 3: 50000.0}
+    h.prices["BOXX"] = 0.0  # 無有效 BOXX 報價
+    await h.new_cog().run_tick(at(WED, 10, 0, 1))
+    assert h.log_entries("BOXX_SWEEP") == []
+
+
+async def test_boxx_sweep_skips_failed_user_context(h: Harness) -> None:
+    h.prices["BOXX"] = 100.0
+    with patch(
+        f"{M}.get_full_user_context",
+        return_value=SimpleNamespace(cash_reserve=99999.0, load_failed=True),
+    ):
+        await h.new_cog().run_tick(at(WED, 10, 0, 1))
+    assert h.log_entries("BOXX_SWEEP") == []
+
+
+async def test_boxx_sweep_not_repeated_after_restart(h: Harness) -> None:
+    h.prices["BOXX"] = 100.0
+    h.cash = {1: 20000.0}
+    await h.new_cog().run_tick(at(WED, 10, 0, 1))
+    await h.new_cog().run_tick(at(WED, 10, 5, 1))
+    assert len(h.log_entries("BOXX_SWEEP")) == 1
+
+
+async def test_boxx_sweep_one_user_error_does_not_stop_others(h: Harness) -> None:
+    h.prices["BOXX"] = 100.0
+    h.user_ids = [1, 2]
+    h.cash = {2: 20000.0}
+
+    def ctx(uid: int) -> Any:
+        if uid == 1:
+            raise RuntimeError("壞資料")
+        return SimpleNamespace(cash_reserve=20000.0, load_failed=False)
+
+    with patch(f"{M}.get_full_user_context", side_effect=ctx):
+        await h.new_cog().run_tick(at(WED, 10, 0, 1))
+    assert [r["user_id"] for r in h.log_entries("BOXX_SWEEP")] == [2]
+
+
+# ════════════════════════════════════════════════════════════════════
+# 尾盤核心與收盤後驗證的 −3x 清倉
+# ════════════════════════════════════════════════════════════════════
+def _fire_inputs() -> MarketRegimeInputs:
+    """SPY 站上 Flip：由「收復 Gamma Flip」規則觸發（VTS、持有日數、動能皆不觸發）。"""
+    return regime_inputs(505.0, 500.0, vix=18.0, vts=1.2)
+
+
+async def test_minus3x_liquidation_schedules_next_trading_date(h: Harness) -> None:
+    h.inputs = _fire_inputs()
+    h.holdings[1] = [minus3x_row()]
+    await h.new_cog().run_tick(at(WED, 15, 30, 0))
+    h.mocks["schedule"].assert_awaited_once()
+    args = h.mocks["schedule"].await_args.args
+    assert args[0] == 1 and args[1] == push_state.MODE_DRY_RUN and args[2] == "SQQQ"
+    assert args[3] == push_state.ACTION_MINUS3X_LIQUIDATE
+    assert args[5] == "2026-12-02" and args[6] == "2026-12-03"
+    row = h.log_entries("EXIT")[0]
+    assert row["priority"] == "P0" and row["verdict"] == "WOULD_PUSH"
+    assert row["payload"]["tier"] == "P0" and row["symbol"] == "SQQQ"
+    assert_only_dry_run_modes(h)
+
+
+@pytest.mark.parametrize(
+    "day,expected_next",
+    [
+        (date(2026, 12, 4), "2026-12-07"),  # 週五 → 下週一
+        (date(2026, 11, 25), "2026-11-27"),  # 感恩節前一日 → 跳過假日
+    ],
+)
+async def test_minus3x_liquidation_next_date_skips_weekend_and_holiday(
+    h: Harness, day: date, expected_next: str
+) -> None:
+    h.inputs = _fire_inputs()
+    h.holdings[1] = [minus3x_row()]
+    await h.new_cog().run_tick(at(day, 15, 30, 0))
+    assert h.mocks["schedule"].await_args.args[6] == expected_next
+
+
+async def test_minus3x_tail_window_boundaries(h: Harness) -> None:
+    h.inputs = _fire_inputs()
+    h.holdings[1] = [minus3x_row()]
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 15, 29, 59))  # 剛好不足
+    assert h.mocks["schedule"].await_count == 0
+    await cog.run_tick(at(WED, 15, 45, 0))  # 視窗終點（不含，close−15）
+    assert h.mocks["schedule"].await_count == 0
+    await cog.run_tick(at(WED, 15, 44, 59))  # 視窗內最後一刻
+    assert h.mocks["schedule"].await_count == 1
+
+
+async def test_minus3x_half_day_tail_at_twelve_thirty(h: Harness) -> None:
+    half = date(2026, 11, 27)
+    h.inputs = _fire_inputs()
+    h.holdings[1] = [minus3x_row()]
+    cog = h.new_cog()
+    await cog.run_tick(at(half, 12, 29, 59))  # 剛好不足
+    assert h.mocks["schedule"].await_count == 0
+    await cog.run_tick(at(half, 12, 30, 0))  # 恰好等於 close − 30 分
+    assert h.mocks["schedule"].await_count == 1
+    assert h.mocks["schedule"].await_args.args[6] == "2026-11-30"
+    await cog.run_tick(at(half, 15, 30, 0))  # 半日市不用 15:30
+    assert h.mocks["schedule"].await_count == 1
+
+
+async def test_minus3x_half_day_does_not_evaluate_at_regular_tail_time(
+    h: Harness,
+) -> None:
+    half = date(2026, 11, 27)
+    h.inputs = _fire_inputs()
+    h.holdings[1] = [minus3x_row()]
+    await h.new_cog().run_tick(at(half, 15, 30, 0))
+    h.mocks["schedule"].assert_not_called()
+
+
+async def test_minus3x_post_close_verification_regular_and_half_day(h: Harness) -> None:
+    h.inputs = _fire_inputs()
+    h.holdings[1] = [minus3x_row()]
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 16, 14, 59))
+    assert h.mocks["schedule"].await_count == 0
+    await cog.run_tick(at(WED, 16, 15, 0))
+    assert h.mocks["schedule"].await_count == 1
+
+    half = date(2026, 11, 27)
+    h.mocks["schedule"].reset_mock()
+    cog2 = h.new_cog()
+    await cog2.run_tick(at(half, 13, 14, 59))
+    assert h.mocks["schedule"].await_count == 0
+    await cog2.run_tick(at(half, 13, 15, 0))
+    assert h.mocks["schedule"].await_count == 1
+
+
+async def test_minus3x_second_node_does_not_double_schedule_or_log(h: Harness) -> None:
+    h.inputs = _fire_inputs()
+    h.holdings[1] = [minus3x_row()]
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 15, 30, 0))
+    await cog.run_tick(at(WED, 16, 15, 0))
+    assert h.mocks["schedule"].await_count == 2  # 兩次嘗試排程
+    assert (
+        len(h.log_entries("EXIT")) == 1
+    )  # 第二次 UNIQUE 命中 → 視為已處理，不重複記錄
+    await h.new_cog().run_tick(at(WED, 15, 31, 0))  # 重啟後同樣不重複
+    assert len(h.log_entries("EXIT")) == 1
+
+
+async def test_minus3x_cancelled_action_is_not_rescheduled_or_logged(
+    h: Harness,
+) -> None:
+    """同日同鍵已被 CANCELLED：UNIQUE 命中，視為已處理，不得重排或再推。"""
+    h.inputs = _fire_inputs()
+    h.holdings[1] = [minus3x_row()]
+    h.scheduled_keys.add((1, "SQQQ", push_state.ACTION_MINUS3X_LIQUIDATE, "2026-12-03"))
+    h.add_action(
+        9, execute=date(2026, 12, 3), status=push_state.ACTION_STATUS_CANCELLED
+    )
+    await h.new_cog().run_tick(at(WED, 15, 30, 0))
+    assert h.log_entries("EXIT") == []
+
+
+async def test_minus3x_buffer_boundary_exactly_equal_and_just_short(h: Harness) -> None:
+    """緩衝 −1.0% 恰好觸發（僅由緩衝規則決定）；−1.02% 不觸發。"""
+    h.holdings[1] = [minus3x_row()]
+    h.momentum = -1.0
+    h.holding_days = 2
+    h.inputs = regime_inputs(495.0, 500.0, vix=18.0, vts=1.2)  # 緩衝 −1.00%
+    await h.new_cog().run_tick(at(WED, 15, 30, 0))
+    row = h.log_entries("EXIT")[0]
+    text = " ".join(row["payload"]["lines"])
+    assert "SPY 緩衝" in text and "VTS" not in text and "收復 Gamma Flip" not in text
+
+    h.db_rows.clear()
+    h.scheduled_keys.clear()
+    h.mocks["schedule"].reset_mock()
+    h.inputs = regime_inputs(494.9, 500.0, vix=18.0, vts=1.2)  # 緩衝 −1.02%
+    await h.new_cog().run_tick(at(WED, 15, 30, 0))
+    assert h.mocks["schedule"].await_count == 0
+    assert h.log_entries("EXIT") == []
+
+
+async def test_minus3x_holding_days_boundary(h: Harness) -> None:
+    """持有 10 交易日恰好觸發（僅由持有日數規則）；9 日不觸發。"""
+    h.holdings[1] = [minus3x_row()]
+    h.inputs = regime_inputs(480.0, 500.0, vix=18.0, vts=1.2)  # 緩衝 −4%、VTS 1.2
+    h.momentum = -1.0
+    h.holding_days = 10
+    await h.new_cog().run_tick(at(WED, 15, 30, 0))
+    text = " ".join(h.log_entries("EXIT")[0]["payload"]["lines"])
+    assert "已持有 10 個交易日" in text and "SPY 緩衝" not in text and "VTS" not in text
+
+    h.db_rows.clear()
+    h.scheduled_keys.clear()
+    h.mocks["schedule"].reset_mock()
+    h.holding_days = 9
+    await h.new_cog().run_tick(at(WED, 15, 30, 0))
+    assert h.mocks["schedule"].await_count == 0
+
+
+async def test_minus3x_vts_boundary(h: Harness) -> None:
+    """VTS 1.00 恰好不觸發；0.99 觸發（僅由 VTS 規則決定）。"""
+    h.holdings[1] = [minus3x_row()]
+    h.momentum = -1.0
+    h.holding_days = 2
+    h.inputs = regime_inputs(480.0, 500.0, vix=18.0, vts=1.0)
+    await h.new_cog().run_tick(at(WED, 15, 30, 0))
+    assert h.mocks["schedule"].await_count == 0
+    h.inputs = regime_inputs(480.0, 500.0, vix=18.0, vts=0.99)
+    await h.new_cog().run_tick(at(WED, 15, 31, 0))
+    assert h.mocks["schedule"].await_count == 1
+    text = " ".join(h.log_entries("EXIT")[0]["payload"]["lines"])
+    assert "VTS" in text and "SQZ" not in text
+
+
+async def test_minus3x_momentum_boundary(h: Harness) -> None:
+    """底層日線動能恰好 0 不觸發；> 0 觸發（僅由動能規則決定）。"""
+    h.holdings[1] = [minus3x_row()]
+    h.holding_days = 2
+    h.inputs = regime_inputs(480.0, 500.0, vix=18.0, vts=1.2)
+    h.momentum = 0.0
+    await h.new_cog().run_tick(at(WED, 15, 30, 0))
+    assert h.mocks["schedule"].await_count == 0
+    h.momentum = 0.0001
+    await h.new_cog().run_tick(at(WED, 15, 31, 0))
+    assert h.mocks["schedule"].await_count == 1
+    assert "SQZ" in " ".join(h.log_entries("EXIT")[0]["payload"]["lines"])
+
+
+async def test_minus3x_hold_when_nothing_fires(h: Harness) -> None:
+    h.holdings[1] = [minus3x_row()]
+    h.holding_days = 2
+    h.momentum = -1.0
+    h.inputs = regime_inputs(480.0, 500.0, vix=18.0, vts=1.2)
+    await h.new_cog().run_tick(at(WED, 15, 30, 0))
+    assert h.log_entries("EXIT") == []
+
+
+async def test_minus3x_missing_inputs_do_not_trigger(h: Harness) -> None:
+    h.holdings[1] = [minus3x_row()]
+    h.inputs = None
+    h.momentum = None
+    h.holding_days = None
+    await h.new_cog().run_tick(at(WED, 15, 30, 0))
+    assert h.mocks["schedule"].await_count == 0
+
+
+async def test_minus3x_nan_quantity_and_zero_quantity_skipped(h: Harness) -> None:
+    h.inputs = _fire_inputs()
+    h.user_ids = [1, 2, 3]
+    h.holdings[1] = [minus3x_row(qty=float("nan"))]
+    h.holdings[2] = [minus3x_row(qty=0.0)]
+    h.holdings[3] = [minus3x_row("AAPL", 10.0)]  # 非 −3x
+    await h.new_cog().run_tick(at(WED, 15, 30, 0))
+    assert h.mocks["schedule"].await_count == 0
+
+
+async def test_minus3x_one_user_failure_does_not_stop_others_and_retries(
+    h: Harness,
+) -> None:
+    h.inputs = _fire_inputs()
+    h.user_ids = [1, 2]
+    h.holdings[1] = RuntimeError("壞資料")
+    h.holdings[2] = [minus3x_row("SPXU")]
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 15, 30, 0))
+    assert [r["user_id"] for r in h.log_entries("EXIT")] == [2]
+    h.holdings[1] = [minus3x_row()]
+    await cog.run_tick(at(WED, 15, 33, 0))  # 節點未標記完成 → 同視窗內重試
+    assert sorted(r["user_id"] for r in h.log_entries("EXIT")) == [
+        1,
+        2,
+    ]  # 使用者 2 不重複
+
+
+async def test_minus3x_node_done_after_success_not_reevaluated(h: Harness) -> None:
+    h.inputs = _fire_inputs()
+    h.holdings[1] = [minus3x_row()]
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 15, 30, 0))
+    h.mocks["holdings"].reset_mock()
+    await cog.run_tick(at(WED, 15, 33, 0))
+    h.mocks["holdings"].assert_not_called()
+
+
+# ════════════════════════════════════════════════════════════════════
+# STOP 觸價 → 停損旗標
+# ════════════════════════════════════════════════════════════════════
+def stop_order(
+    user_id: int = 1,
+    symbol: str = "AAPL",
+    stop: Any = 100.0,
+    side: str = "SELL",
+    order_type: str = "STOP",
+) -> dict[str, Any]:
+    return {
+        "user_id": user_id,
+        "symbol": symbol,
+        "stop_price": stop,
+        "side": side,
+        "order_type": order_type,
+        "quantity": 10,
+    }
+
+
+async def test_stopout_touch_marks_flag_and_logs_state_once(h: Harness) -> None:
+    h.orders = [stop_order()]
+    h.prices["AAPL"] = 100.0  # 恰好等於停損價 → 觸及
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 11, 0))
+    await cog.run_tick(at(WED, 11, 5))
+    h.mocks["mark_stopout"].assert_awaited_once_with(
+        1, push_state.MODE_DRY_RUN, "2026-12-02"
+    )
+    states = h.log_entries("STATE")
+    assert len(states) == 1 and states[0]["symbol"] == "AAPL"
+    assert states[0]["verdict"] == "INFO"
+    assert_only_dry_run_modes(h)
+
+
+async def test_stopout_just_above_stop_price_is_not_a_touch(h: Harness) -> None:
+    h.orders = [stop_order()]
+    h.prices["AAPL"] = 100.01
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    h.mocks["mark_stopout"].assert_not_called()
+    assert h.log_entries("STATE") == []
+
+
+async def test_stopout_restart_marks_again_but_logs_state_once(h: Harness) -> None:
+    h.orders = [stop_order()]
+    h.prices["AAPL"] = 99.0
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    await h.new_cog().run_tick(at(WED, 11, 5))
+    assert len(h.log_entries("STATE")) == 1
+    assert h.mocks["mark_stopout"].await_count == 2  # 旗標寫入是冪等的
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        stop_order(side="BUY"),
+        stop_order(stop=float("nan")),
+        stop_order(stop=float("inf")),
+        stop_order(stop=0.0),
+        stop_order(stop=-5.0),
+        stop_order(order_type="LIMIT"),
+        stop_order(order_type="TRAILING_STOP_PCT"),
+        stop_order(symbol=""),
+    ],
+)
+async def test_stopout_ignores_non_long_or_invalid_stops(
+    h: Harness, order: dict[str, Any]
+) -> None:
+    h.orders = [order]
+    h.prices["AAPL"] = 1.0  # 價格極低：若被誤判為多單停損就會觸及
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    h.mocks["mark_stopout"].assert_not_called()
+
+
+async def test_stopout_missing_quote_is_not_a_touch(h: Harness) -> None:
+    h.orders = [stop_order()]
+    h.prices["AAPL"] = 0.0  # 報價失敗（c = 0）
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    h.mocks["mark_stopout"].assert_not_called()
+
+
+async def test_stopout_quote_exception_does_not_break_tick(h: Harness) -> None:
+    h.orders = [stop_order(), stop_order(user_id=2, symbol="MSFT", stop=50.0)]
+    h.prices["MSFT"] = 49.0
+
+    async def quote(symbol: str) -> dict[str, float]:
+        if symbol == "AAPL":
+            raise RuntimeError("rate limited")
+        return {"c": h.prices.get(symbol, 0.0)}
+
+    with patch(f"{M}.get_quote", side_effect=quote):
+        await h.new_cog().run_tick(at(WED, 11, 0))
+    h.mocks["mark_stopout"].assert_awaited_once_with(
+        2, push_state.MODE_DRY_RUN, "2026-12-02"
+    )
+    assert len(h.log_entries("REGIME")) == 1  # 體制輪詢不受影響
+
+
+async def test_stopout_only_in_regular_session(h: Harness) -> None:
+    h.orders = [stop_order()]
+    h.prices["AAPL"] = 90.0
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 9, 29, 59))
+    h.mocks["mark_stopout"].assert_not_called()
+    await cog.run_tick(at(WED, 9, 30, 0))
+    assert h.mocks["mark_stopout"].await_count == 1
+
+
+async def test_stopout_write_failure_for_one_user_does_not_block_another(
+    h: Harness,
+) -> None:
+    h.orders = [stop_order(), stop_order(user_id=2, symbol="MSFT", stop=50.0)]
+    h.prices.update({"AAPL": 90.0, "MSFT": 40.0})
+
+    async def mark(user_id: int, mode: str, day: str) -> None:
+        if user_id == 1:
+            raise RuntimeError("write failed")
+
+    h.mocks["mark_stopout"].side_effect = mark
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 11, 0))
+    assert [r["user_id"] for r in h.log_entries("STATE")] == [2]
+    await cog.run_tick(at(WED, 11, 5))  # 使用者 1 下一輪重試（尚未標記為已處理）
+    assert h.mocks["mark_stopout"].await_count == 3
+
+
+async def test_stopout_before_regime_c_dispatch_blocks_minus3x(h: Harness) -> None:
+    """同一輪：先寫停損旗標，再派發體制 C；分派讀到的是已停損 → BLOCKED_STOPOUT。"""
+    h.orders = [stop_order()]
+    h.prices["AAPL"] = 90.0
+    h.holdings[1] = [stock_row("AAPL", 150.0)]
+    h.inputs = INPUTS_C
+
+    async def mark(user_id: int, mode: str, day: str) -> None:
+        h.stopout = True
+
+    h.mocks["mark_stopout"].side_effect = mark
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    assert "BLOCKED_STOPOUT" in " ".join(h.log_entries("EXIT")[0]["reasons"])
+
+
+async def test_stopout_flag_blocks_minus3x_buy_in_gate(h: Harness) -> None:
+    """停損旗標為真時，即使是 P0 優先級，−3x 買入仍被靜默防火牆擋下。"""
+    h.stopout = True
+    cog = h.new_cog()
+    tick = mod._Tick(
+        now_et=at(WED, 11, 45),
+        trade_date=WED,
+        session=await cog._load_session(WED) or pytest.fail("no session"),
+    )
+    decision = await cog._gate(
+        tick, 1, SignalRequest(priority="P0", kind="MINUS3X_BUY", symbol="SQQQ")
+    )
+    assert decision.allowed is False
+    assert any("−3x" in r for r in decision.reasons)
+
+
+async def test_stopout_flag_false_does_not_block_minus3x_buy(h: Harness) -> None:
+    h.stopout = False
+    cog = h.new_cog()
+    tick = mod._Tick(
+        now_et=at(WED, 11, 45),
+        trade_date=WED,
+        session=await cog._load_session(WED) or pytest.fail("no session"),
+    )
+    decision = await cog._gate(
+        tick, 1, SignalRequest(priority="P0", kind="MINUS3X_BUY", symbol="SQQQ")
+    )
+    assert decision.allowed is True
+
+
+async def test_stopout_unreadable_daily_state_fails_closed_in_gate(h: Harness) -> None:
+    h.stopout = RuntimeError("db")
+    cog = h.new_cog()
+    tick = mod._Tick(
+        now_et=at(WED, 11, 45),
+        trade_date=WED,
+        session=await cog._load_session(WED) or pytest.fail("no session"),
+    )
+    decision = await cog._gate(
+        tick, 1, SignalRequest(priority="P0", kind="MINUS3X_BUY", symbol="SQQQ")
+    )
+    assert decision.allowed is False
+
+
+# ════════════════════════════════════════════════════════════════════
+# 冷卻
+# ════════════════════════════════════════════════════════════════════
+async def _tick_at(cog: PushEngineDryRunCog, now: datetime) -> Any:
+    session = await cog._load_session(now.date())
+    assert session is not None
+    return mod._Tick(now_et=now, trade_date=now.date(), session=session)
+
+
+async def test_cooldown_is_read_before_gate_and_written_after_would_push(
+    h: Harness,
+) -> None:
+    now = at(WED, 11, 45)
+    h.cooldowns["NVDA|CH1"] = push_state.CooldownEntry(
+        "NVDA|CH1",
+        20,
+        now - timedelta(minutes=1),  # 已過期
+    )
+    cog = h.new_cog()
+    tick = await _tick_at(cog, now)
+    with patch(f"{M}.evaluate_silence_gate", wraps=mod.evaluate_silence_gate) as spy:
+        decision = await cog._gate(
+            tick,
+            1,
+            SignalRequest(
+                priority="P1", kind="NEW_POSITION", symbol="NVDA", channel="CH1"
+            ),
+        )
+    assert spy.call_args.args[6] == CooldownRecord(20, now - timedelta(minutes=1))
+    assert decision.allowed is True
+    call = h.mocks["set_cooldown"].await_args
+    assert call.args[:3] == (1, push_state.MODE_DRY_RUN, "NVDA|CH1")
+    assert call.args[3] == 20  # P1、無階段 → 2*10
+    assert call.args[4] == now + timedelta(minutes=60)
+
+
+async def test_cooldown_blocks_same_rank_inside_window_and_boundary_exact(
+    h: Harness,
+) -> None:
+    now = at(WED, 11, 45)
+    request = SignalRequest(
+        priority="P1", kind="NEW_POSITION", symbol="NVDA", channel="CH1"
+    )
+    cog = h.new_cog()
+    tick = await _tick_at(cog, now)
+
+    h.cooldowns["NVDA|CH1"] = push_state.CooldownEntry(
+        "NVDA|CH1", 20, now + timedelta(seconds=1)
+    )  # 剛好還差 1 秒到期
+    blocked = await cog._gate(tick, 1, request)
+    assert blocked.allowed is False and any("冷卻" in r for r in blocked.reasons)
+    h.mocks["set_cooldown"].assert_not_called()
+
+    h.cooldowns["NVDA|CH1"] = push_state.CooldownEntry("NVDA|CH1", 20, now)  # 恰好到期
+    released = await cog._gate(tick, 1, request)
+    assert released.allowed is True
+
+
+async def test_cooldown_read_failure_fails_closed(h: Harness) -> None:
+    now = at(WED, 11, 45)
+    cog = h.new_cog()
+    tick = await _tick_at(cog, now)
+    with patch.object(push_state, "get_cooldown", side_effect=RuntimeError("db")):
+        decision = await cog._gate(
+            tick,
+            1,
+            SignalRequest(
+                priority="P1", kind="NEW_POSITION", symbol="NVDA", channel="CH1"
+            ),
+        )
+    assert decision.allowed is False
+
+
+async def test_gate_macro_calendar_unknown_blocks_non_whitelisted(h: Harness) -> None:
+    h.month_known = False
+    cog = h.new_cog()
+    tick = await _tick_at(cog, at(WED, 11, 45))
+    decision = await cog._gate(
+        tick,
+        1,
+        SignalRequest(priority="P1", kind="NEW_POSITION", symbol="NVDA", channel="CH1"),
+    )
+    assert decision.allowed is False
+    assert any("日曆未知" in r for r in decision.reasons)
+
+
+# ════════════════════════════════════════════════════════════════════
+# DST、半日市、時區
+# ════════════════════════════════════════════════════════════════════
+@pytest.mark.parametrize(
+    "day,utc_hour",
+    [
+        (
+            date(2026, 11, 2),
+            14,
+        ),  # DST 結束後的週一（EST = UTC−5）：09:55 ET = 14:55 UTC
+        (date(2026, 3, 9), 13),  # DST 開始後的週一（EDT = UTC−4）：09:55 ET = 13:55 UTC
+        (date(2026, 7, 8), 13),  # 夏令中
+    ],
+)
+async def test_nodes_use_new_york_time_across_dst(
+    h: Harness, day: date, utc_hour: int
+) -> None:
+    h.add_action(1, execute=day)
+    h.holdings[1] = [minus3x_row()]
+    cog = h.new_cog()
+    await cog.run_tick(
+        datetime(day.year, day.month, day.day, utc_hour, 54, 59, tzinfo=timezone.utc)
+    )
+    assert h.log_entries("REMINDER") == []
+    await cog.run_tick(
+        datetime(day.year, day.month, day.day, utc_hour, 55, 0, tzinfo=timezone.utc)
+    )
+    assert len(h.log_entries("REMINDER")) == 1
+
+
+async def test_nodes_do_not_fire_one_hour_off_in_wrong_season(h: Harness) -> None:
+    """夏令的 14:55 UTC 是 10:55 ET，不是 09:55 ET：不得觸發提醒。"""
+    day = date(2026, 7, 8)
+    h.add_action(1, execute=day)
+    await h.new_cog().run_tick(datetime(2026, 7, 8, 14, 55, 0, tzinfo=timezone.utc))
+    assert h.log_entries("REMINDER") == []
+
+
+async def test_minus3x_next_date_across_dst_boundary(h: Harness) -> None:
+    """DST 結束前的週五（10/30）尾盤 → 下個交易日是週一 11/2。"""
+    day = date(2026, 10, 30)
+    h.inputs = _fire_inputs()
+    h.holdings[1] = [minus3x_row()]
+    await h.new_cog().run_tick(at(day, 15, 30, 0))
+    assert h.mocks["schedule"].await_args.args[6] == "2026-11-02"
+
+
+async def test_half_day_morning_nodes_still_run(h: Harness) -> None:
+    """半日市的 09:55／10:00 節點照常運作（只有尾盤節點移到 close − 30）。"""
+    half = date(2026, 11, 27)
+    h.add_action(1, execute=half)
+    h.holdings[1] = [minus3x_row()]
+    await h.new_cog().run_tick(at(half, 10, 0, 1))
+    assert len(h.log_entries("REMINDER")) == 1 and len(h.log_entries("EXECUTION")) == 1
+
+
+def test_footer_is_utc8_display_only() -> None:
+    """卡片頁尾顯示 UTC+8，但排程判斷仍以 ET（見上方各節點測試）。"""
+    card = mod.build_schedule_card("t", ("l",), at(WED, 10, 0))
+    assert (
+        card.footer.endswith("UTC+8") and "23:00" in card.footer
+    )  # 10:00 EST = 23:00 UTC+8
+
+
+# ════════════════════════════════════════════════════════════════════
+# 輔助函式
+# ════════════════════════════════════════════════════════════════════
+def test_holding_trading_days_real_calendar() -> None:
+    # 週一 11/30 持有 → 12/1、12/2 兩個交易日
+    assert mod._holding_trading_days("2026-11-30", date(2026, 12, 2)) == 2
+    assert mod._holding_trading_days("2026-11-30T14:30:00Z", date(2026, 12, 2)) == 2
+    assert mod._holding_trading_days("2026-12-02", date(2026, 12, 2)) == 0
+    assert mod._holding_trading_days(None, WED) is None
+    assert mod._holding_trading_days("not-a-date", WED) is None
+    assert mod._holding_trading_days("", WED) is None
+
+
+def test_quantity_missing_or_invalid_is_nan_not_zero() -> None:
+    assert math.isnan(mod._quantity({}))
+    assert math.isnan(mod._quantity({"quantity": None}))
+    assert math.isnan(mod._quantity({"quantity": "abc"}))
+    assert math.isnan(mod._quantity({"quantity": float("inf")}))
+    assert mod._quantity({"quantity": 0}) == 0.0
+    assert mod._quantity({"quantity": 12.5}) == 12.5
+
+
+def test_cc_flags_unknown_quantity_is_none() -> None:
+    rows = [
+        (1, "AAPL", "call", 1, "x", 1, "bad", 1, 0, 0, 0, "x"),
+        (2, "MSFT", "call", 1, "x", 1, -1.0, 1, 0, 0, 0, "x"),
+        (3, "MSFT", "call", 1, "x", 1, float("nan"), 1, 0, 0, 0, "x"),
+        (4, "NVDA", "put", 1, "x", 1, -1.0, 1, 0, 0, 0, "x"),
+        (5, "TSLA", "call", 1, "x", 1, 1.0, 1, 0, 0, 0, "x"),
+    ]
+    flags, had_error = mod._cc_flags_from_portfolio(rows)
+    assert had_error is False
+    assert flags["AAPL"] is None
+    assert flags["MSFT"] is True  # 已確認 short call，不被後面的無效列覆蓋
+    assert "NVDA" not in flags
+    assert flags["TSLA"] is False
+    assert mod._cc_flags_from_portfolio(None) == ({}, True)
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [(1, "AAPL", "call")],  # 欄位不足（無 quantity）
+        [None],  # 整列損壞
+        [(1, "", "call", 1, "x", 1, -1.0, 1, 0, 0, 0, "x")],  # call 列缺標的
+        [(1, "AAPL", "call", 1, "x", 1, -1.0, 1, 0, 0, 0, "x"), (2,)],  # 好列＋壞列
+    ],
+)
+def test_cc_flags_unparsable_row_marks_error(rows: list[Any]) -> None:
+    _, had_error = mod._cc_flags_from_portfolio(rows)
+    assert had_error is True
+
+
+# ════════════════════════════════════════════════════════════════════
+# 靜態不變式
+# ════════════════════════════════════════════════════════════════════
+def _module_source() -> str:
+    return pathlib.Path(mod.__file__).read_text(encoding="utf-8")
+
+
+def test_module_never_references_dm_or_notify() -> None:
+    tree = ast.parse(_module_source())
+    forbidden = {"queue_dm", "notify", "notify_many", "NotificationKey", "MODE_LIVE"}
+    seen: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            seen.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            seen.add(node.attr)
+        elif isinstance(node, (ast.ImportFrom, ast.Import)):
+            for alias in node.names:
+                seen.add(alias.name.split(".")[-1])
+    assert not (forbidden & seen)
+    text = _module_source()
+    for word in ("queue_dm", "notify(", "NotificationKey", "MODE_LIVE"):
+        assert word not in text
+
+
+def test_module_has_no_suppressions() -> None:
+    text = _module_source()
+    assert "# type: ignore" not in text and "# noqa" not in text
+
+
+def test_module_writes_only_through_push_engine_state_writers() -> None:
+    """模組內所有寫入呼叫都來自 push_state 的 async writer，且不碰其他資料庫寫入函式。"""
+    tree = ast.parse(_module_source())
+    called: set[str] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "push_state"
+        ):
+            called.add(node.func.attr)
+    writers = {
+        "log_dry_run",
+        "mark_long_stopout",
+        "increment_active_trades",
+        "set_cooldown",
+        "schedule_action",
+        "update_action_status",
+    }
+    readers = {
+        "get_daily_state",
+        "get_cooldown",
+        "get_actions_for_date",
+        "get_dry_run_log",
+    }
+    assert writers <= called
+    assert called <= writers | readers | {"DryRunLogEntry"}
+    assert "execute_write" not in _module_source().replace("execute_write_", "")
+
+
+def test_tick_loop_is_five_minutes() -> None:
+    assert PushEngineDryRunCog.push_engine_task.minutes == 5
+
+
+async def test_daily_counter_read_failure_fails_closed(h: Harness) -> None:
+    h.stopout = RuntimeError("db")
+    cog = h.new_cog()
+    tick = await _tick_at(cog, at(WED, 11, 45))
+    counters = await cog._daily_counters(tick, 1)
+    assert counters.has_long_stopout_today is True
+    assert counters.active_trades_today == mod.DAILY_CIRCUIT_BREAKER_MAX_TRADES
+
+
+async def test_session_calendar_failure_makes_tick_noop(h: Harness) -> None:
+    with patch(
+        f"{M}.market_time.get_session_bounds_utc", side_effect=RuntimeError("cal")
+    ):
+        await h.new_cog().run_tick(at(WED, 11, 0))
+    assert h.db_rows == []
+
+
+async def test_phase_exception_is_isolated(h: Harness) -> None:
+    """單一階段拋出程式錯誤不得中斷其他階段（例外會被記錄而非吞掉）。"""
+    h.orders = []
+    cog = h.new_cog()
+    with patch(f"{M}.get_all_active_orders", side_effect=RuntimeError("boom")):
+        await cog.run_tick(at(WED, 11, 0))
+    assert len(h.log_entries("REGIME")) == 1
+
+
+def test_json_safe_drops_non_finite() -> None:
+    assert mod._json_safe(float("nan")) is None
+    assert mod._json_safe(float("inf")) is None
+    assert mod._json_safe(1.5) == 1.5
+    assert mod._json_safe(None) is None
+
+
+# ════════════════════════════════════════════════════════════════════
+# 審查修正：UNKNOWN 閃爍、空使用者清單、視窗 15 分鐘、逾期動作等
+# ════════════════════════════════════════════════════════════════════
+async def test_regime_c_unknown_c_flicker_dispatches_once_same_instance(
+    h: Harness,
+) -> None:
+    h.user_ids = [1, 2]
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 11, 0))  # A
+    h.inputs = INPUTS_C
+    await cog.run_tick(at(WED, 11, 5))  # C：分派
+    h.inputs = None
+    await cog.run_tick(at(WED, 11, 10))  # UNKNOWN：沒有觀測
+    h.inputs = INPUTS_C
+    await cog.run_tick(at(WED, 11, 15))  # 回到 C：不是新的轉入
+    assert sorted(r["user_id"] for r in h.log_entries("EXIT")) == [1, 2]
+    assert [r["regime"] for r in h.log_entries("REGIME")] == [
+        "A",
+        "C",
+        "UNKNOWN",
+        "C",
+    ]
+
+
+async def test_regime_c_unknown_c_flicker_dispatches_once_after_restart(
+    h: Harness,
+) -> None:
+    h.user_ids = [1, 2]
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    h.inputs = INPUTS_C
+    await h.new_cog().run_tick(at(WED, 11, 5))
+    h.inputs = None
+    await h.new_cog().run_tick(at(WED, 11, 10))
+    h.inputs = INPUTS_C
+    await h.new_cog().run_tick(at(WED, 11, 15))  # 每次都是新實例：由日誌回推
+    assert len(h.log_entries("EXIT")) == 2
+
+
+async def test_regime_c_unknown_then_a_then_c_is_second_entry(h: Harness) -> None:
+    h.user_ids = [1, 2]
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 11, 0))
+    h.inputs = INPUTS_C
+    await cog.run_tick(at(WED, 11, 5))
+    h.inputs = None
+    await cog.run_tick(at(WED, 11, 10))
+    h.inputs = INPUTS_A
+    await cog.run_tick(at(WED, 11, 15))
+    h.inputs = INPUTS_C
+    await cog.run_tick(at(WED, 11, 20))  # C → UNKNOWN → A → C
+    assert len(h.log_entries("EXIT")) == 4
+    # 重啟後同一個狀態不再重複
+    await h.new_cog().run_tick(at(WED, 11, 25))
+    assert len(h.log_entries("EXIT")) == 4
+
+
+async def test_regime_unknown_first_then_c_dispatches(h: Harness) -> None:
+    h.inputs = None
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 11, 0))
+    h.inputs = INPUTS_C
+    await cog.run_tick(at(WED, 11, 5))
+    assert len(h.log_entries("EXIT")) == 1
+
+
+async def test_regime_empty_user_list_does_not_write_regime_or_swallow_entry(
+    h: Harness,
+) -> None:
+    """使用者清單讀取失敗（回空清單）：不得寫 REGIME(C)，下一輪補派。"""
+    h.inputs = INPUTS_C
+    h.user_ids = []
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 11, 0))
+    assert h.log_entries("REGIME") == [] and h.log_entries("EXIT") == []
+    h.user_ids = [1]
+    await cog.run_tick(at(WED, 11, 5))
+    assert len(h.log_entries("EXIT")) == 1
+    assert [r["regime"] for r in h.log_entries("REGIME")] == ["C"]
+
+
+async def test_minus3x_empty_user_list_does_not_mark_node_done(h: Harness) -> None:
+    h.inputs = _fire_inputs()
+    h.holdings[1] = [minus3x_row()]
+    h.user_ids = []
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 15, 30, 0))
+    assert h.mocks["schedule"].await_count == 0
+    h.user_ids = [1]
+    await cog.run_tick(at(WED, 15, 33, 0))
+    assert h.mocks["schedule"].await_count == 1
+
+
+async def test_verify_node_empty_user_list_does_not_mark_node_done(
+    h: Harness,
+) -> None:
+    h.inputs = _fire_inputs()
+    h.holdings[1] = [minus3x_row()]
+    h.user_ids = []
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 16, 15, 0))
+    h.user_ids = [1]
+    await cog.run_tick(at(WED, 16, 20, 0))
+    assert h.mocks["schedule"].await_count == 1
+
+
+async def test_boxx_empty_user_list_does_not_mark_execution_node_done(
+    h: Harness,
+) -> None:
+    h.prices["BOXX"] = 100.0
+    h.cash = {1: 20000.0}
+    h.user_ids = []
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 10, 0, 1))
+    assert h.log_entries("BOXX_SWEEP") == []
+    h.user_ids = [1]
+    await cog.run_tick(at(WED, 10, 5, 1))
+    assert len(h.log_entries("BOXX_SWEEP")) == 1
+
+
+async def test_verify_window_end_boundary_regular_and_half_day(h: Harness) -> None:
+    h.inputs = _fire_inputs()
+    h.holdings[1] = [minus3x_row()]
+    await h.new_cog().run_tick(at(WED, 16, 30, 0))  # close+30 不在視窗內
+    assert h.mocks["schedule"].await_count == 0
+    await h.new_cog().run_tick(at(WED, 16, 29, 59))
+    assert h.mocks["schedule"].await_count == 1
+
+    half = date(2026, 11, 27)
+    h.mocks["schedule"].reset_mock()
+    h.scheduled_keys.clear()
+    await h.new_cog().run_tick(at(half, 13, 30, 0))
+    assert h.mocks["schedule"].await_count == 0
+    await h.new_cog().run_tick(at(half, 13, 29, 59))
+    assert h.mocks["schedule"].await_count == 1
+
+
+async def test_tail_window_end_boundary_half_day(h: Harness) -> None:
+    half = date(2026, 11, 27)
+    h.inputs = _fire_inputs()
+    h.holdings[1] = [minus3x_row()]
+    await h.new_cog().run_tick(at(half, 12, 45, 0))  # close−15 不在視窗內
+    assert h.mocks["schedule"].await_count == 0
+    await h.new_cog().run_tick(at(half, 12, 44, 59))
+    assert h.mocks["schedule"].await_count == 1
+
+
+async def test_overdue_action_warns_each_tick_and_logs_info_once(
+    h: Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    h.add_action(5, execute=date(2026, 12, 1), status=push_state.ACTION_STATUS_PENDING)
+    h.add_action(6, execute=date(2026, 12, 1), status=push_state.ACTION_STATUS_EXECUTED)
+    cog = h.new_cog()
+    with caplog.at_level(logging.WARNING, logger=mod.logger.name):
+        await cog.run_tick(at(WED, 11, 0))
+        await cog.run_tick(at(WED, 11, 5))
+    assert caplog.text.count("已逾期未處理") == 1  # 每筆每日一次警告
+    rows = h.log_entries("OVERDUE_ACTION")
+    assert len(rows) == 1 and rows[0]["payload"]["action_id"] == 5
+    await h.new_cog().run_tick(at(WED, 11, 10))  # 重啟後仍只有一筆
+    assert len(h.log_entries("OVERDUE_ACTION")) == 1
+
+
+async def test_buy_side_stop_is_skipped_but_counted_in_info_log(
+    h: Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    h.orders = [stop_order(side="BUY"), stop_order(side="BUY", symbol="MSFT")]
+    h.prices.update({"AAPL": 1.0, "MSFT": 1.0})
+    with caplog.at_level(logging.INFO, logger=mod.logger.name):
+        await h.new_cog().run_tick(at(WED, 11, 0))
+    assert "略過 2 張 BUY 方向的 STOP 委託" in caplog.text
+    h.mocks["mark_stopout"].assert_not_called()
+    assert h.log_entries("STATE") == []  # 只寫 log，不寫 DB
+
+
+async def test_minus3x_data_invalid_hold_writes_info_row_once(h: Harness) -> None:
+    h.holdings[1] = [minus3x_row()]
+    h.inputs = None
+    h.momentum = None
+    h.holding_days = None
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 15, 30, 0))
+    await cog.run_tick(at(WED, 15, 31, 0))  # 節點已完成，不再評估
+    await h.new_cog().run_tick(at(WED, 15, 32, 0))  # 重啟後以日誌去重
+    rows = h.log_entries("EXIT_DATA_INVALID")
+    assert len(rows) == 1
+    assert rows[0]["verdict"] == "INFO" and rows[0]["symbol"] == "SQQQ"
+    assert any("資料無效" in r for r in rows[0]["reasons"])
+    assert h.mocks["schedule"].await_count == 0
+
+
+async def test_minus3x_plain_hold_writes_nothing(h: Harness) -> None:
+    """資料齊全且規則未觸發：不寫任何日誌列。"""
+    h.holdings[1] = [minus3x_row()]
+    h.holding_days = 2
+    h.momentum = -1.0
+    h.inputs = regime_inputs(480.0, 500.0, vix=18.0, vts=1.2)
+    await h.new_cog().run_tick(at(WED, 15, 30, 0))
+    assert h.log_entries("EXIT_DATA_INVALID") == [] and h.log_entries("EXIT") == []
+
+
+async def test_minus3x_refused_card_does_not_leave_orphan_schedule(
+    h: Harness,
+) -> None:
+    h.inputs = _fire_inputs()
+    h.holdings[1] = [minus3x_row()]
+    with patch(f"{M}.build_p0_card", side_effect=CardRefused("測試拒絕")):
+        await h.new_cog().run_tick(at(WED, 15, 30, 0))
+    assert h.mocks["schedule"].await_count == 0
+    assert h.log_entries("EXIT") == []
+
+
+def test_non_core_symbols_come_from_regime_hedge_sizing() -> None:
+    assert mod._NON_CORE_SYMBOLS == frozenset(
+        {"PSQ", "SH", "SQQQ", "SPXU", "SOXS", "BOXX"}
+    )
+
+
+# ════════════════════════════════════════════════════════════════════
+# 第 2 輪審查修正：日誌讀取失敗 fail-closed 等
+# ════════════════════════════════════════════════════════════════════
+def _log_down() -> Any:
+    return patch.object(push_state, "get_dry_run_log", side_effect=RuntimeError("db"))
+
+
+async def test_regime_log_unreadable_after_restart_in_c_does_not_redispatch(
+    h: Harness,
+) -> None:
+    h.user_ids = [1, 2]
+    h.inputs = INPUTS_C
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    assert len(h.log_entries("EXIT")) == 2
+    rows_before = len(h.db_rows)
+    restarted = h.new_cog()
+    with _log_down():
+        await restarted.run_tick(at(WED, 11, 5))
+    assert len(h.db_rows) == rows_before  # 不分派、不寫 REGIME 列
+    await restarted.run_tick(at(WED, 11, 10))  # 日誌恢復：回推為 C，不重發
+    assert len(h.log_entries("EXIT")) == 2
+    assert len(h.log_entries("REGIME")) == 1
+
+
+async def test_regime_log_unreadable_on_retry_does_not_resend_to_succeeded_users(
+    h: Harness,
+) -> None:
+    h.user_ids = [1, 2]
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 11, 0))  # A
+    h.inputs = INPUTS_C
+    original = cog._dispatch_regime_c_user
+
+    async def flaky(tick: Any, user_id: int) -> None:
+        if user_id == 2:
+            raise RuntimeError("第二位失敗")
+        await original(tick, user_id)
+
+    with patch.object(cog, "_dispatch_regime_c_user", side_effect=flaky):
+        await cog.run_tick(at(WED, 11, 5))
+    assert [r["user_id"] for r in h.log_entries("EXIT")] == [1]
+    with _log_down():
+        await cog.run_tick(at(WED, 11, 10))  # 重試 tick 遇到日誌讀取例外
+    assert [r["user_id"] for r in h.log_entries("EXIT")] == [1]
+    assert [r["regime"] for r in h.log_entries("REGIME")] == ["A"]
+    await cog.run_tick(at(WED, 11, 15))  # 日誌恢復：只補使用者 2
+    assert sorted(r["user_id"] for r in h.log_entries("EXIT")) == [1, 2]
+    assert [r["regime"] for r in h.log_entries("REGIME")] == ["A", "C"]
+
+
+async def test_log_scan_limit_reached_is_treated_as_unreadable(h: Harness) -> None:
+    h.inputs = INPUTS_C
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    exits = len(h.log_entries("EXIT"))
+    with patch.object(mod, "LOG_SCAN_LIMIT", len(h.db_rows)):  # 恰好達上限＝可能被截斷
+        await h.new_cog().run_tick(at(WED, 11, 5))
+    assert len(h.log_entries("EXIT")) == exits
+    assert len(h.log_entries("REGIME")) == 1
+
+
+async def test_log_scan_just_below_limit_is_readable(h: Harness) -> None:
+    h.inputs = INPUTS_C
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    with patch.object(mod, "LOG_SCAN_LIMIT", len(h.db_rows) + 1):
+        await h.new_cog().run_tick(at(WED, 11, 5))
+    assert len(h.log_entries("EXIT")) == 1  # 讀得到 → 正確回推，不重發
+
+
+async def test_boxx_log_unreadable_fails_and_retries_next_tick(h: Harness) -> None:
+    h.prices["BOXX"] = 100.0
+    h.cash = {1: 20000.0}
+    cog = h.new_cog()
+    with _log_down():
+        await cog.run_tick(at(WED, 10, 0, 1))
+    assert h.log_entries("BOXX_SWEEP") == []
+    await cog.run_tick(at(WED, 10, 5, 1))
+    assert len(h.log_entries("BOXX_SWEEP")) == 1
+
+
+async def test_boxx_load_failed_user_counts_as_failure_and_retries(
+    h: Harness,
+) -> None:
+    h.prices["BOXX"] = 100.0
+    h.user_ids = [1, 2]
+    state = {"failed": True}
+
+    def ctx(uid: int) -> Any:
+        if uid == 1 and state["failed"]:
+            return SimpleNamespace(cash_reserve=0.0, load_failed=True)
+        return SimpleNamespace(cash_reserve=20000.0, load_failed=False)
+
+    cog = h.new_cog()
+    with patch(f"{M}.get_full_user_context", side_effect=ctx):
+        await cog.run_tick(at(WED, 10, 0, 1))
+        assert [r["user_id"] for r in h.log_entries("BOXX_SWEEP")] == [2]
+        state["failed"] = False
+        await cog.run_tick(at(WED, 10, 5, 1))  # 節點未標記完成 → 重試
+    assert sorted(r["user_id"] for r in h.log_entries("BOXX_SWEEP")) == [1, 2]
+
+
+async def test_stopout_state_log_skipped_when_log_unreadable_then_written(
+    h: Harness,
+) -> None:
+    h.orders = [stop_order()]
+    h.prices["AAPL"] = 90.0
+    cog = h.new_cog()
+    with _log_down():
+        await cog.run_tick(at(WED, 11, 0))
+    assert h.log_entries("STATE") == []
+    h.mocks["mark_stopout"].assert_awaited()  # 旗標本身仍寫入（保守）
+    await cog.run_tick(at(WED, 11, 5))
+    assert len(h.log_entries("STATE")) == 1
+
+
+async def test_overdue_log_write_skipped_when_log_unreadable(
+    h: Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    h.add_action(5, execute=date(2026, 12, 1))
+    cog = h.new_cog()
+    with caplog.at_level(logging.WARNING, logger=mod.logger.name), _log_down():
+        await cog.run_tick(at(WED, 11, 0))
+    assert h.log_entries("OVERDUE_ACTION") == []
+    await cog.run_tick(at(WED, 11, 5))
+    assert len(h.log_entries("OVERDUE_ACTION")) == 1
+
+
+async def test_baseline_skips_regime_rows_with_non_dict_payload(h: Harness) -> None:
+    def row(i: int, kind: str, payload: Any, **kw: Any) -> dict[str, Any]:
+        base = {
+            "id": i,
+            "user_id": None,
+            "trade_date": "2026-12-02",
+            "event_kind": kind,
+            "channel": None,
+            "symbol": None,
+            "priority": None,
+            "regime": None,
+            "verdict": "INFO",
+            "reasons": [],
+            "payload": payload,
+        }
+        base.update(kw)
+        return base
+
+    h.db_rows.extend(
+        [
+            row(1, "REGIME", {"regime": "A", "unlock_full_cc": False}),
+            row(2, "EXIT", {"tier": "P0"}, user_id=1, channel="REGIME_C"),
+            row(3, "REGIME", None),  # 格式不符：回推與基準都應略過
+        ]
+    )
+    cog = h.new_cog()
+    tick = await _tick_at(cog, at(WED, 11, 0))
+    assert await cog._users_already_dispatched(tick) == {1}
+
+
+async def test_two_consecutive_c_days_dispatch_each_day(h: Harness) -> None:
+    tue = date(2026, 12, 1)
+    h.user_ids = [1, 2]
+    h.inputs = INPUTS_C
+    cog = h.new_cog()
+    await cog.run_tick(at(tue, 11, 0))
+    await cog.run_tick(at(tue, 11, 5))
+    assert len(h.log_entries("EXIT")) == 2
+    await cog.run_tick(at(WED, 9, 30, 0))  # 第二天第一個 tick：新觀測，再次分派
+    await cog.run_tick(at(WED, 9, 35, 0))
+    assert len(h.log_entries("EXIT")) == 4
+    assert [r["trade_date"] for r in h.log_entries("REGIME")] == [
+        "2026-12-01",
+        "2026-12-02",
+    ]
