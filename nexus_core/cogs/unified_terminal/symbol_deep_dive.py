@@ -16,7 +16,7 @@ from typing import (
 
 import discord
 
-from services import market_data_service, reddit_service
+from services import market_data_service
 from services.market_data_service import _sanitize_ticker
 from market_analysis.sentiment_engine import SentimentEngine
 from market_analysis.sentiment.uoa_detector import last_chain_oi_missing
@@ -213,7 +213,7 @@ class SymbolDeepDiveMixin:
         保證回傳即時資料。標的本身的 1y 日線同樣以 force_refresh=True 抓取：
         面板的「動能與擠壓狀態」以最後一根（盤中為今日成型中）日線計算，
         走 6 小時 `_history_cache` 會讓盤中一直停在盤前預熱寫入的前一日收盤。
-        現價/SPY 歷史/總經/Reddit/Polymarket/基本面論點等其餘數據維持既有
+        現價/SPY 歷史/總經/Polymarket/基本面論點等其餘數據維持既有
         快取策略不變。
         """
         from market_analysis.ddp_inspector import DDPInspector
@@ -248,7 +248,7 @@ class SymbolDeepDiveMixin:
             squeeze_task = _spawn(_evaluate_squeeze_for_panel(symbol, quote_task))
 
             async def _get_daily_history() -> tuple[Any, datetime]:
-                # 抓取時間在日線回來當下記錄，而非等整個 gather（Reddit 等慢任務）結束
+                # 抓取時間在日線回來當下記錄，而非等整個 gather（Polymarket 等慢任務）結束
                 df = await market_data_service.get_history_df(
                     symbol, period="1y", interval="1d", force_refresh=True
                 )
@@ -274,7 +274,6 @@ class SymbolDeepDiveMixin:
             catalysts_task = _spawn(
                 calendar_service.get_symbol_catalysts(symbol, days=14)
             )
-            reddit_task = _spawn(reddit_service.get_reddit_details(symbol))
             poly_task = _spawn(_safe_get_poly_markets())
             ddp_task = _spawn(ddp_inspector.inspect_symbol(symbol))
 
@@ -360,7 +359,6 @@ class SymbolDeepDiveMixin:
                 session_stats_data,
                 bar_15m_data,
                 catalysts,
-                reddit_details,
                 poly_markets,
                 ddp_report,
                 skew_data,
@@ -381,7 +379,6 @@ class SymbolDeepDiveMixin:
                 vwap_task,
                 bar_15m_task,
                 catalysts_task,
-                reddit_task,
                 poly_task,
                 ddp_task,
                 skew_task,
@@ -403,13 +400,6 @@ class SymbolDeepDiveMixin:
         except Exception:
             option_expiries = []
 
-        safe_reddit_text = (
-            reddit_details[0] if isinstance(reddit_details, tuple) else reddit_details
-        )
-        safe_reddit_posts = (
-            reddit_details[1] if isinstance(reddit_details, tuple) else []
-        )
-
         return {
             "df_spy": df_spy,
             "macro_raw": macro_raw,
@@ -422,8 +412,6 @@ class SymbolDeepDiveMixin:
             "sto_physical_cap_strikes": sto_physical_cap_strikes,
             "max_pain_data": max_pain_data,
             "iv_metrics": iv_metrics,
-            "reddit_text": safe_reddit_text,
-            "reddit_posts": safe_reddit_posts,
             "poly_markets": poly_markets,
             "ddp_report": ddp_report,
             "ddp_reason": ddp_inspector.last_fail_reason.get(symbol),
@@ -476,7 +464,6 @@ class SymbolDeepDiveMixin:
         sto_physical_cap_strikes = data.get("sto_physical_cap_strikes", [])
         max_pain_data = data["max_pain_data"]
         iv_metrics = data["iv_metrics"]
-        reddit_text = data["reddit_text"]
         poly_markets = data["poly_markets"]
         ddp_report = data["ddp_report"]
         df_hist_1d = data["df_hist_1d"]
@@ -698,13 +685,6 @@ class SymbolDeepDiveMixin:
         result["vix"] = vix_now
         result["spy_price"] = spy_price
 
-        # Reddit sentiment score
-        reddit_posts_raw = data.get("reddit_posts", [])
-        result["reddit_text"] = reddit_text
-        result["reddit_sentiment_score"] = reddit_service.classify_reddit_sentiment(
-            reddit_text, reddit_posts_raw
-        )
-        result["reddit_posts"] = reddit_posts_raw
         result["polymarket_odds"] = poly_odds
         result["polymarket_summary"] = poly_summary
 

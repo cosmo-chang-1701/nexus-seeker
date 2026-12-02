@@ -60,7 +60,6 @@ async def _run_hub(iv: IVMetrics, market_open: bool) -> dict[str, Any]:
         "sto_physical_cap_strikes": [],
         "max_pain_data": {},
         "iv_metrics": iv,
-        "reddit_text": "",
         "poly_markets": [],
         "ddp_report": {},
         "df_hist_1d": pd.DataFrame(),

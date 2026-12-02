@@ -226,7 +226,6 @@ async def _run_scanner_with_bad_vix(
         await cog.dynamic_market_scanner()
         cog.intraday_pipeline.stop()
         cog.dynamic_market_scanner.cancel()
-        cog.daily_reddit_update.cancel()
     return mock_save
 
 
@@ -281,7 +280,6 @@ async def test_vix_live_quote_is_saved(mock_bot: Any) -> None:
         await cog.dynamic_market_scanner()
         cog.intraday_pipeline.stop()
         cog.dynamic_market_scanner.cancel()
-        cog.daily_reddit_update.cancel()
     assert ("macro_vix", 20.0) in [c.args for c in mock_save.call_args_list]
 
 

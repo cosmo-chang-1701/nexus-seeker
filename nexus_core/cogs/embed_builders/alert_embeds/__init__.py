@@ -3,8 +3,8 @@
 依領域拆分為：
 - option_scan.py：選擇權掃描報告（create_scan_embed）
 - psq.py：PowerSqueeze 策略報告（create_psq_embed）
-- sentiment_feeds.py：新聞/Reddit/媒體輿情社群（create_news_scan_embed、
-  create_reddit_scan_embed、create_media_sentiment_embed）
+- sentiment_feeds.py：新聞與媒體輿情社群（create_news_scan_embed、
+  create_media_sentiment_embed）
 - polymarket.py：Polymarket 鯨魚追蹤與機率閃崩警報
 - quote_and_risk_alerts.py：即時報價與持倉風險/警報（DITM 停利、Gamma 脆弱性、
   VTR 結算、保證金、VIX 尾部風險等）
@@ -23,7 +23,6 @@ from cogs.embed_builders.alert_embeds.psq import (
 )
 from cogs.embed_builders.alert_embeds.sentiment_feeds import (
     create_news_scan_embed,
-    create_reddit_scan_embed,
     create_media_sentiment_embed,
 )
 from cogs.embed_builders.alert_embeds.polymarket import (
@@ -64,7 +63,6 @@ __all__ = [
     "create_scan_embed",
     "create_psq_embed",
     "create_news_scan_embed",
-    "create_reddit_scan_embed",
     "create_media_sentiment_embed",
     "create_polymarket_list_embed",
     "create_polymarket_status_embed",

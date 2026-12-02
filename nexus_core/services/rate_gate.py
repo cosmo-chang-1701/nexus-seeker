@@ -287,20 +287,6 @@ POLICIES: dict[str, GatePolicy] = {
             cooldown_initial=30.0,
             cooldown_max=300.0,
         ),
-        GatePolicy(
-            name="reddit",
-            window_limit=10,
-            window_seconds=60.0,
-            min_interval=1.5,
-            max_concurrency=2,
-            background_concurrency=1,
-            interactive_reserve=4,
-            max_wait_interactive=12.0,
-            max_wait_background=60.0,
-            cooldown_initial=60.0,
-            cooldown_max=600.0,
-            background_fail_fast_in_cooldown=True,
-        ),
     )
 }
 

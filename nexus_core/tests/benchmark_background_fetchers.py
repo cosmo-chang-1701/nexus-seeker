@@ -49,7 +49,6 @@ from services import (
     calendar_service,
     fundamental_service,
     market_data_service,
-    reddit_service,
 )
 from services.edge_auth import edge_client_kwargs
 
@@ -113,8 +112,6 @@ class BenchmarkSuite:
                 "/api/v1/macro/calendar?year=2026&month=8&high_impact_only=true",
                 None,
             ),
-            ("GET", "/api/v1/scrape/reddit/feed?limit=10", None),
-            ("GET", "/api/v1/scrape/reddit/NVDA?limit=3", None),
             ("GET", "/api/v1/scrape/fundamental/NVDA/metadata", None),
             ("GET", "/api/v1/scrape/fundamental/NVDA/list", None),
             ("GET", "/api/v1/scrape/fundamental/NVDA", None),
@@ -487,29 +484,7 @@ class BenchmarkSuite:
                 str(e),
             )
 
-        # 9. Reddit 批次情緒與 SEC 基本面
-        t0 = time.perf_counter()
-        try:
-            reddit_batch = await reddit_service.get_reddit_context_batch(
-                ["NVDA", "AAPL", "TSLA"]
-            )
-            elapsed = (time.perf_counter() - t0) * 1000
-            self.record(
-                "Suite 2",
-                "get_reddit_context_batch([NVDA, AAPL, TSLA])",
-                "PASS",
-                elapsed,
-                f"Matched: {len(reddit_batch)} symbols in 1 HTTP call",
-            )
-        except Exception as e:
-            self.record(
-                "Suite 2",
-                "get_reddit_context_batch",
-                "FAIL",
-                (time.perf_counter() - t0) * 1000,
-                str(e),
-            )
-
+        # 9. SEC 基本面
         t0 = time.perf_counter()
         try:
             fund_ctx = await fundamental_service.get_fundamental_context(test_symbol)
