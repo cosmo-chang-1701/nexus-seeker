@@ -106,10 +106,6 @@ async def manual_scan_impl(interaction: discord.Interaction, symbol: str) -> Any
         )
         from market_analysis.sentiment_engine import SentimentEngine
 
-        # 使用快取 Reddit 資料
-        from database.cache import get_kv_cache
-
-        reddit_text = get_kv_cache(f"reddit_sentiment_{symbol}") or "暫無快取情緒資料。"
         news_text = await news_service.fetch_recent_news(symbol)
 
         # 並行獲取期權情緒指標
@@ -124,12 +120,11 @@ async def manual_scan_impl(interaction: discord.Interaction, symbol: str) -> Any
         skew_val = skew_data.get("skew", 0.0)
 
         ai_verdict = await llm_service.evaluate_trade_risk(
-            symbol, result.get("strategy", ""), news_text, reddit_text
+            symbol, result.get("strategy", ""), news_text
         )
         result.update(
             {
                 "news_text": news_text,
-                "reddit_text": reddit_text,
                 "ai_decision": ai_verdict.get("decision", "APPROVE"),
                 "ai_reasoning": ai_verdict.get("reasoning", "無資料"),
                 "vix": vix_now,

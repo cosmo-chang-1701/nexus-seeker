@@ -63,25 +63,6 @@ def test_clean_company_name() -> None:
     assert StockAliasMatrix.clean_company_name("Duolingo, Inc.") == "Duolingo"
 
 
-def test_build_reddit_query() -> None:
-    """驗證 Reddit 專用 Boolean Search Query 產生器。"""
-    query_nvda = StockAliasMatrix.build_reddit_query(
-        "NVDA", ["nvda", "nvidia", "jensen huang", "blackwell"]
-    )
-    assert '"NVDA"' in query_nvda
-    assert '"$NVDA"' in query_nvda
-    assert '"nvidia"' in query_nvda or '"NVIDIA"' in query_nvda
-
-    # 驗證不會放入通用單字
-    query_smci = StockAliasMatrix.build_reddit_query(
-        "SMCI", ["smci", "super micro", "supermicro"]
-    )
-    assert '"SMCI"' in query_smci
-    assert '"$SMCI"' in query_smci
-    assert '"super micro"' in query_smci
-    assert '"super"' not in query_smci.split(" OR ")
-
-
 def test_is_text_matching_symbol() -> None:
     """驗證嚴格詞界與別名文字撮合。"""
     aliases_nvda = ["nvda", "nvidia", "jensen huang", "blackwell"]

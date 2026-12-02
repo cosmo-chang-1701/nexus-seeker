@@ -1,4 +1,4 @@
-"""Stock Alias and Keyword Resolution Matrix for Polymarket, Reddit, and Intelligence services."""
+"""Stock Alias and Keyword Resolution Matrix for Polymarket and Intelligence services."""
 
 from __future__ import annotations
 
@@ -340,35 +340,6 @@ class StockAliasMatrix:
             return " ".join(words)
 
         return words[0]
-
-    @classmethod
-    def build_reddit_query(
-        cls, symbol: str, aliases: Optional[List[str]] = None
-    ) -> str:
-        """構建 Reddit RSS 專用 Boolean Search Query。
-
-        範例:
-        NVDA -> '"NVDA" OR "$NVDA" OR "NVIDIA" OR "Jensen Huang"'
-        SMCI -> '"SMCI" OR "$SMCI" OR "Super Micro" OR "Supermicro"'
-        """
-        sym_upper = symbol.upper().strip()
-        terms: List[str] = [f'"{sym_upper}"', f'"${sym_upper}"']
-
-        if aliases:
-            for a in aliases:
-                a_clean = a.strip()
-                if (
-                    a_clean.upper() != sym_upper
-                    and len(a_clean) > 2
-                    and a_clean.lower() not in cls.GENERIC_FIRST_WORDS
-                ):
-                    term_str = f'"{a_clean}"'
-                    if term_str not in terms:
-                        terms.append(term_str)
-                if len(terms) >= 4:
-                    break
-
-        return " OR ".join(terms)
 
     @classmethod
     def is_text_matching_symbol(

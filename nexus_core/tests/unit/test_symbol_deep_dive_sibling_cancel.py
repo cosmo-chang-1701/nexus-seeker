@@ -77,10 +77,6 @@ def _defaults() -> dict[str, tuple[str, Any]]:
             "services.calendar_service.calendar_service.get_symbol_catalysts",
             ["財報"],
         ),
-        "reddit": (
-            "services.reddit_service.get_reddit_details",
-            ("看多情緒高漲", ["貼文"]),
-        ),
         "ddp": (
             "market_analysis.ddp_inspector.DDPInspector.inspect_symbol",
             {"is_ddp": False},
@@ -153,23 +149,23 @@ def _fails_on_cancel(
 @pytest.mark.asyncio
 async def test_sibling_failure_cancels_pending_and_reraises() -> None:
     boom = RuntimeError("SPY 歷史抓取失敗")
-    reddit, expiries, quote = _Blocker(), _Blocker(), _Blocker()
+    catalysts, expiries, quote = _Blocker(), _Blocker(), _Blocker()
 
     async def _spy_fails(*args: Any, **kwargs: Any) -> Any:
-        for blocker in (reddit, expiries, quote):
+        for blocker in (catalysts, expiries, quote):
             await blocker.started.wait()
         raise boom
 
     before = asyncio.all_tasks()
     try:
         with _patched(
-            spy=_spy_fails, reddit=reddit, expiries=expiries, quote=quote
+            spy=_spy_fails, catalysts=catalysts, expiries=expiries, quote=quote
         ):  # 擠壓評估走真實實作，卡在等待 quote
             with pytest.raises(RuntimeError) as excinfo:
                 await _fetch(_DD())
 
             assert excinfo.value is boom
-            assert reddit.cancelled, "reddit 任務未被取消"
+            assert catalysts.cancelled, "catalysts 任務未被取消"
             assert expiries.cancelled, "到期日任務未被取消"
             assert quote.cancelled, "quote 任務未被取消"
             assert not _leftover(before), f"仍有殘留任務: {_leftover(before)}"
@@ -232,7 +228,7 @@ async def test_multiple_failures_no_unretrieved_exception() -> None:
 
 @pytest.mark.asyncio
 async def test_outer_cancel_cancels_all_siblings() -> None:
-    names = ("expiries", "spy", "quote", "reddit", "gex", "uoa", "iv")
+    names = ("expiries", "spy", "quote", "catalysts", "gex", "uoa", "iv")
     blockers = {name: _Blocker() for name in names}
 
     before = asyncio.all_tasks()
@@ -379,8 +375,6 @@ async def test_success_path_unchanged() -> None:
         "sto_physical_cap_strikes",
         "max_pain_data",
         "iv_metrics",
-        "reddit_text",
-        "reddit_posts",
         "poly_markets",
         "ddp_report",
         "ddp_reason",
@@ -419,8 +413,6 @@ async def test_success_path_unchanged() -> None:
     assert raw["uoa_data"] == ["uoa"]
     assert raw["sto_physical_cap_strikes"] == [130.0]
     assert raw["uoa_oi_missing"] is True
-    assert raw["reddit_text"] == "看多情緒高漲"
-    assert raw["reddit_posts"] == ["貼文"]
     assert raw["poly_markets"] == ["盤口"]
     assert raw["ddp_reason"] is None
     assert raw["squeeze_eval"] is squeeze_eval

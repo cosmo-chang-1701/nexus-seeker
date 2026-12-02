@@ -6,7 +6,7 @@ from discord import app_commands
 import logging
 
 import database
-from services import reddit_service, news_service, market_data_service, llm_service
+from services import news_service, market_data_service, llm_service
 from cogs.embed_builder import (
     create_error_embed,
     create_info_embed,
@@ -14,7 +14,6 @@ from cogs.embed_builder import (
     create_polymarket_status_embed,
     create_quote_embed,
     create_news_scan_embed,
-    create_reddit_scan_embed,
     create_scan_embed,
 )
 
@@ -254,30 +253,6 @@ class IntelligenceCog(commands.Cog):
             await interaction.followup.send(
                 embed=create_error_embed(
                     f"獲取 {symbol} 新聞時發生錯誤。", title="系統錯誤"
-                ),
-                ephemeral=True,
-            )
-
-    @app_commands.command(
-        name="scan_reddit", description="掃描特定標的之 Reddit 散戶情緒 (過去 24 小時)"
-    )
-    async def scan_reddit(
-        self, interaction: discord.Interaction, symbol: str, limit: int = 5
-    ) -> Any:
-        await interaction.response.defer(ephemeral=True)
-        symbol = symbol.upper()
-        limit = max(1, min(limit, 20))
-        try:
-            with market_data_service.mark_interactive_request():
-                reddit_text = await reddit_service.get_reddit_context(symbol, limit)
-            await interaction.followup.send(
-                embed=create_reddit_scan_embed(symbol, reddit_text), ephemeral=True
-            )
-        except Exception as e:
-            logger.error(f"[{symbol}] Reddit 掃描失敗: {e}")
-            await interaction.followup.send(
-                embed=create_error_embed(
-                    f"獲取 {symbol} Reddit 情緒時發生錯誤。", title="系統錯誤"
                 ),
                 ephemeral=True,
             )

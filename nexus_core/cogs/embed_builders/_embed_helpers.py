@@ -339,7 +339,7 @@ def split_embed_by_fields(
 
 
 # ============================================================================
-# Shared news/reddit field helpers
+# Shared news field helper
 # ============================================================================
 
 
@@ -348,13 +348,6 @@ def add_news_field(embed: Any, news_text: Any):  # type: ignore
         news_text = _truncate_with_boundary(str(news_text), 1000)
         news_context = f"```{news_text}\n\u200b```"
         embed.add_field(name="📰 最新新聞", value=news_context, inline=False)
-
-
-def add_reddit_field(embed: Any, reddit_text: Any):  # type: ignore
-    if reddit_text:
-        reddit_text = _truncate_with_boundary(str(reddit_text), 1000)
-        reddit_context = f"```{reddit_text}\n\u200b```"
-        embed.add_field(name="📰 Reddit 討論", value=reddit_context, inline=False)
 
 
 # 「```ansi\n」(8) 起算，加上收尾「```」(3) 與「\n\u200b」(2) 仍落在 Discord

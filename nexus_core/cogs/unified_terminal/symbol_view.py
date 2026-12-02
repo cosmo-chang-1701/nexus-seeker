@@ -1,13 +1,12 @@
 from typing import Any
 import discord
-import asyncio
 import logging
 import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 import database
-from services import market_data_service, news_service, reddit_service
+from services import market_data_service, news_service
 from cogs.embed_builder import (
     create_error_embed,
     create_media_sentiment_embed,
@@ -146,9 +145,6 @@ class SymbolHubView(discord.ui.View):
         try:
             with market_data_service.mark_interactive_request():
                 news_task = news_service.fetch_recent_news_structured(self.symbol)
-                reddit_posts = self.base_data.get("reddit_posts")
-                reddit_text = self.base_data.get("reddit_text")
-                reddit_score = self.base_data.get("reddit_sentiment_score")
                 poly_odds = self.base_data.get("polymarket_odds")
                 poly_summary = self.base_data.get("polymarket_summary")
                 skew_val = (
@@ -167,49 +163,13 @@ class SymbolHubView(discord.ui.View):
                 pcr_raw_val = pcr_dict.get("volume_pcr", pcr_dict.get("pcr"))
                 pcr_val = _safe_float(pcr_raw_val) if pcr_raw_val is not None else None
 
-                # 未配置 Tunnel 為靜態組態問題，429 在閘門冷卻期間重試只會反覆命中熔斷，
-                # 兩者皆不重抓；逾時等暫時性錯誤或冷卻期滿後才允許重試。
-                reddit_text_str = str(reddit_text).strip() if reddit_text else ""
-                is_non_retryable_error = (
-                    reddit_text_str == reddit_service.REDDIT_ERR_TUNNEL_UNSET
-                    or (
-                        reddit_text_str == reddit_service.REDDIT_ERR_RATE_LIMITED
-                        and reddit_service.is_reddit_rate_limited()
-                    )
-                )
-                needs_reddit_fetch = (not reddit_posts) and (
-                    not reddit_text_str
-                    or (
-                        reddit_service.is_reddit_error_text(reddit_text_str)
-                        and not is_non_retryable_error
-                    )
-                )
-                if needs_reddit_fetch:
-                    news_items, (reddit_text, reddit_posts) = await asyncio.gather(
-                        news_task, reddit_service.get_reddit_details(self.symbol)
-                    )
-                    reddit_score = reddit_service.classify_reddit_sentiment(
-                        reddit_text, reddit_posts
-                    )
-                    self.base_data["reddit_text"] = reddit_text
-                    self.base_data["reddit_posts"] = reddit_posts
-                    self.base_data["reddit_sentiment_score"] = reddit_score
-                else:
-                    news_items = await news_task
-                    if not reddit_score and (reddit_text or reddit_posts):
-                        reddit_score = reddit_service.classify_reddit_sentiment(
-                            reddit_text, reddit_posts
-                        )
-                        self.base_data["reddit_sentiment_score"] = reddit_score
+                news_items = await news_task
 
             embed = create_media_sentiment_embed(
                 self.symbol,
                 news_items=news_items,
-                reddit_text=reddit_text,
                 polymarket_odds=poly_odds,
                 polymarket_summary=poly_summary,
-                reddit_posts=reddit_posts,
-                reddit_sentiment_score=reddit_score,
                 skew_val=skew_val,
                 skew_percentile=skew_percentile,
                 pcr_val=pcr_val,

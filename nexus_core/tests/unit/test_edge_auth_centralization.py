@@ -31,16 +31,12 @@ _ALWAYS_EDGE_MODULES = {
 }
 
 # 提及 TUNNEL_URL 但並非 edge 呼叫的檔案（不得帶 edge 標頭，以免把權杖洩漏給第三方）。
-# sector_runner：Polymarket 用戶端，不是 edge 呼叫；絕對不可帶 edge 驗證標頭。
-_NOT_EDGE_ALLOWLIST = {
-    "market_analysis/analyst_runners/sector_runner.py",
-}
+_NOT_EDGE_ALLOWLIST: set[str] = set()
 
 _REQUIRED_EDGE_MODULES = {
     "services/market_data_service/_core.py",
     "services/edge_cache_client.py",
     "market_analysis/index_microstructure.py",
-    "services/reddit_service.py",
     "services/fundamental_service.py",
     "services/calendar_service.py",
     "cogs/terminal/system.py",
@@ -142,7 +138,7 @@ def test_scan_actually_covers_edge_modules() -> None:
     edge_modules, _, async_total, get_total = _scan()
     missing = _REQUIRED_EDGE_MODULES - edge_modules
     assert not missing, f"未偵測到的 edge 模組：{sorted(missing)}"
-    assert async_total >= 18, f"只檢查到 {async_total} 個 httpx.AsyncClient 呼叫"
+    assert async_total >= 16, f"只檢查到 {async_total} 個 httpx.AsyncClient 呼叫"
     assert get_total >= 1, "未檢查到任何同步 httpx.get 呼叫"
 
 

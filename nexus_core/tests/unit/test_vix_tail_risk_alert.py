@@ -89,7 +89,6 @@ async def test_dynamic_market_scanner_blocks_false_alarm_vix_zero(
         mock_bot.queue_dm.assert_not_called()
         cog.intraday_pipeline.stop()
         cog.dynamic_market_scanner.cancel()
-        cog.daily_reddit_update.cancel()
 
 
 @pytest.mark.asyncio
@@ -133,7 +132,6 @@ async def test_dynamic_market_scanner_blocks_false_alarm_mild_vts(
         mock_bot.queue_dm.assert_not_called()
         cog.intraday_pipeline.stop()
         cog.dynamic_market_scanner.cancel()
-        cog.daily_reddit_update.cancel()
 
 
 @pytest.mark.asyncio
@@ -198,7 +196,6 @@ async def test_dynamic_market_scanner_triggers_on_vix_surge(mock_bot: Any) -> No
 
         cog.intraday_pipeline.stop()
         cog.dynamic_market_scanner.cancel()
-        cog.daily_reddit_update.cancel()
 
 
 @pytest.mark.asyncio
@@ -244,7 +241,6 @@ async def test_dynamic_market_scanner_triggers_on_severe_vts_inversion(
 
         cog.intraday_pipeline.stop()
         cog.dynamic_market_scanner.cancel()
-        cog.daily_reddit_update.cancel()
 
 
 @pytest.mark.asyncio
@@ -276,7 +272,6 @@ async def test_dynamic_market_scanner_skips_when_memory_unsafe(mock_bot: Any) ->
 
         cog.intraday_pipeline.stop()
         cog.dynamic_market_scanner.cancel()
-        cog.daily_reddit_update.cancel()
 
 
 @pytest.mark.asyncio
@@ -344,4 +339,3 @@ async def test_dynamic_market_scanner_spx_sanity_bounds(mock_bot: Any) -> None:
 
         cog.intraday_pipeline.stop()
         cog.dynamic_market_scanner.cancel()
-        cog.daily_reddit_update.cancel()

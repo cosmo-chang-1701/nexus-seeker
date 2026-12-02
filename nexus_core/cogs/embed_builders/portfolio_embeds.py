@@ -84,7 +84,6 @@ from market_analysis.sentiment.skew_taxonomy import (
     POLYMARKET_BEARISH_PCT,
     POLYMARKET_BULLISH_PCT,
     PRIORITY_TRACKING_BADGE,
-    SKEW_BULLISH_PERCENTILE,
     SKEW_DEFENSIVE_PERCENTILE,
     SKEW_DIVERGENCE_HIGH_PERCENTILE,
     SKEW_DIVERGENCE_LOW_PERCENTILE,
@@ -1468,7 +1467,6 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
     skew_val = _to_float_or_none(skew_val_raw)
     skew_percentile = _to_float_or_none(data.get("skew_percentile"))
     poly_odds = data.get("polymarket_odds", "N/A")
-    reddit_score = data.get("reddit_sentiment_score", "中性")
 
     _raw_pcr = data.get("pcr")
     pcr_data_for_div: dict = _raw_pcr if isinstance(_raw_pcr, dict) else {}
@@ -1616,33 +1614,6 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
         if _priority_rank == 1:
             divergence += f"｜{PRIORITY_TRACKING_BADGE}"
             action += f"（大盤轉正，列為 {PRIORITY_TRACKING_BADGE}）"
-    elif (
-        not is_skew_exempt
-        and skew_percentile is not None
-        and skew_percentile > SKEW_DEFENSIVE_PERCENTILE
-        and (
-            "樂觀" in str(reddit_score)
-            or "🚀" in str(reddit_score)
-            or "Bullish" in str(reddit_score)
-        )
-    ):
-        divergence = "情緒背離 (散戶樂觀 vs 專業避險)"
-        action = "建立保護性賣權或減碼"
-    elif (
-        skew_percentile is not None
-        and skew_percentile < SKEW_BULLISH_PERCENTILE
-        and (
-            "悲觀" in str(reddit_score)
-            or "💀" in str(reddit_score)
-            or "Bearish" in str(reddit_score)
-        )
-    ):
-        divergence = "情緒背離 (散戶恐慌 vs 權利金便宜)"
-        action = (
-            "財報鎖定窗口：勿賣出賣權，待財報後再評估 CSP"
-            if earnings_lockout
-            else "考慮賣出賣權 (Cash Secured Put)"
-        )
 
     # 「同步」只能代表「已判定且一致」：Skew 分位或 PCR 缺失時上方結構性分支
     # 全數跳過，舊版仍印「同步」等於把「沒資料」說成「沒背離」。
@@ -1693,35 +1664,12 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
         divergence = f"同步｜{PRIORITY_TRACKING_BADGE}"
         action = f"大盤轉正且符合正 Gamma 豁免條件，列為 {PRIORITY_TRACKING_BADGE}"
 
-    _reddit_down = "抓取失敗" in str(reddit_score) or "無法" in str(reddit_score)
-    if divergence == "同步" and _reddit_down:
-        divergence = "同步（Reddit 缺失，散戶背離未判定）"
-    elif divergence_data_missing and _reddit_down:
-        divergence = "資料不足（Skew 分位／PCR／Reddit 缺失）"
-
     skew_color = (
         "\u001b[1;35m"
         if skew_percentile is not None and skew_percentile > SKEW_DEFENSIVE_PERCENTILE
         else "\u001b[1;36m"
     )
-    sentiment_color = (
-        "\u001b[1;30m"
-        if _reddit_down
-        else (
-            "\u001b[1;32m"
-            if "🚀" in str(reddit_score)
-            or "樂觀" in str(reddit_score)
-            or "Bullish" in str(reddit_score)
-            else (
-                "\u001b[1;31m"
-                if "💀" in str(reddit_score)
-                or "悲觀" in str(reddit_score)
-                or "Bearish" in str(reddit_score)
-                else "\u001b[1;33m"
-            )
-        )
-    )
-    if divergence_data_missing or divergence.startswith("同步（Reddit 缺失"):
+    if divergence_data_missing:
         divergence_color = "\u001b[1;30m"
     elif divergence.startswith(("量價／預測市場背離", "未達背離門檻")):
         divergence_color = "\u001b[1;33m"
@@ -1758,27 +1706,21 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
                 "    \u001b[1;33m⚠️ 市場下行保護需求極高，隱含避險情緒升溫。\u001b[0m"
             )
 
-    # 動態決定是否顯示巨鯨/散戶意圖映射
+    # 動態決定是否顯示巨鯨意圖映射
     poly_summary_raw = data.get("polymarket_summary") or poly_odds
-    has_market_intention = (str(poly_summary_raw).strip() != "N/A") or (
-        not _reddit_down
-        and ("中性" not in str(reddit_score) or bool(data.get("reddit_posts")))
+    has_market_intention = (
+        bool(poly_summary_raw) and str(poly_summary_raw).strip() != "N/A"
     )
 
     if has_market_intention:
-        poly_ansi_summary = (
-            re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", str(poly_summary_raw)).split("\n")[
-                0
-            ]
-            if poly_summary_raw
-            else "N/A"
-        )
+        poly_ansi_summary = re.sub(
+            r"\[([^\]]+)\]\([^\)]+\)", r"\1", str(poly_summary_raw)
+        ).split("\n")[0]
         poly_ansi_summary = _truncate_with_boundary(poly_ansi_summary, 50)
         edge_lines.extend(
             [
-                " 巨鯨/散戶意圖映射 (Market Intention)",
-                f" ├─ Polymarket: \u001b[1;34m{poly_ansi_summary}\u001b[0m",
-                f" └─ Reddit: {sentiment_color}{reddit_score}\u001b[0m",
+                " 巨鯨意圖映射 (Market Intention)",
+                f" └─ Polymarket: \u001b[1;34m{poly_ansi_summary}\u001b[0m",
             ]
         )
 

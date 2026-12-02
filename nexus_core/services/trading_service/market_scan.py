@@ -755,17 +755,8 @@ class MarketScanMixin:
 
             # 語意風控判定: 只在有任何訊號觸發時執行以節省成本
             if is_option_valid:
-                # 併行獲取新聞 (Finnhub) 與 Reddit (從 KV 快取讀取)
-                news_task = news_service.fetch_recent_news(sym)
-
-                from database.cache import get_kv_cache
-
-                reddit_text = (
-                    get_kv_cache(f"reddit_sentiment_{sym}")
-                    or "暫無快取情緒資料 (等待每日更新)。"
-                )
-
-                news_text = await news_task
+                # 獲取新聞 (Finnhub)
+                news_text = await news_service.fetch_recent_news(sym)
 
                 # 直接略過 AI 判斷，確保 0 延遲與低成本
                 res["ai_decision"] = "SKIP"
@@ -773,7 +764,7 @@ class MarketScanMixin:
                     "系統已全面升級為量化規則引擎，停用舊版 LLM 語意風控"
                 )
 
-                res.update({"news_text": news_text, "reddit_text": reddit_text})
+                res.update({"news_text": news_text})
 
             return target, res
         except Exception as e:

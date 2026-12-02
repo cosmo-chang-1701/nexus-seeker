@@ -192,12 +192,6 @@ def clean_db(db_conn: Any):  # type: ignore
             _valid_symbol_cache.clear()
     except Exception:
         pass
-    try:
-        from services.reddit_service import clear_reddit_cache
-
-        clear_reddit_cache()
-    except Exception:
-        pass
 
     # 通知設定快取是模組層級狀態；測試會以 db_conn 直接寫入 / 清空資料表，
     # 必須同步清除，否則前一個測試的設定會殘留在快取中

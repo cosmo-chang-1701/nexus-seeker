@@ -401,7 +401,6 @@ def test_create_earnings_report_embed() -> None:
             "earnings_sentiment_scan": {
                 "MU": {
                     "news": "Micron 財報前市場聚焦 HBM 需求延續。",
-                    "reddit_sentiment": "社群偏多，但擔心財測落差。",
                 }
             },
             "note": "IV and VRP are evaluated dynamically based on recent price action.",
@@ -1274,17 +1273,22 @@ def test_create_sentiment_scan_embed_premarket() -> None:
 
 
 def test_create_media_sentiment_embed() -> None:
-    """Verify that create_media_sentiment_embed renders institutional news, resonance radar, and reddit consensus correctly."""
+    """Verify that create_media_sentiment_embed renders institutional news and resonance radar correctly."""
     symbol = "TSLA"
     news_text = "Tesla stock spikes on earnings beat"
-    reddit_text = "To the moon! Bullish sentiment on TSLA options"
 
-    embed = create_media_sentiment_embed(symbol, news_text, reddit_text)
+    embed = create_media_sentiment_embed(
+        symbol,
+        news_text,
+        polymarket_summary="🟢 65.0% 巨鯨看多",
+        skew_val=5.0,
+        skew_percentile=85.0,
+        pcr_val=0.8,
+    )
     assert embed.title == "🎭 TSLA 輿情與社群大盤掃描 (Media & Social)"
     fields = {f.name: str(f.value) for f in embed.fields}
     assert "📊 輿情與期權共振雷達" in fields
-    assert "🔥 Reddit 社群熱門討論" in fields
-    assert reddit_text in fields["🔥 Reddit 社群熱門討論"]
+    assert "預測市場看多但機構買 Put 避險" in fields["📊 輿情與期權共振雷達"]
     assert "📰 即時市場新聞與權威報導" in fields
     assert news_text in fields["📰 即時市場新聞與權威報導"]
 
@@ -1293,7 +1297,6 @@ def test_create_media_sentiment_embed_untruncated_and_line_breaks() -> None:
     """Verify that create_media_sentiment_embed does not truncate long text and adds line breaks below each block."""
     symbol = "NVDA"
     long_headline = "NVIDIA Announces Groundbreaking Next-Generation Quantum AI Architecture with Unprecedented Computing Efficiency Across Major Cloud Providers Worldwide"
-    long_reddit_title = "Deep Dive Analysis: Why NVIDIA's Massive Free Cash Flow Generation and Software Moat Will Outperform Consensus Estimates Over the Next Five Years"
     long_poly_summary = "🟢 78.5% 巨鯨看多 (NVIDIA will achieve record revenue in upcoming fiscal quarter and maintain market leadership)"
 
     news_items = [
@@ -1304,19 +1307,11 @@ def test_create_media_sentiment_embed_untruncated_and_line_breaks() -> None:
             "time_tag": "10分鐘前",
         }
     ]
-    reddit_posts = [
-        {
-            "subreddit": "wallstreetbets",
-            "title": long_reddit_title,
-            "url": "https://reddit.com/r/wallstreetbets/nvda_post",
-        }
-    ]
     poly_odds = f"[{long_poly_summary}](https://polymarket.com/nvda) (Yes: 78.5%)"
 
     embed = create_media_sentiment_embed(
         symbol,
         news_items=news_items,
-        reddit_posts=reddit_posts,
         polymarket_odds=poly_odds,
         polymarket_summary=long_poly_summary,
     )
@@ -1333,13 +1328,7 @@ def test_create_media_sentiment_embed_untruncated_and_line_breaks() -> None:
     assert long_poly_summary in poly_val
     assert poly_val.endswith("\n\u200b")
 
-    # 3. Check Reddit field has full long title without 65-char truncation and ends with \n\u200b
-    reddit_val = fields["🔥 Reddit 社群熱門討論"]
-    assert long_reddit_title in reddit_val
-    assert "…" not in reddit_val
-    assert reddit_val.endswith("\n\u200b")
-
-    # 4. Check News field has full long headline without 65-char truncation and ends with \n\u200b
+    # 3. Check News field has full long headline without 65-char truncation and ends with \n\u200b
     news_val = fields["📰 即時市場新聞與權威報導"]
     assert long_headline in news_val
     assert "…" not in news_val
@@ -5261,7 +5250,6 @@ async def test_symbol_deep_dive_atr14_populated() -> None:
         "sto_physical_cap_strikes": [],
         "max_pain_data": {},
         "iv_metrics": {},
-        "reddit_text": "",
         "poly_markets": [],
         "ddp_report": {},
         "df_hist_1d": df_hist,
@@ -5356,7 +5344,6 @@ async def test_symbol_deep_dive_atr14_fallback_to_prefetched_atr_1d() -> None:
         "sto_physical_cap_strikes": [],
         "max_pain_data": {},
         "iv_metrics": {},
-        "reddit_text": "",
         "poly_markets": [],
         "ddp_report": {},
         "df_hist_1d": pd.DataFrame(),  # 空 DataFrame，就地計算會回傳 0.0
@@ -5421,7 +5408,6 @@ async def test_symbol_deep_dive_atr14_lazy_fetch_when_nothing_prefetched() -> No
         "sto_physical_cap_strikes": [],
         "max_pain_data": {},
         "iv_metrics": {},
-        "reddit_text": "",
         "poly_markets": [],
         "ddp_report": {},
         "df_hist_1d": pd.DataFrame(),  # 就地計算回 0.0
@@ -5497,7 +5483,6 @@ async def test_symbol_deep_dive_skips_lazy_atr_fetch_when_daily_frame_usable() -
         "sto_physical_cap_strikes": [],
         "max_pain_data": {},
         "iv_metrics": {},
-        "reddit_text": "",
         "poly_markets": [],
         "ddp_report": {},
         "df_hist_1d": df_1d,
@@ -5570,7 +5555,6 @@ async def test_symbol_deep_dive_atr14_fallback_order_when_atr1d_and_df_invalid()
         "sto_physical_cap_strikes": [],
         "max_pain_data": {},
         "iv_metrics": {},
-        "reddit_text": "",
         "poly_markets": [],
         "ddp_report": {},
         "df_hist_1d": df_nan,
@@ -5819,7 +5803,6 @@ async def test_symbol_deep_dive_sets_psq_data_time(bar_is_today: bool) -> None:
         "sto_physical_cap_strikes": [],
         "max_pain_data": {},
         "iv_metrics": {},
-        "reddit_text": "",
         "poly_markets": [],
         "ddp_report": {},
         "df_hist_1d": df_hist,
