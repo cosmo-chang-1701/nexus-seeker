@@ -1,9 +1,15 @@
 """兩級體制避險部位求解（純計算葉模組，無 I/O、無 async）。
 
 取代 margin_defense.py 的反向 ETF 路由：
-- 第一級（大盤 NORMAL、個股跌破 PutWall）只允許 PSQ（-1x），佔 NAV 10–30%。
-- 第二級（大盤 SHORT_GAMMA_CRITICAL／SYSTEMIC_LIQUIDITY_CRISIS）才允許 SQQQ／SOXS（-3x），
-  且另須通過「−3x 啟動紅線」（VIX／VTS／SPY 低於 Flip），否則凍結轉 BOXX。
+- 第一級（大盤 NORMAL、個股跌破 PutWall）只允許 −1x（PSQ／SH），佔 NAV 10–30%。
+- 淺負 Gamma 區（SPY 低於 Flip 0%～−1.0% 含）嚴禁 −3x，優先直接減碼現貨 → BOXX，
+  至多搭配 −1x（PSQ／SH）。
+- 第二級（大盤 SHORT_GAMMA_CRITICAL／SYSTEMIC_LIQUIDITY_CRISIS）須通過深層破位
+  「−3x 啟動紅線」（VIX ≥ 22.0、VTS > 1.00、SPY 低於 Flip 嚴格 > 1.0%），
+  否則凍結轉 BOXX。
+- ≥ 100 股核心持倉優先評估直接減碼 → BOXX 或個股單腳 Protective Put，確認無基差
+  背離的系統性拋售才部署 −3x；< 100 股零股嚴格排除於 −3x 對沖之外。
+- 止損轉空：SQQQ／SPXU 上限 40% NAV（60% 泊入 BOXX）；SOXS 上限 25%–30% NAV。
 
 帳戶為現金帳戶、零融資：多頭現貨市值 + 反向 ETF 市值 + 現金等價物 <= NAV。
 買反向 ETF 先用現金等價物，不足才賣多頭現貨。本模組只負責「算」，由引擎負責下單與推播。
@@ -17,8 +23,18 @@ from typing import Iterable, Mapping, Optional, Sequence
 # 現金等價物（淨 Delta 乘數 0，可動用資金）
 CASH_EQUIVALENT_SYMBOLS: frozenset[str] = frozenset({"BOXX", "BIL", "SHV", "SGOV"})
 # 反向 ETF 槓桿乘數
-INVERSE_ETF_LEVERAGE: dict[str, float] = {"PSQ": -1.0, "SQQQ": -3.0, "SOXS": -3.0}
-# 半導體標的（對沖改用 SOXS；其餘以 SQQQ）
+INVERSE_ETF_LEVERAGE: dict[str, float] = {
+    "PSQ": -1.0,
+    "SH": -1.0,
+    "SQQQ": -3.0,
+    "SPXU": -3.0,
+    "SOXS": -3.0,
+}
+MINUS1X_ETF_SYMBOLS: frozenset[str] = frozenset({"PSQ", "SH"})
+MINUS3X_ETF_SYMBOLS: frozenset[str] = frozenset({"SQQQ", "SPXU", "SOXS"})
+# 標普 500 寬基標的（−3x 對沖路由至 SPXU；其餘非半導體路由至 SQQQ）
+BROAD_SP500_SYMBOLS: frozenset[str] = frozenset({"SPY", "VOO", "SPX", "IVV", "SPLG"})
+# 半導體標的（對沖改用 SOXS；其餘依寬基／科技分別用 SPXU／SQQQ）
 SEMICONDUCTOR_SYMBOLS: frozenset[str] = frozenset(
     {
         "NVDA",
@@ -46,11 +62,16 @@ NET_DELTA_CEILING_PCT: float = 145.0
 # 對沖模式目標淨 Delta（0%～-20% 區間中點）
 HEDGE_MODE_TARGET_NET_DELTA_PCT: float = -10.0
 HEDGE_MODE_NET_DELTA_RANGE_PCT: tuple[float, float] = (-20.0, 0.0)
-# 止損轉空：SQQQ+SOXS 合計上限（= -120% 淨 Delta）
+# 核心部位門檻（股數）：< 100 股零股嚴格排除於 -3x 對沖之外
+CORE_HEDGE_MIN_SHARES: int = 100
+# 止損轉空：SQQQ/SPXU 上限 40% NAV（= -120% 淨 Delta 紅線，60% 泊入 BOXX）
 STOP_SHORT_MAX_INVERSE_PCT: float = 40.0
+# 止損轉空：SOXS 單腿上限 25%–30% NAV（防費半隔夜跳空軋空，超出轉 BOXX）
+STOP_SHORT_SOXS_MIN_PCT: float = 25.0
+STOP_SHORT_SOXS_MAX_PCT: float = 30.0
 # 剩餘多頭低於此 NAV % 視為已清倉 → 止損轉空模式
 STOP_SHORT_RESIDUAL_LONG_PCT: float = 1.0
-# 第一級 PSQ 佔 NAV 區間
+# 第一級 −1x（PSQ／SH）佔 NAV 區間
 TIER1_PSQ_MIN_PCT: float = 10.0
 TIER1_PSQ_MAX_PCT: float = 30.0
 # 財報日（美東日期）距今 0–2 天 ≈ 48 小時內視為財報隔離
@@ -58,7 +79,17 @@ EARNINGS_ISOLATION_DAYS: int = 2
 # 受影響板塊 -3x 腿乘上此係數，削減部分轉 BOXX
 EARNINGS_ISOLATION_WEIGHT_FACTOR: float = 0.5
 # 各反向 ETF 的 STOP MARKET 距離（%）
-STOP_MARKET_PCT: dict[str, float] = {"PSQ": 3.5, "SQQQ": 7.0, "SOXS": 7.0}
+STOP_MARKET_PCT: dict[str, float] = {
+    "PSQ": 3.5,
+    "SH": 3.5,
+    "SQQQ": 7.0,
+    "SPXU": 7.0,
+    "SOXS": 7.0,
+}
+
+# −3x 波段持有交易日窗口（僅限 1–10 個交易日波段；達上限或 VTS<1／收復 Flip 次日平倉）
+MINUS3X_MIN_SWING_TRADING_DAYS: int = 1
+MINUS3X_MAX_SWING_TRADING_DAYS: int = 10
 
 # 守門員比較的浮點容差
 _GUARD_EPS: float = 1e-9
@@ -68,9 +99,29 @@ _GUARD_EPS: float = 1e-9
 MINUS3X_ACTIVATION_MIN_VIX: float = 22.0
 # VTS 比率下限（嚴格大於）
 MINUS3X_ACTIVATION_MIN_VTS: float = 1.0
-# SPY 低於 Gamma Flip 的最小幅度 %（含）
+# SPY 低於 Gamma Flip 的最小幅度 %（嚴格大於；0%～1.0% 屬淺負 Gamma 禁止 −3x）
 MINUS3X_ACTIVATION_MIN_FLIP_BREACH_PCT: float = 1.0
 _REDLINE_PREFIX: str = "−3x 啟動紅線未達："
+
+
+def is_shallow_negative_gamma(
+    spy_spot: Optional[float],
+    gamma_flip: Optional[float],
+) -> bool:
+    """SPY 低於 Gamma Flip 落在 0% 至 1.0%（含）之淺負 Gamma 區。"""
+    if (
+        spy_spot is None
+        or gamma_flip is None
+        or isinstance(spy_spot, bool)
+        or isinstance(gamma_flip, bool)
+        or not math.isfinite(spy_spot)
+        or not math.isfinite(gamma_flip)
+        or spy_spot <= 0.0
+        or gamma_flip <= 0.0
+    ):
+        return False
+    breach = (gamma_flip - spy_spot) / gamma_flip * 100.0
+    return 0.0 < breach <= MINUS3X_ACTIVATION_MIN_FLIP_BREACH_PCT + _GUARD_EPS
 
 
 def minus3x_activation_block_reason(
@@ -93,11 +144,18 @@ def minus3x_activation_block_reason(
         failed.append("SPY 低於 Flip 幅度未知")
     else:
         breach = (gamma_flip - spy_spot) / gamma_flip * 100.0
-        if breach < MINUS3X_ACTIVATION_MIN_FLIP_BREACH_PCT - _GUARD_EPS:
-            failed.append(
-                f"SPY 低於 Flip {breach:.2f}%"
-                f"（需 ≥ {MINUS3X_ACTIVATION_MIN_FLIP_BREACH_PCT:.2f}%）"
-            )
+        if breach <= MINUS3X_ACTIVATION_MIN_FLIP_BREACH_PCT + _GUARD_EPS:
+            if breach > 0.0:
+                failed.append(
+                    f"處於淺負 Gamma 區（0%～−1.0% 禁止 −3x）："
+                    f"SPY 低於 Flip {breach:.2f}%"
+                    f"（需 > {MINUS3X_ACTIVATION_MIN_FLIP_BREACH_PCT:.2f}%）"
+                )
+            else:
+                failed.append(
+                    f"SPY 低於 Flip {breach:.2f}%"
+                    f"（需 > {MINUS3X_ACTIVATION_MIN_FLIP_BREACH_PCT:.2f}%）"
+                )
     if not failed:
         return None
     return _REDLINE_PREFIX + "；".join(failed)
@@ -107,11 +165,12 @@ def minus3x_activation_block_reason(
 class HedgePosition:
     symbol: str  # 大寫
     market_value: float  # 帶號市值（現貨；空頭為負）
+    shares: Optional[float] = None  # 持倉股數；None 代表未提供（向下相容）
 
 
 @dataclass(frozen=True)
 class InverseLeg:
-    symbol: str  # "PSQ" | "SQQQ" | "SOXS"
+    symbol: str  # "PSQ" | "SH" | "SQQQ" | "SPXU" | "SOXS"
     target_value: float  # 本次「新增買進」金額（>=0）
     reference_price: float
     shares: int
@@ -124,7 +183,7 @@ class InverseLeg:
 @dataclass(frozen=True)
 class HedgePlan:
     tier: int  # 1 | 2
-    mode: str  # "TIER1_PSQ" | "HEDGE" | "STOP_SHORT"
+    mode: str  # "TIER1_PSQ" | "SHALLOW_NEG_GAMMA" | "HEDGE" | "STOP_SHORT" | "EXIT_MINUS3X"
     nav: float
     net_delta_before_pct: float
     net_delta_after_pct: float
@@ -136,6 +195,73 @@ class HedgePlan:
     within_guard: bool
     minus3x_frozen_reason: Optional[str]
     notes: tuple[str, ...]
+    core_hedge_priority_note: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class Minus3xExitDecision:
+    symbol: str
+    should_exit: bool
+    reasons: tuple[str, ...]
+    unconditional_next_day: bool
+
+
+def evaluate_minus3x_exit(
+    symbol: str,
+    holding_trading_days: Optional[int],
+    vts_ratio: Optional[float],
+    spy_spot: Optional[float],
+    gamma_flip: Optional[float],
+) -> Minus3xExitDecision:
+    """檢查已持有的 −3x 反向 ETF（SQQQ／SPXU／SOXS）是否觸發無條件次日平倉規則。"""
+    sym = symbol.upper()
+    if sym not in MINUS3X_ETF_SYMBOLS:
+        return Minus3xExitDecision(
+            symbol=sym, should_exit=False, reasons=(), unconditional_next_day=False
+        )
+
+    reasons: list[str] = []
+    if (
+        vts_ratio is not None
+        and not isinstance(vts_ratio, bool)
+        and math.isfinite(vts_ratio)
+        and vts_ratio < 1.0 - _GUARD_EPS
+    ):
+        reasons.append(
+            f"VTS={vts_ratio:.2f} < 1.00（波動率期限結構回落正價差，觸發次日無條件平倉）"
+        )
+    if (
+        spy_spot is not None
+        and gamma_flip is not None
+        and not isinstance(spy_spot, bool)
+        and not isinstance(gamma_flip, bool)
+        and math.isfinite(spy_spot)
+        and math.isfinite(gamma_flip)
+        and spy_spot > 0.0
+        and gamma_flip > 0.0
+        and spy_spot >= gamma_flip - _GUARD_EPS
+    ):
+        reasons.append(
+            f"SPY ${spy_spot:.2f} ≥ Gamma Flip ${gamma_flip:.2f}"
+            "（收復 Gamma Flip，觸發次日無條件平倉）"
+        )
+    if (
+        holding_trading_days is not None
+        and not isinstance(holding_trading_days, bool)
+        and holding_trading_days >= MINUS3X_MAX_SWING_TRADING_DAYS
+    ):
+        reasons.append(
+            f"已持有 {holding_trading_days} 個交易日 ≥ 上限 {MINUS3X_MAX_SWING_TRADING_DAYS} 日"
+            f"（−3x 僅限 {MINUS3X_MIN_SWING_TRADING_DAYS}–{MINUS3X_MAX_SWING_TRADING_DAYS} 交易日波段，觸發次日無條件平倉）"
+        )
+
+    triggered = bool(reasons)
+    return Minus3xExitDecision(
+        symbol=sym,
+        should_exit=triggered,
+        reasons=tuple(reasons),
+        unconditional_next_day=triggered,
+    )
 
 
 def leverage_multiplier(symbol: str) -> float:
@@ -165,10 +291,12 @@ def is_within_net_delta_guard(net_delta_pct: float) -> bool:
 
 
 def classify_hedge_etf(symbol: str) -> str:
-    """半導體 → SOXS；大型科技、寬基 ETF 與未分類標的一律 SQQQ。"""
+    """半導體 → SOXS；標普 500 寬基（SPY／VOO／SPX）→ SPXU；其餘（那指／大型科技）→ SQQQ。"""
     sym = symbol.upper()
     if sym in SEMICONDUCTOR_SYMBOLS:
         return "SOXS"
+    if sym in BROAD_SP500_SYMBOLS:
+        return "SPXU"
     # lazy import：避免模組載入時拉進 pandas 等重依賴
     from market_analysis.risk_engine import SECTOR_BENCHMARK_MAP
 
@@ -181,12 +309,24 @@ def _is_long_stock(p: HedgePosition) -> bool:
     return leverage_multiplier(p.symbol) == 1.0 and p.market_value > 0
 
 
+def _is_odd_lot_long(p: HedgePosition) -> bool:
+    """多頭現貨明確持有 0 < shares < 100 股時視為零股，嚴格排除於 −3x 對沖之外。"""
+    return (
+        _is_long_stock(p)
+        and p.shares is not None
+        and not isinstance(p.shares, bool)
+        and math.isfinite(p.shares)
+        and 0.0 < p.shares < CORE_HEDGE_MIN_SHARES
+    )
+
+
 def split_long_exposure(positions: Sequence[HedgePosition]) -> dict[str, float]:
-    """多頭現貨市值依對沖 ETF 板塊拆分；兩鍵恆在。"""
+    """多頭現貨市值依對沖 ETF 板塊拆分（SOXS／SQQQ 恆在，有標普曝險時含 SPXU）。"""
     out: dict[str, float] = {"SOXS": 0.0, "SQQQ": 0.0}
     for p in positions:
         if _is_long_stock(p):
-            out[classify_hedge_etf(p.symbol)] += p.market_value
+            etf = classify_hedge_etf(p.symbol)
+            out[etf] = out.get(etf, 0.0) + p.market_value
     return out
 
 
@@ -240,16 +380,34 @@ def build_tier1_plan(
     broken_symbols: Sequence[str],
     cash_equivalent_value: float,
     prices: Mapping[str, float],
+    inverse_symbol: str = "PSQ",
+    shallow_negative_gamma: bool = False,
 ) -> HedgePlan:
-    """第一級：只買 PSQ，佔 NAV 10–30%（依跌破 PutWall 持股佔比）。"""
+    """第一級／淺負 Gamma 區：只允許 −1x（PSQ 或 SH），佔 NAV 10–30%，嚴禁 −3x。"""
+    inv_sym = inverse_symbol.upper()
+    if inv_sym not in MINUS1X_ETF_SYMBOLS:
+        raise ValueError(
+            f"第一級／淺負 Gamma 僅允許 -1x 反向 ETF（PSQ 或 SH），禁止 {inverse_symbol}"
+        )
+
     before = equivalent_net_delta_pct(positions, nav)
     notes: list[str] = []
     cash = max(0.0, cash_equivalent_value)
+    mode = "SHALLOW_NEG_GAMMA" if shallow_negative_gamma else "TIER1_PSQ"
+    frozen_reason: Optional[str] = (
+        "處於淺負 Gamma 區（0%～−1.0%），嚴禁 −3x，優先直接減碼轉 BOXX（至多 −1x PSQ／SH）"
+        if shallow_negative_gamma
+        else None
+    )
+    if shallow_negative_gamma:
+        notes.append(
+            "淺負 Gamma 區（0%～−1.0%）優先直接減碼現貨 → BOXX（零耗損），至多搭配 −1x PSQ／SH"
+        )
 
     def _empty() -> HedgePlan:
         return HedgePlan(
             tier=1,
-            mode="TIER1_PSQ",
+            mode=mode,
             nav=nav,
             net_delta_before_pct=before,
             net_delta_after_pct=before,
@@ -259,7 +417,7 @@ def build_tier1_plan(
             sell_for_funding_value=0.0,
             boxx_target_value=cash,
             within_guard=is_within_net_delta_guard(before),
-            minus3x_frozen_reason=None,
+            minus3x_frozen_reason=frozen_reason,
             notes=tuple(notes),
         )
 
@@ -273,8 +431,10 @@ def build_tier1_plan(
         if _is_long_stock(p) and p.symbol.upper() in broken
     )
     pct = min(max(broken_value / nav * 100.0, TIER1_PSQ_MIN_PCT), TIER1_PSQ_MAX_PCT)
-    existing_psq = sum(p.market_value for p in positions if p.symbol.upper() == "PSQ")
-    add = max(0.0, pct / 100.0 * nav - existing_psq)
+    existing_1x = sum(
+        p.market_value for p in positions if p.symbol.upper() in MINUS1X_ETF_SYMBOLS
+    )
+    add = max(0.0, pct / 100.0 * nav - existing_1x)
     if add <= 0:
         return _empty()
 
@@ -287,18 +447,18 @@ def build_tier1_plan(
         if need > broken_value:
             add = cash + broken_value
             notes.append(
-                "現金等價物與跌破 PutWall 持股合計不足，PSQ 新增金額縮小至 "
+                f"現金等價物與跌破 PutWall 持股合計不足，{inv_sym} 新增金額縮小至 "
                 f"{add:,.0f}"
             )
     if add <= 0:
         return _empty()
 
-    leg = _make_leg("PSQ", add, prices, notes)
+    leg = _make_leg(inv_sym, add, prices, notes)
     boxx = max(0.0, cash + sell - add)
     after = before - (sell + add) / nav * 100.0
     return HedgePlan(
         tier=1,
-        mode="TIER1_PSQ",
+        mode=mode,
         nav=nav,
         net_delta_before_pct=before,
         net_delta_after_pct=after,
@@ -308,7 +468,101 @@ def build_tier1_plan(
         sell_for_funding_value=sell,
         boxx_target_value=boxx,
         within_guard=is_within_net_delta_guard(after),
-        minus3x_frozen_reason=None,
+        minus3x_frozen_reason=frozen_reason,
+        notes=tuple(notes),
+    )
+
+
+def build_shallow_negative_gamma_plan(
+    positions: Sequence[HedgePosition],
+    nav: float,
+    liquidate_symbols: Sequence[str],
+    broken_symbols: Sequence[str],
+    cash_equivalent_value: float,
+    prices: Mapping[str, float],
+    tier: int = 2,
+    inverse_symbol: str = "PSQ",
+) -> HedgePlan:
+    """淺負 Gamma 區（0%～−1.0%）計畫：優先直接減碼轉 BOXX，嚴禁 −3x，至多 −1x（PSQ／SH）。"""
+    inv_sym = inverse_symbol.upper()
+    if inv_sym not in MINUS1X_ETF_SYMBOLS:
+        raise ValueError(
+            f"淺負 Gamma 僅允許 -1x 反向 ETF（PSQ 或 SH），禁止 {inverse_symbol}"
+        )
+
+    before = equivalent_net_delta_pct(positions, nav)
+    cash = max(0.0, cash_equivalent_value)
+    frozen_reason = "處於淺負 Gamma 區（0%～−1.0%），嚴禁 −3x，優先直接減碼轉 BOXX（至多 −1x PSQ／SH）"
+    notes: list[str] = [
+        "淺負 Gamma 區（0%～−1.0%）優先直接減碼現貨 → BOXX（零耗損），至多搭配 −1x PSQ／SH"
+    ]
+    liq_set = {s.upper() for s in liquidate_symbols}
+    broken_set = {s.upper() for s in broken_symbols} - liq_set
+
+    liq_positions = [
+        p for p in positions if _is_long_stock(p) and p.symbol.upper() in liq_set
+    ]
+    kept_positions = [
+        p for p in positions if _is_long_stock(p) and p.symbol.upper() not in liq_set
+    ]
+    liquidate_value = sum(p.market_value for p in liq_positions)
+    kept_long = sum(p.market_value for p in kept_positions)
+    existing_inverse_delta = sum(
+        leverage_multiplier(p.symbol) * p.market_value
+        for p in positions
+        if p.symbol.upper() in INVERSE_ETF_LEVERAGE
+    )
+    funds = cash + liquidate_value
+
+    if nav <= 0 or (liquidate_value <= 0 and not broken_set):
+        return HedgePlan(
+            tier=tier,
+            mode="SHALLOW_NEG_GAMMA",
+            nav=nav,
+            net_delta_before_pct=before,
+            net_delta_after_pct=before,
+            legs=(),
+            liquidate_symbols=(),
+            liquidate_value=0.0,
+            sell_for_funding_value=0.0,
+            boxx_target_value=cash,
+            within_guard=is_within_net_delta_guard(before),
+            minus3x_frozen_reason=frozen_reason,
+            notes=tuple(notes),
+        )
+
+    broken_kept_value = sum(
+        p.market_value for p in kept_positions if p.symbol.upper() in broken_set
+    )
+    add = 0.0
+    if broken_kept_value > 0 and funds > 0:
+        pct = min(
+            max(broken_kept_value / nav * 100.0, TIER1_PSQ_MIN_PCT),
+            TIER1_PSQ_MAX_PCT,
+        )
+        existing_1x = sum(
+            p.market_value for p in positions if p.symbol.upper() in MINUS1X_ETF_SYMBOLS
+        )
+        add = min(funds, max(0.0, pct / 100.0 * nav - existing_1x))
+
+    legs: tuple[InverseLeg, ...] = (
+        (_make_leg(inv_sym, add, prices, notes),) if add > 0 else ()
+    )
+    boxx = max(0.0, funds - add)
+    after = (kept_long + existing_inverse_delta - add) / nav * 100.0
+    return HedgePlan(
+        tier=tier,
+        mode="SHALLOW_NEG_GAMMA",
+        nav=nav,
+        net_delta_before_pct=before,
+        net_delta_after_pct=after,
+        legs=legs,
+        liquidate_symbols=tuple(sorted({p.symbol.upper() for p in liq_positions})),
+        liquidate_value=liquidate_value,
+        sell_for_funding_value=0.0,
+        boxx_target_value=boxx,
+        within_guard=is_within_net_delta_guard(after),
+        minus3x_frozen_reason=frozen_reason,
         notes=tuple(notes),
     )
 
@@ -322,8 +576,9 @@ def build_tier2_plan(
     earnings_dates: Mapping[str, Optional[date]],
     today_et: date,
     minus3x_frozen_reason: Optional[str] = None,
+    systemic_no_basis_divergence: bool = True,
 ) -> HedgePlan:
-    """第二級：對沖（淨 Delta 目標 -10%）或止損轉空（SQQQ+SOXS <= 40% NAV）。"""
+    """第二級：對沖（淨 Delta 目標 -10%）或止損轉空（SQQQ／SPXU ≤ 40% NAV、SOXS ≤ 30% NAV）。"""
     before = equivalent_net_delta_pct(positions, nav)
     notes: list[str] = []
     cash = max(0.0, cash_equivalent_value)
@@ -343,7 +598,7 @@ def build_tier2_plan(
         if p.symbol.upper() in INVERSE_ETF_LEVERAGE
     )
     existing_minus3x_value = sum(
-        p.market_value for p in positions if p.symbol.upper() in ("SQQQ", "SOXS")
+        p.market_value for p in positions if p.symbol.upper() in MINUS3X_ETF_SYMBOLS
     )
     funds = cash + liquidate_value
 
@@ -372,35 +627,69 @@ def build_tier2_plan(
         return _empty()
     mode = "STOP_SHORT" if residual_low else "HEDGE"
 
-    # 板塊權重
-    weight_src = liq_positions if mode == "STOP_SHORT" else kept_positions
+    odd_lot_kept = [p for p in kept_positions if _is_odd_lot_long(p)]
+    core_kept = [p for p in kept_positions if not _is_odd_lot_long(p)]
+    core_kept_long = sum(p.market_value for p in core_kept)
+    core_hedge_priority_note: Optional[str] = None
+
+    # 板塊權重（HEDGE 模式嚴格排除 < 100 股零股）
+    weight_src = liq_positions if mode == "STOP_SHORT" else core_kept
     split = split_long_exposure(weight_src)
-    total_split = split["SOXS"] + split["SQQQ"]
+    total_split = sum(split.values())
     if total_split > 0:
-        weights = {k: v / total_split for k, v in split.items()}
+        weights: dict[str, float] = {
+            etf: split.get(etf, 0.0) / total_split for etf in ("SOXS", "SQQQ", "SPXU")
+        }
     else:
-        weights = {"SOXS": 0.0, "SQQQ": 1.0}
+        weights = {"SOXS": 0.0, "SQQQ": 1.0, "SPXU": 0.0}
 
     # 求解新增反向名目 S 與減碼 x
     x_cap = 0.0
     if mode == "HEDGE":
-        t_nav = HEDGE_MODE_TARGET_NET_DELTA_PCT / 100.0 * nav
-        base = kept_long + existing_inverse_delta
-        s_amt = max(0.0, (base - t_nav) / 3.0)
-        if s_amt > funds:
-            x = (base - 3.0 * funds - t_nav) / 4.0
-            x_cap = min(max(x, 0.0), kept_long)
-            s_amt = funds + x_cap
+        if kept_positions and not core_kept:
+            s_amt = 0.0
+            notes.append(
+                f"留存多頭皆為不足 {CORE_HEDGE_MIN_SHARES} 股零股，"
+                "不另開 −3x 對沖單，防禦資金轉入 BOXX"
+            )
+        else:
+            if odd_lot_kept:
+                odd_syms = "、".join(sorted({p.symbol.upper() for p in odd_lot_kept}))
+                notes.append(
+                    f"未滿 {CORE_HEDGE_MIN_SHARES} 股零股（{odd_syms}）已排除於 −3x 對沖計算"
+                )
+            if not systemic_no_basis_divergence:
+                s_amt = 0.0
+                core_hedge_priority_note = (
+                    f"≥{CORE_HEDGE_MIN_SHARES} 股核心持倉優先評估「直接減碼現貨 → BOXX」或"
+                    "「個股單腳 Protective Put」；未確認系統性大盤拋售且無明顯基差背離前，"
+                    "暫不部署 −3x，資金轉入 BOXX"
+                )
+                notes.append(core_hedge_priority_note)
+            else:
+                core_hedge_priority_note = (
+                    f"≥{CORE_HEDGE_MIN_SHARES} 股核心持倉優先評估「直接減碼現貨 → BOXX」或"
+                    "「個股單腳 Protective Put」；已確認系統性大盤拋售且無明顯基差背離方部署 −3x"
+                )
+                t_nav = HEDGE_MODE_TARGET_NET_DELTA_PCT / 100.0 * nav
+                base = core_kept_long + existing_inverse_delta
+                s_amt = max(0.0, (base - t_nav) / 3.0)
+                if s_amt > funds:
+                    x = (base - 3.0 * funds - t_nav) / 4.0
+                    x_cap = min(max(x, 0.0), core_kept_long)
+                    s_amt = funds + x_cap
     else:
-        cap = STOP_SHORT_MAX_INVERSE_PCT / 100.0 * nav - existing_minus3x_value
+        cap = max(
+            0.0, STOP_SHORT_MAX_INVERSE_PCT / 100.0 * nav - existing_minus3x_value
+        )
         s_amt = max(0.0, min(cap, funds))
 
     amounts: dict[str, float] = {k: s_amt * w for k, w in weights.items()}
-    earn_syms: dict[str, tuple[str, ...]] = {"SOXS": (), "SQQQ": ()}
+    earn_syms: dict[str, tuple[str, ...]] = {"SOXS": (), "SQQQ": (), "SPXU": ()}
 
     # 財報隔離降權
     today_syms = [p.symbol.upper() for p in weight_src]
-    for etf in ("SOXS", "SQQQ"):
+    for etf in ("SOXS", "SQQQ", "SPXU"):
         sector = [s for s in today_syms if classify_hedge_etf(s) == etf]
         hit = earnings_isolated_symbols(sector, earnings_dates, today_et)
         if hit and amounts[etf] > 0:
@@ -411,9 +700,23 @@ def build_tier2_plan(
                 f"部位降為 {EARNINGS_ISOLATION_WEIGHT_FACTOR:.0%}，削減部分轉入 BOXX"
             )
 
+    # 止損轉空模式：SOXS 單腿上限 30% NAV（25%–30% 帶），超出部分轉入 BOXX
+    if mode == "STOP_SHORT" and amounts["SOXS"] > 0:
+        existing_soxs = sum(
+            p.market_value for p in positions if p.symbol.upper() == "SOXS"
+        )
+        soxs_cap = max(0.0, STOP_SHORT_SOXS_MAX_PCT / 100.0 * nav - existing_soxs)
+        if amounts["SOXS"] > soxs_cap:
+            excess = amounts["SOXS"] - soxs_cap
+            amounts["SOXS"] = soxs_cap
+            notes.append(
+                f"SOXS 單腿上限 {STOP_SHORT_SOXS_MAX_PCT:.0f}% NAV（防費半隔夜跳空軋空），"
+                f"超出 ${excess:,.0f} 轉入 BOXX"
+            )
+
     # 總經事件凍結
     if minus3x_frozen_reason is not None:
-        amounts = {"SOXS": 0.0, "SQQQ": 0.0}
+        amounts = {"SOXS": 0.0, "SQQQ": 0.0, "SPXU": 0.0}
         notes.append(f"-3x 反向 ETF 已凍結：{minus3x_frozen_reason}")
 
     def _sell_for(s_final: float) -> float:
@@ -424,7 +727,7 @@ def build_tier2_plan(
         return (kept_long - sell + existing_inverse_delta - 3.0 * s_final) / nav * 100.0
 
     # 守門員
-    s_final = amounts["SOXS"] + amounts["SQQQ"]
+    s_final = sum(amounts.values())
     if s_final > 0 and _after_pct(s_final) < NET_DELTA_FLOOR_PCT - _GUARD_EPS:
         lo, hi = 0.0, 1.0
         for _ in range(80):
@@ -437,7 +740,7 @@ def build_tier2_plan(
         notes.append(
             f"淨 Delta 守門員：反向部位縮減至等效淨 Delta 不低於 {NET_DELTA_FLOOR_PCT:.0f}%"
         )
-        s_final = amounts["SOXS"] + amounts["SQQQ"]
+        s_final = sum(amounts.values())
 
     sell = _sell_for(s_final)
     if sell > 0:
@@ -447,7 +750,7 @@ def build_tier2_plan(
 
     legs = tuple(
         _make_leg(etf, amounts[etf], prices, notes, earn_syms[etf])
-        for etf in ("SOXS", "SQQQ")
+        for etf in ("SOXS", "SQQQ", "SPXU")
         if amounts[etf] > 0
     )
     return HedgePlan(
@@ -464,4 +767,5 @@ def build_tier2_plan(
         within_guard=is_within_net_delta_guard(after),
         minus3x_frozen_reason=minus3x_frozen_reason,
         notes=tuple(notes),
+        core_hedge_priority_note=core_hedge_priority_note,
     )

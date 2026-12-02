@@ -53,12 +53,20 @@ _COMMAND_ONLY_KEYS = (
 )
 
 
+# −3x 反向 ETF（SQQQ／SPXU／SOXS）涉及波段出場紀律（1–10 交易日／VTS＜1.00／
+# 收復 Gamma Flip 次日無條件平倉），不可被顧問模式降級為 sell_ratio=0.0 的純告知。
+_MINUS3X_ADVISORY_EXEMPT_SYMBOLS: frozenset[str] = frozenset({"SQQQ", "SPXU", "SOXS"})
+
+
 def is_advisory_asset(asset: Mapping[str, Any]) -> bool:
     """該持倉是否處於顧問模式（嚴格 ``is True``，MagicMock／字串皆不誤判）。
 
-    僅多頭現貨適用：空頭部位（股數為負）與選擇權一律維持指令模式。
+    僅多頭現貨適用：空頭部位（股數為負）、−3x 反向 ETF（SQQQ／SPXU／SOXS）與
+    選擇權一律維持指令模式。
     """
     if asset.get("advisory_only") is not True:
+        return False
+    if str(asset.get("symbol", "")).upper() in _MINUS3X_ADVISORY_EXEMPT_SYMBOLS:
         return False
     try:
         return float(asset.get("quantity", 0.0) or 0.0) > 0.0

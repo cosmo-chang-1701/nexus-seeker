@@ -304,6 +304,88 @@ def _record_market_regime_inputs(
     )
 
 
+# ── 大盤 Gamma Flip 區間與深層破位三重鎖門檻 ─────────────────────────────
+GAMMA_FLIP_DEEP_BREACH_PCT: float = 1.0
+DEEP_BREAKDOWN_MIN_VIX: float = 22.0
+DEEP_BREAKDOWN_MIN_VTS: float = 1.0
+_BREACH_EPS: float = 1e-9
+_LIQUIDITY_SCRAPE_TIMEOUT_SECONDS: float = 25.0
+
+
+def compute_gamma_flip_breach_pct(
+    spot: Optional[float], gamma_flip: Optional[float]
+) -> Optional[float]:
+    """計算現貨低於 Gamma Flip 的百分比幅度（正值代表已跌破 Flip）。
+
+    任一輸入缺失、非有限數值或 ≤ 0 時回傳 None。
+    """
+    if (
+        spot is None
+        or gamma_flip is None
+        or isinstance(spot, bool)
+        or isinstance(gamma_flip, bool)
+    ):
+        return None
+    try:
+        spot_f = float(spot)
+        flip_f = float(gamma_flip)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(spot_f) and math.isfinite(flip_f)):
+        return None
+    if spot_f <= 0.0 or flip_f <= 0.0:
+        return None
+    return (flip_f - spot_f) / flip_f * 100.0
+
+
+def classify_gamma_flip_zone(spot: Optional[float], gamma_flip: Optional[float]) -> str:
+    """依現貨相對 Gamma Flip 的偏離幅度分類：
+    - "POSITIVE_GAMMA": 現貨 >= Gamma Flip (breach <= 0)
+    - "SHALLOW_NEGATIVE_GAMMA": 0% < breach <= 1.0%（淺負 Gamma 區）
+    - "DEEP_BREAKDOWN": breach > 1.0%（深層破位）
+    - "UNKNOWN": 任一輸入未知或無效
+    """
+    breach = compute_gamma_flip_breach_pct(spot, gamma_flip)
+    if breach is None:
+        return "UNKNOWN"
+    if breach <= 0.0:
+        return "POSITIVE_GAMMA"
+    if breach <= GAMMA_FLIP_DEEP_BREACH_PCT + _BREACH_EPS:
+        return "SHALLOW_NEGATIVE_GAMMA"
+    return "DEEP_BREAKDOWN"
+
+
+def is_deep_breakdown_triple_lock(
+    vix: Optional[float],
+    vts_ratio: Optional[float],
+    spot: Optional[float],
+    gamma_flip: Optional[float],
+) -> bool:
+    """深層破位三重硬鎖：VIX >= 22.0 且 VTS > 1.00 且現貨低於 Flip > 1.0%。"""
+    if (
+        vix is None
+        or vts_ratio is None
+        or isinstance(vix, bool)
+        or isinstance(vts_ratio, bool)
+    ):
+        return False
+    try:
+        vix_f = float(vix)
+        vts_f = float(vts_ratio)
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(vix_f) and math.isfinite(vts_f)):
+        return False
+    breach = compute_gamma_flip_breach_pct(spot, gamma_flip)
+    if breach is None:
+        return False
+    return (
+        vix_f >= DEEP_BREAKDOWN_MIN_VIX - _BREACH_EPS
+        and vts_f > DEEP_BREAKDOWN_MIN_VTS + _BREACH_EPS
+        and breach > GAMMA_FLIP_DEEP_BREACH_PCT + _BREACH_EPS
+    )
+
+
 # 大盤 GEX last-known-good 快取供判定使用的最長時效：涵蓋週末/長假 (週五
 # 收盤後 edge 失敗到週一盤中約 2.5 天)，超過即視為未知——OI 結構已換手。
 # regime 判定、/market 面板與 /force_macro_update 共用此門檻。
@@ -405,7 +487,7 @@ async def _compute_market_regime_uncached() -> str:
         )
         gamma_flip = None
 
-    # 5. 跨資產流動性 (備援值視為未知)
+    # 5. 跨資產流動性 (備援值視為未知，失敗時退回時效內的 last-known-good KV 快取)
     ted_spread: Optional[float] = None
     try:
         liquidity = await fetch_liquidity_metrics()
@@ -415,7 +497,26 @@ async def _compute_market_regime_uncached() -> str:
         ):
             ted_spread = float(liquidity["ted_spread"])
     except Exception as e:
-        logger.warning(f"獲取流動性指標失敗: {e}")
+        err_detail = str(e) or type(e).__name__
+        logger.warning(f"獲取流動性指標失敗: {err_detail}")
+    if ted_spread is None:
+        try:
+            import asyncio
+            from database.cache import get_kv_cache_with_age
+
+            cached_ted, ted_age = await asyncio.to_thread(
+                get_kv_cache_with_age, "macro_ted_spread"
+            )
+            if (
+                cached_ted is not None
+                and not isinstance(cached_ted, bool)
+                and ted_age is not None
+                and ted_age <= MACRO_GEX_STALE_MAX_AGE_SECONDS
+            ):
+                ted_spread = float(cached_ted)
+        except Exception as e:
+            err_detail = str(e) or type(e).__name__
+            logger.warning(f"讀取 macro_ted_spread KV 快取備援失敗: {err_detail}")
 
     below_flip: Optional[bool] = (
         spy_spot < gamma_flip
@@ -569,7 +670,9 @@ async def fetch_liquidity_metrics() -> dict:
         await save_kv_cache("macro_liquidity_is_fallback", 1)
         return {**fallback, "_is_fallback": True}
     try:
-        async with httpx.AsyncClient(timeout=10.0, **edge_client_kwargs()) as client:
+        async with httpx.AsyncClient(
+            timeout=_LIQUIDITY_SCRAPE_TIMEOUT_SECONDS, **edge_client_kwargs()
+        ) as client:
             res = await client.get(f"{config.TUNNEL_URL}/api/v1/scrape/macro/liquidity")
             if res.status_code == 200:
                 data = res.json()
@@ -586,7 +689,8 @@ async def fetch_liquidity_metrics() -> dict:
                     return liq_data
                 logger.warning("Tunnel Scraper 回傳流動性備援值，視為未知")
     except Exception as e:
-        logger.warning(f"無法從 Tunnel Scraper 獲取流動性數據: {e}")
+        err_detail = str(e) or type(e).__name__
+        logger.warning(f"無法從 Tunnel Scraper 獲取流動性數據: {err_detail}")
     await save_kv_cache("macro_liquidity_is_fallback", 1)
     return {**fallback, "_is_fallback": True}
 

@@ -394,3 +394,74 @@ def test_strategy_signal_unknown_ivr_does_not_force_itm_call() -> None:
     }
     assert _determine_strategy_signal(ind, ivr=None)[0] == "STO_PUT"
     assert _determine_strategy_signal(ind, ivr=0.0)[0] == "BTO_CALL"
+
+
+# ===========================================================================
+# 9. Tunnel 流動性 25s timeout、空白例外名稱日誌與 KV macro_ted_spread 備援
+# ===========================================================================
+@pytest.mark.asyncio
+async def test_liquidity_timeout_is_25s_and_logs_exception_type_on_empty_msg(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import httpx
+    import config
+    from market_analysis import index_microstructure as im
+
+    client = AsyncMock()
+    client.get = AsyncMock(side_effect=httpx.ReadTimeout(""))
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+
+    with (
+        patch.object(config, "TUNNEL_URL", "http://mock-tunnel"),
+        patch("database.cache.save_kv_cache", AsyncMock()),
+        patch("httpx.AsyncClient", return_value=client) as mock_cls,
+        caplog.at_level("WARNING"),
+    ):
+        res = await im.fetch_liquidity_metrics()
+
+    assert res["_is_fallback"] is True
+    assert mock_cls.call_args.kwargs["timeout"] >= 25.0
+    assert any("ReadTimeout" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_regime_uses_fresh_kv_ted_spread_fallback_and_rejects_expired() -> None:
+    import config
+    from market_analysis import index_microstructure as im
+
+    async def _run_with_kv(kv_result: tuple[Any, Optional[float]]) -> str:
+        with (
+            patch.object(config, "TUNNEL_URL", "http://mock-tunnel"),
+            patch(
+                "services.market_data_service.get_vix_spot_strict",
+                new=AsyncMock(return_value=14.0),
+            ),
+            patch(
+                "services.market_data_service.get_vix_term_structure",
+                new=AsyncMock(return_value={"is_valid": True, "vts_ratio": 0.9}),
+            ),
+            patch(
+                "services.market_data_service.get_quote",
+                new=AsyncMock(return_value={"c": 650.0}),
+            ),
+            patch.object(
+                im,
+                "fetch_gex_metrics",
+                new=AsyncMock(return_value={"spy_spot": 650.0, "gamma_flip": 660.0}),
+            ),
+            patch.object(
+                im,
+                "fetch_liquidity_metrics",
+                new=AsyncMock(return_value={"ted_spread": 0.15, "_is_fallback": True}),
+            ),
+            patch("database.cache.get_kv_cache_with_age", return_value=kv_result),
+        ):
+            return await im._compute_market_regime_uncached()
+
+    assert await _run_with_kv((0.12, 3600.0)) == "NORMAL"
+    assert (
+        await _run_with_kv((0.12, im.MACRO_GEX_STALE_MAX_AGE_SECONDS + 60.0))
+        == "UNKNOWN"
+    )
+    assert await _run_with_kv((None, None)) == "UNKNOWN"

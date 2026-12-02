@@ -96,6 +96,10 @@ _METRICS: Dict[str, Any] = {
         ({"advisory_only": MagicMock(), "quantity": 10.0}, False),
         # 空頭現貨維持指令模式
         ({"advisory_only": True, "quantity": -10.0}, False),
+        # −3x 反向 ETF 維持指令模式（確保無條件次日平倉不被顧問模式吞掉）
+        ({"symbol": "SQQQ", "advisory_only": True, "quantity": 100.0}, False),
+        ({"symbol": "SPXU", "advisory_only": True, "quantity": 100.0}, False),
+        ({"symbol": "SOXS", "advisory_only": True, "quantity": 100.0}, False),
     ],
 )
 def test_is_advisory_asset(asset: Dict[str, Any], expected: bool) -> None:
