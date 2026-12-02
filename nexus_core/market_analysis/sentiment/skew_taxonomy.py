@@ -10,7 +10,7 @@
 
 import logging
 import math
-from typing import Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -112,3 +112,64 @@ def classify_skew_state(
     if skew_val > 0.5:
         return SKEW_STATE_LEFT
     return SKEW_STATE_RIGHT
+
+
+PRIORITY_TRACKING_BADGE = "🥇 #1 優先追蹤候選"
+BROAD_MARKET_POSITIVE_REGIME = "NORMAL"
+
+
+def _finite_float(value: Any) -> Optional[float]:
+    """安全轉換為有限浮點數；None、布林或非有限值一律回傳 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def is_long_gamma_sqz_callwall_exempt(
+    net_gex: Optional[float],
+    sqz_momentum: Optional[float],
+    call_wall: Optional[float] = None,
+    previous_call_wall: Optional[float] = None,
+    *,
+    call_wall_reanchored_up: bool = False,
+    is_sqz_expanding: Optional[bool] = None,
+) -> bool:
+    """高 Skew 豁免單一來源判定（SSOT）。
+
+    同時滿足下列三項才回傳 ``True``：
+    1. ``net_gex > 0``（處於 ``LONG_GAMMA`` 做市商抑波環境）
+    2. 日線 ``SQZ`` 動能正向擴張（``sqz_momentum > 0`` 且 ``is_sqz_expanding`` 非 ``False``）
+    3. ``CallWall`` 動態上移（``call_wall_reanchored_up=True`` 或 ``call_wall > previous_call_wall > 0``）
+    """
+    ng = _finite_float(net_gex)
+    if ng is None or ng <= 0.0:
+        return False
+
+    sqz = _finite_float(sqz_momentum)
+    if sqz is None or sqz <= 0.0 or is_sqz_expanding is False:
+        return False
+
+    if call_wall_reanchored_up is True:
+        return True
+
+    cw = _finite_float(call_wall)
+    prev_cw = _finite_float(previous_call_wall)
+    return cw is not None and prev_cw is not None and prev_cw > 0.0 and cw > prev_cw
+
+
+def is_broad_market_positive(market_regime: Optional[str]) -> bool:
+    """大盤是否處於正向穩定體制（``NORMAL``）。"""
+    return market_regime == BROAD_MARKET_POSITIVE_REGIME
+
+
+def priority_tracking_rank(
+    is_exempt: bool, market_regime: Optional[str]
+) -> Optional[int]:
+    """符合高 Skew 豁免且大盤轉正時回傳優先追蹤排名 ``1``，否則 ``None``。"""
+    if is_exempt and is_broad_market_positive(market_regime):
+        return 1
+    return None

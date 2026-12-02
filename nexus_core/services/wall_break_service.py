@@ -107,6 +107,16 @@ def _wall_or_none(value: Any) -> Optional[float]:
     return v if v > 0 and not math.isnan(v) else None
 
 
+def _opt_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
 def _profile_get(profile: dict[float, float], strike: float) -> Optional[float]:
     for k, v in profile.items():
         if abs(k - strike) < 1e-6:
@@ -285,11 +295,22 @@ class WallBreakMonitor:
                     except Exception as e:
                         logger.warning(f"[{sym}] 牆突破 UOA 取得失敗: {e}")
                         uoa = []
+                prev_cw = (
+                    _wall_or_none(symbol_gex.get("previous_call_wall"))
+                    or _wall_or_none(getattr(metrics, "previous_call_wall", None))
+                    or a_call
+                )
                 options = OptionsSnapshot(
                     gex_profile=profile if gex_fresh else {},
                     skew_percentile=metrics.skew_percentile,
                     skew_is_fallback=bool(metrics.skew_is_fallback),
                     uoa=uoa,
+                    net_gex=(
+                        _opt_float(symbol_gex.get("net_gex")) if gex_fresh else None
+                    ),
+                    sqz_momentum=_opt_float(getattr(metrics, "squeeze_momentum", None)),
+                    call_wall=call_wall if gex_fresh else None,
+                    previous_call_wall=prev_cw if gex_fresh else None,
                 )
                 result = classify_wall_break(trig, bar, options)
 

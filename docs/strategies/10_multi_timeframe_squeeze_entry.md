@@ -83,6 +83,8 @@ $$
 
 依序判 T3 → T2 → T1。衝擊中且未突破時**只標註、不擋**：照常給等級、部位並推播，理由附上「⚠️ 正在衝擊壓力區 X，尚未突破」，是否等突破由使用者看圖決定（使用者 2026-10-04 決定；依據見 §3.2：被標註組的報酬不比未標註組差，且自動偵測的價位不一定是使用者認定的那條線）。即使剛突破較低的壓力區，又頂到上方下一個壓力區時同樣標註。逃頂警戒 tier ≠ NORMAL 時降一級（T1 降級即為觀察）。
 
+**強結構高 Skew 豁免與第一順位追蹤晉升**：若標的同時處於 `LONG_GAMMA`（個股 $\text{NetGEX} > 0$）、日線 `SQZ` 動能擴張（expanding daily `SQZ`）且出現動態 `CallWall` 向上重錨定（Upward Re-anchoring），即使盤中出現 High Skew（例如 `Skew > 80%` 或 `> 90%`），亦豁免於高 Skew 恐慌減碼與偽突破單邊否決；一旦**大盤轉正**，該類標的應直接晉升為**第一順位**追蹤標的（見 [`../valuation_pricing/03_skew_pcr_divergence_confluence.md`](../valuation_pricing/03_skew_pcr_divergence_confluence.md) §2.4）。
+
 ### 2.5 參考停損
 
 $$
@@ -171,7 +173,7 @@ flowchart TD
 | `_BREAKOUT_LOOKBACK` | 3 | 日線突破回看根數 | `squeeze_entry/resistance.py` |
 | `SQUEEZE_ENTRY_DRY_RUN` | `true` | 只記錄、不推播 | `config.py` |
 | `SHADOW_CEILING_ATR` | 1.5 | 影子旗標 `sv_f_ceil`：CallWall／上方負 GEX 泥淖距現價 ≤ 1.5 ATR₁D；PRE_CALIBRATION／僅紀錄，不參與判定 | `market_analysis/squeeze_entry/shadow_vetoes.py` |
-| `SHADOW_SKEW_PCTL` | 80.0 | 影子旗標 `sv_f_skew`：`skew_percentile` ≥ 80；PRE_CALIBRATION／僅紀錄，不參與判定 | `market_analysis/squeeze_entry/shadow_vetoes.py` |
+| `SHADOW_SKEW_PCTL` | 80.0 | 影子旗標 `sv_f_skew`：`skew_percentile` ≥ 80；PRE_CALIBRATION／僅紀錄，不參與判定（解讀與後續校準須適用 `LONG_GAMMA`＋日線 `SQZ` 擴張＋動態 `CallWall` 向上重錨定之高 Skew 豁免，大盤轉正時晉升第一順位追蹤） | `market_analysis/squeeze_entry/shadow_vetoes.py` |
 | `SHADOW_MP_MAX_DTE` / `SHADOW_MP_DIST_PCT` | 2 / 3.0 | 影子旗標 `sv_f_mp`：Max Pain 到期 ≤ 2 日、淨 GEX 為正且現價高於 Max Pain 逾 3%；PRE_CALIBRATION／僅紀錄，不參與判定 | `market_analysis/squeeze_entry/shadow_vetoes.py` |
 | `SHADOW_MIN_RR` | 2.0 | 影子旗標 `sv_f_rr`：牆位盈虧比 < 2；PRE_CALIBRATION／僅紀錄，不參與判定 | `market_analysis/squeeze_entry/shadow_vetoes.py` |
 | `SHADOW_MAX_STOP_PCT` | 10.0 | 影子旗標 `sv_f_wide`：停損寬度 > 10%；PRE_CALIBRATION／僅紀錄，不參與判定 | `market_analysis/squeeze_entry/shadow_vetoes.py` |

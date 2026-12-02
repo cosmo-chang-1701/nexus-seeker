@@ -15,6 +15,39 @@ from cogs.embed_builder import create_error_embed, create_info_embed
 logger = logging.getLogger(__name__)
 
 
+_MARKET_HEDGE_ETFS: tuple[str, ...] = ("SPY", "QQQ", "IWM")
+_INVERSE_HEDGE_ETFS: tuple[str, ...] = ("PSQ", "SH", "SQQQ", "SPXU", "SOXS")
+
+
+def classify_option_trade_category(
+    symbol: str, opt_type_value: str, quantity: int, holding_qty: float
+) -> str:
+    """自動判定期權實單的部位分類（HEDGE 或 SPECULATIVE）。"""
+    sym = symbol.upper()
+    is_market_etf = sym in _MARKET_HEDGE_ETFS
+    is_inverse_hedge_etf = sym in _INVERSE_HEDGE_ETFS
+    is_short_position = quantity < 0
+    is_long_put = opt_type_value == "put" and quantity > 0
+    is_long_call_on_inverse = (
+        is_inverse_hedge_etf and opt_type_value == "call" and quantity > 0
+    )
+
+    # 備兌買權特徵 (Covered Call): 賣出 Call 且用戶持有足夠現貨 (HOLDING)
+    is_covered_call = False
+    if opt_type_value == "call" and quantity < 0:
+        needed_shares = abs(quantity) * 100
+        if holding_qty >= needed_shares:
+            is_covered_call = True
+
+    if (
+        (is_market_etf and (is_short_position or is_long_put))
+        or is_long_call_on_inverse
+        or is_covered_call
+    ):
+        return "HEDGE"
+    return "SPECULATIVE"
+
+
 async def add_trade_impl(
     interaction: discord.Interaction,
     symbol: str,
@@ -73,21 +106,12 @@ async def add_trade_impl(
                 break
 
         # 🚀 根據相關數據自動判定部位分類 (Auto-classify trade category)
-        is_market_etf = symbol in ("SPY", "QQQ", "IWM")
-        is_short_position = quantity < 0
-        is_long_put = opt_type.value == "put" and quantity > 0
-
-        # 備兌買權特徵 (Covered Call): 賣出 Call 且用戶持有足夠現貨 (HOLDING)
-        is_covered_call = False
-        if opt_type.value == "call" and quantity < 0:
-            needed_shares = abs(quantity) * 100
-            if holding_qty >= needed_shares:
-                is_covered_call = True
-
-        if (is_market_etf and (is_short_position or is_long_put)) or is_covered_call:
-            trade_category = "HEDGE"
-        else:
-            trade_category = "SPECULATIVE"
+        trade_category = classify_option_trade_category(
+            symbol=symbol,
+            opt_type_value=opt_type.value,
+            quantity=quantity,
+            holding_qty=holding_qty,
+        )
 
         trade_details = {
             "opt_type": opt_type.value,

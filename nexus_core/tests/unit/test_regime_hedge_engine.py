@@ -16,14 +16,14 @@ _CTX = "market_analysis.dynamic_rollover.get_full_user_context"
 
 _ORDERS = "database.orders.get_user_active_orders"
 
-_PRICES = {"PSQ": 30.0, "SQQQ": 10.0, "SOXS": 20.0}
+_PRICES = {"PSQ": 30.0, "SH": 35.0, "SQQQ": 10.0, "SPXU": 15.0, "SOXS": 20.0}
 
 
 def _asset(symbol: str, value: float, **kw: Any) -> Dict[str, Any]:
     base: Dict[str, Any] = {
         "symbol": symbol,
         "asset_class": "SATELLITE",
-        "quantity": 10.0,
+        "quantity": 100.0,
         "current_value": value,
         "spot_price": 100.0,
         "put_wall": 0.0,
@@ -174,8 +174,8 @@ async def test_crisis_no_edge_emits_tier2_with_liquidations() -> None:
     assert ins["hedge_tier"] == 2
     plan = ins["hedge_plan"]
     assert set(plan.liquidate_symbols) == {"NVDA", "AAPL"}
-    assert {leg.symbol for leg in plan.legs} == {"SOXS", "SQQQ"}
-    assert ins["target_core"] == "SOXS/SQQQ"
+    assert {leg.symbol for leg in plan.legs} == {"SOXS", "SPXU"}
+    assert ins["target_core"] == "SOXS/SPXU"
 
 
 async def test_crisis_macro_freeze_drops_minus3x_legs() -> None:

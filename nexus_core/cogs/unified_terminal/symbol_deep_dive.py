@@ -639,7 +639,49 @@ class SymbolDeepDiveMixin:
         gex_profile_data = with_adv_dollar_20d(
             gex_profile_data, df_hist_1d, _safe_float(result.get("price"), 0.0)
         )
+        prev_call_wall_val: Optional[float] = None
+        raw_prev_cw = data.get("previous_call_wall")
+        if raw_prev_cw is None and isinstance(gex_profile_data, dict):
+            raw_prev_cw = gex_profile_data.get("previous_call_wall")
+        if raw_prev_cw is not None:
+            parsed_prev_cw = _safe_float(raw_prev_cw, 0.0)
+            if parsed_prev_cw > 0.0:
+                prev_call_wall_val = parsed_prev_cw
+        if prev_call_wall_val is None:
+            try:
+                from database.market_cache import (
+                    WALL_TRACKING_EXPIRY,
+                    get_market_cache,
+                )
+
+                mc = await asyncio.to_thread(
+                    get_market_cache, symbol, WALL_TRACKING_EXPIRY
+                )
+                if isinstance(mc, dict) and mc.get("previous_call_wall") is not None:
+                    parsed_mc_cw = _safe_float(mc.get("previous_call_wall"), 0.0)
+                    if parsed_mc_cw > 0.0:
+                        prev_call_wall_val = parsed_mc_cw
+            except Exception as e:
+                logger.debug(f"[{symbol}] 讀取 previous_call_wall 快取失敗: {e}")
+
+        result["previous_call_wall"] = prev_call_wall_val
+        if isinstance(gex_profile_data, dict) and prev_call_wall_val is not None:
+            gex_profile_data = {
+                **gex_profile_data,
+                "previous_call_wall": prev_call_wall_val,
+            }
         result["gex_profile_data"] = gex_profile_data
+
+        market_regime_val = data.get("market_regime")
+        if not market_regime_val:
+            try:
+                from market_analysis.index_microstructure import get_market_regime
+
+                market_regime_val = await get_market_regime()
+            except Exception as e:
+                logger.debug(f"[{symbol}] 取得 market_regime 失敗: {e}")
+                market_regime_val = None
+        result["market_regime"] = market_regime_val
         result["catalysts"] = catalysts
 
         safe_ddp = ddp_report if isinstance(ddp_report, dict) else {}

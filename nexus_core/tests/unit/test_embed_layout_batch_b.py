@@ -493,7 +493,49 @@ def test_whale_alert_description_split_into_emoji_fields() -> None:
 def test_fomc_escape_window_fields_not_inline() -> None:
     embed = create_fomc_escape_window_embed(
         direction="寬鬆",
-        reason="r",
+        reason="流動性平衡：收縮 0 項／寬鬆 4 項。",
+        tier_title="🟢 寬鬆擴張 (Liquidity Expansion)",
         tactical_directive="維持持有",
+        factors_summary=[
+            ("FOMC 利率定價 (FedWatch)", "🟢 降息確立 (30.0%)"),
+            ("通膨與油價壓力 (CPI/WTI)", "🟢 通膨平穩 (WTI $70.0, CPI偏差 -0.10%)"),
+            ("恐慌期限結構 (VIX Term)", "🟢 正價差健康 (VTS: 0.820)"),
+            ("大盤微觀結構 (SPY GEX)", "🟢 未達踩踏條件"),
+        ],
+        top_escape_score=0,
+        top_escape_tier="🟢 常態 (Normal)",
+        top_escape_factors=[
+            ("VIX 期限結構逆價差", "🟢 期限正常 (VTS: 0.820)"),
+            ("市場情緒 (Fear & Greed)", "🟢 情緒正常 (F&G: 48)"),
+            ("FOMC 鷹派傾向分數 (FedWatch)", "🟢 定價均衡 (30.0%)"),
+            ("大盤微觀結構 (SPY GEX)", "🟢 未達踩踏條件"),
+        ],
     )
-    assert all(not f.inline for f in embed.fields)
+    _assert_layout(embed)
+    _assert_nothing_dropped(embed)
+    prefixes = [str(f.name).split(" ", 1)[0] for f in embed.fields]
+    assert len(prefixes) == len(set(prefixes))
+    assert "🛡️ 宏觀逃頂綜合評分 (Top-Escape Composite Score)" in _fields(embed)
+
+
+def test_fomc_escape_window_overflow_safety() -> None:
+    long_text = "長篇風險推演說明文字。" * 80
+    many_factors = [
+        (f"自訂指標 #{i}", f"狀態數值 {i} " + ("X" * 90)) for i in range(15)
+    ]
+    embed = create_fomc_escape_window_embed(
+        direction="收縮",
+        reason=long_text,
+        tier_title="🚨 收縮警戒" + ("!" * 1200),
+        tactical_directive=long_text,
+        factors_summary=many_factors,
+        top_escape_score=3,
+        top_escape_tier="🚨🚨 逃頂確認",
+        top_escape_factors=[("市場情緒 (Fear & Greed)", "🚨 極度貪婪 (F&G: 90)")],
+    )
+    _assert_layout(embed)
+    for f in embed.fields:
+        val = str(f.value or "")
+        assert len(val) <= 1024
+        if "```" in val:
+            assert val.count("```") == 2

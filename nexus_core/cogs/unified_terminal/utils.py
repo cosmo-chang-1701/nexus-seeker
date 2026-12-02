@@ -509,7 +509,16 @@ async def get_macro_overview_data(user_id: int) -> dict[str, Any]:
     # 零 Gamma 踩踏 Regime 判定
     # 評估 SPY 現貨價相對於 SPY Gamma Flip（與 index_microstructure.get_market_regime 一致，消除 10x basis 失真）
     # None = 未知（Flip 缺值或快取過期），不可當成「正 Gamma」計入寬鬆
+    from market_analysis.index_microstructure import (
+        classify_gamma_flip_zone,
+        compute_gamma_flip_breach_pct,
+        evaluate_escape_window_regime,
+        is_deep_breakdown_triple_lock,
+    )
+
     is_negative_gamma_spy: bool | None
+    effective_spot_for_flip: float | None = None
+    effective_gamma_flip: float | None = None
     if gex_is_expired:
         is_negative_gamma_spy = None
     elif (
@@ -518,16 +527,30 @@ async def get_macro_overview_data(user_id: int) -> dict[str, Any]:
         and float(spy_spot) > 0.0
         and float(spy_gamma_flip) > 0.0
     ):
-        is_negative_gamma_spy = float(spy_spot) < float(spy_gamma_flip)
+        effective_spot_for_flip = float(spy_spot)
+        effective_gamma_flip = float(spy_gamma_flip)
+        is_negative_gamma_spy = effective_spot_for_flip < effective_gamma_flip
     elif (
         spx is not None
         and gamma_flip_line is not None
         and float(spx) > 0.0
         and float(gamma_flip_line) > 0.0
     ):
-        is_negative_gamma_spy = float(spx) < float(gamma_flip_line)
+        effective_spot_for_flip = float(spx)
+        effective_gamma_flip = float(gamma_flip_line)
+        is_negative_gamma_spy = effective_spot_for_flip < effective_gamma_flip
     else:
         is_negative_gamma_spy = None
+
+    gamma_flip_breach_pct = compute_gamma_flip_breach_pct(
+        effective_spot_for_flip, effective_gamma_flip
+    )
+    gamma_flip_zone = classify_gamma_flip_zone(
+        effective_spot_for_flip, effective_gamma_flip
+    )
+    deep_breakdown_triple_lock = is_deep_breakdown_triple_lock(
+        vix, vts_val, effective_spot_for_flip, effective_gamma_flip
+    )
     short_gamma_critical = (
         is_negative_gamma_spy is True
         and (vix is not None and float(vix) > 20.0)
@@ -595,8 +618,6 @@ async def get_macro_overview_data(user_id: int) -> dict[str, Any]:
         cpi_dev = await asyncio.to_thread(get_kv_cache, "macro_cpi_deviation")
 
     # 多因子宏觀流動性狀態判定
-    from market_analysis.index_microstructure import evaluate_escape_window_regime
-
     (
         tightening_score,
         easing_score,
@@ -642,6 +663,9 @@ async def get_macro_overview_data(user_id: int) -> dict[str, Any]:
         "sahm_rule_date": sahm_rule_date,
         "rrp_change_30d": rrp_change_30d,
         "short_gamma_critical": short_gamma_critical,
+        "gamma_flip_breach_pct": gamma_flip_breach_pct,
+        "gamma_flip_zone": gamma_flip_zone,
+        "deep_breakdown_triple_lock": deep_breakdown_triple_lock,
         "recession_warning": recession_status.is_warning,
         "recession_state": recession_status.state,
         "recession_triggers": list(recession_status.triggers),

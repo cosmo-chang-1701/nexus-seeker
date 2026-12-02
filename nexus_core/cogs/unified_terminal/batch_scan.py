@@ -338,9 +338,32 @@ class BatchScanMixin:
                 ),
             )
 
+        # 讀取已快取的大盤體制（不觸發對外網路請求），供 #1 優先追蹤排序使用
+        cached_market_regime: Optional[str] = (
+            str(state["market_regime"])
+            if state.get("market_regime") is not None
+            else None
+        )
+        if cached_market_regime is None:
+            try:
+                import time
+                from market_analysis import index_microstructure as _im
+
+                if (
+                    _im._market_regime_cache_value is not None
+                    and time.time() < _im._market_regime_cache_expiry
+                ):
+                    cached_market_regime = str(_im._market_regime_cache_value)
+            except Exception:
+                cached_market_regime = None
+
         # 內含同步 SQLite 讀取（掛單、KV 快取、使用者情境），移至背景執行緒以免阻塞事件迴圈
         embeds = await asyncio.to_thread(
-            build_radar_scan_embed, filtered_results, scan_value, user_id
+            build_radar_scan_embed,
+            filtered_results,
+            scan_value,
+            user_id,
+            market_regime=cached_market_regime,
         )
         if not isinstance(embeds, list):
             embeds = [embeds]

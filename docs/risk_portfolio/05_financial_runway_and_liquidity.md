@@ -147,7 +147,7 @@ $$\text{可動用現金} = \text{現金儲備} + \text{現金等價物市值} - 
 ### 5.3b /dash 組合風險精算與體制避險列（僅呈現）
 - Beta-Delta：`Beta-Delta: +209.0 股 SPY ≈ $140,030（NAV 140%）`，名目 = Δ × SPY 現價，NAV 占比以按市價 NAV 計；NAV 未知或 $\le 0$ 省略占比，SPY 現價未知時只顯示股數並註明無法換算。
 - Vanna 敏感度：$\text{total\_vanna} \times (\text{VIX} \times 0.10 / 100)$，VIX 未知顯示「VIX 資料不足」。
-- 體制避險列（取自 `get_market_regime`，失敗時為 UNKNOWN，不影響 /dash）：`NORMAL` → 第二級未觸發（第一級依個股跌破 PutWall，見推播）；`SHORT_GAMMA_CRITICAL`／`SYSTEMIC_LIQUIDITY_CRISIS` → 黃字警示第二級條件成立（−3x 另受啟動紅線約束）；其餘 → 大盤體制未知（資料不足）。
+- 體制避險列（取自 `get_market_regime`，失敗時為 UNKNOWN，不影響 /dash）：`NORMAL` 或處於淺負 Gamma 區（`SPX`／`SPY` 代理低於 `Gamma Flip` 介於 $0\%$ 至 $-1.0\%$ 含）→ 顯示第二級未觸發／淺負 Gamma 凍結 `-3x`（優先現股減碼 $\to$ `BOXX`，至多允許 $-1\times$ `PSQ`／`SH`，嚴禁 `SQQQ`／`SPXU`／`SOXS`；第一級依個股跌破 PutWall，見推播）；`SHORT_GAMMA_CRITICAL`／`SYSTEMIC_LIQUIDITY_CRISIS` → 黃字警示第二級條件成立，並對照深跌破位三重硬鎖（`SPX`／`SPY` 代理跌破 `Gamma Flip` 嚴格 $> 1.0\%$ 且 $\text{VIX} \ge 22.0$ 且 $\text{VTS} > 1.00$）與 $\ge 100$ 股核心持倉守衛（不足 `100` 股零股嚴禁開立 `-3x`；核心持倉仍先評估減碼 $\to$ `BOXX` 或單腿個股 Protective Put），標示 `SQQQ`／`SPXU`（單日上限 `40%`、其餘 `60%` `BOXX`）與 `SOXS`（上限 `25%–30%`）是否放行或凍結轉入 `BOXX`（含 `1–10` 交易日上限及 `VTS < 1.00`／收復 `Gamma Flip` 次日清倉紀律）；其餘 → 大盤體制未知（資料不足）。
 - 期權 Theta 列：無期權部位（$|\theta| < 0.005$）／淨賣方收租（附覆蓋月支出 %，僅月支出 $> 0$ 時）／淨買方時間價值流失（不顯示覆蓋 %）。
 - 已移除：SPY 對沖建議（現金帳戶無法放空、與兩級體制避險牴觸、門檻自相矛盾）與「系統健康」RAM 欄位；NAV 行不再顯示觀戰／實戰模式。
 

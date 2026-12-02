@@ -83,11 +83,14 @@ from cogs.embed_builders._embed_helpers import (
 from market_analysis.sentiment.skew_taxonomy import (
     POLYMARKET_BEARISH_PCT,
     POLYMARKET_BULLISH_PCT,
+    PRIORITY_TRACKING_BADGE,
     SKEW_BULLISH_PERCENTILE,
     SKEW_DEFENSIVE_PERCENTILE,
     SKEW_DIVERGENCE_HIGH_PERCENTILE,
     SKEW_DIVERGENCE_LOW_PERCENTILE,
     SKEW_HIGH_DEFENSE_PERCENTILE,
+    is_long_gamma_sqz_callwall_exempt,
+    priority_tracking_rank,
 )
 
 logger = logging.getLogger(__name__)
@@ -937,7 +940,9 @@ def create_strategic_dash_embed(
     elif market_regime in ("SHORT_GAMMA_CRITICAL", "SYSTEMIC_LIQUIDITY_CRISIS"):
         regime_row = (
             f"{_y}⚠️ 體制避險: 大盤 {market_regime}｜第二級條件成立"
-            f"（SQQQ／SOXS，見體制避險推播）{_z}"
+            "（SQQQ／SPXU／SOXS；淺負 Gamma 0%～−1.0% 維持 PSQ，"
+            "跌破 −1.0% 且達三重硬鎖始啟用 −3x，見體制避險推播）"
+            f"{_z}"
         )
     else:
         regime_row = "體制避險: 大盤體制未知（資料不足）"
@@ -1494,10 +1499,74 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
                     earnings_lockout = True
                     break
 
+    _raw_gex_exempt = data.get("gex_profile_data")
+    if not isinstance(_raw_gex_exempt, dict):
+        _raw_gex_exempt = data.get("gex_metrics")
+    _gex_for_exempt: dict[str, Any] = (
+        _raw_gex_exempt if isinstance(_raw_gex_exempt, dict) else {}
+    )
+    _psq_for_exempt = data.get("psq_result")
+    if hasattr(_psq_for_exempt, "momentum_value"):
+        _psq_mom_exempt: Optional[float] = _to_float_or_none(
+            getattr(_psq_for_exempt, "momentum_value", None)
+        )
+    elif isinstance(_psq_for_exempt, dict):
+        _psq_mom_exempt = _to_float_or_none(
+            _psq_for_exempt.get("momentum", _psq_for_exempt.get("momentum_value"))
+        )
+    else:
+        _psq_mom_exempt = None
+
+    _sqz_mom_exempt = _to_float_or_none(
+        data.get("sqz_momentum")
+        if data.get("sqz_momentum") is not None
+        else (
+            data.get("squeeze_momentum")
+            if data.get("squeeze_momentum") is not None
+            else _psq_mom_exempt
+        )
+    )
+    _net_gex_exempt = _to_float_or_none(
+        data.get("net_gex")
+        if data.get("net_gex") is not None
+        else _gex_for_exempt.get("net_gex")
+    )
+    _cw_exempt = _to_float_or_none(
+        data.get("call_wall")
+        if data.get("call_wall") is not None
+        else _gex_for_exempt.get("call_wall")
+    )
+    _top_prev_cw = _to_float_or_none(data.get("previous_call_wall"))
+    _prev_cw_exempt = (
+        _top_prev_cw
+        if _top_prev_cw is not None and _top_prev_cw > 0.0
+        else _to_float_or_none(_gex_for_exempt.get("previous_call_wall"))
+    )
+    _reanchored_exempt = bool(
+        data.get("call_wall_reanchored_up")
+        or _gex_for_exempt.get("call_wall_reanchored_up")
+    )
+    _is_sqz_exp_raw = data.get("is_sqz_expanding")
+    is_skew_exempt = is_long_gamma_sqz_callwall_exempt(
+        _net_gex_exempt,
+        _sqz_mom_exempt,
+        call_wall=_cw_exempt,
+        previous_call_wall=_prev_cw_exempt,
+        call_wall_reanchored_up=_reanchored_exempt,
+        is_sqz_expanding=_is_sqz_exp_raw if isinstance(_is_sqz_exp_raw, bool) else None,
+    )
+    _market_regime_val = (
+        str(data.get("market_regime"))
+        if data.get("market_regime") is not None
+        else None
+    )
+    _priority_rank = priority_tracking_rank(is_skew_exempt, _market_regime_val)
+
     # 防止盤前(0.0) 觸發背離誤報
     if skew_percentile is not None and pcr_val_for_div is not None:
         if (
-            skew_percentile > SKEW_DIVERGENCE_HIGH_PERCENTILE
+            not is_skew_exempt
+            and skew_percentile > SKEW_DIVERGENCE_HIGH_PERCENTILE
             and 0.0 < pcr_val_for_div < _PCR_DIVERGENCE_LOW
         ):
             is_structural_divergence = True
@@ -1507,7 +1576,11 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
             is_structural_divergence = True
             divergence_level = "High Divergence"
             divergence_kind = "call_skew_put_volume"
-        elif dp_val > 0.0 and skew_percentile > SKEW_HIGH_DEFENSE_PERCENTILE:
+        elif (
+            not is_skew_exempt
+            and dp_val > 0.0
+            and skew_percentile > SKEW_HIGH_DEFENSE_PERCENTILE
+        ):
             is_structural_divergence = True
             divergence_level = "Warning"
             divergence_kind = "price_up_put_skew"
@@ -1534,7 +1607,18 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
             else:
                 action = "留意結構性背離：建議降槓桿、以保護性結構防禦"
     elif (
-        skew_percentile is not None
+        is_skew_exempt
+        and skew_percentile is not None
+        and skew_percentile > SKEW_DEFENSIVE_PERCENTILE
+    ):
+        divergence = "正 Gamma 強勢豁免（LONG_GAMMA＋SQZ 擴張＋CallWall 上移）"
+        action = "豁免高 Skew 恐慌賣出／防守減碼警示，建議續抱追蹤"
+        if _priority_rank == 1:
+            divergence += f"｜{PRIORITY_TRACKING_BADGE}"
+            action += f"（大盤轉正，列為 {PRIORITY_TRACKING_BADGE}）"
+    elif (
+        not is_skew_exempt
+        and skew_percentile is not None
         and skew_percentile > SKEW_DEFENSIVE_PERCENTILE
         and (
             "樂觀" in str(reddit_score)
@@ -1605,6 +1689,10 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
             if pcr_val_for_div < _PCR_BULLISH_NEUTRAL:
                 action = "Call 量能偏多但下檔避險升溫，勿以 PCR 單獨判多"
 
+    if _priority_rank == 1 and divergence == "同步":
+        divergence = f"同步｜{PRIORITY_TRACKING_BADGE}"
+        action = f"大盤轉正且符合正 Gamma 豁免條件，列為 {PRIORITY_TRACKING_BADGE}"
+
     _reddit_down = "抓取失敗" in str(reddit_score) or "無法" in str(reddit_score)
     if divergence == "同步" and _reddit_down:
         divergence = "同步（Reddit 缺失，散戶背離未判定）"
@@ -1637,6 +1725,8 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
         divergence_color = "\u001b[1;30m"
     elif divergence.startswith(("量價／預測市場背離", "未達背離門檻")):
         divergence_color = "\u001b[1;33m"
+    elif divergence.startswith(("正 Gamma 強勢豁免", "同步｜")):
+        divergence_color = "\u001b[1;32m"
     else:
         divergence_color = "\u001b[1;31m" if divergence != "同步" else "\u001b[1;32m"
 
@@ -1659,9 +1749,14 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
         f" └─ Skew (P−C): {skew_color}{skew_val_str}{skew_note} (分位點: {skew_per_str})\u001b[0m",
     ]
     if skew_percentile is not None and skew_percentile > SKEW_HIGH_DEFENSE_PERCENTILE:
-        edge_lines.append(
-            "    \u001b[1;33m⚠️ 市場下行保護需求極高，隱含避險情緒升溫。\u001b[0m"
-        )
+        if is_skew_exempt:
+            edge_lines.append(
+                "    \u001b[1;32m🛡️ LONG_GAMMA + SQZ 擴張 + CallWall 上移，豁免高 Skew 避險警示。\u001b[0m"
+            )
+        else:
+            edge_lines.append(
+                "    \u001b[1;33m⚠️ 市場下行保護需求極高，隱含避險情緒升溫。\u001b[0m"
+            )
 
     # 動態決定是否顯示巨鯨/散戶意圖映射
     poly_summary_raw = data.get("polymarket_summary") or poly_odds

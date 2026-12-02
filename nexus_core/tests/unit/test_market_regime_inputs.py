@@ -113,3 +113,16 @@ async def test_redline_inputs_none_when_snapshot_stale() -> None:
         computed_at=time.time() - im._MARKET_REGIME_CACHE_TTL - 5.0,
     )
     assert await im.get_market_regime_inputs() is None
+
+
+def test_gamma_flip_zone_and_triple_lock_helpers() -> None:
+    assert im.compute_gamma_flip_breach_pct(99.0, 100.0) == pytest.approx(1.0)
+    assert im.compute_gamma_flip_breach_pct(None, 100.0) is None
+    assert im.classify_gamma_flip_zone(100.0, 100.0) == "POSITIVE_GAMMA"
+    assert im.classify_gamma_flip_zone(99.0, 100.0) == "SHALLOW_NEGATIVE_GAMMA"
+    assert im.classify_gamma_flip_zone(98.99, 100.0) == "DEEP_BREAKDOWN"
+    assert im.classify_gamma_flip_zone(0.0, 100.0) == "UNKNOWN"
+    assert im.is_deep_breakdown_triple_lock(22.0, 1.01, 98.99, 100.0) is True
+    assert im.is_deep_breakdown_triple_lock(22.0, 1.01, 99.0, 100.0) is False
+    assert im.is_deep_breakdown_triple_lock(22.0, 1.00, 98.0, 100.0) is False
+    assert im.is_deep_breakdown_triple_lock(21.99, 1.05, 98.0, 100.0) is False

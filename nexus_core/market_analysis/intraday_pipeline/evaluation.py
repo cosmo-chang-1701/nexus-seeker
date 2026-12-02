@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import math
 from typing import Any, Optional
 
 import pandas as pd
@@ -10,13 +11,27 @@ from models.schemas import WatchlistEvaluation, WatchlistTacticalPlan
 from market_analysis.intraday_pipeline.events import is_earnings_lockout
 from risk_engine.nro import WatchlistRiskController
 from market_analysis.sentiment.skew_taxonomy import (
+    PRIORITY_TRACKING_BADGE,
     SKEW_DIVERGENCE_HIGH_PERCENTILE,
     SKEW_DIVERGENCE_LOW_PERCENTILE,
     SKEW_HIGH_DEFENSE_PERCENTILE,
+    is_long_gamma_sqz_callwall_exempt,
+    priority_tracking_rank,
 )
 
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_positive_float(value: Any) -> Optional[float]:
+    """安全轉換為正有限浮點數；非數值、非有限或 <= 0 一律回傳 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) and parsed > 0.0 else None
 
 
 def _apply_tactical_gate(
@@ -150,6 +165,12 @@ async def evaluate_watchlist_symbol(
         logger.warning(f"全域防禦閘門查詢錯誤: {e}")
 
     # 零 Gamma 踩踏 Regime 檢查並自動調整網格間距
+    market_regime: Optional[str] = None
+    net_gex = 0.0
+    call_wall = 0.0
+    put_wall = 0.0
+    previous_call_wall: Optional[float] = None
+    call_wall_reanchored_up = False
     try:
         from market_analysis.index_microstructure import (
             get_market_regime,
@@ -159,6 +180,7 @@ async def evaluate_watchlist_symbol(
         from database.cache import get_kv_cache, save_kv_cache
 
         regime = await get_market_regime()
+        market_regime = regime
         if regime == "SYSTEMIC_LIQUIDITY_CRISIS":
             from database.cache import get_kv_cache
 
@@ -190,9 +212,36 @@ async def evaluate_watchlist_symbol(
             put_wall = 0.0
         else:
             symbol_gex = await fetch_symbol_gex_metrics(symbol)
-            net_gex = symbol_gex.get("net_gex", 0.0)
-            call_wall = symbol_gex.get("call_wall", 0.0)
-            put_wall = symbol_gex.get("put_wall", 0.0)
+            gex_dict = symbol_gex if isinstance(symbol_gex, dict) else {}
+            net_gex = float(gex_dict.get("net_gex") or 0.0)
+            call_wall = float(gex_dict.get("call_wall") or 0.0)
+            put_wall = float(gex_dict.get("put_wall") or 0.0)
+            raw_prev_cw = _safe_positive_float(gex_dict.get("previous_call_wall"))
+            if raw_prev_cw is None:
+                raw_prev_cw = _safe_positive_float(
+                    getattr(metrics, "previous_call_wall", None)
+                )
+            if raw_prev_cw is not None:
+                previous_call_wall = raw_prev_cw
+            elif call_wall > 0.0:
+                try:
+                    from database.market_cache import (
+                        WALL_TRACKING_EXPIRY,
+                        get_market_cache,
+                    )
+
+                    mc = await asyncio.to_thread(
+                        get_market_cache, symbol, WALL_TRACKING_EXPIRY
+                    )
+                    if isinstance(mc, dict):
+                        previous_call_wall = _safe_positive_float(
+                            mc.get("previous_call_wall")
+                        )
+                except Exception:
+                    pass
+            call_wall_reanchored_up = bool(
+                gex_dict.get("call_wall_reanchored_up", False)
+            )
 
         spot = metrics.current_price
 
@@ -294,13 +343,27 @@ async def evaluate_watchlist_symbol(
     except Exception as e:
         logger.warning(f"評估市場 Regime 與 GEX 時發生錯誤: {e}")
 
+    is_skew_exempt = is_long_gamma_sqz_callwall_exempt(
+        symbol_gex.get("net_gex") if isinstance(symbol_gex, dict) else None,
+        getattr(metrics, "squeeze_momentum", None),
+        call_wall=(
+            call_wall
+            if call_wall > 0.0
+            else getattr(metrics, "gex_max_call_wall", None)
+        ),
+        previous_call_wall=previous_call_wall,
+        call_wall_reanchored_up=call_wall_reanchored_up,
+        is_sqz_expanding=getattr(metrics, "is_sqz_expanding", None),
+    )
+
     # Structural divergence check (Skew vs PCR extremes)
     if (
         metrics.skew_percentile is not None
         and metrics.pcr is not None
         and (
             (
-                metrics.skew_percentile > SKEW_DIVERGENCE_HIGH_PERCENTILE
+                not is_skew_exempt
+                and metrics.skew_percentile > SKEW_DIVERGENCE_HIGH_PERCENTILE
                 and 0.0 < metrics.pcr < 0.4
             )
             or (
@@ -329,6 +392,7 @@ async def evaluate_watchlist_symbol(
     if (
         metrics.skew_percentile is not None
         and metrics.skew_percentile > SKEW_HIGH_DEFENSE_PERCENTILE
+        and not is_skew_exempt
     ):
         # 冷啟動保護 (ISSUE-2.2)：若樣本數不足 60 筆，抑制最高等級資金撤退，避免新標的誤觸帳戶清算
         skew_samples = getattr(metrics, "skew_sample_size", None)
@@ -342,6 +406,23 @@ async def evaluate_watchlist_symbol(
                 "已自動阻斷任何樂觀評級，建議立即提高現金比重或退守大盤流動性資產。"
             ),
             capital_retreat_required=is_sample_mature,
+        )
+
+    if (
+        is_skew_exempt
+        and not higher_priority_lock
+        and not tactical.capital_retreat_required
+    ):
+        exempt_note = (
+            "🛡️ LONG_GAMMA + 日線 SQZ 擴張 + CallWall 上移，"
+            "豁免高 Skew 恐慌賣出（不觸發資金撤退）。"
+        )
+        if priority_tracking_rank(is_skew_exempt, market_regime) == 1:
+            exempt_note += f" {PRIORITY_TRACKING_BADGE}"
+        tactical.action_guideline = (
+            f"{tactical.action_guideline}\n{exempt_note}".strip()
+            if tactical.action_guideline
+            else exempt_note
         )
 
     # Momentum Vector Gate (SQZ MOM + Negative Gamma)
@@ -389,6 +470,9 @@ async def evaluate_watchlist_symbol(
         logger.warning(
             f"[{symbol}] evaluate_watchlist_symbol 背離比對獲取現價失敗: {e}"
         )
+
+    if isinstance(symbol_gex, dict) and previous_call_wall is not None:
+        symbol_gex = {**symbol_gex, "previous_call_wall": previous_call_wall}
 
     return WatchlistEvaluation(
         metrics=metrics,

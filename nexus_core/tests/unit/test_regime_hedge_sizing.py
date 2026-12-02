@@ -189,12 +189,24 @@ def test_missing_price_nan_inf_treated_as_missing() -> None:
 
 
 def test_tier2_guard_shrinks_to_floor() -> None:
-    pos = _pos(NVDA=50_000, PSQ=20_000, BOXX=30_000)
-    plan = build_tier2_plan(pos, 100_000, ["NVDA"], 30_000, PRICES, {}, TODAY)
+    pos = _pos(MSFT=50_000, PSQ=20_000, BOXX=30_000)
+    plan = build_tier2_plan(pos, 100_000, ["MSFT"], 30_000, PRICES, {}, TODAY)
     assert plan.mode == "STOP_SHORT"
     assert plan.net_delta_after_pct == pytest.approx(-120.0)
     assert plan.within_guard
     assert any("守門員" in n for n in plan.notes)
+    _check_invariant(plan, pos, 100_000)
+
+
+def test_tier2_stop_short_caps_soxs_at_30_pct_and_routes_excess_to_boxx() -> None:
+    pos = _pos(NVDA=80_000, BOXX=20_000)
+    plan = build_tier2_plan(pos, 100_000, ["NVDA"], 20_000, PRICES, {}, TODAY)
+    assert plan.mode == "STOP_SHORT"
+    assert len(plan.legs) == 1
+    assert plan.legs[0].symbol == "SOXS"
+    assert plan.legs[0].target_value == pytest.approx(30_000)
+    assert plan.boxx_target_value == pytest.approx(70_000)
+    assert any("SOXS 單腿上限 30% NAV" in n for n in plan.notes)
     _check_invariant(plan, pos, 100_000)
 
 
@@ -338,7 +350,8 @@ def test_redline_all_pass_returns_none() -> None:
         ({"vts": 1.0}, True),
         ({"vts": 1.01}, False),
         ({"spot": 99.01}, True),
-        ({"spot": 99.0}, False),
+        ({"spot": 99.0}, True),
+        ({"spot": 98.99}, False),
     ],
 )
 def test_redline_boundaries(kwargs: dict[str, float], blocked: bool) -> None:
@@ -361,4 +374,6 @@ def test_redline_lists_all_failures_with_values() -> None:
     reason = _redline(vix=21.4, vts=1.0, spot=99.4, flip=100.0) or ""
     assert "VIX 21.40 < 22.00" in reason
     assert "VTS 1.00 ≤ 1.00" in reason
-    assert "SPY 低於 Flip 0.60%（需 ≥ 1.00%）" in reason
+    assert "淺負 Gamma" in reason
+    assert "SPY 低於 Flip 0.60%" in reason
+    assert "需 > 1.00%" in reason

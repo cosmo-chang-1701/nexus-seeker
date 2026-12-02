@@ -10,9 +10,14 @@ from typing import List
 from cogs.embed_builders._core import NexusEmbed
 from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     HEDGE_MODE_NET_DELTA_RANGE_PCT,
+    MINUS3X_ETF_SYMBOLS,
+    MINUS3X_MAX_SWING_TRADING_DAYS,
+    MINUS3X_MIN_SWING_TRADING_DAYS,
     NET_DELTA_CEILING_PCT,
     NET_DELTA_FLOOR_PCT,
     STOP_SHORT_MAX_INVERSE_PCT,
+    STOP_SHORT_SOXS_MAX_PCT,
+    STOP_SHORT_SOXS_MIN_PCT,
     HedgePlan,
     InverseLeg,
 )
@@ -25,13 +30,19 @@ _MAX_NOTES = 10
 _NOTE_LIMIT = 100
 
 _MODE_TITLES = {
-    "TIER1_PSQ": "🛡️ 第一級避險｜震盪市 PSQ 局部對沖",
+    "TIER1_PSQ": "🛡️ 第一級避險｜震盪市 PSQ／SH 局部對沖",
+    "SHALLOW_NEG_GAMMA": "⚠️ 淺負 Gamma 區｜優先減碼轉 BOXX（禁用 −3x）",
     "HEDGE": "🚨 第二級避險｜負 Gamma 踩踏・反向對沖",
     "STOP_SHORT": "🚨 第二級避險｜負 Gamma 踩踏・止損轉空",
+    "EXIT_MINUS3X": "🛑 −3x 波段出場｜無條件次日平倉",
 }
 
 _STOP_MARKET_RULE = (
     "停損一律用 STOP MARKET（市價停損），禁用窄價差 STOP_LIMIT（跳空時可能不成交）"
+)
+_MINUS3X_SWING_EXIT_RULE = (
+    f"⏳ −3x 僅限 {MINUS3X_MIN_SWING_TRADING_DAYS}–{MINUS3X_MAX_SWING_TRADING_DAYS} "
+    "個交易日波段；若 VTS < 1.00 或 SPY 收復 Gamma Flip，須於次日無條件平倉"
 )
 
 
@@ -67,10 +78,17 @@ def _delta_field(plan: HedgePlan) -> str:
         lines.append(f"目標 {hi:.0f}%～{_pct(lo)}")
     elif plan.mode == "STOP_SHORT":
         lines.append(
-            f"SQQQ＋SOXS 合計上限 {STOP_SHORT_MAX_INVERSE_PCT:.0f}% NAV，其餘轉 BOXX"
+            f"SQQQ／SPXU 上限 {STOP_SHORT_MAX_INVERSE_PCT:.0f}% NAV（60% 泊入 BOXX）；"
+            f"SOXS 上限 {STOP_SHORT_SOXS_MIN_PCT:.0f}%–{STOP_SHORT_SOXS_MAX_PCT:.0f}% NAV"
         )
+    elif plan.mode == "SHALLOW_NEG_GAMMA":
+        lines.append(
+            "淺負 Gamma 區（0%～−1.0%）：優先直接減碼轉 BOXX，至多 −1x PSQ／SH，嚴禁 −3x"
+        )
+    elif plan.mode == "EXIT_MINUS3X":
+        lines.append("−3x 部位無條件次日平倉，收回資金全數泊入 BOXX")
     elif plan.tier == 1:
-        lines.append("僅允許 PSQ（−1x），SQQQ／SOXS 封鎖")
+        lines.append("僅允許 PSQ／SH（−1x），SQQQ／SPXU／SOXS 封鎖")
     return _safe("\n".join(lines))
 
 
@@ -115,9 +133,12 @@ def create_regime_hedge_embed(
         text = "、".join(shown)
         if len(plan.liquidate_symbols) > len(shown):
             text += f" 等共 {len(plan.liquidate_symbols)} 檔"
+        liq_body = f"{text}\n合計約 ${plan.liquidate_value:,.0f}"
+        if plan.mode == "EXIT_MINUS3X":
+            liq_body += f"\n{_MINUS3X_SWING_EXIT_RULE}"
         embed.add_field(
-            name="清倉",
-            value=_safe(f"{text}\n合計約 ${plan.liquidate_value:,.0f}"),
+            name="無條件次日平倉（−3x）" if plan.mode == "EXIT_MINUS3X" else "清倉",
+            value=_safe(liq_body),
             inline=False,
         )
     if plan.sell_for_funding_value > 0:
@@ -130,8 +151,15 @@ def create_regime_hedge_embed(
             inline=False,
         )
 
+    has_minus3x_leg = any(
+        leg.symbol.upper() in MINUS3X_ETF_SYMBOLS for leg in plan.legs
+    )
     if plan.legs:
         rows: List[str] = [_leg_line(g, plan.nav, is_preliminary) for g in plan.legs]
+        if has_minus3x_leg:
+            rows.append(_MINUS3X_SWING_EXIT_RULE)
+    elif plan.mode == "EXIT_MINUS3X":
+        rows = ["本輪不新增反向 ETF（執行 −3x 次日無條件平倉並轉入 BOXX）"]
     else:
         rows = ["本輪不新增反向 ETF"]
     if not is_preliminary:
@@ -143,6 +171,14 @@ def create_regime_hedge_embed(
         value=f"${plan.boxx_target_value:,.0f}（0 Delta 現金等價物）",
         inline=False,
     )
+
+    priority_note = getattr(plan, "core_hedge_priority_note", None)
+    if priority_note:
+        embed.add_field(
+            name="核心部位對沖順位（≥100 股）",
+            value=_safe(priority_note),
+            inline=False,
+        )
 
     if plan.minus3x_frozen_reason:
         embed.add_field(

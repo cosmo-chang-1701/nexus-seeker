@@ -183,9 +183,11 @@ SINGLE_STOCK_INVERSE_MAP: dict[str, dict[str, str]] = {
 # 大盤指數ETF直接映射：供 CORE_DEFENSE_ETF_SYMBOLS 中的 QQQ/SPY/IWM/DIA 若因故被
 # 判定為 SATELLITE 持倉時使用（現行架構下極少見），亦作為下方產業分類與最終回退
 # 依據。皆為長期存在、流動性有長期驗證紀錄的商品，不分槓桿倍率層級（僅收錄一檔）。
+# 註：兩級體制避險 (regime_hedge_sizing.py) 另依深層破位與淺負 Gamma 規則使用
+# SPXU (標普 -3x) 與 PSQ (那指 -1x)／SH (標普 -1x)。
 INDEX_INVERSE_MAP: dict[str, str] = {
     "QQQ": "SQQQ",  # ProShares UltraPro Short QQQ (-3x)
-    "SPY": "SH",  # ProShares Short S&P500 (-1x)
+    "SPY": "SH",  # ProShares Short S&P500 (-1x)；深層破位兩級避險另可使用 SPXU (-3x)
     "IWM": "SRTY",  # ProShares UltraPro Short Russell2000 (-3x)
     "DIA": "SDOW",  # ProShares UltraPro Short Dow30 (-3x)
 }
@@ -201,6 +203,15 @@ SECTOR_INVERSE_MAP: dict[str, str] = {
     "XLF": "FAZ",  # Direxion 每日3倍反向金融 ETF (-3x)
     "XLE": "ERY",  # Direxion 每日2倍反向能源 ETF (-2x)
 }
+
+# --- 純空頭／反向 ETF 曝險上限（regime_hedge_sizing.py / short_entry_sizing.py 共用）---
+# 寬基／一般純空頭與反向 ETF (SQQQ / SPXU) 上限 40% NAV（對齊 -120% 淨 Delta 紅線），
+# 其餘至少 60% 資金泊入 BOXX 零耗損現金等價物；淺負 Gamma 區僅可用 -1x PSQ / SH。
+_PURE_SHORT_MAX_INVERSE_CAP_PCT: float = 40.0
+_BOXX_RESERVE_FLOOR_PCT: float = 60.0
+# 半導體純空頭／反向 ETF (SOXS) 單腿上限壓低至 25%–30% NAV，防範費半隔夜跳空軋空。
+_SOXS_MIN_INVERSE_CAP_PCT: float = 25.0
+_SOXS_MAX_INVERSE_CAP_PCT: float = 30.0
 
 # --- 微觀結構出場決策矩陣 (anti_washout.py 決策矩陣) 具名常數 ---
 # 取代舊版 Euphoria 90/10 二分獲利了結與 1.5x ATR Track 1 停損，Scenario 3

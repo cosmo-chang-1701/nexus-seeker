@@ -216,7 +216,12 @@ class _ShortEntryMixin:
                 )
                 continue
             sizing = compute_short_entry_sizing(
-                levels, capital, risk_limit, vix_spot, rsi_15m
+                levels,
+                capital,
+                risk_limit,
+                vix_spot,
+                rsi_15m,
+                symbol=candidate.symbol,
             )
             if sizing.share_qty < 1:
                 logger.info(

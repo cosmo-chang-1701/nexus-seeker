@@ -2429,9 +2429,9 @@ def test_build_radar_scan_embed_all_enhanced_fields() -> None:
     assert "51% (-0.29%)" in desc
     assert "62% (-3.06%)" in desc
 
-    # 5. SQZ 動能向量驗證 (NVDA 觸發上方 227.5 硬封頂降級為 ⚪，CRWV 維持 🟢)
+    # 5. MTF共振與 SQZ 動能向量驗證 (NVDA 觸發上方 227.5 硬封頂降級為 ⚪，CRWV 維持 🟢)
     assert "+12.7" in desc
-    assert "🟢+19.6" in desc
+    assert "⚪⚪🟢⚪ +19.6" in desc
     assert "偵測到上方 $227.50 存在實質硬封頂" in desc
 
     # 6. IV 策略驗證

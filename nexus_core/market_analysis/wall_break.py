@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Mapping, Optional, Sequence
 
+from market_analysis.sentiment.skew_taxonomy import is_long_gamma_sqz_callwall_exempt
+
 Direction = Literal["BREAKOUT", "BREAKDOWN"]
 TriggerKind = Literal["CLOSE_BEYOND", "WICK_REJECT"]
 GateStatus = Literal["PASS", "FAIL", "UNKNOWN"]
@@ -57,6 +59,10 @@ class OptionsSnapshot:
     skew_percentile: Optional[float]
     skew_is_fallback: bool
     uoa: Sequence[Mapping[str, Any]]
+    net_gex: Optional[float] = None
+    sqz_momentum: Optional[float] = None
+    call_wall: Optional[float] = None
+    previous_call_wall: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -380,6 +386,18 @@ def _gate_skew(t: WallBreakTrigger, opt: OptionsSnapshot) -> GateResult:
     bull = pct <= SKEW_BULLISH_MAX_PCT
     bear = pct > SKEW_BEARISH_MIN_PCT
     if t.direction == "BREAKOUT":
+        if bear and is_long_gamma_sqz_callwall_exempt(
+            opt.net_gex,
+            opt.sqz_momentum,
+            opt.call_wall,
+            opt.previous_call_wall,
+        ):
+            return GateResult(
+                "skew",
+                "偏斜百分位",
+                "UNKNOWN",
+                f"{detail}（LONG_GAMMA＋SQZ 擴張＋CallWall 上移，豁免高 Skew 否決）",
+            )
         v: Optional[bool] = True if bull else (False if bear else None)
     else:
         v = True if bear else (False if bull else None)
