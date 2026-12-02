@@ -120,11 +120,6 @@ async def run_fomc_escape_window_analysis(
 
     from database.cache import FEDWATCH_PROB_MAX_AGE_HOURS
 
-    if prob is not None:
-        prob_pct_str = f"{prob * 100:.1f}%"
-    else:
-        prob_pct_str = "資料過期" if prob_stale else "暫無數據"
-
     # 2. 載入使用者設定（僅用於決定逃頂指引是否提示口數推播；同步 SQLite 讀取移出 event loop）
     from database.user_settings import get_full_user_context
 
@@ -363,15 +358,26 @@ async def run_fomc_escape_window_analysis(
     else:
         tactical_directive = "⚪ 資料不足，無法判定逃頂分級。"
 
-    gamma_label = (
-        "未知（不計分）"
-        if is_negative_gamma is None
-        else ("負 Gamma 踩踏" if is_negative_gamma else "未達踩踏條件")
-    )
+    if top_escape_tier_code == "UNKNOWN":
+        risk_implication = "部分關鍵因子缺失或過期，風險閘門採保守未知判定，建議補齊數據前避免激進加碼。"
+    elif top_escape_tier_code in ("ELEVATED", "CRITICAL"):
+        risk_implication = (
+            "多項避險壓力共振，上檔追價風險升高，宜以保護性部位控管下檔尾端風險。"
+        )
+    elif top_escape_tier_code == "WATCH":
+        risk_implication = (
+            "局部風險訊號亮燈，暫維持核心曝險並密切追蹤後續因子是否擴散。"
+        )
+    elif direction == "收縮":
+        risk_implication = "總經流動性偏緊，資金容錯率下降，應嚴守停損與部位上限。"
+    elif direction == "寬鬆":
+        risk_implication = "流動性環境支撐風險偏好，可依既有策略節奏順勢運作。"
+    else:
+        risk_implication = "多空因子大致抵銷，宜維持標準風控紀律並靜待方向突破。"
+
     reason = (
-        f"流動性狀態：{direction}（收縮 {tightening_score} 項／寬鬆 {easing_score} 項；{status_desc}）。"
-        f"FedWatch 鷹派傾向分數 {prob_pct_str}，大盤 Gamma：{gamma_label}。"
-        f"逃頂評分：{top_escape_tier_title}（綜合 {top_escape_score} 分）。"
+        f"流動性平衡：收縮 {tightening_score} 項／寬鬆 {easing_score} 項（{status_desc}）。"
+        f"{risk_implication}"
     )
 
     from cogs.embed_builder import create_fomc_escape_window_embed

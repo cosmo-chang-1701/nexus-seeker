@@ -157,7 +157,7 @@ async def test_factor4_normal_regime_is_not_called_positive_gamma() -> None:
     assert "正 Gamma" not in row
     assert (
         "正 Gamma"
-        not in _fields(embed)["🎯 宏觀逃頂綜合評分 (Top-Escape Composite Score)"]
+        not in _fields(embed)["🛡️ 宏觀逃頂綜合評分 (Top-Escape Composite Score)"]
     )
 
 
