@@ -4,7 +4,6 @@
 `uvicorn local_api:app` 皆繼續運作）。路由依領域拆分為子模組：
 
 - `auth`            ：X-Edge-Token 共享金鑰驗證（app 層 dependency，涵蓋所有路由）
-- `reddit`         ：Reddit RSS 抓取（版塊清單 / 個股關鍵字搜尋）
 - `macro`           ：總經 GEX/流動性/FedWatch Playwright 抓取、個股 GEX 端點
                        （`async_playwright`、`scrape_symbol_gex_core` 皆於本模組
                        頂層 import，需要攔截 Playwright 的測試應
@@ -28,7 +27,7 @@ from fastapi import Depends, FastAPI
 
 import scheduler
 
-from . import auth, cache_and_sync, fundamental, macro, macro_calendar, reddit
+from . import auth, cache_and_sync, fundamental, macro, macro_calendar
 from .json_safe import NaNSafeJSONResponse
 
 # Suppress BS4 XML warning for SEC filings
@@ -57,7 +56,6 @@ app = FastAPI(
 )
 auth.register_auth_handlers(app)
 
-app.include_router(reddit.router)
 app.include_router(macro.router)
 app.include_router(macro_calendar.router)
 app.include_router(fundamental.router)
@@ -71,15 +69,6 @@ except ImportError as e:
     logger.warning(f"Failed to import yf_api: {e}")
 
 # 重新匯出既有呼叫端/測試直接引用的名稱，維持 `local_api.<name>` 存取面不變。
-from .reddit import (  # noqa: F401,E402
-    _fetch_reddit_rss,
-    _reddit_cache,
-    _REDDIT_CACHE_TTL,
-    _reset_reddit_state,
-    REDDIT_USER_AGENT,
-    scrape_reddit,
-    scrape_reddit_feed,
-)
 from .macro import (  # noqa: F401,E402
     async_playwright,
     scrape_core_macro_metrics,
