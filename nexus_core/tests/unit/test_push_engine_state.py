@@ -48,12 +48,21 @@ _TABLES = (
     "push_engine_dry_run_log",
 )
 
+_CLEAN_STATEMENTS = (
+    "DELETE FROM push_engine_daily_state",
+    "DELETE FROM push_engine_positions",
+    "DELETE FROM push_engine_cc_flags",
+    "DELETE FROM push_engine_cooldown",
+    "DELETE FROM push_engine_scheduled_actions",
+    "DELETE FROM push_engine_dry_run_log",
+)
+
 
 @pytest.fixture(autouse=True)
 def clean_tables(db_conn: Any) -> Any:
     cursor = db_conn.cursor()
-    for table in _TABLES:
-        cursor.execute(f"DELETE FROM {table}")
+    for statement in _CLEAN_STATEMENTS:
+        cursor.execute(statement)
     db_conn.commit()
     yield
 
