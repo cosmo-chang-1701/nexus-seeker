@@ -1,5 +1,11 @@
 import math
-from typing import Any
+from typing import Any, Mapping, Optional
+
+from market_analysis.sentiment.skew_taxonomy import (
+    PRIORITY_TRACKING_BADGE,
+    is_long_gamma_sqz_callwall_exempt,
+    priority_tracking_rank,
+)
 
 
 def _clean_float(val: Any, default: float = 0.0) -> float:
@@ -10,6 +16,16 @@ def _clean_float(val: Any, default: float = 0.0) -> float:
         return res if math.isfinite(res) else default
     except (TypeError, ValueError):
         return default
+
+
+def _clean_opt_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        res = float(val)
+        return res if math.isfinite(res) else None
+    except (TypeError, ValueError):
+        return None
 
 
 def compute_realtime_insights(data: dict[str, Any]) -> str:
@@ -74,10 +90,75 @@ def compute_realtime_insights(data: dict[str, Any]) -> str:
         dev_fact = f"，股價距離 Max Pain 有 {dist_pct:.1f}% 的偏差，面臨向上動能衰退與拉回修正壓力"
 
     # 3. 實盤防禦指引
+    raw_gex = data.get("gex_profile_data")
+    if not isinstance(raw_gex, Mapping):
+        raw_gex = data.get("gex_metrics")
+    gex_dict: Mapping[str, Any] = raw_gex if isinstance(raw_gex, Mapping) else {}
+    psq_raw = data.get("psq_result")
+    psq_mom: Optional[float] = None
+    if isinstance(psq_raw, Mapping):
+        psq_mom = _clean_opt_float(
+            psq_raw.get("momentum", psq_raw.get("momentum_value"))
+        )
+    elif psq_raw is not None:
+        psq_mom = _clean_opt_float(getattr(psq_raw, "momentum_value", None))
+
+    net_gex_val = _clean_opt_float(
+        data.get("net_gex")
+        if data.get("net_gex") is not None
+        else gex_dict.get("net_gex")
+    )
+    sqz_mom_val = _clean_opt_float(
+        data.get("sqz_momentum")
+        if data.get("sqz_momentum") is not None
+        else (
+            data.get("squeeze_momentum")
+            if data.get("squeeze_momentum") is not None
+            else psq_mom
+        )
+    )
+    call_wall_val = _clean_opt_float(
+        data.get("call_wall")
+        if data.get("call_wall") is not None
+        else gex_dict.get("call_wall")
+    )
+    top_prev_cw = _clean_opt_float(data.get("previous_call_wall"))
+    prev_cw_val = (
+        top_prev_cw
+        if top_prev_cw is not None and top_prev_cw > 0.0
+        else _clean_opt_float(gex_dict.get("previous_call_wall"))
+    )
+    reanchored_up = bool(
+        data.get("call_wall_reanchored_up") or gex_dict.get("call_wall_reanchored_up")
+    )
+    is_sqz_exp_raw = data.get("is_sqz_expanding")
+    is_sqz_exp = is_sqz_exp_raw if isinstance(is_sqz_exp_raw, bool) else None
+    is_skew_exempt = is_long_gamma_sqz_callwall_exempt(
+        net_gex_val,
+        sqz_mom_val,
+        call_wall=call_wall_val,
+        previous_call_wall=prev_cw_val,
+        call_wall_reanchored_up=reanchored_up,
+        is_sqz_expanding=is_sqz_exp,
+    )
+    market_regime_val = (
+        str(data.get("market_regime"))
+        if data.get("market_regime") is not None
+        else None
+    )
+
     ivr_raw = data.get("iv_rank")
     iv_rank = _clean_float(ivr_raw, math.nan) if ivr_raw is not None else math.nan
 
-    if math.isfinite(iv_rank) and iv_rank < 15.0:
+    if is_skew_exempt and not neg and sp_hi:
+        chip_status = "🟢 正 Gamma 動能擴張且 CallWall 上移（高 Skew 豁免）"
+        guidance = (
+            "；處於 LONG_GAMMA 且日線 SQZ 擴張、CallWall 動態上移，"
+            "豁免高 Skew 避險防禦，建議現貨續抱追蹤。"
+        )
+        if priority_tracking_rank(is_skew_exempt, market_regime_val) == 1:
+            guidance += f"（大盤轉正，列為 {PRIORITY_TRACKING_BADGE}）"
+    elif math.isfinite(iv_rank) and iv_rank < 15.0:
         if dist_pct < 0:
             guidance = "；IVR 處於絕對低位，具備高盈虧比的買方建倉條件。建議透過買入看漲期權 (Long Call) 或構建借方價差 (Debit Spread) 捕捉磁吸效應，避免 Vega 擴張風險。"
         else:

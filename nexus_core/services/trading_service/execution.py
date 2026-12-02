@@ -1,5 +1,6 @@
 """執行決策、DDP/IV 掃描、交易驗證管線 Mixin。"""
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -64,6 +65,78 @@ class ExecutionMixin:
             clean_rsi = float(rsi)
 
         return clean_ma20, clean_atr, clean_rsi
+
+    async def _build_market_condition_skew_context(
+        self,
+        symbol: str,
+        df_hist_1d: Any,
+        vix_spot: float,
+        skew_res: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """收集 ExecutionRouter 高 Skew 豁免判讀所需的 GEX／SQZ／CallWall 上下文。"""
+        ctx: Dict[str, Any] = {
+            "skew_percentile": (
+                skew_res.get("skew_percentile") if isinstance(skew_res, dict) else None
+            ),
+            "sqz_mom": 0.0,
+            "net_gex": None,
+            "call_wall": None,
+            "previous_call_wall": None,
+            "call_wall_reanchored_up": False,
+        }
+        try:
+            if df_hist_1d is not None and not getattr(df_hist_1d, "empty", True):
+                from market_analysis.psq_engine import analyze_psq
+
+                psq_obj = analyze_psq(df_hist_1d, vix_spot=vix_spot)
+                if psq_obj is not None and psq_obj.momentum_value is not None:
+                    ctx["sqz_mom"] = float(psq_obj.momentum_value)
+        except Exception as e:
+            logger.debug(f"[{symbol}] PSQ 動能估算失敗（略過）: {e}")
+
+        try:
+            from market_analysis.index_microstructure import fetch_symbol_gex_metrics
+
+            gex_data = await fetch_symbol_gex_metrics(symbol)
+            if isinstance(gex_data, dict) and gex_data:
+                if gex_data.get("net_gex") is not None:
+                    ctx["net_gex"] = float(gex_data["net_gex"])
+                if (
+                    gex_data.get("call_wall") is not None
+                    and float(gex_data["call_wall"]) > 0
+                ):
+                    ctx["call_wall"] = float(gex_data["call_wall"])
+                if (
+                    gex_data.get("previous_call_wall") is not None
+                    and float(gex_data["previous_call_wall"]) > 0
+                ):
+                    ctx["previous_call_wall"] = float(gex_data["previous_call_wall"])
+                ctx["call_wall_reanchored_up"] = bool(
+                    gex_data.get("call_wall_reanchored_up", False)
+                )
+        except Exception as e:
+            logger.debug(f"[{symbol}] GEX 上下文讀取失敗（略過）: {e}")
+
+        if ctx["previous_call_wall"] is None and ctx["call_wall"] is not None:
+            try:
+                from database.market_cache import (
+                    WALL_TRACKING_EXPIRY,
+                    get_market_cache,
+                )
+
+                mc = await asyncio.to_thread(
+                    get_market_cache, symbol, WALL_TRACKING_EXPIRY
+                )
+                if (
+                    isinstance(mc, dict)
+                    and mc.get("previous_call_wall") is not None
+                    and float(mc["previous_call_wall"]) > 0
+                ):
+                    ctx["previous_call_wall"] = float(mc["previous_call_wall"])
+            except Exception as e:
+                logger.debug(f"[{symbol}] previous_call_wall 快取讀取失敗（略過）: {e}")
+
+        return ctx
 
     async def run_ddp_scan(self, symbols: List[str]) -> List[Dict[str, Any]]:
         """執行 Davis Double Play (DDP) 掃描"""
@@ -143,6 +216,9 @@ class ExecutionMixin:
                 logger.warning(f"[{symbol}] VIX 未知，執行決策回傳 SKIP")
                 return Signal.SKIP
             try:
+                skew_ctx = await self._build_market_condition_skew_context(
+                    symbol, df_hist_1d, float(vix_now), skew_res
+                )
                 condition = MarketCondition(
                     vix=float(vix_now),
                     skew_percent=skew_val,
@@ -152,6 +228,7 @@ class ExecutionMixin:
                     rsi_14=clean_rsi,
                     uoa_detected=uoa_detected,
                     relative_strength=relative_strength,
+                    **skew_ctx,
                 )
                 return self.execution_router.evaluate_market(condition)
             except Exception as e:

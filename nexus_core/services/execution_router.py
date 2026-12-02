@@ -17,6 +17,7 @@ from market_analysis.kelly_priors import (
 from market_analysis.risk_engine import kelly_position_fraction
 from market_analysis.sentiment.skew_taxonomy import (
     SKEW_DIVERGENCE_HIGH_PERCENTILE,
+    is_long_gamma_sqz_callwall_exempt,
 )
 
 
@@ -73,10 +74,20 @@ class ExecutionRouter:
             sqz_mom = getattr(condition, "sqz_mom", 0.0) or 0.0
             # 分位未知 (None) 時跳過此閘門，不補 50 冒充中性。
             skew_percentile = getattr(condition, "skew_percentile", None)
+            is_skew_exempt = is_long_gamma_sqz_callwall_exempt(
+                getattr(condition, "net_gex", None),
+                sqz_mom,
+                call_wall=getattr(condition, "call_wall", None),
+                previous_call_wall=getattr(condition, "previous_call_wall", None),
+                call_wall_reanchored_up=bool(
+                    getattr(condition, "call_wall_reanchored_up", False)
+                ),
+            )
             if (
                 sqz_mom > 0
                 and skew_percentile is not None
                 and skew_percentile >= SKEW_DIVERGENCE_HIGH_PERCENTILE
+                and not is_skew_exempt
             ):
                 logger.warning(
                     f"Micro-Divergence Gate 觸發 (SQZ={sqz_mom:.2f}, Skew_Pct={skew_percentile:.1f}%): "
@@ -121,7 +132,9 @@ class ExecutionRouter:
                     exit_strategy=self._define_trailing_stop(condition, "SHIELD"),
                 )
 
-            if abs(condition.skew_percent) > 0.05:
+            if abs(condition.skew_percent) > 0.05 and not (
+                is_skew_exempt and condition.skew_percent > 0
+            ):
                 return ExecutionDecision(
                     decision_type="SHIELD",
                     trigger_reason=f"市場偏度異常 (Skew: {condition.skew_percent * 100:.2f}%)，防範潛在黑天鵝事件。",

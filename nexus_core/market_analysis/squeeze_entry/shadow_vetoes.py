@@ -14,6 +14,8 @@ import math
 from datetime import date, datetime, timezone
 from typing import Any, Mapping, Optional
 
+from market_analysis.sentiment.skew_taxonomy import is_long_gamma_sqz_callwall_exempt
+
 logger = logging.getLogger(__name__)
 
 # 以下門檻皆為 PRE_CALIBRATION／僅紀錄，不參與判定。
@@ -199,6 +201,11 @@ def compute_shadow_vetoes(
     today: date,
     *,
     credit_spreads: Optional[Mapping[str, Any]] = None,
+    net_gex: Optional[float] = None,
+    sqz_momentum: Optional[float] = None,
+    call_wall: Optional[float] = None,
+    previous_call_wall: Optional[float] = None,
+    call_wall_reanchored_up: bool = False,
 ) -> dict[str, Any]:
     """純函式：回傳全部 `sv_*` 鍵；缺輸入為 None。僅供紀錄，不得用於判定。"""
     r: Mapping[str, Any] = radar if isinstance(radar, Mapping) else {}
@@ -326,8 +333,51 @@ def compute_shadow_vetoes(
     else:
         f_mev = -SHADOW_MACRO_POST_HOURS <= out["sv_mev_h"] <= SHADOW_MACRO_EVENT_HOURS
 
+    psq_raw = r.get("psq_result")
+    psq_mom: Optional[float] = None
+    if isinstance(psq_raw, Mapping):
+        psq_mom = _fnum(psq_raw.get("momentum", psq_raw.get("momentum_value")))
+    elif psq_raw is not None:
+        psq_mom = _fnum(getattr(psq_raw, "momentum_value", None))
+
+    eff_net_gex = (
+        _fnum(net_gex)
+        if net_gex is not None
+        else (_fnum(gex.get("net_gex")) if gex is not None else None)
+    )
+    eff_sqz_mom = _fnum(sqz_momentum) if sqz_momentum is not None else psq_mom
+    eff_cw = (
+        _fnum(call_wall)
+        if call_wall is not None
+        else (_fnum(gex.get("call_wall")) if gex is not None else cw)
+    )
+    eff_prev_cw = (
+        _fnum(previous_call_wall)
+        if previous_call_wall is not None
+        else (
+            _fnum(r.get("previous_call_wall"))
+            or (_fnum(gex.get("previous_call_wall")) if gex is not None else None)
+        )
+    )
+    eff_reanchored_up = bool(
+        call_wall_reanchored_up
+        or r.get("call_wall_reanchored_up")
+        or (gex.get("call_wall_reanchored_up") if gex is not None else False)
+    )
+    is_skew_exempt = is_long_gamma_sqz_callwall_exempt(
+        eff_net_gex,
+        eff_sqz_mom,
+        call_wall=eff_cw,
+        previous_call_wall=eff_prev_cw,
+        call_wall_reanchored_up=eff_reanchored_up,
+    )
+
     out["sv_f_ceil"] = _any_le(out["sv_cw_atr"], out["sv_sw_atr"], SHADOW_CEILING_ATR)
-    out["sv_f_skew"] = None if skew is None else skew >= SHADOW_SKEW_PCTL
+    out["sv_f_skew"] = (
+        None
+        if skew is None
+        else (False if is_skew_exempt else skew >= SHADOW_SKEW_PCTL)
+    )
     out["sv_f_mp"] = f_mp
     out["sv_f_rr"] = None if out["sv_rr"] is None else out["sv_rr"] < SHADOW_MIN_RR
     out["sv_f_wide"] = _any_gt(

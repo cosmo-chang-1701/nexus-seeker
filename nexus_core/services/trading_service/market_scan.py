@@ -131,6 +131,14 @@ class MarketScanMixin:
             self, price: float, ma20: Any, atr: Any, rsi: Any
         ) -> Tuple[float, float, float]: ...
 
+        async def _build_market_condition_skew_context(
+            self,
+            symbol: str,
+            df_hist_1d: Any,
+            vix_spot: float,
+            skew_res: Optional[Dict[str, Any]],
+        ) -> Dict[str, Any]: ...
+
         def _validate_trade_pipeline(
             self, user_context: Any, data: Dict[str, Any]
         ) -> Tuple[bool, str]: ...
@@ -716,6 +724,9 @@ class MarketScanMixin:
                     )
 
                     try:
+                        skew_ctx = await self._build_market_condition_skew_context(
+                            sym, df_hist_1d, float(vix_spot), skew_res
+                        )
                         condition = MarketCondition(
                             vix=vix_spot,
                             skew_percent=skew_val,
@@ -725,6 +736,7 @@ class MarketScanMixin:
                             rsi_14=clean_rsi,
                             uoa_detected=uoa_detected,
                             relative_strength=relative_strength,
+                            **skew_ctx,
                         )
                         res["execution_decision"] = (
                             self.execution_router.evaluate_market(condition)
