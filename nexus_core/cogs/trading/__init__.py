@@ -28,6 +28,9 @@ async def setup(bot):  # type: ignore
     from cogs.trading.price_volume_alert_monitor import (
         setup as setup_price_volume_alert_monitor,
     )
+    from cogs.trading.push_engine_dry_run import (
+        setup_push_engine_dry_run,
+    )
 
     # MarketScanCog must be added before SchedulerCog so get_cog("MarketScanCog") works
     await setup_scan(bot)
@@ -42,3 +45,4 @@ async def setup(bot):  # type: ignore
     await setup_fundamental_filing_monitor(bot)
     await setup_fundamental_pipeline_monitor(bot)
     await setup_price_volume_alert_monitor(bot)
+    await setup_push_engine_dry_run(bot)
