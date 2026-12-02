@@ -1,0 +1,264 @@
+"""推播引擎通道 2：全自選池第 0 段受控左側超跌脈衝試單（僅體制 B、15:20–15:40 ET）。
+
+純函式模組：不做 I/O、不讀資料庫、不呼叫 `now()`，時間由呼叫端傳入。
+與 `dynamic_rollover/left_side_entry.py` 的左側閘門為不同規則集，互不影響。
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from datetime import date, datetime
+from typing import Optional
+
+from market_analysis.push_engine.clock import TAIL_WINDOW_ET, is_within, to_et
+from market_analysis.push_engine.common import (
+    DataQuality,
+    EntryEvaluation,
+    EntryStatus,
+    MomentumSnapshot,
+    evaluate_common_vetoes,
+    max_loss_pct_of_nav,
+    risk_reward_ratio,
+)
+from market_analysis.push_engine.router import RegimeDecision
+from market_analysis.rsi_reentry import WEEKLY_RSI_OVERSOLD
+
+STAGE0_MAX_TICKERS: int = 2
+STAGE0_MAX_TOTAL_PCT: float = 12.0
+STAGE0_MAX_SINGLE_PCT: float = 6.0
+STAGE0_TARGET_SHARES_MIN: int = 10
+STAGE0_TARGET_SHARES_MAX: int = 15
+STAGE0_PIN_ATR1D_MULT: float = 1.5
+STAGE0_STOP_BUFFER_PCT: float = 2.0
+STAGE0_STOP_BUFFER_MIN_PCT: float = 1.5  # 僅記錄規格範圍下界，計算不使用
+STAGE0_MAX_LOSS_PCT_NAV: float = 0.2
+STAGE0_MIN_REBOUND_RR: float = 1.5
+
+_PRIORITY: str = "P1"
+_STAGE: int = 0
+_LOSS_EPS: float = 1e-9
+# 門檻比較容差：避免恰好在門檻的值被浮點誤差擋下
+_CMP_EPS: float = 1e-9
+
+
+@dataclass(frozen=True)
+class Ch2Inputs:
+    """通道 2 評估輸入。active_stage0 為 (代號, 資金佔 NAV %) 的現有第 0 段持倉。"""
+
+    symbol: str
+    spot: float
+    nav: float
+    prev_close: float
+    today_open: float
+    intraday_low: float
+    atr_1d: float
+    touched_support: bool
+    support_label: Optional[str]
+    upper_target: Optional[float]
+    lvn_lower_edge: Optional[float]
+    session_vwap: Optional[float]
+    tail_reversal_candle: bool
+    momentum: MomentumSnapshot
+    weekly_rsi: Optional[float]
+    is_fundamental_blowup: bool
+    max_pain: Optional[float]
+    earnings_date: Optional[date]
+    quality: DataQuality
+    active_stage0: tuple[tuple[str, float], ...] = ()
+
+
+def _result(
+    inputs: Ch2Inputs,
+    status: EntryStatus,
+    reasons: list[str],
+    notes: list[str],
+    *,
+    premium: Optional[float] = None,
+    shares: int = 0,
+    capital_pct: Optional[float] = None,
+    stop: Optional[float] = None,
+    risk: Optional[float] = None,
+    reward: Optional[float] = None,
+    rr: Optional[float] = None,
+    max_loss: Optional[float] = None,
+) -> EntryEvaluation:
+    entry = status == "ENTRY"
+    return EntryEvaluation(
+        channel="STAGE0",
+        symbol=inputs.symbol,
+        status=status,
+        priority=_PRIORITY if entry else None,
+        stage=_STAGE if entry else None,
+        target_shares=shares if entry else 0,
+        target_capital_pct=capital_pct if entry else None,
+        entry_price=inputs.spot if entry else None,
+        stop_price=stop if entry else None,
+        risk_per_share=risk,
+        reward_per_share=reward,
+        rr=rr,
+        max_loss_pct_nav=max_loss if entry else None,
+        max_pain_premium_pct=premium,
+        breakout_wall=None,
+        new_call_wall=None,
+        reasons=tuple(reasons),
+        notes=tuple(notes),
+    )
+
+
+def _finite(*values: Optional[float]) -> bool:
+    return all(v is not None and math.isfinite(v) for v in values)
+
+
+def evaluate_channel2(
+    inputs: Ch2Inputs, regime: RegimeDecision, now: datetime
+) -> EntryEvaluation:
+    """評估通道 2 第 0 段試單：先擋（BLOCKED），再否決（VETOED），最後算股數與停損。"""
+    blocked: list[str] = []
+    if not is_within(now, TAIL_WINDOW_ET):
+        blocked.append("非通道 2 進場時窗（15:20–15:40 ET）")
+    if not regime.allow_channel2:
+        blocked.append(f"體制 {regime.regime} 不開放通道 2（僅體制 B）")
+    held = {sym for sym, _ in inputs.active_stage0}
+    if inputs.symbol in held:
+        blocked.append("已持有第 0 段部位，禁止攤平")
+    elif len(held) >= STAGE0_MAX_TICKERS:
+        blocked.append(f"第 0 段持有標的已達 {STAGE0_MAX_TICKERS} 檔，自動靜音")
+    if blocked:
+        return _result(inputs, "BLOCKED", blocked, [])
+
+    today_et = to_et(now).date()
+    veto = evaluate_common_vetoes(
+        "STAGE0",
+        spot=inputs.spot,
+        max_pain=inputs.max_pain,
+        earnings_date=inputs.earnings_date,
+        today_et=today_et,
+        quality=inputs.quality,
+    )
+    reasons: list[str] = list(veto.reasons)
+    notes: list[str] = list(veto.notes)
+
+    if not _finite(
+        inputs.spot, inputs.nav, inputs.prev_close, inputs.today_open
+    ) or not (_finite(inputs.intraday_low, inputs.atr_1d)):
+        reasons.append("資料否決：價格、NAV 或 ATR 無效")
+        return _result(
+            inputs, "VETOED", reasons, notes, premium=veto.max_pain_premium_pct
+        )
+    if any(not math.isfinite(p) or p < 0 for _, p in inputs.active_stage0):
+        reasons.append("資料否決：現有第 0 段持倉佔比無效（非有限值或為負）")
+        return _result(
+            inputs, "VETOED", reasons, notes, premium=veto.max_pain_premium_pct
+        )
+    if inputs.spot <= 0 or inputs.nav <= 0 or inputs.atr_1d <= 0:
+        reasons.append("資料否決：現價、NAV 或 ATR 非正")
+        return _result(
+            inputs, "VETOED", reasons, notes, premium=veto.max_pain_premium_pct
+        )
+
+    # 鎖 1：動能轉正或週線超賣，且非財報／基本面爆雷
+    w_ok = inputs.momentum.w is not None and inputs.momentum.w > 0
+    rsi_ok = inputs.weekly_rsi is not None and inputs.weekly_rsi <= WEEKLY_RSI_OVERSOLD
+    if not (w_ok or rsi_ok):
+        reasons.append(f"鎖 1：W 動能未轉正且週線 RSI 未 ≤ {WEEKLY_RSI_OVERSOLD:.0f}")
+    if inputs.is_fundamental_blowup:
+        reasons.append("鎖 1：財報／基本面爆雷，不接刀")
+
+    # 鎖 2：殺幅 ≥ 1.5×ATR、觸及支撐、反彈空間足夠
+    drop = max(inputs.prev_close, inputs.today_open) - inputs.intraday_low
+    need = STAGE0_PIN_ATR1D_MULT * inputs.atr_1d
+    if drop < need - _CMP_EPS:
+        reasons.append(
+            f"鎖 2：盤中殺幅 {drop:.2f} < {STAGE0_PIN_ATR1D_MULT}×ATR1D（{need:.2f}）"
+        )
+    if not inputs.touched_support:
+        reasons.append("鎖 2：未觸及支撐（20 日 LVN／季線／STO PUT 牆）")
+
+    # 鎖 3：尾盤反轉 K 且站上 VWAP
+    if not inputs.tail_reversal_candle:
+        reasons.append("鎖 3：尾盤無放量長下影或陽線反轉")
+    if not _finite(inputs.session_vwap) or inputs.spot < (inputs.session_vwap or 0.0):
+        reasons.append("鎖 3：現價未站上當日 VWAP")
+
+    # 停損與風險
+    base_low = inputs.intraday_low
+    if inputs.lvn_lower_edge is not None and math.isfinite(inputs.lvn_lower_edge):
+        base_low = min(base_low, inputs.lvn_lower_edge)
+    stop = base_low * (1.0 - STAGE0_STOP_BUFFER_PCT / 100.0)
+    risk = inputs.spot - stop
+    reward: Optional[float] = None
+    rr: Optional[float] = None
+    if inputs.upper_target is not None and math.isfinite(inputs.upper_target):
+        reward = inputs.upper_target - inputs.spot
+        rr = risk_reward_ratio(reward, risk)
+    if rr is None or rr < STAGE0_MIN_REBOUND_RR - _CMP_EPS:
+        rr_txt = "無法計算" if rr is None else f"{rr:.2f}"
+        reasons.append(
+            f"鎖 2：反彈空間不足，R/R {rr_txt} < {STAGE0_MIN_REBOUND_RR:.2f}"
+        )
+    if risk <= 0:
+        reasons.append("停損價不低於現價，無法計算風險")
+
+    # 部位大小
+    shares = 0
+    pct = 0.0
+    if risk > 0:
+        single_cap = math.floor(
+            inputs.nav * STAGE0_MAX_SINGLE_PCT / 100.0 / inputs.spot
+        )
+        total_used = sum(p for _, p in inputs.active_stage0)
+        total_cap = math.floor(
+            max(STAGE0_MAX_TOTAL_PCT - total_used, 0.0)
+            / 100.0
+            * inputs.nav
+            / inputs.spot
+            + _LOSS_EPS
+        )
+        loss_cap = math.floor(inputs.nav * STAGE0_MAX_LOSS_PCT_NAV / 100.0 / risk)
+        shares = min(STAGE0_TARGET_SHARES_MAX, single_cap, total_cap, loss_cap)
+        while shares > 0 and (
+            max_loss_pct_of_nav(shares, inputs.spot, stop, inputs.nav)
+            > STAGE0_MAX_LOSS_PCT_NAV + _LOSS_EPS
+        ):
+            shares -= 1
+        if shares < 1:
+            reasons.append(
+                "部位否決：受單筆 6%／總 12%／虧損 0.2% NAV 上限，可買股數 < 1"
+            )
+        else:
+            pct = shares * inputs.spot / inputs.nav * 100.0
+
+    if reasons or shares < 1:
+        return _result(
+            inputs,
+            "VETOED",
+            reasons,
+            notes,
+            premium=veto.max_pain_premium_pct,
+            risk=risk if risk > 0 else None,
+            reward=reward,
+            rr=rr,
+        )
+
+    assert rr is not None
+    if shares < STAGE0_TARGET_SHARES_MIN:
+        notes.append(
+            f"股數 {shares} 低於目標下限 {STAGE0_TARGET_SHARES_MIN}（受上限壓縮）"
+        )
+    notes.append("零股部位不得開 CC 或 −3x")
+    support = inputs.support_label or "支撐"
+    return _result(
+        inputs,
+        "ENTRY",
+        [f"第 0 段試單：觸及{support}，尾盤反轉且站上 VWAP，R/R {rr:.2f}"],
+        notes,
+        premium=veto.max_pain_premium_pct,
+        shares=shares,
+        capital_pct=pct,
+        stop=stop,
+        risk=risk,
+        reward=reward,
+        rr=rr,
+        max_loss=max_loss_pct_of_nav(shares, inputs.spot, stop, inputs.nav),
+    )
