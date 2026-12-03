@@ -6,7 +6,8 @@
 """
 
 import json
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, fields
 from datetime import datetime
 from typing import Any, Literal, Mapping, Optional, Sequence
 
@@ -26,8 +27,6 @@ DAY_VOLUME_SMA_MULT = 1.3
 SKEW_BULLISH_MAX_PCT = 50.0
 SKEW_BEARISH_MIN_PCT = 80.0
 GEX_HYSTERESIS_RATIO = 1.10
-RETEST_STOP_PCT_MIN = 0.006
-RETEST_STOP_PCT_MAX = 0.010
 
 
 @dataclass(frozen=True)
@@ -557,6 +556,82 @@ def evaluate_t1(event: T1EventInput, snapshot: T1Snapshot) -> T1Result:
             else ("FAKE" if ok_all is False else "UNDETERMINED")
         )
     return T1Result(tuple(checks), verdict, event.direction)
+
+
+# ---------------------------------------------------------------- T+1 結構數值
+
+_METRICS_SCHEMA = 1
+
+
+def _finite_or_none(value: Any) -> Optional[float]:
+    """非數值、布林與非有限值一律視為缺值。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) else None
+
+
+@dataclass(frozen=True)
+class T1StructureMetrics:
+    old_wall_oi_prev: Optional[float]
+    old_wall_oi_now: Optional[float]
+    new_call_wall: Optional[float]
+    new_wall_gex: Optional[float]
+    old_wall_gex: Optional[float]
+    gex_ratio: Optional[float]
+    spot: Optional[float]
+
+    def to_json(self) -> str:
+        payload: dict[str, Any] = {"schema": _METRICS_SCHEMA}
+        for f in fields(self):
+            payload[f.name] = _finite_or_none(getattr(self, f.name))
+        return json.dumps(payload, allow_nan=False)
+
+    @staticmethod
+    def from_json(raw: Any) -> Optional["T1StructureMetrics"]:
+        if raw is None:
+            return None
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(data, dict) or data.get("schema") != _METRICS_SCHEMA:
+            return None
+        return T1StructureMetrics(
+            old_wall_oi_prev=_finite_or_none(data.get("old_wall_oi_prev")),
+            old_wall_oi_now=_finite_or_none(data.get("old_wall_oi_now")),
+            new_call_wall=_finite_or_none(data.get("new_call_wall")),
+            new_wall_gex=_finite_or_none(data.get("new_wall_gex")),
+            old_wall_gex=_finite_or_none(data.get("old_wall_gex")),
+            gex_ratio=_finite_or_none(data.get("gex_ratio")),
+            spot=_finite_or_none(data.get("spot")),
+        )
+
+
+def t1_structure_metrics(
+    event: T1EventInput, snapshot: T1Snapshot
+) -> T1StructureMetrics:
+    new_wall = _finite_or_none(snapshot.call_wall)
+    new_gex = (
+        _finite_or_none(_profile_at(snapshot.gex_profile, new_wall))
+        if new_wall is not None
+        else None
+    )
+    old_gex = _finite_or_none(_profile_at(snapshot.gex_profile, event.old_wall))
+    ratio = (
+        _finite_or_none(new_gex / old_gex)
+        if new_gex is not None and old_gex is not None and old_gex > 0
+        else None
+    )
+    return T1StructureMetrics(
+        old_wall_oi_prev=_finite_or_none(event.old_wall_oi),
+        old_wall_oi_now=_finite_or_none(snapshot.old_wall_oi_now),
+        new_call_wall=new_wall,
+        new_wall_gex=new_gex,
+        old_wall_gex=old_gex,
+        gex_ratio=ratio,
+        spot=_finite_or_none(snapshot.spot),
+    )
 
 
 def gates_to_json(gates: Sequence[GateResult]) -> str:
