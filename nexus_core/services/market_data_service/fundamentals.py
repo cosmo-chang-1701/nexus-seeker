@@ -484,9 +484,13 @@ async def get_earnings_calendar(
         return []
 
 
-async def get_earnings_calendar_strict(symbol: str) -> List[Dict[str, Any]]:
-    """同 `get_earnings_calendar` 的預設日期窗與快取，但抓取失敗時拋出例外。"""
-    return await _load_earnings_calendar(symbol, None, None)
+async def get_earnings_calendar_strict(
+    symbol: str,
+    from_date: Optional[str] = None,
+    to_date: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """同 `get_earnings_calendar` 的日期窗與快取，但抓取失敗時拋出例外。"""
+    return await _load_earnings_calendar(symbol, from_date, to_date)
 
 
 # ---------------------------------------------------------------------------

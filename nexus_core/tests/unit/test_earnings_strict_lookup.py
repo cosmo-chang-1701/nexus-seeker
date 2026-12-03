@@ -76,3 +76,47 @@ async def test_lookup_next_earnings_date_strict_partial_bad_entry_raises() -> No
     with patch.object(f, "_execute_api_call", api):
         with pytest.raises(ValueError):
             await CalendarService().lookup_next_earnings_date_strict("NVDA")
+
+
+async def test_earnings_calendar_strict_forwards_date_range() -> None:
+    api = AsyncMock(return_value={"earningsCalendar": [{"date": "2026-05-20"}]})
+    with patch.object(f, "_execute_api_call", api):
+        rows = await get_earnings_calendar_strict(
+            "NVDA", from_date="2026-01-01", to_date="2026-06-30"
+        )
+    assert rows == [{"date": "2026-05-20"}]
+    assert api.await_args is not None
+    assert api.await_args.kwargs["_from"] == "2026-01-01"
+    assert api.await_args.kwargs["to"] == "2026-06-30"
+    assert api.await_args.kwargs["symbol"] == "NVDA"
+
+
+async def test_earnings_calendar_strict_with_date_range_raises_on_error() -> None:
+    api = AsyncMock(side_effect=RuntimeError("503"))
+    with patch.object(f, "_execute_api_call", api):
+        with pytest.raises(RuntimeError):
+            await get_earnings_calendar_strict(
+                "NVDA", from_date="2026-01-01", to_date="2026-06-30"
+            )
+    assert len(_earnings_calendar_cache) == 0
+
+
+async def test_get_next_earnings_date_logs_warning_on_strict_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    from market_analysis.data import get_next_earnings_date
+
+    mock_earn = AsyncMock(side_effect=RuntimeError("Finnhub 429"))
+    with (
+        patch(
+            "market_analysis.data.calendar_service.get_symbol_earnings",
+            mock_earn,
+        ),
+        caplog.at_level(logging.WARNING, logger="market_analysis.data"),
+    ):
+        result = await get_next_earnings_date("NVDA")
+
+    assert result is None
+    mock_earn.assert_awaited_once_with("NVDA", raise_on_error=True)
+    assert "取得財報日期失敗" in caplog.text

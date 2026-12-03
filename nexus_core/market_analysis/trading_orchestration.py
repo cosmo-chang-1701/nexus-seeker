@@ -412,13 +412,23 @@ async def filter_cc_recovery_targets(symbol: str) -> Optional[Dict[str, Any]]:
 
     from services.calendar_service import calendar_service
 
-    earnings_event = await calendar_service.get_symbol_earnings(symbol)
+    earnings_event = None
+    earnings_unknown = False
+    try:
+        earnings_event = await calendar_service.get_symbol_earnings(
+            symbol, raise_on_error=True
+        )
+    except Exception as e:
+        logger.warning(f"查詢 {symbol} 財報日失敗，保守標記財報風險 (fail-closed): {e}")
+        earnings_unknown = True
+
     earnings_date = None
     if earnings_event and hasattr(earnings_event, "date"):
         try:
             earnings_date = datetime.strptime(earnings_event.date, "%Y-%m-%d").date()
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"解析 {symbol} 財報日失敗 ({earnings_event.date!r}): {e}")
+            earnings_unknown = True
 
     recommendations = []
     today_dt = datetime.now()
@@ -473,8 +483,8 @@ async def filter_cc_recovery_targets(symbol: str) -> Optional[Dict[str, Any]]:
 
                     # Performance Hurdle: Annualized Yield >= 10.0%
                     if ann_yield >= 10.0:
-                        has_earnings_risk = False
-                        if earnings_date:
+                        has_earnings_risk = earnings_unknown
+                        if not has_earnings_risk and earnings_date:
                             exp_d = datetime.strptime(exp, "%Y-%m-%d").date()
                             if (
                                 exp_d >= earnings_date
@@ -744,12 +754,12 @@ def get_safety_payout_threshold() -> float:
         return SAFETY_PAYOUT_LIQUIDITY_STRESS
 
     try:
-        from database.calendar_cache import get_macro_events_between
+        from database.calendar_cache import read_macro_events_between
         from datetime import datetime, timedelta
 
         start_date = datetime.now().strftime("%Y-%m-%d")
         end_date = (datetime.now() + timedelta(days=4)).strftime("%Y-%m-%d")
-        events = get_macro_events_between(start_date, end_date)
+        events = read_macro_events_between(start_date, end_date)
         for ev in events:
             name = ev.get("event", "").upper()
             if "FOMC" in name or "CPI" in name or "PCE" in name:
@@ -757,6 +767,9 @@ def get_safety_payout_threshold() -> float:
     except Exception as e:
         import logging
 
-        logging.getLogger(__name__).warning(f"動態閾值查詢總經事件失敗: {e}")
+        logging.getLogger(__name__).warning(
+            f"動態閾值查詢總經事件失敗，保守套用事件週紅線 (fail-closed): {e}"
+        )
+        return SAFETY_PAYOUT_EVENT_WEEK
 
     return SAFETY_PAYOUT_BASE

@@ -715,25 +715,42 @@ def create_trades_embed(
         strike = t["strike"]
         exp = t["expiry"]
         qty = t["quantity"]
+        qty_valid = (
+            qty is not None
+            and not isinstance(qty, bool)
+            and isinstance(qty, (int, float))
+            and math.isfinite(qty)
+        )
         entry_p = t["entry_price"]
         curr_p = t.get("current_price", 0.0)
         unrealized_pnl = t["unrealized_pnl"]
         pnl_pct = t["pnl_pct"]
 
-        total_cost += abs(entry_p * qty * 100)
+        if qty_valid:
+            total_cost += abs(entry_p * qty * 100)
 
         id_fmt = f"{trade_id:02d}"
         sym_fmt = sym
         exp_fmt = exp
         st_type_fmt = f"{strike}{o_type[0].upper()}"
 
-        color_code = "\x1b[0;32m" if qty > 0 else "\x1b[0;31m"
-        qty_fmt = f"{color_code}{qty}\x1b[0m"
+        if qty_valid:
+            color_code = "\x1b[0;32m" if qty > 0 else "\x1b[0;31m"
+            qty_fmt = f"{color_code}{qty}\x1b[0m"
+        else:
+            qty_fmt = "\x1b[0;33m缺值\x1b[0m"
 
         cost_fmt = f"{entry_p:.2f}"
         # 報價缺失 (current_price None) 顯示 `--`，不再顯示 ±100% 損益；
-        # ask/2 估算值加註 `*`。
-        if curr_p is None or unrealized_pnl is None or pnl_pct is None:
+        # 數量缺失顯示「數量缺失」；ask/2 估算值加註 `*`。
+        if not qty_valid:
+            if curr_p is None:
+                curr_fmt = "--"
+            else:
+                est_mark = "*" if t.get("quote_source") == "ASK_HALF" else ""
+                curr_fmt = f"{curr_p:.2f}{est_mark}"
+            pnl_fmt = "\x1b[0;33m數量缺失\x1b[0m"
+        elif curr_p is None or unrealized_pnl is None or pnl_pct is None:
             curr_fmt = "--"
             pnl_fmt = "\x1b[0;33m報價缺失\x1b[0m"
         else:
@@ -766,9 +783,12 @@ def create_trades_embed(
 
     total_unrealized_pnl = pnl_data.get("total_unrealized_pnl", 0.0)
     missing_quotes = int(pnl_data.get("missing_quote_count", 0) or 0)
+    missing_quantities = int(pnl_data.get("missing_quantity_count", 0) or 0)
     has_estimate = any(t.get("quote_source") == "ASK_HALF" for t in trades)
     if missing_quotes > 0:
         embed.title = f"{embed.title} [部分報價缺失/降級模式]"
+    elif missing_quantities > 0:
+        embed.title = f"{embed.title} [部分資料缺失/降級模式]"
 
     _w, _z = _ANSI_W, _ANSI_0
     _pnl_c = "\u001b[1;32m" if total_unrealized_pnl >= 0 else "\u001b[1;31m"
@@ -781,6 +801,10 @@ def create_trades_embed(
     if missing_quotes:
         summary_rows.append(
             f"\u001b[1;33m⚠️ {missing_quotes} 筆部位報價缺失，未計入損益{_z}"
+        )
+    if missing_quantities:
+        summary_rows.append(
+            f"\u001b[1;33m⚠️ {missing_quantities} 筆部位數量缺失，未計入損益{_z}"
         )
     if has_estimate:
         summary_rows.append("* 零 bid，現價以 ask/2 估算")

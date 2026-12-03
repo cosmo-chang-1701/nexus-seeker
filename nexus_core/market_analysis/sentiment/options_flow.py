@@ -28,6 +28,7 @@ _SKEW_DELTA_MAX = 0.40
 # 0DTE 的偏斜值會混進同一條百分位序列。
 _SKEW_MIN_DTE = 7
 _SKEW_TARGET_DTE = 30
+_SKEW_IO_TIMEOUT_SECONDS: float = 20.0
 
 
 def _select_contract_near_target_delta(
@@ -113,10 +114,14 @@ async def calculate_skew(symbol: str, force_live: bool = False) -> Dict[str, Any
     而百分位排名正是拿同一標的的歷史值互比。
     """
 
-    def _get_skew_fallback(reason: str) -> Dict[str, Any]:
-        last_skew = get_last_stored_sentiment(symbol, SKEW_INDICATOR)
+    async def _get_skew_fallback(reason: str) -> Dict[str, Any]:
+        last_skew = await asyncio.to_thread(
+            get_last_stored_sentiment, symbol, SKEW_INDICATOR
+        )
         if last_skew is not None:
-            pct = get_indicator_percentile_detail(symbol, SKEW_INDICATOR, last_skew)
+            pct = await asyncio.to_thread(
+                get_indicator_percentile_detail, symbol, SKEW_INDICATOR, last_skew
+            )
             skew_percentile, sample_size = pct.percentile, pct.sample_size
             state = f"{classify_skew_state(last_skew, skew_percentile)} [歷史快取]"
             percentile_text = (
@@ -156,9 +161,12 @@ async def calculate_skew(symbol: str, force_live: bool = False) -> Dict[str, Any
         }
 
     try:
-        expiries = await market_data_service.get_all_option_expiries(symbol)
+        expiries = await asyncio.wait_for(
+            market_data_service.get_all_option_expiries(symbol),
+            timeout=_SKEW_IO_TIMEOUT_SECONDS,
+        )
         if not expiries:
-            return _get_skew_fallback("No option expiries returned")
+            return await _get_skew_fallback("No option expiries returned")
 
         # 在 DTE >= _SKEW_MIN_DTE 的到期日中，取 DTE 最接近 _SKEW_TARGET_DTE 的一檔。
         # 用 date 相減而非 naive datetime.now()，避免時分秒造成的 off-by-one。
@@ -180,22 +188,28 @@ async def calculate_skew(symbol: str, force_live: bool = False) -> Dict[str, Any
                 target_dte = dte
 
         if target_expiry is None:
-            return _get_skew_fallback(
+            return await _get_skew_fallback(
                 f"Insufficient DTE coverage (no expiry with DTE >= {_SKEW_MIN_DTE})"
             )
 
-        chain = await market_data_service.get_option_chain(
-            symbol, target_expiry, prune_pct=0.35, force_live=force_live
+        chain = await asyncio.wait_for(
+            market_data_service.get_option_chain(
+                symbol, target_expiry, prune_pct=0.35, force_live=force_live
+            ),
+            timeout=_SKEW_IO_TIMEOUT_SECONDS,
         )
         if not chain:
-            return _get_skew_fallback(
+            return await _get_skew_fallback(
                 f"No option chain returned for expiry {target_expiry}"
             )
 
-        quote = await market_data_service.get_quote(symbol)
+        quote = await asyncio.wait_for(
+            market_data_service.get_quote(symbol),
+            timeout=_SKEW_IO_TIMEOUT_SECONDS,
+        )
         spot_price = quote.get("c", 0) if quote else 0
         if spot_price == 0:
-            return _get_skew_fallback("Spot price is 0")
+            return await _get_skew_fallback("Spot price is 0")
 
         t_years = target_dte / 365.0
         otm_call, call_delta = _select_contract_near_target_delta(
@@ -206,7 +220,7 @@ async def calculate_skew(symbol: str, force_live: bool = False) -> Dict[str, Any
         )
 
         if otm_call is None or otm_put is None:
-            return _get_skew_fallback(
+            return await _get_skew_fallback(
                 "Insufficient OTM Call/Put options to compute Skew"
             )
 
@@ -219,7 +233,9 @@ async def calculate_skew(symbol: str, force_live: bool = False) -> Dict[str, Any
 
         # 儲存到資料庫以便後續計算百分位
         await save_sentiment_history(symbol, SKEW_INDICATOR, skew_val)
-        pct = get_indicator_percentile_detail(symbol, SKEW_INDICATOR, skew_val)
+        pct = await asyncio.to_thread(
+            get_indicator_percentile_detail, symbol, SKEW_INDICATOR, skew_val
+        )
         skew_percentile, sample_size = pct.percentile, pct.sample_size
 
         return {
@@ -242,8 +258,12 @@ async def calculate_skew(symbol: str, force_live: bool = False) -> Dict[str, Any
             "is_fallback": False,
         }
 
+    except (asyncio.TimeoutError, TimeoutError):
+        return await _get_skew_fallback(
+            f"Timeout after {_SKEW_IO_TIMEOUT_SECONDS:.0f}s during skew calculation"
+        )
     except Exception as e:
-        return _get_skew_fallback(f"Exception during skew calculation: {str(e)}")
+        return await _get_skew_fallback(f"Exception during skew calculation: {str(e)}")
 
 
 # OI PCR 快取上限 96 小時（對齊 GEX kv 快照的 96h 上限，涵蓋週末與連假）。
@@ -276,14 +296,17 @@ async def calculate_pcr(symbol: str, force_live: bool = False) -> Dict[str, Any]
     計算買賣權比率 (Put/Call Ratio)，拆分為成交量 (Volume) 與未平倉量 (Open Interest) 比率。
     """
 
-    def _attach_oi_cache(result: Dict[str, Any]) -> Dict[str, Any]:
+    async def _attach_oi_cache(result: Dict[str, Any]) -> Dict[str, Any]:
         """僅供呈現：即時 OI 缺失時附上近 96h 內的 OI PCR 快取。
 
         不動 oi_pcr / oi_pcr_state（它們餵給閘門），只新增 oi_pcr_cached* 鍵。
         """
         try:
-            cached, age = get_last_stored_sentiment_with_age(
-                symbol, "OI_PCR", max_age_seconds=_OI_PCR_CACHE_MAX_AGE_SECONDS
+            cached, age = await asyncio.to_thread(
+                get_last_stored_sentiment_with_age,
+                symbol,
+                "OI_PCR",
+                max_age_seconds=_OI_PCR_CACHE_MAX_AGE_SECONDS,
             )
         except Exception as cache_err:
             logger.warning(f"[{symbol}] 讀取 OI PCR 快取失敗: {cache_err}")
@@ -297,11 +320,11 @@ async def calculate_pcr(symbol: str, force_live: bool = False) -> Dict[str, Any]
         result["oi_pcr_cached_age_seconds"] = float(age)
         return result
 
-    def _get_pcr_fallback(reason: str) -> Dict[str, Any]:
-        return _attach_oi_cache(_build_pcr_fallback(reason))
+    async def _get_pcr_fallback(reason: str) -> Dict[str, Any]:
+        return await _attach_oi_cache(await _build_pcr_fallback(reason))
 
-    def _build_pcr_fallback(reason: str) -> Dict[str, Any]:
-        last_pcr = get_last_stored_sentiment(symbol, "PCR")
+    async def _build_pcr_fallback(reason: str) -> Dict[str, Any]:
+        last_pcr = await asyncio.to_thread(get_last_stored_sentiment, symbol, "PCR")
         if last_pcr is not None:
             volume_state = "平衡 [歷史快取]"
             if last_pcr < 0.90:
@@ -338,7 +361,7 @@ async def calculate_pcr(symbol: str, force_live: bool = False) -> Dict[str, Any]
     try:
         expiries = await market_data_service.get_all_option_expiries(symbol)
         if not expiries:
-            return _get_pcr_fallback("No option expiries returned")
+            return await _get_pcr_fallback("No option expiries returned")
 
         # 並行彙整前三個到期日的數據
         total_put_vol = 0.0
@@ -390,7 +413,7 @@ async def calculate_pcr(symbol: str, force_live: bool = False) -> Dict[str, Any]
             and total_put_oi == 0.0
             and total_call_oi == 0.0
         ):
-            return _get_pcr_fallback("No option chain data retrieved")
+            return await _get_pcr_fallback("No option chain data retrieved")
 
         # 分母為 0 時比率無定義：標為 None，不再以 1.0 (平衡) / 99.9 之類的
         # 哨兵值冒充，也不寫入 sentiment_history。Put 有量而 Call 為 0 時，狀態
@@ -409,7 +432,7 @@ async def calculate_pcr(symbol: str, force_live: bool = False) -> Dict[str, Any]
             and not volume_one_sided
             and not oi_one_sided
         ):
-            return _get_pcr_fallback("Put/Call denominators are zero")
+            return await _get_pcr_fallback("Put/Call denominators are zero")
 
         low_th, high_th = _pcr_thresholds(is_index_etf)
 
@@ -442,7 +465,7 @@ async def calculate_pcr(symbol: str, force_live: bool = False) -> Dict[str, Any]
                 **oi_fields,
             }
             return (
-                _attach_oi_cache(one_sided_result)
+                await _attach_oi_cache(one_sided_result)
                 if oi_pcr is None and not oi_one_sided
                 else one_sided_result
             )
@@ -450,7 +473,7 @@ async def calculate_pcr(symbol: str, force_live: bool = False) -> Dict[str, Any]
             # 兩邊成交量皆為 0：成交量部分沿用降級路徑 (歷史快取或 None)，
             # 未平倉量比率照常回報。此分支必有即時 OI 資訊（否則已於上方降級返回），
             # 故不需讀取 OI PCR 快取，也就不會附上 oi_pcr_cached* 鍵。
-            fallback = _build_pcr_fallback("Call volume is zero")
+            fallback = await _build_pcr_fallback("Call volume is zero")
             fallback.pop("error", None)
             fallback.update(oi_fields)
             return fallback
@@ -472,7 +495,7 @@ async def calculate_pcr(symbol: str, force_live: bool = False) -> Dict[str, Any]
             **oi_fields,
         }
         if oi_pcr is None and not oi_one_sided:
-            _attach_oi_cache(result)
+            await _attach_oi_cache(result)
         return result
     except Exception as e:
-        return _get_pcr_fallback(f"Exception during PCR calculation: {str(e)}")
+        return await _get_pcr_fallback(f"Exception during PCR calculation: {str(e)}")

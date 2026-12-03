@@ -57,7 +57,8 @@ async def test_get_symbol_earnings() -> Any:
         mock_datetime.strptime = datetime.strptime
 
         with patch(
-            "services.market_data_service.get_earnings_calendar", new_callable=AsyncMock
+            "services.market_data_service.get_earnings_calendar_strict",
+            new_callable=AsyncMock,
         ) as mock_calendar:
             target_date = date(2026, 5, 20)
             mock_calendar.return_value = [{"date": target_date.isoformat()}]
@@ -97,7 +98,8 @@ async def test_get_symbol_earnings_timezone_robustness() -> Any:
         mock_datetime.strptime = datetime.strptime
 
         with patch(
-            "services.market_data_service.get_earnings_calendar", new_callable=AsyncMock
+            "services.market_data_service.get_earnings_calendar_strict",
+            new_callable=AsyncMock,
         ) as mock_calendar:
             mock_calendar.return_value = [{"date": "2026-05-19"}]
 
@@ -159,7 +161,7 @@ async def test_calendar_service_cold_start_policy() -> Any:
         with patch(
             "services.calendar_service.get_cached_earnings"
         ) as mock_get_earnings, patch(
-            "services.market_data_service.get_earnings_calendar"
+            "services.market_data_service.get_earnings_calendar_strict"
         ) as mock_earnings_finnhub:
             mock_get_earnings.return_value = {
                 "symbol": "AAPL",
@@ -626,3 +628,44 @@ async def test_ensure_macro_month_cached_future_month_http_502_preserves_swr(
         ) == (False, True)
         status = get_macro_month_status("2027-01")
         assert status is not None and status["event_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_get_symbol_earnings_fetch_error_does_not_poison_caches() -> None:
+    """抓取失敗時絕不寫入 SQLite 與記憶體快取（避免將失敗誤快取為「無財報」）。"""
+    with (
+        patch("services.calendar_service.get_cached_earnings", return_value=None),
+        patch("services.calendar_service.save_earnings_cache") as mock_save,
+        patch(
+            "services.market_data_service.get_earnings_calendar_strict",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("Finnhub 429"),
+        ),
+    ):
+        service = CalendarService()
+        assert await service.get_symbol_earnings("NVDA") is None
+        mock_save.assert_not_called()
+        assert "NVDA" not in service._earnings_cache
+
+        with pytest.raises(RuntimeError, match="Finnhub 429"):
+            await service.get_symbol_earnings("NVDA", raise_on_error=True)
+        mock_save.assert_not_called()
+        assert "NVDA" not in service._earnings_cache
+
+
+@pytest.mark.asyncio
+async def test_get_symbol_earnings_empty_success_still_caches_none() -> None:
+    """API 明確成功並回傳空陣列時，仍正常寫入 None 快取。"""
+    with (
+        patch("services.calendar_service.get_cached_earnings", return_value=None),
+        patch("services.calendar_service.save_earnings_cache") as mock_save,
+        patch(
+            "services.market_data_service.get_earnings_calendar_strict",
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+    ):
+        service = CalendarService()
+        assert await service.get_symbol_earnings("SPY", raise_on_error=True) is None
+        mock_save.assert_called_once_with("SPY", None, None)
+        assert service._earnings_cache["SPY"] is None

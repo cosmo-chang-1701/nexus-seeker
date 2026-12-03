@@ -766,7 +766,8 @@ async def test_all_commands_structure(
 
     # --- Calendar Commands ---
     with patch(
-        "services.market_data_service.get_earnings_calendar", new_callable=AsyncMock
+        "services.market_data_service.get_earnings_calendar_strict",
+        new_callable=AsyncMock,
     ) as m_cal:
         m_cal.return_value = [{"date": "2026-05-15", "symbol": "AAPL"}]
         await calendar.calendar.callback(calendar, mock_interaction)  # type: ignore

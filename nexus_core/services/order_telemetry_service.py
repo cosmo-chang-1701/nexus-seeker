@@ -396,7 +396,7 @@ async def _fetch_alignment_market_inputs(
         SentimentEngine.calculate_max_pain(symbol),
         SentimentEngine.detect_uoa(symbol),
         SentimentEngine.calculate_pcr(symbol),
-        calendar_service.get_symbol_earnings(symbol),
+        calendar_service.get_symbol_earnings(symbol, raise_on_error=True),
         index_microstructure.fetch_symbol_gex_metrics(symbol),
         return_exceptions=True,
     )

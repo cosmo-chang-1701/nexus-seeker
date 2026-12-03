@@ -1,4 +1,5 @@
 import logging
+import math
 import re
 import asyncio
 import numpy as np
@@ -313,14 +314,25 @@ def compute_available_collateral(
     return float(cash_reserve) - short_put_collateral(trades)
 
 
+def _parse_finite_quantity(value: Any) -> Optional[float]:
+    """嚴格解析部位口數：排除 None、bool、NaN、Inf 與非數值，避免以 0 冒充。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) else None
+
+
 async def load_available_collateral(
     user_id: int, cash_reserve: float
 ) -> Tuple[Optional[float], Optional[str]]:
     """讀取使用者未平倉部位並計算可動用現金。
 
     Returns:
-        (available_collateral, warning)：未設現金儲備或讀取失敗時
-        available 為 None（不套用上限），並附繁中提示。
+        (available_collateral, warning)：未設現金儲備、部位讀取失敗或部位缺乏
+        有效 quantity 時 available 為 None（不套用上限），並附繁中提示。
     """
     if cash_reserve <= 0:
         return None, CASH_RESERVE_UNSET_WARNING
@@ -336,13 +348,22 @@ async def load_available_collateral(
             m = getattr(a, "metadata", None) or {}
             if not m.get("opt_type"):
                 continue
+            qty = _parse_finite_quantity(m.get("quantity"))
+            if qty is None:
+                logger.warning(
+                    "可動用現金計算失敗：部位 %s 缺少有效 quantity (%r, user=%s)",
+                    getattr(a, "symbol", "?"),
+                    m.get("quantity"),
+                    user_id,
+                )
+                return None, POSITIONS_READ_FAILED_WARNING
             trades.append(
                 {
                     "symbol": a.symbol,
                     "opt_type": m.get("opt_type"),
                     "strike": m.get("strike"),
                     "expiry": m.get("expiry"),
-                    "quantity": m.get("quantity", 0),
+                    "quantity": qty,
                 }
             )
         return compute_available_collateral(cash_reserve, trades), None

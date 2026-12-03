@@ -281,6 +281,40 @@ async def test_dry_run_log_chinese_json_roundtrip() -> None:
     assert len(get_dry_run_log("2026-12-01", limit=1)) == 1
 
 
+@pytest.mark.asyncio
+async def test_dry_run_log_event_kinds_filter_and_return_bool() -> None:
+    ok1 = await log_dry_run(
+        DryRunLogEntry(
+            trade_date="2026-12-01", event_kind="REGIME", verdict="INFO", reasons=()
+        )
+    )
+    ok2 = await log_dry_run(
+        DryRunLogEntry(
+            trade_date="2026-12-01", event_kind="CH1_ENTRY", verdict="INFO", reasons=()
+        )
+    )
+    ok3 = await log_dry_run(
+        DryRunLogEntry(
+            trade_date="2026-12-01", event_kind="EXIT", verdict="WOULD_PUSH", reasons=()
+        )
+    )
+    assert (ok1, ok2, ok3) == (True, True, True)
+    filtered = get_dry_run_log("2026-12-01", event_kinds=("REGIME", "EXIT"))
+    assert [r["event_kind"] for r in filtered] == ["EXIT", "REGIME"]
+    assert get_dry_run_log("2026-12-01", event_kinds=()) == []
+
+    with patch(
+        "database.push_engine_state.execute_write_async",
+        side_effect=RuntimeError("db write fail"),
+    ):
+        failed = await log_dry_run(
+            DryRunLogEntry(
+                trade_date="2026-12-01", event_kind="REGIME", verdict="INFO", reasons=()
+            )
+        )
+    assert failed is False
+
+
 async def _add_opex(
     symbol: str = "nvda", week_key: str = "2026-12-18", mode: str = MODE_DRY_RUN
 ) -> bool:

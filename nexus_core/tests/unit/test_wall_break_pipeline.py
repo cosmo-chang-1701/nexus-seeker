@@ -6,6 +6,7 @@ FAKE／UNDETERMINED 一律只記錄不推播；開關只關推播、不關資料
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
@@ -15,19 +16,20 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import market_time
-from database.connection import get_read_connection
+from database.connection import execute_write_async, get_read_connection
+from database.orders import add_active_order
+from database.push_engine_state import MODE_LIVE, get_daily_state, mark_long_stopout
+from database.wall_break import claim_t1_send, has_t1_sent
 from market_analysis.intraday_pipeline import IntradayScanPipeline
 from market_analysis.wall_break import (
     GateResult,
     T1EventInput,
     T1Snapshot,
+    T1StructureMetrics,
     WallBreakResult,
     WallBreakTrigger,
     evaluate_t1,
 )
-from database.connection import execute_write_async
-from database.wall_break import claim_t1_send
-from market_analysis.wall_break import T1StructureMetrics
 from market_analysis.wall_break_entry import (
     T1_DAILY_P1_CAP,
     T1EntryDecision,
@@ -196,8 +198,12 @@ _METRICS = T1StructureMetrics(1604.0, 1413.0, 106.0, 92.9, 10.0, 9.29, 100.0)
 @pytest.fixture(autouse=True)
 async def _clean_sent(db_conn: Any) -> Any:
     await execute_write_async("DELETE FROM wall_break_t1_sent")
+    await execute_write_async("DELETE FROM active_orders")
+    await execute_write_async("DELETE FROM push_engine_daily_state")
     yield
     await execute_write_async("DELETE FROM wall_break_t1_sent")
+    await execute_write_async("DELETE FROM active_orders")
+    await execute_write_async("DELETE FROM push_engine_daily_state")
 
 
 def _at(hour: int, minute: int) -> datetime:
@@ -434,8 +440,10 @@ async def test_cap_race_rebuilds_as_fund_p2() -> None:
     for event_id in range(100, 100 + T1_DAILY_P1_CAP):
         await claim_t1_send(event_id, 7, "P1", "2026-12-01", T1_DAILY_P1_CAP)
     with patch("database.wall_break.count_t1_p1_sent", return_value=0):
-        sent, _ = await _push(_settle(_at(11, 40)), _at(11, 40))
+        sent, load = await _push(_settle(_at(11, 40)), _at(11, 40))
+    load.assert_awaited_once()
     assert _last(sent)[1]["record"].action == "WALL_BREAK_T1_P2"
+    assert _last(sent)[1]["dedup_key"] == "wall_break_t1fund_7_NVDA_20261130"
     assert (1, "FUND") in _sent_rows()
 
 
@@ -470,3 +478,118 @@ async def test_multiple_events_use_own_decision_and_limit_price() -> None:
         assert call.kwargs["record"].price == price
         body = "\n".join(f.value for f in call.kwargs["embed"].fields)
         assert f"NVDA @ ${price:,.2f}" in body
+
+
+@pytest.mark.parametrize("order_type", ["STOP", "STOP_LIMIT"])
+async def test_live_stop_touch_marks_mode_live_and_downgrades_p1_to_p2(
+    order_type: str,
+) -> None:
+    add_active_order(
+        7, "NVDA", 10.0, order_type, "GTC_90", side="SELL", stop_price=101.5
+    )
+    now = _at(11, 40)
+    sent, _ = await _push(_settle(now), now)
+    assert sent.await_count == 1
+    assert _last(sent)[1]["record"].action == "WALL_BREAK_T1_P2"
+    assert "同日停損鎖：今日已觸發多單停損" in _embed_text(sent)
+    assert get_daily_state(7, MODE_LIVE, "2026-12-01").has_long_stopout_today is True
+    assert _sent_rows() == [(1, "FUND")]
+
+
+async def test_live_stop_buy_order_ignored_and_p1_allowed() -> None:
+    add_active_order(7, "NVDA", 10.0, "STOP", "GTC_90", side="BUY", stop_price=105.0)
+    now = _at(11, 40)
+    sent, _ = await _push(_settle(now), now)
+    assert sent.await_count == 1
+    assert _last(sent)[1]["record"].action == "WALL_BREAK_T1_P1"
+    assert "同日停損鎖：無" in _embed_text(sent)
+    assert get_daily_state(7, MODE_LIVE, "2026-12-01").has_long_stopout_today is False
+
+
+async def test_live_stopout_state_read_failure_fail_closed_p2() -> None:
+    now = _at(11, 40)
+    with patch(
+        "database.push_engine_state.get_daily_state",
+        side_effect=RuntimeError("db down"),
+    ):
+        sent, _ = await _push(_settle(now), now)
+    assert sent.await_count == 1
+    assert _last(sent)[1]["record"].action == "WALL_BREAK_T1_P2"
+    assert "同日停損鎖狀態讀取失敗" in _embed_text(sent)
+
+
+async def test_prior_live_stopout_on_other_symbol_blocks_p1() -> None:
+    await mark_long_stopout(7, MODE_LIVE, "2026-12-01")
+    now = _at(12, 10)
+    sent, _ = await _push(_upgrade(now), now)
+    assert sent.await_count == 1
+    assert _last(sent)[1]["record"].action == "WALL_BREAK_T1_P2"
+    assert "同日停損鎖" in _embed_text(sent)
+
+
+async def test_notify_returns_false_releases_claim_and_logs_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = _at(11, 40)
+    with caplog.at_level(logging.WARNING):
+        sent, _ = await _push(_settle(now), now, sent=AsyncMock(return_value=False))
+    assert sent.await_count == 1
+    assert _sent_rows() == []
+    assert "釋放認領配額" in caplog.text
+    # 配額未被燒毀，下一輪仍可認領並成功推送
+    sent2, _ = await _push(_settle(now), now)
+    assert sent2.await_count == 1
+    assert _sent_rows() == [(1, "P1")]
+
+
+async def test_notify_raises_logs_error_and_keeps_claim(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = _at(11, 40)
+    with caplog.at_level(logging.ERROR):
+        sent, _ = await _push(
+            _settle(now), now, sent=AsyncMock(side_effect=RuntimeError("dm boom"))
+        )
+    assert sent.await_count == 1
+    assert _sent_rows() == [(1, "P1")]
+    err_logs = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(err_logs) == 1
+    msg = err_logs[0].getMessage()
+    assert "event_id=1" in msg and "user_id=7" in msg and "tier=P1" in msg
+
+
+async def test_in_window_settlement_funding_fail_claims_fund_no_duplicate_on_upgrade() -> (
+    None
+):
+    poor = _account(boxx_shares=1.0)
+    sent1, _ = await _push(_settle(_at(11, 40)), _at(11, 40), account=poor)
+    assert sent1.await_count == 1
+    assert _last(sent1)[1]["dedup_key"] == "wall_break_t1fund_7_NVDA_20261130"
+    assert _sent_rows() == [(1, "FUND")]
+
+    sent2, _ = await _push(_upgrade(_at(12, 10)), _at(12, 10), account=poor)
+    sent2.assert_not_called()
+
+
+async def test_upgrade_after_p1_uses_read_only_has_t1_sent_not_claim() -> None:
+    now = _at(12, 10)
+    await _push(_upgrade(now), now)
+    assert has_t1_sent(1, 7, "P1") is True
+    with patch(
+        "database.wall_break.claim_t1_send",
+        side_effect=AssertionError("must not call claim_t1_send"),
+    ):
+        sent, load = await _push(_upgrade(_at(12, 40)), _at(12, 40))
+    sent.assert_not_called()
+    load.assert_not_called()
+
+
+async def test_post_1520_settlement_card_uses_window_reason_and_ended_hint() -> None:
+    sent, load = await _push(_settle(_at(15, 40)), _at(15, 40))
+    load.assert_not_called()
+    text = _embed_text(sent)
+    assert "進場時窗：非 T+1 當日確認期" in text
+    assert "資金閘門：" not in text
+    assert "資金條件滿足" not in text
+    assert "已結束" in text and "不再自動重估" in text
+    assert "內自動重估" not in text

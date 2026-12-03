@@ -83,11 +83,12 @@ Yahoo 期權鏈在收盤後至開盤前會重置 `openInterest`（隔夜實測�
 
 **觸發與節流**：背景輪詢 `_poll_symbol` 寫入有效 GEX 快照後呼叫 `maybe_refresh_pin_noise`。
 - 只在美東週四／週五，且 `_is_us_market_hours()` 成立（週一至週五 9:30–16:00 ET，不處理國定假日）。
-- 同一標的至少間隔 1800 秒（30 分鐘，成敗都計一次嘗試）；每輪最多 4 檔。
+- 同一標的至少間隔 1200 秒（20 分鐘，成敗都計一次嘗試）；若現行 `call_wall` 相較上次嘗試出現異動（`abs(call_wall - prev_wall) > 1e-6`），則繞過間隔節流立即重抓。
+- 每輪最多 4 檔；若因最近到期日 DTE > 2 或超過 6 個到期日而提前結束未抓多到期日期權鏈，會安全退還本輪額度（下限為 0）。`poll_once` 排程將非優先批次置於前面，並依「已使用＋待處理」非優先標的數動態保留 `pin_noise` 名額（保留總上限為每輪上限減 1，即最多 3 檔，確保雙方各至少保留 1 個名額；未用到或失敗時即時釋放），避免任一方因數量或併發搶先而餓死。
 - 最近到期日 DTE > 2 時不寫入。
 - 到期日範圍為「今日起至下一個月線 OpEx」（月線指第三個週五，該週五未掛牌時為前一天；且 DTE > 2）。超過 6 個到期日時不抓期權鏈，直接標記不完整。
-- 每次 refresh 只建一個 `yf.Ticker`：1 個到期日清單請求加 N 個期權鏈請求（N ≤ 6），期權鏈之間隨機延遲 0.5–1.5 秒；某一到期日抓取回傳空值即停止後續請求。
-- 非優先標的約 25 分鐘才輪到一次，加上 30 分鐘節流，實際約 50 分鐘更新一次；core 端超過 60 分鐘即判「釘住資料過期」。
+- 每次 refresh 只建一個 `yf.Ticker`：先以不帶到期日的 `ticker.option_chain()` 單一 HTTP 請求同時取得到期日清單與最近到期日完整期權鏈（含 calls／puts，`lastTradeDate` 轉為字串），若 `expiries[0]` 落在目標範圍內即直接複用，其餘 N − 1 個到期日才各自打一次請求（總計 N 次請求，N ≤ 6），期權鏈之間隨機延遲 0.5–1.5 秒；某一到期日抓取回傳空值即停止後續請求。捕獲的最近到期日期權鏈亦會透過 `out_nearest_chain` 交還 `_poll_symbol` 直接寫入快取與 OI 就緒度紀錄，省去同一輪重複呼叫 `fetch_nearest_option_chain`。
+- 非優先標的約 25 分鐘輪到一次；20 分鐘間隔門檻嚴格小於 25 分鐘輪轉週期，因此非優先標的每次輪到即可更新（實際約 25 分鐘一次），相較 core 端 60 分鐘過期門檻留有 35 分鐘以上餘裕。
 
 **欄位契約**：`GET /api/v1/cache/gex/{symbol}` 的 `data.pin_noise`（物件或 `null`），存於 `gex_snapshot.pin_noise_json`。它由獨立的 `UPDATE` 寫入，`save_gex_snapshot` 的 upsert 不覆寫，因此欄位可能比同列的牆位舊。
 
@@ -177,7 +178,7 @@ flowchart TD
 | `_GEX_HISTORY_BUCKET_MINUTES` | `15` | 歷史分桶粒度 | `nexus_edge_scraper/database.py` |
 | `_GEX_HISTORY_STRIKE_BAND` | `0.25` ($\pm 25\%$) | 歷史保留的履約價範圍 | `nexus_edge_scraper/database.py` |
 | `_GEX_HISTORY_MAX_LIMIT` | `500` | `GET /api/v1/cache/gex/history/{symbol}` 單頁上限 | `nexus_edge_scraper/database.py` |
-| `PIN_NOISE_MIN_INTERVAL_SECONDS` | `1800` 秒 | 同一標的 `pin_noise` 抓取最短間隔 | `nexus_edge_scraper/pin_noise.py` |
+| `PIN_NOISE_MIN_INTERVAL_SECONDS` | `1200` 秒 (20 分鐘) | 同一標的 `pin_noise` 抓取最短間隔（CallWall 異動時繞過；嚴格小於 25 分鐘輪轉週期） | `nexus_edge_scraper/pin_noise.py` |
 | `PIN_NOISE_MAX_SYMBOLS_PER_ROUND` | `4` | 每輪最多抓取檔數 | `nexus_edge_scraper/pin_noise.py` |
 | `PIN_NOISE_MAX_EXPIRIES` | `6` | 範圍到期日上限（超過即不完整） | `nexus_edge_scraper/pin_noise.py` |
 | `WEEKLY_MAX_DTE` | `2` | 即期合約的 DTE 上限 | `nexus_edge_scraper/pin_noise.py` |

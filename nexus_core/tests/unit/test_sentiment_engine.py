@@ -1265,3 +1265,151 @@ async def test_calculate_skew_and_pcr_passes_prune_pct_35() -> None:
         await SentimentEngine.calculate_pcr("TSLA")
         assert mock_chain.call_args is not None
         assert mock_chain.call_args.kwargs.get("prune_pct") == 0.35
+
+
+@pytest.mark.asyncio
+async def test_calculate_skew_timeout_triggers_fallback_off_loop() -> None:
+    """calculate_skew 超時時應觸發 _get_skew_fallback，且 SQLite 讀取須在背景執行緒執行。"""
+    import asyncio
+    import threading
+    from market_analysis.sentiment.history_storage import PercentileResult
+
+    main_thread = threading.current_thread()
+    threads_used: list[threading.Thread] = []
+
+    def _fake_last_sentiment(symbol: str, indicator: str) -> float:
+        threads_used.append(threading.current_thread())
+        return 4.5
+
+    def _fake_pct(symbol: str, indicator: str, val: float) -> PercentileResult:
+        threads_used.append(threading.current_thread())
+        return PercentileResult(
+            percentile=60.0, sample_size=25, source="CANONICAL", robust_z=0.5
+        )
+
+    async def _slow_expiries(symbol: str) -> list[str]:
+        await asyncio.sleep(1.0)
+        return [MOCK_MONTHLY_EXPIRY]
+
+    with (
+        patch("market_analysis.sentiment.options_flow._SKEW_IO_TIMEOUT_SECONDS", 0.01),
+        patch(
+            "services.market_data_service.get_all_option_expiries",
+            side_effect=_slow_expiries,
+        ),
+        patch(
+            "market_analysis.sentiment.options_flow.get_last_stored_sentiment",
+            side_effect=_fake_last_sentiment,
+        ),
+        patch(
+            "market_analysis.sentiment.options_flow.get_indicator_percentile_detail",
+            side_effect=_fake_pct,
+        ),
+    ):
+        res = await SentimentEngine.calculate_skew("AAPL")
+
+    assert res["is_fallback"] is True
+    assert res["skew"] == 4.5
+    assert res["expiry"] == "CACHE"
+    assert len(threads_used) == 2
+    assert all(t is not main_thread for t in threads_used)
+
+
+@pytest.mark.asyncio
+async def test_calculate_skew_and_pcr_offload_sqlite_reads() -> None:
+    """calculate_skew 正常路徑與 calculate_pcr 的 SQLite 讀取皆須透過 asyncio.to_thread 執行。"""
+    import threading
+    from market_analysis.sentiment.history_storage import PercentileResult
+
+    main_thread = threading.current_thread()
+    skew_threads: list[threading.Thread] = []
+    pcr_threads: list[threading.Thread] = []
+
+    def _fake_skew_pct(symbol: str, indicator: str, val: float) -> PercentileResult:
+        skew_threads.append(threading.current_thread())
+        return PercentileResult(
+            percentile=55.0, sample_size=30, source="CANONICAL", robust_z=0.2
+        )
+
+    def _fake_pcr_fallback(symbol: str, indicator: str) -> float:
+        pcr_threads.append(threading.current_thread())
+        return 1.15
+
+    def _fake_oi_cache(
+        symbol: str, indicator: str, max_age_seconds: int = 0
+    ) -> tuple[float, float]:
+        pcr_threads.append(threading.current_thread())
+        return 1.3, 120.0
+
+    calls_df = pd.DataFrame(
+        {
+            "strike": [110],
+            "impliedVolatility": [0.17],
+            "volume": [100],
+            "openInterest": [100],
+        }
+    )
+    puts_df = pd.DataFrame(
+        {
+            "strike": [90],
+            "impliedVolatility": [0.23],
+            "volume": [100],
+            "openInterest": [100],
+        }
+    )
+
+    class MockChain:
+        def __init__(self, calls: Any, puts: Any) -> None:
+            self.calls = calls
+            self.puts = puts
+
+    with (
+        patch(
+            "services.market_data_service.get_all_option_expiries",
+            AsyncMock(return_value=[MOCK_MONTHLY_EXPIRY]),
+        ),
+        patch(
+            "services.market_data_service.get_option_chain",
+            AsyncMock(return_value=MockChain(calls_df, puts_df)),
+        ),
+        patch(
+            "services.market_data_service.get_quote",
+            AsyncMock(return_value={"c": 100.0}),
+        ),
+        patch(
+            "market_analysis.greeks.calculate_contract_delta", side_effect=[0.25, -0.25]
+        ),
+        patch(
+            "market_analysis.sentiment.options_flow.save_sentiment_history", AsyncMock()
+        ),
+        patch(
+            "market_analysis.sentiment.options_flow.get_indicator_percentile_detail",
+            side_effect=_fake_skew_pct,
+        ),
+    ):
+        skew_res = await SentimentEngine.calculate_skew("AAPL")
+
+    assert skew_res["skew"] == pytest.approx(6.0)
+    assert len(skew_threads) == 1
+    assert skew_threads[0] is not main_thread
+
+    with (
+        patch(
+            "services.market_data_service.get_all_option_expiries",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "market_analysis.sentiment.options_flow.get_last_stored_sentiment",
+            side_effect=_fake_pcr_fallback,
+        ),
+        patch(
+            "market_analysis.sentiment.options_flow.get_last_stored_sentiment_with_age",
+            side_effect=_fake_oi_cache,
+        ),
+    ):
+        pcr_res = await SentimentEngine.calculate_pcr("AAPL")
+
+    assert pcr_res["pcr"] == pytest.approx(1.15)
+    assert pcr_res["oi_pcr_cached"] == pytest.approx(1.3)
+    assert len(pcr_threads) == 2
+    assert all(t is not main_thread for t in pcr_threads)

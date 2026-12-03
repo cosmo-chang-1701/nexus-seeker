@@ -489,7 +489,9 @@ class CalendarService:
             logger.warning(f"Skipping malformed earnings event for {symbol}: {ve}")
             return None
 
-    async def get_symbol_earnings(self, symbol: str) -> Optional[EarningsEvent]:
+    async def get_symbol_earnings(
+        self, symbol: str, *, raise_on_error: bool = False
+    ) -> Optional[EarningsEvent]:
         """
         Get the next earnings date for a specific symbol.
         """
@@ -544,7 +546,7 @@ class CalendarService:
                         symbol, parsed_cached, cached_hour
                     )
 
-            raw_entries = await market_data_service.get_earnings_calendar(symbol)
+            raw_entries = await market_data_service.get_earnings_calendar_strict(symbol)
             next_date, next_hour = self._extract_next_earnings_info(raw_entries)
             await asyncio.to_thread(
                 save_earnings_cache,
@@ -566,6 +568,8 @@ class CalendarService:
 
         except Exception as e:
             logger.error(f"Failed to fetch earnings for {symbol}: {e}")
+            if raise_on_error:
+                raise
 
         return None
 

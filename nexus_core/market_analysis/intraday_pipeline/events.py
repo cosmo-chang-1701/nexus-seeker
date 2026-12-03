@@ -152,14 +152,25 @@ async def build_watchlist_event_context(
 ) -> WatchlistEventContext:
     from services.calendar_service import calendar_service
 
+    earnings_fetch_failed = False
     if earnings_event is None or macro_event is None:
         fetched_earnings, fetched_macro = await asyncio.gather(
-            calendar_service.get_symbol_earnings(symbol),
+            calendar_service.get_symbol_earnings(symbol, raise_on_error=True),
             calendar_service.get_next_high_impact_event(days=7),
+            return_exceptions=True,
         )
-        if earnings_event is None:
+        if isinstance(fetched_earnings, BaseException):
+            logger.warning(
+                f"[{symbol}] 財報日查詢失敗，無法確認近期財報事件: {fetched_earnings}"
+            )
+            if earnings_event is None:
+                earnings_fetch_failed = True
+        elif earnings_event is None:
             earnings_event = fetched_earnings
-        if macro_event is None:
+
+        if isinstance(fetched_macro, BaseException):
+            logger.warning(f"[{symbol}] 總經事件查詢失敗: {fetched_macro}")
+        elif macro_event is None:
             macro_event = fetched_macro
 
     earnings_date = getattr(earnings_event, "date", None)
@@ -277,6 +288,12 @@ async def build_watchlist_event_context(
             macro_tte_hours,
             risk_mode,
         )
+
+    if earnings_fetch_failed:
+        if summary == "未偵測到近期需調整參數的重大事件。":
+            summary = "⚠️ 財報日查詢失敗，無法確認近期財報事件（請自行確認）"
+        else:
+            summary = f"{summary}（⚠️ 財報日查詢失敗，無法確認近期財報事件，請自行確認）"
 
     return WatchlistEventContext(
         earnings_date=earnings_date,

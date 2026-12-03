@@ -221,3 +221,42 @@ async def test_account_need_nav_false_skips_pnl(env: _Env) -> None:
     assert snap.unknown_reasons == ()
     env.pnl.assert_not_awaited()
     env.nav.assert_not_awaited()
+
+
+async def test_account_nav_none_when_option_trade_missing_quantity() -> None:
+    """期權部位缺少 quantity 時，真實 get_portfolio_pnl -> get_market_nav 須使 nav=None 且帶原因。"""
+    from unittest.mock import MagicMock
+
+    await _cash(5000.0)
+    bad_trade = MagicMock()
+    bad_trade.id = 1
+    bad_trade.symbol = "AAPL"
+    bad_trade.entry_price = 2.0
+    bad_trade.metadata = {
+        "opt_type": "put",
+        "strike": 150.0,
+        "expiry": "2026-01-16",
+        "entry_price": 2.0,
+    }
+
+    def _get_assets(self: Any, user_id: int, ctx_type: Any) -> list[Any]:
+        if getattr(ctx_type, "value", str(ctx_type)) == "TRADE":
+            return [bad_trade]
+        return []
+
+    with (
+        patch("services.asset_manager.AssetManager.get_assets", new=_get_assets),
+        patch(
+            "market_analysis.portfolio.get_option_chain_quote",
+            AsyncMock(return_value={"mid": 2.5, "source": "MID"}),
+        ),
+        patch.object(
+            mod.market_data_service, "get_quote", AsyncMock(return_value={"c": 115.0})
+        ),
+        patch.object(mod, "get_kv_cache", return_value=1.0),
+        patch.object(mod, "get_safety_payout_threshold", return_value=13000.0),
+    ):
+        snap = await mod.load_account_snapshot(None, UID)
+
+    assert snap.nav is None
+    assert mod._REASON_NAV_INCOMPLETE in snap.unknown_reasons

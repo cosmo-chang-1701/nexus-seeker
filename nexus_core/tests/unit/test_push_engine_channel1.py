@@ -123,6 +123,14 @@ def test_non_regime_a_blocked(reg: Regime) -> None:
     assert evaluate_channel1(_inp(), _regime(reg), NOW).status == "BLOCKED"
 
 
+@pytest.mark.parametrize("day", [3, 4])  # 2026-12-03 週四、2026-12-04 週五
+def test_non_regime_a_blocked_resolves_pin_unknown_on_pin_weekday(day: int) -> None:
+    now = datetime(2026, 12, day, 12, 0, tzinfo=ET_TZ)
+    r = evaluate_channel1(_inp(pin_noise=None), _regime("B"), now)
+    assert r.status == "BLOCKED"
+    assert r.pin_noise is not None and r.pin_noise.status == "UNKNOWN"
+
+
 @pytest.mark.parametrize(("h", "m"), [(11, 29), (15, 20), (10, 0), (9, 40)])
 def test_outside_window_blocked(h: int, m: int) -> None:
     now = datetime(2026, 12, 2, h, m, tzinfo=ET_TZ)

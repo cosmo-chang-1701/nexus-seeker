@@ -198,7 +198,9 @@ class FinnhubConsensusProvider:
     ) -> ConsensusData | None:
         """獲取標的之財報共識與實際業績（期別對齊規則見 ConsensusProvider）。"""
         from services.market_data_service._core import _execute_api_call, _get_client
-        from services.market_data_service.fundamentals import get_earnings_calendar
+        from services.market_data_service.fundamentals import (
+            get_earnings_calendar_strict,
+        )
 
         sym_upper = symbol.strip().upper()
         now_et = datetime.now(timezone.utc).astimezone(_ET_ZONE)
@@ -217,7 +219,7 @@ class FinnhubConsensusProvider:
         ref_day = as_of if as_of is not None else today
 
         try:
-            cal_entries = await get_earnings_calendar(
+            cal_entries = await get_earnings_calendar_strict(
                 sym_upper,
                 from_date=(ref_day - timedelta(days=400)).isoformat(),
                 to_date=(ref_day + timedelta(days=30)).isoformat(),
@@ -278,7 +280,7 @@ class FinnhubConsensusProvider:
                         snapshot_date=today_str,
                     )
         except Exception as e:
-            logger.debug(
+            logger.error(
                 f"[FinnhubConsensusProvider] earnings_calendar 讀取失敗 ({sym_upper}): {e}"
             )
 
@@ -445,7 +447,9 @@ class FinnhubConsensusProvider:
         無法推算（無已公布財季）時不寫入，避免把「已結束待公布」的財季標成 0q。
         """
         from services.market_data_service._core import _execute_api_call, _get_client
-        from services.market_data_service.fundamentals import get_earnings_calendar
+        from services.market_data_service.fundamentals import (
+            get_earnings_calendar_strict,
+        )
 
         rows: list[EPSEstimateSnapshotRecord] = []
         try:
@@ -483,7 +487,7 @@ class FinnhubConsensusProvider:
                 f"{next_q[0]}-Q{next_q[1]}": "+1q",
             }
 
-            cal_entries = await get_earnings_calendar(
+            cal_entries = await get_earnings_calendar_strict(
                 sym_upper,
                 from_date=today.isoformat(),
                 to_date=(
@@ -512,7 +516,7 @@ class FinnhubConsensusProvider:
                     )
                 )
         except Exception as e:
-            logger.debug(
+            logger.error(
                 f"[FinnhubConsensusProvider] calendar 備援預估讀取失敗 ({sym_upper}): {e}"
             )
         rows.sort(key=lambda r: 0 if r.horizon == "0q" else 1)

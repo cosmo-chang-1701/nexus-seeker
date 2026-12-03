@@ -38,6 +38,7 @@ P1_ITEM_COUNT: int = 6
 CC_CANCEL_STOP_LINE: str = "先撤該批百股 STOP MARKET"
 ADD_ON_STOP_NOTE: str = "先撤舊單再合併掛單一張最新總股數 STOP MARKET"
 MISSING_TEXT: str = "缺值"
+_EPS: float = 1e-9
 
 _CHANNEL_LABEL: dict[str, str] = {
     "CH1": "通道 1",
@@ -233,6 +234,8 @@ def _compliance_line(
 
 def _p1_stage_text(entry_kind: Optional[EntryKind], stage: Optional[int]) -> str:
     if entry_kind == "SLOW_BULL_EXEMPT":
+        if stage != 1:
+            raise CardRefused("慢牛豁免僅適用於第 1 段，拒絕出卡")
         return "右側第一段慢牛豁免建倉（30%）"
     base = f"第 {stage} 段" if stage is not None else "階段未定"
     if entry_kind == "RETEST":
@@ -466,6 +469,12 @@ def _retest_ambush_lines(
         raise CardRefused("回踩限價區或支撐失效線缺失，拒絕出卡")
     if not (math.isfinite(plan.rr) and math.isfinite(plan.threshold)):
         raise CardRefused("回踩預估 R/R 或門檻缺失，拒絕出卡")
+    if plan.floor > plan.prev_call_wall:
+        raise CardRefused("回踩限價區下緣不可高於舊 CallWall，拒絕出卡")
+    if plan.failure_line >= plan.floor:
+        raise CardRefused("支撐失效線必須低於回踩限價區下緣，拒絕出卡")
+    if plan.rr < plan.threshold - _EPS:
+        raise CardRefused("回踩預估 R/R 低於門檻，拒絕出卡")
     return (
         f"{symbol}｜通道 1｜{stage_text}｜回踩埋伏預熱（不追高）",
         f"回踩建議限價區 {_money(plan.floor)}–{_money(plan.prev_call_wall)}"

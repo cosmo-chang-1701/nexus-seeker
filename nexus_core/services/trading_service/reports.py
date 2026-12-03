@@ -2,8 +2,9 @@
 
 import asyncio
 import logging
+import math
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 import database
 import market_time
@@ -14,6 +15,19 @@ from market_analysis.risk_engine import BETA_HISTORY_PERIOD
 from services.trading_service.capital import get_adjusted_user_capital
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_finite_quantity(value: Any) -> Optional[Union[int, float]]:
+    """嚴格解析部位數量：排除 None、bool、NaN、Inf 與非數值，不以 0 冒充。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) else None
 
 
 class ReportsMixin:
@@ -27,20 +41,21 @@ class ReportsMixin:
         from market_analysis.portfolio import get_option_chain_quote
 
         manager = AssetManager()
-        assets = manager.get_assets(user_id, ContextType.TRADE)
+        assets = await asyncio.to_thread(manager.get_assets, user_id, ContextType.TRADE)
 
         trades = []
         total_unrealized_pnl = 0.0
-        # 期權部位按市價 (mid×100×帶號口數) 的合計；空頭為負 (負債)。報價缺失的
-        # 部位不計入，另列於 missing_quote_count。
+        # 期權部位按市價 (mid×100×帶號口數) 的合計；空頭為負 (負債)。報價或數量
+        # 缺失的部位不計入，另列於 missing_quote_count / missing_quantity_count。
         total_option_market_value = 0.0
         missing_quote_count = 0
+        missing_quantity_count = 0
 
         # 併發批次拉取各部位期權鏈中間價 (Semaphore(3) 上限，避免逐筆序列 await 拖慢回應)
         sem = asyncio.Semaphore(3)
 
         async def _fetch_quote(asset: Any) -> Dict[str, Any]:
-            am = asset.metadata
+            am = asset.metadata or {}
             async with sem:
                 return await get_option_chain_quote(
                     asset.symbol, am.get("expiry"), am.get("strike"), am.get("opt_type")
@@ -49,22 +64,28 @@ class ReportsMixin:
         quotes = await asyncio.gather(*[_fetch_quote(a) for a in assets])
 
         for a, q in zip(assets, quotes):
-            m = a.metadata
+            m = a.metadata or {}
             sym = a.symbol
             opt_type = m.get("opt_type")
             strike = m.get("strike")
             expiry = m.get("expiry")
             entry_price = m.get("entry_price") or a.entry_price or 0.0
-            quantity = m.get("quantity", 0)
+            quantity = _parse_finite_quantity(m.get("quantity"))
             mid = float(q.get("mid") or 0.0)
             source = str(q.get("source") or "MISSING")
 
-            # 報價缺失 (mid<=0)：過去直接以 0 計算，買方顯示 -100%、賣方 +100%，
-            # 並污染總損益與 NAV。現在標記缺失並排除於加總之外。
+            # 報價缺失 (mid<=0) 或數量缺失/無效：過去直接以 0 計算，買方顯示 -100%、
+            # 賣方 +100% 或拋出 TypeError，並污染總損益與 NAV。現在標記缺失並排除於加總之外。
             quote_missing = mid <= 0
             unrealized_pnl: Optional[float]
             pnl_pct: Optional[float]
-            if quote_missing:
+            if quantity is None:
+                unrealized_pnl = None
+                pnl_pct = None
+                missing_quantity_count += 1
+                if quote_missing:
+                    missing_quote_count += 1
+            elif quote_missing:
                 unrealized_pnl = None
                 pnl_pct = None
                 missing_quote_count += 1
@@ -79,7 +100,7 @@ class ReportsMixin:
                     ((mid - entry_price) / entry_price) if entry_price > 0 else 0.0
                 )
 
-            if unrealized_pnl is not None:
+            if unrealized_pnl is not None and quantity is not None:
                 total_unrealized_pnl += unrealized_pnl
                 total_option_market_value += mid * 100 * float(quantity)
 
@@ -104,6 +125,7 @@ class ReportsMixin:
             "total_unrealized_pnl": total_unrealized_pnl,
             "total_option_market_value": total_option_market_value,
             "missing_quote_count": missing_quote_count,
+            "missing_quantity_count": missing_quantity_count,
         }
 
     async def get_market_nav(
@@ -148,8 +170,13 @@ class ReportsMixin:
         spot_value = 0.0
         cash_equivalent_value = 0.0
         missing_spot: List[str] = []
+        missing_holding_quantity = 0
         for h in holdings:
-            qty = float((h.metadata or {}).get("quantity", 0.0) or 0.0)
+            qty_parsed = _parse_finite_quantity((h.metadata or {}).get("quantity"))
+            if qty_parsed is None:
+                missing_holding_quantity += 1
+                continue
+            qty = float(qty_parsed)
             if qty == 0:
                 continue
             px = prices.get(str(h.symbol).upper(), 0.0)
@@ -162,6 +189,7 @@ class ReportsMixin:
 
         option_value = float(pnl_data.get("total_option_market_value", 0.0) or 0.0)
         missing_options = int(pnl_data.get("missing_quote_count", 0) or 0)
+        missing_option_quantities = int(pnl_data.get("missing_quantity_count", 0) or 0)
         nav = float(cash_reserve) + spot_value + option_value
         return {
             "nav": nav,
@@ -171,7 +199,14 @@ class ReportsMixin:
             "option_market_value": option_value,
             "missing_spot_symbols": missing_spot,
             "missing_option_quotes": missing_options,
-            "is_complete": not missing_spot and missing_options == 0,
+            "missing_holding_quantity": missing_holding_quantity,
+            "missing_option_quantities": missing_option_quantities,
+            "is_complete": (
+                not missing_spot
+                and missing_options == 0
+                and missing_holding_quantity == 0
+                and missing_option_quantities == 0
+            ),
         }
 
     async def audit_real_portfolio_risk(self) -> List[Dict[str, Any]]:

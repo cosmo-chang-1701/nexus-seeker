@@ -11,9 +11,10 @@ T+1 結算欄位，事件表同時是後續校準用的前向收集紀錄 (保�
 migrations/v097_add_wall_break_tables.py。
 """
 
+import asyncio
 import logging
 import sqlite3
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from database.connection import (
     execute_write_async,
@@ -308,7 +309,50 @@ async def claim_t1_send(
         )
     if n == 1:
         return "CLAIMED"
-    return "ALREADY" if _t1_sent_exists(event_id, user_id, tier) else "CAP"
+    exists = await asyncio.to_thread(_t1_sent_exists, event_id, user_id, tier)
+    return "ALREADY" if exists else "CAP"
+
+
+def has_t1_sent(event_id: int, user_id: int, tier: str) -> bool:
+    """是否已認領指定層級的 T+1 推送。讀取失敗拋出例外。"""
+    if tier not in T1_SEND_TIERS:
+        raise ValueError(f"未知的 T+1 推送層級: {tier}")
+    return _t1_sent_exists(int(event_id), int(user_id), tier)
+
+
+def all_users_sent_t1_p1(event_id: int, user_ids: Sequence[int]) -> bool:
+    """是否所有指定使用者皆已認領該事件的 T+1 P1 推送。讀取失敗拋出例外。"""
+    uid_set = {int(uid) for uid in user_ids}
+    if not uid_set:
+        return True
+    placeholders = ",".join("?" for _ in uid_set)
+    conn = get_read_connection()
+    try:
+        # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+        row = conn.execute(
+            f"""
+            SELECT COUNT(DISTINCT user_id) FROM wall_break_t1_sent
+            WHERE event_id = ? AND tier = 'P1' AND user_id IN ({placeholders})
+            """,  # nosec B608 — 佔位符數量由 uid_set 長度產生，值仍參數化
+            (int(event_id), *sorted(uid_set)),
+        ).fetchone()
+        return int(row[0]) >= len(uid_set)
+    finally:
+        conn.close()
+
+
+async def release_t1_send(event_id: int, user_id: int, tier: str) -> bool:
+    """釋放已認領但未實際入列的 T+1 推送紀錄；實際刪除一列才回傳 True。"""
+    if tier not in T1_SEND_TIERS:
+        raise ValueError(f"未知的 T+1 推送層級: {tier}")
+    n = await execute_write_rowcount_async(
+        """
+        DELETE FROM wall_break_t1_sent
+        WHERE event_id = ? AND user_id = ? AND tier = ?
+        """,
+        (int(event_id), int(user_id), tier),
+    )
+    return n > 0
 
 
 def count_t1_p1_sent(user_id: int, sent_et_date: str) -> int:
@@ -366,5 +410,8 @@ __all__ = [
     "save_wall_break_t1_metrics",
     "get_t1_confirmed_breakouts",
     "claim_t1_send",
+    "has_t1_sent",
+    "all_users_sent_t1_p1",
+    "release_t1_send",
     "count_t1_p1_sent",
 ]

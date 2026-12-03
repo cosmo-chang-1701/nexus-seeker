@@ -19,6 +19,7 @@ import pytest
 import market_time
 from database.connection import execute_write_async
 from database.wall_break import (
+    claim_t1_send,
     get_latest_wall_anchor_before,
     get_wall_break_event,
     insert_wall_break_event,
@@ -38,9 +39,11 @@ PREV = "2026-10-28"
 async def _clean_tables(db_conn: Any) -> Any:
     await execute_write_async("DELETE FROM wall_anchor")
     await execute_write_async("DELETE FROM wall_break_events")
+    await execute_write_async("DELETE FROM wall_break_t1_sent")
     yield
     await execute_write_async("DELETE FROM wall_anchor")
     await execute_write_async("DELETE FROM wall_break_events")
+    await execute_write_async("DELETE FROM wall_break_t1_sent")
 
 
 def _et(s: str) -> datetime:
@@ -612,6 +615,69 @@ async def test_detect_only_never_upgrades() -> None:
     out, e = await _run_symbol(f"{TODAY} 12:10", detect_only=True)
     assert out.t1_upgrades == [] and out.t1_entry_decisions == {}
     e.market.assert_not_called()
+
+
+async def test_t1_entry_decisions_exclude_breakdown_fake_and_undetermined() -> None:
+    await insert_wall_break_event(
+        _event(
+            trade_date="2026-10-28",
+            direction="BREAKDOWN",
+            old_wall=90.0,
+            close=89.0,
+            label="TRUE_BREAKDOWN",
+            old_wall_gex=5000.0,
+        )
+    )
+    await insert_wall_break_event(
+        _event(
+            trade_date="2026-10-28",
+            direction="BREAKOUT",
+            verdict="FAKE",
+            label="FAKE_BREAKOUT",
+        )
+    )
+    with env(
+        now=f"{TODAY} 10:10",
+        chain=make_chain(call_oi=400.0, put_oi=400.0),
+    ) as e:
+        out = await WallBreakMonitor().process_symbol("NVDA", make_eval(price=89.0))
+    verdicts = {(ev.direction, res.verdict) for _, ev, res in out.t1}
+    assert ("BREAKDOWN", "CONFIRMED") in verdicts
+    assert ("BREAKOUT", "FAKE") in verdicts
+    assert out.t1_entry_decisions == {}
+    e.market.assert_not_called()
+
+    await execute_write_async("DELETE FROM wall_break_events")
+    await insert_wall_break_event(_event(oi_expiry=PREV))
+    with env(now=f"{TODAY} 10:10") as e:
+        out_undet = await WallBreakMonitor().process_symbol("NVDA", make_eval())
+    assert len(out_undet.t1) == 1
+    assert out_undet.t1[0][2].verdict == "UNDETERMINED"
+    assert out_undet.t1_entry_decisions == {}
+    e.market.assert_not_called()
+
+
+async def test_upgrade_skips_evaluate_when_all_watchers_already_sent_p1() -> None:
+    await insert_wall_break_event(_event())
+    await _run_symbol(f"{TODAY} 10:10")
+    event_id = await _settled_event_id()
+    await claim_t1_send(event_id, 7, "P1", TODAY, 2)
+    await _anchor()
+
+    mon = WallBreakMonitor()
+    with env(now=f"{TODAY} 12:10", chain=make_chain(call_oi=400.0)) as e:
+        mon.begin_cycle()
+        out_u7 = await mon.process_symbol("NVDA", make_eval(), watcher_user_ids=[7])
+        assert out_u7.t1_upgrades == []
+        assert out_u7.t1_entry_decisions == {}
+        assert e.market.await_count == 0
+
+        # 同輪第二位尚未收到 P1 的使用者仍會補評估且不重抓 K 線
+        out_u8 = await mon.process_symbol("NVDA", make_eval(), watcher_user_ids=[8])
+        assert [int(r["id"]) for r in out_u8.t1_upgrades] == [event_id]
+        assert event_id in out_u8.t1_entry_decisions
+        assert e.market.await_count == 1
+        assert e.calls["15m"] == 1
 
 
 # ------------------------------------------------------------------ 多使用者

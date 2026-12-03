@@ -7,6 +7,7 @@ from typing import Any, Generator, cast
 import pytest
 
 import database
+import pin_noise
 import scheduler
 
 
@@ -19,6 +20,12 @@ def _isolated_db(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]
     # _poll_cursor 是模組層級游標，跨測試共用同一個 process，測試間必須重置，
     # 避免前一個測試留下的游標位置讓本測試的批次輪替變得不可預期。
     monkeypatch.setattr(scheduler, "_poll_cursor", 0)
+    monkeypatch.setattr(scheduler, "_priority_cursor", 0)
+    monkeypatch.setattr(pin_noise, "_last_attempt_ts", {})
+    monkeypatch.setattr(pin_noise, "_last_call_wall", {})
+    monkeypatch.setattr(pin_noise, "_round_count", 0)
+    monkeypatch.setattr(pin_noise, "_non_priority_used", 0)
+    monkeypatch.setattr(pin_noise, "_pending_non_priority", 0)
     yield
     try:
         os.remove(path)
@@ -306,10 +313,7 @@ def test_rotation_cycles_is_five() -> None:
 
 
 @pytest.mark.parametrize("n", [10, 7])
-def test_rotation_covers_all_non_priority_in_five_rounds(
-    monkeypatch: pytest.MonkeyPatch, n: int
-) -> None:
-    monkeypatch.setattr(scheduler, "_poll_cursor", 0)
+def test_rotation_covers_all_non_priority_in_five_rounds(n: int) -> None:
     symbols = [f"S{i}" for i in range(n)]
     counts: dict[str, int] = {s: 0 for s in symbols}
     for _ in range(scheduler.POLL_ROTATION_CYCLES):
@@ -380,7 +384,9 @@ async def test_poll_symbol_calls_pin_noise_and_survives_failure(
     async def _fake_nearest_chain(symbol: str) -> dict[str, Any]:
         return {"expiry": "2026-09-18", "calls": [], "puts": []}
 
-    async def _failing_pin(symbol: str, spot: float, call_wall: float) -> None:
+    async def _failing_pin(
+        symbol: str, spot: float, call_wall: float, **_kwargs: Any
+    ) -> None:
         calls.append((symbol, spot, call_wall))
         raise RuntimeError("boom")
 
@@ -393,3 +399,371 @@ async def test_poll_symbol_calls_pin_noise_and_survives_failure(
 
     assert calls == [("AAPL", 100.0, 110.0)]
     assert database.get_option_chain_snapshot("AAPL") is not None
+
+
+@pytest.mark.asyncio
+async def test_poll_symbol_reuses_nearest_chain_from_pin_noise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    nearest_calls: list[str] = []
+
+    async def _fake_gex_core(symbol: str, browser: object) -> dict[str, Any]:
+        return {
+            "spot": 100.0,
+            "net_gex": 1.0,
+            "call_wall": 110.0,
+            "put_wall": 90.0,
+            "gex_profile": {"98.0": 1.0, "100.0": 1.0, "102.0": 1.0},
+        }
+
+    async def _fake_pin(
+        symbol: str,
+        spot: float,
+        call_wall: float,
+        *,
+        out_nearest_chain: dict[str, Any] | None = None,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        if out_nearest_chain is not None:
+            out_nearest_chain.update(
+                {
+                    "expiry": "2026-12-04",
+                    "calls": [{"strike": 110.0, "openInterest": 500}],
+                    "puts": [{"strike": 90.0, "openInterest": 300}],
+                }
+            )
+        return {"schema": 1, "complete": True}
+
+    async def _fake_nearest_chain(symbol: str) -> dict[str, Any]:
+        nearest_calls.append(symbol)
+        return {"expiry": "should-not-use", "calls": [], "puts": []}
+
+    async def _no_sleep(delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(scheduler, "scrape_symbol_gex_core", _fake_gex_core)
+    monkeypatch.setattr(scheduler, "maybe_refresh_pin_noise", _fake_pin)
+    monkeypatch.setattr(scheduler, "fetch_nearest_option_chain", _fake_nearest_chain)
+    monkeypatch.setattr(scheduler.asyncio, "sleep", _no_sleep)
+
+    browser = cast(Any, _FakeBrowser())
+    await scheduler._poll_symbol("AAPL", browser, asyncio.Semaphore(1))
+
+    assert nearest_calls == []
+    chain_row = database.get_option_chain_snapshot("AAPL")
+    assert chain_row is not None
+    assert chain_row["expiry"] == "2026-12-04"
+    assert chain_row["calls"] == [{"strike": 110.0, "openInterest": 500}]
+    assert chain_row["puts"] == [{"strike": 90.0, "openInterest": 300}]
+
+
+@pytest.mark.asyncio
+async def test_poll_once_non_priority_eligible_when_priority_fills_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """持倉數 >= PIN_NOISE_MAX_SYMBOLS_PER_ROUND 時，非優先標的仍可取得 pin_noise 額度，
+    不被持倉標的長期餓死。"""
+    from zoneinfo import ZoneInfo
+
+    priorities = ["P1", "P2", "P3", "P4", "P5"]
+    non_priorities = ["N1", "N2"]
+    database.upsert_tracked_symbols(non_priorities, priority_symbols=priorities)
+
+    monkeypatch.setattr(scheduler, "_is_us_market_hours", lambda: True)
+    monkeypatch.setattr(
+        pin_noise,
+        "today_et",
+        lambda: datetime(
+            2026, 12, 3, 11, 0, tzinfo=ZoneInfo("America/New_York")
+        ).date(),
+    )
+
+    refreshed_pin_noise: list[str] = []
+
+    async def _fake_gex_core(symbol: str, browser: object) -> dict[str, Any]:
+        return {
+            "spot": 100.0,
+            "net_gex": 1.0,
+            "call_wall": 110.0,
+            "put_wall": 90.0,
+            "gex_profile": {"98.0": 1.0, "100.0": 1.0, "102.0": 1.0},
+        }
+
+    async def _fake_nearest_chain(symbol: str) -> None:
+        return None
+
+    async def _fake_initial(
+        symbol: str,
+    ) -> tuple[Any, list[str], dict[str, Any]]:
+        refreshed_pin_noise.append(symbol)
+        return (
+            object(),
+            ["2026-12-04", "2026-12-18"],
+            {
+                "expiry": "2026-12-04",
+                "calls": [
+                    {"strike": 110.0, "openInterest": 100, "impliedVolatility": 0.4}
+                ],
+                "puts": [],
+            },
+        )
+
+    async def _fake_chain(ticker: Any, expiry: str) -> dict[str, Any]:
+        return {
+            "calls": [{"strike": 110.0, "openInterest": 100, "impliedVolatility": 0.4}]
+        }
+
+    async def _no_sleep(delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(scheduler, "scrape_symbol_gex_core", _fake_gex_core)
+    monkeypatch.setattr(scheduler, "fetch_nearest_option_chain", _fake_nearest_chain)
+    monkeypatch.setattr(
+        scheduler, "maybe_refresh_pin_noise", pin_noise.maybe_refresh_pin_noise
+    )
+    monkeypatch.setattr(pin_noise, "_fetch_initial", _fake_initial)
+    monkeypatch.setattr(pin_noise, "_fetch_chain", _fake_chain)
+    monkeypatch.setattr(scheduler.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(pin_noise.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(
+        scheduler, "async_playwright", lambda: _FakeAsyncPlaywrightCtx()
+    )
+
+    await scheduler.poll_once()
+    assert any(sym in non_priorities for sym in refreshed_pin_noise)
+    assert len(refreshed_pin_noise) == pin_noise.PIN_NOISE_MAX_SYMBOLS_PER_ROUND
+
+
+@pytest.mark.asyncio
+async def test_poll_once_non_priority_still_eligible_when_gex_slower_than_priorities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """即使非優先標的 GEX 抓取比持倉慢，保留名額機制仍能確保其拿到 pin_noise 額度。"""
+    from zoneinfo import ZoneInfo
+
+    priorities = ["P1", "P2", "P3", "P4", "P5"]
+    non_priorities = ["N1", "N2"]
+    database.upsert_tracked_symbols(non_priorities, priority_symbols=priorities)
+
+    monkeypatch.setattr(scheduler, "_is_us_market_hours", lambda: True)
+    monkeypatch.setattr(
+        pin_noise,
+        "today_et",
+        lambda: datetime(
+            2026, 12, 3, 11, 0, tzinfo=ZoneInfo("America/New_York")
+        ).date(),
+    )
+
+    refreshed_pin_noise: list[str] = []
+    real_sleep = asyncio.sleep
+
+    async def _fake_gex_core(symbol: str, browser: object) -> dict[str, Any]:
+        if symbol in non_priorities:
+            await real_sleep(0.05)
+        return {
+            "spot": 100.0,
+            "net_gex": 1.0,
+            "call_wall": 110.0,
+            "put_wall": 90.0,
+            "gex_profile": {"98.0": 1.0, "100.0": 1.0, "102.0": 1.0},
+        }
+
+    async def _fake_nearest_chain(symbol: str) -> None:
+        return None
+
+    async def _fake_initial(
+        symbol: str,
+    ) -> tuple[Any, list[str], dict[str, Any]]:
+        refreshed_pin_noise.append(symbol)
+        return (
+            object(),
+            ["2026-12-04", "2026-12-18"],
+            {
+                "expiry": "2026-12-04",
+                "calls": [
+                    {"strike": 110.0, "openInterest": 100, "impliedVolatility": 0.4}
+                ],
+                "puts": [],
+            },
+        )
+
+    async def _fake_chain(ticker: Any, expiry: str) -> dict[str, Any]:
+        return {
+            "calls": [{"strike": 110.0, "openInterest": 100, "impliedVolatility": 0.4}]
+        }
+
+    async def _no_sleep(delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(scheduler, "scrape_symbol_gex_core", _fake_gex_core)
+    monkeypatch.setattr(scheduler, "fetch_nearest_option_chain", _fake_nearest_chain)
+    monkeypatch.setattr(
+        scheduler, "maybe_refresh_pin_noise", pin_noise.maybe_refresh_pin_noise
+    )
+    monkeypatch.setattr(pin_noise, "_fetch_initial", _fake_initial)
+    monkeypatch.setattr(pin_noise, "_fetch_chain", _fake_chain)
+    monkeypatch.setattr(scheduler.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(pin_noise.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(
+        scheduler, "async_playwright", lambda: _FakeAsyncPlaywrightCtx()
+    )
+
+    await scheduler.poll_once()
+    assert any(sym in non_priorities for sym in refreshed_pin_noise)
+    assert len(refreshed_pin_noise) == pin_noise.PIN_NOISE_MAX_SYMBOLS_PER_ROUND
+
+
+@pytest.mark.asyncio
+async def test_poll_once_releases_reservation_when_non_priority_gex_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """非優先標的若在 GEX 階段失敗未呼叫 pin_noise，仍應釋放保留名額。"""
+    from zoneinfo import ZoneInfo
+
+    priorities = ["P1", "P2", "P3", "P4", "P5"]
+    non_priorities = ["N1", "N2"]
+    database.upsert_tracked_symbols(non_priorities, priority_symbols=priorities)
+
+    monkeypatch.setattr(scheduler, "_is_us_market_hours", lambda: True)
+    monkeypatch.setattr(
+        pin_noise,
+        "today_et",
+        lambda: datetime(
+            2026, 12, 3, 11, 0, tzinfo=ZoneInfo("America/New_York")
+        ).date(),
+    )
+
+    refreshed_pin_noise: list[str] = []
+
+    async def _fake_gex_core(symbol: str, browser: object) -> dict[str, Any]:
+        if symbol in non_priorities:
+            raise RuntimeError("gex failed")
+        return {
+            "spot": 100.0,
+            "net_gex": 1.0,
+            "call_wall": 110.0,
+            "put_wall": 90.0,
+            "gex_profile": {"98.0": 1.0, "100.0": 1.0, "102.0": 1.0},
+        }
+
+    async def _fake_nearest_chain(symbol: str) -> None:
+        return None
+
+    async def _fake_initial(
+        symbol: str,
+    ) -> tuple[Any, list[str], dict[str, Any]]:
+        refreshed_pin_noise.append(symbol)
+        return (
+            object(),
+            ["2026-12-04", "2026-12-18"],
+            {
+                "expiry": "2026-12-04",
+                "calls": [
+                    {"strike": 110.0, "openInterest": 100, "impliedVolatility": 0.4}
+                ],
+                "puts": [],
+            },
+        )
+
+    async def _fake_chain(ticker: Any, expiry: str) -> dict[str, Any]:
+        return {
+            "calls": [{"strike": 110.0, "openInterest": 100, "impliedVolatility": 0.4}]
+        }
+
+    async def _no_sleep(delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(scheduler, "scrape_symbol_gex_core", _fake_gex_core)
+    monkeypatch.setattr(scheduler, "fetch_nearest_option_chain", _fake_nearest_chain)
+    monkeypatch.setattr(
+        scheduler, "maybe_refresh_pin_noise", pin_noise.maybe_refresh_pin_noise
+    )
+    monkeypatch.setattr(pin_noise, "_fetch_initial", _fake_initial)
+    monkeypatch.setattr(pin_noise, "_fetch_chain", _fake_chain)
+    monkeypatch.setattr(scheduler.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(pin_noise.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(
+        scheduler, "async_playwright", lambda: _FakeAsyncPlaywrightCtx()
+    )
+
+    await scheduler.poll_once()
+    assert pin_noise._pending_non_priority == 0
+    assert len(refreshed_pin_noise) == pin_noise.PIN_NOISE_MAX_SYMBOLS_PER_ROUND
+
+
+@pytest.mark.asyncio
+async def test_poll_once_priority_not_starved_when_non_priority_fills_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """non_priority_batch >= PIN_NOISE_MAX_SYMBOLS_PER_ROUND 時，持倉標的仍保留至少 1 個 pin_noise 名額，不會被非優先標的餓死。"""
+    from zoneinfo import ZoneInfo
+
+    priorities = ["P1", "P2"]
+    # POLL_ROTATION_CYCLES=5，20 檔非優先標的每輪批次大小為 ceil(20/5)=4 (>= PIN_NOISE_MAX_SYMBOLS_PER_ROUND)
+    non_priorities = [f"N{i:02d}" for i in range(20)]
+    database.upsert_tracked_symbols(non_priorities, priority_symbols=priorities)
+
+    monkeypatch.setattr(scheduler, "_is_us_market_hours", lambda: True)
+    monkeypatch.setattr(
+        pin_noise,
+        "today_et",
+        lambda: datetime(
+            2026, 12, 3, 11, 0, tzinfo=ZoneInfo("America/New_York")
+        ).date(),
+    )
+
+    refreshed_pin_noise: list[str] = []
+
+    async def _fake_gex_core(symbol: str, browser: object) -> dict[str, Any]:
+        return {
+            "spot": 100.0,
+            "net_gex": 1.0,
+            "call_wall": 110.0,
+            "put_wall": 90.0,
+            "gex_profile": {"98.0": 1.0, "100.0": 1.0, "102.0": 1.0},
+        }
+
+    async def _fake_nearest_chain(symbol: str) -> None:
+        return None
+
+    async def _fake_initial(
+        symbol: str,
+    ) -> tuple[Any, list[str], dict[str, Any]]:
+        refreshed_pin_noise.append(symbol)
+        return (
+            object(),
+            ["2026-12-04", "2026-12-18"],
+            {
+                "expiry": "2026-12-04",
+                "calls": [
+                    {"strike": 110.0, "openInterest": 100, "impliedVolatility": 0.4}
+                ],
+                "puts": [],
+            },
+        )
+
+    async def _fake_chain(ticker: Any, expiry: str) -> dict[str, Any]:
+        return {
+            "calls": [{"strike": 110.0, "openInterest": 100, "impliedVolatility": 0.4}]
+        }
+
+    async def _no_sleep(delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(scheduler, "scrape_symbol_gex_core", _fake_gex_core)
+    monkeypatch.setattr(scheduler, "fetch_nearest_option_chain", _fake_nearest_chain)
+    monkeypatch.setattr(
+        scheduler, "maybe_refresh_pin_noise", pin_noise.maybe_refresh_pin_noise
+    )
+    monkeypatch.setattr(pin_noise, "_fetch_initial", _fake_initial)
+    monkeypatch.setattr(pin_noise, "_fetch_chain", _fake_chain)
+    monkeypatch.setattr(scheduler.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(pin_noise.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(
+        scheduler, "async_playwright", lambda: _FakeAsyncPlaywrightCtx()
+    )
+
+    await scheduler.poll_once()
+    assert any(sym in priorities for sym in refreshed_pin_noise)
+    assert any(sym in non_priorities for sym in refreshed_pin_noise)
+    assert len(refreshed_pin_noise) == pin_noise.PIN_NOISE_MAX_SYMBOLS_PER_ROUND
