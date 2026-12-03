@@ -7,6 +7,7 @@ from typing import Dict, List, Optional
 
 import database
 from services import market_data_service, news_service
+from cogs.embed_builders._x_track_gate import TrackGateVerdict
 from cogs.embed_builder import (
     create_error_embed,
     create_media_sentiment_embed,
@@ -435,6 +436,13 @@ class SymbolHubView(discord.ui.View):
                     trading_strategy, self.symbol, target_spot, radar=self.base_data
                 )
 
+            gate = self.base_data.get("track_gate_verdict")
+            gate_note = (
+                gate.line()
+                if isinstance(gate, TrackGateVerdict) and gate.blocked
+                else None
+            )
+
             if squeeze_advice is not None:
                 embed = create_squeeze_entry_embed(
                     self.symbol,
@@ -445,6 +453,7 @@ class SymbolHubView(discord.ui.View):
                     stop_loss=squeeze_advice.stop_loss,
                     trading_strategy=trading_strategy,
                     dynamic_regime=squeeze_advice.regime,
+                    gate_note=gate_note,
                 )
                 return
 
@@ -460,6 +469,7 @@ class SymbolHubView(discord.ui.View):
                 ),
                 dynamic_regime_reason=dynamic_regime_reason,
                 structure_directive=structure_directive,
+                gate_note=gate_note,
             )
         except Exception as e:
             logger.exception(f"[{self.symbol}] Entry rules check failed: {e}")
