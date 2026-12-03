@@ -68,16 +68,16 @@ def test_x_panel_missing_quote_fields_show_dash() -> None:
         {"symbol": "ZZZ", "quote": {"c": 100.0, "dp": 1.0, "d": 1.0}}
     )
     text = _fields_text(embed)
-    assert "開盤: \x1b[1;36m--\x1b[0m" in text
-    assert "前收: \x1b[1;30m--\x1b[0m" in text
-    assert "\x1b[1;31m0.00" not in text and "\x1b[1;32m0.00" not in text
+    # 開盤／前收缺值時整段省略，不得以 0.00 充數
+    assert "收盤價" in text or "現價" in text
+    assert "前收 $0" not in text and "$0.00" not in text
 
 
 def test_x_panel_no_quote_shows_dash_price() -> None:
     embed = create_tactical_symbol_embed({"symbol": "ZZZ", "quote": {}})
     text = _fields_text(embed)
-    assert "$0.00" not in text.split("15m ATR")[0]
-    assert "現價: \x1b[1;37m--\x1b[0m" in text
+    assert "$0.00" not in text
+    assert "現價: --" in text
 
 
 def test_x_panel_volume_profile_missing_hvn() -> None:
@@ -97,8 +97,9 @@ def test_x_panel_volume_profile_missing_hvn() -> None:
         }
     )
     text = _fields_text(embed)
-    assert "(HVN): \x1b[1;35m--\x1b[0m" in text
-    assert "$95.00" in text
+    assert "LVN $95.00" in text
+    assert "HVN $" not in text
+    assert "HVN" in text.split("欄位已折疊")[1]
 
 
 def test_holdings_missing_quote_is_dash_and_excluded() -> None:

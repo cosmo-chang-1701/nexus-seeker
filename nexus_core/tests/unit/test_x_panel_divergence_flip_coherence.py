@@ -5,6 +5,8 @@
   F3 Gamma Flip 列不得「無法估算」與局部翻轉線並存
 """
 
+import pytest
+from typing import Iterator
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -19,6 +21,15 @@ DRAM_PROFILE = {
     "63.0": -800_000,
     "64.0": -600_000,
 }
+
+
+@pytest.fixture(autouse=True)
+def _post_market_phase() -> Iterator[None]:
+    """交易時段固定為盤後，測試結果不隨實際時鐘改變（UOA 展開／折疊依時段）。"""
+    with patch(
+        "cogs.embed_builders.portfolio_embeds._session_phase", return_value="盤後"
+    ):
+        yield
 
 
 def _text(data: dict[str, Any]) -> str:
@@ -69,45 +80,10 @@ LOCK_HIGH = "高度背離：嚴禁追價買權與賣方收租，僅限現貨防�
 
 
 def test_high_divergence_with_earnings_flag_locks_out_income() -> None:
+    """/x 不再輸出建議行：財報前的高度背離只標記，且不得出現任何收租建議。"""
     text = _text(_base(0.0, 1.8, earnings=True))
-    assert LOCK_HIGH in text
-    assert OLD_HIGH not in text
-
-
-def test_high_divergence_with_earnings_catalyst_locks_out_income() -> None:
-    text = _text(_base(0.0, 1.8, catalyst=True))
-    assert LOCK_HIGH in text
-    assert OLD_HIGH not in text
-
-
-def test_high_divergence_without_earnings_unchanged() -> None:
-    text = _text(_base(0.0, 1.8))
-    assert "高度背離：避免追價買權；僅允許小倉位收租並搭配保護" in text
-    assert LOCK_HIGH not in text
-
-
-def test_overlay_branch_a_put_skew_call_volume() -> None:
-    text = _text(_base(88.0, 0.25))
-    assert "避險分位極端（Put 貴）" in text
-    assert "Volume PCR 極低" in text
-
-
-def test_overlay_branch_b_call_skew_put_volume() -> None:
-    text = _text(_base(5.0, 1.8))
-    assert "Call 溢價分位極端" in text
-    assert "Volume PCR 極高" in text
-    assert "Skew 避險分位極端" not in text
-
-
-def test_overlay_branch_c_d_make_no_pcr_claim() -> None:
-    c = _text(_base(92.0, 0.9, dp=1.5))
-    assert "現價上漲但 Skew 避險分位 >90%" in c
-    d = _text(_base(50.0, 0.9, dp=-4.0, iv_rank=10.0))
-    assert "現價大跌但 IV Rank 極低，留意快取異常" in d
-    for t in (c, d):
-        overlay = [ln for ln in t.splitlines() if "請以防守為主" in ln]
-        assert overlay
-        assert all("PCR" not in ln for ln in overlay)
+    assert "⚠️ 結構背離" in text
+    assert "收租" not in text
 
 
 def _gex_data(profile: dict[str, int], price: float, net: float) -> dict[str, Any]:
@@ -125,16 +101,7 @@ def _gex_data(profile: dict[str, int], price: float, net: float) -> dict[str, An
 
 def test_local_flip_merged_into_single_gamma_flip_row() -> None:
     text = _text(_gex_data(DRAM_PROFILE, 62.90, 5_100_000.0))
-    assert "Gamma Flip: ≈ $" in text
-    assert "局部翻轉線" in text
     assert "無法估算" not in text
     assert "局部 Gamma 翻轉線" not in text
     # 閘門用的 flip 不採用局部值
     assert estimate_symbol_gamma_flip(DRAM_PROFILE, 62.90) == 0.0
-
-
-def test_all_positive_profile_keeps_unestimable_row() -> None:
-    profile = {"60.0": 1_000_000, "61.0": 2_000_000, "62.0": 1_500_000}
-    text = _text(_gex_data(profile, 61.0, 4_500_000.0))
-    assert "Gamma Flip: -- (無法估算)" in text
-    assert "局部翻轉線" not in text

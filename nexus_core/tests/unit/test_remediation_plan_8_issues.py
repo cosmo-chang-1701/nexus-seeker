@@ -2,6 +2,7 @@
 physical wall constraints, and floating-point precision guards.
 """
 
+import re
 from typing import Any
 
 import pytest
@@ -56,7 +57,7 @@ def test_portfolio_embed_putwall_reanchor_on_spot_equal() -> None:
     embed = create_tactical_symbol_embed(data)
     text = _get_embed_all_text(embed)
     # PutWall 應重錨至 95.00，且標註動態重錨
-    assert "PutWall: $95.00 (動態重錨)" in text
+    assert re.search(r"95\.00 \|[^\n]*PutWall", text)
     assert "⚠️ [數據異常：PutWall已高於現價]" not in text
 
 
@@ -126,7 +127,7 @@ def test_portfolio_embed_breached_putwall_has_no_entry_verdict() -> None:
     text = _get_embed_all_text(embed)
     for gone in ("盈虧比", "非進場點", "動態門檻", "進場甜蜜點", "❌ 不足"):
         assert gone not in text
-    assert "PutWall" in text and "CallWall: $110.00" in text
+    assert "PutWall" in text and re.search(r"110\.00 \|[^\n]*CallWall", text)
 
 
 # ---------------------------------------------------------------------------

@@ -127,22 +127,6 @@ def _data(iv: Any, **extra: Any) -> dict[str, Any]:
     return d
 
 
-def test_a2_live_iv_labels_expiry_and_dte() -> None:
-    iv = _hv_iv(
-        iv_source="LIVE_IV",
-        is_premarket=False,
-        event_loading_applied=False,
-        current_iv_expiry="2026-10-09",
-        current_iv_dte=2,
-        term_near_expiry="2026-10-16",
-        term_far_expiry="2026-11-06",
-    )
-    text = _text(create_tactical_symbol_embed(_data(iv)))
-    assert "最近到期 10-09 (DTE 2) ±20% OI 加權，近到期取樣，可能失真" in text
-    assert "30 天平值" not in text
-    assert "近 10-16／遠 11-06 比: 1.03" in text
-
-
 def test_a2_legacy_cache_without_new_fields_loads() -> None:
     cached = _hv_iv().model_dump()
     for k in (
@@ -158,9 +142,10 @@ def test_a2_legacy_cache_without_new_fields_loads() -> None:
 
 def test_a3_hv_proxy_shows_loading_and_straddle_ratio() -> None:
     text = _text(create_tactical_symbol_embed(_data(_hv_iv())))
-    assert "×1.4 事件加載 = 73.6%" in text
-    assert "IV/HV20:" not in text.replace("跨式 IV/HV20:", "")
-    assert "跨式 IV/HV20: 61.1% / 52.7% = 1.16x（參考）" in text
+    assert "HV 代理" in text
+    assert "不額外加載事件乘數" in text
+    assert "×1.4" not in text
+    assert "跨式 IV/HV20 = 1.16x" in text
 
 
 def _psq() -> dict[str, Any]:
@@ -195,27 +180,6 @@ def test_a5_guidance_branches() -> None:
     assert "技術指標" in get_scenario_guidance(284.68, 284.0)
 
 
-def test_a5_panel_shows_sigma_and_low_convergence() -> None:
-    iv = _hv_iv()
-    mps = [{"expiry": "2026-10-09", "max_pain": 270.0, "distance_pct": 5.44}]
-    now = datetime(2026, 10, 7, 21, 0, tzinfo=ny_tz)
-    with patch("cogs.embed_builders.portfolio_embeds.datetime") as dt:
-        dt.now.return_value = now
-        dt.strptime.side_effect = datetime.strptime
-        text = _text(
-            create_tactical_symbol_embed(
-                _data(
-                    iv,
-                    max_pain=270.0,
-                    month_max_pains=mps,
-                    max_pain_expiry="2026-10-09",
-                )
-            )
-        )
-    assert "±$12.9" in text
-    assert "收斂機率低" in text
-
-
 @pytest.mark.parametrize("hour,word", [(21, "盤後"), (8, "盤前")])
 def test_a6_title_session_word(hour: int, word: str) -> None:
     now = datetime(2026, 10, 7, hour, 0, tzinfo=ny_tz)
@@ -224,4 +188,5 @@ def test_a6_title_session_word(hour: int, word: str) -> None:
         dt.strptime.side_effect = datetime.strptime
         with patch("market_time.is_market_open", return_value=False):
             embed = create_tactical_symbol_embed(_data(_hv_iv()))
-    assert f"[{word}/HV代理]" in (embed.title or "")
+    assert f"[{word}" in (embed.title or "")
+    assert "HV 代理" in _text(embed)

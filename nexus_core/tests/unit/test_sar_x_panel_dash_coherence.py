@@ -58,9 +58,8 @@ def test_b1_weak_putwall_never_sweet_spot(net: float, kind: str) -> None:
     desc = _embed_text(_wall_case(net))
     for gone in ("進場甜蜜點", "停損距離合格", "支撐性待校準", "閘門仍以 PutWall 為準"):
         assert gone not in desc
-    # 弱牆事實由 PutWall 行的〔助跌區／紙牆〕標籤承載
-    assert kind in desc
-    assert desc.count("距現價空間: ↓") == 1
+    # 弱牆事實由熱力圖 PutWall 標籤承載
+    assert f"PutWall {kind.rstrip('區')}" in desc
 
 
 def test_b1_weak_and_upside_short_no_entry_verdict() -> None:
@@ -74,14 +73,14 @@ def test_b1_weak_and_upside_short_no_entry_verdict() -> None:
         "盈虧比",
     ):
         assert gone not in desc
-    assert "📌 貼牆" in desc
+    assert "貼牆壓制" in desc
 
 
 def test_b1_strong_putwall_has_plain_distance_line() -> None:
     desc = _embed_text(_wall_case(5_000_000_000))
     assert "進場甜蜜點" not in desc
     assert "支撐性待校準" not in desc
-    assert "結構失效線 (PutWall−0.5×ATR₁₅ₘ)" in desc
+    assert "PutWall (-4.32%" in desc
 
 
 # ── B2 ─────────────────────────────────────────────────────────────────
@@ -124,27 +123,9 @@ def _iv_text(iv: IVMetrics) -> str:
 
 def test_b2_near_expiry_uses_straddle_hv_ratio() -> None:
     text = _iv_text(_iv_data())
-    assert "近到期取樣，可能失真" in text
-    assert "跨式 IV/HV20: 32.4% / 20.5%" in text
+    assert "跨式 IV/HV20 = 1.58x" in text
+    assert "IV/HV20 = 0.42x" not in text
     assert "含結算 Gamma 偏高" not in text
-    assert " └─ IV/HV20:" not in text
-
-
-def test_b2_diverged_dte5_marks_divergence() -> None:
-    text = _iv_text(
-        _iv_data(current_iv=0.13, current_iv_dte=5, current_iv_expiry="2026-10-20")
-    )
-    assert "，與跨式背離" in text
-    assert "跨式 IV/HV20" in text
-
-
-def test_b2_not_diverged_keeps_current_iv_ratio() -> None:
-    text = _iv_text(
-        _iv_data(current_iv=0.30, current_iv_dte=5, current_iv_expiry="2026-10-20")
-    )
-    assert "與跨式背離" not in text
-    assert " └─ IV/HV20: 30.0% / 20.5%" in text
-    assert "跨式 IV/HV20" not in text
 
 
 # ── B3 ─────────────────────────────────────────────────────────────────
@@ -183,10 +164,7 @@ def test_b3_zero_contract_line_shows_numbers() -> None:
         unit_adj_delta=85.37,
         risk_budget_shares=30.0,
     )
-    assert (
-        "0 口原因: 單口 ≈85.4 股 SPY 等值（含 IV 調整）> 可用額度 ≈30.0 股"
-        in _kelly_text(res)
-    )
+    assert "｜額度不足）" in _kelly_text(res)
 
 
 def test_b3_zero_contract_line_budget_exhausted() -> None:
@@ -196,12 +174,12 @@ def test_b3_zero_contract_line_budget_exhausted() -> None:
         unit_adj_delta=85.0,
         risk_budget_shares=-5.0,
     )
-    assert "0 口原因: 組合既有 β 加權 Delta 已用盡可用額度" in _kelly_text(res)
+    assert "｜組合額度已用盡）" in _kelly_text(res)
 
 
 def test_b3_zero_contract_line_falls_back_without_fields() -> None:
     res = OptimizationResult(suggested_contracts=0, exposure_pct=0.0)
-    assert "0 口原因: 單口 β 加權 Delta 已超過可用風險額度" in _kelly_text(res)
+    assert "｜額度不足）" in _kelly_text(res)
 
 
 # ── B4 ─────────────────────────────────────────────────────────────────

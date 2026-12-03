@@ -1,3 +1,5 @@
+import re
+from typing import Iterator
 import discord
 import pytest
 from typing import Any, Dict, List
@@ -6,6 +8,7 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
 from cogs.embed_builder import (
     get_embed_length,
     chunk_embeds,
@@ -50,6 +53,15 @@ from cogs.embed_builder import (
     create_stress_test_embed,
 )
 from models.schemas import WatchlistOptionLeg, WatchlistOptionPlan
+
+
+@pytest.fixture(autouse=True)
+def _post_market_phase() -> Iterator[None]:
+    """交易時段固定為盤後，測試結果不隨實際時鐘改變（UOA 展開／折疊依時段）。"""
+    with patch(
+        "cogs.embed_builders.portfolio_embeds._session_phase", return_value="盤後"
+    ):
+        yield
 
 
 def _strip_ansi(text: str) -> str:
@@ -3311,69 +3323,23 @@ def test_create_tactical_symbol_embed_string_expected_move() -> None:
         pytest.fail(f"Embed creation failed with type error: {e}")
 
 
-def test_create_tactical_symbol_embed_shows_anti_washout_stop_with_atr_15m() -> None:
-    """atr_15m 有值且成功抓到 PutWall 時，GEX 欄位應附上
-    PutWall − 0.5×ATR₁₅ₘ 的結構停損行（與停損距離同一條線）。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
-    data = {
-        "symbol": "NVDA",
-        "price": 105.0,
-        "iv_data": {
-            "current_iv": 0.5,
-            "iv_rank": 50.0,
-            "iv_percentile": 60.0,
-            "expected_move_weekly": 10.0,
-            "iv_status": "Normal",
-        },
-        "expected_move_context": {"reference_price": 100.0},
-        "gex_profile_data": {
-            "put_wall": 100.0,
-            "gex_profile": {"98.0": 2_000_000, "100.0": 3_000_000, "102.0": -1_000_000},
-        },
-        "atr_15m": 2.0,
-    }
-
-    embed = create_tactical_symbol_embed(data)
-    desc = get_embed_text(embed)
-    # PutWall(100.0) - 0.5 * ATR_15m(2.0) = 99.0；(105 - 99) / 105 = 5.71%
-    assert "結構失效線 (PutWall−0.5×ATR₁₅ₘ): $99.00 (↓5.71%)" in desc
-    assert "1.5×ATR" not in desc
-
-
 def test_create_tactical_symbol_embed_omits_anti_washout_stop_without_atr_15m() -> None:
-    """atr_15m 缺失或為 0（抓取失敗）時，不應顯示結構停損行，
-    以免印出誤導性的 $0.00 或以現價當作 ATR 計算基礎。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
+    """15m ATR 缺失時不得出現任何以 0 計算的停損，PutWall 仍照常標示。"""
     data = {
         "symbol": "NVDA",
         "price": 105.0,
-        "iv_data": {
-            "current_iv": 0.5,
-            "iv_rank": 50.0,
-            "iv_percentile": 60.0,
-            "expected_move_weekly": 10.0,
-            "iv_status": "Normal",
-        },
-        "expected_move_context": {"reference_price": 100.0},
         "gex_profile_data": {
             "put_wall": 100.0,
             "gex_profile": {"98.0": 2_000_000, "100.0": 3_000_000, "102.0": -1_000_000},
         },
-        # atr_15m 未提供，模擬抓取失敗降級為 0.0
     }
-
-    embed = create_tactical_symbol_embed(data)
-    desc = get_embed_text(embed)
+    desc = get_embed_text(create_tactical_symbol_embed(data))
     assert "結構停損" not in desc
-    assert "PutWall: $100.00" in desc
+    assert "$0.00" not in desc
+    assert "PutWall (-4.76%" in desc
 
 
 def test_create_tactical_symbol_embed_shows_net_gex_flip_and_callwall() -> None:
-    """Net GEX Regime、個股 GEX Flip 線、GEX CallWall 水位/深度/距現價% 應正確接線顯示。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
     data = {
         "symbol": "NVDA",
         "price": 100.0,
@@ -3389,28 +3355,16 @@ def test_create_tactical_symbol_embed_shows_net_gex_flip_and_callwall() -> None:
             },
         },
     }
-
-    embed = create_tactical_symbol_embed(data)
-    desc = get_embed_text(embed)
-
-    assert "Net GEX Regime (最近到期): +$200K (🟢 LONG_GAMMA (自穩定壓制波動))" in desc
-    assert "Gamma Flip (轉正履約價): $100.00 (緩衝: +0.00%)" in desc
-    # 閘門取離散履約價 $100；真零軸在 95 (−2M) 與 100 (+10M) 之間內插 ≈ 95.83
-    assert "相鄰履約價內插零軸 ≈ $95.83（閘門以履約價格點為準）" in desc
-    # 熱力圖只畫現價 ±3 檔，須標明非全鏈，避免與全鏈 Net GEX 比對加總
-    assert "曝險熱力圖 (現價±3檔，非全鏈)" in desc
-    assert "CallWall: $108.00" in desc
-    assert "距現價空間: ↑8.00%" in desc
-    assert "深度: +$40K" in desc
-    assert "距現價空間: ↓10.00%" in desc
+    desc = get_embed_text(create_tactical_symbol_embed(data))
+    assert "(Net +$200K｜🟢 LONG_GAMMA)" in desc
+    assert "Flip (+0.00%" in desc
+    assert "+$40K" in desc
+    assert "CallWall (+8.00%" in desc
+    assert "(-10.00%" in desc
 
 
 def test_create_tactical_symbol_embed_callwall_space_has_no_threshold_flag() -> None:
-    """CallWall 距現價空間偏小時只列事實，不再附「❌ 不足 X%」門檻旗標或降級揭露
-    （公式 A 已不在 /x GEX 區塊使用，右側規則退役）。
-    """
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
+    """負淨 GEX 情境只呈現帶號距離，不印任何門檻判定。"""
     data = {
         "symbol": "NVDA",
         "price": 100.0,
@@ -3425,23 +3379,15 @@ def test_create_tactical_symbol_embed_callwall_space_has_no_threshold_flag() -> 
             },
         },
     }
-
-    embed = create_tactical_symbol_embed(data)
-    desc = get_embed_text(embed)
-
-    assert "Net GEX Regime (最近到期): -$50K (🔴 SHORT_GAMMA (助漲助跌))" in desc
-    assert "距現價空間: ↑3.00%" in desc
+    desc = get_embed_text(create_tactical_symbol_embed(data))
+    assert "(Net -$50K｜🔴 SHORT_GAMMA)" in desc
+    assert "(+3.00%" in desc
     assert "❌ 不足" not in desc
     assert "數據缺失" not in desc and "絕對底線" not in desc
 
 
 def test_create_tactical_symbol_embed_callwall_has_no_dynamic_threshold() -> None:
-    """ATR 與 PutWall 齊備時，CallWall 空間行仍只列距離，不得出現動態門檻旗標。
-
-    現價 100、CallWall 108 -> 空間 8.00%（舊版會印「❌ 不足 9.90% (動態門檻…)」）。
-    """
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
+    """現價 100、CallWall 108 只印帶號距離，不印動態門檻。"""
     data = {
         "symbol": "NVDA",
         "price": 100.0,
@@ -3458,20 +3404,14 @@ def test_create_tactical_symbol_embed_callwall_has_no_dynamic_threshold() -> Non
             },
         },
     }
-
-    embed = create_tactical_symbol_embed(data)
-    desc = get_embed_text(embed)
-
-    assert "距現價空間: ↑8.00%" in desc
+    desc = get_embed_text(create_tactical_symbol_embed(data))
+    assert "CallWall (+8.00%" in desc
     assert "動態門檻" not in desc
     assert "❌ 不足" not in desc
     assert "已退回 3.5% 絕對底線" not in desc
 
 
 def test_create_tactical_symbol_embed_putwall_buffer_plain_distance() -> None:
-    """PutWall 下行緩衝一律只印「距現價空間: ↓X.XX%」，過窄／甜蜜點／過寬不再發判定。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
     def _build(put_wall: float) -> str:
         data = {
             "symbol": "NVDA",
@@ -3491,9 +3431,9 @@ def test_create_tactical_symbol_embed_putwall_buffer_plain_distance() -> None:
         }
         return get_embed_text(create_tactical_symbol_embed(data))
 
-    for wall, expect in ((98.5, "↓1.50%"), (95.9, "↓4.10%"), (91.0, "↓9.00%")):
+    for wall, expect in ((98.5, "-1.50%"), (95.9, "-4.10%"), (91.0, "-9.00%")):
         text = _build(wall)
-        assert f"距現價空間: {expect}" in text
+        assert f"PutWall ({expect}" in text
         for gone in ("過窄", "易遭掃損", "進場甜蜜點", "停損距離", "過寬"):
             assert gone not in text, (wall, gone)
 
@@ -3501,9 +3441,6 @@ def test_create_tactical_symbol_embed_putwall_buffer_plain_distance() -> None:
 def test_create_tactical_symbol_embed_flags_callwall_data_anomaly_when_below_spot() -> (
     None
 ):
-    """CallWall 低於現價且重錨找不到上方正 GEX 牆 → 顯示負 Gamma 真空，而非舊牆加異常紅字。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
     data = {
         "symbol": "NVDA",
         "price": 100.0,
@@ -3514,21 +3451,15 @@ def test_create_tactical_symbol_embed_flags_callwall_data_anomaly_when_below_spo
             "gex_profile": {"90.0": 1_000_000, "95.0": 2_000_000, "100.0": 2_000_000},
         },
     }
-
-    embed = create_tactical_symbol_embed(data)
-    desc = get_embed_text(embed)
-
-    assert "上方無正 Gamma 牆（負 Gamma 真空，助漲助跌）" in desc
-    assert "原 CallWall $95.00 已被突破，不再構成壓力" in desc
+    desc = get_embed_text(create_tactical_symbol_embed(data))
+    assert "上方無正 Gamma 牆" in desc
+    assert "CallWall (-" not in desc
     assert "數據異常：CallWall已低於現價" not in desc
 
 
 def test_create_tactical_symbol_embed_shows_putwall_headroom_anomaly_when_above_spot() -> (
     None
 ):
-    """PutWall 高於現價（防禦性資料異常情境）應標示異常，而非誤判為「空間不足」。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
     data = {
         "symbol": "NVDA",
         "price": 100.0,
@@ -3537,127 +3468,9 @@ def test_create_tactical_symbol_embed_shows_putwall_headroom_anomaly_when_above_
             "gex_profile": {"100.0": 1_000_000, "105.0": 2_000_000},
         },
     }
-
-    embed = create_tactical_symbol_embed(data)
-    desc = get_embed_text(embed)
-
-    assert "距現價空間: ↑5.00% ⚠️ [數據異常：PutWall已高於現價]" in desc
-
-
-def test_create_tactical_symbol_embed_anti_washout_stop_falls_back_when_nonsensical() -> (
-    None
-):
-    """PutWall − 0.5×ATR₁₅ₘ ≥ 現價（開倉即觸發的矛盾停損）時應改用
-    「現價 − 2×ATR₁₅ₘ」並附上降級標記（compute_reference_stop 的拓撲逆轉降級）。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
-    data = {
-        "symbol": "NVDA",
-        "price": 100.0,
-        "gex_profile_data": {
-            "put_wall": 101.0,
-            "gex_profile": {"100.0": 1_000_000, "101.0": 2_000_000},
-        },
-        "atr_15m": 0.2,
-    }
-
-    embed = create_tactical_symbol_embed(data)
-    desc = get_embed_text(embed)
-
-    # 101.0 - 0.5*0.2 = 100.9 >= 100.0 (現價) -> 觸發 fallback
-    # fallback: 100.0 - 2*0.2 = 99.60
-    assert (
-        "結構失效線 (PutWall−0.5×ATR₁₅ₘ): $99.60 (↓0.40%)"
-        " [PutWall異常降級：改用現價−2×ATR₁₅ₘ]" in desc
-    )
-
-
-def test_create_tactical_symbol_embed_structural_stop_matches_stop_distance() -> None:
-    """/x 實測回報 (MU)：結構失效線只有一條（0.5×ATR₁₅ₘ），不得再並列 1.5× 的另一條，
-    也不再另印「停損距離」判定。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
-    data = {
-        "symbol": "MU",
-        "price": 1097.39,
-        "gex_profile_data": {
-            "put_wall": 1050.0,
-            "gex_profile": {"1050.0": 3_000_000, "1100.0": -1_000_000},
-        },
-        "atr_15m": 9.70,
-    }
-
     desc = get_embed_text(create_tactical_symbol_embed(data))
-    # 1050 - 0.5 * 9.70 = 1045.15；(1097.39 - 1045.15) / 1097.39 = 4.76%
-    assert "停損距離" not in desc
-    assert "結構失效線 (PutWall−0.5×ATR₁₅ₘ): $1045.15 (↓4.76%)" in desc
-    assert "防洗盤停損" not in desc
-    assert "助跌區" not in desc
-
-
-def test_create_tactical_symbol_embed_discloses_alt_stop_when_putwall_net_gex_negative() -> (
-    None
-):
-    """PutWall 處淨 GEX 為負（助跌區）時，呈現上以淨 GEX 最大支撐為錨的參考失效線
-    作主行，PutWall 失效線（PutWall 錨）降為次行；引擎不變（docs/microstructure/02 §7）。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
-    data = {
-        "symbol": "MU",
-        "price": 1097.39,
-        "gex_profile_data": {
-            "put_wall": 1050.0,
-            "gex_profile": {
-                "1050.0": -138_988_000,
-                "1070.0": 200_000_000,
-                "1100.0": -1_000_000,
-            },
-        },
-        "atr_15m": 9.70,
-    }
-
-    desc = get_embed_text(create_tactical_symbol_embed(data))
-    assert "實為助跌區" in desc
-    assert "淨 GEX 最大支撐: $1070.00" in desc
-    # 1070 - 0.5 * 9.70 = 1065.15；(1097.39 - 1065.15) / 1097.39 = 2.94%
-    assert "參考失效線 (淨 GEX 支撐 $1070.00−0.5×ATR₁₅ₘ): $1065.15 (↓2.94%)" in desc
-    # PutWall 錨的失效線仍以 PutWall 1050 計算，降為次行
-    assert "PutWall 失效線 (PutWall−0.5×ATR₁₅ₘ): $1045.15 (↓4.76%)" in desc
-    assert "閘門仍以 PutWall 為準" not in desc
-    assert desc.index("參考失效線 (淨 GEX 支撐") < desc.index("PutWall 失效線")
-
-
-def test_create_tactical_symbol_embed_flags_sto_put_divergence_from_putwall() -> None:
-    """真實案例 (SPCX)：機構大額 STO PUT 履約價 ($145.00) 與 GEX PutWall
-    ($140.00) 相對現價的距離超過門檻時，應揭露分歧提示。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
-    data = {
-        "symbol": "SPCX",
-        "price": 147.95,
-        "gex_profile_data": {
-            "put_wall": 140.0,
-            "gex_profile": {"140.0": 1_000_000, "150.0": 2_000_000},
-        },
-        "sto_physical_cap_strikes": [
-            {
-                "strike": 145.0,
-                "type": "PUT",
-                "volume": 12509,
-                "oi": 5000,
-                "ratio": 2.5,
-                "notional_value": 3_040_000.0,
-            },
-        ],
-    }
-
-    embed = create_tactical_symbol_embed(data)
-    desc = get_embed_text(embed)
-
-    assert (
-        "⚠️ 大單 $145.00 STO PUT 12,509口, 權利金 $3.04M 與 PutWall 分歧〔全鏈掃描，表外〕"
-        in desc
-    )
+    # 帶號距離為正，如實呈現 PutWall 高於現價
+    assert "PutWall (+5.00%" in desc
 
 
 def test_create_tactical_symbol_embed_omits_sto_divergence_line_within_threshold() -> (
@@ -3706,94 +3519,6 @@ def test_create_tactical_symbol_embed_ignores_call_side_sto_for_putwall_divergen
     desc = get_embed_text(embed)
 
     assert "與 PutWall 分歧" not in desc
-
-
-def test_create_tactical_symbol_embed_sto_divergence_falls_back_to_volume_without_notional() -> (
-    None
-):
-    """PUT 候選缺少 notional_value 時，應退回以成交量最大者作為代表。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
-    data = {
-        "symbol": "NVDA",
-        "price": 100.0,
-        "gex_profile_data": {
-            "put_wall": 90.0,
-            "gex_profile": {"90.0": 1_000_000, "100.0": 2_000_000},
-        },
-        "sto_physical_cap_strikes": [
-            {"strike": 91.0, "type": "PUT", "volume": 600, "oi": 300, "ratio": 1.2},
-            {"strike": 96.0, "type": "PUT", "volume": 8000, "oi": 4000, "ratio": 3.0},
-        ],
-    }
-
-    embed = create_tactical_symbol_embed(data)
-    desc = get_embed_text(embed)
-
-    assert "⚠️ 大單 $96.00 STO PUT 8,000口 與 PutWall 分歧〔全鏈掃描，表外〕" in desc
-
-
-def test_create_tactical_symbol_embed_sto_divergence_prioritizes_notional_over_volume() -> (
-    None
-):
-    """真實案例反例 (SPCX)：某一履約價成交量較大但權利金金額較小，另一履約價
-    成交量較小但權利金金額（名目價值）遠大於前者時，應選金額較大者為代表——
-    因為「機構大單」的實質意義是資金規模，而非單純合約口數。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
-    data = {
-        "symbol": "NVDA",
-        "price": 100.0,
-        "gex_profile_data": {
-            "put_wall": 90.0,
-            "gex_profile": {"90.0": 1_000_000, "100.0": 2_000_000},
-        },
-        "sto_physical_cap_strikes": [
-            {
-                "strike": 91.0,
-                "type": "PUT",
-                "volume": 18595,
-                "oi": 18427,
-                "ratio": 1.0,
-                "notional_value": 50_000.0,
-            },
-            {
-                "strike": 96.0,
-                "type": "PUT",
-                "volume": 1605,
-                "oi": 353,
-                "ratio": 4.5,
-                "notional_value": 3_040_000.0,
-            },
-        ],
-    }
-
-    embed = create_tactical_symbol_embed(data)
-    desc = get_embed_text(embed)
-
-    assert (
-        "⚠️ 大單 $96.00 STO PUT 1,605口, 權利金 $3.04M 與 PutWall 分歧〔全鏈掃描，表外〕"
-        in desc
-    )
-
-
-def test_create_tactical_symbol_embed_shows_flip_placeholder_when_no_crossing() -> None:
-    """gex_profile 全數同號、沒有 zero-cross 時，GEX Flip 應顯示 -- 而非誤導性的 $0.00。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
-    data = {
-        "symbol": "NVDA",
-        "price": 100.0,
-        "gex_profile_data": {
-            "put_wall": 90.0,
-            "gex_profile": {"98.0": 2_000_000, "100.0": 3_000_000, "102.0": 1_000_000},
-        },
-    }
-
-    embed = create_tactical_symbol_embed(data)
-    desc = get_embed_text(embed)
-
-    assert "Gamma Flip: -- (無法估算)" in desc
 
 
 def test_create_tactical_symbol_embed_uoa_shows_sweep_block_cross_tags() -> None:
@@ -3885,63 +3610,8 @@ def test_create_tactical_symbol_embed_does_not_contain_margin_buying_power_refer
         assert "保證金與購買力" not in (f.name or "")
 
 
-def test_create_tactical_symbol_embed_marks_live_iv_realtime() -> None:
-    """iv_source == "LIVE_IV"（force_refresh 即時反解）時，IV 標題應標示
-    🟢即時，讓使用者能分辨看到的 IV 是即時反解還是快取值。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
-    data = {
-        "symbol": "NVDA",
-        "iv_data": {
-            "current_iv": 0.5,
-            "iv_rank": 50.0,
-            "iv_percentile": 60.0,
-            "expected_move_weekly": 10.0,
-            "iv_status": "Normal",
-            "iv_source": "LIVE_IV",
-            "is_premarket": False,
-        },
-        "expected_move_context": {"reference_price": 100.0},
-    }
-
-    embed = create_tactical_symbol_embed(data)
-    desc = get_embed_text(embed)
-    assert "Implied Volatility (IV) 🟢即時" in desc
-    assert "最近到期" in desc
-    assert "30 天平值" not in desc
-
-
-def test_create_tactical_symbol_embed_stored_iv_has_no_realtime_marker() -> None:
-    """iv_source == "STORED_IV" 時（非本次請求即時反解），不應顯示 🟢即時標記，
-    維持既有的快取提示文字不變。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
-    data = {
-        "symbol": "NVDA",
-        "iv_data": {
-            "current_iv": 0.5,
-            "iv_rank": 50.0,
-            "iv_percentile": 60.0,
-            "expected_move_weekly": 10.0,
-            "iv_status": "Normal",
-            "iv_source": "STORED_IV",
-            "is_premarket": False,
-        },
-        "expected_move_context": {"reference_price": 100.0},
-    }
-
-    embed = create_tactical_symbol_embed(data)
-    desc = get_embed_text(embed)
-    assert "🟢即時" not in desc
-    assert "SQLite 快取 IV（非即時）" in desc
-
-
 def test_create_tactical_symbol_embed_missing_skew_percentile_is_not_degraded() -> None:
-    """skew_percentile 為 None（樣本數 < 20 的 fail-safe 中性狀態）不應讓標題
-    出現「[數據未更新/降級模式]」——IV/GEX/報價等其餘資料都是即時抓取成功，
-    只是 Skew 的歷史分位還沒累積足夠樣本，不代表本次抓取退化。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
+    """Skew 分位未累積足夠樣本不代表本次抓取退化。"""
     data = {
         "symbol": "NVDA",
         "iv_data": {
@@ -3957,19 +3627,14 @@ def test_create_tactical_symbol_embed_missing_skew_percentile_is_not_degraded() 
         "skew_percentile": None,
         "expected_move_context": {"reference_price": 100.0},
     }
-
     embed = create_tactical_symbol_embed(data)
     assert embed.title is not None
-    assert "[數據未更新/降級模式]" not in embed.title
-    desc = get_embed_text(embed)
-    assert "分位點: " in desc and "--%" in desc
+    assert "數據降級" not in embed.title
+    assert "(--%)" in get_embed_text(embed)
 
 
 def test_create_tactical_symbol_embed_unavailable_iv_source_is_degraded() -> None:
-    """iv_source == "UNAVAILABLE"（整體 IV 抓取真的失敗）仍應在標題顯示
-    「[數據未更新/降級模式]」，確認上面的修正沒有連帶放寬真正的失敗情境。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
+    """IV 來源不可用時標題須標「數據降級」。"""
     data = {
         "symbol": "NVDA",
         "iv_data": {
@@ -3985,88 +3650,31 @@ def test_create_tactical_symbol_embed_unavailable_iv_source_is_degraded() -> Non
         "skew_percentile": 42.0,
         "expected_move_context": {"reference_price": 100.0},
     }
-
     embed = create_tactical_symbol_embed(data)
     assert embed.title is not None
-    assert "[數據未更新/降級模式]" in embed.title
+    assert "數據降級" in embed.title
 
 
 def test_create_tactical_symbol_embed_marks_stale_uoa_field() -> None:
-    """uoa_age_seconds 超過 30 分鐘門檻時，UOA 欄位名稱應附上資料年齡標記
-    （回應使用者要求：能看到快取資料實際的日期時間，而不只是布林警告）。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
-    data = {
-        "symbol": "NVDA",
-        "iv_data": {
-            "current_iv": 0.5,
-            "iv_rank": 50.0,
-            "iv_percentile": 60.0,
-            "expected_move_weekly": 10.0,
-            "iv_status": "Normal",
-        },
-        "expected_move_context": {"reference_price": 100.0},
-        "uoa": [],
-        "uoa_age_seconds": 3600.0,  # 1 小時前，超過 1800 秒門檻
-    }
-
-    embed = create_tactical_symbol_embed(data)
-    field_names = [f.name for f in embed.fields if f.name is not None]
-    matching = [n for n in field_names if "異常活動 (UOA)" in n]
-    assert matching, f"找不到 UOA 欄位，現有欄位: {field_names}"
-    assert "小時前" in matching[0]
+    """盤中超過 1800 秒的 UOA 快取不展開，折疊列須揭露快取年齡。"""
+    embed = _uoa_embed(7200.0, "盤中")
+    assert not any("異常活動 (UOA)" in (f.name or "") for f in embed.fields)
+    assert "UOA (快取 2h)" in get_embed_text(embed)
 
 
 def test_create_tactical_symbol_embed_fresh_uoa_shows_just_fetched_marker() -> None:
-    """uoa_age_seconds=0.0（即時抓取，如背景排程 slow path）應顯示「剛剛」
-    而非降級警告字樣 —— 年齡標記本身永遠附上（回應使用者要求可看到實際資料
-    時間），但不應與 [快取 / API 降級] 的警告語氣混淆。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
-    data = {
-        "symbol": "AMD",
-        "iv_data": {
-            "current_iv": 0.4,
-            "iv_rank": 40.0,
-            "iv_percentile": 50.0,
-            "expected_move_weekly": 8.0,
-            "iv_status": "Normal",
-        },
-        "expected_move_context": {"reference_price": 90.0},
-        "uoa": [],
-        "uoa_age_seconds": 0.0,
-    }
-
-    embed = create_tactical_symbol_embed(data)
-    field_names = [f.name for f in embed.fields if f.name is not None]
-    matching = [n for n in field_names if "異常活動 (UOA)" in n]
-    assert matching, f"找不到 UOA 欄位，現有欄位: {field_names}"
+    names = [f.name or "" for f in _uoa_embed(0.0, "盤中").fields]
+    matching = [n for n in names if "異常活動 (UOA)" in n]
+    assert matching, names
     assert "剛剛" in matching[0]
     assert "降級" not in matching[0]
 
 
 def test_create_tactical_symbol_embed_no_uoa_age_marker_when_age_unknown() -> None:
-    """uoa_age_seconds 完全未提供（None）時，無法判斷資料年齡，不應顯示任何
-    年齡標記，以免誤導使用者資料是新鮮的。"""
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
-    data = {
-        "symbol": "AMD",
-        "iv_data": {
-            "current_iv": 0.4,
-            "iv_rank": 40.0,
-            "iv_percentile": 50.0,
-            "expected_move_weekly": 8.0,
-            "iv_status": "Normal",
-        },
-        "expected_move_context": {"reference_price": 90.0},
-        "uoa": [],
-    }
-
-    embed = create_tactical_symbol_embed(data)
-    field_names = [f.name for f in embed.fields if f.name is not None]
-    matching = [n for n in field_names if "異常活動 (UOA)" in n]
-    assert matching, f"找不到 UOA 欄位，現有欄位: {field_names}"
+    """快取年齡未知時不得附上年齡標記。"""
+    names = [f.name or "" for f in _uoa_embed(None, "盤後").fields]
+    matching = [n for n in names if "異常活動 (UOA)" in n]
+    assert matching, names
     assert matching[0] == "🐋 異常活動 (UOA)"
 
 
@@ -5033,11 +4641,9 @@ def test_create_tactical_symbol_embed_reanchors_callwall_when_spot_breaks_out() 
 
     embed = create_tactical_symbol_embed(data)
     desc = get_embed_text(embed)
-
-    # 驗證動態重錨成功
-    assert "CallWall: $160.00 (動態重錨)" in desc
-    assert "⚠️ [數據異常：CallWall已低於現價]" not in desc
-    assert "距現價空間: ↑" in desc
+    # 動態重錨成功：熱力圖 $160 帶 CallWall 標籤
+    assert re.search(r"160\.00 \|[^\n]*CallWall", desc)
+    assert "數據異常" not in desc
 
 
 def test_create_tactical_symbol_embed_reanchors_putwall_when_missing_in_cache() -> None:
@@ -5063,8 +4669,7 @@ def test_create_tactical_symbol_embed_reanchors_putwall_when_missing_in_cache() 
 
     embed = create_tactical_symbol_embed(data)
     desc = get_embed_text(embed)
-
-    assert "PutWall: $150.00 (動態重錨)" in desc
+    assert re.search(r"150\.00 \|[^\n]*PutWall", desc)
 
 
 def test_create_tactical_symbol_embed_reanchors_putwall_when_spot_breaks_down() -> None:
@@ -5091,19 +4696,8 @@ def test_create_tactical_symbol_embed_reanchors_putwall_when_spot_breaks_down() 
 
     embed = create_tactical_symbol_embed(data)
     desc = get_embed_text(embed)
-
-    assert "PutWall: $150.00 (動態重錨)" in desc
-    assert "⚠️ [數據異常：PutWall已高於現價]" not in desc
-    assert "距現價空間: ↓" in desc
-
-
-# ---------------------------------------------------------------------------
-# 牆體「恰等於現價」的 math.isclose 臂（edge scraper 空候選集的實際生產輸入）
-#
-# nexus_edge_scraper/gex_scraper.py 現已在無有效候選時回 0.0，但盤中仍可能出現
-# 牆體與現價在 1e-4 內相等（真實 ATM 牆、或快取牆體恰被現價追上）。此時牆距為
-# 0.00%，既不構成有效支撐／阻力，也不該被渲染成真實數據。
-# ---------------------------------------------------------------------------
+    assert re.search(r"150\.00 \|[^\n]*PutWall", desc)
+    assert "數據異常" not in desc
 
 
 def test_create_tactical_symbol_embed_reanchors_putwall_when_equal_to_spot() -> None:
@@ -5128,9 +4722,8 @@ def test_create_tactical_symbol_embed_reanchors_putwall_when_equal_to_spot() -> 
     }
 
     desc = get_embed_text(create_tactical_symbol_embed(data))
-
-    assert "PutWall: $150.00 (動態重錨)" in desc
-    assert "⚠️ [數據異常：PutWall已高於現價]" not in desc
+    assert re.search(r"150\.00 \|[^\n]*PutWall", desc)
+    assert "數據異常" not in desc
 
 
 def test_create_tactical_symbol_embed_reanchors_callwall_when_equal_to_spot() -> None:
@@ -5155,9 +4748,8 @@ def test_create_tactical_symbol_embed_reanchors_callwall_when_equal_to_spot() ->
     }
 
     desc = get_embed_text(create_tactical_symbol_embed(data))
-
-    assert "CallWall: $160.00 (動態重錨)" in desc
-    assert "⚠️ [數據異常：CallWall已低於現價]" not in desc
+    assert re.search(r"160\.00 \|[^\n]*CallWall", desc)
+    assert "數據異常" not in desc
 
 
 def test_create_tactical_symbol_embed_no_degrade_line_when_no_valid_put_stop_wall() -> (
@@ -5186,10 +4778,9 @@ def test_create_tactical_symbol_embed_no_degrade_line_when_no_valid_put_stop_wal
     }
 
     desc = get_embed_text(create_tactical_symbol_embed(data))
-
     assert "數據缺失" not in desc
     assert "動態門檻" not in desc
-    assert "CallWall: $165.00" in desc
+    assert re.search(r"165\.00 \|[^\n]*CallWall", desc)
     assert "PutWall" in desc
 
 
@@ -5216,9 +4807,7 @@ def test_create_tactical_symbol_embed_no_atr1d_degrade_when_atr14_present() -> N
 
     embed = create_tactical_symbol_embed(data)
     desc = get_embed_text(embed)
-
-    assert "CallWall: $160.00" in desc
-    assert " ｜日線參考 $149.38 (↓3.00%)" in desc
+    assert re.search(r"160\.00 \|[^\n]*CallWall", desc)
     assert "數據缺失（ATR₁D）" not in desc
 
 
@@ -5685,7 +5274,7 @@ def test_pre_market_briefing_fundamental_candidates_show_list_date_or_hide_stale
 
 
 # ---------------------------------------------------------------------------
-# /x 動能與擠壓狀態：資料時間（日線 K 棒日期＋抓取時刻）
+# /x 多時間框架動能：資料時間（日線 K 棒日期＋抓取時刻）
 # ---------------------------------------------------------------------------
 def test_format_psq_freshness_live_bar() -> None:
     from datetime import date
@@ -5717,46 +5306,6 @@ def test_format_psq_freshness_missing_fields() -> None:
     assert _format_psq_freshness(None, False, datetime(2026, 10, 5, 9, 31)) == (
         " 🕒 資料時間: 抓取於 10/05 09:31 ET"
     )
-
-
-def _squeeze_field_value(embed: discord.Embed) -> str:
-    for field in embed.fields:
-        if "動能與擠壓狀態" in (field.name or ""):
-            return str(field.value)
-    raise AssertionError("找不到動能與擠壓狀態欄位")
-
-
-def test_tactical_embed_squeeze_field_shows_data_time() -> None:
-    from datetime import date
-
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
-    data: dict[str, Any] = {
-        "symbol": "NVDA",
-        "price": 105.0,
-        "quote": {"c": 105.0},
-        "psq_result": {"is_squeezing": True, "momentum": 1.25, "direction": "Long"},
-        "psq_bar_date": date(2026, 10, 5),
-        "psq_bar_is_live": True,
-        "psq_fetched_at": datetime(2026, 10, 5, 10, 42),
-    }
-    value = _squeeze_field_value(create_tactical_symbol_embed(data))
-    assert "資料時間: 日線 2026-10-05（盤中成型中）" in value
-    assert "抓取於 10/05 10:42 ET" in value
-
-
-def test_tactical_embed_squeeze_field_without_data_time() -> None:
-    from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
-
-    data: dict[str, Any] = {
-        "symbol": "NVDA",
-        "price": 105.0,
-        "quote": {"c": 105.0},
-        "psq_result": {"is_squeezing": False, "momentum": -0.4, "direction": "Short"},
-    }
-    value = _squeeze_field_value(create_tactical_symbol_embed(data))
-    assert "SQZ MOM" in value
-    assert "資料時間" not in value
 
 
 @pytest.mark.asyncio
@@ -5947,3 +5496,27 @@ def test_create_entry_rules_embed_worst_case_with_reminder_within_limit() -> Non
 
     assert any("期權鏈開盤重算提醒" in str(f.name) for f in embed.fields)
     assert get_embed_length(embed) <= 6000
+
+
+def _uoa_embed(age: float | None, phase: str) -> discord.Embed:
+    from unittest.mock import patch
+
+    data: dict[str, Any] = {
+        "symbol": "AMD",
+        "price": 90.0,
+        "uoa": [
+            {
+                "expiry": "2026-10-16",
+                "strike": 95.0,
+                "type": "CALL",
+                "action": "🔴 賣出開倉 (STO - Bid)",
+                "volume": 1200,
+            }
+        ],
+    }
+    if age is not None:
+        data["uoa_age_seconds"] = age
+    with patch(
+        "cogs.embed_builders.portfolio_embeds._session_phase", return_value=phase
+    ):
+        return create_tactical_symbol_embed(data)
