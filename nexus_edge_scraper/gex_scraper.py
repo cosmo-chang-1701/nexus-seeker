@@ -11,10 +11,12 @@ Playwright `Browser` 實例，而非每次呼叫自行 launch 一顆新的 headl
 """
 
 from typing import Any, Mapping
+import asyncio
 import logging
 import math
 import re
 import statistics
+import time
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
@@ -44,6 +46,19 @@ RISK_FREE_RATE = 0.042
 
 # 股息率 q 的合理上限（小數，0.20 = 20%）。超出視為單位錯誤或壞資料，改用 0.0。
 _MAX_PLAUSIBLE_DIVIDEND_YIELD = 0.20
+
+# 自動查詢股息率的快取與限流退避（秒）。成功結果（含解析為 0.0）保留 24 小時。
+_DIV_YIELD_SUCCESS_TTL_SECONDS = 86400.0
+# 查詢失敗或 info 為空時的快取時間，避免背景排程每輪重打 Yahoo。
+_DIV_YIELD_FAILURE_TTL_SECONDS = 1800.0
+# 遇 Yahoo 限流後，全部標的暫停查詢 info 的時間。
+_DIV_YIELD_RATE_LIMIT_BACKOFF_SECONDS = 1800.0
+# 快取標的數上限。
+_DIV_YIELD_CACHE_MAX_ENTRIES = 512
+
+# 標的 -> (股息率 q, 到期時刻)
+_div_yield_cache: dict[str, tuple[float, float]] = {}
+_div_yield_backoff_until: float = 0.0
 
 
 def today_et() -> date:
@@ -111,6 +126,78 @@ def _resolve_info_dividend_yield(info: Mapping[str, Any] | None) -> float:
             f"股息率解析結果 {q} 超出合理範圍 [0, {_MAX_PLAUSIBLE_DIVIDEND_YIELD}]，改用 0.0。"
         )
         return 0.0
+    return q
+
+
+def _clock() -> float:
+    """股息率快取與退避使用的單調時鐘（獨立函式以便測試替換）。"""
+    return time.monotonic()
+
+
+def _reset_dividend_yield_cache() -> None:
+    """清空股息率快取與限流退避狀態。"""
+    global _div_yield_backoff_until
+    _div_yield_cache.clear()
+    _div_yield_backoff_until = 0.0
+
+
+def _fetch_ticker_info(symbol_upper: str) -> Any:
+    """同步抓取 yfinance info（阻塞 I/O，須在 event loop 外呼叫）。"""
+    import yfinance as yf
+
+    return getattr(yf.Ticker(symbol_upper), "info", None)
+
+
+def _store_dividend_yield(symbol_upper: str, q: float, ttl: float) -> None:
+    """寫入股息率快取；滿容量時先清過期項，仍滿則丟棄最早插入者。"""
+    now = _clock()
+    _div_yield_cache.pop(symbol_upper, None)
+    if len(_div_yield_cache) >= _DIV_YIELD_CACHE_MAX_ENTRIES:
+        for key in [k for k, (_, exp) in _div_yield_cache.items() if exp <= now]:
+            del _div_yield_cache[key]
+    while len(_div_yield_cache) >= _DIV_YIELD_CACHE_MAX_ENTRIES:
+        del _div_yield_cache[next(iter(_div_yield_cache))]
+    _div_yield_cache[symbol_upper] = (q, now + ttl)
+
+
+async def _auto_dividend_yield(symbol_upper: str) -> float:
+    """查詢並快取標的股息率 q（小數）。任何失敗皆回傳 0.0，不拋出例外。"""
+    global _div_yield_backoff_until
+
+    now = _clock()
+    cached = _div_yield_cache.get(symbol_upper)
+    if cached is not None and now < cached[1]:
+        return cached[0]
+    if now < _div_yield_backoff_until:
+        return 0.0
+
+    try:
+        info = await asyncio.to_thread(_fetch_ticker_info, symbol_upper)
+        # yfinance 查詢失敗時可能回傳 None、{} 或僅含 trailingPegRatio 的退化結果
+        if not isinstance(info, Mapping) or not any(
+            key in info
+            for key in ("quoteType", "dividendYield", "trailingAnnualDividendYield")
+        ):
+            logger.warning(
+                f"{symbol_upper} yfinance info 為空或不完整，股息率暫用 0.0。"
+            )
+            _store_dividend_yield(symbol_upper, 0.0, _DIV_YIELD_FAILURE_TTL_SECONDS)
+            return 0.0
+        q = _resolve_info_dividend_yield(info)
+    except Exception as e:
+        logger.warning(f"{symbol_upper} 股息率查詢失敗：{e}，暫用 0.0。")
+        from yf_api import _is_rate_limit_error
+
+        if _is_rate_limit_error(e):
+            _div_yield_backoff_until = _clock() + _DIV_YIELD_RATE_LIMIT_BACKOFF_SECONDS
+            logger.warning(
+                "Yahoo 限流，暫停股息率查詢 "
+                f"{_DIV_YIELD_RATE_LIMIT_BACKOFF_SECONDS:.0f} 秒。"
+            )
+        _store_dividend_yield(symbol_upper, 0.0, _DIV_YIELD_FAILURE_TTL_SECONDS)
+        return 0.0
+
+    _store_dividend_yield(symbol_upper, q, _DIV_YIELD_SUCCESS_TTL_SECONDS)
     return q
 
 
@@ -353,15 +440,7 @@ async def scrape_symbol_gex_core(
         if dividend_yield is not None and float(dividend_yield) >= 0:
             effective_div_yield = float(dividend_yield)
         else:
-            try:
-                import yfinance as yf
-
-                t_obj = yf.Ticker(symbol_upper)
-                effective_div_yield = _resolve_info_dividend_yield(
-                    getattr(t_obj, "info", None)
-                )
-            except Exception:
-                effective_div_yield = 0.0
+            effective_div_yield = await _auto_dividend_yield(symbol_upper)
 
         option_chain = _filter_noise_contracts(
             option_chain, spot_price, r=risk_free_rate, q=effective_div_yield

@@ -10,12 +10,16 @@ parse_table() 解析欄位需求的最小合成 HTML，端對端呼叫
 scrape_symbol_gex_core()，不 mock 內部計算邏輯。
 """
 
+import threading
 from typing import Any, List, cast
 
 from playwright.async_api import Browser
 import pytest
 
 import gex_scraper
+
+# 匯入時保留真實的 info 抓取函式（conftest 預設會 stub 掉）
+_REAL_FETCH_TICKER_INFO = gex_scraper._fetch_ticker_info
 
 
 class _FakeStealth:
@@ -430,6 +434,7 @@ async def test_info_dividend_auto_resolved_matches_explicit_decimal(
             self.info = {"dividendYield": 1.3}
 
     monkeypatch.setattr(yfinance, "Ticker", _FakeTicker)
+    monkeypatch.setattr(gex_scraper, "_fetch_ticker_info", _REAL_FETCH_TICKER_INFO)
     html = _make_html(
         spot=100.0,
         call_rows=[
@@ -476,3 +481,148 @@ async def test_gex_scraper_today_et(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     await gex_scraper.scrape_symbol_gex_core("TEST", _make_browser(html))
     assert calls
+
+
+class _TickerSpy:
+    """假 yfinance.Ticker：記錄建立次數與讀取 info 的執行緒。"""
+
+    def __init__(self) -> None:
+        self.symbols: list[str] = []
+        self.threads: list[int] = []
+        self.payload: Any = {"dividendYield": 1.3}
+        self.error: Exception | None = None
+
+    def __call__(self, symbol: str) -> "_TickerView":
+        self.symbols.append(symbol)
+        return _TickerView(self)
+
+
+class _TickerView:
+    def __init__(self, spy: _TickerSpy) -> None:
+        self._spy = spy
+
+    @property
+    def info(self) -> Any:
+        self._spy.threads.append(threading.get_ident())
+        if self._spy.error is not None:
+            raise self._spy.error
+        return self._spy.payload
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def ticker_spy(monkeypatch: pytest.MonkeyPatch) -> _TickerSpy:
+    import yfinance
+
+    spy = _TickerSpy()
+    monkeypatch.setattr(yfinance, "Ticker", spy)
+    monkeypatch.setattr(gex_scraper, "_fetch_ticker_info", _REAL_FETCH_TICKER_INFO)
+    return spy
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    fake = _Clock()
+    monkeypatch.setattr(gex_scraper, "_clock", fake)
+    return fake
+
+
+async def test_dividend_cache_reads_info_off_event_loop(
+    ticker_spy: _TickerSpy,
+) -> None:
+    assert await gex_scraper._auto_dividend_yield("AAA") == pytest.approx(0.013)
+    assert ticker_spy.threads
+    assert threading.get_ident() not in ticker_spy.threads
+
+
+async def test_dividend_cache_success_ttl(
+    ticker_spy: _TickerSpy, clock: _Clock
+) -> None:
+    await gex_scraper._auto_dividend_yield("AAA")
+    clock.now += gex_scraper._DIV_YIELD_SUCCESS_TTL_SECONDS - 1
+    assert await gex_scraper._auto_dividend_yield("AAA") == pytest.approx(0.013)
+    assert len(ticker_spy.symbols) == 1
+    clock.now += 1
+    await gex_scraper._auto_dividend_yield("AAA")
+    assert len(ticker_spy.symbols) == 2
+
+
+async def test_dividend_cache_exception_warns_and_uses_failure_ttl(
+    ticker_spy: _TickerSpy, clock: _Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    ticker_spy.error = RuntimeError("boom")
+    with caplog.at_level("WARNING", logger=gex_scraper.logger.name):
+        assert await gex_scraper._auto_dividend_yield("AAA") == 0.0
+    assert any("股息率查詢失敗" in r.getMessage() for r in caplog.records)
+    clock.now += gex_scraper._DIV_YIELD_FAILURE_TTL_SECONDS - 1
+    assert await gex_scraper._auto_dividend_yield("AAA") == 0.0
+    assert len(ticker_spy.symbols) == 1
+    # 非限流錯誤不影響其他標的
+    await gex_scraper._auto_dividend_yield("BBB")
+    assert len(ticker_spy.symbols) == 2
+
+
+@pytest.mark.parametrize("info", [None, {}, {"trailingPegRatio": None}])
+async def test_dividend_cache_degenerate_info_is_failure(
+    info: Any,
+    ticker_spy: _TickerSpy,
+    clock: _Clock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ticker_spy.payload = info
+    with caplog.at_level("WARNING", logger=gex_scraper.logger.name):
+        assert await gex_scraper._auto_dividend_yield("AAA") == 0.0
+    assert any("為空或不完整" in r.getMessage() for r in caplog.records)
+    clock.now += gex_scraper._DIV_YIELD_FAILURE_TTL_SECONDS
+    ticker_spy.payload = {"dividendYield": 1.3}
+    assert await gex_scraper._auto_dividend_yield("AAA") == pytest.approx(0.013)
+    assert len(ticker_spy.symbols) == 2
+
+
+async def test_dividend_cache_rate_limit_backs_off_all_symbols(
+    ticker_spy: _TickerSpy, clock: _Clock
+) -> None:
+    ticker_spy.error = RuntimeError("Too Many Requests")
+    assert await gex_scraper._auto_dividend_yield("AAA") == 0.0
+    ticker_spy.error = None
+    clock.now += gex_scraper._DIV_YIELD_RATE_LIMIT_BACKOFF_SECONDS - 1
+    assert await gex_scraper._auto_dividend_yield("BBB") == 0.0
+    assert ticker_spy.symbols == ["AAA"]
+    clock.now += 1
+    assert await gex_scraper._auto_dividend_yield("BBB") == pytest.approx(0.013)
+    assert ticker_spy.symbols == ["AAA", "BBB"]
+
+
+async def test_dividend_cache_bypassed_by_explicit_yield(
+    ticker_spy: _TickerSpy,
+) -> None:
+    html = _make_html(
+        spot=100.0,
+        call_rows=[_row("TESTC1", 101.0, 500, 20)],
+        put_rows=[_row("TESTP1", 99.0, 500, 20)],
+    )
+    await gex_scraper.scrape_symbol_gex_core(
+        "TEST", _make_browser(html), dividend_yield=0.0
+    )
+    assert ticker_spy.symbols == []
+    assert gex_scraper._div_yield_cache == {}
+
+
+async def test_dividend_cache_capacity_is_bounded(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+) -> None:
+    monkeypatch.setattr(gex_scraper, "_DIV_YIELD_CACHE_MAX_ENTRIES", 3)
+    for symbol in ("A", "B", "C", "D", "E"):
+        await gex_scraper._auto_dividend_yield(symbol)
+    assert list(gex_scraper._div_yield_cache) == ["C", "D", "E"]
+    # 滿容量時優先清除過期項
+    gex_scraper._div_yield_cache["D"] = (0.0, clock.now)
+    await gex_scraper._auto_dividend_yield("F")
+    assert list(gex_scraper._div_yield_cache) == ["C", "E", "F"]
