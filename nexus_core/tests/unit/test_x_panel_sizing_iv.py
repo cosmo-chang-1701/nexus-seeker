@@ -161,7 +161,7 @@ def test_squeeze_matrix_and_entry_block_rendered() -> None:
     data = {"symbol": "SPCX", "price": 168.0, "squeeze_eval": ev}
     text = _text(create_tactical_symbol_embed(data))
     assert "多時間框架動能" in text
-    assert "T3 → 建議部位 2.5%" in text
+    assert "⏸ 進場訊號 T3 → 部位上限 2.5%（全局判定：觀察名單）" in text
     assert "參考停損: $155.00" in text
 
 

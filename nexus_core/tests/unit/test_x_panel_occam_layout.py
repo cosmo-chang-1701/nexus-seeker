@@ -252,6 +252,65 @@ def test_actionable_intraday_case_expands() -> None:
         assert gone not in fold, gone
 
 
+@pytest.mark.parametrize(
+    "over",
+    [
+        {},
+        {"catalysts": [_event("非農就業人數", 40.0)]},
+    ],
+    ids=["gate_clear", "gate_blocked_by_event"],
+)
+def test_sell_put_main_line_follows_global_verdict(over: dict[str, Any]) -> None:
+    e = _render(_live_data(**over), INTRADAY, True)
+    risk = _value(e, "執行與風控")
+    line = _line(risk, "賣 Put (16Δ)")
+    assert "賣方前提:" in risk
+    assert "❌" not in _line(risk, "賣方前提:")
+    if over:
+        assert "⏸ 觀察名單" in e.description
+        assert "賣 Put (16Δ): ⏸ 上限 3 口（全局判定：觀察名單｜名目≈" in line
+        assert "βΔ佔資金 4.0%）" in line
+        assert "賣 Put (16Δ): ✅" not in risk
+    else:
+        assert "⏸ 觀察名單" not in e.description
+        assert "賣 Put (16Δ): ✅ 3 口（名目≈" in line
+        assert "⏸ 上限" not in risk
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {},
+        {"catalysts": [_event("非農就業人數", 40.0)]},
+    ],
+    ids=["gate_clear", "gate_blocked_by_event"],
+)
+def test_squeeze_entry_line_follows_global_verdict(over: dict[str, Any]) -> None:
+    e = _render(_live_data(**over), INTRADAY, True)
+    risk = _value(e, "執行與風控")
+    line = _line(risk, "現貨擠壓:")
+    assert "參考停損" in risk
+    if over:
+        assert "⏸ 觀察名單" in e.description
+        assert "現貨擠壓: ⏸ 進場訊號 T2 → 部位上限 3.0%" in line
+        assert line.rstrip().endswith("（全局判定：觀察名單）")
+        assert "🟢 可進場" not in risk
+    else:
+        assert "⏸ 觀察名單" not in e.description
+        assert "現貨擠壓: 🟢 可進場 T2 → 建議部位 3.0%" in line
+        assert "進場訊號" not in risk
+
+
+def test_sell_put_failed_premise_overrides_blocked_gate() -> None:
+    d = _live_data(catalysts=[_event("非農就業人數", 40.0)])
+    d["gex_profile_data"]["gex_profile"]["310.0"] = -5.0e7  # 牆淨GEX❌
+    e = _render(d, INTRADAY, True)
+    assert "⏸ 觀察名單" in e.description
+    line = _line(_all(e), "賣 Put (16Δ)")
+    assert "賣 Put (16Δ): ⛔ 3 口" in line
+    assert "⏸ 上限" not in line
+
+
 # 6／7. 價差口徑 --------------------------------------------------------------
 
 

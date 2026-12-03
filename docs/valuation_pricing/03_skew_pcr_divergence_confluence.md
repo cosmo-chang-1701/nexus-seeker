@@ -253,6 +253,8 @@ elif (
 3. **期權資料降級或關鍵欄位缺失**：GEX 為快取降級（`_is_stale_cache`）、或 IV 來源為 `STORED_IV`／`HV_PROXY`／`UNAVAILABLE`／未知 → `期權快取`；否則檢查缺失欄位並合併成一條 `關鍵欄位缺失（…）`：IVR 缺失（累積期除外）與 Volume PCR 缺失分別列為 `IVR`、`Vol PCR`，兩者皆缺印 `關鍵欄位缺失（IVR／Vol PCR）`。盤前 Volume PCR 視為封盤（呼叫端非盤中一律傳 `volume_pcr=None`），因此盤前 IV 為 STORED_IV 的標的永遠是「期權快取」⏸。
    - **IVR 累積期不阻擋**：`iv_rank is None` 且 `0 < iv_history_count < iv_history_required` 時視為樣本累積中，只在 ℹ️ 折疊列顯示 `IVR (38/60)`，**不**列為阻擋（常數 `IVR_ACCUMULATION_BLOCKS = False`，PRE_CALIBRATION）。10/01 母體重建後每檔僅 37–43／60 筆，若照字面把「IVR 缺失」當阻擋，所有標的會一律 ⏸；只有累積期以外的缺失（抓取失敗）才列 `關鍵欄位缺失（IVR）`。
 
+**對賣 Put 行的影響**：閘門阻擋（`verdict.blocked`）且賣 Put 為展開狀態時，主行由 `✅ {n} 口（…）` 改為 `⏸ 上限 {n} 口（全局判定：觀察名單｜…）`，口數與子行不變；收合（⛔）行不受影響（格式見 [`../risk_portfolio/02_vix_battle_ladder_and_kelly.md`](../risk_portfolio/02_vix_battle_ladder_and_kelly.md) §5.8）。現貨擠壓判定為 `ENTRY` 時，主行同樣由 `🟢 可進場 …` 改為 `⏸ 進場訊號 T{n} → 部位上限 x%（全局判定：觀察名單）`（見 [`../strategies/10_multi_timeframe_squeeze_entry.md`](../strategies/10_multi_timeframe_squeeze_entry.md) §5.x）；僅改呈現，引擎判定與推播不變。
+
 **標章歸屬**：三類條件皆不成立時才可能出現標章。呼叫端依當下數據組出「符合優先追蹤」的依據文字（`priority_basis`，例 `Skew 豁免＋大盤 NORMAL＋正 Gamma`，沿用 `priority_tracking_rank(is_skew_exempt, market_regime)` 判定是否符合）傳入閘門：有依據 → `🥇 優先追蹤（{依據}）`，無 → `✅ 追蹤名單`。**/x 不再使用固定字串 `PRIORITY_TRACKING_BADGE`、也不輸出「#1」固定名次**——該名次原本只要 Skew 豁免＋大盤 NORMAL 就回常數 1，從不與其他標的比較；標章也只能從閘門出現，情緒行或其他欄位不得再印。
 
 **範圍與不變項**：此閘門是 /x 的**呈現層**判定。`/market`（`market_embeds.py`）、推播（`intraday_pipeline/*`）、`insight_generator`、15 分鐘掃描與 Kelly 的優先追蹤標章與判定**維持原樣**；`evaluate_squeeze_entry()`、IVR 賣方鎖定與所有進場閘門不動。閘門內的主版面事件過濾（`main_layout_events()`，≤ `MAIN_EVENT_MAX_DAYS = 3.0` 天）只影響「事件警示」顯示，不影響 Kelly 的 Vanna 折價（見 [`../risk_portfolio/02_vix_battle_ladder_and_kelly.md`](../risk_portfolio/02_vix_battle_ladder_and_kelly.md) §5.8）。所有門檻皆為具名常數，模組內不寫死標的、履約價或名次。

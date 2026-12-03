@@ -2144,7 +2144,8 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
         else:
             tier = getattr(sq_res, "tier", None)
             size = getattr(sq_res, "size_pct", None)
-            tier_txt = f" T{tier} → 建議部位 {size}%" if tier else ""
+            size_label = "部位上限" if verdict.blocked else "建議部位"
+            tier_txt = f" T{tier} → {size_label} {size}%" if tier else ""
             cap_tag = ""
             if spot > 0:
                 if gex_view.call_wall_hug is not None:
@@ -2195,7 +2196,12 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
             subs.append(
                 str(getattr(sq_res, "resistance_warning", None) or sq_res.reason)
             )
-            risk_rows.append((f"現貨擠壓: 🟢 可進場{tier_txt}{cap_tag}", subs))
+            sq_head = (
+                f"⏸ 進場訊號{tier_txt}{cap_tag}（全局判定：觀察名單）"
+                if verdict.blocked
+                else f"🟢 可進場{tier_txt}{cap_tag}"
+            )
+            risk_rows.append((f"現貨擠壓: {sq_head}", subs))
 
     # 賣 Put (16Δ)
     kelly = data.get("kelly_sizing")
@@ -2284,12 +2290,14 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
             )
             if k_warnings_list:
                 subs.append(f"系統風控: {' | '.join(k_warnings_list)}")
-            risk_rows.append(
-                (
-                    f"賣 Put (16Δ): ✅ {contracts} 口（{notional}βΔ佔資金 {exposure}%）",
-                    subs,
-                )
+            detail = f"{notional}βΔ佔資金 {exposure}%"
+            # 🚦 判定是唯一決策出口：閘門阻擋時口數照給，但不打綠勾
+            head = (
+                f"⏸ 上限 {contracts} 口（全局判定：觀察名單｜{detail}）"
+                if verdict.blocked
+                else f"✅ {contracts} 口（{detail}）"
             )
+            risk_rows.append((f"賣 Put (16Δ): {head}", subs))
 
     spread_ratio = data.get("spread_ratio")
     if spread_ratio is not None and spread_ratio > SPREAD_WARN_RATIO:

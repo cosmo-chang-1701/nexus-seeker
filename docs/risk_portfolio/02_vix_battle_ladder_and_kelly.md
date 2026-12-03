@@ -344,6 +344,7 @@ $$\text{val\_adj\_unit\_delta} = \text{unit\_weighted\_delta} \times \text{posit
 - **賣方前提標記**：IVR（累積期缺失為 `—`、其他缺失或負值 `⚠`、`is_selling_locked_by_ivr()` 為 `❌`、否則 `✅`）；**結算窗一律 `—（未指定到期）`**——`/x` 的 Kelly 以 `現價 × 100` 為每口擔保、沒有指定到期日，無從判定是否落在 DTE ≤ 1 結算窗，故不再給 `✅`；牆淨GEX、局部Γ 沿用原判定；事件：主版面事件非空（≤ 3 天）或 `event_haircut` 有值 → `⚠️`，否則 `✅`。
 - **收合**：`contracts == 0`，或任一前提為 `❌` 時，整個賣 Put 區塊只印一行：`⛔ 0 口（{非 ✅、非 — 的前提，如 牆淨GEX❌｜事件⚠️}｜{原因}）`；口數 $> 0$ 但有 `❌` 時以實際口數取代「0 口」並仍以 ⛔ 開頭，且硬警告附在行內：所有含「禁用／fail-closed／暫停／持倉讀取失敗／無擔保上限」的 warnings（`_HARD_WARNING_KEYS`，含「持倉讀取失敗：無擔保上限」與「未設現金儲備：無擔保上限」）以「｜」接在前提標記之後。口數為 0 時的原因依序：warnings 含「禁用／fail-closed／暫停」取第一條；`risk_budget_shares` $\le 0$ → `組合額度已用盡`；`degraded_haircut` 有值 → `降級後額度不足`；否則 `額度不足`。**收合時不印** β 算式、SPY 等值股數、IV 比與「倉位減半」。
 - **展開**：口數 $> 0$ 且無 `❌` 時印 `✅ {n} 口（名目≈…，βΔ佔資金 x%）`，子行依序為 `每口: β=… → ≈… 股 SPY 等值`、`賣方前提: IVR… 結算窗—（未指定到期） 牆淨GEX… 局部Γ… 事件…`，有 warnings 才印 `系統風控: …`。`kelly_sizing` 缺失時一行 `— 資料不足`。
+- **展開但全局判定阻擋**：`🚦 判定` 是唯一決策出口，當 `verdict.blocked` 為真（⏸ 觀察名單，見 [`../valuation_pricing/03_skew_pcr_divergence_confluence.md`](../valuation_pricing/03_skew_pcr_divergence_confluence.md) §5.6）時，展開分支的主行改為 `賣 Put (16Δ): ⏸ 上限 {n} 口（全局判定：觀察名單｜名目≈…，βΔ佔資金 x%）`（無名目時不印名目），不打 `✅`；口數與子行不變。收合（⛔）規則優先於本條。現貨擠壓的 `ENTRY` 主行亦有對應的 ⏸ 呈現（見 [`../strategies/10_multi_timeframe_squeeze_entry.md`](../strategies/10_multi_timeframe_squeeze_entry.md) §5.x）。
 
 **不變項（明確聲明）**：`/market`、推播、15 分鐘掃描、terminal/analysis 的 Kelly 計算與優先追蹤標章**一律不變**；VIX 階梯、倒 U 形乘數、擔保上限（§5.7）、×0.5 降級與 Vanna 折價公式皆不動，本節只改 `/x` 的單口 Delta 口徑、事件折價是否傳入，以及呈現收合規則。
 
