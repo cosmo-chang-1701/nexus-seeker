@@ -24,6 +24,7 @@ from database.wall_break import (
     insert_wall_break_event,
     upsert_wall_anchor,
 )
+from market_analysis.wall_break import T1StructureMetrics
 from services.wall_break_service import (
     WallBreakMonitor,
     parse_gex_profile,
@@ -165,6 +166,7 @@ def env(
         uoa=AsyncMock(return_value=list(uoa)),
         chain=AsyncMock(return_value=chain if chain is not None else make_chain()),
         expiries=AsyncMock(return_value=["2026-10-28", "2026-11-06", "2026-11-13"]),
+        market=AsyncMock(return_value=MagicMock()),
     )
     with ExitStack() as stack:
         stack.enter_context(
@@ -196,6 +198,9 @@ def env(
         )
         stack.enter_context(
             patch("services.wall_break_service.SentimentEngine.detect_uoa", new=ns.uoa)
+        )
+        stack.enter_context(
+            patch("services.wall_break_service.evaluate_t1_market", new=ns.market)
         )
         dt.now.return_value = now_dt
         yield ns
@@ -522,6 +527,91 @@ async def test_t1_calendar_error_leaves_pending() -> None:
     saved = get_wall_break_event("NVDA", "2026-10-27", "BREAKOUT", "CLOSE_BEYOND")
     assert saved is not None and saved["t1_verdict"] is None
     e.chain.assert_not_called()
+
+
+# ------------------------------------------------------------------ T+1 進場接線
+
+
+async def _settled_event_id() -> int:
+    row = get_wall_break_event("NVDA", PREV, "BREAKOUT", "CLOSE_BEYOND")
+    assert row is not None
+    return int(row["id"])
+
+
+async def _run_symbol(now: str, detect_only: bool = False) -> Any:
+    with env(now=now, chain=make_chain(call_oi=400.0)) as e:
+        out = await WallBreakMonitor(detect_only=detect_only).process_symbol(
+            "NVDA", make_eval()
+        )
+    return out, e
+
+
+async def test_settle_saves_t1_metrics_json() -> None:
+    await insert_wall_break_event(_event())
+    out, e = await _run_symbol(f"{TODAY} 10:10")
+    event_id = await _settled_event_id()
+    row = get_wall_break_event("NVDA", PREV, "BREAKOUT", "CLOSE_BEYOND")
+    assert row is not None
+    saved = T1StructureMetrics.from_json(row["t1_metrics_json"])
+    assert saved == out.t1_metrics[event_id]
+    assert saved is not None and saved.new_call_wall == 105.0
+    assert set(out.t1_entry_decisions) == {event_id}
+    assert e.market.await_args.args[4] == 100.0
+
+
+async def test_settle_metrics_save_failure_still_pushes() -> None:
+    await insert_wall_break_event(_event())
+    with patch(
+        "services.wall_break_service.save_wall_break_t1_metrics",
+        new=AsyncMock(return_value=False),
+    ):
+        out, _ = await _run_symbol(f"{TODAY} 10:10")
+    event_id = await _settled_event_id()
+    assert len(out.t1) == 1
+    assert event_id in out.t1_metrics and event_id in out.t1_entry_decisions
+
+
+async def test_settle_excluded_from_upgrades_same_cycle() -> None:
+    await insert_wall_break_event(_event())
+    out, e = await _run_symbol(f"{TODAY} 11:40")
+    assert len(out.t1) == 1
+    assert out.t1_upgrades == []
+    assert e.market.await_count == 1
+    again, _ = await _run_symbol(f"{TODAY} 12:10")
+    assert again.t1 == []
+    assert [r["id"] for r in again.t1_upgrades] == [await _settled_event_id()]
+
+
+async def test_upgrade_outside_window_not_evaluated() -> None:
+    await insert_wall_break_event(_event())
+    await _run_symbol(f"{TODAY} 10:10")
+    for hhmm in ("11:20", "15:25"):
+        with patch("services.wall_break_service.get_t1_confirmed_breakouts") as read:
+            out, e = await _run_symbol(f"{TODAY} {hhmm}")
+        read.assert_not_called()
+        assert out.t1_upgrades == [] and out.t1_entry_decisions == {}
+        e.market.assert_not_called()
+
+
+async def test_upgrade_read_failure_no_push_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with patch(
+        "services.wall_break_service.get_t1_confirmed_breakouts",
+        side_effect=RuntimeError("db locked"),
+    ):
+        out, e = await _run_symbol(f"{TODAY} 12:10")
+    assert out.t1_upgrades == [] and out.t1_entry_decisions == {}
+    e.market.assert_not_called()
+    assert "升級事件讀取失敗" in caplog.text
+
+
+async def test_detect_only_never_upgrades() -> None:
+    await insert_wall_break_event(_event())
+    await _run_symbol(f"{TODAY} 10:10")
+    out, e = await _run_symbol(f"{TODAY} 12:10", detect_only=True)
+    assert out.t1_upgrades == [] and out.t1_entry_decisions == {}
+    e.market.assert_not_called()
 
 
 # ------------------------------------------------------------------ 多使用者

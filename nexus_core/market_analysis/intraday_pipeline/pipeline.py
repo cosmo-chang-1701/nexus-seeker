@@ -13,6 +13,9 @@ from market_analysis.signal_calculator import (
     calculate_dynamic_trading_signals,
     compute_deployed_tactical_value,
 )
+from market_analysis.push_engine.clock import CONFIRMATION_WINDOW_ET, is_within
+from market_analysis.wall_break import T1StructureMetrics
+from market_analysis.wall_break_entry import T1_DAILY_P1_CAP, T1EntryDecision
 from market_analysis.option_guidance import (
     derive_watchlist_option_guidance,
     build_watchlist_option_plan,
@@ -761,7 +764,7 @@ class IntradayScanPipeline:
             outcome = await active_monitor.process_symbol(ticker, watchlist_eval)
             if not config.WALL_BREAK_ALERT_ENABLED:
                 return
-            if not outcome.intraday and not outcome.t1:
+            if not outcome.intraday and not outcome.t1 and not outcome.t1_upgrades:
                 return
 
             from cogs.embed_builders.wall_break_embeds import (
@@ -804,6 +807,17 @@ class IntradayScanPipeline:
                 if t1.verdict != "CONFIRMED":
                     continue
                 try:
+                    if ev.direction == "BREAKOUT":
+                        event_id = int(row["id"])
+                        await self._push_wall_break_t1_entry(
+                            user_id,
+                            sym,
+                            row,
+                            outcome.t1_metrics.get(event_id),
+                            outcome.t1_entry_decisions.get(event_id),
+                            upgrade=False,
+                        )
+                        continue
                     event_date = str(row["trade_date"])
                     await notify(
                         self.bot,
@@ -829,8 +843,145 @@ class IntradayScanPipeline:
                     )
                 except Exception as e:
                     logger.warning(f"[{sym}] 牆突破 T+1 推播失敗 (uid={user_id}): {e}")
+
+            for row in outcome.t1_upgrades:
+                try:
+                    event_id = int(row["id"])
+                    await self._push_wall_break_t1_entry(
+                        user_id,
+                        sym,
+                        row,
+                        T1StructureMetrics.from_json(row.get("t1_metrics_json")),
+                        outcome.t1_entry_decisions.get(event_id),
+                        upgrade=True,
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"[{sym}] 牆突破 T+1 升級推播失敗 (uid={user_id}): {e}"
+                    )
         except Exception as e:
             logger.warning(f"[{ticker}] 牆突破派發失敗 (uid={user_id}): {e}")
+
+    async def _push_wall_break_t1_entry(
+        self,
+        user_id: int,
+        sym: str,
+        row: Dict[str, Any],
+        metrics: Optional[T1StructureMetrics],
+        decision: Optional[T1EntryDecision],
+        *,
+        upgrade: bool,
+    ) -> None:
+        """T+1 確認突破卡（結算卡或確認期升級卡）。
+
+        任何讀取／認領失敗一律拋出由呼叫端記警告、不推播。去重以
+        `wall_break_t1_sent` 的認領為準（寧可漏推，不重複下單指令）。
+        """
+        if decision is None:
+            logger.warning(f"[{sym}] 牆突破 T+1 無進場評估結果，略過 (uid={user_id})")
+            return
+        now_et = datetime.now(ny_tz)
+        if upgrade:
+            if not decision.structure_ok:
+                logger.info(f"[{sym}] 牆突破 T+1 結構已失效，不升級 (uid={user_id})")
+                return
+            if not decision.all_passed or not is_within(now_et, CONFIRMATION_WINDOW_ET):
+                return
+            if metrics is None:
+                logger.warning(
+                    f"[{sym}] 牆突破 T+1 結構數值缺失，不升級 (uid={user_id})"
+                )
+                return
+
+        from cogs.embed_builders.wall_break_embeds import (
+            create_wall_break_t1_entry_embed,
+        )
+        from database.wall_break import claim_t1_send, count_t1_p1_sent
+        from services.notification_dispatch_recorder import DispatchRecord
+        from services.notification_dispatcher import is_channel_enabled, notify
+        from services.wall_break_entry_service import build_t1_user_card
+
+        if not await is_channel_enabled(user_id, "alpha_wall_break"):
+            return
+        event_id = int(row["id"])
+        today = now_et.strftime("%Y-%m-%d")
+        if upgrade:
+            # 上限 0 不會寫入任何列：僅用來查詢本事件是否已發過 P1
+            # （已發過者不得再補一張「今日零下單」的觀察卡）
+            if await claim_t1_send(event_id, user_id, "P1", today, 0) == "ALREADY":
+                return
+        try:
+            p1_sent_today: Optional[int] = await asyncio.to_thread(
+                count_t1_p1_sent, user_id, today
+            )
+        except Exception as e:
+            logger.warning(f"[{sym}] 當日准入推送計數讀取失敗 (uid={user_id}): {e}")
+            p1_sent_today = None
+
+        card = await build_t1_user_card(
+            self.bot, user_id, sym, row, metrics, decision, now_et, p1_sent_today
+        )
+        p2_tier = "FUND" if upgrade else "P2"
+        claim = await claim_t1_send(
+            event_id,
+            user_id,
+            "P1" if card.tier == "P1" else p2_tier,
+            today,
+            T1_DAILY_P1_CAP,
+        )
+        if claim == "CAP":
+            card = await build_t1_user_card(
+                self.bot,
+                user_id,
+                sym,
+                row,
+                metrics,
+                decision,
+                now_et,
+                T1_DAILY_P1_CAP,
+            )
+            if card.tier == "P1":
+                return
+            claim = await claim_t1_send(
+                event_id, user_id, "FUND", today, T1_DAILY_P1_CAP
+            )
+        if claim != "CLAIMED":
+            return
+
+        ymd = str(row["trade_date"]).replace("-", "")
+        if card.tier == "P1":
+            dedup_key = f"wall_break_t1p1_{user_id}_{sym}_{ymd}"
+            record = DispatchRecord(
+                sym,
+                "ENTRY",
+                scenario="TRUE_BREAKOUT_T1_P1",
+                action="WALL_BREAK_T1_P1",
+                direction="LONG",
+                exposure_ratio=0.3,
+                price=decision.spot,
+            )
+        else:
+            dedup_key = (
+                f"wall_break_t1fund_{user_id}_{sym}_{ymd}"
+                if upgrade
+                else f"wall_break_t1_{user_id}_{sym}_BREAKOUT_{ymd}"
+            )
+            record = DispatchRecord(
+                sym,
+                "INFO",
+                scenario="TRUE_BREAKOUT_T1_P2",
+                action="WALL_BREAK_T1_P2",
+                direction="LONG",
+                price=decision.spot,
+            )
+        await notify(
+            self.bot,
+            user_id,
+            "alpha_wall_break",
+            embed=create_wall_break_t1_entry_embed(card),
+            dedup_key=dedup_key,
+            record=record,
+        )
 
     async def _run_wall_break_fast_pass(self) -> None:
         """單輪快速偵測：用深度心跳快取的評估，僅重跑牆突破偵測（不新增期權鏈抓取）。

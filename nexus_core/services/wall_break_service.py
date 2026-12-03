@@ -21,12 +21,15 @@ import market_time
 from database.wall_break import (
     get_latest_wall_anchor_before,
     get_pending_t1_events,
+    get_t1_confirmed_breakouts,
     get_wall_break_event,
     insert_wall_break_event,
     save_wall_break_t1,
+    save_wall_break_t1_metrics,
     upsert_wall_anchor,
 )
 from market_analysis.atr_utils import compute_atr_15m_from_df
+from market_analysis.push_engine.clock import CONFIRMATION_WINDOW_ET, is_within
 from market_analysis.price_volume_alert import (
     compute_time_of_day_volume_stats,
     trim_to_confirmed_15m_bars,
@@ -38,15 +41,19 @@ from market_analysis.wall_break import (
     T1EventInput,
     T1Result,
     T1Snapshot,
+    T1StructureMetrics,
     WallAnchor,
     WallBreakResult,
     classify_wall_break,
     detect_wall_break_triggers,
     evaluate_t1,
     gates_to_json,
+    t1_structure_metrics,
 )
+from market_analysis.wall_break_entry import T1EntryDecision
 from models.schemas import WatchlistEvaluation
 from services import market_data_service
+from services.wall_break_entry_service import evaluate_t1_market
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +81,10 @@ class WallBreakOutcome:
     t1: list[tuple[dict[str, Any], T1EventInput, T1Result]] = field(
         default_factory=list
     )
+    # 以事件 id 為鍵
+    t1_metrics: dict[int, T1StructureMetrics] = field(default_factory=dict)
+    t1_upgrades: list[dict[str, Any]] = field(default_factory=list)
+    t1_entry_decisions: dict[int, T1EntryDecision] = field(default_factory=dict)
 
 
 def parse_gex_profile(raw: Any) -> dict[float, float]:
@@ -215,6 +226,15 @@ class WallBreakMonitor:
                 )
             except Exception as e:
                 logger.warning(f"[{sym}] 牆突破 T+1 結算失敗: {e}")
+
+        # 4b. T+1 進場評估（結算當下＋確認期升級；快速偵測路徑不做）
+        if gex_fresh and not self._detect_only:
+            try:
+                await self._evaluate_t1_entries(
+                    sym, evaluation, symbol_gex, now_et, outcome
+                )
+            except Exception as e:
+                logger.warning(f"[{sym}] 牆突破 T+1 進場評估失敗: {e}")
 
         # 5. 錨點讀取
         anchor_row = await asyncio.to_thread(get_latest_wall_anchor_before, sym, today)
@@ -435,8 +455,62 @@ class WallBreakMonitor:
                 )
                 if saved:
                     outcome.t1.append((row, ev, res))
+                    await self._save_t1_metrics(sym, int(row["id"]), ev, snap, outcome)
             except Exception as e:
                 logger.warning(f"[{sym}] 牆突破 T+1 單筆結算失敗: {e}")
+
+    @staticmethod
+    async def _save_t1_metrics(
+        sym: str,
+        event_id: int,
+        ev: T1EventInput,
+        snap: T1Snapshot,
+        outcome: WallBreakOutcome,
+    ) -> None:
+        try:
+            metrics = t1_structure_metrics(ev, snap)
+            outcome.t1_metrics[event_id] = metrics
+            if not await save_wall_break_t1_metrics(event_id, metrics.to_json()):
+                logger.warning(f"[{sym}] 牆突破 T+1 結構數值未寫入 (id={event_id})")
+        except Exception as e:
+            logger.warning(f"[{sym}] 牆突破 T+1 結構數值處理失敗: {e}")
+
+    async def _evaluate_t1_entries(
+        self,
+        sym: str,
+        evaluation: WatchlistEvaluation,
+        symbol_gex: dict[str, Any],
+        now_et: datetime,
+        outcome: WallBreakOutcome,
+    ) -> None:
+        targets = [
+            row
+            for row, ev, res in outcome.t1
+            if res.verdict == "CONFIRMED" and ev.direction == "BREAKOUT"
+        ]
+        # naive 時間無法判定確認期（is_within 會拋出），視為期外
+        if now_et.tzinfo is not None and is_within(now_et, CONFIRMATION_WINDOW_ET):
+            today = now_et.strftime("%Y-%m-%d")
+            try:
+                rows = await asyncio.to_thread(get_t1_confirmed_breakouts, sym, today)
+            except Exception as e:
+                logger.warning(f"[{sym}] 牆突破 T+1 升級事件讀取失敗，本輪不升級: {e}")
+                rows = []
+            settled = {int(row["id"]) for row, _, _ in outcome.t1}
+            outcome.t1_upgrades = [r for r in rows if int(r["id"]) not in settled]
+            targets += outcome.t1_upgrades
+
+        for row in targets:
+            try:
+                outcome.t1_entry_decisions[int(row["id"])] = await evaluate_t1_market(
+                    sym,
+                    evaluation,
+                    symbol_gex,
+                    now_et,
+                    _wall_or_none(row.get("old_wall")),
+                )
+            except Exception as e:
+                logger.warning(f"[{sym}] 牆突破 T+1 進場閘門評估失敗: {e}")
 
     @staticmethod
     async def _sessions_elapsed(sym: str, trade_date: str, today: str) -> Optional[int]:
