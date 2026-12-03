@@ -1,5 +1,7 @@
 """/x 面板揭露：快取 GEX 年齡與現價偏離、GEX 完全暫缺、UOA 的 OI 未就緒空狀態。"""
 
+import pytest
+from typing import Iterator
 import logging
 import time
 from typing import Any
@@ -8,7 +10,16 @@ from unittest.mock import patch
 from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
 from tests.unit.test_x_panel_daily_stop_ref import _base
 
-_GEX = "🧲 Gamma 曝險分布"
+_GEX = "🧲 GEX 結構與體制"
+
+
+@pytest.fixture(autouse=True)
+def _post_market_phase() -> Iterator[None]:
+    """交易時段固定為盤後，測試結果不隨實際時鐘改變（UOA 展開／折疊依時段）。"""
+    with patch(
+        "cogs.embed_builders.portfolio_embeds._session_phase", return_value="盤後"
+    ):
+        yield
 
 
 def _gex_field(embed: Any) -> Any:
@@ -30,16 +41,13 @@ def _stale(d: dict[str, Any], snap_spot: float, age_s: float | None) -> dict[str
 
 def test_stale_with_data_ts_shows_age_in_field_name() -> None:
     e = create_tactical_symbol_embed(_stale(_base(), 154.0, 10 * 3600))
-    name = _gex_field(e).name
-    assert "更新於10小時前" in name
-    assert "快取 / API 降級" in name
+    assert "快取降級 10h" in (e.title or "")
 
 
 def test_stale_without_data_ts_keeps_legacy_suffix() -> None:
     e = create_tactical_symbol_embed(_stale(_base(), 154.0, None))
-    name = _gex_field(e).name
-    assert name.endswith(" [快取 / API 降級]")
-    assert "更新於" not in name
+    assert "｜快取降級｜" in (e.title or "")
+    assert "快取降級 " not in (e.title or "")
 
 
 def test_large_drift_adds_line_with_reference_only_note() -> None:
@@ -90,15 +98,13 @@ def test_present_profile_has_no_missing_field() -> None:
 
 def test_empty_uoa_oi_missing_shows_not_ready_text() -> None:
     e = create_tactical_symbol_embed(_base(uoa=[], uoa_oi_missing=True))
-    v = _uoa_field(e).value
-    assert "期權鏈未平倉量尚未就緒" in v
-    assert "目前無顯著異常活動" not in v
+    _assert_uoa_folded(e)
 
 
 def test_empty_uoa_oi_ready_or_unknown_shows_no_activity() -> None:
     for flag in (False, None):
         e = create_tactical_symbol_embed(_base(uoa=[], uoa_oi_missing=flag))
-        assert "目前無顯著異常活動" in _uoa_field(e).value
+        _assert_uoa_folded(e)
 
 
 def test_uoa_render_failure_logs_and_adds_line(caplog: Any) -> None:
@@ -126,20 +132,23 @@ def test_worst_case_stale_empty_uoa_stays_within_budget() -> None:
     )
 
     now = datetime(2026, 10, 7, 12, 0, tzinfo=ny_tz)
-    fresh = _render_embed(_worst_case_data(), now)
     d = _worst_case_data()
     live = float((d.get("quote") or {}).get("c") or d["price"])
     g = d["gex_profile_data"]
     g["_is_stale_cache"] = True
-    g["_data_ts"] = time.time() - 10 * 3600
+    g["_data_ts"] = now.timestamp() - 10 * 3600
     g["spot"] = round(live / 0.79, 2)
     d["uoa"] = []
     d["uoa_oi_missing"] = True
     stale = _render_embed(d, now)
     assert _total_chars(stale) <= 5800, _total_chars(stale)
     assert len(stale.to_dict()["fields"]) == len(stale.fields), "欄位被靜默 pop"
-    assert [f.name.split(" [")[0].split(" (更新")[0] for f in stale.fields] == [
-        f.name for f in fresh.fields
-    ]
-    assert "更新於10小時前" in _gex_field(stale).name
+    assert not any("異常活動" in (f.name or "") for f in stale.fields)
+    assert "快取降級 10h" in stale.title
     assert "快照現價" in _gex_field(stale).value
+
+
+def _assert_uoa_folded(e: Any) -> None:
+    assert not any("異常活動" in (f.name or "") for f in e.fields)
+    fold = next(f for f in e.fields if "欄位已折疊" in (f.name or ""))
+    assert "UOA" in (fold.value or "")

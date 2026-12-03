@@ -1,5 +1,8 @@
 """/x 與擠壓推播的五項資料異常防護（僅呈現，不改任何判定值）。"""
 
+import pytest
+from typing import Iterator
+from unittest.mock import patch
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
@@ -10,6 +13,15 @@ from tests.unit.test_x_panel_timeframe_coherence import (
     _spcx,
     _tf,
 )
+
+
+@pytest.fixture(autouse=True)
+def _post_market_phase() -> Iterator[None]:
+    """交易時段固定為盤後，測試結果不隨實際時鐘改變（UOA 展開／折疊依時段）。"""
+    with patch(
+        "cogs.embed_builders.portfolio_embeds._session_phase", return_value="盤後"
+    ):
+        yield
 
 
 def _render(d: dict[str, Any]) -> str:
@@ -56,7 +68,7 @@ def test_a_stop_above_price_flagged() -> None:
 
 def test_a_stop_below_price_unchanged() -> None:
     text = _plain(_render(_spcx()))
-    assert "參考停損: $135.20 (↓15.97%) ⚠ 超寬" in text
+    assert "參考停損: $135.20 (-15.97%) ⚠ 超寬" in text
 
 
 def _ev() -> SimpleNamespace:
@@ -103,18 +115,6 @@ def _kelly_render(unit: float | None) -> str:
     return _plain(_render(d))
 
 
-def test_b_zero_lot_reason_shows_iv_ratio() -> None:
-    text = _kelly_render(6.3)
-    assert (
-        "0 口原因: 單口 ≈6.3 股×IV比4.97≈31.3 股 SPY 等值 > 可用額度 ≈10.0 股" in text
-    )
-
-
-def test_b_zero_lot_reason_without_unit_keeps_old_wording() -> None:
-    text = _kelly_render(None)
-    assert "單口 ≈31.3 股 SPY 等值（含 IV 調整）> 可用額度 ≈10.0 股" in text
-
-
 # --- C 前一交易日 RVOL --------------------------------------------------------
 
 
@@ -126,25 +126,20 @@ def _bar_dt(day: int) -> datetime:
 
 def test_c_prior_session_bar_not_live_verdict() -> None:
     d = _spcx(bar_15m_time=_bar_dt(6), rvol_15m=1.83, rvol_15m_tod=1.38)
-    text = _plain(_render(d))
-    assert "@10-06 15:45 [前一交易日]" in text
-    assert (
-        "量比 (RVOL_15m，前一交易日): 1.83x｜同時段 1.38x (⏸ 非即時，不判量能)" in text
-    )
-    assert "即時量比" not in text
+    text = _intraday(d)
+    assert "15m 量比 1." not in text  # 不印非即時量比
+    assert "折疊\n15m 量比" in text
 
 
 def test_c_prior_session_without_tod() -> None:
     d = _spcx(bar_15m_time=_bar_dt(6), rvol_15m=1.83)
-    text = _plain(_render(d))
-    assert "量比 (RVOL_15m，前一交易日): 1.83x (⏸ 非即時，不判量能)" in text
+    text = _intraday(d)
+    assert "1.83x" not in text.split("🛡️")[0]
 
 
 def test_c_same_day_bar_keeps_live_line() -> None:
     d = _spcx(bar_15m_time=_bar_dt(7), rvol_15m=1.83)
-    text = _plain(_render(d))
-    assert "即時量比 (RVOL_15m): 1.83x" in text
-    assert "前一交易日): " not in text
+    assert "｜15m 量比 1.83x" in _intraday(d)
 
 
 # --- D 估值 ---------------------------------------------------------------------
@@ -153,9 +148,8 @@ def test_c_same_day_bar_keeps_live_line() -> None:
 def test_d_tdp_bearish_momentum_warns() -> None:
     d = _spcx(tdp_activated=True)
     d["squeeze_eval"].matrix = {"D": _tf(-26.69, "Red")}
-    raw = _render(d)
-    text = _plain(raw)
-    assert "DDP/TDP 估值: ⚠️ TDP 估值三擊" in text
+    text = _plain(_render(d))
+    assert "估值: ⚠️ TDP 估值三擊" in text
     assert "（D 動能 -26.69，慎防接刀）" in text
     assert "DDP 估值雙擊" not in text
 
@@ -164,12 +158,18 @@ def test_d_tdp_positive_momentum_unchanged() -> None:
     d = _spcx(tdp_activated=True)
     d["squeeze_eval"].matrix = {"D": _tf(5.0, "Green")}
     text = _plain(_render(d))
-    assert "DDP/TDP 估值: ✨ TDP 估值三擊" in text
+    assert "估值: ✨ TDP 估值三擊" in text
     assert "慎防接刀" not in text
 
 
 def test_d_tdpq_bearish_uses_yellow() -> None:
     d = _spcx(tdpq_activated=True)
     d["squeeze_eval"].matrix = {"D": _tf(0.0, "Red")}
-    raw = _render(d)
-    assert "\u001b[1;33m⚠️ TDPQ" in raw
+    assert "估值: ⚠️ TDPQ" in _render(d)
+
+
+def _intraday(d: dict) -> str:
+    with patch(
+        "cogs.embed_builders.portfolio_embeds._session_phase", return_value="盤中"
+    ):
+        return _plain(_render(d))

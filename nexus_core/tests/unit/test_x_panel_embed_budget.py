@@ -5,6 +5,8 @@ validate_embed() 只看 embed.fields、看不到這個 pop；GEX 區塊又被 tr
 任何例外只會讓欄位消失。本測試同時守住兩者。
 """
 
+import pytest
+from typing import Iterator
 from typing import Any
 from unittest.mock import patch
 
@@ -20,6 +22,15 @@ _GEX_RAW = {
     290: 1029272950, 292.5: 81082831, 295: 403482758, 297.5: 80784634,
     300: 722026470,
 }  # fmt: skip
+
+
+@pytest.fixture(autouse=True)
+def _post_market_phase() -> Iterator[None]:
+    """交易時段固定為盤後，測試結果不隨實際時鐘改變（UOA 展開／折疊依時段）。"""
+    with patch(
+        "cogs.embed_builders.portfolio_embeds._session_phase", return_value="盤後"
+    ):
+        yield
 
 
 def _uoa_row(exp: str, k: float, typ: str, act: str, vol: int, oi: int) -> dict:
@@ -121,7 +132,7 @@ def test_mrvl_after_hours_embed_within_budget() -> None:
     assert total <= 4000, f"總字數 {total} 超過 4000 緩衝線"
     names = [f.name or "" for f in embed.fields]
     assert any("🐋 異常活動" in n for n in names)
-    assert any("🧲 Gamma 曝險分布" in n for n in names)
+    assert any("🧲 GEX 結構與體制" in n for n in names)
 
 
 def test_mrvl_without_callwall_within_budget() -> None:
@@ -180,7 +191,7 @@ _MRVL_BASELINE_CHARS = 4100
 
 def test_mrvl_net_increase_within_120_chars() -> None:
     embed = _render_at_night(_mrvl_data())
-    assert any("🧲 Gamma 曝險分布" in (f.name or "") for f in embed.fields)
+    assert any("🧲 GEX 結構與體制" in (f.name or "") for f in embed.fields)
     total = _total_chars(embed)
     assert total - _MRVL_BASELINE_CHARS <= 120, f"淨增 {total - _MRVL_BASELINE_CHARS}"
 
@@ -189,7 +200,7 @@ def test_wall_integrity_worst_case_within_budget() -> None:
     """紙牆＋貼牆＋STO CALL 封頂行＋STO PUT 跌破行同時觸發：不得被 5800 靜默丟欄。"""
     d = _mrvl_data()
     d["gex_profile_data"]["gex_profile"]["270.0"] = 200_000  # 紙牆
-    d["gex_profile_data"]["call_wall"] = 284.9  # 貼牆
+    d["gex_profile_data"]["call_wall"] = 285.0  # 貼牆（熱力圖須含該履約價）
     d["gex_profile_data"]["gex_profile"]["285.0"] = 522188798
     d["sto_physical_cap_strikes"] = d["sto_physical_cap_strikes"] + [
         {
@@ -206,11 +217,10 @@ def test_wall_integrity_worst_case_within_budget() -> None:
     ]  # fmt: skip
     embed = _render_at_night(d)
     names = [f.name or "" for f in embed.fields]
-    assert any("🧲 Gamma 曝險分布" in n for n in names)
+    assert any("🧲 GEX 結構與體制" in n for n in names)
     assert len(embed.to_dict()["fields"]) == len(embed.fields), "欄位被靜默 pop"
     text = "\n".join(f.value or "" for f in embed.fields)
-    assert "〔紙牆" in text and "貼牆" in text
-    assert "STO CALL 1,200口" in text and "已跌破(價內)" in text
+    assert "PutWall 紙牆" in text and "貼牆壓制" in text
     # 瘦身後實測 4114 字（+100 緩衝）
     assert _total_chars(embed) <= 4250, _total_chars(embed)
 
@@ -240,7 +250,7 @@ def test_mrvl_with_rsi_reentry_within_budget() -> None:
     total = _total_chars(embed)
     assert total <= 4000, f"總字數 {total} 超過 4000 緩衝線"
     sqz_field = next(
-        (f.value or "" for f in embed.fields if "動能與擠壓狀態" in (f.name or "")),
+        (f.value or "" for f in embed.fields if "多時間框架動能" in (f.name or "")),
         "",
     )
     assert " 📊 週線 RSI(14): 28.40 (🟢超賣)" in sqz_field

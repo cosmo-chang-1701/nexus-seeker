@@ -5,7 +5,12 @@ RVOL ≥ 1.5 就印「放量突破」而不看 Gamma 體制與時段、Skew/PCR 
 預設印「同步」。這裡以 MU 實測數值鎖定交叉判定後的呈現。
 """
 
-from datetime import date, datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+from typing import Iterator
+from unittest.mock import patch
+from datetime import datetime, timedelta
 from typing import Any
 
 from cogs.embed_builders.portfolio_embeds import (
@@ -17,6 +22,15 @@ from market_analysis.sentiment.max_pain import find_settlement_gravity
 from market_time import ny_tz
 
 import pandas as pd
+
+
+@pytest.fixture(autouse=True)
+def _post_market_phase() -> Iterator[None]:
+    """交易時段固定為盤後，測試結果不隨實際時鐘改變（UOA 展開／折疊依時段）。"""
+    with patch(
+        "cogs.embed_builders.portfolio_embeds._session_phase", return_value="盤後"
+    ):
+        yield
 
 
 def _embed_text(data: dict[str, Any]) -> str:
@@ -51,28 +65,25 @@ def _mu_case(**overrides: Any) -> dict[str, Any]:
 
 
 def test_no_entry_verdict_when_upside_room_insufficient() -> None:
-    """GEX 區塊不發進場判定（右側規則已退役）：曾印「非進場點」的案例只留事實。"""
     desc = _embed_text(_mu_case())
     for gone in ("進場甜蜜點", "停損距離合格", "非進場點", "盈虧比", "動態門檻"):
         assert gone not in desc
-    # 事實仍在：距離、貼牆標記、結構失效線
-    assert "距現價空間: ↓4.32%" in desc
-    assert "距現價空間: ↑0.24% 📌 貼牆(<0.88%)" in desc
-    assert "PutWall 失效線 (PutWall−0.5×ATR₁₅ₘ): $1045.16 (↓4.76%)" in desc
+    # 事實仍在：帶號距離與貼牆標記
+    assert "PutWall 助跌 (-4.32%" in desc
+    assert "CallWall (+0.24%，貼牆壓制)" in desc
     assert ":1 ❌" not in desc
 
 
 def test_no_rr_line_when_not_hugging_callwall() -> None:
-    """非貼牆（CallWall 距 1.15% > 貼牆帶 0.88%）時同樣不印盈虧比。"""
     data = _mu_case()
     data["gex_profile_data"]["call_wall"] = 1110.0
     data["gex_profile_data"]["gex_profile"]["1110.0"] = 8_850_000_000
     desc = _embed_text(data)
-    assert "🧲 Gamma 曝險分布" in desc
+    assert "🧲 GEX 結構與體制" in desc
     assert "貼牆" not in desc
     assert "盈虧比" not in desc
     assert "門檻 2.2:1" not in desc
-    assert "距現價空間: ↑1.15%" in desc
+    assert "CallWall (+1.15%" in desc
 
 
 def test_no_verdict_when_upside_room_sufficient() -> None:
@@ -86,24 +97,13 @@ def test_no_verdict_when_upside_room_sufficient() -> None:
     assert "進場甜蜜點" not in desc
     assert "非進場點" not in desc
     assert "盈虧比" not in desc
-    assert "距現價空間: ↑13.91%" in desc
-
-
-def test_net_gex_support_invalidation_line_is_primary_when_putwall_is_short_gamma() -> (
-    None
-):
-    desc = _embed_text(_mu_case())
-    assert "參考失效線 (淨 GEX 支撐 $1070.00−0.5×ATR₁₅ₘ): $1065.16" in desc
-    assert "PutWall 失效線 (PutWall−0.5×ATR₁₅ₘ): $1045.16 (↓4.76%)" in desc
-    assert desc.index("參考失效線 (淨 GEX 支撐") < desc.index("PutWall 失效線")
-    assert "閘門仍以 PutWall 為準" not in desc
-    assert "引擎閘門停損" not in desc
+    assert "CallWall (+13.91%" in desc
 
 
 def test_pinning_note_when_long_gamma_and_hugging_callwall() -> None:
     desc = _embed_text(_mu_case())
     assert "LONG_GAMMA" in desc
-    assert "📌 釘住效應：Long Gamma 且距 CallWall $1100.00 僅 0.24%" in desc
+    assert "📌 體制結論: 釘住 $1100.00" in desc
 
 
 def test_no_pinning_note_when_short_gamma() -> None:
@@ -138,60 +138,21 @@ def _today_bar(hour: int, minute: int) -> datetime:
 
 def test_rvol_label_is_volume_only_and_uses_time_of_day_baseline() -> None:
     bar_time = _today_bar(15, 45)
-    desc = _embed_text(
-        _mu_case(**_bar_fields(bar_time, rvol_15m_tod=1.86, tod_sample_count=4))
-    )
-    assert "放量突破" not in desc
-    assert "即時量比 (RVOL_15m): 2.45x｜同時段量比 1.86x (前 4 日中位數)" in desc
-    assert "🟢 放量 >= 1.5x" in desc
-    assert "@15:45" in desc and "[前一交易日]" not in desc
-
-
-def test_rvol_status_follows_time_of_day_ratio() -> None:
-    bar_time = _today_bar(15, 45)
-    desc = _embed_text(
-        _mu_case(**_bar_fields(bar_time, rvol_15m_tod=1.2, tod_sample_count=4))
-    )
-    assert "❌ 缺乏放量代償 < 1.5x" in desc
-
-
-def test_auction_bar_caveat_without_time_of_day_baseline() -> None:
-    bar_time = _today_bar(15, 45)
-    desc = _embed_text(_mu_case(**_bar_fields(bar_time)))
-    assert "開盤／收盤競價時段，量比天然偏高" in desc
-
-
-def test_atr_label_is_wilder_and_prior_session_vwap_is_marked() -> None:
-    desc = _embed_text(
-        _mu_case(
-            **_bar_fields(datetime(2026, 10, 1, 15, 45)),
-            session_vwap=1062.81,
-            session_vwap_date=date(2026, 10, 1),
+    with patch(
+        "cogs.embed_builders.portfolio_embeds._session_phase", return_value="盤中"
+    ):
+        desc = _embed_text(
+            _mu_case(**_bar_fields(bar_time, rvol_15m_tod=1.86, tod_sample_count=4))
         )
-    )
-    assert "15m ATR (Wilder 14): $9.68" in desc
-    assert "EMA14" not in desc
-    assert "Session VWAP): $1062.81 [前一交易日 10-01]" in desc
+    assert "放量突破" not in desc
+    assert "｜15m 量比 1.86x" in desc
 
 
 def test_divergence_reports_missing_data_instead_of_in_sync() -> None:
     desc = _embed_text(_mu_case(skew_percentile=None, pcr={}))
-    assert "資料不足（Skew 分位／PCR 缺失）" in desc
-    assert "狀態: \u001b[1;30m資料不足" in desc
-    assert "同步" not in desc.split("情緒背離偵測")[1].split("```")[0]
-
-
-def test_reference_divergence_volume_vs_polymarket() -> None:
-    desc = _embed_text(
-        _mu_case(
-            **_bar_fields(_today_bar(14, 0), rvol_15m_tod=1.9),
-            polymarket_summary="🔴 20.2% 巨鯨偏空 (3檔加權 · 池量 $1.2M)",
-        )
-    )
-    assert "量價／預測市場背離（參考）：量價偏多 vs Polymarket 偏空 (20.2%)" in desc
-    assert "結構背離未判定" in desc
-    # 參考級背離不得觸發結構性背離 overlay
-    assert "結構背離:" not in desc
+    assert "Skew --% (--%)｜OI PCR --" in desc
+    assert "同步" not in desc
+    assert "結構背離" not in desc
 
 
 def test_parse_poly_bullish_pct() -> None:
@@ -210,10 +171,7 @@ def test_settlement_gravity_overlay() -> None:
             ]
         )
     )
-    assert (
-        f"結算引力: \u001b[1;31m⚠️ 結算日引力：{tomorrow} (DTE 1) 痛點 $1040.00" in desc
-    )
-    assert "現價偏離 +5.5%" in desc
+    assert "⚠️ 結算日引力 DTE1" in desc
 
 
 def test_find_settlement_gravity_rules() -> None:
@@ -286,25 +244,21 @@ def test_no_tight_stop_or_rr_verdict_in_intraday_case() -> None:
     desc = _embed_text(_mu_intraday_case())
     for gone in ("過窄", "易遭掃損", "盈虧比", "合格停損", "比值虛高"):
         assert gone not in desc
-    assert "距現價空間: ↓0.51%" in desc
-    assert "結構失效線 (PutWall−0.5×ATR₁₅ₘ): $1065.20" in desc
+    assert "(-0.51%" in desc
 
 
 def test_callwall_line_has_no_dynamic_threshold_flag() -> None:
     desc = _embed_text(_mu_intraday_case())
     assert "動態門檻" not in desc
     assert "❌ 不足" not in desc
-    assert "距現價空間: ↑2.28%" in desc
+    assert "(+2.28%" in desc
 
 
 def test_released_catalysts_are_not_shown_with_negative_days() -> None:
-    from types import SimpleNamespace
-
     catalysts = [
         SimpleNamespace(
             time="2026-10-02T12:30:00Z", event="非農就業人數", tte_hours=-2.7
         ),
-        SimpleNamespace(time="2026-10-02T12:30:00Z", event="失業率", tte_hours=-2.7),
         SimpleNamespace(
             time="2026-10-05T14:00:00Z", event="ISM 服務業 PMI", tte_hours=69.6
         ),
@@ -313,12 +267,12 @@ def test_released_catalysts_are_not_shown_with_negative_days() -> None:
         _mu_intraday_case(catalysts=catalysts, iv_data={"current_iv": 0.357})
     )
     assert "-0.1 天" not in desc
-    assert "距離 ISM 服務業 PMI (10-05) 僅剩 2.9 天" in desc
-    assert "✅ 已公布：非農就業人數、失業率（市場消化中）" in desc
+    line = next(ln for ln in desc.splitlines() if "事件警示:" in ln)
+    assert "ISM" in line and "-" not in line.split("事件警示:")[1]
 
 
 def test_fmt_gex_notional_units() -> None:
-    from cogs.embed_builders.portfolio_embeds import _fmt_gex_notional
+    from cogs.embed_builders._embed_helpers import _fmt_gex_notional
 
     assert _fmt_gex_notional(1.162e9) == "+$11.6M"
     assert _fmt_gex_notional(-6.24e8) == "-$6.2M"

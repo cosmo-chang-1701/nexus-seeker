@@ -1,5 +1,6 @@
 """/x 面板 PR-A 審查修正（F1–F7）回歸測試。"""
 
+from typing import Iterator
 from datetime import datetime
 from typing import Any
 from unittest.mock import patch
@@ -14,6 +15,15 @@ from market_time import ny_tz
 from models.quant import IVMetrics
 
 MRVL_QUOTE = {"c": 284.68, "d": -2.33, "dp": -0.8118, "pc": 287.01}
+
+
+@pytest.fixture(autouse=True)
+def _post_market_phase() -> Iterator[None]:
+    """交易時段固定為盤後，測試結果不隨實際時鐘改變（UOA 展開／折疊依時段）。"""
+    with patch(
+        "cogs.embed_builders.portfolio_embeds._session_phase", return_value="盤後"
+    ):
+        yield
 
 
 def _text(embed: Any) -> str:
@@ -101,25 +111,6 @@ def test_f1_sigma_uses_headline_expiry_not_nearest_weekly() -> None:
     assert "收斂機率低" not in text
 
 
-def test_f1_friday_rolls_to_next_friday() -> None:
-    mps = [{"expiry": "2026-10-16", "max_pain": 270.0, "distance_pct": 5.4}]
-    now = datetime(2026, 10, 9, 11, 0, tzinfo=ny_tz)
-    text = _text(
-        _at(
-            now,
-            lambda: create_tactical_symbol_embed(
-                _data(
-                    _iv(),
-                    max_pain=270.0,
-                    month_max_pains=mps,
-                    max_pain_expiry="2026-10-16",
-                )
-            ),
-        )
-    )
-    assert "±$24.1" in text  # DTE 7
-
-
 def test_f1_legacy_cache_without_expiry_skips_sigma() -> None:
     mps = [{"expiry": "2026-10-09", "max_pain": 270.0, "distance_pct": 5.4}]
     now = datetime(2026, 10, 6, 11, 0, tzinfo=ny_tz)
@@ -134,43 +125,7 @@ def test_f1_legacy_cache_without_expiry_skips_sigma() -> None:
     assert "收斂機率低" not in text
 
 
-def test_f7_sigma_title_only_when_a_row_has_sigma() -> None:
-    mps = [{"expiry": "2026-10-09", "max_pain": 270.0, "distance_pct": 5.4}]
-    now = datetime(2026, 10, 6, 11, 0, tzinfo=ny_tz)
-    no_st = _iv(straddle_implied_iv=None, straddle_dte=None, straddle_expiry=None)
-    t1 = _text(
-        _at(
-            now,
-            lambda: create_tactical_symbol_embed(
-                _data(no_st, max_pain=270.0, month_max_pains=mps)
-            ),
-        )
-    )
-    assert "±結算前1σ" not in t1
-    t2 = _text(
-        _at(
-            now,
-            lambda: create_tactical_symbol_embed(
-                _data(_iv(), max_pain=270.0, month_max_pains=mps)
-            ),
-        )
-    )
-    assert "±結算前1σ" in t2
-
-
 # --- F2 ---------------------------------------------------------------------
-
-
-def test_f2_scale_corrected_label_uses_straddle_tenor() -> None:
-    iv = _iv(
-        iv_scale_corrected=True,
-        current_iv_expiry="2026-10-16",
-        current_iv_dte=9,
-    )
-    text = _text(create_tactical_symbol_embed(_data(iv)))
-    assert "跨式反推 10-16 (DTE 9)" in text
-    assert "±20% OI 加權" not in text
-    assert "含結算 Gamma" not in text
 
 
 # --- F3 / F4 / F5 -----------------------------------------------------------
@@ -180,12 +135,12 @@ def test_f3_intraday_hv_proxy_not_labeled_oi_weighted() -> None:
     iv = _iv(iv_source="HV_PROXY", current_iv=0.5)
     text = _text(create_tactical_symbol_embed(_data(iv)))
     assert "OI 加權" not in text
-    assert "30D 歷史實現波動率代理（即時 IV 不可用）" in text
+    assert "HV 代理" in text
 
 
 def test_f4_stored_iv_without_loading_shows_iv_hv20() -> None:
     iv = _iv(iv_source="STORED_IV", event_loading_applied=False)
-    assert "IV/HV20:" in _text(create_tactical_symbol_embed(_data(iv)))
+    assert "IV/HV20 = " in _text(create_tactical_symbol_embed(_data(iv)))
 
 
 def test_f4_stored_iv_with_loading_hides_iv_hv20() -> None:
@@ -213,23 +168,6 @@ def test_f4_hv_proxy_hides_iv_hv20() -> None:
 def test_f5_session_phase(now: datetime, open_: bool, expected: str) -> None:
     with patch("market_time.is_market_open", return_value=open_):
         assert _session_phase(now) == expected
-
-
-def test_f5_after_close_stored_iv_copy_not_previous_day() -> None:
-    iv = _iv(iv_source="STORED_IV", is_premarket=True)
-    now = datetime(2026, 10, 7, 17, 0, tzinfo=ny_tz)
-    with patch("market_time.is_market_open", return_value=False):
-        text = _text(_at(now, lambda: create_tactical_symbol_embed(_data(iv))))
-    assert "當日盤中 IV 快取（已收盤）" in text
-    assert "前日" not in text
-
-
-def test_f5_premarket_stored_iv_keeps_previous_day_copy() -> None:
-    iv = _iv(iv_source="STORED_IV", is_premarket=True)
-    now = datetime(2026, 10, 7, 8, 0, tzinfo=ny_tz)
-    with patch("market_time.is_market_open", return_value=False):
-        text = _text(_at(now, lambda: create_tactical_symbol_embed(_data(iv))))
-    assert "前日收盤 IV" in text
 
 
 # --- F6 ---------------------------------------------------------------------

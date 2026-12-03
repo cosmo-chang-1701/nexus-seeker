@@ -130,7 +130,7 @@ def test_portfolio_embed_renders_rsi_reentry_tag() -> None:
     }
     embed = create_tactical_symbol_embed(data)
     sqz_field = next(
-        (f.value or "" for f in embed.fields if "動能與擠壓狀態" in (f.name or "")),
+        (f.value or "" for f in embed.fields if "多時間框架動能" in (f.name or "")),
         "",
     )
     assert " 📊 週線 RSI(14): 33.20 (🟡近超賣) │ 日線重返: 🟢觸發重返" in sqz_field
