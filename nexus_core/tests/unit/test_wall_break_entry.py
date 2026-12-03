@@ -47,6 +47,7 @@ def inputs(**kw: Any) -> T1MarketInputs:
         macro_events=(),
         calendar_known=True,
         earnings_date=date(2027, 2, 1),
+        earnings_read_failed=False,
         gamma_flip=95.0,
         pin_magnet=101.0,
         old_wall=99.0,
@@ -350,6 +351,20 @@ def test_p1_count_unknown_p2() -> None:
     card = card_for(sent=None)
     assert card.tier == "P2"
     assert "當日准入推送計數讀取失敗" in card.body_lines[0]
+
+
+def test_earnings_lookup_failure_blocks_gate2() -> None:
+    d = evaluate_t1_entry_gates(inputs(earnings_read_failed=True))
+    g = gate(d, "firewall")
+    assert g.lines == ("財報日查詢失敗，無法確認財報隔離（fail-closed）",)
+    assert g.unlock == "財報日查詢恢復" and not d.all_passed
+
+
+def test_earnings_lookup_failure_card_does_not_claim_pass() -> None:
+    inp = inputs(earnings_date=None, earnings_read_failed=True)
+    decision = evaluate_t1_entry_gates(inp)
+    text = "\n".join((*decision.notes, card_text(card_for(inp))))
+    assert "放行" not in text
 
 
 def test_p1_count_cap_p2() -> None:

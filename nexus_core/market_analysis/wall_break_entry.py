@@ -75,6 +75,7 @@ class T1MarketInputs:
     macro_events: Sequence[MacroEvent]
     calendar_known: bool
     earnings_date: Optional[date]
+    earnings_read_failed: bool
     gamma_flip: Optional[float]
     pin_magnet: Optional[float]
     old_wall: Optional[float]
@@ -266,6 +267,11 @@ def _gate_firewall(inp: T1MarketInputs) -> tuple[T1Gate, tuple[str, ...]]:
             other_hit = True
         else:
             data_hit = True
+    notes = veto.notes
+    if inp.earnings_read_failed:
+        reasons.append("財報日查詢失敗，無法確認財報隔離（fail-closed）")
+        # 公共否決的「財報日未知，放行」備註在查詢失敗時不成立
+        notes = tuple(n for n in notes if not n.startswith("財報日未知"))
 
     unlocks: list[str] = []
     if gap_hit:
@@ -277,8 +283,10 @@ def _gate_firewall(inp: T1MarketInputs) -> tuple[T1Gate, tuple[str, ...]]:
         unlocks.append("離開淨空窗")
     if data_hit:
         unlocks.append("資料與 Max Pain 否決解除")
+    if inp.earnings_read_failed:
+        unlocks.append("財報日查詢恢復")
     gate = _gate("firewall", "靜默防火牆", reasons, "、".join(unlocks))
-    return gate, veto.notes
+    return gate, notes
 
 
 def _gate_momentum(w: Optional[float], d3: Optional[float]) -> T1Gate:
