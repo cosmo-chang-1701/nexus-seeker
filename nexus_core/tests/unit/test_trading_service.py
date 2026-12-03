@@ -288,3 +288,151 @@ async def test_get_portfolio_pnl_fetches_mid_prices_concurrently() -> None:
 
     # With 5 trades and a Semaphore(3) cap, at least 2 lookups must overlap.
     assert max_in_flight >= 2
+
+
+@pytest.mark.asyncio
+async def test_get_portfolio_pnl_runs_get_assets_off_loop_and_rejects_bad_quantity() -> (
+    None
+):
+    """get_portfolio_pnl 須在背景執行緒讀取 assets，且缺 quantity/None/NaN/bool 時不得補 0 或崩潰。"""
+    import threading
+
+    main_thread = threading.current_thread()
+    observed_threads: list[threading.Thread] = []
+
+    def _asset_with_raw_meta(id_: int, sym: str, meta: dict[str, Any]) -> Any:
+        a = MagicMock()
+        a.id = id_
+        a.symbol = sym
+        a.entry_price = 5.0
+        a.metadata = meta
+        return a
+
+    assets = [
+        _asset_with_raw_meta(
+            1,
+            "AAPL",
+            {
+                "opt_type": "call",
+                "strike": 150.0,
+                "expiry": "2026-01-16",
+                "entry_price": 5.0,
+            },
+        ),
+        _asset_with_raw_meta(
+            2,
+            "MSFT",
+            {
+                "opt_type": "put",
+                "strike": 300.0,
+                "expiry": "2026-01-16",
+                "entry_price": 4.0,
+                "quantity": None,
+            },
+        ),
+        _asset_with_raw_meta(
+            3,
+            "NVDA",
+            {
+                "opt_type": "call",
+                "strike": 900.0,
+                "expiry": "2026-01-16",
+                "entry_price": 10.0,
+                "quantity": float("nan"),
+            },
+        ),
+        _asset_with_raw_meta(
+            4,
+            "TSLA",
+            {
+                "opt_type": "call",
+                "strike": 250.0,
+                "expiry": "2026-01-16",
+                "entry_price": 5.0,
+                "quantity": True,
+            },
+        ),
+        _make_trade_asset(5, "SPY", 500.0, "2026-01-16", "call", 5.0, 2),
+    ]
+
+    def _fake_get_assets(self: Any, user_id: int, ctx_type: Any) -> list[Any]:
+        observed_threads.append(threading.current_thread())
+        return assets
+
+    async def _fake_quote(
+        sym: str, expiry: Any, strike: Any, opt_type: Any
+    ) -> dict[str, Any]:
+        return {"mid": 7.0, "iv": 0.3, "bid": 6.9, "ask": 7.1, "source": "MID"}
+
+    with (
+        patch("services.asset_manager.AssetManager.get_assets", new=_fake_get_assets),
+        patch(
+            "market_analysis.portfolio.get_option_chain_quote", side_effect=_fake_quote
+        ),
+    ):
+        service = TradingService(MagicMock())
+        res = await service.get_portfolio_pnl(user_id=1)
+
+    assert len(observed_threads) == 1
+    assert observed_threads[0] is not main_thread
+    assert res["missing_quantity_count"] == 4
+    assert res["total_unrealized_pnl"] == pytest.approx((7.0 - 5.0) * 100 * 2)
+    assert res["total_option_market_value"] == pytest.approx(7.0 * 100 * 2)
+
+    by_sym = {t["symbol"]: t for t in res["trades"]}
+    for bad_sym in ("AAPL", "MSFT", "NVDA", "TSLA"):
+        assert by_sym[bad_sym]["quantity"] is None
+        assert by_sym[bad_sym]["unrealized_pnl"] is None
+        assert by_sym[bad_sym]["pnl_pct"] is None
+        assert by_sym[bad_sym]["current_price"] == 7.0
+
+
+@pytest.mark.asyncio
+async def test_get_market_nav_incomplete_when_option_or_holding_quantity_missing() -> (
+    None
+):
+    """期權或現貨缺少有效 quantity 時，get_market_nav 必須回報 is_complete=False。"""
+    h_ok = MagicMock()
+    h_ok.symbol = "AAPL"
+    h_ok.metadata = {"quantity": 10}
+
+    h_bad = MagicMock()
+    h_bad.symbol = "MSFT"
+    h_bad.metadata = {"quantity": None}
+
+    async def _quote(sym: str, *a: Any, **k: Any) -> dict[str, Any]:
+        return {"c": 100.0}
+
+    with (
+        patch("services.asset_manager.AssetManager.get_assets", return_value=[h_ok]),
+        patch("services.market_data_service.get_quote", side_effect=_quote),
+    ):
+        nav_opt_missing = await TradingService(MagicMock()).get_market_nav(
+            1,
+            1000.0,
+            {
+                "total_option_market_value": 0.0,
+                "missing_quote_count": 0,
+                "missing_quantity_count": 1,
+            },
+        )
+    assert nav_opt_missing["is_complete"] is False
+    assert nav_opt_missing["missing_option_quantities"] == 1
+
+    with (
+        patch(
+            "services.asset_manager.AssetManager.get_assets", return_value=[h_ok, h_bad]
+        ),
+        patch("services.market_data_service.get_quote", side_effect=_quote),
+    ):
+        nav_hold_missing = await TradingService(MagicMock()).get_market_nav(
+            1,
+            1000.0,
+            {
+                "total_option_market_value": 0.0,
+                "missing_quote_count": 0,
+                "missing_quantity_count": 0,
+            },
+        )
+    assert nav_hold_missing["is_complete"] is False
+    assert nav_hold_missing["missing_holding_quantity"] == 1

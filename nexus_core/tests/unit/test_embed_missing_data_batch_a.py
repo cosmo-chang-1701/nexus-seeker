@@ -350,3 +350,50 @@ def test_media_sentiment_discloses_keyword_heuristic() -> None:
 def test_uoa_disclosure_constants_shared() -> None:
     assert "啟發式" in UOA_HEURISTIC_DISCLOSURE
     assert "前一交易日" in UOA_OI_PREV_DAY_NOTE
+
+
+def test_create_trades_embed_handles_none_quantity_safely() -> None:
+    """quantity 為 None 時不可拋 TypeError，且須顯示「缺值」與「數量缺失」。"""
+    trades = [
+        {
+            "id": 1,
+            "symbol": "AAA",
+            "opt_type": "put",
+            "strike": 100,
+            "expiry": "2099-01-01",
+            "quantity": None,
+            "entry_price": 2.0,
+            "current_price": 1.5,
+            "quote_source": "MID",
+            "unrealized_pnl": None,
+            "pnl_pct": None,
+        },
+        {
+            "id": 2,
+            "symbol": "BBB",
+            "opt_type": "call",
+            "strike": 50,
+            "expiry": "2099-01-01",
+            "quantity": None,
+            "entry_price": 1.0,
+            "current_price": None,
+            "quote_source": "MISSING",
+            "unrealized_pnl": None,
+            "pnl_pct": None,
+        },
+    ]
+    embed = create_trades_embed(
+        {
+            "trades": trades,
+            "total_unrealized_pnl": 0.0,
+            "missing_quote_count": 1,
+            "missing_quantity_count": 2,
+        },
+        1000.0,
+    )
+    text = _fields_text(embed)
+    assert "降級模式" in (embed.title or "")
+    assert "缺值" in text
+    assert "數量缺失" in text
+    assert "1.50" in text
+    assert "2 筆部位數量缺失" in text

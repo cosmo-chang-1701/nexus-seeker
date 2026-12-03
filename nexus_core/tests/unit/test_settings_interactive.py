@@ -280,3 +280,43 @@ def test_withdrawal_settings_registered_in_labels() -> None:
     for key in ("withdrawal_amount", "withdrawal_anchor_month", "withdrawal_months"):
         assert key in SETTINGS_LABELS
     assert len(SETTINGS_LABELS) <= 25  # Discord Select 上限
+
+
+@pytest.mark.asyncio
+async def test_cash_reserve_unset_vs_explicit_zero_display(db_conn: Any) -> None:
+    """未設定 cash_reserve 時 DB 須保留 NULL 且 UI 顯示「未設定」；顯式設 0 時須保留 0.0 且顯示「$0」。"""
+    from database.user_settings import get_cash_reserve_strict
+
+    uid_unset = 999201
+    database.upsert_user_config(uid_unset, risk_limit=20.0)
+    assert get_cash_reserve_strict(uid_unset) is None
+
+    ctx_unset = database.get_full_user_context(uid_unset)
+    assert ctx_unset.cash_reserve == 0.0
+    assert ctx_unset.cash_reserve_is_set is False
+
+    view_unset = AccountSettingsView(uid_unset)
+    select_unset = view_unset.children[0]
+    assert isinstance(select_unset, discord.ui.Select)
+    opt_unset = next(o for o in select_unset.options if o.value == "cash_reserve")
+    assert opt_unset.description is not None and "目前: 未設定" in opt_unset.description
+    embed_unset = view_unset.build_embed()
+    runway_unset = embed_unset.fields[1].value
+    assert runway_unset is not None and "現金儲備金額**: `未設定`" in runway_unset
+
+    uid_zero = 999202
+    database.upsert_user_config(uid_zero, cash_reserve=0.0)
+    assert get_cash_reserve_strict(uid_zero) == 0.0
+
+    ctx_zero = database.get_full_user_context(uid_zero)
+    assert ctx_zero.cash_reserve == 0.0
+    assert ctx_zero.cash_reserve_is_set is True
+
+    view_zero = AccountSettingsView(uid_zero)
+    select_zero = view_zero.children[0]
+    assert isinstance(select_zero, discord.ui.Select)
+    opt_zero = next(o for o in select_zero.options if o.value == "cash_reserve")
+    assert opt_zero.description is not None and "目前: $0" in opt_zero.description
+    embed_zero = view_zero.build_embed()
+    runway_zero = embed_zero.fields[1].value
+    assert runway_zero is not None and "現金儲備金額**: `$0`" in runway_zero
