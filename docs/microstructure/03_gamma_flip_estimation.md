@@ -219,6 +219,8 @@ $$
 
 **股息率單位修正**：`scrape_symbol_gex_core()` 未傳 `dividend_yield` 時，原程式把 yfinance `info["dividendYield"]`（百分比，SPY 0.99 即 0.99%）當小數，q 放大 100 倍（SPY 變成 99%）；`fast_info.dividend_yield` 屬性並不存在。修正後由 `_resolve_info_dividend_yield()` 解析：`dividendYield` $/ 100$；缺值、非數值或非有限值時退回 `trailingAnnualDividendYield`（小數，不除）；結果須在 $[0, 0.20]$（`_MAX_PLAUSIBLE_DIVIDEND_YIELD`），否則回傳 0.0 並留 warning。大盤端點 `local_api/macro.py` 寫死 $q = 0.013$，不受影響。
 
+**股息率查詢快取與限流退避**：未傳入 q（或傳入負值）時由 `_auto_dividend_yield()` 查詢。yfinance `info` 以 `asyncio.to_thread` 在 event loop 外抓取。成功結果（`info` 含 `quoteType`、`dividendYield` 或 `trailingAnnualDividendYield` 任一鍵，即使解析為 0.0）按標的快取 24 小時；例外、空或不完整的 `info` 記 warning，q 以 0.0 快取 30 分鐘；快取上限 512 檔。遇 Yahoo 限流後，30 分鐘內全部標的暫停查詢 `info`，未命中有效快取者 q 退回 0.0。端點顯式傳入 `?q=` 時不查詢也不使用快取。
+
 同一時點錯 q 與正確 q 對照：
 
 | 標的 | 淨 GEX（錯 q） | 淨 GEX（正確 q） |
@@ -246,7 +248,7 @@ SPY PutWall 由 758（錯 q）修正為 767。
 
 ## 6. 核心程式碼檔案路徑關聯
 
-- `nexus_edge_scraper/gex_scraper.py`：`_resolve_info_dividend_yield()`（個股 GEX 股息率單位解析，§5.w）
+- `nexus_edge_scraper/gex_scraper.py`：`_resolve_info_dividend_yield()`（個股 GEX 股息率單位解析，§5.w）、`_auto_dividend_yield()`（股息率查詢、快取與限流退避，§5.w）
 - `nexus_edge_scraper/local_api/macro.py`：`find_gamma_flip()`（大盤總 GEX 曲線零點、尾端交叉剔除）
 - `nexus_core/market_analysis/index_microstructure.py`：
   - 核心估算函式：`estimate_symbol_gamma_flip()`；大盤 SPY 備援：`estimate_macro_spy_gamma_flip()`
