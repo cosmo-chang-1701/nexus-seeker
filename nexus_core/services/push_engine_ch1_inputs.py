@@ -1,7 +1,9 @@
 """CH1 市場快照轉接層：把各資料來源組成原始輸入，並解析 edge 的 pin_noise。
 
 每一項來源個別容錯；缺值一律為 None（絕不補 0），失敗原因記在 data_gaps。
-外部資料只走既有服務函式；本模組不做任何資料庫寫入。
+外部資料只走既有服務函式；本模組自身沒有寫入語句。Skew 百分位僅在呼叫端傳
+`include_skew=True` 時抓取，此時 `SentimentEngine.calculate_skew` 即時計算成功會寫入
+一筆 Skew 歷史樣本。
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from market_analysis.option_expiry_calendar import monthly_opex_date
 from market_analysis.push_engine.clock import to_et
 from market_analysis.push_engine.common import MomentumSnapshot, momentum_from_matrix
 from market_analysis.sentiment import max_pain as max_pain_module
+from market_analysis.sentiment_engine import SentimentEngine
 from market_analysis.squeeze_entry import timeframes
 from services import market_data_service
 
@@ -79,6 +82,7 @@ class Ch1MarketSnapshot:
     pin: Optional[EdgePinNoise]
     monthly_target: Optional[date]
     data_gaps: tuple[str, ...]
+    skew_percentile: Optional[float] = None  # 降級／無效一律 None
 
 
 # ── 基本轉換 ──────────────────────────────────────────────────────────
@@ -269,7 +273,9 @@ def _retest_old_wall(symbol: str, today: date, call_wall: float) -> Optional[flo
 
 
 # ── 組裝 ──────────────────────────────────────────────────────────────
-async def load_ch1_market_snapshot(symbol: str, now_et: datetime) -> Ch1MarketSnapshot:
+async def load_ch1_market_snapshot(
+    symbol: str, now_et: datetime, *, include_skew: bool = False
+) -> Ch1MarketSnapshot:
     symbol = symbol.upper()
     today = to_et(now_et).date()
     gaps: list[str] = []
@@ -392,6 +398,19 @@ async def load_ch1_market_snapshot(symbol: str, now_et: datetime) -> Ch1MarketSn
     except Exception as e:
         _failed("財報日", e)
 
+    skew_percentile: Optional[float] = None
+    if include_skew:
+        try:
+            skew = await SentimentEngine.calculate_skew(symbol)
+            if skew and not skew.get("is_fallback"):
+                value = _finite(skew.get("skew_percentile"))
+                if value is not None and 0.0 <= value <= 100.0:
+                    skew_percentile = value
+            if skew_percentile is None:
+                gaps.append("Skew 百分位缺失")
+        except Exception as e:
+            _failed("Skew 百分位", e)
+
     pin_raw = symbol_gex.get("pin_noise")
     pin_present = pin_raw is not None
     pin: Optional[EdgePinNoise] = None
@@ -431,4 +450,5 @@ async def load_ch1_market_snapshot(symbol: str, now_et: datetime) -> Ch1MarketSn
         pin=pin,
         monthly_target=monthly_target,
         data_gaps=tuple(gaps),
+        skew_percentile=skew_percentile,
     )

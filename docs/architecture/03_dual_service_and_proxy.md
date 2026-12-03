@@ -112,6 +112,7 @@ Yahoo 期權鏈在收盤後至開盤前會重置 `openInterest`（隔夜實測�
 **相容性與已知限制**：
 - 舊版 edge 的回應沒有 `pin_noise` 鍵；core 視為未提供，週四／週五判 `UNKNOWN`（fail-closed）。edge 須重建映像並重新部署後才會產生資料。
 - 只有快取端點帶 `pin_noise`；core 的即時抓取（`/api/v1/scrape/options/{symbol}/gex`）回應沒有此欄位，採用即時抓取結果時同樣視為未提供。
+- 最近到期日的 DTE > 2 時 edge 不寫入 `pin_noise`。因此只有月選的標的在非月選到期週的週四／週五，真實資料下 core 判 `UNKNOWN`（fail-closed；沒有資料或資料過期），而不是 `NOT_APPLICABLE`。
 
 ---
 
