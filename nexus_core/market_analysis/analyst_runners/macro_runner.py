@@ -74,54 +74,52 @@ async def fetch_fred_yields() -> dict[str, Any]:
         }
 
 
+def _latest_two_valid(hist: Any, symbol: str) -> tuple[float | None, float | None]:
+    """取該標的自己的最新與前一個有效（非 NaN）收盤；欄位或值不存在回傳 None。
+
+    聯合表的 index 是各標的日期的聯集，不可跨欄比同一列。
+    """
+    try:
+        closes = hist["Close"][symbol].dropna()
+    except KeyError:
+        return None, None
+    latest = float(closes.iloc[-1]) if len(closes) >= 1 else None
+    prev = float(closes.iloc[-2]) if len(closes) >= 2 else None
+    return latest, prev
+
+
 async def fetch_macro_data() -> dict:
     """Fetch general macro proxies: VIX, DXY, TNX (yfinance) + 2Y／利差 (stored FRED)."""
 
     def _fetch() -> Any:
         tickers = yf.Tickers("^VIX DX-Y.NYB ^TNX")
-        return tickers.history(period="2d")
+        # 取 5 日：三檔交易時段不同，2 日可能讓某檔只剩 1 個有效收盤
+        return tickers.history(period="5d")
 
     fred = await fetch_fred_yields()
     try:
         # 改走 call_yf：與其他 yfinance 呼叫共用節流並計入 API 配額摘要
         hist = await market_data_service.call_yf(_fetch, _endpoint="tickers_history")
-        if not hist.empty and len(hist) >= 2:
-            vix = float(hist["Close"]["^VIX"].iloc[-1])
-            dxy = float(hist["Close"]["DX-Y.NYB"].iloc[-1])
-            tnx = float(hist["Close"]["^TNX"].iloc[-1])
-            vix_prev = float(hist["Close"]["^VIX"].iloc[-2])
-            tnx_prev = float(hist["Close"]["^TNX"].iloc[-2])
+        if not hist.empty:
+            vix, vix_prev = _latest_two_valid(hist, "^VIX")
+            dxy, _ = _latest_two_valid(hist, "DX-Y.NYB")
+            tnx, tnx_prev = _latest_two_valid(hist, "^TNX")
 
-            if math.isnan(vix_prev):
-                vix_prev = vix
             vix_change = (
-                vix - vix_prev if not (math.isnan(vix) or math.isnan(vix_prev)) else 0.0
+                vix - vix_prev if vix is not None and vix_prev is not None else 0.0
             )
             tnx_change_bps = (
                 (tnx - tnx_prev) * 100
-                if not (math.isnan(tnx) or math.isnan(tnx_prev))
+                if tnx is not None and tnx_prev is not None
                 else 0.0
             )
 
             return {
-                "vix": round(vix, 2) if not math.isnan(vix) else float("nan"),
+                "vix": round(vix, 2) if vix is not None else float("nan"),
                 "vix_change": round(vix_change, 2),
-                "dxy": round(dxy, 2) if not math.isnan(dxy) else 0.0,
-                "tnx": round(tnx, 2) if not math.isnan(tnx) else 0.0,
+                "dxy": round(dxy, 2) if dxy is not None else 0.0,
+                "tnx": round(tnx, 2) if tnx is not None else 0.0,
                 "tnx_change_bps": round(tnx_change_bps, 1),
-                **fred,
-            }
-
-        if not hist.empty:
-            vix = float(hist["Close"]["^VIX"].iloc[-1])
-            dxy = float(hist["Close"]["DX-Y.NYB"].iloc[-1])
-            tnx = float(hist["Close"]["^TNX"].iloc[-1])
-            return {
-                "vix": float("nan") if math.isnan(vix) else vix,
-                "vix_change": 0.0,
-                "dxy": 0.0 if math.isnan(dxy) else dxy,
-                "tnx": 0.0 if math.isnan(tnx) else tnx,
-                "tnx_change_bps": 0.0,
                 **fred,
             }
 
