@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from database.connection import execute_write_async, get_read_connection
 from database.wall_break import (
     WALL_BREAK_EVENT_COLUMNS,
+    claim_t1_send,
+    count_t1_p1_sent,
     get_latest_wall_anchor_before,
     get_pending_t1_events,
+    get_t1_confirmed_breakouts,
     get_wall_break_event,
     insert_wall_break_event,
     purge_stale_wall_break,
     save_wall_break_t1,
+    save_wall_break_t1_metrics,
     upsert_wall_anchor,
 )
 
@@ -22,9 +27,11 @@ from database.wall_break import (
 async def _clean_tables(db_conn: Any) -> Any:
     await execute_write_async("DELETE FROM wall_anchor")
     await execute_write_async("DELETE FROM wall_break_events")
+    await execute_write_async("DELETE FROM wall_break_t1_sent")
     yield
     await execute_write_async("DELETE FROM wall_anchor")
     await execute_write_async("DELETE FROM wall_break_events")
+    await execute_write_async("DELETE FROM wall_break_t1_sent")
 
 
 def _event(**over: Any) -> dict[str, Any]:
@@ -136,3 +143,109 @@ async def test_purge_stale() -> None:
     finally:
         conn.close()
     assert (a, e) == (1, 1)
+
+
+async def _settled(
+    verdict: str = "CONFIRMED", t1_date: str = "2026-10-30", **over: Any
+) -> int:
+    ev = _event(**over)
+    assert await insert_wall_break_event(ev)
+    row = get_wall_break_event(
+        ev["symbol"], ev["trade_date"], ev["direction"], ev["trigger_kind"]
+    )
+    assert row is not None
+    assert await save_wall_break_t1(row["id"], t1_date, verdict, "X", "{}")
+    return int(row["id"])
+
+
+async def test_save_t1_metrics_roundtrip() -> None:
+    event_id = await _settled()
+    payload = '{"call_wall": 110.0, "備註": "測試"}'
+    assert await save_wall_break_t1_metrics(event_id, payload) is True
+    rows = get_t1_confirmed_breakouts("nvda", "2026-10-30")
+    assert [(r["id"], r["t1_metrics_json"]) for r in rows] == [(event_id, payload)]
+
+
+async def test_save_t1_metrics_missing_event_returns_false() -> None:
+    assert await save_wall_break_t1_metrics(999999, "{}") is False
+
+
+async def test_get_t1_confirmed_breakouts_filters() -> None:
+    wanted = await _settled()
+    await _settled(trade_date="2026-10-28", direction="BREAKDOWN")
+    await _settled(verdict="FAKE", trade_date="2026-10-27")
+    await _settled(t1_date="2026-10-31", trade_date="2026-10-26")
+    await _settled(trade_date="2026-10-25", trigger_kind="WICK_REJECT")
+    await _settled(symbol="AMD")
+    rows = get_t1_confirmed_breakouts("NVDA", "2026-10-30")
+    assert [r["id"] for r in rows] == [wanted]
+
+
+def test_get_t1_confirmed_breakouts_read_failure_raises() -> None:
+    with patch(
+        "database.wall_break.get_read_connection", side_effect=RuntimeError("boom")
+    ):
+        with pytest.raises(RuntimeError):
+            get_t1_confirmed_breakouts("NVDA", "2026-10-30")
+
+
+async def test_claim_t1_send_first_claimed_then_already() -> None:
+    assert await claim_t1_send(1, 7, "P1", "2026-10-30", 2) == "CLAIMED"
+    assert await claim_t1_send(1, 7, "P1", "2026-10-30", 2) == "ALREADY"
+    assert count_t1_p1_sent(7, "2026-10-30") == 1
+
+
+async def test_claim_t1_send_invalid_tier_raises() -> None:
+    with pytest.raises(ValueError):
+        await claim_t1_send(1, 7, "P3", "2026-10-30", 2)
+
+
+async def test_claim_t1_p1_daily_cap_2() -> None:
+    assert await claim_t1_send(1, 7, "P1", "2026-10-30", 2) == "CLAIMED"
+    assert await claim_t1_send(2, 7, "P1", "2026-10-30", 2) == "CLAIMED"
+    assert await claim_t1_send(3, 7, "P1", "2026-10-30", 2) == "CAP"
+    # 已認領者即使已達上限仍回 ALREADY
+    assert await claim_t1_send(1, 7, "P1", "2026-10-30", 2) == "ALREADY"
+    assert count_t1_p1_sent(7, "2026-10-30") == 2
+    # 上限依使用者與日期分開計算
+    assert await claim_t1_send(3, 8, "P1", "2026-10-30", 2) == "CLAIMED"
+    assert await claim_t1_send(3, 7, "P1", "2026-10-31", 2) == "CLAIMED"
+
+
+async def test_claim_t1_p2_not_capped() -> None:
+    for event_id in (1, 2, 3):
+        assert await claim_t1_send(event_id, 7, "P2", "2026-10-30", 2) == "CLAIMED"
+    assert count_t1_p1_sent(7, "2026-10-30") == 0
+
+
+async def test_claim_t1_send_db_error_raises() -> None:
+    with patch(
+        "database.wall_break.execute_write_rowcount_async",
+        side_effect=RuntimeError("boom"),
+    ):
+        with pytest.raises(RuntimeError):
+            await claim_t1_send(1, 7, "P1", "2026-10-30", 2)
+
+
+def test_count_t1_p1_sent_read_failure_raises() -> None:
+    with patch(
+        "database.wall_break.get_read_connection", side_effect=RuntimeError("boom")
+    ):
+        with pytest.raises(RuntimeError):
+            count_t1_p1_sent(7, "2026-10-30")
+
+
+async def test_purge_removes_old_t1_sent() -> None:
+    await claim_t1_send(1, 7, "P2", "2026-01-01", 2)
+    await claim_t1_send(2, 7, "P2", "2026-10-30", 2)
+    await execute_write_async(
+        "UPDATE wall_break_t1_sent SET created_at = datetime('now', '-200 days')"
+        " WHERE event_id = 1"
+    )
+    assert await purge_stale_wall_break() == 1
+    conn = get_read_connection()
+    try:
+        ids = [r[0] for r in conn.execute("SELECT event_id FROM wall_break_t1_sent")]
+    finally:
+        conn.close()
+    assert ids == [2]

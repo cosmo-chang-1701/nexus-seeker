@@ -116,6 +116,25 @@ def replace_macro_month_events(month_key: str, events: list[dict[str, Any]]) -> 
         logger.error("寫入 economic_calendar_events 失敗 (%s): %s", month_key, e)
 
 
+def read_macro_events_between(start_date: str, end_date: str) -> list[dict[str, Any]]:
+    """`get_macro_events_between` 的嚴格版本：讀取失敗拋出例外，不回空清單。"""
+    conn = get_read_connection()
+    try:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT event, event_time, impact, country, consensus_value, fedwatch_probability
+            FROM economic_calendar_events
+            WHERE substr(event_time, 1, 10) BETWEEN ? AND ?
+            ORDER BY event_time ASC
+            """,
+            (start_date, end_date),
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
 def get_macro_events_between(start_date: str, end_date: str) -> list[dict[str, Any]]:
     conn = None
     try:
