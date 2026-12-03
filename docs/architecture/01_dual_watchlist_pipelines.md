@@ -173,7 +173,7 @@ flowchart TD
   - `_sync_edge_watchlist`: 同步去重後的自選標的與持倉 priority 清單給 `nexus_edge_scraper`（自已移除的 `heartbeat.py` 搬來）
 - `nexus_core/market_analysis/intraday_pipeline/pipeline.py`
   - `IntradayScanPipeline`: 30 分鐘深度監控管道類別與 `_run_loop` 調度狀態機（含 `is_memory_safe()` 閘門）
-  - `WallBreakMonitor`（`nexus_core/services/wall_break_service.py`）: 每輪對自選標的偵測 GEX 牆突破／跌破與 T+1 結算，獨立於心跳警報等級與進場顧問，推播至 `alpha_wall_break`
+  - `WallBreakMonitor`（`nexus_core/services/wall_break_service.py`）: 每輪對自選標的偵測 GEX 牆突破／跌破與 T+1 結算；確認突破經 `services/wall_break_entry_service.py` 做進場評估（結算當輪，及 11:30–15:20 ET 的升級重估；`detect_only` 快速路徑兩者皆不做），獨立於心跳警報等級與進場顧問，推播至 `alpha_wall_break`
   - `_dispatch_entry_advisor_alert` / `_resolve_candidate_radar`: 進場顧問獨立派發與 radar 取得（共享快取優先、Semaphore(3) 補抓）
 - `nexus_core/market_analysis/intraday_pipeline/entry_advisor.py`
   - `evaluate_entry_advice`: 策略分派（擠壓規則、左側鐵律、做空鐵律三路）、進場確認、價位計算與跨使用者記憶化

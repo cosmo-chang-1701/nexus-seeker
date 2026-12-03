@@ -49,7 +49,7 @@
 | | | `alpha_market_signals` | DDP、廉價期權（Gamma Squeeze SPEAR 已於 2026-10-17 退役） |
 | | | `alpha_option_scan` | NRO 期權掃描執行決策、期權掃描卡（PowerSqueeze 戰情推播已退役；掃描僅推送符合現行策略的訊號，見 `08_scheduled_jobs_and_background_pipelines.md`） |
 | | | `alpha_price_volume_watch` | 個股 15 分鐘價量突破（自訂門檻） |
-| | | `alpha_wall_break` | 🧱 GEX 牆突破／跌破確認推播（自選標的，未校準）：前一交易日收盤牆被突破／跌破的盤中候選與 T+1 確認；FAKE／UNDETERMINED 只記錄不推播。`INTRADAY`、雜訊、預設開啟，環境變數 `WALL_BREAK_ALERT_ENABLED` 可整體關閉推播；去重前綴 `wall_break_`（`services/wall_break_service.py`，見 [`../microstructure/07_wall_break_verification.md`](../microstructure/07_wall_break_verification.md)） |
+| | | `alpha_wall_break` | 🧱 GEX 牆突破／跌破確認推播（自選標的，未校準）：前一交易日收盤牆被突破／跌破的盤中候選與 T+1 確認；FAKE／UNDETERMINED 只記錄不推播。`INTRADAY`、雜訊、預設開啟，環境變數 `WALL_BREAK_ALERT_ENABLED` 可整體關閉推播；T+1 確認突破改發進場卡：P1 含買進指令（賣出 BOXX、限價買入第一段 30 股、硬停損，系統不代下單），P2 為觀察名單；去重前綴 `wall_break_`，進場卡另用 `wall_break_t1p1_`（P1）與 `wall_break_t1fund_`（升級 P2）鍵，並以持久表 `wall_break_t1_sent` 先認領後推送，每人每 ET 日最多 2 張 P1（`services/wall_break_service.py`，見 [`../microstructure/07_wall_break_verification.md`](../microstructure/07_wall_break_verification.md)） |
 | 🌐 全天候情報 | `INTEL` | `alpha_polymarket`、`alpha_wti_oil` | Polymarket 巨鯨與機率突變；WTI 原油（自訂門檻） |
 | 📋 定時戰報與系統 | `BRIEFING` | `briefing_pre_market`、`briefing_post_market`、`briefing_weekly_vtr` | 盤前／盤後／VTR 週報 |
 | | | `vtr_virtual_trades` | 虛擬交易室自動轉倉／平倉（紙上交易，不涉及真實部位） |
