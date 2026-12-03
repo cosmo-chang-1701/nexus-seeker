@@ -556,7 +556,7 @@ def _p1_body(
     compliance = (
         "5. 合規確認標籤：零股禁開 CC 與 -3x 對沖"
         f"｜當日准入推送 {p1_sent_today}/{T1_DAILY_P1_CAP}（實際成交筆數請自行確認）"
-        "｜同日停損鎖 未接線（請自行確認）｜非總經淨空窗"
+        "｜同日停損鎖：無｜非總經淨空窗"
     )
     if not decision.earnings_known:
         compliance += "｜財報日未知（請自行確認）"
@@ -607,6 +607,8 @@ def build_t1_card(
     funding_reasons: Sequence[str],
     generated_at: datetime,
     p1_sent_today: Optional[int],
+    has_long_stopout_today: Optional[bool] = False,
+    window_reason: Optional[str] = None,
 ) -> T1Card:
     symbol = structure.symbol
     time_line = _header_time(decision, generated_at)
@@ -618,6 +620,7 @@ def build_t1_card(
         and funding is not None
         and not funding_reasons
         and structure.metrics is not None
+        and window_reason is None
     )
 
     if (
@@ -625,6 +628,7 @@ def build_t1_card(
         and funding is not None
         and p1_sent_today is not None
         and p1_sent_today < T1_DAILY_P1_CAP
+        and has_long_stopout_today is False
     ):
         return T1Card(
             tier="P1",
@@ -652,27 +656,49 @@ def build_t1_card(
             unlocks.append(gate.unlock)
     # 閘門未過時的資金佔位原因不重複列示
     money_reasons = [r for r in funding_reasons if r != _GATES_NOT_PASSED]
-    if decision.all_passed and funding is None and not money_reasons:
+    if (
+        decision.all_passed
+        and funding is None
+        and not money_reasons
+        and window_reason is None
+    ):
         money_reasons = ["資金試算缺值（fail-closed）"]
     if money_reasons:
         blocks.extend(f"資金閘門：{r}" for r in money_reasons)
         unlocks.append("資金條件滿足")
+    if window_reason:
+        blocks.append(f"進場時窗：{window_reason}")
     if structure.metrics is None:
         blocks.append("結構數值缺失（fail-closed）")
         unlocks.append("結構數值齊備")
+    if has_long_stopout_today is True:
+        blocks.append("同日停損鎖：今日已觸發多單停損，暫停准入")
+        unlocks.append("次一交易日停損鎖重置")
+    elif has_long_stopout_today is None:
+        blocks.append("同日停損鎖狀態讀取失敗（fail-closed）")
+        unlocks.append("同日停損鎖狀態恢復可讀")
     if others_ok:
         if p1_sent_today is None:
             blocks.append("當日准入推送計數讀取失敗（fail-closed）")
             unlocks.append("當日准入推送計數恢復可讀")
-        else:
+        elif p1_sent_today >= T1_DAILY_P1_CAP:
             blocks.append(f"單日熔斷：系統今日已推送 {T1_DAILY_P1_CAP} 張准入買點")
             unlocks.append("單日熔斷解除")
 
-    window = utc8_window_label(CONFIRMATION_WINDOW_ET, to_et(generated_at).date())
-    unlock_line = (
-        f"└─ 待{'、'.join(unlocks)}，屆時再啟動右側 30% 第一段"
-        f"（{T1_STAGE1_SHARES} 股）建倉；本事件僅於 T+1 當日確認期 {window} 內自動重估。"
-    )
+    now_et = to_et(generated_at)
+    window = utc8_window_label(CONFIRMATION_WINDOW_ET, now_et.date())
+    if now_et.time() >= CONFIRMATION_WINDOW_ET.end:
+        prefix = f"待{'、'.join(unlocks)}；" if unlocks else ""
+        unlock_line = (
+            f"└─ {prefix}今日 T+1 當日確認期 {window} 已結束，今日不再自動重估。"
+        )
+    else:
+        if window_reason and not unlocks:
+            unlocks.append("進入 T+1 當日確認期")
+        unlock_line = (
+            f"└─ 待{'、'.join(unlocks)}，屆時再啟動右側 30% 第一段"
+            f"（{T1_STAGE1_SHARES} 股）建倉；本事件僅於 T+1 當日確認期 {window} 內自動重估。"
+        )
     return T1Card(
         tier="P2",
         title=f"🟡 [P2 結構確認・暫列觀察名單] {symbol}（T+1 確認突破・不追價）",

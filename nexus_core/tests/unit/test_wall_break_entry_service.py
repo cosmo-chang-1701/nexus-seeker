@@ -13,8 +13,14 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 from market_analysis.push_engine.clock import ET_TZ
+from market_analysis.wall_break import T1StructureMetrics
 from market_analysis.wall_break_entry import T1EntryDecision
-from services.wall_break_entry_service import evaluate_t1_market
+from services.account_snapshot import AccountSnapshot
+from services.wall_break_entry_service import (
+    build_t1_user_card,
+    build_t1_user_card_with_account,
+    evaluate_t1_market,
+)
 
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=ET_TZ)  # 週二
 _M = "services.wall_break_entry_service"
@@ -194,3 +200,69 @@ async def test_market_eval_past_earnings_date_ignored() -> None:
     with sources(**{_LOOKUP: AsyncMock(return_value=None)}):
         decision = await _decide(evaluation=_eval("2026-11-30"))
     assert not decision.earnings_known
+
+
+async def test_build_t1_user_card_post_1520_uses_window_reason_not_funding() -> None:
+    after = datetime(2026, 12, 1, 15, 40, tzinfo=ET_TZ)
+    with sources():
+        decision = await _decide(now=after)
+    metrics = T1StructureMetrics(1604.0, 1413.0, 106.0, 92.9, 10.0, 9.29, 100.0)
+    row = {"trade_date": "2026-11-30", "old_wall": 99.0}
+    load = AsyncMock()
+    with patch(f"{_M}.load_account_snapshot", new=load):
+        card = await build_t1_user_card(
+            None, 7, "ABC", row, metrics, decision, after, 0
+        )
+    load.assert_not_called()
+    assert card.tier == "P2"
+    body = "\n".join(card.body_lines)
+    assert "進場時窗：非 T+1 當日確認期" in body
+    assert "資金閘門：" not in body
+    assert "資金條件滿足" not in card.unlock_lines[0]
+    assert "已結束" in card.unlock_lines[0] and "內自動重估" not in card.unlock_lines[0]
+
+
+async def test_build_t1_user_card_with_account_reuses_snapshot() -> None:
+    with sources():
+        decision = await _decide(now=NOW)
+    metrics = T1StructureMetrics(1604.0, 1413.0, 106.0, 92.9, 10.0, 9.29, 100.0)
+    row = {"trade_date": "2026-11-30", "old_wall": 99.0}
+    snap = AccountSnapshot(150000.0, 1000.0, 115.0, {"ABC": 0.0}, 13000.0, ())
+    load = AsyncMock(return_value=snap)
+    with patch(f"{_M}.load_account_snapshot", new=load):
+        p1_card, loaded = await build_t1_user_card_with_account(
+            None, 7, "ABC", row, metrics, decision, NOW, 0, has_long_stopout_today=False
+        )
+        p2_card = await build_t1_user_card(
+            None,
+            7,
+            "ABC",
+            row,
+            metrics,
+            decision,
+            NOW,
+            2,
+            has_long_stopout_today=False,
+            account=loaded,
+        )
+    load.assert_awaited_once()
+    assert p1_card.tier == "P1" and p2_card.tier == "P2"
+
+
+async def test_build_t1_user_card_stopout_blocks_p1() -> None:
+    with sources():
+        decision = await _decide(now=NOW)
+    metrics = T1StructureMetrics(1604.0, 1413.0, 106.0, 92.9, 10.0, 9.29, 100.0)
+    row = {"trade_date": "2026-11-30", "old_wall": 99.0}
+    snap = AccountSnapshot(150000.0, 1000.0, 115.0, {"ABC": 0.0}, 13000.0, ())
+    with patch(f"{_M}.load_account_snapshot", new=AsyncMock(return_value=snap)):
+        card_true = await build_t1_user_card(
+            None, 7, "ABC", row, metrics, decision, NOW, 0, has_long_stopout_today=True
+        )
+        card_none = await build_t1_user_card(
+            None, 7, "ABC", row, metrics, decision, NOW, 0, has_long_stopout_today=None
+        )
+    assert card_true.tier == "P2"
+    assert any("同日停損鎖" in line for line in card_true.body_lines)
+    assert card_none.tier == "P2"
+    assert any("同日停損鎖狀態讀取失敗" in line for line in card_none.body_lines)

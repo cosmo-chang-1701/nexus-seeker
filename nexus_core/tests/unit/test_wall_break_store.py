@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from database.connection import execute_write_async, get_read_connection
 from database.wall_break import (
     WALL_BREAK_EVENT_COLUMNS,
+    _t1_sent_exists,
+    all_users_sent_t1_p1,
     claim_t1_send,
     count_t1_p1_sent,
     get_latest_wall_anchor_before,
     get_pending_t1_events,
     get_t1_confirmed_breakouts,
     get_wall_break_event,
+    has_t1_sent,
     insert_wall_break_event,
     purge_stale_wall_break,
+    release_t1_send,
     save_wall_break_t1,
     save_wall_break_t1_metrics,
     upsert_wall_anchor,
@@ -249,3 +253,45 @@ async def test_purge_removes_old_t1_sent() -> None:
     finally:
         conn.close()
     assert ids == [2]
+
+
+async def test_claim_t1_send_offloads_exists_check_to_thread() -> None:
+    assert await claim_t1_send(1, 7, "P1", "2026-10-30", 2) == "CLAIMED"
+    with patch(
+        "database.wall_break.asyncio.to_thread",
+        new=AsyncMock(return_value=True),
+    ) as to_thread:
+        assert await claim_t1_send(1, 7, "P1", "2026-10-30", 2) == "ALREADY"
+    to_thread.assert_awaited_once_with(_t1_sent_exists, 1, 7, "P1")
+
+
+async def test_has_t1_sent_and_release_t1_send() -> None:
+    assert has_t1_sent(1, 7, "P1") is False
+    assert await claim_t1_send(1, 7, "P1", "2026-10-30", 1) == "CLAIMED"
+    assert has_t1_sent(1, 7, "P1") is True
+    assert has_t1_sent(1, 7, "P2") is False
+    assert count_t1_p1_sent(7, "2026-10-30") == 1
+
+    assert await release_t1_send(1, 7, "P1") is True
+    assert await release_t1_send(1, 7, "P1") is False
+    assert has_t1_sent(1, 7, "P1") is False
+    assert count_t1_p1_sent(7, "2026-10-30") == 0
+    assert await claim_t1_send(2, 7, "P1", "2026-10-30", 1) == "CLAIMED"
+
+    with pytest.raises(ValueError):
+        has_t1_sent(1, 7, "P3")
+    with pytest.raises(ValueError):
+        await release_t1_send(1, 7, "P3")
+
+
+async def test_all_users_sent_t1_p1() -> None:
+    assert all_users_sent_t1_p1(1, []) is True
+    assert all_users_sent_t1_p1(1, [7, 8]) is False
+
+    await claim_t1_send(1, 7, "P1", "2026-10-30", 2)
+    await claim_t1_send(1, 8, "P2", "2026-10-30", 2)
+    assert all_users_sent_t1_p1(1, [7]) is True
+    assert all_users_sent_t1_p1(1, [7, 8]) is False
+
+    await claim_t1_send(1, 8, "P1", "2026-10-30", 2)
+    assert all_users_sent_t1_p1(1, [7, 8, 7]) is True

@@ -2,8 +2,9 @@
 
 import asyncio
 import logging
+import math
 from datetime import datetime, timedelta
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from market_time import ny_tz, is_market_open, is_within_post_close_window
@@ -14,6 +15,10 @@ from market_analysis.signal_calculator import (
     compute_deployed_tactical_value,
 )
 from market_analysis.push_engine.clock import CONFIRMATION_WINDOW_ET, is_within
+from market_analysis.push_engine.exits_positions import (
+    StopOrderView,
+    detect_long_stop_touches,
+)
 from market_analysis.wall_break import T1StructureMetrics
 from market_analysis.wall_break_entry import T1_DAILY_P1_CAP, T1EntryDecision
 from market_analysis.option_guidance import (
@@ -744,12 +749,79 @@ class IntradayScanPipeline:
         except Exception as e:
             logger.warning(f"[{ticker}] 進場顧問派發失敗 (uid={user_id}): {e}")
 
+    async def _check_live_stop_touches(
+        self,
+        user_id: int,
+        sym: str,
+        watchlist_eval: Optional[WatchlistEvaluation],
+        today: str,
+    ) -> bool:
+        """偵測指定標的是否觸及賣方 STOP/STOP_LIMIT 委託並寫入 LIVE 同日停損鎖。"""
+        metrics = getattr(watchlist_eval, "metrics", None)
+        raw_spot = getattr(metrics, "current_price", None)
+        if raw_spot is None or isinstance(raw_spot, bool):
+            return False
+        try:
+            spot = float(raw_spot)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not math.isfinite(spot) or spot <= 0:
+            return False
+
+        import database.orders
+        from database import push_engine_state
+
+        try:
+            orders = await asyncio.to_thread(database.orders.get_all_active_orders)
+        except Exception as e:
+            logger.warning(f"[{sym}] 讀取待成交停損單失敗 (uid={user_id}): {e}")
+            return True
+
+        views: list[StopOrderView] = []
+        for order in orders:
+            order_type = str(order.get("order_type") or "").upper()
+            side = str(order.get("side") or "").upper()
+            if order_type not in ("STOP", "STOP_LIMIT") or side == "BUY":
+                continue
+            order_sym = str(order.get("symbol") or "").upper()
+            if order_sym != sym:
+                continue
+            raw_stop = order.get("stop_price")
+            if raw_stop is None or isinstance(raw_stop, bool):
+                continue
+            try:
+                stop_price = float(raw_stop)
+                order_uid = int(order["user_id"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if not math.isfinite(stop_price) or stop_price <= 0:
+                continue
+            views.append(StopOrderView(order_uid, order_sym, stop_price))
+
+        if not views:
+            return False
+
+        failed_for_user = False
+        for touched_uid, _touched_sym in detect_long_stop_touches(views, {sym: spot}):
+            try:
+                await push_engine_state.mark_long_stopout(
+                    touched_uid, push_engine_state.MODE_LIVE, today
+                )
+            except Exception as e:
+                logger.warning(
+                    f"[{sym}] 寫入 LIVE 同日停損鎖失敗 (uid={touched_uid}): {e}"
+                )
+                if touched_uid == user_id:
+                    failed_for_user = True
+        return failed_for_user
+
     async def _dispatch_wall_break_alerts(
         self,
         user_id: int,
         ticker: str,
         watchlist_eval: Optional[WatchlistEvaluation],
         monitor: Optional[Any] = None,
+        watcher_user_ids: Optional[Sequence[int]] = None,
     ) -> None:
         """GEX 牆突破／跌破推播（通道 alpha_wall_break）。
 
@@ -761,9 +833,19 @@ class IntradayScanPipeline:
             import config
 
             active_monitor = monitor or self._wall_break_monitor
-            outcome = await active_monitor.process_symbol(ticker, watchlist_eval)
+            watchers = (
+                list(watcher_user_ids) if watcher_user_ids is not None else [user_id]
+            )
+            outcome = await active_monitor.process_symbol(
+                ticker, watchlist_eval, watcher_user_ids=watchers
+            )
             if not config.WALL_BREAK_ALERT_ENABLED:
                 return
+            sym = ticker.upper()
+            now_et = datetime.now(ny_tz)
+            stopout_check_failed = await self._check_live_stop_touches(
+                user_id, sym, watchlist_eval, now_et.strftime("%Y-%m-%d")
+            )
             if not outcome.intraday and not outcome.t1 and not outcome.t1_upgrades:
                 return
 
@@ -774,7 +856,6 @@ class IntradayScanPipeline:
             from services.notification_dispatch_recorder import DispatchRecord
             from services.notification_dispatcher import notify
 
-            sym = ticker.upper()
             for result in outcome.intraday:
                 if result.verdict != "CANDIDATE":
                     continue
@@ -816,6 +897,7 @@ class IntradayScanPipeline:
                             outcome.t1_metrics.get(event_id),
                             outcome.t1_entry_decisions.get(event_id),
                             upgrade=False,
+                            stopout_check_failed=stopout_check_failed,
                         )
                         continue
                     event_date = str(row["trade_date"])
@@ -854,6 +936,7 @@ class IntradayScanPipeline:
                         T1StructureMetrics.from_json(row.get("t1_metrics_json")),
                         outcome.t1_entry_decisions.get(event_id),
                         upgrade=True,
+                        stopout_check_failed=stopout_check_failed,
                     )
                 except Exception as e:
                     logger.warning(
@@ -871,6 +954,7 @@ class IntradayScanPipeline:
         decision: Optional[T1EntryDecision],
         *,
         upgrade: bool,
+        stopout_check_failed: bool = False,
     ) -> None:
         """T+1 確認突破卡（結算卡或確認期升級卡）。
 
@@ -896,19 +980,27 @@ class IntradayScanPipeline:
         from cogs.embed_builders.wall_break_embeds import (
             create_wall_break_t1_entry_embed,
         )
-        from database.wall_break import claim_t1_send, count_t1_p1_sent
+        from database.push_engine_state import MODE_LIVE, get_daily_state
+        from database.wall_break import (
+            claim_t1_send,
+            count_t1_p1_sent,
+            has_t1_sent,
+            release_t1_send,
+        )
         from services.notification_dispatch_recorder import DispatchRecord
         from services.notification_dispatcher import is_channel_enabled, notify
-        from services.wall_break_entry_service import build_t1_user_card
+        from services.wall_break_entry_service import (
+            build_t1_user_card,
+            build_t1_user_card_with_account,
+        )
 
         if not await is_channel_enabled(user_id, "alpha_wall_break"):
             return
         event_id = int(row["id"])
         today = now_et.strftime("%Y-%m-%d")
         if upgrade:
-            # 上限 0 不會寫入任何列：僅用來查詢本事件是否已發過 P1
-            # （已發過者不得再補一張「今日零下單」的觀察卡）
-            if await claim_t1_send(event_id, user_id, "P1", today, 0) == "ALREADY":
+            # 唯讀檢查本事件是否已發過 P1（已發過者不得再補一張「今日零下單」的觀察卡）
+            if await asyncio.to_thread(has_t1_sent, event_id, user_id, "P1"):
                 return
         try:
             p1_sent_today: Optional[int] = await asyncio.to_thread(
@@ -918,14 +1010,39 @@ class IntradayScanPipeline:
             logger.warning(f"[{sym}] 當日准入推送計數讀取失敗 (uid={user_id}): {e}")
             p1_sent_today = None
 
-        card = await build_t1_user_card(
-            self.bot, user_id, sym, row, metrics, decision, now_et, p1_sent_today
+        has_long_stopout_today: Optional[bool]
+        if stopout_check_failed:
+            has_long_stopout_today = None
+        else:
+            try:
+                daily_state = await asyncio.to_thread(
+                    get_daily_state, user_id, MODE_LIVE, today
+                )
+                has_long_stopout_today = daily_state.has_long_stopout_today
+            except Exception as e:
+                logger.warning(f"[{sym}] 同日停損鎖狀態讀取失敗 (uid={user_id}): {e}")
+                has_long_stopout_today = None
+
+        card, account = await build_t1_user_card_with_account(
+            self.bot,
+            user_id,
+            sym,
+            row,
+            metrics,
+            decision,
+            now_et,
+            p1_sent_today,
+            has_long_stopout_today=has_long_stopout_today,
         )
-        p2_tier = "FUND" if upgrade else "P2"
+        in_confirm_window = is_within(now_et, CONFIRMATION_WINDOW_ET)
+        p2_tier = (
+            "FUND" if (upgrade or (decision.all_passed and in_confirm_window)) else "P2"
+        )
+        claimed_tier = "P1" if card.tier == "P1" else p2_tier
         claim = await claim_t1_send(
             event_id,
             user_id,
-            "P1" if card.tier == "P1" else p2_tier,
+            claimed_tier,
             today,
             T1_DAILY_P1_CAP,
         )
@@ -939,11 +1056,14 @@ class IntradayScanPipeline:
                 decision,
                 now_et,
                 T1_DAILY_P1_CAP,
+                has_long_stopout_today=has_long_stopout_today,
+                account=account,
             )
             if card.tier == "P1":
                 return
+            claimed_tier = "FUND"
             claim = await claim_t1_send(
-                event_id, user_id, "FUND", today, T1_DAILY_P1_CAP
+                event_id, user_id, claimed_tier, today, T1_DAILY_P1_CAP
             )
         if claim != "CLAIMED":
             return
@@ -963,7 +1083,7 @@ class IntradayScanPipeline:
         else:
             dedup_key = (
                 f"wall_break_t1fund_{user_id}_{sym}_{ymd}"
-                if upgrade
+                if claimed_tier == "FUND"
                 else f"wall_break_t1_{user_id}_{sym}_BREAKOUT_{ymd}"
             )
             record = DispatchRecord(
@@ -974,14 +1094,42 @@ class IntradayScanPipeline:
                 direction="LONG",
                 price=decision.spot,
             )
-        await notify(
-            self.bot,
-            user_id,
-            "alpha_wall_break",
-            embed=create_wall_break_t1_entry_embed(card),
-            dedup_key=dedup_key,
-            record=record,
-        )
+        try:
+            sent = await notify(
+                self.bot,
+                user_id,
+                "alpha_wall_break",
+                embed=create_wall_break_t1_entry_embed(card),
+                dedup_key=dedup_key,
+                record=record,
+            )
+        except Exception as e:
+            logger.error(
+                f"[{sym}] 牆突破 T+1 推播失敗 "
+                f"(event_id={event_id}, user_id={user_id}, tier={claimed_tier}, error={e})",
+                extra={
+                    "event_id": event_id,
+                    "user_id": user_id,
+                    "symbol": sym,
+                    "claimed_tier": claimed_tier,
+                    "error": str(e),
+                },
+                exc_info=True,
+            )
+            raise
+        if not sent:
+            logger.warning(
+                f"[{sym}] 牆突破 T+1 推播未入列，釋放認領配額 "
+                f"(event_id={event_id}, user_id={user_id}, tier={claimed_tier}, dedup_key={dedup_key})",
+                extra={
+                    "event_id": event_id,
+                    "user_id": user_id,
+                    "symbol": sym,
+                    "claimed_tier": claimed_tier,
+                    "dedup_key": dedup_key,
+                },
+            )
+            await release_t1_send(event_id, user_id, claimed_tier)
 
     async def _run_wall_break_fast_pass(self) -> None:
         """單輪快速偵測：用深度心跳快取的評估，僅重跑牆突破偵測（不新增期權鏈抓取）。
