@@ -76,11 +76,22 @@ def card_for(
     acc: Optional[T1AccountInputs] = None,
     structure: T1Structure = STRUCTURE,
     sent: Optional[int] = 0,
+    has_long_stopout_today: Optional[bool] = False,
+    window_reason: Optional[str] = None,
 ) -> T1Card:
     inp = inp or inputs()
     decision = evaluate_t1_entry_gates(inp)
     funding, reasons = plan_t1_funding(decision, acc or account())
-    return build_t1_card(structure, decision, funding, reasons, inp.now, sent)
+    return build_t1_card(
+        structure,
+        decision,
+        funding,
+        reasons,
+        inp.now,
+        sent,
+        has_long_stopout_today=has_long_stopout_today,
+        window_reason=window_reason,
+    )
 
 
 def card_text(card: T1Card) -> str:
@@ -163,7 +174,7 @@ def test_p1_all_gates_pass_card_layout() -> None:
         "R/R = 3.00",
         "單筆最大止損 $60.00（佔總資金 0.04%）",
         "當日准入推送 0/2",
-        "同日停損鎖 未接線",
+        "同日停損鎖：無",
         "Flip $95.00（+5.26%）",
     ):
         assert part in body
@@ -389,3 +400,50 @@ def test_pin_unknown_inline_on_p1() -> None:
     card = card_for(inputs(pin_status="UNKNOWN"))
     assert card.tier == "P1"
     assert card.body_lines[5].endswith("｜即期釘住資料未知")
+
+
+def test_stopout_today_true_blocks_p1_without_false_cap() -> None:
+    card = card_for(has_long_stopout_today=True)
+    assert card.tier == "P2"
+    body = "\n".join(card.body_lines)
+    assert "同日停損鎖：今日已觸發多單停損，暫停准入" in body
+    assert "單日熔斷" not in body
+
+
+def test_stopout_today_none_fail_closed_p2() -> None:
+    card = card_for(has_long_stopout_today=None)
+    assert card.tier == "P2"
+    assert any("同日停損鎖狀態讀取失敗（fail-closed）" in x for x in card.body_lines)
+
+
+def test_post_1520_window_reason_not_labeled_as_funding_and_no_reeval_hint() -> None:
+    inp = inputs(now=at(15, 40))
+    decision = evaluate_t1_entry_gates(inp)
+    assert decision.all_passed
+    card = build_t1_card(
+        STRUCTURE,
+        decision,
+        None,
+        (),
+        inp.now,
+        0,
+        window_reason="非 T+1 當日確認期 00:30–04:20 UTC+8（冬令），不發准入指令",
+    )
+    assert card.tier == "P2"
+    body = "\n".join(card.body_lines)
+    assert "進場時窗：非 T+1 當日確認期" in body
+    assert "資金閘門：" not in body
+    assert "資金試算缺值" not in body
+    unlock = card.unlock_lines[0]
+    assert "資金條件滿足" not in unlock
+    assert "已結束" in unlock and "不再自動重估" in unlock
+    assert "內自動重估" not in unlock
+
+
+def test_post_1520_gate_fail_unlock_states_window_ended() -> None:
+    card = card_for(inputs(now=at(15, 20), momentum_w=-1.0))
+    assert card.tier == "P2"
+    unlock = card.unlock_lines[0]
+    assert "W 與 3D 動能皆翻正" in unlock
+    assert "已結束" in unlock and "不再自動重估" in unlock
+    assert "內自動重估" not in unlock

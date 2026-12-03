@@ -13,12 +13,13 @@ import logging
 import math
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import pandas as pd
 
 import market_time
 from database.wall_break import (
+    all_users_sent_t1_p1,
     get_latest_wall_anchor_before,
     get_pending_t1_events,
     get_t1_confirmed_breakouts,
@@ -159,16 +160,35 @@ class WallBreakMonitor:
         # 也不做 T+1 結算（兩者皆只屬於深度心跳）。
         self._detect_only = detect_only
         self._cycle_cache: dict[str, WallBreakOutcome] = {}
+        self._cycle_raw_upgrades: dict[str, list[dict[str, Any]]] = {}
 
     def begin_cycle(self) -> None:
         self._cycle_cache.clear()
+        self._cycle_raw_upgrades.clear()
 
     async def process_symbol(
-        self, symbol: str, evaluation: Optional[WatchlistEvaluation]
+        self,
+        symbol: str,
+        evaluation: Optional[WatchlistEvaluation],
+        watcher_user_ids: Optional[Sequence[int]] = None,
     ) -> WallBreakOutcome:
         sym = symbol.upper()
         cached = self._cycle_cache.get(sym)
         if cached is not None:
+            symbol_gex = (
+                getattr(evaluation, "symbol_gex", None)
+                if evaluation is not None
+                else None
+            )
+            if isinstance(symbol_gex, dict) and sym in self._cycle_raw_upgrades:
+                await self._evaluate_missing_upgrades(
+                    sym,
+                    evaluation,  # type: ignore[arg-type]
+                    symbol_gex,
+                    _now_et(),
+                    cached,
+                    watcher_user_ids,
+                )
             return cached
         outcome = WallBreakOutcome()
         if evaluation is None or sym in _SKIP_SYMBOLS:
@@ -178,7 +198,13 @@ class WallBreakMonitor:
             return outcome
         self._cycle_cache[sym] = outcome
         try:
-            await self._compute(sym, evaluation, symbol_gex, outcome)
+            await self._compute(
+                sym,
+                evaluation,
+                symbol_gex,
+                outcome,
+                watcher_user_ids=watcher_user_ids,
+            )
         except Exception as e:
             logger.warning(f"[{sym}] 牆突破處理失敗: {e}")
         return outcome
@@ -189,6 +215,8 @@ class WallBreakMonitor:
         evaluation: WatchlistEvaluation,
         symbol_gex: dict[str, Any],
         outcome: WallBreakOutcome,
+        *,
+        watcher_user_ids: Optional[Sequence[int]] = None,
     ) -> None:
         now_et = _now_et()
         today = now_et.strftime("%Y-%m-%d")
@@ -231,7 +259,12 @@ class WallBreakMonitor:
         if gex_fresh and not self._detect_only:
             try:
                 await self._evaluate_t1_entries(
-                    sym, evaluation, symbol_gex, now_et, outcome
+                    sym,
+                    evaluation,
+                    symbol_gex,
+                    now_et,
+                    outcome,
+                    watcher_user_ids=watcher_user_ids,
                 )
             except Exception as e:
                 logger.warning(f"[{sym}] 牆突破 T+1 進場評估失敗: {e}")
@@ -475,6 +508,63 @@ class WallBreakMonitor:
         except Exception as e:
             logger.warning(f"[{sym}] 牆突破 T+1 結構數值處理失敗: {e}")
 
+    async def _filter_unsent_upgrades(
+        self,
+        sym: str,
+        rows: list[dict[str, Any]],
+        watcher_user_ids: Optional[Sequence[int]],
+    ) -> list[dict[str, Any]]:
+        if watcher_user_ids is None:
+            return rows
+        unsent: list[dict[str, Any]] = []
+        for row in rows:
+            event_id = int(row["id"])
+            try:
+                if await asyncio.to_thread(
+                    all_users_sent_t1_p1, event_id, watcher_user_ids
+                ):
+                    continue
+            except Exception as e:
+                logger.warning(
+                    f"[{sym}] 牆突破 T+1 已推播狀態檢查失敗 (id={event_id}): {e}"
+                )
+            unsent.append(row)
+        return unsent
+
+    async def _evaluate_missing_upgrades(
+        self,
+        sym: str,
+        evaluation: WatchlistEvaluation,
+        symbol_gex: dict[str, Any],
+        now_et: datetime,
+        outcome: WallBreakOutcome,
+        watcher_user_ids: Optional[Sequence[int]],
+    ) -> None:
+        raw_upgrades = self._cycle_raw_upgrades.get(sym, [])
+        existing_upgrade_ids = {int(r["id"]) for r in outcome.t1_upgrades}
+        missing = [
+            r
+            for r in raw_upgrades
+            if int(r["id"]) not in outcome.t1_entry_decisions
+            and int(r["id"]) not in existing_upgrade_ids
+        ]
+        if not missing:
+            return
+        to_eval = await self._filter_unsent_upgrades(sym, missing, watcher_user_ids)
+        for row in to_eval:
+            event_id = int(row["id"])
+            try:
+                outcome.t1_entry_decisions[event_id] = await evaluate_t1_market(
+                    sym,
+                    evaluation,
+                    symbol_gex,
+                    now_et,
+                    _wall_or_none(row.get("old_wall")),
+                )
+                outcome.t1_upgrades.append(row)
+            except Exception as e:
+                logger.warning(f"[{sym}] 牆突破 T+1 進場閘門評估失敗: {e}")
+
     async def _evaluate_t1_entries(
         self,
         sym: str,
@@ -482,6 +572,7 @@ class WallBreakMonitor:
         symbol_gex: dict[str, Any],
         now_et: datetime,
         outcome: WallBreakOutcome,
+        watcher_user_ids: Optional[Sequence[int]] = None,
     ) -> None:
         targets = [
             row
@@ -497,7 +588,11 @@ class WallBreakMonitor:
                 logger.warning(f"[{sym}] 牆突破 T+1 升級事件讀取失敗，本輪不升級: {e}")
                 rows = []
             settled = {int(row["id"]) for row, _, _ in outcome.t1}
-            outcome.t1_upgrades = [r for r in rows if int(r["id"]) not in settled]
+            raw_upgrades = [r for r in rows if int(r["id"]) not in settled]
+            self._cycle_raw_upgrades[sym] = raw_upgrades
+            outcome.t1_upgrades = await self._filter_unsent_upgrades(
+                sym, raw_upgrades, watcher_user_ids
+            )
             targets += outcome.t1_upgrades
 
         for row in targets:

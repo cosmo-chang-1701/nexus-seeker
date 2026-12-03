@@ -45,7 +45,7 @@ from market_analysis.wall_break_entry import (
     plan_t1_funding,
 )
 from models.schemas import WatchlistEvaluation
-from services.account_snapshot import load_account_snapshot
+from services.account_snapshot import AccountSnapshot, load_account_snapshot
 from services.calendar_service import calendar_service
 from services.push_engine_ch1_inputs import load_ch1_market_snapshot
 
@@ -299,6 +299,62 @@ async def evaluate_t1_market(
     )
 
 
+async def build_t1_user_card_with_account(
+    bot: Any,
+    user_id: int,
+    sym: str,
+    event_row: Mapping[str, Any],
+    metrics: Optional[T1StructureMetrics],
+    decision: T1EntryDecision,
+    now_et: datetime,
+    p1_sent_today: Optional[int],
+    has_long_stopout_today: Optional[bool] = False,
+    account: Optional[AccountSnapshot] = None,
+) -> tuple[T1Card, Optional[AccountSnapshot]]:
+    funding: Optional[T1Funding] = None
+    funding_reasons: tuple[str, ...] = ()
+    window_reason: Optional[str] = None
+    loaded_account = account
+    if decision.all_passed:
+        if is_within(now_et, CONFIRMATION_WINDOW_ET):
+            if loaded_account is None:
+                loaded_account = await load_account_snapshot(
+                    bot, user_id, symbols=[sym], need_nav=True
+                )
+            funding, funding_reasons = plan_t1_funding(
+                decision,
+                T1AccountInputs(
+                    nav=loaded_account.nav,
+                    boxx_shares=loaded_account.boxx_shares,
+                    boxx_price=loaded_account.boxx_price,
+                    symbol_held_qty=loaded_account.held_qty.get(sym.upper()),
+                    red_line=loaded_account.red_line,
+                    unknown_reasons=loaded_account.unknown_reasons,
+                ),
+            )
+        else:
+            # 純函式只限制到收盤；准入指令僅限確認期，期外一律不給資金試算
+            window = utc8_window_label(CONFIRMATION_WINDOW_ET, to_et(now_et).date())
+            window_reason = f"非 T+1 當日確認期 {window}，不發准入指令"
+    structure = T1Structure(
+        symbol=sym,
+        event_date=str(event_row["trade_date"]),
+        old_wall=float(event_row["old_wall"]),
+        metrics=metrics,
+    )
+    card = build_t1_card(
+        structure,
+        decision,
+        funding,
+        funding_reasons,
+        now_et,
+        p1_sent_today,
+        has_long_stopout_today=has_long_stopout_today,
+        window_reason=window_reason,
+    )
+    return card, loaded_account
+
+
 async def build_t1_user_card(
     bot: Any,
     user_id: int,
@@ -308,35 +364,19 @@ async def build_t1_user_card(
     decision: T1EntryDecision,
     now_et: datetime,
     p1_sent_today: Optional[int],
+    has_long_stopout_today: Optional[bool] = False,
+    account: Optional[AccountSnapshot] = None,
 ) -> T1Card:
-    funding: Optional[T1Funding] = None
-    funding_reasons: tuple[str, ...] = ()
-    if decision.all_passed:
-        if is_within(now_et, CONFIRMATION_WINDOW_ET):
-            account = await load_account_snapshot(
-                bot, user_id, symbols=[sym], need_nav=True
-            )
-            funding, funding_reasons = plan_t1_funding(
-                decision,
-                T1AccountInputs(
-                    nav=account.nav,
-                    boxx_shares=account.boxx_shares,
-                    boxx_price=account.boxx_price,
-                    symbol_held_qty=account.held_qty.get(sym.upper()),
-                    red_line=account.red_line,
-                    unknown_reasons=account.unknown_reasons,
-                ),
-            )
-        else:
-            # 純函式只限制到收盤；准入指令僅限確認期，期外一律不給資金試算
-            window = utc8_window_label(CONFIRMATION_WINDOW_ET, to_et(now_et).date())
-            funding_reasons = (f"非 T+1 當日確認期 {window}，不發准入指令",)
-    structure = T1Structure(
-        symbol=sym,
-        event_date=str(event_row["trade_date"]),
-        old_wall=float(event_row["old_wall"]),
-        metrics=metrics,
+    card, _ = await build_t1_user_card_with_account(
+        bot,
+        user_id,
+        sym,
+        event_row,
+        metrics,
+        decision,
+        now_et,
+        p1_sent_today,
+        has_long_stopout_today=has_long_stopout_today,
+        account=account,
     )
-    return build_t1_card(
-        structure, decision, funding, funding_reasons, now_et, p1_sent_today
-    )
+    return card
