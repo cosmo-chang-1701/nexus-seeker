@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Optional
 
+from market_analysis.push_engine.ch1_mechanisms import PinNoiseResult, RetestPlan
 from market_analysis.push_engine.channel2_stage0 import STAGE0_MAX_TICKERS
 from market_analysis.push_engine.channel3_rs_leader import RS_MAX_ACTIVE
 from market_analysis.push_engine.clock import format_utc8
@@ -24,6 +25,7 @@ from market_analysis.push_engine.common import (
     MAX_PAIN_MAX_PREMIUM_PCT,
     MAX_PAIN_PREMIUM_EPS,
     EntryEvaluation,
+    EntryKind,
     ExitDecision,
     max_loss_pct_of_nav,
 )
@@ -41,6 +43,11 @@ _CHANNEL_LABEL: dict[str, str] = {
     "CH1": "通道 1",
     "STAGE0": "通道 2",
     "RS_LEADER": "通道 3",
+}
+# 進場子型態在 P1 合規行附加的標籤
+_ENTRY_KIND_TAG: dict[str, str] = {
+    "SLOW_BULL_EXEMPT": "慢牛豁免",
+    "RETEST": "回踩切入",
 }
 _BAD_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_])[+-]?(nan|inf|infinity)(?![A-Za-z0-9_])", re.I
@@ -224,6 +231,31 @@ def _compliance_line(
     return " ｜ ".join(parts)
 
 
+def _p1_stage_text(entry_kind: Optional[EntryKind], stage: Optional[int]) -> str:
+    if entry_kind == "SLOW_BULL_EXEMPT":
+        return "右側第一段慢牛豁免建倉（30%）"
+    base = f"第 {stage} 段" if stage is not None else "階段未定"
+    if entry_kind == "RETEST":
+        return f"右側回踩舊 CallWall 限價切入（{base}）"
+    return base
+
+
+def _pin_inline(pin: Optional[PinNoiseResult]) -> str:
+    """P1 微結構行的即期釘住附註；不適用／乾淨時為空字串。"""
+    if pin is None:
+        return ""
+    if pin.status == "NOISE":
+        monthly = (
+            MISSING_TEXT
+            if pin.monthly_expiry is None
+            else pin.monthly_expiry.isoformat()
+        )
+        return f" ｜ Ex-Weekly 月線頂牆 {_wall(pin.ex_weekly_call_wall)}（{monthly}）"
+    if pin.status == "UNKNOWN":
+        return " ｜ 即期釘住資料未知"
+    return ""
+
+
 def _funding_line(funding: FundingInstruction, symbol: str) -> str:
     if funding.buy_shares <= 0 or funding.boxx_shares_to_sell < 0:
         raise CardRefused("資金調度股數無效，拒絕出卡")
@@ -269,9 +301,7 @@ def build_p1_card(
 
     symbol = evaluation.symbol
     channel_label = _CHANNEL_LABEL.get(evaluation.channel, evaluation.channel)
-    stage_text = (
-        f"第 {evaluation.stage} 段" if evaluation.stage is not None else "階段未定"
-    )
+    stage_text = _p1_stage_text(evaluation.entry_kind, evaluation.stage)
     if evaluation.priority != "P1":
         raise CardRefused(f"P1 卡要求 priority 為 P1，實際為 {evaluation.priority}")
     if funding.buy_shares != evaluation.target_shares:
@@ -303,6 +333,10 @@ def build_p1_card(
         loss_pct = max_loss_pct_of_nav(evaluation.target_shares, entry, stop, nav)
     else:
         loss_pct = None
+    if loss_pct is None and evaluation.entry_kind == "SLOW_BULL_EXEMPT":
+        raise CardRefused(
+            "慢牛豁免 P1 必須顯示最大止損佔總資產比例，總資產未知，拒絕出卡"
+        )
     pct_text = MISSING_TEXT if loss_pct is None else f"{loss_pct:.2f}%"
     rr = evaluation.rr
     rr_text = (
@@ -317,6 +351,9 @@ def build_p1_card(
         channel=evaluation.channel,
         premium_pct=evaluation.max_pain_premium_pct,
     )
+    tag = _ENTRY_KIND_TAG.get(evaluation.entry_kind or "")
+    if tag is not None:
+        item5 += f" ｜ {tag}"
 
     micro = [f"現價 {_money(entry)}"]
     micro.append(f"原突破牆 {_wall(evaluation.breakout_wall)}")
@@ -324,6 +361,7 @@ def build_p1_card(
     item6 = " / ".join(micro)
     if _finite(evaluation.breakout_wall):
         item6 += f" ｜ 尾盤防守線鎖定 {_wall(evaluation.breakout_wall)}"
+    item6 += _pin_inline(evaluation.pin_noise)
     if is_add_on:
         item6 += f" ｜ {ADD_ON_STOP_NOTE}"
 
@@ -408,21 +446,88 @@ def build_regime_c_card(
     )
 
 
+def _pct(value: Optional[float], spec: str) -> str:
+    """百分比格式；缺值或非有限值為「缺值」。"""
+    if value is None or not math.isfinite(value):
+        return MISSING_TEXT
+    return f"{value:{spec}}%"
+
+
+def _share_pct(value: Optional[float]) -> str:
+    """0–1 占比轉百分比；缺值或非有限值為「缺值」。"""
+    return _pct(None if value is None else value * 100.0, ".1f")
+
+
+def _retest_ambush_lines(
+    symbol: str, stage_text: str, plan: RetestPlan
+) -> tuple[str, ...]:
+    prices = (plan.floor, plan.prev_call_wall, plan.failure_line)
+    if not all(math.isfinite(v) and v > 0 for v in prices):
+        raise CardRefused("回踩限價區或支撐失效線缺失，拒絕出卡")
+    if not (math.isfinite(plan.rr) and math.isfinite(plan.threshold)):
+        raise CardRefused("回踩預估 R/R 或門檻缺失，拒絕出卡")
+    return (
+        f"{symbol}｜通道 1｜{stage_text}｜回踩埋伏預熱（不追高）",
+        f"回踩建議限價區 {_money(plan.floor)}–{_money(plan.prev_call_wall)}"
+        f"（預估 R/R {plan.rr:.2f}，門檻 {plan.threshold:.2f}）",
+        f"預估回踩後距新 CallWall {_wall(plan.current_call_wall)} "
+        f"空間 {_pct(plan.upside_pct, '+.2f')}",
+        f"支撐失效線 {_money(plan.failure_line)}（跌破即取消埋伏）",
+        "價格實質回踩進入區間且未破失效線、重算 R/R 達標後，"
+        "升級 P1「右側回踩舊 CallWall 限價切入」",
+    )
+
+
+def _pin_noise_lines(
+    symbol: str, stage_text: str, pin: PinNoiseResult
+) -> tuple[str, ...]:
+    dte = MISSING_TEXT if pin.weekly_dte is None else str(pin.weekly_dte)
+    monthly = (
+        MISSING_TEXT if pin.monthly_expiry is None else pin.monthly_expiry.isoformat()
+    )
+    return (
+        f"{symbol}｜通道 1｜{stage_text}｜即期週選釘住觀察（阻擋追高）",
+        f"當週即期 CallWall {_wall(pin.weekly_call_wall)}（DTE {dte}｜"
+        f"OI 佔比 {_share_pct(pin.weekly_oi_share)}｜"
+        f"GEX 佔比 {_share_pct(pin.weekly_gex_share)}）",
+        f"剔除週選後月線真實 CallWall {_wall(pin.ex_weekly_call_wall)}"
+        f"（空間 {_pct(pin.ex_weekly_upside_pct, '+.2f')}｜目標月線 {monthly}）",
+        "週五即期釘住雜訊 → 已列入下週一 OpEx 後重估",
+    )
+
+
 def build_p2_card(evaluation: EntryEvaluation, generated_at: datetime) -> P2CardPayload:
-    """組裝 P2 逼近觀察卡（不下單）；文字取自 notes，缺則退回 reasons。
+    """組裝 P2 觀察卡（不下單）。
+
+    watch_kind 為回踩埋伏／即期釘住時輸出專屬版面；否則為逼近觀察，
+    文字取自 notes，缺則退回 reasons。
 
     Raises:
-        CardRefused: status 非 WATCH。
+        CardRefused: status 非 WATCH、回踩埋伏缺少計畫或關鍵數值，
+            或釘住觀察缺少 NOISE 判定。
     """
     if evaluation.status != "WATCH":
         raise CardRefused(f"P2 卡要求 status 為 WATCH，實際為 {evaluation.status}")
-    source = evaluation.notes or evaluation.reasons
-    lines = tuple(_clean(t) for t in source) or ("無補充說明",)
-    return P2CardPayload(
-        title=f"[P2 逼近觀察] {evaluation.symbol}",
-        lines=lines,
-        footer=format_utc8(generated_at),
+    symbol = evaluation.symbol
+    stage_text = (
+        f"第 {evaluation.stage} 段" if evaluation.stage is not None else "階段未定"
     )
+    if evaluation.watch_kind == "RETEST_AMBUSH":
+        if evaluation.retest is None:
+            raise CardRefused("回踩埋伏卡缺少回踩計畫，拒絕出卡")
+        title = f"[P2 回踩埋伏預熱] {symbol}"
+        lines = _retest_ambush_lines(symbol, stage_text, evaluation.retest)
+    elif evaluation.watch_kind == "PIN_NOISE":
+        pin = evaluation.pin_noise
+        if pin is None or not pin.is_weekly_pin_noise:
+            raise CardRefused("即期釘住觀察卡要求釘住判定為 NOISE，拒絕出卡")
+        title = f"[P2 即期週選釘住觀察] {symbol}"
+        lines = _pin_noise_lines(symbol, stage_text, pin)
+    else:
+        title = f"[P2 逼近觀察] {symbol}"
+        source = evaluation.notes or evaluation.reasons
+        lines = tuple(_clean(t) for t in source) or ("無補充說明",)
+    return P2CardPayload(title=title, lines=lines, footer=format_utc8(generated_at))
 
 
 def build_schedule_card(
