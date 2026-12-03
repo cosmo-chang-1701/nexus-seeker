@@ -162,7 +162,7 @@ def _run_spy(d: dict[str, Any], flip: float) -> tuple[list[Any], str]:
 def test_negative_callwall_squeeze_cap_uses_flip_above_price() -> None:
     seen, text = _run_spy(_sq_case(-30_000_000.0), 170.0)
     assert seen == [170.0]
-    assert "現貨擠壓: 🟢 可進場" in text
+    assert "現貨擠壓: ⏸ 進場訊號" in text
 
 
 def test_negative_callwall_flip_between_price_and_wall_still_caps() -> None:

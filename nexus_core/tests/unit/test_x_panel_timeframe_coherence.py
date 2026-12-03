@@ -122,7 +122,7 @@ def test_b1_spcx_intraday_conflict_and_wide_stop() -> None:
     text = _render(_spcx())
     assert "⚠ 日內衝突: 65m 動能-8.67加速向下、15m 放量陰線2.82x破LVN $161.32" in text
     assert "（判定未改）" in text and "日線訊號落後" not in text
-    assert "🟢 可進場" in text  # 判定不受影響
+    assert "⏸ 進場訊號" in text  # 引擎判定不受影響（全局閘門阻擋只改呈現）
     assert "⚠ 超寬（5%倉≈0.80% NAV）" in text
 
 
@@ -141,7 +141,7 @@ def test_b1_callwall_hug_line() -> None:
     # 不再有獨立的「上檔」行，改於擠壓行尾附「⚠封頂」
     assert "⚠ 上檔: 距 CallWall" not in text
     verdict = next(ln for ln in text.splitlines() if "現貨擠壓:" in ln)
-    assert "可進場" in verdict and "⚠封頂" in verdict
+    assert "⏸ 進場訊號" in verdict and "⚠封頂" in verdict
 
 
 def test_b1_no_conflict_no_line() -> None:
@@ -689,7 +689,7 @@ def test_b1_verdict_line_gets_cap_suffix_only_for_entry() -> None:
     d["gex_profile_data"]["call_wall"] = 160.95
     d["gex_profile_data"]["gex_profile"]["160.95"] = 3_000_000.0
     text = _render(d)
-    assert "現貨擠壓: 🟢 可進場 T3 → 建議部位 5% ⚠封頂" in text
+    assert "現貨擠壓: ⏸ 進場訊號 T3 → 部位上限 5% ⚠封頂（全局判定：觀察名單）" in text
     d["squeeze_eval"].result.status = "WATCH"
     assert "⚠封頂" not in _render(d)
 

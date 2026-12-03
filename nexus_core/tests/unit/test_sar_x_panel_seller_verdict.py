@@ -52,7 +52,8 @@ def test_event_only_header_pending() -> None:
     ]
     text, _ = _render(d)
     assert "事件⚠" in text and "❌" not in text.split("賣方前提:")[1].splitlines()[0]
-    assert "✅" in _kelly_header(text)  # ⚠ 前提不否決口數，僅揭露
+    # ⚠ 前提不否決口數；全局閘門阻擋時改以 ⏸ 上限呈現
+    assert "賣 Put (16Δ): ⏸ 上限 1 口（全局判定：觀察名單" in _kelly_header(text)
 
 
 def test_all_pass_keeps_old_header(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -67,7 +68,8 @@ def test_all_pass_keeps_old_header(monkeypatch: pytest.MonkeyPatch) -> None:
     text, _ = _render(d)
     row = text.split("賣方前提:")[1].splitlines()[0]
     assert "⚠" not in row and "❌" not in row
-    assert "賣 Put (16Δ): ✅" in _kelly_header(text)
+    # 前提全過但全局閘門仍阻擋（盤後 Vol PCR 視為缺失）
+    assert "賣 Put (16Δ): ⏸ 上限 1 口（全局判定：觀察名單" in _kelly_header(text)
 
 
 # --- 名目 --------------------------------------------------------------------
@@ -194,7 +196,7 @@ def test_cap_rr_pure() -> None:
 
 def test_squeeze_cap_tag_when_reward_below_risk() -> None:
     line = _verdict(_render_sq(_sq(102.0)))
-    assert line.rstrip().endswith(" ⚠封頂R0.4")
+    assert line.rstrip().endswith(" ⚠封頂R0.4（全局判定：觀察名單）")
 
 
 def test_squeeze_no_tag_with_room() -> None:

@@ -78,7 +78,8 @@ def test_resolve_gex_expiry_expiry_day_after_settle_is_unknown() -> None:
 def test_kelly_header_and_seller_prerequisites() -> None:
     text, names = _render(_mrvl_data())
     assert _gex_present(names)
-    assert "賣 Put (16Δ): ✅ 1 口" in text
+    # 盤後情境全局閘門阻擋：口數照給、不打綠勾
+    assert "賣 Put (16Δ): ⏸ 上限 1 口（全局判定：觀察名單" in text
     # MRVL：IVR 累積中—、結算窗一律未指定到期、PutWall 270 淨 GEX 正✅、事件✅（無事件清單）
     assert "賣方前提: IVR— 結算窗—（未指定到期） 牆淨GEX✅ 局部Γ" in text
 
