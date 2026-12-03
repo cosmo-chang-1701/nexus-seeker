@@ -2256,3 +2256,42 @@ async def test_direct_yf_history_gate_busy_returns_none_without_repair_retry(
         assert await _direct_yf_history(MagicMock(), period="1y") is None
     assert m_call.await_count == 1
     assert is_yahoo_rate_limited() is False
+
+
+@pytest.mark.parametrize(
+    ("tz", "start", "interval", "expected"),
+    [
+        # 芝加哥盤中：轉為美東
+        ("America/Chicago", "2026-12-02 08:30", "15m", "2026-12-02 09:30"),
+        # 芝加哥日線：日期與時刻維持不變
+        ("America/Chicago", "2026-12-02 00:00", "1d", "2026-12-02 00:00"),
+        # 已是紐約時區的盤中：不變
+        ("America/New_York", "2026-12-02 09:30", "15m", "2026-12-02 09:30"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_history_tz_index_is_naive_eastern(
+    _yahoo_clean: Any, tz: str, start: str, interval: str, expected: str
+) -> None:
+    import pandas as pd
+
+    from services.market_data_service import get_history_df
+
+    raw = pd.DataFrame(
+        {
+            "Open": [100.0],
+            "High": [103.0],
+            "Low": [99.0],
+            "Close": [102.0],
+            "Volume": [1000],
+        },
+        index=pd.DatetimeIndex([pd.Timestamp(start, tz=tz)]),
+    )
+    with patch(
+        "services.market_data_service.history._safe_yf_history",
+        new_callable=AsyncMock,
+        return_value=raw,
+    ):
+        df = await get_history_df("^VIX", period="5d", interval=interval)
+    assert df.index.tz is None
+    assert df.index[0] == pd.Timestamp(expected)
