@@ -320,8 +320,8 @@ R/R 門檻：第一段 `RETEST_STAGE1_MIN_RR` = 1.20，第二段 `RETEST_STAGE2_
 | :--- | :--- | :--- |
 | 1 | 非美東週四／週五 | `NOT_APPLICABLE` |
 | 2 | 沒有分到期資料 | `UNKNOWN` |
-| 3 | 資料日期非今日、時間缺時區、年齡 > 60 分鐘或超前現在逾 5 分鐘 | `UNKNOWN`（釘住資料過期） |
-| 4 | `complete` 非 `true`（含 payload 無法解析） | `UNKNOWN` |
+| 3 | 資料日期非今日、時間缺時區或缺值、年齡 > 60 分鐘或超前現在逾 5 分鐘（含 payload 無法解析：沒有任何資料時間） | `UNKNOWN`（釘住資料過期） |
+| 4 | `complete` 非 `true`（含 `weekly_expiries` 格式損壞） | `UNKNOWN` |
 | 5 | edge 的 `call_wall` 與評估用 CallWall 不一致或任一缺值 | `UNKNOWN` |
 | 6 | edge 月線到期日與 core 目標月線（本月或下月中第一個距今超過 2 天的月選日）不一致 | `UNKNOWN` |
 | 7 | 沒有 DTE 0–2 的週選到期日 | `NOT_APPLICABLE` |
@@ -332,6 +332,8 @@ R/R 門檻：第一段 `RETEST_STAGE1_MIN_RR` = 1.20，第二段 `RETEST_STAGE2_
 呼叫端沒有傳入判定時，週四／週五推定 `UNKNOWN`。釘住狀態**只在否決原因全屬幾何類時生效**：`NOISE` → `WATCH`（`PIN_NOISE`，阻擋追高）；`UNKNOWN` → 維持 `VETOED`，不出回踩／釘住卡（fail-closed）；`CLEAN`／`NOT_APPLICABLE` → 嘗試回踩。全部鎖通過時仍為 `ENTRY`，不因釘住狀態否決，只在 P1 卡附註。
 
 **重估清單生命週期**（`push_engine_opex_reeval`，鍵為 `(mode, symbol, week_key)`，`week_key` 為該 ET 週週五）：出釘住卡前先寫入（寫入失敗則不出卡）→ `PENDING` → 當週最後交易日收盤後 `ARCHIVED` → 下週第一個交易日重估完成 `DONE`；逾期未完成 `EXPIRED`。重估階段會先補歸檔漏掉的週次。重估只比較常態門檻（空間 ≥ 1.5% 且 R/R ≥ 1.50），只寫日誌。
+
+**目前清單只有影子樣本**：實際判定在 UOA 未接線前不會是釘住 `WATCH`，唯一的寫入來源是 §3.9 的影子評估（假設 UOA 通過，沒有出卡）。因此歸檔與重估列的 payload 帶 `shadow_assumption = "UOA_PASSED"`，label 附「（影子樣本：假設 UOA 通過）」。寫入使用 `INSERT OR IGNORE`，多使用者或多輪重複寫入不會產生重複列，也不會覆蓋 `ARCHIVED`／`DONE` 狀態。接上真實 UOA 來源時，來源標示必須改為逐項記錄。
 
 ## 3. 決策邏輯與狀態機 / 流程圖
 
@@ -592,21 +594,25 @@ flowchart TD
 
 ### 3.8 dry-run 執行層
 
-乾跑執行層（已對照核可的 runner 版本核對）是本引擎唯一的執行期接線點：以固定週期輪詢體制與停損觸價、在 ET 排程節點呼叫第四層規則，並把結果寫入 `push_engine_dry_run_log`，**不發送任何 DM**。日誌寫入範圍如下：會動作的決策（經靜默防火牆後為 `WOULD_PUSH`／`SILENCED`）；`REGIME` 列於 (regime, `unlock_full_cc`) 變動時寫入（每個交易日第一個 tick 視為新觀測，連續處於 C 的日子每日分派一次；UNKNOWN 列會寫入但不算觀測，故 C→UNKNOWN→C 不會再次分派）；同一使用者、標的、日一列 `STATE`（停損觸價）；以及 INFO 列：`OVERDUE_ACTION`（逾期未處理的排程動作，每筆每日一列）、`EXIT_DATA_INVALID`（−3x 因資料無效而 HOLD，每使用者、標的、節點一列）、排程動作因已不持有而取消的 `EXECUTION` 列。**不寫入**：因規則條件未達的 HOLD、未變動的體制輪詢、未達門檻的 BOXX 歸集。帳戶情境載入失敗、使用者清單為空、日誌不可讀（含達掃描上限）屬**失敗**而非「不寫入」，會在節點視窗內於後續 tick 重試。因此日誌不是每次評估的完整記錄。開關為環境設定 `PUSH_ENGINE_DRY_RUN_LOG_ENABLED`，**預設關閉**。開啟前須確認 v100 遷移已套用（操作前置條件，執行層不在執行期檢查遷移）；執行期守門為旗標已開啟、本實例為 leader、`is_memory_safe()` 通過、當日為 NYSE 交易日，體制輪詢與停損觸價另須在正規交易時段內。本引擎刻意沒有任何啟用 DM 的開關。排程節點、輪詢週期、去重、失敗重試與日誌欄位等其餘內部細節，一律請見 [`docs/platform/08_scheduled_jobs_and_background_pipelines.md`](../platform/08_scheduled_jobs_and_background_pipelines.md) 的對應列，本文不重複。出場判定、卡片與排程動作的實推輸入轉接層仍屬「後續階段補齊」。
+乾跑執行層（已對照核可的 runner 版本核對）是本引擎唯一的執行期接線點：以固定週期輪詢體制與停損觸價、在 ET 排程節點呼叫第四層規則，並把結果寫入 `push_engine_dry_run_log`，**不發送任何 DM**。日誌寫入範圍如下：會動作的決策（經靜默防火牆後為 `WOULD_PUSH`／`SILENCED`）；`REGIME` 列於 (regime, `unlock_full_cc`) 變動時寫入（每個交易日第一個 tick 視為新觀測，連續處於 C 的日子每日分派一次；UNKNOWN 列會寫入但不算觀測，故 C→UNKNOWN→C 不會再次分派）；同一使用者、標的、日一列 `STATE`（停損觸價）；以及 INFO 列：`OVERDUE_ACTION`（逾期未處理的排程動作，每筆每日一列）、`EXIT_DATA_INVALID`（−3x 因資料無效而 HOLD，每使用者、標的、節點一列）、排程動作因已不持有而取消的 `EXECUTION` 列。**不寫入**：因規則條件未達的 HOLD、未變動的體制輪詢、未達門檻的 BOXX 歸集。帳戶情境載入失敗、使用者清單為空、日誌不可讀（含達掃描上限）屬**失敗**而非「不寫入」，會在節點視窗內於後續 tick 重試。因此日誌不是每次評估的完整記錄。開關為環境設定 `PUSH_ENGINE_DRY_RUN_LOG_ENABLED`，**預設關閉**。開啟前須確認 v100、v101 遷移已套用（操作前置條件，執行層不在執行期檢查遷移）；執行期守門為旗標已開啟、本實例為 leader、`is_memory_safe()` 通過、當日為 NYSE 交易日，體制輪詢與停損觸價另須在正規交易時段內。本引擎刻意沒有任何啟用 DM 的開關。排程節點、輪詢週期、去重、失敗重試與日誌欄位等其餘內部細節，一律請見 [`docs/platform/08_scheduled_jobs_and_background_pipelines.md`](../platform/08_scheduled_jobs_and_background_pipelines.md) 的對應列，本文不重複。出場判定、卡片與排程動作的實推輸入轉接層仍屬「後續階段補齊」。
 
 ### 3.9 通道 1 乾跑與輸入轉接層
 
-`push_engine_ch1.py` 在同一開關與守門下評估通道 1（排程與節流見 platform/08）：只在正規交易時段內的 11:30–15:20 ET、每檔至少間隔 30 分鐘、每輪最多 6 檔。逐使用者 fail-closed：引擎持倉讀取失敗、實際持倉未知、已持有實際部位（段位未接線）都只記 `INFO`。財報日用嚴格查詢，失敗時該標的本輪略過（記 `INFO`）。
+`push_engine_ch1.py` 在同一開關與守門下評估通道 1（排程與節流見 platform/08）：只在正規交易時段內的 11:30–15:20 ET、每檔至少間隔 30 分鐘、每輪最多 6 檔。逐使用者 fail-closed：引擎持倉讀取失敗、實際持倉未知、已持有實際部位（段位未接線）都只記 `INFO`。財報日用嚴格查詢，失敗時該標的本輪略過（記 `INFO`）；成功時取嚴格查詢值與快取值中「今天（ET）以後（含今天）」的較早者，兩者皆無則視為未知。
 
-**轉接層（`services/push_engine_ch1_inputs.py`）可產出**：現價、ATR15、CallWall／PutWall、GEX profile、淨 GEX、GEX 年齡與是否過期、個股 Gamma Flip、結構失效線（現價下方距離 < 2% 的最高正 GEX 履約價 − 0.5×ATR15）、前次 CallWall（3 個交易日內最近一筆與目前不同者）、回踩舊牆與放量突破旗標（今日與前 2 個交易日的 `CLOSE_BEYOND` 突破事件，須盤中 `CANDIDATE` 或 T+1 `CONFIRMED` 且非 T+1 `FAKE`，舊牆低於目前 CallWall）、W／3D／D／65m 動能、Max Pain、財報日、`pin_noise` 與目標月線。缺值一律為 `None`，原因記於 `data_gaps`。
+**轉接層（`services/push_engine_ch1_inputs.py`）可產出**：現價、ATR15、CallWall／PutWall、GEX profile、淨 GEX、GEX 年齡與是否過期、個股 Gamma Flip、結構失效線（現價下方距離 < 2% 的最高正 GEX 履約價 − 0.5×ATR15）、前次 CallWall（3 個交易日內最近一筆與目前不同者）、回踩舊牆與放量突破旗標（今日與前 2 個交易日的 `CLOSE_BEYOND` 突破事件，須盤中 `CANDIDATE` 或 T+1 `CONFIRMED` 且非 T+1 `FAKE`，舊牆低於目前 CallWall）、W／3D／D／65m 動能、Max Pain、財報日、`pin_noise`、目標月線與 Skew 百分位。缺值一律為 `None`，原因記於 `data_gaps`。
 
-**不可產出（以缺值或 `False` 交給評估器，維持 fail-closed）**：UOA 掃單階梯、Skew 百分位、STO 上限、CallWall 向上重錨定、段位均價與持股、原／新 CallWall、原牆翻支撐、合併停損。
+**Skew 百分位**取自 `SentimentEngine.calculate_skew`：降級值（`is_fallback`）、缺值、非有限值、超出 0–100 或呼叫拋例外時為 `None` 並記入 `data_gaps`，不影響其他欄位。只有通道 1 乾跑評估以 `include_skew=True` 要求抓取；預設不呼叫 `calculate_skew`，此時百分位為 `None` 且不記 `data_gaps`。`calculate_skew` 即時計算成功時會寫入一筆 Skew 歷史樣本，因此抓取 Skew 時轉接層並非完全唯讀。
 
-**實際後果**：第一段固定缺 UOA 掃單階梯（非幾何原因），故執行期的結果只會是 `BLOCKED` 或 `VETOED`（以 `INFO` 判定寫入日誌）；`ENTRY`、回踩 `WATCH`、釘住 `WATCH` 與重估清單寫入目前只能由固定輸入的測試觸發。評估器若回傳 `ENTRY`／`WATCH`，才會組卡、過靜默防火牆並記 `WOULD_PUSH`／`SILENCED`。
+**不可產出（以缺值或 `False` 交給評估器，維持 fail-closed）**：UOA 掃單階梯、STO 上限、CallWall 向上重錨定、段位均價與持股、原／新 CallWall、原牆翻支撐、合併停損。
 
-**診斷 payload**（`payload.diagnostics`）：`status`、`stage`、`entry_kind`、`watch_kind`、`slow_bull_exempt`、`rr`、`data_gaps`、`retest`（`floor`、`failure_line`、`mid`、`rr`、`threshold`、`in_zone`、`live_rr`）、`pin`（`status`、`weekly_oi_share`、`weekly_gex_share`、`ex_weekly_call_wall`、`monthly_expiry`、`reasons`）、`earnings_date`。未進入評估器的列，評估相關欄位為 `null`。
+**實際後果**：第一段固定缺 UOA 掃單階梯（非幾何原因）；第二、三段亦缺段位均價與原／新 CallWall 等輸入。因此在 UOA 未接線前，第一段的實際判定只會是 `BLOCKED` 或 `VETOED`（第二、三段通過體制與時窗後恆為 `VETOED`），以 `INFO` 判定寫入日誌，實際的 `ENTRY`、回踩 `WATCH` 與釘住 `WATCH` 只能由固定輸入的測試觸發。評估器若回傳 `ENTRY`／`WATCH`，才會組卡、過靜默防火牆並記 `WOULD_PUSH`／`SILENCED`。
 
-日誌量約為每標的 × 每使用者 × 每 30 分鐘一筆；單日達 `LOG_SCAN_LIMIT`（5000）時體制階段中止、BOXX 歸集記為失敗。
+**影子評估**：僅當實際判定為 `VETOED` 時，以相同輸入、只把 UOA 掃單階梯改為通過，再呼叫一次 `evaluate_channel1`。結果只寫入同一筆紀錄的 `diagnostics.shadow`：不新增日誌列、不組卡、不過靜默防火牆、不記為會推播，實際的狀態、原因與判定完全不受影響。影子評估拋例外時 `shadow` 為 `{"assumption": "UOA_PASSED", "error": true}`，實際紀錄照寫。影子結果為 `WATCH`／`PIN_NOISE` 時寫入 OpEx 重估清單（引數與實際釘住路徑相同，§2.20）；寫入失敗記 warning 並在 `shadow` 加上 `reeval_write_failed = true`，實際紀錄照寫。影子結果是「假設 UOA 通過」的前向樣本，不代表實際會出卡。
+
+**診斷 payload**（`payload.diagnostics`）：`status`、`stage`、`entry_kind`、`watch_kind`、`slow_bull_exempt`、`rr`、`data_gaps`、`retest`（`floor`、`failure_line`、`mid`、`rr`、`threshold`、`in_zone`、`live_rr`）、`pin`（`status`、`weekly_oi_share`、`weekly_gex_share`、`ex_weekly_call_wall`、`monthly_expiry`、`reasons`）、`earnings_date`、`skew_percentile`。未進入評估器的列，評估相關欄位為 `null`。實際判定為 `VETOED` 的列另有 `shadow`（`assumption`、`status`、`stage`、`entry_kind`、`watch_kind`、`slow_bull_exempt`、`rr`、`reasons`、`retest`（格式同上）；非有限值為 `null`；必要時加 `reeval_write_failed`，評估失敗時只有 `assumption` 與 `error`），其他列沒有此鍵。OpEx 歸檔 payload 為 `week_key`、`symbols`、`label`、`shadow_assumption`；重估 payload 亦帶 `shadow_assumption`。
+
+日誌量限制：`VETOED`／`BLOCKED` 每標的 × 每使用者 × 每 30 分鐘寫一筆；單日達 `LOG_SCAN_LIMIT`（5000）時體制階段中止、BOXX 歸集記為失敗。影子評估不增加列數。
 
 ## 4. 關鍵具名常數與物理約束
 
@@ -666,6 +672,7 @@ flowchart TD
 | `PIN_NOISE_MAX_AGE_MINUTES` | 60.0 | pin 資料年齡上限（分鐘） | `nexus_core/market_analysis/push_engine/ch1_mechanisms.py` |
 | `CH1_EVAL_INTERVAL／CH1_MAX_SYMBOLS_PER_TICK` | 30 分／6 | 乾跑通道 1 節流 | `nexus_core/cogs/trading/push_engine_ch1.py` |
 | `OPEX_REEVAL_MAX_PER_TICK／OPEX_EXPIRE_DAYS` | 6／14 | 重估每輪上限與過期天數 | `nexus_core/cogs/trading/push_engine_ch1.py` |
+| `SHADOW_ASSUMPTION` | 「UOA_PASSED」 | 影子評估的假設名稱；寫入 `diagnostics.shadow.assumption` 與歸檔／重估的 `shadow_assumption` | `nexus_core/cogs/trading/push_engine_ch1.py` |
 | `STAGE0_MAX_TICKERS` | 2 | 第 0 段最多同時持有標的數；已達即 BLOCKED | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
 | `STAGE0_MAX_TOTAL_PCT` | 12.0 | 第 0 段合計資金上限（% NAV） | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
 | `STAGE0_MAX_SINGLE_PCT` | 6.0 | 第 0 段單筆資金上限（% NAV） | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
@@ -843,7 +850,7 @@ flowchart TD
 
 ### 5.4 後續階段補齊事項
 
-- 通道 2／3 的執行期掃描尚未接線；通道 1 已接乾跑（§3.9），但 UOA 掃單階梯、Skew、STO 上限與段位資料沒有來源。
+- 通道 2／3 的執行期掃描尚未接線；通道 1 已接乾跑（§3.9），但 UOA 掃單階梯、STO 上限、CallWall 向上重錨定與段位資料沒有來源（僅以影子評估蒐集「假設 UOA 通過」的樣本，§3.9）。
 - 出場判定、卡片與排程動作的**執行期接線（輸入轉接層）**：第四層規則與第五層卡片已有純函式實作，但把持倉、報價、微結構與帳戶資料組成各規則輸入的轉接層，後續階段補齊。dry-run 執行層（§3.8）依規格只覆蓋部分節點，不等於完成接線。
 - 推播卡片與 DM 發送：後續階段補齊（現階段一律乾跑，不發 DM）。
 - 排程動作（`MINUS3X_LIQUIDATE`、`BREAKDOWN_EXECUTE`）的實際執行：後續階段補齊。
@@ -861,7 +868,7 @@ flowchart TD
 
 本引擎目前一律乾跑。**翻轉為實推只能手動進行**（沒有自動翻轉機制，也沒有啟用 DM 的設定開關），且須先滿足下列前置條件：
 
-0. **預設關閉**：`PUSH_ENGINE_DRY_RUN_LOG_ENABLED` 預設為 `false`，需設為 `true` 才會寫入乾跑日誌（開啟前須確認 v100 遷移已套用，屬操作前置條件；執行期守門見 §3.8）；沒有日誌就沒有前向樣本可比較，且日誌只含會動作的決策、體制變動、停損觸價與少數 INFO 事件，不含規則條件未達的 HOLD（範圍見 §3.8）。
+0. **預設關閉**：`PUSH_ENGINE_DRY_RUN_LOG_ENABLED` 預設為 `false`，需設為 `true` 才會寫入乾跑日誌（開啟前須確認 v100、v101 遷移已套用，屬操作前置條件；執行期守門見 §3.8）；沒有日誌就沒有前向樣本可比較，且日誌只含會動作的決策、體制變動、停損觸價與少數 INFO 事件，不含規則條件未達的 HOLD（範圍見 §3.8）。
 1. **比較前向樣本**：累積足夠的乾跑日誌（`push_engine_dry_run_log`），把本引擎的 `WOULD_PUSH` 決策與同期既有推播逐項比較（觸發時點、標的、方向與漏報／多報），確認差異可解釋後才可翻轉；比較所需的樣本量與判讀門檻須先寫入規格，不得事後調整。
 2. **接線通道輸入轉接層**：補齊通道 1 缺少的資料來源、完成通道 2／3 的執行期掃描與第四、五層的輸入轉接（§5.4），使通道評估、出場判定、卡片與排程動作都以真實資料驅動，並確認 §5.4 的已知限制清單已處理或明確接受。
 3. **LIVE 狀態對帳**：狀態表目前只寫入 `DRY_RUN` 命名空間（§3.3）。翻轉前須對帳 `LIVE` 命名空間的持倉、每日計數、冷卻與排程動作與實際帳戶一致，並決定 `DRY_RUN` 既有紀錄的處置，避免兩個命名空間的熔斷與冷卻互相污染。

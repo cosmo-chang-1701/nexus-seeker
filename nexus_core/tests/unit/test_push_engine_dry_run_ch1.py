@@ -155,8 +155,12 @@ class Ch1Harness:
         self.watchlist: Any = [(1, "NVDA", True)]
         self.snapshot_fields: dict[str, Any] = {}
         self.loaded: list[str] = []
+        self.include_skew: list[bool] = []
         self.result: EntryEvaluation = evaluation("VETOED")
         self.evaluated: list[Ch1Inputs] = []
+        # 影子評估（uoa_call_sweep_ladder=True）的回傳值；None 時沿用 result
+        self.shadow_result: Optional[EntryEvaluation] = None
+        self.shadow_error: Optional[Exception] = None
         self.positions: Any = []
         self.held: Optional[float] = 0.0
         self.strict: Any = None
@@ -172,15 +176,23 @@ class Ch1Harness:
             raise self.watchlist
         return self.watchlist
 
-    async def _load(self, symbol: str, now_et: datetime) -> Ch1MarketSnapshot:
+    async def _load(
+        self, symbol: str, now_et: datetime, *, include_skew: bool = False
+    ) -> Ch1MarketSnapshot:
         self.loaded.append(symbol)
+        self.include_skew.append(include_skew)
         return snapshot(symbol, now_et, **self.snapshot_fields)
 
     def _evaluate(
         self, inputs: Ch1Inputs, regime: Any, now: datetime
     ) -> EntryEvaluation:
         self.evaluated.append(inputs)
-        return replace(self.result, symbol=inputs.symbol)
+        result = self.result
+        if inputs.uoa_call_sweep_ladder:
+            if self.shadow_error is not None:
+                raise self.shadow_error
+            result = self.shadow_result or result
+        return replace(result, symbol=inputs.symbol)
 
     def _positions(self, user_id: int, mode: str) -> Any:
         if isinstance(self.positions, Exception):
@@ -476,6 +488,125 @@ async def test_ch1_strict_earnings_date_passed_to_evaluator(c: Ch1Harness) -> No
     assert only_row(c)["payload"]["diagnostics"]["earnings_date"] == "2026-12-10"
 
 
+# ── 影子評估 ─────────────────────────────────────────────────────────
+def shadow_pin_noise(c: Ch1Harness) -> None:
+    c.snapshot_fields = noise_snapshot_fields(at(THU, 11, 45))
+    c.shadow_result = evaluation(
+        "WATCH", watch_kind="PIN_NOISE", pin_noise=noise_result()
+    )
+
+
+async def test_shadow_entry_recorded_in_diagnostics_only(c: Ch1Harness) -> None:
+    c.snapshot_fields = {"skew_percentile": 42.5}
+    c.shadow_result = evaluation("ENTRY", entry_kind="STANDARD")
+    with (
+        patch(f"{N}.build_p1_card") as p1,
+        patch(f"{N}.build_p2_card") as p2,
+        patch.object(mod.PushEngineDryRunCog, "_gate_and_record") as gate,
+    ):
+        await run(c, WED, 11, 45)
+    p1.assert_not_called()
+    p2.assert_not_called()
+    gate.assert_not_called()
+    row = only_row(c)
+    assert row["verdict"] == "INFO"
+    assert row["reasons"] == ["測試否決"]
+    assert "card" not in row["payload"]
+    diag = row["payload"]["diagnostics"]
+    assert diag["status"] == "VETOED"
+    assert diag["skew_percentile"] == 42.5
+    assert diag["shadow"] == {
+        "assumption": "UOA_PASSED",
+        "status": "ENTRY",
+        "stage": 1,
+        "entry_kind": "STANDARD",
+        "watch_kind": None,
+        "slow_bull_exempt": False,
+        "rr": 5.0,
+        "reasons": [],
+        "retest": None,
+    }
+    assert c.include_skew == [True]
+    actual, shadow = c.evaluated
+    assert actual.uoa_call_sweep_ladder is False
+    assert actual.skew_percentile == 42.5
+    assert actual.call_wall_reanchored_up is False
+    assert shadow == replace(actual, uoa_call_sweep_ladder=True)
+    assert c.added == []
+
+
+async def test_shadow_pin_noise_adds_reeval_item(c: Ch1Harness) -> None:
+    shadow_pin_noise(c)
+    await run(c, THU, 11, 45)
+    assert c.added == [
+        (
+            push_state.MODE_DRY_RUN,
+            "NVDA",
+            "2026-12-04",
+            "2026-12-03",
+            110.0,
+            120.0,
+            "2026-12-18",
+        )
+    ]
+    row = only_row(c)
+    assert row["verdict"] == "INFO"
+    assert "card" not in row["payload"]
+    shadow = row["payload"]["diagnostics"]["shadow"]
+    assert (shadow["status"], shadow["watch_kind"]) == ("WATCH", "PIN_NOISE")
+    assert "reeval_write_failed" not in shadow
+
+
+@pytest.mark.parametrize("status", ["BLOCKED", "WATCH"])
+async def test_shadow_not_computed_when_blocked(
+    c: Ch1Harness, status: EntryStatus
+) -> None:
+    c.result = evaluation(status, watch_kind="RETEST_AMBUSH", retest=RETEST_PLAN)
+    await run(c, WED, 11, 45)
+    assert len(c.evaluated) == 1
+    assert "shadow" not in only_row(c)["payload"]["diagnostics"]
+    assert c.added == []
+
+
+async def test_shadow_failure_keeps_actual_record(c: Ch1Harness) -> None:
+    c.shadow_error = RuntimeError("shadow boom")
+    await run(c, WED, 11, 45)
+    row = only_row(c)
+    assert row["verdict"] == "INFO"
+    assert row["reasons"] == ["測試否決"]
+    assert row["payload"]["diagnostics"]["status"] == "VETOED"
+    assert row["payload"]["diagnostics"]["shadow"] == {
+        "assumption": "UOA_PASSED",
+        "error": True,
+    }
+
+
+async def test_shadow_reeval_write_failure_flagged(c: Ch1Harness) -> None:
+    shadow_pin_noise(c)
+    c.add_error = RuntimeError("db")
+    await run(c, THU, 11, 45)
+    row = only_row(c)
+    assert row["reasons"] == ["測試否決"]
+    shadow = row["payload"]["diagnostics"]["shadow"]
+    assert shadow["status"] == "WATCH"
+    assert shadow["reeval_write_failed"] is True
+
+
+async def test_reeval_payload_marks_shadow_assumption(c: Ch1Harness) -> None:
+    suffix = "（影子樣本：假設 UOA 通過）"
+    c.item("2026-12-04", "PENDING")
+    await run(c, FRI, 16, 15)
+    (archive,) = c.base.log_entries(ch1.EVENT_OPEX_ARCHIVE)
+    assert archive["payload"]["shadow_assumption"] == "UOA_PASSED"
+    assert suffix in archive["payload"]["label"]
+    await run(c, MON, 10, 0)
+    payload = reeval_row(c)["payload"]
+    assert payload["shadow_assumption"] == "UOA_PASSED"
+    assert suffix in payload["label"]
+    stored = json.loads(c.items[0].result_json or "{}")
+    assert stored["shadow_assumption"] == "UOA_PASSED"
+
+
 # ── OpEx 歸檔 ────────────────────────────────────────────────────────
 @pytest.mark.parametrize(
     ("day", "expected"),
@@ -532,6 +663,7 @@ async def test_opex_reeval_monday_after_10am_only(c: Ch1Harness) -> None:
     await run(c, MON, 10, 0)
     assert c.items[0].status == "DONE"
     assert json.loads(c.items[0].result_json or "{}") == reeval_row(c)["payload"]
+    assert c.include_skew == [False]  # 重估不抓 Skew
 
 
 async def test_opex_reeval_tuesday_when_monday_holiday(c: Ch1Harness) -> None:
@@ -554,7 +686,7 @@ async def test_opex_reeval_label_meets_normal(c: Ch1Harness) -> None:
     payload = reeval_row(c)["payload"]
     assert payload["meets_normal"] is True
     assert payload["label"] == (
-        "OpEx 後重估：CallWall $110.00（空間 +10.00%）R/R 3.33（常態門檻 1.50）"
+        "OpEx 後重估（影子樣本：假設 UOA 通過）：CallWall $110.00（空間 +10.00%）R/R 3.33（常態門檻 1.50）"
         "→ 達標，可於 11:30 ET 後依通道 1 正常評估"
     )
 

@@ -63,6 +63,9 @@ class _Env:
             return_value={"max_pain": 100.0, "is_degraded": False, "is_stale": False}
         )
         self.earnings = MagicMock(return_value={"earnings_date": "2027-01-20"})
+        self.skew = AsyncMock(
+            return_value={"skew_percentile": 42.5, "is_fallback": False}
+        )
 
     def anchor_before(self, symbol: str, trade_date: str) -> Optional[dict[str, Any]]:
         older = [d for d in self.anchors if d < trade_date]
@@ -90,12 +93,13 @@ def env() -> Iterator[_Env]:
         patch.object(mod.timeframes, "fetch_psq_matrix", state.matrix),
         patch.object(mod.max_pain_module, "get_unified_max_pain", state.max_pain),
         patch.object(mod, "get_cached_earnings", state.earnings),
+        patch.object(mod.SentimentEngine, "calculate_skew", state.skew),
     ):
         yield state
 
 
-async def _load() -> mod.Ch1MarketSnapshot:
-    return await mod.load_ch1_market_snapshot("nvda", NOW)
+async def _load(*, include_skew: bool = False) -> mod.Ch1MarketSnapshot:
+    return await mod.load_ch1_market_snapshot("nvda", NOW, include_skew=include_skew)
 
 
 def _event(**over: Any) -> dict[str, Any]:
@@ -295,6 +299,51 @@ async def test_snapshot_failed_sources_never_become_zero(env: _Env) -> None:
     assert snap.net_gex is None
     assert snap.call_wall is None and snap.put_wall is None
     assert snap.momentum == MomentumSnapshot()
+
+
+# ── Skew ──────────────────────────────────────────────────────────────
+async def test_skew_not_fetched_by_default(env: _Env) -> None:
+    snap = await _load()
+    env.skew.assert_not_called()
+    assert snap.skew_percentile is None
+    assert not any("Skew" in gap for gap in snap.data_gaps)
+
+
+async def test_skew_percentile_wired_from_calculate_skew(env: _Env) -> None:
+    snap = await _load(include_skew=True)
+    assert snap.skew_percentile == 42.5
+    assert "Skew 百分位缺失" not in snap.data_gaps
+    env.skew.assert_awaited_once_with("NVDA")
+    for edge in (0.0, 100.0):
+        env.skew.return_value = {"skew_percentile": edge, "is_fallback": False}
+        assert (await _load(include_skew=True)).skew_percentile == edge
+
+
+async def test_skew_fallback_treated_as_missing(env: _Env) -> None:
+    for result in (
+        {"skew_percentile": 42.5, "is_fallback": True},
+        {"skew_percentile": None, "is_fallback": False},
+        {"skew_percentile": float("nan"), "is_fallback": False},
+        {"skew_percentile": -0.1, "is_fallback": False},
+        {"skew_percentile": 100.1, "is_fallback": False},
+        {},
+    ):
+        env.skew.return_value = result
+        snap = await _load(include_skew=True)
+        assert snap.skew_percentile is None, result
+        assert "Skew 百分位缺失" in snap.data_gaps, result
+
+
+async def test_skew_lookup_failure_records_gap_keeps_other_fields(env: _Env) -> None:
+    env.skew.side_effect = RuntimeError("boom")
+    snap = await _load(include_skew=True)
+    assert snap.skew_percentile is None
+    assert "Skew 百分位讀取失敗" in snap.data_gaps
+    assert snap.spot == 101.0
+    assert snap.call_wall == 110.0
+    assert snap.max_pain == 100.0
+    assert snap.earnings_date == date(2027, 1, 20)
+    assert snap.monthly_target == date(2026, 12, 18)
 
 
 # ── 靜態不變式 ─────────────────────────────────────────────────────────

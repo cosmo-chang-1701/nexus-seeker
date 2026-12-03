@@ -1,15 +1,23 @@
 """推播引擎 v2.2 乾跑：通道 1 評估、OpEx 週末歸檔與下週重估（只記錄、永不推播）。
 
 由 `PushEngineDryRunCog` 建立並呼叫；沒有任何對外發送路徑，一律使用乾跑模式。
-日誌、冷卻與靜默防火牆全部經由宿主 Cog；本模組自己的寫入只有 OpEx 重估清單。
+日誌、冷卻與靜默防火牆全部經由宿主 Cog；本模組自己的寫入只有 OpEx 重估清單
+（通道 1 評估的市場快照另會經 `calculate_skew` 寫入 Skew 歷史樣本）。
 
 行為說明：
 - CH1 只在正規交易時段內的確認期（11:30–15:20 ET）評估自選池；同一標的至少間隔
   30 分鐘，每輪最多 6 檔，依字母序輪轉。
 - 讀取失敗一律不當成空值：自選清單失敗中止本輪；引擎持倉、實際持股、財報日查詢
   失敗只寫 INFO、不出卡。
-- 已知缺口：UOA 掃單階梯、Skew 百分位、STO 上限、段位均價沒有執行期來源，
-  一律以缺值交給評估器（fail-closed），執行期多為 VETOED。
+- 已知缺口：UOA 掃單階梯、STO 上限、CallWall 向上重錨定、段位均價沒有執行期
+  來源，一律以缺值或 False 交給評估器（fail-closed）。UOA 未接線前，第一段的
+  實際判定不可能是 ENTRY 或 WATCH。Skew 百分位取自 `calculate_skew`（降級值視為缺值）。
+- 影子評估：僅在實際判定為 VETOED 時，假設 UOA 掃單階梯通過再評估一次，結果只寫
+  同一筆紀錄的 `diagnostics.shadow`；不出卡、不過靜默防火牆、不記為會推播、不改變
+  實際判定。影子結果為釘住 WATCH 時寫入 OpEx 重估清單，因此歸檔與重估列標示為
+  影子樣本。
+- 日誌量：VETOED／BLOCKED 每標的 × 每使用者 × 每 30 分鐘一筆；單日達
+  `LOG_SCAN_LIMIT`（5000）時體制階段中止、BOXX 歸集記為失敗。
 - OpEx：當週最後交易日收盤後 15 分歸檔；當週第一個交易日 10:00–15:20 ET 重估。
 """
 
@@ -19,6 +27,7 @@ import asyncio
 import json
 import logging
 import math
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -98,6 +107,11 @@ _STATUS_PENDING = "PENDING"
 _STATUS_ARCHIVED = "ARCHIVED"
 _MISSING = "缺值"
 
+# 目前只有影子路徑能寫入重估清單，故歸檔／重估列一律以此常數標示來源。
+# 接上真實 UOA 來源時，必須改為逐項標示來源。
+SHADOW_ASSUMPTION = "UOA_PASSED"
+_SHADOW_LABEL = "（影子樣本：假設 UOA 通過）"
+
 
 # ── 小工具 ───────────────────────────────────────────────────────────
 def _json_safe(value: Optional[float]) -> Optional[float]:
@@ -137,6 +151,21 @@ def _earnings_date(
     )
 
 
+def _retest_dict(evaluation: Optional[EntryEvaluation]) -> Optional[dict[str, Any]]:
+    if evaluation is None or evaluation.retest is None:
+        return None
+    plan = evaluation.retest
+    return {
+        "floor": _json_safe(plan.floor),
+        "failure_line": _json_safe(plan.failure_line),
+        "mid": _json_safe(plan.mid),
+        "rr": _json_safe(plan.rr),
+        "threshold": _json_safe(plan.threshold),
+        "in_zone": plan.in_zone,
+        "live_rr": _json_safe(plan.live_rr),
+    }
+
+
 def _diagnostics(
     snap: Ch1MarketSnapshot,
     pin: PinNoiseResult,
@@ -145,18 +174,6 @@ def _diagnostics(
     evaluation: Optional[EntryEvaluation] = None,
 ) -> dict[str, Any]:
     e = evaluation
-    retest: Optional[dict[str, Any]] = None
-    if e is not None and e.retest is not None:
-        plan = e.retest
-        retest = {
-            "floor": _json_safe(plan.floor),
-            "failure_line": _json_safe(plan.failure_line),
-            "mid": _json_safe(plan.mid),
-            "rr": _json_safe(plan.rr),
-            "threshold": _json_safe(plan.threshold),
-            "in_zone": plan.in_zone,
-            "live_rr": _json_safe(plan.live_rr),
-        }
     return {
         "status": None if e is None else e.status,
         "stage": None if e is None else e.stage,
@@ -165,7 +182,8 @@ def _diagnostics(
         "slow_bull_exempt": None if e is None else e.slow_bull_exempt,
         "rr": None if e is None else _json_safe(e.rr),
         "data_gaps": list(snap.data_gaps),
-        "retest": retest,
+        "retest": _retest_dict(e),
+        "skew_percentile": _json_safe(snap.skew_percentile),
         "pin": {
             "status": pin.status,
             "weekly_oi_share": _json_safe(pin.weekly_oi_share),
@@ -270,7 +288,7 @@ class Ch1DryRunPhases:
         # 模組層匯入會踩到既有匯入環，故延遲匯入
         from services.calendar_service import calendar_service
 
-        snap = await load_ch1_market_snapshot(symbol, tick.now_et)
+        snap = await load_ch1_market_snapshot(symbol, tick.now_et, include_skew=True)
         spot = float("nan") if snap.spot is None else snap.spot
         pin = _classify_pin(snap, tick, spot)
         try:
@@ -359,44 +377,94 @@ class Ch1DryRunPhases:
             )
             return
 
-        evaluation = evaluate_channel1(
-            Ch1Inputs(
-                symbol=symbol,
-                spot=spot,
-                atr_15m=snap.atr_15m,
-                call_wall=snap.call_wall,
-                sto_cap_price=None,
-                structure_invalidation=snap.structure_invalidation,
-                stock_gamma_flip=snap.stock_gamma_flip,
-                skew_percentile=None,
-                call_wall_reanchored_up=False,
-                uoa_call_sweep_ladder=False,
-                momentum=snap.momentum,
-                max_pain=snap.max_pain,
-                earnings_date=earnings,
-                quality=DataQuality(
-                    max_pain_degraded=snap.max_pain_degraded,
-                    using_cached_data=snap.gex_is_stale,
-                    gex_age_minutes=snap.gex_age_minutes,
-                    micro_15m_available=snap.atr_15m is not None,
-                ),
-                held_stage=held_stage,
-                volume_breakout=snap.volume_breakout,
-                prev_call_wall=snap.prev_call_wall,
-                gex_profile=snap.gex_profile,
-                pin_noise=pin,
-                retest_old_wall=snap.retest_old_wall,
+        inputs = Ch1Inputs(
+            symbol=symbol,
+            spot=spot,
+            atr_15m=snap.atr_15m,
+            call_wall=snap.call_wall,
+            sto_cap_price=None,
+            structure_invalidation=snap.structure_invalidation,
+            stock_gamma_flip=snap.stock_gamma_flip,
+            skew_percentile=snap.skew_percentile,
+            call_wall_reanchored_up=False,
+            uoa_call_sweep_ladder=False,
+            momentum=snap.momentum,
+            max_pain=snap.max_pain,
+            earnings_date=earnings,
+            quality=DataQuality(
+                max_pain_degraded=snap.max_pain_degraded,
+                using_cached_data=snap.gex_is_stale,
+                gex_age_minutes=snap.gex_age_minutes,
+                micro_15m_available=snap.atr_15m is not None,
             ),
-            regime,
-            tick.now_et,
+            held_stage=held_stage,
+            volume_breakout=snap.volume_breakout,
+            prev_call_wall=snap.prev_call_wall,
+            gex_profile=snap.gex_profile,
+            pin_noise=pin,
+            retest_old_wall=snap.retest_old_wall,
         )
+        evaluation = evaluate_channel1(inputs, regime, tick.now_et)
         diag = _diagnostics(snap, pin, earnings=earnings, evaluation=evaluation)
+        if evaluation.status == "VETOED":
+            diag["shadow"] = await self._shadow(tick, inputs, regime, pin)
         if evaluation.status == "ENTRY":
             await self._ch1_entry(tick, user_id, evaluation, snap, diag)
         elif evaluation.status == "WATCH":
             await self._ch1_watch(tick, user_id, evaluation, pin, diag)
         else:
             await self._info(tick, user_id, symbol, evaluation.reasons, diag)
+
+    async def _shadow(
+        self,
+        tick: _Tick,
+        inputs: Ch1Inputs,
+        regime: RegimeDecision,
+        pin: PinNoiseResult,
+    ) -> dict[str, Any]:
+        """假設 UOA 通過的影子評估；只產出診斷欄位與重估清單樣本，絕不出卡。"""
+        symbol = inputs.symbol
+        try:
+            result = evaluate_channel1(
+                replace(inputs, uoa_call_sweep_ladder=True), regime, tick.now_et
+            )
+            shadow: dict[str, Any] = {
+                "assumption": SHADOW_ASSUMPTION,
+                "status": result.status,
+                "stage": result.stage,
+                "entry_kind": result.entry_kind,
+                "watch_kind": result.watch_kind,
+                "slow_bull_exempt": result.slow_bull_exempt,
+                "rr": _json_safe(result.rr),
+                "reasons": list(result.reasons),
+                "retest": _retest_dict(result),
+            }
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] {symbol} CH1 影子評估失敗: {exc}")
+            return {"assumption": SHADOW_ASSUMPTION, "error": True}
+        if result.status == "WATCH" and result.watch_kind == "PIN_NOISE":
+            try:
+                await self._add_reeval_item(tick, symbol, pin)
+            except Exception as exc:
+                logger.warning(
+                    f"[PushEngineDryRun] {symbol} 影子重估清單寫入失敗: {exc}"
+                )
+                shadow["reeval_write_failed"] = True
+        return shadow
+
+    async def _add_reeval_item(
+        self, tick: _Tick, symbol: str, pin: PinNoiseResult
+    ) -> None:
+        """寫入重估清單；INSERT OR IGNORE，重複寫入不覆蓋既有狀態。"""
+        await push_state.add_opex_reeval_item(
+            MODE,
+            symbol,
+            _week_friday(tick.trade_date).isoformat(),
+            tick.date_text,
+            pin.weekly_call_wall,
+            pin.ex_weekly_call_wall,
+            _iso(pin.monthly_expiry),
+        )
 
     async def _ch1_entry(
         self,
@@ -462,15 +530,7 @@ class Ch1DryRunPhases:
         symbol = evaluation.symbol
         if evaluation.watch_kind == "PIN_NOISE":
             try:
-                await push_state.add_opex_reeval_item(
-                    MODE,
-                    symbol,
-                    _week_friday(tick.trade_date).isoformat(),
-                    tick.date_text,
-                    pin.weekly_call_wall,
-                    pin.ex_weekly_call_wall,
-                    _iso(pin.monthly_expiry),
-                )
+                await self._add_reeval_item(tick, symbol, pin)
             except Exception as exc:
                 logger.warning(f"[PushEngineDryRun] {symbol} 重估清單寫入失敗: {exc}")
                 await self._info(
@@ -512,14 +572,19 @@ class Ch1DryRunPhases:
             push_state.get_opex_reeval_items, MODE, [_STATUS_ARCHIVED]
         )
         symbols = [i.symbol for i in items if i.week_key == week_key]
-        label = f"週五盤後歸檔（{format_utc8(tick.now_et)}）"
+        label = f"週五盤後歸檔（{format_utc8(tick.now_et)}）{_SHADOW_LABEL}"
         await self.host._record(
             tick,
             user_id=None,
             event_kind=EVENT_OPEX_ARCHIVE,
             verdict=VERDICT_INFO,
             reasons=(label,),
-            payload={"week_key": week_key, "symbols": symbols, "label": label},
+            payload={
+                "week_key": week_key,
+                "symbols": symbols,
+                "label": label,
+                "shadow_assumption": SHADOW_ASSUMPTION,
+            },
         )
         self.host._mark_node(NODE_OPEX_ARCHIVE, tick)
 
@@ -596,7 +661,7 @@ class Ch1DryRunPhases:
             "達標，可於 11:30 ET 後依通道 1 正常評估" if meets else "仍未達標"
         )
         label = (
-            f"OpEx 後重估：CallWall ${wall:.2f}（空間 {room_text}）"
+            f"OpEx 後重估{_SHADOW_LABEL}：CallWall ${wall:.2f}（空間 {room_text}）"
             f"R/R {rr_text}（常態門檻 {CH1_MIN_RR:.2f}）→ {verdict_text}"
         )
         payload: dict[str, Any] = {
@@ -608,6 +673,7 @@ class Ch1DryRunPhases:
             "rr": _json_safe(rr),
             "meets_normal": meets,
             "label": label,
+            "shadow_assumption": SHADOW_ASSUMPTION,
         }
         await self.host._record(
             tick,
