@@ -420,9 +420,13 @@ async def _fetch_earnings_calendar_uncached(
     data = await _execute_api_call(
         client.earnings_calendar, _from=from_date, to=to_date, symbol=symbol
     )
-    earnings: List[Dict[str, Any]] = (
-        list(data.get("earningsCalendar") or []) if data else []
-    )
+    # 格式不符的「成功」回應不得當成無財報，須在寫快取前拋出
+    if not isinstance(data, dict) or "earningsCalendar" not in data:
+        raise ValueError("財報日曆回應格式不符：缺少 earningsCalendar")
+    raw = data["earningsCalendar"]
+    if raw is not None and not isinstance(raw, list):
+        raise ValueError("財報日曆回應格式不符：earningsCalendar 非清單")
+    earnings: List[Dict[str, Any]] = list(raw or [])
     earnings.sort(key=lambda x: x.get("date", ""))
     now_ny = datetime.now(ZoneInfo("America/New_York"))
     _earnings_calendar_cache[cache_key] = (
@@ -432,43 +436,57 @@ async def _fetch_earnings_calendar_uncached(
     return earnings
 
 
+async def _load_earnings_calendar(
+    symbol: str,
+    from_date: Optional[str],
+    to_date: Optional[str],
+) -> List[Dict[str, Any]]:
+    """記憶化＋SingleFlight 的財報日曆讀取（例外一律外拋）。"""
+    from services.single_flight import SingleFlightManager
+
+    now_ny = datetime.now(ZoneInfo("America/New_York"))
+    if from_date is None:
+        from_date = now_ny.strftime("%Y-%m-%d")
+    if to_date is None:
+        to_date = (now_ny + timedelta(days=90)).strftime("%Y-%m-%d")
+
+    # 免費方案個股查詢只回「今日起」條目，同日內結果不會變；
+    # 17:30／19:00／20:00 ClockJob 與日曆服務的重複查詢在此合併。
+    cache_key = (symbol.upper(), from_date, to_date)
+    # 命中讀取走 __getitem__（move_to_end 維持 LRU），不用 .get()
+    if cache_key in _earnings_calendar_cache:
+        rows, expiry = _earnings_calendar_cache[cache_key]
+        if now_ny.timestamp() < expiry:
+            return [dict(e) for e in rows]
+
+    shared = await SingleFlightManager.run(
+        _earnings_single_flight_key(symbol, from_date, to_date),
+        _fetch_earnings_calendar_uncached,
+        symbol,
+        from_date,
+        to_date,
+        cache_key,
+    )
+    # 併發共乘者共用同一份 list，一律逐筆複製後回傳
+    return [dict(e) for e in cast(List[Dict[str, Any]], shared)]
+
+
 async def get_earnings_calendar(
     symbol: str,
     from_date: Optional[str] = None,
     to_date: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """取得財報日曆（同日同參數記憶化，隔日 00:00 ET 失效）。"""
-    from services.single_flight import SingleFlightManager
-
+    """取得財報日曆（同日同參數記憶化，隔日 00:00 ET 失效）；失敗回 `[]`。"""
     try:
-        now_ny = datetime.now(ZoneInfo("America/New_York"))
-        if from_date is None:
-            from_date = now_ny.strftime("%Y-%m-%d")
-        if to_date is None:
-            to_date = (now_ny + timedelta(days=90)).strftime("%Y-%m-%d")
-
-        # 免費方案個股查詢只回「今日起」條目，同日內結果不會變；
-        # 17:30／19:00／20:00 ClockJob 與日曆服務的重複查詢在此合併。
-        cache_key = (symbol.upper(), from_date, to_date)
-        # 命中讀取走 __getitem__（move_to_end 維持 LRU），不用 .get()
-        if cache_key in _earnings_calendar_cache:
-            rows, expiry = _earnings_calendar_cache[cache_key]
-            if now_ny.timestamp() < expiry:
-                return [dict(e) for e in rows]
-
-        shared = await SingleFlightManager.run(
-            _earnings_single_flight_key(symbol, from_date, to_date),
-            _fetch_earnings_calendar_uncached,
-            symbol,
-            from_date,
-            to_date,
-            cache_key,
-        )
-        # 併發共乘者共用同一份 list，一律逐筆複製後回傳
-        return [dict(e) for e in cast(List[Dict[str, Any]], shared)]
+        return await _load_earnings_calendar(symbol, from_date, to_date)
     except Exception as e:
         logger.error(f"[{symbol}] Finnhub earnings calendar 失敗: {e}")
         return []
+
+
+async def get_earnings_calendar_strict(symbol: str) -> List[Dict[str, Any]]:
+    """同 `get_earnings_calendar` 的預設日期窗與快取，但抓取失敗時拋出例外。"""
+    return await _load_earnings_calendar(symbol, None, None)
 
 
 # ---------------------------------------------------------------------------

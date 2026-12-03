@@ -49,6 +49,9 @@ _INSERT_EVENT_SQL = (
 )
 
 
+T1_SEND_TIERS: tuple[str, ...] = ("P1", "P2", "FUND")
+
+
 def _dict_factory(cursor: sqlite3.Cursor, row: tuple) -> dict[str, Any]:
     return {col[0]: row[idx] for idx, col in enumerate(cursor.description)}
 
@@ -215,6 +218,115 @@ async def save_wall_break_t1(
         return False
 
 
+async def save_wall_break_t1_metrics(event_id: int, metrics_json: str) -> bool:
+    """寫入 T+1 結構數值快照。實際更新一列才回傳 True；失敗不拋例外。"""
+    try:
+        n = await execute_write_rowcount_async(
+            "UPDATE wall_break_events SET t1_metrics_json = ? WHERE id = ?",
+            (metrics_json, int(event_id)),
+        )
+        return n == 1
+    except Exception as e:
+        logger.error(f"牆突破 T+1 結構數值寫入失敗 (id={event_id}): {e}")
+        return False
+
+
+def get_t1_confirmed_breakouts(symbol: str, t1_trade_date: str) -> list[dict[str, Any]]:
+    """指定 T+1 結算日已確認的收盤突破事件。讀取失敗拋出例外 (不得視為無事件)。"""
+    conn = get_read_connection()
+    try:
+        conn.row_factory = _dict_factory
+        rows = conn.execute(
+            """
+            SELECT * FROM wall_break_events
+            WHERE symbol = ? AND t1_trade_date = ? AND t1_verdict = 'CONFIRMED'
+              AND direction = 'BREAKOUT' AND trigger_kind = 'CLOSE_BEYOND'
+            ORDER BY id
+            """,
+            (symbol.upper(), t1_trade_date),
+        ).fetchall()
+        return list(rows)
+    finally:
+        conn.close()
+
+
+def _t1_sent_exists(event_id: int, user_id: int, tier: str) -> bool:
+    conn = get_read_connection()
+    try:
+        row = conn.execute(
+            """
+            SELECT 1 FROM wall_break_t1_sent
+            WHERE event_id = ? AND user_id = ? AND tier = ?
+            """,
+            (event_id, user_id, tier),
+        ).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
+async def claim_t1_send(
+    event_id: int, user_id: int, tier: str, sent_et_date: str, daily_p1_cap: int
+) -> str:
+    """原子地認領一次 T+1 實推。
+
+    回傳 "CLAIMED"（可推送）、"ALREADY"（已認領過）或 "CAP"（當日 P1 已達上限）。
+    DB 錯誤一律拋出，呼叫端不得因此放行。
+    """
+    if tier not in T1_SEND_TIERS:
+        raise ValueError(f"未知的 T+1 推送層級: {tier}")
+    if tier == "P1":
+        # 上限判斷與寫入合為單一語句，於單一寫入者上原子完成
+        n = await execute_write_rowcount_async(
+            """
+            INSERT OR IGNORE INTO wall_break_t1_sent
+                (event_id, user_id, tier, sent_et_date)
+            SELECT ?, ?, ?, ?
+            WHERE (
+                SELECT COUNT(*) FROM wall_break_t1_sent
+                WHERE user_id = ? AND tier = 'P1' AND sent_et_date = ?
+            ) < ?
+            """,
+            (
+                event_id,
+                user_id,
+                tier,
+                sent_et_date,
+                user_id,
+                sent_et_date,
+                daily_p1_cap,
+            ),
+        )
+    else:
+        n = await execute_write_rowcount_async(
+            """
+            INSERT OR IGNORE INTO wall_break_t1_sent
+                (event_id, user_id, tier, sent_et_date)
+            VALUES (?, ?, ?, ?)
+            """,
+            (event_id, user_id, tier, sent_et_date),
+        )
+    if n == 1:
+        return "CLAIMED"
+    return "ALREADY" if _t1_sent_exists(event_id, user_id, tier) else "CAP"
+
+
+def count_t1_p1_sent(user_id: int, sent_et_date: str) -> int:
+    """使用者當日已認領的 P1 推送數。讀取失敗拋出例外 (不得視為 0)。"""
+    conn = get_read_connection()
+    try:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) FROM wall_break_t1_sent
+            WHERE user_id = ? AND tier = 'P1' AND sent_et_date = ?
+            """,
+            (user_id, sent_et_date),
+        ).fetchone()
+        return int(row[0])
+    finally:
+        conn.close()
+
+
 async def purge_stale_wall_break(
     anchor_retention_days: int = 14, event_retention_days: int = 180
 ) -> int:
@@ -228,6 +340,10 @@ async def purge_stale_wall_break(
                 ),
                 (
                     "DELETE FROM wall_break_events WHERE created_at < datetime('now', ?)",
+                    (f"-{int(event_retention_days)} days",),
+                ),
+                (
+                    "DELETE FROM wall_break_t1_sent WHERE created_at < datetime('now', ?)",
                     (f"-{int(event_retention_days)} days",),
                 ),
             ]
@@ -247,4 +363,8 @@ __all__ = [
     "get_pending_t1_events",
     "save_wall_break_t1",
     "purge_stale_wall_break",
+    "save_wall_break_t1_metrics",
+    "get_t1_confirmed_breakouts",
+    "claim_t1_send",
+    "count_t1_p1_sent",
 ]

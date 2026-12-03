@@ -58,7 +58,7 @@ def test_intraday_breakout() -> None:
     assert "10-29 10:15" in trigger and "2026-10-28" in trigger
     assert "CallWall" in trigger and "$410.00" in trigger
     assert _CANDIDATE in directive
-    assert "$405.90–$407.54" in directive and "CallWall $410.00" in directive
+    assert "5 道風控閘門" in directive and "$405.90" not in directive
     assert (e.footer.text or "").endswith(
         "門檻未校準（PRE_CALIBRATION）｜錨點＝2026-10-28 收盤牆"
     )
@@ -80,7 +80,8 @@ def test_t1_embeds() -> None:
     )
     assert e.title == "🧱 NVDA T+1 定案｜確認突破（CallWall $410.00）"
     assert not e.description
-    assert "$405.90–$407.54" in str(e.fields[2].value)
+    assert "5 道風控閘門" in str(e.fields[2].value)
+    assert "CSP" not in str(e.fields[2].value)
     assert "候選" not in str(e.fields[2].value)
     assert (e.footer.text or "").endswith(
         "門檻未校準（PRE_CALIBRATION）｜事件日 2026-10-29"
@@ -94,12 +95,11 @@ def test_t1_embeds() -> None:
 
 _CANDIDATE = "（候選，待 T+1 確認；次日未收到確認推播即視為未成立）"
 _UOA_NOTE = "※ UOA 方向為日累積推斷（非逐筆成交方向）"
-_OLD_BREAKOUT = (
+_BREAKOUT_TEXT = (
     "嚴禁追高現貨與在突破點賣低履約價 Covered Call。"
-    "等待縮量回踩原 CallWall $410.00 確認支撐後，"
-    "以總資產 1%–2.5% 輕倉配置右側現貨（比照擠壓進場 T1–T3），"
-    "結構停損設於 $405.90–$407.54；"
-    "或於原底牆賣 30–45 DTE、Delta 0.12–0.15 的現金擔保賣 Put（CSP）。"
+    "T+1 定案後依 5 道風控閘門（體制 A、總經與盤中淨空、W/3D 共振、"
+    "新牆空間與 R/R、停損寬度）判定是否准入。"
+    "零股期維持零期權賣方操作。"
 )
 _OLD_BREAKDOWN = (
     "嚴禁左側接刀，嚴禁在負 GEX 助跌區賣任何 CSP。"
@@ -169,7 +169,7 @@ def test_nexus_embed_layout(kind: str, direction: str) -> None:
             assert all(x.endswith("…") and _visual_len(x) <= 70 for x in details)
         else:
             assert all("…" not in x for x in details)
-        old = _OLD_BREAKOUT if direction == "BREAKOUT" else _OLD_BREAKDOWN
+        old = _BREAKOUT_TEXT if direction == "BREAKOUT" else _OLD_BREAKDOWN
         if direction == "BREAKDOWN":
             assert "CallWall $410.00" not in directive
         expect = (_CANDIDATE if kind == "intraday" else "") + old
@@ -217,3 +217,27 @@ def test_gate_detail_ellipsis_truncation() -> None:
         r = detail("長" * n)
         assert r.endswith("…")
         assert _visual_len(r) <= 70
+
+
+def _breakout_directive() -> str:
+    e = _build("intraday", "BREAKOUT")
+    return str(e.fields[2].value)
+
+
+def test_candidate_breakout_embed_has_no_retest_or_csp() -> None:
+    text = _breakout_directive()
+    for banned in ("回踩", "CSP", "Put", "接刀", "1%–2.5%", "DTE"):
+        assert banned not in text
+
+
+def test_candidate_breakout_embed_has_no_light_position_text() -> None:
+    text = _breakout_directive()
+    for banned in ("\u8f15\u5009", "總資產", "結構停損"):
+        assert banned not in text
+
+
+def test_breakdown_text_unchanged() -> None:
+    for kind in ("intraday", "t1"):
+        directive = str(_build(kind, "BREAKDOWN").fields[2].value)
+        prefix = _CANDIDATE if kind == "intraday" else ""
+        assert _squash(directive) == _squash(prefix + _OLD_BREAKDOWN)

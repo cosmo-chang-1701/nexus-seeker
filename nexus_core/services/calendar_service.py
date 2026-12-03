@@ -569,6 +569,22 @@ class CalendarService:
 
         return None
 
+    async def lookup_next_earnings_date_strict(self, symbol: str) -> Optional[date]:
+        """失敗即拋出的下一個財報日查詢；None 代表查詢成功但無財報資料。
+
+        不讀寫 `_earnings_cache` 與 `earnings_calendar_cache`：兩者可能存有
+        抓取失敗被當成「無財報」的結果。
+        """
+        entries = await market_data_service.get_earnings_calendar_strict(symbol.upper())
+        today = datetime.now(ny_tz).date()
+        days: list[date] = []
+        for entry in entries:
+            raw = entry.get("date")
+            if not isinstance(raw, str):
+                raise ValueError("財報日曆條目缺少日期")
+            days.append(date.fromisoformat(raw))  # 無法解析即拋 ValueError
+        return min((day for day in days if day >= today), default=None)
+
     async def get_symbol_earnings_batch(
         self, symbols: List[str]
     ) -> dict[str, Optional[EarningsEvent]]:

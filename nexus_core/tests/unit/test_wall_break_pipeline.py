@@ -6,6 +6,7 @@ FAKE／UNDETERMINED 一律只記錄不推播；開關只關推播、不關資料
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -13,6 +14,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import market_time
+from database.connection import get_read_connection
 from market_analysis.intraday_pipeline import IntradayScanPipeline
 from market_analysis.wall_break import (
     GateResult,
@@ -22,7 +25,17 @@ from market_analysis.wall_break import (
     WallBreakTrigger,
     evaluate_t1,
 )
+from database.connection import execute_write_async
+from database.wall_break import claim_t1_send
+from market_analysis.wall_break import T1StructureMetrics
+from market_analysis.wall_break_entry import (
+    T1_DAILY_P1_CAP,
+    T1EntryDecision,
+    evaluate_t1_entry_gates,
+)
+from services.account_snapshot import AccountSnapshot
 from services.wall_break_service import WallBreakOutcome
+from tests.unit.test_wall_break_entry import inputs
 
 _GATES = (GateResult("body", "K 棒實體", "PASS", "收紅 K"),)
 
@@ -126,30 +139,6 @@ async def test_non_candidate_never_pushed(verdict: str, kind: str) -> None:
     sent.assert_not_called()
 
 
-async def test_t1_confirmed_pushed() -> None:
-    row, ev, res = _t1("CANDIDATE", 500.0, 400.0)
-    assert res.verdict == "CONFIRMED"
-    pipe, _ = _pipe(WallBreakOutcome(t1=[(row, ev, res)]))
-    sent = await _run(pipe)
-    assert sent.await_count == 1
-    kwargs = _last(sent)[1]
-    assert _last(sent)[0][2] == "alpha_wall_break"
-    assert kwargs["dedup_key"] == "wall_break_t1_7_NVDA_BREAKOUT_20261028"
-    rec = kwargs["record"]
-    assert rec.action == "WALL_BREAK_T1_CLOSE_BEYOND"
-    assert rec.scenario == "TRUE_BREAKOUT_T1"
-    assert rec.signal_kind == "INFO"
-    assert rec.price == 101.5
-
-
-async def test_t1_confirmed_even_if_intraday_undetermined() -> None:
-    row, ev, res = _t1("UNDETERMINED", 500.0, 400.0)
-    assert res.verdict == "CONFIRMED"
-    pipe, _ = _pipe(WallBreakOutcome(t1=[(row, ev, res)]))
-    sent = await _run(pipe)
-    assert sent.await_count == 1
-
-
 async def test_t1_fake_and_undetermined_not_pushed() -> None:
     fake = _t1("FAKE", 500.0, 400.0)
     undet = _t1("CANDIDATE", None, None)
@@ -160,7 +149,7 @@ async def test_t1_fake_and_undetermined_not_pushed() -> None:
     sent.assert_not_called()
 
 
-async def test_kill_switch_suppresses_notify_but_collects() -> None:
+async def test_kill_switch_collects_but_no_push() -> None:
     row, ev, res = _t1("CANDIDATE", 500.0, 400.0)
     pipe, process = _pipe(
         WallBreakOutcome(intraday=[_result("CANDIDATE")], t1=[(row, ev, res)])
@@ -196,3 +185,288 @@ async def test_none_evaluation_does_not_raise() -> None:
     with patch("services.notification_dispatcher.notify", new=AsyncMock()):
         await pipe._dispatch_wall_break_alerts(7, "NVDA", None)
     process.assert_awaited_once()
+
+
+# ------------------------------------------------------------------ T+1 實推接線
+
+_ET = market_time.ny_tz
+_METRICS = T1StructureMetrics(1604.0, 1413.0, 106.0, 92.9, 10.0, 9.29, 100.0)
+
+
+@pytest.fixture(autouse=True)
+async def _clean_sent(db_conn: Any) -> Any:
+    await execute_write_async("DELETE FROM wall_break_t1_sent")
+    yield
+    await execute_write_async("DELETE FROM wall_break_t1_sent")
+
+
+def _at(hour: int, minute: int) -> datetime:
+    return datetime(2026, 12, 1, hour, minute, tzinfo=_ET)
+
+
+def _decision(now: datetime, **kw: Any) -> T1EntryDecision:
+    return evaluate_t1_entry_gates(inputs(now=now, **kw))
+
+
+def _row(event_id: int = 1, **over: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "id": event_id,
+        "trade_date": "2026-11-30",
+        "old_wall": 99.0,
+        "t1_metrics_json": _METRICS.to_json(),
+    }
+    row.update(over)
+    return row
+
+
+def _account(**over: Any) -> AccountSnapshot:
+    values: dict[str, Any] = {
+        "nav": 150000.0,
+        "boxx_shares": 1000.0,
+        "boxx_price": 115.0,
+        "held_qty": {"NVDA": 0.0},
+        "red_line": 13000.0,
+        "unknown_reasons": (),
+    }
+    values.update(over)
+    return AccountSnapshot(**values)
+
+
+def _upgrade(now: datetime, event_id: int = 1, **kw: Any) -> WallBreakOutcome:
+    return WallBreakOutcome(
+        t1_upgrades=[_row(event_id)],
+        t1_entry_decisions={event_id: _decision(now, **kw)},
+    )
+
+
+def _settle(now: datetime, direction: str = "BREAKOUT") -> WallBreakOutcome:
+    _, ev, res = _t1("CANDIDATE", 500.0, 400.0)
+    return WallBreakOutcome(
+        t1=[(_row(), ev, res)],
+        t1_metrics={1: _METRICS},
+        t1_entry_decisions={1: _decision(now)},
+    )
+
+
+async def _push(
+    outcome: WallBreakOutcome,
+    now: datetime,
+    account: Optional[AccountSnapshot] = None,
+    sent: Optional[AsyncMock] = None,
+    channel: bool = True,
+) -> tuple[AsyncMock, AsyncMock]:
+    pipe, _ = _pipe(outcome)
+    sent = sent or AsyncMock(return_value=True)
+    load = AsyncMock(return_value=account or _account())
+    with patch("services.notification_dispatcher.notify", new=sent), patch(
+        "services.notification_dispatcher.is_channel_enabled",
+        new=AsyncMock(return_value=channel),
+    ), patch("config.WALL_BREAK_ALERT_ENABLED", True), patch(
+        "market_analysis.intraday_pipeline.pipeline.datetime"
+    ) as clock, patch(
+        "services.wall_break_entry_service.load_account_snapshot", new=load
+    ):
+        clock.now.return_value = now
+        await pipe._dispatch_wall_break_alerts(7, "nvda", _eval())
+    return sent, load
+
+
+def _embed_text(sent: AsyncMock) -> str:
+    embed = _last(sent)[1]["embed"]
+    return "\n".join(
+        [embed.title or "", embed.description or ""]
+        + [f"{f.name}\n{f.value}" for f in embed.fields]
+    )
+
+
+def _sent_rows() -> list[tuple[Any, ...]]:
+    conn = get_read_connection()
+    try:
+        return [
+            tuple(r)
+            for r in conn.execute(
+                "SELECT event_id, tier FROM wall_break_t1_sent ORDER BY event_id, tier"
+            )
+        ]
+    finally:
+        conn.close()
+
+
+async def test_settle_confirmed_breakout_in_gap_pushes_p2_legacy_key() -> None:
+    sent, _ = await _push(_settle(_at(10, 10)), _at(10, 10))
+    assert sent.await_count == 1
+    kwargs = _last(sent)[1]
+    assert kwargs["dedup_key"] == "wall_break_t1_7_NVDA_BREAKOUT_20261130"
+    assert kwargs["record"].action == "WALL_BREAK_T1_P2"
+    assert kwargs["record"].signal_kind == "INFO"
+    text = _embed_text(sent)
+    assert "[P2 結構確認・暫列觀察名單]" in text and "動能斷層期" in text
+    assert "CSP" not in text and "回踩" not in text
+    assert _sent_rows() == [(1, "P2")]
+
+
+async def test_settle_inside_confirmation_window_direct_p1() -> None:
+    sent, _ = await _push(_settle(_at(11, 40)), _at(11, 40))
+    assert sent.await_count == 1
+    kwargs = _last(sent)[1]
+    assert kwargs["dedup_key"] == "wall_break_t1p1_7_NVDA_20261130"
+    rec = kwargs["record"]
+    assert (rec.signal_kind, rec.exposure_ratio, rec.price) == ("ENTRY", 0.3, 100.0)
+    text = _embed_text(sent)
+    assert "CSP" not in text and "回踩" not in text
+
+
+async def test_settle_after_window_never_p1() -> None:
+    sent, load = await _push(_settle(_at(15, 40)), _at(15, 40))
+    assert _last(sent)[1]["record"].action == "WALL_BREAK_T1_P2"
+    load.assert_not_called()
+
+
+async def test_upgrade_in_confirmation_window_pushes_p1_once() -> None:
+    now = _at(12, 10)
+    sent, _ = await _push(_upgrade(now), now)
+    assert sent.await_count == 1
+    assert _last(sent)[1]["dedup_key"] == "wall_break_t1p1_7_NVDA_20261130"
+    again, _ = await _push(_upgrade(_at(12, 40)), _at(12, 40))
+    again.assert_not_called()
+
+
+async def test_upgrade_after_p1_never_sends_observation_card() -> None:
+    now = _at(12, 10)
+    await _push(_upgrade(now), now)
+    held = _account(held_qty={"NVDA": 30.0})
+    sent, load = await _push(_upgrade(_at(12, 40)), _at(12, 40), account=held)
+    sent.assert_not_called()
+    load.assert_not_called()
+    assert _sent_rows() == [(1, "P1")]
+
+
+async def test_upgrade_gates_fail_no_push() -> None:
+    now = _at(12, 10)
+    sent, _ = await _push(_upgrade(now, momentum_w=-1.0), now)
+    sent.assert_not_called()
+    assert _sent_rows() == []
+
+
+async def test_upgrade_spot_back_under_old_wall_no_p1() -> None:
+    now = _at(12, 10)
+    outcome = _upgrade(now, old_wall=101.0)
+    assert outcome.t1_entry_decisions[1].all_passed
+    sent, _ = await _push(outcome, now)
+    sent.assert_not_called()
+    assert _sent_rows() == []
+
+
+async def test_upgrade_funding_fail_pushes_single_fund_p2() -> None:
+    now = _at(12, 10)
+    poor = _account(boxx_shares=1.0)
+    sent, _ = await _push(_upgrade(now), now, account=poor)
+    assert sent.await_count == 1
+    assert _last(sent)[1]["dedup_key"] == "wall_break_t1fund_7_NVDA_20261130"
+    assert _last(sent)[1]["record"].action == "WALL_BREAK_T1_P2"
+    again, _ = await _push(_upgrade(now), now, account=poor)
+    again.assert_not_called()
+
+
+async def test_upgrade_metrics_json_missing_skipped() -> None:
+    now = _at(12, 10)
+    outcome = _upgrade(now)
+    outcome.t1_upgrades = [_row(t1_metrics_json=None)]
+    sent, _ = await _push(outcome, now)
+    sent.assert_not_called()
+    assert _sent_rows() == []
+
+
+async def test_decision_none_skips_breakout_card() -> None:
+    outcome = _settle(_at(11, 40))
+    outcome.t1_entry_decisions = {}
+    sent, _ = await _push(outcome, _at(11, 40))
+    sent.assert_not_called()
+
+
+async def test_account_loaded_only_when_all_passed() -> None:
+    _, load = await _push(_settle(_at(10, 10)), _at(10, 10))
+    load.assert_not_called()
+    _, load = await _push(_upgrade(_at(12, 10), event_id=2), _at(12, 10))
+    load.assert_awaited_once()
+
+
+async def test_breakdown_confirmed_uses_legacy_embed() -> None:
+    _, ev, res = _t1("CANDIDATE", 500.0, 400.0)
+    down = replace(ev, direction="BREAKDOWN")
+    outcome = WallBreakOutcome(t1=[(_row(), down, res)])
+    sent, load = await _push(outcome, _at(12, 10))
+    assert sent.await_count == 1
+    kwargs = _last(sent)[1]
+    assert kwargs["dedup_key"] == "wall_break_t1_7_NVDA_BREAKDOWN_20261130"
+    assert kwargs["record"].action == "WALL_BREAK_T1_CLOSE_BEYOND"
+    assert "確認跌破" in kwargs["embed"].title
+    load.assert_not_called()
+
+
+async def test_p1_claim_error_no_push() -> None:
+    with patch(
+        "database.wall_break.claim_t1_send",
+        new=AsyncMock(side_effect=RuntimeError("db")),
+    ):
+        sent, _ = await _push(_settle(_at(11, 40)), _at(11, 40))
+    sent.assert_not_called()
+
+
+async def test_p1_already_claimed_no_push_even_if_kv_dedup_missing() -> None:
+    assert await claim_t1_send(1, 7, "P1", "2026-12-01", 3) == "CLAIMED"
+    sent, _ = await _push(_settle(_at(11, 40)), _at(11, 40))
+    sent.assert_not_called()
+
+
+async def test_third_p1_same_day_downgraded() -> None:
+    for event_id in range(100, 100 + T1_DAILY_P1_CAP):
+        await claim_t1_send(event_id, 7, "P1", "2026-12-01", T1_DAILY_P1_CAP)
+    now = _at(12, 10)
+    sent, _ = await _push(_upgrade(now), now)
+    assert sent.await_count == 1
+    assert _last(sent)[1]["record"].action == "WALL_BREAK_T1_P2"
+    assert "單日熔斷" in _embed_text(sent)
+    assert (1, "FUND") in _sent_rows() and (1, "P1") not in _sent_rows()
+
+
+async def test_cap_race_rebuilds_as_fund_p2() -> None:
+    for event_id in range(100, 100 + T1_DAILY_P1_CAP):
+        await claim_t1_send(event_id, 7, "P1", "2026-12-01", T1_DAILY_P1_CAP)
+    with patch("database.wall_break.count_t1_p1_sent", return_value=0):
+        sent, _ = await _push(_settle(_at(11, 40)), _at(11, 40))
+    assert _last(sent)[1]["record"].action == "WALL_BREAK_T1_P2"
+    assert (1, "FUND") in _sent_rows()
+
+
+async def test_count_read_failure_never_p1() -> None:
+    with patch("database.wall_break.count_t1_p1_sent", side_effect=RuntimeError("db")):
+        sent, _ = await _push(_settle(_at(11, 40)), _at(11, 40))
+    assert _last(sent)[1]["record"].action == "WALL_BREAK_T1_P2"
+
+
+async def test_channel_disabled_does_not_claim() -> None:
+    sent, load = await _push(_settle(_at(11, 40)), _at(11, 40), channel=False)
+    sent.assert_not_called()
+    load.assert_not_called()
+    assert _sent_rows() == []
+
+
+async def test_multiple_events_use_own_decision_and_limit_price() -> None:
+    now = _at(12, 10)
+    outcome = WallBreakOutcome(
+        t1_upgrades=[_row(1), _row(2, trade_date="2026-11-27")],
+        t1_entry_decisions={
+            1: _decision(now),
+            2: _decision(now, spot=101.0, max_pain=100.0),
+        },
+    )
+    sent, _ = await _push(outcome, now)
+    assert sent.await_count == 2
+    for call, price, ymd in zip(
+        sent.await_args_list, (100.0, 101.0), ("20261130", "20261127")
+    ):
+        assert call.kwargs["dedup_key"].endswith(ymd)
+        assert call.kwargs["record"].price == price
+        body = "\n".join(f.value for f in call.kwargs["embed"].fields)
+        assert f"NVDA @ ${price:,.2f}" in body

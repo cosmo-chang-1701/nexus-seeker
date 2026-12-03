@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -18,14 +19,20 @@ from database.push_engine_state import (
     CHANNEL_STAGE0,
     MODE_DRY_RUN,
     MODE_LIVE,
+    OPEX_REEVAL_STATUSES,
     DryRunLogEntry,
     EnginePosition,
+    add_opex_reeval_item,
+    archive_opex_reeval_week,
+    complete_opex_reeval_item,
+    expire_opex_reeval_items,
     get_actions_for_date,
     get_cc_flags,
     get_cooldown,
     get_daily_state,
     get_dry_run_log,
     get_engine_positions,
+    get_opex_reeval_items,
     increment_active_trades,
     log_dry_run,
     mark_long_stopout,
@@ -55,6 +62,7 @@ _CLEAN_STATEMENTS = (
     "DELETE FROM push_engine_cooldown",
     "DELETE FROM push_engine_scheduled_actions",
     "DELETE FROM push_engine_dry_run_log",
+    "DELETE FROM push_engine_opex_reeval",
 )
 
 
@@ -85,7 +93,7 @@ def test_migration_v100_present_and_contiguous() -> None:
     assert mig_v100.description
     versions = [m["version"] for m in get_migrations() if m["version"] >= 90]
     assert versions == list(range(90, max(versions) + 1))
-    assert max(versions) == 100
+    assert max(versions) == 101
     for table in _TABLES:
         assert f"CREATE TABLE IF NOT EXISTS {table}" in mig_v100.sql
 
@@ -271,3 +279,91 @@ async def test_dry_run_log_chinese_json_roundtrip() -> None:
     assert len(get_dry_run_log("2026-12-01", user_id=7)) == 1
     assert get_dry_run_log("2026-12-02") == []
     assert len(get_dry_run_log("2026-12-01", limit=1)) == 1
+
+
+async def _add_opex(
+    symbol: str = "nvda", week_key: str = "2026-12-18", mode: str = MODE_DRY_RUN
+) -> bool:
+    return await add_opex_reeval_item(
+        mode, symbol, week_key, "2026-12-16", 150.0, 155.0, "2026-12-18"
+    )
+
+
+@pytest.mark.asyncio
+async def test_opex_add_is_idempotent() -> None:
+    assert await _add_opex() is True
+    assert await _add_opex() is False
+    items = get_opex_reeval_items(MODE_DRY_RUN, OPEX_REEVAL_STATUSES)
+    assert len(items) == 1
+    item = items[0]
+    assert (item.symbol, item.status, item.result_json) == ("NVDA", "PENDING", None)
+    assert (item.weekly_call_wall, item.ex_weekly_call_wall) == (150.0, 155.0)
+
+
+@pytest.mark.asyncio
+async def test_opex_invalid_mode_raises() -> None:
+    with pytest.raises(ValueError):
+        await _add_opex(mode="PAPER")
+
+
+@pytest.mark.asyncio
+async def test_opex_nan_wall_stored_null() -> None:
+    await add_opex_reeval_item(
+        MODE_DRY_RUN,
+        "AMD",
+        "2026-12-18",
+        "2026-12-16",
+        float("nan"),
+        float("inf"),
+        None,
+    )
+    item = get_opex_reeval_items(MODE_DRY_RUN, ("PENDING",))[0]
+    assert item.weekly_call_wall is None
+    assert item.ex_weekly_call_wall is None
+
+
+@pytest.mark.asyncio
+async def test_opex_lifecycle() -> None:
+    await _add_opex()
+    args = (MODE_DRY_RUN, "nvda", "2026-12-18", '{"ok": true}')
+    assert await complete_opex_reeval_item(*args) == 0
+    assert get_opex_reeval_items(MODE_DRY_RUN, ("PENDING",))
+    assert await archive_opex_reeval_week(MODE_DRY_RUN, "2026-12-18") == 1
+    assert get_opex_reeval_items(MODE_DRY_RUN, ("ARCHIVED",))
+    assert await complete_opex_reeval_item(*args) == 1
+    done = get_opex_reeval_items(MODE_DRY_RUN, ("DONE",))
+    assert [(i.symbol, i.result_json) for i in done] == [("NVDA", '{"ok": true}')]
+
+
+@pytest.mark.asyncio
+async def test_opex_expire_only_old_weeks() -> None:
+    await _add_opex("AMD", "2026-12-04")
+    await _add_opex("TSM", "2026-12-11")
+    await archive_opex_reeval_week(MODE_DRY_RUN, "2026-12-11")
+    await _add_opex("NVDA", "2026-12-18")
+    assert await expire_opex_reeval_items(MODE_DRY_RUN, "2026-12-18") == 2
+    items = get_opex_reeval_items(MODE_DRY_RUN, OPEX_REEVAL_STATUSES)
+    assert [(i.symbol, i.status) for i in items] == [
+        ("AMD", "EXPIRED"),
+        ("TSM", "EXPIRED"),
+        ("NVDA", "PENDING"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_opex_expire_keeps_done() -> None:
+    await _add_opex("AMD", "2026-12-04")
+    await archive_opex_reeval_week(MODE_DRY_RUN, "2026-12-04")
+    await complete_opex_reeval_item(MODE_DRY_RUN, "AMD", "2026-12-04", "{}")
+    assert await expire_opex_reeval_items(MODE_DRY_RUN, "2026-12-18") == 0
+    items = get_opex_reeval_items(MODE_DRY_RUN, OPEX_REEVAL_STATUSES)
+    assert [(i.symbol, i.status) for i in items] == [("AMD", "DONE")]
+
+
+def test_get_opex_items_read_failure_raises() -> None:
+    with patch(
+        "database.push_engine_state.get_read_connection",
+        side_effect=RuntimeError("boom"),
+    ):
+        with pytest.raises(RuntimeError):
+            get_opex_reeval_items(MODE_DRY_RUN, ("PENDING",))

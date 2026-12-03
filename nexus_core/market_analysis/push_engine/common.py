@@ -15,10 +15,13 @@ from typing import TYPE_CHECKING, Literal, Optional
 from market_analysis.dynamic_rollover.regime_hedge_sizing import EARNINGS_ISOLATION_DAYS
 
 if TYPE_CHECKING:
+    from market_analysis.push_engine.ch1_mechanisms import PinNoiseResult, RetestPlan
     from market_analysis.squeeze_entry.timeframes import TimeframeState
 
 Channel = Literal["CH1", "STAGE0", "RS_LEADER"]
 EntryStatus = Literal["ENTRY", "WATCH", "VETOED", "BLOCKED"]
+EntryKind = Literal["STANDARD", "SLOW_BULL_EXEMPT", "RETEST"]
+WatchKind = Literal["RETEST_AMBUSH", "PIN_NOISE"]
 
 # 財報隔離天數（美東日曆日 0–2 天 ≈ 48 小時），沿用既有常數不重打
 EARNINGS_LOCK_DAYS: int = EARNINGS_ISOLATION_DAYS
@@ -227,6 +230,11 @@ class EntryEvaluation:
     reasons: tuple[str, ...]
     notes: tuple[str, ...] = ()
     risk_basis: Optional[str] = None
+    entry_kind: Optional[EntryKind] = None
+    watch_kind: Optional[WatchKind] = None
+    slow_bull_exempt: bool = False
+    retest: Optional["RetestPlan"] = None
+    pin_noise: Optional["PinNoiseResult"] = None
 
 
 @dataclass(frozen=True)

@@ -11,14 +11,12 @@ import discord
 from cogs.embed_builders._ansi_utils import _visual_len, _visual_truncate
 from cogs.embed_builders._core import NexusEmbed
 from market_analysis.wall_break import (
-    RETEST_STOP_PCT_MAX,
-    RETEST_STOP_PCT_MIN,
     GateResult,
     T1EventInput,
     T1Result,
     WallBreakResult,
 )
-from market_analysis.squeeze_entry.rules import TIER_SIZE_PCT
+from market_analysis.wall_break_entry import T1Card
 
 _ICON = {"PASS": "✅", "FAIL": "❌", "UNKNOWN": "❔"}
 _STATUS_ANSI = {"PASS": "1;32", "FAIL": "1;31", "UNKNOWN": "1;33"}
@@ -26,8 +24,7 @@ _CANDIDATE_PREFIX = "（候選，待 T+1 確認；次日未收到確認推播即
 _UOA_NOTE = "※ UOA 方向為日累積推斷（非逐筆成交方向）"
 _RESET = "\u001b[0m"
 _DETAIL_MAX_VLEN = 70
-# 右側現貨輕倉比例比照擠壓進場 T1–T3（取自 TIER_SIZE_PCT，避免與規格漂移）
-_SIZE_RANGE = f"{min(TIER_SIZE_PCT.values()):g}%–{max(TIER_SIZE_PCT.values()):g}%"
+_FIELD_VALUE_MAX = 1024
 
 
 def _tree(lines: Sequence[str]) -> str:
@@ -63,16 +60,13 @@ def _gate_lines(gates: Sequence[GateResult]) -> list[str]:
     ]
 
 
-def _directive_lines(direction: str, wall: float) -> list[str]:
+def _directive_lines(direction: str) -> list[str]:
     if direction == "BREAKOUT":
-        lo = wall * (1 - RETEST_STOP_PCT_MAX)
-        hi = wall * (1 - RETEST_STOP_PCT_MIN)
         return [
             "嚴禁追高現貨與在突破點賣低履約價 Covered Call。",
-            f"等待縮量回踩原 CallWall ${wall:.2f} 確認支撐後，"
-            f"以總資產 {_SIZE_RANGE} 輕倉配置右側現貨（比照擠壓進場 T1–T3），"
-            f"結構停損設於 ${lo:.2f}–${hi:.2f}；",
-            "或於原底牆賣 30–45 DTE、Delta 0.12–0.15 的現金擔保賣 Put（CSP）。",
+            "T+1 定案後依 5 道風控閘門（體制 A、總經與盤中淨空、W/3D 共振、"
+            "新牆空間與 R/R、停損寬度）判定是否准入。",
+            "零股期維持零期權賣方操作。",
         ]
     return [
         "嚴禁左側接刀，嚴禁在負 GEX 助跌區賣任何 CSP。",
@@ -119,7 +113,7 @@ def create_wall_break_embed(symbol: str, result: WallBreakResult) -> NexusEmbed:
     embed.add_field(
         name="📋 操作指引",
         value=_ansi_block(
-            _directive_lines(t.direction, t.old_wall),
+            _directive_lines(t.direction),
             head=f"\u001b[1;33m{_CANDIDATE_PREFIX}{_RESET}",
         ),
         inline=False,
@@ -162,8 +156,34 @@ def create_wall_break_t1_embed(
     )
     embed.add_field(
         name="📋 操作指引",
-        value=_ansi_block(_directive_lines(event.direction, event.old_wall)),
+        value=_ansi_block(_directive_lines(event.direction)),
         inline=False,
     )
     embed.set_footer(text=f"門檻未校準（PRE_CALIBRATION）｜事件日 {event_trade_date}")
+    return embed
+
+
+def _plain_field(lines: Sequence[str]) -> str:
+    """純文字欄位值；超過 Discord 上限時截斷並補「…」。"""
+    text = "\n".join(lines)
+    if len(text) <= _FIELD_VALUE_MAX:
+        return text
+    return text[: _FIELD_VALUE_MAX - 1] + "…"
+
+
+def create_wall_break_t1_entry_embed(card: T1Card) -> NexusEmbed:
+    embed = NexusEmbed(
+        title=card.title,
+        description="\n".join(card.header_lines),
+        color=discord.Color.green() if card.tier == "P1" else discord.Color.gold(),
+    )
+    sections = [
+        (card.structure_title, card.structure_lines),
+        (card.body_title, card.body_lines),
+    ]
+    if card.unlock_title is not None:
+        sections.append((card.unlock_title, card.unlock_lines))
+    for name, lines in sections:
+        embed.add_field(name=name, value=_plain_field(lines), inline=False)
+    embed.set_footer(text=card.footer)
     return embed

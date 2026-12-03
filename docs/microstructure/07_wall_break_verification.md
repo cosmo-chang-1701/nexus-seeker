@@ -120,13 +120,14 @@ flowchart TD
     Verdict -- FAKE / UNDETERMINED --> Rec2[僅寫入 wall_break_events]
     Rec1 --> Push[推播 alpha_wall_break 突破候選／跌破候選]
     Settle --> Final{T+1 判定}
-    Final -- CONFIRMED --> Push2[推播 確認突破／確認跌破]
+    Final -- CONFIRMED 跌破 --> Push2[推播 確認跌破]
+    Final -- CONFIRMED 突破 --> Card[T+1 進場卡 P1 / P2]
     Final -- FAKE / UNDETERMINED --> Rec3[僅更新事件列]
 ```
 
 ### 3.1 推播政策（使用者決議 2026-10-29）
 
-**只推播真正的突破／跌破**：盤中 CANDIDATE（突破候選／跌破候選），以及 T+1 CONFIRMED（確認突破／確認跌破，含盤中為 UNDETERMINED 者）。FAKE 與 UNDETERMINED 一律只分類與記錄（供日後校準），不推播。盤中候選訊息的「📋 操作指引」首行為「（候選，待 T+1 確認；次日未收到確認推播即視為未成立）」。Embed 依 NexusEmbed 規範分為三個 ansi 樹狀欄位：「🎯 觸發事件」、「🧪 判定關卡」（T+1 為「🧪 T+1 定案檢核」）、「📋 操作指引」；盤中的「※ UOA 方向為日累積推斷（非逐筆成交方向）」揭露緊貼於判定關卡欄位之後，頁尾盤中標示「門檻未校準（PRE_CALIBRATION）｜錨點＝<錨點日> 收盤牆」，T+1 標示「門檻未校準（PRE_CALIBRATION）｜事件日 <日期>」。
+**只推播真正的突破／跌破**：盤中 CANDIDATE（突破候選／跌破候選），以及 T+1 CONFIRMED（確認突破／確認跌破，含盤中為 UNDETERMINED 者）。FAKE 與 UNDETERMINED 一律只分類與記錄（供日後校準），不推播。T+1 CONFIRMED 的突破改以 §3.3 的進場卡呈現。盤中候選訊息的「📋 操作指引」首行為「（候選，待 T+1 確認；次日未收到確認推播即視為未成立）」。盤中候選與 T+1 確認跌破的 Embed 依 NexusEmbed 規範分為三個 ansi 樹狀欄位：「🎯 觸發事件」、「🧪 判定關卡」（T+1 為「🧪 T+1 定案檢核」）、「📋 操作指引」；盤中的「※ UOA 方向為日累積推斷（非逐筆成交方向）」揭露緊貼於判定關卡欄位之後，頁尾盤中標示「門檻未校準（PRE_CALIBRATION）｜錨點＝<錨點日> 收盤牆」，T+1 標示「門檻未校準（PRE_CALIBRATION）｜事件日 <日期>」。
 
 ### 3.2 使用者操作規則（來源框架，非系統驗證）
 
@@ -143,10 +144,91 @@ flowchart TD
 
 劇本指令（§五）中，推播只包含真實案例，兩個方向各自的指令如下：
 
-- **突破**：嚴禁追高現貨與在突破點賣低履約價 Covered Call；等待縮量回踩原 CallWall 確認支撐後，以總資產 1%–2.5% 輕倉配置右側現貨（比照擠壓進場 T1–T3，區間取自 `TIER_SIZE_PCT`，見 strategies/10），結構停損設於 $w \times (1 - 1.0\%)$ 至 $w \times (1 - 0.6\%)$（$w$ 為實際舊牆價位）；或於原底牆賣 30–45 DTE、Delta 0.12–0.15 的現金擔保賣 Put（CSP）。
-- **跌破**：嚴禁左側接刀，嚴禁在負 GEX 助跌區賣任何 CSP；保持 100% 現金／BOXX，待恐慌出清、VIX $\ge 22$ 且下方出現新的正 GEX 承接底牆後才進入評估。此方向沒有停損區間。
+- **突破**：嚴禁追高現貨與在突破點賣低履約價 Covered Call；T+1 定案後依 5 道風控閘門判定是否放行進場（§3.3）；零股期維持零期權賣方操作。
+- **跌破**：嚴禁左側接刀，嚴禁在負 GEX 助跌區賣任何 CSP；保持 100% 現金／BOXX，待恐慌出清、VIX $\ge 22$ 且下方出現新的正 GEX 承接底牆後才進入評估。此方向不發買進指令。
 
 框架對假突破／假跌破的處置指令（例如反向操作）列於此處僅供使用者參考，系統不推播。
+
+### 3.3 T+1 進場卡（僅 BREAKOUT 的 CONFIRMED 事件）
+
+T+1 定案為 CONFIRMED 的突破事件不再使用 §3.1 的 T+1 定案 Embed，改發「進場卡」：以 5 道風控閘門、T+1 結構再核對與資金試算決定 P1（進場買點）或 P2（觀察名單）。跌破方向的 T+1 確認推播維持原樣。系統不代為下單；所有門檻未經校準。
+
+#### 3.3.1 五道閘門（缺值與非有限值一律 fail-closed）
+
+$S$ 為評估快照現價，$W$ 為即時 CallWall，$A$ 為 $\text{ATR}_{15m}$。每股風險與停損：
+$$
+R = \max(2.5\,A,\ 2.0\% \times S),\qquad \text{Stop} = S - R,\qquad s = R/S
+$$
+$$
+\text{headroom} = \frac{W - S}{S} \ge 1.5\%,\qquad \text{RR} = \frac{W - S}{R} \ge 1.50,\qquad 2.0\% \le s \le 8.0\%
+$$
+
+| # | 閘門 | 通過條件 |
+|:---|:---|:---|
+| ① | 宏觀體制 | 體制 A（`route_regime`，以 SPY 代理相對 Gamma Flip 的緩衝 $\ge 0\%$）；體制未知即不通過 |
+| ② | 靜默防火牆 | 交易日、非半日市、正規時段內；不在 09:30–10:00 ET 開盤點差期與 10:00–11:30 ET 動能斷層期；不在總經黑窗（美國 Tier-1 事件前 8 小時／Tier-2 事件前 4 小時起，至事件後 30 分鐘；日曆未知即不通過）；且通過公共否決鎖（`evaluate_common_vetoes`，通道 CH1） |
+| ③ | 大週期動能 | 擠壓矩陣 $W > 0$ 且 $3D > 0$ |
+| ④ | 新牆空間與 R/R | $W > S$、$A$ 可用、headroom $\ge 1.5\%$ 且 RR $\ge 1.50$ |
+| ⑤ | 停損寬度 | $s$ 可計算且落在 2.0%–8.0% |
+
+併入閘門②的公共否決鎖：距財報 0–2 個美東日曆日；GEX 使用快取、年齡未知或超過 30 分鐘；$A$ 不可用；Max Pain 降級或缺失；現價相對 Max Pain 正乖離超過 15%；現價無效。
+
+數學註記：因 $R \ge 2.0\% \times S$ 恆成立，$s$ 的 2.0% 下限不可能被觸發，閘門⑤只有 8.0% 上限有實際作用。同理，RR $\ge 1.50$ 隱含 headroom $\ge 3.0\%$，閘門④的 1.5% 空間下限實際上不會單獨擋下任何案例。
+
+**財報日查詢**：T+1 評估另以失敗即拋出的查詢向資料源確認下一個財報日（不讀寫日曆服務的快取），並與評估快照帶入的財報日比較，取美東今日（含）起最近者做財報隔離；已過去的日期忽略。
+
+- 查詢失敗（含 429、逾時、斷線；回應格式不符，即非物件、缺 `earningsCalendar` 鍵，或該值不是清單也不是空值；任一回傳條目的日期缺漏或無法解析）：閘門②不通過，只發 P2，阻擋行為「財報日查詢失敗，無法確認財報隔離（fail-closed）」。快照帶入的財報日若落在隔離期，財報隔離原因並列顯示。
+- 查詢成功但沒有財報日（例如 ETF），且快照也沒有：閘門②仍放行，只在 P1 卡第 5 項標示「財報日未知（請自行確認）」。
+
+#### 3.3.2 結構再核對
+
+閘門之外另行核對（不計入 5 道閘門，但未通過即不得發 P1）：現價 $\ge$ 舊牆，且即時 CallWall $>$ 舊牆；任一數值缺失視為無法核對。結算時的結構數值快照整體缺失（結算時計算失敗，或升級時 `t1_metrics_json` 缺漏、無法解析、schema 不符）時不發 P1；快照內個別欄位（舊牆 OI、GEX 比等）缺值不擋 P1，卡上顯示「缺值」。
+
+#### 3.3.3 資金試算與紅線
+
+僅在閘門全過且位於 T+1 當日確認期 11:30–15:20 ET 內試算。第一段為百股目標的 30%（30 股）：
+$$
+\text{Limit} = \text{round}(S, 2),\quad \text{Buy} = 30 \times \text{Limit},\quad n_{\text{BOXX}} = \lceil \text{Buy} / P_{\text{BOXX}} \rceil
+$$
+$$
+\text{Remain} = (N_{\text{BOXX}} - n_{\text{BOXX}}) \times P_{\text{BOXX}} \ge \text{紅線},\quad \text{MaxLoss} = 30 \times (\text{Limit} - \text{Stop})
+$$
+
+下列任一情況不給資金指令（P2）：帳戶快照有任何未知原因（持倉讀取失敗、BOXX 報價缺失、現金儲備未設定或讀取失敗、NAV 不完整或計算失敗等）；NAV 不可得；已持有該標的（持股不為 0）；BOXX 持股未知或不足；賣出後剩餘 BOXX 市值低於紅線（剩餘值只計 BOXX，不含現金）。
+
+紅線（`services/account_snapshot.py`）：取 `get_safety_payout_threshold()` 與常態值 \$13,000 的較大者（常態 \$13,000、4 天內有 FOMC／CPI／PCE 為 \$16,500、RRP 流動性壓力 \$18,000）；RRP 30 日變動率快取缺值或紅線函式拋出例外時採保守上限 \$18,000。紅線函式內部的總經事件查詢失敗時仍回常態值。
+
+#### 3.3.4 版面
+
+兩種卡的頁尾皆為「門檻未校準（PRE_CALIBRATION）｜事件日 <日期>」；標題下方為推播時間（UTC+8，附美股夏／冬令與盤前／盤中／盤後）與判定行。欄位值超過 Discord 上限時截斷並補「…」。
+
+- **P1（綠色）**：標題以「🟢 [P1」開頭，標示進場買點、「T+1 確認突破・右側第一段 30%」與代號（確切字串以 `wall_break_entry.py` 為準）。欄位為「🧪 T+1 結構定案」與「📋 右側第一段建倉指令（固定 6 項執行參數）」：
+  1. 標的與階段（30 股）。
+  2. 資金調度指令：賣出 BOXX 股數 → 限價買入 30 股（佔總資金比例、剩餘 BOXX 覆蓋紅線）。
+  3. 硬停損單規格：成交後 30 秒內掛 STOP MARKET @ Stop。
+  4. 實算 R/R、目標頂牆、單筆最大止損與佔總資金比例。
+  5. 合規確認標籤：零股禁開 CC 與 -3x 對沖；當日 P1 推送計數（實際成交筆數請自行確認）；「同日停損鎖 未接線（請自行確認）」；非總經淨空窗。
+  6. 微觀結構與委託單：現價、Gamma Flip 與緩衝、Pin Magnet、新頂牆。
+- **P2（金色）**：標題「🟡 [P2 結構確認・暫列觀察名單] SYM（T+1 確認突破・不追價）」。判定為維持 100% BOXX、今日零下單。欄位為「🧪 T+1 結構定案（事實確認）」、「⛔ 阻擋進場硬鎖（命中 N 項否決條件）」與「📌 後續追蹤解鎖條件」。
+
+**未接線欄位**：同日停損鎖與實際成交筆數系統不追蹤，卡片請使用者自行確認。熔斷只依系統已認領的 P1 張數計算。edge 尚未提供分到期資料時，週四／週五標註為即期釘住資料未知（「即期釘住資料未知」僅出現在 P1 第 6 項，不影響閘門）。
+
+#### 3.3.5 推送時點
+
+只由 :10/:40 深度心跳處理；快速偵測路徑（`detect_only`）不結算也不升級。結算與進場評估都需要非過期的 GEX。
+
+- **結算推送**：T+1 結算出 CONFIRMED 的當輪即評估並推卡（最早 10:00 ET）。10:00–11:30 ET 內閘門②必不通過，故為 P2。若結算晚於 15:20 ET 且閘門全過，仍推 P2，卡上原因目前以「資金閘門：非 T+1 當日確認期 …」開頭，該句後段表示不發買進指令（已知用詞限制）。
+- **確認期升級**：11:30–15:20 ET 的後續各輪重估當日已定案的 CONFIRMED 突破事件。僅在結構再核對通過、閘門全過且結構數值可讀回時推送：資金條件滿足為 P1，否則（資金不足、當日上限等）為 P2。閘門或結構未過則不推。
+
+#### 3.3.6 去重與每日上限
+
+- 持久去重表 `wall_break_t1_sent`（主鍵 `event_id, user_id, tier`；`tier` 為 `P1`／`P2`／`FUND`）。`P2` 為結算時的觀察卡，`FUND` 為升級時（或認領 P1 撞上限時）的觀察卡，各最多一次。
+- **先認領、後推送**（claim-before-send）：認領後推送失敗不重送（寧可漏推，不重複下單指令）。認領（含 P1 上限的單一 SQL）或已發查詢失敗時不推送；僅卡片組裝時讀取當日計數失敗會 fail-closed 降為 P2。
+- 每位使用者每個 ET 日最多 `T1_DAILY_P1_CAP` = 2 張 P1，上限判斷與寫入為同一條 SQL。
+- P1 已發過的事件不再補發觀察卡。
+- 每日去重鍵：P1 為 `wall_break_t1p1_{uid}_{SYM}_{YYYYMMDD}`；升級 P2 為 `wall_break_t1fund_{uid}_{SYM}_{YYYYMMDD}`；結算 P2 沿用 `wall_break_t1_{uid}_{SYM}_BREAKOUT_{YYYYMMDD}`（日期皆為事件日）。
+- `DispatchRecord`：P1 為 `ENTRY`／`TRUE_BREAKOUT_T1_P1`／`WALL_BREAK_T1_P1`（`exposure_ratio` 0.3）；P2 為 `INFO`／`TRUE_BREAKOUT_T1_P2`／`WALL_BREAK_T1_P2`。
+- `WALL_BREAK_ALERT_ENABLED` 關閉時只蒐集資料，不認領、不推播；使用者關閉 `alpha_wall_break` 時同樣不認領。
 
 ---
 
@@ -163,12 +245,15 @@ flowchart TD
 | `SKEW_BULLISH_MAX_PCT` | `50.0` | 突破方向 Skew 百分位上限 | `nexus_core/market_analysis/wall_break.py` |
 | `SKEW_BEARISH_MIN_PCT` | `80.0` | 跌破方向 Skew 百分位下限，亦為突破方向 `skew` FAIL 門檻（$p > 80$；惟同時滿足 `LONG_GAMMA`＋日線 `SQZ` 擴張＋動態 `CallWall` 向上重錨定時豁免改判為 `UNKNOWN`（中性）） | `nexus_core/market_analysis/wall_break.py` |
 | `GEX_HYSTERESIS_RATIO` | `1.10` | T+1 新牆 GEX 對舊牆 GEX 的遲滯倍數 | `nexus_core/market_analysis/wall_break.py` |
-| `RETEST_STOP_PCT_MIN` | `0.006` ($0.6\%$) | 劇本回測停損區間下緣 | `nexus_core/market_analysis/wall_break.py` |
-| `RETEST_STOP_PCT_MAX` | `0.010` ($1.0\%$) | 劇本回測停損區間上緣 | `nexus_core/market_analysis/wall_break.py` |
+| `T1_STAGE1_SHARES`／`T1_FULL_SHARES` | `30`／`100` | 進場卡第一段股數與百股目標 | `nexus_core/market_analysis/wall_break_entry.py` |
+| `T1_DAILY_P1_CAP` | `2` | 每位使用者每 ET 日 P1 上限（沿用 `DAILY_CIRCUIT_BREAKER_MAX_TRADES`） | `nexus_core/market_analysis/wall_break_entry.py` |
+| `CH1_MIN_RR`／`CH1_WALL_MIN_ROOM_PCT` | `1.50`／`1.5%` | 閘門④門檻 | `nexus_core/market_analysis/push_engine/channel1_right_side.py` |
+| `CH1_RISK_ATR15_MULT`／`CH1_RISK_MIN_PCT`／`CH1_RISK_MAX_PCT` | `2.5`／`2.0%`／`8.0%` | 每股風險與停損寬度 | `nexus_core/market_analysis/push_engine/channel1_right_side.py` |
+| `CONFIRMATION_WINDOW_ET` | `11:30–15:20 ET` | 資金試算與升級的確認期 | `nexus_core/market_analysis/push_engine/clock.py` |
 | T+1 最早時間 | `10:00 ET` | 當日第一個不早於 10:00 且 GEX 非過期的 30 分鐘掃描 | `nexus_core/services/wall_break_service.py` |
 | `T1_MAX_SESSION_GAP` | `1` | 事件日後最多 1 個 NYSE 交易日內結算，逾期標 `EXPIRED`（`T1_EXPIRED_VERDICT`） | `nexus_core/services/wall_break_service.py` |
 | `wall_anchor` 保留期 | 14 日 | 03:00 ET 維護 `purge_stale_wall_break()` | `nexus_core/database/wall_break.py` |
-| `wall_break_events` 保留期 | 180 日 | 同上 | `nexus_core/database/wall_break.py` |
+| `wall_break_events`／`wall_break_t1_sent` 保留期 | 180 日 | 同上 | `nexus_core/database/wall_break.py` |
 | `WALL_BREAK_ALERT_ENABLED` | 預設 `true` | 環境變數；僅抑制推播 | `nexus_core/config.py` |
 | `WALL_BREAK_FAST_PASS_ENABLED` | 預設 `true` | 環境變數；僅關閉 :03/:18/:33/:48 快速偵測，深度心跳偵測不受影響 | `nexus_core/config.py` |
 | `_WALL_BREAK_FAST_SLOT_MINUTES` | `(3, 18, 33, 48)` | 快速偵測時槽（15m K 收盤後約 3 分鐘；偵測延遲由 10–25 分鐘降至約 3 分鐘；收盤後 16:03／半日市 13:03 另補跑一輪以涵蓋收盤棒） | `nexus_core/market_analysis/intraday_pipeline/pipeline.py` |
@@ -198,8 +283,8 @@ flowchart TD
 - 只有 CLOSE_BEYOND 事件在 T+1 結算；WICK_REJECT 事件直接終局為 FAKE，沒有 T+1 列。盤中為 FAKE 的 CLOSE_BEYOND 事件仍會結算並記錄。
 - 只推播盤中 CANDIDATE 與 T+1 CONFIRMED；FAKE／UNDETERMINED 只記錄。
 - 逾期未結算（事件日後第一個 NYSE 交易日之外才輪到結算）的 CLOSE_BEYOND 事件寫入 `t1_verdict = 'EXPIRED'`，只紀錄、不推播。日後任何校準必須排除 EXPIRED 列（目前尚無校準報表讀取 `t1_verdict`）。
-- 去重鍵：`wall_break_{uid}_{SYM}_{direction}_{trigger}_{YYYYMMDD}` 與 `wall_break_t1_{uid}_{SYM}_{direction}_{YYYYMMDD}`。
-- `DispatchRecord` 的 signal_kind 為 `INFO`、scenario 為標籤（只有被推播的案例會進 `notify`，故為 `TRUE_BREAKOUT`／`TRUE_BREAKDOWN`，T+1 加後綴 `_T1`）、action 為 `WALL_BREAK_CLOSE_BEYOND`（盤中候選）或 `WALL_BREAK_T1_CLOSE_BEYOND`（T+1 確認）。WICK_REJECT、FAKE、UNDETERMINED 不會派發，因此沒有派發紀錄。
+- 去重鍵：`wall_break_{uid}_{SYM}_{direction}_{trigger}_{YYYYMMDD}` 與 `wall_break_t1_{uid}_{SYM}_{direction}_{YYYYMMDD}`；突破方向進場卡的鍵與持久去重見 §3.3.6。
+- 盤中候選與跌破 T+1 的 `DispatchRecord`，signal_kind 為 `INFO`、scenario 為標籤（進場卡的紀錄見 §3.3.6；只有被推播的案例會進 `notify`，故為 `TRUE_BREAKOUT`／`TRUE_BREAKDOWN`，T+1 加後綴 `_T1`）、action 為 `WALL_BREAK_CLOSE_BEYOND`（盤中候選）或 `WALL_BREAK_T1_CLOSE_BEYOND`（T+1 確認）。WICK_REJECT、FAKE、UNDETERMINED 不會派發，因此沒有派發紀錄。
 - 通知頻道 `alpha_wall_break`（📡 盤中情報、`INTEL`、`INTRADAY`、雜訊、預設開啟），標籤「🧱 GEX 牆突破／跌破確認推播 (自選標的，未校準)」，可於 `/notif_settings` 開關。遷移 `v097` 依使用者明確的 `alpha_price_volume_watch` 設定回填，已靜音盤中雜訊者不會被悄悄重新訂閱。
 - 熔斷開關 `WALL_BREAK_ALERT_ENABLED`（預設 true）只抑制推播，錨點、事件與 T+1 仍照常記錄。
 
@@ -213,7 +298,7 @@ flowchart TD
 
 ### 5.5 校準狀態
 
-所有門檻皆為 `PRE_CALIBRATION`。`wall_break_events` 是供日後校準的前向蒐集紀錄；在完成校準前，判讀結果不得作為已驗證的訊號，本文件亦不宣稱任何命中率。
+所有門檻皆為 `PRE_CALIBRATION`。`wall_break_events` 是供日後校準的前向蒐集紀錄（T+1 結構數值另存 `t1_metrics_json`）；在完成校準前，判讀結果不得作為已驗證的訊號，本文件亦不宣稱任何命中率。
 
 ---
 
@@ -221,16 +306,24 @@ flowchart TD
 
 - `nexus_core/market_analysis/wall_break.py`
   - 純函式：觸發偵測 `detect_wall_break_triggers`、關卡評估、Kleene 判定、T+1 結算與全部 `PRE_CALIBRATION` 常數
+- `nexus_core/market_analysis/wall_break_entry.py`
+  - T+1 進場卡純函式：5 道閘門、結構再核對、資金試算、P1/P2 卡片資料
+- `nexus_core/services/wall_break_entry_service.py`
+  - 進場卡資料接線（體制、動能、時段、總經、微觀結構、帳戶快照）
+- `nexus_core/services/account_snapshot.py`
+  - NAV、BOXX 持股與報價、標的持股、安全提領紅線（缺值嚴格區分）
 - `nexus_core/services/wall_break_service.py`
   - `WallBreakMonitor`: 錨點 upsert、precheck、UOA 抓取、事件落庫、T+1 結算與推播編排（每個標的每輪只評估一次，結果送給所有追蹤者）
 - `nexus_core/market_analysis/intraday_pipeline/pipeline.py`
   - `IntradayScanPipeline`: 對每個自選標的呼叫 `WallBreakMonitor`，獨立於心跳警報等級與進場顧問
 - `nexus_core/database/wall_break.py`
   - `wall_anchor`／`wall_break_events` 存取層與 `purge_stale_wall_break()`
+- `nexus_core/database/migrations/v101_add_t1_metrics_and_opex_reeval.py`
+  - `wall_break_events.t1_metrics_json` 欄位與 `wall_break_t1_sent` 表
 - `nexus_core/database/migrations/v097_add_wall_break_tables.py`
   - 建立 `wall_anchor`（PK symbol + trade_date）與 `wall_break_events`（UNIQUE symbol + trade_date + direction + trigger_kind，含 T+1 欄位），並回填 `alpha_wall_break`
 - `nexus_core/cogs/embed_builders/wall_break_embeds.py`
-  - 兩種被推播案例的 Embed（欄位：觸發事件／判定關卡／操作指引；※ UOA 揭露置於判定關卡欄）
+  - 盤中候選與 T+1 定案 Embed（欄位：觸發事件／判定關卡／操作指引；※ UOA 揭露置於判定關卡欄），以及 T+1 進場卡 Embed
 - `nexus_edge_scraper/gex_scraper.py`
   - 約每 30 分鐘重算 CallWall／PutWall 的來源
 - `nexus_core/market_analysis/volume_profile.py`
