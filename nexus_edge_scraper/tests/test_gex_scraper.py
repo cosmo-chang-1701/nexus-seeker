@@ -447,3 +447,32 @@ async def test_info_dividend_auto_resolved_matches_explicit_decimal(
     )
     assert auto["gex_profile"]
     assert auto["gex_profile"] == pytest.approx(explicit["gex_profile"])
+
+
+async def test_gex_scraper_today_et(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DTE 以美東日期計算：抓取流程使用 today_et()，其值取自 America/New_York。"""
+    from datetime import date, datetime, timezone, tzinfo
+
+    class _Frozen(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> "_Frozen":
+            utc = cls(2026, 12, 5, 3, 0, tzinfo=timezone.utc)
+            return utc.astimezone(tz)
+
+    monkeypatch.setattr(gex_scraper, "datetime", _Frozen)
+    assert gex_scraper.today_et() == date(2026, 12, 4)
+
+    calls: list[bool] = []
+
+    def _spy() -> date:
+        calls.append(True)
+        return date(2026, 12, 4)
+
+    monkeypatch.setattr(gex_scraper, "today_et", _spy)
+    html = _make_html(
+        spot=100.0,
+        call_rows=[_row("TEST261211C00101000", 101.0, 500, 20)],
+        put_rows=[_row("TEST261211P00099000", 99.0, 500, 20)],
+    )
+    await gex_scraper.scrape_symbol_gex_core("TEST", _make_browser(html))
+    assert calls

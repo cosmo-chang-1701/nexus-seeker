@@ -360,3 +360,36 @@ async def test_fixed_rate_sleep_floor_when_round_overruns(
 ) -> None:
     sleeps = await _run_one_loop_iteration(monkeypatch, 400.0)
     assert sleeps == [scheduler.POLL_MIN_SLEEP_SECONDS + 3.0]
+
+
+@pytest.mark.asyncio
+async def test_poll_symbol_calls_pin_noise_and_survives_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, float, float]] = []
+
+    async def _fake_gex_core(symbol: str, browser: object) -> dict[str, Any]:
+        return {
+            "spot": 100.0,
+            "net_gex": 1.0,
+            "call_wall": 110.0,
+            "put_wall": 90.0,
+            "gex_profile": {"98.0": 1.0, "100.0": 1.0, "102.0": 1.0},
+        }
+
+    async def _fake_nearest_chain(symbol: str) -> dict[str, Any]:
+        return {"expiry": "2026-09-18", "calls": [], "puts": []}
+
+    async def _failing_pin(symbol: str, spot: float, call_wall: float) -> None:
+        calls.append((symbol, spot, call_wall))
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(scheduler, "scrape_symbol_gex_core", _fake_gex_core)
+    monkeypatch.setattr(scheduler, "fetch_nearest_option_chain", _fake_nearest_chain)
+    monkeypatch.setattr(scheduler, "maybe_refresh_pin_noise", _failing_pin)
+
+    browser = cast(Any, _FakeBrowser())
+    await scheduler._poll_symbol("AAPL", browser, asyncio.Semaphore(1))
+
+    assert calls == [("AAPL", 100.0, 110.0)]
+    assert database.get_option_chain_snapshot("AAPL") is not None

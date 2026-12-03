@@ -286,3 +286,27 @@ def test_gex_history_disabled_writes_nothing(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(database, "GEX_HISTORY_ENABLED", False)
     database.save_gex_snapshot("AAPL", 100.0, -1.0, 110.0, 95.0, {"100": 1.0})
     assert database.get_gex_history("AAPL") == []
+
+
+def test_save_pin_noise_not_overwritten_by_gex_upsert() -> None:
+    database.save_gex_snapshot("AAPL", 100.0, 1.0, 110.0, 90.0, {})
+    assert database.save_pin_noise("aapl", {"schema": 1}) == 1
+    database.save_gex_snapshot("AAPL", 101.0, 2.0, 111.0, 91.0, {})
+    row = database.get_gex_snapshot("AAPL")
+    assert row is not None
+    assert row["spot"] == 101.0
+    assert row["pin_noise"] == {"schema": 1}
+
+
+@pytest.mark.parametrize("raw", ["{bad", '{"spot": NaN}', "[1]", None])
+def test_get_gex_snapshot_bad_pin_json_none(raw: str | None) -> None:
+    database.save_gex_snapshot("AAPL", 100.0, 1.0, 110.0, 90.0, {})
+    conn = database._get_connection()
+    try:
+        conn.execute("UPDATE gex_snapshot SET pin_noise_json = ?", (raw,))
+        conn.commit()
+    finally:
+        conn.close()
+    row = database.get_gex_snapshot("AAPL")
+    assert row is not None
+    assert row["pin_noise"] is None

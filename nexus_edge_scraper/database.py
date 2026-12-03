@@ -189,6 +189,10 @@ def init_db() -> None:
         }
         if "expiry" not in gex_cols:
             conn.execute("ALTER TABLE gex_snapshot ADD COLUMN expiry TEXT")
+        # 週選釘住雜訊 (pin_noise.py)：由獨立 UPDATE 寫入，save_gex_snapshot 的
+        # upsert 不覆寫本欄。
+        if "pin_noise_json" not in gex_cols:
+            conn.execute("ALTER TABLE gex_snapshot ADD COLUMN pin_noise_json TEXT")
         conn.commit()
     finally:
         conn.close()
@@ -327,6 +331,35 @@ def save_gex_snapshot(
         conn.commit()
     finally:
         conn.close()
+
+
+def save_pin_noise(symbol: str, payload: Optional[dict[str, Any]]) -> int:
+    """更新既有 GEX 快照列的 pin_noise；回傳更新列數（無快照列時為 0）。"""
+    encoded = None if payload is None else json.dumps(payload, allow_nan=False)
+    conn = _get_connection()
+    try:
+        cursor = conn.execute(
+            "UPDATE gex_snapshot SET pin_noise_json = ? WHERE symbol = ?",
+            (encoded, symbol.upper()),
+        )
+        conn.commit()
+        return cursor.rowcount
+    finally:
+        conn.close()
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"非有限值: {value}")
+
+
+def _parse_pin_noise(raw: Optional[str]) -> Optional[dict[str, Any]]:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw, parse_constant=_reject_json_constant)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def get_gex_history(
@@ -560,6 +593,7 @@ def get_gex_snapshot(symbol: str) -> Optional[dict[str, Any]]:
             return None
         data = dict(row)
         data["gex_profile"] = json.loads(data.pop("gex_profile_json") or "{}")
+        data["pin_noise"] = _parse_pin_noise(data.pop("pin_noise_json", None))
         return data
     finally:
         conn.close()

@@ -20,7 +20,7 @@ RUN mkdir -p /ms-playwright && \
     playwright install-deps chromium
 
 COPY local_api ./local_api
-COPY section_extractor.py yf_api.py database.py gex_scraper.py scheduler.py ./
+COPY section_extractor.py yf_api.py database.py gex_scraper.py scheduler.py pin_noise.py ./
 COPY tests ./tests
 
 RUN groupadd -g 1001 appuser && \
