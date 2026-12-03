@@ -8,12 +8,14 @@ from market_analysis.wall_break import (
     OptionsSnapshot,
     T1EventInput,
     T1Snapshot,
+    T1StructureMetrics,
     WallAnchor,
     classify_wall_break,
     detect_wall_break_triggers,
     evaluate_t1,
     gates_to_json,
     penetration_buffer,
+    t1_structure_metrics,
 )
 
 T = datetime(2026, 10, 29, 10, 0)
@@ -491,3 +493,26 @@ def test_gates_json_roundtrip() -> None:
         {"key": "body", "label": "K 棒實體", "status": "PASS", "detail": "收紅"},
         {"key": "x", "label": "測", "status": "UNKNOWN", "detail": "資料不足"},
     ]
+
+
+def test_structure_metrics_json_roundtrip_and_bad_json_none() -> None:
+    event = T1EventInput("BREAKOUT", 180.0, "CANDIDATE", 1604.0, "2026-12-18")
+    snap = T1Snapshot(
+        "2026-12-02",
+        220.0,
+        230.0,
+        None,
+        "2026-12-18",
+        {180.0: 10.0, 230.0: 92.9},
+        1413.0,
+    )
+    m = t1_structure_metrics(event, snap)
+    assert m.new_wall_gex == 92.9 and m.old_wall_gex == 10.0
+    assert m.gex_ratio is not None and abs(m.gex_ratio - 9.29) < 1e-9
+    assert T1StructureMetrics.from_json(m.to_json()) == m
+    nan = T1StructureMetrics(float("nan"), float("inf"), 1.0, None, None, None, 2.0)
+    payload = json.loads(nan.to_json())
+    assert payload["schema"] == 1
+    assert payload["old_wall_oi_prev"] is None and payload["old_wall_oi_now"] is None
+    for bad in (None, "", "{", "[]", "1", '{"schema": 2}', 5):
+        assert T1StructureMetrics.from_json(bad) is None

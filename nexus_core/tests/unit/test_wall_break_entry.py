@@ -1,0 +1,376 @@
+from dataclasses import replace
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Any, Optional
+
+from cogs.embed_builders.wall_break_embeds import create_wall_break_t1_entry_embed
+from market_analysis.push_engine.clock import ET_TZ
+from market_analysis.push_engine.router import Regime, RegimeDecision
+from market_analysis.push_engine.silence_gate import MacroEvent, SessionContext
+from market_analysis.wall_break import (
+    T1EventInput,
+    T1Snapshot,
+    T1StructureMetrics,
+    t1_structure_metrics,
+)
+from market_analysis.wall_break_entry import (
+    T1AccountInputs,
+    T1Card,
+    T1EntryDecision,
+    T1MarketInputs,
+    T1Structure,
+    build_t1_card,
+    evaluate_t1_entry_gates,
+    plan_t1_funding,
+)
+
+NOW = datetime(2026, 12, 1, 12, 0, tzinfo=ET_TZ)
+SESSION = SessionContext(True, time(9, 30), time(16, 0))
+
+
+def regime(name: Regime = "A", buffer: Optional[float] = 0.5) -> RegimeDecision:
+    return RegimeDecision(
+        name, buffer, False, name == "A", False, False, False, False, None, ()
+    )
+
+
+def inputs(**kw: Any) -> T1MarketInputs:
+    base = T1MarketInputs(
+        symbol="ABC",
+        now=NOW,
+        spot=100.0,
+        new_call_wall=106.0,
+        atr_15m=0.8,
+        regime=regime(),
+        momentum_w=1.0,
+        momentum_3d=1.0,
+        session=SESSION,
+        macro_events=(),
+        calendar_known=True,
+        earnings_date=date(2027, 2, 1),
+        gamma_flip=95.0,
+        pin_magnet=101.0,
+        old_wall=99.0,
+        max_pain=98.0,
+        max_pain_degraded=False,
+        gex_age_minutes=5.0,
+        gex_is_stale=False,
+        pin_status="NOT_APPLICABLE",
+        ex_weekly_call_wall=None,
+        monthly_expiry=None,
+    )
+    return replace(base, **kw)
+
+
+METRICS = T1StructureMetrics(1604.0, 1413.0, 106.0, 92.9, 10.0, 9.29, 100.0)
+STRUCTURE = T1Structure("ABC", "2026-11-30", 99.0, METRICS)
+
+
+def account(**kw: Any) -> T1AccountInputs:
+    base = T1AccountInputs(150000.0, 1000.0, 115.0, 0.0, 13000.0, ())
+    return replace(base, **kw)
+
+
+def card_for(
+    inp: Optional[T1MarketInputs] = None,
+    acc: Optional[T1AccountInputs] = None,
+    structure: T1Structure = STRUCTURE,
+    sent: Optional[int] = 0,
+) -> T1Card:
+    inp = inp or inputs()
+    decision = evaluate_t1_entry_gates(inp)
+    funding, reasons = plan_t1_funding(decision, acc or account())
+    return build_t1_card(structure, decision, funding, reasons, inp.now, sent)
+
+
+def card_text(card: T1Card) -> str:
+    return "\n".join(
+        (card.title, *card.header_lines, card.structure_title, *card.structure_lines)
+        + (card.body_title, *card.body_lines, card.unlock_title or "")
+        + (*card.unlock_lines, card.footer)
+    )
+
+
+def gate(decision: T1EntryDecision, key: str) -> Any:
+    return next(g for g in decision.gates if g.key == key)
+
+
+def firewall(**kw: Any) -> str:
+    g = gate(evaluate_t1_entry_gates(inputs(**kw)), "firewall")
+    assert not g.passed
+    return "\n".join(g.lines)
+
+
+def at(hour: int, minute: int) -> datetime:
+    return datetime(2026, 12, 1, hour, minute, tzinfo=ET_TZ)
+
+
+def assert_funding_p2(acc: T1AccountInputs, expected: str) -> None:
+    card = card_for(acc=acc)
+    assert card.tier == "P2"
+    assert any("資金閘門：" in x and expected in x for x in card.body_lines)
+    assert "資金條件滿足" in card.unlock_lines[0]
+
+
+def test_be_example_p2_three_locks() -> None:
+    inp = inputs(
+        symbol="BE",
+        now=datetime(2026, 12, 2, 10, 41, tzinfo=ET_TZ),
+        spot=220.21,
+        new_call_wall=230.0,
+        atr_15m=3.632,
+        momentum_w=-40.39,
+        momentum_3d=-69.27,
+        macro_events=(
+            MacroEvent("非農就業", datetime(2026, 12, 4, 13, 30, tzinfo=timezone.utc)),
+        ),
+        old_wall=180.0,
+        max_pain=210.0,
+    )
+    structure = T1Structure(
+        "BE",
+        "2026-12-01",
+        180.0,
+        T1StructureMetrics(1604.0, 1413.0, 230.0, 92.9, 10.0, 9.29, 220.21),
+    )
+    card = card_for(inp, structure=structure)
+    assert card.tier == "P2"
+    assert "2026-12-02 23:41 UTC+8（美股冬令盤中）" in card.header_lines[0]
+    assert len(card.body_lines) == 3 and "命中 3 項" in card.body_title
+    first, second, third = card.body_lines
+    assert first.startswith("├─ 1. ") and "動能斷層期" in first
+    assert "大週期動能未共振：W (-40.39) 與 3D (-69.27)" in second
+    assert third.startswith("└─ 3. ")
+    for part in ("空間 +4.45%", "2.5×ATR₁₅ₘ 停損需 $9.08（4.12%）"):
+        assert part in third
+    assert "R/R = 1.08（低於 1.50）" in third
+    text = card_text(card)
+    for banned in ("非農", "CSP", "Put", "回踩", "接刀", "1%–2.5%"):
+        assert banned not in text
+
+
+def test_p1_all_gates_pass_card_layout() -> None:
+    card = card_for()
+    assert card.tier == "P1" and card.unlock_title is None
+    assert len(card.body_lines) == 6
+    body = "\n".join(card.body_lines)
+    for part in (
+        "賣出 27 股 BOXX（約 $3,105.00）",
+        "@ $100.00",
+        "佔總資金 2.00%",
+        "剩餘 BOXX $111,895.00 覆蓋 $13,000 紅線",
+        "STOP MARKET @ $98.00（寬度 -2.00%",
+        "R/R = 3.00",
+        "單筆最大止損 $60.00（佔總資金 0.04%）",
+        "當日准入推送 0/2",
+        "同日停損鎖 未接線",
+        "Flip $95.00（+5.26%）",
+    ):
+        assert part in body
+    assert "（OI 1,604 → 1,413）" in card.structure_lines[0]
+    assert "GEX 深度 9.29x ≥ 1.10x" in card.structure_lines[1]
+
+
+def test_rr_exact_1_50_passes() -> None:
+    d = evaluate_t1_entry_gates(inputs(new_call_wall=103.0))
+    assert gate(d, "room_rr").passed
+
+
+def test_rr_below_1_50_fails() -> None:
+    d = evaluate_t1_entry_gates(inputs(new_call_wall=102.99))
+    assert not gate(d, "room_rr").passed
+
+
+def test_stop_width_upper_bound_8pct() -> None:
+    wide = evaluate_t1_entry_gates(inputs(atr_15m=3.3, new_call_wall=130.0))
+    assert not gate(wide, "stop_width").passed
+    edge = evaluate_t1_entry_gates(inputs(atr_15m=3.2, new_call_wall=130.0))
+    assert gate(edge, "stop_width").passed
+
+
+def test_risk_floor_basis_floor_text() -> None:
+    d = evaluate_t1_entry_gates(inputs(atr_15m=0.1, new_call_wall=102.0))
+    assert d.risk_basis == "FLOOR"
+    assert "2.0% 下限 停損需 $2.00" in gate(d, "room_rr").lines[0]
+
+
+def test_regime_unknown_fail_closed() -> None:
+    d = evaluate_t1_entry_gates(inputs(regime=regime("UNKNOWN", None)))
+    assert gate(d, "regime").lines == ("宏觀體制未知（fail-closed）",)
+
+
+def test_regime_b_blocked() -> None:
+    d = evaluate_t1_entry_gates(inputs(regime=regime("B", -0.4)))
+    assert "目前體制 B（SPX 緩衝 -0.40%" in gate(d, "regime").lines[0]
+
+
+def test_momentum_nan_fails() -> None:
+    d = evaluate_t1_entry_gates(inputs(momentum_w=float("nan")))
+    assert not gate(d, "momentum").passed
+    assert "W (缺值)" in gate(d, "momentum").lines[0]
+
+
+def test_momentum_gap_window_blocks_and_confirmation_window_passes() -> None:
+    assert "動能斷層期" in firewall(now=at(10, 10))
+    assert evaluate_t1_entry_gates(inputs(now=at(11, 30))).all_passed
+
+
+def test_open_spread_window_blocks() -> None:
+    assert "開盤點差期" in firewall(now=at(9, 45))
+
+
+def test_half_day_blocks() -> None:
+    assert "半日市" in firewall(session=SessionContext(True, time(9, 30), time(13, 0)))
+
+
+def test_macro_tier1_blackout_blocks() -> None:
+    event = MacroEvent("非農就業", NOW + timedelta(hours=7))
+    assert "總經 Tier-1 黑窗" in firewall(macro_events=(event,))
+
+
+def test_calendar_unknown_blocks() -> None:
+    assert "總經日曆未知" in firewall(calendar_known=False)
+
+
+def test_earnings_within_48h_blocks() -> None:
+    assert "財報隔離：距財報 2 天" in firewall(earnings_date=date(2026, 12, 3))
+
+
+def test_earnings_unknown_note_only() -> None:
+    inp = inputs(earnings_date=None)
+    d = evaluate_t1_entry_gates(inp)
+    assert d.all_passed and any("財報日未知" in n for n in d.notes)
+    card = card_for(inp)
+    assert card.tier == "P1"
+    assert card.body_lines[4].endswith("｜財報日未知（請自行確認）")
+
+
+def test_funding_nav_unknown_p2() -> None:
+    assert_funding_p2(account(nav=None), "NAV")
+    assert_funding_p2(account(nav=float("nan")), "NAV")
+
+
+def test_funding_boxx_insufficient_p2() -> None:
+    assert_funding_p2(account(boxx_shares=10.0), "BOXX 持股不足：需賣出 27 股")
+
+
+def test_funding_red_line_breach_p2() -> None:
+    assert_funding_p2(account(boxx_shares=130.0), "資金紅線")
+
+
+def test_funding_already_held_p2() -> None:
+    assert_funding_p2(account(symbol_held_qty=5.0), "已持有 5 股")
+
+
+def test_funding_holdings_unknown_p2() -> None:
+    assert_funding_p2(account(symbol_held_qty=None), "持倉讀取失敗")
+
+
+def test_funding_boxx_price_missing_p2() -> None:
+    assert_funding_p2(account(boxx_price=None), "BOXX 報價缺失")
+
+
+def test_metrics_missing_forces_p2() -> None:
+    card = card_for(structure=replace(STRUCTURE, metrics=None))
+    assert card.tier == "P2"
+    assert "新牆重錨資料缺值" in card.structure_lines[1]
+    assert any("結構數值缺失" in x for x in card.body_lines)
+
+
+def test_gex_ratio_none_when_old_gex_non_positive() -> None:
+    event = T1EventInput("BREAKOUT", 99.0, "CANDIDATE", 1604.0, None)
+    snap = T1Snapshot(
+        "2026-12-01", 100.0, 106.0, None, None, {99.0: -1.0, 106.0: 5.0}, 1413.0
+    )
+    metrics = t1_structure_metrics(event, snap)
+    assert metrics.gex_ratio is None and metrics.old_wall_gex == -1.0
+    card = card_for(structure=replace(STRUCTURE, metrics=metrics))
+    assert "GEX 深度 不適用（舊牆淨 GEX ≤ 0）" in card.structure_lines[1]
+
+
+def test_embed_field_lengths_within_limits() -> None:
+    p1 = card_for()
+    p2 = card_for(
+        inputs(
+            regime=regime("UNKNOWN", None),
+            spot=None,
+            atr_15m=None,
+            momentum_w=None,
+            calendar_known=False,
+            gex_age_minutes=None,
+            max_pain=None,
+            now=at(10, 10),
+            pin_status="NOISE",
+        )
+    )
+    assert (p1.tier, p2.tier) == ("P1", "P2")
+    for card, count in ((p1, 2), (p2, 3)):
+        embed = create_wall_break_t1_entry_embed(card)
+        assert len(embed.fields) == count
+        assert embed.description == "\n".join(card.header_lines)
+        assert all(len(str(f.value)) <= 1024 for f in embed.fields)
+        assert all(len(str(f.name)) <= 256 for f in embed.fields)
+        assert all(not f.inline for f in embed.fields)
+        assert (embed.footer.text or "").endswith(card.footer)
+
+
+def test_structure_invalid_spot_back_under_old_wall_p2() -> None:
+    card = card_for(inputs(old_wall=101.0))
+    assert card.tier == "P2"
+    assert "現價 $100.00 已收回舊牆 $101.00 內" in card.body_lines[0]
+    assert "命中 1 項" in card.body_title
+
+
+def test_structure_invalid_wall_not_above_old_wall_p2() -> None:
+    card = card_for(inputs(old_wall=100.0, new_call_wall=100.0))
+    assert card.tier == "P2"
+    assert "即時 CallWall $100.00 未高於舊牆 $100.00" in card.body_lines[0]
+
+
+def test_structure_line_uses_live_wall() -> None:
+    card = card_for(inputs(new_call_wall=108.0))
+    line = card.structure_lines[1]
+    assert "上移至 $108.00" in line and "結算時 9.29x" in line
+    assert line.endswith("（結算時 $106.00）")
+    assert "新頂牆 $108.00" in card.body_lines[5]
+
+
+def test_max_pain_premium_over_15_blocks() -> None:
+    assert "Max Pain 正乖離" in firewall(max_pain=80.0)
+
+
+def test_max_pain_degraded_blocks() -> None:
+    assert "Max Pain 資料降級" in firewall(max_pain_degraded=True)
+
+
+def test_stale_gex_blocks() -> None:
+    assert "使用快取資料" in firewall(gex_is_stale=True)
+
+
+def test_p1_count_unknown_p2() -> None:
+    card = card_for(sent=None)
+    assert card.tier == "P2"
+    assert "當日准入推送計數讀取失敗" in card.body_lines[0]
+
+
+def test_p1_count_cap_p2() -> None:
+    card = card_for(sent=2)
+    assert card.tier == "P2"
+    assert "單日熔斷：系統今日已推送 2 張准入買點" in card.body_lines[0]
+
+
+def test_pin_noise_inline_on_p1() -> None:
+    card = card_for(
+        inputs(
+            pin_status="NOISE",
+            ex_weekly_call_wall=110.0,
+            monthly_expiry=date(2026, 12, 18),
+        )
+    )
+    assert card.tier == "P1"
+    assert card.body_lines[5].endswith("｜Ex-Weekly 月線頂牆 $110.00（2026-12-18）")
+
+
+def test_pin_unknown_inline_on_p1() -> None:
+    card = card_for(inputs(pin_status="UNKNOWN"))
+    assert card.tier == "P1"
+    assert card.body_lines[5].endswith("｜即期釘住資料未知")
