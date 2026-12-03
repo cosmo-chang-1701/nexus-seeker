@@ -975,3 +975,131 @@ def test_get_all_trade_positions_trade_only_no_archive_side_effect(
     assert aapl_row["expiry"] == "2036-06-19"
     assert aapl_row["quantity"] == 1.0
     assert aapl_row["category"] == "SPECULATIVE"
+
+
+_MACRO_FRED: dict[str, Any] = {
+    "us2y": 4.1,
+    "us2y_date": "2026-12-02",
+    "curve_spread": 0.9,
+    "curve_date": "2026-12-02",
+}
+_MACRO_ZERO_FALLBACK: dict[str, Any] = {
+    "vix": 0.0,
+    "vix_change": 0.0,
+    "dxy": 0.0,
+    "tnx": 0.0,
+    "tnx_change_bps": 0.0,
+    **_MACRO_FRED,
+}
+_NAN = float("nan")
+
+
+def _macro_hist(columns: dict[str, list[float]]) -> pd.DataFrame:
+    rows = len(next(iter(columns.values())))
+    index = pd.date_range("2026-12-01", periods=rows, freq="D")
+    return pd.DataFrame(
+        {("Close", symbol): values for symbol, values in columns.items()},
+        index=index,
+    )
+
+
+async def _run_fetch_macro(call_yf: AsyncMock) -> dict[str, Any]:
+    from market_analysis.analyst_runners import macro_runner
+
+    with (
+        patch.object(
+            macro_runner,
+            "fetch_fred_yields",
+            new=AsyncMock(return_value=dict(_MACRO_FRED)),
+        ),
+        patch.object(macro_runner.market_data_service, "call_yf", new=call_yf),
+    ):
+        return await macro_runner.fetch_macro_data()
+
+
+@pytest.mark.asyncio
+async def test_fetch_macro_data_staggered_sessions() -> None:
+    hist = _macro_hist(
+        {
+            "^VIX": [_NAN, 19.80, 20.43],
+            "DX-Y.NYB": [_NAN, 104.50, 104.88],
+            "^TNX": [5.000, 5.054, _NAN],
+        }
+    )
+    result = await _run_fetch_macro(AsyncMock(return_value=hist))
+
+    assert result == {
+        "vix": 20.43,
+        "vix_change": 0.63,
+        "dxy": 104.88,
+        "tnx": 5.05,
+        "tnx_change_bps": 5.4,
+        **_MACRO_FRED,
+    }
+
+
+@pytest.mark.asyncio
+async def test_fetch_macro_data_single_valid_value() -> None:
+    hist = _macro_hist(
+        {
+            "^VIX": [_NAN, 20.43],
+            "DX-Y.NYB": [_NAN, 104.88],
+            "^TNX": [5.054, _NAN],
+        }
+    )
+    result = await _run_fetch_macro(AsyncMock(return_value=hist))
+
+    assert result == {
+        "vix": 20.43,
+        "vix_change": 0.0,
+        "dxy": 104.88,
+        "tnx": 5.05,
+        "tnx_change_bps": 0.0,
+        **_MACRO_FRED,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_column", [False, True])
+async def test_fetch_macro_data_no_valid_values(missing_column: bool) -> None:
+    columns = {"^VIX": [_NAN, _NAN], "DX-Y.NYB": [_NAN, _NAN]}
+    if not missing_column:
+        columns["^TNX"] = [_NAN, _NAN]
+    result = await _run_fetch_macro(AsyncMock(return_value=_macro_hist(columns)))
+
+    assert pd.isna(result.pop("vix"))
+    assert result == {
+        "vix_change": 0.0,
+        "dxy": 0.0,
+        "tnx": 0.0,
+        "tnx_change_bps": 0.0,
+        **_MACRO_FRED,
+    }
+
+
+@pytest.mark.asyncio
+async def test_fetch_macro_data_empty_or_error_fallback() -> None:
+    empty = await _run_fetch_macro(AsyncMock(return_value=pd.DataFrame()))
+    failed = await _run_fetch_macro(AsyncMock(side_effect=RuntimeError("boom")))
+
+    assert empty == _MACRO_ZERO_FALLBACK
+    assert failed == _MACRO_ZERO_FALLBACK
+
+
+@pytest.mark.asyncio
+async def test_fetch_macro_data_single_call_with_5d_period() -> None:
+    from market_analysis.analyst_runners import macro_runner
+
+    hist = _macro_hist({"^VIX": [20.0], "DX-Y.NYB": [104.0], "^TNX": [5.0]})
+
+    async def _invoke(func: Any, **_: Any) -> Any:
+        return func()
+
+    call_yf = AsyncMock(side_effect=_invoke)
+    with patch.object(macro_runner.yf, "Tickers") as mock_tickers:
+        mock_tickers.return_value.history.return_value = hist
+        result = await _run_fetch_macro(call_yf)
+
+    assert call_yf.await_count == 1
+    mock_tickers.return_value.history.assert_called_once_with(period="5d")
+    assert _MACRO_FRED.items() <= result.items()
