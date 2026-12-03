@@ -78,6 +78,42 @@ Yahoo 期權鏈在收盤後至開盤前會重置 `openInterest`（隔夜實測�
 
 本表僅供量測，不改動任何閘門。
 
+### 2.6 週選即期釘住量測 (`pin_noise`)
+`nexus_edge_scraper/pin_noise.py` 量測即期合約（DTE ≤ 2）在現行 CallWall 上的集中度。edge 只做量測，分類門檻在 core（[`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.20）。
+
+**觸發與節流**：背景輪詢 `_poll_symbol` 寫入有效 GEX 快照後呼叫 `maybe_refresh_pin_noise`。
+- 只在美東週四／週五，且 `_is_us_market_hours()` 成立（週一至週五 9:30–16:00 ET，不處理國定假日）。
+- 同一標的至少間隔 1800 秒（30 分鐘，成敗都計一次嘗試）；每輪最多 4 檔。
+- 最近到期日 DTE > 2 時不寫入。
+- 到期日範圍為「今日起至下一個月線 OpEx」（月線指第三個週五，該週五未掛牌時為前一天；且 DTE > 2）。超過 6 個到期日時不抓期權鏈，直接標記不完整。
+- 每次 refresh 只建一個 `yf.Ticker`：1 個到期日清單請求加 N 個期權鏈請求（N ≤ 6），期權鏈之間隨機延遲 0.5–1.5 秒；某一到期日抓取回傳空值即停止後續請求。
+- 非優先標的約 25 分鐘才輪到一次，加上 30 分鐘節流，實際約 50 分鐘更新一次；core 端超過 60 分鐘即判「釘住資料過期」。
+
+**欄位契約**：`GET /api/v1/cache/gex/{symbol}` 的 `data.pin_noise`（物件或 `null`），存於 `gex_snapshot.pin_noise_json`。它由獨立的 `UPDATE` 寫入，`save_gex_snapshot` 的 upsert 不覆寫，因此欄位可能比同列的牆位舊。
+
+| 欄位 | 意義 |
+| :--- | :--- |
+| `schema` | 固定 `1` |
+| `as_of_utc`／`as_of_et_date` | 抓取時間（UTC）與美東日期 |
+| `spot`／`call_wall` | 量測時使用的 GEX 快照現價與 CallWall |
+| `weekly_expiries`／`weekly_dte` | DTE 0–2 的到期日與其 DTE |
+| `monthly_expiry` | 範圍終點的月線到期日（找不到為 `null`） |
+| `expiries_used` | 成功解析的到期日 |
+| `complete` | 範圍內每個到期日都解析成功才為 `true` |
+| `weekly_call_oi`／`total_call_oi` | CallWall 履約價上的 Call OI（即期合約／範圍合計） |
+| `weekly_call_gex`／`total_call_gex` | 同上，Call GEX |
+| `weekly_oi_share`／`weekly_gex_share` | 上兩組的即期占比（0–1；分母為 0 時 `null`） |
+| `ex_weekly_call_wall` | 剔除即期合約後，現價上方正 Call GEX 最大的履約價 |
+
+缺值一律為 `null`，不以 0 代替。任一到期日的鏈抓取或解析失敗，或沒有任何正 OI 的 call，即 `complete = false`。寫入端以 `allow_nan=False` 序列化，讀取端遇非有限值或非物件回 `null`。
+
+**ET 日期**：GEX 抓取的「今日」改用 `today_et()`（America/New_York），不再用主機本地日期。
+
+**相容性與已知限制**：
+- 舊版 edge 的回應沒有 `pin_noise` 鍵；core 視為未提供，週四／週五判 `UNKNOWN`（fail-closed）。edge 須重建映像並重新部署後才會產生資料。
+- 只有快取端點帶 `pin_noise`；core 的即時抓取（`/api/v1/scrape/options/{symbol}/gex`）回應沒有此欄位，採用即時抓取結果時同樣視為未提供。
+- 最近到期日的 DTE > 2 時 edge 不寫入 `pin_noise`。因此只有月選的標的在非月選到期週的週四／週五，真實資料下 core 判 `UNKNOWN`（fail-closed；沒有資料或資料過期），而不是 `NOT_APPLICABLE`。
+
 ---
 
 ## 3. 決策邏輯與狀態機 / 流程圖
@@ -141,6 +177,10 @@ flowchart TD
 | `_GEX_HISTORY_BUCKET_MINUTES` | `15` | 歷史分桶粒度 | `nexus_edge_scraper/database.py` |
 | `_GEX_HISTORY_STRIKE_BAND` | `0.25` ($\pm 25\%$) | 歷史保留的履約價範圍 | `nexus_edge_scraper/database.py` |
 | `_GEX_HISTORY_MAX_LIMIT` | `500` | `GET /api/v1/cache/gex/history/{symbol}` 單頁上限 | `nexus_edge_scraper/database.py` |
+| `PIN_NOISE_MIN_INTERVAL_SECONDS` | `1800` 秒 | 同一標的 `pin_noise` 抓取最短間隔 | `nexus_edge_scraper/pin_noise.py` |
+| `PIN_NOISE_MAX_SYMBOLS_PER_ROUND` | `4` | 每輪最多抓取檔數 | `nexus_edge_scraper/pin_noise.py` |
+| `PIN_NOISE_MAX_EXPIRIES` | `6` | 範圍到期日上限（超過即不完整） | `nexus_edge_scraper/pin_noise.py` |
+| `WEEKLY_MAX_DTE` | `2` | 即期合約的 DTE 上限 | `nexus_edge_scraper/pin_noise.py` |
 
 ---
 
@@ -194,8 +234,11 @@ flowchart TD
   - `save_gex_snapshot`（同交易寫入歷史；快照含 `expiry` 欄位；為 NULL 的情況包括舊列（下次輪詢前）、抓取或解析失敗的 fallback 結果，以及無法判定到期日；歷史表無 `expiry`）、`get_gex_history`、`prune_gex_history`
 - `nexus_edge_scraper/scheduler.py`
   - `_maybe_prune_gex_history`: 每個美東日期最多一次的保留期清理
+  - `_poll_symbol`: 寫入有效 GEX 快照後觸發 `maybe_refresh_pin_noise`
+- `nexus_edge_scraper/pin_noise.py`
+  - `maybe_refresh_pin_noise`／`compute_pin_noise`: 週選釘住量測（節流與 payload 契約見 §2.6）
 - `nexus_edge_scraper/local_api/cache_and_sync.py`
-  - `GET /api/v1/cache/gex/{symbol}`（回傳 spot／net_gex／牆位／gex_profile／expiry）
+  - `GET /api/v1/cache/gex/{symbol}`（回傳 spot／net_gex／牆位／gex_profile／expiry／pin_noise）
   - `GET /api/v1/cache/gex/history/{symbol}`（`since`／`until`／`limit`，以 `next_since` 分頁）
 - `nexus_edge_scraper/local_api/`
   - 邊緣 FastAPI 微服務實作端點（Yahoo Finance 代理與數據快照維護）

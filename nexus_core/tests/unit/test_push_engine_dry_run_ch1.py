@@ -1,0 +1,753 @@
+"""單元測試：乾跑 Cog 的通道 1 評估與 OpEx 歸檔／重估階段。
+
+沿用 `test_push_engine_dry_run` 的 Harness（Cog 端外部依賴），本檔另外 patch 自選清單、
+市場快照、帳戶快照、引擎持倉、財報嚴格查詢與 OpEx 清單；不打任何網路。
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import pathlib
+from collections.abc import Generator
+from dataclasses import replace
+from datetime import date, datetime, timezone
+from typing import Any, Optional
+from unittest.mock import patch
+
+import pytest
+from cogs.trading import push_engine_ch1 as ch1
+from cogs.trading import push_engine_dry_run as mod
+from database import push_engine_state as push_state
+from market_analysis.push_engine.ch1_mechanisms import (
+    PinNoiseResult,
+    RetestPlan,
+    empty_pin_result,
+)
+from market_analysis.push_engine.channel1_right_side import Ch1Inputs
+from market_analysis.push_engine.common import (
+    EntryEvaluation,
+    EntryStatus,
+    MomentumSnapshot,
+)
+from market_analysis.push_engine.silence_gate import SessionContext
+from services.account_snapshot import AccountSnapshot
+from services.push_engine_ch1_inputs import Ch1MarketSnapshot, EdgePinNoise
+from tests.unit.test_push_engine_dry_run import Harness, M, at, h
+
+__all__ = ["h"]
+
+N = "cogs.trading.push_engine_ch1"
+WED = date(2026, 12, 2)
+THU = date(2026, 12, 3)
+FRI = date(2026, 12, 4)
+MON = date(2026, 12, 7)
+MONTHLY = date(2026, 12, 18)
+
+
+def snapshot(symbol: str, now_et: datetime, **overrides: Any) -> Ch1MarketSnapshot:
+    base = Ch1MarketSnapshot(
+        symbol=symbol,
+        now_et=now_et,
+        spot=100.0,
+        atr_15m=0.5,
+        atr_1d=None,
+        call_wall=110.0,
+        put_wall=90.0,
+        gex_profile={110.0: 5.0},
+        net_gex=1.0,
+        gex_age_minutes=5.0,
+        gex_is_stale=False,
+        stock_gamma_flip=95.0,
+        structure_invalidation=97.0,
+        prev_call_wall=105.0,
+        retest_old_wall=None,
+        volume_breakout=False,
+        momentum=MomentumSnapshot(),
+        max_pain=100.0,
+        max_pain_degraded=False,
+        earnings_date=None,
+        pin_payload_present=False,
+        pin=None,
+        monthly_target=MONTHLY,
+        data_gaps=(),
+    )
+    return replace(base, **overrides)
+
+
+def evaluation(status: EntryStatus, **overrides: Any) -> EntryEvaluation:
+    entry = status == "ENTRY"
+    base = EntryEvaluation(
+        channel="CH1",
+        symbol="NVDA",
+        status="VETOED",
+        priority="P1" if entry else ("P2" if status == "WATCH" else None),
+        stage=1,
+        target_shares=30 if entry else 0,
+        target_capital_pct=None,
+        entry_price=100.0 if entry else None,
+        stop_price=98.0 if entry else None,
+        risk_per_share=2.0,
+        reward_per_share=10.0,
+        rr=5.0,
+        max_loss_pct_nav=None,
+        max_pain_premium_pct=0.0,
+        breakout_wall=None,
+        new_call_wall=None,
+        reasons=() if status != "VETOED" else ("測試否決",),
+        notes=("測試備註",),
+    )
+    return replace(base, status=status, **overrides)
+
+
+RETEST_PLAN = RetestPlan(
+    stage=1,
+    prev_call_wall=98.0,
+    current_call_wall=110.0,
+    floor=96.0,
+    failure_line=95.0,
+    mid=97.0,
+    upside_pct=13.4,
+    risk_per_share=2.0,
+    rr=6.5,
+    threshold=1.2,
+    in_zone=False,
+    live_reward=None,
+    live_risk=None,
+    live_rr=None,
+    live_stop=None,
+)
+
+
+def noise_result() -> PinNoiseResult:
+    return replace(
+        empty_pin_result("NOISE", "測試釘住"),
+        weekly_call_wall=110.0,
+        weekly_expiry=FRI,
+        weekly_dte=1,
+        weekly_oi_share=0.6,
+        ex_weekly_call_wall=120.0,
+        ex_weekly_upside_pct=20.0,
+        monthly_expiry=MONTHLY,
+    )
+
+
+def noise_snapshot_fields(now_et: datetime) -> dict[str, Any]:
+    return {
+        "pin_payload_present": True,
+        "pin": EdgePinNoise(
+            as_of_utc=now_et.astimezone(timezone.utc),
+            as_of_et_date=now_et.date(),
+            complete=True,
+            call_wall=110.0,
+            weekly_expiries=(FRI,),
+            monthly_expiry=MONTHLY,
+            weekly_oi_share=0.6,
+            weekly_gex_share=0.4,
+            ex_weekly_call_wall=120.0,
+        ),
+    }
+
+
+class Ch1Harness:
+    def __init__(self, base: Harness) -> None:
+        self.base = base
+        self.watchlist: Any = [(1, "NVDA", True)]
+        self.snapshot_fields: dict[str, Any] = {}
+        self.loaded: list[str] = []
+        self.include_skew: list[bool] = []
+        self.result: EntryEvaluation = evaluation("VETOED")
+        self.evaluated: list[Ch1Inputs] = []
+        # 影子評估（uoa_call_sweep_ladder=True）的回傳值；None 時沿用 result
+        self.shadow_result: Optional[EntryEvaluation] = None
+        self.shadow_error: Optional[Exception] = None
+        self.positions: Any = []
+        self.held: Optional[float] = 0.0
+        self.strict: Any = None
+        self.items: list[push_state.OpexReevalItem] = []
+        self.added: list[tuple[Any, ...]] = []
+        self.add_error: Optional[Exception] = None
+        self.archive_error: Optional[Exception] = None
+        self.expired: list[str] = []
+        self.archived_weeks: list[str] = []
+
+    def _watchlist(self) -> Any:
+        if isinstance(self.watchlist, Exception):
+            raise self.watchlist
+        return self.watchlist
+
+    async def _load(
+        self, symbol: str, now_et: datetime, *, include_skew: bool = False
+    ) -> Ch1MarketSnapshot:
+        self.loaded.append(symbol)
+        self.include_skew.append(include_skew)
+        return snapshot(symbol, now_et, **self.snapshot_fields)
+
+    def _evaluate(
+        self, inputs: Ch1Inputs, regime: Any, now: datetime
+    ) -> EntryEvaluation:
+        self.evaluated.append(inputs)
+        result = self.result
+        if inputs.uoa_call_sweep_ladder:
+            if self.shadow_error is not None:
+                raise self.shadow_error
+            result = self.shadow_result or result
+        return replace(result, symbol=inputs.symbol)
+
+    def _positions(self, user_id: int, mode: str) -> Any:
+        if isinstance(self.positions, Exception):
+            raise self.positions
+        return self.positions
+
+    async def _account(
+        self,
+        bot: Any,
+        user_id: int,
+        *,
+        symbols: Any = (),
+        need_nav: bool = True,
+    ) -> AccountSnapshot:
+        return AccountSnapshot(
+            nav=100000.0 if need_nav else None,
+            boxx_shares=1000.0,
+            boxx_price=115.0,
+            held_qty={s: self.held for s in symbols},
+            red_line=13000.0,
+            unknown_reasons=(),
+        )
+
+    async def _strict(self, symbol: str) -> Optional[date]:
+        if isinstance(self.strict, Exception):
+            raise self.strict
+        value: Optional[date] = self.strict
+        return value
+
+    def item(self, week_key: str, status: str, symbol: str = "NVDA") -> None:
+        self.items.append(
+            push_state.OpexReevalItem(
+                push_state.MODE_DRY_RUN,
+                symbol,
+                week_key,
+                week_key,
+                110.0,
+                120.0,
+                MONTHLY.isoformat(),
+                status,
+                None,
+            )
+        )
+
+    def _items(self, mode: str, statuses: Any) -> list[push_state.OpexReevalItem]:
+        return [i for i in self.items if i.status in statuses]
+
+    async def _add(self, *args: Any) -> bool:
+        if self.add_error is not None:
+            raise self.add_error
+        self.added.append(args)
+        return True
+
+    async def _archive(self, mode: str, week_key: str) -> int:
+        if self.archive_error is not None:
+            raise self.archive_error
+        self.archived_weeks.append(week_key)
+        self.items = [
+            replace(i, status="ARCHIVED")
+            if i.week_key == week_key and i.status == "PENDING"
+            else i
+            for i in self.items
+        ]
+        return 1
+
+    async def _complete(
+        self, mode: str, symbol: str, week_key: str, result_json: str
+    ) -> int:
+        self.items = [
+            replace(i, status="DONE", result_json=result_json)
+            if i.symbol == symbol and i.week_key == week_key
+            else i
+            for i in self.items
+        ]
+        return 1
+
+    async def _expire(self, mode: str, before_week_key: str) -> int:
+        self.expired.append(before_week_key)
+        self.items = [
+            replace(i, status="EXPIRED")
+            if i.week_key < before_week_key and i.status in ("PENDING", "ARCHIVED")
+            else i
+            for i in self.items
+        ]
+        return 0
+
+    def ch1_rows(self) -> list[dict[str, Any]]:
+        return self.base.log_entries(ch1.EVENT_CH1)
+
+
+@pytest.fixture
+def c(h: Harness) -> Generator[Ch1Harness, None, None]:
+    env = Ch1Harness(h)
+    patches: list[Any] = [
+        patch(f"{N}.get_all_watchlist", side_effect=env._watchlist),
+        patch(f"{N}.load_ch1_market_snapshot", side_effect=env._load),
+        patch(f"{N}.evaluate_channel1", side_effect=env._evaluate),
+        patch(f"{N}.load_account_snapshot", side_effect=env._account),
+        patch(
+            "services.calendar_service.calendar_service"
+            ".lookup_next_earnings_date_strict",
+            side_effect=env._strict,
+        ),
+        patch.object(push_state, "get_engine_positions", side_effect=env._positions),
+        patch.object(push_state, "get_opex_reeval_items", side_effect=env._items),
+        patch.object(push_state, "add_opex_reeval_item", side_effect=env._add),
+        patch.object(push_state, "archive_opex_reeval_week", side_effect=env._archive),
+        patch.object(
+            push_state, "complete_opex_reeval_item", side_effect=env._complete
+        ),
+        patch.object(push_state, "expire_opex_reeval_items", side_effect=env._expire),
+    ]
+    for p in patches:
+        p.start()
+    try:
+        yield env
+    finally:
+        for p in reversed(patches):
+            p.stop()
+
+
+async def run(c: Ch1Harness, day: date, hour: int, minute: int) -> None:
+    await c.base.new_cog().run_tick(at(day, hour, minute))
+
+
+def only_row(c: Ch1Harness) -> dict[str, Any]:
+    rows = c.ch1_rows()
+    assert len(rows) == 1
+    return rows[0]
+
+
+# ── 通道 1 ───────────────────────────────────────────────────────────
+@pytest.mark.parametrize(
+    ("hour", "minute", "runs"),
+    [(11, 29, False), (11, 30, True), (15, 19, True), (15, 20, False)],
+)
+async def test_ch1_phase_only_in_confirmation_window(
+    c: Ch1Harness, hour: int, minute: int, runs: bool
+) -> None:
+    await run(c, WED, hour, minute)
+    assert c.loaded == (["NVDA"] if runs else [])
+
+
+async def test_ch1_slow_bull_entry_logged_would_push(c: Ch1Harness) -> None:
+    c.result = evaluation("ENTRY", entry_kind="SLOW_BULL_EXEMPT", slow_bull_exempt=True)
+    await run(c, WED, 11, 45)
+    row = only_row(c)
+    assert row["verdict"] == "WOULD_PUSH"
+    assert row["priority"] == "P1"
+    assert row["channel"] == "CH1"
+    assert row["payload"]["card"]["tier"] == "P1"
+    assert row["payload"]["diagnostics"]["slow_bull_exempt"] is True
+
+
+async def test_ch1_pin_noise_adds_reeval_then_p2(c: Ch1Harness) -> None:
+    c.snapshot_fields = noise_snapshot_fields(at(THU, 11, 45))
+    c.result = evaluation("WATCH", watch_kind="PIN_NOISE", pin_noise=noise_result())
+    await run(c, THU, 11, 45)
+    assert c.added == [
+        (
+            push_state.MODE_DRY_RUN,
+            "NVDA",
+            "2026-12-04",
+            "2026-12-03",
+            110.0,
+            120.0,
+            "2026-12-18",
+        )
+    ]
+    row = only_row(c)
+    assert row["priority"] == "P2"
+    assert row["payload"]["card"]["tier"] == "P2"
+    assert row["payload"]["card"]["title"].startswith("[P2 ")
+
+
+async def test_ch1_pin_noise_reeval_write_failure_no_card(c: Ch1Harness) -> None:
+    c.snapshot_fields = noise_snapshot_fields(at(THU, 11, 45))
+    c.result = evaluation("WATCH", watch_kind="PIN_NOISE", pin_noise=noise_result())
+    c.add_error = RuntimeError("db")
+    await run(c, THU, 11, 45)
+    row = only_row(c)
+    assert row["verdict"] == "INFO"
+    assert row["reasons"] == ["重估清單寫入失敗，不出釘住卡"]
+    assert "card" not in row["payload"]
+
+
+async def test_ch1_retest_ambush_logs_p2(c: Ch1Harness) -> None:
+    c.result = evaluation("WATCH", watch_kind="RETEST_AMBUSH", retest=RETEST_PLAN)
+    await run(c, WED, 11, 45)
+    row = only_row(c)
+    assert row["priority"] == "P2"
+    assert row["verdict"] == "WOULD_PUSH"
+    assert row["payload"]["card"]["title"].startswith("[P2 ")
+    assert row["payload"]["diagnostics"]["retest"]["floor"] == 96.0
+    assert c.added == []
+
+
+async def test_ch1_vetoed_logs_info_with_diagnostics(c: Ch1Harness) -> None:
+    await run(c, WED, 11, 45)
+    row = only_row(c)
+    assert row["verdict"] == "INFO"
+    assert row["reasons"] == ["測試否決"]
+    assert {"retest", "pin", "slow_bull_exempt"} <= set(row["payload"]["diagnostics"])
+
+
+async def test_ch1_user_holds_symbol_fail_closed(c: Ch1Harness) -> None:
+    c.held = 5.0
+    await run(c, WED, 11, 45)
+    assert only_row(c)["reasons"] == [
+        "已持有實際部位，通道 1 段位未接線（fail-closed）"
+    ]
+    assert c.evaluated == []
+
+
+async def test_ch1_holdings_unknown_fail_closed(c: Ch1Harness) -> None:
+    c.held = None
+    await run(c, WED, 11, 45)
+    assert only_row(c)["reasons"] == ["實際持倉未知（fail-closed）"]
+    assert c.evaluated == []
+
+
+async def test_ch1_engine_positions_read_failure_fail_closed(c: Ch1Harness) -> None:
+    c.positions = RuntimeError("db")
+    await run(c, WED, 11, 45)
+    assert only_row(c)["reasons"] == ["引擎持倉讀取失敗（fail-closed）"]
+    assert c.evaluated == []
+
+
+async def test_ch1_watchlist_read_failure_aborts(c: Ch1Harness) -> None:
+    c.watchlist = RuntimeError("db")
+    await run(c, WED, 11, 45)
+    assert c.loaded == []
+    assert c.ch1_rows() == []
+
+
+async def test_ch1_symbol_rate_limit_30min_and_6_per_tick(c: Ch1Harness) -> None:
+    symbols = [f"S{i}" for i in range(8)]
+    c.watchlist = [(1, s, True) for s in reversed(symbols)]
+    cog = c.base.new_cog()
+
+    async def tick(minute_of_day: int) -> list[str]:
+        c.loaded.clear()
+        await cog.run_tick(at(WED, *divmod(minute_of_day, 60)))
+        return list(c.loaded)
+
+    start = 11 * 60 + 30
+    assert await tick(start) == symbols[:6]
+    assert await tick(start + 5) == symbols[6:]
+    assert await tick(start + 29) == []
+    assert await tick(start + 30) == symbols[:6]
+
+
+async def test_ch1_excludes_boxx_and_inverse_etfs(c: Ch1Harness) -> None:
+    c.watchlist = [(1, s, True) for s in ("BOXX", "BIL", "SH", "SQQQ", "NVDA")]
+    await run(c, WED, 11, 45)
+    assert c.loaded == ["NVDA"]
+
+
+async def test_ch1_gate_silences_when_breaker_full(c: Ch1Harness) -> None:
+    c.result = evaluation("ENTRY", entry_kind="STANDARD")
+    with patch.object(
+        push_state,
+        "get_daily_state",
+        return_value=push_state.DailyState(WED.isoformat(), 2, False),
+    ):
+        await run(c, WED, 11, 45)
+    assert only_row(c)["verdict"] == "SILENCED"
+
+
+async def test_ch1_passes_retest_old_wall(c: Ch1Harness) -> None:
+    c.snapshot_fields = {"retest_old_wall": 98.0}
+    await run(c, WED, 11, 45)
+    assert c.evaluated[0].retest_old_wall == 98.0
+
+
+async def test_ch1_earnings_lookup_failure_skips_symbol(c: Ch1Harness) -> None:
+    c.strict = RuntimeError("finnhub")
+    c.result = evaluation("ENTRY", entry_kind="STANDARD")
+    await run(c, WED, 11, 45)
+    row = only_row(c)
+    assert row["verdict"] == "INFO"
+    assert row["reasons"] == ["財報日查詢失敗（fail-closed）"]
+    assert row["payload"]["diagnostics"]["earnings_date"] is None
+    assert c.evaluated == []
+    assert c.added == []
+
+
+async def test_ch1_strict_earnings_date_passed_to_evaluator(c: Ch1Harness) -> None:
+    c.strict = date(2026, 12, 10)
+    c.snapshot_fields = {"earnings_date": date(2026, 11, 1)}  # 過期快取不採用
+    await run(c, WED, 11, 45)
+    assert c.evaluated[0].earnings_date == date(2026, 12, 10)
+    assert only_row(c)["payload"]["diagnostics"]["earnings_date"] == "2026-12-10"
+
+
+# ── 影子評估 ─────────────────────────────────────────────────────────
+def shadow_pin_noise(c: Ch1Harness) -> None:
+    c.snapshot_fields = noise_snapshot_fields(at(THU, 11, 45))
+    c.shadow_result = evaluation(
+        "WATCH", watch_kind="PIN_NOISE", pin_noise=noise_result()
+    )
+
+
+async def test_shadow_entry_recorded_in_diagnostics_only(c: Ch1Harness) -> None:
+    c.snapshot_fields = {"skew_percentile": 42.5}
+    c.shadow_result = evaluation("ENTRY", entry_kind="STANDARD")
+    with (
+        patch(f"{N}.build_p1_card") as p1,
+        patch(f"{N}.build_p2_card") as p2,
+        patch.object(mod.PushEngineDryRunCog, "_gate_and_record") as gate,
+    ):
+        await run(c, WED, 11, 45)
+    p1.assert_not_called()
+    p2.assert_not_called()
+    gate.assert_not_called()
+    row = only_row(c)
+    assert row["verdict"] == "INFO"
+    assert row["reasons"] == ["測試否決"]
+    assert "card" not in row["payload"]
+    diag = row["payload"]["diagnostics"]
+    assert diag["status"] == "VETOED"
+    assert diag["skew_percentile"] == 42.5
+    assert diag["shadow"] == {
+        "assumption": "UOA_PASSED",
+        "status": "ENTRY",
+        "stage": 1,
+        "entry_kind": "STANDARD",
+        "watch_kind": None,
+        "slow_bull_exempt": False,
+        "rr": 5.0,
+        "reasons": [],
+        "retest": None,
+    }
+    assert c.include_skew == [True]
+    actual, shadow = c.evaluated
+    assert actual.uoa_call_sweep_ladder is False
+    assert actual.skew_percentile == 42.5
+    assert actual.call_wall_reanchored_up is False
+    assert shadow == replace(actual, uoa_call_sweep_ladder=True)
+    assert c.added == []
+
+
+async def test_shadow_pin_noise_adds_reeval_item(c: Ch1Harness) -> None:
+    shadow_pin_noise(c)
+    await run(c, THU, 11, 45)
+    assert c.added == [
+        (
+            push_state.MODE_DRY_RUN,
+            "NVDA",
+            "2026-12-04",
+            "2026-12-03",
+            110.0,
+            120.0,
+            "2026-12-18",
+        )
+    ]
+    row = only_row(c)
+    assert row["verdict"] == "INFO"
+    assert "card" not in row["payload"]
+    shadow = row["payload"]["diagnostics"]["shadow"]
+    assert (shadow["status"], shadow["watch_kind"]) == ("WATCH", "PIN_NOISE")
+    assert "reeval_write_failed" not in shadow
+
+
+@pytest.mark.parametrize("status", ["BLOCKED", "WATCH"])
+async def test_shadow_not_computed_when_blocked(
+    c: Ch1Harness, status: EntryStatus
+) -> None:
+    c.result = evaluation(status, watch_kind="RETEST_AMBUSH", retest=RETEST_PLAN)
+    await run(c, WED, 11, 45)
+    assert len(c.evaluated) == 1
+    assert "shadow" not in only_row(c)["payload"]["diagnostics"]
+    assert c.added == []
+
+
+async def test_shadow_failure_keeps_actual_record(c: Ch1Harness) -> None:
+    c.shadow_error = RuntimeError("shadow boom")
+    await run(c, WED, 11, 45)
+    row = only_row(c)
+    assert row["verdict"] == "INFO"
+    assert row["reasons"] == ["測試否決"]
+    assert row["payload"]["diagnostics"]["status"] == "VETOED"
+    assert row["payload"]["diagnostics"]["shadow"] == {
+        "assumption": "UOA_PASSED",
+        "error": True,
+    }
+
+
+async def test_shadow_reeval_write_failure_flagged(c: Ch1Harness) -> None:
+    shadow_pin_noise(c)
+    c.add_error = RuntimeError("db")
+    await run(c, THU, 11, 45)
+    row = only_row(c)
+    assert row["reasons"] == ["測試否決"]
+    shadow = row["payload"]["diagnostics"]["shadow"]
+    assert shadow["status"] == "WATCH"
+    assert shadow["reeval_write_failed"] is True
+
+
+async def test_reeval_payload_marks_shadow_assumption(c: Ch1Harness) -> None:
+    suffix = "（影子樣本：假設 UOA 通過）"
+    c.item("2026-12-04", "PENDING")
+    await run(c, FRI, 16, 15)
+    (archive,) = c.base.log_entries(ch1.EVENT_OPEX_ARCHIVE)
+    assert archive["payload"]["shadow_assumption"] == "UOA_PASSED"
+    assert suffix in archive["payload"]["label"]
+    await run(c, MON, 10, 0)
+    payload = reeval_row(c)["payload"]
+    assert payload["shadow_assumption"] == "UOA_PASSED"
+    assert suffix in payload["label"]
+    stored = json.loads(c.items[0].result_json or "{}")
+    assert stored["shadow_assumption"] == "UOA_PASSED"
+
+
+# ── OpEx 歸檔 ────────────────────────────────────────────────────────
+@pytest.mark.parametrize(
+    ("day", "expected"),
+    [
+        (FRI, "2026-12-05 05:15 UTC+8"),
+        (date(2026, 7, 10), "2026-07-11 04:15 UTC+8"),
+    ],
+)
+async def test_opex_archive_friday_post_close_dst_labels(
+    c: Ch1Harness, day: date, expected: str
+) -> None:
+    c.item(day.isoformat(), "PENDING")
+    await run(c, day, 16, 15)
+    (row,) = c.base.log_entries(ch1.EVENT_OPEX_ARCHIVE)
+    assert expected in row["payload"]["label"]
+    assert row["payload"]["week_key"] == day.isoformat()
+    assert row["payload"]["symbols"] == ["NVDA"]
+
+
+async def test_opex_archive_on_thursday_when_friday_holiday(c: Ch1Harness) -> None:
+    await run(c, date(2026, 4, 2), 16, 15)  # 04-03 耶穌受難日休市
+    assert c.archived_weeks == ["2026-04-03"]
+
+
+async def test_opex_archive_idempotent_node(c: Ch1Harness) -> None:
+    cog = c.base.new_cog()
+    await cog.run_tick(at(FRI, 16, 15))
+    await cog.run_tick(at(FRI, 16, 20))
+    assert c.archived_weeks == ["2026-12-04"]
+    assert len(c.base.log_entries(ch1.EVENT_OPEX_ARCHIVE)) == 1
+
+
+async def test_opex_archive_write_failure_retries(c: Ch1Harness) -> None:
+    cog = c.base.new_cog()
+    c.archive_error = RuntimeError("db")
+    await cog.run_tick(at(FRI, 16, 15))
+    assert c.base.log_entries(ch1.EVENT_OPEX_ARCHIVE) == []
+    c.archive_error = None
+    await cog.run_tick(at(FRI, 16, 20))
+    assert c.archived_weeks == ["2026-12-04"]
+    assert len(c.base.log_entries(ch1.EVENT_OPEX_ARCHIVE)) == 1
+
+
+# ── OpEx 重估 ────────────────────────────────────────────────────────
+def reeval_row(c: Ch1Harness) -> dict[str, Any]:
+    (row,) = c.base.log_entries(ch1.EVENT_OPEX_REEVAL)
+    return row
+
+
+async def test_opex_reeval_monday_after_10am_only(c: Ch1Harness) -> None:
+    c.item("2026-12-04", "ARCHIVED")
+    await run(c, MON, 9, 59)
+    assert c.items[0].status == "ARCHIVED"
+    await run(c, MON, 10, 0)
+    assert c.items[0].status == "DONE"
+    assert json.loads(c.items[0].result_json or "{}") == reeval_row(c)["payload"]
+    assert c.include_skew == [False]  # 重估不抓 Skew
+
+
+async def test_opex_reeval_tuesday_when_monday_holiday(c: Ch1Harness) -> None:
+    c.item("2027-01-15", "ARCHIVED")
+    await run(c, date(2027, 1, 19), 10, 0)  # 01-18 馬丁路德金紀念日
+    assert c.items[0].status == "DONE"
+
+
+async def test_opex_reeval_stale_gex_keeps_archived(c: Ch1Harness) -> None:
+    c.item("2026-12-04", "ARCHIVED")
+    c.snapshot_fields = {"gex_is_stale": True}
+    await run(c, MON, 10, 0)
+    assert c.items[0].status == "ARCHIVED"
+    assert c.base.log_entries(ch1.EVENT_OPEX_REEVAL) == []
+
+
+async def test_opex_reeval_label_meets_normal(c: Ch1Harness) -> None:
+    c.item("2026-12-04", "ARCHIVED")
+    await run(c, MON, 10, 0)
+    payload = reeval_row(c)["payload"]
+    assert payload["meets_normal"] is True
+    assert payload["label"] == (
+        "OpEx 後重估（影子樣本：假設 UOA 通過）：CallWall $110.00（空間 +10.00%）R/R 3.33（常態門檻 1.50）"
+        "→ 達標，可於 11:30 ET 後依通道 1 正常評估"
+    )
+
+
+async def test_opex_reeval_label_below_normal(c: Ch1Harness) -> None:
+    c.item("2026-12-04", "ARCHIVED")
+    c.snapshot_fields = {"call_wall": 101.0}
+    await run(c, MON, 10, 0)
+    payload = reeval_row(c)["payload"]
+    assert payload["meets_normal"] is False
+    assert payload["label"].endswith("→ 仍未達標")
+
+
+async def test_opex_reeval_archives_missed_pending_first(c: Ch1Harness) -> None:
+    c.item("2026-12-04", "PENDING")
+    await run(c, MON, 10, 0)
+    assert c.archived_weeks == ["2026-12-04"]
+    assert c.items[0].status == "DONE"
+
+
+async def test_opex_expire_old_items(c: Ch1Harness) -> None:
+    c.item("2026-11-20", "ARCHIVED")
+    c.snapshot_fields = {"spot": None}  # 無法重估，只剩過期路徑
+    await run(c, MON, 10, 0)
+    assert c.expired == ["2026-11-27"]
+    assert c.items[0].status == "EXPIRED"
+
+
+# ── 總經日曆與靜態不變式 ─────────────────────────────────────────────
+async def test_macro_context_read_failure_calendar_unknown(c: Ch1Harness) -> None:
+    cog = c.base.new_cog()
+    tick = mod._Tick(
+        now_et=at(WED, 11, 45),
+        trade_date=WED,
+        session=SessionContext(True, at(WED, 9, 30).time(), at(WED, 16, 0).time()),
+    )
+    with patch(f"{M}.read_macro_events_between", side_effect=RuntimeError("db")):
+        assert await cog._macro_context(tick) == ([], False)
+
+
+def _new_source() -> str:
+    return pathlib.Path(ch1.__file__).read_text(encoding="utf-8")
+
+
+def test_new_module_never_references_dm_or_notify() -> None:
+    forbidden = {"queue_dm", "notify", "notify_many", "NotificationKey", "MODE_LIVE"}
+    seen: set[str] = set()
+    for node in ast.walk(ast.parse(_new_source())):
+        if isinstance(node, ast.Name):
+            seen.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            seen.add(node.attr)
+        elif isinstance(node, (ast.ImportFrom, ast.Import)):
+            for alias in node.names:
+                seen.add(alias.name.split(".")[-1])
+    assert not (forbidden & seen)
+    for word in ("queue_dm", "notify(", "NotificationKey", "MODE_LIVE"):
+        assert word not in _new_source()
+    assert ch1.MODE == push_state.MODE_DRY_RUN
+
+
+def test_new_module_has_no_suppressions() -> None:
+    text = _new_source()
+    assert "# type: ignore" not in text and "# noqa" not in text

@@ -1,0 +1,692 @@
+"""推播引擎 v2.2 乾跑：通道 1 評估、OpEx 週末歸檔與下週重估（只記錄、永不推播）。
+
+由 `PushEngineDryRunCog` 建立並呼叫；沒有任何對外發送路徑，一律使用乾跑模式。
+日誌、冷卻與靜默防火牆全部經由宿主 Cog；本模組自己的寫入只有 OpEx 重估清單
+（通道 1 評估的市場快照另會經 `calculate_skew` 寫入 Skew 歷史樣本）。
+
+行為說明：
+- CH1 只在正規交易時段內的確認期（11:30–15:20 ET）評估自選池；同一標的至少間隔
+  30 分鐘，每輪最多 6 檔，依字母序輪轉。
+- 讀取失敗一律不當成空值：自選清單失敗中止本輪；引擎持倉、實際持股、財報日查詢
+  失敗只寫 INFO、不出卡。
+- 已知缺口：UOA 掃單階梯、STO 上限、CallWall 向上重錨定、段位均價沒有執行期
+  來源，一律以缺值或 False 交給評估器（fail-closed）。UOA 未接線前，第一段的
+  實際判定不可能是 ENTRY 或 WATCH。Skew 百分位取自 `calculate_skew`（降級值視為缺值）。
+- 影子評估：僅在實際判定為 VETOED 時，假設 UOA 掃單階梯通過再評估一次，結果只寫
+  同一筆紀錄的 `diagnostics.shadow`；不出卡、不過靜默防火牆、不記為會推播、不改變
+  實際判定。影子結果為釘住 WATCH 時寫入 OpEx 重估清單，因此歸檔與重估列標示為
+  影子樣本。
+- 日誌量：VETOED／BLOCKED 每標的 × 每使用者 × 每 30 分鐘一筆；單日達
+  `LOG_SCAN_LIMIT`（5000）時體制階段中止、BOXX 歸集記為失敗。
+- OpEx：當週最後交易日收盤後 15 分歸檔；當週第一個交易日 10:00–15:20 ET 重估。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+from dataclasses import replace
+from datetime import date, datetime, timedelta
+from typing import TYPE_CHECKING, Any, Optional
+
+import market_time
+from database import push_engine_state as push_state
+from database.watchlist import get_all_watchlist
+from market_analysis.dynamic_rollover.regime_hedge_sizing import (
+    MINUS1X_ETF_SYMBOLS,
+    MINUS3X_ETF_SYMBOLS,
+)
+from market_analysis.push_engine.card_payload import (
+    CardRefused,
+    ComplianceSnapshot,
+    FundingInstruction,
+    boxx_shares_to_fund,
+    build_p1_card,
+    build_p2_card,
+)
+from market_analysis.push_engine.ch1_mechanisms import (
+    PinNoiseResult,
+    classify_pin_noise,
+    spot_geometry,
+)
+from market_analysis.push_engine.channel1_right_side import (
+    CH1_MIN_RR,
+    CH1_RISK_ATR15_MULT,
+    CH1_RISK_MAX_PCT,
+    CH1_RISK_MIN_PCT,
+    CH1_WALL_MIN_ROOM_PCT,
+    Ch1Inputs,
+    evaluate_channel1,
+)
+from market_analysis.push_engine.clock import (
+    CONFIRMATION_WINDOW_ET,
+    EXECUTION_ET,
+    format_utc8,
+    is_within,
+    post_close_scan_time,
+)
+from market_analysis.push_engine.common import (
+    GEX_MAX_AGE_MINUTES,
+    DataQuality,
+    EntryEvaluation,
+)
+from market_analysis.push_engine.router import RegimeDecision, route_regime
+from market_analysis.push_engine.silence_gate import SignalRequest
+from services.account_snapshot import load_account_snapshot
+from services.bounded_cache import BoundedCache
+from services.push_engine_ch1_inputs import (
+    Ch1MarketSnapshot,
+    load_ch1_market_snapshot,
+)
+
+if TYPE_CHECKING:
+    from cogs.trading.push_engine_dry_run import PushEngineDryRunCog, _Tick
+
+logger = logging.getLogger(__name__)
+
+MODE = push_state.MODE_DRY_RUN
+
+EVENT_CH1 = "CH1_ENTRY"
+EVENT_OPEX_ARCHIVE = "OPEX_REEVAL_ARCHIVE"
+EVENT_OPEX_REEVAL = "OPEX_REEVAL"
+VERDICT_INFO = "INFO"
+NODE_OPEX_ARCHIVE = "OPEX_ARCHIVE"
+
+CH1_EVAL_INTERVAL = timedelta(minutes=30)
+CH1_MAX_SYMBOLS_PER_TICK = 6
+OPEX_REEVAL_MAX_PER_TICK = 6
+OPEX_EXPIRE_DAYS = 14
+ARCHIVE_WINDOW = timedelta(minutes=15)
+_EXCLUDED: frozenset[str] = (
+    MINUS1X_ETF_SYMBOLS | MINUS3X_ETF_SYMBOLS | frozenset({"BOXX", "BIL"})
+)
+
+_STATUS_PENDING = "PENDING"
+_STATUS_ARCHIVED = "ARCHIVED"
+_MISSING = "缺值"
+
+# 目前只有影子路徑能寫入重估清單，故歸檔／重估列一律以此常數標示來源。
+# 接上真實 UOA 來源時，必須改為逐項標示來源。
+SHADOW_ASSUMPTION = "UOA_PASSED"
+_SHADOW_LABEL = "（影子樣本：假設 UOA 通過）"
+
+
+# ── 小工具 ───────────────────────────────────────────────────────────
+def _json_safe(value: Optional[float]) -> Optional[float]:
+    return value if value is not None and math.isfinite(value) else None
+
+
+def _iso(value: Optional[date]) -> Optional[str]:
+    return None if value is None else value.isoformat()
+
+
+def _week_friday(day: date) -> date:
+    """該 ET 週的週五（週一 + 4 天），作為 week_key。"""
+    return day - timedelta(days=day.weekday()) + timedelta(days=4)
+
+
+def _is_last_trading_day_of_week(day: date) -> bool:
+    """同一 ISO 週內，day 之後沒有交易日（同步，須在執行緒中呼叫）。"""
+    return not any(
+        market_time.is_nyse_trading_day(day + timedelta(days=k))
+        for k in range(1, 7 - day.weekday())
+    )
+
+
+def _is_first_trading_day_of_week(day: date) -> bool:
+    """同一 ISO 週內，day 之前沒有交易日（同步，須在執行緒中呼叫）。"""
+    return not any(
+        market_time.is_nyse_trading_day(day - timedelta(days=k))
+        for k in range(1, day.weekday() + 1)
+    )
+
+
+def _earnings_date(
+    strict: Optional[date], cached: Optional[date], today: date
+) -> Optional[date]:
+    return min(
+        (d for d in (strict, cached) if d is not None and d >= today), default=None
+    )
+
+
+def _retest_dict(evaluation: Optional[EntryEvaluation]) -> Optional[dict[str, Any]]:
+    if evaluation is None or evaluation.retest is None:
+        return None
+    plan = evaluation.retest
+    return {
+        "floor": _json_safe(plan.floor),
+        "failure_line": _json_safe(plan.failure_line),
+        "mid": _json_safe(plan.mid),
+        "rr": _json_safe(plan.rr),
+        "threshold": _json_safe(plan.threshold),
+        "in_zone": plan.in_zone,
+        "live_rr": _json_safe(plan.live_rr),
+    }
+
+
+def _diagnostics(
+    snap: Ch1MarketSnapshot,
+    pin: PinNoiseResult,
+    *,
+    earnings: Optional[date],
+    evaluation: Optional[EntryEvaluation] = None,
+) -> dict[str, Any]:
+    e = evaluation
+    return {
+        "status": None if e is None else e.status,
+        "stage": None if e is None else e.stage,
+        "entry_kind": None if e is None else e.entry_kind,
+        "watch_kind": None if e is None else e.watch_kind,
+        "slow_bull_exempt": None if e is None else e.slow_bull_exempt,
+        "rr": None if e is None else _json_safe(e.rr),
+        "data_gaps": list(snap.data_gaps),
+        "retest": _retest_dict(e),
+        "skew_percentile": _json_safe(snap.skew_percentile),
+        "pin": {
+            "status": pin.status,
+            "weekly_oi_share": _json_safe(pin.weekly_oi_share),
+            "weekly_gex_share": _json_safe(pin.weekly_gex_share),
+            "ex_weekly_call_wall": _json_safe(pin.ex_weekly_call_wall),
+            "monthly_expiry": _iso(pin.monthly_expiry),
+            "reasons": list(pin.reasons),
+        },
+        "earnings_date": _iso(earnings),
+    }
+
+
+def _classify_pin(snap: Ch1MarketSnapshot, tick: _Tick, spot: float) -> PinNoiseResult:
+    edge = snap.pin
+    return classify_pin_noise(
+        today_et=tick.trade_date,
+        now_utc=tick.now_et,
+        spot=spot,
+        call_wall=snap.call_wall,
+        payload_present=snap.pin_payload_present,
+        as_of_utc=None if edge is None else edge.as_of_utc,
+        as_of_et_date=None if edge is None else edge.as_of_et_date,
+        complete=None if edge is None else edge.complete,
+        evaluated_call_wall=None if edge is None else edge.call_wall,
+        weekly_expiries=() if edge is None else edge.weekly_expiries,
+        monthly_expiry=None if edge is None else edge.monthly_expiry,
+        monthly_target=snap.monthly_target,
+        weekly_oi_share=None if edge is None else edge.weekly_oi_share,
+        weekly_gex_share=None if edge is None else edge.weekly_gex_share,
+        ex_weekly_call_wall=None if edge is None else edge.ex_weekly_call_wall,
+    )
+
+
+class Ch1DryRunPhases:
+    """通道 1 與 OpEx 重估的乾跑階段。"""
+
+    def __init__(self, host: PushEngineDryRunCog) -> None:
+        self.host = host
+        self._last_eval: BoundedCache = BoundedCache(max_size=256)
+        self._cursor = ""
+        self._reeval_cursor: tuple[str, str] = ("", "")
+
+    # ── 通道 1 ───────────────────────────────────────────────────────
+    async def phase_ch1(self, tick: _Tick) -> None:
+        if not self.host._in_regular_session(tick):
+            return
+        if not is_within(tick.now_et, CONFIRMATION_WINDOW_ET):
+            return
+        try:
+            rows = await asyncio.to_thread(get_all_watchlist)
+            watchers: dict[str, set[int]] = {}
+            for uid, sym, _ in rows:
+                symbol = str(sym or "").upper()
+                if symbol and symbol not in _EXCLUDED:
+                    watchers.setdefault(symbol, set()).add(int(uid))
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] 讀取自選清單失敗，CH1 本輪中止: {exc}")
+            return
+        selected = self._select_symbols(sorted(watchers), tick.now_et)
+        if not selected:
+            return
+
+        inputs = await self.host._regime_inputs(tick)
+        unlock = await self.host._unlock_allowed(tick.now_et)
+        regime = route_regime(
+            inputs.spy_spot if inputs else None,
+            inputs.gamma_flip if inputs else None,
+            inputs.vix if inputs else None,
+            inputs.vts_ratio if inputs else None,
+            None if unlock is None else (not unlock),
+        )
+        tick.regime = regime.regime
+        for symbol in selected:
+            try:
+                await self._ch1_symbol(tick, symbol, sorted(watchers[symbol]), regime)
+            except Exception:
+                logger.exception(f"[PushEngineDryRun] {symbol} CH1 評估失敗")
+
+    def _select_symbols(self, symbols: list[str], now_et: datetime) -> list[str]:
+        """到期（≥ 30 分鐘）標的中，從上次游標之後輪轉取最多 6 檔。"""
+        due: list[str] = []
+        for symbol in symbols:
+            last = self._last_eval.get(symbol)
+            if last is None or now_et - last >= CH1_EVAL_INTERVAL:
+                due.append(symbol)
+        after = [s for s in due if s > self._cursor]
+        before = [s for s in due if s <= self._cursor]
+        selected = (after + before)[:CH1_MAX_SYMBOLS_PER_TICK]
+        for symbol in selected:
+            self._last_eval[symbol] = now_et
+        if selected:
+            self._cursor = selected[-1]
+        return selected
+
+    async def _ch1_symbol(
+        self,
+        tick: _Tick,
+        symbol: str,
+        users: list[int],
+        regime: RegimeDecision,
+    ) -> None:
+        # 模組層匯入會踩到既有匯入環，故延遲匯入
+        from services.calendar_service import calendar_service
+
+        snap = await load_ch1_market_snapshot(symbol, tick.now_et, include_skew=True)
+        spot = float("nan") if snap.spot is None else snap.spot
+        pin = _classify_pin(snap, tick, spot)
+        try:
+            strict = await calendar_service.lookup_next_earnings_date_strict(symbol)
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] {symbol} 財報日查詢失敗: {exc}")
+            await self._info(
+                tick,
+                None,
+                symbol,
+                ("財報日查詢失敗（fail-closed）",),
+                _diagnostics(snap, pin, earnings=None),
+            )
+            return
+        earnings = _earnings_date(strict, snap.earnings_date, tick.trade_date)
+        for user_id in users:
+            try:
+                await self._ch1_user(
+                    tick, user_id, symbol, snap, pin, earnings, regime, spot
+                )
+            except Exception:
+                logger.exception(
+                    f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} CH1 評估失敗"
+                )
+
+    async def _info(
+        self,
+        tick: _Tick,
+        user_id: Optional[int],
+        symbol: str,
+        reasons: tuple[str, ...],
+        diag: dict[str, Any],
+    ) -> None:
+        await self.host._record(
+            tick,
+            user_id=user_id,
+            event_kind=EVENT_CH1,
+            verdict=VERDICT_INFO,
+            reasons=reasons,
+            symbol=symbol,
+            channel="CH1",
+            payload={"diagnostics": diag},
+        )
+
+    async def _ch1_user(
+        self,
+        tick: _Tick,
+        user_id: int,
+        symbol: str,
+        snap: Ch1MarketSnapshot,
+        pin: PinNoiseResult,
+        earnings: Optional[date],
+        regime: RegimeDecision,
+        spot: float,
+    ) -> None:
+        base = _diagnostics(snap, pin, earnings=earnings)
+        try:
+            positions = await asyncio.to_thread(
+                push_state.get_engine_positions, user_id, MODE
+            )
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] 讀取引擎持倉失敗 ({user_id}): {exc}")
+            await self._info(
+                tick, user_id, symbol, ("引擎持倉讀取失敗（fail-closed）",), base
+            )
+            return
+        held_stage = next(
+            (p.stage for p in positions if p.symbol.upper() == symbol), None
+        )
+        account = await load_account_snapshot(
+            self.host.bot, user_id, symbols=[symbol], need_nav=False
+        )
+        held_qty = account.held_qty.get(symbol)
+        if held_qty is None:
+            await self._info(
+                tick, user_id, symbol, ("實際持倉未知（fail-closed）",), base
+            )
+            return
+        if held_qty != 0:
+            await self._info(
+                tick,
+                user_id,
+                symbol,
+                ("已持有實際部位，通道 1 段位未接線（fail-closed）",),
+                base,
+            )
+            return
+
+        inputs = Ch1Inputs(
+            symbol=symbol,
+            spot=spot,
+            atr_15m=snap.atr_15m,
+            call_wall=snap.call_wall,
+            sto_cap_price=None,
+            structure_invalidation=snap.structure_invalidation,
+            stock_gamma_flip=snap.stock_gamma_flip,
+            skew_percentile=snap.skew_percentile,
+            call_wall_reanchored_up=False,
+            uoa_call_sweep_ladder=False,
+            momentum=snap.momentum,
+            max_pain=snap.max_pain,
+            earnings_date=earnings,
+            quality=DataQuality(
+                max_pain_degraded=snap.max_pain_degraded,
+                using_cached_data=snap.gex_is_stale,
+                gex_age_minutes=snap.gex_age_minutes,
+                micro_15m_available=snap.atr_15m is not None,
+            ),
+            held_stage=held_stage,
+            volume_breakout=snap.volume_breakout,
+            prev_call_wall=snap.prev_call_wall,
+            gex_profile=snap.gex_profile,
+            pin_noise=pin,
+            retest_old_wall=snap.retest_old_wall,
+        )
+        evaluation = evaluate_channel1(inputs, regime, tick.now_et)
+        diag = _diagnostics(snap, pin, earnings=earnings, evaluation=evaluation)
+        if evaluation.status == "VETOED":
+            diag["shadow"] = await self._shadow(tick, inputs, regime, pin)
+        if evaluation.status == "ENTRY":
+            await self._ch1_entry(tick, user_id, evaluation, snap, diag)
+        elif evaluation.status == "WATCH":
+            await self._ch1_watch(tick, user_id, evaluation, pin, diag)
+        else:
+            await self._info(tick, user_id, symbol, evaluation.reasons, diag)
+
+    async def _shadow(
+        self,
+        tick: _Tick,
+        inputs: Ch1Inputs,
+        regime: RegimeDecision,
+        pin: PinNoiseResult,
+    ) -> dict[str, Any]:
+        """假設 UOA 通過的影子評估；只產出診斷欄位與重估清單樣本，絕不出卡。"""
+        symbol = inputs.symbol
+        try:
+            result = evaluate_channel1(
+                replace(inputs, uoa_call_sweep_ladder=True), regime, tick.now_et
+            )
+            shadow: dict[str, Any] = {
+                "assumption": SHADOW_ASSUMPTION,
+                "status": result.status,
+                "stage": result.stage,
+                "entry_kind": result.entry_kind,
+                "watch_kind": result.watch_kind,
+                "slow_bull_exempt": result.slow_bull_exempt,
+                "rr": _json_safe(result.rr),
+                "reasons": list(result.reasons),
+                "retest": _retest_dict(result),
+            }
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] {symbol} CH1 影子評估失敗: {exc}")
+            return {"assumption": SHADOW_ASSUMPTION, "error": True}
+        if result.status == "WATCH" and result.watch_kind == "PIN_NOISE":
+            try:
+                await self._add_reeval_item(tick, symbol, pin)
+            except Exception as exc:
+                logger.warning(
+                    f"[PushEngineDryRun] {symbol} 影子重估清單寫入失敗: {exc}"
+                )
+                shadow["reeval_write_failed"] = True
+        return shadow
+
+    async def _add_reeval_item(
+        self, tick: _Tick, symbol: str, pin: PinNoiseResult
+    ) -> None:
+        """寫入重估清單；INSERT OR IGNORE，重複寫入不覆蓋既有狀態。"""
+        await push_state.add_opex_reeval_item(
+            MODE,
+            symbol,
+            _week_friday(tick.trade_date).isoformat(),
+            tick.date_text,
+            pin.weekly_call_wall,
+            pin.ex_weekly_call_wall,
+            _iso(pin.monthly_expiry),
+        )
+
+    async def _ch1_entry(
+        self,
+        tick: _Tick,
+        user_id: int,
+        evaluation: EntryEvaluation,
+        snap: Ch1MarketSnapshot,
+        diag: dict[str, Any],
+    ) -> None:
+        symbol = evaluation.symbol
+        stage = 1 if evaluation.stage is None else evaluation.stage
+        account = await load_account_snapshot(
+            self.host.bot, user_id, symbols=[symbol], need_nav=True
+        )
+        counters = await self.host._daily_counters(tick, user_id)
+        spot = float("nan") if snap.spot is None else snap.spot
+        price = float("nan") if account.boxx_price is None else account.boxx_price
+        target = evaluation.target_shares
+        try:
+            card = build_p1_card(
+                evaluation,
+                generated_at=tick.now_et,
+                funding=FundingInstruction(
+                    boxx_shares_to_fund(target * spot, price), price, target, spot
+                ),
+                compliance=ComplianceSnapshot(
+                    is_odd_lot=True,
+                    active_trades_today=counters.active_trades_today,
+                    has_long_stopout_today=counters.has_long_stopout_today,
+                    stage0_count=0,
+                    rs_leader_count=0,
+                ),
+                nav=float("nan") if account.nav is None else account.nav,
+                is_add_on=stage >= 2,
+            )
+        except CardRefused as exc:
+            await self._info(tick, user_id, symbol, (str(exc),), diag)
+            return
+        await self.host._gate_and_record(
+            tick,
+            user_id,
+            SignalRequest(
+                "P1",
+                "NEW_POSITION" if stage == 1 else "ADD_POSITION",
+                symbol,
+                "CH1",
+                stage,
+            ),
+            event_kind=EVENT_CH1,
+            reasons=evaluation.notes,
+            payload={"card": card.to_dict(), "diagnostics": diag},
+            channel="CH1",
+        )
+
+    async def _ch1_watch(
+        self,
+        tick: _Tick,
+        user_id: int,
+        evaluation: EntryEvaluation,
+        pin: PinNoiseResult,
+        diag: dict[str, Any],
+    ) -> None:
+        symbol = evaluation.symbol
+        if evaluation.watch_kind == "PIN_NOISE":
+            try:
+                await self._add_reeval_item(tick, symbol, pin)
+            except Exception as exc:
+                logger.warning(f"[PushEngineDryRun] {symbol} 重估清單寫入失敗: {exc}")
+                await self._info(
+                    tick, user_id, symbol, ("重估清單寫入失敗，不出釘住卡",), diag
+                )
+                return
+        try:
+            card = build_p2_card(evaluation, tick.now_et)
+        except CardRefused as exc:
+            await self._info(tick, user_id, symbol, (str(exc),), diag)
+            return
+        await self.host._gate_and_record(
+            tick,
+            user_id,
+            SignalRequest("P2", "NEW_POSITION", symbol, "CH1", evaluation.stage),
+            event_kind=EVENT_CH1,
+            reasons=evaluation.notes,
+            payload={"card": card.to_dict(), "diagnostics": diag},
+            channel="CH1",
+        )
+
+    # ── OpEx 週末歸檔 ────────────────────────────────────────────────
+    async def phase_opex_archive(self, tick: _Tick) -> None:
+        start = datetime.combine(
+            tick.trade_date,
+            post_close_scan_time(tick.session.session_close_et),
+            tzinfo=tick.now_et.tzinfo,
+        )
+        if not start <= tick.now_et < start + ARCHIVE_WINDOW:
+            return
+        if self.host._node_done(NODE_OPEX_ARCHIVE, tick):
+            return
+        if not await asyncio.to_thread(_is_last_trading_day_of_week, tick.trade_date):
+            return
+        week_key = _week_friday(tick.trade_date).isoformat()
+        # 讀寫例外往外拋：節點不標記，下一個 tick 重試
+        await push_state.archive_opex_reeval_week(MODE, week_key)
+        items = await asyncio.to_thread(
+            push_state.get_opex_reeval_items, MODE, [_STATUS_ARCHIVED]
+        )
+        symbols = [i.symbol for i in items if i.week_key == week_key]
+        label = f"週五盤後歸檔（{format_utc8(tick.now_et)}）{_SHADOW_LABEL}"
+        await self.host._record(
+            tick,
+            user_id=None,
+            event_kind=EVENT_OPEX_ARCHIVE,
+            verdict=VERDICT_INFO,
+            reasons=(label,),
+            payload={
+                "week_key": week_key,
+                "symbols": symbols,
+                "label": label,
+                "shadow_assumption": SHADOW_ASSUMPTION,
+            },
+        )
+        self.host._mark_node(NODE_OPEX_ARCHIVE, tick)
+
+    # ── OpEx 後重估 ──────────────────────────────────────────────────
+    async def phase_opex_reeval(self, tick: _Tick) -> None:
+        if not self.host._in_regular_session(tick):
+            return
+        if not EXECUTION_ET <= tick.now_et.time() < CONFIRMATION_WINDOW_ET.end:
+            return
+        if not await asyncio.to_thread(_is_first_trading_day_of_week, tick.trade_date):
+            return
+        week_key = _week_friday(tick.trade_date).isoformat()
+
+        # 補歸檔：週五歸檔視窗漏跑時，PENDING 列不得直接被過期丟棄。
+        # 任何讀寫失敗都往外拋（本輪中止，不執行過期）。
+        pending = await asyncio.to_thread(
+            push_state.get_opex_reeval_items, MODE, [_STATUS_PENDING]
+        )
+        for missed in sorted({i.week_key for i in pending if i.week_key < week_key}):
+            await push_state.archive_opex_reeval_week(MODE, missed)
+
+        archived = await asyncio.to_thread(
+            push_state.get_opex_reeval_items, MODE, [_STATUS_ARCHIVED]
+        )
+        due = sorted(
+            (i for i in archived if i.week_key < week_key),
+            key=lambda i: (i.week_key, i.symbol),
+        )
+        # 輪轉：持續缺資料的項目不得一直佔住每輪名額
+        cursor = self._reeval_cursor
+        ordered = [i for i in due if (i.week_key, i.symbol) > cursor]
+        ordered += [i for i in due if (i.week_key, i.symbol) <= cursor]
+        for item in ordered[:OPEX_REEVAL_MAX_PER_TICK]:
+            self._reeval_cursor = (item.week_key, item.symbol)
+            try:
+                await self._reeval_item(tick, item)
+            except Exception:
+                logger.exception(f"[PushEngineDryRun] {item.symbol} OpEx 重估失敗")
+
+        cutoff = _week_friday(tick.trade_date - timedelta(days=OPEX_EXPIRE_DAYS))
+        await push_state.expire_opex_reeval_items(
+            MODE, before_week_key=cutoff.isoformat()
+        )
+
+    async def _reeval_item(self, tick: _Tick, item: push_state.OpexReevalItem) -> None:
+        snap = await load_ch1_market_snapshot(item.symbol, tick.now_et)
+        spot, wall, age = snap.spot, snap.call_wall, snap.gex_age_minutes
+        if (
+            spot is None
+            or wall is None
+            or snap.gex_is_stale
+            or age is None
+            or not age <= GEX_MAX_AGE_MINUTES
+        ):
+            return  # 維持 ARCHIVED，下一輪重試
+        room, _, rr = spot_geometry(
+            spot=spot,
+            target=wall,
+            atr_15m=snap.atr_15m,
+            structure_invalidation=snap.structure_invalidation,
+            risk_atr_mult=CH1_RISK_ATR15_MULT,
+            risk_min_pct=CH1_RISK_MIN_PCT,
+            risk_max_pct=CH1_RISK_MAX_PCT,
+        )
+        meets = (
+            room is not None
+            and rr is not None
+            and room >= CH1_WALL_MIN_ROOM_PCT
+            and rr >= CH1_MIN_RR
+        )
+        room_text = _MISSING if room is None else f"{room:+.2f}%"
+        rr_text = _MISSING if rr is None else f"{rr:.2f}"
+        verdict_text = (
+            "達標，可於 11:30 ET 後依通道 1 正常評估" if meets else "仍未達標"
+        )
+        label = (
+            f"OpEx 後重估{_SHADOW_LABEL}：CallWall ${wall:.2f}（空間 {room_text}）"
+            f"R/R {rr_text}（常態門檻 {CH1_MIN_RR:.2f}）→ {verdict_text}"
+        )
+        payload: dict[str, Any] = {
+            "week_key": item.week_key,
+            "flagged_weekly_call_wall": _json_safe(item.weekly_call_wall),
+            "flagged_ex_weekly_call_wall": _json_safe(item.ex_weekly_call_wall),
+            "call_wall_now": _json_safe(wall),
+            "room_pct": _json_safe(room),
+            "rr": _json_safe(rr),
+            "meets_normal": meets,
+            "label": label,
+            "shadow_assumption": SHADOW_ASSUMPTION,
+        }
+        await self.host._record(
+            tick,
+            user_id=None,
+            event_kind=EVENT_OPEX_REEVAL,
+            verdict=VERDICT_INFO,
+            reasons=(label,),
+            symbol=item.symbol,
+            payload=payload,
+        )
+        await push_state.complete_opex_reeval_item(
+            MODE,
+            item.symbol,
+            item.week_key,
+            json.dumps(payload, ensure_ascii=False, allow_nan=False),
+        )

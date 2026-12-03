@@ -22,8 +22,9 @@ BOXX 歸集、尾盤核心、收盤後 15 分驗證）評估 −3x 清倉、排�
 - 熔斷缺口：排程執行會呼叫 `increment_active_trades`（避險切換屬規格列舉的熔斷事件，
   且隔離在乾跑命名空間）；規格也把「停損」算進熔斷，但 `mark_long_stopout` 不增加
   `active_trades_today`。此缺口刻意不處理，留待翻轉實推前決定。
-- 總經日曆讀取失敗目前以「空事件＋日曆未知」交給防火牆；本模組所有請求皆為白名單，
-  不受影響。Stage 5 接入非白名單訊號前，必須先確認此處對日曆缺值 fail-closed。
+- 總經日曆以嚴格讀取取得；讀取失敗一律「空事件＋日曆未知」交給防火牆，非白名單
+  訊號（通道 1）因此 fail-closed。
+- 通道 1 評估與 OpEx 歸檔／重估見 `cogs/trading/push_engine_ch1.py`。
 - 當日乾跑日誌讀取失敗（或筆數達 `LOG_SCAN_LIMIT`，視為讀取不完整）時不當成「沒有紀錄」：
   體制階段整輪中止（不分派、不寫 REGIME 列、不更新記憶體）、BOXX 歸集記為失敗；
   只會多寫 INFO 列的去重（STATE／逾期／資料無效）則改為跳過寫入（寧可少寫、不重複）。
@@ -48,8 +49,9 @@ from typing import Any, Optional
 
 import config
 import market_time
+from cogs.trading.push_engine_ch1 import Ch1DryRunPhases
 from database import push_engine_state as push_state
-from database.calendar_cache import get_macro_events_between, get_macro_month_status
+from database.calendar_cache import get_macro_month_status, read_macro_events_between
 from database.holdings import get_user_holdings
 from database.orders import get_all_active_orders
 from database.portfolio import get_user_portfolio
@@ -339,6 +341,7 @@ class PushEngineDryRunCog(commands.Cog):
         self._regime_state: Optional[_RegimeMemory] = None
         self._overdue_seen: BoundedCache = BoundedCache(max_size=256)
         self._cc_unlock: Optional[tuple[datetime, Optional[bool]]] = None
+        self._ch1 = Ch1DryRunPhases(self)
         self.push_engine_task.start()
 
     async def cog_unload(self) -> None:
@@ -387,12 +390,25 @@ class PushEngineDryRunCog(commands.Cog):
             self._phase_execution,
             self._phase_tail,
             self._phase_verify,
+            self._phase_ch1,
+            self._phase_opex_archive,
+            self._phase_opex_reeval,
         )
         for phase in phases:
             try:
                 await phase(tick)
             except Exception:
                 logger.exception(f"[PushEngineDryRun] 階段 {phase.__name__} 發生例外")
+
+    # ── 通道 1 與 OpEx（實作在 push_engine_ch1）──────────────────────
+    async def _phase_ch1(self, tick: _Tick) -> None:
+        await self._ch1.phase_ch1(tick)
+
+    async def _phase_opex_archive(self, tick: _Tick) -> None:
+        await self._ch1.phase_opex_archive(tick)
+
+    async def _phase_opex_reeval(self, tick: _Tick) -> None:
+        await self._ch1.phase_opex_reeval(tick)
 
     # ── 時段／行事曆 ─────────────────────────────────────────────────
     async def _load_session(self, day: date) -> Optional[SessionContext]:
@@ -494,7 +510,7 @@ class PushEngineDryRunCog(commands.Cog):
                     get_macro_month_status(key) is not None
                     for key in _month_keys(lo, hi)
                 )
-                rows = get_macro_events_between(lo.isoformat(), hi.isoformat())
+                rows = read_macro_events_between(lo.isoformat(), hi.isoformat())
                 return rows, months_ok
 
             rows, known = await asyncio.to_thread(_read)
