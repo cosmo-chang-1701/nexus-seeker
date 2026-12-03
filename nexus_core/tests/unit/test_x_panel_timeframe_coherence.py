@@ -16,7 +16,16 @@ from market_analysis.squeeze_entry.intraday_conflict import (
     negative_momentum_tfs,
 )
 
-GEX_FIELD = "🧲 Gamma 曝險分布"
+GEX_FIELD = "🧲 GEX 結構與體制"
+
+
+@pytest.fixture(autouse=True)
+def _post_market_phase() -> Iterator[None]:
+    """交易時段固定為盤後，測試結果不隨實際時鐘改變（UOA 展開／折疊依時段）。"""
+    with patch(
+        "cogs.embed_builders.portfolio_embeds._session_phase", return_value="盤後"
+    ):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -113,7 +122,7 @@ def test_b1_spcx_intraday_conflict_and_wide_stop() -> None:
     text = _render(_spcx())
     assert "⚠ 日內衝突: 65m 動能-8.67加速向下、15m 放量陰線2.82x破LVN $161.32" in text
     assert "（判定未改）" in text and "日線訊號落後" not in text
-    assert "🟢 可進場" in text  # 判定不受影響
+    assert "⏸ 進場訊號" in text  # 引擎判定不受影響（全局閘門阻擋只改呈現）
     assert "⚠ 超寬（5%倉≈0.80% NAV）" in text
 
 
@@ -129,10 +138,10 @@ def test_b1_callwall_hug_line() -> None:
     d["gex_profile_data"]["call_wall"] = 160.95
     d["gex_profile_data"]["gex_profile"]["160.95"] = 3_000_000.0
     text = _render(d)
-    # 不再有獨立的「上檔」行，改於判定行尾附「⚠封頂」
+    # 不再有獨立的「上檔」行，改於擠壓行尾附「⚠封頂」
     assert "⚠ 上檔: 距 CallWall" not in text
-    verdict = next(ln for ln in text.splitlines() if "判定:" in ln and "可進場" in ln)
-    assert verdict.rstrip().endswith("⚠封頂") or "⚠封頂" in verdict
+    verdict = next(ln for ln in text.splitlines() if "現貨擠壓:" in ln)
+    assert "⏸ 進場訊號" in verdict and "⚠封頂" in verdict
 
 
 def test_b1_no_conflict_no_line() -> None:
@@ -145,16 +154,6 @@ def test_b1_no_conflict_no_line() -> None:
     d["squeeze_eval"].result.stop = 155.0
     text = _render(d)
     assert "日內衝突" not in text and "超寬" not in text
-
-
-def test_b1_turn_note_shares_helper_and_keeps_wording() -> None:
-    d = _spcx()
-    d["psq_result"] = {
-        "is_squeezing": False, "momentum": 3.0, "squeeze_level": "Release",
-        "direction": "Long", "vix_momentum_label": "NORMAL",
-    }  # fmt: skip
-    text = _render(d)
-    assert "⚠ 日內轉弱: 65m/15m 動能<0" in text
 
 
 def test_helper_boundaries() -> None:
@@ -191,20 +190,6 @@ def _bounce(color: str, rvol: float = 0.55) -> dict[str, Any]:
     return d
 
 
-def test_b2_bear_flag() -> None:
-    assert "無量反彈＋15m 空方動能加速（疑似熊旗）" in _render(_bounce("Red"))
-
-
-def test_b2_decelerating_keeps_original_text() -> None:
-    text = _render(_bounce("Golden"))
-    assert "疑似熊旗" not in text and "缺乏放量代償" in text
-
-
-def test_b2_rvol_above_threshold_keeps_original_text() -> None:
-    text = _render(_bounce("Red", rvol=0.8))
-    assert "疑似熊旗" not in text and "缺乏放量代償" in text
-
-
 # --- B3 ---------------------------------------------------------------------
 
 
@@ -216,48 +201,18 @@ def _skew(pct: float, pcr: float, dp: float = -0.5) -> dict[str, Any]:
     )  # fmt: skip
 
 
-def test_b3_high_skew_not_labelled_sync() -> None:
-    text = _render(_skew(93.0, 0.70))
-    assert "未達背離門檻（Skew 93% 高避險／PCR 0.70）" in text
-    assert "勿以 PCR 單獨判多" in text
-    assert "狀態: \u001b[1;32m同步" not in text
-
-
-def test_b3_pcr_high_only_label_no_action() -> None:
-    text = _render(_skew(93.0, 1.00))
-    assert "未達背離門檻" in text and "勿以 PCR 單獨判多" not in text
-
-
-def test_b3_lower_skew_stays_sync() -> None:
-    text = _render(_skew(80.0, 0.70))
-    assert "同步" in text and "未達背離門檻" not in text
-
-
 def test_b3_premarket_zero_pcr_excluded() -> None:
     text = _render(_skew(93.0, 0.0))
     assert "未達背離門檻" not in text
 
 
-def test_b3_premarket_iv_suppresses_label() -> None:
-    """盤前（iv_data.is_premarket）時 Target Lock 的 PCR 顯示為「--」，B3 也不得出現。"""
-    from tests.unit.test_x_panel_embed_budget import _mrvl_data
-
-    d = _mrvl_data()  # fixture 的 IV 為盤前
-    d.update(skew=3.0, skew_percentile=93.0, pcr={"volume_pcr": 0.7, "oi_pcr": 0.9})
-    assert "未達背離門檻" not in _render(d)
-    object.__setattr__(d["iv_data"], "is_premarket", False)
-    assert "未達背離門檻" in _render(d)
-
-
 def test_b3_uses_named_pcr_constants() -> None:
-    from cogs.embed_builders import portfolio_embeds as pe
+    import cogs.embed_builders.portfolio_embeds as pe
 
-    assert pe._PCR_DIVERGENCE_LOW == 0.40 and pe._PCR_BULLISH_NEUTRAL == 0.90
-    # PCR 剛好 0.40：不屬 High Divergence（< 0.40），應落入 B3 標示
-    assert "未達背離門檻" in _render(_skew(93.0, 0.40))
-    # 0.39 為 High Divergence（既有判定），不得被 B3 取代
-    text = _render(_skew(93.0, 0.39))
-    assert "未達背離門檻" not in text and "結構性情緒背離" in text
+    assert pe._PCR_DIVERGENCE_LOW == 0.40
+    # PCR 剛好 0.40 不屬結構背離（< 0.40）；0.39 才標示
+    assert "結構背離" not in _render(_skew(93.0, 0.40))
+    assert "｜⚠️ 結構背離" in _render(_skew(93.0, 0.39))
 
 
 # --- B4 ---------------------------------------------------------------------
@@ -279,8 +234,7 @@ def _fri_close_prior() -> datetime:
 
 def test_b4_shift_overlay() -> None:
     text = _render(_mp(_spcx(), 150.0), _fri_close_prior())
-    assert "重心轉移：10-10 $162.50 → 10-17 $150.00 (-7.8%)，結算後釘住失效" in text
-    assert "結算轉移:" in text
+    assert "結算後重心轉移" in text
 
 
 def test_b4_small_gap_no_overlay() -> None:
@@ -558,7 +512,7 @@ def _worst_case_data(extreme: bool = False) -> dict[str, Any]:
     d = _mrvl_data()
     # --- PR-A：紙牆、貼牆、STO CALL 封頂行、STO PUT 跌破行
     d["gex_profile_data"]["gex_profile"]["270.0"] = 200_000
-    d["gex_profile_data"]["call_wall"] = 284.9
+    d["gex_profile_data"]["call_wall"] = 285.0  # 熱力圖須含 CallWall 履約價
     d["gex_profile_data"]["gex_profile"]["285.0"] = 522188798
     d["sto_physical_cap_strikes"] = d["sto_physical_cap_strikes"] + [
         {
@@ -638,10 +592,10 @@ def test_worst_case_all_new_lines_within_budget() -> None:
     assert any(GEX_FIELD in (f.name or "") for f in embed.fields)
     assert len(embed.to_dict()["fields"]) == len(embed.fields), "欄位被靜默 pop"
     for needle in (
-        "〔紙牆", "貼牆", "STO CALL 1,200口", "已跌破(價內)", "日內衝突",
-        "⚠封頂", "超寬", "重心轉移", "未達背離門檻",
-        "結算日引力", "IV Rank 極高", "0 口原因", "時框建議",
-        "VIX 戰情階梯", "單一標的集中度", "W 擠壓釋放", "自動壓力區",
+        "PutWall 紙牆", "貼牆壓制", "日內衝突",
+        "⚠封頂", "超寬", "重心轉移", "Skew 3.00% (93%)",
+        "結算日引力", "IVR 95% 極高", "賣 Put (16Δ)", "時框建議",
+        "⛔ 0 口", "W 擠壓釋放", "自動壓力區",
     ):  # fmt: skip
         assert needle in text, needle
     assert _total_chars(embed) <= 5330, _total_chars(embed)
@@ -696,6 +650,11 @@ def test_extreme_overflow_trims_uoa_but_keeps_gex_and_target_lock(
     idx = next(i for i, f in enumerate(embed.fields) if "異常活動" in (f.name or ""))
     injected = embed.fields[idx].value
     pad_name = "補位"
+    # 版面瘦身後單一補位欄放不滿超額量，先墊不可縮減的單行圍欄欄位
+    while 5800 + 400 + 50 - _total_chars(embed) - len(pad_name) > 1024:
+        embed.add_field(
+            name="墊", value="```ansi\n" + "字" * 600 + "\n```", inline=False
+        )
     room = 5800 + 400 + 50 - _total_chars(embed) - len(pad_name)
     assert 40 < room <= 1024, room
     embed.add_field(
@@ -709,7 +668,7 @@ def test_extreme_overflow_trims_uoa_but_keeps_gex_and_target_lock(
     assert kept[-1]["value"] == original[pad_name]
     by_name = {f["name"]: f["value"] for f in kept}
     gex = [n for n in by_name if GEX_FIELD in n]
-    lock = [n for n in by_name if "Target Lock" in n]
+    lock = [n for n in by_name if "執行與風控" in n]
     assert gex and lock
     for n in gex + lock:
         assert by_name[n] == original[n]
@@ -730,7 +689,7 @@ def test_b1_verdict_line_gets_cap_suffix_only_for_entry() -> None:
     d["gex_profile_data"]["call_wall"] = 160.95
     d["gex_profile_data"]["gex_profile"]["160.95"] = 3_000_000.0
     text = _render(d)
-    assert "判定: 🟢 可進場 T3 → 建議部位 5% ⚠封頂" in text
+    assert "現貨擠壓: ⏸ 進場訊號 T3 → 部位上限 5% ⚠封頂（全局判定：觀察名單）" in text
     d["squeeze_eval"].result.status = "WATCH"
     assert "⚠封頂" not in _render(d)
 

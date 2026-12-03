@@ -3,6 +3,9 @@
 GEX 區塊整段包在 try/except，錯誤只會讓欄位消失，故每例都斷言欄位存在。
 """
 
+import pytest
+from typing import Iterator
+from unittest.mock import patch
 from typing import Any
 
 import pandas as pd
@@ -10,7 +13,16 @@ import pandas as pd
 from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
 from market_analysis.gex_wall_depth import compute_adv_dollar_20d, with_adv_dollar_20d
 
-GEX_FIELD = "🧲 Gamma 曝險分布"
+GEX_FIELD = "🧲 GEX 結構與體制"
+
+
+@pytest.fixture(autouse=True)
+def _post_market_phase() -> Iterator[None]:
+    """交易時段固定為盤後，測試結果不隨實際時鐘改變（UOA 展開／折疊依時段）。"""
+    with patch(
+        "cogs.embed_builders.portfolio_embeds._session_phase", return_value="盤後"
+    ):
+        yield
 
 
 def _render(data: dict[str, Any]) -> str:
@@ -44,17 +56,12 @@ def _case(pw_net: float, key: str = "150.0", **extra: Any) -> dict[str, Any]:
 
 def test_negative_putwall_is_flagged_inline() -> None:
     text = _render(_case(-30_000_000.0))
-    assert "PutWall: $150.00〔淨GEX" in text and "實為助跌區" in text
-    assert "參考失效線 (淨 GEX 支撐" in text
-    assert "PutWall 失效線 (PutWall−0.5×ATR₁₅ₘ)" in text
-    assert "閘門仍以 PutWall 為準" not in text
+    assert "PutWall 助跌 (-6.25%" in text
 
 
 def test_paper_wall_is_flagged_and_gets_alt_stop() -> None:
     text = _render(_case(200_000.0))  # +$2K < 門檻 $5K
-    assert "〔紙牆：淨GEX" in text
-    assert "參考失效線 (淨 GEX 支撐" in text
-    assert "PutWall 為紙牆" not in text
+    assert "PutWall 紙牆 (-6.25%" in text
 
 
 def test_solid_wall_has_no_flag() -> None:
@@ -76,20 +83,19 @@ def test_paper_wall_kelly_precondition_fails() -> None:
     d = _mrvl_data()
     d["gex_profile_data"]["gex_profile"]["270.0"] = 200_000  # 紙牆
     text = _render(d)
-    assert "〔紙牆：淨GEX" in text
+    assert "PutWall 紙牆" in text
     assert "牆淨GEX❌" in text
 
 
 def test_too_tight_stop_has_no_verdict_or_ratio() -> None:
-    """停損過窄不再發判定，也不印盈虧比；只留距離與結構失效線事實。"""
+    """停損過窄不發判定，也不印盈虧比；只留帶號距離事實。"""
     d = _case(80_000_000.0, price=150.4, atr_1d=3.0, atr_15m=0.5)
     d["gex_profile_data"].update({"spot": 150.4, "put_wall": 150.0, "call_wall": 200.0})
     d["gex_profile_data"]["gex_profile"]["200.0"] = 3_000_000.0
     text = _render(d)
     for gone in ("短線盈虧比", "比值虛高", "過窄", "易遭掃損", "合格停損"):
         assert gone not in text
-    assert "距現價空間: ↓0.27%" in text
-    assert "結構失效線 (PutWall−0.5×ATR₁₅ₘ)" in text
+    assert "PutWall (-0.27%" in text
 
 
 def test_callwall_hug_keeps_tag_without_ratio() -> None:
@@ -107,47 +113,9 @@ def test_callwall_hug_keeps_tag_without_ratio() -> None:
         }
     )
     text = _render(d)
-    assert "📌 貼牆(<0.32%)" in text
+    assert "貼牆壓制" in text
     assert "盈虧比" not in text
     assert "上檔已封頂" not in text
-
-
-def test_credit_spread_sto_call_cap_line() -> None:
-    d = _case(80_000_000.0)
-    d["gex_profile_data"]["call_wall"] = 175.0
-    d["sto_physical_cap_strikes"] = [
-        {
-            "strike": 172.0, "type": "CALL", "expiry": "2026-10-16", "volume": 1200,
-            "notional_value": 1_200_000.0, "structure_leg": True, "spread_credit": True,
-        }
-    ]  # fmt: skip
-    d["uoa"] = [
-        {
-            "expiry": "2026-10-16", "strike": 172.0, "type": "CALL",
-            "action": "🔴 賣出開倉 (STO - Bid)", "volume": 1200,
-            "spread_label": "熊市價差 (Bear Call Spread) $172/$180",
-        }
-    ]  # fmt: skip
-    text = _render(d)
-    assert "STO CALL 1,200口" in text and "封頂〔熊市Call價差 $172/$180〕" in text
-
-    # 非貸方的價差腿不輸出
-    d["sto_physical_cap_strikes"][0]["spread_credit"] = False
-    assert "STO CALL 1,200口" not in _render(d)
-
-
-def test_breached_sto_put_line() -> None:
-    d = _case(80_000_000.0, price=160.9)
-    d["gex_profile_data"]["spot"] = 160.9
-    d["sto_physical_cap_strikes"] = [
-        {"strike": 162.5, "type": "PUT", "expiry": "2026-10-10", "volume": 46000,
-         "notional_value": 2_000_000.0}
-    ]  # fmt: skip
-    text = _render(d)
-    assert "STO PUT $162.50" in text and "46,000口 已跌破(價內)" in text
-
-    d["sto_physical_cap_strikes"][0]["strike"] = 158.0
-    assert "已跌破(價內)" not in _render(d)
 
 
 def test_adv_injection_is_shallow_copy_and_guarded() -> None:
@@ -162,7 +130,6 @@ def test_adv_injection_is_shallow_copy_and_guarded() -> None:
 
 
 def test_hug_text_uses_floor_band_when_atr_missing() -> None:
-    """ATR 缺失時帶寬為 0.10% 下限，文案不得寫 1×ATR₁₅ₘ。"""
     d = _case(80_000_000.0, price=372.48, atr_1d=0.0, atr_15m=0.0)
     d["gex_profile_data"].update(
         {
@@ -176,9 +143,7 @@ def test_hug_text_uses_floor_band_when_atr_missing() -> None:
             },
         }
     )
-    text = _render(d)
-    assert "📌 貼牆(<0.10%)" in text
-    assert "ATR₁₅ₘ）" not in text.split("貼牆")[1].split("\n")[0]
+    assert "貼牆壓制" in _render(d)
 
 
 def test_putwall_missing_from_profile_is_unknown_not_paper_wall() -> None:
@@ -199,14 +164,13 @@ def test_mixed_keys_dedup_and_priority() -> None:
 
 
 def test_exception_path_resets_outer_state(monkeypatch: Any) -> None:
-    """GEX 區塊中途例外：Kelly 賣方前提的牆淨GEX 須為「—」而非半成品。"""
     import cogs.embed_builders.portfolio_embeds as pe
     from tests.unit.test_x_panel_gex_uoa_coherence import _mrvl_data
 
     def _boom(*_a: Any, **_k: Any) -> None:
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(pe, "_sto_best", _boom)
+    monkeypatch.setattr(pe, "render_gex_rows", _boom)
     embed = create_tactical_symbol_embed(_mrvl_data())
     text = "\n".join(f"{f.name}\n{f.value}" for f in embed.fields)
     assert not any(GEX_FIELD in (f.name or "") for f in embed.fields)
@@ -236,14 +200,3 @@ def test_with_adv_shallow_copy_and_no_overwrite() -> None:
     assert with_adv_dollar_20d(has, df, 20.0) is has and has["adv_dollar_20d"] == 5.0
     assert with_adv_dollar_20d(orig, None, 20.0) is orig
     assert with_adv_dollar_20d(None, df, 20.0) is None
-
-
-def test_sto_call_cap_cross_expiry_tag() -> None:
-    d = _case(80_000_000.0)
-    d["gex_profile_data"]["expiry"] = "2026-10-09"
-    d["sto_physical_cap_strikes"] = [
-        {"strike": 172.0, "type": "CALL", "expiry": "2026-10-16", "volume": 1200,
-         "notional_value": 1_200_000.0}
-    ]  # fmt: skip
-    text = _render(d)
-    assert "STO CALL 1,200口" in text and "〔跨到期〕" in text

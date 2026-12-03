@@ -106,11 +106,8 @@ def test_nvda_structural_warning_price_up_and_extreme_skew() -> None:
     }
 
     embed = create_tactical_symbol_embed(mock_data)
-    fields = {f.name: f.value for f in embed.fields}
-
-    edge_text = str(fields["📐 情緒與邊緣偵測 (Edge Detection)"])
-    assert "⚠️ 警告：結構性情緒背離" in edge_text
-    assert "留意結構性背離：建議降槓桿、以保護性結構防禦" in edge_text
+    text = "\n".join(f"{x.name}\n{x.value}" for x in embed.fields)
+    assert "⚠️ 結構背離" in text
 
 
 def test_nvda_structural_divergence_skew_vs_volume_pcr() -> None:
@@ -143,11 +140,8 @@ def test_nvda_structural_divergence_skew_vs_volume_pcr() -> None:
     }
 
     embed = create_tactical_symbol_embed(mock_data)
-    fields = {f.name: f.value for f in embed.fields}
-
-    edge_text = str(fields["📐 情緒與邊緣偵測 (Edge Detection)"])
-    assert "⚠️ 警告：結構性情緒背離" in edge_text
-    assert "高度背離：避免追價買權；僅允許小倉位收租並搭配保護" in edge_text
+    text = "\n".join(f"{x.name}\n{x.value}" for x in embed.fields)
+    assert "⚠️ 結構背離" in text
 
 
 def test_tsla_structural_divergence_low_skew_high_pcr() -> None:
@@ -180,46 +174,8 @@ def test_tsla_structural_divergence_low_skew_high_pcr() -> None:
     }
 
     embed = create_tactical_symbol_embed(mock_data)
-    fields = {f.name: f.value for f in embed.fields}
-
-    edge_text = str(fields["📐 情緒與邊緣偵測 (Edge Detection)"])
-    assert "⚠️ 警告：結構性情緒背離" in edge_text
-
-
-def test_price_drop_and_iv_suppression_divergence() -> None:
-    """情境 4: 現價暴跌 (quote.dp < -3.0) 且 IV Rank 極低 (< 15%)
-    預期觸發: '情緒背離 (現價暴跌但波動率極低)'
-    """
-    mock_data: Dict[str, Any] = {
-        "symbol": "NVDA",
-        "price": 110.00,
-        "quote": {
-            "c": 110.00,
-            "dp": -5.0,
-            "d": -5.8,
-            "o": 115.0,
-            "h": 116.0,
-            "l": 109.0,
-            "pc": 115.8,
-        },
-        "skew": 3.0,
-        "skew_percentile": 40.0,
-        "polymarket_odds": "N/A",
-        "pcr": {"volume_pcr": 0.9},
-        "iv_data": {
-            "iv_rank": 10.0,
-            "current_iv": 0.25,
-            "iv_percentile": 12.0,
-            "iv_status": "Low",
-        },
-    }
-
-    embed = create_tactical_symbol_embed(mock_data)
-    fields = {f.name: f.value for f in embed.fields}
-
-    edge_text = str(fields["📐 情緒與邊緣偵測 (Edge Detection)"])
-    assert "情緒背離 (現價暴跌但波動率極低)" in edge_text
-    assert "異常背離：現價大跌但 IV Rank 極低" in edge_text
+    text = "\n".join(f"{x.name}\n{x.value}" for x in embed.fields)
+    assert "⚠️ 結構背離" in text
 
 
 def test_nvda_normal_synchronized_market_state() -> None:
@@ -252,11 +208,9 @@ def test_nvda_normal_synchronized_market_state() -> None:
     }
 
     embed = create_tactical_symbol_embed(mock_data)
-    fields = {f.name: f.value for f in embed.fields}
-
-    edge_text = str(fields["📐 情緒與邊緣偵測 (Edge Detection)"])
-    assert "狀態: \x1b[1;32m同步\x1b[0m" in edge_text
-    assert "建議: \x1b[1;32m保持觀察\x1b[0m" in edge_text
+    text = "\n".join(f"{x.name}\n{x.value}" for x in embed.fields)
+    assert "結構背離" not in text
+    assert "(55%)" in text
 
 
 def test_polymarket_na_hides_market_intention() -> None:
@@ -286,54 +240,10 @@ def test_polymarket_na_hides_market_intention() -> None:
     }
 
     embed = create_tactical_symbol_embed(mock_data)
-    fields = {f.name: f.value for f in embed.fields}
-
-    edge_text = str(fields["📐 情緒與邊緣偵測 (Edge Detection)"])
-    assert "巨鯨意圖映射" not in edge_text
-    assert "狀態: \x1b[1;32m同步\x1b[0m" in edge_text
-
-
-def test_core_indicators_tab_only_retains_calculated_summary() -> None:
-    """驗證『核心指標』頁籤僅在 ANSI 區塊保留計算後的 Polymarket 結果，不展開超連結。"""
-    mock_data: Dict[str, Any] = {
-        "symbol": "NVDA",
-        "price": 128.00,
-        "quote": {
-            "c": 128.00,
-            "dp": 0.5,
-            "d": 0.6,
-            "o": 127.5,
-            "h": 129.0,
-            "l": 127.0,
-            "pc": 127.4,
-        },
-        "skew": 4.5,
-        "skew_percentile": 55.0,
-        "polymarket_summary": "🟢 68.0% 巨鯨看多 (1檔加權 · 池量 $1.20M)",
-        "polymarket_odds": "[Will Nvidia hit $150 in September?](https://polymarket.com/event/nvda-150) (Yes: 68.0% · 池量 $1.20M)",
-        "pcr": {"volume_pcr": 0.85},
-        "iv_data": {
-            "iv_rank": 45.0,
-            "current_iv": 0.48,
-            "iv_percentile": 50.0,
-            "iv_status": "Normal",
-        },
-    }
-
-    embed = create_tactical_symbol_embed(mock_data)
-    fields = {f.name: f.value for f in embed.fields}
-
-    edge_text = str(fields["📐 情緒與邊緣偵測 (Edge Detection)"])
-
-    # 1. 驗證 ANSI 區塊內保留計算結果
-    assert "巨鯨意圖映射 (Market Intention)" in edge_text
-    assert (
-        "Polymarket: \x1b[1;34m🟢 68.0% 巨鯨看多 (1檔加權 · 池量 $1.20M)\x1b[0m"
-        in edge_text
-    )
-
-    # 2. 驗證超連結列表已自『核心指標』頁籤移除
-    assert "**🐋 Polymarket 預測勝率：**" not in edge_text
+    text = "\n".join(f"{x.name}\n{x.value}" for x in embed.fields)
+    assert "巨鯨意圖映射" not in text
+    assert "Polymarket:" not in text
+    assert "結構背離" not in text
 
 
 def test_media_sentiment_tab_renders_hyperlinks() -> None:

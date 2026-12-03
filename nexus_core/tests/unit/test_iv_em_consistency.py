@@ -114,7 +114,7 @@ async def test_scale_error_is_corrected_before_db_write() -> None:
 @pytest.mark.asyncio
 async def test_scale_corrected_iv_tenor_follows_straddle_expiry() -> None:
     """尺度修正後 IV 來自跨式，current_iv_expiry／dte 必須與跨式同源，不能停在最近到期。"""
-    from datetime import date, timedelta
+    from datetime import timedelta
 
     today = date.today()
     near = (today + timedelta(days=1)).isoformat()
@@ -200,35 +200,15 @@ def _iv(**overrides: Any) -> IVMetrics:
     return IVMetrics(**base)
 
 
-def test_em_line_discloses_straddle_iv_and_correction() -> None:
-    text = _embed_text(
-        {
-            "symbol": "SNDK",
-            "quote": {"c": SNDK_SPOT},
-            "iv_data": _iv(iv_scale_corrected=True),
-        }
-    )
-    assert "跨式定價，隱含 IV 89.2%" in text
-    assert "已改用跨式反推值" in text
-
-
 def test_term_structure_deadband_is_labelled_flat() -> None:
-    text = _embed_text({"symbol": "MRNA", "quote": {"c": 170.0}, "iv_data": _iv()})
-    assert "持平 (Flat, 0.95~1.05)" in text
+    from unittest.mock import patch
+
+    with patch(
+        "cogs.embed_builders.portfolio_embeds._session_phase", return_value="盤中"
+    ):
+        text = _embed_text({"symbol": "MRNA", "quote": {"c": 170.0}, "iv_data": _iv()})
+    assert "持平 " in text
     assert "正常 (Normal)" not in text
-
-
-def test_live_iv_earnings_after_near_term_wording() -> None:
-    iv = _iv(
-        has_earnings_event=True,
-        earnings_date=(date.today() + timedelta(days=10)).isoformat(),
-        earnings_after_near_term=True,
-        iv_term_structure_status="Contango",
-        term_structure_ratio=0.74,
-    )
-    text = _embed_text({"symbol": "MU", "quote": {"c": 1073.0}, "iv_data": iv})
-    assert "晚於近月到期，期限結構未含事件溢價" in text
-    assert "快取波動率可能低估" not in text
 
 
 def _psq() -> dict[str, Any]:

@@ -14,7 +14,7 @@ Nexus Seeker 設計了**「多層別名矩陣（StockAliasMatrix）自動關聯 
 ### 1.2 適用市場環境與制度角色
 - **重大財報與產品發布會前夕**：比對預測市場對公司關鍵指標達標的機率與期權做市商對尾端風險的定價（Skew 與 Volume PCR）。
 - **極端情緒背離頂底捕捉**：當預測市場巨鯨看多但機構大舉購買 Put 避險（Skew > 80%）時發出追高警戒；或預測市場偏空但機構偏斜極度低廉（Skew < 20%）時發出左側反彈觀察指引。
-- **終端深度分析（Symbol Hub）**：於 `/x symbol:` 中提供秒級回應的雙頁籤切換體驗（`btn_home` 微結構主頁 vs `btn_sentiment` 輿情社群頁）。
+- **終端深度分析（Symbol Hub）**：於 `/x symbol:` 中提供秒級回應的雙頁籤切換體驗（`btn_home` 微結構主頁 vs `btn_sentiment` 輿情社群頁）。（2026-12 奧卡姆版面：`btn_home` 不再顯示 15m K 棒 OHLC 明細，也不再印 Polymarket 意圖映射與情緒「建議」行；這些內容只在 `btn_sentiment` 的「媒體情緒」分頁查看。`btn_home` 頂部以 🚦 判定作為唯一的追蹤決策出口，見 [`../valuation_pricing/03_skew_pcr_divergence_confluence.md`](../valuation_pricing/03_skew_pcr_divergence_confluence.md) §5.6。）
 
 ---
 
@@ -106,7 +106,7 @@ flowchart TD
     UserCmd(["指令: /x symbol: 標的"]) --> RenderHub["渲染 SymbolHubView (預設 Tab 1: btn_home)"]
 
     subgraph TabSwitch ["雙頁籤狀態機 (In-Place Edit)"]
-        TabHome["🌌 標的分析中心 (btn_home)<br/>15m K棒, GEX 拓撲, Greeks"]
+        TabHome["🌌 標的分析中心 (btn_home)<br/>🚦 全局判定, 報價與波動, GEX 結構, 多時間框架動能, 執行與風控"]
         TabSentiment["🎭 輿情社群 (btn_sentiment)<br/>Polymarket, 期權微結構, 即時新聞"]
     end
 

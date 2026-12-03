@@ -1,5 +1,7 @@
 """/x 結算日、CallWall、IV 比分母與 DTE 0 σ 的一致性（僅呈現，不改任何閘門）。"""
 
+import pytest
+from typing import Iterator
 import math
 import re
 from datetime import datetime, timedelta
@@ -19,6 +21,15 @@ from tests.unit.test_x_panel_entry_coherence import _embed_text, _mu_case
 from tests.unit.test_x_panel_review_fixes_a import _at, _data, _iv, _text
 
 
+@pytest.fixture(autouse=True)
+def _post_market_phase() -> Iterator[None]:
+    """交易時段固定為盤後，測試結果不隨實際時鐘改變（UOA 展開／折疊依時段）。"""
+    with patch(
+        "cogs.embed_builders.portfolio_embeds._session_phase", return_value="盤後"
+    ):
+        yield
+
+
 def _plain(text: str) -> str:
     return re.sub(r"\x1b\[[0-9;]*m", "", text)
 
@@ -35,26 +46,14 @@ def test_negative_gamma_gravity_overlay_has_no_pin_claim() -> None:
     d = _mu_case(month_max_pains=_tomorrow_mp())
     d["gex_profile_data"]["net_gex"] = -5_000_000
     text = _plain(_embed_text(d))
-    assert "結算風險: " in text
-    assert "⚠️ 結算日風險：" in text and "現價偏離 +5.5%" in text
-    assert "釘住效應最強" not in text
+    assert "⚠️ 結算日風險 DTE1" in text
     assert "結算日引力" not in text
+    assert "釘住 $" not in text
 
 
 def test_positive_gamma_gravity_overlay_unchanged() -> None:
-    text = _embed_text(_mu_case(month_max_pains=_tomorrow_mp()))
-    assert "結算引力: \u001b[1;31m⚠️ 結算日引力：" in text
-    assert "結算前 Gamma 釘住效應最強，避免追價新倉" in text
-
-
-def test_negative_overlay_not_longer_than_positive() -> None:
-    d_neg = _mu_case(month_max_pains=_tomorrow_mp())
-    d_neg["gex_profile_data"]["net_gex"] = -5_000_000
-    neg = _plain(_embed_text(d_neg))
-    pos = _plain(_embed_text(_mu_case(month_max_pains=_tomorrow_mp())))
-    n = [ln for ln in neg.splitlines() if "結算風險:" in ln][0]
-    p = [ln for ln in pos.splitlines() if "結算引力:" in ln][0]
-    assert len(n) <= len(p)
+    text = _plain(_embed_text(_mu_case(month_max_pains=_tomorrow_mp())))
+    assert "⚠️ 結算日引力 DTE1" in text
 
 
 def test_deep_dive_reason_wording_neutral() -> None:
@@ -119,17 +118,8 @@ def _cw_case(cw_net: float, flip: bool = True) -> dict[str, Any]:
 
 def test_negative_callwall_is_labelled_breakout_zone() -> None:
     text = _plain(_embed_text(_cw_case(-30_000_000.0)))
-    assert "CallWall: $165.00〔淨GEX" in text and "突破轉助漲區" in text
-    assert "⚠️ 上檔助漲" in text and "🚧 上檔壓力" not in text
-    assert "📌 貼牆" not in text
-    assert "📌 釘住效應" not in text
-    assert "深度:" not in text.split("上檔助漲")[1].split("Net GEX Regime")[0]
-
-
-def test_negative_callwall_flip_pointer_when_flip_above() -> None:
-    with patch.object(pe, "estimate_symbol_gamma_flip", return_value=170.0):
-        text = _plain(_embed_text(_cw_case(-30_000_000.0)))
-    assert "突破轉助漲區；Flip $170.00〕" in text
+    assert "CallWall 助漲 (+0.61%)" in text
+    assert "壓制天花板" not in text and "貼牆壓制" not in text
 
 
 def _sq_case(cw_net: float, atr_15m: float = 0.8) -> dict[str, Any]:
@@ -172,14 +162,13 @@ def _run_spy(d: dict[str, Any], flip: float) -> tuple[list[Any], str]:
 def test_negative_callwall_squeeze_cap_uses_flip_above_price() -> None:
     seen, text = _run_spy(_sq_case(-30_000_000.0), 170.0)
     assert seen == [170.0]
-    assert "判定: 🟢 可進場" in text
+    assert "現貨擠壓: ⏸ 進場訊號" in text
 
 
 def test_negative_callwall_flip_between_price_and_wall_still_caps() -> None:
     seen, text = _run_spy(_sq_case(-30_000_000.0), 164.5)
     assert seen == [164.5]
-    assert "突破轉助漲區〕" in text  # Flip < CallWall：不附 Flip 指標
-    assert "；Flip" not in text
+    assert "CallWall 助漲" in text
 
 
 def test_negative_callwall_no_flip_or_below_price_no_cap() -> None:
@@ -191,14 +180,13 @@ def test_negative_callwall_no_flip_or_below_price_no_cap() -> None:
 
 def test_positive_callwall_hug_keeps_squeeze_cap_tag() -> None:
     seen, text = _run_spy(_sq_case(40_000_000.0, atr_15m=2.0), 170.0)
-    assert " ⚠封頂" in text and "📌 貼牆" in text
+    assert " ⚠封頂" in text and "貼牆壓制" in text
 
 
 def test_positive_callwall_unchanged() -> None:
     text = _plain(_embed_text(_cw_case(40_000_000.0)))
-    assert "🚧 上檔壓力" in text and "助漲" not in text
-    assert "深度:" in text
-    assert "📌 貼牆" in text  # 距 0.61% < 貼牆帶
+    assert "助漲" not in text
+    assert "貼牆壓制" in text  # 距 0.61% < 貼牆帶
 
 
 # --- 4a IV 比分母 -------------------------------------------------------------
@@ -239,59 +227,6 @@ def _kelly_text(res: OptimizationResult) -> str:
     return _plain(_render(d))
 
 
-def test_zero_lot_reason_discloses_iv_denominator() -> None:
-    res = OptimizationResult(
-        suggested_contracts=0,
-        exposure_pct=0.0,
-        unit_adj_delta=31.3,
-        risk_budget_shares=10.0,
-        iv_ratio_stock_iv=0.935,
-        iv_ratio_ref_iv=0.187,
-        iv_ratio_ref_source="VIX",
-    )
-    text = _kelly_text(res)
-    assert "×IV比4.97(93.5%÷VIX18.7%)≈31.3 股 SPY 等值" in text
-
-
-def test_zero_lot_reason_high_iv_uses_integer_percent() -> None:
-    res = OptimizationResult(
-        suggested_contracts=0,
-        exposure_pct=0.0,
-        unit_adj_delta=31.3,
-        risk_budget_shares=10.0,
-        iv_ratio_stock_iv=1.234,
-        iv_ratio_ref_iv=0.187,
-        iv_ratio_ref_source="VIX",
-    )
-    text = _kelly_text(res)
-    assert "(123%÷VIX18.7%)" in text
-    assert "123.4%" not in text
-
-
-def test_zero_lot_reason_default_source_label() -> None:
-    res = OptimizationResult(
-        suggested_contracts=0,
-        exposure_pct=0.0,
-        unit_adj_delta=31.3,
-        risk_budget_shares=10.0,
-        iv_ratio_stock_iv=0.935,
-        iv_ratio_ref_iv=0.16,
-        iv_ratio_ref_source="預設",
-    )
-    text = _kelly_text(res)
-    assert "(93.5%÷預設16.0%)" in text
-
-
-def test_zero_lot_reason_without_fields_keeps_old_text() -> None:
-    res = OptimizationResult(
-        suggested_contracts=0,
-        exposure_pct=0.0,
-        unit_adj_delta=31.3,
-        risk_budget_shares=10.0,
-    )
-    assert "×IV比4.97≈31.3 股 SPY 等值" in _kelly_text(res)
-
-
 # --- 5 DTE 0 σ ----------------------------------------------------------------
 
 
@@ -313,18 +248,6 @@ def _dte0_text(now: datetime) -> str:
     return _text(_at(now, lambda: create_tactical_symbol_embed(d)))
 
 
-def test_dte0_sigma_premarket_matches_formula() -> None:
-    text = _dte0_text(datetime(2026, 10, 7, 8, 0, tzinfo=ny_tz))
-    assert f"±${0.937 * 166.0 * math.sqrt(1 / 252):.1f}" in text  # ±$9.8
-
-
-def test_dte0_sigma_midsession_smaller_and_after_close_none() -> None:
-    mid = _dte0_text(datetime(2026, 10, 7, 12, 45, tzinfo=ny_tz))
-    assert f"±${0.937 * 166.0 * math.sqrt(0.5 / 252):.1f}" in mid
-    after = _dte0_text(datetime(2026, 10, 7, 16, 30, tzinfo=ny_tz))
-    assert "結算前1σ" not in after
-
-
 # --- 3 OI PCR 快取顯示 ---------------------------------------------------------
 
 
@@ -339,8 +262,7 @@ def test_oi_pcr_cached_value_rendered() -> None:
         }
     )
     text = _plain(_embed_text(d))
-    assert "0.85" in text and "[快取 2h前]" in text
-    assert "N/A (結構缺失)" not in text
+    assert "OI PCR 0.85 (偏多，快取)" in text
 
 
 def test_oi_pcr_without_cache_still_missing() -> None:

@@ -88,6 +88,7 @@ $$\text{Effective Risk Limit} \leftarrow \text{Current Risk Limit} \times \text{
    若標的距離重大事件（如財報、FDA 開牌）小於 72 小時：
    $$w_{\text{vanna}} = 1.5 + \max\left(0, \frac{72.0 - \text{TTE}}{72.0}\right)$$
    $$\text{Current Risk Limit} \leftarrow \text{Current Risk Limit} \times \left(\frac{1}{w_{\text{vanna}}}\right)$$
+   （2026-12 起 `/x` 也傳入 `event_tte_hours` 套用此折價，並以 `OptimizationResult.event_haircut = round(1/w, 4)` 揭露，見 §5.8。）
 2. **高尾部風險 Gamma 脆性折價**：
    若標的微觀結構顯示正 Gamma 枯竭（$\text{is\_high\_tail\_risk} == \text{True}$），風險限額直接砍半：
    $$\text{Current Risk Limit} \leftarrow \text{Current Risk Limit} \times 0.50$$
@@ -245,7 +246,7 @@ embed 一律標示「VIX 資料不足」（倉位不放大、賣方新倉暫停�
 ### 5.1b 期權決策數據降級時的倉位縮減 (Options Data Degradation Guard)
 `/x` 的 Kelly 建倉額度原本在個股 IV 缺失時靜默以 $0.40$ 佔位值代入，IV Rank／PCR 缺失與 GEX 快取降級也完全不影響口數。`optimize_position_risk()` 新增兩個參數（預設值維持舊行為，其他呼叫端逐位元不變）：
 - `stock_iv_unknown=True`：比照 §5.1a 的 fail-closed——**賣方新倉**一律 $0$ 口（權利金與保證金都由 IV 推導，佔位 IV 算出的口數沒有意義）；其他方向視同一項降級。
-- `data_degraded_reasons`：非空即對風險額度套用 `_DATA_DEGRADED_HAIRCUT`（$0.5$），warnings 列出「期權數據降級（原因、…）：倉位減半」。套用位置在 All-in 模式重設 `current_risk_limit` 之後，不會被覆寫。
+- `data_degraded_reasons`：非空即對風險額度套用 `_DATA_DEGRADED_HAIRCUT`（$0.5$），warnings 列出「期權數據降級（原因、…）：倉位減半」。套用位置在 All-in 模式重設 `current_risk_limit` 之後，不會被覆寫。**降級係數是獨立於 IV 的風險額度係數**（不碰 IV、也不隨 §5.8 的 `iv_ratio_adjust` 改變，2026-12 起仍為 $\times 0.5$ 不變），並以 `OptimizationResult.degraded_haircut`（套用時為 $0.5$，否則 `None`）供 `/x` 呈現；`/x` 在收合狀態（§5.8）不再印「倉位減半」警示，只在 0 口原因標「降級後額度不足」。
 
 `symbol_deep_dive.py` 收集的降級原因：IV Rank 缺失、Volume PCR 缺失、OI PCR 缺失（與呈現層同一取值定義；即時值缺失但有 ≤96h 快取可呈現時，原因改為「OI PCR 僅快取」，仍套用 ×0.5，2026-11-13 #225）、GEX `_is_stale_cache`。結算日痛點偏離不再列入 Kelly 降級原因（2026-11-13 #226）：它是日曆狀態而非期權數據降級，已由賣方前提「結算窗❌」把關，不再縮減額度（見 [`../valuation_pricing/02_expected_move_and_max_pain.md`](../valuation_pricing/02_expected_move_and_max_pain.md) §5.2a）。同處 `risk_limit` 的備援值由誤植的 $0.05$ 改為 DB 預設的 $15.0$（百分比單位）。
 
@@ -310,7 +311,9 @@ $$\text{unit\_weighted\_delta} = 0.16 \times \beta \times \frac{S}{S_{SPY}} \tim
 
 β 取 `calculate_beta_strict(日線, SPY)`，重疊資料不足 60 筆時以 1.0 計並列入降級原因「Beta 資料不足」。舊版寫死 0.16，少乘了後三項，在高 β、股價相對 SPY 偏低的標的上口數被高估、曝險 % 被低估。欄位另顯示 β 與單口 SPY 等值股數，0 口時說明原因。現貨建倉部位以擠壓等級（strategies/10）為準，兩者並列。
 
-**0 口原因的呈現欄位（僅呈現，不參與 sizing）**：`OptimizationResult` 新增 `unit_adj_delta`（$|\text{val\_adj\_unit\_delta}|$，單口含 IV 調整的 SPY 等值股數）與 `risk_budget_shares`（$\text{max\_safe\_shares} \mp \text{current\_delta}$：單口 Delta 為正取減、為負取加；單口 Delta 為 0 時為 `None`），皆四捨五入至 2 位、預設 `None`，僅在 `optimize_position_risk` 最後的回傳帶入，提前返回路徑與 `suggested_contracts` 不變。`/x` 在 0 口時：`risk_budget_shares` $\le 0$ 顯示「組合既有 β 加權 Delta 已用盡可用額度」；否則顯示「單口 ≈X 股 SPY 等值（含 IV 調整）> 可用額度 ≈Y 股」；欄位為 `None` 時沿用「單口 β 加權 Delta 已超過可用風險額度」。IV 比分母揭露：`OptimizationResult` 另有僅呈現的 `iv_ratio_stock_iv`、`iv_ratio_ref_iv`、`iv_ratio_ref_source`（"VIX"＝取自 macro VIX／"預設"＝0.16 備援），0 口原因行據此印「×IV比5.00(93.5%÷VIX18.7%)」；欄位缺失時維持原文。
+> **（2026-12 修訂）** 本節描述的單口 Delta 算式在 `/x` 已改為純 β 加權（不再乘 IV 比），0 口原因也改為收合單行，細節見 §5.8；下列內容仍適用於其他呼叫端與 `unit_adj_delta`／`risk_budget_shares` 欄位語意。
+
+**0 口原因的呈現欄位（僅呈現，不參與 sizing）**：`OptimizationResult` 新增 `unit_adj_delta`（$|\text{val\_adj\_unit\_delta}|$，單口含 IV 調整的 SPY 等值股數）與 `risk_budget_shares`（$\text{max\_safe\_shares} \mp \text{current\_delta}$：單口 Delta 為正取減、為負取加；單口 Delta 為 0 時為 `None`），皆四捨五入至 2 位、預設 `None`，僅在 `optimize_position_risk` 最後的回傳帶入，提前返回路徑與 `suggested_contracts` 不變。`/x` 在 0 口時：`risk_budget_shares` $\le 0$ 顯示「組合既有 β 加權 Delta 已用盡可用額度」；否則顯示「單口 ≈X 股 SPY 等值（含 IV 調整）> 可用額度 ≈Y 股」；欄位為 `None` 時沿用「單口 β 加權 Delta 已超過可用風險額度」。IV 比分母揭露：`OptimizationResult` 另有僅呈現的 `iv_ratio_stock_iv`、`iv_ratio_ref_iv`、`iv_ratio_ref_source`（"VIX"＝取自 macro VIX／"預設"＝0.16 備援），舊版 0 口原因行據此印「×IV比5.00(93.5%÷VIX18.7%)」；欄位缺失時維持原文。**（2026-12 起 `/x` 不再使用 IV 比）**：`/x` 以 `iv_ratio_adjust=False` 呼叫，這三個欄位在 `/x` 一律為 `None`，0 口原因與展開子行都不再出現「×IV比」或 `IV÷VIX` 算式，見 §5.8；其他呼叫端（15 分鐘掃描、terminal/analysis）仍帶這三個欄位，行為不變。
 
 ### 5.7 賣 Put 的現金擔保上限、無對沖折抵與 /x 倉位用 IV
 
@@ -323,14 +326,35 @@ $$\text{cap} = \max\left(0, \left\lfloor \frac{\text{可動用現金}}{\text{每
 
 CSP 上限的可動用現金只計現金儲備減未平倉 Short Put 擔保金（`short_put_collateral()`，價差已淨額；BOXX 為 ETF，無法直接擔保 CSP）；`/dash` 的安全提領紅線則另計現金等價物。每口擔保：`/x` 無指定履約價，取 `現價 × 100`（OTM Put 的保守上界）；掃描與手動分析取候選合約 `strike × 100`，缺值才用現價。口數超過 cap 時截斷並重算投影 Delta、避險股數與曝險 %，警告 `擔保上限 N 口（現金 $X）`；cap 為 0 時警告 `現金擔保不足：暫停賣方新倉`（含「暫停」，使 /x 不再印出假的 Delta 0 口原因）。現金儲備未設（0）不套用上限，警告 `未設現金儲備：無擔保上限`；讀取持倉失敗同樣不阻斷 sizing，警告 `持倉讀取失敗：無擔保上限`。以上字串皆 $\le 20$ 字（/x embed 字數餘裕極小）。
 3. **/x 參考 Delta 帶號**：引擎的方向乘數預期**帶號合約 Delta**，/x 傳入 $-0.16 \times \beta \times S/S_{SPY} \times 100$（策略 `STO_PUT`）；顯示欄位 `kelly_unit_weighted_delta` 維持正的量值。
-4. **/x 倉位用 IV**：規則與呈現層完全一致——`LIVE_IV` 且 `current_iv_dte` $\le 2$ 且未做尺度修正視為近到期；有跨式反推 IV 且（近到期或與 `current_iv` 背離 $\ge 2$ 倍）時，倉位改用跨式 IV；近到期但無跨式可校驗時沿用原值，並列入降級原因「近到期 IV 未校驗」（觸發資料降級減半）。IV 被低估會縮小 $IV_{stock}/IV_{SPY}$ 而放大口數，故不再用近到期的失真值。上限／背離門檻皆為 `PRE_CALIBRATION／僅呈現` 未校準值。
+4. **/x 倉位用 IV**（2026-12 起僅決定顯示與降級原因：`/x` 的單口 Delta 不再乘 IV÷VIX 比，見 §5.8，IV 缺失仍使賣方新倉 fail-closed 為 0 口）：規則與呈現層完全一致——`LIVE_IV` 且 `current_iv_dte` $\le 2$ 且未做尺度修正視為近到期；有跨式反推 IV 且（近到期或與 `current_iv` 背離 $\ge 2$ 倍）時，倉位改用跨式 IV；近到期但無跨式可校驗時沿用原值，並列入降級原因「近到期 IV 未校驗」（觸發資料降級減半）。IV 被低估會縮小 $IV_{stock}/IV_{SPY}$ 而放大口數，故不再用近到期的失真值。上限／背離門檻皆為 `PRE_CALIBRATION／僅呈現` 未校準值。
+
+### 5.8 /x 純 β 計算、事件／降級係數與收合展開規則（2026-12，僅 /x）
+
+**純 β（移除 IV÷VIX 比）**：`optimize_position_risk()` 新增 keyword 參數 `iv_ratio_adjust: bool = True`。為 `True`（預設、既有行為）時單口 Delta 為 $\text{unit\_weighted\_delta} \times \dfrac{\text{stock\_iv}}{\max(\text{spy\_iv},\ 0.01)} \times \text{position\_delta\_sign}$；`False` 時只用 β 加權 Delta：
+$$\text{val\_adj\_unit\_delta} = \text{unit\_weighted\_delta} \times \text{position\_delta\_sign}$$
+理由是 β 已含系統性風險，再乘 IV÷VIX 比會 Beta 與 IV 雙重計量。**只有 `/x`**（`symbol_deep_dive.py`）傳 `iv_ratio_adjust=False`，且此時 `iv_ratio_stock_iv`／`iv_ratio_ref_iv`／`iv_ratio_ref_source` 一律回 `None`；**15 分鐘掃描（`market_scan.py`）、terminal/analysis 與其他呼叫端不傳此參數，維持預設 `True`，逐位元不變**。副作用：高 IV／低 VIX 標的的 `/x` 建議口數會比舊版大（舊版 IV÷VIX = 5x 的標的最多放大約 5 倍），屬刻意的風控放寬；`/x` 因此也不再間接受引擎 ×1.4 事件加載影響（見 [`../valuation_pricing/04_ivr_regime_and_seller_lockout.md`](../valuation_pricing/04_ivr_regime_and_seller_lockout.md) §5.4）。
+
+**獨立係數（僅呈現欄位）**：`OptimizationResult` 新增兩個預設 `None` 的欄位，不參與 sizing，只揭露已套用的係數：
+- `event_haircut`：重用 §2.5 的日曆 Vanna 折價（TTE < 72 小時），$= \text{round}(1/w_{\text{vanna}}, 4)$，範圍約 $0.40$–$0.67$（$w \in [1.5, 2.5]$）；無事件或 TTE $\ge 72$h 為 `None`。`/x` 現在傳入 `event_tte_hours`：`symbol_deep_dive.nearest_event_tte_hours(catalysts)` 取 14 天內**最近一個 TTE $\ge 0$ 且尚未公布**的關鍵事件（財報，或非農、CPI、FOMC、ISM、PCE 等關鍵總經事件）的剩餘小時數，存為 `data["kelly_event_tte_hours"]`；舊版 `/x` 不傳此參數，只有 ×1.4 間接壓低口數，事件折價形同缺席。
+- `degraded_haircut`：資料降級縮減（§5.1b），套用時 $0.5$（`_DATA_DEGRADED_HAIRCUT`，**不變**），否則 `None`。
+
+兩者與 IV 彼此獨立；其他呼叫端的 `event_tte_hours` 傳法不變（如 `market_scan.py` 原本就傳）。
+
+**賣 Put (16Δ) 收合／展開規則**（呈現層，不改 sizing）：
+- **賣方前提標記**：IVR（累積期缺失為 `—`、其他缺失或負值 `⚠`、`is_selling_locked_by_ivr()` 為 `❌`、否則 `✅`）；**結算窗一律 `—（未指定到期）`**——`/x` 的 Kelly 以 `現價 × 100` 為每口擔保、沒有指定到期日，無從判定是否落在 DTE ≤ 1 結算窗，故不再給 `✅`；牆淨GEX、局部Γ 沿用原判定；事件：主版面事件非空（≤ 3 天）或 `event_haircut` 有值 → `⚠️`，否則 `✅`。
+- **收合**：`contracts == 0`，或任一前提為 `❌` 時，整個賣 Put 區塊只印一行：`⛔ 0 口（{非 ✅、非 — 的前提，如 牆淨GEX❌｜事件⚠️}｜{原因}）`；口數 $> 0$ 但有 `❌` 時以實際口數取代「0 口」並仍以 ⛔ 開頭，且硬警告附在行內：所有含「禁用／fail-closed／暫停／持倉讀取失敗／無擔保上限」的 warnings（`_HARD_WARNING_KEYS`，含「持倉讀取失敗：無擔保上限」與「未設現金儲備：無擔保上限」）以「｜」接在前提標記之後。口數為 0 時的原因依序：warnings 含「禁用／fail-closed／暫停」取第一條；`risk_budget_shares` $\le 0$ → `組合額度已用盡`；`degraded_haircut` 有值 → `降級後額度不足`；否則 `額度不足`。**收合時不印** β 算式、SPY 等值股數、IV 比與「倉位減半」。
+- **展開**：口數 $> 0$ 且無 `❌` 時印 `✅ {n} 口（名目≈…，βΔ佔資金 x%）`，子行依序為 `每口: β=… → ≈… 股 SPY 等值`、`賣方前提: IVR… 結算窗—（未指定到期） 牆淨GEX… 局部Γ… 事件…`，有 warnings 才印 `系統風控: …`。`kelly_sizing` 缺失時一行 `— 資料不足`。
+- **展開但全局判定阻擋**：`🚦 判定` 是唯一決策出口，當 `verdict.blocked` 為真（⏸ 觀察名單，見 [`../valuation_pricing/03_skew_pcr_divergence_confluence.md`](../valuation_pricing/03_skew_pcr_divergence_confluence.md) §5.6）時，展開分支的主行改為 `賣 Put (16Δ): ⏸ 上限 {n} 口（全局判定：觀察名單｜名目≈…，βΔ佔資金 x%）`（無名目時不印名目），不打 `✅`；口數與子行不變。收合（⛔）規則優先於本條。現貨擠壓的 `ENTRY` 主行亦有對應的 ⏸ 呈現（見 [`../strategies/10_multi_timeframe_squeeze_entry.md`](../strategies/10_multi_timeframe_squeeze_entry.md) §5.x）。
+
+**不變項（明確聲明）**：`/market`、推播、15 分鐘掃描、terminal/analysis 的 Kelly 計算與優先追蹤標章**一律不變**；VIX 階梯、倒 U 形乘數、擔保上限（§5.7）、×0.5 降級與 Vanna 折價公式皆不動，本節只改 `/x` 的單口 Delta 口徑、事件折價是否傳入，以及呈現收合規則。
 
 ## 6. 核心程式碼檔案路徑關聯
 
 - **VIX 戰情階梯與分位數配置**:
   - `nexus_core/config.py`: `VIX_LADDER_CONFIG`, `VIX_QUANTILE_BOUNDS`
 - **凱利公式核心運算與 NRO 風險優化器**:
-  - `nexus_core/market_analysis/risk_engine.py`: `kelly_position_fraction()`, `optimize_position_risk()`, `get_macro_modifiers()`
+  - `nexus_core/market_analysis/risk_engine.py`: `kelly_position_fraction()`, `optimize_position_risk()`（含 `iv_ratio_adjust`，見 §5.8）, `get_macro_modifiers()`
+  - `nexus_core/models/quant.py`: `OptimizationResult.event_haircut`／`degraded_haircut`；`nexus_core/cogs/unified_terminal/symbol_deep_dive.py`: `nearest_event_tte_hours()`
   - `nexus_core/market_analysis/risk_engine.py`: `classify_trade_intent()`、`position_delta_sign()`、`is_short_exposure_strategy()`（見 §5.3）
   - `nexus_core/config.py`: `get_short_vix_multiplier()`、`get_vix_sizing_multiplier()`、`TradeIntent`
   - `nexus_core/market_analysis/kelly_priors.py`: `get_win_rate_prior()`、先驗表（見 §4.3）

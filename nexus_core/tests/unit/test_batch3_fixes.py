@@ -13,15 +13,15 @@ from market_analysis.intraday_pipeline.evaluation import evaluate_watchlist_symb
 
 
 def test_portfolio_embed_net_gex_neutral_deadband() -> None:
-    """ISSUE-4.4: 驗證 [-50k, +50k] 區間被歸類為 NEUTRAL_GAMMA (中性均衡)。"""
+    """ISSUE-4.4: 驗證 [-50k, +50k] 區間被歸類為 NEUTRAL_GAMMA。"""
     test_cases = [
-        (0.0, "⚖️ NEUTRAL_GAMMA (中性均衡)"),
-        (25_000.0, "⚖️ NEUTRAL_GAMMA (中性均衡)"),
-        (-30_000.0, "⚖️ NEUTRAL_GAMMA (中性均衡)"),
-        (50_000.0, "⚖️ NEUTRAL_GAMMA (中性均衡)"),
-        (-50_000.0, "⚖️ NEUTRAL_GAMMA (中性均衡)"),
-        (100_000.0, "🟢 LONG_GAMMA (自穩定壓制波動)"),
-        (-100_000.0, "🔴 SHORT_GAMMA (助漲助跌)"),
+        (0.0, "⚖️ NEUTRAL_GAMMA"),
+        (25_000.0, "⚖️ NEUTRAL_GAMMA"),
+        (-30_000.0, "⚖️ NEUTRAL_GAMMA"),
+        (50_000.0, "⚖️ NEUTRAL_GAMMA"),
+        (-50_000.0, "⚖️ NEUTRAL_GAMMA"),
+        (100_000.0, "🟢 LONG_GAMMA"),
+        (-100_000.0, "🔴 SHORT_GAMMA"),
     ]
 
     for net_gex_val, expected_label in test_cases:
@@ -55,12 +55,7 @@ def test_portfolio_embed_net_gex_neutral_deadband() -> None:
         embed = create_tactical_symbol_embed(data)
         found_label = False
         for f in embed.fields:
-            if (
-                f.name
-                and "Gamma 曝險分布" in f.name
-                and f.value
-                and expected_label in f.value
-            ):
+            if f.name and "GEX 結構與體制" in f.name and expected_label in f.name:
                 found_label = True
                 break
         assert (

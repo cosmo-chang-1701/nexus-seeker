@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from types import SimpleNamespace
+
 import pytest
 
 from cogs.embed_builders.portfolio_embeds import (
@@ -22,7 +24,7 @@ _OLD_SQ_HEADER = " 現貨擠壓進場 (Squeeze Entry · strategies/10)"
 
 
 def _kelly_header(text: str) -> str:
-    return next(ln for ln in text.splitlines() if "賣 Put 曝險上限" in ln)
+    return next(ln for ln in text.splitlines() if "賣 Put (16Δ)" in ln)
 
 
 # --- Kelly 判決標題 ----------------------------------------------------------
@@ -40,13 +42,18 @@ def test_negative_wall_gex_header_blocked() -> None:
     d["gex_profile_data"]["gex_profile"]["270.0"] = -50_000_000
     text, _ = _render(d)
     assert "牆淨GEX❌" in text
-    assert "⛔前提未過" in _kelly_header(text)
+    assert "⛔" in _kelly_header(text)
 
 
 def test_event_only_header_pending() -> None:
-    text, _ = _render(_mrvl_data())
+    d = _mrvl_data()
+    d["catalysts"] = [
+        SimpleNamespace(time="2026-10-09T12:30:00Z", event="CPI", tte_hours=20.0)
+    ]
+    text, _ = _render(d)
     assert "事件⚠" in text and "❌" not in text.split("賣方前提:")[1].splitlines()[0]
-    assert _kelly_header(text).endswith("⚠前提待確認")
+    # ⚠ 前提不否決口數；全局閘門阻擋時改以 ⏸ 上限呈現
+    assert "賣 Put (16Δ): ⏸ 上限 1 口（全局判定：觀察名單" in _kelly_header(text)
 
 
 def test_all_pass_keeps_old_header(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -61,7 +68,8 @@ def test_all_pass_keeps_old_header(monkeypatch: pytest.MonkeyPatch) -> None:
     text, _ = _render(d)
     row = text.split("賣方前提:")[1].splitlines()[0]
     assert "⚠" not in row and "❌" not in row
-    assert _kelly_header(text) == _OLD_HEADER
+    # 前提全過但全局閘門仍阻擋（盤後 Vol PCR 視為缺失）
+    assert "賣 Put (16Δ): ⏸ 上限 1 口（全局判定：觀察名單" in _kelly_header(text)
 
 
 # --- 名目 --------------------------------------------------------------------
@@ -85,11 +93,12 @@ def test_compact_notional() -> None:
 def test_notional_on_limit_line() -> None:
     d = _mrvl_data()
     d["price"] = 116.8
+    d["quote"] = {"c": 116.8, "d": 0.0, "dp": 0.0, "pc": 116.8}
     d["kelly_sizing"] = OptimizationResult(
         suggested_contracts=28, exposure_pct=0.8, warnings=[]
     )
     text, _ = _render(d)
-    line = next(ln for ln in text.splitlines() if "建議上限" in ln)
+    line = _kelly_header(text)
     assert "名目≈$327K" in line and "βΔ佔資金 0.8%" in line
 
 
@@ -99,26 +108,9 @@ def test_zero_contracts_keeps_old_line() -> None:
         suggested_contracts=0, exposure_pct=0.0, warnings=[]
     )
     text, _ = _render(d)
-    line = next(ln for ln in text.splitlines() if "建議上限" in ln)
-    assert "0 口" in line and "(β 加權 Delta 佔總資金 0.0%)" in line
+    line = _kelly_header(text)
+    assert "⛔ 0 口" in line
     assert "名目" not in line
-
-
-def test_limit_line_worst_case_not_longer() -> None:
-    d = _mrvl_data()
-    d["price"] = 99_999.0
-    d["kelly_sizing"] = OptimizationResult(
-        suggested_contracts=99_999, exposure_pct=100.0, warnings=[]
-    )
-    text, _ = _render(d)
-    new = next(ln for ln in text.splitlines() if "建議上限" in ln)
-    old = f" ├─ 建議上限: \u001b[1;36m99999 口\u001b[0m {_OLD_LIMIT_TAIL}"
-    assert len(new) <= len(old)
-    for h in (
-        " 賣 Put 曝險上限 (Kelly·16Δ) ⛔前提未過",
-        " 賣 Put 曝險上限 (Kelly·16Δ) ⚠前提待確認",
-    ):
-        assert len(h) < len(_OLD_HEADER)
 
 
 # --- 高波提示 ----------------------------------------------------------------
@@ -192,7 +184,7 @@ def _sq(call_wall: float, status: str = "ENTRY") -> dict[str, Any]:
 
 
 def _verdict(text: str) -> str:
-    return next(ln for ln in text.splitlines() if "判定:" in ln)
+    return next(ln for ln in text.splitlines() if "現貨擠壓:" in ln)
 
 
 def test_cap_rr_pure() -> None:
@@ -204,7 +196,7 @@ def test_cap_rr_pure() -> None:
 
 def test_squeeze_cap_tag_when_reward_below_risk() -> None:
     line = _verdict(_render_sq(_sq(102.0)))
-    assert line.rstrip().endswith(" ⚠封頂R0.4")
+    assert line.rstrip().endswith(" ⚠封頂R0.4（全局判定：觀察名單）")
 
 
 def test_squeeze_no_tag_with_room() -> None:
@@ -218,11 +210,3 @@ def test_squeeze_hug_keeps_plain_tag() -> None:
 
 def test_squeeze_watch_no_tag() -> None:
     assert "⚠封頂" not in _verdict(_render_sq(_sq(102.0, "WATCH")))
-
-
-def test_squeeze_header_shortened_offsets_tag() -> None:
-    text = _render_sq(_sq(102.0))
-    assert " 現貨擠壓進場 (strategies/10)" in text
-    assert "Squeeze Entry · strategies/10" not in text
-    new_header = " 現貨擠壓進場 (strategies/10)"
-    assert len(_OLD_SQ_HEADER) - len(new_header) >= len(" ⚠封頂R0.4")

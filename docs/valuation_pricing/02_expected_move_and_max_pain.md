@@ -175,12 +175,12 @@ if spot_price > 0 and abs(max_pain - spot_price) / spot_price > 0.30:
 - $0 \le \text{DTE} \le$ `SETTLEMENT_GRAVITY_MAX_DTE`（$1$）；到期當日 16:00 ET 之後該檔已結算，不列入。
 - `SETTLEMENT_GRAVITY_MIN_DIST_PCT`（$3\%$）$< |\text{偏離}| \le$ `SETTLEMENT_GRAVITY_MAX_DIST_PCT`（$30\%$，與 §5.1 斷路器同門檻）。
 
-命中時：(1) 分析中心「結算價操作指引」追加「結算引力」overlay（斷路器觸發時不加）；**負 Gamma（局部短 Gamma、全鏈淨 GEX<0 或現價低於 PutWall）時改為「結算風險」overlay「⚠️ 結算日風險：…負Gamma 下波動放大，避免追價新倉」，不再宣稱「Gamma 釘住效應最強」**（僅呈現，賣方前提「結算窗❌」不變）；(2) 結算日痛點偏離不再列入 Kelly 資料降級原因、不縮減風險額度（日曆狀態，已由賣方前提「結算窗❌」把關；2026-11-13 #226）（見 [`../risk_portfolio/02_vix_battle_ladder_and_kelly.md`](../risk_portfolio/02_vix_battle_ladder_and_kelly.md) §5.1b）。
+命中時：(1) 分析中心在 📌 體制結論句尾追加 `⚠️ 結算日引力 DTE{n}` 短註（斷路器觸發時不加；2026-12 起「結算價操作指引」段落已自 /x 移除，見 §5.7）；**負 Gamma（局部短 Gamma、全鏈淨 GEX<0 或現價低於 PutWall）時改為短註 `⚠️ 結算日風險 DTE{n}`（不再宣稱「Gamma 釘住效應最強」）**（僅呈現，賣方前提「結算窗❌」不變）；(2) 結算日痛點偏離不再列入 Kelly 資料降級原因、不縮減風險額度（日曆狀態，已由賣方前提「結算窗❌」把關；2026-11-13 #226）（見 [`../risk_portfolio/02_vix_battle_ladder_and_kelly.md`](../risk_portfolio/02_vix_battle_ladder_and_kelly.md) §5.1b）。
 
 **個股週一／週三到期**：Nasdaq／MIAX 自 2026-01-26 起對合格個股（含 MU 等大型股）掛牌週一、週三到期，`get_all_option_expiries()` 不做星期過濾是正確行為；DTE ≤ 7 的非週五到期標為「期中特約/末日週線」。
 
 ### 5.2b 結算後重心轉移提示（僅 /x）
-第一檔未結算痛點（DTE $\le$ `SETTLEMENT_GRAVITY_MAX_DTE`，未結算判定同 `find_settlement_gravity`）與其後一檔痛點的差距 $|MP_{next} - MP_{front}| / \text{Spot} \ge$ `_MP_SHIFT_MIN_PCT`（$3\%$，PRE_CALIBRATION／僅呈現；刻意不沿用 `SETTLEMENT_GRAVITY_MIN_DIST_PCT`）時，「結算價操作指引」追加「結算轉移」overlay：`重心轉移：前檔 $痛點 → 次檔 $痛點 (±x%)，結算後釘住失效`；無效痛點（缺值、NaN、$\le 0$）先濾除再取前兩檔。不影響評級、Kelly 與引力判定。
+第一檔未結算痛點（DTE $\le$ `SETTLEMENT_GRAVITY_MAX_DTE`，未結算判定同 `find_settlement_gravity`）與其後一檔痛點的差距 $|MP_{next} - MP_{front}| / \text{Spot} \ge$ `_MP_SHIFT_MIN_PCT`（$3\%$，PRE_CALIBRATION／僅呈現；刻意不沿用 `SETTLEMENT_GRAVITY_MIN_DIST_PCT`）時，📌 體制結論句尾追加 `結算後重心轉移` 短註（2026-12 起不再有獨立的「結算價操作指引」段落，原 `重心轉移：前檔 $痛點 → 次檔 $痛點 (±x%)，結算後釘住失效` 長句已移除；短註不附兩檔價位；📌 句列的是最近週選與最近月線痛點，不保證就是本節比較的前檔與次檔，見 §5.7）；無效痛點（缺值、NaN、$\le 0$）先濾除再取前兩檔。不影響評級、Kelly 與引力判定。
 
 ### 5.3 買賣價差過大與零成交量防護 (Wide Bid-Ask Spread Guard)
 若 ATM 期權無有效成交價且未提供 Bid/Ask 報價（`call_mid <= 0` 且 `put_mid <= 0`），系統自動跳過 Straddle 計算，平滑切換至 BSM 公式與歷史波動率降級管線，確保不拋出未捕捉異常。
@@ -212,11 +212,24 @@ Max Pain 向上磁吸只在做市商處於正 Gamma 時成立。批次雷達（`
 
 淨 GEX < 0（或現價 < PutWall）時，做市商順勢對沖，Max Pain 磁吸不成立。雷達狀態標籤改為「負Gamma超跌 ⚠️」（距痛點 ≤ -5%）／「負Gamma ⚠️」（-5% ~ 0%），戰術欄改示「🔴 負 Gamma，痛點磁吸不成立，勿抄底」，不再顯示「超跌磁吸」「磁吸回升」；正 Gamma 行為不變。判定與 `is_neg_gamma`（禁賣Put、限價單否決）同源，且移除原本對 AMD 的硬編碼特例。
 
-### 5.x 顯示標籤與中心（2026-10-07，僅 /x）
+### 5.x 顯示標籤與中心（2026-10-07，僅 /x；2026-12 版面已改，見 §5.7 修訂註記）
 
 欄位標示為「7 日 1σ（到期日 跨式 ×√(7/DTE)）」，到期日與 DTE 由 `_select_straddle_expiry()` 提供（與 EM 計算同一定義）。只要 `reference_spot_price` 與週度 EM 皆有值（與 IV 來源無關），區間即以 `reference_spot_price`（跨式定價當下的現價）為中心：盤中標「現價」，盤後／盤前標「最新收盤」；因盤後 `quote.pc` 是**昨日**收盤，不得再用前收為中心。`reference_spot_price` 不可得時沿用前收並標「前收」。雷達與 Max Pain 路徑不變。
 
-**結算前 1σ 與依體制指引（僅 /x）**：有 `straddle_implied_iv` 且 DTE ≥ 1 時，痛點列尾附 `±$x`，σ_exp = straddle_iv × 現價 × √(DTE/365)；DTE 0 改用同日交易時間：美東 09:30 前取整個常規盤、盤中取（距 16:00 分鐘數 / 390）、16:00 後不顯示，σ = straddle_iv × 現價 × √(該比例/252)（交易日 1/252 基準，與 DTE ≥ 1 的日曆 1/365 基準不同，僅呈現）。`get_scenario_guidance` 依序判定：(1) Long Gamma 釘住效應成立 → 以釘住履約價（CallWall）為主、痛點僅供參考；(2) 現價與痛點距離超過最近到期的結算前 1σ → 「收斂機率低」；(3) 其餘維持原三種文案。`find_settlement_gravity` 偵測條件不變；負 Gamma 時 overlay 改標「⚠️ 結算日風險」並述「負Gamma 下波動放大，避免追價新倉」（不再宣稱釘住效應），正 Gamma 維持「⚠️ 結算日引力」；結算日痛點偏離不再列入 Kelly 降級原因、無額度縮減；賣方前提「結算窗❌」與 overlay 不變（2026-11-13 #226）。　方向性文案（高於／低於痛點）會標明所用痛點的到期日（如 `10/23 痛點`，週五當天頭條痛點滾到下週五，價位見上方 Max Pain 清單）；負 Gamma（局部短 Gamma、全鏈淨 GEX<0 或現價低於 PutWall）時「低於痛點」改述「負Gamma，10/23 痛點磁吸不成立。」並以紅色呈現，不再宣稱回升動能；「高於痛點」的下拉壓制不受影響。
+**結算前 1σ 與依體制指引（僅 /x；2026-12 起 /x 不再顯示，見 §5.7）**：有 `straddle_implied_iv` 且 DTE ≥ 1 時，痛點列尾附 `±$x`，σ_exp = straddle_iv × 現價 × √(DTE/365)；DTE 0 改用同日交易時間：美東 09:30 前取整個常規盤、盤中取（距 16:00 分鐘數 / 390）、16:00 後不顯示，σ = straddle_iv × 現價 × √(該比例/252)（交易日 1/252 基準，與 DTE ≥ 1 的日曆 1/365 基準不同，僅呈現）。`get_scenario_guidance` 依序判定：(1) Long Gamma 釘住效應成立 → 以釘住履約價（CallWall）為主、痛點僅供參考；(2) 現價與痛點距離超過最近到期的結算前 1σ → 「收斂機率低」；(3) 其餘維持原三種文案。`find_settlement_gravity` 偵測條件不變；負 Gamma 時 overlay 改標「⚠️ 結算日風險」並述「負Gamma 下波動放大，避免追價新倉」（不再宣稱釘住效應），正 Gamma 維持「⚠️ 結算日引力」；結算日痛點偏離不再列入 Kelly 降級原因、無額度縮減；賣方前提「結算窗❌」與 overlay 不變（2026-11-13 #226）。　方向性文案（高於／低於痛點）會標明所用痛點的到期日（如 `10/23 痛點`，週五當天頭條痛點滾到下週五，價位見上方 Max Pain 清單）；負 Gamma（局部短 Gamma、全鏈淨 GEX<0 或現價低於 PutWall）時「低於痛點」改述「負Gamma，10/23 痛點磁吸不成立。」並以紅色呈現，不再宣稱回升動能；「高於痛點」的下拉壓制不受影響。
+
+### 5.7 /x 價差口徑、統一現價、月線 OpEx 分類與痛點呈現（2026-12，僅呈現）
+
+`/x` 奧卡姆版面對本檔相關呈現做了下列修訂；`find_settlement_gravity()`、斷路器、Max Pain 計算與 Kelly 賣方前提「結算窗」的偵測**一律不動**，只改顯示層。
+
+1. **價差口徑**：全面板的距離一律為帶號的
+$$\text{Spread\%} = \frac{\text{target} - \text{spot}}{\text{spot}} \times 100$$
+由 `gex_pin_structure.signed_pct(target, spot)` 計算，`fmt_signed_pct()` 強制帶號（`+5.26%`、`-6.77%`、`+0.00%`；`spot <= 0` 或非有限值回 `None`，顯示 `—`）。分母是現價而非痛點，因此舊式 $(\text{price}-\text{MP})/\text{MP}$ 與「不帶號的 ↓／↑ abs%」已全部移除；Max Pain 的 % 由 `max_pain` 價格重新計算，**不再使用**上游的 `distance_pct`。例：現價 $\$332.50$、痛點 $\$310.00$ → $-6.77\%$；VWAP $\$333.49$ → $+0.30\%$。
+2. **統一現價**：`/x` 所有 %（GEX 各列、Max Pain、HVN／LVN、VWAP、擠壓停損、UOA 穿價重核對、Kelly 名目）共用同一個面板 spot。取值順序：即時 quote `c`（$> 0$）→ 日線最後一根收盤 `data["price"]` → GEX 快照 `spot`；唯一例外是 quote 帶有 `c` 欄位但 $\le 0$ 時，GEX 快照 `spot` 優先，其不可用才退回 `data["price"]`。沒有即時報價（`c` 缺值或 $\le 0$）時第 1 行印 `{標籤}: $X（暫無即時報價）`：分母取自日線 `data["price"]` 時，標籤依時段為 `前日收盤價`（盤前）、`日線最新價`（盤中，今日 K 棒未收完）、`日線收盤價`（盤後或休市）；分母回退到 GEX 快照 `spot` 時標 `快照現價`（`c` 缺值且日線價也無法作分母，或 `c` 存在但 $\le 0$ 且快照可用）；完全沒有價格才印 `現價: --（暫無即時報價）`。
+3. **月線 OpEx 判定**（`market_analysis/option_expiry_calendar.py`）：月線 OpEx 為當月**第三個週五**；若該日 NYSE 休市則提前到前一個交易日（`monthly_opex_date(year, month)`，假日一律透過 `market_time.is_nyse_trading_day`，不自建假日表）。`is_monthly_opex()`／`classify_expiry()` 以此判定，不再用「DTE $> 14$ 即月線主力」：該舊式在 2026-12-02 會把 12-24（週四，因 12-25 休市提前）DTE 22 標成月線，也只是碰巧把 12-18（DTE 16）標對。其餘到期日為「週選」。
+4. **📌 只保留最近週選與月線**：`nearest_weekly_and_monthly(month_max_pains, now_ny)` 回傳「最近一檔未結算的非月線」與「最近一檔未結算的月線」，皆需 `max_pain > 0`；已結算判定比照 `max_pain.py`——到期日當天美東 `_EXPIRY_SETTLE_HOUR_ET`（16，PRE_CALIBRATION）之後視為已結算。標籤由 `pain_label()` 組成：月線 → `月線 OpEx MM-DD`；週五週選 → `週五痛點`；其他 → `MM-DD 週選痛點`。例：`週五痛點 $310.00 (-6.77%)／月線 OpEx 12-18 $295.00 (-11.28%)`。
+5. **移除項目**：`/x` 不再顯示「結算價操作指引」段落（含 `get_scenario_guidance` 文案、結算前 1σ `±$x` 與「結算引力／結算轉移」overlay 長句；引力與重心轉移改成 📌 句尾的 `⚠️ 結算日引力 DTE{n}`／`⚠️ 結算日風險 DTE{n}`／`結算後重心轉移` 短註）、Max Pain 四檔清單，以及「釘住履約價 = CallWall」的描述（釘住目標改為 Pin Magnet，見 [`../microstructure/02_wall_physical_constraints.md`](../microstructure/02_wall_physical_constraints.md) §5 第 8 點）。`get_scenario_guidance` 等 helper 仍保留於模組內供其他測試引用，但不再接進 /x。
+6. **7 日 1σ 區間與 $\sqrt{7/\text{DTE}}$ 近似值註記**：面板欄位為 `7日 1σ 區間: $lo ~ $hi (±$em…)`。跨式 EM 以 $\sqrt{7/\text{DTE}}$ 由 DTE $\in [2,14]$ 的到期日外推為 7 日（§5.2），本質是近似；7 天內（`events_within(catalysts, 168)`）有關鍵事件（非農、CPI、FOMC、ISM、PCE、財報）時，後綴加 `，近似值，含 {A/B…} 集中波動風險`（名稱以「/」連接），提醒事件日集中波動使平方根時間縮放失真。區間以 `expected_move_context.reference_price`（沒有則用面板 spot）為中心；中心價與面板 spot 相差超過 $\$0.005$ 時加 `，基準 {盤前現價|現價|前日收盤價} $x`：`reference_label` 為「現價」時依時段標 `盤前現價`（盤前）或 `現價`（其他時段），否則標 `前日收盤價`。IV 有值但週度 EM 缺值或 $\le 0$ 時整行不印，改在 ℹ️ 折疊列加 `7日 1σ 區間`（IV 本身缺值時只加 `市場 IV`）。事件加載（`event_loading_applied`）且沒有 `straddle_implied_iv` 時，EM 由 IV 推得（$\text{EM} \propto \text{IV}$），/x 將 EM 除以引擎的事件加載倍數（1.4，見 `iv_metrics._should_apply_event_loading()`）還原（見 [`04_ivr_regime_and_seller_lockout.md`](04_ivr_regime_and_seller_lockout.md) §5.4）；有跨式反推 IV 時 EM 不受 ×1.4 影響。引擎端的 ×1.4 行為與 IVR／推播的使用**不變**。
 
 ## 6. 核心程式碼檔案路徑關聯
 
@@ -225,6 +238,9 @@ Max Pain 向上磁吸只在做市商處於正 Gamma 時成立。批次雷達（`
 - **最大痛點最佳化與快取斷路器**:
   - `nexus_core/market_analysis/sentiment/max_pain.py`: `_calculate_max_pain_with_weights()`, `get_unified_max_pain()`, `_calculate_max_pain_raw()`, `select_default_expiry()`
   - `nexus_core/database/market_cache.py`: `get_market_cache()`（`near_term` 快取列選擇）
+- **/x 月線 OpEx 與痛點挑選（leaf）**:
+  - `nexus_core/market_analysis/option_expiry_calendar.py`: `monthly_opex_date()`, `is_monthly_opex()`, `classify_expiry()`, `nearest_weekly_and_monthly()`, `pain_label()`
+  - `nexus_core/market_analysis/gex_pin_structure.py`: `signed_pct()`, `fmt_signed_pct()`
 - **多 DTE 重力過濾與終端雷達狀態整合**:
   - `nexus_core/cogs/embed_builders/market_embeds.py`: lines 892–929 (多週期引力階梯), lines 1048–1055 (EM Z-Score 渲染)
 - **本地 SQLite 預熱快取資料表定義**:

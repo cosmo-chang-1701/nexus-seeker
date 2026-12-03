@@ -46,6 +46,73 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
         return default
 
 
+# 關鍵事件判定。與 cogs/embed_builders/_x_track_gate.py（_is_fomc／_short_name／
+# _is_earnings）同步；一致性由 stage 2 的 parity 測試保證。
+# JOLTs、失業率、密大、ADP 小非農不計；財報只看 type == "EARNINGS"。
+_KEY_NONFARM_UPPER: tuple[str, ...] = ("NONFARM", "NON-FARM", "NON FARM")
+_KEY_ADP_EXCLUDE: tuple[str, ...] = ("小非農",)
+_KEY_PLAIN_UPPER: tuple[str, ...] = ("ISM", "CPI")  # 順序同閘門：非農→ISM→CPI→FOMC→PCE
+_KEY_FOMC_KEYWORDS_RAW: tuple[str, ...] = ("利率決議", "利率決策", "聯邦基金利率")
+_KEY_FOMC_KEYWORDS_UPPER: tuple[str, ...] = (
+    "FOMC",
+    "INTEREST RATE DECISION",
+    "FED DECISION",
+    "FEDERAL FUNDS RATE",
+)
+_KEY_FOMC_EXCLUDE_RAW: tuple[str, ...] = ("紀要", "記者會")
+_KEY_FOMC_EXCLUDE_UPPER: tuple[str, ...] = ("MINUTES",)
+_KEY_PCE_UPPER: str = "PCE"
+
+
+def _event_field(ev: Any, name: str) -> Any:
+    return ev.get(name) if isinstance(ev, dict) else getattr(ev, name, None)
+
+
+def _is_key_economic_name(raw: str) -> bool:
+    upper = raw.upper()
+    is_adp = any(k in raw for k in _KEY_ADP_EXCLUDE) or "ADP" in upper
+    if not is_adp and ("非農" in raw or any(k in upper for k in _KEY_NONFARM_UPPER)):
+        return True
+    if any(k in upper for k in _KEY_PLAIN_UPPER):
+        return True
+    if not (
+        any(k in raw for k in _KEY_FOMC_EXCLUDE_RAW)
+        or any(k in upper for k in _KEY_FOMC_EXCLUDE_UPPER)
+    ) and (
+        any(k in raw for k in _KEY_FOMC_KEYWORDS_RAW)
+        or any(k in upper for k in _KEY_FOMC_KEYWORDS_UPPER)
+    ):
+        return True
+    return _KEY_PCE_UPPER in upper
+
+
+def _is_key_event(ev: Any) -> bool:
+    if _event_field(ev, "type") == "EARNINGS":
+        return True
+    if isinstance(ev, dict):
+        return _is_key_economic_name(str(ev.get("event") or ""))
+    if hasattr(ev, "date") and not hasattr(ev, "event"):
+        return True
+    return _is_key_economic_name(str(getattr(ev, "event", "") or ""))
+
+
+def nearest_event_tte_hours(catalysts: Any) -> Optional[float]:
+    """最近關鍵事件（tte >= 0、財報未公布）的剩餘小時數；沒有則 None。"""
+    best: Optional[float] = None
+    for ev in catalysts or []:
+        if _event_field(ev, "is_released") is True or not _is_key_event(ev):
+            continue
+        try:
+            tte = float(_event_field(ev, "tte_hours"))
+        except (TypeError, ValueError):
+            continue
+        if tte != tte or tte < 0:
+            continue
+        if best is None or tte < best:
+            best = tte
+    return best
+
+
 # /x 多標的（逗號分隔）批次分析的上限與逾時。
 _MAX_BATCH_SYMBOLS = 10  # 單次最多標的數（一則訊息逐檔換頁）
 _BATCH_CONCURRENCY = 2  # 同時分析的標的數；CPU／記憶體併發上限，非對外 API 限流
@@ -937,6 +1004,8 @@ class SymbolDeepDiveMixin:
                 else 0.0
             )
             result["kelly_beta"] = beta
+            event_tte = nearest_event_tte_hours(catalysts)
+            result["kelly_event_tte_hours"] = event_tte
             # 引擎吃帶號合約 Delta（賣 Put 的 Delta 為負）；顯示值維持量值。
             result["kelly_unit_weighted_delta"] = abs(unit_wd)
 
@@ -975,6 +1044,8 @@ class SymbolDeepDiveMixin:
                 data_degraded_reasons=degraded_reasons,
                 collateral_per_contract=px * 100.0 if px > 0 else None,
                 available_collateral=available_collateral,
+                iv_ratio_adjust=False,
+                event_tte_hours=event_tte,
             )
             if collateral_warning:
                 opt_result.warnings.append(collateral_warning)

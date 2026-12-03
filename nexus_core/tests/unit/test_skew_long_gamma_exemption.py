@@ -996,10 +996,16 @@ def test_x_panel_exempt_suppresses_high_skew_defense_and_shows_rank1() -> None:
     with patch("database.calendar_cache.get_cached_earnings", return_value=None):
         embed = create_tactical_symbol_embed(data)
     text = "\n".join(f"{f.name}\n{f.value}" for f in embed.fields)
-    assert "僅限現貨防守減碼" not in text
-    assert "請以防守為主" not in text
-    assert "豁免高 Skew" in text
-    assert PRIORITY_TRACKING_BADGE in text
+    assert "結構背離" not in text
+    # 非豁免對照：CallWall 未上移（前值 >= 現值）時同一組數據必須標示背離
+    control: dict[str, Any] = {
+        **data,
+        "previous_call_wall": 0.0,
+        "gex_profile_data": {**data["gex_profile_data"], "previous_call_wall": 170.0},
+    }
+    with patch("database.calendar_cache.get_cached_earnings", return_value=None):
+        flagged = create_tactical_symbol_embed(control)
+    assert "⚠️ 結構背離" in "\n".join(f"{f.name}\n{f.value}" for f in flagged.fields)
 
 
 @pytest.mark.asyncio
@@ -1154,6 +1160,16 @@ def test_zero_sentinel_top_level_previous_call_wall_falls_back_to_nested_gex() -
     with patch("database.calendar_cache.get_cached_earnings", return_value=None):
         embed = create_tactical_symbol_embed(embed_data)
     text = "\n".join(f"{f.name}\n{f.value}" for f in embed.fields)
-    assert "豁免高 Skew" in text
-    assert "僅限現貨防守減碼" not in text
-    assert PRIORITY_TRACKING_BADGE in text
+    assert "結構背離" not in text
+    # 非豁免對照：CallWall 未上移（前值 >= 現值）時同一組數據必須標示背離
+    control: dict[str, Any] = {
+        **embed_data,
+        "previous_call_wall": 0.0,
+        "gex_profile_data": {
+            **embed_data["gex_profile_data"],
+            "previous_call_wall": 170.0,
+        },
+    }
+    with patch("database.calendar_cache.get_cached_earnings", return_value=None):
+        flagged = create_tactical_symbol_embed(control)
+    assert "⚠️ 結構背離" in "\n".join(f"{f.name}\n{f.value}" for f in flagged.fields)

@@ -67,15 +67,17 @@ $$\text{Structural Divergence} \iff \begin{cases} (\text{Skew Percentile} > 85.0
 `[⚠️ 警告：結構性情緒背離] Skew 分位極端且 PCR 指向相反極端，市場內部籌碼嚴重分歧，指標失真度極高；建議暫停單方向開倉。`
 
 **`/x` 呈現層（僅文案，觸發條件不動）**：
-- 結構性背離 overlay 依實際命中的分支描述：(a) Skew 避險分位極端（Put 貴）而 Volume PCR 極低（Call 量主導）；(b) Skew Call 溢價分位極端而 Volume PCR 極高（Put 量主導）；(c) 現價上漲但 Skew 避險分位 $>90$；(d) 現價大跌但 IV Rank 極低（留意快取異常）。(c)(d) 不檢查 PCR，文案亦不提 PCR；所用 PCR 一律為 Volume PCR。
-- 財報鎖定窗口（IV 事件旗標、日曆快取 14 日內，或事件日曆有 $0 \le$ 距財報 $\le 14$ 日的財報）內，「情緒背離偵測」建議覆寫：High Divergence 改為「嚴禁追價買權與賣方收租，僅限現貨防守減碼」（**強結構高 Skew 豁免**：若標的同時處於 `LONG_GAMMA`（$\text{NetGEX} > 0$）、日線 `SQZ` 動能擴張且出現動態 `CallWall` 向上重錨定，現貨不因單純 High Skew 恐慌減碼，改依技術結構續抱或搭配保護性對沖，並於大盤轉正時晉升為**第一順位**追蹤標的；惟仍嚴禁追價買權與財報前賣方收租），散戶恐慌＋權利金便宜的 CSP 建議改為「財報鎖定窗口：勿賣出賣權，待財報後再評估 CSP」。窗口外文案不變。
+- **（2026-12 版面修訂）** `/x` 的情緒子模組已收斂為「🛡️ 執行與風控」欄位的單行 `情緒結構: Skew x.xx% (分位%)｜OI PCR x.xx (偏多／防禦／中性)[｜Vol PCR x.xx]｜事件警示: …`：OI PCR $< 0.90$（`OI_PCR_BULL_MAX`）為偏多、$> 1.20$（`OI_PCR_DEFENSE_MIN`）為防禦、其餘中性（皆 PRE_CALIBRATION／僅呈現）；`Vol PCR` 段只在盤中且 Volume PCR $> 0$ 時出現；事件警示為 3 天內關鍵事件，沒有時印「無」；`is_structural_divergence` 為真時行尾加 `｜⚠️ 結構背離`，未觸發但 Skew 分位缺失、或 Volume PCR 缺失／$\le 0$ 時改加 `｜背離未判定`；Skew 值缺失印 `Skew --%`，OI PCR 缺失印 `OI PCR --`，Skew 分位缺失印 `(--%)`；OI PCR 只有快取時印 `0.82 (偏多，快取)`。**不再輸出情緒「建議」行、推薦評級、Polymarket 意圖映射與「🥇 #1 優先追蹤候選」標章**（Polymarket 仍可在「媒體情緒」分頁查看）。下列各項 overlay 的判定條件不動，僅文案落點隨版面收斂；優先追蹤標章改由 §5.6 的全局閘門輸出。
+- **下列分支文案、財報鎖定建議覆寫、「資料不足」、「量價／預測市場背離」與「未達背離門檻」等「情緒背離偵測」文字，2026-12 起 `/x` 皆已不再輸出**（`/x` 只剩上一點的 `⚠️ 結構背離`／`背離未判定`）。以下保留作為 2026-12 前的呈現紀錄；判定條件與門檻若有其他呼叫端使用（如雷達／SDDM 的財報鎖定），仍照舊適用。
+- （2026-12 前的 `/x`）結構性背離 overlay 依實際命中的分支描述：(a) Skew 避險分位極端（Put 貴）而 Volume PCR 極低（Call 量主導）；(b) Skew Call 溢價分位極端而 Volume PCR 極高（Put 量主導）；(c) 現價上漲但 Skew 避險分位 $>90$；(d) 現價大跌但 IV Rank 極低（留意快取異常）。(c)(d) 不檢查 PCR，文案亦不提 PCR；所用 PCR 一律為 Volume PCR。
+- （2026-12 前的 `/x`）財報鎖定窗口（IV 事件旗標、日曆快取 14 日內，或事件日曆有 $0 \le$ 距財報 $\le 14$ 日的財報）內，「情緒背離偵測」建議覆寫：High Divergence 改為「嚴禁追價買權與賣方收租，僅限現貨防守減碼」（**強結構高 Skew 豁免**：若標的同時處於 `LONG_GAMMA`（$\text{NetGEX} > 0$）、日線 `SQZ` 動能擴張且出現動態 `CallWall` 向上重錨定，現貨不因單純 High Skew 恐慌減碼，改依技術結構續抱或搭配保護性對沖，並於大盤轉正時晉升為**第一順位**追蹤標的（`/x` 自 2026-12 起不再輸出「#1」固定名次，改由 §5.6 閘門全過時顯示 `🥇 優先追蹤（{依據}）`；/market 與推播維持原標章）；惟仍嚴禁追價買權與財報前賣方收租），散戶恐慌＋權利金便宜的 CSP 建議改為「財報鎖定窗口：勿賣出賣權，待財報後再評估 CSP」。窗口外文案不變。
 - 雷達／SDDM 路徑同樣接財報鎖定（`events.is_earnings_lockout()`：`0 < earnings_tte_hours ≤ 336`，即 14 日，已公布者 tte ≤ 0 自然排除）：`evaluation.py` 的結構背離與 IV 壓抑背離閘門在窗口內不再寫「僅允許小倉位收租」，改為嚴禁賣方收租；`skew_commentary.py` 的「IV 火山爆發 ── 收租主動路由」改為「財報鎖定／禁收租」，「偏多／賣方收租」徽章改為「偏多（財報前禁收租）」。僅文案，分支條件與 `risk_mode`（event-lock 72h／earnings-guard 168h）不變。
 
-**缺值不得呈現為「同步」**：Skew 分位或 Volume PCR 任一缺失時上式無從判定，`/x` 的「情緒背離偵測」改印灰色「資料不足（Skew 分位／PCR 缺失）」。舊版預設字串為「同步」，等於把「沒資料」說成「沒背離」。
+**缺值不得呈現為「同步」**（下述灰色字串為 2026-12 前文案，現為 `背離未判定`）：Skew 分位或 Volume PCR 任一缺失時上式無從判定，`/x` 的「情緒背離偵測」改印灰色「資料不足（Skew 分位／PCR 缺失）」。舊版預設字串為「同步」，等於把「沒資料」說成「沒背離」。
 
-**參考級：量價／預測市場背離**（僅 `/x` 呈現，不設 `is_structural_divergence`、不觸發結構背離 overlay）：在上述判定皆未命中時，若最近一根已收盤 15m 為實體陽線、有效量比 $\ge 1.5$（優先採同時段量比，見 [`../platform/06_price_volume_alert_system.md`](../platform/06_price_volume_alert_system.md)），且 Polymarket 加權看多機率 $\le$ `POLYMARKET_BEARISH_PCT`（$45\%$），輸出「量價／預測市場背離（參考）：量價偏多 vs Polymarket 偏空」；實體陰線且 $\ge$ `POLYMARKET_BULLISH_PCT`（$55\%$）為鏡像。文案必附「Polymarket 多為目標價合約，機率≠方向偏好」——目標價型問句的 Yes 機率低只代表目標難達成，不等於巨鯨看空，因此只作參考。$45/55$ 與 `calculate_polymarket_weighted_odds()` 的分級共用 `skew_taxonomy.py` 常數。
+**參考級：量價／預測市場背離**（2026-12 起 `/x` 不再輸出；僅 `/x` 呈現，不設 `is_structural_divergence`、不觸發結構背離 overlay）：在上述判定皆未命中時，若最近一根已收盤 15m 為實體陽線、有效量比 $\ge 1.5$（優先採同時段量比，見 [`../platform/06_price_volume_alert_system.md`](../platform/06_price_volume_alert_system.md)），且 Polymarket 加權看多機率 $\le$ `POLYMARKET_BEARISH_PCT`（$45\%$），輸出「量價／預測市場背離（參考）：量價偏多 vs Polymarket 偏空」；實體陰線且 $\ge$ `POLYMARKET_BULLISH_PCT`（$55\%$）為鏡像。文案必附「Polymarket 多為目標價合約，機率≠方向偏好」——目標價型問句的 Yes 機率低只代表目標難達成，不等於巨鯨看空，因此只作參考。$45/55$ 與 `calculate_polymarket_weighted_odds()` 的分級共用 `skew_taxonomy.py` 常數。
 
-**高分位而未達背離門檻的呈現規則**（僅 `/x`，不設 `is_structural_divergence`）：判定皆未命中、Skew 分位 $>$ `SKEW_HIGH_DEFENSE_PERCENTILE`（$90$）且 Volume PCR $\ge$ `_PCR_DIVERGENCE_LOW`（$0.40$；$< 0.40$ 已由 High Divergence 命中，此條件同時排除盤前 PCR $0.0$），且 IV 非盤前狀態（與 Target Lock 的盤前 PCR 顯示「--」一致）時，「情緒背離偵測」改印黃色「未達背離門檻（Skew x% 高避險／PCR y）」，不再印「同步」；PCR $<$ `_PCR_BULLISH_NEUTRAL`（$0.90$，與 DDP 區塊「中性偏多」共用）時另附「Call 量能偏多但下檔避險升溫，勿以 PCR 單獨判多」。此規則只補 $\Delta P \le 0$ 的盲區（$\Delta P > 0$ 已由 Warning 命中）。**門檻不動**：§5.5 的校準證據不支持調降。
+**高分位而未達背離門檻的呈現規則**（2026-12 起 `/x` 不再輸出；僅 `/x`，不設 `is_structural_divergence`）：判定皆未命中、Skew 分位 $>$ `SKEW_HIGH_DEFENSE_PERCENTILE`（$90$）且 Volume PCR $\ge$ `_PCR_DIVERGENCE_LOW`（$0.40$；$< 0.40$ 已由 High Divergence 命中，此條件同時排除盤前 PCR $0.0$），且 IV 非盤前狀態（與 Target Lock 的盤前 PCR 顯示「--」一致）時，「情緒背離偵測」改印黃色「未達背離門檻（Skew x% 高避險／PCR y）」，不再印「同步」；PCR $<$ `_PCR_BULLISH_NEUTRAL`（$0.90$，與 DDP 區塊「中性偏多」共用）時另附「Call 量能偏多但下檔避險升溫，勿以 PCR 單獨判多」。此規則只補 $\Delta P \le 0$ 的盲區（$\Delta P > 0$ 已由 Warning 命中）。**門檻不動**：§5.5 的校準證據不支持調降。
 
 ### 2.4 微觀結構背離閘道 (Micro-Divergence Gate)
 在動能交易體系中，PSQ (Pro Squeeze) 動能柱向上翻綠（$\text{SQZ Momentum} > 0$）通常被視為多頭突破信號。但若此時做市商避險情緒高漲（$\text{Skew Percentile} > 85.0\%$），該突破往往是做市商掩護出貨或假突破流動性獵殺：
@@ -241,6 +243,22 @@ elif (
 
 調整時只改 `skew_taxonomy.py` 的具名常數（全部閘門共用），並同步更新 §4 常數表與 `test_canonical_resampling.py::test_skew_gate_thresholds_unchanged`。
 
+### 5.6 /x 全局追蹤閘門（🚦 判定，2026-12，僅呈現）
+
+`/x` 面板頂部（embed description）以單一「🚦 判定」作為唯一的追蹤決策出口，實作為 `cogs/embed_builders/_x_track_gate.py` 的純函式 `evaluate_track_gate(TrackGateInput) -> TrackGateVerdict`（不做 I/O、不讀時鐘，事件剩餘時間 `tte_hours` 由呼叫端傳入）。輸出：`🚦 判定: ✅ 追蹤名單`、`🚦 判定: 🥇 優先追蹤（{依據}）` 或 `🚦 判定: ⏸ 觀察名單（阻擋：{原因1}｜{原因2}…）`。
+
+**三類阻擋條件**（任一成立即 ⏸ 觀察名單，原因以「｜」並列，順序固定為動能、事件、資料）：
+1. **W／3D 動能轉弱**：在週線（W）與 3 日線（3D）上，`momentum_value < 0` 才算轉弱（正值但遞減〔DarkBlue〕只顯示在動能欄，**不阻擋**）。兩者皆負 → `W/3D 動能轉弱`，只有一個 → `W 動能轉弱` 或 `3D 動能轉弱`；矩陣沒有負值但現貨擠壓判定的 `reason` 以「⏸️ 多頭前提不成立」開頭 → `現貨多頭前提不成立`。
+2. **高衝擊事件臨近**：窗口 `GATE_EVENT_WINDOW_HOURS = 60.0`（PRE_CALIBRATION，2.5 天；取 60h 而非 48h，使非農 2.2 天前也阻擋）。關鍵事件集合：非農、CPI、FOMC（利率決議；會議紀要與記者會不計）、ISM、PCE、財報（尚未公布者）；小非農（ADP）、JOLTs、失業率、密大**不阻擋**。同一事件名稱只取最近一筆，依剩餘時間升冪輸出，例 `ISM 1.2d／非農 2.2d`；窗口外（如非農 80 小時）不阻擋。
+3. **期權資料降級或關鍵欄位缺失**：GEX 為快取降級（`_is_stale_cache`）、或 IV 來源為 `STORED_IV`／`HV_PROXY`／`UNAVAILABLE`／未知 → `期權快取`；否則檢查缺失欄位並合併成一條 `關鍵欄位缺失（…）`：IVR 缺失（累積期除外）與 Volume PCR 缺失分別列為 `IVR`、`Vol PCR`，兩者皆缺印 `關鍵欄位缺失（IVR／Vol PCR）`。盤前 Volume PCR 視為封盤（呼叫端非盤中一律傳 `volume_pcr=None`），因此盤前 IV 為 STORED_IV 的標的永遠是「期權快取」⏸。
+   - **IVR 累積期不阻擋**：`iv_rank is None` 且 `0 < iv_history_count < iv_history_required` 時視為樣本累積中，只在 ℹ️ 折疊列顯示 `IVR (38/60)`，**不**列為阻擋（常數 `IVR_ACCUMULATION_BLOCKS = False`，PRE_CALIBRATION）。10/01 母體重建後每檔僅 37–43／60 筆，若照字面把「IVR 缺失」當阻擋，所有標的會一律 ⏸；只有累積期以外的缺失（抓取失敗）才列 `關鍵欄位缺失（IVR）`。
+
+**對賣 Put 行的影響**：閘門阻擋（`verdict.blocked`）且賣 Put 為展開狀態時，主行由 `✅ {n} 口（…）` 改為 `⏸ 上限 {n} 口（全局判定：觀察名單｜…）`，口數與子行不變；收合（⛔）行不受影響（格式見 [`../risk_portfolio/02_vix_battle_ladder_and_kelly.md`](../risk_portfolio/02_vix_battle_ladder_and_kelly.md) §5.8）。現貨擠壓判定為 `ENTRY` 時，主行同樣由 `🟢 可進場 …` 改為 `⏸ 進場訊號 T{n} → 部位上限 x%（全局判定：觀察名單）`（見 [`../strategies/10_multi_timeframe_squeeze_entry.md`](../strategies/10_multi_timeframe_squeeze_entry.md) §5.x）；僅改呈現，引擎判定與推播不變。
+
+**標章歸屬**：三類條件皆不成立時才可能出現標章。呼叫端依當下數據組出「符合優先追蹤」的依據文字（`priority_basis`，例 `Skew 豁免＋大盤 NORMAL＋正 Gamma`，沿用 `priority_tracking_rank(is_skew_exempt, market_regime)` 判定是否符合）傳入閘門：有依據 → `🥇 優先追蹤（{依據}）`，無 → `✅ 追蹤名單`。**/x 不再使用固定字串 `PRIORITY_TRACKING_BADGE`、也不輸出「#1」固定名次**——該名次原本只要 Skew 豁免＋大盤 NORMAL 就回常數 1，從不與其他標的比較；標章也只能從閘門出現，情緒行或其他欄位不得再印。
+
+**範圍與不變項**：此閘門是 /x 的**呈現層**判定。`/market`（`market_embeds.py`）、推播（`intraday_pipeline/*`）、`insight_generator`、15 分鐘掃描與 Kelly 的優先追蹤標章與判定**維持原樣**；`evaluate_squeeze_entry()`、IVR 賣方鎖定與所有進場閘門不動。閘門內的主版面事件過濾（`main_layout_events()`，≤ `MAIN_EVENT_MAX_DAYS = 3.0` 天）只影響「事件警示」顯示，不影響 Kelly 的 Vanna 折價（見 [`../risk_portfolio/02_vix_battle_ladder_and_kelly.md`](../risk_portfolio/02_vix_battle_ladder_and_kelly.md) §5.8）。所有門檻皆為具名常數，模組內不寫死標的、履約價或名次。
+
 ---
 
 ## 6. 核心程式碼檔案路徑關聯
@@ -251,6 +269,8 @@ elif (
   - `nexus_core/market_analysis/intraday_pipeline/skew_commentary.py`: `build_watchlist_skew_rule_commentary()` (lines 14–182)
 - **三重結構性風險合流與微觀背離閘道**:
   - `nexus_core/cogs/embed_builders/market_embeds.py`: lines 930–940 (微觀背離), lines 1100–1122 (DTE$\ge$7 機構買盤審計), lines 1263–1274 (三重合流處置)
+- **/x 全局追蹤閘門（🚦）**:
+  - `nexus_core/cogs/embed_builders/_x_track_gate.py`: `evaluate_track_gate()`、`TrackGateInput`、`TrackGateVerdict`、`key_events()`、`events_within()`、`main_layout_events()`、`GATE_EVENT_WINDOW_HOURS`、`IVR_ACCUMULATION_BLOCKS`
 - **Skew 百分位母體與門檻常數**:
   - `nexus_core/market_analysis/sentiment/canonical_history.py`: `resample_daily_close()`、`compute_canonical_stats()`、`snapshot_trading_day()`、`purge_stale_canonical_history()`
   - `nexus_core/market_analysis/sentiment/history_storage.py`: `get_indicator_percentile_detail()`（規範母體優先、高頻池回退）、`purge_stale_sentiment_history()`

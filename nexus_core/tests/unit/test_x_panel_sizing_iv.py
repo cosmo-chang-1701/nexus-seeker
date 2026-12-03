@@ -122,15 +122,14 @@ def test_iv_field_shows_accumulation_hv_and_em_label() -> None:
         },
     }
     text = _text(create_tactical_symbol_embed(data))
-    assert "樣本累積中 5/60 日" in text
+    assert "IVR (5/60)" in text
     assert "IV/HV20" in text
-    assert "7 日 1σ（10-16 跨式 ×√(7/9)）" in text
-    assert "現價 $168.19" in text
+    assert "7日 1σ 區間: $" in text
     assert "快取波動率已校正" not in text
-    assert "即時 IV 已含事件定價" in text
 
 
 def test_ddp_reason_and_skew_samples_displayed() -> None:
+    """DDP 未啟動時不印估值行（收進折疊列）；Skew 分位缺值以 --% 呈現。"""
     data = {
         "symbol": "SPCX",
         "price": 168.19,
@@ -141,8 +140,9 @@ def test_ddp_reason_and_skew_samples_displayed() -> None:
         "skew_sample_size": 1,
     }
     text = _text(create_tactical_symbol_embed(data))
-    assert "不符合（資料不足（季報未滿 5 季，新上市））" in text
-    assert "樣本 1/20" in text
+    assert "估值:" not in text
+    assert "DDP估值" in text.split("欄位已折疊")[1]
+    assert "Skew -1.17% (--%)" in text
 
 
 def test_squeeze_matrix_and_entry_block_rendered() -> None:
@@ -158,23 +158,10 @@ def test_squeeze_matrix_and_entry_block_rendered() -> None:
         resistance_warning=None,
     )
     ev = SimpleNamespace(result=result, matrix={"D": _state()})
-    data = {
-        "symbol": "SPCX",
-        "price": 168.0,
-        "squeeze_eval": ev,
-        "psq_result": SimpleNamespace(
-            is_squeezing=False,
-            momentum_value=7.2,
-            squeeze_level="Release",
-            signal_direction="Long",
-            vix_momentum_label="NORMAL",
-            green_dot_bars_ago=1,
-        ),
-    }
+    data = {"symbol": "SPCX", "price": 168.0, "squeeze_eval": ev}
     text = _text(create_tactical_symbol_embed(data))
-    assert "Green Dot: 1 根前" in text
-    assert "多時間框架 (已收盤 K 棒)" in text
-    assert "T3 → 建議部位 2.5%" in text
+    assert "多時間框架動能" in text
+    assert "⏸ 進場訊號 T3 → 部位上限 2.5%（全局判定：觀察名單）" in text
     assert "參考停損: $155.00" in text
 
 
@@ -217,28 +204,6 @@ async def test_ddp_inspector_records_reason_for_new_listing() -> None:
     assert insp.last_fail_reason["SPCX"] == "資料不足（季報未滿 5 季，新上市）"
 
 
-def test_rvol_wording_by_candle_direction() -> None:
-    from datetime import datetime
-
-    from market_analysis.price_volume_alert import Confirmed15mBar
-
-    def render(open_: float, close: float) -> str:
-        bar = Confirmed15mBar(
-            symbol="SPY",
-            bar_time=datetime.now(),
-            open=open_,
-            high=max(open_, close) + 1,
-            low=min(open_, close) - 1,
-            close=close,
-            volume=800000.0,
-            avg_volume=1000000.0,
-        )
-        return _text(create_tactical_symbol_embed({"symbol": "SPY", "bar_15m": bar}))
-
-    assert "縮量回檔" in render(550.0, 547.5)
-    assert "缺乏放量代償" in render(547.5, 550.0)
-
-
 def test_select_straddle_expiry_prefers_dte_nearest_seven() -> None:
     from datetime import date
 
@@ -250,20 +215,18 @@ def test_select_straddle_expiry_prefers_dte_nearest_seven() -> None:
 
 
 def test_catalyst_calendar_prioritises_key_events_and_merges_cpi() -> None:
+    """14 天事件清單已移除：非關鍵事件不得出現在面板上。"""
+
     def ev(name: str, time: str, tte: float) -> SimpleNamespace:
         return SimpleNamespace(event=name, time=time, tte_hours=tte)
 
     cats = [
         ev("成屋銷售", "2026-10-13T14:00:00Z", 100.0),
-        ev("密大消費者信心指數", "2026-10-09T14:00:00Z", 46.0),
-        ev("核心 CPI 月增率", "2026-10-14T12:30:00Z", 150.0),
-        ev("CPI 月增率", "2026-10-14T12:30:00Z", 150.0),
-        ev("CPI 年增率", "2026-10-14T12:30:00Z", 150.0),
-        ev("FOMC Minutes", "2026-10-07T18:00:00Z", 2.7),
+        ev("CPI 月增率", "2026-10-08T12:30:00Z", 20.0),
+        ev("CPI 年增率", "2026-10-08T12:30:00Z", 20.0),
     ]
     data = {"symbol": "SPCX", "price": 168.0, "iv_data": _iv(), "catalysts": cats}
     text = _text(create_tactical_symbol_embed(data))
-    assert "FOMC Minutes" in text
-    assert "CPI 等 3 項" in text
+    line = next(ln for ln in text.splitlines() if "事件警示:" in ln)
+    assert line.count("CPI") == 1
     assert "成屋銷售" not in text
-    assert "已省略" in text

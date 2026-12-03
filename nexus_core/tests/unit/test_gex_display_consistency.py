@@ -63,17 +63,13 @@ def test_dram_embed_shows_vacuum_and_local_regime() -> None:
             },
         }
     )
-    assert "LONG_GAMMA (自穩定壓制波動)" in text
-    assert "局部體制 (現價處): 🔴 SHORT_GAMMA（與全鏈體制相反" in text
-    assert "Gamma Flip: ≈ $62." in text
-    assert "局部翻轉線，以上轉負 Gamma；全鏈無交叉，閘門不採用" in text
+    assert "🟢 LONG_GAMMA" in text
     assert "無法估算" not in text
-    assert "上方無正 Gamma 牆（負 Gamma 真空" in text
+    assert "上方無正 Gamma 牆" in text
     assert "數據異常：CallWall已低於現價" not in text
 
 
 def test_mu_putwall_on_negative_net_gex_is_disclosed() -> None:
-    """MU 第 1 版：PutWall $1045 淨 GEX −39,414K，真實支撐 $1040 為正 GEX。"""
     text = _text(
         {
             "symbol": "MU",
@@ -92,9 +88,8 @@ def test_mu_putwall_on_negative_net_gex_is_disclosed() -> None:
             },
         }
     )
-    assert "PutWall: $1045.00" in text
-    assert "淨GEX -$394K，實為助跌區" in text
-    assert "淨 GEX 最大支撐: $1040.00" in text
+    assert "PutWall 助跌" in text
+    assert "-$394K" in text
 
 
 def test_healthy_putwall_has_no_extra_disclosure() -> None:
@@ -121,8 +116,8 @@ def test_healthy_putwall_has_no_extra_disclosure() -> None:
 @pytest.mark.parametrize(
     "put_wall,expect",
     [
-        (92.54, "距現價空間: ↓7.46%"),
-        (91.9, "距現價空間: ↓8.10%"),
+        (92.54, "(-7.46%"),
+        (91.9, "(-8.10%"),
     ],
 )
 def test_be_buffer_shows_plain_wall_distance(put_wall: float, expect: str) -> None:
@@ -264,7 +259,5 @@ def test_mu_embed_flags_noise_flip_and_drops_interpolated_zero() -> None:
             },
         }
     )
-    assert "Gamma Flip (轉正履約價): $1075.00" in text
-    assert "屬雜訊交叉" in text
-    assert "排除後 Flip: 無" in text
+    assert "Flip (-0.04%｜雜訊，濾噪 無)" in text
     assert "相鄰履約價內插零軸" not in text

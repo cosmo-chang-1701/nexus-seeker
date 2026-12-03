@@ -1,5 +1,7 @@
 """/x 面板 TSM 報告四項一致性：RVOL 狀態基準、結算窗標籤、UOA 現價核對、IVR 樣本註記。"""
 
+import pytest
+from typing import Iterator
 import copy
 from typing import Any
 from unittest.mock import patch
@@ -11,6 +13,15 @@ from tests.unit.test_x_panel_gex_uoa_coherence import _render
 
 _PUT_OK = "賣方看守地板（貸方價差，定義風險承接）"
 _CALL_OK = "賣方看跌上限（貸方價差，定義風險封頂）"
+
+
+@pytest.fixture(autouse=True)
+def _post_market_phase() -> Iterator[None]:
+    """交易時段固定為盤後，測試結果不隨實際時鐘改變（UOA 展開／折疊依時段）。"""
+    with patch(
+        "cogs.embed_builders.portfolio_embeds._session_phase", return_value="盤後"
+    ):
+        yield
 
 
 def _row(typ: str, strike: float, intent: str) -> dict[str, Any]:
@@ -87,46 +98,3 @@ def _rvol_text(**extra: Any) -> str:
     d.update(extra)
     embed = create_tactical_symbol_embed(d)
     return "\n".join(f"{f.name}\n{f.value}" for f in embed.fields)
-
-
-def test_rvol_status_prefix_follows_basis() -> None:
-    with_tod = _rvol_text(rvol_15m_tod=1.14, tod_sample_count=4)
-    assert "(同時段: ❌ 缺乏放量代償 < 1.5x" in with_tod
-    assert "(狀態: ❌" not in with_tod
-    without = _rvol_text()
-    assert "(狀態: 🟢 放量 >= 1.5x)" in without
-    assert "(同時段: " not in without
-
-
-def test_settlement_window_label() -> None:
-    text, _ = _render(_mrvl_data())
-    assert "結算窗✅" in text and "引力✅" not in text
-    d = _mrvl_data()
-    d["circuit_breaker_triggered"] = True
-    text, _ = _render(d)
-    assert "結算窗—" in text and "引力—" not in text
-
-
-def _ivr_text(count: int, sessions: int) -> str:
-    from types import SimpleNamespace
-
-    d = _mrvl_data()
-    iv = d["iv_data"]
-    assert hasattr(iv, "__dict__")
-    d["iv_rank"] = None
-    d["iv_data"] = SimpleNamespace(
-        **{**vars(iv), "iv_history_count": count, "iv_history_required": 60}
-    )
-    with patch("market_time.count_nyse_sessions_after", return_value=sessions):
-        embed = create_tactical_symbol_embed(d)
-    return "\n".join(f"{f.name}\n{f.value}" for f in embed.fields)
-
-
-def test_ivr_sample_note() -> None:
-    text = _ivr_text(1, 12)
-    assert "樣本累積中 1/60 日，10/01 母體重建，非每日取樣；" in text
-    assert "母體重置" not in text
-    text = _ivr_text(12, 12)
-    assert "樣本累積中 12/60 日，10/01 母體重建；" in text
-    assert "非每日取樣" not in text
-    assert "母體重置" not in text
