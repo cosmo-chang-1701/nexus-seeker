@@ -207,3 +207,13 @@ def test_cached_option_chain_with_nan_returns_null() -> None:
     assert data["status"] == "success"
     assert data["data"]["calls"][0] == {"strike": 100.0, "volume": None, "bid": 1.2}
     assert data["data"]["puts"][0]["openInterest"] is None
+
+
+def test_cache_endpoint_includes_pin_noise_field() -> None:
+    database.save_gex_snapshot("AAPL", 100.0, 1.0, 110.0, 90.0, {})
+    data = client.get("/api/v1/cache/gex/AAPL").json()["data"]
+    assert "pin_noise" in data and data["pin_noise"] is None
+
+    database.save_pin_noise("AAPL", {"schema": 1, "complete": False})
+    data = client.get("/api/v1/cache/gex/AAPL").json()["data"]
+    assert data["pin_noise"] == {"schema": 1, "complete": False}

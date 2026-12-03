@@ -15,7 +15,8 @@ import logging
 import math
 import re
 import statistics
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 from bs4 import BeautifulSoup
 from playwright.async_api import Browser, TimeoutError as PlaywrightTimeoutError
@@ -43,6 +44,11 @@ RISK_FREE_RATE = 0.042
 
 # 股息率 q 的合理上限（小數，0.20 = 20%）。超出視為單位錯誤或壞資料，改用 0.0。
 _MAX_PLAUSIBLE_DIVIDEND_YIELD = 0.20
+
+
+def today_et() -> date:
+    """美東日期（不使用主機本地日期）。"""
+    return datetime.now(ZoneInfo("America/New_York")).date()
 
 
 def _finite_number(value: Any) -> float | None:
@@ -267,7 +273,7 @@ async def scrape_symbol_gex_core(
             return fallback
 
         option_chain: list[dict[str, Any]] = []
-        today = date.today()
+        today = today_et()
 
         def parse_table(table: Any, is_call: bool) -> None:
             rows = table.select("tr")

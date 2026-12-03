@@ -73,6 +73,7 @@ async def get_cached_gex(symbol: str) -> dict[str, Any]:
                 "put_wall": row.get("put_wall", 0.0),
                 "gex_profile": row.get("gex_profile", {}),
                 "expiry": row.get("expiry"),
+                "pin_noise": row.get("pin_noise"),
             },
             "age_seconds": _row_age_seconds(row.get("updated_at")),
         }

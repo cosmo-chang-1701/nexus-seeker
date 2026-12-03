@@ -39,6 +39,7 @@ from playwright.async_api import Browser, async_playwright
 
 import database
 from gex_scraper import is_valid_gex_profile, scrape_symbol_gex_core
+from pin_noise import maybe_refresh_pin_noise, reset_round_budget
 from yf_api import (
     fetch_last_close,
     fetch_nearest_option_chain,
@@ -322,6 +323,12 @@ async def _poll_symbol(symbol: str, browser: Browser, sem: "asyncio.Semaphore") 
                     gex_data.get("gex_profile", {}),
                     gex_data.get("expiry"),
                 )
+                try:
+                    await maybe_refresh_pin_noise(
+                        symbol, gex_spot, float(gex_data.get("call_wall", 0.0))
+                    )
+                except Exception as e:
+                    logger.warning(f"[{symbol}] pin_noise 更新失敗: {e}")
         except Exception as e:
             logger.warning(f"[{symbol}] 排程 GEX 抓取失敗: {e}")
 
@@ -446,6 +453,7 @@ async def poll_once() -> float:
     單輪跑超過 POLL_BASE_INTERVAL_SECONDS 或排隊延遲的情況，作為是否需要調整
     併發/批次量的依據，而非憑空臆測。"""
     start_ts = time.monotonic()
+    reset_round_budget()
     priority_symbols = await asyncio.to_thread(database.get_priority_symbols)
     non_priority_symbols = await asyncio.to_thread(database.get_non_priority_symbols)
 
