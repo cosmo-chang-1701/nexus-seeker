@@ -332,7 +332,10 @@ def _yf_daily_history(symbol: str, start: date) -> Any:
     import yfinance as yf
 
     try:
-        df = yf.Ticker(symbol).history(start=start.isoformat(), interval="1d")
+        # 未調整日線：ADV／ATR 須與原始 GEX 履約價同口徑
+        df = yf.Ticker(symbol).history(
+            start=start.isoformat(), interval="1d", auto_adjust=False
+        )
     except Exception as e:
         logger.warning(f"[edge_history] {symbol} 日線抓取失敗: {e}")
         return None

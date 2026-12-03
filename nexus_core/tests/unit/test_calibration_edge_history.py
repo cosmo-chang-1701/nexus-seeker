@@ -14,6 +14,7 @@ import pytest
 
 from calibration.edge_history import (
     EdgeHistorySource,
+    _yf_daily_history,
     adv_and_atr_asof,
     build_edge_snapshots,
     daily_close_gex,
@@ -253,3 +254,37 @@ def test_edge_snapshots_carry_net_profile(tmp_path: Path) -> None:
     )
     profile = snaps[1]["gex"]["net_profile"]
     assert {float(k): v for k, v in profile.items()}[95.0] == 2e6
+
+
+def test_yf_daily_history_requests_unadjusted_bars(monkeypatch: Any) -> None:
+    idx = pd.bdate_range("2026-08-03", periods=30, tz=NY)
+    raw = pd.DataFrame(
+        {
+            "Open": [100.0] * 30,
+            "High": [101.0] * 30,
+            "Low": [99.0] * 30,
+            "Close": [100.0] * 30,
+            "Adj Close": [90.0] * 30,
+            "Volume": [1e6] * 30,
+        },
+        index=idx,
+    )
+    calls: list[dict[str, Any]] = []
+
+    class FakeTicker:
+        def __init__(self, symbol: str) -> None:
+            self.symbol = symbol
+
+        def history(self, **kwargs: Any) -> pd.DataFrame:
+            calls.append(kwargs)
+            return raw.copy()
+
+    monkeypatch.setattr("yfinance.Ticker", FakeTicker)
+    hist = _yf_daily_history("AAPL", date(2026, 8, 3))
+
+    assert calls and calls[0]["auto_adjust"] is False
+    assert hist.index.tz is None
+    adv, atr = adv_and_atr_asof(hist, idx[-1].strftime("%Y-%m-%d"))
+    assert adv is not None and atr is not None
+    assert adv == pytest.approx(1e8)  # 用 Close×Volume，而非 Adj Close
+    assert atr == pytest.approx(2.0)

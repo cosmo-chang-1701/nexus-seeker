@@ -493,7 +493,7 @@ GEX 牆體深度（D-04）與 Skew 分位門檻都**無法回測**：GEX 快取�
 
 edge 不處理國定假日（維持輕量、不引入 NYSE 行事曆），假日與盤外的紀錄由 `calibration/edge_history.py` 依 NYSE 行事曆濾除。時間窗在美東 20:00 結束，避開 Yahoo 的夜間重置。
 
-**`micro-report --source edge`（預設）**：經 `TUNNEL_URL` 呼叫 edge 的 `/api/v1/cache/history/symbols`、`/api/v1/cache/gex/history/{symbol}`、`/api/v1/cache/em/history/{symbol}`（皆分頁讀完），或以 `--edge-db` 直接讀取從 edge 主機複製來的 `edge_cache.db`（以 `connect_external_readonly()` 唯讀開啟）。每個標的、每個交易日取盤中最後一個 15 分鐘分桶作為當日收盤的牆體結構，支撐牆取現價下方淨 GEX 最大正值；20 日平均成交額與 ATR 以快照日當天（含）之前的日線計算，無前視偏差。由於 edge 的 GEX 歷史自前向蒐集上線起就在累積，報告不必從零開始等待，已走完 5 個交易日觀察期的日期可以直接標註守住率。`--source snapshot` 讀取 `micro-snapshot` 的快取，保留給開發機臨時量測使用。
+**`micro-report --source edge`（預設）**：經 `TUNNEL_URL` 呼叫 edge 的 `/api/v1/cache/history/symbols`、`/api/v1/cache/gex/history/{symbol}`、`/api/v1/cache/em/history/{symbol}`（皆分頁讀完），或以 `--edge-db` 直接讀取從 edge 主機複製來的 `edge_cache.db`（以 `connect_external_readonly()` 唯讀開啟）。每個標的、每個交易日取盤中最後一個 15 分鐘分桶作為當日收盤的牆體結構，支撐牆取現價下方淨 GEX 最大正值；20 日平均成交額與 ATR 以快照日當天（含）之前的日線計算，無前視偏差。日線為未調整日線（yfinance `auto_adjust=False`，與 GEX 履約價同口徑）；此敘述只適用 `--source edge`，前向收集快照（`micro-snapshot`）仍用還原日線，兩來源的 ADV／ATR 口徑不同。由於 edge 的 GEX 歷史自前向蒐集上線起就在累積，報告不必從零開始等待，已走完 5 個交易日觀察期的日期可以直接標註守住率。`--source snapshot` 讀取 `micro-snapshot` 的快取，保留給開發機臨時量測使用。
 
 **前向蒐集新欄位**：`regime_evaluation_log.features_json` 於 `REGIME_CLASSIFIER` 與右側／左側進場閘門紀錄中加入 `support_wall`、`support_gex`（現價下方淨 GEX 最大正值，不套薄牆門檻）、`put_wall_gex`、`adv_dollar_20d`，以及閘門紀錄的 `skew_percentile`、`skew_percentile_source`（`CANONICAL`／`INTRADAY_FALLBACK`，雷達快速路徑可能為空，可由 `sentiment_daily_canonical` 在該日之前的筆數離線推回）。有了這些欄位，production 資料就能以事後走勢驗證牆體深度比與 Skew 門檻。
 
