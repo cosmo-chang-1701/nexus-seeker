@@ -1,0 +1,170 @@
+"""帳戶快照轉接層：NAV、BOXX 持股與報價、指定標的持股、安全提領紅線。
+
+嚴格區分「沒有」與「未知」：讀取成功且確實沒有持倉列時持股為 0.0；任何讀取
+失敗或缺值一律為 None，並在 unknown_reasons 說明。本模組不做任何資料庫寫入。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+from dataclasses import dataclass
+from typing import Any, Optional, Sequence
+
+from database.cache import get_kv_cache
+from database.holdings import get_holding_quantities_strict
+from database.user_settings import get_cash_reserve_strict
+from market_analysis.trading_orchestration import (
+    SAFETY_PAYOUT_BASE,
+    SAFETY_PAYOUT_LIQUIDITY_STRESS,
+    get_safety_payout_threshold,
+)
+from services import market_data_service
+from services.trading_service import TradingService
+
+logger = logging.getLogger(__name__)
+
+_BOXX = "BOXX"
+_RRP_CHANGE_KEY = "macro_rrp_change_30d"
+
+_REASON_HOLDINGS_READ = "持倉讀取失敗"
+_REASON_BOXX_QUOTE = "BOXX 報價缺失"
+_REASON_CASH = "現金儲備未設定或讀取失敗"
+_REASON_NAV_INCOMPLETE = "NAV 不完整（缺報價或部位）"
+_REASON_NAV_ERROR = "NAV 計算失敗"
+_REASON_NAV_QUANTITY = "持倉數量缺失，無法計算 NAV"
+
+
+@dataclass(frozen=True)
+class AccountSnapshot:
+    nav: Optional[float]
+    boxx_shares: Optional[float]
+    boxx_price: Optional[float]
+    held_qty: dict[
+        str, Optional[float]
+    ]  # 只含查詢的標的；讀取成功且無此列 → 0.0；未知 → None
+    red_line: float
+    unknown_reasons: tuple[str, ...]
+
+
+def _finite(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _positive(value: Any) -> Optional[float]:
+    number = _finite(value)
+    return number if number is not None and number > 0 else None
+
+
+async def _load_boxx_price() -> Optional[float]:
+    try:
+        quote = await market_data_service.get_quote(_BOXX)
+        return _positive(quote.get("c")) if quote else None
+    except Exception as e:
+        logger.warning(f"BOXX 報價讀取失敗: {e}")
+        return None
+
+
+async def _load_nav(
+    bot: Any,
+    user_id: int,
+    holdings: Optional[dict[str, Optional[float]]],
+    reasons: list[str],
+) -> Optional[float]:
+    try:
+        cash = await asyncio.to_thread(get_cash_reserve_strict, user_id)
+    except Exception as e:
+        logger.warning(f"現金儲備讀取失敗 (UID: {user_id}): {e}")
+        cash = None
+    if cash is None:
+        reasons.append(_REASON_CASH)
+        return None
+    if holdings is None:
+        # 原因已於持倉讀取時記錄
+        return None
+    if any(quantity is None for quantity in holdings.values()):
+        reasons.append(_REASON_NAV_QUANTITY)
+        return None
+
+    try:
+        service = TradingService(bot)
+        pnl = await service.get_portfolio_pnl(user_id)
+        data = await service.get_market_nav(user_id, cash, pnl)
+        nav = _positive(data.get("nav")) if data.get("is_complete") else None
+    except Exception as e:
+        logger.warning(f"NAV 計算失敗 (UID: {user_id}): {e}")
+        reasons.append(_REASON_NAV_ERROR)
+        return None
+    if nav is None:
+        reasons.append(_REASON_NAV_INCOMPLETE)
+    return nav
+
+
+async def _load_red_line() -> float:
+    """紅線不得因缺值偏低：RRP 變動率未知或計算失敗時採保守上限。
+
+    保守上限本身即為可用值，不列入 unknown_reasons。
+    """
+    try:
+        rrp_change = await asyncio.to_thread(get_kv_cache, _RRP_CHANGE_KEY)
+        if _finite(rrp_change) is not None:
+            value = _finite(await asyncio.to_thread(get_safety_payout_threshold))
+            if value is not None:
+                return max(SAFETY_PAYOUT_BASE, value)
+    except Exception as e:
+        logger.warning(f"安全提領紅線計算失敗: {e}")
+    else:
+        logger.warning("安全提領紅線資料缺失，採保守上限")
+    return SAFETY_PAYOUT_LIQUIDITY_STRESS
+
+
+async def load_account_snapshot(
+    bot: Any,
+    user_id: int,
+    *,
+    symbols: Sequence[str] = (),
+    need_nav: bool = True,
+) -> AccountSnapshot:
+    reasons: list[str] = []
+    wanted = tuple(dict.fromkeys(s.upper() for s in symbols))
+
+    holdings: Optional[dict[str, Optional[float]]]
+    try:
+        holdings = await asyncio.to_thread(get_holding_quantities_strict, user_id)
+    except Exception as e:
+        logger.warning(f"持倉讀取失敗 (UID: {user_id}): {e}")
+        holdings = None
+        reasons.append(_REASON_HOLDINGS_READ)
+
+    def _held(symbol: str) -> Optional[float]:
+        return None if holdings is None else holdings.get(symbol, 0.0)
+
+    held_qty = {symbol: _held(symbol) for symbol in wanted}
+    boxx_shares = _held(_BOXX)
+    if holdings is not None:
+        for symbol in dict.fromkeys((*wanted, _BOXX)):
+            if _held(symbol) is None:
+                reasons.append(f"{symbol} 持股數量缺失")
+
+    boxx_price = await _load_boxx_price()
+    if boxx_price is None:
+        reasons.append(_REASON_BOXX_QUOTE)
+
+    nav = await _load_nav(bot, user_id, holdings, reasons) if need_nav else None
+    red_line = await _load_red_line()
+
+    return AccountSnapshot(
+        nav=nav,
+        boxx_shares=boxx_shares,
+        boxx_price=boxx_price,
+        held_qty=held_qty,
+        red_line=red_line,
+        unknown_reasons=tuple(reasons),
+    )

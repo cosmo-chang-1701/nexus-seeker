@@ -1,4 +1,5 @@
-from typing import Any
+from typing import Any, Optional
+import math
 import sqlite3
 import json
 
@@ -81,6 +82,49 @@ def get_user_holdings(user_id: int) -> Any:
         return rows
     finally:
         conn.close()
+
+
+def _strict_quantity(raw_metadata: Any) -> Optional[float]:
+    """metadata 解析失敗或 quantity 不是有限數值時回傳 None（不補 0）。"""
+    try:
+        meta = json.loads(raw_metadata)
+        quantity = meta["quantity"]
+        if isinstance(quantity, bool) or not isinstance(quantity, (int, float)):
+            return None
+        value = float(quantity)
+    except (TypeError, ValueError, KeyError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def get_holding_quantities_strict(user_id: int) -> dict[str, Optional[float]]:
+    """嚴格讀取各標的現貨持股數量。
+
+    缺值為 None（任一列缺值則該標的整體為 None），沒有持倉列的標的不會出現在
+    結果中。DB 例外直接拋出，由呼叫端視為未知。
+    """
+    conn = get_read_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT symbol, metadata FROM assets WHERE user_id = ? AND context_type = 'HOLDING'",
+            (user_id,),
+        )
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
+
+    result: dict[str, Optional[float]] = {}
+    for symbol, raw_metadata in rows:
+        key = str(symbol).upper()
+        quantity = _strict_quantity(raw_metadata)
+        previous = result.get(key, 0.0)
+        if previous is None or quantity is None:
+            result[key] = None
+            continue
+        total = previous + quantity
+        result[key] = total if math.isfinite(total) else None
+    return result
 
 
 def delete_holding(user_id: int, symbol: str) -> bool:
