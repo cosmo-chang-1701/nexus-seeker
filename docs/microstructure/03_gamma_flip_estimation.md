@@ -146,7 +146,7 @@ flowchart TD
 4. **局部 Gamma 體制（呈現層，雙向交叉）**：
    `estimate_symbol_gamma_flip()` 只偵測由負轉正的交叉，對「下方正 Gamma、上方負 Gamma」的鏈型一律回傳 `0.0`，而全鏈 Net GEX 為正時體制標籤仍顯示 LONG_GAMMA——現價其實已落入負 Gamma 區。`analyze_local_gamma_regime()` 以相鄰履約價線性內插求現價處淨 GEX $G(\text{Spot})$，並雙向搜尋離現價最近的零交叉：
    $$K^* = K_1 + \frac{0 - G_1}{G_2 - G_1}(K_2 - K_1),\quad \text{sign}(G_1) \ne \text{sign}(G_2),\ K^* \in [0.7\,\text{Spot}, 1.3\,\text{Spot}]$$
-   分析中心在「⚙️ 體制判讀」加列「局部體制 (現價處)」，與全鏈體制相反時註明；閘門用的 flip 找不到交叉時，「Gamma Flip」列合併改印局部翻轉線與其方向（`Gamma Flip: ≈ $X（局部翻轉線，以上／以下轉負 Gamma；全鏈無交叉，閘門不採用）`），不再同時出現「無法估算」與另列的局部翻轉線；該局部值僅供呈現，**不**餵入 `_gamma_flip_outer`／`_gex_price_outer` 等任何閘門輸入。刻意**另立函式**、不改 `estimate_symbol_gamma_flip()`：後者是右側／左側／做空進場與 Regime 分類器共用的門檻線，改動需先經 `calibration` 比對。
+   舊版分析中心在「⚙️ 體制判讀」加列「局部體制 (現價處)」，與全鏈體制相反時註明；閘門用的 flip 找不到交叉時，「Gamma Flip」列合併改印局部翻轉線與其方向（`Gamma Flip: ≈ $X（局部翻轉線，以上／以下轉負 Gamma；全鏈無交叉，閘門不採用）`）。（2026-12 起 `/x` 已刪除「⚙️ 體制判讀」區塊，局部體制只保留給 Kelly 賣方前提「局部Γ」使用，不再單獨顯示。）該局部值僅供呈現，**不**餵入 `_gamma_flip_outer`／`_gex_price_outer` 等任何閘門輸入。刻意**另立函式**、不改 `estimate_symbol_gamma_flip()`：後者是右側／左側／做空進場與 Regime 分類器共用的門檻線，改動需先經 `calibration` 比對。
 
    **後續觀察事項（閘門是否參考局部體制，決定前不得改動閘門）**：
    - **第一步：先補記錄，不改行為**。前向蒐集目前只在 `regime_evaluation_log` 記錄 `gamma_flip`（單向定義）與全鏈 `net_gex`，沒有局部體制，無從驗證。應在 `evaluation_recorder.py` 的 `features_json` 加入 `analyze_local_gamma_regime()` 的 `local_gex`、`flip_strike`、`flip_side`，並補「加上記錄點後輸出逐位元不變」的測試（比照 `test_exit_tier_forward_collection.py`）。
@@ -163,7 +163,7 @@ flowchart TD
    $$\rho = \frac{\max\{|g_{(j)}| : K_{(j)} \text{ 屬於 } K_{(i-1)} \text{ 往下的連續負值區段}\}}{\max\{|g_{(j)}| : K_{(j)} \in [0.7\,\text{Spot}, 1.3\,\text{Spot}]\}}$$
    分母至少等於分子，所以 $\rho \in [0, 1]$。負側取「連續負值區段」的峰值而不是只看 $K_{(i-1)}$，因此 $-5\text{B}, -10\text{M}, +4\text{B}$ 這種鏈型不會因為緊鄰一檔很小就被誤判為雜訊。上例 $\rho \approx 0.2\%$。
    - `gamma_flip_materiality()`：回傳閘門 Flip 交叉點的 $\rho$。`estimate_material_gamma_flip(profile, spot, min_ratio)`：同一套五步流程，只多一條「候選 $\rho \ge$ `min_ratio`」；`min_ratio = 0` 時與 `estimate_symbol_gamma_flip()` 逐值相同（有隨機化等價測試保護）。
-   - **呈現層**：`/x` 與 watchlist 面板在閘門 Flip 的 $\rho <$ `GAMMA_FLIP_MATERIALITY_DISPLAY`（5%）時加註「⚠️ 翻轉檔負值僅 …（視窗最大 |GEX| 的 …%），屬雜訊交叉；排除後 Flip: …（閘門仍以原值為準）」，`/x` 同時不再列內插零軸。「緩衝 %」照舊顯示，因為閘門仍用它。
+   - **呈現層**：watchlist 面板在閘門 Flip 的 $\rho <$ `GAMMA_FLIP_MATERIALITY_DISPLAY`（5%）時加註「⚠️ 翻轉檔負值僅 …（視窗最大 |GEX| 的 …%），屬雜訊交叉；排除後 Flip: …（閘門仍以原值為準）」，「緩衝 %」照舊顯示，因為閘門仍用它。**（2026-12 起 `/x` 的呈現已改）**：`/x` 熱力圖的 Flip 列在 $\rho <$ 門檻時標為 `Flip (+x.xx%｜雜訊，濾噪 $X)`（濾噪值取 `estimate_material_gamma_flip()`，沒有則寫「無」），不再另列長句與內插零軸；Flip 距現價的 % 由舊式緩衝 $(\text{Spot}-\text{Flip})/\text{Spot}$ 改為統一的帶號價差 $(\text{Flip}-\text{Spot})/\text{Spot}$（`gex_pin_structure.signed_pct()`，見 [`02_wall_physical_constraints.md`](02_wall_physical_constraints.md) §5 第 8 點），因此符號與舊緩衝**相反**；閘門仍用原緩衝定義，不受影響。該列顯示的 GEX 是 Flip 履約價自己的值，不借用總淨 GEX。
    - **前向記錄**：`features_json` 記錄 `gamma_flip_raw`、`gamma_flip_ratio`、`gamma_flip_neg_peak`、`gamma_flip_material_5pct`（見 [`../architecture/05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.13）。
    - **離線報表**：`micro-report` 的 `GammaFlip重要性` 輸出 $\rho$ 分位，以及 2%／5%／10% 門檻下原始 Flip 被剔除、改選到其他履約價、完全消失的次數，用來挑選門檻；`forward-report` 的 `gamma_flip_materiality` 將閘門紀錄分成雜訊組與重要組，比較逆向先觸及率。
    - **判讀準則**：兩組皆 $n \ge 100$，且雜訊組逆向先觸及率的 bootstrap CI（依日期叢集）下界高於重要組 CI 上界，才提案讓 `estimate_symbol_gamma_flip()` 套用門檻；否則維持無門檻定義，只保留呈現層揭露。
