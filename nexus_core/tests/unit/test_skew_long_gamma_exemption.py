@@ -970,7 +970,6 @@ def test_x_panel_exempt_suppresses_high_skew_defense_and_shows_rank1() -> None:
         "skew": 4.5,
         "skew_percentile": 95.0,
         "polymarket_odds": "N/A",
-        "reddit_sentiment_score": "⚖️ 中性",
         "pcr": {"volume_pcr": 0.25},
         "iv_data": {
             "iv_rank": 50.0,
@@ -1032,7 +1031,6 @@ async def test_symbol_deep_dive_populates_previous_call_wall_and_market_regime()
         "uoa_data": [],
         "max_pain_data": {"max_pain": 115.0},
         "iv_metrics": {"current_iv": 0.4, "iv_rank": 50.0},
-        "reddit_text": "",
         "poly_markets": [],
         "ddp_report": {},
         "df_hist_1d": df_hist,
@@ -1129,7 +1127,6 @@ def test_zero_sentinel_top_level_previous_call_wall_falls_back_to_nested_gex() -
         "skew": 4.5,
         "skew_percentile": 95.0,
         "polymarket_odds": "N/A",
-        "reddit_sentiment_score": "⚖️ 中性",
         "pcr": {"volume_pcr": 0.25},
         "iv_data": {
             "iv_rank": 50.0,

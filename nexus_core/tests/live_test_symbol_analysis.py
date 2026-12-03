@@ -122,7 +122,6 @@ async def run_live_test_for_symbol(
         "uoa_count": 0,
         "catalysts_count": 0,
         "kelly_sizing_present": False,
-        "reddit_score": None,
         "embed_issues": [],
         "media_embed_issues": [],
         "hedge_embed_issues": [],
@@ -163,7 +162,6 @@ async def run_live_test_for_symbol(
         # 3. Process data through unified _process_symbol_hub_data
         result = await deep_dive._process_symbol_hub_data(symbol, 123456789, raw_data)
         res_summary["kelly_sizing_present"] = bool(result.get("kelly_sizing"))
-        res_summary["reddit_score"] = result.get("reddit_sentiment_score")
 
         # 4. Generate & Validate Tactical Symbol Embed (Home / Main Hub)
         main_embed = create_tactical_symbol_embed(result)
@@ -179,11 +177,8 @@ async def run_live_test_for_symbol(
         media_embed = create_media_sentiment_embed(
             symbol,
             news_items=news_items,
-            reddit_text=result.get("reddit_text"),
             polymarket_odds=result.get("polymarket_odds"),
             polymarket_summary=result.get("polymarket_summary"),
-            reddit_posts=result.get("reddit_posts"),
-            reddit_sentiment_score=result.get("reddit_sentiment_score"),
             skew_val=result.get("skew"),
             skew_percentile=result.get("skew_percentile"),
             pcr_val=result.get("pcr", {}).get("volume_pcr")
@@ -268,7 +263,6 @@ async def main() -> None:
         print(
             f"  GEX Profile: {res.get('gex_profile_present')} | VP: {res.get('volume_profile_present')} | UOA Count: {res.get('uoa_count')}"
         )
-        print(f"  Reddit: {res.get('reddit_score')}")
         print("-" * 80)
 
 

@@ -25,7 +25,6 @@ from cogs.embed_builders._embed_helpers import (
     _add_ansi_field_safely,
     _ansi_tree_lines,
     add_news_field,
-    add_reddit_field,
 )
 
 
@@ -90,7 +89,6 @@ def create_scan_embed(data: Any, user_capital: Any = 100000.0):  # type: ignore
     _add_hedge_unlock_fields(embed, data)
 
     add_news_field(embed, data.get("news_text"))
-    add_reddit_field(embed, data.get("reddit_text"))
     _add_ai_verification_fields(embed, data)
 
     # 🚀 AlertFilter 推播理由 (僅在條件式過濾觸發時顯示)

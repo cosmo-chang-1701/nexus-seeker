@@ -15,7 +15,6 @@ from market_analysis.intraday_pipeline import evaluate_watchlist_symbol
 from services import market_data_service
 from services.llm_service import generate_analyst_report
 from services.news_service import fetch_recent_news
-from services.reddit_service import get_reddit_context
 from cogs.embed_builder import create_earnings_report_embed, create_ai_analysis_embed
 
 logger = logging.getLogger(__name__)
@@ -162,7 +161,7 @@ async def run_premarket_earnings() -> Any:
 
             earnings_data[sym] = [metrics_payload]
 
-        # 情緒掃描：取前 2 個最緊迫標的的新聞 + Reddit
+        # 情緒掃描：取前 2 個最緊迫標的的新聞
         upcoming_symbols = [item["symbol"] for item in valid_earnings[:2]]
         sentiment_data: dict = {}
         if upcoming_symbols:
@@ -170,29 +169,12 @@ async def run_premarket_earnings() -> Any:
                 *[fetch_recent_news(sym) for sym in upcoming_symbols],  # type: ignore
                 return_exceptions=True,
             )
-            reddit_results: list
-            import config
-
-            if getattr(config, "TUNNEL_URL", ""):
-                reddit_results = await asyncio.gather(
-                    *[get_reddit_context(sym) for sym in upcoming_symbols],  # type: ignore
-                    return_exceptions=True,
-                )
-            else:
-                reddit_results = ["未配置 TUNNEL_URL，略過 Reddit 情緒。"] * len(
-                    upcoming_symbols
-                )
 
             for i, sym in enumerate(upcoming_symbols):  # type: ignore
                 sentiment_data[sym] = {
                     "news": (
                         news_results[i]
                         if not isinstance(news_results[i], Exception)
-                        else "無法獲取"
-                    ),
-                    "reddit_sentiment": (
-                        reddit_results[i]
-                        if not isinstance(reddit_results[i], Exception)
                         else "無法獲取"
                     ),
                 }

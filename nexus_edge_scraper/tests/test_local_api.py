@@ -1,9 +1,11 @@
-from datetime import date
+from datetime import date, timedelta
+import logging
 from typing import Any
 from unittest.mock import patch, MagicMock, AsyncMock
 import os
 import tempfile
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 import database
@@ -24,167 +26,6 @@ class AsyncContextManagerMock:
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         pass
-
-
-def test_scrape_reddit_fallback() -> None:
-    import local_api
-
-    local_api._reddit_cache.clear()
-    called_urls: list[str] = []
-    global_xml = """<?xml version="1.0"?>
-    <feed xmlns="http://www.w3.org/2005/Atom">
-        <entry>
-            <title>AAPL earnings beat expectations</title>
-            <category term="stocks" label="r/stocks"/>
-            <link href="https://www.reddit.com/r/stocks/comments/abc/aapl/"/>
-            <published>2026-08-18T12:00:00+00:00</published>
-        </entry>
-    </feed>"""
-
-    async def fake_get(self: Any, url: str, headers: Any = None) -> httpx.Response:
-        called_urls.append(url)
-        req = httpx.Request("GET", url)
-        if "r/wallstreetbets+stocks+options/search.rss" in url:
-            return httpx.Response(404, request=req)
-        return httpx.Response(200, text=global_xml, request=req)
-
-    async def fake_sleep(_delay: float) -> None:
-        return None
-
-    with (
-        patch("httpx.AsyncClient.get", new=fake_get),
-        patch("asyncio.sleep", new=fake_sleep),
-    ):
-        response = client.get("/api/v1/scrape/reddit/AAPL")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["status"] == "success"
-        assert "[stocks] AAPL earnings beat expectations" in data["data"]
-        assert len(data["posts"]) == 1
-        assert len(called_urls) == 2
-        assert "r/wallstreetbets+stocks+options/search.rss" in called_urls[0]
-        assert "https://www.reddit.com/search.rss" in called_urls[1]
-
-
-def test_scrape_reddit_retries_on_429_then_caches_result() -> None:
-    import local_api
-
-    local_api._reddit_cache.clear()
-
-    call_count = {"n": 0}
-    xml_text = '<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"></feed>'
-
-    async def fake_get(self: Any, url: str, headers: Any = None) -> httpx.Response:
-        call_count["n"] += 1
-        req = httpx.Request("GET", url)
-        if call_count["n"] == 1:
-            return httpx.Response(429, request=req)
-        return httpx.Response(200, text=xml_text, request=req)
-
-    async def fake_sleep(_delay: float) -> None:
-        return None
-
-    with (
-        patch("httpx.AsyncClient.get", new=fake_get),
-        patch("asyncio.sleep", new=fake_sleep),
-    ):
-        response = client.get("/api/v1/scrape/reddit/TSLA")
-        assert response.status_code == 200
-        assert response.json()["status"] == "success"
-        assert call_count["n"] == 2  # first call hit 429, retry succeeded
-
-        # Second request for the same symbol/query should be served from cache
-        response2 = client.get("/api/v1/scrape/reddit/TSLA")
-        assert response2.status_code == 200
-        assert call_count["n"] == 2  # no additional network call
-
-
-def test_scrape_reddit_uses_configured_user_agent() -> None:
-    import local_api
-
-    local_api._reddit_cache.clear()
-
-    captured_headers: dict[str, Any] = {}
-    xml_text = '<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"></feed>'
-
-    async def fake_get(self: Any, url: str, headers: Any = None) -> httpx.Response:
-        captured_headers.update(headers or {})
-        req = httpx.Request("GET", url)
-        return httpx.Response(200, text=xml_text, request=req)
-
-    with patch("httpx.AsyncClient.get", new=fake_get):
-        response = client.get("/api/v1/scrape/reddit/AAPL")
-        assert response.status_code == 200
-        assert captured_headers.get("User-Agent") == local_api.REDDIT_USER_AGENT
-        # Must not be a generic browser UA string
-        assert "Mozilla" not in captured_headers.get("User-Agent", "")
-
-
-def test_scrape_reddit_feed_returns_structured_posts() -> None:
-    import local_api
-
-    local_api._reddit_cache.clear()
-
-    xml_text = """<?xml version="1.0"?>
-    <feed xmlns="http://www.w3.org/2005/Atom">
-        <entry>
-            <title>NVDA to the moon</title>
-            <category term="wallstreetbets" label="r/wallstreetbets"/>
-            <published>2026-08-18T12:00:00+00:00</published>
-        </entry>
-        <entry>
-            <title>Thoughts on TSLA earnings</title>
-            <category term="stocks" label="r/stocks"/>
-            <published>2026-08-18T11:00:00+00:00</published>
-        </entry>
-    </feed>"""
-
-    async def fake_get(self: Any, url: str, headers: Any = None) -> httpx.Response:
-        req = httpx.Request("GET", url)
-        return httpx.Response(200, text=xml_text, request=req)
-
-    with patch("httpx.AsyncClient.get", new=fake_get):
-        response = client.get("/api/v1/scrape/reddit/feed?limit=100")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["status"] == "success"
-        posts = data["data"]
-        assert len(posts) == 2
-        assert posts[0]["title"] == "NVDA to the moon"
-        assert posts[0]["subreddit"] == "wallstreetbets"
-        assert posts[1]["title"] == "Thoughts on TSLA earnings"
-
-
-def test_scrape_reddit_feed_retries_on_429_then_caches_result() -> None:
-    import local_api
-
-    local_api._reddit_cache.clear()
-
-    call_count = {"n": 0}
-    xml_text = '<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"></feed>'
-
-    async def fake_get(self: Any, url: str, headers: Any = None) -> httpx.Response:
-        call_count["n"] += 1
-        req = httpx.Request("GET", url)
-        if call_count["n"] == 1:
-            return httpx.Response(429, request=req)
-        return httpx.Response(200, text=xml_text, request=req)
-
-    async def fake_sleep(_delay: float) -> None:
-        return None
-
-    with (
-        patch("httpx.AsyncClient.get", new=fake_get),
-        patch("asyncio.sleep", new=fake_sleep),
-    ):
-        response = client.get("/api/v1/scrape/reddit/feed?limit=50")
-        assert response.status_code == 200
-        assert response.json()["status"] == "success"
-        assert call_count["n"] == 2
-
-        response2 = client.get("/api/v1/scrape/reddit/feed?limit=50")
-        assert response2.status_code == 200
-        assert call_count["n"] == 2  # served from cache, no additional network call
 
 
 def test_scrape_gex_fallback() -> None:
@@ -365,33 +206,99 @@ def test_find_gamma_flip_multiple_crossings_picks_closest_to_spot() -> None:
     assert abs(flip - spot) < abs(430.0 - spot)
 
 
-class AsyncContextManagerMockWithBrowserCapture:
-    """Like AsyncContextManagerMock, but exposes the launched browser mock so
-    tests can assert browser.close() was still called after a mid-scrape
-    exception (regression test for browser leak on exception)."""
+@pytest.mark.asyncio
+async def test_fetch_fred_series_parses_newest_first_with_cosd_and_default_ua() -> None:
+    from local_api.macro import _fetch_fred_series
 
-    def __init__(self) -> None:
-        self.mock_browser: AsyncMock | None = None
+    captured: dict[str, Any] = {}
+    csv_text = (
+        "observation_date,RRPONTSYD\n"
+        "2026-09-29,100.5\n"
+        "2026-09-30,.\n"
+        "2026-10-01,NaN\n"
+        "2026-10-02,200.25\n"
+    )
 
-    async def __aenter__(self) -> Any:
-        mock_p = MagicMock()
-        mock_browser = AsyncMock()
-        # Raise exception inside the try...finally block (new_context)
-        mock_browser.new_context.side_effect = Exception("Mock context failure")
-        mock_p.chromium.launch = AsyncMock(return_value=mock_browser)
-        self.mock_browser = mock_browser
-        return mock_p
+    async def fake_get(
+        self: httpx.AsyncClient,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        captured["url"] = url
+        captured["params"] = params
+        captured["explicit_headers"] = headers
+        captured["client_ua"] = self.headers.get("User-Agent", "")
+        req = httpx.Request("GET", url, params=params)
+        return httpx.Response(200, text=csv_text, request=req)
 
-    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        pass
+    with patch("httpx.AsyncClient.get", new=fake_get):
+        result = await _fetch_fred_series("RRPONTSYD")
+
+    expected_cosd = (date.today() - timedelta(days=365)).isoformat()
+    assert captured["url"] == "https://fred.stlouisfed.org/graph/fredgraph.csv"
+    assert captured["params"] == {"id": "RRPONTSYD", "cosd": expected_cosd}
+    assert captured["explicit_headers"] is None
+    assert "Chrome" not in captured["client_ua"]
+    assert "Mozilla" not in captured["client_ua"]
+    assert captured["client_ua"].startswith("python-httpx")
+    assert result == [("2026-10-02", 200.25), ("2026-09-29", 100.5)]
 
 
-def test_scrape_core_macro_metrics_closes_browser_on_exception() -> None:
-    # scrape_core_macro_metrics() does a local `from playwright.async_api import
-    # async_playwright`, so it must be patched at the source module, not on
-    # local_api (unlike scrape_gex which imports it at module level).
-    mock_cm = AsyncContextManagerMockWithBrowserCapture()
-    with patch("playwright.async_api.async_playwright", return_value=mock_cm):
+@pytest.mark.asyncio
+async def test_fetch_fred_series_logs_warning_on_http_error_and_exception(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from local_api.macro import _fetch_fred_series
+
+    async def fake_http_503(
+        self: httpx.AsyncClient,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        return httpx.Response(503, request=httpx.Request("GET", url, params=params))
+
+    with (
+        caplog.at_level(logging.WARNING),
+        patch("httpx.AsyncClient.get", new=fake_http_503),
+    ):
+        res_503 = await _fetch_fred_series("WALCL")
+
+    assert res_503 == []
+    assert any(
+        r.levelno == logging.WARNING and "WALCL" in r.message and "503" in r.message
+        for r in caplog.records
+    )
+
+    caplog.clear()
+
+    async def fake_timeout(
+        self: httpx.AsyncClient,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out")
+
+    with (
+        caplog.at_level(logging.WARNING),
+        patch("httpx.AsyncClient.get", new=fake_timeout),
+    ):
+        res_exc = await _fetch_fred_series("DTB3")
+
+    assert res_exc == []
+    assert any(
+        r.levelno == logging.WARNING and "DTB3" in r.message for r in caplog.records
+    )
+
+
+def test_scrape_core_macro_metrics_no_playwright_and_falls_back_on_error() -> None:
+    with (
+        patch("local_api.macro.async_playwright") as mock_pw,
+        patch("httpx.AsyncClient.get", side_effect=Exception("network error")),
+    ):
         response = client.get("/api/v1/scrape/macro/core_metrics")
         assert response.status_code == 200
         data = response.json()
@@ -402,34 +309,21 @@ def test_scrape_core_macro_metrics_closes_browser_on_exception() -> None:
         assert data["data"]["sahm_rule_date"] is None
         assert data["data"]["fear_greed"] is None
         assert data["data"]["is_fallback"] is True
-    assert mock_cm.mock_browser is not None
-    mock_cm.mock_browser.close.assert_called_once()
+        mock_pw.assert_not_called()
 
 
 def test_scrape_core_macro_metrics_returns_sahm_rule_date() -> None:
-    """成功路徑：sahm_rule_date 取最新一列日期的 YYYY-MM。"""
+    """成功路徑：sahm_rule_date 取最新一列日期的 YYYY-MM，且不啟動 Playwright。"""
 
-    class _CM:
-        async def __aenter__(self) -> Any:
-            mock_p = MagicMock()
-            mock_browser = AsyncMock()
-            mock_p.chromium.launch = AsyncMock(return_value=mock_browser)
-            return mock_p
-
-        async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-            pass
-
-    async def fake_series(series_id: str, context: Any) -> list[tuple[str, float]]:
+    async def fake_series(
+        series_id: str, client: Any = None, **_kwargs: Any
+    ) -> list[tuple[str, float]]:
         if series_id == "SAHMREALTIME":
             return [("2026-09-01", 0.0), ("2026-08-01", 0.03)]
         return [("2026-10-01", 4.3)]
 
-    async def fake_stealth(self: Any, context: Any) -> None:
-        return None
-
     with (
-        patch("playwright.async_api.async_playwright", return_value=_CM()),
-        patch("playwright_stealth.Stealth.apply_stealth_async", fake_stealth),
+        patch("local_api.macro.async_playwright") as mock_pw,
         patch("local_api.macro._fetch_fred_series", side_effect=fake_series),
         patch("httpx.AsyncClient.get", side_effect=Exception("no network")),
     ):
@@ -438,30 +332,21 @@ def test_scrape_core_macro_metrics_returns_sahm_rule_date() -> None:
     assert data["sahm_rule"] == 0.0
     assert data["sahm_rule_date"] == "2026-09"
     assert data["is_fallback"] is False
+    mock_pw.assert_not_called()
 
 
-def test_scrape_liquidity_closes_browser_on_exception() -> None:
-    mock_cm = AsyncContextManagerMockWithBrowserCapture()
-    with patch("playwright.async_api.async_playwright", return_value=mock_cm):
+def test_scrape_liquidity_no_playwright_and_falls_back_on_error() -> None:
+    with (
+        patch("local_api.macro.async_playwright") as mock_pw,
+        patch("httpx.AsyncClient.get", side_effect=Exception("network error")),
+    ):
         response = client.get("/api/v1/scrape/macro/liquidity")
         assert response.status_code == 200
         data = response.json()
         assert data["status"] == "success"
         assert data["data"]["ted_spread"] is None
         assert data["data"]["is_fallback"] is True
-    assert mock_cm.mock_browser is not None
-    mock_cm.mock_browser.close.assert_called_once()
-
-
-class _LiquidityPlaywrightMock:
-    async def __aenter__(self) -> Any:
-        mock_p = MagicMock()
-        mock_browser = AsyncMock()
-        mock_p.chromium.launch = AsyncMock(return_value=mock_browser)
-        return mock_p
-
-    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        pass
+        mock_pw.assert_not_called()
 
 
 def test_scrape_liquidity_ted_uses_cp_minus_tbill_on_common_date() -> None:
@@ -472,15 +357,13 @@ def test_scrape_liquidity_ted_uses_cp_minus_tbill_on_common_date() -> None:
         "BAMLH0A0HYM2": [("2026-10-01", 3.05)],
     }
 
-    async def fake_fetch(series_id: str, context: Any) -> list[tuple[str, float]]:
+    async def fake_fetch(
+        series_id: str, client: Any = None, **_kwargs: Any
+    ) -> list[tuple[str, float]]:
         return series[series_id]
 
     with (
-        patch(
-            "playwright.async_api.async_playwright",
-            return_value=_LiquidityPlaywrightMock(),
-        ),
-        patch("playwright_stealth.Stealth.apply_stealth_async", new=AsyncMock()),
+        patch("local_api.macro.async_playwright") as mock_pw,
         patch("local_api.macro._fetch_fred_series", side_effect=fake_fetch),
     ):
         response = client.get("/api/v1/scrape/macro/liquidity")
@@ -492,20 +375,22 @@ def test_scrape_liquidity_ted_uses_cp_minus_tbill_on_common_date() -> None:
     assert data["dtb3"] == 4.10
     assert data["ted_spread"] == 0.25
     assert data["high_yield_spread"] == 3.05
+    mock_pw.assert_not_called()
 
 
-def test_scrape_liquidity_no_common_date_is_fallback() -> None:
-    async def fake_fetch(series_id: str, context: Any) -> list[tuple[str, float]]:
+def test_scrape_liquidity_no_common_date_is_fallback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def fake_fetch(
+        series_id: str, client: Any = None, **_kwargs: Any
+    ) -> list[tuple[str, float]]:
         return {"DCPF3M": [("2026-10-01", 4.4)], "DTB3": [("2026-09-30", 4.1)]}.get(
             series_id, []
         )
 
     with (
-        patch(
-            "playwright.async_api.async_playwright",
-            return_value=_LiquidityPlaywrightMock(),
-        ),
-        patch("playwright_stealth.Stealth.apply_stealth_async", new=AsyncMock()),
+        caplog.at_level(logging.WARNING),
+        patch("local_api.macro.async_playwright") as mock_pw,
         patch("local_api.macro._fetch_fred_series", side_effect=fake_fetch),
     ):
         response = client.get("/api/v1/scrape/macro/liquidity")
@@ -513,6 +398,11 @@ def test_scrape_liquidity_no_common_date_is_fallback() -> None:
     data = response.json()["data"]
     assert data["ted_spread"] is None
     assert data["is_fallback"] is True
+    mock_pw.assert_not_called()
+    assert any(
+        r.levelno == logging.WARNING and "DCPF3M" in r.message and "DTB3" in r.message
+        for r in caplog.records
+    )
 
 
 def test_scrape_fedwatch_realtime_zq_calculation() -> None:
@@ -958,6 +848,70 @@ def test_scrape_macro_calendar_omits_actual_for_unreleased_events() -> None:
         assert events[0]["event_name"] == "核心 CPI 年增率"
         assert "actual_value" not in events[0]
         assert "forecast_value" not in events[0]
+
+
+def test_scrape_macro_calendar_empty_future_month_returns_200_empty() -> None:
+    mock_tv_response = MagicMock()
+    mock_tv_response.status_code = 200
+    mock_tv_response.json.return_value = {"status": "ok"}
+
+    with patch("requests.get", return_value=mock_tv_response):
+        response = client.get("/api/v1/macro/calendar?year=2028&month=12")
+        assert response.status_code == 200
+        assert response.json() == []
+
+
+@pytest.mark.parametrize("status_code", [429, 500])
+def test_scrape_macro_calendar_upstream_non_200_returns_502(
+    status_code: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    mock_tv_response = MagicMock()
+    mock_tv_response.status_code = status_code
+
+    with (
+        caplog.at_level(logging.ERROR),
+        patch("requests.get", return_value=mock_tv_response),
+    ):
+        response = client.get("/api/v1/macro/calendar?year=2026&month=7")
+
+    assert response.status_code == 502
+    assert any(
+        r.levelno == logging.ERROR and str(status_code) in r.message
+        for r in caplog.records
+    )
+
+
+def test_scrape_macro_calendar_non_ok_status_returns_502(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    mock_tv_response = MagicMock()
+    mock_tv_response.status_code = 200
+    mock_tv_response.json.return_value = {"status": "error"}
+
+    with (
+        caplog.at_level(logging.ERROR),
+        patch("requests.get", return_value=mock_tv_response),
+    ):
+        response = client.get("/api/v1/macro/calendar?year=2026&month=7")
+
+    assert response.status_code == 502
+    assert any(r.levelno == logging.ERROR for r in caplog.records)
+
+
+def test_scrape_macro_calendar_request_exception_returns_502(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with (
+        caplog.at_level(logging.ERROR),
+        patch("requests.get", side_effect=RuntimeError("connection reset")),
+    ):
+        response = client.get("/api/v1/macro/calendar?year=2026&month=7")
+
+    assert response.status_code == 502
+    assert any(
+        r.levelno == logging.ERROR and "connection reset" in r.message
+        for r in caplog.records
+    )
 
 
 def test_sync_watchlist_symbols_marks_priority_symbols() -> None:

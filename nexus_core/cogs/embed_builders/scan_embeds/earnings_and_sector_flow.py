@@ -79,15 +79,13 @@ def create_earnings_report_embed(
     sentiment_lines = []
     for sym, payload in list(sentiment.items())[:3]:
         news = str(payload.get("news", "無相關資訊"))
-        reddit = str(payload.get("reddit_sentiment", "無相關資訊"))
         sentiment_lines.append(f"**{sym}**")
         sentiment_lines.append(f"📰 新聞：{_truncate_with_boundary(news, 140)}")
-        sentiment_lines.append(f"💬 社群：{_truncate_with_boundary(reddit, 140)}")
         sentiment_lines.append("")
     if sentiment_lines:
         sentiment_lines.pop()
     else:
-        sentiment_lines = ["目前無額外新聞 / Reddit 情緒補充。"]
+        sentiment_lines = ["目前無額外新聞情緒補充。"]
     embed.add_field(
         name="🧠 情緒 / 估值快照",
         value=_safe_embed_field_value("\n".join(sentiment_lines), "目前無額外情緒資訊"),

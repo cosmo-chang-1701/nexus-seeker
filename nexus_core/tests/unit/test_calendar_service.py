@@ -416,3 +416,213 @@ def test_get_latest_released_economic_event(db_conn: Any) -> None:
 
     # 不存在的事件名稱應回傳 None
     assert get_latest_released_economic_event("不存在的事件") is None
+
+
+@pytest.mark.asyncio
+async def test_ensure_macro_month_cached_empty_future_month_succeeds(
+    db_conn: Any,
+) -> None:
+    """未來月份未公布事件時（HTTP 200 []），應記錄空快取並回傳 (True, False)。"""
+    from unittest.mock import MagicMock
+    import config
+    from database.calendar_cache import get_macro_month_status
+
+    fixed_now = datetime(2026, 12, 2, 12, 0, 0)
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = []
+
+    with (
+        patch.object(config, "TUNNEL_URL", "http://mock-tunnel"),
+        patch("services.calendar_service.datetime") as mock_datetime,
+        patch(
+            "httpx.AsyncClient.get", new_callable=AsyncMock, return_value=mock_response
+        ),
+    ):
+        mock_datetime.now.side_effect = (
+            lambda tz=None: fixed_now if tz is None else fixed_now.replace(tzinfo=tz)
+        )
+        mock_datetime.fromisoformat = datetime.fromisoformat
+        mock_datetime.strptime = datetime.strptime
+        mock_datetime.combine = datetime.combine
+        mock_datetime.min = datetime.min
+
+        service = CalendarService()
+        success, is_fallback = await service._ensure_macro_month_cached(
+            "2027-01", force_fetch=True
+        )
+
+    assert (success, is_fallback) == (True, False)
+    status = get_macro_month_status("2027-01")
+    assert status is not None
+    assert status["event_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_ensure_macro_month_cached_empty_future_month_preserves_existing_cache(
+    db_conn: Any,
+) -> None:
+    """未來月份已有快取事件時若收到 HTTP 200 []，仍保留 SWR 快取並回傳 (False, True)。"""
+    from unittest.mock import MagicMock
+    import config
+    from database.calendar_cache import (
+        get_macro_events_between,
+        get_macro_month_status,
+        replace_macro_month_events,
+    )
+
+    month_key = "2027-01"
+    replace_macro_month_events(
+        month_key,
+        [
+            {
+                "event": "FOMC",
+                "time": "2027-01-28T19:00:00Z",
+                "impact": "high",
+                "country": "US",
+            }
+        ],
+    )
+
+    fixed_now = datetime(2026, 12, 2, 12, 0, 0)
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = []
+
+    with (
+        patch.object(config, "TUNNEL_URL", "http://mock-tunnel"),
+        patch("services.calendar_service.datetime") as mock_datetime,
+        patch(
+            "httpx.AsyncClient.get", new_callable=AsyncMock, return_value=mock_response
+        ),
+    ):
+        mock_datetime.now.side_effect = (
+            lambda tz=None: fixed_now if tz is None else fixed_now.replace(tzinfo=tz)
+        )
+        mock_datetime.fromisoformat = datetime.fromisoformat
+        mock_datetime.strptime = datetime.strptime
+        mock_datetime.combine = datetime.combine
+        mock_datetime.min = datetime.min
+
+        service = CalendarService()
+        success, is_fallback = await service._ensure_macro_month_cached(
+            month_key, force_fetch=True
+        )
+
+    assert (success, is_fallback) == (False, True)
+    status = get_macro_month_status(month_key)
+    assert status is not None and status["event_count"] == 1
+    assert len(get_macro_events_between("2027-01-01", "2027-01-31")) == 1
+
+
+@pytest.mark.asyncio
+async def test_ensure_macro_month_cached_empty_current_month_preserves_swr(
+    db_conn: Any,
+) -> None:
+    """當月收到 HTTP 200 [] 不應視為合法空月，應維持 SWR 保護。"""
+    from unittest.mock import MagicMock
+    import config
+    from database.calendar_cache import (
+        get_macro_month_status,
+        replace_macro_month_events,
+    )
+
+    fixed_now = datetime(2026, 12, 2, 12, 0, 0)
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = []
+
+    with (
+        patch.object(config, "TUNNEL_URL", "http://mock-tunnel"),
+        patch("services.calendar_service.datetime") as mock_datetime,
+        patch(
+            "httpx.AsyncClient.get", new_callable=AsyncMock, return_value=mock_response
+        ),
+    ):
+        mock_datetime.now.side_effect = (
+            lambda tz=None: fixed_now if tz is None else fixed_now.replace(tzinfo=tz)
+        )
+        mock_datetime.fromisoformat = datetime.fromisoformat
+        mock_datetime.strptime = datetime.strptime
+        mock_datetime.combine = datetime.combine
+        mock_datetime.min = datetime.min
+
+        service = CalendarService()
+        # 無快取的當月 → 失敗且不寫入空快取
+        assert await service._ensure_macro_month_cached(
+            "2026-12", force_fetch=True
+        ) == (False, False)
+        assert get_macro_month_status("2026-12") is None
+
+        # 已有快取的當月 → 保留 SWR 快取並回傳 (False, True)
+        replace_macro_month_events(
+            "2026-12",
+            [
+                {
+                    "event": "CPI",
+                    "time": "2026-12-10T13:30:00Z",
+                    "impact": "high",
+                    "country": "US",
+                }
+            ],
+        )
+        assert await service._ensure_macro_month_cached(
+            "2026-12", force_fetch=True
+        ) == (False, True)
+        status = get_macro_month_status("2026-12")
+        assert status is not None and status["event_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_ensure_macro_month_cached_future_month_http_502_preserves_swr(
+    db_conn: Any,
+) -> None:
+    """未來月份遇到 HTTP 502 必須維持失敗與 SWR 快取保護，不可覆寫快取。"""
+    from unittest.mock import MagicMock
+    import config
+    from database.calendar_cache import (
+        get_macro_month_status,
+        replace_macro_month_events,
+    )
+
+    fixed_now = datetime(2026, 12, 2, 12, 0, 0)
+    mock_response = MagicMock()
+    mock_response.status_code = 502
+
+    with (
+        patch.object(config, "TUNNEL_URL", "http://mock-tunnel"),
+        patch("services.calendar_service.datetime") as mock_datetime,
+        patch(
+            "httpx.AsyncClient.get", new_callable=AsyncMock, return_value=mock_response
+        ),
+    ):
+        mock_datetime.now.side_effect = (
+            lambda tz=None: fixed_now if tz is None else fixed_now.replace(tzinfo=tz)
+        )
+        mock_datetime.fromisoformat = datetime.fromisoformat
+        mock_datetime.strptime = datetime.strptime
+        mock_datetime.combine = datetime.combine
+        mock_datetime.min = datetime.min
+
+        service = CalendarService()
+        assert await service._ensure_macro_month_cached(
+            "2027-01", force_fetch=True
+        ) == (False, False)
+        assert get_macro_month_status("2027-01") is None
+
+        replace_macro_month_events(
+            "2027-01",
+            [
+                {
+                    "event": "FOMC",
+                    "time": "2027-01-28T19:00:00Z",
+                    "impact": "high",
+                    "country": "US",
+                }
+            ],
+        )
+        assert await service._ensure_macro_month_cached(
+            "2027-01", force_fetch=True
+        ) == (False, True)
+        status = get_macro_month_status("2027-01")
+        assert status is not None and status["event_count"] == 1

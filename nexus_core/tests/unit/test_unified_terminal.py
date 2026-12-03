@@ -49,11 +49,6 @@ def _offline_symbol_hub_externals() -> Iterator[None]:
             return_value=[],
         ),
         patch(
-            "services.reddit_service.get_reddit_details",
-            new_callable=AsyncMock,
-            return_value=("看多情緒高漲", []),
-        ),
-        patch(
             "services.calendar_service.calendar_service.get_symbol_catalysts",
             new_callable=AsyncMock,
             return_value=[],
@@ -119,9 +114,6 @@ async def test_symbol_hub_command(mock_interaction: Any, mock_bot: Any):  # type
             "services.market_data_service.get_history_df", new_callable=AsyncMock
         ) as mock_hist,
         patch(
-            "services.reddit_service.get_reddit_context", new_callable=AsyncMock
-        ) as mock_reddit,
-        patch(
             "market_analysis.ddp_inspector.DDPInspector.inspect_symbol",
             new_callable=AsyncMock,
         ) as mock_ddp,
@@ -165,7 +157,6 @@ async def test_symbol_hub_command(mock_interaction: Any, mock_bot: Any):  # type
         mock_iv.return_value = mock_iv_metrics
 
         mock_hist.return_value = pd.DataFrame({"Close": [100.0, 105.0]})
-        mock_reddit.return_value = "看多情緒高漲"
         mock_ddp.return_value = {"is_ddp": True}
         poly_market = MagicMock()
         poly_market.question = "Will NVDA exceed $130?"
@@ -292,9 +283,6 @@ async def test_symbol_hub_command_tolerates_malformed_payloads(  # type: ignore
             "services.market_data_service.get_history_df", new_callable=AsyncMock
         ) as mock_hist,
         patch(
-            "services.reddit_service.get_reddit_context", new_callable=AsyncMock
-        ) as mock_reddit,
-        patch(
             "market_analysis.ddp_inspector.DDPInspector.inspect_symbol",
             new_callable=AsyncMock,
         ) as mock_ddp,
@@ -340,7 +328,6 @@ async def test_symbol_hub_command_tolerates_malformed_payloads(  # type: ignore
         mock_em.return_value = case["em_return"]
 
         mock_hist.return_value = pd.DataFrame({"Close": [100.0, 105.0]})
-        mock_reddit.return_value = "看多情緒高漲"
         mock_ddp.return_value = {"is_ddp": case["is_ddp"]}
         mock_poly.return_value = []
 
@@ -1098,9 +1085,6 @@ async def test_fetch_single_symbol_data_raw_forces_live_option_data(  # type: ig
         ) as mock_gex,
         patch("market_analysis.volume_profile.calculate_volume_profile") as mock_vp,
         patch(
-            "services.reddit_service.get_reddit_details", new_callable=AsyncMock
-        ) as mock_reddit,
-        patch(
             "market_analysis.ddp_inspector.DDPInspector.inspect_symbol",
             new_callable=AsyncMock,
         ) as mock_ddp,
@@ -1146,7 +1130,6 @@ async def test_fetch_single_symbol_data_raw_forces_live_option_data(  # type: ig
         mock_expiries.return_value = [target_expiry]
         mock_gex.return_value = {"put_wall": 100.0}
         mock_vp.return_value = {"hvn": 0.0, "lvn": 0.0}
-        mock_reddit.return_value = ("看多情緒高漲", [])
         mock_ddp.return_value = {"is_ddp": False}
         mock_skew.return_value = {"skew": 1.0}
         mock_pcr.return_value = {"pcr": 0.9}

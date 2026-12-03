@@ -3,7 +3,7 @@
 from typing import Any
 import logging
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
 logger = logging.getLogger(__name__)
 
@@ -39,12 +39,21 @@ async def scrape_macro_calendar(
             requests.get, url, headers=headers, timeout=15
         )
         if response.status_code != 200:
-            logger.error(f"TradingView API returned {response.status_code}")
-            return []
+            logger.error(
+                f"TradingView 總經行事曆 API 回傳異常狀態碼：{response.status_code}"
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=f"TradingView API returned {response.status_code}",
+            )
 
         data = response.json()
-        if data.get("status") != "ok":
-            return []
+        if not isinstance(data, dict) or data.get("status") != "ok":
+            logger.error(f"TradingView 總經行事曆 API 回傳非 ok 狀態：{data!r}")
+            raise HTTPException(
+                status_code=502,
+                detail="TradingView API returned non-ok status",
+            )
 
         events: list[dict[str, Any]] = []
         ny_tz = ZoneInfo("America/New_York")
@@ -332,7 +341,7 @@ async def scrape_macro_calendar(
             "1-Year Bill Auction": "1 年期國庫券拍賣",
         }
 
-        for item in data.get("result", []):
+        for item in data.get("result") or []:
             date_str = item.get("date")
             if not date_str:
                 continue
@@ -402,6 +411,11 @@ async def scrape_macro_calendar(
 
         return events
 
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Macro calendar scrape failed: {e}")
-        return []
+        logger.error(f"TradingView 總經行事曆抓取失敗：{e}")
+        raise HTTPException(
+            status_code=502,
+            detail="Macro calendar upstream error",
+        ) from e

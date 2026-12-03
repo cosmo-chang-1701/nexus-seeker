@@ -19,17 +19,17 @@ def test_record_call_counts_and_splits_interactive() -> None:
     api_budget.record_call("finnhub", "quote", interactive=False)
     api_budget.record_call("finnhub", "quote", interactive=True)
     api_budget.record_call("yahoo", "edge_history", interactive=False)
-    api_budget.record_call("reddit", "scrape_symbol", interactive=True)
+    api_budget.record_call("polymarket", "gamma_markets", interactive=True)
     api_budget.record_rate_limited("finnhub", "quote")
-    api_budget.record_rate_limited("reddit", "scrape_symbol")
-    assert "reddit" in api_budget._OPTIONAL_SOURCES
+    api_budget.record_rate_limited("polymarket", "gamma_markets")
+    assert "polymarket" in api_budget._OPTIONAL_SOURCES
     assert api_budget.snapshot() == {
         "finnhub/quote/background": 2,
         "finnhub/quote/interactive": 1,
         "yahoo/edge_history/background": 1,
-        "reddit/scrape_symbol/interactive": 1,
+        "polymarket/gamma_markets/interactive": 1,
         "finnhub/quote/429": 1,
-        "reddit/scrape_symbol/429": 1,
+        "polymarket/gamma_markets/429": 1,
     }
 
 

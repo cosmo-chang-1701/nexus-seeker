@@ -535,10 +535,6 @@ async def test_run_premarket_earnings_sorting_and_filtering() -> Any:
             new_callable=AsyncMock,
         ) as mock_fetch_news,
         patch(
-            "market_analysis.analyst_runners.earnings_runner.get_reddit_context",
-            new_callable=AsyncMock,
-        ) as mock_fetch_reddit,
-        patch(
             "market_analysis.analyst_runners.earnings_runner.generate_analyst_report",
             new_callable=AsyncMock,
         ) as mock_gen_report,
@@ -560,7 +556,6 @@ async def test_run_premarket_earnings_sorting_and_filtering() -> Any:
     ):
         mock_get_batch.return_value = mock_earnings
         mock_fetch_news.return_value = "News content"
-        mock_fetch_reddit.return_value = "Reddit content"
         mock_gen_report.return_value = "Report generated"
         mock_create_embed.return_value = discord.Embed(
             title="📊 Nexus Seeker 盤前財報與估值調整"
@@ -656,9 +651,6 @@ async def test_run_premarket_earnings_sorting_and_filtering() -> Any:
 
         # Check sentiment scan targets (top 2 closest: SYM_D, SYM_A)
         assert mock_fetch_news.call_count == 2
-        assert mock_fetch_reddit.call_count == 2
-        reddit_calls = [c[0][0] for c in mock_fetch_reddit.call_args_list]
-        assert set(reddit_calls) == {"SYM_D", "SYM_A"}
 
         news_calls = [c[0][0] for c in mock_fetch_news.call_args_list]
         assert set(news_calls) == {"SYM_D", "SYM_A"}

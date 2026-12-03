@@ -80,6 +80,10 @@ async def test_liquidity_rejects_edge_fallback(edge_data: dict[str, Any]) -> Non
         patch.object(config, "TUNNEL_URL", "http://mock-tunnel"),
         patch("database.cache.save_kv_cache", save),
         patch("httpx.AsyncClient", return_value=client),
+        patch(
+            "services.macro_signal_service.fetch_fred_series",
+            new=AsyncMock(side_effect=RuntimeError("fred down")),
+        ),
     ):
         result = await im.fetch_liquidity_metrics()
 
@@ -416,6 +420,10 @@ async def test_liquidity_timeout_is_25s_and_logs_exception_type_on_empty_msg(
         patch.object(config, "TUNNEL_URL", "http://mock-tunnel"),
         patch("database.cache.save_kv_cache", AsyncMock()),
         patch("httpx.AsyncClient", return_value=client) as mock_cls,
+        patch(
+            "services.macro_signal_service.fetch_fred_series",
+            new=AsyncMock(side_effect=RuntimeError("fred down")),
+        ),
         caplog.at_level("WARNING"),
     ):
         res = await im.fetch_liquidity_metrics()

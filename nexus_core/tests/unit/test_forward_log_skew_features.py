@@ -428,7 +428,7 @@ async def test_hub_data_skew_source_comes_from_same_result_as_percentile() -> No
             "df_spy": pd.DataFrame(), "macro_raw": {"vix": 18.0},
             "quote": {"c": 115.0, "dp": 0.5}, "skew_data": skew, "pcr_data": {},
             "uoa_data": [], "sto_physical_cap_strikes": [], "max_pain_data": {},
-            "iv_metrics": {}, "reddit_text": "", "poly_markets": [], "ddp_report": {},
+            "iv_metrics": {}, "poly_markets": [], "ddp_report": {},
             "df_hist_1d": pd.DataFrame(), "month_max_pains": [],
             "gex_profile_data": None, "volume_profile": None, "atr_15m": 0.0,
             "session_vwap": 0.0, "bar_15m": None, "catalysts": [],

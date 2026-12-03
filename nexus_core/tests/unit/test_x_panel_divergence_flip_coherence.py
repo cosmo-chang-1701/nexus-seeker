@@ -32,7 +32,6 @@ def _base(
     pcr: float,
     dp: float = -0.2,
     iv_rank: float = 50.0,
-    reddit: str = "⚖️ 中性",
     earnings: bool = False,
     catalyst: bool = False,
 ) -> dict[str, Any]:
@@ -51,7 +50,6 @@ def _base(
         "skew": 1.0,
         "skew_percentile": skew_pct,
         "polymarket_odds": "N/A",
-        "reddit_sentiment_score": reddit,
         "pcr": {"volume_pcr": pcr},
         "iv_data": {
             "iv_rank": iv_rank,
@@ -86,16 +84,6 @@ def test_high_divergence_without_earnings_unchanged() -> None:
     text = _text(_base(0.0, 1.8))
     assert "高度背離：避免追價買權；僅允許小倉位收租並搭配保護" in text
     assert LOCK_HIGH not in text
-
-
-def test_csp_advice_blocked_before_earnings() -> None:
-    data = _base(12.0, 0.9, reddit="💀 恐慌 (Bearish)", earnings=True)
-    text = _text(data)
-    assert "考慮賣出賣權" not in text
-    assert "財報鎖定窗口：勿賣出賣權" in text
-    assert "考慮賣出賣權 (Cash Secured Put)" in _text(
-        _base(12.0, 0.9, reddit="💀 恐慌 (Bearish)")
-    )
 
 
 def test_overlay_branch_a_put_skew_call_volume() -> None:

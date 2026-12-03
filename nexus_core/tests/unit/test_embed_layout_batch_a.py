@@ -118,7 +118,6 @@ def _full_scan_data() -> dict[str, Any]:
         "vix_sizing_multiplier": 0.5,
         "gap_status": gap,
         "news_text": "新聞" * 400,
-        "reddit_text": "討論" * 400,
         "ai_decision": "APPROVE",
         "ai_reasoning": "風險報酬比合理" * 20,
         "alert_reason": "IVR 突破 50 且 VRP 為正",
