@@ -185,8 +185,17 @@ flowchart TD
 
 8. **推測語氣與交叉引用對齊（2026-10-08 起）**：價差配對只依「同到期日、同類型、成交量 1:1」的日累積量推測，未必是同一筆下單，因此 intent 一律寫「疑似{標籤}賣出腿／買入腿（日累積配對）」；`spread_label`、`spread_role` 的**值不變**。`/x` 的「大單 ↔ PutWall 分歧」取自全鏈封頂掃描，與前 5 大 UOA 表母體不同：該筆 (到期日, 履約價, PUT) 不在表內時標〔全鏈掃描，表外〕，到期日與 GEX 涵蓋的到期日不同時標〔跨到期〕（見 [`01_gex_topology_and_walls.md`](01_gex_topology_and_walls.md) §2.1）。
 9. **價差四分類與貸方賣出腿（PR fix/x-panel-wall-integrity）**：`annotate_spread_structures()` 依買入腿相對賣出腿的位置分類——Bull Call（借方）、Bear Call（**貸方**，賣低買高 Call）、Bull Put（**貸方**，賣高買低 Put）、Bear Put（借方）；多腿組合（兩側皆有買入腿）維持舊文案。賣出腿新增欄位 `spread_credit`（貸方為 True），貸方 `role_note` 改為「賣方看跌上限（貸方價差，定義風險封頂）」／「賣方看守地板（貸方價差，定義風險承接）」；`spread_role`、`spread_label` 的值不變，`detect_uoa_sto_call_physical_cap` 照樣跳過 SHORT_LEG（閘門不動）。全鏈封頂清單對應項同步標 `spread_credit`，`/x` 以「非價差腿，或貸方價差賣出腿」為呈現條件：PutWall 分歧加〔貸方價差〕、上檔新增 STO CALL「封頂」行（距 CallWall 不超過 `_GEX_STO_DIVERGENCE_THRESHOLD_PCT` 或在其下方）。
-10. **被跌破的 STO Put（呈現層）**：STO PUT 履約價 $>$ 現價且 $\le$ 現價 $\times (1+5\%)$（`_STO_PUT_BREACH_MAX_PCT = 5.0`，PRE_CALIBRATION）時，`/x` 下檔輸出「已跌破(價內)：賣方轉虧，承接失效，續跌恐回補/指派拋壓（啟發式）」，避免護盤型 STO Put 被跌破後訊號消失。
+10. **被跌破的 STO Put（呈現層；2026-12 起 `/x` 已不再輸出此獨立行；STO 大單分歧／封頂／跌破行與 `⚠買` BTO 標記一併移除，穿越狀態只在第 12 點的 UOA 展開表內呈現）**：STO PUT 履約價 $>$ 現價且 $\le$ 現價 $\times (1+5\%)$（`_STO_PUT_BREACH_MAX_PCT = 5.0`，PRE_CALIBRATION）時，`/x` 下檔輸出「已跌破(價內)：賣方轉虧，承接失效，續跌恐回補/指派拋壓（啟發式）」，避免護盤型 STO Put 被跌破後訊號消失。
 11. **期權鏈 OI 未就緒（夜間／盤前，呈現層）**：夜間與盤前的 Yahoo 期權鏈 OI 與 bid/ask 常為 0，候選篩選的 `openInterest > 0` 遮罩會得到空清單，與「真的沒有異常活動」無法區分。`uoa_detector.py` 以**列占比**判定：所有已抓取期權鏈中 `openInterest > 0` 的列數占比低於 `_UOA_OI_READY_MIN_ROW_SHARE`（0.10）即視為未就緒（不用 ΣOI：夜間 NVDA 仍有 ΣOI = 32）。2026-11-11 實測：夜間 NVDA 2/165 列（1.2%）、TSLA 0/256、MRVL 0/206；前一日日間 90/97（93%）、158/179（88%）。結果以 `BoundedCache` 逐標的存放，由 `last_chain_oi_missing(symbol)` 讀取（`True`／`False`／`None`）；**只有實際抓到期權鏈（非空且現價 $>0$）才寫 True／False**，無到期日、現價無效與例外路徑一律覆寫為 `None`，避免沿用前一位呼叫端的舊值。`detect_uoa` 與 `detect_uoa_with_physical_caps` 皆記錄，函式簽名與回傳形狀不變。`/x` 深度分析把旗標放進 `uoa_oi_missing`；UOA 清單為空且旗標為 `True` 時，欄位顯示「期權鏈未平倉量尚未就緒（夜間／盤前），無法判定異常活動」，否則維持「目前無顯著異常活動」。UOA 表格渲染例外時記 `WARNING` 並顯示「UOA 表格渲染失敗」，不再靜默丟欄。偵測門檻與候選篩選不變。
+
+12. **/x UOA 欄位的折疊／展開規則與穿越重核對（2026-12 起，呈現層）**：`/x` 的「🐋 異常活動 (UOA)」欄位**預設折疊**，只有下列條件**全部成立**才展開：
+    - 時段為**盤中或盤後**（盤後是當日已完成的流量；盤前與休市折疊）；
+    - `uoa` 非空；
+    - `uoa_oi_missing` 不為 True（OI 已就緒，見第 11 點）；
+    - 盤中時 `uoa_age_seconds` 為 `None` 或 $\le$ `UOA_MAX_AGE_SECONDS`（$1800$ 秒＝30 分鐘，PRE_CALIBRATION／僅呈現，沿用原 30 分鐘門檻）。
+    不展開時整個欄位不印，改在最後一欄 `ℹ️ 盤前／無效欄位已折疊` 標示：盤中、`uoa` 非空且資料年齡 $> 1800$ 秒標 `UOA (快取 {N}h)`，$N = \max(1, \text{round}(\text{age}/3600))$（即使同時 OI 未就緒也用此標籤）；其餘折疊情形標 `UOA`。年齡恰為 $1800$ 秒仍展開；展開時若有資料年齡，欄名由 `format_cache_age_suffix()` 加時間後綴（$\ge 1800$ 秒為「快取 / API 降級」字樣）。`level_breached` 與 GEX 的 `_is_stale_cache` **都不影響**折疊判定。注意：`/x` 目前即時抓取 UOA、資料流不帶 `uoa_age_seconds`（只有雷達路徑會設），因此 `UOA (快取 Nh)` 分支在 `/x` 實務上僅於上游提供該欄位時才會出現。
+    展開時沿用原本的表格與註腳，並**先以面板統一現價重新核對穿越**：呼叫 `uoa_telemetry.reconcile_breached_levels(uoa, spot)`，使 `level_breached` 反映當下 spot 而非首次偵測時的 `classified_spot`（兩者可能相差約 1%，例：分類現價 333.4、面板現價 332.5，PUT 330 仍未穿越）。分類階段的首次偵測現價錨點（第 5 點）不變，只有「是否已穿越」以面板 spot 重判。
+    `⚖️ MIDPOINT` 類 UOA 的方向標籤沿用原邏輯：帶 `direction_note` 時顯示 `❔ 未定`，否則顯示 `⚖️ CROSS`。
 
 ## 6. 核心程式碼檔案路徑關聯
 

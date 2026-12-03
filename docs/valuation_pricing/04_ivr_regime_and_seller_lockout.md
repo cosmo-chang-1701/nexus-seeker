@@ -154,7 +154,7 @@ else:
 
 migration v088（v1.14.1）清空 `historical_iv` 後，IVR 需累積 `min_history_records`（60）個交易日。`IVMetrics` 新增 `iv_history_count`／`iv_history_required`，/x 在 IVR 缺失時顯示「樣本累積中 N/60 日，10/01 母體重建」（v088 為一次性清空，並非每季重置）。`historical_iv` 只在盤中算出 LIVE_IV 時寫入，非持倉／自選標的僅在有人查詢的日子累積；若 10/01 起的交易日數減已累積筆數 ≥ 3，則補註「，非每日取樣」，提示樣本落後於日曆日數（不改 IVR 計算與閘門）。另提供 `hv_20`（20 日已實現波動率）與 IV/HV20 比值作過渡期參考，**僅供呈現，嚴禁混入 IVR 母體，也不接任何閘門**。臨近總經事件的狀態文字只有 `event_loading_applied` 為真才寫「1.4x 事件加載」，LIVE_IV 寫「即時 IV 已含事件定價」。1.4x 事件加載只套用於 `STORED_IV`／`HV_PROXY` 且非跨式反推（`iv_scale_corrected` 為假）的值；跨式反推 IV（`straddle_implied_iv`）已內含事件定價，永不加載，由 `_should_apply_event_loading` 統一判定。
 
-**IV 標示 tenor 與代理值揭露（僅 /x，不改 `current_iv`／`historical_iv` 定義）**：`IVMetrics` 新增 `current_iv_expiry`／`current_iv_dte`（LIVE_IV 取樣的最近到期）與 `term_near_expiry`／`term_far_expiry`（期限結構比值所用到期日，皆有預設值，舊快取可還原）。LIVE_IV 標為「最近到期 MM-DD (DTE n) ±20% OI 加權」，`current_iv_dte` ≤ 2 附「近到期取樣，可能失真」（近到期 OI 加權 IV 不只可能偏高，也可能遠低於實際，例：GOOGL 8.6% vs 7 日跨式 32.4%）；`current_iv_dte` ≤ 2，或 `current_iv` 與 `straddle_implied_iv` 較大者 ≥ 較小者 2 倍（`_IV_STRADDLE_DIVERGENCE_RATIO = 2.0`，PRE_CALIBRATION／僅呈現）時，值行標「與跨式背離」（DTE > 2 的情形），IVR 累積期參考行改列「跨式 IV/HV20」（以 `straddle_implied_iv` 計算，不用 `current_iv`）。`current_iv`、IVR 與 4 倍尺度修正（`_IV_STRADDLE_SCALE_MISMATCH`）不變；期限結構標示「近 MM-DD／遠 MM-DD 比」。HV_PROXY／STORED_IV 套用 1.4x 時值行寫「原值 ×1.4 事件加載 = 結果」；**HV 代理或套用事件加載時不算 IV/HV20**（值由 HV 推得或被 ×1.4 加載，比值失去意義），改列「跨式 IV/HV20」供參考；STORED_IV 無加載時照常顯示。尺度修正（`iv_scale_corrected`）後 `current_iv_expiry`／`dte` 與跨式同源，值行標「跨式反推 MM-DD (DTE n)」。盤中 HV_PROXY 標「30D 歷史實現波動率代理」，不稱 OI 加權 IV。「極端高波」只認市場隱含 IV：DTE ≥ 5（`_EXTREME_VOL_MIN_DTE`）的跨式 IV，或 DTE ≥ 5 的 LIVE_IV；HV 代理與快取值不構成理由，IVR 未知時文末註明「IVR 累積中，無歷史分位」。
+**IV 標示 tenor 與代理值揭露（僅 /x，不改 `current_iv`／`historical_iv` 定義）**（本段的值行標籤與「套用事件加載時不算 IV/HV20」為 2026-12 前呈現；現行 IV 行格式見 §5.4）：`IVMetrics` 新增 `current_iv_expiry`／`current_iv_dte`（LIVE_IV 取樣的最近到期）與 `term_near_expiry`／`term_far_expiry`（期限結構比值所用到期日，皆有預設值，舊快取可還原）。LIVE_IV 標為「最近到期 MM-DD (DTE n) ±20% OI 加權」，`current_iv_dte` ≤ 2 附「近到期取樣，可能失真」（近到期 OI 加權 IV 不只可能偏高，也可能遠低於實際，例：GOOGL 8.6% vs 7 日跨式 32.4%）；`current_iv_dte` ≤ 2，或 `current_iv` 與 `straddle_implied_iv` 較大者 ≥ 較小者 2 倍（`_IV_STRADDLE_DIVERGENCE_RATIO = 2.0`，PRE_CALIBRATION／僅呈現）時，值行標「與跨式背離」（DTE > 2 的情形），IVR 累積期參考行改列「跨式 IV/HV20」（以 `straddle_implied_iv` 計算，不用 `current_iv`）。`current_iv`、IVR 與 4 倍尺度修正（`_IV_STRADDLE_SCALE_MISMATCH`）不變；期限結構標示「近 MM-DD／遠 MM-DD 比」。（2026-12 起已改，見 §5.4）HV_PROXY／STORED_IV 套用 1.4x 時舊版值行寫「原值 ×1.4 事件加載 = 結果」；**HV 代理或套用事件加載時不算 IV/HV20**（值由 HV 推得或被 ×1.4 加載，比值失去意義），改列「跨式 IV/HV20」供參考；STORED_IV 無加載時照常顯示。尺度修正（`iv_scale_corrected`）後 `current_iv_expiry`／`dte` 與跨式同源，值行標「跨式反推 MM-DD (DTE n)」。盤中 HV_PROXY 標「30D 歷史實現波動率代理」，不稱 OI 加權 IV。「極端高波」只認市場隱含 IV：DTE ≥ 5（`_EXTREME_VOL_MIN_DTE`）的跨式 IV，或 DTE ≥ 5 的 LIVE_IV；HV 代理與快取值不構成理由，IVR 未知時文末註明「IVR 累積中，無歷史分位」。
 
 ### 5.3 廉價選擇權（波動率優勢）偵測器的 IV 來源與 fail-closed（2026-10-21）
 
@@ -164,6 +164,14 @@ migration v088（v1.14.1）清空 `historical_iv` 後，IVR 需累積 `min_histo
 - **機會定義**：$\text{IVR} < 25\%$、$\text{IV} < \text{HV}_{20}$（`hv_20`）且具備動能；`iv_rank` 與 `iv_p` 皆為正典 IV Rank，另回報 `iv_source`、`iv_history_count`。
 - **IV Crush 警示**：僅在 $\text{IVR} > 80\%$ 且財報「尚未公布且 24 小時內」（`is_imminent and not is_released`）時成立；已公布（`tte_hours` 為負）不警示。策略文字順序：高風險事件（防禦）優先，其次財報 7 天內的牛市價差，其餘為單邊 Call。
 - **Theta**：以 30DTE、ATM（履約價等於現價）Call 的 Black-Scholes Theta（`calculate_greeks`，$q=0$）乘以 100 為每口每日損耗，取正值幅度；基準 $S=K=100$、$T=30/365$、$\sigma=0.30$ 約為 \$6.27。DTE 以美東日期計算。
+
+### 5.4 /x 不再顯示 ×1.4 事件乘數，改示還原後的原始 IV（2026-12，僅呈現）
+
+**引擎行為不變**：`iv_metrics._should_apply_event_loading()` 在 `STORED_IV`／`HV_PROXY` 且有事件、且未做尺度修正（`iv_scale_corrected`）時仍對 `current_iv` 套用 ×1.4；放大後的值照舊流入 IV Rank、IVR 閘門、推播與 telemetry。跨式反推 IV（`straddle_implied_iv`）已含事件定價，絕不再加載（不變式不動）。
+
+**/x 呈現層**：`event_loading_applied` 為真時，「市場 IV」一律顯示 $\text{current\_iv} / 1.4$ 的還原值，括號內以「不額外加載事件乘數」說明；面板**不得出現「×1.4」字樣**。例：快照 `current_iv = 1.02738`（`event_loading_applied = true`）顯示 $73.4\%$，與市場實際報價一致。有跨式與 HV20 時括號列「跨式 IV/HV20 = r.rrx」（沒有跨式只有 HV20 則以顯示用 IV（事件加載時為 ÷1.4 還原值）列「IV/HV20」——事件加載且無跨式時照常印出；只有 `HV_PROXY` 且無跨式時不印比值）。7 日 1σ 區間在沒有跨式時 EM 與 IV 成正比，同樣 ÷1.4 還原（見 [`02_expected_move_and_max_pain.md`](02_expected_move_and_max_pain.md) §5.7）。
+
+**Kelly 不再受 ×1.4 間接影響**：/x 的 Kelly 改為純 β 計算（`optimize_position_risk(iv_ratio_adjust=False)`），不再以放大後的 `stock_iv` 計算 IV÷VIX 比，因此 ×1.4 不會再間接壓低 /x 建議口數；15 分鐘掃描與 terminal/analysis 仍沿用 IV 比，**逐位元不變**（見 [`../risk_portfolio/02_vix_battle_ladder_and_kelly.md`](../risk_portfolio/02_vix_battle_ladder_and_kelly.md) §5.8）。若要全域移除 ×1.4（含 IVR 與推播），屬引擎變更，需另案評估。
 
 ## 6. 核心程式碼檔案路徑關聯
 

@@ -73,7 +73,7 @@ $$
 
 ### 2.5 呈現單位（2026-10-07 起）
 
-/x 面板的 GEX 數值（熱力圖、PutWall／CallWall 深度、全鏈 Net GEX）一律顯示為**每 1% 價格變動的做市商避險名目**：原始值 × 0.01，自動換算 $K／$M／$B（`_fmt_gex_notional()`）。先前標示的「K」是原始值除以 1000，並非美元。門檻與閘門仍使用原始值，本節只影響顯示。
+/x 面板的 GEX 數值（熱力圖各列、欄位標題的全鏈 Net GEX）一律顯示為**每 1% 價格變動的做市商避險名目**：原始值 × 0.01，自動換算 $K／$M／$B（`_fmt_gex_notional()`）。先前標示的「K」是原始值除以 1000，並非美元。門檻與閘門仍使用原始值，本節只影響顯示。
 
 ## 3. 決策邏輯與狀態機 / 流程圖
 
@@ -145,6 +145,7 @@ flowchart TD
 5. **edge GEX 只涵蓋最近一檔到期日（已知結構限制）**：
    `nexus_edge_scraper/gex_scraper.py` 解析的是 Yahoo 期權頁的預設表格，也就是最近一檔到期日，牆的深度因此普遍偏淺（週選集中的大型股較不受影響）。深度比門檻是在同一個限制下校準的，所以兩者一致；若日後 edge 改為多到期日加總，`GEX_WALL_MIN_DEPTH_RATIO` 必須重新校準。
 6. **熱力圖局部視窗 ≠ 全鏈 Net GEX（呈現口徑）**：
+   （2026-12 起 `/x` 改為錨定式熱力圖：不再固定現價 ±3 檔，而是 CallWall、最大磁鐵、現價、Flip、PutWall 五個錨點必收，再依 $|\text{GEX}|$ 補位至 6–8 列、雜訊門檻 $0.2$，標頭為 `🧲 GEX 結構與體制 (Net …｜…)`；選取規則與 `find_pin_magnet()`、失效／加速線見 [`02_wall_physical_constraints.md`](02_wall_physical_constraints.md) §5 第 8 點。以下 ±3 檔描述僅適用心跳等其他呼叫端。）
    分析中心與心跳的「曝險熱力圖」只畫離現價最近的 ±3 檔（共 7 檔）履約價，`Net GEX Regime` 則是 edge 回傳的全鏈 $\sum_{i=1}^N 	ext{GEX}(K_i)$（與 `gex_profile` 全部履約價加總完全相等）。視窗外履約價的貢獻可達表列加總的數倍，兩者本來就不應相等；畫面上分別標示「(現價±3檔，非全鏈)」與「(全鏈加總)」，避免被誤讀為加總算錯。
 
 7. **個股 GEX 降級備援順序與年齡上限**：
@@ -160,5 +161,6 @@ flowchart TD
   - 負 Gamma 泥淖搜索：`find_overhead_negative_gex_swamp()`（第 553–576 行）
   - 下方正 GEX 深度計算：`calculate_positive_gex_depth_below()`（第 578–595 行）
   - 牆體意圖分類：`classify_gex_wall()`（第 597–626 行）
+- `nexus_core/market_analysis/gex_pin_structure.py`：`find_pin_magnet()`、`select_heatmap_strikes()`、`level_line()`（/x 熱力圖與 Pin Magnet，見 [`02_wall_physical_constraints.md`](02_wall_physical_constraints.md) §5 第 8 點）
 - `nexus_core/market_analysis/dynamic_rollover/structural_signals.py`：`_scan_gex_walls()`
 - `nexus_core/cogs/embed_builders/market_embeds.py`：Radar Terminal 終端機 GEX 牆體渲染

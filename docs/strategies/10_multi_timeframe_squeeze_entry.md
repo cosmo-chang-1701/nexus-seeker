@@ -202,18 +202,18 @@ flowchart TD
 
 ### 5.x /x 面板顯示（2026-10-07）
 
-`/x` 的「動能與擠壓狀態」維持日線即時值（含今日成型中 K 棒），日線 Green Dot 回看窗改用 `GREEN_DOT_LOOKBACK["D"]`（3 根，先前誤用 1 根）。其下新增 W／3D／D／65m／15m／5m 矩陣（`evaluate_symbol()` 的 `PsqMatrix`，只用已收盤 K 棒；成型中等級與已收盤不同時才附註），Target Lock 欄位顯示判定、等級與部位 %（T1 1%／T2 1.5%／T3 2.5%）、參考停損與觸發條件。互動指令**不**呼叫 `evaluation_recorder`，不寫 DB。
+`/x` 的 D 列維持日線即時值（含今日成型中 K 棒，盤中成型時 D 列時間標「（盤中成型中）」），日線 Green Dot 回看窗改用 `GREEN_DOT_LOOKBACK["D"]`（3 根，先前誤用 1 根）。（2026-12 奧卡姆版面：原「日線即時」擠壓強度／方向狀態／轉弱三行、Green Dot 獨立行與資料時間行已刪除，資訊併入下方矩陣與欄名；欄名格式為 `🌊 多時間框架動能 (週線 RSI x｜⚠️ 短線轉弱：…)`，由 `_x_momentum.render_momentum_field_name()` 組成。）矩陣含 W／3D／D／65m／15m／5m（`evaluate_symbol()` 的 `PsqMatrix`，只用已收盤 K 棒；成型中等級與已收盤不同時才附註），判定顯示在「🛡️ 執行與風控」欄位（2026-12 起已無 Target Lock 欄位）：非 `ENTRY` 一律單行 `現貨擠壓: {⚪ 無訊號|🟡 觀察|⛔ 否決|— 資料不足}（{原因}）`（狀態為無訊號且全局閘門有動能阻擋原因時用該原因，否則用判定 `reason` 去掉前綴）；只有 `ENTRY` 才展開 `現貨擠壓: 🟢 可進場 T{n} → 建議部位 x%`（T1 1%／T2 1.5%／T3 2.5%）及子行參考停損、日內衝突、觸發條件與壓力警示。互動指令**不**呼叫 `evaluation_recorder`，不寫 DB。
 
 ### 5.y 日內交叉檢核與前向紀錄（僅呈現，判定不動）
 
-日線／週線的 T3 前提落後於日內走勢。`squeeze_entry/intraday_conflict.py::assess_intraday_conflict()` 為純函式，`/x` 在判定為 `ENTRY` 時於 Target Lock 追加：
+日線／週線的 T3 前提落後於日內走勢。`squeeze_entry/intraday_conflict.py::assess_intraday_conflict()` 為純函式，`/x` 在判定為 `ENTRY` 時於「現貨擠壓」子行／行尾追加：
 
 - `⚠ 日內衝突`：(1) 65m 或 15m `momentum_value < 0` 且 `momentum_color == "Red"`（負且增強；Golden 為負但減弱，不算）；(2) 最新 15m 為實體陰線、有效量比 $\ge$ `INTRADAY_BREAK_RVOL`（直接引用 `dynamic_rollover/constants.py::_ENTRY_VOLUME_SURGE_MULTIPLIER`，$1.5$，與 `RVOL_EXPANSION_THRESHOLD` 同源）且 $\text{Close} < \text{LVN} \le \text{Open}$。文案附「（判定未改）」。
 - 判定行尾附 `⚠封頂`：CallWall 貼牆（距離 $<$ 1×ATR₁₅ₘ，見 strategies/06 §5）時（不另立一行以節省字數）。
-- 未貼牆但報酬小於風險時判定行尾附 `⚠封頂R{x}`：$x = (\text{CallWall}-\text{現價})/(\text{現價}-\text{擠壓參考停損})$，$x <$ `_SQUEEZE_CAP_RR_MIN`（$1.0$，PRE_CALIBRATION／僅呈現）時標示，例如 `⚠封頂R0.4`；CallWall 未取得／降級、或停損不在現價之下則不標。僅呈現，判定與部位不變。區塊標題同時縮短為「現貨擠壓進場 (strategies/10)」以抵銷字數。
+- 未貼牆但報酬小於風險時判定行尾附 `⚠封頂R{x}`：$x = (\text{CallWall}-\text{現價})/(\text{現價}-\text{擠壓參考停損})$，$x <$ `_SQUEEZE_CAP_RR_MIN`（$1.0$，PRE_CALIBRATION／僅呈現）時標示，例如 `⚠封頂R0.4`；CallWall 未取得／降級、或停損不在現價之下則不標。僅呈現，判定與部位不變。（舊版區塊標題「現貨擠壓進場 (strategies/10)」已隨 2026-12 版面移除。）
 - 參考停損距離 $>$ `room_threshold._BUFFER_MAX_STOP_DISTANCE_PCT`（$8\%$）時尾附 `⚠ 超寬（{部位}%倉≈{部位×停損%}% NAV）`。
 - 參考停損高於現價（價格已跌破 D 擠壓區間低點與 20SMA 錨點）時，`/x` 改印「⚠ 高於現價 +x%，錨點已失守」且不附 `⚠ 超寬`，推播同樣標示「高於進場價」；停損數值與判定不變。
-- 擠壓欄位的「⚠ 日內轉弱」與本檢核共用 `negative_momentum_tfs()` 原語：轉弱提示只要求動能為負，日內衝突另要求 Red（負且增強），因此 65m 為 Golden 時擠壓欄位有「日內轉弱」而 Target Lock 無「日內衝突」，屬強度分級而非矛盾。
+- **短線轉弱文案（2026-12 起動態產生，取代舊「⚠ 日內轉弱」寫死的「65m/15m 動能<0」）**：`_x_momentum.short_term_weakness(matrix)` 逐一檢查 65m、15m（`_WEAK_TFS`）：動能值 $<0$ 印「{tf} 轉負」；動能值 $>0$ 且 `momentum_color == "DarkBlue"`（▽ 正值遞減）印「{tf} 減速」；其餘（正且未減速、缺值）不列。有任一項時輸出「⚠️ 短線轉弱：65m 減速、15m 轉負」（以「、」連接）並放在動能欄名括號內，沒有則不印。例：65m $= +41.85$ 且 DarkBlue、15m $= -0.28$ 且 Red → `65m 減速、15m 轉負`。這只是呈現層文案，**不影響** `evaluate_squeeze_entry()` 判定、T 等級與部位。本條與下方日內衝突的差異：短線轉弱涵蓋「轉負」與「減速」兩種弱化，且與 W／3D 全局閘門的「動能 $<0$ 才阻擋」（見 [`../valuation_pricing/03_skew_pcr_divergence_confluence.md`](../valuation_pricing/03_skew_pcr_divergence_confluence.md) §5.6）相互獨立；日內衝突另要求 Red（負且增強），因此 65m 為 DarkBlue（減速）時動能欄有「減速」而「現貨擠壓」子行無「日內衝突」，屬強度分級而非矛盾。
 - 15m 陽線量比 $<$ `_LOW_VOLUME_BOUNCE_RVOL`（$0.7$，PRE_CALIBRATION／僅呈現）且 15m 動能為負增強（Red）→ 即時量比狀態改印「無量反彈＋15m 空方動能加速（疑似熊旗）」。
 
 **15m 新鮮度與開盤窗口**（`market_analysis/intraday_consistency.py::assess_15m_bar`，僅呈現）：盤中最新已收盤 15m K 棒若屬於前一交易日（09:30–09:45 首根尚未收盤，或之後尚未更新），延遲改從今日首根應收盤時刻 09:45 起算，不以跨夜時間差誤報「資料源未更新」；超過 `BAR_STALE_AFTER`（30 分鐘）才標「今日 K 棒未更新」。此情況下 `rvol_15m`／`rvol_15m_tod` 一律不顯示（前日收盤競價量比不是即時量比）。今日 K 棒的延遲判定不變。休市時段（如 00:40 ET）最新 K 棒屬前一交易日時，`/x` 量比行改印「量比 (RVOL_15m，前一交易日) … ⏸ 非即時，不判量能」，且不納入背離參考與日內衝突檢核。
