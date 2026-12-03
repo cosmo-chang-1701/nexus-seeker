@@ -92,6 +92,9 @@ async def _fetch_history_uncached(
 
         df.index.name = "Date"
         if df.index.tz is not None:
+            # 盤中 K 棒先轉美東；日線以上除外（芝加哥午夜轉換後會變 01:00，破壞日期對齊）
+            if interval in _INTRADAY_BAR_SECONDS:
+                df.index = df.index.tz_convert("America/New_York")
             df.index = df.index.tz_localize(None)
 
         result_df = df[["Open", "High", "Low", "Close", "Volume"]]
