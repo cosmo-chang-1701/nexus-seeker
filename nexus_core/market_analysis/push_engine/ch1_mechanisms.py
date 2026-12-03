@@ -310,7 +310,7 @@ def classify_pin_noise(
         *,
         expiry: Optional[date] = None,
     ) -> PinNoiseResult:
-        exw = _positive(ex_weekly_call_wall) if expiry is not None else None
+        exw = _positive(ex_weekly_call_wall)
         s = _positive(spot)
         return PinNoiseResult(
             status=status,

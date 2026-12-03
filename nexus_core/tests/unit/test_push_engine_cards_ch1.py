@@ -139,6 +139,12 @@ def test_p1_slow_bull_refused_without_nav() -> None:
         _p1(nav=math.nan, entry_kind="SLOW_BULL_EXEMPT")
 
 
+@pytest.mark.parametrize("stage", [None, 2, 3])
+def test_p1_slow_bull_requires_stage_1(stage: int | None) -> None:
+    with pytest.raises(CardRefused, match="第 1 段"):
+        _p1(entry_kind="SLOW_BULL_EXEMPT", stage=stage)
+
+
 def test_p1_retest_label_and_tag() -> None:
     card = _p1(entry_kind="RETEST")
     assert "右側回踩舊 CallWall 限價切入（第 1 段）" in card.items[0]
@@ -189,6 +195,20 @@ def test_p2_retest_non_finite_key_field_refused(field: str) -> None:
         build_p2_card(_watch(watch_kind="RETEST_AMBUSH", retest=plan), NOW)
 
 
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"rr": 1.19, "threshold": 1.2},
+        {"floor": 100.5, "prev_call_wall": 100.0},
+        {"failure_line": 97.5, "floor": 97.5},
+        {"failure_line": 97.6, "floor": 97.5},
+    ],
+)
+def test_p2_retest_invariant_violations_refused(over: dict[str, Any]) -> None:
+    with pytest.raises(CardRefused):
+        build_p2_card(_watch(watch_kind="RETEST_AMBUSH", retest=_plan(**over)), NOW)
+
+
 def test_p2_pin_noise_lines() -> None:
     card = build_p2_card(_watch(watch_kind="PIN_NOISE", pin_noise=_pin()), NOW)
     assert card.title == "[P2 即期週選釘住觀察] BE"
@@ -200,7 +220,7 @@ def test_p2_pin_noise_lines() -> None:
     )
 
 
-@pytest.mark.parametrize("pin", [None, _pin(status="CLEAN")])
+@pytest.mark.parametrize("pin", [None, _pin(status="CLEAN"), _pin(status="UNKNOWN")])
 def test_p2_pin_noise_requires_noise_status(pin: PinNoiseResult | None) -> None:
     with pytest.raises(CardRefused):
         build_p2_card(_watch(watch_kind="PIN_NOISE", pin_noise=pin), NOW)

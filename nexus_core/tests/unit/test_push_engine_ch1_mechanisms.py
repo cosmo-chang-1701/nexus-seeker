@@ -489,6 +489,21 @@ def test_classify_no_dte_le_2_not_applicable() -> None:
     assert r.status == "NOT_APPLICABLE" and r.weekly_expiry is None
 
 
+def test_classify_preserves_ex_weekly_when_expiry_none() -> None:
+    no_near = _pin(weekly_expiries=[date(2026, 12, 7)])
+    assert no_near.status == "NOT_APPLICABLE" and no_near.weekly_expiry is None
+    assert no_near.ex_weekly_call_wall == 108.0
+    assert no_near.ex_weekly_upside_pct == pytest.approx(8.0)
+
+    mismatch = _pin(monthly_expiry=date(2026, 12, 11))
+    assert mismatch.status == "UNKNOWN" and mismatch.weekly_expiry is None
+    assert mismatch.ex_weekly_call_wall == 108.0
+    assert mismatch.ex_weekly_upside_pct == pytest.approx(8.0)
+
+    early = _pin(payload_present=False)
+    assert early.ex_weekly_call_wall is None and early.ex_weekly_upside_pct is None
+
+
 def test_classify_sets_weekly_call_wall() -> None:
     r = _pin()
     assert r.weekly_call_wall == 101.0
