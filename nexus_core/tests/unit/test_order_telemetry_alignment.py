@@ -332,6 +332,29 @@ async def test_put_wall_zero_is_unknown() -> None:
 
 
 @pytest.mark.asyncio
+async def test_earnings_lookup_failure_logs_warning_and_stays_none(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    macro_dates: set[str] = set()
+    with (
+        _patch_market_inputs(iv_metrics=_iv(), gex={"put_wall": 90.0}),
+        patch(
+            "services.calendar_service.calendar_service.get_symbol_earnings",
+            new=AsyncMock(side_effect=RuntimeError("Finnhub 429")),
+        ) as mock_earn,
+        caplog.at_level(logging.WARNING, logger="services.order_telemetry_service"),
+    ):
+        inputs = await svc._fetch_alignment_market_inputs("AAPL", macro_dates)
+
+    mock_earn.assert_awaited_once_with("AAPL", raise_on_error=True)
+    assert macro_dates == set()
+    assert inputs["put_wall"] == 90.0
+    assert "財報日" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_broken_wall_below_live_price_is_marked_breached() -> None:
     items, _, _ = await _build(
         [_order()],

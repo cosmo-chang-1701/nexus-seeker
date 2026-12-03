@@ -14,7 +14,7 @@ from services.fundamental_providers import (
     NullWhisperProvider,
 )
 
-_CAL = "services.market_data_service.fundamentals.get_earnings_calendar"
+_CAL = "services.market_data_service.fundamentals.get_earnings_calendar_strict"
 _CLIENT = "services.market_data_service._core._get_client"
 _EXEC = "services.market_data_service._core._execute_api_call"
 
@@ -62,7 +62,7 @@ async def test_finnhub_consensus_provider_calendar_success() -> None:
     ]
 
     with patch(
-        "services.market_data_service.fundamentals.get_earnings_calendar",
+        _CAL,
         new=AsyncMock(return_value=mock_calendar_entries),
     ):
         consensus = await provider.get_consensus("TSLA")
@@ -95,7 +95,7 @@ async def test_finnhub_consensus_provider_company_earnings_fallback() -> None:
 
     with (
         patch(
-            "services.market_data_service.fundamentals.get_earnings_calendar",
+            _CAL,
             new=AsyncMock(return_value=[]),
         ),
         patch(
@@ -213,7 +213,7 @@ async def test_finnhub_consensus_provider_leap_year_and_malformed_data() -> None
     with (
         patch("services.fundamental_providers.datetime") as mock_dt,
         patch(
-            "services.market_data_service.fundamentals.get_earnings_calendar",
+            _CAL,
             new=AsyncMock(return_value=mock_entries),
         ),
     ):
@@ -244,7 +244,7 @@ async def test_finnhub_consensus_provider_company_earnings_skips_empty() -> None
 
     with (
         patch(
-            "services.market_data_service.fundamentals.get_earnings_calendar",
+            _CAL,
             new=AsyncMock(return_value=[]),
         ),
         patch(
@@ -520,3 +520,39 @@ async def test_estimate_snapshots_calendar_fallback_without_anchor_writes_nothin
         ),
     ):
         assert await provider.get_estimate_snapshots("AAPL") == []
+
+
+@pytest.mark.asyncio
+async def test_finnhub_consensus_provider_logs_error_on_strict_calendar_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Finnhub 財報日曆抓取失敗時須記錄 ERROR，不得被吞成靜默空清單。"""
+    import logging
+
+    provider = FinnhubConsensusProvider()
+    client = MagicMock()
+    earnings_rows = [
+        {
+            "period": "2026-06-30",
+            "year": 2026,
+            "quarter": 3,
+            "actual": 1.91,
+            "estimate": 1.93,
+        }
+    ]
+    with (
+        patch(_CAL, new=AsyncMock(side_effect=RuntimeError("Finnhub 429"))),
+        patch(_CLIENT, return_value=client),
+        patch(_EXEC, new=AsyncMock(return_value=earnings_rows)),
+        caplog.at_level(logging.ERROR, logger="services.fundamental_providers"),
+    ):
+        consensus = await provider.get_consensus("AAPL", as_of=date(2026, 7, 30))
+        assert consensus is not None
+        assert "earnings_calendar 讀取失敗" in caplog.text
+
+        caplog.clear()
+        snapshots = await provider._calendar_quarter_snapshots(
+            "AAPL", date(2026, 8, 15)
+        )
+        assert snapshots == []
+        assert "calendar 備援預估讀取失敗" in caplog.text

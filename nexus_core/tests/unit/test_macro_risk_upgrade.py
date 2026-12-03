@@ -919,7 +919,7 @@ def test_safety_payout_threshold_logic() -> Any:
     with (
         patch("database.get_kv_cache") as mock_kv,
         # 不受共用 DB 的總經日曆影響（4 天內有 FOMC/CPI/PCE 會回 16,500）
-        patch("database.calendar_cache.get_macro_events_between", return_value=[]),
+        patch("database.calendar_cache.read_macro_events_between", return_value=[]),
     ):
         # Case 1: Normal (+5.0%)
         mock_kv.side_effect = lambda key: {"macro_rrp_change_30d": 5.0}.get(key)
@@ -950,7 +950,7 @@ def test_safety_payout_threshold_reads_rrp_change_as_percent_only(
                 "macro_rrp_change_30d": small_pct,
             }.get(key),
         ),
-        patch("database.calendar_cache.get_macro_events_between", return_value=[]),
+        patch("database.calendar_cache.read_macro_events_between", return_value=[]),
     ):
         assert get_safety_payout_threshold() == 13000.0
 
@@ -965,7 +965,7 @@ def test_safety_payout_threshold_event_week() -> None:
             "database.get_kv_cache",
             side_effect=lambda key: {"macro_rrp_change_30d": 5.0}.get(key),
         ),
-        patch("database.calendar_cache.get_macro_events_between", return_value=events),
+        patch("database.calendar_cache.read_macro_events_between", return_value=events),
     ):
         assert get_safety_payout_threshold() == 16500.0
     with (
@@ -976,9 +976,37 @@ def test_safety_payout_threshold_event_week() -> None:
                 "macro_rrp_change_30d": 25.0,
             }.get(key),
         ),
-        patch("database.calendar_cache.get_macro_events_between", return_value=events),
+        patch("database.calendar_cache.read_macro_events_between", return_value=events),
     ):
         assert get_safety_payout_threshold() == 18000.0
+
+
+def test_safety_payout_threshold_fails_closed_on_macro_query_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """總經事件查詢失敗時須 fail-closed 回 $16,500（SAFETY_PAYOUT_EVENT_WEEK），不得放寬至 $13,000。"""
+    import logging
+    import sqlite3
+    from market_analysis.trading_orchestration import (
+        SAFETY_PAYOUT_EVENT_WEEK,
+        get_safety_payout_threshold,
+    )
+
+    with (
+        patch(
+            "database.get_kv_cache",
+            side_effect=lambda key: {"macro_rrp_change_30d": 5.0}.get(key),
+        ),
+        patch(
+            "database.calendar_cache.read_macro_events_between",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ),
+        caplog.at_level(
+            logging.WARNING, logger="market_analysis.trading_orchestration"
+        ),
+    ):
+        assert get_safety_payout_threshold() == SAFETY_PAYOUT_EVENT_WEEK
+    assert "動態閾值查詢總經事件失敗" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -2826,7 +2854,7 @@ def test_safety_payout_threshold_rrp_material_balance() -> None:
 
     with (
         patch("database.get_kv_cache") as mock_kv,
-        patch("database.calendar_cache.get_macro_events_between", return_value=[]),
+        patch("database.calendar_cache.read_macro_events_between", return_value=[]),
     ):
         # Case 1: RRP = 1.0B (極低水位), 30d 變動 = +402.0% -> 不觸發 $18,000，回歸基準 $13,000
         mock_kv.side_effect = lambda key: {
@@ -3010,7 +3038,7 @@ def test_safety_payout_threshold_rrp_string_type_safety() -> None:
 
     with (
         patch("database.get_kv_cache") as mock_kv,
-        patch("database.calendar_cache.get_macro_events_between", return_value=[]),
+        patch("database.calendar_cache.read_macro_events_between", return_value=[]),
     ):
         # 字串型態 402.0，RRP 餘額 1.0 (極低水位) -> 不誤觸 $18,000
         mock_kv.side_effect = lambda key: {
