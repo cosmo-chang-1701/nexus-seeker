@@ -14,6 +14,7 @@
 
 import json
 import logging
+import math
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -41,6 +42,8 @@ ACTION_STATUS_PENDING = "PENDING"
 ACTION_STATUS_REMINDED = "REMINDED"
 ACTION_STATUS_EXECUTED = "EXECUTED"
 ACTION_STATUS_CANCELLED = "CANCELLED"
+
+OPEX_REEVAL_STATUSES = ("PENDING", "ARCHIVED", "DONE", "EXPIRED")
 
 _UTC_FMT = "%Y-%m-%d %H:%M:%S"
 
@@ -105,6 +108,28 @@ class DryRunLogEntry:
     priority: Optional[str] = None
     regime: Optional[str] = None
     payload: Optional[Mapping[str, Any]] = None
+
+
+@dataclass(frozen=True)
+class OpexReevalItem:
+    """OpEx 後重估清單項目。"""
+
+    mode: str
+    symbol: str
+    week_key: str
+    flagged_trade_date: str
+    weekly_call_wall: Optional[float]
+    ex_weekly_call_wall: Optional[float]
+    monthly_expiry: Optional[str]
+    status: str
+    result_json: Optional[str]
+
+
+def _finite_or_none(value: Optional[float]) -> Optional[float]:
+    """非有限值 (NaN／inf) 視為缺值。"""
+    if value is None or not math.isfinite(value):
+        return None
+    return float(value)
 
 
 def _format_utc(dt: datetime) -> str:
@@ -303,6 +328,45 @@ def get_dry_run_log(
     return results
 
 
+def get_opex_reeval_items(mode: str, statuses: Sequence[str]) -> list[OpexReevalItem]:
+    """讀取指定模式與狀態的 OpEx 重估項目（依 week_key、symbol 排序）。
+
+    讀取失敗拋出例外。
+    """
+    if not statuses:
+        return []
+    placeholders = ",".join("?" for _ in statuses)
+    conn = get_read_connection()
+    try:
+        # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+        rows = conn.execute(
+            f"""
+            SELECT mode, symbol, week_key, flagged_trade_date, weekly_call_wall,
+                   ex_weekly_call_wall, monthly_expiry, status, result_json
+            FROM push_engine_opex_reeval
+            WHERE mode = ? AND status IN ({placeholders})
+            ORDER BY week_key, symbol
+            """,  # nosec B608 — 佔位符數量由 statuses 長度產生，值仍參數化
+            (mode, *statuses),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [
+        OpexReevalItem(
+            mode=str(r[0]),
+            symbol=str(r[1]),
+            week_key=str(r[2]),
+            flagged_trade_date=str(r[3]),
+            weekly_call_wall=r[4],
+            ex_weekly_call_wall=r[5],
+            monthly_expiry=r[6],
+            status=str(r[7]),
+            result_json=r[8],
+        )
+        for r in rows
+    ]
+
+
 # ---------------------------------------------------------------------------
 # 寫入（async，經單一寫入者）
 # ---------------------------------------------------------------------------
@@ -499,3 +563,73 @@ async def log_dry_run(entry: DryRunLogEntry) -> None:
         logger.error(
             f"寫入推播引擎乾跑日誌失敗 (event={entry.event_kind}, symbol={entry.symbol}): {e}"
         )
+
+
+async def add_opex_reeval_item(
+    mode: str,
+    symbol: str,
+    week_key: str,
+    flagged_trade_date: str,
+    weekly_call_wall: Optional[float],
+    ex_weekly_call_wall: Optional[float],
+    monthly_expiry: Optional[str],
+) -> bool:
+    """加入 OpEx 重估清單；新增回 True、已存在回 False。寫入錯誤拋出。"""
+    if mode not in (MODE_DRY_RUN, MODE_LIVE):
+        raise ValueError(f"未知的 mode: {mode}")
+    rowcount = await execute_write_rowcount_async(
+        """
+        INSERT OR IGNORE INTO push_engine_opex_reeval
+            (mode, symbol, week_key, flagged_trade_date, weekly_call_wall,
+             ex_weekly_call_wall, monthly_expiry)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            mode,
+            symbol.upper(),
+            week_key,
+            flagged_trade_date,
+            _finite_or_none(weekly_call_wall),
+            _finite_or_none(ex_weekly_call_wall),
+            monthly_expiry,
+        ),
+    )
+    return rowcount > 0
+
+
+async def archive_opex_reeval_week(mode: str, week_key: str) -> int:
+    """將該週 PENDING 項目改為 ARCHIVED，回傳受影響筆數。"""
+    return await execute_write_rowcount_async(
+        """
+        UPDATE push_engine_opex_reeval
+        SET status = 'ARCHIVED', updated_at = CURRENT_TIMESTAMP
+        WHERE mode = ? AND week_key = ? AND status = 'PENDING'
+        """,
+        (mode, week_key),
+    )
+
+
+async def complete_opex_reeval_item(
+    mode: str, symbol: str, week_key: str, result_json: str
+) -> int:
+    """將 ARCHIVED 項目改為 DONE 並寫入結果，回傳受影響筆數。"""
+    return await execute_write_rowcount_async(
+        """
+        UPDATE push_engine_opex_reeval
+        SET status = 'DONE', result_json = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE mode = ? AND symbol = ? AND week_key = ? AND status = 'ARCHIVED'
+        """,
+        (result_json, mode, symbol.upper(), week_key),
+    )
+
+
+async def expire_opex_reeval_items(mode: str, before_week_key: str) -> int:
+    """將早於 before_week_key 的未完成項目改為 EXPIRED，回傳受影響筆數。"""
+    return await execute_write_rowcount_async(
+        """
+        UPDATE push_engine_opex_reeval
+        SET status = 'EXPIRED', updated_at = CURRENT_TIMESTAMP
+        WHERE mode = ? AND week_key < ? AND status IN ('PENDING', 'ARCHIVED')
+        """,
+        (mode, before_week_key),
+    )
