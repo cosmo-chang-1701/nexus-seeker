@@ -167,6 +167,7 @@ async def test_symbol_hub_entry_rules_uses_squeeze_check(  # type: ignore
             stop_loss=95.0,
             trading_strategy="RIGHT_SIDE",
             dynamic_regime=None,
+            gate_note=None,
         )
         _, last_kwargs = mock_interaction.edit_original_response.call_args
         assert last_kwargs["embed"] is mock_builder.return_value
@@ -261,6 +262,7 @@ async def test_symbol_hub_entry_rules_routes_to_left_side_gate(  # type: ignore
             dynamic_regime=None,
             dynamic_regime_reason=None,
             structure_directive="Bull Call Spread",
+            gate_note=None,
         )
 
 
@@ -316,6 +318,7 @@ async def test_symbol_hub_entry_rules_routes_dynamic_to_regime_i(  # type: ignor
             dynamic_regime="REGIME_I_LEFT_CATCH",
             dynamic_regime_reason="極端負乖離吸籌",
             structure_directive=None,
+            gate_note=None,
         )
 
 

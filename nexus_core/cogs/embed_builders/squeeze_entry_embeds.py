@@ -116,8 +116,13 @@ def create_squeeze_entry_embed(
     stop_loss: Optional[float] = None,
     trading_strategy: Optional[str] = None,
     dynamic_regime: Optional[str] = None,
+    gate_note: Optional[str] = None,
 ) -> discord.Embed:
-    """`evaluation` 為 `squeeze_entry.SqueezeEvaluation`（duck typing 讀取）。"""
+    """`evaluation` 為 `squeeze_entry.SqueezeEvaluation`（duck typing 讀取）。
+
+    `gate_note` 僅 `/x` 進場檢核頁籤在全局 `🚦 判定` 阻擋時傳入（主面板同一行文字）：
+    加註觀察名單、拿掉進場綠勾。推播不傳，輸出不變。
+    """
     result = getattr(evaluation, "result", None)
     matrix = getattr(evaluation, "matrix", None) or {}
     resistance = getattr(evaluation, "resistance", None)
@@ -126,7 +131,12 @@ def create_squeeze_entry_embed(
     embed = NexusEmbed(
         title=f"🗜️ {symbol} 多時間框架擠壓進場檢核"
         + (" [資料不足/降級模式]" if no_data else ""),
-        color=discord.Color.green() if passed else discord.Color.dark_magenta(),
+        description=gate_note,
+        color=(
+            discord.Color.green()
+            if passed and not gate_note
+            else discord.Color.dark_magenta()
+        ),
         timestamp=datetime.now(timezone.utc),
     )
 
@@ -137,9 +147,12 @@ def create_squeeze_entry_embed(
     status = getattr(result, "status", None) or "NONE"
     tier = getattr(result, "tier", None)
     triggers = getattr(result, "triggers", None) or []
+    status_text = _STATUS_TEXT.get(status, status)
+    if gate_note and status == "ENTRY":
+        status_text = "⏸ 進場訊號（全局判定：觀察名單）"
     verdict = [
         "```ansi",
-        f" ├─ 判定: {_STATUS_TEXT.get(status, status)}",
+        f" ├─ 判定: {status_text}",
         f" ├─ 等級: {_TIER_TEXT.get(tier, '未達等級') if tier else '未達等級'}",
         f" ├─ 觸發: {'、'.join(triggers) if triggers else '無'}",
         f" ├─ 擠壓中時間框架數: {getattr(result, 'squeeze_count', 0)}",
@@ -202,7 +215,8 @@ def create_squeeze_entry_embed(
                 "```ansi",
                 f" ├─ 進場價: {_px(entry_price)}",
                 f" ├─ 參考停損: {_px(stop_loss)}{_stop_note}",
-                f" └─ 建議部位: {f'總資產 {size_pct:g}%' if size_pct else 'N/A'}",
+                f" └─ {'部位上限' if gate_note else '建議部位'}: "
+                f"{f'總資產 {size_pct:g}%' if size_pct else 'N/A'}",
                 "```",
             ],
         )

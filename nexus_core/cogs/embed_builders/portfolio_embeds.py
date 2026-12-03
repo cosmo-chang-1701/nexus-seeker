@@ -1767,6 +1767,8 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
             priority_basis=priority_basis,
         )
     )
+    # 「🔐 進場檢核」頁籤沿用使用者在主面板看到的同一份判定，不另行重算
+    data["track_gate_verdict"] = verdict
     title_parts: List[str] = []
     if phase != "盤中":
         title_parts.append(phase)
@@ -2590,6 +2592,7 @@ def create_entry_rules_embed(
     stop_loss: Optional[float] = None,
     target: Optional[float] = None,
     rr_ratio: Optional[float] = None,
+    gate_note: Optional[str] = None,
 ) -> discord.Embed:
     """
     建構標的深度分析中心「🔐 進場鐵律檢核」頁籤 Embed。
@@ -2611,9 +2614,12 @@ def create_entry_rules_embed(
         (intraday_pipeline/entry_advisor.py) 附帶的價位建議。四者皆為 None (預設，
         `/x` 頁籤的既有呼叫端) 時不渲染「價位建議」欄位；只要任一有值即渲染，
         缺值者顯示 N/A。`rr_ratio` 為 None 代表分母 <= 0 或缺資料，不代表 0。
+    :param gate_note: 僅 `/x` 頁籤在全局 `🚦 判定` 阻擋時傳入（主面板同一行文字）：
+        加註觀察名單、全數通過時拿掉綠勾。推播不傳，輸出不變。
     """
     embed = NexusEmbed(
         title=f"🔐 {symbol} 進場鐵律檢核 (Entry Ironclad Rules)",
+        description=gate_note,
         color=discord.Color.dark_magenta(),
         timestamp=datetime.now(timezone.utc),
     )
@@ -2655,11 +2661,12 @@ def create_entry_rules_embed(
     if six_rule_reasons:
         for reason in six_rule_reasons:
             six_lines.append(f" ├─ {reason}")
-        overall_mark = (
-            "\u001b[1;32m✅ 全數通過\u001b[0m"
-            if six_rule_passed
-            else "\u001b[1;31m❌ 未全數通過\u001b[0m"
-        )
+        if not six_rule_passed:
+            overall_mark = "\u001b[1;31m❌ 未全數通過\u001b[0m"
+        elif gate_note:
+            overall_mark = "⏸ 全數通過（全局判定：觀察名單）"
+        else:
+            overall_mark = "\u001b[1;32m✅ 全數通過\u001b[0m"
         six_lines.append(f" └─ 綜合判定: {overall_mark}")
     else:
         six_lines.append(" └─ 尚無足夠數據進行判定")
