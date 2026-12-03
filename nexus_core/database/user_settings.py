@@ -414,6 +414,31 @@ def _sum_user_greeks(
     )
 
 
+def get_cash_reserve_strict(user_id: int) -> Optional[float]:
+    """嚴格讀取現金儲備。
+
+    查無設定列、值為 NULL、非有限或為負時回傳 None（不補 0）。DB 例外直接拋出，
+    由呼叫端視為未知。
+    """
+    conn = get_read_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT cash_reserve FROM user_settings WHERE user_id = ?", (user_id,)
+        )
+        row = cursor.fetchone()
+    finally:
+        conn.close()
+
+    if row is None or row[0] is None:
+        return None
+    try:
+        value = float(row[0])
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
 def get_full_user_context(user_id: int) -> UserContext:
     """
     帳戶上下文提供者 (User Context Provider)：

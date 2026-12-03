@@ -1,0 +1,316 @@
+"""單元測試：services/push_engine_ch1_inputs.py。"""
+
+from __future__ import annotations
+
+import ast
+import pathlib
+import time
+from datetime import date, datetime, timezone
+from typing import Any, Iterator, Optional
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pandas as pd
+import pytest
+from market_analysis.push_engine.clock import ET_TZ
+from market_analysis.push_engine.common import MomentumSnapshot
+from services import account_snapshot
+from services import push_engine_ch1_inputs as mod
+
+NOW = datetime(2026, 12, 4, 12, 0, tzinfo=ET_TZ)  # 週五
+
+PIN: dict[str, Any] = {
+    "schema": 1,
+    "as_of_utc": "2026-12-04T17:05:00Z",
+    "as_of_et_date": "2026-12-04",
+    "spot": 101.0,
+    "call_wall": 101.0,
+    "weekly_expiries": ["2026-12-04"],
+    "weekly_dte": [0],
+    "monthly_expiry": "2026-12-18",
+    "expiries_used": ["2026-12-04", "2026-12-11", "2026-12-18"],
+    "complete": True,
+    "weekly_call_oi": 600.0,
+    "total_call_oi": 1000.0,
+    "weekly_call_gex": 5.0e6,
+    "total_call_gex": 9.0e6,
+    "weekly_oi_share": 0.6,
+    "weekly_gex_share": 0.5556,
+    "ex_weekly_call_wall": 108.0,
+}
+
+
+def _gex(**over: Any) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "call_wall": 110.0,
+        "put_wall": 90.0,
+        "net_gex": 5.0e6,
+        "gex_profile": {"90": -1.0e6, "99": 2.0e6, "100": 3.0e6, "110": 4.0e6},
+    }
+    data.update(over)
+    return data
+
+
+class _Env:
+    def __init__(self) -> None:
+        self.quote = AsyncMock(return_value={"c": 101.0})
+        self.atr = AsyncMock(return_value=1.0)
+        self.gex = AsyncMock(return_value=_gex())
+        self.kv = MagicMock(return_value={"data_timestamp": time.time() - 600})
+        self.anchors: dict[str, Optional[float]] = {"2026-12-03": 105.0}
+        self.events: dict[str, dict[str, Any]] = {}
+        self.matrix = AsyncMock(return_value=({}, None))
+        self.max_pain = AsyncMock(
+            return_value={"max_pain": 100.0, "is_degraded": False, "is_stale": False}
+        )
+        self.earnings = MagicMock(return_value={"earnings_date": "2027-01-20"})
+
+    def anchor_before(self, symbol: str, trade_date: str) -> Optional[dict[str, Any]]:
+        older = [d for d in self.anchors if d < trade_date]
+        if not older:
+            return None
+        latest = max(older)
+        return {"trade_date": latest, "call_wall": self.anchors[latest]}
+
+    def event(
+        self, symbol: str, trade_date: str, direction: str, kind: str
+    ) -> Optional[dict[str, Any]]:
+        return self.events.get(trade_date)
+
+
+@pytest.fixture
+def env() -> Iterator[_Env]:
+    state = _Env()
+    with (
+        patch.object(mod.market_data_service, "get_quote", state.quote),
+        patch.object(mod.atr_utils, "fetch_atr_15m", state.atr),
+        patch.object(mod.index_microstructure, "fetch_symbol_gex_metrics", state.gex),
+        patch.object(mod, "get_kv_cache", state.kv),
+        patch.object(mod, "get_latest_wall_anchor_before", state.anchor_before),
+        patch.object(mod, "get_wall_break_event", state.event),
+        patch.object(mod.timeframes, "fetch_psq_matrix", state.matrix),
+        patch.object(mod.max_pain_module, "get_unified_max_pain", state.max_pain),
+        patch.object(mod, "get_cached_earnings", state.earnings),
+    ):
+        yield state
+
+
+async def _load() -> mod.Ch1MarketSnapshot:
+    return await mod.load_ch1_market_snapshot("nvda", NOW)
+
+
+def _event(**over: Any) -> dict[str, Any]:
+    ev: dict[str, Any] = {"old_wall": 105.0, "verdict": "CANDIDATE", "t1_verdict": None}
+    ev.update(over)
+    return ev
+
+
+# ── pin_noise 解析 ─────────────────────────────────────────────────────
+def test_parse_pin_noise_valid() -> None:
+    pin = mod.parse_edge_pin_noise(PIN)
+    assert pin is not None
+    assert pin.as_of_utc == datetime(2026, 12, 4, 17, 5, tzinfo=timezone.utc)
+    assert pin.as_of_et_date == date(2026, 12, 4)
+    assert pin.complete is True
+    assert pin.call_wall == 101.0
+    assert pin.weekly_expiries == (date(2026, 12, 4),)
+    assert pin.monthly_expiry == date(2026, 12, 18)
+    assert pin.weekly_oi_share == 0.6
+    assert pin.weekly_gex_share == 0.5556
+    assert pin.ex_weekly_call_wall == 108.0
+
+
+def test_parse_pin_noise_schema_mismatch_none() -> None:
+    assert mod.parse_edge_pin_noise({**PIN, "schema": 2}) is None
+    assert mod.parse_edge_pin_noise(None) is None
+
+
+def test_parse_pin_noise_nan_share_none() -> None:
+    pin = mod.parse_edge_pin_noise({**PIN, "weekly_oi_share": float("nan")})
+    assert pin is not None and pin.weekly_oi_share is None
+
+
+def test_parse_pin_noise_bad_expiry_marks_incomplete() -> None:
+    pin = mod.parse_edge_pin_noise({**PIN, "weekly_expiries": ["2026-12-04", "x"]})
+    assert pin is not None
+    assert pin.weekly_expiries == ()
+    assert pin.complete is False
+
+
+def test_next_monthly_target_dec_2026() -> None:
+    assert mod.next_monthly_target(date(2026, 12, 4)) == date(2026, 12, 18)
+    assert mod.next_monthly_target(date(2026, 12, 17)) == date(2027, 1, 15)
+
+
+# ── 市場快照 ───────────────────────────────────────────────────────────
+async def test_snapshot_pin_absent_old_edge(env: _Env) -> None:
+    snap = await _load()
+    assert snap.pin_payload_present is False
+    assert snap.pin is None
+    assert snap.monthly_target == date(2026, 12, 18)
+    assert snap.atr_1d is None
+
+
+async def test_snapshot_stale_gex_flag_and_age(env: _Env) -> None:
+    env.gex.return_value = _gex(_is_stale_cache=True, _data_ts=time.time() - 7200)
+    snap = await _load()
+    assert snap.gex_is_stale is True
+    assert snap.gex_age_minutes == pytest.approx(120.0, abs=1.0)
+
+
+async def test_snapshot_gex_age_unknown_when_no_envelope(env: _Env) -> None:
+    env.kv.return_value = None
+    snap = await _load()
+    assert snap.gex_age_minutes is None
+    assert snap.gex_is_stale is False
+
+
+async def test_snapshot_gex_age_future_timestamp_is_unknown(env: _Env) -> None:
+    env.kv.return_value = {"data_timestamp": time.time() + 3600}
+    snap = await _load()
+    assert snap.gex_age_minutes is None
+
+
+async def test_snapshot_gex_age_small_future_skew_is_zero(env: _Env) -> None:
+    env.kv.return_value = {"data_timestamp": time.time() + 30}
+    snap = await _load()
+    assert snap.gex_age_minutes == 0.0
+
+
+async def test_snapshot_prev_call_wall_older_than_3_sessions_none(env: _Env) -> None:
+    env.anchors = {"2026-11-30": 105.0}  # 之後有 4 個交易日
+    snap = await _load()
+    assert snap.prev_call_wall is None
+
+
+async def test_snapshot_prev_call_wall_skips_equal_anchor(env: _Env) -> None:
+    env.anchors = {"2026-12-03": 110.0, "2026-12-02": 105.0}
+    snap = await _load()
+    assert snap.prev_call_wall == 105.0
+
+
+async def test_snapshot_volume_breakout_requires_matching_wall(env: _Env) -> None:
+    env.events = {"2026-12-04": _event(old_wall=110.0)}  # 未低於目前 CallWall
+    snap = await _load()
+    assert snap.retest_old_wall is None
+    assert snap.volume_breakout is False
+
+
+async def test_snapshot_retest_old_wall_from_event_day_after_breakout(
+    env: _Env,
+) -> None:
+    env.anchors = {"2026-12-03": 110.0}  # 突破隔日錨點已是新牆
+    env.events = {"2026-12-03": _event()}
+    snap = await _load()
+    assert snap.retest_old_wall == 105.0
+    assert snap.volume_breakout is True
+
+
+async def test_snapshot_retest_old_wall_ignores_fake_event(env: _Env) -> None:
+    env.events = {"2026-12-03": _event(t1_verdict="FAKE")}
+    snap = await _load()
+    assert snap.retest_old_wall is None
+    assert snap.volume_breakout is False
+
+
+async def test_snapshot_structure_invalidation_nearest_positive_strike_within_2pct(
+    env: _Env,
+) -> None:
+    env.gex.return_value = _gex(
+        gex_profile={"98": 9.0e6, "99": 1.0e6, "100": 2.0e6, "100.5": -1.0e6}
+    )
+    snap = await _load()
+    assert snap.structure_invalidation == pytest.approx(
+        mod.support_failure_line(100.0, 1.0)
+    )
+
+
+async def test_snapshot_flip_zero_is_none(env: _Env) -> None:
+    with patch.object(
+        mod.index_microstructure, "estimate_symbol_gamma_flip", return_value=0.0
+    ):
+        snap = await _load()
+    assert snap.stock_gamma_flip is None
+
+
+async def test_snapshot_atr_zero_is_none(env: _Env) -> None:
+    env.atr.return_value = 0.0
+    snap = await _load()
+    assert snap.atr_15m is None
+    assert snap.structure_invalidation is None
+
+
+async def test_snapshot_momentum_from_real_tuple_return(env: _Env) -> None:
+    state = MagicMock(momentum_value=1.5, momentum_color="LightBlue")
+    env.matrix.return_value = ({"D": state}, pd.DataFrame())
+    snap = await _load()
+    assert snap.momentum.d == 1.5
+    assert snap.momentum.d_color == "LightBlue"
+    assert snap.momentum.w is None
+
+
+async def test_snapshot_max_pain_exception_degraded(env: _Env) -> None:
+    env.max_pain.side_effect = RuntimeError("boom")
+    snap = await _load()
+    assert snap.max_pain is None
+    assert snap.max_pain_degraded is True
+
+
+async def test_snapshot_each_source_failure_recorded_in_data_gaps(env: _Env) -> None:
+    boom = RuntimeError("boom")
+    sources: list[tuple[Any, str]] = [
+        (env.quote, "報價讀取失敗"),
+        (env.atr, "ATR15讀取失敗"),
+        (env.gex, "GEX讀取失敗"),
+        (env.kv, "GEX 資料時間讀取失敗"),
+        (env.matrix, "動能讀取失敗"),
+        (env.max_pain, "Max Pain 讀取失敗"),
+        (env.earnings, "財報日讀取失敗"),
+    ]
+    for source, label in sources:
+        source.side_effect = boom
+        snap = await _load()
+        assert label in snap.data_gaps, label
+        source.side_effect = None
+
+    for name, label in (
+        ("get_latest_wall_anchor_before", "前次 CallWall 讀取失敗"),
+        ("get_wall_break_event", "放量突破事件讀取失敗"),
+    ):
+        with patch.object(mod, name, side_effect=boom):
+            snap = await _load()
+        assert label in snap.data_gaps, label
+
+
+async def test_snapshot_failed_sources_never_become_zero(env: _Env) -> None:
+    env.gex.return_value = {
+        "spot": 0.0,
+        "net_gex": 0.0,
+        "call_wall": 0.0,
+        "put_wall": 0.0,
+        "gex_profile": {},
+    }
+    env.quote.return_value = {"c": 0.0}
+    snap = await _load()
+    assert snap.spot is None
+    assert snap.net_gex is None
+    assert snap.call_wall is None and snap.put_wall is None
+    assert snap.momentum == MomentumSnapshot()
+
+
+# ── 靜態不變式 ─────────────────────────────────────────────────────────
+def test_modules_never_reference_notify() -> None:
+    forbidden = {"queue_dm", "notify", "notify_many", "NotificationKey", "MODE_LIVE"}
+    for module in (mod, account_snapshot):
+        text = pathlib.Path(str(module.__file__)).read_text(encoding="utf-8")
+        seen: set[str] = set()
+        for node in ast.walk(ast.parse(text)):
+            if isinstance(node, ast.Name):
+                seen.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                seen.add(node.attr)
+            elif isinstance(node, (ast.ImportFrom, ast.Import)):
+                for alias in node.names:
+                    seen.add(alias.name.split(".")[-1])
+        assert not (forbidden & seen)
+        for word in ("queue_dm", "notify", "NotificationKey", "MODE_LIVE"):
+            assert word not in text
