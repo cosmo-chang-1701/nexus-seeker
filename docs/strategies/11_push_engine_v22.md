@@ -572,7 +572,7 @@ flowchart TD
 | 卡片 | 建構函式 | 色彩 | 內容 |
 | :--- | :--- | :--- | :--- |
 | P0 緊急風控 | `build_p0_card`、`build_regime_c_card` | 紅 | 標題 `[P0 緊急風控] 標的｜動作`（體制 C 為 `[P0 緊急風控] 體制 C｜分支`）；紅字（若有）置於描述首行，其後為原因與備註條列 |
-| P1 進場買點 | `build_p1_card` | 綠 | 固定六項：標的與階段、資金調度、硬停損單規格、實算盈虧比與最大虧損、合規確認標籤、微觀結構與委託單調校 |
+| P1 准入買點 | `build_p1_card` | 綠 | 固定六項：標的與階段、資金調度、硬停損單規格、實算盈虧比與最大虧損、合規確認標籤、微觀結構與委託單調校 |
 | P1 CC 賣出 | `build_cc_sell_card` | 綠 | 同為六項，但為 CC 專屬欄位：標的與動作、原因、先撤停損、備註、合規檢核、微結構；紅字為「先撤該批百股 STOP MARKET」 |
 | P2 觀察 | `build_p2_card` | 黃 | 僅提示、不下單。`RETEST_AMBUSH` 為「[P2 回踩埋伏預熱]」（限價區、預估 R/R 與門檻、距新牆空間、失效線、升級條件）；`PIN_NOISE` 為「[P2 即期週選釘住觀察]」（當週 CallWall、DTE、OI／GEX 占比、剔除週選後月線 CallWall、下週重估）；其他為「[P2 逼近觀察]」，文字取自 `notes`，缺則退回 `reasons`，再缺則為「無補充說明」 |
 | 排程 | `build_schedule_card` | 資訊藍 | 例如「[排程] BOXX 歸集」（Q22：中性色，不使用警示色） |
@@ -583,10 +583,10 @@ flowchart TD
 
 **fail-closed（`CardRefused`）**：資料不合規一律拒絕出卡而不是降級渲染。`CardRefused` 是 `ValueError` 的子類別；程式錯誤（例如 naive datetime、P1 卡項目數不是 6）仍為一般 `ValueError`。各建構函式的拒絕條件：
 
-- `build_p1_card`：評估狀態非 `ENTRY`；進場價或停損價缺失、非有限、≤ 0，或停損價不低於進場價；目標股數 ≤ 0；優先級非 P1；資金調度的買入股數 ≤ 0、賣出 BOXX 股數為負、價格非有限或 ≤ 0；資金調度買入股數與評估目標股數不一致；慢牛豁免進場而最大虧損佔總資產比例算不出來。
+- `build_p1_card`：評估狀態非 `ENTRY`；進場價或停損價缺失、非有限、≤ 0，或停損價不低於進場價；目標股數 ≤ 0；優先級非 P1；資金調度的買入股數 ≤ 0、賣出 BOXX 股數為負、價格非有限或 ≤ 0；資金調度買入股數與評估目標股數不一致；慢牛豁免進場時 `stage != 1`（僅適用於第 1 段）或最大虧損佔總資產比例算不出來。
 - `build_cc_sell_card`：決策 `should_act` 非真或優先級非 P1；動作名稱不含「CC」；零股（`is_odd_lot`）；現價非有限或 ≤ 0。
 - `build_p0_card`：`should_act` 非真或優先級非 P0（因此「不動作」的 `NONE` 決定不能出卡）。
-- `build_p2_card`：狀態非 `WATCH`；回踩埋伏缺計畫或限價區／失效線／R/R 無效；釘住觀察的判定不是 `NOISE`。
+- `build_p2_card`：狀態非 `WATCH`；回踩埋伏缺計畫、限價區／失效線／R/R 缺失或非有限、限價區下緣高於舊 CallWall（`floor > prev_call_wall`）、支撐失效線不低於限價區下緣（`failure_line >= floor`）、或預估 R/R 低於門檻（`rr < threshold`）；釘住觀察的判定不是 `NOISE`。
 - `boxx_shares_to_fund`（籌措金額所需賣出的 BOXX 股數，無條件進位）：金額或 BOXX 價格非有限，或價格 ≤ 0；金額 ≤ 0 視為不需籌資，回 0。
 - `build_regime_c_card`、`build_schedule_card` 不做拒絕，只清洗文字。
 
@@ -608,11 +608,11 @@ flowchart TD
 
 **實際後果**：第一段固定缺 UOA 掃單階梯（非幾何原因）；第二、三段亦缺段位均價與原／新 CallWall 等輸入。因此在 UOA 未接線前，第一段的實際判定只會是 `BLOCKED` 或 `VETOED`（第二、三段通過體制與時窗後恆為 `VETOED`），以 `INFO` 判定寫入日誌，實際的 `ENTRY`、回踩 `WATCH` 與釘住 `WATCH` 只能由固定輸入的測試觸發。評估器若回傳 `ENTRY`／`WATCH`，才會組卡、過靜默防火牆並記 `WOULD_PUSH`／`SILENCED`。
 
-**影子評估**：僅當實際判定為 `VETOED` 時，以相同輸入、只把 UOA 掃單階梯改為通過，再呼叫一次 `evaluate_channel1`。結果只寫入同一筆紀錄的 `diagnostics.shadow`：不新增日誌列、不組卡、不過靜默防火牆、不記為會推播，實際的狀態、原因與判定完全不受影響。影子評估拋例外時 `shadow` 為 `{"assumption": "UOA_PASSED", "error": true}`，實際紀錄照寫。影子結果為 `WATCH`／`PIN_NOISE` 時寫入 OpEx 重估清單（引數與實際釘住路徑相同，§2.20）；寫入失敗記 warning 並在 `shadow` 加上 `reeval_write_failed = true`，實際紀錄照寫。影子結果是「假設 UOA 通過」的前向樣本，不代表實際會出卡。
+**影子評估**：僅當實際判定為 `VETOED` 時，以相同輸入、只把 UOA 掃單階梯改為通過，再呼叫一次 `_shadow`（純計算、不寫資料庫）。結果寫入該筆紀錄的 `diagnostics.shadow` 後先以 `_info` 寫入日誌：不新增額外日誌列、不組卡、不過靜默防火牆、不記為會推播，實際的狀態、原因與判定完全不受影響。影子評估拋例外時 `shadow` 為 `{"assumption": "UOA_PASSED", "error": true}`，實際紀錄照寫。僅在 `_info` 日誌寫入成功（`logged` 為真）且影子結果為 `WATCH`／`PIN_NOISE` 時，才將該標的寫入 OpEx 重估清單（引數與實際釘住路徑相同，§2.20）；重估清單寫入失敗僅記 warning，不再於 `diagnostics.shadow` 加上 `reeval_write_failed`。影子結果是「假設 UOA 通過」的前向樣本，不代表實際會出卡。
 
-**診斷 payload**（`payload.diagnostics`）：`status`、`stage`、`entry_kind`、`watch_kind`、`slow_bull_exempt`、`rr`、`data_gaps`、`retest`（`floor`、`failure_line`、`mid`、`rr`、`threshold`、`in_zone`、`live_rr`）、`pin`（`status`、`weekly_oi_share`、`weekly_gex_share`、`ex_weekly_call_wall`、`monthly_expiry`、`reasons`）、`earnings_date`、`skew_percentile`。未進入評估器的列，評估相關欄位為 `null`。實際判定為 `VETOED` 的列另有 `shadow`（`assumption`、`status`、`stage`、`entry_kind`、`watch_kind`、`slow_bull_exempt`、`rr`、`reasons`、`retest`（格式同上）；非有限值為 `null`；必要時加 `reeval_write_failed`，評估失敗時只有 `assumption` 與 `error`），其他列沒有此鍵。OpEx 歸檔 payload 為 `week_key`、`symbols`、`label`、`shadow_assumption`；重估 payload 亦帶 `shadow_assumption`。
+**診斷 payload**（`payload.diagnostics`）：`status`、`stage`、`entry_kind`、`watch_kind`、`slow_bull_exempt`、`rr`、`data_gaps`、`retest`（`floor`、`failure_line`、`mid`、`rr`、`threshold`、`in_zone`、`live_rr`）、`skew_percentile`、`skew_percentile_source`、`pin`（`status`、`weekly_oi_share`、`weekly_gex_share`、`ex_weekly_call_wall`、`monthly_expiry`、`reasons`）、`earnings_date`。未進入評估器的列，評估相關欄位為 `null`。實際判定為 `VETOED` 的列另有 `shadow`（`assumption`、`status`、`stage`、`entry_kind`、`watch_kind`、`slow_bull_exempt`、`rr`、`reasons`、`retest`（格式同上）；非有限值為 `null`；評估失敗時只有 `assumption` 與 `error`），其他列沒有此鍵。OpEx 歸檔 payload 為 `week_key`、`symbols`、`label`、`shadow_assumption`；重估 payload 亦帶 `shadow_assumption`。
 
-日誌量限制：`VETOED`／`BLOCKED` 每標的 × 每使用者 × 每 30 分鐘寫一筆；單日達 `LOG_SCAN_LIMIT`（5000）時體制階段中止、BOXX 歸集記為失敗。影子評估不增加列數。
+日誌量限制：`VETOED`／`BLOCKED` 每標的 × 每使用者 × 每 30 分鐘寫一筆；控制面輪詢（`_log_rows`）查詢 `get_dry_run_log` 時以 `event_kinds=_CONTROL_EVENT_KINDS` 過濾（僅掃描 `REGIME`、`EXIT`、`BOXX_SWEEP`、`STATE`、`EXIT_DATA_INVALID`、`OVERDUE_ACTION`、`OPEX_REEVAL_ARCHIVE`），避免高頻 `CH1_ENTRY`／`OPEX_REEVAL` 列填滿 `LOG_SCAN_LIMIT`（5000）而誤觸不完整讀取失敗。影子評估不增加列數。
 
 ## 4. 關鍵具名常數與物理約束
 
