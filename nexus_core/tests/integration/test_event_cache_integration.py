@@ -77,7 +77,8 @@ async def test_pre_market_alerts_use_sqlite_earnings_cache(db_conn: Any):  # typ
         trading_datetime.strptime = datetime.strptime
 
         with patch(
-            "services.market_data_service.get_earnings_calendar", new_callable=AsyncMock
+            "services.market_data_service.get_earnings_calendar_strict",
+            new_callable=AsyncMock,
         ) as mock_calendar:
             mock_calendar.return_value = [{"date": "2026-05-20"}]
 

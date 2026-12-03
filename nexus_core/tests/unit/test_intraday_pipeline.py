@@ -1730,3 +1730,60 @@ def test_seconds_until_next_slot_min_gap(
     last = datetime(2026, 10, 7, *start, tzinfo=ny_tz)
     cur = datetime(2026, 10, 7, *now, tzinfo=ny_tz)
     assert _seconds_until_next_slot(cur, last_scan_start=last) == expected
+
+
+@pytest.mark.asyncio
+async def test_build_watchlist_event_context_earnings_failure_surfaces_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """財報查詢失敗時不中斷總經事件查詢，且在 summary 明確揭露財報未知警告。"""
+    import logging
+    from market_analysis.intraday_pipeline.events import build_watchlist_event_context
+
+    mock_earn = AsyncMock(side_effect=RuntimeError("Finnhub 429"))
+    mock_macro = AsyncMock(return_value=None)
+    with (
+        patch(
+            "services.calendar_service.calendar_service.get_symbol_earnings",
+            mock_earn,
+        ),
+        patch(
+            "services.calendar_service.calendar_service.get_next_high_impact_event",
+            mock_macro,
+        ),
+        caplog.at_level(
+            logging.WARNING, logger="market_analysis.intraday_pipeline.events"
+        ),
+    ):
+        ctx = await build_watchlist_event_context("NVDA")
+
+    mock_earn.assert_awaited_once_with("NVDA", raise_on_error=True)
+    mock_macro.assert_awaited_once_with(days=7)
+    assert ctx.earnings_date is None
+    assert "財報日查詢失敗" in ctx.summary
+    assert "未偵測到近期需調整參數的重大事件" not in ctx.summary
+    assert "財報日查詢失敗" in caplog.text
+
+    # 總經事件存在時也不應被財報失敗中斷，且兩者警語皆保留
+    mock_macro_active = AsyncMock(
+        return_value=SimpleNamespace(
+            event="FOMC Rate Decision",
+            time=None,
+            tte_hours=12.0,
+        )
+    )
+    with (
+        patch(
+            "services.calendar_service.calendar_service.get_symbol_earnings",
+            AsyncMock(side_effect=RuntimeError("Finnhub 429")),
+        ),
+        patch(
+            "services.calendar_service.calendar_service.get_next_high_impact_event",
+            mock_macro_active,
+        ),
+    ):
+        ctx_macro = await build_watchlist_event_context("NVDA")
+
+    assert ctx_macro.risk_mode == "macro-guard"
+    assert "FOMC Rate Decision" in ctx_macro.summary
+    assert "財報日查詢失敗" in ctx_macro.summary

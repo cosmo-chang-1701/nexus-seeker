@@ -250,3 +250,62 @@ def test_covered_error_stored_as_message() -> None:
 
     assert inputs.covered_error == "壞資料"
     assert isinstance(inputs.covered_error, str)
+
+
+@pytest.mark.asyncio
+async def test_filter_cc_recovery_targets_earnings_failure_fails_closed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """財報查詢失敗時，filter_cc_recovery_targets 須標記 has_earnings_risk=True (fail-closed)。"""
+    from datetime import datetime, timedelta
+    import pandas as pd
+
+    mock_calls = pd.DataFrame(
+        [
+            {
+                "strike": 115.0,
+                "bid": 1.9,
+                "ask": 2.1,
+                "impliedVolatility": 0.3,
+                "contractSymbol": "TEST115C",
+            }
+        ]
+    )
+
+    class _Chain:
+        calls = mock_calls
+
+    exp_str = (datetime.now() + timedelta(days=40)).strftime("%Y-%m-%d")
+    earn_mock = AsyncMock(side_effect=RuntimeError("Finnhub 429"))
+    with (
+        patch(
+            "database.market_cache.get_market_cache",
+            return_value={"reference_spot_price": 100.0},
+        ),
+        patch(
+            f"{_MODULE}.SentimentEngine.get_last_stored_iv",
+            return_value=0.35,
+        ),
+        patch(
+            f"{_MODULE}.get_all_option_expiries",
+            new_callable=AsyncMock,
+            return_value=[exp_str],
+        ),
+        patch(
+            f"{_MODULE}.get_option_chain",
+            new_callable=AsyncMock,
+            return_value=_Chain(),
+        ),
+        patch(
+            "services.calendar_service.calendar_service.get_symbol_earnings",
+            earn_mock,
+        ),
+        caplog.at_level(logging.WARNING, logger=_MODULE),
+    ):
+        res = await filter_cc_recovery_targets("AAPL")
+
+    earn_mock.assert_awaited_once_with("AAPL", raise_on_error=True)
+    assert res is not None
+    assert len(res["recommendations"]) == 1
+    assert res["recommendations"][0]["has_earnings_risk"] is True
+    assert "財報日失敗" in caplog.text

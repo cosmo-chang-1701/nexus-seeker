@@ -89,7 +89,15 @@ class VolatilityInspector:
         # 5. 財報事件與 IV Crush 偵測
         from services.calendar_service import calendar_service
 
-        earnings_info = await calendar_service.get_symbol_earnings(symbol)
+        try:
+            earnings_info = await calendar_service.get_symbol_earnings(
+                symbol, raise_on_error=True
+            )
+        except Exception as err:
+            logger.warning(
+                f"[{symbol}] 財報日查詢失敗，波動率偵測保守略過 (fail-closed): {err}"
+            )
+            return None
         tte_hours = earnings_info.tte_hours if earnings_info else 9999.0
 
         # IV Crush 警示僅限「尚未公布且 24 小時內」的財報（已公布者 tte 為負值）

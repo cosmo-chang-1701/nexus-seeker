@@ -162,6 +162,25 @@ async def test_non_live_iv_fails_closed() -> None:
 
 
 @pytest.mark.asyncio
+async def test_earnings_lookup_failure_fails_closed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """財報日查詢失敗時須 fail-closed 返回 None，不得假設 tte_hours=9999.0 推薦裸買 Call。"""
+    import logging
+
+    with (
+        ExitStack() as st,
+        caplog.at_level(logging.WARNING, logger="market_analysis.volatility_inspector"),
+    ):
+        m = _patches(st, _metrics(), _earnings(500.0))
+        m["earn"].side_effect = RuntimeError("Finnhub 429")
+        assert await VolatilityInspector().inspect_symbol("AAPL", _ctx()) is None
+        m["earn"].assert_awaited_once_with("AAPL", raise_on_error=True)
+        m["ema"].assert_not_awaited()
+    assert "財報日查詢失敗" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_canonical_opportunity_values_no_yahoo_info() -> None:
     with ExitStack() as st:
         m = _patches(st, _metrics(), _earnings(500.0))
