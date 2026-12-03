@@ -271,15 +271,15 @@ def evaluate_channel1(
     回傳 BLOCKED（體制／時窗）、VETOED（鎖）、WATCH（回踩預熱／釘住雜訊）或 ENTRY。
     """
     i = inputs
+    pin = _resolve_pin(i, now)
     if regime.regime != "A" or not regime.allow_channel1:
         return _result(
             i,
             "BLOCKED",
             [f"通道 1 僅限體制 A（目前 {regime.regime}）"],
             [],
-            pin_noise=i.pin_noise,
+            pin_noise=pin,
         )
-    pin = _resolve_pin(i, now)
     if not is_within(now, CONFIRMATION_WINDOW_ET):
         return _result(
             i,
