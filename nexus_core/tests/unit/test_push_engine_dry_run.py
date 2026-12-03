@@ -252,7 +252,7 @@ def h() -> Generator[Harness, None, None]:
         patch(f"{M}.get_full_user_context", side_effect=harness._context),
         patch(f"{M}.get_quote", side_effect=harness._quote),
         patch(f"{M}.fetch_psq_matrix", side_effect=harness._psq),
-        patch(f"{M}.get_macro_events_between", return_value=[]),
+        patch(f"{M}.read_macro_events_between", return_value=[]),
         patch(f"{M}.get_macro_month_status", side_effect=harness._month_status),
         patch(f"{M}.get_safety_payout_threshold", return_value=13000.0),
         patch(f"{M}._holding_trading_days", side_effect=harness._holding_days),
