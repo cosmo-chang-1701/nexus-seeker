@@ -8,16 +8,29 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Optional
 
+from market_analysis.push_engine.ch1_mechanisms import (
+    SLOW_BULL_EXEMPT_MIN_RR,
+    SLOW_BULL_EXEMPT_ROOM_PCT,
+    PinNoiseResult,
+    RetestPlan,
+    compute_retest,
+    empty_pin_result,
+    is_pin_weekday,
+    slow_bull_stage1_exempt,
+)
 from market_analysis.push_engine.clock import CONFIRMATION_WINDOW_ET, is_within, to_et
 from market_analysis.push_engine.common import (
     DataQuality,
     EntryEvaluation,
+    EntryKind,
     EntryStatus,
     MomentumSnapshot,
+    WatchKind,
     evaluate_common_vetoes,
     risk_reward_ratio,
 )
@@ -67,6 +80,11 @@ class Ch1Inputs:
     volume_breakout: bool = False
     old_wall_flipped_to_support: bool = False
     merged_stop_price: Optional[float] = None
+    prev_call_wall: Optional[float] = None  # 第一段：前一日 CallWall（僅慢牛 creep 用）
+    gex_profile: Optional[Mapping[float, float]] = None
+    # None：週四／週五視為 UNKNOWN，其他日視為 NOT_APPLICABLE
+    pin_noise: Optional[PinNoiseResult] = None
+    retest_old_wall: Optional[float] = None  # 第一段回踩用的舊 CallWall
 
 
 def _ok(value: Optional[float]) -> bool:
@@ -87,13 +105,19 @@ def _result(
     rr: Optional[float] = None,
     premium: Optional[float] = None,
     new_cw: Optional[float] = None,
+    entry_kind: Optional[EntryKind] = None,
+    watch_kind: Optional[WatchKind] = None,
+    slow_bull_exempt: bool = False,
+    retest: Optional[RetestPlan] = None,
+    pin_noise: Optional[PinNoiseResult] = None,
 ) -> EntryEvaluation:
     entry = status == "ENTRY"
+    priority = "P1" if entry else ("P2" if status == "WATCH" else None)
     return EntryEvaluation(
         channel="CH1",
         symbol=inputs.symbol,
         status=status,
-        priority="P1" if entry else None,
+        priority=priority,
         stage=stage,
         target_shares=target_shares if entry else 0,
         target_capital_pct=None,
@@ -108,6 +132,11 @@ def _result(
         new_call_wall=new_cw,
         reasons=tuple(reasons),
         notes=tuple(notes),
+        entry_kind=entry_kind if entry else None,
+        watch_kind=watch_kind if status == "WATCH" else None,
+        slow_bull_exempt=slow_bull_exempt,
+        retest=retest,
+        pin_noise=pin_noise,
     )
 
 
@@ -121,10 +150,16 @@ def _stage_of(held_stage: Optional[int]) -> Optional[int]:
 
 
 def _check_stage1(
-    i: Ch1Inputs, rr: Optional[float], strict_mode: bool, notes: list[str]
-) -> tuple[list[str], int]:
-    """第一段專屬條件；回傳（失敗原因, 目標股數）。"""
+    i: Ch1Inputs,
+    rr: Optional[float],
+    strict_mode: bool,
+    notes: list[str],
+    *,
+    min_rr: float,
+) -> tuple[list[str], list[str], int]:
+    """第一段專屬條件；回傳（全部失敗原因, 其中的幾何原因, 目標股數）。"""
     fails: list[str] = []
+    geometry: list[str] = []
     m = i.momentum
     if not m.all_positive("w", "d3", "m65"):
         fails.append("第一段動能：W、3D、65m 須皆 > 0")
@@ -136,9 +171,10 @@ def _check_stage1(
         fails.append("現價未站上個股 Gamma Flip（或 Flip 缺失）")
     if not i.uoa_call_sweep_ladder:
         fails.append("缺少 ATM／微 OTM Call 掃單階梯（UOA）")
-    threshold = CH1_STRICT_MIN_RR if strict_mode else CH1_MIN_RR
+    threshold = CH1_STRICT_MIN_RR if strict_mode else min_rr
     if rr is None or rr < threshold - _EPS:
-        fails.append(f"R/R 不足：需 ≥ {threshold:.2f}（實際 {_fmt(rr)}）")
+        geometry.append(f"R/R 不足：需 ≥ {threshold:.2f}（實際 {_fmt(rr)}）")
+        fails.append(geometry[-1])
     strict_ok = rr is not None and rr >= CH1_STRICT_MIN_RR - _EPS
     notes.append(
         f"嚴格模式（R/R ≥ {CH1_STRICT_MIN_RR:.2f}）"
@@ -151,15 +187,17 @@ def _check_stage1(
         if i.held_shares >= CH1_STAGE_SHARES[1]:
             fails.append(f"第 0 段持股已達 {CH1_STAGE_SHARES[1]} 股，無需補齊")
         target = CH1_STAGE_SHARES[1] - max(i.held_shares, 0)
-    return fails, target
+    return fails, geometry, target
 
 
 def _fmt(v: Optional[float]) -> str:
     return "無" if v is None else f"{v:.2f}"
 
 
-def _check_stage2(i: Ch1Inputs, rr: Optional[float]) -> list[str]:
+def _check_stage2(i: Ch1Inputs, rr: Optional[float]) -> tuple[list[str], list[str]]:
+    """第二段專屬條件；回傳（全部失敗原因, 其中的幾何原因）。"""
     fails: list[str] = []
+    geometry: list[str] = []
     if not i.volume_breakout:
         fails.append("第二段：未出現帶量突破原 CallWall")
     if not i.old_wall_flipped_to_support:
@@ -170,11 +208,13 @@ def _check_stage2(i: Ch1Inputs, rr: Optional[float]) -> list[str]:
     if not (_ok(ncw) and (ncw or 0.0) > i.spot):
         fails.append("第二段：新 CallWall 須高於現價")
     if _ok(ocw) and not i.spot > (ocw or 0.0):
-        fails.append("第二段：現價須站上原 CallWall")
+        geometry.append("第二段：現價須站上原 CallWall")
+        fails.append(geometry[-1])
     if rr is None or rr < CH1_STAGE2_MIN_RR - _EPS:
-        fails.append(
+        geometry.append(
             f"第二段 R/R 不足：需 ≥ {CH1_STAGE2_MIN_RR:.2f}（實際 {_fmt(rr)}）"
         )
+        fails.append(geometry[-1])
     if not i.momentum.d_expanding:
         fails.append("第二段：日線 D 須 > 0 且擴張")
     avg = i.stage1_avg_cost
@@ -189,7 +229,7 @@ def _check_stage2(i: Ch1Inputs, rr: Optional[float]) -> list[str]:
         )
         if not (by_ratio or by_atr):
             fails.append("1→2 鎖：現價須 ≥ 第一段均價 ×1.01 或 +0.5×ATR15")
-    return fails
+    return fails, geometry
 
 
 def _check_stage3(i: Ch1Inputs) -> list[str]:
@@ -210,6 +250,15 @@ def _check_stage3(i: Ch1Inputs) -> list[str]:
     return fails
 
 
+def _resolve_pin(i: Ch1Inputs, now: datetime) -> Optional[PinNoiseResult]:
+    """呼叫端未提供時：週四／週五推定 UNKNOWN，其他日回 None（不適用）。"""
+    if i.pin_noise is not None:
+        return i.pin_noise
+    if is_pin_weekday(to_et(now).date()):
+        return empty_pin_result("UNKNOWN", "即期釘住資料未提供")
+    return None
+
+
 def evaluate_channel1(
     inputs: Ch1Inputs,
     regime: RegimeDecision,
@@ -217,18 +266,58 @@ def evaluate_channel1(
     *,
     strict_mode: bool = False,
 ) -> EntryEvaluation:
-    """評估通道 1 進場；回傳 BLOCKED（體制／時窗）、VETOED（鎖）或 ENTRY。"""
+    """評估通道 1 進場。
+
+    回傳 BLOCKED（體制／時窗）、VETOED（鎖）、WATCH（回踩預熱／釘住雜訊）或 ENTRY。
+    """
     i = inputs
     if regime.regime != "A" or not regime.allow_channel1:
-        return _result(i, "BLOCKED", [f"通道 1 僅限體制 A（目前 {regime.regime}）"], [])
+        return _result(
+            i,
+            "BLOCKED",
+            [f"通道 1 僅限體制 A（目前 {regime.regime}）"],
+            [],
+            pin_noise=i.pin_noise,
+        )
+    pin = _resolve_pin(i, now)
     if not is_within(now, CONFIRMATION_WINDOW_ET):
-        return _result(i, "BLOCKED", ["不在通道 1 進場時窗（11:30–15:20 ET）"], [])
+        return _result(
+            i,
+            "BLOCKED",
+            ["不在通道 1 進場時窗（11:30–15:20 ET）"],
+            [],
+            pin_noise=pin,
+        )
 
     stage = _stage_of(i.held_stage)
     if stage is None:
-        return _result(i, "BLOCKED", ["已滿倉／段位無效，通道 1 不再加碼"], [])
+        return _result(
+            i, "BLOCKED", ["已滿倉／段位無效，通道 1 不再加碼"], [], pin_noise=pin
+        )
     reasons: list[str] = []
     notes: list[str] = []
+    geometry: list[str] = []  # reasons 中屬於「幾何」的子集
+
+    exempt_active = (
+        stage == 1
+        and not strict_mode
+        and slow_bull_stage1_exempt(
+            w=i.momentum.w,
+            d3=i.momentum.d3,
+            d=i.momentum.d,
+            spot=i.spot,
+            stock_gamma_flip=i.stock_gamma_flip,
+            current_call_wall=i.call_wall,
+            prev_call_wall=i.prev_call_wall,
+        ).exempt
+    )
+    min_room_pct = SLOW_BULL_EXEMPT_ROOM_PCT if exempt_active else CH1_WALL_MIN_ROOM_PCT
+    min_rr = SLOW_BULL_EXEMPT_MIN_RR if exempt_active else CH1_MIN_RR
+    if exempt_active:
+        notes.append(
+            "慢牛豁免啟用：牆距門檻 1.0%、R/R 門檻 0.60"
+            "（實際最小空間受 2% 風險下限約束為 1.2%）"
+        )
 
     veto = evaluate_common_vetoes(
         "CH1",
@@ -270,6 +359,7 @@ def evaluate_channel1(
                 f"偽突破鎖：Skew 百分位 {i.skew_percentile:.0f} > {CH1_SKEW_PCTL_MAX:.0f}"
             )
 
+    room_pct: Optional[float] = None
     reward: Optional[float] = None
     risk: Optional[float] = None
     rr: Optional[float] = None
@@ -279,12 +369,14 @@ def evaluate_channel1(
     else:
         reward = target_px - i.spot
         room_pct = reward / i.spot * 100.0
-        if room_pct < CH1_WALL_MIN_ROOM_PCT - _EPS:
-            reasons.append(
-                f"牆距鎖：到牆／STO 上限空間 {room_pct:.2f}% < {CH1_WALL_MIN_ROOM_PCT}%"
+        if room_pct < min_room_pct - _EPS:
+            geometry.append(
+                f"牆距鎖：到牆／STO 上限空間 {room_pct:.2f}% < {min_room_pct}%"
             )
+            reasons.append(geometry[-1])
         if reward <= 0:
-            reasons.append("報酬 ≤ 0")
+            geometry.append("報酬 ≤ 0")
+            reasons.append(geometry[-1])
     if not _ok(i.atr_15m) or (i.atr_15m or 0.0) <= 0:
         reasons.append("ATR15 缺失，無法計算風險")
     elif i.structure_invalidation is None or not math.isfinite(
@@ -307,10 +399,13 @@ def evaluate_channel1(
 
     target = CH1_STAGE_SHARES[stage]
     if stage == 1:
-        f, target = _check_stage1(i, rr, strict_mode, notes)
+        f, g, target = _check_stage1(i, rr, strict_mode, notes, min_rr=min_rr)
         reasons.extend(f)
+        geometry.extend(g)
     elif stage == 2:
-        reasons.extend(_check_stage2(i, rr))
+        f, g = _check_stage2(i, rr)
+        reasons.extend(f)
+        geometry.extend(g)
     else:
         reasons.extend(_check_stage3(i))
         if not regime.unlock_full_cc:
@@ -320,9 +415,63 @@ def evaluate_channel1(
             # 第三段停損取合併停損，風險與停損保持一致。
             risk = i.spot - i.merged_stop_price
 
-    status: EntryStatus = "VETOED" if reasons else "ENTRY"
-    if status == "ENTRY" and stage == 1 and target <= 0:
-        status = "VETOED"
+    status: EntryStatus = "VETOED"
+    entry_kind: Optional[EntryKind] = None
+    watch_kind: Optional[WatchKind] = None
+    plan: Optional[RetestPlan] = None
+    other = [r for r in reasons if r not in geometry]
+    if not reasons:
+        if not (stage == 1 and target <= 0):
+            status = "ENTRY"
+            # 豁免成立且常態門檻會失敗時，才標記為豁免進場。
+            needed_exemption = exempt_active and (
+                room_pct is None
+                or room_pct < CH1_WALL_MIN_ROOM_PCT - _EPS
+                or rr is None
+                or rr < CH1_MIN_RR - _EPS
+            )
+            entry_kind = "SLOW_BULL_EXEMPT" if needed_exemption else "STANDARD"
+    elif not other and stage in (1, 2):
+        pin_status = "NOT_APPLICABLE" if pin is None else pin.status
+        if pin_status == "NOISE":
+            status, watch_kind = "WATCH", "PIN_NOISE"
+        elif pin_status == "UNKNOWN":
+            reasons.append(
+                "即期釘住狀態未知（週四／週五 fail-closed），不出回踩／釘住卡"
+            )
+        elif strict_mode and stage == 1:
+            notes.append("strict 模式不適用回踩路徑")
+        else:
+            # 回踩目標同樣受 STO 上限封頂。
+            retest_wall = i.call_wall if stage == 1 else i.new_call_wall
+            cap = i.sto_cap_price
+            if retest_wall is not None and cap is not None and math.isfinite(cap):
+                retest_wall = min(retest_wall, cap)
+            retest = compute_retest(
+                stage=stage,
+                spot=i.spot,
+                prev_call_wall=(
+                    i.retest_old_wall if stage == 1 else i.original_call_wall
+                ),
+                current_call_wall=retest_wall,
+                gex_profile=i.gex_profile,
+                atr_15m=i.atr_15m,
+                volume_breakout=i.volume_breakout,
+                risk_atr_mult=CH1_RISK_ATR15_MULT,
+                risk_min_pct=CH1_RISK_MIN_PCT,
+                risk_max_pct=CH1_RISK_MAX_PCT,
+                min_room_pct=CH1_WALL_MIN_ROOM_PCT,
+            )
+            plan = retest.plan
+            if retest.kind == "ENTRY" and plan is not None:
+                status, entry_kind = "ENTRY", "RETEST"
+                reasons = []
+                stop, risk = plan.live_stop, plan.live_risk
+                reward, rr = plan.live_reward, plan.live_rr
+            elif retest.kind == "AMBUSH":
+                status, watch_kind = "WATCH", "RETEST_AMBUSH"
+            else:
+                notes.extend(retest.reasons)
     return _result(
         i,
         status,
@@ -336,4 +485,9 @@ def evaluate_channel1(
         rr=rr,
         premium=premium,
         new_cw=i.new_call_wall if stage >= 2 else None,
+        entry_kind=entry_kind,
+        watch_kind=watch_kind,
+        slow_bull_exempt=exempt_active,
+        retest=plan,
+        pin_noise=pin,
     )
