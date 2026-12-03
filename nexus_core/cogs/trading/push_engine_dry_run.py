@@ -49,13 +49,13 @@ from typing import Any, Optional
 
 import config
 import market_time
-from cogs.trading.push_engine_ch1 import Ch1DryRunPhases
+from cogs.trading.push_engine_ch1 import EVENT_OPEX_ARCHIVE, Ch1DryRunPhases
 from database import push_engine_state as push_state
 from database.calendar_cache import get_macro_month_status, read_macro_events_between
 from database.holdings import get_user_holdings
 from database.orders import get_all_active_orders
 from database.portfolio import get_user_portfolio
-from database.user_settings import get_all_user_ids, get_full_user_context
+from database.user_settings import get_all_user_ids, get_cash_reserve_strict
 from discord.ext import commands, tasks
 from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     MINUS1X_ETF_SYMBOLS,
@@ -142,6 +142,16 @@ EVENT_EXECUTION = "EXECUTION"
 EVENT_BOXX = "BOXX_SWEEP"
 EVENT_OVERDUE = "OVERDUE_ACTION"
 EVENT_DATA_GAP = "EXIT_DATA_INVALID"
+# 僅掃描控制面與日結去重所需的事件類別，避免高頻 CH1 / OPEX_REEVAL 列填滿 LOG_SCAN_LIMIT
+_CONTROL_EVENT_KINDS: tuple[str, ...] = (
+    EVENT_REGIME,
+    EVENT_EXIT,
+    EVENT_BOXX,
+    EVENT_STATE,
+    EVENT_DATA_GAP,
+    EVENT_OVERDUE,
+    EVENT_OPEX_ARCHIVE,
+)
 
 VERDICT_WOULD_PUSH = "WOULD_PUSH"
 VERDICT_SILENCED = "SILENCED"
@@ -567,7 +577,11 @@ class PushEngineDryRunCog(commands.Cog):
         if tick.log_rows is None:
             try:
                 rows = await asyncio.to_thread(
-                    push_state.get_dry_run_log, tick.date_text, None, LOG_SCAN_LIMIT
+                    push_state.get_dry_run_log,
+                    tick.date_text,
+                    None,
+                    LOG_SCAN_LIMIT,
+                    _CONTROL_EVENT_KINDS,
                 )
             except Exception as exc:
                 logger.warning(f"[PushEngineDryRun] 讀取當日乾跑日誌失敗: {exc}")
@@ -662,8 +676,8 @@ class PushEngineDryRunCog(commands.Cog):
         priority: Optional[str] = None,
         channel: Optional[str] = None,
         payload: Optional[dict[str, Any]] = None,
-    ) -> None:
-        await push_state.log_dry_run(
+    ) -> bool:
+        return await push_state.log_dry_run(
             push_state.DryRunLogEntry(
                 trade_date=tick.date_text,
                 event_kind=event_kind,
@@ -1183,13 +1197,11 @@ class PushEngineDryRunCog(commands.Cog):
         boxx_price: Optional[float],
         dynamic_note: Optional[str],
     ) -> None:
-        ctx = await asyncio.to_thread(get_full_user_context, user_id)
-        if getattr(ctx, "load_failed", False):
-            # 計為失敗：EXECUTION 節點不標記完成，視窗內下一個 tick 重試
-            raise RuntimeError(f"使用者 {user_id} 帳戶設定讀取失敗，無法評估 BOXX 歸集")
-        sweep = compute_boxx_sweep(
-            _finite(getattr(ctx, "cash_reserve", None)), SAFETY_PAYOUT_BASE, boxx_price
-        )
+        # 嚴格讀取現金儲備：DB 例外往外拋讓 EXECUTION 節點重試，未設定（None）則乾淨略過
+        cash = _finite(await asyncio.to_thread(get_cash_reserve_strict, user_id))
+        if cash is None:
+            return
+        sweep = compute_boxx_sweep(cash, SAFETY_PAYOUT_BASE, boxx_price)
         if sweep is None:
             return
         card = build_schedule_card(

@@ -296,9 +296,14 @@ def get_actions_for_date(
 
 
 def get_dry_run_log(
-    trade_date: str, user_id: Optional[int] = None, limit: int = 200
+    trade_date: str,
+    user_id: Optional[int] = None,
+    limit: int = 200,
+    event_kinds: Optional[Sequence[str]] = None,
 ) -> list[dict[str, Any]]:
     """讀取乾跑決策日誌（新到舊）；reasons／payload 已還原為 Python 物件。"""
+    if event_kinds is not None and not event_kinds:
+        return []
     query = """
         SELECT id, user_id, evaluated_at, trade_date, event_kind, channel, symbol,
                priority, regime, verdict, reasons_json, payload_json
@@ -309,12 +314,17 @@ def get_dry_run_log(
     if user_id is not None:
         query += " AND user_id = ?"
         params.append(user_id)
+    if event_kinds is not None:
+        placeholders = ",".join("?" for _ in event_kinds)
+        query += f" AND event_kind IN ({placeholders})"
+        params.extend(event_kinds)
     query += " ORDER BY id DESC LIMIT ?"
     params.append(limit)
     conn = get_read_connection()
     try:
         conn.row_factory = sqlite3.Row
-        rows = conn.execute(query, tuple(params)).fetchall()
+        # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+        rows = conn.execute(query, tuple(params)).fetchall()  # nosec B608 — 佔位符數量由 event_kinds 長度產生，值仍參數化
     finally:
         conn.close()
     results: list[dict[str, Any]] = []
@@ -532,8 +542,8 @@ async def update_action_status(action_id: int, status: str) -> int:
     )
 
 
-async def log_dry_run(entry: DryRunLogEntry) -> None:
-    """寫入乾跑決策日誌；失敗只記 log，不中斷主流程。"""
+async def log_dry_run(entry: DryRunLogEntry) -> bool:
+    """寫入乾跑決策日誌；成功回 True，失敗只記 log 並回 False，不中斷主流程。"""
     try:
         await execute_write_async(
             """
@@ -559,10 +569,12 @@ async def log_dry_run(entry: DryRunLogEntry) -> None:
                 ),
             ),
         )
+        return True
     except Exception as e:
         logger.error(
             f"寫入推播引擎乾跑日誌失敗 (event={entry.event_kind}, symbol={entry.symbol}): {e}"
         )
+        return False
 
 
 async def add_opex_reeval_item(
