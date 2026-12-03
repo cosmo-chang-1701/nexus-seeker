@@ -39,7 +39,12 @@ from playwright.async_api import Browser, async_playwright
 
 import database
 from gex_scraper import is_valid_gex_profile, scrape_symbol_gex_core
-from pin_noise import maybe_refresh_pin_noise, reset_round_budget
+from pin_noise import (
+    PIN_NOISE_MAX_SYMBOLS_PER_ROUND,
+    maybe_refresh_pin_noise,
+    release_non_priority_slot,
+    reset_round_budget,
+)
 from yf_api import (
     fetch_last_close,
     fetch_nearest_option_chain,
@@ -84,6 +89,7 @@ OI_PROBE_MAX_SYMBOLS = 4
 _task: Optional["asyncio.Task[None]"] = None
 _last_oi_probe_ts: Optional[float] = None
 _poll_cursor = 0
+_priority_cursor = 0
 
 
 def _is_us_market_hours() -> bool:
@@ -300,10 +306,18 @@ async def record_em_snapshot_once(now_ny: Optional[datetime] = None) -> int:
     return int(written)
 
 
-async def _poll_symbol(symbol: str, browser: Browser, sem: "asyncio.Semaphore") -> None:
+async def _poll_symbol(
+    symbol: str,
+    browser: Browser,
+    sem: "asyncio.Semaphore",
+    *,
+    is_priority: bool = False,
+) -> None:
     async with sem:
         await asyncio.sleep(random.uniform(0.5, 1.5))
 
+        nearest_chain_out: dict[str, Any] = {}
+        pin_noise_checked = False
         try:
             gex_data = await scrape_symbol_gex_core(symbol, browser)
             gex_spot = float(gex_data.get("spot", 0.0))
@@ -324,16 +338,28 @@ async def _poll_symbol(symbol: str, browser: Browser, sem: "asyncio.Semaphore") 
                     gex_data.get("expiry"),
                 )
                 try:
+                    pin_noise_checked = True
                     await maybe_refresh_pin_noise(
-                        symbol, gex_spot, float(gex_data.get("call_wall", 0.0))
+                        symbol,
+                        gex_spot,
+                        float(gex_data.get("call_wall", 0.0)),
+                        out_nearest_chain=nearest_chain_out,
+                        is_priority=is_priority,
                     )
                 except Exception as e:
                     logger.warning(f"[{symbol}] pin_noise 更新失敗: {e}")
         except Exception as e:
             logger.warning(f"[{symbol}] 排程 GEX 抓取失敗: {e}")
+        finally:
+            if not is_priority and not pin_noise_checked:
+                release_non_priority_slot()
 
         try:
-            chain = await fetch_nearest_option_chain(symbol)
+            chain: Optional[dict[str, Any]] = (
+                nearest_chain_out if nearest_chain_out.get("expiry") else None
+            )
+            if chain is None:
+                chain = await fetch_nearest_option_chain(symbol)
             if chain:
                 await asyncio.to_thread(
                     database.save_option_chain_snapshot,
@@ -441,6 +467,26 @@ async def _maybe_prune_gex_history() -> None:
         logger.warning(f"GEX 快照歷史保留期清理失敗: {e}")
 
 
+def _build_poll_batch(
+    non_priority_batch: list[str], priority_symbols: list[str]
+) -> list[str]:
+    """組合本輪抓取清單：將非優先批次置於前面（保留至少 1 個名額給輪轉後的
+    持倉標的），避免持倉數 >= PIN_NOISE_MAX_SYMBOLS_PER_ROUND 時非優先標的在
+    pin_noise 額度上挨餓，同時避免大量非優先批次反過來餓死持倉標的。"""
+    global _priority_cursor
+    if not priority_symbols:
+        return list(non_priority_batch)
+    rot = _priority_cursor % len(priority_symbols)
+    _priority_cursor += 1
+    rotated_priority = priority_symbols[rot:] + priority_symbols[:rot]
+    non_prio_head_limit = max(1, PIN_NOISE_MAX_SYMBOLS_PER_ROUND - 1)
+    return (
+        non_priority_batch[:non_prio_head_limit]
+        + rotated_priority
+        + non_priority_batch[non_prio_head_limit:]
+    )
+
+
 async def poll_once() -> float:
     """執行一輪 GEX + Option Chain 輪詢：priority 標的（持倉）每輪必抓，
     其餘一般自選標的取出下一小批（分批輪詢，見模組頂端 POLL_ROTATION_CYCLES
@@ -453,17 +499,18 @@ async def poll_once() -> float:
     單輪跑超過 POLL_BASE_INTERVAL_SECONDS 或排隊延遲的情況，作為是否需要調整
     併發/批次量的依據，而非憑空臆測。"""
     start_ts = time.monotonic()
-    reset_round_budget()
     priority_symbols = await asyncio.to_thread(database.get_priority_symbols)
     non_priority_symbols = await asyncio.to_thread(database.get_non_priority_symbols)
 
     non_priority_batch = (
         _next_batch(non_priority_symbols) if non_priority_symbols else []
     )
-    batch = list(priority_symbols) + non_priority_batch
+    reset_round_budget(pending_non_priority=len(non_priority_batch))
+    batch = _build_poll_batch(non_priority_batch, priority_symbols)
     if not batch:
         return 0.0
 
+    priority_set = set(priority_symbols)
     logger.info(
         f"[poll_once] 本輪批次量：priority={len(priority_symbols)}, "
         f"non_priority={len(non_priority_batch)}, total={len(batch)}, "
@@ -477,7 +524,12 @@ async def poll_once() -> float:
             headless=True, args=["--no-sandbox", "--disable-setuid-sandbox"]
         )
         try:
-            await asyncio.gather(*(_poll_symbol(sym, browser, sem) for sym in batch))
+            await asyncio.gather(
+                *(
+                    _poll_symbol(sym, browser, sem, is_priority=(sym in priority_set))
+                    for sym in batch
+                )
+            )
         finally:
             await browser.close()
 

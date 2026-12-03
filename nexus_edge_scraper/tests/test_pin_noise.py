@@ -7,6 +7,7 @@ from datetime import date, datetime, timezone, tzinfo
 from typing import Any, Generator, Optional
 from zoneinfo import ZoneInfo
 
+import pandas as pd
 import pytest
 
 import database
@@ -30,7 +31,10 @@ def _env(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
     monkeypatch.setattr(database, "DB_PATH", path)
     database.init_db()
     monkeypatch.setattr(pin_noise, "_last_attempt_ts", {})
+    monkeypatch.setattr(pin_noise, "_last_call_wall", {})
     monkeypatch.setattr(pin_noise, "_round_count", 0)
+    monkeypatch.setattr(pin_noise, "_non_priority_used", 0)
+    monkeypatch.setattr(pin_noise, "_pending_non_priority", 0)
     monkeypatch.setattr(scheduler, "_is_us_market_hours", lambda: True)
 
     async def _no_sleep(delay: float) -> None:
@@ -78,22 +82,40 @@ class _Fetches:
         self.chain_calls: list[str] = []
         payload = chain if chain is not None else _chain(_call(110.0, 100))
 
-        async def _expiries(symbol: str) -> tuple[Any, list[str]]:
+        async def _initial(
+            symbol: str,
+        ) -> tuple[Any, list[str], Optional[dict[str, Any]]]:
             self.expiry_calls.append(symbol)
-            return object(), expiries
+            nearest: Optional[dict[str, Any]] = None
+            if expiries:
+                nearest = {
+                    "expiry": expiries[0],
+                    "calls": list(payload.get("calls", [])),
+                    "puts": list(payload.get("puts", [])),
+                }
+            return object(), expiries, nearest
 
         async def _chain_dict(ticker: Any, expiry: str) -> dict[str, Any]:
             self.chain_calls.append(expiry)
             return payload
 
-        monkeypatch.setattr(pin_noise, "_fetch_expiries", _expiries)
+        monkeypatch.setattr(pin_noise, "_fetch_initial", _initial)
         monkeypatch.setattr(pin_noise, "_fetch_chain", _chain_dict)
 
 
 async def _refresh(
-    symbol: str = "AAPL", now_et: Optional[datetime] = THU
+    symbol: str = "AAPL",
+    now_et: Optional[datetime] = THU,
+    call_wall: float = 110.0,
+    out_nearest_chain: Optional[dict[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
-    return await pin_noise.maybe_refresh_pin_noise(symbol, 100.0, 110.0, now_et=now_et)
+    return await pin_noise.maybe_refresh_pin_noise(
+        symbol,
+        100.0,
+        call_wall,
+        now_et=now_et,
+        out_nearest_chain=out_nearest_chain,
+    )
 
 
 def test_shares_weekly_600_of_1000() -> None:
@@ -244,24 +266,54 @@ async def test_skip_when_nearest_dte_gt_2_fetches_only_expiry_list(
     assert len(fetches.expiry_calls) == 1 and len(fetches.chain_calls) == 0
 
 
-async def test_min_interval_30min_per_symbol(
+async def test_min_interval_20min_per_symbol(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert pin_noise.PIN_NOISE_MIN_INTERVAL_SECONDS == 1200
+    assert pin_noise.PIN_NOISE_MIN_INTERVAL_SECONDS < 25 * 60
+    fetches = _Fetches(monkeypatch, LISTED)
+    clock = [1000.0]
+    monkeypatch.setattr(pin_noise.time, "monotonic", lambda: clock[0])
+
+    async def _fail(symbol: str) -> tuple[Any, list[str], Optional[dict[str, Any]]]:
+        fetches.expiry_calls.append(symbol)
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(pin_noise, "_fetch_initial", _fail)
+    first = await _refresh()
+    assert first is not None and first["complete"] is False
+    clock[0] += 1199
+    assert await _refresh() is None  # 失敗也計入間隔
+    clock[0] += 1
+    assert await _refresh() is not None
+    assert len(fetches.expiry_calls) == 2
+
+
+async def test_call_wall_change_bypasses_interval_throttle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fetches = _Fetches(monkeypatch, LISTED)
     clock = [1000.0]
     monkeypatch.setattr(pin_noise.time, "monotonic", lambda: clock[0])
 
-    async def _fail(symbol: str) -> tuple[Any, list[str]]:
-        fetches.expiry_calls.append(symbol)
-        raise RuntimeError("down")
+    first = await _refresh(call_wall=110.0)
+    assert first is not None and first["complete"] is True
+    assert len(fetches.expiry_calls) == 1
 
-    monkeypatch.setattr(pin_noise, "_fetch_expiries", _fail)
-    first = await _refresh()
-    assert first is not None and first["complete"] is False
-    clock[0] += 1799
-    assert await _refresh() is None  # 失敗也計入間隔
-    clock[0] += 1
-    assert await _refresh() is not None
+    clock[0] += 300
+    # CallWall 未變動（含誤差容許範圍內）時仍受 20 分鐘節流
+    assert await _refresh(call_wall=110.0) is None
+    assert await _refresh(call_wall=110.0 + 1e-8) is None
+    assert len(fetches.expiry_calls) == 1
+
+    # CallWall 移動超過 _STRIKE_TOLERANCE 時繞過間隔節流立即重抓
+    moved = await _refresh(call_wall=115.0)
+    assert moved is not None and moved["call_wall"] == 115.0
+    assert len(fetches.expiry_calls) == 2
+
+    # 新牆位記錄後，未再移動且仍在 20 分鐘內時恢復節流
+    clock[0] += 300
+    assert await _refresh(call_wall=115.0) is None
     assert len(fetches.expiry_calls) == 2
 
 
@@ -273,17 +325,159 @@ async def test_round_budget_4_symbols(monkeypatch: pytest.MonkeyPatch) -> None:
     assert await _refresh("E") is not None
 
 
-async def test_single_ticker_for_all_chains(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_round_budget_reserves_slot_for_pending_non_priority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fetches = _Fetches(monkeypatch, LISTED)
+    pin_noise.reset_round_budget(pending_non_priority=1)
+
+    for sym in ("P1", "P2", "P3"):
+        res = await pin_noise.maybe_refresh_pin_noise(
+            sym, 100.0, 110.0, now_et=THU, is_priority=True
+        )
+        assert res is not None and res["complete"] is True
+
+    # 保留 1 個名額給尚未判定的非優先標的，第 4 檔持倉應被擋下
+    assert (
+        await pin_noise.maybe_refresh_pin_noise(
+            "P4", 100.0, 110.0, now_et=THU, is_priority=True
+        )
+        is None
+    )
+    n1 = await pin_noise.maybe_refresh_pin_noise(
+        "N1", 100.0, 110.0, now_et=THU, is_priority=False
+    )
+    assert n1 is not None and n1["complete"] is True
+    assert len(fetches.expiry_calls) == 4
+
+
+async def test_round_budget_releases_reservation_when_non_priority_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fetches = _Fetches(monkeypatch, LISTED)
+    pin_noise.reset_round_budget(pending_non_priority=1)
+
+    for sym in ("P1", "P2", "P3"):
+        assert (
+            await pin_noise.maybe_refresh_pin_noise(
+                sym, 100.0, 110.0, now_et=THU, is_priority=True
+            )
+            is not None
+        )
+    # 非優先標的因參數無效提前退出，會釋放保留名額供後續持倉使用
+    assert (
+        await pin_noise.maybe_refresh_pin_noise(
+            "N1", 0.0, 110.0, now_et=THU, is_priority=False
+        )
+        is None
+    )
+    assert pin_noise._pending_non_priority == 0
+    assert (
+        await pin_noise.maybe_refresh_pin_noise(
+            "P4", 100.0, 110.0, now_et=THU, is_priority=True
+        )
+        is not None
+    )
+    assert len(fetches.expiry_calls) == 4
+
+
+async def test_round_budget_refunded_on_not_weekly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _initial(
+        symbol: str,
+    ) -> tuple[Any, list[str], Optional[dict[str, Any]]]:
+        expiries = [MID, MONTHLY] if symbol.startswith("NW") else LISTED
+        return (
+            object(),
+            expiries,
+            {"expiry": expiries[0], "calls": [_call(110.0, 100)], "puts": []},
+        )
+
+    chain_calls: list[tuple[str, str]] = []
+
+    async def _chain_dict(ticker: Any, expiry: str) -> dict[str, Any]:
+        chain_calls.append((str(ticker), expiry))
+        return _chain(_call(110.0, 100))
+
+    monkeypatch.setattr(pin_noise, "_fetch_initial", _initial)
+    monkeypatch.setattr(pin_noise, "_fetch_chain", _chain_dict)
+
+    assert await _refresh("NW1") is None
+    assert await _refresh("NW2") is None
+    assert chain_calls == []
+    assert pin_noise._round_count == 0
+    assert pin_noise._non_priority_used == 0
+    for sym in ("A", "B", "C", "D"):
+        res = await _refresh(sym)
+        assert res is not None and res["complete"] is True
+    assert await _refresh("E") is None
+
+
+async def test_round_budget_refunded_on_over_6_expiries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    many = [f"2026-12-{d:02d}" for d in (4, 7, 9, 11, 14, 16, 18)]
+
+    async def _initial(
+        symbol: str,
+    ) -> tuple[Any, list[str], Optional[dict[str, Any]]]:
+        expiries = many if symbol.startswith("MANY") else LISTED
+        return (
+            object(),
+            expiries,
+            {"expiry": expiries[0], "calls": [_call(110.0, 100)], "puts": []},
+        )
+
+    async def _chain_dict(ticker: Any, expiry: str) -> dict[str, Any]:
+        return _chain(_call(110.0, 100))
+
+    monkeypatch.setattr(pin_noise, "_fetch_initial", _initial)
+    monkeypatch.setattr(pin_noise, "_fetch_chain", _chain_dict)
+
+    r1 = await _refresh("MANY1")
+    r2 = await _refresh("MANY2")
+    assert r1 is not None and r1["complete"] is False
+    assert r2 is not None and r2["complete"] is False
+    assert pin_noise._round_count == 0
+    for sym in ("A", "B", "C", "D"):
+        res = await _refresh(sym)
+        assert res is not None and res["complete"] is True
+    assert await _refresh("E") is None
+
+
+async def test_single_ticker_for_all_chains_and_reuses_nearest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     created: list[str] = []
-    chain_requests: list[str] = []
+    chain_requests: list[Optional[str]] = []
     option_list_reads: list[bool] = []
 
-    class _Calls:
-        def to_dict(self, orient: str) -> list[dict[str, Any]]:
-            return [_call(110.0, 100)]
+    calls_df = pd.DataFrame(
+        [
+            {
+                "strike": 110.0,
+                "openInterest": 100,
+                "impliedVolatility": 0.4,
+                "lastTradeDate": pd.Timestamp("2026-12-03 15:30:00Z"),
+            }
+        ]
+    )
+    puts_df = pd.DataFrame(
+        [
+            {
+                "strike": 90.0,
+                "openInterest": 50,
+                "impliedVolatility": 0.4,
+                "lastTradeDate": pd.Timestamp("2026-12-03 15:31:00Z"),
+            }
+        ]
+    )
 
     class _Chain:
-        calls = _Calls()
+        def __init__(self) -> None:
+            self.calls = calls_df
+            self.puts = puts_df
 
     class _Ticker:
         def __init__(self, symbol: str) -> None:
@@ -294,16 +488,26 @@ async def test_single_ticker_for_all_chains(monkeypatch: pytest.MonkeyPatch) -> 
             option_list_reads.append(True)
             return tuple(LISTED)
 
-        def option_chain(self, expiry: str) -> _Chain:
+        def option_chain(self, expiry: Optional[str] = None) -> _Chain:
             chain_requests.append(expiry)
             return _Chain()
 
     monkeypatch.setattr(pin_noise.yf, "Ticker", _Ticker)
-    result = await _refresh()
+    nearest_out: dict[str, Any] = {}
+    result = await _refresh(out_nearest_chain=nearest_out)
     assert result is not None and result["complete"] is True
     assert created == ["AAPL"]
     assert len(option_list_reads) == 1
-    assert chain_requests == LISTED
+    # 僅以 option_chain() 抓一次最近到期日並複用，不再對 expiries[0] 打第二次請求
+    assert chain_requests == [None, MID, MONTHLY]
+    assert nearest_out["expiry"] == WEEKLY
+    assert isinstance(nearest_out["calls"][0]["lastTradeDate"], str)
+    assert isinstance(nearest_out["puts"][0]["lastTradeDate"], str)
+
+
+def test_docstring_has_no_broken_wrap() -> None:
+    assert pin_noise.__doc__ is not None
+    assert "最多 6 個、\n" not in pin_noise.__doc__
 
 
 def test_init_db_upgrades_old_schema_pin_noise_none() -> None:
