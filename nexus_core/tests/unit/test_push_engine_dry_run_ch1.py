@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
+import logging
 import pathlib
 from collections.abc import Generator
 from dataclasses import replace
@@ -19,6 +21,7 @@ import pytest
 from cogs.trading import push_engine_ch1 as ch1
 from cogs.trading import push_engine_dry_run as mod
 from database import push_engine_state as push_state
+from market_analysis.push_engine.card_payload import CardRefused
 from market_analysis.push_engine.ch1_mechanisms import (
     PinNoiseResult,
     RetestPlan,
@@ -163,6 +166,7 @@ class Ch1Harness:
         self.shadow_error: Optional[Exception] = None
         self.positions: Any = []
         self.held: Optional[float] = 0.0
+        self.boxx_price: Optional[float] = 115.0
         self.strict: Any = None
         self.items: list[push_state.OpexReevalItem] = []
         self.added: list[tuple[Any, ...]] = []
@@ -210,7 +214,7 @@ class Ch1Harness:
         return AccountSnapshot(
             nav=100000.0 if need_nav else None,
             boxx_shares=1000.0,
-            boxx_price=115.0,
+            boxx_price=self.boxx_price,
             held_qty={s: self.held for s in symbols},
             red_line=13000.0,
             unknown_reasons=(),
@@ -581,15 +585,156 @@ async def test_shadow_failure_keeps_actual_record(c: Ch1Harness) -> None:
     }
 
 
-async def test_shadow_reeval_write_failure_flagged(c: Ch1Harness) -> None:
+async def test_shadow_reeval_write_failure_flagged(
+    c: Ch1Harness, caplog: pytest.LogCaptureFixture
+) -> None:
     shadow_pin_noise(c)
     c.add_error = RuntimeError("db")
-    await run(c, THU, 11, 45)
+    with caplog.at_level(logging.WARNING, logger=ch1.logger.name):
+        await run(c, THU, 11, 45)
     row = only_row(c)
     assert row["reasons"] == ["測試否決"]
     shadow = row["payload"]["diagnostics"]["shadow"]
     assert shadow["status"] == "WATCH"
-    assert shadow["reeval_write_failed"] is True
+    assert shadow["watch_kind"] == "PIN_NOISE"
+    assert c.added == []
+    assert any("影子重估清單寫入失敗" in rec.message for rec in caplog.records)
+
+
+async def test_shadow_skips_reeval_when_log_write_fails_and_orders_after_info(
+    c: Ch1Harness,
+) -> None:
+    shadow_pin_noise(c)
+    with patch.object(push_state, "log_dry_run", return_value=False):
+        await run(c, THU, 11, 45)
+    assert c.added == []
+
+    order: list[str] = []
+    orig_log = c.base._log
+    orig_add = c._add
+
+    async def tracked_log(entry: push_state.DryRunLogEntry) -> bool:
+        if entry.event_kind == ch1.EVENT_CH1:
+            order.append("log")
+        return await orig_log(entry)
+
+    async def tracked_add(*args: Any) -> bool:
+        order.append("add")
+        return await orig_add(*args)
+
+    with (
+        patch.object(push_state, "log_dry_run", side_effect=tracked_log),
+        patch.object(push_state, "add_opex_reeval_item", side_effect=tracked_add),
+    ):
+        await run(c, THU, 11, 45)
+    assert order == ["log", "add"]
+
+
+async def test_ch1_watch_builds_p2_card_before_adding_reeval_item(
+    c: Ch1Harness,
+) -> None:
+    c.snapshot_fields = noise_snapshot_fields(at(THU, 11, 45))
+    c.result = evaluation("WATCH", watch_kind="PIN_NOISE", pin_noise=noise_result())
+    with patch(f"{N}.build_p2_card", side_effect=CardRefused("P2 拒絕")):
+        await run(c, THU, 11, 45)
+    assert c.added == []
+    row = only_row(c)
+    assert row["verdict"] == "INFO"
+    assert row["reasons"] == ["P2 拒絕"]
+
+    order: list[str] = []
+    orig_build = ch1.build_p2_card
+    orig_add = c._add
+
+    def tracked_build(*args: Any, **kwargs: Any) -> Any:
+        order.append("card")
+        return orig_build(*args, **kwargs)
+
+    async def tracked_add(*args: Any) -> bool:
+        order.append("add")
+        return await orig_add(*args)
+
+    with (
+        patch(f"{N}.build_p2_card", side_effect=tracked_build),
+        patch.object(push_state, "add_opex_reeval_item", side_effect=tracked_add),
+    ):
+        await run(c, THU, 11, 45)
+    assert order == ["card", "add"]
+
+
+async def test_ch1_diagnostics_includes_skew_percentile_source(c: Ch1Harness) -> None:
+    c.snapshot_fields = {
+        "skew_percentile": 42.5,
+        "skew_percentile_source": "CANONICAL",
+    }
+    await run(c, WED, 11, 45)
+    diag = only_row(c)["payload"]["diagnostics"]
+    assert diag["skew_percentile"] == 42.5
+    assert diag["skew_percentile_source"] == "CANONICAL"
+
+
+async def test_ch1_entry_boxx_price_none_refuses_card(c: Ch1Harness) -> None:
+    c.boxx_price = None
+    c.result = evaluation("ENTRY", entry_kind="STANDARD")
+    await run(c, WED, 11, 45)
+    row = only_row(c)
+    assert row["verdict"] == "INFO"
+    assert "card" not in row["payload"]
+    assert not [r for r in c.ch1_rows() if r["verdict"] == "WOULD_PUSH"]
+
+
+async def test_ch1_snapshot_timeout_fails_closed(
+    c: Ch1Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def slow_load(*args: Any, **kwargs: Any) -> Ch1MarketSnapshot:
+        raise asyncio.TimeoutError
+
+    with (
+        patch(f"{N}.load_ch1_market_snapshot", side_effect=slow_load),
+        caplog.at_level(logging.WARNING, logger=ch1.logger.name),
+    ):
+        await run(c, WED, 11, 45)
+    row = only_row(c)
+    assert row["verdict"] == "INFO"
+    assert row["reasons"] == ["市場快照讀取逾時（fail-closed）"]
+    assert any("市場快照讀取逾時" in rec.message for rec in caplog.records)
+
+
+async def test_ch1_user_and_entry_account_timeouts_fail_closed(
+    c: Ch1Harness,
+) -> None:
+    with patch(f"{N}.load_account_snapshot", side_effect=asyncio.TimeoutError):
+        await run(c, WED, 11, 45)
+    row = only_row(c)
+    assert row["verdict"] == "INFO"
+    assert row["reasons"] == ["帳戶快照讀取逾時（fail-closed）"]
+    assert c.evaluated == []
+
+    c.base.db_rows.clear()
+    c.result = evaluation("ENTRY", entry_kind="STANDARD")
+    orig_account = c._account
+
+    async def entry_timeout(
+        bot: Any, user_id: int, *, symbols: Any = (), need_nav: bool = True
+    ) -> AccountSnapshot:
+        if need_nav:
+            raise asyncio.TimeoutError
+        return await orig_account(bot, user_id, symbols=symbols, need_nav=need_nav)
+
+    with patch(f"{N}.load_account_snapshot", side_effect=entry_timeout):
+        await run(c, WED, 11, 45)
+    row2 = only_row(c)
+    assert row2["verdict"] == "INFO"
+    assert row2["reasons"] == ["帳戶快照讀取逾時（fail-closed）"]
+    assert "card" not in row2["payload"]
+
+
+async def test_opex_reeval_snapshot_timeout_keeps_archived(c: Ch1Harness) -> None:
+    c.item("2026-12-04", "ARCHIVED")
+    with patch(f"{N}.load_ch1_market_snapshot", side_effect=asyncio.TimeoutError):
+        await run(c, MON, 10, 0)
+    assert c.items[0].status == "ARCHIVED"
+    assert c.base.log_entries(ch1.EVENT_OPEX_REEVAL) == []
 
 
 async def test_reeval_payload_marks_shadow_assumption(c: Ch1Harness) -> None:
@@ -639,6 +784,40 @@ async def test_opex_archive_idempotent_node(c: Ch1Harness) -> None:
     assert len(c.base.log_entries(ch1.EVENT_OPEX_ARCHIVE)) == 1
 
 
+async def test_opex_archive_idempotent_across_restart_and_log_unreadable(
+    c: Ch1Harness,
+) -> None:
+    c.item("2026-12-04", "PENDING")
+    with patch.object(
+        push_state, "get_dry_run_log", side_effect=RuntimeError("log down")
+    ):
+        await c.base.new_cog().run_tick(at(FRI, 16, 15))
+    assert c.archived_weeks == []
+    assert c.base.log_entries(ch1.EVENT_OPEX_ARCHIVE) == []
+
+    # 首個實例成功歸檔後，重啟產生全新 Cog 實例仍不得重複寫入歸檔日誌
+    await c.base.new_cog().run_tick(at(FRI, 16, 18))
+    await c.base.new_cog().run_tick(at(FRI, 16, 22))
+    assert c.archived_weeks == ["2026-12-04"]
+    assert len(c.base.log_entries(ch1.EVENT_OPEX_ARCHIVE)) == 1
+
+
+async def test_opex_archive_not_run_on_regular_thursday(c: Ch1Harness) -> None:
+    c.item("2026-12-04", "PENDING")
+    await run(c, THU, 16, 15)
+    assert c.archived_weeks == []
+    assert c.items[0].status == "PENDING"
+    assert c.base.log_entries(ch1.EVENT_OPEX_ARCHIVE) == []
+
+
+async def test_opex_archive_not_run_at_or_after_window_end(c: Ch1Harness) -> None:
+    c.item("2026-12-04", "PENDING")
+    await run(c, FRI, 16, 30)
+    assert c.archived_weeks == []
+    assert c.items[0].status == "PENDING"
+    assert c.base.log_entries(ch1.EVENT_OPEX_ARCHIVE) == []
+
+
 async def test_opex_archive_write_failure_retries(c: Ch1Harness) -> None:
     cog = c.base.new_cog()
     c.archive_error = RuntimeError("db")
@@ -670,6 +849,36 @@ async def test_opex_reeval_tuesday_when_monday_holiday(c: Ch1Harness) -> None:
     c.item("2027-01-15", "ARCHIVED")
     await run(c, date(2027, 1, 19), 10, 0)  # 01-18 馬丁路德金紀念日
     assert c.items[0].status == "DONE"
+
+
+async def test_opex_reeval_not_run_on_regular_tuesday(c: Ch1Harness) -> None:
+    c.item("2026-12-04", "ARCHIVED")
+    await run(c, date(2026, 12, 8), 10, 0)  # 12-07 週一為一般交易日
+    assert c.items[0].status == "ARCHIVED"
+    assert c.loaded == []
+    assert c.base.log_entries(ch1.EVENT_OPEX_REEVAL) == []
+
+
+async def test_opex_first_and_last_trading_day_memoized_per_date(
+    c: Ch1Harness,
+) -> None:
+    cog = c.base.new_cog()
+    orig_first = ch1._is_first_trading_day_of_week
+    calls = {"first": 0, "fail_once": True}
+
+    def tracked_first(day: date) -> bool:
+        calls["first"] += 1
+        if calls["fail_once"]:
+            calls["fail_once"] = False
+            raise RuntimeError("transient calendar error")
+        return orig_first(day)
+
+    with patch(f"{N}._is_first_trading_day_of_week", side_effect=tracked_first):
+        await cog.run_tick(at(MON, 10, 0))  # 例外不得快取
+        await cog.run_tick(at(MON, 10, 5))  # 重算並快取
+        await cog.run_tick(at(MON, 10, 10))  # 命中快取
+        await cog.run_tick(at(MON, 10, 15))  # 命中快取
+    assert calls["first"] == 2
 
 
 async def test_opex_reeval_stale_gex_keeps_archived(c: Ch1Harness) -> None:

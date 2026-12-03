@@ -64,7 +64,11 @@ class _Env:
         )
         self.earnings = MagicMock(return_value={"earnings_date": "2027-01-20"})
         self.skew = AsyncMock(
-            return_value={"skew_percentile": 42.5, "is_fallback": False}
+            return_value={
+                "skew_percentile": 42.5,
+                "skew_percentile_source": "CANONICAL",
+                "is_fallback": False,
+            }
         )
 
     def anchor_before(self, symbol: str, trade_date: str) -> Optional[dict[str, Any]]:
@@ -306,31 +310,66 @@ async def test_skew_not_fetched_by_default(env: _Env) -> None:
     snap = await _load()
     env.skew.assert_not_called()
     assert snap.skew_percentile is None
+    assert snap.skew_percentile_source is None
     assert not any("Skew" in gap for gap in snap.data_gaps)
 
 
 async def test_skew_percentile_wired_from_calculate_skew(env: _Env) -> None:
     snap = await _load(include_skew=True)
     assert snap.skew_percentile == 42.5
+    assert snap.skew_percentile_source == "CANONICAL"
     assert "Skew 百分位缺失" not in snap.data_gaps
     env.skew.assert_awaited_once_with("NVDA")
     for edge in (0.0, 100.0):
-        env.skew.return_value = {"skew_percentile": edge, "is_fallback": False}
-        assert (await _load(include_skew=True)).skew_percentile == edge
+        env.skew.return_value = {
+            "skew_percentile": edge,
+            "skew_percentile_source": "  CANONICAL  ",
+            "is_fallback": False,
+        }
+        loaded = await _load(include_skew=True)
+        assert loaded.skew_percentile == edge
+        assert loaded.skew_percentile_source == "CANONICAL"
+    env.skew.return_value = {
+        "skew_percentile": 50.0,
+        "skew_percentile_source": "   ",
+        "is_fallback": False,
+    }
+    assert (await _load(include_skew=True)).skew_percentile_source is None
 
 
 async def test_skew_fallback_treated_as_missing(env: _Env) -> None:
     for result in (
-        {"skew_percentile": 42.5, "is_fallback": True},
-        {"skew_percentile": None, "is_fallback": False},
-        {"skew_percentile": float("nan"), "is_fallback": False},
-        {"skew_percentile": -0.1, "is_fallback": False},
-        {"skew_percentile": 100.1, "is_fallback": False},
+        {
+            "skew_percentile": 42.5,
+            "skew_percentile_source": "CANONICAL",
+            "is_fallback": True,
+        },
+        {
+            "skew_percentile": None,
+            "skew_percentile_source": "CANONICAL",
+            "is_fallback": False,
+        },
+        {
+            "skew_percentile": float("nan"),
+            "skew_percentile_source": "CANONICAL",
+            "is_fallback": False,
+        },
+        {
+            "skew_percentile": -0.1,
+            "skew_percentile_source": "CANONICAL",
+            "is_fallback": False,
+        },
+        {
+            "skew_percentile": 100.1,
+            "skew_percentile_source": "CANONICAL",
+            "is_fallback": False,
+        },
         {},
     ):
         env.skew.return_value = result
         snap = await _load(include_skew=True)
         assert snap.skew_percentile is None, result
+        assert snap.skew_percentile_source is None, result
         assert "Skew 百分位缺失" in snap.data_gaps, result
 
 

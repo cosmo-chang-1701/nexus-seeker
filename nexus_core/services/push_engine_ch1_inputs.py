@@ -83,6 +83,7 @@ class Ch1MarketSnapshot:
     monthly_target: Optional[date]
     data_gaps: tuple[str, ...]
     skew_percentile: Optional[float] = None  # 降級／無效一律 None
+    skew_percentile_source: Optional[str] = None
 
 
 # ── 基本轉換 ──────────────────────────────────────────────────────────
@@ -399,6 +400,7 @@ async def load_ch1_market_snapshot(
         _failed("財報日", e)
 
     skew_percentile: Optional[float] = None
+    skew_percentile_source: Optional[str] = None
     if include_skew:
         try:
             skew = await SentimentEngine.calculate_skew(symbol)
@@ -406,6 +408,10 @@ async def load_ch1_market_snapshot(
                 value = _finite(skew.get("skew_percentile"))
                 if value is not None and 0.0 <= value <= 100.0:
                     skew_percentile = value
+                    raw_source = skew.get("skew_percentile_source")
+                    if raw_source is not None:
+                        normalized = str(raw_source).strip()
+                        skew_percentile_source = normalized or None
             if skew_percentile is None:
                 gaps.append("Skew 百分位缺失")
         except Exception as e:
@@ -451,4 +457,5 @@ async def load_ch1_market_snapshot(
         monthly_target=monthly_target,
         data_gaps=tuple(gaps),
         skew_percentile=skew_percentile,
+        skew_percentile_source=skew_percentile_source,
     )

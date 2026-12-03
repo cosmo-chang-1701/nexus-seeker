@@ -11,7 +11,7 @@ import json
 import logging
 import math
 import pathlib
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -156,7 +156,7 @@ class Harness:
         self.scheduled_keys.add(key)
         return True
 
-    async def _log(self, entry: push_state.DryRunLogEntry) -> None:
+    async def _log(self, entry: push_state.DryRunLogEntry) -> bool:
         payload = (
             json.loads(json.dumps(entry.payload, allow_nan=False))
             if entry.payload
@@ -177,15 +177,24 @@ class Harness:
                 "payload": payload,
             }
         )
+        return True
 
     def _get_log(
-        self, trade_date: str, user_id: Optional[int] = None, limit: int = 200
+        self,
+        trade_date: str,
+        user_id: Optional[int] = None,
+        limit: int = 200,
+        event_kinds: Optional[Sequence[str]] = None,
     ) -> list[dict[str, Any]]:
+        if event_kinds is not None and not event_kinds:
+            return []
+        kinds = set(event_kinds) if event_kinds is not None else None
         rows = [
             r
             for r in self.db_rows
             if r["trade_date"] == trade_date
             and (user_id is None or r["user_id"] == user_id)
+            and (kinds is None or r["event_kind"] in kinds)
         ]
         return list(reversed(rows))[:limit]
 
@@ -209,10 +218,11 @@ class Harness:
             raise value
         return value
 
-    def _context(self, user_id: int) -> Any:
-        return SimpleNamespace(
-            cash_reserve=self.cash.get(user_id, 0.0), load_failed=False
-        )
+    def _cash_reserve(self, user_id: int) -> Any:
+        value = self.cash.get(user_id)
+        if isinstance(value, Exception):
+            raise value
+        return value
 
     async def _quote(self, symbol: str) -> dict[str, float]:
         return {"c": self.prices.get(symbol.upper(), 0.0)}
@@ -249,7 +259,7 @@ def h() -> Generator[Harness, None, None]:
         patch(f"{M}.get_user_holdings", side_effect=harness._holdings),
         patch(f"{M}.get_user_portfolio", side_effect=harness._portfolio),
         patch(f"{M}.get_all_user_ids", side_effect=lambda: harness.user_ids),
-        patch(f"{M}.get_full_user_context", side_effect=harness._context),
+        patch(f"{M}.get_cash_reserve_strict", side_effect=harness._cash_reserve),
         patch(f"{M}.get_quote", side_effect=harness._quote),
         patch(f"{M}.fetch_psq_matrix", side_effect=harness._psq),
         patch(f"{M}.read_macro_events_between", return_value=[]),
@@ -270,6 +280,7 @@ def h() -> Generator[Harness, None, None]:
         patch.object(push_state, "mark_long_stopout", new_callable=AsyncMock),
         patch.object(push_state, "increment_active_trades", new_callable=AsyncMock),
         patch.object(push_state, "set_cooldown", new_callable=AsyncMock),
+        patch("cogs.trading.push_engine_ch1.get_all_watchlist", return_value=[]),
     ]
     started = [p.start() for p in patches]
     harness.mocks = {
@@ -839,14 +850,14 @@ async def test_boxx_sweep_missing_inputs_fail_closed(h: Harness) -> None:
     assert h.log_entries("BOXX_SWEEP") == []
 
 
-async def test_boxx_sweep_skips_failed_user_context(h: Harness) -> None:
+async def test_boxx_sweep_skips_unset_cash_reserve_cleanly(h: Harness) -> None:
     h.prices["BOXX"] = 100.0
-    with patch(
-        f"{M}.get_full_user_context",
-        return_value=SimpleNamespace(cash_reserve=99999.0, load_failed=True),
-    ):
-        await h.new_cog().run_tick(at(WED, 10, 0, 1))
+    h.cash = {1: None}
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 10, 0, 1))
     assert h.log_entries("BOXX_SWEEP") == []
+    # 未設定（None）不算失敗：EXECUTION 節點應標記完成
+    assert cog._node_done(mod.NODE_EXECUTION, await _tick_at(cog, at(WED, 10, 5, 1)))
 
 
 async def test_boxx_sweep_not_repeated_after_restart(h: Harness) -> None:
@@ -860,15 +871,8 @@ async def test_boxx_sweep_not_repeated_after_restart(h: Harness) -> None:
 async def test_boxx_sweep_one_user_error_does_not_stop_others(h: Harness) -> None:
     h.prices["BOXX"] = 100.0
     h.user_ids = [1, 2]
-    h.cash = {2: 20000.0}
-
-    def ctx(uid: int) -> Any:
-        if uid == 1:
-            raise RuntimeError("壞資料")
-        return SimpleNamespace(cash_reserve=20000.0, load_failed=False)
-
-    with patch(f"{M}.get_full_user_context", side_effect=ctx):
-        await h.new_cog().run_tick(at(WED, 10, 0, 1))
+    h.cash = {1: RuntimeError("壞資料"), 2: 20000.0}
+    await h.new_cog().run_tick(at(WED, 10, 0, 1))
     assert [r["user_id"] for r in h.log_entries("BOXX_SWEEP")] == [2]
 
 
@@ -1905,13 +1909,13 @@ async def test_boxx_load_failed_user_counts_as_failure_and_retries(
     h.user_ids = [1, 2]
     state = {"failed": True}
 
-    def ctx(uid: int) -> Any:
+    def cash(uid: int) -> Any:
         if uid == 1 and state["failed"]:
-            return SimpleNamespace(cash_reserve=0.0, load_failed=True)
-        return SimpleNamespace(cash_reserve=20000.0, load_failed=False)
+            raise RuntimeError("db cash error")
+        return 20000.0
 
     cog = h.new_cog()
-    with patch(f"{M}.get_full_user_context", side_effect=ctx):
+    with patch(f"{M}.get_cash_reserve_strict", side_effect=cash):
         await cog.run_tick(at(WED, 10, 0, 1))
         assert [r["user_id"] for r in h.log_entries("BOXX_SWEEP")] == [2]
         state["failed"] = False
@@ -1990,3 +1994,33 @@ async def test_two_consecutive_c_days_dispatch_each_day(h: Harness) -> None:
         "2026-12-01",
         "2026-12-02",
     ]
+
+
+async def test_high_volume_ch1_rows_do_not_truncate_control_log_scan(
+    h: Harness,
+) -> None:
+    """同日 5000+ 筆 CH1_ENTRY / OPEX_REEVAL 不得塞滿 LOG_SCAN_LIMIT 或中止體制／BOXX。"""
+    for idx in range(mod.LOG_SCAN_LIMIT + 50):
+        kind = "OPEX_REEVAL" if idx % 10 == 0 else "CH1_ENTRY"
+        h.db_rows.append(
+            {
+                "id": idx + 1,
+                "user_id": 1,
+                "trade_date": WED.isoformat(),
+                "event_kind": kind,
+                "channel": "CH1",
+                "symbol": "NVDA",
+                "priority": None,
+                "regime": "A",
+                "verdict": "INFO",
+                "reasons": [],
+                "payload": None,
+            }
+        )
+    h.prices["BOXX"] = 100.0
+    h.cash = {1: 20000.0}
+    h.inputs = INPUTS_C
+    await h.new_cog().run_tick(at(WED, 10, 0, 1))
+    assert len(h.log_entries("BOXX_SWEEP")) == 1
+    assert len(h.log_entries("REGIME")) == 1
+    assert len(h.log_entries("EXIT")) == 1
