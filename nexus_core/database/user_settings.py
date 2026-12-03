@@ -37,6 +37,7 @@ class UserContext:
 
     tax_reserve_rate: float = 0.20  # 稅務預留比例 (預設 20%)
     cash_reserve: float = 0.0  # 現金儲備 (用於生存天數計算)
+    cash_reserve_is_set: bool = False  # 是否已明確設定現金儲備 (區分 NULL 與顯式 0)
     can_trade_spreads: bool = False  # 是否具備複式選擇權 (Spread) 交易權限
     cash_reserve_protection: bool = True  # 是否啟動備用金與新資金動用率的風控防禦
     enable_macro_top_escape_defense: bool = (
@@ -213,8 +214,8 @@ def upsert_user_config(user_id: int, **kwargs) -> bool:  # type: ignore
         statements: list[tuple[str, tuple[Any, ...]]] = [
             (
                 """
-            INSERT OR IGNORE INTO user_settings (user_id, capital, risk_limit)
-            VALUES (?, 100000.0, 15.0)
+            INSERT OR IGNORE INTO user_settings (user_id, capital, risk_limit, cash_reserve)
+            VALUES (?, 100000.0, 15.0, NULL)
         """,
                 (user_id,),
             ),
@@ -509,6 +510,10 @@ def get_full_user_context(user_id: int) -> UserContext:
             monthly_expense=_get_val("monthly_expense", 0.0),
             tax_reserve_rate=_get_val("tax_reserve_rate", 0.20),
             cash_reserve=_get_val("cash_reserve", 0.0),
+            cash_reserve_is_set=(
+                "cash_reserve" in user_row.keys()
+                and user_row["cash_reserve"] is not None
+            ),
             can_trade_spreads=bool(_get_val("can_trade_spreads", False)),
             cash_reserve_protection=bool(_get_val("cash_reserve_protection", True)),
             enable_macro_top_escape_defense=bool(

@@ -647,10 +647,16 @@ class AccountSettingsView(discord.ui.View):
                 val_display = f"${raw_val:,.2f}"
             elif key == "risk_limit":
                 val_display = f"{raw_val}%"
+            elif key == "cash_reserve":
+                val_display = (
+                    f"${raw_val:,.0f}"
+                    if getattr(ctx, "cash_reserve_is_set", False)
+                    and raw_val is not None
+                    else "未設定"
+                )
             elif key in [
                 "polymarket_threshold",
                 "monthly_expense",
-                "cash_reserve",
                 "withdrawal_amount",
             ]:
                 val_display = f"${raw_val:,.0f}" if raw_val > 0 else "關閉/未設定"  # type: ignore
@@ -779,7 +785,12 @@ class AccountSettingsView(discord.ui.View):
             f"🗓️ **每年提領月份**: `{ctx.withdrawal_months}`",
             f"💸 **每月支出預算 (期權熔斷用)**: `${ctx.monthly_expense:,.0f}`",
             f"🏦 **稅務預留比例**: `{ctx.tax_reserve_rate:.1%}`",
-            f"💰 **現金儲備金額**: `${ctx.cash_reserve:,.0f}`",
+            "💰 **現金儲備金額**: "
+            + (
+                f"`${ctx.cash_reserve:,.0f}`"
+                if getattr(ctx, "cash_reserve_is_set", False)
+                else "`未設定`"
+            ),
             "⚖️ **目標股票比例**: "
             + (
                 f"`{ctx.target_equity_pct:.0f}%`"

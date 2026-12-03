@@ -546,3 +546,38 @@ def test_optimize_position_risk_defaults_unchanged_without_degradation() -> None
         **kwargs, stock_iv_unknown=False, data_degraded_reasons=[]
     )
     assert base == explicit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_meta",
+    [
+        {"opt_type": "put", "strike": 100.0, "expiry": "2026-06-19"},
+        {"opt_type": "put", "strike": 100.0, "expiry": "2026-06-19", "quantity": None},
+        {
+            "opt_type": "put",
+            "strike": 100.0,
+            "expiry": "2026-06-19",
+            "quantity": float("nan"),
+        },
+        {"opt_type": "put", "strike": 100.0, "expiry": "2026-06-19", "quantity": True},
+    ],
+)
+async def test_load_available_collateral_fails_closed_on_missing_quantity(
+    bad_meta: dict[str, Any],
+) -> None:
+    """期權部位缺少有效 quantity 時，load_available_collateral 必須 fail closed 並附警示。"""
+    from types import SimpleNamespace
+    from market_analysis.risk_engine import (
+        POSITIONS_READ_FAILED_WARNING,
+        load_available_collateral,
+    )
+
+    bad_asset = SimpleNamespace(symbol="AAPL", metadata=bad_meta)
+    with patch(
+        "services.asset_manager.AssetManager.get_assets", return_value=[bad_asset]
+    ):
+        collateral, warning = await load_available_collateral(1, 50000.0)
+
+    assert collateral is None
+    assert warning == POSITIONS_READ_FAILED_WARNING
