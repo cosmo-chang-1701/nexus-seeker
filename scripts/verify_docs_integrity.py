@@ -362,6 +362,41 @@ SIMPLIFIED_TO_TRADITIONAL: dict[str, str] = {
     "丢": "丟",
 }
 
+# Traditional Chinese words containing a character that also exists in
+# SIMPLIFIED_TO_TRADITIONAL (e.g., 「准」 in 「准入」 vs. Simplified 「標準→标准」).
+VALID_TRADITIONAL_COMPOUNDS: dict[str, tuple[str, ...]] = {
+    "准": (
+        "准入",
+        "核准",
+        "批准",
+        "准許",
+        "准予",
+        "不准",
+        "特准",
+        "獲准",
+        "恩准",
+    ),
+}
+
+
+def _is_allowed_traditional_compound(line: str, char_idx: int, ch: str) -> bool:
+    """Return True if ``line[char_idx]`` sits inside an allowlisted Traditional compound."""
+    compounds = VALID_TRADITIONAL_COMPOUNDS.get(ch)
+    if not compounds:
+        return False
+    line_len = len(line)
+    for compound in compounds:
+        comp_len = len(compound)
+        for offset, comp_ch in enumerate(compound):
+            if comp_ch != ch:
+                continue
+            start = char_idx - offset
+            end = start + comp_len
+            if 0 <= start and end <= line_len and line[start:end] == compound:
+                return True
+    return False
+
+
 # Regex patterns for separation from root README.md
 ROOT_README_SEPARATION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
@@ -767,6 +802,8 @@ class DocsVerifier:
                 # Scan for simplified characters
                 for col_idx, ch in enumerate(line, start=1):
                     if ch in SIMPLIFIED_TO_TRADITIONAL:
+                        if _is_allowed_traditional_compound(line, col_idx - 1, ch):
+                            continue
                         trad_suggest: str = SIMPLIFIED_TO_TRADITIONAL[ch]
                         result.failures.append(
                             CheckFailure(
