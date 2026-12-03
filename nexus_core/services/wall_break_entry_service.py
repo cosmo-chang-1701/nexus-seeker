@@ -46,6 +46,7 @@ from market_analysis.wall_break_entry import (
 )
 from models.schemas import WatchlistEvaluation
 from services.account_snapshot import load_account_snapshot
+from services.calendar_service import calendar_service
 from services.push_engine_ch1_inputs import load_ch1_market_snapshot
 
 logger = logging.getLogger(__name__)
@@ -208,6 +209,25 @@ def _earnings_date(sym: str, evaluation: WatchlistEvaluation) -> Optional[date]:
         return None
 
 
+async def _load_earnings(
+    sym: str, evaluation: WatchlistEvaluation, today: date
+) -> tuple[Optional[date], bool]:
+    """回傳（今日起最近的財報日, 嚴格查詢是否失敗）。"""
+    strict: Optional[date] = None
+    failed = False
+    try:
+        strict = await calendar_service.lookup_next_earnings_date_strict(sym)
+    except Exception as e:
+        logger.warning(f"[{sym}] T+1 財報日查詢失敗: {e}")
+        failed = True
+    upcoming = [
+        day
+        for day in (strict, _earnings_date(sym, evaluation))
+        if day is not None and day >= today
+    ]
+    return min(upcoming, default=None), failed
+
+
 def _flip_and_magnet(
     sym: str,
     evaluation: WatchlistEvaluation,
@@ -249,6 +269,7 @@ async def evaluate_t1_market(
     macro_events, calendar_known = await _load_macro(sym, today)
     micro = await _load_micro(sym, now_et, spot, call_wall)
     flip, magnet = _flip_and_magnet(sym, evaluation, symbol_gex, spot)
+    earnings_date, earnings_failed = await _load_earnings(sym, evaluation, today)
     return evaluate_t1_entry_gates(
         T1MarketInputs(
             symbol=sym,
@@ -262,7 +283,8 @@ async def evaluate_t1_market(
             session=session,
             macro_events=macro_events,
             calendar_known=calendar_known,
-            earnings_date=_earnings_date(sym, evaluation),
+            earnings_date=earnings_date,
+            earnings_read_failed=earnings_failed,
             gamma_flip=flip,
             pin_magnet=magnet,
             old_wall=old_wall,

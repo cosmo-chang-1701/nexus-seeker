@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from datetime import datetime
+from datetime import date, datetime
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -18,6 +18,7 @@ from services.wall_break_entry_service import evaluate_t1_market
 
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=ET_TZ)  # 週二
 _M = "services.wall_break_entry_service"
+_LOOKUP = f"{_M}.calendar_service.lookup_next_earnings_date_strict"
 
 
 def _tf(value: float) -> Any:
@@ -55,6 +56,7 @@ def sources(**over: Any) -> Iterator[None]:
         f"{_M}.get_macro_month_status": lambda key: {"month_key": key},
         f"{_M}.read_macro_events_between": lambda a, b: [],
         f"{_M}.load_ch1_market_snapshot": AsyncMock(return_value=_snap()),
+        _LOOKUP: AsyncMock(return_value=date(2027, 2, 1)),
     }
     mocks.update(over)
     with ExitStack() as stack:
@@ -63,16 +65,16 @@ def sources(**over: Any) -> Iterator[None]:
         yield
 
 
-def _eval() -> Any:
+def _eval(earnings: str | None = "2027-02-01") -> Any:
     return SimpleNamespace(
         metrics=SimpleNamespace(current_price=100.0, atr_15m=0.8, atr_14=3.0),
-        event_context=SimpleNamespace(earnings_date="2027-02-01"),
+        event_context=SimpleNamespace(earnings_date=earnings),
     )
 
 
-async def _decide(now: datetime = NOW) -> T1EntryDecision:
+async def _decide(now: datetime = NOW, evaluation: Any = None) -> T1EntryDecision:
     gex = {"call_wall": 106.0, "gex_profile": {"95": -10.0, "100": 20.0}}
-    return await evaluate_t1_market("ABC", _eval(), gex, now, 99.0)
+    return await evaluate_t1_market("ABC", evaluation or _eval(), gex, now, 99.0)
 
 
 def _gate(decision: T1EntryDecision, key: str) -> Any:
@@ -170,3 +172,25 @@ async def test_micro_failure_blocks_and_marks_pin_unknown_on_thursday() -> None:
         decision = await _decide(thursday)
     assert decision.pin_status == "UNKNOWN"
     assert not _gate(decision, "firewall").passed
+
+
+async def test_market_eval_earnings_lookup_error_sets_read_failed() -> None:
+    with sources(**{_LOOKUP: AsyncMock(side_effect=RuntimeError("429"))}):
+        decision = await _decide()
+    assert (
+        "財報日查詢失敗，無法確認財報隔離（fail-closed）"
+        in _gate(decision, "firewall").lines
+    )
+
+
+async def test_market_eval_strict_date_triggers_lock_when_context_missing() -> None:
+    evaluation = SimpleNamespace(metrics=_eval().metrics, event_context=None)
+    with sources(**{_LOOKUP: AsyncMock(return_value=date(2026, 12, 2))}):
+        decision = await _decide(evaluation=evaluation)
+    assert any("距財報 1 天" in x for x in _gate(decision, "firewall").lines)
+
+
+async def test_market_eval_past_earnings_date_ignored() -> None:
+    with sources(**{_LOOKUP: AsyncMock(return_value=None)}):
+        decision = await _decide(evaluation=_eval("2026-11-30"))
+    assert not decision.earnings_known
