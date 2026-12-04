@@ -12,6 +12,13 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Literal, Optional
 
+from market_analysis.mdd_guard import MDD_LEVEL_LABELS
+from market_analysis.push_engine.capital_guard import (
+    BOXX_MIN_NAV_PCT,
+    ch1_limits,
+    evaluate_regime_a_capital,
+    is_mid_price,
+)
 from market_analysis.push_engine.channel1_right_side import (
     CH1_MIN_RR,
     CH1_RISK_ATR15_MULT,
@@ -121,6 +128,8 @@ class T1AccountInputs:
     symbol_held_qty: Optional[float]
     red_line: float
     unknown_reasons: tuple[str, ...]
+    mdd_level: Optional[str] = None  # None = 未知（fail-closed）
+    ch1_slots_used: Optional[int] = None  # None = 未知（fail-closed）
 
 
 @dataclass(frozen=True)
@@ -135,6 +144,11 @@ class T1Funding:
     alloc_pct: float
     max_loss_usd: float
     max_loss_pct: float
+    boxx_after_pct: Optional[float] = None
+    slots_used_after: Optional[int] = None
+    slots_max: Optional[int] = None
+    mdd_level: Optional[str] = None
+    mid_price: bool = False
 
 
 @dataclass(frozen=True)
@@ -446,8 +460,19 @@ def plan_t1_funding(
     if red_line is None:
         reasons.append("安全提領紅線未知（fail-closed）")
 
+    limits = ch1_limits(account.mdd_level)
+    if limits is None:
+        reasons.append("MDD 狀態未知（fail-closed）")
+    elif limits.max_slots == 0:
+        reasons.append("MDD 紅燈鎖定：禁止新倉")
+    target = (
+        limits.stage1_shares
+        if limits is not None and limits.stage1_shares > 0
+        else T1_STAGE1_SHARES
+    )
+
     limit = round(spot, 2)
-    buy_usd = T1_STAGE1_SHARES * limit
+    buy_usd = target * limit
     sell = 0
     sell_usd = 0.0
     remain = 0.0
@@ -464,13 +489,41 @@ def plan_t1_funding(
                     f"低於安全提領紅線 ${red_line:,.0f}"
                 )
 
-    if reasons or nav is None or red_line is None:
+    boxx_after: Optional[float] = None
+    if (
+        nav is not None
+        and shares is not None
+        and price is not None
+        and limits is not None
+        and limits.max_slots > 0
+    ):
+        check = evaluate_regime_a_capital(
+            spot=limit,
+            nav=nav,
+            boxx_shares=shares,
+            boxx_price=price,
+            slots_used=account.ch1_slots_used,
+            mdd_level=account.mdd_level,
+            buy_shares=target,
+        )
+        boxx_after = check.boxx_after_pct
+        reasons.extend(r for r in check.reasons if r not in reasons)
+
+    slots_used = account.ch1_slots_used
+    if (
+        reasons
+        or nav is None
+        or red_line is None
+        or limits is None
+        or slots_used is None
+        or boxx_after is None
+    ):
         return None, tuple(reasons)
 
-    max_loss = T1_STAGE1_SHARES * (limit - stop)
+    max_loss = target * (limit - stop)
     return (
         T1Funding(
-            target_shares=T1_STAGE1_SHARES,
+            target_shares=target,
             limit_price=limit,
             buy_usd=buy_usd,
             sell_boxx_shares=sell,
@@ -480,6 +533,11 @@ def plan_t1_funding(
             alloc_pct=buy_usd / nav * 100.0,
             max_loss_usd=max_loss,
             max_loss_pct=max_loss / nav * 100.0,
+            boxx_after_pct=boxx_after,
+            slots_used_after=slots_used + 1,
+            slots_max=limits.max_slots,
+            mdd_level=account.mdd_level,
+            mid_price=is_mid_price(limit),
         ),
         (),
     )
@@ -557,7 +615,13 @@ def _p1_body(
         "5. 合規確認標籤：零股禁開 CC 與 -3x 對沖"
         f"｜當日准入推送 {p1_sent_today}/{T1_DAILY_P1_CAP}（實際成交筆數請自行確認）"
         "｜同日停損鎖：無｜非總經淨空窗"
+        f"｜MDD 等級：{MDD_LEVEL_LABELS.get(funding.mdd_level or '', _MISSING)}"
+        f"｜通道 1 槽位 {funding.slots_used_after}/{funding.slots_max}"
+        f"｜BOXX 佔比 {_num(funding.boxx_after_pct, '.1f', '%')}"
+        f"（下限 ≥ {BOXX_MIN_NAV_PCT:.0f}%）"
     )
+    if funding.mid_price:
+        compliance += "｜中價位效率標的（$150–$265）"
     if not decision.earnings_known:
         compliance += "｜財報日未知（請自行確認）"
 
@@ -609,6 +673,7 @@ def build_t1_card(
     p1_sent_today: Optional[int],
     has_long_stopout_today: Optional[bool] = False,
     window_reason: Optional[str] = None,
+    stage1_shares: int = T1_STAGE1_SHARES,
 ) -> T1Card:
     symbol = structure.symbol
     time_line = _header_time(decision, generated_at)
@@ -632,7 +697,10 @@ def build_t1_card(
     ):
         return T1Card(
             tier="P1",
-            title=f"🟢 [P1 准入買點｜T+1 確認突破・右側第一段 30%] {symbol}",
+            title=(
+                "🟢 [P1 准入買點｜T+1 確認突破・右側第一段 "
+                f"{funding.target_shares * 100 // T1_FULL_SHARES}%] {symbol}"
+            ),
             header_lines=(
                 time_line,
                 "🚦 判定：🟢 准入買點（體制 A 通行・全閘門通過）",
@@ -696,8 +764,9 @@ def build_t1_card(
         if window_reason and not unlocks:
             unlocks.append("進入 T+1 當日確認期")
         unlock_line = (
-            f"└─ 待{'、'.join(unlocks)}，屆時再啟動右側 30% 第一段"
-            f"（{T1_STAGE1_SHARES} 股）建倉；本事件僅於 T+1 當日確認期 {window} 內自動重估。"
+            f"└─ 待{'、'.join(unlocks)}，屆時再啟動右側 "
+            f"{stage1_shares * 100 // T1_FULL_SHARES}% 第一段"
+            f"（{stage1_shares} 股）建倉；本事件僅於 T+1 當日確認期 {window} 內自動重估。"
         )
     return T1Card(
         tier="P2",

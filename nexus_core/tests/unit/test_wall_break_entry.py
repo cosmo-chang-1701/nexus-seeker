@@ -67,7 +67,16 @@ STRUCTURE = T1Structure("ABC", "2026-11-30", 99.0, METRICS)
 
 
 def account(**kw: Any) -> T1AccountInputs:
-    base = T1AccountInputs(150000.0, 1000.0, 115.0, 0.0, 13000.0, ())
+    base = T1AccountInputs(
+        150000.0,
+        1000.0,
+        115.0,
+        0.0,
+        13000.0,
+        (),
+        mdd_level="NORMAL",
+        ch1_slots_used=0,
+    )
     return replace(base, **kw)
 
 
