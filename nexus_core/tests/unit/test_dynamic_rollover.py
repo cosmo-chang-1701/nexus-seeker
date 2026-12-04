@@ -15,7 +15,6 @@ from market_analysis.dynamic_rollover import (
     _scan_gex_walls,
 )
 from market_analysis.dynamic_rollover.constants import (
-    _COVERED_CALL_PROFIT_LOCK_PARTIAL_RATIO,
     _HOLDING_DTE_FORCED_SETTLEMENT_THRESHOLD,
 )
 from market_analysis.dynamic_rollover.anti_washout import (
@@ -3760,10 +3759,10 @@ async def test_evaluate_covered_call_profit_lock_full_decay_liquidates(
 
 
 @pytest.mark.asyncio
-async def test_evaluate_covered_call_profit_lock_partial_decay_reduces(
+async def test_evaluate_covered_call_profit_lock_mid_decay_liquidates(
     engine: DynamicRolloverEngine,
 ) -> None:
-    """權利金衰減達 50% 局部門檻 (未達 80%) 時，應產生局部比例 BTC REDUCE 指令。"""
+    """Covered Call 權利金衰減達 50% (未達 80%) 時，即 100% 全額 BTC 平倉。"""
     positions = [
         {
             "symbol": "AAPL",
@@ -3771,14 +3770,14 @@ async def test_evaluate_covered_call_profit_lock_partial_decay_reduces(
             "strike": 200.0,
             "quantity": -1.0,
             "entry_price": 5.0,
-            "current_premium": 2.0,  # 衰減 = (5-2)/5 = 0.60，介於 0.50~0.80
+            "current_premium": 2.0,  # 衰減 = (5-2)/5 = 0.60，已達 0.50 硬性平倉門檻
         }
     ]
     instructions = await engine.evaluate_covered_call_profit_lock(1, positions)
     assert len(instructions) == 1
     ins = instructions[0]
-    assert ins["action"] == "REDUCE"
-    assert ins["sell_ratio"] == _COVERED_CALL_PROFIT_LOCK_PARTIAL_RATIO
+    assert ins["action"] == "LIQUIDATE"
+    assert ins["sell_ratio"] == 1.0
     assert ins["decay_pct"] == pytest.approx(0.60)
 
 

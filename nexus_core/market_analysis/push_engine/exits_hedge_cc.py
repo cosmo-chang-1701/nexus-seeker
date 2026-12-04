@@ -49,6 +49,9 @@ _MINUS3X_NEXT_DAY_NOTE: str = (
     "次日 09:55 ET 重推提醒，10:00 ET 開盤穩定後無條件全數清倉轉回 BOXX"
 )
 _CC_CLOSE_NOTE: str = "嚴禁 Roll Down 凹單"
+CC_STOP_RESTORE_WARNING: str = (
+    "平倉釋放現貨後，立即重新掛回該批 100 股之 `STOP MARKET` 硬停損單"
+)
 _CC_SELL_RED_LINE: str = "下單前必先撤銷該批百股之 STOP MARKET 硬停損單，嚴守一券一用"
 _CC_CORE_RED_LINE: str = (
     "須先平倉／買回該口 Covered Call 釋放現貨，始得執行現貨減倉轉 BOXX"
@@ -364,6 +367,7 @@ def evaluate_cc_close(
         should_act=True,
         reasons=tuple(reasons),
         notes=(_CC_CLOSE_NOTE, *notes),
+        red_line=CC_STOP_RESTORE_WARNING,
     )
 
 
