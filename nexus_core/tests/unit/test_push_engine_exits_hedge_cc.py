@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 import pytest
 
 from market_analysis.dynamic_rollover import regime_hedge_sizing as rhs
 from market_analysis.push_engine import exits_hedge_cc as mod
+from market_analysis.push_engine.card_payload import build_p0_card
 from market_analysis.push_engine.common import ExitDecision
 from market_analysis.push_engine.exits_hedge_cc import (
+    CC_STOP_RESTORE_WARNING,
     CORE_HEDGE_MINUS3X_MAX_PCT,
     CORE_HEDGE_MINUS3X_MIN_PCT,
     BoxxSweep,
@@ -469,3 +472,15 @@ def test_boxx_bad_price_zero_and_min_excess() -> None:
     assert compute_boxx_sweep(5000.0, 0.0, 0.0) is None
     assert compute_boxx_sweep(5000.0, 0.0, 100.0, min_excess=NAN) is None
     assert compute_boxx_sweep(5000.0, 0.0, 100.0, min_excess=-1.0) is None
+
+
+def test_cc_close_carries_stop_restore_warning() -> None:
+    assert evaluate_cc_close("NVDA", 49.9, 30, None).action == "HOLD"
+    decision = evaluate_cc_close("NVDA", 50.0, 30, None)
+    assert decision.action == "CC_CLOSE" and decision.priority == "P0"
+    assert decision.red_line == CC_STOP_RESTORE_WARNING
+    assert CC_STOP_RESTORE_WARNING == (
+        "平倉釋放現貨後，立即重新掛回該批 100 股之 `STOP MARKET` 硬停損單"
+    )
+    card = build_p0_card(decision, datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc))
+    assert card.red_line == CC_STOP_RESTORE_WARNING
