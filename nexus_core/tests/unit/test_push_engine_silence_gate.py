@@ -216,3 +216,37 @@ def test_minus3x_stopout_blocks_even_p0() -> None:
 def test_reasons_collected_without_short_circuit() -> None:
     d = _gate(_req(), _et(9, 40), daily=DailyCounters(2, False), known=False)
     assert len(d.reasons) >= 3
+
+
+@pytest.mark.parametrize(
+    ("priority", "kind"),
+    [
+        ("P0", "NEW_POSITION"),
+        ("P0", "ADD_POSITION"),
+        ("P0", "MINUS3X_BUY"),
+        ("P1", "CC_SELL"),
+        ("P0", "HEDGE_SWITCH"),
+    ],
+)
+def test_mdd_red_lockout_blocks(priority: Priority, kind: SignalKind) -> None:
+    req = _req(priority, kind)
+    now = _et(12, 0)
+    assert _gate(req, now).allowed
+    d = _gate(req, now, daily=DailyCounters(0, False, True))
+    assert not d.allowed
+    assert d.reasons == ("MDD 紅燈鎖定：禁止新倉推播",)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "EXIT",
+        "CC_CLOSE",
+        "PRE_EXECUTION_REMINDER",
+        "SCHEDULED_EXECUTION",
+        "BOXX_SWEEP",
+    ],
+)
+def test_mdd_red_lockout_allows_exits(kind: SignalKind) -> None:
+    d = _gate(_req("P0", kind), _et(12, 0), daily=DailyCounters(0, False, True))
+    assert d.allowed, d.reasons

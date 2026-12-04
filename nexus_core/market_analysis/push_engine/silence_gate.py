@@ -55,6 +55,10 @@ WHITELIST_KINDS: frozenset[str] = frozenset(
     {"PRE_EXECUTION_REMINDER", "SCHEDULED_EXECUTION", "BOXX_SWEEP", "EXIT", "CC_CLOSE"}
 )
 
+MDD_RED_LOCKOUT_BLOCKED_KINDS: frozenset[str] = frozenset(
+    {"NEW_POSITION", "ADD_POSITION", "MINUS3X_BUY", "CC_SELL", "HEDGE_SWITCH"}
+)
+
 _PRIORITY_ORDER: dict[str, int] = {"P2": 1, "P1": 2, "P0": 3}
 _US_COUNTRIES = frozenset({"", "US"})
 
@@ -70,6 +74,7 @@ class MacroEvent:
 class DailyCounters:
     active_trades_today: int
     has_long_stopout_today: bool
+    mdd_red_lockout: bool = False
 
 
 @dataclass(frozen=True)
@@ -160,9 +165,14 @@ def evaluate_silence_gate(
     reasons: list[str] = []
     whitelisted = request.priority == "P0" or request.kind in WHITELIST_KINDS
 
-    # −3x 鎖：唯一連 P0 也適用的規則
+    # −3x 鎖與 MDD 紅燈鎖：僅此兩條連 P0 與白名單類型也適用
     if request.kind == "MINUS3X_BUY" and daily.has_long_stopout_today:
         reasons.append("今日多單已停損，−3x 買入鎖定")
+    if (
+        daily.mdd_red_lockout is not False
+        and request.kind in MDD_RED_LOCKOUT_BLOCKED_KINDS
+    ):
+        reasons.append("MDD 紅燈鎖定：禁止新倉推播")
 
     if not whitelisted:
         if not session.is_trading_day:
