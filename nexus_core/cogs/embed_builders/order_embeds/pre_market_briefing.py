@@ -23,6 +23,7 @@ def build_pre_market_briefing_embed(
     warning_days: int = 2,
     fundamental_candidates: Sequence[Any] | None = None,
     fundamental_expected_date: str | None = None,
+    mdd_fields: Sequence[tuple[str, str, bool]] | None = None,
 ) -> discord.Embed:
     """建立盤前綜合宏觀與自選股報告 Embed (🌅 盤前綜合宏觀與自選股報告)
 
@@ -293,6 +294,9 @@ def build_pre_market_briefing_embed(
                 value=_safe_embed_field_value("\n".join(cand_lines), "無候選"),
                 inline=False,
             )
+
+    for name, value, inline in mdd_fields or ():
+        embed.add_field(name=name, value=value, inline=inline)
 
     embed.set_footer(text="盤前綜合簡報")
     return embed
