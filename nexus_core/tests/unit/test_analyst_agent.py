@@ -1103,3 +1103,95 @@ async def test_fetch_macro_data_single_call_with_5d_period() -> None:
     assert call_yf.await_count == 1
     mock_tickers.return_value.history.assert_called_once_with(period="5d")
     assert _MACRO_FRED.items() <= result.items()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("downside_fails", [False, True])
+async def test_post_market_downside_fields_include_mdd_field(
+    downside_fails: bool,
+) -> None:
+    bot = MagicMock()
+    with patch("discord.ext.tasks.Loop.start"):
+        agent = AnalystAgent(bot)
+    agent.gather_sector_rotation_data = AsyncMock(  # type: ignore
+        return_value={"sectors": []}
+    )
+    user_ctx = MagicMock()
+    user_ctx.enable_analyst_agent = False
+    mdd_field = ("🛡️ 30D 滾動回撤守門", "值", False)
+    snapshots = AsyncMock(return_value=(None, None))
+    if downside_fails:
+        snapshots.side_effect = RuntimeError("boom")
+
+    with (
+        patch("database.purge_old_cache", return_value=0),
+        patch(
+            "services.trading_service.TradingService.get_after_market_report_data",
+            new_callable=AsyncMock,
+            return_value={},
+        ),
+        patch("database.get_all_user_ids", return_value=[12345]),
+        patch("database.is_notification_enabled", return_value=True),
+        patch("database.get_full_user_context", return_value=user_ctx),
+        patch(
+            "services.withdrawal_runway_service.get_runway_display",
+            new_callable=AsyncMock,
+            return_value=(None, False),
+        ),
+        patch("services.downside_risk_service.get_downside_snapshots", snapshots),
+        patch(
+            "services.mdd_guard_service.build_mdd_report_field",
+            new_callable=AsyncMock,
+            return_value=mdd_field,
+        ),
+        patch(
+            "cogs.embed_builder.build_post_market_intelligence_embed",
+            return_value=[],
+        ) as mock_build,
+        patch("cogs.analyst_agent.notify_many", new_callable=AsyncMock),
+    ):
+        await agent.dispatch_post_market_intelligence()
+
+    assert mock_build.call_args.kwargs["downside_fields"][-1] == mdd_field
+
+
+@pytest.mark.asyncio
+async def test_pre_market_dispatch_passes_mdd_fields() -> None:
+    bot = MagicMock()
+    with patch("discord.ext.tasks.Loop.start"):
+        agent = AnalystAgent(bot)
+    agent._fetch_macro_data = AsyncMock(return_value={})  # type: ignore
+    agent.run_fomc_escape_window_analysis = AsyncMock(  # type: ignore
+        return_value=None
+    )
+    mdd_field = ("🛡️ 30D 滾動回撤守門", "值", False)
+
+    with (
+        patch(
+            "services.calendar_service.calendar_service.update_fedwatch_probability",
+            new_callable=AsyncMock,
+        ),
+        patch("cogs.analyst_agent.macro_runner.build_macro_alerts", return_value=[]),
+        patch(
+            "services.trading_service.TradingService.get_pre_market_alerts_data",
+            new_callable=AsyncMock,
+            return_value={},
+        ),
+        patch("database.get_latest_watch_candidates", return_value=[]),
+        patch(
+            "cogs.analyst_agent.get_last_completed_trading_date",
+            return_value="2026-12-03",
+        ),
+        patch("database.get_all_user_ids", return_value=[12345]),
+        patch("database.is_notification_enabled", return_value=True),
+        patch(
+            "services.mdd_guard_service.build_mdd_report_field",
+            new_callable=AsyncMock,
+            return_value=mdd_field,
+        ),
+        patch("cogs.embed_builder.build_pre_market_briefing_embed") as mock_build,
+        patch("cogs.analyst_agent.notify", new_callable=AsyncMock),
+    ):
+        await agent.dispatch_pre_market_briefing()
+
+    assert mock_build.call_args.kwargs["mdd_fields"] == [mdd_field]

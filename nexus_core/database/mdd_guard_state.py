@@ -82,3 +82,28 @@ async def save_mdd_state(user_id: int, state: MddState) -> None:
             state.pending_push,
         ),
     )
+
+
+def list_mdd_user_ids() -> list[int]:
+    conn = get_read_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT user_id FROM mdd_guard_state ORDER BY user_id")
+        return [int(row[0]) for row in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def list_trade_metadata(user_id: int) -> list[tuple[str, Optional[str]]]:
+    """期權持倉的原始 metadata（不補任何預設值，供清倉清單判讀缺值）。"""
+    conn = get_read_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT symbol, metadata FROM assets "
+            "WHERE user_id = ? AND context_type = 'TRADE' ORDER BY symbol, id",
+            (user_id,),
+        )
+        return [(str(sym).upper(), meta) for sym, meta in cur.fetchall()]
+    finally:
+        conn.close()

@@ -238,6 +238,10 @@ class AnalystAgent(commands.Cog):
                     }
                 )
 
+            from services.mdd_guard_service import build_mdd_report_field
+
+            mdd_field = await build_mdd_report_field(uid)
+
             embed = build_pre_market_briefing_embed(
                 macro_data=macro_data,
                 alerts=macro_alerts,
@@ -246,6 +250,7 @@ class AnalystAgent(commands.Cog):
                 warning_days=warning_days,
                 fundamental_candidates=fundamental_candidates,
                 fundamental_expected_date=fundamental_expected_date,
+                mdd_fields=[mdd_field],
             )
             await notify(self.bot, uid, "briefing_pre_market", embed=embed)
 
@@ -404,6 +409,13 @@ class AnalystAgent(commands.Cog):
                     )
                 except Exception as e:
                     logger.warning(f"盤後戰報下行風險快照失敗 (uid={uid}): {e}")
+
+                from services.mdd_guard_service import build_mdd_report_field
+
+                downside_fields = [
+                    *(downside_fields or []),
+                    await build_mdd_report_field(uid),
+                ]
 
             embeds = build_post_market_intelligence_embed(
                 report_lines=report_lines,
