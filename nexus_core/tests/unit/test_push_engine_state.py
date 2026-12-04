@@ -93,7 +93,7 @@ def test_migration_v100_present_and_contiguous() -> None:
     assert mig_v100.description
     versions = [m["version"] for m in get_migrations() if m["version"] >= 90]
     assert versions == list(range(90, max(versions) + 1))
-    assert max(versions) == 101
+    assert max(versions) == 102
     for table in _TABLES:
         assert f"CREATE TABLE IF NOT EXISTS {table}" in mig_v100.sql
 
