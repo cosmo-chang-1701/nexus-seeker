@@ -12,6 +12,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 from market_analysis.push_engine.clock import ET_TZ
 from market_analysis.wall_break import T1StructureMetrics
 from market_analysis.wall_break_entry import T1EntryDecision
@@ -25,6 +27,7 @@ from services.wall_break_entry_service import (
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=ET_TZ)  # 週二
 _M = "services.wall_break_entry_service"
 _LOOKUP = f"{_M}.calendar_service.lookup_next_earnings_date_strict"
+_MDD = "services.mdd_guard_service.get_effective_mdd_view"
 
 
 def _tf(value: float) -> Any:
@@ -63,11 +66,20 @@ def sources(**over: Any) -> Iterator[None]:
         f"{_M}.read_macro_events_between": lambda a, b: [],
         f"{_M}.load_ch1_market_snapshot": AsyncMock(return_value=_snap()),
         _LOOKUP: AsyncMock(return_value=date(2027, 2, 1)),
+        _MDD: AsyncMock(return_value=SimpleNamespace(state="NORMAL")),
+        f"{_M}._read_p1_symbols": lambda user_id: [],
     }
     mocks.update(over)
     with ExitStack() as stack:
         for target, new in mocks.items():
             stack.enter_context(patch(target, new=new))
+        yield
+
+
+@pytest.fixture
+def card_sources() -> Iterator[None]:
+    """建卡階段的 MDD／槽位來源。"""
+    with sources():
         yield
 
 
@@ -222,7 +234,9 @@ async def test_build_t1_user_card_post_1520_uses_window_reason_not_funding() -> 
     assert "已結束" in card.unlock_lines[0] and "內自動重估" not in card.unlock_lines[0]
 
 
-async def test_build_t1_user_card_with_account_reuses_snapshot() -> None:
+async def test_build_t1_user_card_with_account_reuses_snapshot(
+    card_sources: None,
+) -> None:
     with sources():
         decision = await _decide(now=NOW)
     metrics = T1StructureMetrics(1604.0, 1413.0, 106.0, 92.9, 10.0, 9.29, 100.0)
@@ -249,7 +263,7 @@ async def test_build_t1_user_card_with_account_reuses_snapshot() -> None:
     assert p1_card.tier == "P1" and p2_card.tier == "P2"
 
 
-async def test_build_t1_user_card_stopout_blocks_p1() -> None:
+async def test_build_t1_user_card_stopout_blocks_p1(card_sources: None) -> None:
     with sources():
         decision = await _decide(now=NOW)
     metrics = T1StructureMetrics(1604.0, 1413.0, 106.0, 92.9, 10.0, 9.29, 100.0)
