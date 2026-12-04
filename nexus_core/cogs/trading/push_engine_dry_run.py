@@ -109,6 +109,7 @@ from market_analysis.trading_orchestration import (
     get_safety_payout_threshold,
     is_covered_call_unlock_allowed,
 )
+from services import mdd_guard_service
 from services.bounded_cache import BoundedCache
 from services.llm_service import is_memory_safe
 from services.market_data_service.quote import get_quote
@@ -334,6 +335,8 @@ class _Tick:
     momentum: dict[str, Optional[float]] = field(default_factory=dict)
     quotes: dict[str, Optional[float]] = field(default_factory=dict)
     daily: dict[int, DailyCounters] = field(default_factory=dict)
+    # 本輪已放行的通道 1 第 1 段乾跑進場數（佔槽位）
+    ch1_slots_reserved: dict[int, int] = field(default_factory=dict)
 
     @property
     def date_text(self) -> str:
@@ -555,14 +558,18 @@ class PushEngineDryRunCog(commands.Cog):
                 push_state.get_daily_state, user_id, MODE, tick.date_text
             )
             counters = DailyCounters(
-                state.active_trades_today, state.has_long_stopout_today
+                state.active_trades_today,
+                state.has_long_stopout_today,
+                mdd_red_lockout=await mdd_guard_service.is_red_lockout_active(
+                    user_id, tick.trade_date
+                ),
             )
         except Exception as exc:
             logger.warning(
                 f"[PushEngineDryRun] 讀取使用者 {user_id} 每日計數失敗: {exc}"
             )
-            # fail-closed：視為熔斷已滿且今日已停損
-            counters = DailyCounters(DAILY_CIRCUIT_BREAKER_MAX_TRADES, True)
+            # fail-closed：視為熔斷已滿、今日已停損且 MDD 紅燈鎖定
+            counters = DailyCounters(DAILY_CIRCUIT_BREAKER_MAX_TRADES, True, True)
         tick.daily[user_id] = counters
         return counters
 

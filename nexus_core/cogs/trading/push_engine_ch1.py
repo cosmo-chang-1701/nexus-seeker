@@ -9,6 +9,10 @@
   30 分鐘，每輪最多 6 檔，依字母序輪轉。
 - 讀取失敗一律不當成空值：自選清單失敗中止本輪；引擎持倉、實際持股、財報日查詢
   失敗只寫 INFO、不出卡。
+- 本輪到期標的先全部載入快照，再依動態評分（含中價位加分）由高到低評估。
+- 通道 1 槽位 = 曾對該使用者送出 T+1 P1 准入卡且目前仍持有的標的，另加本輪已放行
+  的乾跑進場；任一讀取失敗或股數未知即阻擋。已知限制：T+1 推送紀錄與事件保留
+  180 天，逾期後該部位不再佔槽。
 - 已知缺口：UOA 掃單階梯、STO 上限、CallWall 向上重錨定、段位均價沒有執行期
   來源，一律以缺值或 False 交給評估器（fail-closed）。UOA 未接線前，第一段的
   實際判定不可能是 ENTRY 或 WATCH。Skew 百分位取自 `calculate_skew`（降級值視為缺值）。
@@ -34,6 +38,8 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import market_time
 from database import push_engine_state as push_state
+from database.connection import get_read_connection
+from database.holdings import get_holding_quantities_strict
 from database.watchlist import get_all_watchlist
 from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     MINUS1X_ETF_SYMBOLS,
@@ -47,10 +53,21 @@ from market_analysis.push_engine.card_payload import (
     build_p1_card,
     build_p2_card,
 )
+from market_analysis.push_engine.capital_guard import (
+    ch1_limits,
+    count_regime_a_slots,
+    evaluate_regime_a_capital,
+    is_mid_price,
+)
 from market_analysis.push_engine.ch1_mechanisms import (
     PinNoiseResult,
     classify_pin_noise,
     spot_geometry,
+)
+from market_analysis.push_engine.ch1_scoring import (
+    Ch1Score,
+    Ch1ScoreInputs,
+    rank_ch1_candidates,
 )
 from market_analysis.push_engine.channel1_right_side import (
     CH1_MIN_RR,
@@ -73,10 +90,13 @@ from market_analysis.push_engine.common import (
     DataQuality,
     EntryEvaluation,
 )
+from market_analysis.mdd_guard import STATE_RED
 from market_analysis.push_engine.router import RegimeDecision, route_regime
 from market_analysis.push_engine.silence_gate import SignalRequest
+from services import mdd_guard_service
 from services.account_snapshot import load_account_snapshot
 from services.bounded_cache import BoundedCache
+from services.option_liquidity import load_option_liquidity
 from services.push_engine_ch1_inputs import (
     Ch1MarketSnapshot,
     load_ch1_market_snapshot,
@@ -221,6 +241,38 @@ def _classify_pin(snap: Ch1MarketSnapshot, tick: _Tick, spot: float) -> PinNoise
     )
 
 
+def _t1_p1_symbols(user_id: int) -> set[str]:
+    """曾對使用者送出 T+1 P1 准入卡的標的（唯讀）。
+
+    讀取失敗拋出例外；紀錄對不到事件（標的未知）同樣拋出，不得當成沒有紀錄。
+    """
+    conn = get_read_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT e.symbol
+            FROM wall_break_t1_sent AS s
+            LEFT JOIN wall_break_events AS e ON e.id = s.event_id
+            WHERE s.user_id = ? AND s.tier = 'P1'
+            """,
+            (user_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    if any(not row[0] for row in rows):
+        raise ValueError("T+1 推送紀錄對不到事件標的")
+    return {str(row[0]).upper() for row in rows}
+
+
+def _held_ch1_slots(user_id: int, exclude: str) -> Optional[int]:
+    """目前仍持有的 T+1 准入標的數；股數未知回傳 None，讀取失敗拋出例外。"""
+    admitted = _t1_p1_symbols(user_id)
+    holdings = get_holding_quantities_strict(user_id)
+    return count_regime_a_slots(
+        {s: qty for s, qty in holdings.items() if s in admitted}, exclude=(exclude,)
+    )
+
+
 class Ch1DryRunPhases:
     """通道 1 與 OpEx 重估的乾跑階段。"""
 
@@ -276,9 +328,42 @@ class Ch1DryRunPhases:
             None if unlock is None else (not unlock),
         )
         tick.regime = regime.regime
+        snapshots: dict[str, Ch1MarketSnapshot] = {}
+        candidates: list[Ch1ScoreInputs] = []
         for symbol in selected:
             try:
-                await self._ch1_symbol(tick, symbol, sorted(watchers[symbol]), regime)
+                snap = await self._load_snapshot(tick, symbol)
+                if snap is None:
+                    continue
+                liquidity: Optional[bool] = None
+                if snap.spot is not None and is_mid_price(snap.spot):
+                    liquidity = await load_option_liquidity(
+                        symbol, snap.spot, tick.trade_date
+                    )
+                candidates.append(
+                    Ch1ScoreInputs(
+                        symbol=symbol,
+                        spot=snap.spot,
+                        call_wall=snap.call_wall,
+                        momentum=snap.momentum,
+                        net_gex=snap.net_gex,
+                        option_liquidity_high=liquidity,
+                    )
+                )
+                snapshots[symbol] = snap
+            except Exception:
+                logger.exception(f"[PushEngineDryRun] {symbol} CH1 快照讀取失敗")
+        for score in rank_ch1_candidates(candidates):
+            symbol = score.symbol
+            try:
+                await self._ch1_symbol(
+                    tick,
+                    symbol,
+                    sorted(watchers[symbol]),
+                    regime,
+                    snapshots[symbol],
+                    score,
+                )
             except Exception:
                 logger.exception(f"[PushEngineDryRun] {symbol} CH1 評估失敗")
 
@@ -298,18 +383,11 @@ class Ch1DryRunPhases:
             self._cursor = selected[-1]
         return selected
 
-    async def _ch1_symbol(
-        self,
-        tick: _Tick,
-        symbol: str,
-        users: list[int],
-        regime: RegimeDecision,
-    ) -> None:
-        # 模組層匯入會踩到既有匯入環，故延遲匯入
-        from services.calendar_service import calendar_service
-
+    async def _load_snapshot(
+        self, tick: _Tick, symbol: str
+    ) -> Optional[Ch1MarketSnapshot]:
         try:
-            snap = await asyncio.wait_for(
+            return await asyncio.wait_for(
                 load_ch1_market_snapshot(symbol, tick.now_et, include_skew=True),
                 timeout=CH1_SNAPSHOT_TIMEOUT_SECONDS,
             )
@@ -324,7 +402,20 @@ class Ch1DryRunPhases:
                 ("市場快照讀取逾時（fail-closed）",),
                 {"data_gaps": ["市場快照讀取逾時"]},
             )
-            return
+            return None
+
+    async def _ch1_symbol(
+        self,
+        tick: _Tick,
+        symbol: str,
+        users: list[int],
+        regime: RegimeDecision,
+        snap: Ch1MarketSnapshot,
+        score: Ch1Score,
+    ) -> None:
+        # 模組層匯入會踩到既有匯入環，故延遲匯入
+        from services.calendar_service import calendar_service
+
         spot = float("nan") if snap.spot is None else snap.spot
         pin = _classify_pin(snap, tick, spot)
         try:
@@ -343,7 +434,7 @@ class Ch1DryRunPhases:
         for user_id in users:
             try:
                 await self._ch1_user(
-                    tick, user_id, symbol, snap, pin, earnings, regime, spot
+                    tick, user_id, symbol, snap, pin, earnings, regime, spot, score
                 )
             except Exception:
                 logger.exception(
@@ -379,6 +470,7 @@ class Ch1DryRunPhases:
         earnings: Optional[date],
         regime: RegimeDecision,
         spot: float,
+        score: Ch1Score,
     ) -> None:
         base = _diagnostics(snap, pin, earnings=earnings)
         try:
@@ -454,6 +546,13 @@ class Ch1DryRunPhases:
         )
         evaluation = evaluate_channel1(inputs, regime, tick.now_et)
         diag = _diagnostics(snap, pin, earnings=earnings, evaluation=evaluation)
+        diag["ch1_score"] = {
+            "score": score.score,
+            "base_score": score.base_score,
+            "mid_price_bonus": score.mid_price_bonus,
+            "mid_price": score.mid_price,
+            "option_liquidity_high": score.option_liquidity_high,
+        }
         if evaluation.status == "ENTRY":
             await self._ch1_entry(tick, user_id, evaluation, snap, diag)
         elif evaluation.status == "WATCH":
@@ -546,7 +645,51 @@ class Ch1DryRunPhases:
         counters = await self.host._daily_counters(tick, user_id)
         spot = float("nan") if snap.spot is None else snap.spot
         price = float("nan") if account.boxx_price is None else account.boxx_price
+        try:
+            view = await mdd_guard_service.get_effective_mdd_view(
+                user_id, tick.trade_date
+            )
+            mdd_level: Optional[str] = view.state
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} MDD 狀態讀取失敗: {exc}"
+            )
+            mdd_level = None
+        try:
+            held = await asyncio.to_thread(_held_ch1_slots, user_id, symbol)
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] 使用者 {user_id} 槽位讀取失敗: {exc}")
+            held = None
+        slots_used = (
+            None if held is None else held + tick.ch1_slots_reserved.get(user_id, 0)
+        )
+        limits = ch1_limits(mdd_level)
+        # 紅燈的股數上限為 0：保留原目標股數出卡，交由靜默防火牆記為 SILENCED
+        red = mdd_level == STATE_RED
         target = evaluation.target_shares
+        if stage == 1 and limits is not None and not red:
+            target = min(target, limits.stage1_shares)
+        check = evaluate_regime_a_capital(
+            spot=spot,
+            nav=account.nav,
+            boxx_shares=account.boxx_shares,
+            boxx_price=account.boxx_price,
+            slots_used=slots_used,
+            mdd_level=mdd_level,
+            buy_shares=target,
+        )
+        if stage == 1 and not check.allowed:
+            # 只有防火牆確定持有紅燈鎖時才放行到防火牆，否則在此阻擋
+            if not (red and counters.mdd_red_lockout):
+                await self._info(tick, user_id, symbol, check.reasons, diag)
+                return
+        if target != evaluation.target_shares:
+            evaluation = replace(
+                evaluation, target_shares=target, max_loss_pct_nav=None
+            )
+        shown_slots = slots_used
+        if stage == 1 and slots_used is not None:
+            shown_slots = slots_used + 1
         try:
             card = build_p1_card(
                 evaluation,
@@ -560,6 +703,11 @@ class Ch1DryRunPhases:
                     has_long_stopout_today=counters.has_long_stopout_today,
                     stage0_count=0,
                     rs_leader_count=0,
+                    mdd_level=mdd_level,
+                    ch1_slots_used=shown_slots,
+                    ch1_slots_max=None if limits is None else limits.max_slots,
+                    boxx_after_pct=check.boxx_after_pct,
+                    mid_price=check.mid_price,
                 ),
                 nav=float("nan") if account.nav is None else account.nav,
                 is_add_on=stage >= 2,
@@ -567,7 +715,7 @@ class Ch1DryRunPhases:
         except CardRefused as exc:
             await self._info(tick, user_id, symbol, (str(exc),), diag)
             return
-        await self.host._gate_and_record(
+        decision = await self.host._gate_and_record(
             tick,
             user_id,
             SignalRequest(
@@ -582,6 +730,10 @@ class Ch1DryRunPhases:
             payload={"card": card.to_dict(), "diagnostics": diag},
             channel="CH1",
         )
+        if decision.allowed and stage == 1:
+            tick.ch1_slots_reserved[user_id] = (
+                tick.ch1_slots_reserved.get(user_id, 0) + 1
+            )
 
     async def _ch1_watch(
         self,
