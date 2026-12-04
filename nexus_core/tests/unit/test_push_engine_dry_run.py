@@ -281,6 +281,7 @@ def h() -> Generator[Harness, None, None]:
         patch.object(push_state, "increment_active_trades", new_callable=AsyncMock),
         patch.object(push_state, "set_cooldown", new_callable=AsyncMock),
         patch("cogs.trading.push_engine_ch1.get_all_watchlist", return_value=[]),
+        patch("services.mdd_guard_service.is_red_lockout_active", return_value=False),
     ]
     started = [p.start() for p in patches]
     harness.mocks = {
