@@ -2295,3 +2295,251 @@ async def test_history_tz_index_is_naive_eastern(
         df = await get_history_df("^VIX", period="5d", interval=interval)
     assert df.index.tz is None
     assert df.index[0] == pd.Timestamp(expected)
+
+
+@pytest.mark.asyncio
+async def test_prepost_edge_url_and_direct_kwargs(_yahoo_clean: Any) -> None:
+    """prepost=True 時 Edge URL 附帶 prepost=true、直連傳 prepost=True；預設不帶。"""
+    import pandas as pd
+
+    from services.market_data_service import _fetch_history_via_edge
+    from services.market_data_service.quote import _direct_yf_history
+
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.json.return_value = {"status": "success", "data": []}
+    client = AsyncMock()
+    client.get = AsyncMock(return_value=resp)
+    cls = MagicMock()
+    cls.return_value.__aenter__.return_value = client
+
+    with (
+        patch("config.TUNNEL_URL", "http://edge-node:8000"),
+        patch("httpx.AsyncClient", cls),
+    ):
+        await _fetch_history_via_edge("AAPL", period="2d", interval="5m")
+        url_default = client.get.call_args_list[0].args[0]
+        assert "prepost" not in url_default
+
+        await _fetch_history_via_edge("AAPL", period="2d", interval="5m", prepost=True)
+        url_prepost = client.get.call_args_list[1].args[0]
+        assert "prepost=true" in url_prepost
+
+    mock_df = pd.DataFrame(
+        {"Open": [100.0], "High": [101.0], "Low": [99.0], "Close": [100.5]},
+        index=pd.to_datetime(["2026-10-11 21:05"]),
+    )
+    mock_ticker = MagicMock()
+    mock_ticker.history = MagicMock(
+        side_effect=[mock_df, RuntimeError("repair fail"), mock_df]
+    )
+
+    await _direct_yf_history(mock_ticker, period="2d", interval="5m")
+    mock_ticker.history.assert_called_with(
+        period="2d", auto_adjust=True, repair=True, interval="5m"
+    )
+
+    await _direct_yf_history(mock_ticker, period="2d", interval="5m", prepost=True)
+    mock_ticker.history.assert_any_call(
+        period="2d", auto_adjust=True, repair=True, interval="5m", prepost=True
+    )
+    mock_ticker.history.assert_any_call(
+        period="2d", auto_adjust=True, repair=False, interval="5m", prepost=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_history_df_prepost_isolated_cache_key(_yahoo_clean: Any) -> None:
+    """get_history_df(..., prepost=True) 使用獨立 4-tuple 快取鍵且與 prepost=False 隔離。"""
+    import pandas as pd
+
+    from services.market_data_service import _history_cache, get_history_df
+
+    rth_df = pd.DataFrame(
+        {
+            "Open": [100.0],
+            "High": [101.0],
+            "Low": [99.0],
+            "Close": [100.5],
+            "Volume": [1000],
+        },
+        index=pd.DatetimeIndex(
+            [pd.Timestamp("2026-10-09 15:45", tz="America/New_York")]
+        ),
+    )
+    ext_df = pd.DataFrame(
+        {
+            "Open": [102.0],
+            "High": [103.0],
+            "Low": [101.5],
+            "Close": [102.5],
+            "Volume": [200],
+        },
+        index=pd.DatetimeIndex(
+            [pd.Timestamp("2026-10-11 21:05", tz="America/New_York")]
+        ),
+    )
+
+    with patch(
+        "services.market_data_service.history._safe_yf_history",
+        new_callable=AsyncMock,
+        side_effect=[rth_df, ext_df],
+    ) as m_safe:
+        got_rth = await get_history_df("AAPL", period="5d", interval="15m")
+        got_ext = await get_history_df(
+            "AAPL", period="5d", interval="15m", prepost=True
+        )
+
+    assert m_safe.await_count == 2
+    assert float(got_rth["Close"].iloc[0]) == 100.5
+    assert float(got_ext["Close"].iloc[0]) == 102.5
+    assert got_ext.index.tz is None
+    assert got_ext.index[0] == pd.Timestamp("2026-10-11 21:05")
+    assert ("AAPL", "5d", "15m") in _history_cache
+    assert ("AAPL", "5d", "15m", True) in _history_cache
+
+
+@pytest.mark.asyncio
+async def test_get_quote_include_extended_uses_5m_prepost_when_finnhub_stale() -> None:
+    """延長時段 include_extended=True：Finnhub 時間戳陳舊時轉向 yfinance 5m prepost，
+    並以官方日線 pc 計算 d/dp，寫入隔離的 __ext 快取。"""
+    import pandas as pd
+    import services.market_data_service as mds
+
+    mds.clear_quote_cache()
+    daily_df = pd.DataFrame(
+        {
+            "Open": [198.0, 199.0],
+            "High": [201.0, 202.0],
+            "Low": [197.0, 198.0],
+            "Close": [199.0, 200.0],
+        },
+        index=pd.DatetimeIndex(["2026-10-08", "2026-10-09"], tz="America/New_York"),
+    )
+    ext_5m_df = pd.DataFrame(
+        {
+            "Open": [203.0],
+            "High": [205.5],
+            "Low": [202.5],
+            "Close": [205.0],
+        },
+        index=pd.DatetimeIndex(
+            [pd.Timestamp("2026-10-11 21:10", tz="America/New_York")]
+        ),
+    )
+
+    stale_finnhub = {"c": 200.0, "t": time.time() - 7200}
+    safe_calls: list[dict[str, Any]] = []
+
+    async def _fake_safe(_ticker: Any, **kwargs: Any) -> pd.DataFrame:
+        safe_calls.append(kwargs)
+        if kwargs.get("prepost"):
+            return ext_5m_df
+        return daily_df
+
+    with (
+        patch(
+            "services.market_data_service.is_finnhub_rate_limited", return_value=False
+        ),
+        patch(
+            "services.market_data_service._execute_api_call",
+            new_callable=AsyncMock,
+            return_value=stale_finnhub,
+        ),
+        patch("services.market_data_service.quote.is_market_open", return_value=False),
+        patch(
+            "services.market_data_service.quote.is_equity_23x5_open", return_value=True
+        ),
+        patch(
+            "services.market_data_service.quote._safe_yf_history",
+            side_effect=_fake_safe,
+        ),
+    ):
+        ext_q = await mds.get_quote("AAPL", include_extended=True)
+        # 預設 include_extended=False 行為不變（盤外接受 Finnhub 最後成交）
+        std_q = await mds.get_quote("AAPL")
+
+    assert ext_q["c"] == 205.0
+    assert ext_q["pc"] == 200.0
+    assert ext_q["d"] == 5.0
+    assert ext_q["dp"] == 2.5
+    assert ext_q["t"] == int(
+        pd.Timestamp("2026-10-11 21:10", tz="America/New_York").timestamp()
+    )
+    assert safe_calls == [
+        {"period": "5d", "auto_adjust": False},
+        {"period": "2d", "interval": "5m", "prepost": True},
+    ]
+    assert std_q == stale_finnhub
+    assert "AAPL__ext" in mds._quote_cache
+    assert "AAPL" in mds._quote_cache
+    mds.clear_quote_cache()
+
+
+@pytest.mark.asyncio
+async def test_get_quote_include_extended_accepts_fresh_finnhub_and_daily_fallback() -> (
+    None
+):
+    """延長時段：Finnhub 時間戳新鮮時直接採用；5m 無資料時退回日線收盤。"""
+    import pandas as pd
+    import services.market_data_service as mds
+
+    mds.clear_quote_cache()
+    fresh_finnhub = {"c": 204.25, "t": time.time() - 30}
+    with (
+        patch(
+            "services.market_data_service.is_finnhub_rate_limited", return_value=False
+        ),
+        patch(
+            "services.market_data_service._execute_api_call",
+            new_callable=AsyncMock,
+            return_value=fresh_finnhub,
+        ),
+        patch("services.market_data_service.quote.is_market_open", return_value=False),
+        patch(
+            "services.market_data_service.quote.is_equity_23x5_open", return_value=True
+        ),
+        patch(
+            "services.market_data_service.get_yfinance_quote", new_callable=AsyncMock
+        ) as m_yf,
+    ):
+        res = await mds.get_quote("MSFT", include_extended=True)
+    assert res == fresh_finnhub
+    m_yf.assert_not_called()
+
+    # 5m prepost 為空時，get_yfinance_quote(..., include_extended=True) 退回日線收盤
+    daily_df = pd.DataFrame(
+        {
+            "Open": [98.0, 99.0],
+            "High": [101.0, 102.0],
+            "Low": [97.0, 98.0],
+            "Close": [99.0, 101.0],
+        },
+        index=pd.DatetimeIndex(["2026-10-08", "2026-10-09"], tz="America/New_York"),
+    )
+    with patch(
+        "services.market_data_service.quote._safe_yf_history",
+        new_callable=AsyncMock,
+        side_effect=[daily_df, pd.DataFrame()],
+    ):
+        fallback_q = await mds.get_yfinance_quote("MSFT", include_extended=True)
+    assert fallback_q["c"] == 101.0
+    assert fallback_q["pc"] == 99.0
+    assert fallback_q["d"] == 2.0
+    mds.clear_quote_cache()
+
+
+def test_invalidate_quote_cache_evicts_standard_and_extended() -> None:
+    """invalidate_quote_cache 同時清除一般鍵與 __ext 鍵，不影響其他標的。"""
+    from services.market_data_service import _quote_cache, invalidate_quote_cache
+
+    _quote_cache.clear()
+    _quote_cache["AAPL"] = ({"c": 100.0}, time.time() + 60)
+    _quote_cache["AAPL__ext"] = ({"c": 101.0}, time.time() + 60)
+    _quote_cache["NVDA__ext"] = ({"c": 200.0}, time.time() + 60)
+
+    invalidate_quote_cache(" $aapl ")
+    assert "AAPL" not in _quote_cache
+    assert "AAPL__ext" not in _quote_cache
+    assert "NVDA__ext" in _quote_cache
+    _quote_cache.clear()
