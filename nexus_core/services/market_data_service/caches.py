@@ -7,7 +7,12 @@ import logging
 import math
 from datetime import date, datetime, timedelta
 
-from market_time import ny_tz, nyse_calendar
+from market_time import (
+    get_equity_23x5_window_end_et,
+    is_equity_extended_hours,
+    ny_tz,
+    nyse_calendar,
+)
 from services.bounded_cache import BoundedCache  # noqa: F401 (re-exported via __init__)
 
 logger = logging.getLogger(__name__)
@@ -148,7 +153,37 @@ def _next_trading_day_on_or_after(day: date) -> date:
     return day + timedelta(days=14)
 
 
-def history_cache_expiry(interval: str, period: str, now_ts: float) -> float:
+def _intraday_bar_expiry(
+    now_et: datetime,
+    anchor: datetime,
+    bar_seconds: int,
+    cap_dt: datetime | None,
+    *,
+    cap_grace: bool = False,
+) -> float:
+    """對齊「下一根 K 棒收盤」的快取到期時間（含收盤後 60 秒定案寬限與視窗上限）。"""
+    elapsed = (now_et - anchor).total_seconds()
+    n_done = math.floor(elapsed / bar_seconds)
+    prev_boundary = anchor + timedelta(seconds=n_done * bar_seconds)
+    # 抓取當下落在某根 bar 收盤後的寬限期內（Yahoo 尚未定案）：
+    # 只快取到寬限結束，之後重抓才拿得到定案資料。
+    if (
+        n_done >= 1
+        and (now_et - prev_boundary).total_seconds() < _BAR_SETTLE_GRACE_SECONDS
+    ):
+        grace_expiry = prev_boundary.timestamp() + _BAR_SETTLE_GRACE_SECONDS
+        if cap_grace and cap_dt is not None:
+            return min(grace_expiry, cap_dt.timestamp())
+        return grace_expiry
+    boundary = anchor + timedelta(seconds=(n_done + 1) * bar_seconds)
+    if cap_dt is not None:
+        boundary = min(boundary, cap_dt)
+    return boundary.timestamp()
+
+
+def history_cache_expiry(
+    interval: str, period: str, now_ts: float, *, prepost: bool = False
+) -> float:
     """歷史 K 線快取到期時間（epoch 秒）。純函式：時間由 now_ts 注入，不讀系統時鐘。
 
     1. 盤中：intraday 到期＝正好在下一根 bar 收盤時刻（不超過收盤）；若抓取當下
@@ -156,8 +191,13 @@ def history_cache_expiry(interval: str, period: str, now_ts: float) -> float:
        （period 1d/2d/5d）15 分鐘；其餘指標用日線最長 6 小時；日線一律封頂於
        收盤後 60 秒（`close + _BAR_SETTLE_GRACE_SECONDS`），不跨過收盤。
     2. 收盤後 30 分內：5 分鐘（全 interval）。
-    3. 其餘盤外：到次一個「開盤前 60 分（08:30 ET）」刷新點；開盤前 60 分～開盤之間
-       到開盤後 60 秒；一律至少 now+60 秒。
+    3. 23/5 延長時段（OVERNIGHT / PRE_MARKET / AFTER_HOURS，且過了收盤後 30 分）：
+       - `prepost=True` 的 intraday K 棒：對齊牆鐘（午夜 ET）下一根 bar 收盤（含
+         60 秒定案寬限），並封頂於當前 23/5 子時段結束時刻。
+       - 短期「現值」日線（period 1d/2d/5d）：上限 15 分鐘（不超過次日 08:30 / 開盤）。
+    4. 其餘盤外（或延長時段的長週期日線與 `prepost=False` 日內 K 線）：到次一個
+       「開盤前 60 分（08:30 ET）」刷新點；開盤前 60 分～開盤之間到開盤後 60 秒；
+       一律至少 now+60 秒。
     """
     now_et = datetime.fromtimestamp(now_ts, ny_tz)
     min_expiry = now_ts + 60
@@ -169,23 +209,9 @@ def history_cache_expiry(interval: str, period: str, now_ts: float) -> float:
         if open_dt <= now_et <= close_dt:
             bar = _INTRADAY_BAR_SECONDS.get(interval)
             if bar is not None:
-                elapsed = (now_et - open_dt).total_seconds()
-                n_done = math.floor(elapsed / bar)
-                prev_boundary = open_dt + timedelta(seconds=n_done * bar)
-                # 抓取當下落在某根 bar 收盤後的寬限期內（Yahoo 尚未定案）：
-                # 只快取到寬限結束，之後重抓才拿得到定案資料。
-                if (
-                    n_done >= 1
-                    and (now_et - prev_boundary).total_seconds()
-                    < _BAR_SETTLE_GRACE_SECONDS
-                ):
-                    return prev_boundary.timestamp() + _BAR_SETTLE_GRACE_SECONDS
                 # 其餘：正好在下一根 bar 收盤時刻到期。下游 trim_to_confirmed_15m_bars
                 # 以牆鐘判斷收盤，快取不可跨過收盤邊界，否則會把部分 K 棒當已收盤。
-                boundary = min(
-                    open_dt + timedelta(seconds=(n_done + 1) * bar), close_dt
-                )
-                return boundary.timestamp()
+                return _intraday_bar_expiry(now_et, open_dt, bar, close_dt)
             if interval in ("1d", "5d", "1wk", "1mo", "3mo"):
                 # 日線 TTL 一律封頂於「收盤＋定案寬限」：盤中抓到的最後一根日線 bar
                 # 是未定案快照，不可跨過收盤沿用到收盤後（否則 6 小時 TTL 會讓 15:00
@@ -203,11 +229,48 @@ def history_cache_expiry(interval: str, period: str, now_ts: float) -> float:
         ):
             return now_ts + _POST_CLOSE_SHORT_TTL_SECONDS
         if now_et < open_dt - pre_open_offset:
-            return max((open_dt - pre_open_offset).timestamp(), min_expiry)
-        if now_et < open_dt:
-            return max(open_dt.timestamp() + _BAR_SETTLE_GRACE_SECONDS, min_expiry)
+            default_offhours_expiry = max(
+                (open_dt - pre_open_offset).timestamp(), min_expiry
+            )
+        elif now_et < open_dt:
+            default_offhours_expiry = max(
+                open_dt.timestamp() + _BAR_SETTLE_GRACE_SECONDS, min_expiry
+            )
+        else:
+            default_offhours_expiry = _next_trading_pre_open_expiry(
+                now_et, now_ts, pre_open_offset, min_expiry
+            )
+    else:
+        default_offhours_expiry = _next_trading_pre_open_expiry(
+            now_et, now_ts, pre_open_offset, min_expiry
+        )
 
-    # 非交易日，或今日收盤 30 分後：下一交易日開盤前刷新點
+    if is_equity_extended_hours(now_et):
+        bar = _INTRADAY_BAR_SECONDS.get(interval)
+        if bar is not None:
+            if prepost:
+                midnight_et = now_et.replace(hour=0, minute=0, second=0, microsecond=0)
+                window_end = get_equity_23x5_window_end_et(now_et)
+                return _intraday_bar_expiry(
+                    now_et, midnight_et, bar, window_end, cap_grace=True
+                )
+            return default_offhours_expiry
+        if period in _LIVE_DAILY_PERIODS:
+            return max(
+                min(now_ts + _LIVE_DAILY_TTL_SECONDS, default_offhours_expiry),
+                min_expiry,
+            )
+
+    return default_offhours_expiry
+
+
+def _next_trading_pre_open_expiry(
+    now_et: datetime,
+    now_ts: float,
+    pre_open_offset: timedelta,
+    min_expiry: float,
+) -> float:
+    """非交易日或今日收盤 30 分後：下一交易日開盤前刷新點。"""
     next_day = _next_trading_day_on_or_after(now_et.date() + timedelta(days=1))
     next_window = _session_window(next_day)
     if next_window is None:  # 理論上不會發生（掃描上限 14 天）；保守 6 小時
@@ -269,7 +332,9 @@ def invalidate_quote_cache(symbol: str) -> None:
     """只移除單一標的的報價快取 (與 get_quote 相同的 ticker 清洗)，不影響全站其他標的。"""
     from services.market_data_service._core import _sanitize_ticker
 
-    _quote_cache.pop(_sanitize_ticker(symbol), None)
+    clean = _sanitize_ticker(symbol)
+    _quote_cache.pop(clean, None)
+    _quote_cache.pop(f"{clean}__ext", None)
 
 
 def clear_profile_cache() -> None:

@@ -146,3 +146,118 @@ def test_half_day_post_close_window() -> None:
 def test_never_returns_past_time() -> None:
     now = _ts(2026, 10, 7, 8, 29) + 50  # 距 08:30 僅 10 秒
     assert history_cache_expiry("1d", "1y", now) >= now + 60
+
+
+@pytest.mark.parametrize(
+    "now,interval,expected",
+    [
+        # 週日 21:07 ET (OVERNIGHT，避開 21:05 收盤後 60s 寬限)：15m→21:15、5m→21:10、1h→22:00
+        (_ts(2026, 10, 11, 21, 5), "15m", _ts(2026, 10, 11, 21, 15)),
+        (_ts(2026, 10, 11, 21, 7), "5m", _ts(2026, 10, 11, 21, 10)),
+        (_ts(2026, 10, 11, 21, 5), "1h", _ts(2026, 10, 11, 22, 0)),
+        # 週三 01:07 ET (OVERNIGHT)
+        (_ts(2026, 10, 7, 1, 7), "15m", _ts(2026, 10, 7, 1, 15)),
+        # 週三 07:07 ET (PRE_MARKET)
+        (_ts(2026, 10, 7, 7, 7), "15m", _ts(2026, 10, 7, 7, 15)),
+        # 週三 17:07 ET (AFTER_HOURS，過了收盤後 30 分)
+        (_ts(2026, 10, 7, 17, 7), "15m", _ts(2026, 10, 7, 17, 15)),
+    ],
+)
+def test_extended_prepost_intraday_bar_alignment(
+    now: float, interval: str, expected: float
+) -> None:
+    assert history_cache_expiry(interval, "5d", now, prepost=True) == pytest.approx(
+        expected, abs=1
+    )
+
+
+def test_extended_prepost_settle_grace_and_window_end_caps() -> None:
+    # 寬限內：21:15:20 → 21:16:00；寬限後：21:16:00 → 21:30:00
+    in_grace = _ts(2026, 10, 11, 21, 15) + 20
+    assert history_cache_expiry("15m", "5d", in_grace, prepost=True) == pytest.approx(
+        _ts(2026, 10, 11, 21, 15) + 60
+    )
+    after_grace = _ts(2026, 10, 11, 21, 15) + 60
+    assert history_cache_expiry(
+        "15m", "5d", after_grace, prepost=True
+    ) == pytest.approx(_ts(2026, 10, 11, 21, 30))
+
+    # 視窗結束上限：OVERNIGHT 02:45 1h → 03:00 (MAINTENANCE 開始)
+    assert history_cache_expiry(
+        "1h", "5d", _ts(2026, 10, 7, 2, 45), prepost=True
+    ) == pytest.approx(_ts(2026, 10, 7, 3, 0))
+    # PRE_MARKET 09:15 1h → 09:30 (REGULAR 開盤)
+    assert history_cache_expiry(
+        "1h", "5d", _ts(2026, 10, 7, 9, 15), prepost=True
+    ) == pytest.approx(_ts(2026, 10, 7, 9, 30))
+    # AFTER_HOURS 19:30 1h → 20:00
+    assert history_cache_expiry(
+        "1h", "5d", _ts(2026, 10, 7, 19, 30), prepost=True
+    ) == pytest.approx(_ts(2026, 10, 7, 20, 0))
+    # 半日市 AFTER_HOURS 16:30 1h → 17:00
+    assert history_cache_expiry(
+        "1h", "5d", _ts(2026, 11, 27, 16, 30), prepost=True
+    ) == pytest.approx(_ts(2026, 11, 27, 17, 0))
+
+
+@pytest.mark.parametrize(
+    "now",
+    [
+        _ts(2026, 10, 11, 20, 0),  # 週日 20:00 ET 夜盤開盤
+        _ts(2026, 10, 7, 7, 0),  # 盤前
+        _ts(2026, 10, 7, 17, 0),  # 盤後
+    ],
+)
+def test_live_daily_periods_15m_ttl_during_23x5_extended(now: float) -> None:
+    for period in ("1d", "2d", "5d"):
+        assert history_cache_expiry("1d", period, now) == pytest.approx(
+            now + 900, abs=1
+        )
+
+
+def test_live_daily_periods_capped_near_pre_open_and_open() -> None:
+    # 08:25 距 08:30 僅 5 分 → 封頂於 08:30
+    assert history_cache_expiry("1d", "5d", _ts(2026, 10, 7, 8, 25)) == pytest.approx(
+        _ts(2026, 10, 7, 8, 30), abs=1
+    )
+    # 09:25 距 09:30+60s 僅 6 分 → 封頂於 09:31
+    assert history_cache_expiry("1d", "5d", _ts(2026, 10, 7, 9, 25)) == pytest.approx(
+        _ts(2026, 10, 7, 9, 30) + 60, abs=1
+    )
+
+
+def test_long_daily_and_rth_intraday_still_freeze_during_extended() -> None:
+    for now, expected_refresh in (
+        (_ts(2026, 10, 11, 21, 5), _ts(2026, 10, 12, 8, 30)),
+        (_ts(2026, 10, 7, 7, 0), _ts(2026, 10, 7, 8, 30)),
+        (_ts(2026, 10, 7, 17, 0), _ts(2026, 10, 8, 8, 30)),
+    ):
+        assert history_cache_expiry("1d", "1y", now) == pytest.approx(
+            expected_refresh, abs=1
+        )
+        assert history_cache_expiry("1d", "1mo", now) == pytest.approx(
+            expected_refresh, abs=1
+        )
+        assert history_cache_expiry("15m", "5d", now, prepost=False) == pytest.approx(
+            expected_refresh, abs=1
+        )
+
+
+def test_maintenance_and_weekend_still_freeze() -> None:
+    # MAINTENANCE 03:30 ET → 凍結至 08:30 ET
+    maint = _ts(2026, 10, 7, 3, 30)
+    assert history_cache_expiry("15m", "5d", maint, prepost=True) == pytest.approx(
+        _ts(2026, 10, 7, 8, 30), abs=1
+    )
+    assert history_cache_expiry("1d", "5d", maint) == pytest.approx(
+        _ts(2026, 10, 7, 8, 30), abs=1
+    )
+
+    # 週六休市 → 凍結至週一 08:30 ET
+    sat = _ts(2026, 10, 10, 12, 0)
+    assert history_cache_expiry("15m", "5d", sat, prepost=True) == pytest.approx(
+        _ts(2026, 10, 12, 8, 30), abs=1
+    )
+    assert history_cache_expiry("1d", "5d", sat) == pytest.approx(
+        _ts(2026, 10, 12, 8, 30), abs=1
+    )
