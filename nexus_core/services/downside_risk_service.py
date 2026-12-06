@@ -129,6 +129,16 @@ def get_cached_series(user_id: int) -> Optional[PortfolioReturnSeries]:
     return _series_cache.get(user_id)
 
 
+def get_cached_series_symbols() -> list[str]:
+    """回傳目前快取中所有投組報酬序列涵蓋的不重複標的清單（已排序）。"""
+    symbols: set[str] = set()
+    for series in _series_cache.values():
+        symbols.update(str(sym).upper() for sym in series.weights)
+        if isinstance(getattr(series, "exposure", None), PortfolioExposure):
+            symbols.update(str(sym).upper() for sym in series.exposure.symbols)
+    return sorted(symbols)
+
+
 # ---------------------------------------------------------------------------
 # 持倉讀取
 # ---------------------------------------------------------------------------
@@ -480,7 +490,7 @@ async def run_intraday_downside_checks(
     """盤中回撤檢查：只使用已快取的報酬序列 + 即時報價，不抓任何歷史資料。"""
     if not _job_allowed(bot):
         return
-    today_str = datetime.now(market_time.ny_tz).strftime("%Y%m%d")
+    today_str = market_time.get_23x5_session_date().strftime("%Y%m%d")
     for uid, series in list(_series_cache.items()):
         try:
             r_today = intraday_return(series, live_prices)

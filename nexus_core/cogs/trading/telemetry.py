@@ -4,11 +4,10 @@ cogs/trading/telemetry.py
 委託單 Telemetry 對齊警報排程 (盤中每 30 分鐘)。
 """
 
-from typing import Any
+from typing import Any, Mapping
 import asyncio
 import hashlib
 import logging
-from datetime import datetime
 
 from discord.ext import tasks, commands
 
@@ -18,6 +17,21 @@ from services.notification_dispatcher import notify_many
 from cogs.embed_builder import create_telemetry_alignment_embeds
 
 logger = logging.getLogger(__name__)
+
+
+_ACTIVE_TELEMETRY_SESSIONS = ("REGULAR", "PRE_MARKET", "AFTER_HOURS", "OVERNIGHT")
+
+
+def _is_order_active_in_session(order: Mapping[str, Any], session: str) -> bool:
+    """依目前交易時段與委託單效期（DAY / EXT_DAY / NIGHT / GTC_90）過濾活躍委託單。"""
+    if session == "REGULAR":
+        return True
+    validity = str(order.get("validity") or "DAY").upper()
+    if session in ("PRE_MARKET", "AFTER_HOURS"):
+        return validity in ("EXT_DAY", "GTC_90")
+    if session == "OVERNIGHT":
+        return validity in ("NIGHT", "GTC_90")
+    return False
 
 
 class TelemetryMonitorCog(commands.Cog):
@@ -32,10 +46,12 @@ class TelemetryMonitorCog(commands.Cog):
 
     @tasks.loop(minutes=30)
     async def monitor_order_telemetry_alignment_task(self) -> None:
-        """盤中每 30 分鐘推播委託單 Telemetry 對齊警報（需於 /notif_settings 手動開啟）"""
+        """每 30 分鐘依 23/5 時段與效期推播委託單 Telemetry 對齊警報（需於 /notif_settings 手動開啟）"""
         if not getattr(self.bot, "_is_leader_instance", True):
             return
-        if not market_time.is_market_open():
+        is_rth = bool(market_time.is_market_open())
+        session = "REGULAR" if is_rth else market_time.get_equity_session()
+        if session not in _ACTIVE_TELEMETRY_SESSIONS:
             return
 
         from services.llm_service import is_memory_safe
@@ -47,7 +63,7 @@ class TelemetryMonitorCog(commands.Cog):
             return
 
         try:
-            await _dispatch_order_telemetry_alignment_alert(self.bot)
+            await _dispatch_order_telemetry_alignment_alert(self.bot, session=session)
         except Exception as e:
             logger.error(f"委託單 Telemetry 對齊警報執行錯誤: {e}")
 
@@ -56,8 +72,15 @@ class TelemetryMonitorCog(commands.Cog):
         await self.bot.wait_until_ready()
 
 
-async def _dispatch_order_telemetry_alignment_alert(bot: Any) -> None:
+async def _dispatch_order_telemetry_alignment_alert(
+    bot: Any,
+    *,
+    session: str = "REGULAR",
+) -> None:
     """獨立的委託單 Telemetry 對齊警報發送邏輯，可供其他模組呼叫。"""
+    if session not in _ACTIVE_TELEMETRY_SESSIONS:
+        return
+
     from database.orders import get_all_active_orders
     from services.order_telemetry_service import (
         build_telemetry_alignment_items,
@@ -74,6 +97,8 @@ async def _dispatch_order_telemetry_alignment_alert(bot: Any) -> None:
     orders_by_uid: dict[int, list[dict[str, Any]]] = {}
     for o in all_orders:
         if str(o.get("side") or "BUY").upper() == "SELL":
+            continue
+        if not _is_order_active_in_session(o, session):
             continue
         uid = int(o.get("user_id") or 0)
         if uid <= 0:
@@ -93,12 +118,17 @@ async def _dispatch_order_telemetry_alignment_alert(bot: Any) -> None:
             holdings=user_holdings, trades=user_trades
         )
 
+        build_kwargs: dict[str, Any] = {
+            "user_id": uid,
+            "orders": orders,
+            "holding_type": holding_type,
+            "holding_map": holding_map,
+            "macro_event_dates": macro_event_dates,
+        }
+        if session != "REGULAR":
+            build_kwargs["include_extended"] = True
         alignment_items, truncated = await build_telemetry_alignment_items(
-            user_id=uid,
-            orders=orders,
-            holding_type=holding_type,
-            holding_map=holding_map,
-            macro_event_dates=macro_event_dates,
+            **build_kwargs
         )
 
         filtered_items = []
@@ -136,7 +166,7 @@ async def _dispatch_order_telemetry_alignment_alert(bot: Any) -> None:
                 )
             ).encode("utf-8")
         ).hexdigest()[:12]
-        today_str = datetime.now(market_time.ny_tz).strftime("%Y%m%d")
+        today_str = market_time.get_23x5_session_date().strftime("%Y%m%d")
         await notify_many(
             bot,
             uid,
