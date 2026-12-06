@@ -495,13 +495,19 @@ class PortfolioMonitorCog(commands.Cog):
         """每 15 分鐘審計真實持倉風險 (DITM & Gamma Fragility)"""
         if not getattr(self.bot, "_is_leader_instance", True):
             return
-        if not market_time.is_market_open():
+        is_rth = bool(market_time.is_market_open())
+        is_extended_23x5 = (not is_rth) and market_time.is_equity_23x5_open()
+        if not is_rth and not is_extended_23x5:
             return
 
         from services.llm_service import is_memory_safe
 
         if not is_memory_safe():
             logger.warning("🛡️ [NRO] 記憶體水位過高 (RAM+Swap > 85%)，跳過本輪審計。")
+            return
+
+        if not is_rth:
+            await self._run_extended_hours_downside_monitor()
             return
 
         logger.info("🛡️ [NRO] 開始執行真實持倉風險審計...")
@@ -1603,6 +1609,45 @@ class PortfolioMonitorCog(commands.Cog):
         finally:
             evaluation_recorder.reset_evaluation_source(eval_source_token)
             await evaluation_recorder.flush_evaluations()
+            await flush_dispatch_records()
+
+    async def _run_extended_hours_downside_monitor(self) -> None:
+        """延長時段 (23/5) 輕量現貨下行監控：僅以快取報酬序列與延長時段報價計算回撤，不觸及期權／GEX／轉倉引擎。"""
+        import asyncio
+
+        from services import market_data_service
+        from services.downside_risk_service import (
+            get_cached_series_symbols,
+            run_intraday_downside_checks,
+        )
+
+        symbols = get_cached_series_symbols()
+        if not symbols:
+            return
+
+        sem = asyncio.Semaphore(3)
+
+        async def _fetch_price(sym: str) -> tuple[str, float]:
+            async with sem:
+                try:
+                    quote = await market_data_service.get_quote(
+                        sym, include_extended=True
+                    )
+                    price = float((quote or {}).get("c") or 0.0)
+                    return sym, price
+                except Exception as e:
+                    logger.warning(f"[NRO][23/5] {sym} 延長時段報價抓取失敗: {e}")
+                    return sym, 0.0
+
+        try:
+            results = await asyncio.gather(*(_fetch_price(sym) for sym in symbols))
+            live_prices: dict[str, float] = {
+                sym: price for sym, price in results if price > 0.0
+            }
+            await run_intraday_downside_checks(self.bot, live_prices)
+        except Exception as e:
+            logger.error(f"[NRO][23/5] 延長時段下行風險監控錯誤: {e}")
+        finally:
             await flush_dispatch_records()
 
     @monitor_real_portfolio_task.before_loop

@@ -279,3 +279,56 @@ def test_snapshot_fields_render_without_data() -> None:
     )
     assert "-15%" in (embed.title or "")
     assert all(len(f.value or "") <= 1024 for f in embed.fields)
+
+
+def test_get_cached_series_symbols_returns_sorted_unique() -> None:
+    assert svc.get_cached_series_symbols() == []
+
+    exp1 = svc.PortfolioExposure({"MSFT": 5.0, "AAPL": 10.0}, {}, 0.0, 0.0)
+    exp2 = svc.PortfolioExposure({"NVDA": 3.0, "AAPL": 2.0}, {}, 0.0, 0.0)
+    s1 = svc.compute_return_series(
+        1, exp1, {"MSFT": _closes([100.0, 102.0]), "AAPL": _closes([150.0, 153.0])}
+    )
+    s2 = svc.compute_return_series(
+        2, exp2, {"NVDA": _closes([120.0, 125.0]), "AAPL": _closes([150.0, 153.0])}
+    )
+    assert s1 is not None and s2 is not None
+    svc._series_cache[1] = s1
+    svc._series_cache[2] = s2
+
+    assert svc.get_cached_series_symbols() == ["AAPL", "MSFT", "NVDA"]
+
+
+@pytest.mark.asyncio
+async def test_intraday_check_dedup_uses_23x5_session_date(db_conn: Any) -> None:
+    """盤中／延長時段回撤去重鍵必須採用 23/5 交易歸屬日而非牆上日曆日。"""
+    exp = svc.PortfolioExposure({"AAPL": 10.0}, {}, 0.0, 0.0)
+    # 樣本數須 >= MIN_VAR_SAMPLES (60)；即時價再跌 20%，必定觸發 DRAWDOWN 階梯
+    closes = _closes([100.0] * 65)
+    series = svc.compute_return_series(4301, exp, {"AAPL": closes})
+    assert series is not None
+    svc._series_cache[4301] = series
+
+    bot = MagicMock()
+    bot._is_leader_instance = True
+    bot.queue_dm = AsyncMock()
+    database.set_user_notification_setting(4301, "risk_portfolio_downside", True)
+
+    with (
+        patch("services.llm_service.is_memory_safe", return_value=True),
+        patch(
+            "services.downside_risk_service.market_time.get_23x5_session_date",
+            return_value=date(2026, 12, 7),
+        ),
+        patch(
+            "services.downside_risk_service.notify",
+            new=AsyncMock(return_value=True),
+        ) as mock_notify,
+    ):
+        await svc.run_intraday_downside_checks(bot, {"AAPL": 80.0})
+
+    mock_notify.assert_awaited_once()
+    assert mock_notify.await_args is not None
+    dedup_key = mock_notify.await_args.kwargs["dedup_key"]
+    assert dedup_key.startswith("downside_dd_4301_")
+    assert dedup_key.endswith("_20261207")

@@ -83,13 +83,19 @@ def build_outcome_row(
     atr_1d = float(row.get("atr_1d") or 0.0)
     if atr_1d <= 0 and daily is not None and not daily.empty:
         from market_analysis.atr_utils import compute_atr_14_from_daily_df
+        from market_time import ny_tz
 
         idx = pd.DatetimeIndex(daily.index)
         cutoff = pd.Timestamp(entry_ts)
         if idx.tz is None:
-            cutoff = cutoff.tz_localize(None)
+            if cutoff.tzinfo is not None:
+                cutoff = cutoff.tz_convert(ny_tz).tz_localize(None)
         else:
-            cutoff = cutoff.tz_convert(idx.tz)
+            cutoff = (
+                cutoff.tz_localize(idx.tz)
+                if cutoff.tzinfo is None
+                else cutoff.tz_convert(idx.tz)
+            )
         atr_1d = compute_atr_14_from_daily_df(daily[idx <= cutoff])
     if atr_1d <= 0:
         return no_data

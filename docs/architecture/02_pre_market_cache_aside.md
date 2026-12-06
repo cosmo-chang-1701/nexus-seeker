@@ -147,18 +147,22 @@ flowchart TD
 | Yahoo | 無官方配額，依 IP 觸發 429／`YFRateLimitError`；1m 約 7 天、<1d 約 60 天、1h 約 730 天 | 全部 Yahoo 流量（本地 yfinance＋core→edge 即時 scrape＋`/x` 深度分析的 volume profile）共用 `yahoo_slot()`（`rate_gate` 的 yahoo 閘門）預算與全域 429 冷卻；429 時**不得**改用資料中心 IP 直連；排隊逾時／佇列滿載視為暫時性失敗（`YahooEdgeBusyError`） |
 | Yahoo 資料節奏 | 盤中 K 棒在 bar 收盤後才定案；期權約延遲 15 分、OI 日更；除權息調整於開盤前生效 | TTL 對齊 K 棒邊界、edge 快照週期（30 分）與交易時段 |
 
-歷史 K 線記憶體快取（`_history_cache`）到期時間由純函式 `history_cache_expiry(interval, period, now_ts)` 決定，不再對所有 interval 固定 6 小時：
+歷史 K 線記憶體快取（`_history_cache`）到期時間由純函式 `history_cache_expiry(interval, period, now_ts, *, prepost=False)` 決定，不再對所有 interval 固定 6 小時：
 
 | 時段 | interval／period | 到期時間 |
 | :--- | :--- | :--- |
 | 盤中（含半日市，以 NYSE 行事曆 open／close 為準） | intraday（1m–90m） | 正好在下一根 bar 收盤時刻（不超過收盤）；若抓取當下落在某根 bar 收盤後 60 秒定案寬限內，只快取到寬限結束（下游以牆鐘判斷 bar 收盤，快取不可跨過收盤邊界） |
-| 盤中 | 日線以上且 period 屬 `1d`／`2d`／`5d`（被當現值用的短期日線，如 VIX 期限結構、原油、跳空） | `min(現在 ＋ 15 分鐘, 收盤 ＋ 60 秒)` |
+| 盤中 | 日線以上且 period 屬 `_LIVE_DAILY_PERIODS`（`1d`／`2d`／`5d`，被當現值用的短期日線，如 VIX 期限結構、原油、跳空） | `min(現在 ＋ 15 分鐘, 收盤 ＋ 60 秒)` |
 | 盤中 | 其他指標用日線（period ≥ 1mo） | `min(現在 ＋ 6 小時, 收盤 ＋ 60 秒)`（日線不跨過收盤；例：15:00 抓 1y/1d 於 16:01 到期） |
 | 盤中 | 未知 interval | 現在 ＋ 15 分鐘（保守） |
 | 收盤後 30 分內 | 全部 | 現在 ＋ 5 分鐘（最後一根 bar 仍可能被修正） |
-| 其餘盤外，開盤前 60 分以前 | 全部 | 當日 08:30 ET（除權息調整於開盤前生效，08:45 預熱需拿到新資料） |
+| 23/5 延長／夜盤（`is_equity_extended_hours`，且過了收盤後 30 分） | `prepost=True` 的 intraday（1m–90m） | 以美東午夜為錨對齊下一根 bar 收盤時刻（含 60 秒定案寬限），並封頂於當前 23/5 子時段結束時刻（`get_equity_23x5_window_end_et`，即 `03:00` 維護窗前、`market_open` 或 `20:00`／半日市 `17:00`）；與 `prepost=False` 採獨立 4-tuple 快取鍵 `(symbol, period, interval, True)` 隔離 |
+| 23/5 延長／夜盤（同上） | `_LIVE_DAILY_PERIODS`（`1d`／`2d`／`5d`）短期「現值」日線 | 上限 15 分鐘：`max(min(現在 ＋ 15 分鐘, 盤外預設刷新點), 現在 ＋ 60 秒)`（不跨過次一 `08:30 ET`／開盤刷新點） |
+| 其餘盤外，交易日開盤前 60 分以前（含維護窗 `03:00–04:00 ET`、延長時段內長週期日線 `1y`/`1mo` 與 `prepost=False` 日內 K 線） | 全部 | 當日 `08:30 ET`（除權息調整於開盤前生效，08:45 預熱需拿到新資料） |
 | 開盤前 60 分～開盤 | 全部 | 開盤 ＋ 60 秒 |
-| 收盤 30 分後／週末／假日 | 全部 | 下一交易日 08:30 ET；一律不早於現在 ＋ 60 秒 |
+| 收盤 30 分後（含 `AFTER_HOURS`／晚間 `OVERNIGHT` `20:00–24:00 ET` 長週期日線與 `prepost=False` 日內 K 線）／週末／假日 | 全部 | 下一交易日 `08:30 ET`；一律不早於現在 ＋ 60 秒 |
+
+**延長時段報價隔離快取（`get_quote(..., include_extended=True)`）**：處於盤外 23/5 活躍延長時段（`OVERNIGHT`／`PRE_MARKET`／`AFTER_HOURS`）且傳入 `include_extended=True` 的個股／ETF，會跳過僅涵蓋 RTH 的 Alpaca 串流並改用隔離快取鍵 `{symbol}__ext`（TTL 仍為 `_QUOTE_CACHE_TTL = 15` 秒），同時要求 Finnhub 時間戳年齡不超過 `_FINNHUB_QUOTE_STALE_THRESHOLD_SECONDS = 300` 秒，逾時即轉向 yfinance `period="2d", interval="5m", prepost=True` 取得最新延長／夜盤成交價與官方前收盤 `pc`。
 
 背景路徑的 intraday（< 1d）`force_refresh=True` 在 `get_history_df` 開頭被忽略，改由上述 bar 對齊快取承接（同一輪多個模組共用同一份）；互動路徑（`/x`，已標記 interactive）與日線 `force_refresh` 行為不變。
 
@@ -170,10 +174,13 @@ flowchart TD
 
 | 常數名稱 | 數值 | 意涵 | 程式碼檔案路徑 |
 | :--- | :--- | :--- | :--- |
-| `_LIVE_DAILY_TTL_SECONDS` | `900` 秒 | 盤中短期日線到期 | `nexus_core/services/market_data_service/caches.py` |
+| `_LIVE_DAILY_PERIODS` | `{"1d", "2d", "5d"}` | 盤中與 23/5 延長時段套用 15 分鐘 TTL 上限且不做 stale 回退之短期「現值」日線集合 | `nexus_core/services/market_data_service/caches.py` |
+| `_LIVE_DAILY_TTL_SECONDS` | `900` 秒 | 盤中與 23/5 延長時段短期日線到期上限 | `nexus_core/services/market_data_service/caches.py` |
+| `_HISTORY_CACHE_TTL` | `21600` 秒 (6 小時) | 盤中長週期指標日線（`1y`/`1mo` 等）之 TTL 上限（封頂於收盤＋寬限；盤外凍結至 `08:30 ET`） | `nexus_core/services/market_data_service/caches.py` |
 | `_BAR_SETTLE_GRACE_SECONDS` | `60` 秒 | bar 收盤後等 Yahoo 定案（寬限內抓取的資料只快取到寬限結束） | `nexus_core/services/market_data_service/caches.py` |
 | `_POST_CLOSE_SETTLE_SECONDS`／`_POST_CLOSE_SHORT_TTL_SECONDS` | `1800`／`300` 秒 | 收盤後 30 分內短 TTL | `nexus_core/services/market_data_service/caches.py` |
 | `_PRE_OPEN_REFRESH_OFFSET_MINUTES` | `60` 分 | 次交易日開盤前 60 分（08:30 ET）刷新 | `nexus_core/services/market_data_service/caches.py` |
+| `_QUOTE_CACHE_TTL`／`_FINNHUB_QUOTE_STALE_THRESHOLD_SECONDS` | `15`／`300` 秒 | 即時報價快取 TTL 與 Finnhub 陳舊時間戳判定門檻（`include_extended=True` 時於 23/5 延長時段同樣生效） | `nexus_core/services/market_data_service/caches.py` |
 | `_IV_CACHE_TTL` | `1800` 秒 | IV 記憶體快取，對齊 edge 快照週期 | `nexus_core/market_analysis/sentiment/cache.py` |
 
 ---
@@ -203,9 +210,13 @@ flowchart TD
   - `get_unified_max_pain`: Cache-Aside 檢核、偏離校驗與調度核心
   - `_MARKET_CACHE_MAX_AGE_SECONDS`: 6 小時絕對過期常數
 - `nexus_core/services/market_data_service/caches.py`
-  - `history_cache_expiry`: 歷史 K 線依 interval × 交易時段決定到期時間（純函式）
+  - `history_cache_expiry`: 歷史 K 線依 interval × 交易時段 × `prepost` 決定到期時間（純函式）
 - `nexus_core/services/market_data_service/history.py`
-  - `get_history_df`: bar 對齊快取、背景 intraday `force_refresh` 忽略、日線 stale-on-error
+  - `get_history_df`: bar 對齊快取（`prepost=True` 採 4-tuple 隔離鍵）、背景 intraday `force_refresh` 忽略、日線 stale-on-error
+- `nexus_core/services/market_data_service/quote.py`
+  - `get_quote`: 支援 `include_extended=True` 延長時段隔離快取（`{symbol}__ext`）與 `2d`/`5m` `prepost=True` 回退
+- `nexus_core/market_time.py`
+  - `is_equity_extended_hours`、`get_equity_23x5_window_end_et`: 23/5 延長時段判定與子時段結束時刻計算
 - `nexus_core/services/single_flight.py`
   - `SingleFlightManager`: 併發去重與防範驚群效應管理器
 - `nexus_core/database/market_cache.py`

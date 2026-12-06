@@ -1,6 +1,6 @@
-from typing import Any
+from typing import Any, Literal
 import pandas_market_calendars as mcal
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 import logging
@@ -171,6 +171,135 @@ def is_nyse_trading_day(day: date) -> bool:
     """
     schedule = nyse_calendar.schedule(start_date=day, end_date=day)
     return not schedule.empty
+
+
+# ---------------------------------------------------------------------------
+# 美股 23/5 全時段（夜盤 / 每日維護 / 盤前 / 常規 / 盤後 / 休市）
+# ---------------------------------------------------------------------------
+EquitySession = Literal[
+    "OVERNIGHT",
+    "MAINTENANCE",
+    "PRE_MARKET",
+    "REGULAR",
+    "AFTER_HOURS",
+    "CLOSED",
+]
+
+PRE_MARKET_START_ET: dtime = dtime(4, 0)
+AFTER_HOURS_END_ET: dtime = dtime(20, 0)
+AFTER_HOURS_DURATION_HOURS: int = 4
+OVERNIGHT_START_ET: dtime = dtime(20, 0)
+MAINTENANCE_START_ET: dtime = dtime(3, 0)
+MAINTENANCE_END_ET: dtime = dtime(4, 0)
+
+ACTIVE_23X5_SESSIONS: frozenset[str] = frozenset(
+    {"OVERNIGHT", "PRE_MARKET", "REGULAR", "AFTER_HOURS"}
+)
+EXTENDED_23X5_SESSIONS: frozenset[str] = frozenset(
+    {"OVERNIGHT", "PRE_MARKET", "AFTER_HOURS"}
+)
+
+
+def _resolve_23x5_session(
+    now: datetime | None = None,
+) -> tuple[EquitySession, datetime | None]:
+    """解析美股 23/5 當前時段與該活躍子時段之結束時刻（美東 aware datetime）。
+
+    將時段分類與結束時刻集中於單一邏輯，避免呼叫端各自計算而漂移；
+    `MAINTENANCE` 與 `CLOSED` 無活躍視窗，結束時刻回傳 None。
+    行事曆查詢失敗時 fail-safe 回傳 `("CLOSED", None)`。
+    """
+    now_ny = _normalize_to_et(now)
+    today = now_ny.date()
+    now_t = now_ny.time()
+    try:
+        schedule = nyse_calendar.schedule(start_date=today, end_date=today)
+        if not schedule.empty:
+            if now_t < MAINTENANCE_START_ET:
+                return (
+                    "OVERNIGHT",
+                    datetime.combine(today, MAINTENANCE_START_ET, tzinfo=ny_tz),
+                )
+            if now_t < MAINTENANCE_END_ET:
+                return ("MAINTENANCE", None)
+
+            row = schedule.iloc[0]
+            open_dt: datetime = row["market_open"].tz_convert(ny_tz).to_pydatetime()
+            close_dt: datetime = row["market_close"].tz_convert(ny_tz).to_pydatetime()
+            if now_ny < open_dt:
+                return ("PRE_MARKET", open_dt)
+            if now_ny <= close_dt:
+                return ("REGULAR", close_dt)
+
+            ah_hard_cap = datetime.combine(today, AFTER_HOURS_END_ET, tzinfo=ny_tz)
+            after_hours_end = min(
+                close_dt + timedelta(hours=AFTER_HOURS_DURATION_HOURS),
+                ah_hard_cap,
+            )
+            if now_ny < after_hours_end:
+                return ("AFTER_HOURS", after_hours_end)
+
+        if now_t >= OVERNIGHT_START_ET:
+            tomorrow = today + timedelta(days=1)
+            if is_nyse_trading_day(tomorrow):
+                return (
+                    "OVERNIGHT",
+                    datetime.combine(tomorrow, MAINTENANCE_START_ET, tzinfo=ny_tz),
+                )
+    except Exception as e:
+        logger.debug("判定美股 23/5 交易時段失敗: %s", e)
+        return ("CLOSED", None)
+
+    return ("CLOSED", None)
+
+
+def get_equity_session(now: datetime | None = None) -> EquitySession:
+    """取得美東時間 `now` 所屬的美股 23/5 時段分類。
+
+    - `OVERNIGHT`：交易日 `00:00–03:00 ET`，或前一日 `20:00–24:00 ET` 且隔日為 NYSE 交易日（含週日 20:00）。
+    - `MAINTENANCE`：交易日每日結算維護空窗 `03:00–04:00 ET`。
+    - `PRE_MARKET`：交易日 `04:00 ET` 至 `market_open`（不含）。
+    - `REGULAR`：交易日 `market_open` 至 `market_close`（含兩端，支援半日市 13:00 收盤）。
+    - `AFTER_HOURS`：交易日收盤後至 `min(market_close + 4h, 20:00 ET)`（半日市止於 `17:00 ET`）。
+    - `CLOSED`：其餘休市時間（含週五 20:00–週日 20:00、國定假日及半日市 17:00–20:00）。
+    """
+    session, _ = _resolve_23x5_session(now)
+    return session
+
+
+def is_equity_23x5_open(now: datetime | None = None) -> bool:
+    """美股 23/5 是否處於可交易時段（排除 `MAINTENANCE` 與 `CLOSED`）。"""
+    return get_equity_session(now) in ACTIVE_23X5_SESSIONS
+
+
+def is_equity_extended_hours(now: datetime | None = None) -> bool:
+    """是否處於美股延長交易時段（`OVERNIGHT`、`PRE_MARKET` 或 `AFTER_HOURS`）。"""
+    return get_equity_session(now) in EXTENDED_23X5_SESSIONS
+
+
+def get_equity_23x5_window_end_et(now: datetime | None = None) -> datetime | None:
+    """回傳當前活躍 23/5 子時段的結束時刻（美東 aware datetime）；`MAINTENANCE` 或 `CLOSED` 回傳 None。"""
+    _, window_end = _resolve_23x5_session(now)
+    return window_end
+
+
+def get_23x5_session_date(as_of: datetime | None = None) -> date:
+    """取得 23/5 交易日歸屬日期（將跨午夜夜盤 20:00–24:00 ET 歸屬至隔日交易日）。
+
+    當美東時間 `>= 20:00` 且隔日為 NYSE 交易日時回傳 `today + 1d`，其餘（含行事曆異常）
+    回傳 `today`。用於避免跨午夜夜盤的去重鍵與 K 棒比較被拆成兩個日曆日。
+    """
+    now_ny = _normalize_to_et(as_of)
+    today = now_ny.date()
+    if now_ny.time() >= OVERNIGHT_START_ET:
+        tomorrow = today + timedelta(days=1)
+        try:
+            if is_nyse_trading_day(tomorrow):
+                return tomorrow
+        except Exception as e:
+            logger.debug("計算 23/5 交易日歸屬日期失敗: %s", e)
+            return today
+    return today
 
 
 def count_nyse_sessions_after(start: date, end: date) -> int:

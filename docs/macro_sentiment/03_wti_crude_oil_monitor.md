@@ -34,7 +34,7 @@ $$\text{AlertType} = \begin{cases}
 \text{PCT\_SURGE} & \text{若有基準且 } \Delta P_{30m}\% \ge Threshold_{pct} \\
 \text{PCT\_PLUNGE} & \text{若有基準且 } \Delta P_{30m}\% \le -Threshold_{pct}
 \end{cases}$$
-無基準時不進行 PCT 類評估。UPPER／LOWER 為水位觸發，每使用者每類型每個 ET 日僅發送一次；若上一輪（30 分鐘前）基準價已越過同一閾值，標題改為「持續高於上限／持續低於下限」，否則為「突破上限／跌破下限」。
+無基準時不進行 PCT 類評估。UPPER／LOWER 為水位觸發，每使用者每類型每個 23/5 交易日（`market_time.get_23x5_session_date()`，將 `20:00–24:00 ET` 且隔日為 NYSE 交易日之夜盤歸屬隔日交易日）僅發送一次；若上一輪（30 分鐘前）基準價已越過同一閾值，標題改為「持續高於上限／持續低於下限」，否則為「突破上限／跌破下限」。
 
 ### 2.2 五階技術趨勢狀態機量化推導
 技術指標引擎 `market_analysis/wti_analysis.py` 整合 RSI(14)、MA20、MA50、MA200 與 ATR(14)。看多信號強度分數 $S_{bull} \in \{0, 1, 2, 3, 4\}$ 計算如下：
@@ -75,7 +75,7 @@ $$Risk_{adj} = Risk_{base} \times w_{vix} \times w_{oil} \times w_{regime}$$
 flowchart TD
     Tick([排程觸發: 每半小時 :00 與 :30]) --> LeaderCheck{是否為 Leader 實例?}
     LeaderCheck -- 否 --> Standby[略過本次監控]
-    LeaderCheck -- 是 --> QuietCheck{處於 ET 00:00 ~ 06:00?}
+    LeaderCheck -- 是 --> QuietCheck{處於 ET 03:00 ~ 04:00?}
 
     QuietCheck -- 是 --> QuietRefresh["仍抓取 CL=F 報價並更新<br/>macro_wti 與 macro_wti_prev_30m<br/>不評估使用者、不發送 DM"]
     QuietCheck -- 否 --> FetchQuote[抓取 CL=F 即時報價]
@@ -105,9 +105,9 @@ flowchart TD
 
 | 常數名稱 | 數值 / 門檻 | 物理約束與代碼意涵 | 程式碼檔案路徑 |
 | :--- | :--- | :--- | :--- |
-| `QUIET_HOUR_START` | `0` (00:00 ET) | 深夜防打擾靜默時段起點 | `nexus_core/cogs/trading/wti_monitor.py:26` |
-| `QUIET_HOUR_END` | `6` (06:00 ET) | 深夜防打擾靜默時段終點（06:00 ET 恢復推送） | `nexus_core/cogs/trading/wti_monitor.py:27` |
-| `_wti_scan_times` | 48 個時間點 | 24 小時每小時 `:00` 與 `:30` 嚴格時鐘對齊排程清單 | `nexus_core/cogs/trading/wti_monitor.py:30` |
+| `QUIET_HOUR_START` | `3` (03:00 ET) | 深夜靜默維護時段起點（對齊美股 23/5 每日維護空窗） | `nexus_core/cogs/trading/wti_monitor.py:28` |
+| `QUIET_HOUR_END` | `4` (04:00 ET) | 深夜靜默維護時段終點（04:00 ET 恢復推送） | `nexus_core/cogs/trading/wti_monitor.py:29` |
+| `_wti_scan_times` | 48 個時間點 | 24 小時每小時 `:00` 與 `:30` 嚴格時鐘對齊排程清單 | `nexus_core/cogs/trading/wti_monitor.py:32` |
 | `ENERGY_CORRELATED_SYMBOLS` | `["XLE", "XOM", "CVX", "OXY", "SLB", "USO"]` | 能源板塊核心衝擊關聯標的清單 | `nexus_core/market_analysis/wti_analysis.py:19` |
 | `OIL_GEOPOLITICAL_KEYWORDS` | 17 組關鍵字 | 地緣政治與產油國事件正則掃描關鍵字庫 | `nexus_core/market_analysis/wti_analysis.py:29` |
 | `OIL_RISK_TIER_1` | `< $75.0` ($w_{oil}=1.0$) | 原油價格常態無風險懲罰區間 | `nexus_core/market_analysis/wti_analysis.py:113` |
@@ -125,8 +125,9 @@ flowchart TD
 - RSI／MA／ATR 使用未調整的連續日線序列，換月時可能出現跳空缺口，僅供參考。
 - 取不到任何基準時，日／週漲跌幅顯示灰色 `--`，不以 `+0.00%` 代替。
 
-### 5.2 深夜靜默時段（Quiet Hours）例外
-- 00:00 至 06:00 ET 期間，監控器仍抓取 CL=F 報價並更新 SQLite 快取（`macro_wti` 與 `macro_wti_prev_30m`），維持 30 分鐘基準的連續性；但完全略過使用者評估與 Discord DM 派發，確保使用者作息不被打擾。CL=F 休市時段則整輪略過。
+### 5.2 深夜靜默維護時段（Quiet Hours）與 23/5 交易日去重
+- `03:00` 至 `04:00 ET` 期間（對齊美股 23/5 每日結算維護空窗），監控器仍抓取 `CL=F` 報價並更新 SQLite 快取（`macro_wti` 與 `macro_wti_prev_30m`），維持 30 分鐘基準的連續性；但完全略過使用者評估與 Discord DM 派發。`CL=F` 休市時段則整輪略過。
+- KV Cache 去重鍵 `wti_alert_{uid}_{today_str}_{alert_type}` 之 `today_str` 採用 `market_time.get_23x5_session_date()`，使跨午夜夜盤（`20:00–24:00 ET`）與隔日盤中共用同一交易日去重窗口。
 
 ### 5.3 能源關聯持倉自動標記
 - 當某用戶觸發警報時，系統自動交叉比對該用戶當前的自選清單（`get_user_watchlist`）與持倉（`get_user_holding_symbols`）。
@@ -142,8 +143,10 @@ flowchart TD
 ## 6. 核心程式碼檔案路徑關聯
 
 - `nexus_core/cogs/trading/wti_monitor.py`
-  - `wti_oil_monitor`: 24/7 每 30 分鐘背景輪詢任務
-  - `_evaluate_wti_alerts`: 遍歷用戶閾值與觸發警報
+  - `wti_oil_monitor`: 期貨 23/5 每 30 分鐘背景輪詢任務（`03:00–04:00 ET` 靜默維護）
+  - `_evaluate_wti_alerts`: 遍歷用戶閾值與觸發警報（採 `get_23x5_session_date()` 去重）
+- `nexus_core/market_time.py`
+  - `get_23x5_session_date`: 跨午夜 23/5 交易日歸屬計算
 - `nexus_core/market_analysis/wti_analysis.py`
   - `compute_oil_risk_weight`: 油價風險加權係數計算
   - `determine_oil_trend`: 五階技術趨勢狀態機

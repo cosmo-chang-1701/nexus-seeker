@@ -1,8 +1,9 @@
 from typing import Any, Dict
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
-from datetime import datetime, timezone
+from datetime import datetime
 
+import market_time
 from cogs.embed_builders.alert_embeds import create_vix_tail_risk_embed
 from cogs.trading.scheduler import SchedulerCog
 
@@ -184,8 +185,8 @@ async def test_dynamic_market_scanner_triggers_on_vix_surge(mock_bot: Any) -> No
         embed = kwargs["embed"]
         assert embed.title == "🦇 雷達：VIX 期限結構倒掛與黑天鵝預警"
 
-        # Check cooldown key was recorded
-        today_str = datetime.now(timezone.utc).strftime("%Y%m%d")
+        # Check cooldown key was recorded (aligned with 23/5 session date)
+        today_str = market_time.get_23x5_session_date().strftime("%Y%m%d")
         cooldown_key = f"macro_tail_risk_alert_123456789_{today_str}"
         assert saved_kv.get(cooldown_key) == 1
 
@@ -336,6 +337,180 @@ async def test_dynamic_market_scanner_spx_sanity_bounds(mock_bot: Any) -> None:
             call for call in mock_save_kv.call_args_list if call[0][0] == "macro_spx"
         ]
         assert len(spx_saves_high) == 0
+
+        cog.intraday_pipeline.stop()
+        cog.dynamic_market_scanner.cancel()
+
+
+@pytest.mark.asyncio
+async def test_dynamic_market_scanner_extended_23x5_refreshes_macro_and_skips_rth_only(
+    mock_bot: Any,
+) -> None:
+    """23/5 延長時段（is_market_open=False, is_equity_23x5_open=True）應更新總經快取並評估
+    VIX 尾部風險預警，但絕不執行 SPY GEX、edge 自選同步或 NRO 期權掃描。"""
+    scan_cog = MagicMock()
+    scan_cog._run_market_scan_logic = AsyncMock()
+    mock_bot.get_cog.return_value = scan_cog
+    saved_kv: Dict[str, Any] = {}
+
+    async def mock_save(k: str, v: Any) -> None:
+        saved_kv[k] = v
+
+    with patch("market_time.is_market_open", return_value=False), patch(
+        "market_time.is_equity_23x5_open", return_value=True
+    ), patch("services.llm_service.is_memory_safe", return_value=True), patch(
+        "services.market_data_service.get_quote"
+    ) as mock_quote, patch(
+        "services.market_data_service.get_vix_term_structure"
+    ) as mock_vts, patch(
+        "market_analysis.index_microstructure.fetch_core_macro_metrics",
+        new_callable=AsyncMock,
+    ) as mock_fetch_gex, patch(
+        "cogs.trading.scheduler._sync_edge_watchlist",
+        new_callable=AsyncMock,
+    ) as mock_sync_edge, patch(
+        "database.get_all_user_ids", return_value=[123456789]
+    ), patch("database.is_notification_enabled", return_value=True), patch(
+        "database.get_kv_cache", return_value=None
+    ), patch("database.save_kv_cache", side_effect=mock_save):
+        mock_quote.side_effect = lambda sym: (
+            {"c": 31.5}
+            if sym == "^VIX"
+            else (
+                {"c": 5400.0}
+                if sym == "^SPX"
+                else ({"c": 4.25} if sym == "^TNX" else {"c": 72.5})
+            )
+        )
+        mock_vts.return_value = {
+            "vts_ratio": 1.05,
+            "vts_state": "Backwardation",
+            "is_valid": True,
+        }
+
+        cog = SchedulerCog(mock_bot)
+        await cog.dynamic_market_scanner()
+
+        # 總經快取應全數寫入
+        assert saved_kv.get("macro_spx") == 5400.0
+        assert saved_kv.get("macro_vix") == 31.5
+        assert saved_kv.get("macro_us10y") == 4.25
+        assert saved_kv.get("macro_wti") == 72.5
+        assert saved_kv.get("macro_vts_ratio") == 1.05
+
+        # VIX 尾部風險 DM 應觸發
+        assert mock_bot.queue_dm.call_count == 1
+
+        # RTH 專屬邏輯絕不可被呼叫
+        mock_fetch_gex.assert_not_called()
+        mock_sync_edge.assert_not_called()
+        scan_cog._run_market_scan_logic.assert_not_called()
+
+        cog.intraday_pipeline.stop()
+        cog.dynamic_market_scanner.cancel()
+
+
+@pytest.mark.asyncio
+async def test_dynamic_market_scanner_skips_when_23x5_closed(
+    mock_bot: Any,
+) -> None:
+    """美股 23/5 休市或每日維護時段（is_market_open=False, is_equity_23x5_open=False）
+    應完整跳過本輪掃描，不抓取任何報價或發送通知。"""
+    scan_cog = MagicMock()
+    scan_cog._run_market_scan_logic = AsyncMock()
+    mock_bot.get_cog.return_value = scan_cog
+
+    with patch("market_time.is_market_open", return_value=False), patch(
+        "market_time.is_equity_23x5_open", return_value=False
+    ), patch("services.market_data_service.get_quote") as mock_quote, patch(
+        "services.market_data_service.get_vix_term_structure"
+    ) as mock_vts, patch(
+        "market_analysis.index_microstructure.fetch_core_macro_metrics",
+        new_callable=AsyncMock,
+    ) as mock_fetch_gex, patch(
+        "cogs.trading.scheduler._sync_edge_watchlist",
+        new_callable=AsyncMock,
+    ) as mock_sync_edge:
+        cog = SchedulerCog(mock_bot)
+        await cog.dynamic_market_scanner()
+
+        mock_quote.assert_not_called()
+        mock_vts.assert_not_called()
+        mock_fetch_gex.assert_not_called()
+        mock_sync_edge.assert_not_called()
+        scan_cog._run_market_scan_logic.assert_not_called()
+        mock_bot.queue_dm.assert_not_called()
+
+        cog.intraday_pipeline.stop()
+        cog.dynamic_market_scanner.cancel()
+
+
+@pytest.mark.asyncio
+async def test_dynamic_market_scanner_dedup_key_shared_across_sunday_overnight_and_monday(
+    mock_bot: Any,
+) -> None:
+    """週日 21:00 ET 夜盤與週一 01:00 ET 共用同一 23/5 交易日去重鍵，避免跨午夜重複推播。"""
+    saved_kv: Dict[str, Any] = {}
+
+    async def mock_save(k: str, v: Any) -> None:
+        saved_kv[k] = v
+
+    def mock_get(k: str) -> Any:
+        return saved_kv.get(k)
+
+    def _make_fake_dt(dt_et: datetime) -> Any:
+        class _FakeDT(datetime):
+            @classmethod
+            def now(cls, tz: Any = None) -> "_FakeDT":
+                return cls(
+                    dt_et.year,
+                    dt_et.month,
+                    dt_et.day,
+                    dt_et.hour,
+                    dt_et.minute,
+                    tzinfo=market_time.ny_tz,
+                )
+
+        return _FakeDT
+
+    sunday_night = datetime(2026, 10, 18, 21, 0, tzinfo=market_time.ny_tz)
+    monday_early = datetime(2026, 10, 19, 1, 0, tzinfo=market_time.ny_tz)
+
+    with patch("market_time.is_market_open", return_value=False), patch(
+        "market_time.is_equity_23x5_open", return_value=True
+    ), patch("services.llm_service.is_memory_safe", return_value=True), patch(
+        "services.market_data_service.get_quote"
+    ) as mock_quote, patch(
+        "services.market_data_service.get_vix_term_structure"
+    ) as mock_vts, patch("database.get_all_user_ids", return_value=[123456789]), patch(
+        "database.is_notification_enabled", return_value=True
+    ), patch("database.get_kv_cache", side_effect=mock_get), patch(
+        "database.save_kv_cache", side_effect=mock_save
+    ):
+        mock_quote.side_effect = lambda sym: (
+            {"c": 33.0} if sym == "^VIX" else {"c": 5000.0}
+        )
+        mock_vts.return_value = {
+            "vts_ratio": 1.05,
+            "vts_state": "Backwardation",
+            "is_valid": True,
+        }
+
+        cog = SchedulerCog(mock_bot)
+
+        # 週日 21:00 ET 應歸屬 20261019 並觸發一次
+        with patch("market_time.datetime", _make_fake_dt(sunday_night)):
+            await cog.dynamic_market_scanner()
+
+        assert mock_bot.queue_dm.call_count == 1
+        assert saved_kv.get("macro_tail_risk_alert_123456789_20261019") == 1
+
+        # 週一 01:00 ET 同一交易日去重鍵已存在，不再重複推播
+        mock_bot.queue_dm.reset_mock()
+        with patch("market_time.datetime", _make_fake_dt(monday_early)):
+            await cog.dynamic_market_scanner()
+
+        mock_bot.queue_dm.assert_not_called()
 
         cog.intraday_pipeline.stop()
         cog.dynamic_market_scanner.cancel()

@@ -14,6 +14,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 from typing import Sequence
 
+from market_time import ny_tz
 from market_analysis.fundamental_pipeline.models import (
     InsiderSignalSummary,
     InsiderSignalVerdict,
@@ -77,14 +78,14 @@ def evaluate_insider_signal(
     """評估指定標的在滾動窗口內的內部人交易訊號。"""
     sym_upper = symbol.strip().upper()
     if as_of_date is None:
-        ref_dt = datetime.now(timezone.utc).date()
+        ref_dt = datetime.now(ny_tz).date()
         as_of_str = ref_dt.isoformat()
     else:
         as_of_str = as_of_date.strip()[:10]
         try:
             ref_dt = date.fromisoformat(as_of_str)
         except ValueError:
-            ref_dt = datetime.now(timezone.utc).date()
+            ref_dt = datetime.now(ny_tz).date()
 
     cutoff_date = ref_dt - timedelta(days=window_days)
     cutoff_str = cutoff_date.isoformat()

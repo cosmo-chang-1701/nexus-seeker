@@ -44,7 +44,7 @@ $$E[T] = (0.85 \times 2) + (0.15 \times 0.90 \times 800) + (0.15 \times 0.10 \ti
 
 ### 2.2 快照新鮮度門檻與 `force_live` 深度旁路判定
 在第 1 階讀取時，快取資料的有效性嚴格受限於新鮮度門檻：
-$$\text{is\_snapshot\_valid} = (\text{edge\_age} < \text{\_EDGE\_SNAPSHOT\_MAX\_AGE\_SECONDS} = 300\text{s})$$
+$$\text{is\_snapshot\_valid} = (\text{edge\_age} < \text{\_EDGE\_SNAPSHOT\_MAX\_AGE\_SECONDS} = 1800\text{s})$$
 
 然而，在單一標的深度分析指令（`/x symbol:`）中，交易員需要絕對即時的即時盤口。系統在已執行 `interaction.response.defer()` 的條件下，顯式傳入 `force_live = True`：
 $$\text{Skip Tier 1} \iff force\_live = \text{True}$$
@@ -128,7 +128,7 @@ flowchart TD
     CheckForce -- 否 (常規/批次掃描) --> Tier1["第 1 階: 讀取 Edge SQLite 快照<br/>get_cached_option_chain"]
     CheckForce -- 是 (深度分析 defer 路徑) --> CheckTunnel
 
-    Tier1 --> SnapshotHit{"快照存在且<br/>age < 300 秒?"}
+    Tier1 --> SnapshotHit{"快照存在且<br/>age < 1800 秒?"}
     SnapshotHit -- 是 --> ParseDF[解析 Calls / Puts 為 DataFrame]
     ParseDF --> ReturnChain(["返回期權鏈 (延遲 ~2ms)"])
 
@@ -198,7 +198,9 @@ flowchart TD
 - **統一預算**：所有 Yahoo 流量——本地 `yfinance`（`call_yf`）與 core→edge 即時 scrape（`/api/v1/scrape/yf/history`、`/options/*`；**不含** `/api/v1/cache/*` 本地快照讀取）——一律包在 `yahoo_slot()` 內，共用 `rate_gate` 的 yahoo 閘門（60/60s 滑動窗口，互動保留 30 次使背景仍 ≤ 30/分；總併發 7、背景併發 2；互動排隊上限 20 秒、背景 180 秒，佇列深度 50／200）。`/x` 深度分析的 volume profile（同步 yfinance 直連）亦由 `symbol_deep_dive` 以 `yahoo_slot()` 包住。
 - **全域冷卻**：edge 回 HTTP 429 或 JSON `status == "rate_limited"`、或本地直連（`call_yf`，含期權）拋 `YFRateLimitError`／訊息含 `Too Many Requests`（不分大小寫）／獨立的 `429` token（regex `(?<!\d)429(?!\d)`，避免誤判 epoch 時間戳），即呼叫 `note_yahoo_rate_limited()`（計入配額摘要的 429 欄並 `mark_yahoo_rate_limited()`；期權重試 `_retry_once` 不對限流重試）：有 `Retry-After` 以其為準，否則 60→120→240→…上限 900 秒指數退避；已在冷卻中時不再升級退避倍數（僅 `Retry-After` 更晚才延長）；成功一次（直連 `call_yf`、edge K 線與期權成功，皆經共用 `edge_get_yahoo()`／`call_yf`）呼叫 `mark_yahoo_ok(request_started_at)` 重置退避——僅在請求「送出時間晚於最近一次 429 記錄時間」且目前不在冷卻中才重置（429 之前送出、較晚回來的成功不重置）。edge 請求只有拿到 HTTP 回應才計入 Yahoo 呼叫數，連線錯誤／逾時不計。冷卻檢查集中在閘門：入列前冷卻中即拋 `RateGateCooldownError`（不消耗配額），排隊途中才開始的冷卻由 `trip()` 通知 pump，讓佇列中的 waiter 同樣以該例外失敗；`yahoo_slot()` 將其轉為 `YahooRateLimitedError`，故 `call_yf` 所有呼叫點冷卻期間都不會打 Yahoo；排隊逾時或佇列滿載（`RateGateTimeoutError`／`RateGateQueueFullError`）轉為 `YahooEdgeBusyError`——暫時性失敗，不啟動冷卻、**不**走直連，`call_yf` 呼叫端（`_direct_yf_history`、DDP／波動率檢查等）與 edge 路徑相同處理。`edge_get_yahoo` 進場前的檢查僅為快速路徑。`call_yf` 呼叫端（DDP／波動率檢查等）捕捉該例外回 fail-safe 值。`edge_get_yahoo()` 回傳已解析 JSON 的 `EdgeYahooResponse`（呼叫端不重複 `.json()`）。
 - **429 不走直連**：edge 回報限流時，`_safe_yf_history` 回傳 `None`（記 warning），**不**降級到 nexus_core 資料中心 IP 直連（更容易被封）；只有 edge「連線失敗／非 429 錯誤」才維持第 3 階直連降級。呼叫端依既有 fail-safe 處理空資料，日線另有 stale-on-error（見 `02` §4.1）。
-- **edge `/history`**：路由改同步 `def`（FastAPI 丟 threadpool，不再卡住 edge event loop 與背景期權輪詢），以 `threading.BoundedSemaphore(2)` 限制同時 `ticker.history` 數；捕捉 `YFRateLimitError` 回 HTTP 429，排隊超過 8 秒（`acquire(timeout=8)`，8 秒排隊＋抓取須落在 core 20 秒 httpx 逾時內）回 HTTP 503 `{"status":"busy"}`，core 視為暫時失敗（回 `None`、不設冷卻、**不**走直連；K 線與期權路徑皆然，期權 `_retry_once` 對其不重試）；edge 已設定但請求逾時（`httpx.TimeoutException`）同樣視為 `YahooEdgeBusyError`，只有連線失敗（如 `ConnectError`，edge 不可達）才降級直連；其餘錯誤維持 `{"status": "error"}` 200 回應。edge `/options/*/expiries` 與 `/chain` 限流時同樣回 HTTP 429。
+- **edge `/history`**：路由改同步 `def`（FastAPI 丟 threadpool，不再卡住 edge event loop 與背景期權輪詢），以 `threading.BoundedSemaphore(2)` 限制同時 `ticker.history` 數；支援查詢參數 `prepost: bool = False`（core 延長／夜盤 K 線請求附帶 `?prepost=true`，轉傳至 `ticker.history(..., prepost=prepost)` 主路徑與 `repair=False` 降級路徑；未傳時預設 `False` 維持僅抓常規盤相容性）。捕捉 `YFRateLimitError` 回 HTTP 429，排隊超過 8 秒（`acquire(timeout=8)`，8 秒排隊＋抓取須落在 core 20 秒 httpx 逾時內）回 HTTP 503 `{"status":"busy"}`，core 視為暫時失敗（回 `None`、不設冷卻、**不**走直連；K 線與期權路徑皆然，期權 `_retry_once` 對其不重試）；edge 已設定但請求逾時（`httpx.TimeoutException`）同樣視為 `YahooEdgeBusyError`，只有連線失敗（如 `ConnectError`，edge 不可達）才降級直連；其餘錯誤維持 `{"status": "error"}` 200 回應。edge `/options/*/expiries` 與 `/chain` 限流時同樣回 HTTP 429。
+- **ET 日期一致性（`local_api/macro.py`）**：FRED 回看起始日與 FedWatch「下一次 FOMC 會議」判定統一透過 `_today_et()`／`_fedwatch_today()` 取用 `America/New_York` 美東日期，避免主機位於 UTC 或 UTC+8 跨日後日期超前美股一天。
+- **edge 背景輪詢邊界**：`nexus_edge_scraper/scheduler.py` 之 GEX／期權鏈輪詢僅在美東週一至週五 `09:30–16:00 ET` 執行（RTH-only）；非盤中平日僅進行輕量 OI 就緒度探測，EM 快照限定美東平日 `16:20–20:00`。
 
 ### 5.3 異步連線池洩漏防護
 - 呼叫邊緣服務時，一律透過 `async with get_edge_client() as client:` 語法管理 `httpx.AsyncClient` 實例，確保在請求逾時或拋出例外時，底層 TCP Socket 連線能被及時釋放，防止 VPS 出現連線洩漏（Socket Leak）。
@@ -241,6 +243,10 @@ flowchart TD
 - `nexus_edge_scraper/local_api/cache_and_sync.py`
   - `GET /api/v1/cache/gex/{symbol}`（回傳 spot／net_gex／牆位／gex_profile／expiry／pin_noise）
   - `GET /api/v1/cache/gex/history/{symbol}`（`since`／`until`／`limit`，以 `next_since` 分頁）
+- `nexus_edge_scraper/yf_api.py`
+  - `scrape_yf_history`: `/api/v1/scrape/yf/history/{symbol}` 代理端點（支援 `prepost` 查詢參數轉傳至 `Ticker.history`）
+- `nexus_edge_scraper/local_api/macro.py`
+  - `_today_et`／`_fedwatch_today`: 以 `America/New_York` 美東日期統一計算 FRED 回看窗與 FedWatch 基準日
 - `nexus_edge_scraper/local_api/`
   - 邊緣 FastAPI 微服務實作端點（Yahoo Finance 代理與數據快照維護）
 - `nexus_core/config.py`
