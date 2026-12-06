@@ -1,12 +1,12 @@
 """
 cogs/trading/price_volume_alert_monitor.py
 
-個股 15 分鐘價量突破警報背景排程器 (盤中於 :02/:17/:32/:47 執行)。
+個股 15 分鐘價量突破警報背景排程器 (美股 23/5 交易時段於 :02/:17/:32/:47 執行)。
 """
 
 import asyncio
 import logging
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from typing import Any, Dict, List, Optional
 
 from discord.ext import commands, tasks
@@ -47,16 +47,38 @@ def _now_et() -> datetime:
     return datetime.now(market_time.ny_tz)
 
 
-def _is_evaluable_session_bar(bar: Confirmed15mBar) -> bool:
-    """K 棒是否為「今日常規盤內」的已收盤棒。
+def _is_evaluable_session_bar(
+    bar: Confirmed15mBar, *, include_extended: bool = False
+) -> bool:
+    """K 棒是否為當前評估時窗內的有效已收盤棒。
 
-    - 前一場次的棒（如 09:32 讀到昨日 15:45 棒）一律跳過：收盤棒已在收盤後
-      16:02 評估過，隔日早上不得再產生過期警報。
-    - 起始時間在今日收盤時刻（含）之後的列（如 yfinance 偶爾回傳的 16:00 列）
-      不是常規盤收盤棒，同樣跳過。
+    - 常規／收盤後模式（`include_extended=False`）：
+      - 前一場次的棒（如 09:32 讀到昨日 15:45 棒）一律跳過：收盤棒已在收盤後
+        16:02 評估過，隔日早上不得再產生過期警報。
+      - 起始時間在今日收盤時刻（含）之後的列（如 yfinance 偶爾回傳的 16:00 列）
+        不是常規盤收盤棒，同樣跳過。
+    - 23/5 延長／夜盤模式（`include_extended=True`）：
+      - 必須屬於與目前相同的 23/5 交易日（`get_23x5_session_date` 相等），
+        避免跨午夜夜盤被拆日或誤收前一場次的棒。
+      - 嚴格新鮮度檢查：`15 分鐘 <= (now - bar_time) <= 45 分鐘`，避免無夜盤
+        成交的冷門股拿數小時前的舊棒觸發過期警報。
     """
     bar_time = bar.bar_time
     now_et = _now_et()
+    if include_extended:
+        if market_time.get_23x5_session_date(
+            bar_time
+        ) != market_time.get_23x5_session_date(now_et):
+            return False
+        now_naive = now_et.replace(tzinfo=None)
+        bar_naive = (
+            bar_time
+            if bar_time.tzinfo is None
+            else bar_time.astimezone(market_time.ny_tz).replace(tzinfo=None)
+        )
+        bar_age = now_naive - bar_naive
+        return timedelta(minutes=15) <= bar_age <= timedelta(minutes=45)
+
     if bar_time.date() != now_et.date():
         return False
     try:
@@ -88,18 +110,21 @@ class PriceVolumeAlertMonitorCog(commands.Cog, name="PriceVolumeAlertMonitorCog"
 
     @tasks.loop(time=_pv_alert_times)
     async def price_volume_alert_monitor(self) -> None:
-        """價量突破監控主循環 (:02/:17/:32/:47 ET)，盤中與收盤後 15 分鐘內執行。"""
+        """價量突破監控主循環 (:02/:17/:32/:47 ET)，於美股 23/5 交易時段與收盤後 15 分鐘內執行。"""
         if not getattr(self.bot, "_is_leader_instance", True):
             return
-        # 收盤後 16:02（半日市 13:02）仍放行一輪，評估最後一根 15:45 收盤棒。
-        if (
-            not market_time.is_market_open()
-            and not market_time.is_within_post_close_window()
-        ):
+        # 收盤後 16:02（半日市 13:02）仍以常規模式評估最後一根 15:45/12:45 收盤棒；
+        # 盤前、盤後延長與夜盤（排除每日 03:00–04:00 維護及週末休市）改走 23/5 延長模式。
+        is_rth = bool(market_time.is_market_open())
+        is_post_close = (not is_rth) and market_time.is_within_post_close_window()
+        is_extended_23x5 = (
+            (not is_rth) and (not is_post_close) and market_time.is_equity_23x5_open()
+        )
+        if not (is_rth or is_post_close or is_extended_23x5):
             return
 
         try:
-            await self._evaluate_price_volume_alerts()
+            await self._evaluate_price_volume_alerts(include_extended=is_extended_23x5)
         except Exception as e:
             logger.error(f"📊 [價量監測] 執行失敗: {e}", exc_info=True)
         finally:
@@ -109,10 +134,12 @@ class PriceVolumeAlertMonitorCog(commands.Cog, name="PriceVolumeAlertMonitorCog"
     async def before_price_volume_alert_monitor(self) -> None:
         await self.bot.wait_until_ready()
         logger.info(
-            "📊 個股 15 分鐘價量突破警報監控器已啟動，盤中於 :02/:17/:32/:47 (ET) 執行。"
+            "📊 個股 15 分鐘價量突破警報監控器已啟動，於美股 23/5 交易時段 :02/:17/:32/:47 (ET) 執行。"
         )
 
-    async def _evaluate_price_volume_alerts(self) -> None:
+    async def _evaluate_price_volume_alerts(
+        self, include_extended: bool = False
+    ) -> None:
         """評估所有使用者的價量監測設定並觸發警報。"""
         all_watches: List[PriceVolumeWatch] = get_all_watches()
         if not all_watches:
@@ -125,10 +152,14 @@ class PriceVolumeAlertMonitorCog(commands.Cog, name="PriceVolumeAlertMonitorCog"
         async def _fetch_one_bar(sym: str) -> tuple[str, Optional[Confirmed15mBar]]:
             async with sem:
                 try:
-                    bar = await get_confirmed_15m_bar(sym)
+                    bar = (
+                        await get_confirmed_15m_bar(sym, include_extended=True)
+                        if include_extended
+                        else await get_confirmed_15m_bar(sym)
+                    )
                     return sym, bar
                 except Exception as ex:
-                    logger.error(f"Failed to get confirmed 15m bar for {sym}: {ex}")
+                    logger.error(f"📊 [價量監測] 取得 {sym} 已收盤 15m K 棒失敗: {ex}")
                     return sym, None
 
         fetched_bars = await asyncio.gather(
@@ -147,7 +178,7 @@ class PriceVolumeAlertMonitorCog(commands.Cog, name="PriceVolumeAlertMonitorCog"
             ):
                 continue
 
-            if not _is_evaluable_session_bar(bar):
+            if not _is_evaluable_session_bar(bar, include_extended=include_extended):
                 continue
 
             if not evaluate_watch_trigger(
@@ -155,9 +186,11 @@ class PriceVolumeAlertMonitorCog(commands.Cog, name="PriceVolumeAlertMonitorCog"
             ):
                 continue
 
-            # 去重鍵用 K 棒自身的交易日（等同今日，前一場次的棒已被上方跳過）；
-            # 同一根棒也只會發一次。
-            bar_date_str = bar.bar_time.strftime("%Y%m%d")
+            # 去重鍵使用 23/5 交易日歸屬日期（常規盤等同 K 棒日曆日；跨午夜夜盤
+            # 20:00–24:00 ET 歸屬至隔日交易日，避免跨日拆成兩個去重鍵）。
+            bar_date_str = market_time.get_23x5_session_date(bar.bar_time).strftime(
+                "%Y%m%d"
+            )
             cache_key = (
                 f"price_volume_alert_{watch.user_id}_{watch.symbol}_{bar_date_str}"
             )

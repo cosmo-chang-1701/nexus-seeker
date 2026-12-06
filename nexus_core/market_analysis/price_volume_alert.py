@@ -175,16 +175,23 @@ def _is_large_cap_stream_symbol(symbol: str) -> bool:
     return to_stream_symbol(symbol) in config.ALPACA_LARGE_CAP_SYMBOLS
 
 
-async def get_confirmed_15m_bar(symbol: str) -> Optional[Confirmed15mBar]:
+async def get_confirmed_15m_bar(
+    symbol: str, *, include_extended: bool = False
+) -> Optional[Confirmed15mBar]:
     """回傳某標的最近一根已收盤的 15 分鐘 K 棒（資料來源分派）。
 
     IEX 成交量只佔全市場 2~3%，對中小型股的放量倍數雜訊極大，會直接改變警報
     觸發行為，因此：
+      * `include_extended=True`（23/5 延長／夜盤時段）：Alpaca IEX 串流僅涵蓋
+        常規盤，直接跳過串流並改以 yfinance `prepost=True` 抓取延長時段 K 棒。
       * `ALPACA_PV_ALERT_LIVE=false`（預設，影子模式）：一律以 yfinance 判定；
         串流也有結果時只記錄兩者差異，供上線前比對。
       * `ALPACA_PV_ALERT_LIVE=true`：只有大型股白名單改用串流結果，其餘照舊。
     串流沒有結果時一律退回 yfinance。
     """
+    if include_extended:
+        return await _get_confirmed_15m_bar_yfinance(symbol, include_extended=True)
+
     stream_bar = get_confirmed_15m_bar_from_stream(symbol)
     if (
         stream_bar is not None
@@ -213,21 +220,34 @@ def _log_stream_shadow_diff(
     )
 
 
-async def _get_confirmed_15m_bar_yfinance(symbol: str) -> Optional[Confirmed15mBar]:
+async def _get_confirmed_15m_bar_yfinance(
+    symbol: str, *, include_extended: bool = False
+) -> Optional[Confirmed15mBar]:
     """抓取並回傳某標的最近一根已收盤的 15 分鐘 K 棒資料（yfinance）。
 
     傳入 `force_refresh=True` 以表達「需要 bar 級新鮮度」；背景路徑的 intraday
     `force_refresh` 實際由 `get_history_df` 的 bar 對齊快取承接（到期 = 下一根
     15m 收盤 + 60 秒，同輪多模組共用同一份），互動路徑才真的強刷。已收盤判斷
     仍由 `trim_to_confirmed_15m_bars` 負責，不依賴快取。
+    `include_extended=True` 時傳入 `prepost=True` 抓取延長／夜盤 K 棒；預設
+    `False` 時維持既有呼叫簽名，不額外傳遞 `prepost` 參數。
     """
     try:
-        df_15m = await market_data_service.get_history_df(
-            symbol,
-            period=_HISTORY_PERIOD,
-            interval=_HISTORY_INTERVAL,
-            force_refresh=True,
-        )
+        if include_extended:
+            df_15m = await market_data_service.get_history_df(
+                symbol,
+                period=_HISTORY_PERIOD,
+                interval=_HISTORY_INTERVAL,
+                force_refresh=True,
+                prepost=True,
+            )
+        else:
+            df_15m = await market_data_service.get_history_df(
+                symbol,
+                period=_HISTORY_PERIOD,
+                interval=_HISTORY_INTERVAL,
+                force_refresh=True,
+            )
     except Exception as e:
         logger.warning(f"[{symbol}] 15m K 線抓取失敗: {e}")
         return None
