@@ -2,7 +2,7 @@
 
 獨立於美股交易時段，每 30 分鐘執行一次 CL=F 報價抓取與閾值評估。
 支援絕對價格閾值 (上限/下限) 與百分比波動觸發。
-深夜靜默保護 (00:00–06:00 ET) 防止打擾；CL=F 週末與平日維護休市時段不抓取。
+深夜靜默保護 (03:00–04:00 ET 每日維護窗) 防止打擾；CL=F 週末與平日維護休市時段不抓取。
 """
 
 import asyncio
@@ -24,9 +24,9 @@ from cogs.embed_builders.alert_embeds import create_wti_alert_embed
 
 logger = logging.getLogger(__name__)
 
-# 靜默時段 (ET): 00:00 – 06:00
-QUIET_HOUR_START: int = 0
-QUIET_HOUR_END: int = 6
+# 靜默時段 (ET): 03:00 – 04:00（對齊美股 23/5 每日結算維護空窗）
+QUIET_HOUR_START: int = 3
+QUIET_HOUR_END: int = 4
 
 # 30 分鐘輪詢時間點 (每小時 :00 和 :30)
 _wti_scan_times: list[time] = [
@@ -82,7 +82,7 @@ class WtiMonitorCog(commands.Cog, name="WtiMonitorCog"):
             return
 
         try:
-            # 靜默時段 (00:00 – 06:00 ET)：仍更新報價與 30 分鐘基準，但不評估、不推播
+            # 靜默時段 (03:00 – 04:00 ET)：仍更新報價與 30 分鐘基準，但不評估、不推播
             if QUIET_HOUR_START <= now_et.hour < QUIET_HOUR_END:
                 logger.debug(
                     f"🛢️ [WTI Monitor] 靜默時段 ({now_et.hour:02d}:{now_et.minute:02d} ET)，僅更新快取不推播"
@@ -97,7 +97,7 @@ class WtiMonitorCog(commands.Cog, name="WtiMonitorCog"):
     async def before_wti_monitor(self) -> None:
         await self.bot.wait_until_ready()
         logger.info(
-            "🛢️ WTI 油價監控器已啟動，每 30 分鐘執行一次 (全天候，00:00-06:00 ET 靜默)。"
+            "🛢️ WTI 油價監控器已啟動，每 30 分鐘執行一次 (全天候，03:00-04:00 ET 靜默)。"
         )
 
     async def _refresh_wti_price(
@@ -147,7 +147,7 @@ class WtiMonitorCog(commands.Cog, name="WtiMonitorCog"):
         current_price, fresh_prev, pct_change = refreshed
 
         # 3. 遍歷所有用戶，評估觸發條件
-        today_str = datetime.now(market_time.ny_tz).strftime("%Y%m%d")
+        today_str = market_time.get_23x5_session_date().strftime("%Y%m%d")
         uids: list[int] = database.get_all_user_ids()
 
         for uid in uids:
