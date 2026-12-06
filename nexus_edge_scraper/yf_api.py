@@ -135,7 +135,11 @@ def _is_rate_limit_error(exc: BaseException) -> bool:
 
 @router.get("/api/v1/scrape/yf/history/{symbol}", response_model=None)
 def scrape_yf_history(
-    symbol: str, period: str = "1y", interval: str = "1d", auto_adjust: bool = True
+    symbol: str,
+    period: str = "1y",
+    interval: str = "1d",
+    auto_adjust: bool = True,
+    prepost: bool = False,
 ) -> Dict[str, Any] | JSONResponse:
     # 刻意用同步 def：ticker.history() 是阻塞 I/O，原本 async def 內直接呼叫會卡死整個
     # edge event loop（含背景期權輪詢）；改 def 後 FastAPI 自動丟 threadpool。
@@ -149,6 +153,7 @@ def scrape_yf_history(
                     period=period,
                     interval=interval,
                     auto_adjust=auto_adjust,
+                    prepost=prepost,
                     repair=True,
                 )
             except Exception as first_exc:
@@ -159,6 +164,7 @@ def scrape_yf_history(
                     period=period,
                     interval=interval,
                     auto_adjust=auto_adjust,
+                    prepost=prepost,
                     repair=False,
                 )
         finally:
