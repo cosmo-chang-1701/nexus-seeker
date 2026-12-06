@@ -5,6 +5,7 @@ import logging
 from datetime import datetime
 from typing import Any, Optional
 
+from market_time import ny_tz
 from services import market_data_service
 from config import get_vix_sizing_multiplier
 from market_analysis.risk_engine import calculate_beta_strict, classify_trade_intent
@@ -157,7 +158,7 @@ async def analyze_symbol(
         expirations = await market_data_service.get_all_option_expiries(symbol)
         if not expirations:
             return None
-        today = datetime.now().date()
+        today = datetime.now(ny_tz).date()
 
         target_expiry_date, days_to_expiry = _find_target_expiry(
             expirations, today, min_dte, max_dte

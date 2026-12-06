@@ -324,12 +324,13 @@ class RadarDataMixin:
         from services import market_data_service
         from services.market_data_service import _EDGE_SNAPSHOT_MAX_AGE_SECONDS
         from datetime import datetime
+        from market_time import ny_tz
 
         quote = await market_data_service.get_quote(sym)
         price = quote.get("c", 0.0) if quote else 0.0
         current_volume = quote.get("volume") if quote else None
 
-        today_str = datetime.now().strftime("%Y-%m-%d")
+        today_str = datetime.now(ny_tz).strftime("%Y-%m-%d")
         # 所有 SQLite 讀取集中在這一次 to_thread 呼叫內完成，不佔用 event loop。
         kv, market_cache_row, squeeze_cache = await asyncio.to_thread(
             _load_symbol_caches, sym, today_str

@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import datetime
+import market_time
 import websockets
 import httpx
 from dataclasses import dataclass, field
@@ -894,9 +895,7 @@ class PolymarketService:
                     # 每個市場結果每日每方向只推一次：過去 websocket 每筆成交只要
                     # 相對上一筆偏移 > 15 點就推，劇烈震盪時同一市場可連發數十則。
                     shift_dir = "UP" if price > old_price else "DOWN"
-                    shift_day = datetime.datetime.now(datetime.timezone.utc).strftime(
-                        "%Y%m%d"
-                    )
+                    shift_day = market_time.get_23x5_session_date().strftime("%Y%m%d")
                     uids = get_all_user_ids()
                     for uid in uids:
                         if is_notification_enabled(uid, "alpha_polymarket"):
