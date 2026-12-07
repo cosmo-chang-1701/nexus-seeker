@@ -31,6 +31,7 @@ import asyncio
 import json
 import logging
 import math
+import numbers
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -38,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import market_time
 from database import push_engine_state as push_state
+from database.cache import get_kv_cache
 from database.connection import get_read_connection
 from database.holdings import get_holding_quantities_strict
 from database.watchlist import get_all_watchlist
@@ -93,6 +95,10 @@ from market_analysis.push_engine.common import (
 from market_analysis.mdd_guard import STATE_RED
 from market_analysis.push_engine.router import RegimeDecision, route_regime
 from market_analysis.push_engine.silence_gate import SignalRequest
+from market_analysis.push_engine.sto_cap import (
+    StoCapRecord,
+    create_intraday_sto_cap,
+)
 from services import mdd_guard_service
 from services.account_snapshot import load_account_snapshot
 from services.bounded_cache import BoundedCache
@@ -208,6 +214,8 @@ def _diagnostics(
         "retest": _retest_dict(e),
         "skew_percentile": _json_safe(snap.skew_percentile),
         "skew_percentile_source": snap.skew_percentile_source,
+        "sto_cap_status": None if e is None else e.sto_cap_status,
+        "sto_cap_strike": None if e is None else _json_safe(e.sto_cap_strike),
         "pin": {
             "status": pin.status,
             "weekly_oi_share": _json_safe(pin.weekly_oi_share),
@@ -262,6 +270,49 @@ def _t1_p1_symbols(user_id: int) -> set[str]:
     if any(not row[0] for row in rows):
         raise ValueError("T+1 推送紀錄對不到事件標的")
     return {str(row[0]).upper() for row in rows}
+
+
+def _extract_sto_candidates(raw: Any) -> list[dict[str, Any]]:
+    """自 `uoa_{SYM}` 或 `physical_cap_strikes` 結構萃取 STO 候選項目清單。"""
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, dict)]
+    if isinstance(raw, dict):
+        items: list[dict[str, Any]] = []
+        for key in (
+            "physical_cap_strikes",
+            "sto_strikes",
+            "sto_physical_cap_strikes",
+            "uoa",
+            "uoa_list",
+        ):
+            val = raw.get(key)
+            if isinstance(val, list):
+                items.extend(item for item in val if isinstance(item, dict))
+        if items:
+            return items
+        if "strike" in raw:
+            return [raw]
+    return []
+
+
+def _parse_pos_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    num = float(value)
+    return num if math.isfinite(num) and num > 0 else None
+
+
+def _parse_nonneg_int(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    num = float(value)
+    if not math.isfinite(num) or num < 0:
+        return None
+    return int(num)
+
+
+def _sto_cap_key(record: StoCapRecord) -> tuple[str, float, str]:
+    return (record.expiry, round(record.strike, 4), record.opt_type.upper())
 
 
 def _held_ch1_slots(user_id: int, exclude: str) -> Optional[int]:
@@ -417,6 +468,9 @@ class Ch1DryRunPhases:
         from services.calendar_service import calendar_service
 
         spot = float("nan") if snap.spot is None else snap.spot
+        updated_caps = await self._persist_intraday_sto_caps(tick, symbol, snap)
+        if updated_caps != snap.sto_cap_records:
+            snap = replace(snap, sto_cap_records=updated_caps)
         pin = _classify_pin(snap, tick, spot)
         try:
             strict = await calendar_service.lookup_next_earnings_date_strict(symbol)
@@ -440,6 +494,119 @@ class Ch1DryRunPhases:
                 logger.exception(
                     f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} CH1 評估失敗"
                 )
+
+    async def _persist_intraday_sto_caps(
+        self, tick: _Tick, symbol: str, snap: Ch1MarketSnapshot
+    ) -> tuple[StoCapRecord, ...]:
+        """階段 1：正規盤讀取 `uoa_{SYM}`，將 STO Call 物理封頂候選寫入狀態機。"""
+        if not self.host._in_regular_session(tick):
+            return snap.sto_cap_records
+        if (
+            not getattr(snap, "sto_cap_records_ok", True)
+            or "STO 封頂狀態讀取失敗" in snap.data_gaps
+        ):
+            logger.warning(
+                f"[PushEngineDryRun] {symbol} STO 封頂狀態讀取失敗，略過盤中初檢寫入（fail-closed）"
+            )
+            return snap.sto_cap_records
+        try:
+            raw_uoa = await asyncio.to_thread(get_kv_cache, f"uoa_{symbol.upper()}")
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] {symbol} 讀取 UOA 快取失敗: {exc}")
+            return snap.sto_cap_records
+        candidates = _extract_sto_candidates(raw_uoa)
+        if not candidates:
+            return snap.sto_cap_records
+
+        existing_map: dict[tuple[str, float, str], StoCapRecord] = {
+            _sto_cap_key(rec): rec for rec in snap.sto_cap_records
+        }
+        persisted: dict[tuple[str, float, str], StoCapRecord] = {}
+        for entry in candidates:
+            opt_type = (
+                str(entry.get("type") or entry.get("opt_type") or "").strip().upper()
+            )
+            if opt_type != "CALL":
+                continue
+            action = str(entry.get("action") or "").upper()
+            if "STO" not in action:
+                continue
+            if (
+                entry.get("structure_leg") is True
+                or entry.get("spread_role") == "SHORT_LEG"
+                or entry.get("structure") == "STRADDLE"
+            ):
+                continue
+
+            strike = _parse_pos_float(entry.get("strike"))
+            expiry = str(entry.get("expiry") or "").strip()
+            if strike is None or not expiry:
+                continue
+            try:
+                exp_date = date.fromisoformat(expiry)
+            except ValueError:
+                continue
+
+            sto_vol = _parse_nonneg_int(
+                entry.get("volume") if "volume" in entry else entry.get("sto_volume")
+            )
+            prev_oi = _parse_nonneg_int(
+                entry.get("oi") if "oi" in entry else entry.get("prev_day_oi")
+            )
+            if sto_vol is None or prev_oi is None:
+                continue
+
+            has_bucket = bool(entry.get("sto_dte_bucket"))
+            ratio_raw = entry.get("ratio")
+            ratio_val: Optional[float] = (
+                float(ratio_raw)
+                if isinstance(ratio_raw, numbers.Real)
+                and not isinstance(ratio_raw, bool)
+                and math.isfinite(float(ratio_raw))
+                else (sto_vol / prev_oi if prev_oi > 0 else None)
+            )
+            if not has_bucket and (
+                sto_vol <= 0 or ratio_val is None or ratio_val < 0.8
+            ):
+                continue
+
+            dte_val = _parse_nonneg_int(entry.get("dte"))
+            if dte_val is None:
+                if exp_date < tick.trade_date:
+                    continue
+                dte_val = (exp_date - tick.trade_date).days
+
+            key = (expiry, round(strike, 4), "CALL")
+            existing = existing_map.get(key)
+            if existing is not None and existing.status in (
+                "PENDING_NEXT_DAY_OI",
+                "CONFIRMED_HARD_CAP",
+            ):
+                continue
+
+            try:
+                rec = create_intraday_sto_cap(
+                    symbol=symbol,
+                    expiry=expiry,
+                    strike=strike,
+                    dte=dte_val,
+                    sto_volume=sto_vol,
+                    prev_day_oi=prev_oi,
+                    detected_trade_date=tick.date_text,
+                    opt_type="CALL",
+                )
+                await push_state.upsert_sto_cap(MODE, rec)
+                persisted[key] = rec
+            except Exception as exc:
+                logger.warning(
+                    f"[PushEngineDryRun] {symbol} STO 封頂初檢寫入失敗 ({expiry} {strike}): {exc}"
+                )
+
+        if not persisted:
+            return snap.sto_cap_records
+        merged = dict(existing_map)
+        merged.update(persisted)
+        return tuple(merged.values())
 
     async def _info(
         self,
@@ -543,6 +710,7 @@ class Ch1DryRunPhases:
             gex_profile=snap.gex_profile,
             pin_noise=pin,
             retest_old_wall=snap.retest_old_wall,
+            sto_cap_records=snap.sto_cap_records,
         )
         evaluation = evaluate_channel1(inputs, regime, tick.now_et)
         diag = _diagnostics(snap, pin, earnings=earnings, evaluation=evaluation)

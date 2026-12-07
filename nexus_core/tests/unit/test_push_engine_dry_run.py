@@ -1558,12 +1558,20 @@ def test_module_writes_only_through_push_engine_state_writers() -> None:
         "set_cooldown",
         "schedule_action",
         "update_action_status",
+        "upsert_sto_cap",
+        "unlock_weekly_sto_caps",
+        "upsert_ch4_meta",
     }
     readers = {
         "get_daily_state",
         "get_cooldown",
         "get_actions_for_date",
         "get_dry_run_log",
+        "get_engine_positions",
+        "get_active_sto_caps",
+        "get_pending_oi_sto_caps",
+        "get_ch4_meta",
+        "ch4_position",
     }
     assert writers <= called
     assert called <= writers | readers | {"DryRunLogEntry"}
@@ -2025,3 +2033,695 @@ async def test_high_volume_ch1_rows_do_not_truncate_control_log_scan(
     assert len(h.log_entries("BOXX_SWEEP")) == 1
     assert len(h.log_entries("REGIME")) == 1
     assert len(h.log_entries("EXIT")) == 1
+
+
+# ════════════════════════════════════════════════════════════════════
+# 通道 4 生命週期與兩階段 STO 封頂接線
+# ════════════════════════════════════════════════════════════════════
+async def test_holding_views_enriches_ch4_channel_for_regime_c(h: Harness) -> None:
+    await push_state.upsert_engine_position(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.EnginePosition(
+            symbol="NVDA",
+            channel=push_state.CHANNEL_CH4,
+            stage=None,
+            shares=20.0,
+            avg_cost=100.0,
+            capital_pct=2.0,
+            breakout_wall=115.0,
+            opened_trade_date=WED.isoformat(),
+        ),
+    )
+    await push_state.upsert_engine_position(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.EnginePosition(
+            symbol="AAPL",
+            channel=push_state.CHANNEL_CH1,
+            stage=1,
+            shares=100.0,
+            avg_cost=200.0,
+            capital_pct=10.0,
+            breakout_wall=None,
+            opened_trade_date=WED.isoformat(),
+        ),
+    )
+    h.holdings[1] = [stock_row("NVDA", 20.0, 100.0), stock_row("AAPL", 100.0, 200.0)]
+    cog = h.new_cog()
+    views = await cog._holding_views(1)
+    by_sym = {v.symbol: v for v in views}
+    assert by_sym["NVDA"].channel == push_state.CHANNEL_CH4
+    assert by_sym["NVDA"].allow_covered_call is False
+    assert by_sym["NVDA"].allow_inverse_3x is False
+    assert by_sym["AAPL"].channel == push_state.CHANNEL_CH1
+    assert by_sym["AAPL"].allow_covered_call is None
+
+    h.inputs = INPUTS_C
+    with patch(
+        "services.mdd_guard_service.get_effective_mdd_view",
+        new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+    ):
+        await cog.run_tick(at(WED, 11, 0))
+    regime_c_rows = [
+        r for r in h.log_entries("EXIT") if r.get("channel") == mod.CHANNEL_REGIME_C
+    ]
+    assert len(regime_c_rows) == 1
+    assert any(
+        "通道 4 零股（NVDA）" in line for line in regime_c_rows[0]["payload"]["lines"]
+    )
+
+
+async def test_ch4_regime_c_and_mdd_liquidate_vs_regime_b_deep_hold(
+    h: Harness,
+) -> None:
+    await push_state.upsert_engine_position(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.EnginePosition(
+            symbol="NVDA",
+            channel=push_state.CHANNEL_CH4,
+            stage=None,
+            shares=20.0,
+            avg_cost=100.0,
+            capital_pct=2.0,
+            breakout_wall=115.0,
+            opened_trade_date=WED.isoformat(),
+        ),
+    )
+    # 體制 B 深負（-1.6%）＋ MDD 健康：不強平
+    h.inputs = regime_inputs(spot=492.0, flip=500.0, vix=18.0, vts=0.9)
+    cog = h.new_cog()
+    with patch(
+        "services.mdd_guard_service.get_effective_mdd_view",
+        new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.015)),
+    ):
+        await cog.run_tick(at(WED, 11, 0))
+    assert h.log_entries("EXIT") == []
+
+    # 30 日 MDD 觸及 -3.5%：P0 強平
+    h.inputs = INPUTS_A
+    with patch(
+        "services.mdd_guard_service.get_effective_mdd_view",
+        new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.035)),
+    ):
+        await cog.run_tick(at(WED, 11, 5))
+    ch4_exits = [r for r in h.log_entries("EXIT") if r.get("channel") == "CH4"]
+    assert len(ch4_exits) == 1
+    assert ch4_exits[0]["priority"] == "P0"
+    assert ch4_exits[0]["payload"]["action"] == "LIQUIDATE_CH4"
+
+    # 同日重複輪詢去重；體制 C 在新的一天會再次觸發 P0 強平
+    thu = date(2026, 12, 3)
+    h.inputs = INPUTS_C
+    with patch(
+        "services.mdd_guard_service.get_effective_mdd_view",
+        new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+    ):
+        await cog.run_tick(at(thu, 11, 0))
+        await cog.run_tick(at(thu, 11, 5))
+    thu_ch4_exits = [
+        r
+        for r in h.log_entries("EXIT")
+        if r.get("trade_date") == thu.isoformat() and r.get("channel") == "CH4"
+    ]
+    assert len(thu_ch4_exits) == 1
+    assert thu_ch4_exits[0]["payload"]["action"] == "LIQUIDATE_CH4"
+
+
+async def test_ch4_breakeven_lock_updates_meta_and_emits_once(h: Harness) -> None:
+    await push_state.upsert_engine_position(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.EnginePosition(
+            symbol="NVDA",
+            channel=push_state.CHANNEL_CH4,
+            stage=None,
+            shares=20.0,
+            avg_cost=100.0,
+            capital_pct=2.0,
+            breakout_wall=120.0,
+            opened_trade_date=WED.isoformat(),
+        ),
+    )
+    await push_state.upsert_ch4_meta(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.Ch4Meta(
+            symbol="NVDA",
+            stop_price=96.0,
+            breakeven_locked=False,
+            high_price_bridge=None,
+            catalyst_summary="大型商用合約",
+        ),
+    )
+    h.prices["NVDA"] = 103.5  # +3.5% >= +3.0%
+    cog = h.new_cog()
+    with patch(
+        "services.mdd_guard_service.get_effective_mdd_view",
+        new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+    ):
+        await cog.run_tick(at(WED, 11, 0))
+        await cog.run_tick(at(WED, 11, 5))
+
+    exits = [r for r in h.log_entries("EXIT") if r.get("channel") == "CH4"]
+    assert len(exits) == 1
+    assert exits[0]["payload"]["action"] == "CH4_BREAKEVEN_LOCK"
+    updated = push_state.get_ch4_meta(1, push_state.MODE_DRY_RUN, "NVDA")
+    assert updated is not None
+    assert updated.breakeven_locked is True
+    assert updated.stop_price == 100.2
+    assert updated.catalyst_summary == "大型商用合約"
+
+
+async def test_ch4_breakeven_lock_retries_meta_upsert_after_exit_emitted(
+    h: Harness,
+) -> None:
+    await push_state.upsert_engine_position(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.EnginePosition(
+            symbol="NVDA",
+            channel=push_state.CHANNEL_CH4,
+            stage=None,
+            shares=20.0,
+            avg_cost=100.0,
+            capital_pct=2.0,
+            breakout_wall=120.0,
+            opened_trade_date=WED.isoformat(),
+        ),
+    )
+    await push_state.upsert_ch4_meta(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.Ch4Meta(
+            symbol="NVDA",
+            stop_price=96.0,
+            breakeven_locked=False,
+            high_price_bridge=None,
+            catalyst_summary="大型商用合約",
+        ),
+    )
+    h.prices["NVDA"] = 103.5
+    orig_upsert = push_state.upsert_ch4_meta
+    fail_state = {"fail": True}
+
+    async def flaky_upsert(*args: Any, **kwargs: Any) -> Any:
+        if fail_state["fail"]:
+            fail_state["fail"] = False
+            raise RuntimeError("transient ch4_meta write error")
+        return await orig_upsert(*args, **kwargs)
+
+    cog = h.new_cog()
+    with (
+        patch(
+            "services.mdd_guard_service.get_effective_mdd_view",
+            new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+        ),
+        patch.object(push_state, "upsert_ch4_meta", side_effect=flaky_upsert),
+    ):
+        # Tick 1：發出 P0 保本鎖卡片後 upsert_ch4_meta 失敗
+        await cog.run_tick(at(WED, 11, 0))
+        exits_after_t1 = [r for r in h.log_entries("EXIT") if r.get("channel") == "CH4"]
+        assert len(exits_after_t1) == 1
+        meta_t1 = push_state.get_ch4_meta(1, push_state.MODE_DRY_RUN, "NVDA")
+        assert meta_t1 is not None and meta_t1.breakeven_locked is False
+
+        # Tick 2（同實例）：P0 卡去重不重發，但重試 upsert_ch4_meta 並成功寫入
+        await cog.run_tick(at(WED, 11, 5))
+        exits_after_t2 = [r for r in h.log_entries("EXIT") if r.get("channel") == "CH4"]
+        assert len(exits_after_t2) == 1
+        meta_t2 = push_state.get_ch4_meta(1, push_state.MODE_DRY_RUN, "NVDA")
+        assert meta_t2 is not None
+        assert meta_t2.breakeven_locked is True
+        assert meta_t2.stop_price == 100.2
+
+    # 模擬進程重啟（全新 Cog 實例）時若 meta 仍未更新，應由日誌去重並補寫 ch4_meta
+    await orig_upsert(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.Ch4Meta(
+            symbol="NVDA",
+            stop_price=96.0,
+            breakeven_locked=False,
+            high_price_bridge=None,
+            catalyst_summary="大型商用合約",
+        ),
+    )
+    with patch(
+        "services.mdd_guard_service.get_effective_mdd_view",
+        new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+    ):
+        await h.new_cog().run_tick(at(WED, 11, 10))
+    assert len([r for r in h.log_entries("EXIT") if r.get("channel") == "CH4"]) == 1
+    meta_restart = push_state.get_ch4_meta(1, push_state.MODE_DRY_RUN, "NVDA")
+    assert meta_restart is not None
+    assert meta_restart.breakeven_locked is True
+    assert meta_restart.stop_price == 100.2
+
+
+async def test_ch4_friday_tail_macro_flatten_and_closed_hours_noop(
+    h: Harness,
+) -> None:
+    fri = date(2026, 12, 4)
+    await push_state.upsert_engine_position(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.EnginePosition(
+            symbol="NVDA",
+            channel=push_state.CHANNEL_CH4,
+            stage=None,
+            shares=20.0,
+            avg_cost=100.0,
+            capital_pct=2.0,
+            breakout_wall=120.0,
+            opened_trade_date=WED.isoformat(),
+        ),
+    )
+    await push_state.upsert_ch4_meta(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.Ch4Meta(symbol="NVDA", stop_price=96.0, breakeven_locked=False),
+    )
+    h.prices["NVDA"] = 101.0
+    monday_cpi = [
+        {
+            "event": "美國 CPI 年率",
+            "event_time": "2026-12-07T13:30:00Z",
+            "country": "US",
+        }
+    ]
+    cog = h.new_cog()
+    with (
+        patch(f"{M}.read_macro_events_between", return_value=monday_cpi),
+        patch(
+            "services.mdd_guard_service.get_effective_mdd_view",
+            new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+        ),
+    ):
+        # 盤外 / 維護窗 / 盤後（含台北 13:30 = ET 00:30）皆嚴格 no-op
+        await cog.run_tick(at(fri, 0, 30))
+        await cog.run_tick(at(fri, 3, 30))
+        await cog.run_tick(at(fri, 17, 0))
+        assert h.log_entries("EXIT") == []
+
+        # 週五尾盤確認視窗 15:25 ET（冬令 04:25 UTC+8）偵測週一 CPI → P0 平倉
+        await cog.run_tick(at(fri, 15, 25))
+
+    exits = [
+        r
+        for r in h.log_entries("EXIT")
+        if r.get("channel") == "CH4"
+        and isinstance(r.get("payload"), dict)
+        and r["payload"].get("action") == "CH4_MACRO_FLATTEN"
+    ]
+    assert len(exits) == 1
+    assert exits[0]["priority"] == "P0"
+
+    # 若已鎖保本（stop >= entry * 1.002），則週五尾盤不觸發平倉
+    await push_state.upsert_ch4_meta(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.Ch4Meta(symbol="NVDA", stop_price=100.2, breakeven_locked=True),
+    )
+    h.db_rows.clear()
+    cog2 = h.new_cog()
+    with (
+        patch(f"{M}.read_macro_events_between", return_value=monday_cpi),
+        patch(
+            "services.mdd_guard_service.get_effective_mdd_view",
+            new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+        ),
+    ):
+        await cog2.run_tick(at(fri, 15, 25))
+    assert [
+        r
+        for r in h.log_entries("EXIT")
+        if isinstance(r.get("payload"), dict)
+        and r["payload"].get("action") == "CH4_MACRO_FLATTEN"
+    ] == []
+
+
+async def test_ch4_tail_macro_retries_when_calendar_unknown_or_log_unavailable(
+    h: Harness,
+) -> None:
+    fri = date(2026, 12, 4)
+    await push_state.upsert_engine_position(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.EnginePosition(
+            symbol="NVDA",
+            channel=push_state.CHANNEL_CH4,
+            stage=None,
+            shares=20.0,
+            avg_cost=100.0,
+            capital_pct=2.0,
+            breakout_wall=120.0,
+            opened_trade_date=WED.isoformat(),
+        ),
+    )
+    await push_state.upsert_ch4_meta(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.Ch4Meta(symbol="NVDA", stop_price=96.0, breakeven_locked=False),
+    )
+    h.prices["NVDA"] = 101.0
+    monday_cpi = [
+        {
+            "event": "美國 CPI 年率",
+            "event_time": "2026-12-07T13:30:00Z",
+            "country": "US",
+        }
+    ]
+
+    # 情境 A：calendar_known=False 時不得標記 NODE_CH4_TAIL_MACRO 完成，恢復後同一視窗重試成功
+    cog_a = h.new_cog()
+    h.month_known = False
+    with (
+        patch(f"{M}.read_macro_events_between", return_value=monday_cpi),
+        patch(
+            "services.mdd_guard_service.get_effective_mdd_view",
+            new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+        ),
+    ):
+        await cog_a.run_tick(at(fri, 15, 25))
+        assert not cog_a._done.get(f"{mod.NODE_CH4_TAIL_MACRO}:{fri.isoformat()}")
+        assert [
+            r
+            for r in h.log_entries("EXIT")
+            if isinstance(r.get("payload"), dict)
+            and r["payload"].get("action") == "CH4_MACRO_FLATTEN"
+        ] == []
+
+        h.month_known = True
+        await cog_a.run_tick(at(fri, 15, 30))
+        assert cog_a._done.get(f"{mod.NODE_CH4_TAIL_MACRO}:{fri.isoformat()}") is True
+    assert (
+        len(
+            [
+                r
+                for r in h.log_entries("EXIT")
+                if isinstance(r.get("payload"), dict)
+                and r["payload"].get("action") == "CH4_MACRO_FLATTEN"
+            ]
+        )
+        == 1
+    )
+
+    # 情境 B：_log_rows 回 None（日誌不可用）時不得標記 NODE_CH4_TAIL_MACRO 完成，恢復後重試成功
+    h.db_rows.clear()
+    cog_b = h.new_cog()
+    with (
+        patch(f"{M}.read_macro_events_between", return_value=monday_cpi),
+        patch(
+            "services.mdd_guard_service.get_effective_mdd_view",
+            new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+        ),
+    ):
+        with _log_down():
+            await cog_b.run_tick(at(fri, 15, 25))
+        assert not cog_b._done.get(f"{mod.NODE_CH4_TAIL_MACRO}:{fri.isoformat()}")
+        assert [
+            r
+            for r in h.log_entries("EXIT")
+            if isinstance(r.get("payload"), dict)
+            and r["payload"].get("action") == "CH4_MACRO_FLATTEN"
+        ] == []
+
+        await cog_b.run_tick(at(fri, 15, 30))
+        assert cog_b._done.get(f"{mod.NODE_CH4_TAIL_MACRO}:{fri.isoformat()}") is True
+    assert (
+        len(
+            [
+                r
+                for r in h.log_entries("EXIT")
+                if isinstance(r.get("payload"), dict)
+                and r["payload"].get("action") == "CH4_MACRO_FLATTEN"
+            ]
+        )
+        == 1
+    )
+
+    # 情境 C：CardRefused 屬明確拒絕而非暫時性日誌失敗，節點正常標記完成
+    h.db_rows.clear()
+    cog_c = h.new_cog()
+    with (
+        patch(f"{M}.read_macro_events_between", return_value=monday_cpi),
+        patch(
+            "services.mdd_guard_service.get_effective_mdd_view",
+            new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+        ),
+        patch(f"{M}.build_p0_card", side_effect=CardRefused("拒絕")),
+    ):
+        await cog_c.run_tick(at(fri, 15, 25))
+    assert cog_c._done.get(f"{mod.NODE_CH4_TAIL_MACRO}:{fri.isoformat()}") is True
+
+
+async def test_ch4_tail_macro_skips_when_force_liquidated_same_tick(
+    h: Harness,
+) -> None:
+    fri = date(2026, 12, 4)
+    await push_state.upsert_engine_position(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.EnginePosition(
+            symbol="NVDA",
+            channel=push_state.CHANNEL_CH4,
+            stage=None,
+            shares=20.0,
+            avg_cost=100.0,
+            capital_pct=2.0,
+            breakout_wall=120.0,
+            opened_trade_date=WED.isoformat(),
+        ),
+    )
+    await push_state.upsert_ch4_meta(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.Ch4Meta(symbol="NVDA", stop_price=96.0, breakeven_locked=False),
+    )
+    h.inputs = INPUTS_C
+    h.prices["NVDA"] = 101.0
+    monday_cpi = [
+        {
+            "event": "美國 CPI 年率",
+            "event_time": "2026-12-07T13:30:00Z",
+            "country": "US",
+        }
+    ]
+    with (
+        patch(f"{M}.read_macro_events_between", return_value=monday_cpi),
+        patch(
+            "services.mdd_guard_service.get_effective_mdd_view",
+            new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+        ),
+    ):
+        await h.new_cog().run_tick(at(fri, 15, 25))
+
+    ch4_actions = [
+        r["payload"].get("action")
+        for r in h.log_entries("EXIT")
+        if r.get("channel") == "CH4" and isinstance(r.get("payload"), dict)
+    ]
+    assert ch4_actions == ["LIQUIDATE_CH4"]
+
+
+async def test_ch4_t3_post_close_schedules_and_still_held_cancels(
+    h: Harness,
+) -> None:
+    fri = date(2026, 12, 4)
+    mon = date(2026, 12, 7)
+    await push_state.upsert_engine_position(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.EnginePosition(
+            symbol="NVDA",
+            channel=push_state.CHANNEL_CH4,
+            stage=None,
+            shares=20.0,
+            avg_cost=100.0,
+            capital_pct=2.0,
+            breakout_wall=120.0,
+            opened_trade_date="2026-12-01",
+        ),
+    )
+    await push_state.upsert_ch4_meta(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.Ch4Meta(symbol="NVDA", stop_price=96.0, breakeven_locked=False),
+    )
+    h.prices["NVDA"] = 105.0
+    h.holding_days = 3
+    cog = h.new_cog()
+    await cog.run_tick(at(fri, 16, 15))
+
+    h.mocks["schedule"].assert_awaited_once()
+    sched_args = h.mocks["schedule"].call_args.args
+    assert sched_args[0] == 1
+    assert sched_args[1] == push_state.MODE_DRY_RUN
+    assert sched_args[2] == "NVDA"
+    assert sched_args[3] == push_state.ACTION_CH4_TIME_STOP
+    assert sched_args[6] == mon.isoformat()
+    ch4_exits = [r for r in h.log_entries("EXIT") if r.get("channel") == "CH4"]
+    assert len(ch4_exits) == 1
+    assert ch4_exits[0]["payload"]["action"] == "CH4_TIME_STOP"
+
+    # 次交易日 09:55 提醒與 10:00 執行：若已無持倉，_still_held 應取消排程
+    h.add_action(
+        101,
+        user_id=1,
+        symbol="NVDA",
+        execute=mon,
+        kind=push_state.ACTION_CH4_TIME_STOP,
+    )
+    h.holdings[1] = []
+    await cog.run_tick(at(mon, 9, 55))
+    assert len(h.log_entries("REMINDER")) == 1
+    await cog.run_tick(at(mon, 10, 0))
+    assert h.actions[101].status == push_state.ACTION_STATUS_CANCELLED
+    exec_rows = h.log_entries("EXECUTION")
+    assert len(exec_rows) == 1
+    assert exec_rows[0]["verdict"] == mod.VERDICT_INFO
+    assert "已不在持倉" in exec_rows[0]["reasons"][0]
+
+
+async def test_sto_stage2a_post_close_and_friday_weekly_unlock(h: Harness) -> None:
+    from market_analysis.push_engine.sto_cap import create_intraday_sto_cap
+
+    fri = date(2026, 12, 4)
+    weekly = create_intraday_sto_cap(
+        "NVDA", "2026-12-04", 102.0, 0, 600, 500, fri.isoformat()
+    )
+    intraweek = create_intraday_sto_cap(
+        "NVDA", "2026-12-08", 106.0, 4, 700, 500, fri.isoformat()
+    )
+    prov_sto = create_intraday_sto_cap(
+        "NVDA", "2026-12-18", 112.0, 14, 1000, 800, fri.isoformat()
+    )
+    prov_bto = create_intraday_sto_cap(
+        "NVDA", "2026-12-18", 115.0, 14, 1000, 800, fri.isoformat()
+    )
+    for rec in (weekly, intraweek, prov_sto, prov_bto):
+        await push_state.upsert_sto_cap(push_state.MODE_DRY_RUN, rec)
+
+    uoa_rows = [
+        {"expiry": "2026-12-18", "strike": 112.0, "type": "CALL", "action": "STO"},
+        {"expiry": "2026-12-18", "strike": 115.0, "type": "CALL", "action": "BTO"},
+    ]
+    with patch(f"{M}.get_kv_cache", return_value=uoa_rows):
+        await h.new_cog().run_tick(at(fri, 16, 15))
+
+    active = push_state.get_active_sto_caps(push_state.MODE_DRY_RUN, "NVDA")
+    assert len(active) == 1
+    assert active[0].strike == 112.0
+    assert active[0].status == "PENDING_NEXT_DAY_OI"
+    assert active[0].post_market_is_sto is True
+
+
+async def test_sto_stage2b_preopen_and_pre_market_hook(h: Harness) -> None:
+    from cogs.trading.pre_market import PreMarketCog
+    from market_analysis.push_engine.sto_cap import (
+        create_intraday_sto_cap,
+        review_sto_cap_post_market,
+    )
+
+    nvda_pending = review_sto_cap_post_market(
+        create_intraday_sto_cap(
+            "NVDA", "2026-12-18", 112.0, 14, 1000, 800, "2026-12-02"
+        ),
+        post_market_is_sto=True,
+    )
+    amd_pending = review_sto_cap_post_market(
+        create_intraday_sto_cap(
+            "AMD", "2026-12-18", 150.0, 14, 1000, 800, "2026-12-02"
+        ),
+        post_market_is_sto=True,
+    )
+    await push_state.upsert_sto_cap(push_state.MODE_DRY_RUN, nvda_pending)
+    await push_state.upsert_sto_cap(push_state.MODE_DRY_RUN, amd_pending)
+
+    seen_prune_pcts: list[Any] = []
+
+    async def fake_chain(
+        symbol: str, expiry: str, *, prune_pct: Any = "MISSING"
+    ) -> Any:
+        seen_prune_pcts.append(prune_pct)
+        if symbol == "NVDA":
+            return SimpleNamespace(
+                calls=[{"strike": 112.0, "openInterest": 1400}],
+                puts=[],
+            )
+        return SimpleNamespace(
+            calls=[{"strike": 150.0, "openInterest": 900}],
+            puts=[],
+        )
+
+    # 維護時段 03:30 ET（含省略 now_et 時）皆不得執行盤前 OI 驗證
+    maint_now = at(date(2026, 12, 3), 3, 30)
+
+    class _FakeMaintDateTime:
+        @staticmethod
+        def now(tz: Any = None) -> datetime:
+            return maint_now
+
+    with (
+        patch(f"{M}.datetime", _FakeMaintDateTime),
+        patch.object(push_state, "get_pending_oi_sto_caps") as mock_pending,
+        patch.object(
+            mod.market_data_service, "get_option_chain", side_effect=fake_chain
+        ),
+    ):
+        skipped_omitted = await mod.run_preopen_sto_oi_verification(date(2026, 12, 3))
+        assert skipped_omitted == 0
+        mock_pending.assert_not_called()
+
+    with patch.object(
+        mod.market_data_service, "get_option_chain", side_effect=fake_chain
+    ):
+        skipped = await mod.run_preopen_sto_oi_verification(
+            date(2026, 12, 3), now_et=at(date(2026, 12, 3), 3, 30)
+        )
+        assert skipped == 0
+        count = await mod.run_preopen_sto_oi_verification(
+            date(2026, 12, 3), now_et=at(date(2026, 12, 3), 8, 45)
+        )
+    assert count == 2
+    assert seen_prune_pcts == [None, None]
+    nvda_confirmed = push_state.get_confirmed_sto_caps(push_state.MODE_DRY_RUN, "NVDA")
+    assert len(nvda_confirmed) == 1
+    assert nvda_confirmed[0].oi_delta == 600
+    assert push_state.get_active_sto_caps(push_state.MODE_DRY_RUN, "AMD") == []
+
+    # 驗證 pre_market_risk_monitor 於 08:45 ET 確實安全呼叫 run_preopen_sto_oi_verification
+    with patch("discord.ext.tasks.Loop.start"):
+        pre_cog = PreMarketCog(h.bot)
+    fake_now = at(date(2026, 12, 3), 8, 45)
+
+    class _FakeDateTime:
+        @staticmethod
+        def now(tz: Any = None) -> datetime:
+            return fake_now
+
+    with (
+        patch("cogs.trading.pre_market.datetime", _FakeDateTime),
+        patch(
+            "cogs.trading.pre_market.market_time.nyse_calendar.schedule",
+            return_value=SimpleNamespace(empty=False),
+        ),
+        patch("cogs.trading.pre_market.is_memory_safe", return_value=True),
+        patch(
+            "market_analysis.sentiment.canonical_history.snapshot_trading_day",
+            new=AsyncMock(),
+        ),
+        patch(
+            "services.downside_risk_service.warm_downside_series",
+            new=AsyncMock(return_value=0),
+        ),
+        patch.object(pre_cog, "_pre_warm_all_targets", return_value=None),
+        patch(
+            f"{M}.run_preopen_sto_oi_verification",
+            new=AsyncMock(return_value=0),
+        ) as mock_preopen,
+    ):
+        await pre_cog.pre_market_risk_monitor()
+    mock_preopen.assert_awaited_once_with(date(2026, 12, 3), now_et=fake_now)
