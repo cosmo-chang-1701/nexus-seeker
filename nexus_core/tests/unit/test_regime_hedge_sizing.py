@@ -377,3 +377,94 @@ def test_redline_lists_all_failures_with_values() -> None:
     assert "淺負 Gamma" in reason
     assert "SPY 低於 Flip 0.60%" in reason
     assert "需 > 1.00%" in reason
+
+
+def test_tier2_excludes_channel4_and_allow_inverse_3x_false_even_with_100_shares() -> (
+    None
+):
+    # 全部留存多頭皆為通道 4（即使 ≥ 100 股或 shares=None）→ 不得開 −3x
+    only_ch4 = [
+        HedgePosition("NVDA", 40_000.0, shares=200.0, channel="CH4"),
+        HedgePosition("AAPL", 40_000.0, shares=None, allow_inverse_3x=False),
+        HedgePosition("BOXX", 20_000.0),
+    ]
+    plan_only = build_tier2_plan(only_ch4, 100_000.0, [], 20_000.0, PRICES, {}, TODAY)
+    assert plan_only.mode == "HEDGE"
+    assert plan_only.legs == ()
+    assert plan_only.boxx_target_value == pytest.approx(20_000.0)
+    assert any("通道 4" in n and "−3x" in n for n in plan_only.notes)
+    _check_invariant(plan_only, only_ch4, 100_000.0)
+
+    # 混合：NVDA（CH4, 200 股）排除，僅對 MSFT（CH1, 200 股）計算 SQQQ，不開 SOXS
+    mixed = [
+        HedgePosition("NVDA", 30_000.0, shares=200.0, channel="CH4"),
+        HedgePosition("MSFT", 50_000.0, shares=200.0, channel="CH1"),
+        HedgePosition("BOXX", 20_000.0),
+    ]
+    plan_mixed = build_tier2_plan(mixed, 100_000.0, [], 20_000.0, PRICES, {}, TODAY)
+    assert [leg.symbol for leg in plan_mixed.legs] == ["SQQQ"]
+    assert plan_mixed.legs[0].target_value == pytest.approx(20_000.0)
+    assert any("NVDA" in n and "通道 4" in n for n in plan_mixed.notes)
+    _check_invariant(plan_mixed, mixed, 100_000.0)
+
+    # 同時存在一般零股（AAPL 50 股）與通道 4 持倉（NVDA 200 股）且無核心倉 → 具名列出一般零股
+    both_excluded = [
+        HedgePosition("NVDA", 40_000.0, shares=200.0, channel="CH4"),
+        HedgePosition("AAPL", 40_000.0, shares=50.0, channel="CH1"),
+        HedgePosition("BOXX", 20_000.0),
+    ]
+    plan_both = build_tier2_plan(
+        both_excluded, 100_000.0, [], 20_000.0, PRICES, {}, TODAY
+    )
+    assert plan_both.legs == ()
+    assert any("AAPL" in n and "未滿 100 股零股" in n for n in plan_both.notes)
+    assert not any("皆為不足" in n for n in plan_both.notes)
+    assert any("NVDA" in n and "通道 4" in n for n in plan_both.notes)
+
+
+def test_tier2_stop_short_excludes_channel4_and_allow_inverse_3x_false() -> None:
+    # (a) 全為通道 4／禁 −3x 清倉 → STOP_SHORT 不得開 −3x（含不觸發 SQQQ fallback），100% 轉入 BOXX
+    ch4_only_liq = [
+        HedgePosition("NVDA", 50_000.0, shares=50.0, channel="CH4"),
+        HedgePosition("AAPL", 30_000.0, shares=150.0, allow_inverse_3x=False),
+        HedgePosition("BOXX", 20_000.0),
+    ]
+    plan_only = build_tier2_plan(
+        ch4_only_liq,
+        100_000.0,
+        ["NVDA", "AAPL"],
+        20_000.0,
+        PRICES,
+        {"NVDA": TODAY},
+        TODAY,
+    )
+    assert plan_only.mode == "STOP_SHORT"
+    assert plan_only.legs == ()
+    assert plan_only.liquidate_symbols == ("AAPL", "NVDA")
+    assert plan_only.boxx_target_value == pytest.approx(100_000.0)
+    assert any("通道 4" in n and "BOXX" in n for n in plan_only.notes)
+    assert not any("財報隔離" in n for n in plan_only.notes)
+    _check_invariant(plan_only, ch4_only_liq, 100_000.0)
+
+    # (b) 混合 CH4（NVDA）+ CH1（MSFT）清倉 → CH4 排除於板塊權重與財報隔離，僅依 MSFT 開 SQQQ
+    mixed_liq = [
+        HedgePosition("NVDA", 50_000.0, shares=200.0, channel="CH4"),
+        HedgePosition("MSFT", 30_000.0, shares=100.0, channel="CH1"),
+        HedgePosition("BOXX", 20_000.0),
+    ]
+    plan_mixed = build_tier2_plan(
+        mixed_liq,
+        100_000.0,
+        ["NVDA", "MSFT"],
+        20_000.0,
+        PRICES,
+        {"NVDA": TODAY},
+        TODAY,
+    )
+    assert plan_mixed.mode == "STOP_SHORT"
+    assert [leg.symbol for leg in plan_mixed.legs] == ["SQQQ"]
+    assert plan_mixed.legs[0].target_value == pytest.approx(40_000.0)
+    assert plan_mixed.boxx_target_value == pytest.approx(60_000.0)
+    assert any("NVDA" in n and "通道 4" in n for n in plan_mixed.notes)
+    assert not any("財報隔離" in n for n in plan_mixed.notes)
+    _check_invariant(plan_mixed, mixed_liq, 100_000.0)

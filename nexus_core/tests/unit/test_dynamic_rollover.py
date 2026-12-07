@@ -4398,3 +4398,64 @@ async def test_margin_defense_boxx_option_not_counted_as_cash_equivalent(
     portfolio = [_no_edge_satellite("NVDA", 5_000.0), boxx_option]
     result = await engine.evaluate_margin_defense(1, portfolio)
     assert [ins["symbol"] for ins in result] == ["NVDA"]
+
+
+def test_is_inverse_3x_hedge_allowed_for_asset_policy() -> None:
+    from market_analysis.dynamic_rollover.margin_defense import (
+        is_inverse_3x_hedge_allowed_for_asset,
+    )
+
+    assert (
+        is_inverse_3x_hedge_allowed_for_asset({"channel": "CH4", "quantity": 200})
+        is False
+    )
+    assert (
+        is_inverse_3x_hedge_allowed_for_asset({"channel": "ch4", "quantity": 100})
+        is False
+    )
+    assert (
+        is_inverse_3x_hedge_allowed_for_asset(
+            {"channel": "CH1", "allow_inverse_3x": False, "quantity": 200}
+        )
+        is False
+    )
+    assert is_inverse_3x_hedge_allowed_for_asset({"quantity": 99.0}) is False
+    assert is_inverse_3x_hedge_allowed_for_asset({"quantity": 0.0}) is False
+    assert is_inverse_3x_hedge_allowed_for_asset({"quantity": None}) is False
+    assert (
+        is_inverse_3x_hedge_allowed_for_asset({"channel": "CH1", "quantity": 100.0})
+        is True
+    )
+    assert is_inverse_3x_hedge_allowed_for_asset({"quantity": 150.0}) is True
+
+
+@pytest.mark.asyncio
+@patch(
+    "market_analysis.index_microstructure.get_market_regime",
+    new_callable=AsyncMock,
+    return_value="SHORT_GAMMA_CRITICAL",
+)
+@patch("database.orders.get_user_active_orders", return_value=_GTC_DEFICIT_ORDERS)
+@patch("market_analysis.dynamic_rollover.get_full_user_context")
+async def test_margin_defense_channel4_strictly_targets_cash_never_minus3x(
+    mock_ctx: MagicMock,
+    mock_orders: MagicMock,
+    mock_regime: AsyncMock,
+    engine: DynamicRolloverEngine,
+) -> None:
+    """通道 4 零股即使在保證金防禦下也不得轉向 −3x 反向 ETF，僅保留現金／轉泊 BOXX。"""
+    from market_analysis.dynamic_rollover.regime_hedge_sizing import MINUS3X_ETF_SYMBOLS
+
+    mock_ctx.return_value = MagicMock(cash_reserve=1000.0)
+    ch4_asset = _no_edge_satellite("NVDA", 5_000.0)
+    ch4_asset["channel"] = "CH4"
+    ch4_asset["allow_inverse_3x"] = False
+
+    result = await engine.evaluate_margin_defense(1, [ch4_asset])
+    assert len(result) == 1
+    assert result[0]["target_core"] == "CASH"
+    assert result[0]["target_core"] not in MINUS3X_ETF_SYMBOLS
+    assert (
+        "通道 4 零股嚴禁開啟 −3x 反向 ETF 對沖，僅保留現金／轉泊 BOXX"
+        in result[0]["reason"]
+    )

@@ -382,3 +382,61 @@ async def test_redline_liquidity_crisis_with_low_vix_frozen() -> None:
     plan = out[0]["hedge_plan"]
     assert not [leg for leg in plan.legs if leg.symbol in ("SQQQ", "SOXS")]
     assert plan.minus3x_frozen_reason.startswith(_REDLINE_PREFIX)
+
+
+async def test_channel4_holdings_forwarded_and_excluded_from_minus3x() -> None:
+    # NVDA 為 CH4（即使 200 股），AAPL 無勝率清倉 → 不得為 NVDA 開設 SOXS
+    assets_only_ch4 = [
+        _asset("NVDA", 40000.0, quantity=200.0, channel="CH4", allow_inverse_3x=False),
+        _asset("AAPL", 30000.0, quantity=100.0, channel="CH1"),
+    ]
+    out = await _run(
+        assets_only_ch4,
+        "SHORT_GAMMA_CRITICAL",
+        no_edge=lambda sym: sym == "AAPL",
+    )
+    assert len(out) == 1
+    plan = out[0]["hedge_plan"]
+    assert plan.legs == ()
+    assert plan.liquidate_symbols == ("AAPL",)
+    assert any("NVDA" in n and "通道 4" in n for n in plan.notes)
+
+    # 混合：NVDA（CH4, 200 股）與 MSFT（CH1, 200 股）→ 僅對 MSFT 開 SQQQ，不開 SOXS
+    assets_mixed = [
+        _asset("NVDA", 30000.0, quantity=200.0, channel="CH4"),
+        _asset("MSFT", 50000.0, quantity=200.0, channel="CH1"),
+    ]
+    out_mixed = await _run(assets_mixed, "SHORT_GAMMA_CRITICAL", no_edge=False)
+    assert len(out_mixed) == 1
+    plan_mixed = out_mixed[0]["hedge_plan"]
+    assert [leg.symbol for leg in plan_mixed.legs] == ["SQQQ"]
+    assert any("NVDA" in n and "通道 4" in n for n in plan_mixed.notes)
+
+
+async def test_stop_short_excludes_channel4_liquidation_from_minus3x() -> None:
+    # (a) 全為 CH4 持倉且全數無勝率清倉 → STOP_SHORT 不開 −3x，全數轉泊 BOXX
+    ch4_only = [
+        _asset("NVDA", 40000.0, quantity=50.0, channel="CH4", allow_inverse_3x=False),
+    ]
+    out_only = await _run(ch4_only, "SHORT_GAMMA_CRITICAL", cash=10000.0, no_edge=True)
+    assert len(out_only) == 1
+    ins_only = out_only[0]
+    plan_only = ins_only["hedge_plan"]
+    assert plan_only.mode == "STOP_SHORT"
+    assert plan_only.legs == ()
+    assert ins_only["target_core"] == "BOXX"
+    assert plan_only.liquidate_symbols == ("NVDA",)
+    assert plan_only.boxx_target_value == pytest.approx(50000.0)
+    assert any("NVDA" in n and "通道 4" in n for n in plan_only.notes)
+
+    # (b) 混合 CH4（NVDA）與 CH1（MSFT）皆無勝率清倉 → 排除 NVDA 的 SOXS 權重，僅開 SQQQ
+    mixed = [
+        _asset("NVDA", 40000.0, quantity=200.0, channel="CH4"),
+        _asset("MSFT", 40000.0, quantity=200.0, channel="CH1"),
+    ]
+    out_mixed = await _run(mixed, "SHORT_GAMMA_CRITICAL", cash=20000.0, no_edge=True)
+    assert len(out_mixed) == 1
+    plan_mixed = out_mixed[0]["hedge_plan"]
+    assert plan_mixed.mode == "STOP_SHORT"
+    assert [leg.symbol for leg in plan_mixed.legs] == ["SQQQ"]
+    assert any("NVDA" in n and "通道 4" in n for n in plan_mixed.notes)
