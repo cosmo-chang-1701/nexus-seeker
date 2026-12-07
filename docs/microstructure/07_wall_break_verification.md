@@ -68,7 +68,7 @@ $$
 | `skew`（$\text{IV}_{\text{OTM Put}} - \text{IV}_{\text{OTM Call}}$ 的百分位 $p$） | $p \le 50$ PASS；$p > 80$ FAIL（惟同時滿足 `LONG_GAMMA`＋日線 `SQZ` 擴張＋動態 `CallWall` 向上重錨定時豁免，改判為 `UNKNOWN`（中性））；其餘 UNKNOWN | $p > 80$ PASS；$p \le 50$ FAIL；其餘 UNKNOWN |
 | `local_gex`（舊牆處淨 GEX） | $> 0$ PASS | $< 0$ PASS（助跌）；$\ge 0$ FAIL（正 GEX 托盤） |
 
-`flow` 的方向（兩個方向皆適用）由 UOA `action` 標籤以子字串辨識 BTO／STO（如 `買入開倉 (BTO - Ask)`），MIDPOINT 等無方向者忽略。價差的賣出腿（除非為收權利金結構）與跨式腿不計入 `flow`；已被穿越的價位亦排除。備援（過期）的 Skew 一律 UNKNOWN。**`BREAKOUT` 高 `skew`（$p > 80$）強結構豁免**：當標的同時符合 `LONG_GAMMA`（$\text{NetGEX} > 0$）、日線 `SQZ` 動能擴張且出現動態 `CallWall` 向上重錨定時，`BREAKOUT` 方向之 `skew` 關卡由 `FAIL` 改判為 Kleene 三值中性 `UNKNOWN`（避免高 Skew 直接以 False 支配整條 AND 式而誤判為 `FAKE`，並可銜接 T+1 確認與大盤轉正後晉升第一順位追蹤；不記為 `PASS`，因高 Skew 仍屬保護性對沖而非低 Skew 確認）。
+`flow` 的方向（兩個方向皆適用）由 UOA `action` 標籤以子字串辨識 BTO／STO（如 `買入開倉 (BTO - Ask)`），MIDPOINT 等無方向者忽略。價差的賣出腿（除非為收權利金結構）與跨式腿不計入 `flow`；已被穿越的價位亦排除。備援（過期）的 Skew 一律 UNKNOWN。**與推播引擎 STO Call DTE 三分桶之銜接**：本表 `flow` 關卡負責單日盤中 `wall_break_events` 突破判定；在推播引擎中（[`11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.22），STO Call 物理封頂另依 DTE 切分為 `WEEKLY_PIN_NOISE`（DTE 0–2，週五收盤解鎖）、`INTRAWEEK_PRESSURE`（DTE 3–4，週五收盤解鎖）與 `MIDTERM_TWO_STAGE`（DTE $\ge 5$，盤中暫列 `PROVISIONAL_CAP_WARNING`、經盤後 16:15 ET 複核與次日 08:45 ET OI 增量驗證後僅 `CONFIRMED_HARD_CAP` 構成通道 1／3／4 硬封頂阻擋）。**`BREAKOUT` 高 `skew`（$p > 80$）強結構豁免**：當標的同時符合 `LONG_GAMMA`（$\text{NetGEX} > 0$）、日線 `SQZ` 動能擴張且出現動態 `CallWall` 向上重錨定時，`BREAKOUT` 方向之 `skew` 關卡由 `FAIL` 改判為 Kleene 三值中性 `UNKNOWN`（避免高 Skew 直接以 False 支配整條 AND 式而誤判為 `FAKE`，並可銜接 T+1 確認與大盤轉正後晉升第一順位追蹤；不記為 `PASS`，因高 Skew 仍屬保護性對沖而非低 Skew 確認）。
 
 ### 2.6 T+1 確認
 
@@ -167,7 +167,7 @@ $$
 |:---|:---|:---|
 | ① | 宏觀體制 | 體制 A（`route_regime`，以 SPY 代理相對 Gamma Flip 的緩衝 $\ge 0\%$）；體制未知即不通過 |
 | ② | 靜默防火牆 | 交易日、非半日市、正規時段內；不在 09:30–10:00 ET 開盤點差期與 10:00–11:30 ET 動能斷層期；不在總經黑窗（美國 Tier-1 事件前 8 小時／Tier-2 事件前 4 小時起，至事件後 30 分鐘；日曆未知即不通過）；且通過公共否決鎖（`evaluate_common_vetoes`，通道 CH1） |
-| ③ | 大週期動能 | 擠壓矩陣 $W > 0$ 且 $3D > 0$ |
+| ③ | 大週期動能 | 擠壓矩陣 $W > 0$ 且 $3D > 0$（嚴格以數值判定，不因日線擠壓狀態為 `⚪ 解除`／`Release` 而否決，與推播引擎 [`11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.21 數值不變式一致） |
 | ④ | 新牆空間與 R/R | $W > S$、$A$ 可用、headroom $\ge 1.5\%$ 且 RR $\ge 1.50$ |
 | ⑤ | 停損寬度 | $s$ 可計算且落在 2.0%–8.0% |
 
@@ -221,7 +221,7 @@ $$
 - **P2（金色）**：標題「🟡 [P2 結構確認・暫列觀察名單] SYM（T+1 確認突破・不追價）」。判定為維持 100% BOXX、今日零下單。欄位為「🧪 T+1 結構定案（事實確認）」、「⛔ 阻擋進場硬鎖（命中 N 項否決條件）」與「📌 後續追蹤解鎖條件」（解鎖字樣依 MDD 等級顯示啟動右側 30%（30 股）或 15%（15 股）建倉）。
 
 **同日停損鎖與未接線欄位**：同日停損鎖已接線 `MODE_LIVE`（盤中偵測多單停損觸價即寫入日狀態，卡片評估時讀取；當日已觸發或狀態讀寫失敗皆 fail-closed 降為 P2）。實際成交筆數系統仍不追蹤，卡片請使用者自行確認；熔斷只依系統已認領的 P1 張數計算。
-**即期釘住標註（週四／週五）**：以 edge 的 `pin_noise`（契約見 [`../architecture/03_dual_service_and_proxy.md`](../architecture/03_dual_service_and_proxy.md) §2.6）呼叫 `classify_pin_noise`，比對對象為評估當下的即時 CallWall；判定規則見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.20。四種狀態都**不影響閘門與 P1／P2 分級**：
+**即期釘住標註（週四／週五）**：以 edge 的 `pin_noise`（契約見 [`../architecture/03_dual_service_and_proxy.md`](../architecture/03_dual_service_and_proxy.md) §2.6）呼叫 `classify_pin_noise`，比對對象為評估當下的即時 CallWall；判定規則見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.20（其與 STO Call DTE 0–2 桶 `WEEKLY_PIN_NOISE`／DTE 3–4 桶 `INTRAWEEK_PRESSURE`／DTE ≥ 5 `CONFIRMED_HARD_CAP` 之連動見同文件 §2.22）。四種狀態都**不影響閘門與 P1／P2 分級**：
 - `NOISE`：P1 第 6 項附「Ex-Weekly 月線頂牆」與目標月線日期；P2 的結構定案欄多一行「即期釘住：當週 CallWall …｜剔除週選後月線 CallWall …」。
 - `UNKNOWN`：僅 P1 第 6 項附「即期釘住資料未知」（P2 不顯示）。缺 `pin_noise`、資料過期或不完整等都屬此類；微觀結構輸入整體讀取失敗時，週四／週五同樣視為 `UNKNOWN`。
 - `CLEAN`、`NOT_APPLICABLE`：不加任何文字。
@@ -328,6 +328,8 @@ $$
   - T+1 進場卡純函式：5 道閘門、結構再核對、資金試算、P1/P2 卡片資料
 - `nexus_core/services/wall_break_entry_service.py`
   - 進場卡資料接線（體制、動能、時段、總經、微觀結構、帳戶快照、MDD 等級與通道 1 槽位）
+- `nexus_core/market_analysis/push_engine/sto_cap.py`
+  - STO Call 物理封頂 DTE 三分桶（`WEEKLY_PIN_NOISE`／`INTRAWEEK_PRESSURE`／`MIDTERM_TWO_STAGE`）與兩階段 OI 驗證狀態機（`CONFIRMED_HARD_CAP`）
 - `nexus_core/market_analysis/push_engine/capital_guard.py`
   - 體制 A 資金規則（30／15 股、雙槽／單槽、45%／40% 上下限與中價位判定）
 - `nexus_core/services/mdd_guard_service.py`、`nexus_core/market_analysis/mdd_guard.py`
