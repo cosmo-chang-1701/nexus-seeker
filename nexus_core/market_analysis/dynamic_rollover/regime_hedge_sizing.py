@@ -166,6 +166,8 @@ class HedgePosition:
     symbol: str  # 大寫
     market_value: float  # 帶號市值（現貨；空頭為負）
     shares: Optional[float] = None  # 持倉股數；None 代表未提供（向下相容）
+    channel: Optional[str] = None  # 策略通道（如 "CH4"）；None 代表未指定（向下相容）
+    allow_inverse_3x: Optional[bool] = None  # 是否允許 −3x 對沖；False 時嚴禁
 
 
 @dataclass(frozen=True)
@@ -309,11 +311,19 @@ def _is_long_stock(p: HedgePosition) -> bool:
     return leverage_multiplier(p.symbol) == 1.0 and p.market_value > 0
 
 
+def _is_ch4_or_inverse_banned(p: HedgePosition) -> bool:
+    """通道 4（CH4）或明確設定 allow_inverse_3x=False 的持倉嚴禁參與 −3x 對沖。"""
+    return str(p.channel or "").strip().upper() == "CH4" or p.allow_inverse_3x is False
+
+
 def _is_odd_lot_long(p: HedgePosition) -> bool:
-    """多頭現貨明確持有 0 < shares < 100 股時視為零股，嚴格排除於 −3x 對沖之外。"""
+    """多頭現貨未滿 100 股、通道 4（CH4）或禁 −3x 者，嚴格排除於 −3x 對沖之外。"""
+    if not _is_long_stock(p):
+        return False
+    if _is_ch4_or_inverse_banned(p):
+        return True
     return (
-        _is_long_stock(p)
-        and p.shares is not None
+        p.shares is not None
         and not isinstance(p.shares, bool)
         and math.isfinite(p.shares)
         and 0.0 < p.shares < CORE_HEDGE_MIN_SHARES
@@ -628,12 +638,17 @@ def build_tier2_plan(
     mode = "STOP_SHORT" if residual_low else "HEDGE"
 
     odd_lot_kept = [p for p in kept_positions if _is_odd_lot_long(p)]
+    ch4_banned_kept = [p for p in odd_lot_kept if _is_ch4_or_inverse_banned(p)]
+    size_odd_kept = [p for p in odd_lot_kept if not _is_ch4_or_inverse_banned(p)]
     core_kept = [p for p in kept_positions if not _is_odd_lot_long(p)]
     core_kept_long = sum(p.market_value for p in core_kept)
     core_hedge_priority_note: Optional[str] = None
 
-    # 板塊權重（HEDGE 模式嚴格排除 < 100 股零股）
-    weight_src = liq_positions if mode == "STOP_SHORT" else core_kept
+    eligible_liq = [p for p in liq_positions if not _is_ch4_or_inverse_banned(p)]
+    ch4_banned_liq = [p for p in liq_positions if _is_ch4_or_inverse_banned(p)]
+
+    # 板塊權重（HEDGE 模式排除 < 100 股零股與通道 4；STOP_SHORT 模式亦排除通道 4／禁 −3x 持倉）
+    weight_src = eligible_liq if mode == "STOP_SHORT" else core_kept
     split = split_long_exposure(weight_src)
     total_split = sum(split.values())
     if total_split > 0:
@@ -648,15 +663,38 @@ def build_tier2_plan(
     if mode == "HEDGE":
         if kept_positions and not core_kept:
             s_amt = 0.0
-            notes.append(
-                f"留存多頭皆為不足 {CORE_HEDGE_MIN_SHARES} 股零股，"
-                "不另開 −3x 對沖單，防禦資金轉入 BOXX"
-            )
+            if size_odd_kept and ch4_banned_kept:
+                odd_syms = "、".join(sorted({p.symbol.upper() for p in size_odd_kept}))
+                notes.append(
+                    f"未滿 {CORE_HEDGE_MIN_SHARES} 股零股（{odd_syms}）"
+                    "不另開 −3x 對沖單，防禦資金轉入 BOXX"
+                )
+            elif size_odd_kept:
+                notes.append(
+                    f"留存多頭皆為不足 {CORE_HEDGE_MIN_SHARES} 股零股，"
+                    "不另開 −3x 對沖單，防禦資金轉入 BOXX"
+                )
+            if ch4_banned_kept:
+                ch4_syms = "、".join(
+                    sorted({p.symbol.upper() for p in ch4_banned_kept})
+                )
+                notes.append(
+                    f"通道 4 零股／禁 −3x 持倉（{ch4_syms}）嚴禁開啟 −3x 反向 ETF 對沖，"
+                    "防禦資金轉入 BOXX"
+                )
         else:
-            if odd_lot_kept:
-                odd_syms = "、".join(sorted({p.symbol.upper() for p in odd_lot_kept}))
+            if size_odd_kept:
+                odd_syms = "、".join(sorted({p.symbol.upper() for p in size_odd_kept}))
                 notes.append(
                     f"未滿 {CORE_HEDGE_MIN_SHARES} 股零股（{odd_syms}）已排除於 −3x 對沖計算"
+                )
+            if ch4_banned_kept:
+                ch4_syms = "、".join(
+                    sorted({p.symbol.upper() for p in ch4_banned_kept})
+                )
+                notes.append(
+                    f"通道 4 零股／禁 −3x 持倉（{ch4_syms}）嚴禁開啟 −3x 反向 ETF 對沖，"
+                    "已排除於 −3x 對沖計算"
                 )
             if not systemic_no_basis_divergence:
                 s_amt = 0.0
@@ -679,10 +717,24 @@ def build_tier2_plan(
                     x_cap = min(max(x, 0.0), core_kept_long)
                     s_amt = funds + x_cap
     else:
-        cap = max(
-            0.0, STOP_SHORT_MAX_INVERSE_PCT / 100.0 * nav - existing_minus3x_value
-        )
-        s_amt = max(0.0, min(cap, funds))
+        if ch4_banned_liq:
+            ch4_liq_syms = "、".join(sorted({p.symbol.upper() for p in ch4_banned_liq}))
+            if not eligible_liq:
+                notes.append(
+                    f"清倉標的皆為通道 4 零股／禁 −3x 持倉（{ch4_liq_syms}），"
+                    "嚴禁開啟 −3x 反向 ETF，全數資金轉入 BOXX"
+                )
+            else:
+                notes.append(
+                    f"通道 4 零股／禁 −3x 持倉（{ch4_liq_syms}）已排除於止損轉空 −3x 板塊權重計算"
+                )
+        if not eligible_liq:
+            s_amt = 0.0
+        else:
+            cap = max(
+                0.0, STOP_SHORT_MAX_INVERSE_PCT / 100.0 * nav - existing_minus3x_value
+            )
+            s_amt = max(0.0, min(cap, funds))
 
     amounts: dict[str, float] = {k: s_amt * w for k, w in weights.items()}
     earn_syms: dict[str, tuple[str, ...]] = {"SOXS": (), "SQQQ": (), "SPXU": ()}

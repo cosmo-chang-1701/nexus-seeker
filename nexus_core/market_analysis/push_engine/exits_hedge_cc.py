@@ -183,6 +183,14 @@ class HoldingView:
     shares: float
     market_value: float
     has_active_cc: Optional[bool]
+    channel: Optional[str] = None
+    allow_covered_call: Optional[bool] = None
+    allow_inverse_3x: Optional[bool] = None
+
+
+def _is_ch4_holding(h: HoldingView) -> bool:
+    """通道 4（CH4）或明確禁止 −3x 對沖的持倉。"""
+    return str(h.channel or "").strip().upper() == "CH4" or h.allow_inverse_3x is False
 
 
 @dataclass(frozen=True)
@@ -214,22 +222,46 @@ def dispatch_regime_c(
     counts = [(h, _share_count(h.shares)) for h in holdings]
     unknown = any(c is None for _, c in counts)
     longs = [(h, c) for h, c in counts if c is not None and c > 0]
-    core = [h for h, c in longs if c is not None and c >= CORE_HEDGE_MIN_SHARES]
+    ch4_holdings = [h for h, c in counts if _is_ch4_holding(h) and (c is None or c > 0)]
+    core = [
+        h
+        for h, c in longs
+        if c is not None and c >= CORE_HEDGE_MIN_SHARES and not _is_ch4_holding(h)
+    ]
 
-    # CC 紅字候選：核心持倉與股數未知的持倉（未知者視為未確認的核心倉）
+    ch4_line: Optional[str] = None
+    if ch4_holdings:
+        ch4_syms = "、".join(
+            sorted({h.symbol.upper() for h in ch4_holdings if h.symbol})
+        )
+        ch4_line = (
+            f"通道 4 零股（{ch4_syms}）立即清倉轉泊 BOXX（嚴禁 −3x 對沖）"
+            if ch4_syms
+            else "通道 4 零股立即清倉轉泊 BOXX（嚴禁 −3x 對沖）"
+        )
+
+    # CC 紅字候選：核心持倉與股數未知的持倉（通道 4 或禁止 CC 者不列入紅字候選）
     unknown_holdings = [h for h, c in counts if c is None]
+    cc_candidates = [
+        h
+        for h in [*core, *unknown_holdings]
+        if not _is_ch4_holding(h) and h.allow_covered_call is not False
+    ]
     red_line = (
         _CC_CORE_RED_LINE
-        if any(h.has_active_cc is not False for h in [*core, *unknown_holdings])
+        if any(h.has_active_cc is not False for h in cc_candidates)
         else None
     )
 
     if has_long_stopout_today is not False:
+        stopout_lines: list[str] = ["當日已有多頭停損：嚴禁 −3x，僅允許清倉轉泊 BOXX"]
+        if ch4_line is not None:
+            stopout_lines.append(ch4_line)
         return RegimeCDispatch(
             branch="BLOCKED_STOPOUT",
             minus3x_allowed=False,
             minus3x_band_pct=None,
-            lines=("當日已有多頭停損：嚴禁 −3x，僅允許清倉轉泊 BOXX",),
+            lines=tuple(stopout_lines),
             red_line=red_line,
         )
 
@@ -238,6 +270,8 @@ def dispatch_regime_c(
             lines = ["資料未知：先核對持股後再轉泊 BOXX（禁 −3x）"]
         else:
             lines = ["清倉零股轉泊 BOXX（當日不得再追空）"]
+        if ch4_line is not None:
+            lines.append(ch4_line)
         return RegimeCDispatch(
             branch="ODD_LOT_ONLY",
             minus3x_allowed=False,
@@ -263,6 +297,8 @@ def dispatch_regime_c(
             lines.append("③ 資料無效：部分持倉股數未知，−3x 禁止")
         else:
             lines.append("③ 未確認無基差背離，−3x 禁止")
+        if ch4_line is not None:
+            lines.append(ch4_line)
         return RegimeCDispatch(
             branch="CORE_HEDGE",
             minus3x_allowed=allowed,
@@ -296,9 +332,20 @@ def evaluate_cc_sell(
     shares: float,
     spot: Optional[float],
     call_wall: Optional[float],
+    *,
+    channel: Optional[str] = None,
+    allow_covered_call: Optional[bool] = None,
 ) -> ExitDecision:
-    """CC 賣出（P1）：已解鎖完整 CC、≥ 100 股，且現價在 CallWall 下方 1.5% 以內。"""
+    """CC 賣出（P1）：已解鎖完整 CC、≥ 100 股，且現價在 CallWall 下方 1.5% 以內（通道 4 零股嚴禁）。"""
     sym = symbol.upper() if isinstance(symbol, str) else ""
+    if str(channel or "").strip().upper() == "CH4" or allow_covered_call is False:
+        return ExitDecision(
+            symbol=sym,
+            action="HOLD",
+            priority="NONE",
+            should_act=False,
+            reasons=("通道 4 零股嚴禁賣出 Covered Call",),
+        )
     hold = ExitDecision(sym, "HOLD", "NONE", False, ())
     if unlock_full_cc is not True:
         return hold
