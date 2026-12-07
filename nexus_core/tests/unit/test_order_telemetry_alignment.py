@@ -458,13 +458,16 @@ async def test_order_creation_path_iv_unavailable_uses_neutral_hist_iv() -> None
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_single_input_failure_still_yields_item() -> None:
-    with _patch_market_inputs(
-        iv_metrics=None,
-        gex={"put_wall": 90.0},
-        iv_exc=RuntimeError("iv boom"),
-    ), patch(
-        "market_analysis.sentiment_engine.SentimentEngine.calculate_skew",
-        new=AsyncMock(side_effect=RuntimeError("skew boom")),
+    with (
+        _patch_market_inputs(
+            iv_metrics=None,
+            gex={"put_wall": 90.0},
+            iv_exc=RuntimeError("iv boom"),
+        ),
+        patch(
+            "market_analysis.sentiment_engine.SentimentEngine.calculate_skew",
+            new=AsyncMock(side_effect=RuntimeError("skew boom")),
+        ),
     ):
         inputs = await svc._fetch_alignment_market_inputs("AAPL", set())
     assert inputs["iv_metrics"] is None
@@ -1029,3 +1032,76 @@ async def test_directive_reasons_reach_alignment_item() -> None:
         items[0]["system_instruction_directive"] == "通過實時對齊檢查，維持原價原量。"
     )
     assert items[0]["engine_reasons"] == []
+
+
+@pytest.mark.asyncio
+async def test_fetch_cache_and_live_price_forwards_include_extended() -> None:
+    from services import market_data_service as mds
+
+    get_quote = AsyncMock(
+        side_effect=[{"c": 100.0, "pc": 98.0}, {"c": 102.5, "pc": 99.0}]
+    )
+    invalidate = MagicMock()
+    with (
+        patch.object(mds, "get_quote", get_quote),
+        patch.object(mds, "invalidate_quote_cache", invalidate),
+    ):
+        cache_p, live_p, prev_c = await svc.fetch_cache_and_live_price(
+            "AAPL", include_extended=True
+        )
+
+    assert (cache_p, live_p, prev_c) == (100.0, 102.5, 99.0)
+    assert get_quote.await_count == 2
+    assert get_quote.await_args_list[0].kwargs == {"include_extended": True}
+    assert get_quote.await_args_list[1].kwargs == {"include_extended": True}
+
+
+@pytest.mark.asyncio
+async def test_fetch_cache_and_live_price_extended_history_fallback_uses_prepost() -> (
+    None
+):
+    import pandas as pd
+
+    from services import market_data_service as mds
+
+    get_quote = AsyncMock(return_value={})
+    get_history = AsyncMock(return_value=pd.DataFrame({"Close": [123.45]}))
+    with (
+        patch.object(mds, "get_quote", get_quote),
+        patch.object(mds, "invalidate_quote_cache", MagicMock()),
+        patch.object(mds, "get_history_df", get_history),
+    ):
+        _, live_p, _ = await svc.fetch_cache_and_live_price(
+            "AAPL", include_extended=True
+        )
+
+    assert live_p == pytest.approx(123.45)
+    get_history.assert_awaited_once_with("AAPL", period="2d", prepost=True)
+
+
+@pytest.mark.asyncio
+async def test_build_telemetry_alignment_items_forwards_include_extended() -> None:
+    with (
+        patch(
+            f"{SVC}.fetch_cache_and_live_price",
+            new=AsyncMock(return_value=(100.0, 101.0, 99.5)),
+        ) as mock_fetch,
+        patch(
+            f"{SVC}._fetch_alignment_market_inputs",
+            new=AsyncMock(return_value=_inputs(iv_metrics=_iv())),
+        ),
+        patch(
+            "market_analysis.telemetry_pricing_engine.generate_alignment_decision",
+            new=AsyncMock(return_value=_decision()),
+        ),
+    ):
+        await svc.build_telemetry_alignment_items(
+            user_id=1,
+            orders=[_order()],
+            holding_type="LEVERAGED_MARGIN",
+            holding_map={},
+            macro_event_dates=set(),
+            include_extended=True,
+        )
+
+    mock_fetch.assert_awaited_once_with("AAPL", include_extended=True)

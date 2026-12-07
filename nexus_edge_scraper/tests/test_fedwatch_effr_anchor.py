@@ -1,15 +1,16 @@
 """FedWatch ZQ 備援路徑：r1 預設錨改用 NY Fed EFFR（不再用 ^IRX 推算）。"""
 
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Any
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import httpx
 import pandas as pd
 from fastapi.testclient import TestClient
 
 from local_api import app
-from local_api.macro import _fetch_effr
+from local_api.macro import _fedwatch_today, _fetch_effr, _today_et
 
 client = TestClient(app)
 
@@ -121,3 +122,22 @@ def test_fetch_effr_malformed_returns_none() -> None:
 def test_fetch_effr_network_error_returns_none() -> None:
     with patch("httpx.get", side_effect=httpx.ConnectError("boom")):
         assert _fetch_effr() is None
+
+
+def test_today_et_and_fedwatch_today_use_new_york_date_across_utc_midnight() -> None:
+    """UTC 已跨至隔日凌晨時，_today_et 與 _fedwatch_today 仍應回傳美東當地日期。"""
+    cases = [
+        (datetime(2026, 10, 12, 1, 30, tzinfo=timezone.utc), date(2026, 10, 11)),
+        (datetime(2026, 1, 15, 4, 30, tzinfo=timezone.utc), date(2026, 1, 14)),
+    ]
+    for utc_moment, expected_et_date in cases:
+
+        class _FakeDatetime:
+            @staticmethod
+            def now(tz: ZoneInfo | None = None) -> datetime:
+                assert tz is not None and tz.key == "America/New_York"
+                return utc_moment.astimezone(tz)
+
+        with patch("local_api.macro.datetime", _FakeDatetime):
+            assert _today_et() == expected_et_date
+            assert _fedwatch_today() == expected_et_date

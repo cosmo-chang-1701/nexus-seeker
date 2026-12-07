@@ -180,7 +180,7 @@ def test_a5_guidance_branches() -> None:
     assert "技術指標" in get_scenario_guidance(284.68, 284.0)
 
 
-@pytest.mark.parametrize("hour,word", [(21, "盤後"), (8, "盤前")])
+@pytest.mark.parametrize("hour,word", [(17, "盤後"), (21, "夜盤"), (8, "盤前")])
 def test_a6_title_session_word(hour: int, word: str) -> None:
     now = datetime(2026, 10, 7, hour, 0, tzinfo=ny_tz)
     with patch("cogs.embed_builders.portfolio_embeds.datetime") as dt:

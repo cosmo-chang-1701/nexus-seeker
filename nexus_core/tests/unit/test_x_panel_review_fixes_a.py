@@ -163,6 +163,9 @@ def test_f4_hv_proxy_hides_iv_hv20() -> None:
         (datetime(2026, 11, 27, 14, 0, tzinfo=ny_tz), False, "盤後"),  # 提前收盤日
         (datetime(2026, 10, 7, 8, 0, tzinfo=ny_tz), False, "盤前"),
         (datetime(2026, 10, 7, 11, 0, tzinfo=ny_tz), True, "盤中"),
+        (datetime(2026, 10, 11, 20, 30, tzinfo=ny_tz), False, "夜盤"),
+        (datetime(2026, 10, 12, 1, 0, tzinfo=ny_tz), False, "夜盤"),
+        (datetime(2026, 10, 12, 3, 30, tzinfo=ny_tz), False, "休市"),
     ],
 )
 def test_f5_session_phase(now: datetime, open_: bool, expected: str) -> None:

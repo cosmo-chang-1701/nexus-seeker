@@ -86,6 +86,20 @@
 
 **後續觀察**：PCR 為真實值後，Pillar 3（Skew $> 90$ 且 PCR $> 1.5$ 時建議價打 9 折）開始可能觸發。上線後留意 `Skew/PCR 極端恐慌` 理由出現的頻率與標的；`iv_hist_mean_20d` 在樣本不足 10 筆時為 None，期間 `hist_iv` 維持中性。
 
+### 4.3 23/5 效期感知排程遙測對齊（`cogs/trading/telemetry.py`）
+
+背景排程 `monitor_order_telemetry_alignment_task`（`@tasks.loop(minutes=30)`，Leader-Only＋`is_memory_safe()` 85% RAM 守衛）依照美股 23/5 交易時段與委託單效期（`validity`）執行分流對齊（排除 `SELL` 委託單）：
+
+1. **時段閘門與效期過濾（`_is_order_active_in_session`）**：
+   - 當 `market_time.is_market_open()` 為真時歸為 `REGULAR`；否則依 `market_time.get_equity_session()` 判定。僅在 `_ACTIVE_TELEMETRY_SESSIONS`（`REGULAR`、`PRE_MARKET`、`AFTER_HOURS`、`OVERNIGHT`）執行；`MAINTENANCE`（`03:00–04:00 ET`）與 `CLOSED` 略過。
+   - `REGULAR`：評估所有買方委託單（`DAY`、`EXT_DAY`、`NIGHT`、`GTC_90`）。
+   - `PRE_MARKET`／`AFTER_HOURS`：僅評估 `EXT_DAY` 與 `GTC_90`。
+   - `OVERNIGHT`：僅評估 `NIGHT` 與 `GTC_90`。
+2. **延長時段報價與歷史後備（`include_extended=True`）**：
+   - 非 `REGULAR` 時段呼叫 `build_telemetry_alignment_items(..., include_extended=True)`，使 `fetch_cache_and_live_price()` 改以 `get_quote(symbol, include_extended=True)` 讀取隔離快取鍵 `{symbol}__ext`（Finnhub 時間戳逾 5 分鐘陳舊時自動轉向 yfinance `2d`/`5m` `prepost=True`）；若即時現價仍無效，歷史後備亦改用 `get_history_df(symbol, period="2d", prepost=True)`。
+3. **23/5 交易日簽章去重**：
+   - 推播至 `telemetry_orders` 採用 `dedup_key = f"telemetry_align_{uid}_{today_str}_{signature}"`，其中 `today_str` 取自 `market_time.get_23x5_session_date().strftime("%Y%m%d")`，將跨午夜夜盤（`20:00–24:00 ET` 且隔日開市）歸屬至隔日交易日，避免同一組建議價量在跨午夜時重複發送。
+
 ## 5. 核心程式碼檔案路徑關聯
 
 - `nexus_core/database/orders.py`：`active_orders` 表 CRUD 操作
@@ -94,6 +108,8 @@
 - `nexus_core/cogs/order_modals.py`：取消／調整 Modal
 - `nexus_core/market_analysis/telemetry_pricing_engine.py`：遙測對齊決策與門控邏輯（IV Rank 保險絲、BUY-only、Max Pain/EM 截斷）
 - `nexus_core/services/telemetry_pricing_engine.py`：三向量基準定價運算（期權流重力、統計波動率邊界、技術流動性錨點）
-- `nexus_core/services/order_telemetry_service.py`：委託遙測掃描服務
+- `nexus_core/cogs/trading/telemetry.py`：23/5 效期感知排程遙測對齊任務（`monitor_order_telemetry_alignment_task`、`_is_order_active_in_session`）
+- `nexus_core/market_time.py`：`get_equity_session()`、`get_23x5_session_date()`
+- `nexus_core/services/order_telemetry_service.py`：委託遙測掃描服務（含 `include_extended` 延長報價／歷史後備）
 - `nexus_core/database/migrations/v038_add_active_orders.py`：`active_orders` 表註冊遷移
 - `nexus_core/tests/unit/test_order_ui.py`：委託 UI、資料庫、遙測定價對齊的單元測試

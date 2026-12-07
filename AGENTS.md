@@ -4,7 +4,7 @@
 
 Nexus Seeker is a multi-tenant **Discord-first options risk-control and trading operations platform**. It combines technical structure, Black-Scholes-Merton pricing, Greeks-based portfolio risk, event-aware calendar defenses, and LLM-assisted structured commentary.
 
-Current released core version: **`1.19.58`**
+Current released core version: **`1.20.0`**
 
 The codebase is optimized for:
 - **Low-RAM VPS deployment** (1GB–2GB RAM safe, 85% RAM memory gate)
@@ -39,21 +39,21 @@ The codebase is optimized for:
 
 ## Background Schedulers & Pipelines
 
-All background schedules follow `US/Eastern` time. Heavy jobs require `_is_leader_instance is True` and pass the `is_memory_safe()` (85% RAM) gate. Full 24-hour timeline specification: [`docs/platform/08_scheduled_jobs_and_background_pipelines.md`](docs/platform/08_scheduled_jobs_and_background_pipelines.md).
+All background schedules follow `US/Eastern` time. US equity monitoring follows the 23/5 session model (`OVERNIGHT` 20:00–03:00 incl. Sun 20:00 ET when Mon is an NYSE trading day, `MAINTENANCE` 03:00–04:00 ET daily clearing/DB maintenance window, `PRE_MARKET` 04:00–09:30 ET, `REGULAR` 09:30–16:00 ET / 13:00 half-day, `AFTER_HOURS` 16:00–20:00 ET / 13:00–17:00 half-day) with `get_23x5_session_date()` anchoring overnight dedup keys, while options/GEX/streaming pipelines remain RTH-only (`REGULAR`). Heavy jobs require `_is_leader_instance is True` and pass the `is_memory_safe()` (85% RAM) gate. Full 24-hour timeline specification: [`docs/platform/08_scheduled_jobs_and_background_pipelines.md`](docs/platform/08_scheduled_jobs_and_background_pipelines.md).
 
 | Time (ET) / Interval | Job Name | Primary Responsibility |
 | :--- | :--- | :--- |
-| **03:00** | `kv_cache_dedup_purge` & Maintenance | Purge stale dedup keys (3d), UOA history (10d), sentiment retention, SQLite checkpoint |
-| **03:30** | `regime_outcome_labeler` | Leader-only forward path labeling for `regime_evaluation_log` (5d) & notification dispatch (20d/60d) |
+| **03:00–04:00 (`MAINTENANCE`)** | `kv_cache_dedup_purge` (`03:00`) & `regime_outcome_labeler` (`03:30`) | Daily clearing/DB maintenance window: purge stale dedup keys (3d), UOA history (10d), sentiment retention, SQLite checkpoint (`03:00`); leader-only forward path labeling for `regime_evaluation_log` (5d) & notification dispatch (20d/60d) (`03:30`) |
 | **08:00** | `fundamental_filing_scan` | Holdings-only SEC 10-K/10-Q/8-K automated scanning (Scenario 7: notify-only, no liquidation command) |
 | **08:45** | `pre_market_risk_monitor` | Pre-warm quant metrics, IV, Max Pain, Squeeze, and portfolio downside return series |
 | **09:00** | `pre_market_loop` | Analyst Agent pre-market outlook and macro briefings |
-| **09:30–16:00 (:00,:15,:30,:45)** | `dynamic_market_scanner` | 15m patrol: macro cache & VIX tail-risk alert, edge watchlist sync, NRO/DDP/IV option scan (no watchlist radar DM) |
-| **09:30–16:02 (:02,:17,:32,:47)** | `price_volume_alert_monitor` | 15m price-volume breakout (`tasks.loop(time=...)`, `Semaphore(3)`); also runs at close+2 min (16:02 / 13:02 early close) for the closing 15:45 bar, previous-session bars skipped |
-| **09:30–16:00 (every 30m, not clock-aligned)** | `monitor_order_telemetry_alignment_task` | Pending-order telemetry alignment (`telemetry_orders`) |
-| **09:30–16:00 (:05,:20,:35,:50)** | `monitor_real_portfolio_task` | Staggered portfolio Greeks & downside drawdown check (shared radar cache has no writer; fetches via `Semaphore(3)`) |
-| **09:30–16:03 (:03,:18,:33,:48)** | `IntradayScanPipeline` fast pass | Wall-break fast detection on cached deep-scan evals (`detect_only`: no anchor upsert / T+1 / new chain fetch); also runs at close+3 min (16:03 / 13:03) for the closing bar |
-| **09:30–16:00 (:10,:40)** | `IntradayScanPipeline` | 30m deep watchlist scan (GEX & Volume Profile POC, wall-break detection), `is_memory_safe()` gated |
+| **23/5 (:00,:15,:30,:45; RTH options/edge)** | `dynamic_market_scanner` | 15m patrol across 23/5 active sessions for macro cache & VIX tail-risk alert (`get_23x5_session_date` dedup); RTH-only (`REGULAR`) for SPY GEX, edge watchlist sync, and NRO/DDP/IV option scan (no watchlist radar DM) |
+| **23/5 (:02,:17,:32,:47; incl. close+2m)** | `price_volume_alert_monitor` | 15m price-volume breakout (`tasks.loop(time=...)`, `Semaphore(3)`); RTH + close+2 min (16:02 / 13:02) use regular bars (prev-session skipped); extended/overnight (`PRE_MARKET`/`AFTER_HOURS`/`OVERNIGHT`) use `include_extended=True` / `prepost=True`, 15–45m bar freshness guard, and `get_23x5_session_date` dedup |
+| **23/5 (every 30m, not clock-aligned)** | `monitor_order_telemetry_alignment_task` | Session-validity-aware pending-order telemetry alignment (all buy validities in `REGULAR`; `EXT_DAY`/`GTC_90` in `PRE_MARKET`/`AFTER_HOURS`; `NIGHT`/`GTC_90` in `OVERNIGHT`; `include_extended=True` quotes/fallback outside `REGULAR`; `get_23x5_session_date` dedup; `telemetry_orders`) |
+| **23/5 (:05,:20,:35,:50; RTH full / ext spot)** | `monitor_real_portfolio_task` | Staggered portfolio Greeks & rollover audit in `REGULAR` (fetches via `Semaphore(3)`); lightweight spot downside drawdown check (`_run_extended_hours_downside_monitor` with `include_extended=True` quotes, no options/GEX/rollover) in 23/5 extended/overnight sessions |
+| **RTH-only (every 30m)** | `monitor_vtr_task` | Virtual Trading Room (VTR) intraday rollover/DITM & hedging monitor (`is_market_open()`, `portfolio_monitor.py`) |
+| **RTH-only 09:30–16:03 (:03,:18,:33,:48)** | `IntradayScanPipeline` fast pass | Wall-break fast detection on cached deep-scan evals (`detect_only`: no anchor upsert / T+1 / new chain fetch); also runs at close+3 min (16:03 / 13:03) for the closing bar |
+| **RTH-only 09:30–16:00 (:10,:40)** | `IntradayScanPipeline` | 30m deep watchlist scan (GEX & Volume Profile POC, wall-break detection), `is_memory_safe()` gated |
 | **Every 5m (08:30/10:00/16:15)** | `fundamental_pipeline_clock` | Event clock patrol: 08:30/10:00 macro surprise & 16:15 Fed net liquidity regime (dry-run, no DM); also drives the five ClockJobs below |
 | **Weekdays 07:00–20:00 (hourly)** | `sec_filing_sync_hourly` (ClockJob) | SEC EDGAR direct sync for holdings+watchlist universe (Form 4, 8-K 4.02/5.02 governance flags, 13D activist gate log-only); new 8-K Item 2.02 (incl. backfill) triggers `EarningsSurpriseService` earnings surprise + guidance LLM extraction (record-only, no DM); background task, no overlap, dry-run by default |
 | **17:30 (NYSE trading days)** | `earnings_pending_retry_1730` (ClockJob) | Re-evaluate earnings surprises still `PENDING` within 14 calendar days (Finnhub only, no LLM, record-only) |
@@ -62,7 +62,7 @@ All background schedules follow `US/Eastern` time. Heavy jobs require `_is_leade
 | **20:00 (NYSE trading days)** | `fundamental_watch_candidate_2000` (ClockJob) | DCF/Comps fair value, fiscal-period-paired revision momentum & PEAD, next-day `fundamental_watch_candidate` ranking (CRITICAL governance excluded, HIGH capped at WATCH); waits for the 19:00 snapshot task; background task, no overlap (record-only, no DM; read by `/fa` and the 09:00 briefing) |
 | **16:15** | `dynamic_after_market_report` | Close maintenance, daily sentiment snapshot, NAV history, CVaR tail risk check, macro-signal dry-run log (record-only, no notifications), and the allocation-drift reminder (`risk_allocation_drift`, after the withdrawal-runway snapshot) |
 | **Post-market / Fri 17:05** | Analyst Post-Market & VTR | Comprehensive post-market summary and weekly Virtual Trading Room Brinson attribution |
-| **24/7 (30m / 4h / Workers)** | WTI, Calendar & Workers | 24/7 WTI crude oil monitor, 4h macro/FedWatch checker, persistent DM queue, health & stream workers |
+| **Futures 23/5 (30m) / 4h / Workers** | `wti_oil_monitor`, Calendar & Workers | `wti_oil_monitor` (Futures 23/5 every 30m `:00,:30`, CL=F closed Fri 17:00–Sun 18:00 & Mon–Thu 17:00–18:00 ET, `03:00–04:00 ET` quiet window aligned with 23/5 maintenance, `get_23x5_session_date` dedup), 4h macro/FedWatch checker, persistent DM queue, health & RTH-only stream workers |
 
 ---
 

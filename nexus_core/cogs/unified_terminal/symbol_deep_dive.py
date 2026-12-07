@@ -590,7 +590,7 @@ class SymbolDeepDiveMixin:
             is_vwap_within_range,
             reconcile_daily_range,
         )
-        from market_time import is_market_open, ny_tz
+        from market_time import get_23x5_session_date, is_market_open, ny_tz
 
         now_ny = _dt.now(ny_tz)
 
@@ -896,9 +896,10 @@ class SymbolDeepDiveMixin:
             result["volume_15m_tod_avg"] = tod_avg
             result["rvol_15m_tod"] = rvol_tod
             result["tod_sample_count"] = _extract_val("tod_sample_count") or 0
-            # 盤前／休市時最近一根已收盤 K 棒屬於前一交易日，呈現層須標明日期
+            # 盤前／休市／跨午夜夜盤改比對 23/5 交易日，避免 20:00–00:00 ET K 棒跨日被誤判為前日
             result["bar_15m_is_prior_session"] = (
-                bar_time is not None and bar_time.date() != now_ny.date()
+                bar_time is not None
+                and get_23x5_session_date(bar_time) != get_23x5_session_date(now_ny)
             )
 
         result["session_vwap_date"] = (

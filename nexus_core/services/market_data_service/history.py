@@ -54,7 +54,9 @@ logger = logging.getLogger(__name__)
 # 與 `index_microstructure` 等既有呼叫端同一套機制），不另造一份 in-flight 表。
 
 
-def _history_single_flight_key(symbol: str, period: str, interval: str) -> str:
+def _history_single_flight_key(
+    symbol: str, period: str, interval: str, *, prepost: bool = False
+) -> str:
     """SingleFlight key 與 `_history_cache` 的 cache key 同構。
 
     ⚠️ `force_refresh` **刻意不入 key**：它只略過快取讀取，抓取的目標與資料源
@@ -63,6 +65,8 @@ def _history_single_flight_key(symbol: str, period: str, interval: str) -> str:
     `force_live` 會切換資料源分層（Edge Snapshot vs 直連），共乘會拿到不同語意的
     資料，此處沒有這個分歧。
     """
+    if prepost:
+        return f"hist_df_{symbol}_{period}_{interval}_prepost"
     return f"hist_df_{symbol}_{period}_{interval}"
 
 
@@ -70,7 +74,12 @@ def _history_single_flight_key(symbol: str, period: str, interval: str) -> str:
 # 歷史數據與指標 (yfinance)
 # ---------------------------------------------------------------------------
 async def _fetch_history_uncached(
-    symbol: str, period: str, interval: str, cache_key: tuple[str, str, str]
+    symbol: str,
+    period: str,
+    interval: str,
+    cache_key: tuple[str, str, str] | tuple[str, str, str, bool],
+    *,
+    prepost: bool = False,
 ) -> pd.DataFrame:
     """實際發動 yfinance 抓取並寫入 `_history_cache`。
 
@@ -80,7 +89,12 @@ async def _fetch_history_uncached(
     """
     try:
         ticker = yf.Ticker(symbol)
-        df = await _safe_yf_history(ticker, period=period, interval=interval)
+        if prepost:
+            df = await _safe_yf_history(
+                ticker, period=period, interval=interval, prepost=True
+            )
+        else:
+            df = await _safe_yf_history(ticker, period=period, interval=interval)
 
         if df is None or getattr(df, "empty", True):
             logger.warning(
@@ -98,10 +112,15 @@ async def _fetch_history_uncached(
             df.index = df.index.tz_localize(None)
 
         result_df = df[["Open", "High", "Low", "Close", "Volume"]]
+        expiry = (
+            history_cache_expiry(interval, period, time.time(), prepost=True)
+            if prepost
+            else history_cache_expiry(interval, period, time.time())
+        )
         _history_cache[cache_key] = (
             result_df.copy(),
             # 以抓取完成後的時間計算到期：抓取耗時可能讓 bar 邊界在途中被跨過
-            history_cache_expiry(interval, period, time.time()),
+            expiry,
         )
         return result_df
     except Exception as e:
@@ -116,7 +135,12 @@ _STALE_MAX_OVERDUE_SECONDS = 86400
 
 
 async def get_history_df(
-    symbol: str, period: str = "1y", interval: str = "1d", force_refresh: bool = False
+    symbol: str,
+    period: str = "1y",
+    interval: str = "1d",
+    force_refresh: bool = False,
+    *,
+    prepost: bool = False,
 ) -> pd.DataFrame:
     """
     使用 yfinance 抓取歷史 K 線 (異步化，支援依 interval／交易時段決定期限的快取、
@@ -125,6 +149,8 @@ async def get_history_df(
     快取期限由 `caches.history_cache_expiry` 決定：盤中 intraday 到期於下一根 bar
     收盤時刻（收盤後 60 秒寬限內抓到的資料只快取到寬限結束）、短期日線 15 分鐘、收盤後 30 分內 5 分鐘、盤外到次一交易日
     08:30 ET；盤中的指標用長週期日線最長 6 小時，但日線一律封頂於收盤後 60 秒。
+    `prepost=True` 時向資料源請求延長時段 K 棒（與 `prepost=False` 快取隔離），於
+    23/5 延長時段（OVERNIGHT / PRE_MARKET / AFTER_HOURS）亦對齊下一根 bar 收盤到期。
 
     `force_refresh=True` 會略過快取讀取（但仍會將新結果寫入快取供其他呼叫端
     受益）。**背景路徑的 intraday（< 1d）`force_refresh` 會被忽略**：bar 對齊到期
@@ -139,7 +165,9 @@ async def get_history_df(
     from services.single_flight import SingleFlightManager
 
     symbol = _to_yfinance_symbol(symbol)
-    cache_key = (symbol, period, interval)
+    cache_key: tuple[str, str, str] | tuple[str, str, str, bool] = (
+        (symbol, period, interval, True) if prepost else (symbol, period, interval)
+    )
     now = time.time()
 
     # A2：背景 intraday 的 force_refresh 交由 bar 對齊快取承接（單一改動點）
@@ -157,14 +185,25 @@ async def get_history_df(
 
     # 取消隔離由 SingleFlightManager.run() 內建的 shield 負責（任一呼叫端被取消
     # 不會中止共享任務），呼叫端不需再包一層。
-    shared_df = await SingleFlightManager.run(
-        _history_single_flight_key(symbol, period, interval),
-        _fetch_history_uncached,
-        symbol,
-        period,
-        interval,
-        cache_key,
-    )
+    if prepost:
+        shared_df = await SingleFlightManager.run(
+            _history_single_flight_key(symbol, period, interval, prepost=True),
+            _fetch_history_uncached,
+            symbol,
+            period,
+            interval,
+            cache_key,
+            prepost=True,
+        )
+    else:
+        shared_df = await SingleFlightManager.run(
+            _history_single_flight_key(symbol, period, interval),
+            _fetch_history_uncached,
+            symbol,
+            period,
+            interval,
+            cache_key,
+        )
     if shared_df is None or shared_df.empty:
         # stale-on-error：日線以上沿用逾期 < 24 小時的快取（不改 (df, expiry) 形狀）
         # 短期「現值」日線（period 1d/2d/5d，如 VIX／原油／跳空）不回退過期快取：

@@ -1,4 +1,4 @@
-from datetime import datetime, timezone, tzinfo
+from datetime import date, datetime, timezone, tzinfo
 from unittest.mock import patch
 
 import pandas as pd
@@ -308,3 +308,184 @@ def test_post_close_window_defaults_to_now() -> None:
         assert market_time.is_within_post_close_window()
     with patch("market_time.datetime", _patch_now(_et(2026, 11, 11, 16, 20))):
         assert not market_time.is_within_post_close_window()
+
+
+# ─── 美股 23/5 全時段分類與歸屬日期 ─────────────────────────────────────────
+
+
+def test_23x5_weekday_transitions_and_window_end() -> None:
+    """一般交易日（2026-10-12 週一）全時段邊界切換與結束時刻。"""
+    cases: list[
+        tuple[datetime, market_time.EquitySession, bool, bool, datetime | None]
+    ] = [
+        (_et(2026, 10, 12, 0, 0), "OVERNIGHT", True, True, _et(2026, 10, 12, 3, 0)),
+        (
+            _et(2026, 10, 12, 2, 59, 59),
+            "OVERNIGHT",
+            True,
+            True,
+            _et(2026, 10, 12, 3, 0),
+        ),
+        (_et(2026, 10, 12, 3, 0), "MAINTENANCE", False, False, None),
+        (_et(2026, 10, 12, 3, 59, 59), "MAINTENANCE", False, False, None),
+        (_et(2026, 10, 12, 4, 0), "PRE_MARKET", True, True, _et(2026, 10, 12, 9, 30)),
+        (
+            _et(2026, 10, 12, 9, 29, 59),
+            "PRE_MARKET",
+            True,
+            True,
+            _et(2026, 10, 12, 9, 30),
+        ),
+        (_et(2026, 10, 12, 9, 30), "REGULAR", True, False, _et(2026, 10, 12, 16, 0)),
+        (_et(2026, 10, 12, 16, 0), "REGULAR", True, False, _et(2026, 10, 12, 16, 0)),
+        (
+            _et(2026, 10, 12, 16, 0, 1),
+            "AFTER_HOURS",
+            True,
+            True,
+            _et(2026, 10, 12, 20, 0),
+        ),
+        (
+            _et(2026, 10, 12, 19, 59, 59),
+            "AFTER_HOURS",
+            True,
+            True,
+            _et(2026, 10, 12, 20, 0),
+        ),
+        (_et(2026, 10, 12, 20, 0), "OVERNIGHT", True, True, _et(2026, 10, 13, 3, 0)),
+    ]
+    for dt, expected_session, expected_open, expected_ext, expected_end in cases:
+        assert market_time.get_equity_session(dt) == expected_session
+        assert market_time.is_equity_23x5_open(dt) is expected_open
+        assert market_time.is_equity_extended_hours(dt) is expected_ext
+        assert market_time.get_equity_23x5_window_end_et(dt) == expected_end
+
+    # naive datetime 視為美東時間；UTC 與台北時間應正確換算至美東
+    assert (
+        market_time.get_equity_session(datetime(2026, 10, 12, 3, 30)) == "MAINTENANCE"
+    )
+    utc_pre = datetime(2026, 10, 12, 8, 30, tzinfo=timezone.utc)  # 04:30 EDT
+    assert market_time.get_equity_session(utc_pre) == "PRE_MARKET"
+
+
+def test_23x5_weekend_and_holiday_skips() -> None:
+    """週末與國定假日（2026-09-07 勞動節）開休市邊界。"""
+    # 一般週日：19:59 休市、20:00 開啟週一夜盤
+    assert market_time.get_equity_session(_et(2026, 10, 11, 19, 59, 59)) == "CLOSED"
+    assert market_time.get_equity_23x5_window_end_et(_et(2026, 10, 11, 19, 59)) is None
+    assert market_time.get_equity_session(_et(2026, 10, 11, 20, 0)) == "OVERNIGHT"
+    assert market_time.get_equity_23x5_window_end_et(_et(2026, 10, 11, 20, 0)) == _et(
+        2026, 10, 12, 3, 0
+    )
+
+    # 勞動節前週日（2026-09-06 20:00）因週一休市而維持 CLOSED；週一白天亦 CLOSED
+    assert market_time.get_equity_session(_et(2026, 9, 6, 20, 0)) == "CLOSED"
+    assert market_time.get_equity_session(_et(2026, 9, 7, 1, 0)) == "CLOSED"
+    assert market_time.get_equity_session(_et(2026, 9, 7, 10, 0)) == "CLOSED"
+    # 勞動節週一 20:00 起開啟週二夜盤
+    assert market_time.get_equity_session(_et(2026, 9, 7, 20, 0)) == "OVERNIGHT"
+    assert market_time.get_equity_23x5_window_end_et(_et(2026, 9, 7, 20, 0)) == _et(
+        2026, 9, 8, 3, 0
+    )
+
+    # 週五 19:59 為盤後、20:00 起休市；週六全天休市
+    assert market_time.get_equity_session(_et(2026, 10, 16, 19, 59)) == "AFTER_HOURS"
+    assert market_time.get_equity_session(_et(2026, 10, 16, 20, 0)) == "CLOSED"
+    assert market_time.get_equity_session(_et(2026, 10, 17, 1, 0)) == "CLOSED"
+    assert market_time.get_equity_session(_et(2026, 10, 17, 20, 0)) == "CLOSED"
+
+
+def test_23x5_half_day_caps_after_hours_at_1700() -> None:
+    """半日市（13:00 收盤）盤後僅至 17:00 ET，17:00–20:00 為 CLOSED。"""
+    # 2026-11-27 感恩節翌日（週五半日市）
+    assert market_time.get_equity_session(_et(2026, 11, 27, 13, 0)) == "REGULAR"
+    assert market_time.get_equity_session(_et(2026, 11, 27, 13, 0, 1)) == "AFTER_HOURS"
+    assert (
+        market_time.get_equity_session(_et(2026, 11, 27, 16, 59, 59)) == "AFTER_HOURS"
+    )
+    assert market_time.get_equity_23x5_window_end_et(_et(2026, 11, 27, 14, 0)) == _et(
+        2026, 11, 27, 17, 0
+    )
+    assert market_time.get_equity_session(_et(2026, 11, 27, 17, 0)) == "CLOSED"
+    assert market_time.get_equity_session(_et(2026, 11, 27, 20, 0)) == "CLOSED"
+
+    # 2026-12-24 聖誕夜（週四半日市，隔日聖誕節休市）
+    assert market_time.get_equity_session(_et(2026, 12, 24, 13, 0)) == "REGULAR"
+    assert market_time.get_equity_session(_et(2026, 12, 24, 16, 59)) == "AFTER_HOURS"
+    assert market_time.get_equity_23x5_window_end_et(_et(2026, 12, 24, 15, 0)) == _et(
+        2026, 12, 24, 17, 0
+    )
+    assert market_time.get_equity_session(_et(2026, 12, 24, 17, 0)) == "CLOSED"
+    assert market_time.get_equity_session(_et(2026, 12, 24, 20, 0)) == "CLOSED"
+
+
+def test_23x5_dst_transition_sundays() -> None:
+    """夏令（2026-03-08）與冬令（2026-11-01）DST 切換週日 20:00 ET 夜盤判定。"""
+    # 春季夏令切換日
+    assert market_time.get_equity_session(_et(2026, 3, 8, 19, 59)) == "CLOSED"
+    assert market_time.get_equity_session(_et(2026, 3, 8, 20, 0)) == "OVERNIGHT"
+    assert market_time.get_equity_23x5_window_end_et(_et(2026, 3, 8, 20, 0)) == _et(
+        2026, 3, 9, 3, 0
+    )
+    assert market_time.get_23x5_session_date(_et(2026, 3, 8, 20, 0)) == date(2026, 3, 9)
+
+    # 秋季冬令切換日
+    assert market_time.get_equity_session(_et(2026, 11, 1, 19, 59)) == "CLOSED"
+    assert market_time.get_equity_session(_et(2026, 11, 1, 20, 0)) == "OVERNIGHT"
+    assert market_time.get_equity_23x5_window_end_et(_et(2026, 11, 1, 20, 0)) == _et(
+        2026, 11, 2, 3, 0
+    )
+    assert market_time.get_23x5_session_date(_et(2026, 11, 1, 20, 0)) == date(
+        2026, 11, 2
+    )
+
+
+def test_get_23x5_session_date_rollover() -> None:
+    """23/5 交易日歸屬日期：20:00 ET 且隔日開市才推進至隔日，休市前與 00:00 後維持當日。"""
+    assert market_time.get_23x5_session_date(_et(2026, 10, 11, 19, 59)) == date(
+        2026, 10, 11
+    )
+    assert market_time.get_23x5_session_date(_et(2026, 10, 11, 20, 0)) == date(
+        2026, 10, 12
+    )
+    assert market_time.get_23x5_session_date(_et(2026, 10, 12, 1, 0)) == date(
+        2026, 10, 12
+    )
+    assert market_time.get_23x5_session_date(_et(2026, 10, 12, 19, 59)) == date(
+        2026, 10, 12
+    )
+    assert market_time.get_23x5_session_date(_et(2026, 10, 12, 20, 0)) == date(
+        2026, 10, 13
+    )
+    # 週五 20:00 與勞動節前週日 20:00（隔日休市）不推進日期
+    assert market_time.get_23x5_session_date(_et(2026, 10, 16, 20, 0)) == date(
+        2026, 10, 16
+    )
+    assert market_time.get_23x5_session_date(_et(2026, 9, 6, 20, 0)) == date(2026, 9, 6)
+    # 勞動節週一 20:00（隔日週二開市）推進至週二
+    assert market_time.get_23x5_session_date(_et(2026, 9, 7, 20, 0)) == date(2026, 9, 8)
+
+
+def test_23x5_calendar_error_fail_safe_and_default_now() -> None:
+    """行事曆查詢例外時應 fail-safe；省略 now 時應使用當前美東時間。"""
+    probe = _et(2026, 10, 11, 20, 30)
+    with patch.object(
+        market_time.nyse_calendar, "schedule", side_effect=RuntimeError("boom")
+    ):
+        assert market_time.get_equity_session(probe) == "CLOSED"
+        assert market_time.is_equity_23x5_open(probe) is False
+        assert market_time.is_equity_extended_hours(probe) is False
+        assert market_time.get_equity_23x5_window_end_et(probe) is None
+        assert market_time.get_23x5_session_date(probe) == date(2026, 10, 11)
+
+    with patch("market_time.datetime", _patch_now(_et(2026, 10, 11, 20, 0))):
+        assert market_time.get_equity_session() == "OVERNIGHT"
+        assert market_time.is_equity_23x5_open() is True
+        assert market_time.is_equity_extended_hours() is True
+        assert market_time.get_equity_23x5_window_end_et() == _et(2026, 10, 12, 3, 0)
+        assert market_time.get_23x5_session_date() == date(2026, 10, 12)
+
+    with patch("market_time.datetime", _patch_now(_et(2026, 10, 12, 3, 30))):
+        assert market_time.get_equity_session() == "MAINTENANCE"
+        assert market_time.is_equity_23x5_open() is False
+        assert market_time.get_equity_23x5_window_end_et() is None

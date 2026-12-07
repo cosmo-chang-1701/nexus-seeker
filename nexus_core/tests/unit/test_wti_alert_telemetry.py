@@ -67,6 +67,41 @@ async def test_quiet_hours_refresh_cache_without_notify(mock_bot: Any) -> None:
     await cog.cog_unload()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hour", [1, 5])
+async def test_overnight_and_premarket_evaluate_and_notify(
+    mock_bot: Any, hour: int
+) -> None:
+    """01:00 ET（夜盤）與 05:00 ET（盤前）不在 03:00–04:00 ET 維護靜默窗內，應正常評估並推播警報。"""
+    cog = WtiMonitorCog(mock_bot)
+    with patch("cogs.trading.wti_monitor.datetime", _fake_datetime(hour)), patch(
+        "services.market_data_service.get_quote",
+        new_callable=AsyncMock,
+        return_value={"c": 97.6},
+    ), patch("database.get_kv_cache_with_age", return_value=(97.0, 600.0)), patch(
+        "database.get_all_user_ids", return_value=[1]
+    ), patch("database.is_notification_enabled", return_value=True), patch(
+        "cogs.trading.wti_monitor.get_wti_config",
+        new_callable=AsyncMock,
+        return_value=WtiAlertConfig(
+            upper_price=95.0, lower_price=None, pct_change_threshold=3.0
+        ),
+    ), patch("database.get_kv_cache", return_value=None), patch(
+        "database.save_kv_cache", new_callable=AsyncMock
+    ), patch("database.get_user_watchlist", return_value=[]), patch(
+        "cogs.trading.wti_monitor.analyze_wti",
+        new_callable=AsyncMock,
+        return_value=WtiAnalysisResult(
+            alert_type=WtiAlertType.UPPER_BREACH,
+            technicals=WtiTechnicals(price=97.6),
+            threshold_value=95.0,
+        ),
+    ), patch("cogs.trading.wti_monitor.notify", new_callable=AsyncMock) as mock_notify:
+        await cog.wti_oil_monitor.coro(cog)
+        mock_notify.assert_called_once()
+    await cog.cog_unload()
+
+
 async def _run_scan(
     cog: WtiMonitorCog, price: float, prev: Optional[float], age: Optional[float]
 ) -> AsyncMock:

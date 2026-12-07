@@ -481,3 +481,167 @@ async def test_radar_data_fast_gamma_flip_populates_portfolio_monitor(
 
     assert metrics["gamma_flip"] == 148.0
     assert metrics["spot_price"] == 150.0
+
+
+@pytest.mark.asyncio
+async def test_monitor_real_portfolio_task_extended_23x5_runs_spot_downside_only() -> (
+    None
+):
+    """延長時段 (23/5) 只跑輕量現貨下行風險檢查，不觸發 RTH 審計／GEX／轉倉引擎。"""
+    bot = MagicMock()
+    bot._is_leader_instance = True
+    bot.queue_dm = AsyncMock()
+
+    with patch("discord.ext.tasks.Loop.start"):
+        cog = PortfolioMonitorCog(bot)
+
+    cog.trading_service.audit_real_portfolio_risk = AsyncMock()  # type: ignore[method-assign]
+
+    async def _fake_get_quote(
+        sym: str, *, include_extended: bool = False
+    ) -> dict[str, Any]:
+        assert include_extended is True
+        return {"c": 190.0 if sym == "AAPL" else 410.0}
+
+    with (
+        patch(
+            "cogs.trading.portfolio_monitor.market_time.is_market_open",
+            return_value=False,
+        ),
+        patch(
+            "cogs.trading.portfolio_monitor.market_time.is_equity_23x5_open",
+            return_value=True,
+        ),
+        patch("services.llm_service.is_memory_safe", return_value=True),
+        patch(
+            "services.downside_risk_service.get_cached_series_symbols",
+            return_value=["AAPL", "MSFT"],
+        ),
+        patch(
+            "services.market_data_service.get_quote",
+            new=AsyncMock(side_effect=_fake_get_quote),
+        ) as mock_quote,
+        patch(
+            "services.downside_risk_service.run_intraday_downside_checks",
+            new=AsyncMock(),
+        ) as mock_downside,
+        patch(
+            "cogs.trading.portfolio_monitor.flush_dispatch_records",
+            new=AsyncMock(),
+        ) as mock_flush,
+        patch(
+            "market_analysis.index_microstructure.fetch_symbol_gex_metrics",
+            new=AsyncMock(),
+        ) as mock_gex,
+    ):
+        await cog.monitor_real_portfolio_task.coro(cog)
+
+    cog.trading_service.audit_real_portfolio_risk.assert_not_awaited()
+    mock_gex.assert_not_awaited()
+    assert mock_quote.await_count == 2
+    mock_downside.assert_awaited_once_with(bot, {"AAPL": 190.0, "MSFT": 410.0})
+    mock_flush.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_monitor_real_portfolio_task_extended_23x5_skips_when_series_cache_empty() -> (
+    None
+):
+    """延長時段 (23/5) 若 _series_cache 為空，應立即結束而不抓報價。"""
+    bot = MagicMock()
+    bot._is_leader_instance = True
+
+    with patch("discord.ext.tasks.Loop.start"):
+        cog = PortfolioMonitorCog(bot)
+
+    cog.trading_service.audit_real_portfolio_risk = AsyncMock()  # type: ignore[method-assign]
+
+    with (
+        patch(
+            "cogs.trading.portfolio_monitor.market_time.is_market_open",
+            return_value=False,
+        ),
+        patch(
+            "cogs.trading.portfolio_monitor.market_time.is_equity_23x5_open",
+            return_value=True,
+        ),
+        patch("services.llm_service.is_memory_safe", return_value=True),
+        patch(
+            "services.downside_risk_service.get_cached_series_symbols",
+            return_value=[],
+        ),
+        patch("services.market_data_service.get_quote", new=AsyncMock()) as mock_quote,
+        patch(
+            "services.downside_risk_service.run_intraday_downside_checks",
+            new=AsyncMock(),
+        ) as mock_downside,
+    ):
+        await cog.monitor_real_portfolio_task.coro(cog)
+
+    cog.trading_service.audit_real_portfolio_risk.assert_not_awaited()
+    mock_quote.assert_not_awaited()
+    mock_downside.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_monitor_real_portfolio_task_skips_when_maintenance_or_closed() -> None:
+    """維護時段或週末休市時，monitor_real_portfolio_task 應直接略過。"""
+    bot = MagicMock()
+    bot._is_leader_instance = True
+
+    with patch("discord.ext.tasks.Loop.start"):
+        cog = PortfolioMonitorCog(bot)
+
+    cog.trading_service.audit_real_portfolio_risk = AsyncMock()  # type: ignore[method-assign]
+
+    with (
+        patch(
+            "cogs.trading.portfolio_monitor.market_time.is_market_open",
+            return_value=False,
+        ),
+        patch(
+            "cogs.trading.portfolio_monitor.market_time.is_equity_23x5_open",
+            return_value=False,
+        ),
+        patch(
+            "services.llm_service.is_memory_safe", return_value=True
+        ) as mock_mem_safe,
+        patch.object(
+            cog, "_run_extended_hours_downside_monitor", new=AsyncMock()
+        ) as mock_ext,
+    ):
+        await cog.monitor_real_portfolio_task.coro(cog)
+
+    mock_mem_safe.assert_not_called()
+    mock_ext.assert_not_awaited()
+    cog.trading_service.audit_real_portfolio_risk.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_monitor_real_portfolio_task_extended_23x5_skips_when_memory_unsafe() -> (
+    None
+):
+    """延長時段 (23/5) 遇到記憶體水位過高時，也應略過輕量監控。"""
+    bot = MagicMock()
+    bot._is_leader_instance = True
+
+    with patch("discord.ext.tasks.Loop.start"):
+        cog = PortfolioMonitorCog(bot)
+
+    with (
+        patch(
+            "cogs.trading.portfolio_monitor.market_time.is_market_open",
+            return_value=False,
+        ),
+        patch(
+            "cogs.trading.portfolio_monitor.market_time.is_equity_23x5_open",
+            return_value=True,
+        ),
+        patch("services.llm_service.is_memory_safe", return_value=False),
+        patch.object(
+            cog, "_run_extended_hours_downside_monitor", new=AsyncMock()
+        ) as mock_ext,
+    ):
+        await cog.monitor_real_portfolio_task.coro(cog)
+
+    mock_ext.assert_not_awaited()

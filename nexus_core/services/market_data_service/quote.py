@@ -10,7 +10,7 @@ from datetime import datetime, time as dtime
 import pandas as pd
 import yfinance as yf
 
-from market_time import is_market_open, ny_tz
+from market_time import is_equity_23x5_open, is_market_open, ny_tz
 from services.market_data_service._core import (
     YahooEdgeBusyError,
     YahooRateLimitedError,
@@ -43,6 +43,56 @@ _FALLBACK_TABLES: tuple[str, ...] = (
 )
 
 
+def _is_equity_symbol(symbol: str) -> bool:
+    """是否為一般美股/ETF（排除指數 ^...、VIX 與期貨 =F）。"""
+    return not (symbol.startswith("^") or symbol == "VIX" or symbol.endswith("=F"))
+
+
+def _safe_bar_float(row: Any, col: str, fallback: float) -> float:
+    """安全讀取 K 棒欄位浮點數；缺欄或 NaN 時回退 `fallback`。"""
+    val = row.get(col) if hasattr(row, "get") else None
+    if val is None or pd.isna(val):
+        return fallback
+    return float(val)
+
+
+def _intraday_bar_quote_timestamp(bar_index: Any) -> int:
+    """日內延長時段 K 棒時間戳轉為 epoch 秒（無時區則視為美東時間）。"""
+    ts = pd.Timestamp(bar_index)
+    if ts.tzinfo is None:
+        ts = ts.tz_localize(ny_tz)
+    else:
+        ts = ts.tz_convert(ny_tz)
+    return int(ts.timestamp())
+
+
+def _build_quote_payload(
+    *,
+    current_price: float,
+    prev_close: Optional[float],
+    high: float,
+    low: float,
+    open_price: float,
+    timestamp: int,
+) -> Dict[str, Any]:
+    """組裝與 Finnhub `/quote` 相容的標準報價字典。"""
+    change: Optional[float] = None
+    pct_change: Optional[float] = None
+    if prev_close is not None and prev_close > 0:
+        change = current_price - prev_close
+        pct_change = change / prev_close * 100
+    return {
+        "c": round(current_price, 2),
+        "d": round(change, 2) if change is not None else None,
+        "dp": round(pct_change, 4) if pct_change is not None else None,
+        "h": round(high, 2),
+        "l": round(low, 2),
+        "o": round(open_price, 2),
+        "pc": round(prev_close, 2) if prev_close is not None else None,
+        "t": timestamp,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Quote (即時報價)
 # ---------------------------------------------------------------------------
@@ -52,6 +102,7 @@ async def _fetch_history_via_edge(
     period: str,
     interval: Optional[str] = None,
     auto_adjust: bool = True,
+    prepost: bool = False,
 ) -> Optional[pd.DataFrame]:
     """優先透過 Edge 節點即時抓取 K 線。未設定 TUNNEL_URL 或抓取失敗/空值時回傳 None。
 
@@ -76,6 +127,8 @@ async def _fetch_history_via_edge(
             req_url += f"&interval={interval}"
         if not auto_adjust:
             req_url += "&auto_adjust=false"
+        if prepost:
+            req_url += "&prepost=true"
 
         async with get_edge_client() as client:
             # 統一 Yahoo 預算／429 冷卻／退避重置：與期權路徑共用 edge_get_yahoo
@@ -115,6 +168,7 @@ async def _direct_yf_history(
     period: str,
     interval: Optional[str] = None,
     auto_adjust: bool = True,
+    prepost: bool = False,
 ) -> Optional[pd.DataFrame]:
     """nexus_core 直連 yfinance 抓取 K 線（降級方案），加入 repair 容錯。"""
     if is_yahoo_rate_limited():
@@ -128,6 +182,8 @@ async def _direct_yf_history(
         }
         if interval is not None:
             kwargs["interval"] = interval
+        if prepost:
+            kwargs["prepost"] = True
 
         df = await call_yf(ticker.history, **kwargs)
     except (YahooRateLimitedError, YahooEdgeBusyError):
@@ -151,6 +207,8 @@ async def _direct_yf_history(
             }
             if interval is not None:
                 kwargs_fallback["interval"] = interval
+            if prepost:
+                kwargs_fallback["prepost"] = True
             df = await call_yf(ticker.history, **kwargs_fallback)
         except (YahooRateLimitedError, YahooEdgeBusyError):
             return None
@@ -170,6 +228,7 @@ async def _safe_yf_history(
     period: str,
     interval: Optional[str] = None,
     auto_adjust: bool = True,
+    prepost: bool = False,
 ) -> Optional[pd.DataFrame]:
     """安全包裝 yfinance history：優先透過 Edge 節點抓取，
     nexus_core 直連 yfinance（含 repair 容錯）僅作為 Edge 不可用時的降級方案。
@@ -179,7 +238,11 @@ async def _safe_yf_history(
     if symbol:
         try:
             df_edge = await _fetch_history_via_edge(
-                symbol, period=period, interval=interval, auto_adjust=auto_adjust
+                symbol,
+                period=period,
+                interval=interval,
+                auto_adjust=auto_adjust,
+                prepost=prepost,
             )
         except YahooRateLimitedError:
             # 限流時改用資料中心 IP 直連只會更容易被封，直接回 None 由呼叫端 fail-safe
@@ -197,16 +260,25 @@ async def _safe_yf_history(
         logger.info(f"[{symbol}] 降級改用本地 yfinance 直連抓取 K 線...")
 
     return await _direct_yf_history(
-        ticker, period=period, interval=interval, auto_adjust=auto_adjust
+        ticker,
+        period=period,
+        interval=interval,
+        auto_adjust=auto_adjust,
+        prepost=prepost,
     )
 
 
-async def get_yfinance_quote(symbol: str) -> Dict[str, Any]:
+async def get_yfinance_quote(
+    symbol: str, *, include_extended: bool = False
+) -> Dict[str, Any]:
     """使用 yfinance 取得即時報價，並轉換格式與 Finnhub 相容。
 
     防禦性處理：
     - 自動清洗 ticker（移除 `$` 與空白），避免 yfinance HTTP 400。
     - 若回傳為空則記錄 warning 並回傳空 dict，避免中斷批次任務。
+    - `include_extended=True` 時以 `5d`/`1d` (`auto_adjust=False`) 取得官方前收盤 `pc`，
+      並以 `2d`/`5m` (`prepost=True`) 取得最新延長／夜盤價格與時間戳（若 5m 無資料
+      則退回日線收盤價）。
     """
 
     yf_symbol = _to_yfinance_symbol(symbol)
@@ -216,7 +288,7 @@ async def get_yfinance_quote(symbol: str) -> Dict[str, Any]:
         # auto_adjust 會在除息日把前收盤下修股息金額，使 d／dp 與 Finnhub 的
         # 原始報價語意不一致。
         df = await _safe_yf_history(ticker, period="5d", auto_adjust=False)
-        if df is None:
+        if df is None or getattr(df, "empty", True):
             logger.warning(f"[{yf_symbol}] yfinance quote 回傳資料為空")
             import yfinance as yf_module
 
@@ -227,28 +299,43 @@ async def get_yfinance_quote(symbol: str) -> Dict[str, Any]:
                         raise ValueError("SYMBOL_NOT_FOUND")
             return {}
 
-        latest = df.iloc[-1]
+        df_daily = df.dropna(subset=["Close"])
+        if df_daily.empty:
+            return {}
+
+        if include_extended:
+            df_ext = await _safe_yf_history(
+                ticker, period="2d", interval="5m", prepost=True
+            )
+            if df_ext is not None and not df_ext.empty:
+                df_ext_valid = df_ext.dropna(subset=["Close"])
+                if not df_ext_valid.empty:
+                    latest_ext = df_ext_valid.iloc[-1]
+                    ext_price = float(latest_ext["Close"])
+                    official_pc = float(df_daily.iloc[-1]["Close"])
+                    return _build_quote_payload(
+                        current_price=ext_price,
+                        prev_close=official_pc,
+                        high=_safe_bar_float(latest_ext, "High", ext_price),
+                        low=_safe_bar_float(latest_ext, "Low", ext_price),
+                        open_price=_safe_bar_float(latest_ext, "Open", ext_price),
+                        timestamp=_intraday_bar_quote_timestamp(df_ext_valid.index[-1]),
+                    )
+
+        latest = df_daily.iloc[-1]
         current_price = float(latest["Close"])
         # 只有一根日線 (例如新上市) 時前收盤未知：不再以當日開盤價冒充
         prev_close: Optional[float] = (
-            float(df.iloc[-2]["Close"]) if len(df) > 1 else None
+            float(df_daily.iloc[-2]["Close"]) if len(df_daily) > 1 else None
         )
-        change: Optional[float] = None
-        pct_change: Optional[float] = None
-        if prev_close is not None and prev_close > 0:
-            change = current_price - prev_close
-            pct_change = change / prev_close * 100
-
-        return {
-            "c": round(current_price, 2),
-            "d": round(change, 2) if change is not None else None,
-            "dp": round(pct_change, 4) if pct_change is not None else None,
-            "h": round(float(latest["High"]), 2),
-            "l": round(float(latest["Low"]), 2),
-            "o": round(float(latest["Open"]), 2),
-            "pc": round(prev_close, 2) if prev_close is not None else None,
-            "t": _daily_bar_quote_timestamp(df.index[-1]),
-        }
+        return _build_quote_payload(
+            current_price=current_price,
+            prev_close=prev_close,
+            high=_safe_bar_float(latest, "High", current_price),
+            low=_safe_bar_float(latest, "Low", current_price),
+            open_price=_safe_bar_float(latest, "Open", current_price),
+            timestamp=_daily_bar_quote_timestamp(df_daily.index[-1]),
+        )
     except Exception as e:
         if "SYMBOL_NOT_FOUND" in str(e):
             raise
@@ -265,10 +352,24 @@ def _daily_bar_quote_timestamp(bar_index: Any, now: Optional[datetime] = None) -
     return int(min(now_dt, close_dt).timestamp())
 
 
-def _is_finnhub_quote_stale(data: Dict[str, Any]) -> bool:
+def _is_finnhub_quote_stale(
+    data: Dict[str, Any], *, include_extended: bool = False
+) -> bool:
     """盤中判斷 Finnhub `/quote` 回傳的報價是否陳舊（例如帳號無美股即時報價權限，
-    只回傳上一交易日收盤價）。僅在市場開盤時檢查——收盤/週末時 `t` 停留在最後
-    成交時間屬正常現象，不應誤判為過期。"""
+    只回傳上一交易日收盤價）。
+
+    - 預設 (`include_extended=False`) 僅在常規盤開盤時檢查——收盤/週末時 `t` 停留在
+      最後成交時間屬正常現象，不應誤判為過期。
+    - `include_extended=True` 用於活躍 23/5 延長時段：要求 `t` 必須存在且不超過
+      `_FINNHUB_QUOTE_STALE_THRESHOLD_SECONDS`（5 分鐘），否則改用延長時段 K 棒。
+    """
+    if include_extended:
+        quote_ts = data.get("t")
+        if not quote_ts:
+            return True
+        age_seconds = time.time() - float(quote_ts)
+        return age_seconds > _FINNHUB_QUOTE_STALE_THRESHOLD_SECONDS
+
     if not is_market_open():
         return False
 
@@ -280,8 +381,17 @@ def _is_finnhub_quote_stale(data: Dict[str, Any]) -> bool:
     return age_seconds > _FINNHUB_QUOTE_STALE_THRESHOLD_SECONDS
 
 
-async def get_quote(symbol: str, allow_stale: bool = False) -> Dict[str, Any]:
+async def get_quote(
+    symbol: str,
+    allow_stale: bool = False,
+    *,
+    include_extended: bool = False,
+) -> Dict[str, Any]:
     """取得即時報價 (非同步，支援 15 秒快取與併發請求合併)。對於指數型標的，強制轉向 yfinance。
+
+    `include_extended=True` 且處於盤外 23/5 活躍延長時段（OVERNIGHT / PRE_MARKET /
+    AFTER_HOURS）的個股／ETF 時，改用隔離快取鍵 (`{symbol}__ext`) 與延長時段報價路徑，
+    不影響常規盤與 `include_extended=False` 呼叫端。
 
     ⚠️ **為什麼 15 秒 TTL 不足以取代 single-flight**：快取寫入發生在網路 `await`
     之後，同一瞬間 miss 的呼叫端會各自打一次 Finnhub／yfinance。已知的併發同標的
@@ -289,19 +399,35 @@ async def get_quote(symbol: str, allow_stale: bool = False) -> Dict[str, Any]:
     `get_quote(symbol)`、以及 `get_option_chain` 內 Strike Pruning 的 `_get_spot()`。
     """
     symbol = _sanitize_ticker(symbol)
+    use_extended = (
+        include_extended
+        and _is_equity_symbol(symbol)
+        and not is_market_open()
+        and is_equity_23x5_open()
+    )
+    cache_key = f"{symbol}__ext" if use_extended else symbol
     now = time.time()
-    if symbol in _quote_cache:
-        val, expiry = _quote_cache[symbol]
+    if cache_key in _quote_cache:
+        val, expiry = _quote_cache[cache_key]
         if now < expiry or (allow_stale and val.get("c", 0) > 0):
             return val  # type: ignore
 
     from services.single_flight import SingleFlightManager
 
-    # allow_stale 必須併入 key：它會改變 _fetch() 的行為（是否接受時間戳過舊的
-    # Finnhub 報價，或強制轉 yfinance fallback），共乘會拿到不同語意的資料。
-    # 比照 options.py::get_option_chain 對 force_live 的處理。
+    # allow_stale 與 use_extended 必須併入 key：它們會改變 _fetch() 的行為與快取隔離
+    # 語意，共乘會拿到不同語意的資料。
+    sf_key = f"quote_{symbol}_{'stale_ok' if allow_stale else 'std'}"
+    if use_extended:
+        return await SingleFlightManager.run(  # type: ignore[no-any-return]
+            f"{sf_key}_ext",
+            _fetch_quote_uncached,
+            symbol,
+            allow_stale,
+            now,
+            include_extended=True,
+        )
     return await SingleFlightManager.run(  # type: ignore[no-any-return]
-        f"quote_{symbol}_{'stale_ok' if allow_stale else 'std'}",
+        sf_key,
         _fetch_quote_uncached,
         symbol,
         allow_stale,
@@ -329,7 +455,11 @@ def _get_stream_quote(symbol: str) -> Optional[Dict[str, Any]]:
 
 
 async def _fetch_quote_uncached(
-    symbol: str, allow_stale: bool, now: float
+    symbol: str,
+    allow_stale: bool,
+    now: float,
+    *,
+    include_extended: bool = False,
 ) -> Dict[str, Any]:
     """實際抓取即時報價並寫入 `_quote_cache`（Finnhub 優先、yfinance 降級）。
 
@@ -347,30 +477,43 @@ async def _fetch_quote_uncached(
         is_finnhub_rate_limited,
     )
 
+    cache_key = f"{symbol}__ext" if include_extended else symbol
+
+    async def _yf_fallback() -> Any:
+        if include_extended:
+            return await _get_yfinance_quote(symbol, include_extended=True)
+        return await _get_yfinance_quote(symbol)
+
     async def _fetch() -> Any:
-        if symbol.startswith("^") or symbol == "VIX" or symbol.endswith("=F"):
+        if not _is_equity_symbol(symbol):
             return await _get_yfinance_quote(symbol)
 
-        stream_quote = _get_stream_quote(symbol)
-        if stream_quote is not None:
-            return stream_quote
+        if not include_extended:
+            stream_quote = _get_stream_quote(symbol)
+            if stream_quote is not None:
+                return stream_quote
 
         if is_finnhub_rate_limited():
             logger.warning(
                 f"[{symbol}] Finnhub 處於限流冷卻中，直接轉向 yfinance fallback，避免堆積等待"
             )
-            return await _get_yfinance_quote(symbol)
+            return await _yf_fallback()
 
         client = _get_client()
         try:
             data = await _execute_api_call(client.quote, symbol)
             if data and data.get("c", 0) > 0:
-                if not allow_stale and _is_finnhub_quote_stale(data):
+                is_stale = (
+                    _is_finnhub_quote_stale(data, include_extended=True)
+                    if include_extended
+                    else _is_finnhub_quote_stale(data)
+                )
+                if not allow_stale and is_stale:
                     logger.warning(
                         f"[{symbol}] Finnhub quote 時間戳過舊 (t={data.get('t')})，"
                         f"疑似帳號無即時報價權限，改用 yfinance fallback"
                     )
-                    return await _get_yfinance_quote(symbol)
+                    return await _yf_fallback()
                 return data
 
             # 若 Finnhub 回傳無效或報權限錯誤 (c=0 有可能是權限問題或標的不存在)
@@ -396,7 +539,7 @@ async def _fetch_quote_uncached(
 
             # 嘗試作為 fallback 轉向 yfinance
             logger.warning(f"[{symbol}] Finnhub quote 無效，嘗試 yfinance fallback")
-            return await _get_yfinance_quote(symbol)
+            return await _yf_fallback()
         except Exception as e:
             if "SYMBOL_NOT_FOUND" in str(e):
                 raise
@@ -404,20 +547,20 @@ async def _fetch_quote_uncached(
             logger.warning(
                 f"[{symbol}] Finnhub quote 失敗: {e}，強制轉向 yfinance fallback"
             )
-            return await _get_yfinance_quote(symbol)
+            return await _yf_fallback()
 
     try:
         res = await _fetch()
     except Exception as ex:
-        _quote_cache[symbol] = ({}, now + _QUOTE_CACHE_TTL)
+        _quote_cache[cache_key] = ({}, now + _QUOTE_CACHE_TTL)
         if "SYMBOL_NOT_FOUND" in str(ex):
             raise
         return {}
 
     if res and res.get("c", 0) > 0:
-        _quote_cache[symbol] = (res, now + _QUOTE_CACHE_TTL)
+        _quote_cache[cache_key] = (res, now + _QUOTE_CACHE_TTL)
     else:
-        _quote_cache[symbol] = ({}, now + _QUOTE_CACHE_TTL)
+        _quote_cache[cache_key] = ({}, now + _QUOTE_CACHE_TTL)
     return res  # type: ignore
 
 

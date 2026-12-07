@@ -1,4 +1,5 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 import logging
 from typing import Any
 from unittest.mock import patch, MagicMock, AsyncMock
@@ -208,7 +209,7 @@ def test_find_gamma_flip_multiple_crossings_picks_closest_to_spot() -> None:
 
 @pytest.mark.asyncio
 async def test_fetch_fred_series_parses_newest_first_with_cosd_and_default_ua() -> None:
-    from local_api.macro import _fetch_fred_series
+    from local_api.macro import _fetch_fred_series, _today_et
 
     captured: dict[str, Any] = {}
     csv_text = (
@@ -236,7 +237,7 @@ async def test_fetch_fred_series_parses_newest_first_with_cosd_and_default_ua() 
     with patch("httpx.AsyncClient.get", new=fake_get):
         result = await _fetch_fred_series("RRPONTSYD")
 
-    expected_cosd = (date.today() - timedelta(days=365)).isoformat()
+    expected_cosd = (_today_et() - timedelta(days=365)).isoformat()
     assert captured["url"] == "https://fred.stlouisfed.org/graph/fredgraph.csv"
     assert captured["params"] == {"id": "RRPONTSYD", "cosd": expected_cosd}
     assert captured["explicit_headers"] is None
@@ -244,6 +245,43 @@ async def test_fetch_fred_series_parses_newest_first_with_cosd_and_default_ua() 
     assert "Mozilla" not in captured["client_ua"]
     assert captured["client_ua"].startswith("python-httpx")
     assert result == [("2026-10-02", 200.25), ("2026-09-29", 100.5)]
+
+
+@pytest.mark.asyncio
+async def test_fetch_fred_series_uses_et_date_across_utc_midnight() -> None:
+    """UTC 已跨日後（例如 2026-10-12 01:30 UTC），FRED 起始日仍須以美東日期 2026-10-11 推算。"""
+    from local_api.macro import _fetch_fred_series
+
+    utc_moment = datetime(2026, 10, 12, 1, 30, tzinfo=timezone.utc)
+    captured: dict[str, Any] = {}
+
+    class _FakeDatetime:
+        @staticmethod
+        def now(tz: ZoneInfo | None = None) -> datetime:
+            assert tz is not None and tz.key == "America/New_York"
+            return utc_moment.astimezone(tz)
+
+    async def fake_get(
+        self: httpx.AsyncClient,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        captured["params"] = params
+        return httpx.Response(
+            200,
+            text="observation_date,RRPONTSYD\n2026-10-09,150.0\n",
+            request=httpx.Request("GET", url, params=params),
+        )
+
+    with (
+        patch("local_api.macro.datetime", _FakeDatetime),
+        patch("httpx.AsyncClient.get", new=fake_get),
+    ):
+        result = await _fetch_fred_series("RRPONTSYD", lookback_days=10)
+
+    assert captured["params"] == {"id": "RRPONTSYD", "cosd": "2026-10-01"}
+    assert result == [("2026-10-09", 150.0)]
 
 
 @pytest.mark.asyncio

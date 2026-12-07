@@ -29,6 +29,8 @@ def _is_number(value: Any) -> TypeGuard[float]:
 
 async def fetch_cache_and_live_price(
     symbol: str,
+    *,
+    include_extended: bool = False,
 ) -> tuple[float, float, float | None]:
     """回傳 `(cache_price, live_price, prev_close)`。
 
@@ -44,12 +46,20 @@ async def fetch_cache_and_live_price(
     live_price = 0.0
     prev_close: float | None = None
 
-    cached_quote = await market_data_service.get_quote(symbol)
+    if include_extended:
+        cached_quote = await market_data_service.get_quote(
+            symbol, include_extended=True
+        )
+    else:
+        cached_quote = await market_data_service.get_quote(symbol)
     if cached_quote:
         cache_price = float(cached_quote.get("c") or 0.0)
 
     market_data_service.invalidate_quote_cache(symbol)
-    fresh_quote = await market_data_service.get_quote(symbol)
+    if include_extended:
+        fresh_quote = await market_data_service.get_quote(symbol, include_extended=True)
+    else:
+        fresh_quote = await market_data_service.get_quote(symbol)
     if fresh_quote:
         live_price = float(fresh_quote.get("c") or 0.0)
         pc_raw = fresh_quote.get("pc")
@@ -57,7 +67,12 @@ async def fetch_cache_and_live_price(
             prev_close = float(pc_raw)
 
     if live_price <= 0.0:
-        hist_df = await market_data_service.get_history_df(symbol, period="2d")
+        if include_extended:
+            hist_df = await market_data_service.get_history_df(
+                symbol, period="2d", prepost=True
+            )
+        else:
+            hist_df = await market_data_service.get_history_df(symbol, period="2d")
         if not hist_df.empty:
             live_price = float(hist_df["Close"].iloc[-1])
 
@@ -539,6 +554,8 @@ async def build_telemetry_alignment_items(
     holding_type: str,
     holding_map: dict[str, dict],
     macro_event_dates: set[str],
+    *,
+    include_extended: bool = False,
 ) -> tuple[list[dict], bool]:
     """Core loop for building telemetry alignment items for /telemetry_alert.
 
@@ -594,7 +611,12 @@ async def build_telemetry_alignment_items(
         symbol = str(o["symbol"]).upper()
         if symbol not in quote_memo:
             try:
-                quote_memo[symbol] = await fetch_cache_and_live_price(symbol)
+                if include_extended:
+                    quote_memo[symbol] = await fetch_cache_and_live_price(
+                        symbol, include_extended=True
+                    )
+                else:
+                    quote_memo[symbol] = await fetch_cache_and_live_price(symbol)
             except Exception as e:
                 logger.warning(f"[{symbol}] 對齊快照取得即時報價失敗: {e}")
                 quote_memo[symbol] = (0.0, 0.0, None)
