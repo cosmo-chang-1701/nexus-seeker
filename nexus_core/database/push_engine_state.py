@@ -1,7 +1,8 @@
 """推播引擎 v2.2 狀態（Appendix A）CRUD。
 
 涵蓋每日計數（active_trades_today / has_long_stopout_today）、持倉通道
-（CH1 / STAGE0 / RS_LEADER）、備兌買權旗標、冷卻、排程動作佇列與乾跑決策日誌。
+（CH1 / STAGE0 / RS_LEADER / CH4）、備兌買權旗標、冷卻、排程動作佇列、
+乾跑決策日誌、STO 物理封頂兩階段驗證狀態與通道 4 持倉中繼資料。
 
 - 所有表皆帶 `mode`（`DRY_RUN` | `LIVE`），本輪僅寫入 `DRY_RUN`。
 - 每日計數惰性重置：呼叫端傳入 ET `session_date`；已存列的 `trade_date` 不同時，
@@ -18,12 +19,17 @@ import math
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence, cast
 
 from database.connection import (
     execute_write_async,
     execute_write_rowcount_async,
     get_read_connection,
+)
+from market_analysis.push_engine.sto_cap import (
+    StoCapRecord,
+    StoCapStatus,
+    StoDteBucket,
 )
 
 logger = logging.getLogger(__name__)
@@ -34,10 +40,12 @@ MODE_LIVE = "LIVE"
 CHANNEL_CH1 = "CH1"
 CHANNEL_STAGE0 = "STAGE0"
 CHANNEL_RS_LEADER = "RS_LEADER"
+CHANNEL_CH4 = "CH4"
 
 ACTION_MINUS3X_LIQUIDATE = "MINUS3X_LIQUIDATE"
 ACTION_BREAKDOWN_EXECUTE = "BREAKDOWN_EXECUTE"
 ACTION_CC_CLOSE = "CC_CLOSE"
+ACTION_CH4_TIME_STOP = "CH4_TIME_STOP"
 
 ACTION_STATUS_PENDING = "PENDING"
 ACTION_STATUS_REMINDED = "REMINDED"
@@ -45,6 +53,18 @@ ACTION_STATUS_EXECUTED = "EXECUTED"
 ACTION_STATUS_CANCELLED = "CANCELLED"
 
 OPEX_REEVAL_STATUSES = ("PENDING", "ARCHIVED", "DONE", "EXPIRED")
+
+_STO_DTE_BUCKETS: frozenset[str] = frozenset(
+    {"WEEKLY_PIN_NOISE", "INTRAWEEK_PRESSURE", "MIDTERM_TWO_STAGE"}
+)
+_STO_ACTIVE_STATUSES: tuple[StoCapStatus, ...] = (
+    "WEEKLY_PIN_NOISE",
+    "INTRAWEEK_PRESSURE",
+    "PROVISIONAL_CAP_WARNING",
+    "PENDING_NEXT_DAY_OI",
+    "CONFIRMED_HARD_CAP",
+)
+_STO_ALL_STATUSES: frozenset[str] = frozenset((*_STO_ACTIVE_STATUSES, "CLEARED"))
 
 _UTC_FMT = "%Y-%m-%d %H:%M:%S"
 
@@ -126,6 +146,23 @@ class OpexReevalItem:
     result_json: Optional[str]
 
 
+@dataclass(frozen=True)
+class Ch4Meta:
+    """通道 4 持倉中繼資料（停損價、保本鎖定、高價橋接與催化劑摘要）。"""
+
+    symbol: str
+    stop_price: Optional[float] = None
+    breakeven_locked: bool = False
+    high_price_bridge: Optional[float] = None
+    catalyst_summary: Optional[str] = None
+
+
+def _validate_mode(mode: str) -> None:
+    """驗證執行模式，避免未定義模式污染狀態表。"""
+    if mode not in (MODE_DRY_RUN, MODE_LIVE):
+        raise ValueError(f"未知的 mode: {mode}")
+
+
 def _finite_or_none(value: Optional[float]) -> Optional[float]:
     """非有限值 (NaN／inf) 視為缺值。"""
     if value is None or not math.isfinite(value):
@@ -164,6 +201,17 @@ def rs_leader_position(
         key=lambda p: p.symbol,
     )
     return leaders[0] if leaders else None
+
+
+def ch4_position(
+    positions: Sequence[EnginePosition],
+) -> Optional[EnginePosition]:
+    """回傳 CH4 通道的持倉；多筆時取標的字母序第一檔。"""
+    ch4 = sorted(
+        (p for p in positions if p.channel == CHANNEL_CH4),
+        key=lambda p: p.symbol,
+    )
+    return ch4[0] if ch4 else None
 
 
 # ---------------------------------------------------------------------------
@@ -376,6 +424,107 @@ def get_opex_reeval_items(mode: str, statuses: Sequence[str]) -> list[OpexReeval
         )
         for r in rows
     ]
+
+
+def _row_to_sto_cap(row: Sequence[Any]) -> StoCapRecord:
+    """將資料庫查詢列轉換為 `StoCapRecord`。"""
+    bucket_raw = str(row[6])
+    status_raw = str(row[7])
+    if bucket_raw not in _STO_DTE_BUCKETS:
+        raise ValueError(f"未知的 STO DTE 分桶: {bucket_raw}")
+    if status_raw not in _STO_ALL_STATUSES:
+        raise ValueError(f"未知的 STO 狀態: {status_raw}")
+    return StoCapRecord(
+        symbol=str(row[0]),
+        expiry=str(row[1]),
+        strike=float(row[2]),
+        opt_type=str(row[3]),
+        detected_trade_date=str(row[4]),
+        dte_at_detection=int(row[5]),
+        dte_bucket=cast(StoDteBucket, bucket_raw),
+        status=cast(StoCapStatus, status_raw),
+        sto_volume=int(row[8]),
+        prev_day_oi=int(row[9]),
+        post_market_is_sto=None if row[10] is None else bool(row[10]),
+        next_day_oi=None if row[11] is None else int(row[11]),
+        oi_delta=None if row[12] is None else int(row[12]),
+        confirmed_trade_date=None if row[13] is None else str(row[13]),
+    )
+
+
+def _query_sto_caps(
+    mode: str,
+    statuses: Sequence[StoCapStatus],
+    symbol: Optional[str] = None,
+) -> list[StoCapRecord]:
+    """依模式、狀態清單與可選標的查詢 STO 物理封頂紀錄。"""
+    if not statuses:
+        return []
+    placeholders = ",".join("?" for _ in statuses)
+    query = f"""
+        SELECT symbol, expiry, strike, opt_type, detected_trade_date,
+               dte_at_detection, dte_bucket, status, sto_volume, prev_day_oi,
+               post_market_is_sto, next_day_oi, oi_delta, confirmed_trade_date
+        FROM push_engine_sto_caps
+        WHERE mode = ? AND status IN ({placeholders})
+    """
+    params: list[Any] = [mode, *statuses]
+    if symbol is not None:
+        query += " AND symbol = ?"
+        params.append(symbol.strip().upper())
+    query += " ORDER BY symbol, expiry, strike, opt_type"
+    conn = get_read_connection()
+    try:
+        # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+        rows = conn.execute(query, tuple(params)).fetchall()  # nosec B608 — 佔位符數量由 statuses 長度產生，值仍參數化
+    finally:
+        conn.close()
+    return [_row_to_sto_cap(r) for r in rows]
+
+
+def get_active_sto_caps(mode: str, symbol: Optional[str] = None) -> list[StoCapRecord]:
+    """讀取尚未解除（非 CLEARED）的 STO 物理封頂紀錄。"""
+    return _query_sto_caps(mode, _STO_ACTIVE_STATUSES, symbol=symbol)
+
+
+def get_confirmed_sto_caps(
+    mode: str, symbol: Optional[str] = None
+) -> list[StoCapRecord]:
+    """讀取已通過兩階段驗證（CONFIRMED_HARD_CAP）的硬封頂紀錄。"""
+    return _query_sto_caps(mode, ("CONFIRMED_HARD_CAP",), symbol=symbol)
+
+
+def get_pending_oi_sto_caps(
+    mode: str, symbol: Optional[str] = None
+) -> list[StoCapRecord]:
+    """讀取待次日開盤前 OI 驗證（PENDING_NEXT_DAY_OI）的紀錄。"""
+    return _query_sto_caps(mode, ("PENDING_NEXT_DAY_OI",), symbol=symbol)
+
+
+def get_ch4_meta(user_id: int, mode: str, symbol: str) -> Optional[Ch4Meta]:
+    """讀取單一使用者的通道 4 持倉中繼資料；不存在回 None。"""
+    conn = get_read_connection()
+    try:
+        row = conn.execute(
+            """
+            SELECT symbol, stop_price, breakeven_locked, high_price_bridge,
+                   catalyst_summary
+            FROM push_engine_ch4_meta
+            WHERE user_id = ? AND mode = ? AND symbol = ?
+            """,
+            (user_id, mode, symbol.strip().upper()),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return Ch4Meta(
+        symbol=str(row[0]),
+        stop_price=None if row[1] is None else float(row[1]),
+        breakeven_locked=bool(row[2]),
+        high_price_bridge=None if row[3] is None else float(row[3]),
+        catalyst_summary=None if row[4] is None else str(row[4]),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -645,4 +794,132 @@ async def expire_opex_reeval_items(mode: str, before_week_key: str) -> int:
         WHERE mode = ? AND week_key < ? AND status IN ('PENDING', 'ARCHIVED')
         """,
         (mode, before_week_key),
+    )
+
+
+async def upsert_sto_cap(mode: str, record: StoCapRecord) -> None:
+    """新增或更新 STO 物理封頂驗證狀態紀錄。"""
+    _validate_mode(mode)
+    if not math.isfinite(record.strike) or record.strike <= 0:
+        raise ValueError(f"STO 履約價必須為正有限數值，收到: {record.strike!r}")
+    post_market_val: Optional[int] = (
+        None
+        if record.post_market_is_sto is None
+        else (1 if record.post_market_is_sto else 0)
+    )
+    await execute_write_async(
+        """
+        INSERT INTO push_engine_sto_caps
+            (mode, symbol, expiry, strike, opt_type, detected_trade_date,
+             dte_at_detection, dte_bucket, status, sto_volume, prev_day_oi,
+             post_market_is_sto, next_day_oi, oi_delta, confirmed_trade_date,
+             unlocked_at, updated_at)
+        VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            CASE WHEN ? = 'CLEARED' THEN CURRENT_TIMESTAMP ELSE NULL END,
+            CURRENT_TIMESTAMP
+        )
+        ON CONFLICT(mode, symbol, expiry, strike, opt_type) DO UPDATE SET
+            detected_trade_date = excluded.detected_trade_date,
+            dte_at_detection = excluded.dte_at_detection,
+            dte_bucket = excluded.dte_bucket,
+            status = excluded.status,
+            sto_volume = excluded.sto_volume,
+            prev_day_oi = excluded.prev_day_oi,
+            post_market_is_sto = excluded.post_market_is_sto,
+            next_day_oi = excluded.next_day_oi,
+            oi_delta = excluded.oi_delta,
+            confirmed_trade_date = excluded.confirmed_trade_date,
+            unlocked_at = CASE
+                WHEN excluded.status = 'CLEARED'
+                THEN COALESCE(push_engine_sto_caps.unlocked_at, CURRENT_TIMESTAMP)
+                ELSE NULL
+            END,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (
+            mode,
+            record.symbol.strip().upper(),
+            record.expiry.strip(),
+            float(record.strike),
+            record.opt_type.strip().upper() or "CALL",
+            record.detected_trade_date.strip(),
+            int(record.dte_at_detection),
+            record.dte_bucket,
+            record.status,
+            int(record.sto_volume),
+            int(record.prev_day_oi),
+            post_market_val,
+            record.next_day_oi,
+            record.oi_delta,
+            record.confirmed_trade_date,
+            record.status,
+        ),
+    )
+
+
+async def unlock_weekly_sto_caps(mode: str, symbol: Optional[str] = None) -> int:
+    """週五收盤解鎖短週期（WEEKLY_PIN_NOISE 與 INTRAWEEK_PRESSURE）紀錄，回傳受影響筆數。"""
+    _validate_mode(mode)
+    if symbol is None:
+        return await execute_write_rowcount_async(
+            """
+            UPDATE push_engine_sto_caps
+            SET status = 'CLEARED',
+                unlocked_at = CURRENT_TIMESTAMP,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE mode = ?
+              AND status IN ('WEEKLY_PIN_NOISE', 'INTRAWEEK_PRESSURE')
+            """,
+            (mode,),
+        )
+    return await execute_write_rowcount_async(
+        """
+        UPDATE push_engine_sto_caps
+        SET status = 'CLEARED',
+            unlocked_at = CURRENT_TIMESTAMP,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE mode = ?
+          AND symbol = ?
+          AND status IN ('WEEKLY_PIN_NOISE', 'INTRAWEEK_PRESSURE')
+        """,
+        (mode, symbol.strip().upper()),
+    )
+
+
+async def upsert_ch4_meta(user_id: int, mode: str, meta: Ch4Meta) -> None:
+    """新增或更新通道 4 持倉中繼資料；非有限浮點數轉為 NULL。"""
+    _validate_mode(mode)
+    await execute_write_async(
+        """
+        INSERT INTO push_engine_ch4_meta
+            (user_id, mode, symbol, stop_price, breakeven_locked,
+             high_price_bridge, catalyst_summary, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(user_id, mode, symbol) DO UPDATE SET
+            stop_price = excluded.stop_price,
+            breakeven_locked = excluded.breakeven_locked,
+            high_price_bridge = excluded.high_price_bridge,
+            catalyst_summary = excluded.catalyst_summary,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (
+            user_id,
+            mode,
+            meta.symbol.strip().upper(),
+            _finite_or_none(meta.stop_price),
+            1 if meta.breakeven_locked else 0,
+            _finite_or_none(meta.high_price_bridge),
+            meta.catalyst_summary,
+        ),
+    )
+
+
+async def remove_ch4_meta(user_id: int, mode: str, symbol: str) -> int:
+    """移除通道 4 持倉中繼資料，回傳刪除筆數。"""
+    _validate_mode(mode)
+    return await execute_write_rowcount_async(
+        "DELETE FROM push_engine_ch4_meta "
+        "WHERE user_id = ? AND mode = ? AND symbol = ?",
+        (user_id, mode, symbol.strip().upper()),
     )
