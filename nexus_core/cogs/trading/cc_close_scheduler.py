@@ -1,0 +1,498 @@
+"""Covered Call 次交易日平倉排程 Cog（只建議、永不下單）。
+
+- 收盤前 10 分鐘預掃一次、收盤後 15 分起掃描：任一平倉條件（獲利 ≥ 50%、
+  DTE ≤ 21、距財報 ≤ 48 小時）成立的短 Call 排入次一交易日。
+- 任一短 Call 缺 MID 報價時盤後掃描不算完成，每分鐘重試至 20:00 ET。
+- 次一交易日 09:55 ET 預告、10:00–10:05 ET 推播執行卡；兩次都重核仍為短部位。
+- 狀態只存 `push_engine_scheduled_actions`（LIVE），以 UNIQUE、狀態轉移與
+  當日去重鍵保證重啟與重複 tick 不重送。
+- 部位讀取失敗不視為「沒有部位」：不排程、不取消，下一分鐘重試。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import numbers
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Any, Literal, Optional
+
+import market_time
+from cogs.embed_builders.alert_embeds.cc_close_alerts import (
+    create_cc_close_execution_embed,
+    create_cc_close_reminder_embed,
+)
+from database.portfolio import get_trade_positions_strict
+from database.push_engine_state import (
+    ACTION_CC_CLOSE,
+    ACTION_STATUS_CANCELLED,
+    ACTION_STATUS_EXECUTED,
+    ACTION_STATUS_PENDING,
+    ACTION_STATUS_REMINDED,
+    MODE_LIVE,
+    ScheduledAction,
+    get_actions_for_date,
+    schedule_action,
+    update_action_status,
+)
+from discord.ext import commands, tasks
+from market_analysis.push_engine.cc_close_schedule import (
+    cc_action_symbol,
+    cc_close_trigger_reasons,
+    cc_profit_pct,
+    execution_label,
+    next_trading_day,
+    reminder_label,
+    schedule_phase,
+    should_schedule_cc_close,
+)
+from market_analysis.push_engine.clock import ET_TZ, post_close_scan_time, to_et
+from services.notification_dispatcher import notify
+
+logger = logging.getLogger(__name__)
+
+_SCAN_DEADLINE_ET = time(20, 0)
+_PRESCAN_LEAD = timedelta(minutes=10)
+_STRIKE_TOLERANCE = 1e-6
+
+SendKind = Literal["REMINDER", "EXECUTION"]
+
+
+def _finite(value: object) -> Optional[float]:
+    """有限數值轉 float；None、bool、NaN、inf 或非數值回傳 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, numbers.Real):
+        return None
+    result = float(value)
+    return result if math.isfinite(result) else None
+
+
+def _parse_strike(value: object) -> Optional[float]:
+    """履約價（容許 '$150' 字串）；非有限正數回傳 None。"""
+    if isinstance(value, str):
+        try:
+            value = float(value.replace("$", "").replace(",", "").strip())
+        except ValueError:
+            return None
+    strike = _finite(value)
+    return strike if strike is not None and strike > 0 else None
+
+
+def _parse_expiry(value: object) -> Optional[date]:
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _is_call(row: dict[str, Any]) -> bool:
+    return str(row.get("opt_type")).lower() == "call"
+
+
+def _short_contracts(row: dict[str, Any]) -> Optional[float]:
+    """短部位口數（正值）；非短部位回傳 None，缺值／無效另記 warning。"""
+    quantity = _finite(row.get("quantity"))
+    if quantity is None:
+        logger.warning(
+            f"[CcClose] 部位 {row.get('id')} {row.get('symbol')} 口數缺失或無效，略過"
+        )
+        return None
+    return -quantity if quantity < 0 else None
+
+
+@dataclass
+class _Candidate:
+    """單一合約（同一使用者的多筆批次合併）的排程內容。"""
+
+    underlying: str
+    expiry: date
+    strike: float
+    contracts: float
+    profit_pct: Optional[float]
+    close_mid: Optional[float]
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _Payload:
+    """排程列 `reason` 欄位的解析結果。"""
+
+    underlying: str
+    expiry: str
+    strike: float
+    contracts: float
+    profit_pct: Optional[float]
+    reasons: tuple[str, ...]
+
+
+def _parse_payload(raw: Optional[str]) -> Optional[_Payload]:
+    try:
+        data = json.loads(raw or "")
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    underlying = data.get("underlying")
+    expiry = data.get("expiry")
+    strike = _finite(data.get("strike"))
+    contracts = _finite(data.get("contracts"))
+    reasons = data.get("reasons")
+    if (
+        not isinstance(underlying, str)
+        or not isinstance(expiry, str)
+        or strike is None
+        or contracts is None
+        or contracts <= 0
+        or not isinstance(reasons, list)
+        or not reasons
+        or not all(isinstance(item, str) for item in reasons)
+    ):
+        return None
+    return _Payload(
+        underlying=underlying,
+        expiry=expiry,
+        strike=strike,
+        contracts=contracts,
+        profit_pct=_finite(data.get("profit_pct")),
+        reasons=tuple(reasons),
+    )
+
+
+def _held_contracts(
+    rows: list[dict[str, Any]], user_id: int, payload: _Payload
+) -> float:
+    """目前仍持有的同合約短 Call 口數；缺值列不算持有。"""
+    total = 0.0
+    for row in rows:
+        if row.get("user_id") != user_id or not _is_call(row):
+            continue
+        if str(row.get("symbol")).upper() != payload.underlying:
+            continue
+        expiry = _parse_expiry(row.get("expiry"))
+        if expiry is None or expiry.isoformat() != payload.expiry:
+            continue
+        strike = _parse_strike(row.get("strike"))
+        if strike is None or abs(strike - payload.strike) > _STRIKE_TOLERANCE:
+            continue
+        total += _short_contracts(row) or 0.0
+    return total
+
+
+async def _hours_to_earnings(symbol: str) -> Optional[float]:
+    """距下一次財報的小時數；無資料、已發布或查詢失敗回傳 None。"""
+    try:
+        # 模組層匯入會踩到既有匯入環，故延遲匯入
+        from services.calendar_service import calendar_service
+
+        day = await calendar_service.lookup_next_earnings_date_strict(symbol)
+        if day is None:
+            return None
+        event = calendar_service._build_earnings_event(symbol, day, None)
+        if event is None or event.is_released or event.tte_hours < 0:
+            return None
+        return float(event.tte_hours)
+    except Exception as exc:
+        logger.warning(f"[CcClose] {symbol} 財報日查詢失敗，略過財報條件: {exc}")
+        return None
+
+
+async def _quote_mid(
+    symbol: str, expiry: str, strike: float
+) -> tuple[Optional[float], str]:
+    """回傳 (MID 中價, 報價來源)；非 MID 或無效中價時中價為 None。"""
+    try:
+        from market_analysis.portfolio import get_option_chain_quote
+
+        quote = await get_option_chain_quote(symbol, expiry, strike, "call")
+        source = str(quote.get("source"))
+        mid = _finite(quote.get("mid"))
+    except Exception as exc:
+        logger.warning(f"[CcClose] {symbol} 期權報價查詢失敗: {exc}")
+        return None, "MISSING"
+    if source != "MID" or mid is None or mid <= 0:
+        return None, source
+    return mid, source
+
+
+def _session_close_et(day: date) -> time:
+    """該交易日實際收盤的 ET 時間（半日市為 13:00）。"""
+    key = day.isoformat()
+    close_utc = market_time.get_session_bounds_utc(day, day)[key][1]
+    parsed = datetime.strptime(close_utc, "%Y-%m-%d %H:%M:%S")
+    return parsed.replace(tzinfo=timezone.utc).astimezone(ET_TZ).time()
+
+
+class CcCloseSchedulerCog(commands.Cog):
+    """Covered Call 平倉排程與推播。"""
+
+    def __init__(self, bot: Any) -> None:
+        self.bot = bot
+        self._scanned_date: Optional[date] = None
+        self._prescanned_date: Optional[date] = None
+        # 盤後掃描最後一次仍缺報價的 (日期, 合約清單)，供 20:00 記 warning
+        self._unquoted: Optional[tuple[date, list[str]]] = None
+        self.cc_close_task.start()
+
+    async def cog_unload(self) -> None:
+        self.cc_close_task.cancel()
+
+    @tasks.loop(minutes=1)
+    async def cc_close_task(self) -> None:
+        try:
+            await self.run_tick(datetime.now(ET_TZ))
+        except Exception:
+            logger.exception("[CcClose] 本輪 tick 發生未預期例外")
+
+    @cc_close_task.before_loop
+    async def before_cc_close_task(self) -> None:
+        await self.bot.wait_until_ready()
+
+    async def run_tick(self, now: datetime) -> None:
+        """執行一輪：推播／逾期處理，以及收盤前後的掃描。"""
+        if not getattr(self.bot, "_is_leader_instance", False):
+            return
+        now_et = to_et(now)
+        today = now_et.date()
+        if not await asyncio.to_thread(market_time.is_nyse_trading_day, today):
+            return
+
+        phase = schedule_phase(now_et)
+        if phase == "REMINDER":
+            await self._send(today, "REMINDER")
+        elif phase == "EXECUTION":
+            await self._send(today, "EXECUTION")
+        elif phase == "EXPIRED":
+            await self._expire(today)
+
+        await self._run_scans(today, now_et.time())
+
+    # ── 掃描 ────────────────────────────────────────────────────────
+    async def _run_scans(self, today: date, clock: time) -> None:
+        if self._scanned_date == today:
+            return
+        if clock >= _SCAN_DEADLINE_ET:
+            if self._unquoted is not None and self._unquoted[0] == today:
+                logger.warning(
+                    "[CcClose] 20:00 ET 仍缺報價，獲利條件未判定: "
+                    + "、".join(self._unquoted[1])
+                )
+                self._unquoted = None
+            return
+        try:
+            close_et = await asyncio.to_thread(_session_close_et, today)
+        except Exception as exc:
+            logger.warning(f"[CcClose] 收盤時間查詢失敗: {exc}")
+            return
+
+        prescan_at = (datetime.combine(today, close_et) - _PRESCAN_LEAD).time()
+        if prescan_at <= clock < close_et:
+            # 預掃只做一次；部位讀取失敗不算做過
+            if self._prescanned_date != today:
+                if await self._scan(today) is not None:
+                    self._prescanned_date = today
+        elif clock >= post_close_scan_time(close_et):
+            if await self._post_close_scan(today):
+                self._scanned_date = today
+                self._unquoted = None
+
+    async def _post_close_scan(self, today: date) -> bool:
+        """盤後掃描；部位讀取失敗或任一短 Call 缺 MID 報價時回傳 False。"""
+        unquoted = await self._scan(today)
+        if unquoted is None:
+            return False
+        if unquoted:
+            self._unquoted = (today, unquoted)
+            return False
+        return True
+
+    async def _scan(self, today: date) -> Optional[list[str]]:
+        """掃描並排程；回傳缺報價合約清單，部位讀取失敗回傳 None。"""
+        try:
+            rows = await asyncio.to_thread(get_trade_positions_strict)
+        except Exception as exc:
+            logger.error(f"[CcClose] 部位讀取失敗，稍後重試: {exc}")
+            return None
+        nxt = await asyncio.to_thread(
+            next_trading_day, today, market_time.is_nyse_trading_day
+        )
+
+        quotes: dict[tuple[str, str, float], Optional[float]] = {}
+        earnings: dict[str, Optional[float]] = {}
+        unquoted: list[str] = []
+        candidates: dict[tuple[int, str], _Candidate] = {}
+        for row in rows:
+            if not _is_call(row):
+                continue
+            contracts = _short_contracts(row)
+            if contracts is None:
+                continue
+            symbol = str(row.get("symbol")).upper()
+            expiry = _parse_expiry(row.get("expiry"))
+            strike = _parse_strike(row.get("strike"))
+            if expiry is None or strike is None:
+                logger.warning(
+                    f"[CcClose] 部位 {row.get('id')} {symbol} 到期日或履約價無效，略過"
+                )
+                continue
+            # 次一交易日前即到期（含早於今日）者無從排程
+            if expiry < nxt:
+                continue
+
+            action_symbol = cc_action_symbol(symbol, expiry, strike)
+            quote_key = (symbol, expiry.isoformat(), strike)
+            if quote_key not in quotes:
+                mid, source = await _quote_mid(*quote_key)
+                quotes[quote_key] = mid
+                if mid is None:
+                    unquoted.append(action_symbol)
+                    logger.info(f"[CcClose] {action_symbol} 報價缺失（來源 {source}）")
+            mid = quotes[quote_key]
+            if symbol not in earnings:
+                earnings[symbol] = await _hours_to_earnings(symbol)
+
+            profit = cc_profit_pct(_finite(row.get("entry_price")), mid)
+            dte = (expiry - today).days
+            hours = earnings[symbol]
+            if not should_schedule_cc_close(symbol, profit, dte, hours):
+                continue
+            reasons = cc_close_trigger_reasons(symbol, profit, dte, hours)
+
+            key = (int(row["user_id"]), action_symbol)
+            found = candidates.get(key)
+            if found is None:
+                candidates[key] = _Candidate(
+                    symbol, expiry, strike, contracts, profit, mid, reasons
+                )
+                continue
+            # 同合約多批次：口數只加總符合條件者，獲利取較低的已知值
+            found.contracts += contracts
+            if profit is not None and (
+                found.profit_pct is None or profit < found.profit_pct
+            ):
+                found.profit_pct = profit
+                found.reasons = reasons
+
+        for (user_id, action_symbol), item in candidates.items():
+            payload = json.dumps(
+                {
+                    "underlying": item.underlying,
+                    "expiry": item.expiry.isoformat(),
+                    "strike": item.strike,
+                    "contracts": item.contracts,
+                    "profit_pct": item.profit_pct,
+                    "close_mid": item.close_mid,
+                    "reasons": list(item.reasons),
+                },
+                ensure_ascii=False,
+            )
+            await schedule_action(
+                user_id,
+                MODE_LIVE,
+                action_symbol,
+                ACTION_CC_CLOSE,
+                payload,
+                today.isoformat(),
+                nxt.isoformat(),
+            )
+        return unquoted
+
+    # ── 推播與逾期 ──────────────────────────────────────────────────
+    async def _actions(
+        self, today: date, statuses: tuple[str, ...]
+    ) -> list[ScheduledAction]:
+        actions = await asyncio.to_thread(
+            get_actions_for_date, MODE_LIVE, today.isoformat(), statuses
+        )
+        return [a for a in actions if a.action_kind == ACTION_CC_CLOSE]
+
+    async def _send(self, today: date, kind: SendKind) -> None:
+        statuses: tuple[str, ...] = (ACTION_STATUS_PENDING,)
+        if kind == "EXECUTION":
+            statuses = (ACTION_STATUS_PENDING, ACTION_STATUS_REMINDED)
+        actions = await self._actions(today, statuses)
+        if not actions:
+            return
+        try:
+            rows = await asyncio.to_thread(get_trade_positions_strict)
+        except Exception as exc:
+            logger.error(f"[CcClose] 部位讀取失敗，下一分鐘重試: {exc}")
+            return
+
+        for action in actions:
+            try:
+                await self._send_one(today, kind, action, rows)
+            except Exception:
+                logger.exception(f"[CcClose] 排程 {action.id} 推播失敗，下一分鐘重試")
+
+    async def _send_one(
+        self,
+        today: date,
+        kind: SendKind,
+        action: ScheduledAction,
+        rows: list[dict[str, Any]],
+    ) -> None:
+        payload = _parse_payload(action.reason)
+        if payload is None:
+            logger.warning(f"[CcClose] 排程 {action.id} 內容無效，已取消")
+            await update_action_status(action.id, ACTION_STATUS_CANCELLED)
+            return
+        held = _held_contracts(rows, action.user_id, payload)
+        if held <= 0:
+            await update_action_status(action.id, ACTION_STATUS_CANCELLED)
+            return
+        contracts = min(payload.contracts, held)
+
+        if kind == "REMINDER":
+            embed = create_cc_close_reminder_embed(
+                underlying=payload.underlying,
+                expiry=payload.expiry,
+                strike=payload.strike,
+                contracts=contracts,
+                profit_pct=payload.profit_pct,
+                reasons=payload.reasons,
+                reminder_label=reminder_label(today),
+                execution_label=execution_label(today),
+            )
+            dedup_key = f"cc_close_remind_{action.user_id}_{action.id}"
+            status = ACTION_STATUS_REMINDED
+        else:
+            embed = create_cc_close_execution_embed(
+                underlying=payload.underlying,
+                expiry=payload.expiry,
+                strike=payload.strike,
+                contracts=contracts,
+                profit_pct=payload.profit_pct,
+                reasons=payload.reasons,
+                execution_label=execution_label(today),
+            )
+            dedup_key = f"cc_close_exec_{action.user_id}_{action.id}"
+            status = ACTION_STATUS_EXECUTED
+
+        await notify(
+            self.bot,
+            action.user_id,
+            "trim_covered_call",
+            embed=embed,
+            dedup_key=dedup_key,
+        )
+        await update_action_status(action.id, status)
+
+    async def _expire(self, today: date) -> None:
+        actions = await self._actions(
+            today, (ACTION_STATUS_PENDING, ACTION_STATUS_REMINDED)
+        )
+        for action in actions:
+            logger.warning(
+                f"[CcClose] CC 平倉排程逾時未推播，已取消: {action.id} {action.symbol}"
+            )
+            await update_action_status(action.id, ACTION_STATUS_CANCELLED)
+
+
+async def setup_cc_close_scheduler(bot: Any) -> None:
+    await bot.add_cog(CcCloseSchedulerCog(bot))
