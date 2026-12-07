@@ -51,7 +51,7 @@ $$
    無赤字（或赤字未超過緩衝）時一律不產生指令，無赤字下的大盤風險改由 §2.12 兩級體制避險處理。帳戶資料讀取失敗（`load_failed`）時 fail-closed 略過，避免現金佔位 0 造成假警報。
 2. **清倉動作**：
    對所有結構破位或主力封殺之脆弱 `SATELLITE` 持倉執行 100% `LIQUIDATE`；現金等價物本身不參與評估，仍有勝率的持倉維持不動。
-3. **轉倉目的地**：恆為 `CASH`，補足現金缺口、解除掛單資金不足風險；不買入任何反向 ETF，也不轉入 `BOXX`。
+3. **轉倉目的地**：恆為 `CASH`，補足現金缺口、解除掛單資金不足風險；不買入任何反向 ETF，也不轉入 `BOXX`。**通道 4／零股 −3x 與 CC 禁令**：`margin_defense.py` 的 `is_inverse_3x_hedge_allowed_for_asset()` 明確阻擋通道 4（`channel="CH4"`）、`allow_inverse_3x=False` 或股數未滿 `CORE_HEDGE_MIN_SHARES`（100 股）之零股部位開啟 −3x 反向 ETF 對沖；通道 4／零股之 Covered Call 禁令（`channel="CH4"`／`allow_covered_call=False`／`< 100` 股）則由 `push_engine/exits_hedge_cc.py`（`dispatch_regime_c()`、`evaluate_cc_sell()`）強制執行，平倉資金僅保留現金（或依推播引擎規格轉泊 `BOXX`）。
    本輪若已有非 `HOLD` 的 `MARGIN_DEFENSE` 指令，`portfolio_monitor` 不再評估 `REGIME_HEDGE`（真實現金赤字時不該同時建議買反向 ETF）。
 4. **`/stress_test` 現金赤字精算來源**：
    `MARGIN_DEFENSE` 與 `/stress_test`（含 /dash「壓測」按鈕）共用同一套算法：赤字皆由 `dynamic_rollover/_shared.py` 的 `sum_gtc_buy_commitment()` 對帳戶所有 `GTC` 效期買單做最壞情境精算，緩衝公式相同（`MARGIN_DEFENSE` 取持倉現值，`/stress_test` 取即時報價）；`/stress_test` 的組裝與報價缺失降級由 `services/gtc_stress_test_service.py` 負責：
@@ -173,7 +173,7 @@ $$
 取代原 `MARGIN_DEFENSE` 的反向 ETF 路由。引擎每輪至多產生一筆**組合層級**指令（`symbol="PORTFOLIO"`，`action` 為 `HEDGE_TIER1`／`HEDGE_TIER2`），不對應單一標的，故不附一鍵執行按鈕。帳戶為現金帳戶、零融資：多頭現貨市值＋反向 ETF 市值＋現金等價物 $\le$ NAV；買反向 ETF 先用現金等價物，不足才賣多頭現貨。
 1. **觸發與分級（淺負 Gamma 區 vs 深跌破位三重硬鎖）**：
    - **第一級與淺負 Gamma 區（$0\%$ 至 $-1.0\%$ 含）**：大盤 `NORMAL`（含處於淺負 Gamma 區，即 SPX／SPY 代理低於 Gamma Flip 介於 $0\%$ 至 $-1.0\%$ 含、尚未達成深跌破位三重硬鎖）且持股現價跌破 PutWall → **絕對禁止 `-3x` 反向 ETF**（`SQQQ`／`SPXU`／`SOXS` 全數封鎖）。執行優先序為「直接現股減碼 $\to$ `BOXX`（零時間損耗防禦）」，至多僅允許買入 $-1\times$ `PSQ`（或 `SH`）進行局部對沖，佔 NAV $10\% \sim 30\%$。第一級未經回測，`REGIME_HEDGE_TIER1_DRY_RUN` 預設 `true`，只寫去重鍵、log 與 `rollover_audit_log` 稽核列（與其他乾跑旗標同一派發路徑）、不推播，累積前向紀錄後由人工決定翻轉（尚無量化翻轉準則）。
-   - **第二級（深跌破位）與零股／核心持倉分流**：大盤 `SHORT_GAMMA_CRITICAL` 或 `SYSTEMIC_LIQUIDITY_CRISIS` → 結構無勝率之 `SATELLITE` 持倉清倉；**零股守衛（`< 100` 股）**：嚴禁針對不足 `100` 股之零股額外開立 `-3x` 避險單（僅能直接現股減碼 $\to$ `BOXX`）。唯有針對 $\ge 100$ 股核心持倉且同時通過第 11 項「−3x 啟動三重硬鎖」確認為明顯深跌破位時，方得評估 `-3x` 反向 ETF，且**執行優先序**為：先評估「直接現股減碼 $\to$ `BOXX`」或「單腿個股保護性賣權（Single-leg Protective Put）」，僅在確認屬系統性大盤拋售且無明顯基差背離時，始得動用 `-3x` 反向 ETF（未達三重硬鎖或未確認系統性拋售時凍結 `-3x` 並轉入 `BOXX`）。第二級不受乾跑旗標影響。
+   - **第二級（深跌破位）與零股／通道 4／核心持倉分流**：大盤 `SHORT_GAMMA_CRITICAL` 或 `SYSTEMIC_LIQUIDITY_CRISIS` → 結構無勝率之 `SATELLITE` 持倉清倉；**零股與通道 4 守衛**：`regime_hedge_sizing.py` 透過 `_is_ch4_or_inverse_banned()` 與 `_is_odd_lot_long()` 嚴禁針對不足 `100` 股之零股、通道 4（`channel="CH4"`）或 `allow_inverse_3x=False` 之持倉額外開立 `-3x` 避險單，並將其排除於 `HEDGE`／`STOP_SHORT` 板塊權重之外（僅能直接現股減碼 $\to$ `BOXX`）；同時通道 4／零股之 Covered Call 禁令（`channel="CH4"`／`allow_covered_call=False`／`< 100` 股）由 `push_engine/exits_hedge_cc.py`（`dispatch_regime_c()`、`evaluate_cc_sell()`）強制執行，兩者皆不得對通道 4／零股開立。唯有針對 $\ge 100$ 股非通道 4 核心持倉且同時通過第 11 項「−3x 啟動三重硬鎖」確認為明顯深跌破位時，方得評估 `-3x` 反向 ETF，且**執行優先序**為：先評估「直接現股減碼 $\to$ `BOXX`」或「單腿個股保護性賣權（Single-leg Protective Put）」，僅在確認屬系統性大盤拋售且無明顯基差背離時，始得動用 `-3x` 反向 ETF（未達三重硬鎖或未確認系統性拋售時凍結 `-3x` 並轉入 `BOXX`）。第二級不受乾跑旗標影響。
 2. **板塊配比**：半導體板塊 $\to$ `SOXS`（$-3\times$）、那斯達克／科技權重 $\to$ `SQQQ`（$-3\times$）、標普大盤 $\to$ `SPXU`（$-3\times$）；第一級／淺負 Gamma 區至多使用 `PSQ` 或 `SH`（$-1\times$）。
 3. **財報隔離**：持股財報日距今 $0 \sim 2$ 天時，受影響板塊的 -3x 腿 $\times 0.5$，削減部分轉入 `BOXX`。
 4. **等效淨 Delta 與純空頭／反向上限下調（$25\% \sim 40\%$）**：乘數為個股 $+1$、`BOXX` $0$、`PSQ`／`SH` $-1$、`SQQQ`／`SPXU`／`SOXS` $-3$；
@@ -287,7 +287,7 @@ flowchart TD
 
 ## 5. 邊界條件、風控熔斷與例外處理
 
-1. **反向 ETF 僅由兩級體制避險建議（含淺負 Gamma、零股守衛、三重硬鎖與退場紀律）**：`MARGIN_DEFENSE` 不再路由至反向 ETF；大盤處於 `NORMAL` 或淺負 Gamma 區（$0\%$ 至 $-1.0\%$ 含）時，優先評估直接現股減碼 $\to$ `BOXX`，至多允許 `-1x` `PSQ`（或 `SH`），絕對禁止 `-3x`。不足 `100` 股（`< 100` 股）之零股嚴禁額外開立 `-3x` 避險單；`-3x` 反向 ETF（`SQQQ`／`SPXU`／`SOXS`）僅限 $\ge 100$ 股核心持倉於第二級明顯深跌破位，且**先評估直接現股減碼 $\to$ `BOXX` 或單腿個股 Protective Put** 後，確認屬無明顯基差背離之系統性拋售並同時通過三重硬鎖（`VIX >= 22.0`、`VTS > 1.00`、`SPX`/`SPY` 代理跌破 Gamma Flip 嚴格 `> 1.0%`）與非總經凍結後方可新建，同時受 $25\% \sim 40\%$ 上限（`SQQQ`/`SPXU` $\le 40\%$、其餘 $60\%$ `BOXX`，`SOXS` $25\% \sim 30\%$）、等效淨 Delta $\ge -120\%$、`1–10` 交易日波段上限、`STOP MARKET` 硬停損與 `VTS < 1.00`／收復 `Gamma Flip` 次日無條件清倉約束（§2.12）。取不到參考價時股數待確認，不以備援估計值下單。
+1. **反向 ETF 僅由兩級體制避險建議（含淺負 Gamma、零股與通道 4 守衛、三重硬鎖與退場紀律）**：`MARGIN_DEFENSE` 不再路由至反向 ETF；大盤處於 `NORMAL` 或淺負 Gamma 區（$0\%$ 至 $-1.0\%$ 含）時，優先評估直接現股減碼 $\to$ `BOXX`，至多允許 `-1x` `PSQ`（或 `SH`），絕對禁止 `-3x`。不足 `100` 股（`< 100` 股）之零股以及通道 4 部位（`channel="CH4"`／`allow_inverse_3x=False`）嚴禁額外開立 `-3x` 避險單與 Covered Call；`-3x` 反向 ETF（`SQQQ`／`SPXU`／`SOXS`）僅限 $\ge 100$ 股非通道 4 核心持倉於第二級明顯深跌破位，且**先評估直接現股減碼 $\to$ `BOXX` 或單腿個股 Protective Put** 後，確認屬無明顯基差背離之系統性拋售並同時通過三重硬鎖（`VIX >= 22.0`、`VTS > 1.00`、`SPX`/`SPY` 代理跌破 Gamma Flip 嚴格 `> 1.0%`）與非總經凍結後方可新建，同時受 $25\% \sim 40\%$ 上限（`SQQQ`/`SPXU` $\le 40\%$、其餘 $60\%$ `BOXX`，`SOXS` $25\% \sim 30\%$）、等效淨 Delta $\ge -120\%$、`1–10` 交易日波段上限、`STOP MARKET` 硬停損與 `VTS < 1.00`／收復 `Gamma Flip` 次日無條件清倉約束（§2.12；通道 4 零股隔離亦同步於 [`11_push_engine_v22.md`](11_push_engine_v22.md) §2.23）。取不到參考價時股數待確認，不以備援估計值下單。
 2. **末日合約結算與轉倉窗口**：
    當期權部位 $\text{DTE} \le 1$ 時，系統直接短路所有常規指標計算，跳過 15m 實體收盤等待，直接發出 `EXPIRATION_SETTLEMENT_ALERT`，並指示次月合約尋找窗口設定在 $21 \sim 45$ DTE，避免連鎖陷入連續末日合約耗損。
 3. **做空確認的下游隔離**：做空確認（`short_side_entry.py` 的 `ShortEntryEvaluation`／`_confirm_short_entry_signal`）不得進入任何買進候選流程；情境流程中做空只走 `SHORT_ENTRY`（`_find_best_short_target`）。
