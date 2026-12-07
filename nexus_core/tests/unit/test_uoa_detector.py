@@ -1,9 +1,11 @@
+from datetime import datetime, timedelta
 from typing import Any
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
-from unittest.mock import patch
 
+import market_time
 from market_analysis.sentiment.uoa_detector import (
     detect_uoa,
     detect_uoa_with_physical_caps,
@@ -74,6 +76,39 @@ async def test_detect_uoa_with_physical_caps_filters_ratio_and_direction() -> No
     assert physical_caps[0]["type"] == "CALL"
     assert physical_caps[0]["action"] == "STO"
     assert physical_caps[0]["ratio"] == pytest.approx(0.9)
+    assert isinstance(physical_caps[0]["dte"], int)
+    assert physical_caps[0]["dte"] >= 0
+    assert physical_caps[0]["sto_dte_bucket"] in (
+        "WEEKLY_PIN_NOISE",
+        "INTRAWEEK_PRESSURE",
+        "MIDTERM_TWO_STAGE",
+    )
+
+
+@pytest.mark.asyncio
+async def test_detect_uoa_with_physical_caps_tags_dte_buckets() -> None:
+    """驗證 physical_cap_strikes 依美東當前日期正確標記 DTE 與三分桶標籤。"""
+    today_et = datetime.now(market_time.ny_tz).date()
+    exp_pin = (today_et + timedelta(days=1)).isoformat()
+    exp_intra = (today_et + timedelta(days=4)).isoformat()
+    exp_mid = (today_et + timedelta(days=14)).isoformat()
+    expiries = [exp_pin, exp_intra, exp_mid]
+
+    with patch(
+        "services.market_data_service.get_all_option_expiries", return_value=expiries
+    ), patch(
+        "services.market_data_service.get_option_chain",
+        side_effect=lambda _sym, _exp, **_kw: _make_chain(),
+    ), patch("services.market_data_service.get_quote", return_value={"c": 100.0}):
+        _, physical_caps = await detect_uoa_with_physical_caps("TEST")
+
+    by_exp = {cap["expiry"]: cap for cap in physical_caps}
+    assert by_exp[exp_pin]["dte"] == 1
+    assert by_exp[exp_pin]["sto_dte_bucket"] == "WEEKLY_PIN_NOISE"
+    assert by_exp[exp_intra]["dte"] == 4
+    assert by_exp[exp_intra]["sto_dte_bucket"] == "INTRAWEEK_PRESSURE"
+    assert by_exp[exp_mid]["dte"] == 14
+    assert by_exp[exp_mid]["sto_dte_bucket"] == "MIDTERM_TWO_STAGE"
 
 
 @pytest.mark.asyncio
