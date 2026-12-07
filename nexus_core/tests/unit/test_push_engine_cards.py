@@ -31,6 +31,9 @@ from market_analysis.push_engine.card_payload import (
     build_schedule_card,
 )
 from market_analysis.push_engine.common import (
+    CH4_ACTION_LIQUIDATE,
+    CH4_ACTION_MACRO_FLATTEN,
+    CH4_ACTION_TIME_STOP,
     MAX_PAIN_PREMIUM_EPS,
     EntryEvaluation,
     ExitDecision,
@@ -461,3 +464,262 @@ def test_embed_title_truncated_and_empty_p0_description() -> None:
     empty = dataclasses.replace(empty, lines=())
     embed = build_push_p0_embed(empty)
     assert embed.description == "（無詳細內容）"
+
+
+def test_ch4_p1_six_items_and_all_fields() -> None:
+    ev = EntryEvaluation(
+        channel="CH4",
+        symbol="NVDA",
+        status="ENTRY",
+        priority="P1",
+        stage=None,
+        target_shares=10,
+        target_capital_pct=5.2,
+        entry_price=500.0,
+        stop_price=475.0,
+        risk_per_share=25.0,
+        reward_per_share=40.0,
+        rr=1.6,
+        max_loss_pct_nav=0.25,
+        max_pain_premium_pct=12.0,
+        breakout_wall=None,
+        new_call_wall=530.0,
+        reasons=(),
+        risk_basis="15m 催化突破結構停損",
+        session_vwap=495.5,
+        high_price_bridge=True,
+        allow_covered_call=False,
+        allow_inverse_3x=False,
+        sto_cap_status="PROVISIONAL_CAP_WARNING",
+        sto_cap_strike=520.0,
+        macro_close_deadline_utc8="2026-12-08 04:20–04:40 UTC+8",
+    )
+    funding = FundingInstruction(
+        boxx_shares_to_sell=43, boxx_price=118.5, buy_shares=10, limit_price=500.0
+    )
+    # 即使 caller 未標記 is_odd_lot，通道 4 合規欄仍必須強制顯示零股禁開 CC / 禁開 -3x
+    comp = dataclasses.replace(_comp(), is_odd_lot=False, ch4_count=0)
+    card = build_p1_card(
+        ev,
+        generated_at=WINTER,
+        funding=funding,
+        compliance=comp,
+        nav=100_000.0,
+        is_add_on=False,
+    )
+    assert len(card.items) == 6
+    assert (
+        "NVDA｜通道 4（<= 6.0%／T+3）｜P1｜買入 10 股｜[高價龍頭跨通道銜接]"
+        == card.items[0]
+    )
+    assert card.items[1] == "賣出 BOXX 43 股 → 限價買入 NVDA 10 股 @ $500.00"
+    assert "STOP MARKET @ $475.00" in card.items[2]
+    assert "−5.00%" in card.items[2]
+    assert "<= 6.0%" in card.items[2]
+    assert "R/R = 1.60 : 1" in card.items[3]
+    assert "$250.00 (0.25%，上限 <= 0.30% NAV)" in card.items[3]
+    assert "零股禁開 CC / 禁開 -3x" in card.items[4]
+    assert "通道 4 持有 0/1" in card.items[4]
+    assert "Max Pain 偏離 +12.0% (≤18% PASS)" in card.items[4]
+    assert "[高價龍頭跨通道銜接]" in card.items[4]
+    assert "總經尾盤淨空截止 2026-12-08 04:20–04:40 UTC+8" in card.items[4]
+    assert "現價 $500.00 / Session VWAP $495.50 / 上檔壓力牆 $530" in card.items[5]
+    assert "PROVISIONAL_CAP_WARNING" in card.items[5]
+    assert "@ $520" in card.items[5]
+
+    embed = build_push_p1_embed(card)
+    assert isinstance(embed, NexusEmbed)
+    assert len(embed.fields) == 6
+    assert embed.timestamp is None
+    assert FOOTER_RE.match(card.footer)
+    assert card.footer == "2026-12-01 04:30 UTC+8"
+    assert (embed.footer.text or "").endswith(card.footer)
+
+
+def test_ch4_p1_without_bridge_and_max_pain_fail_and_nan_safe() -> None:
+    ev = _eval(
+        channel="CH4",
+        symbol="AMD",
+        stage=None,
+        target_shares=20,
+        entry_price=150.0,
+        stop_price=144.0,
+        rr=math.nan,
+        max_loss_pct_nav=None,
+        max_pain_premium_pct=18.5,
+        breakout_wall=None,
+        new_call_wall=math.nan,
+        session_vwap=math.nan,
+        high_price_bridge=False,
+        sto_cap_status=None,
+        macro_close_deadline_utc8=None,
+    )
+    funding = FundingInstruction(
+        boxx_shares_to_sell=26, boxx_price=118.5, buy_shares=20, limit_price=150.0
+    )
+    card = build_p1_card(
+        ev,
+        generated_at=SUMMER,
+        funding=funding,
+        compliance=_comp(),
+        nav=100_000.0,
+        is_add_on=False,
+    )
+    assert len(card.items) == 6
+    assert "[高價龍頭跨通道銜接]" not in card.items[0]
+    assert "[高價龍頭跨通道銜接]" not in card.items[4]
+    assert "總經尾盤淨空截止" not in card.items[4]
+    assert "Max Pain 偏離 +18.5% (≤18% FAIL)" in card.items[4]
+    assert "現價 $150.00 / Session VWAP 缺值 / 上檔壓力牆 缺值" == card.items[5]
+    text = "\n".join(card.items).lower()
+    assert "nan" not in text
+    assert "inf" not in text
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "WEEKLY_PIN_NOISE",
+        "INTRAWEEK_PRESSURE",
+        "PROVISIONAL_CAP_WARNING",
+        "CONFIRMED_HARD_CAP",
+    ],
+)
+def test_sto_cap_status_badges_distinguished(status: str) -> None:
+    ev = _eval(
+        channel="CH4",
+        stage=None,
+        entry_price=100.0,
+        stop_price=96.0,
+        target_shares=20,
+        session_vwap=99.0,
+        sto_cap_status=status,
+        sto_cap_strike=105.0,
+    )
+    funding = FundingInstruction(
+        boxx_shares_to_sell=17, boxx_price=118.5, buy_shares=20, limit_price=100.0
+    )
+    card = build_p1_card(
+        ev,
+        generated_at=WINTER,
+        funding=funding,
+        compliance=_comp(),
+        nav=100_000.0,
+        is_add_on=False,
+    )
+    assert status in card.items[5]
+    assert "@ $105" in card.items[5]
+
+
+def test_sto_cap_status_badges_all_have_distinct_labels() -> None:
+    statuses = (
+        "WEEKLY_PIN_NOISE",
+        "INTRAWEEK_PRESSURE",
+        "PROVISIONAL_CAP_WARNING",
+        "CONFIRMED_HARD_CAP",
+    )
+    rendered = []
+    for status in statuses:
+        card = _p1(sto_cap_status=status, sto_cap_strike=240.0)
+        rendered.append(card.items[5].split(" ｜ STO ")[1])
+    assert len(set(rendered)) == 4
+
+
+@pytest.mark.parametrize(
+    ("action", "expected_title_part", "reason"),
+    [
+        (
+            CH4_ACTION_TIME_STOP,
+            "通道 4 T+3 時間停損",
+            "通道 4 持有滿 T+3 交易日，觸發時間停損",
+        ),
+        (
+            CH4_ACTION_LIQUIDATE,
+            "通道 4 強制清倉",
+            "30 日滾動 MDD -3.50% <= -3.5%／體制 C，強制清倉轉泊 BOXX",
+        ),
+        (
+            CH4_ACTION_MACRO_FLATTEN,
+            "通道 4 總經前夕尾盤平倉",
+            "總經 Tier-1 事件前最後正規尾盤確認，未鎖定保本停損，執行 P0 平倉",
+        ),
+    ],
+)
+def test_ch4_p0_cards_render_cleanly_to_nexus_embed(
+    action: str, expected_title_part: str, reason: str
+) -> None:
+    decision = ExitDecision(
+        symbol="NVDA",
+        action=action,
+        priority="P0",
+        should_act=True,
+        reasons=(reason,),
+        notes=("轉泊 BOXX",),
+        red_line=None,
+    )
+    card = build_p0_card(decision, WINTER)
+    assert expected_title_part in card.title
+    assert card.red_line is not None
+    assert FOOTER_RE.match(card.footer)
+    embed = build_push_p0_embed(card)
+    assert isinstance(embed, NexusEmbed)
+    assert embed.timestamp is None
+    assert (embed.footer.text or "").endswith(card.footer)
+    assert embed.description is not None
+    assert embed.description.startswith("🔴")
+    assert reason in embed.description
+    assert "nan" not in embed.description.lower()
+    assert "inf" not in embed.description.lower()
+
+
+def test_p2_sto_provisional_cap_card_and_refusals() -> None:
+    ev = _eval(
+        channel="CH4",
+        status="WATCH",
+        priority="P2",
+        watch_kind="STO_PROVISIONAL_CAP",
+        sto_cap_status="PROVISIONAL_CAP_WARNING",
+        sto_cap_strike=220.0,
+        notes=("盤中出現大額 STO Call",),
+    )
+    card = build_p2_card(ev, SUMMER)
+    assert card.title == "[P2 盤中 STO 暫時壓制警示] BE"
+    joined = "\n".join(card.lines)
+    assert "PROVISIONAL_CAP_WARNING" in joined
+    assert "$220" in joined
+    assert "不直接阻擋" in joined
+    assert "盤後" in joined and "次日" in joined
+    embed = build_push_p2_embed(card)
+    assert isinstance(embed, NexusEmbed)
+    assert embed.timestamp is None
+    assert FOOTER_RE.match(card.footer)
+    assert card.footer == "2026-07-02 04:30 UTC+8"
+    assert (embed.footer.text or "").endswith(card.footer)
+
+    nan_card = build_p2_card(
+        _eval(
+            status="WATCH",
+            priority="P2",
+            watch_kind="STO_PROVISIONAL_CAP",
+            sto_cap_status=None,
+            sto_cap_strike=math.nan,
+            notes=(),
+            reasons=(),
+        ),
+        WINTER,
+    )
+    nan_text = "\n".join(nan_card.lines).lower()
+    assert "nan" not in nan_text
+    assert "inf" not in nan_text
+    assert "缺值" in nan_text
+
+    with pytest.raises(CardRefused):
+        build_p2_card(
+            _eval(
+                status="WATCH",
+                priority="P2",
+                watch_kind="STO_PROVISIONAL_CAP",
+                sto_cap_status="CONFIRMED_HARD_CAP",
+            ),
+            WINTER,
+        )
