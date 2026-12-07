@@ -35,6 +35,10 @@ from market_analysis.push_engine.common import (
     risk_reward_ratio,
 )
 from market_analysis.push_engine.router import RegimeDecision
+from market_analysis.push_engine.sto_cap import (
+    StoCapRecord,
+    effective_confirmed_sto_cap,
+)
 
 CH1_FULL_SHARES: int = 100
 CH1_STAGE_SHARES: dict[int, int] = {1: 30, 2: 40, 3: 30}
@@ -50,6 +54,12 @@ CH1_ADD_MIN_GAIN_RATIO: float = 1.01
 CH1_ADD_ATR15_MULT: float = 0.5
 CH1_STAGE3_WALL_BUFFER_PCT: float = 0.5
 _EPS: float = 1e-9
+_INFO_STO_LABELS: dict[str, tuple[int, str]] = {
+    "PENDING_NEXT_DAY_OI": (0, "STO 待次日 OI 驗證"),
+    "PROVISIONAL_CAP_WARNING": (1, "STO 暫定封頂警示"),
+    "INTRAWEEK_PRESSURE": (2, "STO 週內壓力參考"),
+    "WEEKLY_PIN_NOISE": (3, "STO 短週期釘住雜訊"),
+}
 
 
 @dataclass(frozen=True)
@@ -85,6 +95,57 @@ class Ch1Inputs:
     # None：週四／週五視為 UNKNOWN，其他日視為 NOT_APPLICABLE
     pin_noise: Optional[PinNoiseResult] = None
     retest_old_wall: Optional[float] = None  # 第一段回踩用的舊 CallWall
+    sto_cap_records: tuple[StoCapRecord, ...] = ()
+
+
+def _resolve_sto_cap(
+    records: tuple[StoCapRecord, ...],
+    sto_cap_price: Optional[float],
+    spot: float,
+) -> tuple[Optional[float], Optional[str], Optional[float], list[str]]:
+    """解析 STO 封頂紀錄；僅 CONFIRMED_HARD_CAP 與顯式硬上限可封頂，其餘僅作備註。"""
+    confirmed = effective_confirmed_sto_cap(records, spot)
+    hard_candidates: list[float] = []
+    if sto_cap_price is not None and math.isfinite(sto_cap_price):
+        hard_candidates.append(sto_cap_price)
+    if confirmed is not None:
+        hard_candidates.append(confirmed.strike)
+    hard_cap: Optional[float] = min(hard_candidates) if hard_candidates else None
+
+    sto_notes: list[str] = []
+    if confirmed is not None:
+        sto_notes.append(
+            f"確認 STO 硬封頂 ${confirmed.strike:.2f}（{confirmed.expiry}）納入上限評估"
+        )
+
+    info_records = [r for r in records if r.status in _INFO_STO_LABELS]
+    for rec in info_records:
+        _, label = _INFO_STO_LABELS[rec.status]
+        sto_notes.append(
+            f"{label}（${rec.strike:.2f}／{rec.expiry}）：未升級為確認硬封頂，不阻擋進場"
+        )
+
+    sto_cap_status: Optional[str] = None
+    sto_cap_strike: Optional[float] = None
+    if hard_cap is not None:
+        sto_cap_status = "CONFIRMED_HARD_CAP"
+        sto_cap_strike = hard_cap
+    elif info_records:
+        rep = min(
+            info_records,
+            key=lambda r: (
+                _INFO_STO_LABELS[r.status][0],
+                0
+                if math.isfinite(r.strike) and math.isfinite(spot) and r.strike > spot
+                else 1,
+                r.strike if math.isfinite(r.strike) else math.inf,
+                r.expiry,
+            ),
+        )
+        sto_cap_status = rep.status
+        sto_cap_strike = rep.strike if math.isfinite(rep.strike) else None
+
+    return hard_cap, sto_cap_status, sto_cap_strike, sto_notes
 
 
 def _ok(value: Optional[float]) -> bool:
@@ -110,6 +171,8 @@ def _result(
     slow_bull_exempt: bool = False,
     retest: Optional[RetestPlan] = None,
     pin_noise: Optional[PinNoiseResult] = None,
+    sto_cap_status: Optional[str] = None,
+    sto_cap_strike: Optional[float] = None,
 ) -> EntryEvaluation:
     entry = status == "ENTRY"
     priority = "P1" if entry else ("P2" if status == "WATCH" else None)
@@ -137,6 +200,8 @@ def _result(
         slow_bull_exempt=slow_bull_exempt,
         retest=retest,
         pin_noise=pin_noise,
+        sto_cap_status=sto_cap_status,
+        sto_cap_strike=sto_cap_strike,
     )
 
 
@@ -163,7 +228,7 @@ def _check_stage1(
     m = i.momentum
     if not m.all_positive("w", "d3", "m65"):
         fails.append("第一段動能：W、3D、65m 須皆 > 0")
-    if m.d is None or not (m.d >= 0):
+    if m.d is None or not math.isfinite(m.d) or not (m.d >= 0):
         fails.append("第一段動能：日線 D 須 ≥ 0")
     elif m.d_color == "Golden":
         notes.append("日線 D 為 Golden（≥ 0 放行，僅備註）")
@@ -309,6 +374,7 @@ def evaluate_channel1(
             stock_gamma_flip=i.stock_gamma_flip,
             current_call_wall=i.call_wall,
             prev_call_wall=i.prev_call_wall,
+            squeeze_status=i.momentum.d_squeeze_status,
         ).exempt
     )
     min_room_pct = SLOW_BULL_EXEMPT_ROOM_PCT if exempt_active else CH1_WALL_MIN_ROOM_PCT
@@ -331,12 +397,17 @@ def evaluate_channel1(
     notes.extend(veto.notes)
     premium = veto.max_pain_premium_pct
 
+    hard_sto_cap, sto_cap_status, sto_cap_strike, sto_notes = _resolve_sto_cap(
+        i.sto_cap_records, i.sto_cap_price, i.spot
+    )
+    notes.extend(sto_notes)
+
     # 段位對應的目標牆：第二、三段以新 CallWall 計算空間與報酬。
     # 註：貼牆無空間鎖為前置否決，原文未排除第三段，故第三段維持套用。
     # 第三段的 0.5% 牆緩衝恆被 1.5% 牆距鎖涵蓋（冗餘但保留，對應 spec 兩條文字）。
     wall = i.new_call_wall if stage >= 2 else i.call_wall
     caps: list[float] = [
-        v for v in (wall, i.sto_cap_price) if v is not None and math.isfinite(v)
+        v for v in (wall, hard_sto_cap) if v is not None and math.isfinite(v)
     ]
     target_px = min(caps) if caps and _ok(wall) else None
 
@@ -442,11 +513,14 @@ def evaluate_channel1(
         elif strict_mode and stage == 1:
             notes.append("strict 模式不適用回踩路徑")
         else:
-            # 回踩目標同樣受 STO 上限封頂。
+            # 回踩目標同樣受已確認 STO 硬封頂上限約束（暫定警示／短週期不封頂）。
             retest_wall = i.call_wall if stage == 1 else i.new_call_wall
-            cap = i.sto_cap_price
-            if retest_wall is not None and cap is not None and math.isfinite(cap):
-                retest_wall = min(retest_wall, cap)
+            if (
+                retest_wall is not None
+                and hard_sto_cap is not None
+                and math.isfinite(hard_sto_cap)
+            ):
+                retest_wall = min(retest_wall, hard_sto_cap)
             retest = compute_retest(
                 stage=stage,
                 spot=i.spot,
@@ -490,4 +564,6 @@ def evaluate_channel1(
         slow_bull_exempt=exempt_active,
         retest=plan,
         pin_noise=pin,
+        sto_cap_status=sto_cap_status,
+        sto_cap_strike=sto_cap_strike,
     )

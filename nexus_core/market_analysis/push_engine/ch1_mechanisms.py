@@ -59,8 +59,14 @@ def slow_bull_stage1_exempt(
     stock_gamma_flip: Optional[float],
     current_call_wall: Optional[float],
     prev_call_wall: Optional[float],
+    squeeze_status: Optional[str] = None,
 ) -> SlowBullCheck:
-    """判定慢牛第一段豁免；每一項輸入都必須是有限數值。"""
+    """判定慢牛第一段豁免；每一項輸入都必須是有限數值。
+
+    `squeeze_status`（如「⚪ 解除」／「Release」）僅作契約顯式參數與審計留存，
+    絕不否定已轉正的數值動能（`W`、`3D`、`D` > 0）。
+    """
+    _ = squeeze_status
     reasons: list[str] = []
     for label, value in (("W", w), ("3D", d3), ("D", d)):
         if _positive(value) is None:

@@ -26,6 +26,10 @@ from market_analysis.push_engine.common import (
     shares_for_capital_pct,
 )
 from market_analysis.push_engine.router import RegimeDecision
+from market_analysis.push_engine.sto_cap import (
+    StoCapRecord,
+    effective_confirmed_sto_cap,
+)
 
 RS_MAX_ACTIVE: int = 1
 RS_MAX_CAPITAL_PCT: float = 10.0
@@ -34,7 +38,14 @@ RS_RISK_MIN_PCT: float = 2.0
 RS_RISK_MAX_PCT: float = 10.0
 RS_MAX_LOSS_PCT_NAV: float = 1.0
 RS_P2_APPROACH_PCT: float = 2.0
+RS_MIN_STO_CAP_ROOM_PCT: float = 2.0
 _EPS: float = 1e-9
+_INFO_STO_LABELS: dict[str, tuple[int, str]] = {
+    "PENDING_NEXT_DAY_OI": (0, "STO 待次日 OI 驗證"),
+    "PROVISIONAL_CAP_WARNING": (1, "STO 暫定封頂警示"),
+    "INTRAWEEK_PRESSURE": (2, "STO 週內壓力參考"),
+    "WEEKLY_PIN_NOISE": (3, "STO 短週期釘住雜訊"),
+}
 
 _P2_NOTE: str = (
     "若 11:30 ET（冬令 00:30／夏令 23:30 UTC+8）後放量突破且新 CallWall 上移、"
@@ -67,6 +78,56 @@ class Ch3Inputs:
     boxx_shares: Optional[float] = None
     boxx_price: Optional[float] = None
     open_stop_loss_pcts: Optional[tuple[Optional[float], ...]] = None
+    sto_cap_price: Optional[float] = None
+    sto_cap_records: tuple[StoCapRecord, ...] = ()
+
+
+def _resolve_sto_cap(
+    records: tuple[StoCapRecord, ...],
+    sto_cap_price: Optional[float],
+    spot: float,
+) -> tuple[Optional[float], Optional[str], Optional[float], list[str]]:
+    """解析 STO 封頂紀錄；僅 CONFIRMED_HARD_CAP 與顯式硬上限可約束上限，其餘僅作備註。"""
+    confirmed = effective_confirmed_sto_cap(records, spot)
+    hard_candidates: list[float] = []
+    if sto_cap_price is not None and math.isfinite(sto_cap_price):
+        hard_candidates.append(sto_cap_price)
+    if confirmed is not None:
+        hard_candidates.append(confirmed.strike)
+    hard_cap: Optional[float] = min(hard_candidates) if hard_candidates else None
+
+    sto_notes: list[str] = []
+    if confirmed is not None:
+        sto_notes.append(
+            f"確認 STO 硬封頂 ${confirmed.strike:.2f}（{confirmed.expiry}）納入上限評估"
+        )
+
+    info_records = [r for r in records if r.status in _INFO_STO_LABELS]
+    for rec in info_records:
+        _, label = _INFO_STO_LABELS[rec.status]
+        sto_notes.append(
+            f"{label}（${rec.strike:.2f}／{rec.expiry}）：未升級為確認硬封頂，不阻擋進場"
+        )
+
+    sto_cap_status: Optional[str] = None
+    sto_cap_strike: Optional[float] = None
+    if hard_cap is not None:
+        sto_cap_status = "CONFIRMED_HARD_CAP"
+        sto_cap_strike = hard_cap
+    elif info_records:
+        rep = min(
+            info_records,
+            key=lambda r: (
+                _INFO_STO_LABELS[r.status][0],
+                0 if math.isfinite(r.strike) and r.strike > spot else 1,
+                r.strike if math.isfinite(r.strike) else math.inf,
+                r.expiry,
+            ),
+        )
+        sto_cap_status = rep.status
+        sto_cap_strike = rep.strike if math.isfinite(rep.strike) else None
+
+    return hard_cap, sto_cap_status, sto_cap_strike, sto_notes
 
 
 def _result(
@@ -77,6 +138,8 @@ def _result(
     notes: tuple[str, ...] = (),
     priority: Optional[str] = None,
     premium: Optional[float] = None,
+    sto_cap_status: Optional[str] = None,
+    sto_cap_strike: Optional[float] = None,
 ) -> EntryEvaluation:
     """組裝非 ENTRY 的結果。"""
     return EntryEvaluation(
@@ -98,6 +161,8 @@ def _result(
         new_call_wall=None,
         reasons=reasons,
         notes=notes,
+        sto_cap_status=sto_cap_status,
+        sto_cap_strike=sto_cap_strike,
     )
 
 
@@ -125,15 +190,35 @@ def evaluate_channel3(
     if not (math.isfinite(spot) and spot > 0):
         return _result(inputs, "VETOED", ("資料否決：現價無效",))
 
+    hard_sto_cap, sto_cap_status, sto_cap_strike, sto_notes = _resolve_sto_cap(
+        inputs.sto_cap_records, inputs.sto_cap_price, spot
+    )
+    sto_notes_t = tuple(sto_notes)
+
     in_window = is_within(now, CONFIRMATION_WINDOW_ET)
+    # 鎖 1 嚴格依數值 > 0 判定，不受日線擠壓「⚪ 解除」／「Release」影響
     lock1 = inputs.momentum.all_positive("w", "d3", "d")
     cw = inputs.original_call_wall
     new_cw = inputs.new_call_wall
 
     if not lock1:
-        return _result(inputs, "VETOED", ("鎖 1 未過：W／3D／D 動能未全為正",))
+        return _result(
+            inputs,
+            "VETOED",
+            ("鎖 1 未過：W／3D／D 動能未全為正",),
+            notes=sto_notes_t,
+            sto_cap_status=sto_cap_status,
+            sto_cap_strike=sto_cap_strike,
+        )
     if not _valid(cw):
-        return _result(inputs, "VETOED", ("資料否決：原 CallWall 缺失或無效",))
+        return _result(
+            inputs,
+            "VETOED",
+            ("資料否決：原 CallWall 缺失或無效",),
+            notes=sto_notes_t,
+            sto_cap_status=sto_cap_status,
+            sto_cap_strike=sto_cap_strike,
+        )
     assert cw is not None
 
     broke = inputs.volume_breakout and spot > cw
@@ -146,16 +231,69 @@ def evaluate_channel3(
                 (
                     f"逼近觀察：現價低於原 CallWall {gap_pct:.2f}%（≤ {RS_P2_APPROACH_PCT:.1f}%）",
                 ),
-                notes=(_P2_NOTE,),
+                notes=(_P2_NOTE,) + sto_notes_t,
                 priority="P2",
+                sto_cap_status=sto_cap_status,
+                sto_cap_strike=sto_cap_strike,
             )
-        return _result(inputs, "VETOED", ("鎖 2 未過：尚未放量突破原 CallWall",))
+        return _result(
+            inputs,
+            "VETOED",
+            ("鎖 2 未過：尚未放量突破原 CallWall",),
+            notes=sto_notes_t,
+            sto_cap_status=sto_cap_status,
+            sto_cap_strike=sto_cap_strike,
+        )
 
     if not in_window:
-        return _result(inputs, "BLOCKED", ("不在通道 3 進場時窗（11:30–15:20 ET）",))
+        return _result(
+            inputs,
+            "BLOCKED",
+            ("不在通道 3 進場時窗（11:30–15:20 ET）",),
+            notes=sto_notes_t,
+            sto_cap_status=sto_cap_status,
+            sto_cap_strike=sto_cap_strike,
+        )
 
     if not (_valid(new_cw) and new_cw is not None and new_cw > cw and new_cw > spot):
-        return _result(inputs, "VETOED", ("鎖 2 未過：新 CallWall 未上移或未高於現價",))
+        return _result(
+            inputs,
+            "VETOED",
+            ("鎖 2 未過：新 CallWall 未上移或未高於現價",),
+            notes=sto_notes_t,
+            sto_cap_status=sto_cap_status,
+            sto_cap_strike=sto_cap_strike,
+        )
+
+    if hard_sto_cap is not None:
+        if hard_sto_cap <= spot:
+            return _result(
+                inputs,
+                "VETOED",
+                (f"確認 STO 硬封頂 ${hard_sto_cap:.2f} ≤ 現價，無上行空間",),
+                notes=sto_notes_t,
+                sto_cap_status=sto_cap_status,
+                sto_cap_strike=sto_cap_strike,
+            )
+        effective_upper_cap = min(new_cw, hard_sto_cap)
+        sto_room_pct = (hard_sto_cap - spot) / spot * 100.0
+        if sto_room_pct < RS_MIN_STO_CAP_ROOM_PCT - _EPS:
+            return _result(
+                inputs,
+                "VETOED",
+                (
+                    f"確認 STO 硬封頂 ${hard_sto_cap:.2f} 上行空間 {sto_room_pct:.2f}% "
+                    f"< {RS_MIN_STO_CAP_ROOM_PCT:.1f}%",
+                ),
+                notes=sto_notes_t,
+                sto_cap_status=sto_cap_status,
+                sto_cap_strike=sto_cap_strike,
+            )
+        if effective_upper_cap < new_cw:
+            sto_notes_t = sto_notes_t + (
+                f"有效上限受確認 STO 硬封頂 ${hard_sto_cap:.2f} 約束"
+                f"（空間 {sto_room_pct:.2f}%，低於新 CallWall ${new_cw:.2f}）",
+            )
 
     veto = evaluate_common_vetoes(
         "RS_LEADER",
@@ -165,13 +303,16 @@ def evaluate_channel3(
         today_et=to_et(now).date(),
         quality=inputs.quality,
     )
+    all_notes = veto.notes + sto_notes_t
     if not veto.passed:
         return _result(
             inputs,
             "VETOED",
             veto.reasons,
-            notes=veto.notes,
+            notes=all_notes,
             premium=veto.max_pain_premium_pct,
+            sto_cap_status=sto_cap_status,
+            sto_cap_strike=sto_cap_strike,
         )
 
     atr = inputs.atr_15m
@@ -180,8 +321,10 @@ def evaluate_channel3(
             inputs,
             "VETOED",
             ("資料否決：15 分 ATR 缺失或無效",),
-            notes=veto.notes,
+            notes=all_notes,
             premium=veto.max_pain_premium_pct,
+            sto_cap_status=sto_cap_status,
+            sto_cap_strike=sto_cap_strike,
         )
     assert atr is not None
     risk = max(RS_RISK_ATR15_MULT * atr, RS_RISK_MIN_PCT / 100.0 * spot)
@@ -190,8 +333,10 @@ def evaluate_channel3(
             inputs,
             "VETOED",
             (f"停損寬度 {risk / spot * 100.0:.2f}% 超過上限 {RS_RISK_MAX_PCT:.1f}%",),
-            notes=veto.notes,
+            notes=all_notes,
             premium=veto.max_pain_premium_pct,
+            sto_cap_status=sto_cap_status,
+            sto_cap_strike=sto_cap_strike,
         )
 
     cap_shares = shares_for_capital_pct(inputs.nav, RS_MAX_CAPITAL_PCT, spot)
@@ -206,8 +351,10 @@ def evaluate_channel3(
             inputs,
             "VETOED",
             ("可買股數為 0（NAV 不足以滿足 10% 資金與 1% 風險上限）",),
-            notes=veto.notes,
+            notes=all_notes,
             premium=veto.max_pain_premium_pct,
+            sto_cap_status=sto_cap_status,
+            sto_cap_strike=sto_cap_strike,
         )
 
     stop = spot - risk
@@ -228,8 +375,10 @@ def evaluate_channel3(
             inputs,
             "BLOCKED",
             cap.reasons,
-            notes=veto.notes,
+            notes=all_notes,
             premium=veto.max_pain_premium_pct,
+            sto_cap_status=sto_cap_status,
+            sto_cap_strike=sto_cap_strike,
         )
     return EntryEvaluation(
         channel="RS_LEADER",
@@ -249,6 +398,8 @@ def evaluate_channel3(
         breakout_wall=cw,
         new_call_wall=new_cw,
         reasons=("通道 3 三道鎖皆過：放量突破原 CallWall 且新 CallWall 上移",),
-        notes=_RISK_NOTES + veto.notes,
+        notes=_RISK_NOTES + all_notes,
         risk_basis=f"max({RS_RISK_ATR15_MULT:.1f}×ATR15, {RS_RISK_MIN_PCT:.1f}%×現價)",
+        sto_cap_status=sto_cap_status,
+        sto_cap_strike=sto_cap_strike,
     )
