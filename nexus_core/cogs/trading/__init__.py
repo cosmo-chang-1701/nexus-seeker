@@ -31,6 +31,7 @@ async def setup(bot):  # type: ignore
     from cogs.trading.push_engine_dry_run import (
         setup_push_engine_dry_run,
     )
+    from cogs.trading.cc_close_scheduler import setup_cc_close_scheduler
 
     # MarketScanCog must be added before SchedulerCog so get_cog("MarketScanCog") works
     await setup_scan(bot)
@@ -46,3 +47,4 @@ async def setup(bot):  # type: ignore
     await setup_fundamental_pipeline_monitor(bot)
     await setup_price_volume_alert_monitor(bot)
     await setup_push_engine_dry_run(bot)
+    await setup_cc_close_scheduler(bot)
