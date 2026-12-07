@@ -43,14 +43,20 @@ import asyncio
 import logging
 import math
 import numbers
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import config
 import market_time
-from cogs.trading.push_engine_ch1 import EVENT_OPEX_ARCHIVE, Ch1DryRunPhases
+from cogs.trading.push_engine_ch1 import (
+    EVENT_OPEX_ARCHIVE,
+    Ch1DryRunPhases,
+    _extract_sto_candidates,
+    _is_last_trading_day_of_week,
+)
 from database import push_engine_state as push_state
+from database.cache import get_kv_cache
 from database.calendar_cache import get_macro_month_status, read_macro_events_between
 from database.holdings import get_user_holdings
 from database.orders import get_all_active_orders
@@ -63,6 +69,7 @@ from market_analysis.dynamic_rollover.regime_hedge_sizing import (
 )
 from market_analysis.index_microstructure import (
     MarketRegimeInputs,
+    fetch_symbol_gex_metrics,
     get_market_regime_inputs,
 )
 from market_analysis.push_engine.card_payload import (
@@ -76,6 +83,7 @@ from market_analysis.push_engine.clock import (
     EXECUTION_ET,
     PRE_EXECUTION_REMINDER_ET,
     post_close_scan_time,
+    tail_confirm_window_for_date,
     tail_core_time,
     to_et,
 )
@@ -88,8 +96,12 @@ from market_analysis.push_engine.exits_hedge_cc import (
     evaluate_minus3x_liquidation,
 )
 from market_analysis.push_engine.exits_positions import (
+    CH4_BREAKEVEN_LOCK_MULT,
     StopOrderView,
     detect_long_stop_touches,
+    evaluate_ch4_breakeven_lock,
+    evaluate_ch4_regime_or_mdd_exit,
+    evaluate_ch4_time_stop,
 )
 from market_analysis.push_engine.router import RegimeDecision, route_regime
 from market_analysis.push_engine.silence_gate import (
@@ -101,7 +113,13 @@ from market_analysis.push_engine.silence_gate import (
     SessionContext,
     SignalRequest,
     cooldown_key,
+    evaluate_ch4_macro_overnight_flatten,
     evaluate_silence_gate,
+)
+from market_analysis.push_engine.sto_cap import (
+    StoCapRecord,
+    review_sto_cap_post_market,
+    verify_sto_cap_next_day_oi,
 )
 from market_analysis.squeeze_entry.timeframes import fetch_psq_matrix
 from market_analysis.trading_orchestration import (
@@ -109,7 +127,8 @@ from market_analysis.trading_orchestration import (
     get_safety_payout_threshold,
     is_covered_call_unlock_allowed,
 )
-from services import mdd_guard_service
+from market_analysis.uoa_telemetry import UOATradeInput, classify_uoa_trade
+from services import market_data_service, mdd_guard_service
 from services.bounded_cache import BoundedCache
 from services.llm_service import is_memory_safe
 from services.market_data_service.quote import get_quote
@@ -132,7 +151,10 @@ OVERDUE_LOOKBACK_DAYS = 7
 NODE_REMINDER = "REMINDER"
 NODE_EXECUTION = "EXECUTION"
 NODE_TAIL = "TAIL_CORE"
+NODE_CH4_TAIL_MACRO = "CH4_TAIL_MACRO"
 NODE_VERIFY = "POST_CLOSE_VERIFY"
+NODE_CH4_VERIFY = "CH4_POST_CLOSE_VERIFY"
+NODE_STO_VERIFY = "STO_POST_CLOSE_VERIFY"
 
 # 乾跑日誌列的 event_kind
 EVENT_REGIME = "REGIME"
@@ -337,10 +359,16 @@ class _Tick:
     daily: dict[int, DailyCounters] = field(default_factory=dict)
     # 本輪已放行的通道 1 第 1 段乾跑進場數（佔槽位）
     ch1_slots_reserved: dict[int, int] = field(default_factory=dict)
+    regime_decision: Optional[RegimeDecision] = None
+    gex_calls: dict[str, Optional[float]] = field(default_factory=dict)
+    ch4_force_liquidated: set[tuple[int, str]] = field(default_factory=set)
 
     @property
     def date_text(self) -> str:
         return self.trade_date.isoformat()
+
+
+_Ch4EmitStatus = Literal["EMITTED", "ALREADY_EMITTED", "LOG_UNAVAILABLE", "REFUSED"]
 
 
 class PushEngineDryRunCog(commands.Cog):
@@ -351,6 +379,7 @@ class PushEngineDryRunCog(commands.Cog):
         self._done: BoundedCache = BoundedCache(max_size=128)
         self._session_cache: BoundedCache = BoundedCache(max_size=16)
         self._stopout_seen: BoundedCache = BoundedCache(max_size=512)
+        self._ch4_exit_seen: BoundedCache = BoundedCache(max_size=256)
         self._regime_state: Optional[_RegimeMemory] = None
         self._overdue_seen: BoundedCache = BoundedCache(max_size=256)
         self._cc_unlock: Optional[tuple[datetime, Optional[bool]]] = None
@@ -399,6 +428,7 @@ class PushEngineDryRunCog(commands.Cog):
             self._phase_overdue,
             self._phase_stop_touches,
             self._phase_regime,
+            self._phase_ch4,
             self._phase_reminder,
             self._phase_execution,
             self._phase_tail,
@@ -516,7 +546,7 @@ class PushEngineDryRunCog(commands.Cog):
         known = False
         try:
             lo = tick.trade_date - timedelta(days=1)
-            hi = tick.trade_date + timedelta(days=1)
+            hi = tick.trade_date + timedelta(days=5)
 
             def _read() -> tuple[list[dict[str, Any]], bool]:
                 months_ok = all(
@@ -844,6 +874,7 @@ class PushEngineDryRunCog(commands.Cog):
             cc_open_blocked,
         )
         tick.regime = decision.regime
+        tick.regime_decision = decision
         current = (decision.regime, decision.unlock_full_cc)
         try:
             mem = await self._regime_memory(tick)
@@ -967,6 +998,18 @@ class PushEngineDryRunCog(commands.Cog):
             )
             cc_flags = {}
             portfolio_ok = False
+        channel_by_symbol: dict[str, str] = {}
+        try:
+            positions = await asyncio.to_thread(
+                push_state.get_engine_positions, user_id, MODE
+            )
+            channel_by_symbol = {
+                p.symbol.upper(): str(p.channel).upper() for p in positions
+            }
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取使用者 {user_id} 引擎通道失敗: {exc}"
+            )
         views: list[HoldingView] = []
         for row in rows:
             symbol = str(row.get("symbol") or "").upper()
@@ -982,7 +1025,19 @@ class PushEngineDryRunCog(commands.Cog):
             has_cc: Optional[bool] = (
                 cc_flags.get(symbol, False) if portfolio_ok else None
             )
-            views.append(HoldingView(symbol, shares, value, has_cc))
+            channel = channel_by_symbol.get(symbol)
+            is_ch4 = channel == push_state.CHANNEL_CH4
+            views.append(
+                HoldingView(
+                    symbol,
+                    shares,
+                    value,
+                    has_cc,
+                    channel=channel,
+                    allow_covered_call=False if is_ch4 else None,
+                    allow_inverse_3x=False if is_ch4 else None,
+                )
+            )
         return views
 
     async def _dispatch_regime_c_user(self, tick: _Tick, user_id: int) -> None:
@@ -1118,7 +1173,10 @@ class PushEngineDryRunCog(commands.Cog):
     async def _execute_action(
         self, tick: _Tick, action: push_state.ScheduledAction
     ) -> None:
-        if action.action_kind == push_state.ACTION_MINUS3X_LIQUIDATE:
+        if action.action_kind in (
+            push_state.ACTION_MINUS3X_LIQUIDATE,
+            push_state.ACTION_CH4_TIME_STOP,
+        ):
             held = await self._still_held(action.user_id, action.symbol)
             if held is None:
                 # 持倉未知：不動排程狀態，留待下一個 tick（寬限內）重試
@@ -1232,18 +1290,447 @@ class PushEngineDryRunCog(commands.Cog):
             payload=payload,
         )
 
-    # ── 第 5 項：尾盤核心與收盤後驗證的 −3x 清倉評估 ─────────────────────
+    # ── 第 5 項：尾盤核心與收盤後驗證的 −3x／通道 4／STO 評估 ───────────────
+    async def _symbol_call_wall(
+        self, tick: _Tick, symbol: str, fallback: Optional[float] = None
+    ) -> Optional[float]:
+        key = symbol.upper()
+        if key not in tick.gex_calls:
+            wall: Optional[float] = None
+            try:
+                gex = await fetch_symbol_gex_metrics(key)
+                if isinstance(gex, dict):
+                    raw_wall = _finite(gex.get("call_wall"))
+                    if raw_wall is not None and raw_wall > 0:
+                        wall = raw_wall
+            except Exception as exc:
+                logger.warning(f"[PushEngineDryRun] 取得 {key} CallWall 失敗: {exc}")
+            tick.gex_calls[key] = wall
+        if tick.gex_calls[key] is not None:
+            return tick.gex_calls[key]
+        fb = _finite(fallback)
+        return fb if fb is not None and fb > 0 else None
+
+    async def _emit_ch4_p0_once(
+        self,
+        tick: _Tick,
+        user_id: int,
+        symbol: str,
+        decision: ExitDecision,
+    ) -> _Ch4EmitStatus:
+        seen_key = f"{tick.date_text}:{user_id}:{symbol}:{decision.action}"
+        if self._ch4_exit_seen.get(seen_key):
+            return "ALREADY_EMITTED"
+        rows = await self._log_rows(tick)
+        if rows is None:
+            return "LOG_UNAVAILABLE"
+        already = any(
+            row.get("event_kind") == EVENT_EXIT
+            and row.get("user_id") == user_id
+            and row.get("symbol") == symbol
+            and row.get("channel") == push_state.CHANNEL_CH4
+            and isinstance(row.get("payload"), dict)
+            and row["payload"].get("action") == decision.action
+            for row in rows
+        )
+        if already:
+            self._ch4_exit_seen[seen_key] = True
+            return "ALREADY_EMITTED"
+        try:
+            card = build_p0_card(decision, tick.now_et).to_dict()
+        except CardRefused as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 通道 4 P0 卡被拒絕 ({symbol}, {decision.action}): {exc}"
+            )
+            return "REFUSED"
+        card["action"] = decision.action
+        await self._gate_and_record(
+            tick,
+            user_id,
+            SignalRequest(
+                priority="P0",
+                kind="EXIT",
+                symbol=symbol,
+                channel=push_state.CHANNEL_CH4,
+            ),
+            event_kind=EVENT_EXIT,
+            reasons=decision.reasons,
+            payload=card,
+            channel=push_state.CHANNEL_CH4,
+        )
+        self._ch4_exit_seen[seen_key] = True
+        return "EMITTED"
+
+    async def _phase_ch4(self, tick: _Tick) -> None:
+        """盤中通道 4 持倉守護：體制 C／MDD -3.5% 強制清倉與 +3.0%／首道 CallWall 保本鎖。"""
+        if not self._in_regular_session(tick):
+            return
+        users = await self._all_user_ids()
+        if users is None:
+            return
+        regime_decision = tick.regime_decision
+        if regime_decision is None:
+            inputs = await self._regime_inputs(tick)
+            unlock = await self._unlock_allowed(tick.now_et)
+            cc_open_blocked: Optional[bool] = None if unlock is None else (not unlock)
+            regime_decision = route_regime(
+                inputs.spy_spot if inputs else None,
+                inputs.gamma_flip if inputs else None,
+                inputs.vix if inputs else None,
+                inputs.vts_ratio if inputs else None,
+                cc_open_blocked,
+            )
+        for user_id in users:
+            try:
+                await self._ch4_user_intraday(tick, user_id, regime_decision)
+            except Exception:
+                logger.exception(
+                    f"[PushEngineDryRun] 使用者 {user_id} 通道 4 盤中守護失敗"
+                )
+
+    async def _ch4_user_intraday(
+        self, tick: _Tick, user_id: int, regime_decision: RegimeDecision
+    ) -> None:
+        positions = await asyncio.to_thread(
+            push_state.get_engine_positions, user_id, MODE
+        )
+        ch4_pos = push_state.ch4_position(positions)
+        if ch4_pos is None or (ch4_pos.shares is not None and ch4_pos.shares <= 0):
+            return
+        symbol = ch4_pos.symbol.upper()
+        mdd_level: Optional[str] = None
+        rolling_30d_mdd: Optional[float] = None
+        try:
+            view = await mdd_guard_service.get_effective_mdd_view(
+                user_id, tick.trade_date
+            )
+            mdd_level = getattr(view, "state", None)
+            rolling_30d_mdd = _finite(getattr(view, "last_dd", None))
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取使用者 {user_id} MDD 檢視失敗: {exc}"
+            )
+
+        liq_decision = evaluate_ch4_regime_or_mdd_exit(
+            symbol,
+            regime_decision,
+            rolling_30d_mdd=rolling_30d_mdd,
+            mdd_level=mdd_level,
+        )
+        if liq_decision.should_act:
+            await self._emit_ch4_p0_once(tick, user_id, symbol, liq_decision)
+            tick.ch4_force_liquidated.add((user_id, symbol))
+            return
+
+        meta = await asyncio.to_thread(push_state.get_ch4_meta, user_id, MODE, symbol)
+        if meta is None or meta.breakeven_locked:
+            return
+        entry_price = _finite(ch4_pos.avg_cost)
+        spot = await self._last_price(tick, symbol)
+        first_call_wall = await self._symbol_call_wall(
+            tick, symbol, fallback=ch4_pos.breakout_wall
+        )
+        be_decision = evaluate_ch4_breakeven_lock(
+            symbol, entry_price, spot, meta.stop_price, first_call_wall
+        )
+        if not be_decision.should_act or entry_price is None:
+            return
+        outcome = await self._emit_ch4_p0_once(tick, user_id, symbol, be_decision)
+        if outcome in ("EMITTED", "ALREADY_EMITTED"):
+            new_stop = round(entry_price * CH4_BREAKEVEN_LOCK_MULT, 2)
+            await push_state.upsert_ch4_meta(
+                user_id,
+                MODE,
+                replace(meta, breakeven_locked=True, stop_price=new_stop),
+            )
+
     async def _phase_tail(self, tick: _Tick) -> None:
         start = tail_core_time(tick.session.session_close_et)
         window = _window(tick.trade_date, start, TAIL_WINDOW)
         if _in_window(tick.now_et, window):
             await self._minus3x_node(tick, NODE_TAIL)
+        if self._in_regular_session(tick) and _in_window(
+            tick.now_et,
+            tail_confirm_window_for_date(
+                tick.trade_date, tick.session.session_close_et
+            ),
+        ):
+            await self._ch4_tail_macro_node(tick)
+
+    async def _ch4_tail_macro_node(self, tick: _Tick) -> None:
+        if self._node_done(NODE_CH4_TAIL_MACRO, tick):
+            return
+        users = await self._all_user_ids()
+        if users is None:
+            return
+        events, known = await self._macro_context(tick)
+        if not known:
+            logger.warning(
+                "[PushEngineDryRun] 總經日曆未知，通道 4 總經尾盤平倉檢查將於視窗內重試"
+            )
+            return
+        now_utc = tick.now_et.astimezone(timezone.utc)
+        failures = 0
+        retry_needed = False
+        for user_id in users:
+            try:
+                positions = await asyncio.to_thread(
+                    push_state.get_engine_positions, user_id, MODE
+                )
+                ch4_pos = push_state.ch4_position(positions)
+                if ch4_pos is None or (
+                    ch4_pos.shares is not None and ch4_pos.shares <= 0
+                ):
+                    continue
+                symbol = ch4_pos.symbol.upper()
+                if (user_id, symbol) in tick.ch4_force_liquidated:
+                    continue
+                entry_price = _finite(ch4_pos.avg_cost)
+                if entry_price is None or entry_price <= 0:
+                    continue
+                meta = await asyncio.to_thread(
+                    push_state.get_ch4_meta, user_id, MODE, symbol
+                )
+                stop_price = meta.stop_price if meta is not None else None
+                decision = await asyncio.to_thread(
+                    evaluate_ch4_macro_overnight_flatten,
+                    symbol,
+                    now_utc=now_utc,
+                    entry_price=entry_price,
+                    stop_price=stop_price,
+                    events=events,
+                    calendar_known=known,
+                    is_trading_day=market_time.is_nyse_trading_day,
+                    session_close_et=tick.session.session_close_et,
+                )
+                if decision.should_act:
+                    outcome = await self._emit_ch4_p0_once(
+                        tick, user_id, symbol, decision
+                    )
+                    if outcome == "LOG_UNAVAILABLE":
+                        retry_needed = True
+            except Exception:
+                failures += 1
+                logger.exception(
+                    f"[PushEngineDryRun] 使用者 {user_id} 通道 4 總經尾盤平倉檢查失敗"
+                )
+        if failures == 0 and not retry_needed:
+            self._mark_node(NODE_CH4_TAIL_MACRO, tick)
 
     async def _phase_verify(self, tick: _Tick) -> None:
         start = post_close_scan_time(tick.session.session_close_et)
         window = _window(tick.trade_date, start, VERIFY_WINDOW)
         if _in_window(tick.now_et, window):
             await self._minus3x_node(tick, NODE_VERIFY)
+            await self._ch4_verify_node(tick)
+            await self._sto_post_close_node(tick)
+
+    async def _ch4_verify_node(self, tick: _Tick) -> None:
+        if self._node_done(NODE_CH4_VERIFY, tick):
+            return
+        next_date = await asyncio.to_thread(_next_trading_date, tick.trade_date)
+        if next_date is None:
+            logger.warning(
+                "[PushEngineDryRun] 找不到下一個交易日，略過通道 4 T+3 時間停損排程"
+            )
+            return
+        users = await self._all_user_ids()
+        if users is None:
+            return
+        failures = 0
+        for user_id in users:
+            try:
+                await self._ch4_verify_user(tick, user_id, next_date)
+            except Exception:
+                failures += 1
+                logger.exception(
+                    f"[PushEngineDryRun] 使用者 {user_id} 通道 4 盤後 T+3 檢核失敗"
+                )
+        if failures == 0:
+            self._mark_node(NODE_CH4_VERIFY, tick)
+
+    async def _ch4_verify_user(
+        self, tick: _Tick, user_id: int, next_date: date
+    ) -> None:
+        positions = await asyncio.to_thread(
+            push_state.get_engine_positions, user_id, MODE
+        )
+        ch4_pos = push_state.ch4_position(positions)
+        if ch4_pos is None or (ch4_pos.shares is not None and ch4_pos.shares <= 0):
+            return
+        symbol = ch4_pos.symbol.upper()
+        opened_raw: Any = ch4_pos.opened_trade_date
+        if opened_raw is None:
+            rows = await asyncio.to_thread(get_user_holdings, user_id)
+            for row in rows:
+                if str(row.get("symbol") or "").upper() == symbol:
+                    opened_raw = row.get("acquired_at")
+                    break
+        days = await asyncio.to_thread(
+            _holding_trading_days, opened_raw, tick.trade_date
+        )
+        meta = await asyncio.to_thread(push_state.get_ch4_meta, user_id, MODE, symbol)
+        breakeven_locked = bool(meta.breakeven_locked) if meta is not None else False
+        broke_resistance = False
+        wall = _finite(ch4_pos.breakout_wall)
+        if wall is not None and wall > 0:
+            spot = await self._last_price(tick, symbol)
+            if spot is not None and spot > wall:
+                broke_resistance = True
+        decision = evaluate_ch4_time_stop(
+            symbol, days, broke_resistance, breakeven_locked
+        )
+        if not decision.should_act:
+            return
+        try:
+            card = build_p0_card(decision, tick.now_et).to_dict()
+        except CardRefused as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 通道 4 T+3 時間停損卡被拒絕 ({symbol}): {exc}"
+            )
+            return
+        card["action"] = decision.action
+        scheduled = await push_state.schedule_action(
+            user_id,
+            MODE,
+            symbol,
+            push_state.ACTION_CH4_TIME_STOP,
+            "；".join(decision.reasons),
+            tick.date_text,
+            next_date.isoformat(),
+        )
+        if not scheduled:
+            return
+        await self._gate_and_record(
+            tick,
+            user_id,
+            SignalRequest(
+                priority="P0",
+                kind="EXIT",
+                symbol=symbol,
+                channel=push_state.CHANNEL_CH4,
+            ),
+            event_kind=EVENT_EXIT,
+            reasons=(*decision.reasons, f"排程於 {next_date.isoformat()} 清倉"),
+            payload=card,
+            channel=push_state.CHANNEL_CH4,
+        )
+
+    async def _resolve_post_market_sto_flag(
+        self,
+        tick: _Tick,
+        rec: StoCapRecord,
+        uoa_by_symbol: dict[str, Any],
+        chain_cache: dict[tuple[str, str], Any],
+    ) -> Optional[bool]:
+        sym = rec.symbol.upper()
+        if sym not in uoa_by_symbol:
+            try:
+                uoa_by_symbol[sym] = await asyncio.to_thread(get_kv_cache, f"uoa_{sym}")
+            except Exception as exc:
+                logger.warning(f"[PushEngineDryRun] {sym} 盤後讀取 UOA 快取失敗: {exc}")
+                uoa_by_symbol[sym] = None
+        for entry in _extract_sto_candidates(uoa_by_symbol[sym]):
+            opt = str(entry.get("type") or entry.get("opt_type") or "").strip().upper()
+            exp = str(entry.get("expiry") or "").strip()
+            strike = _finite(entry.get("strike"))
+            if (
+                opt == rec.opt_type.upper()
+                and exp == rec.expiry
+                and strike is not None
+                and math.isclose(strike, rec.strike, rel_tol=0.0, abs_tol=1e-4)
+            ):
+                if isinstance(entry.get("post_market_is_sto"), bool):
+                    return bool(entry["post_market_is_sto"])
+                action = str(entry.get("action") or "").upper()
+                if "STO" in action:
+                    return True
+                if "BTO" in action:
+                    return False
+
+        row = await _find_contract_row(rec, chain_cache)
+        if row is None:
+            return None
+        bid_p = _finite(row.get("bid")) or 0.0
+        ask_p = _finite(row.get("ask")) or 0.0
+        last_p = _finite(row.get("lastPrice"))
+        trade_p = (
+            last_p
+            if last_p is not None and last_p > 0
+            else ((bid_p + ask_p) / 2.0 if ask_p > 0 else (ask_p or bid_p))
+        )
+        if trade_p <= 0 or (bid_p <= 0 and ask_p <= 0):
+            return None
+        vol = _finite(row.get("volume"))
+        oi = _finite(row.get("openInterest"))
+        result = classify_uoa_trade(
+            UOATradeInput(
+                expiry=rec.expiry,
+                strike_price=rec.strike,
+                option_type=rec.opt_type.upper(),
+                trade_price=trade_p,
+                bid_price=bid_p,
+                ask_price=ask_p,
+                volume=int(vol) if vol is not None and vol >= 0 else rec.sto_volume,
+                open_interest=int(oi)
+                if oi is not None and oi >= 0
+                else rec.prev_day_oi,
+                symbol=sym,
+            ),
+            reference_date=tick.trade_date,
+        )
+        if "STO" in result.action:
+            return True
+        if "BTO" in result.action:
+            return False
+        return None
+
+    async def _sto_post_close_node(self, tick: _Tick) -> None:
+        if self._node_done(NODE_STO_VERIFY, tick):
+            return
+        failures = 0
+        try:
+            active_caps = await asyncio.to_thread(push_state.get_active_sto_caps, MODE)
+            provisional = [
+                r for r in active_caps if r.status == "PROVISIONAL_CAP_WARNING"
+            ]
+            uoa_by_symbol: dict[str, Any] = {}
+            chain_cache: dict[tuple[str, str], Any] = {}
+            for rec in provisional:
+                try:
+                    post_sto = await self._resolve_post_market_sto_flag(
+                        tick, rec, uoa_by_symbol, chain_cache
+                    )
+                    reviewed = review_sto_cap_post_market(
+                        rec, post_market_is_sto=post_sto
+                    )
+                    if reviewed != rec:
+                        await push_state.upsert_sto_cap(MODE, reviewed)
+                except Exception:
+                    failures += 1
+                    logger.exception(
+                        f"[PushEngineDryRun] {rec.symbol} STO 階段 2a 盤後驗證失敗"
+                    )
+        except Exception:
+            failures += 1
+            logger.exception("[PushEngineDryRun] 讀取盤後 STO 封頂紀錄失敗")
+
+        try:
+            is_last_day = await asyncio.to_thread(
+                _is_last_trading_day_of_week, tick.trade_date
+            )
+            if is_last_day:
+                unlocked = await push_state.unlock_weekly_sto_caps(MODE)
+                if unlocked:
+                    logger.info(
+                        f"[PushEngineDryRun] 週尾收盤自動解鎖 {unlocked} 筆短週期 STO 壓制紀錄"
+                    )
+        except Exception:
+            failures += 1
+            logger.exception("[PushEngineDryRun] 週尾收盤解鎖短週期 STO 紀錄失敗")
+
+        if failures == 0:
+            self._mark_node(NODE_STO_VERIFY, tick)
 
     async def _minus3x_node(self, tick: _Tick, node: str) -> None:
         if self._node_done(node, tick):
@@ -1416,6 +1903,87 @@ class PushEngineDryRunCog(commands.Cog):
                     },
                 )
             self._overdue_seen[row_key] = True
+
+
+async def _find_contract_row(
+    rec: StoCapRecord,
+    chain_cache: dict[tuple[str, str], Any],
+) -> Optional[dict[str, Any]]:
+    key = (rec.symbol.upper(), rec.expiry)
+    if key not in chain_cache:
+        try:
+            chain_cache[key] = await market_data_service.get_option_chain(
+                rec.symbol.upper(), rec.expiry, prune_pct=None
+            )
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] {rec.symbol} {rec.expiry} 期權鏈讀取失敗: {exc}"
+            )
+            chain_cache[key] = None
+    chain = chain_cache[key]
+    if chain is None:
+        return None
+    df = chain.puts if rec.opt_type.upper() == "PUT" else chain.calls
+    if df is None:
+        return None
+    if isinstance(df, list):
+        rows: list[dict[str, Any]] = [r for r in df if isinstance(r, dict)]
+    elif getattr(df, "empty", True):
+        return None
+    else:
+        rows = [{str(k): v for k, v in row.items()} for row in df.to_dict("records")]
+    for row in rows:
+        strike_val = _finite(row.get("strike"))
+        if strike_val is not None and math.isclose(
+            strike_val, rec.strike, rel_tol=0.0, abs_tol=1e-4
+        ):
+            return row
+    return None
+
+
+async def run_preopen_sto_oi_verification(
+    trade_date: Optional[date] = None,
+    *,
+    now_et: Optional[datetime] = None,
+) -> int:
+    """盤前階段 2b（08:45 ET）：驗證 PENDING_NEXT_DAY_OI 之次日 OI 增量並更新狀態。"""
+    et_now = to_et(now_et) if now_et is not None else datetime.now(ET_TZ)
+    if time(3, 0) <= et_now.time() < time(4, 0):
+        return 0
+    target_date = trade_date or et_now.date()
+
+    pending = await asyncio.to_thread(push_state.get_pending_oi_sto_caps, MODE)
+    if not pending:
+        return 0
+
+    chain_cache: dict[tuple[str, str], Any] = {}
+    processed = 0
+    date_text = target_date.isoformat()
+    for rec in pending:
+        try:
+            row = await _find_contract_row(rec, chain_cache)
+            next_oi: Optional[int] = None
+            if row is not None:
+                oi_val = _finite(row.get("openInterest"))
+                if oi_val is not None and oi_val >= 0:
+                    next_oi = int(oi_val)
+            updated = verify_sto_cap_next_day_oi(
+                rec,
+                next_day_oi=next_oi,
+                confirmed_trade_date=date_text,
+            )
+            await push_state.upsert_sto_cap(MODE, updated)
+            processed += 1
+            logger.info(
+                f"[PushEngineDryRun] {rec.symbol} {rec.expiry} ${rec.strike:.2f} "
+                f"盤前 OI 驗證完成：{updated.status}（{updated.reason}）"
+            )
+        except Exception:
+            logger.exception(
+                f"[PushEngineDryRun] {rec.symbol} {rec.expiry} ${rec.strike:.2f} "
+                "盤前 OI 驗證失敗"
+            )
+    return processed
 
 
 async def setup_push_engine_dry_run(bot: Any) -> None:

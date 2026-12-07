@@ -11,8 +11,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pandas as pd
 import pytest
+from database import push_engine_state as push_state
 from market_analysis.push_engine.clock import ET_TZ
 from market_analysis.push_engine.common import MomentumSnapshot
+from market_analysis.push_engine.sto_cap import create_intraday_sto_cap
 from services import account_snapshot
 from services import push_engine_ch1_inputs as mod
 
@@ -383,6 +385,64 @@ async def test_skew_lookup_failure_records_gap_keeps_other_fields(env: _Env) -> 
     assert snap.max_pain == 100.0
     assert snap.earnings_date == date(2027, 1, 20)
     assert snap.monthly_target == date(2026, 12, 18)
+
+
+# ── Session VWAP 與 STO 封頂紀錄 ─────────────────────────────────────────
+async def test_snapshot_loads_session_vwap_and_active_sto_caps(env: _Env) -> None:
+    rec = create_intraday_sto_cap(
+        "NVDA", "2026-12-18", 115.0, 14, 900, 1000, "2026-12-04"
+    )
+    with (
+        patch.object(
+            mod.vwap_utils,
+            "fetch_session_vwap",
+            new=AsyncMock(return_value=100.75),
+        ) as mock_vwap,
+        patch.object(
+            mod.push_state,
+            "get_active_sto_caps",
+            return_value=[rec],
+        ) as mock_sto,
+    ):
+        snap = await _load()
+    assert snap.session_vwap == 100.75
+    assert snap.sto_cap_records == (rec,)
+    assert snap.sto_cap_records_ok is True
+    assert "Session VWAP 缺失" not in snap.data_gaps
+    mock_vwap.assert_awaited_once_with("NVDA", force_refresh=False)
+    mock_sto.assert_called_once_with(push_state.MODE_DRY_RUN, "NVDA")
+
+
+async def test_snapshot_vwap_and_sto_failures_are_fault_isolated(env: _Env) -> None:
+    with (
+        patch.object(
+            mod.vwap_utils,
+            "fetch_session_vwap",
+            new=AsyncMock(side_effect=RuntimeError("vwap boom")),
+        ),
+        patch.object(
+            mod.push_state,
+            "get_active_sto_caps",
+            side_effect=RuntimeError("sto db boom"),
+        ),
+    ):
+        snap = await _load()
+    assert snap.session_vwap is None
+    assert snap.sto_cap_records == ()
+    assert snap.sto_cap_records_ok is False
+    assert "Session VWAP 讀取失敗" in snap.data_gaps
+    assert "STO 封頂狀態讀取失敗" in snap.data_gaps
+    assert snap.spot == 101.0
+    assert snap.call_wall == 110.0
+
+    with patch.object(
+        mod.vwap_utils,
+        "fetch_session_vwap",
+        new=AsyncMock(return_value=float("nan")),
+    ):
+        snap_nan = await _load()
+    assert snap_nan.session_vwap is None
+    assert "Session VWAP 缺失" in snap_nan.data_gaps
 
 
 # ── 靜態不變式 ─────────────────────────────────────────────────────────

@@ -12,8 +12,10 @@ from zoneinfo import ZoneInfo
 
 from discord.ext import tasks, commands
 
+import config
 import database
 import market_time
+from services.llm_service import is_memory_safe
 from services.trading_service import TradingService
 
 ny_tz = ZoneInfo("America/New_York")
@@ -69,6 +71,20 @@ class PreMarketCog(commands.Cog):
             logger.info(f"投組下行風險序列預熱完成：{warmed} 位使用者")
         except Exception as e:
             logger.error(f"投組下行風險序列預熱失敗: {e}")
+
+        if (
+            getattr(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False)
+            and is_memory_safe()
+            and not (time(3, 0) <= now_ny.time() < time(4, 0))
+        ):
+            try:
+                from cogs.trading.push_engine_dry_run import (
+                    run_preopen_sto_oi_verification,
+                )
+
+                await run_preopen_sto_oi_verification(today, now_et=now_ny)
+            except Exception as e:
+                logger.error(f"盤前 STO 封頂 OI 驗證失敗: {e}")
 
         try:
             asyncio.create_task(self._pre_warm_all_targets())
