@@ -277,20 +277,26 @@ def _resolve_gex_expiry(
     return next_unsettled_expiry(expiries, now_ny)
 
 
-def _session_phase(now_ny: datetime) -> Literal["盤中", "盤前", "盤後", "休市"]:
+def _session_phase(now_ny: datetime) -> Literal["盤中", "盤前", "盤後", "夜盤", "休市"]:
     """標題與 IV 文案共用的交易時段判定（美東時間）。
 
-    已過 09:30 但市場未開 = 已收盤（涵蓋提前收盤日），不需另查收盤時刻。
+    優先保留 `is_market_open()`（維持既有用例 mock 契約），其餘依
+    `market_time.get_equity_session` 判定 23/5 時段（含週日 20:00 ET 夜盤）。
     """
     import market_time as _mt
 
     if _mt.is_market_open():
         return "盤中"
-    if not _mt.is_nyse_trading_day(now_ny.date()):
-        return "休市"
-    if (now_ny.hour, now_ny.minute) >= (9, 30):
+    sess = _mt.get_equity_session(now_ny)
+    if sess == "PRE_MARKET":
+        return "盤前"
+    if sess == "AFTER_HOURS":
         return "盤後"
-    return "盤前"
+    if sess == "OVERNIGHT":
+        return "夜盤"
+    if sess == "REGULAR":
+        return "盤中"
+    return "休市"
 
 
 def _dte0_time_years(now_ny: Optional[datetime] = None) -> Optional[float]:
@@ -1606,7 +1612,9 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
     無效／盤前欄位收進 ℹ️ 折疊列。全表價差統一為 (target−spot)/spot 並帶號，現價只有
     一個來源（quote c，缺則 GEX 快照現價）。所有推薦皆由當下數據即時算出。
     """
-    from market_time import ny_tz as _ny_tz
+    import market_time as _mt_embed
+
+    _ny_tz = _mt_embed.ny_tz
 
     symbol = data.get("symbol", "UNKNOWN")
     now_ny = datetime.now(_ny_tz)
@@ -1877,11 +1885,14 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
                 notes += f"，近似值，含 {'/'.join(ev_names)}集中波動風險"
             if spot > 0 and abs(center - spot) > _PRICE_EPS:
                 label = str(em_ctx.get("reference_label") or "")
-                base_label = (
-                    ("盤前現價" if phase == "盤前" else "現價")
-                    if label == "現價"
-                    else "前日收盤價"
-                )
+                if label == "現價":
+                    base_label = (
+                        "盤前現價"
+                        if phase == "盤前"
+                        else ("夜盤現價" if phase == "夜盤" else "現價")
+                    )
+                else:
+                    base_label = "前日收盤價"
                 notes += f"，基準 {base_label} ${center:.2f}"
             em_line = f"7日 1σ 區間: ${em_lo:.2f} ~ ${em_hi:.2f} (±${em:.2f}{notes})"
 
@@ -1901,6 +1912,18 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
                 except (OverflowError, OSError, ValueError):
                     t_today = False
             label = "盤前現價" if t_today else "前日收盤價"
+        elif phase == "夜盤":
+            t_val = _to_float(quote.get("t"))
+            t_in_session = False
+            if t_val > 0:
+                try:
+                    quote_dt = datetime.fromtimestamp(t_val, _ny_tz)
+                    t_in_session = _mt_embed.get_23x5_session_date(
+                        quote_dt
+                    ) == _mt_embed.get_23x5_session_date(now_ny)
+                except (OverflowError, OSError, ValueError):
+                    t_in_session = False
+            label = "夜盤現價" if t_in_session else "前日收盤價"
         pc_val = _to_float(quote.get("pc"))
         chg = (
             signed_pct(c_val, pc_val)

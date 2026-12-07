@@ -1,7 +1,8 @@
 """local_api：總經 GEX/流動性/FedWatch Playwright 抓取，以及個股 GEX 端點。"""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 import asyncio
 import logging
 import math
@@ -31,6 +32,11 @@ router = APIRouter()
 _FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
 
 
+def _today_et() -> date:
+    """回傳美東（America/New_York）今日日期，避免主機為 UTC／UTC+8 時跨日後美股日期超前一天。"""
+    return datetime.now(ZoneInfo("America/New_York")).date()
+
+
 async def _fetch_fred_series(
     series_id: str,
     client: httpx.AsyncClient | None = None,
@@ -38,7 +44,7 @@ async def _fetch_fred_series(
     lookback_days: int = 365,
 ) -> list[tuple[str, float]]:
     """透過 httpx 下載 FRED CSV，回傳 (日期, 值) 清單，新到舊排序；缺值列 ("." 等) 略過。"""
-    start_date = date.today() - timedelta(days=lookback_days)
+    start_date = _today_et() - timedelta(days=lookback_days)
     params = {"id": series_id, "cosd": start_date.isoformat()}
     data: list[tuple[str, float]] = []
 
@@ -127,7 +133,7 @@ def _fedwatch_today() -> date:
     與要查的合約月份都取決於距下一次會議的天數，寫死日期的斷言在真實日期
     越過會議日後就會失效。
     """
-    return date.today()
+    return _today_et()
 
 
 def calculate_total_gex(
@@ -220,7 +226,6 @@ def find_gamma_flip(
 @router.get("/api/v1/scrape/macro/gex")
 async def scrape_gex() -> dict[str, Any]:
     import re
-    from datetime import date
 
     # Standard fallback values
     fallback = {
@@ -308,7 +313,7 @@ async def scrape_gex() -> dict[str, Any]:
                     return {"status": "success", "data": fallback}
 
                 option_chain: list[dict[str, Any]] = []
-                today = date.today()
+                today = _today_et()
 
                 def parse_table(table: Any, is_call: bool) -> None:
                     rows = table.select("tr")

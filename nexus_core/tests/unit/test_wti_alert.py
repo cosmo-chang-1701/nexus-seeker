@@ -431,3 +431,81 @@ async def test_wti_pct_alert_requires_fresh_baseline(
         # 無論是否評估，基準都要更新
         mock_save.assert_any_call("macro_wti_prev_30m", 90.0)
     await cog.cog_unload()
+
+
+@pytest.mark.asyncio
+async def test_wti_monitor_dedup_key_uses_23x5_session_date(mock_bot: Any) -> None:
+    """週日 21:00 ET 與週一 01:00 ET 共用同一 23/5 交易日去重鍵 (wti_alert_{uid}_{monday_YYYYMMDD}_{type})。"""
+    from datetime import datetime
+    import market_time
+
+    cog = WtiMonitorCog(mock_bot)
+    saved_kv: Dict[str, Any] = {}
+
+    async def mock_save(k: str, v: Any) -> None:
+        saved_kv[k] = v
+
+    def mock_get(k: str) -> Any:
+        return saved_kv.get(k)
+
+    def _make_fake_dt(dt_et: datetime) -> Any:
+        class _FakeDT(datetime):
+            @classmethod
+            def now(cls, tz: Any = None) -> "_FakeDT":
+                return cls(
+                    dt_et.year,
+                    dt_et.month,
+                    dt_et.day,
+                    dt_et.hour,
+                    dt_et.minute,
+                    tzinfo=market_time.ny_tz,
+                )
+
+        return _FakeDT
+
+    sunday_night = datetime(2026, 10, 18, 21, 0, tzinfo=market_time.ny_tz)
+    monday_early = datetime(2026, 10, 19, 1, 0, tzinfo=market_time.ny_tz)
+
+    with patch(
+        "services.market_data_service.get_quote",
+        new_callable=AsyncMock,
+        return_value={"c": 98.0, "dp": 3.5},
+    ), patch("database.get_all_user_ids", return_value=[1001]), patch(
+        "database.is_notification_enabled", return_value=True
+    ), patch(
+        "cogs.trading.wti_monitor.get_wti_config",
+        new_callable=AsyncMock,
+        return_value=WtiAlertConfig(
+            upper_price=95.0, lower_price=65.0, pct_change_threshold=3.0
+        ),
+    ), patch("database.get_kv_cache", side_effect=mock_get), patch(
+        "database.get_kv_cache_with_age", return_value=(None, None)
+    ), patch("database.save_kv_cache", side_effect=mock_save), patch(
+        "database.get_user_watchlist", return_value=[]
+    ), patch(
+        "cogs.trading.wti_monitor.analyze_wti",
+        new_callable=AsyncMock,
+        return_value=WtiAnalysisResult(
+            alert_type=WtiAlertType.UPPER_BREACH,
+            technicals=WtiTechnicals(price=98.0),
+            oil_risk_weight=0.5,
+            trigger_price=98.0,
+            threshold_value=95.0,
+        ),
+    ):
+        with patch("market_time.datetime", _make_fake_dt(sunday_night)):
+            await cog._evaluate_wti_alerts()
+
+        assert mock_bot.queue_dm.call_count == 1
+        assert (
+            saved_kv.get(f"wti_alert_1001_20261019_{WtiAlertType.UPPER_BREACH.value}")
+            == 1
+        )
+
+        mock_bot.queue_dm.reset_mock()
+        with patch("market_time.datetime", _make_fake_dt(monday_early)):
+            await cog._evaluate_wti_alerts()
+
+        mock_bot.queue_dm.assert_not_called()
+
+    await cog.cog_unload()

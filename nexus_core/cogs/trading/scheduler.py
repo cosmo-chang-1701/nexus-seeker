@@ -238,36 +238,49 @@ class SchedulerCog(commands.Cog):
     # ==========================================
     @tasks.loop(time=scanner_times)
     async def dynamic_market_scanner(self) -> None:
-        """盤中動態巡邏：每 15 分鐘心跳檢查，僅在盤中執行掃描"""
+        """美股 23/5 動態巡邏：每 15 分鐘心跳更新大盤總經快取與 VIX 尾部風險預警；
+        僅於常規交易時段 (RTH) 執行 SPY GEX、edge 自選同步與 NRO 期權掃描。"""
         if not getattr(self.bot, "_is_leader_instance", True):
             return
-        if not market_time.is_market_open():
+        is_rth = bool(market_time.is_market_open())
+        is_extended_23x5 = (not is_rth) and market_time.is_equity_23x5_open()
+        if not is_rth and not is_extended_23x5:
             return
+
+        session_label = "盤中" if is_rth else "23/5 延長時段"
 
         from services.llm_service import is_memory_safe
 
         if not is_memory_safe():
             logger.warning(
-                "🕒 [盤中掃描] 記憶體水位過高 (RAM+Swap > 85%)，跳過本輪掃描。"
+                f"🕒 [{session_label}掃描] 記憶體水位過高 (RAM+Swap > 85%)，跳過本輪掃描。"
             )
             return
 
-        logger.info("🕒 [盤中掃描] 美股交易時段內，更新大盤總經快取...")
+        logger.info(
+            f"🕒 [{session_label}掃描] 美股{session_label}內，更新大盤總經快取..."
+        )
 
-        # 1. 抓取 SPX, VIX, US10Y, WTI 數據並存入 SQLite
+        # 1. 抓取 SPX, VIX, US10Y, WTI 數據並存入 SQLite（RTH 才額外抓取 SPY GEX）
         try:
             from services.market_data_service import get_vix_term_structure, get_quote
-            from market_analysis.index_microstructure import fetch_core_macro_metrics
 
-            spx_q, vix_q, tnx_q, wti_q, vts_q, _ = await asyncio.gather(
+            macro_tasks: list[Any] = [
                 get_quote("^SPX"),
                 get_quote("^VIX"),
                 get_quote("^TNX"),
                 get_quote("CL=F"),
                 get_vix_term_structure(),
-                fetch_core_macro_metrics(),
-                return_exceptions=True,
-            )
+            ]
+            if is_rth:
+                from market_analysis.index_microstructure import (
+                    fetch_core_macro_metrics,
+                )
+
+                macro_tasks.append(fetch_core_macro_metrics())
+
+            macro_results = await asyncio.gather(*macro_tasks, return_exceptions=True)
+            spx_q, vix_q, tnx_q, wti_q, vts_q = macro_results[:5]
 
             spx_val = spx_q.get("c", 0.0) if isinstance(spx_q, dict) else 0.0
             vix_val = vix_q.get("c", 0.0) if isinstance(vix_q, dict) else 0.0
@@ -338,7 +351,7 @@ class SchedulerCog(commands.Cog):
                 await database.save_kv_cache("macro_vts_ratio", vts_val)
 
             logger.info(
-                f"🕒 [盤中總經快取更新完成] SPX: {spx_val} (Valid: {is_spx_valid}), VIX: {vix_val} (Valid: {is_vix_valid}), "
+                f"🕒 [{session_label}總經快取更新完成] SPX: {spx_val} (Valid: {is_spx_valid}), VIX: {vix_val} (Valid: {is_vix_valid}), "
                 f"US10Y: {tnx_val}, WTI: {wti_val}, VTS: {vts_val} (Valid: {is_vts_valid})"
             )
 
@@ -351,7 +364,6 @@ class SchedulerCog(commands.Cog):
             )
 
             if is_vix_panic or is_vts_inversion_panic:
-                from datetime import datetime, timezone
                 from database import get_all_user_ids, is_notification_enabled
                 from cogs.embed_builders.alert_embeds import create_vix_tail_risk_embed
 
@@ -361,7 +373,7 @@ class SchedulerCog(commands.Cog):
                     else f"VIX 期限結構嚴重倒掛 (VTS: {vts_val:.2f} >= 1.10) 且 VIX: {vix_val:.1f}"
                 )
 
-                today_str = datetime.now(timezone.utc).strftime("%Y%m%d")
+                today_str = market_time.get_23x5_session_date().strftime("%Y%m%d")
                 uids = get_all_user_ids()
                 for uid in uids:
                     if is_notification_enabled(uid, "defense_macro_tail_risk"):
@@ -391,12 +403,15 @@ class SchedulerCog(commands.Cog):
                 )
 
         except Exception as e:
-            logger.error(f"🕒 [盤中總經快取更新失敗]: {e}")
+            logger.error(f"🕒 [{session_label}總經快取更新失敗]: {e}")
 
-        # 2. 同步自選與持倉標的清單給 nexus_edge_scraper
+        if not is_rth:
+            return
+
+        # 2. 同步自選與持倉標的清單給 nexus_edge_scraper（僅常規盤）
         await _sync_edge_watchlist()
 
-        # 3. NRO 掃描邏輯
+        # 3. NRO 掃描邏輯（僅常規盤）
         scan_cog = self.bot.get_cog("MarketScanCog")
         if scan_cog:
             await scan_cog._run_market_scan_logic(is_auto=True)

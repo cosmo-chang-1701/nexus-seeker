@@ -722,3 +722,58 @@ def test_pv_alert_schedule_times() -> None:
     assert {t.minute for t in _pv_alert_times} == {2, 17, 32, 47}
     assert {t.hour for t in _pv_alert_times} == set(range(24))
     assert all(t.tzinfo is not None and t.second == 0 for t in _pv_alert_times)
+
+
+@pytest.mark.asyncio
+async def test_get_confirmed_15m_bar_extended_uses_prepost_and_skips_stream() -> None:
+    """延長／夜盤模式（include_extended=True）應跳過 RTH 串流並傳入 prepost=True。"""
+    df = _make_15m_df(last_bar_age_minutes=20)
+    with (
+        patch("config.ALPACA_PV_ALERT_LIVE", True),
+        patch(
+            "market_analysis.price_volume_alert.get_confirmed_15m_bar_from_stream",
+            return_value=_stream_bar("AAPL"),
+        ) as mock_stream,
+        patch(
+            "services.market_data_service.get_history_df", new_callable=AsyncMock
+        ) as mock_hist,
+    ):
+        mock_hist.return_value = df
+        bar = await get_confirmed_15m_bar("AAPL", include_extended=True)
+
+    mock_stream.assert_not_called()
+    mock_hist.assert_called_once_with(
+        "AAPL",
+        period="5d",
+        interval="15m",
+        force_refresh=True,
+        prepost=True,
+    )
+    assert bar is not None
+    assert bar.close != 777.0
+
+
+@pytest.mark.asyncio
+async def test_get_confirmed_15m_bar_default_preserves_history_signature() -> None:
+    """預設 include_extended=False 時應維持原有 get_history_df 呼叫簽名（不傳 prepost）。"""
+    df = _make_15m_df(last_bar_age_minutes=20)
+    with (
+        patch("config.ALPACA_PV_ALERT_LIVE", False),
+        patch(
+            "market_analysis.price_volume_alert.get_confirmed_15m_bar_from_stream",
+            return_value=None,
+        ),
+        patch(
+            "services.market_data_service.get_history_df", new_callable=AsyncMock
+        ) as mock_hist,
+    ):
+        mock_hist.return_value = df
+        bar = await get_confirmed_15m_bar("AAPL")
+
+    mock_hist.assert_called_once_with(
+        "AAPL",
+        period="5d",
+        interval="15m",
+        force_refresh=True,
+    )
+    assert bar is not None

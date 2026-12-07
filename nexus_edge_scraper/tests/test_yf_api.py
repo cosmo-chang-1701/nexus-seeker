@@ -1,3 +1,4 @@
+from typing import Any
 import warnings
 from unittest.mock import MagicMock, patch
 
@@ -192,6 +193,78 @@ def test_scrape_yf_history_endpoint_nan_becomes_null() -> None:
     assert body["status"] == "success"
     assert body["data"][0]["Close"] == 101.5
     assert body["data"][1]["Close"] is None
+
+
+def test_scrape_yf_history_default_prepost_is_false() -> None:
+    """未傳入 prepost 時預設為 False，維持僅抓正規盤後相容性。"""
+    idx = pd.DatetimeIndex(["2026-10-12"], tz="America/New_York", name="Date")
+    df = pd.DataFrame({"Close": [100.0]}, index=idx)
+    fake_ticker = MagicMock()
+    fake_ticker.history.return_value = df
+
+    with patch("yf_api.yf.Ticker", return_value=fake_ticker):
+        res = scrape_yf_history("AAPL", period="5d", interval="15m")
+
+    assert isinstance(res, dict)
+    assert res["status"] == "success"
+    fake_ticker.history.assert_called_once_with(
+        period="5d",
+        interval="15m",
+        auto_adjust=True,
+        prepost=False,
+        repair=True,
+    )
+
+
+def test_scrape_yf_history_prepost_true_forwards_primary_and_fallback() -> None:
+    """prepost=True 時，主路徑 (repair=True) 與降級備援 (repair=False) 皆須轉傳 prepost=True。"""
+    idx = pd.DatetimeIndex(
+        ["2026-10-12 08:00:00"], tz="America/New_York", name="Datetime"
+    )
+    df = pd.DataFrame({"Close": [101.0]}, index=idx)
+    calls: list[dict[str, Any]] = []
+
+    class _FakeTicker:
+        def history(self, **kwargs: Any) -> pd.DataFrame:
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise RuntimeError("repair failed")
+            return df
+
+    with patch("yf_api.yf.Ticker", return_value=_FakeTicker()):
+        res = scrape_yf_history("AAPL", period="5d", interval="15m", prepost=True)
+
+    assert isinstance(res, dict)
+    assert res["status"] == "success"
+    assert len(calls) == 2
+    assert calls[0]["repair"] is True
+    assert calls[1]["repair"] is False
+    assert all(c["prepost"] is True for c in calls)
+
+
+def test_scrape_yf_history_endpoint_forwards_prepost_query_param() -> None:
+    """FastAPI 端點查詢參數 ?prepost=true 須正確轉傳至 Ticker.history。"""
+    idx = pd.DatetimeIndex(
+        ["2026-10-12 04:15:00"], tz="America/New_York", name="Datetime"
+    )
+    df = pd.DataFrame({"Close": [202.5]}, index=idx)
+    fake_ticker = MagicMock()
+    fake_ticker.history.return_value = df
+
+    with patch("yf_api.yf.Ticker", return_value=fake_ticker):
+        res = TestClient(app).get(
+            "/api/v1/scrape/yf/history/AAPL?period=5d&interval=15m&prepost=true"
+        )
+
+    assert res.status_code == 200
+    assert res.json()["status"] == "success"
+    fake_ticker.history.assert_called_once_with(
+        period="5d",
+        interval="15m",
+        auto_adjust=True,
+        prepost=True,
+        repair=True,
+    )
 
 
 def test_scrape_yf_options_chain_endpoint_nan_becomes_null() -> None:
