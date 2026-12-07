@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import math
+import re
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional, Sequence
 from zoneinfo import ZoneInfo
@@ -20,13 +21,18 @@ from market_analysis.push_engine.exits_positions import (
     detect_long_stop_touches,
 )
 from market_analysis.wall_break import T1StructureMetrics
-from market_analysis.wall_break_entry import T1_DAILY_P1_CAP, T1EntryDecision
+from market_analysis.wall_break_entry import (
+    T1_DAILY_P1_CAP,
+    T1_STAGE1_SHARES,
+    T1EntryDecision,
+)
 from market_analysis.option_guidance import (
     derive_watchlist_option_guidance,
     build_watchlist_option_plan,
 )
 
 from market_analysis.intraday_pipeline.evaluation import evaluate_watchlist_symbol
+from services import mdd_guard_service
 from market_analysis.sentiment.skew_taxonomy import (
     is_broad_market_positive,
     is_long_gamma_sqz_callwall_exempt,
@@ -56,6 +62,12 @@ _MIN_SLOT_SLEEP_SECONDS = 60.0
 # 為什麼：開盤後或重啟後第一輪不在 :10/:40 時槽上，若結束後直接取「下一個時槽」，
 # 可能 1 分鐘內又跑一輪，使非 green 標的收到兩則相同的深度心跳 DM。
 _MIN_SCAN_GAP_SECONDS = 20 * 60.0
+
+
+def _t1_p1_exposure_ratio(title: str) -> float:
+    """P1 卡標題的「右側第一段 N%」即資金試算股數佔百股的比例（隨 MDD 等級變動）。"""
+    match = re.search(r"右側第一段 (\d+)%", title)
+    return int(match.group(1)) / 100 if match else T1_STAGE1_SHARES / 100
 
 
 def _is_evaluation_skew_exempt(
@@ -627,6 +639,8 @@ class IntradayScanPipeline:
                 database.is_notification_enabled, user_id, "advisory_entry_signal"
             ):
                 return
+            if await mdd_guard_service.is_red_lockout_active(user_id):
+                return
 
             strategy = (
                 str(getattr(ctx, "trading_strategy", "") or "")
@@ -996,6 +1010,9 @@ class IntradayScanPipeline:
 
         if not await is_channel_enabled(user_id, "alpha_wall_break"):
             return
+        if await mdd_guard_service.is_red_lockout_active(user_id):
+            logger.info(f"[{sym}] MDD 紅燈鎖定，T+1 卡片不推播 (uid={user_id})")
+            return
         event_id = int(row["id"])
         today = now_et.strftime("%Y-%m-%d")
         if upgrade:
@@ -1077,7 +1094,7 @@ class IntradayScanPipeline:
                 scenario="TRUE_BREAKOUT_T1_P1",
                 action="WALL_BREAK_T1_P1",
                 direction="LONG",
-                exposure_ratio=0.3,
+                exposure_ratio=_t1_p1_exposure_ratio(card.title),
                 price=decision.spot,
             )
         else:
