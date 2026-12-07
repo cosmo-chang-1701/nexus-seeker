@@ -17,6 +17,7 @@ from discord.ext import commands
 
 import database
 from database.notification_channels import NotificationKey
+from services import mdd_guard_service
 from services.notification_dispatcher import is_channel_enabled, notify, notify_many
 from services.trading_service import TradingService
 from services.alert_filter import should_send_priority_alert
@@ -79,6 +80,14 @@ class MarketScanCog(commands.Cog):
             # 去重（ddp_signals）；管理員強制掃描的 DDP／IV 只回覆管理員本人。
             today_str = datetime.now(ny_tz).strftime("%Y%m%d")
 
+            # MDD 紅燈鎖定中的使用者不收開倉類推播（每輪每人只讀一次）
+            red: dict[int, bool] = {}
+
+            async def _red(uid: int) -> bool:
+                if uid not in red:
+                    red[uid] = await mdd_guard_service.is_red_lockout_active(uid)
+                return red[uid]
+
             # 🚀 1. 執行 DDP 掃描 (Davis Double Play)
             all_watchlists = database.get_all_watchlist()
             symbols_all = sorted(list(set(row[1] for row in all_watchlists)))
@@ -94,6 +103,11 @@ class MarketScanCog(commands.Cog):
                         # 強制掃描：只回覆觸發的管理員，不寫 ddp_signals（不消耗財季推播名額）
                         if triggered_by:
                             await triggered_by.send(embed=embed)
+                        continue
+
+                    # 收件人全部紅燈鎖定時不寫財季去重，解除後仍可推播
+                    recipients = [u for u, s, _ in all_watchlists if s == sym]
+                    if recipients and all([await _red(u) for u in recipients]):
                         continue
 
                     # 自動掃描：同一標的同一財季只推一次（record_signal 回 True 才推）
@@ -113,6 +127,8 @@ class MarketScanCog(commands.Cog):
                                 logger.error(
                                     f"[Scan] 使用者 {uid} 帳戶資料讀取失敗，略過 DDP 警報"
                                 )
+                                continue
+                            if await _red(uid):
                                 continue
                             if await self._should_send_alert(
                                 uid, sym, ctx.option_alert_mode
@@ -168,6 +184,8 @@ class MarketScanCog(commands.Cog):
                         )
                         if not is_auto:
                             await triggered_by.send(embed=embed)
+                            continue
+                        if iv_channel == "alpha_market_signals" and await _red(uid):
                             continue
                         await notify(
                             self.bot,
@@ -248,7 +266,7 @@ class MarketScanCog(commands.Cog):
                             valid_alerts.append(data)
 
                             exec_decision = data.get("execution_decision")
-                            if exec_decision:
+                            if exec_decision and not (is_auto and await _red(uid)):
                                 from cogs.embed_builders import (
                                     create_execution_decision_embed,
                                 )
@@ -293,7 +311,10 @@ class MarketScanCog(commands.Cog):
                                 f"掃描警報 embed 組裝失敗 "
                                 f"(uid={uid}, symbol={data.get('symbol')}): {build_err}"
                             )
-                    await notify_many(self.bot, uid, "alpha_option_scan", scan_embeds)
+                    if not (is_auto and await _red(uid)):
+                        await notify_many(
+                            self.bot, uid, "alpha_option_scan", scan_embeds
+                        )
                     await notify_many(
                         self.bot, uid, "defense_hedge_advice", rehedge_embeds
                     )

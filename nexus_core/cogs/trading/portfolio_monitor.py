@@ -4,7 +4,7 @@ cogs/trading/portfolio_monitor.py
 真實持倉風險動態審計 (每 15 分鐘)：DITM、Gamma Fragility、動態轉倉，以及 VTR 監控。
 """
 
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, cast
 import logging
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
@@ -20,6 +20,7 @@ from database.rollover_audit import (
     DELIVERY_NOT_QUEUED,
     DELIVERY_QUEUED,
 )
+from services import mdd_guard_service
 from services.notification_dispatcher import is_channel_enabled, notify
 from services.notification_dispatch_recorder import (
     DispatchRecord,
@@ -34,6 +35,7 @@ from market_analysis.dynamic_rollover import (
 )
 from market_analysis.dynamic_rollover.models import (
     DynamicRegime,
+    RolloverInstruction,
     RolloverScenario,
     TradingStrategyMode,
 )
@@ -41,6 +43,12 @@ from market_analysis.dynamic_rollover.constants import (
     _TRANSITION_PATH1_VWAP_VOLUME_MULT,
 )
 from market_analysis.ghost_trader import GhostTrader
+from market_analysis.mdd_lockout_policy import (
+    RED_LOCKOUT_CASH_TARGET,
+    extract_mdd_quotes,
+    red_lockout_block_reason,
+    redirect_exit_instruction,
+)
 from cogs.embed_builder import (
     build_vtr_stats_embed,
     create_profit_lock_alert_embed,
@@ -96,6 +104,19 @@ def is_regime_hedge_tier1_dry_run(ins: Mapping[str, Any]) -> bool:
 portfolio_scanner_times = [
     time(hour=h, minute=m, tzinfo=ny_tz) for h in range(24) for m in (5, 20, 35, 50)
 ]
+
+
+def _redirect_embed_rotation_text(embed: Any) -> None:
+    """通用轉倉卡的 HOLD 版面固定寫「轉入 VOO」；紅燈期間改為現金等價物。"""
+    for index, field in enumerate(list(getattr(embed, "fields", []))):
+        value = str(field.value)
+        if "轉入 VOO" in value:
+            embed.set_field_at(
+                index,
+                name=field.name,
+                value=value.replace("轉入 VOO", f"轉入 {RED_LOCKOUT_CASH_TARGET}"),
+                inline=field.inline,
+            )
 
 
 def _resolve_next_negative_node(gex_profile_data: Any, spot: float) -> float:
@@ -711,6 +732,15 @@ class PortfolioMonitorCog(commands.Cog):
                         "gex_profile_data": fresh_data,
                     }
 
+            # 🛑 MDD 守門盤中判定：必須早於本輪所有開倉類推播（觸發紅燈的同一輪
+            # 即攔下），且不受轉倉引擎成敗影響
+            try:
+                await mdd_guard_service.run_mdd_intraday_checks(
+                    self.bot, extract_mdd_quotes(radar_cache_map)
+                )
+            except Exception as e:
+                logger.error(f"MDD 守門盤中檢查錯誤: {e}")
+
             # 🚀 物理死鎖解除與備兌建單指引主動推播
             try:
                 from market_analysis.trading_orchestration import (
@@ -774,6 +804,8 @@ class PortfolioMonitorCog(commands.Cog):
 
                         # 先查開關再抓期權鏈：關閉的使用者不必付推薦計算的成本
                         if not await is_channel_enabled(u_id, "trim_covered_call"):
+                            continue
+                        if await mdd_guard_service.is_red_lockout_active(u_id):
                             continue
                         res = await recommend_covered_calls(u_id, sym)
                         if res and res.get("recommendations"):
@@ -1248,7 +1280,19 @@ class PortfolioMonitorCog(commands.Cog):
                     }
 
                     today_str = datetime.now(ny_tz).strftime("%Y%m%d")
+                    red_lockout = bool(
+                        rebalance_instructions
+                    ) and await mdd_guard_service.is_red_lockout_active(u_id)
                     for ins in rebalance_instructions:
+                        if red_lockout:
+                            if block := red_lockout_block_reason(ins):
+                                logger.info(
+                                    f"[MDD] uid={u_id} {ins.get('symbol')} {block}，略過推播"
+                                )
+                                continue
+                            ins = cast(
+                                RolloverInstruction, redirect_exit_instruction(ins)
+                            )
                         scenario = ins.get("scenario", "UNKNOWN")
                         # 頻道對照集中於 database/notification_channels.py 的
                         # resolve_rollover_channel()：保證金防禦 → defense_margin_call；
@@ -1485,6 +1529,8 @@ class PortfolioMonitorCog(commands.Cog):
                                     "_view",
                                     f"RolloverActionView:{ins['symbol']}",
                                 )
+                        if red_lockout:
+                            _redirect_embed_rotation_text(embed)
                         # 期權相關轉倉指令是「首次真正被生產環境觸發」的分支，
                         # 行為分佈尚未經過實際流量驗證；dry-run 期間僅記錄
                         # log 與審計軌跡，不實際推播 DM，待觀察 1-2 週分佈合理
