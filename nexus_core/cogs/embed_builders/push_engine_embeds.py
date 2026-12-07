@@ -91,7 +91,9 @@ def build_push_p1_embed(payload: P1CardPayload) -> NexusEmbed:
 
 def build_push_p2_embed(payload: P2CardPayload) -> NexusEmbed:
     """P2 逼近觀察卡（黃）：僅提示、不下單。"""
-    description = truncate_with_boundary(_bullets(payload.lines), 4000)
+    description = (
+        truncate_with_boundary(_bullets(payload.lines), 4000) or "（無詳細內容）"
+    )
     embed = NexusEmbed(
         title=_title(payload.title), description=description, color=_COLOR_WARNING
     )

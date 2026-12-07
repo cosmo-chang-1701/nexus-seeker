@@ -259,3 +259,35 @@ def test_no_nan_text_in_any_card() -> None:
         assert "nan" not in text.lower()
         assert "inf" not in text.lower()
         assert "缺值" in text
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "WEEKLY_PIN_NOISE",
+        "INTRAWEEK_PRESSURE",
+        "PROVISIONAL_CAP_WARNING",
+        "CONFIRMED_HARD_CAP",
+    ],
+)
+def test_ch1_p1_inline_sto_cap_badge(status: str) -> None:
+    card = _p1(sto_cap_status=status, sto_cap_strike=110.0)
+    assert status in card.items[5]
+    assert "@ $110" in card.items[5]
+    assert card.items[5].startswith("現價 $100.00 / 原突破牆 缺值 / 新頂牆 $106")
+
+
+def test_ch1_p2_sto_provisional_cap_card() -> None:
+    card = build_p2_card(
+        _watch(
+            watch_kind="STO_PROVISIONAL_CAP",
+            sto_cap_status="PROVISIONAL_CAP_WARNING",
+            sto_cap_strike=112.0,
+        ),
+        NOW,
+    )
+    assert card.title == "[P2 盤中 STO 暫時壓制警示] BE"
+    text = _text(card)
+    assert "通道 1" in text
+    assert "PROVISIONAL_CAP_WARNING" in text
+    assert "$112" in text
