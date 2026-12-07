@@ -184,17 +184,26 @@ $$
 
 閘門之外另行核對（不計入 5 道閘門，但未通過即不得發 P1）：現價 $\ge$ 舊牆，且即時 CallWall $>$ 舊牆；任一數值缺失視為無法核對。結算時的結構數值快照整體缺失（結算時計算失敗，或升級時 `t1_metrics_json` 缺漏、無法解析、schema 不符）時不發 P1；快照內個別欄位（舊牆 OI、GEX 比等）缺值不擋 P1，卡上顯示「缺值」。
 
-#### 3.3.3 資金試算與紅線
+#### 3.3.3 資金試算、MDD 降檔、槽位與紅線
 
-僅在閘門全過且位於 T+1 當日確認期 11:30–15:20 ET 內試算。第一段為百股目標的 30%（30 股）：
+僅在閘門全過且位於 T+1 當日確認期 11:30–15:20 ET 內試算。第一段目標股數 $q_1$ 與通道 1 並行槽位上限依使用者的 30D 滾動回撤守門（`mdd_guard_service.get_effective_mdd_view`）決定（`RED_LOCKOUT` 或狀態未知一律 fail-closed 不發 P1；且 `pipeline.py` 在進入認領前已由 `is_red_lockout_active` 整張不推播、不認領）：
+
+- **`NORMAL`**：$q_1 = \text{NORMAL\_STAGE1\_SHARES} = 30$ 股（30%）、並行槽位上限 `MAX_REGIME_A_SLOTS` = 2 檔。
+- **`YELLOW_COOLDOWN`**：$q_1 = \text{YELLOW\_STAGE1\_SHARES} = 15$ 股（15%）、並行槽位上限 `YELLOW_REGIME_A_SLOTS` = 1 檔。
+
 $$
-\text{Limit} = \text{round}(S, 2),\quad \text{Buy} = 30 \times \text{Limit},\quad n_{\text{BOXX}} = \lceil \text{Buy} / P_{\text{BOXX}} \rceil
+\text{Limit} = \text{round}(S, 2),\quad \text{Buy} = q_1 \times \text{Limit},\quad n_{\text{BOXX}} = \lceil \text{Buy} / P_{\text{BOXX}} - \varepsilon \rceil
 $$
 $$
-\text{Remain} = (N_{\text{BOXX}} - n_{\text{BOXX}}) \times P_{\text{BOXX}} \ge \text{紅線},\quad \text{MaxLoss} = 30 \times (\text{Limit} - \text{Stop})
+\frac{100 \times \text{Limit}}{\text{NAV}} \times 100\% \le 45.0\%,\quad \frac{(N_{\text{BOXX}} - n_{\text{BOXX}}) \times P_{\text{BOXX}}}{\text{NAV}} \times 100\% \ge 40.0\%,\quad \text{Remain} = (N_{\text{BOXX}} - n_{\text{BOXX}}) \times P_{\text{BOXX}} \ge \text{紅線}
+$$
+$$
+\text{MaxLoss} = q_1 \times (\text{Limit} - \text{Stop})
 $$
 
-下列任一情況不給資金指令（P2）：帳戶快照有任何未知原因（持倉讀取失敗、BOXX 報價缺失、現金儲備未設定或讀取失敗、NAV 不完整或計算失敗等）；NAV 不可得；已持有該標的（持股不為 0）；BOXX 持股未知或不足；賣出後剩餘 BOXX 市值低於紅線（剩餘值只計 BOXX，不含現金）。
+**槽位口徑（`_count_slots_sync`）**：僅計入「曾對該使用者送出 T+1 P1 准入卡（`wall_break_t1_sent.tier = 'P1'`）**且**目前仍持有非零股數（排除現金等價物與 −1x／−3x ETF，並排除待評估標的自身）」的標的數；若存在事件列已於 180 天後遭清除、無法辨識標的之 P1 紀錄且仍有其他未知歸屬持股，或任一持股讀取失敗／缺值，皆回傳 `None`（fail-closed 阻擋 P1）。
+
+下列任一情況不給資金指令（P2）：帳戶快照有任何未知原因（持倉讀取失敗、BOXX 報價缺失、現金儲備未設定或讀取失敗、NAV 不完整或計算失敗等）；NAV 不可得；已持有該標的（持股不為 0）；BOXX 持股未知或不足；賣出後剩餘 BOXX 市值低於紅線（剩餘值只計 BOXX，不含現金）；MDD 狀態未知／紅燈、通道 1 槽位已滿或未知、百股佔比 $> 45\%$、買後 BOXX 佔比 $< 40\%$。
 
 紅線（`services/account_snapshot.py`）：取 `get_safety_payout_threshold()` 與常態值 \$13,000 的較大者（常態 \$13,000、4 天內有 FOMC／CPI／PCE 為 \$16,500、RRP 流動性壓力 \$18,000）；RRP 30 日變動率快取缺值或紅線函式拋出例外時採保守上限 \$18,000。紅線函式內部的總經事件查詢失敗時改採 fail-closed，保守套用事件週紅線 \$16,500（`SAFETY_PAYOUT_EVENT_WEEK`），不放寬回常態值。
 
@@ -202,14 +211,14 @@ $$
 
 兩種卡的頁尾皆為「門檻未校準（PRE_CALIBRATION）｜事件日 <日期>」；標題下方為推播時間（UTC+8，附美股夏／冬令與盤前／盤中／盤後）與判定行。欄位值超過 Discord 上限時截斷並補「…」。
 
-- **P1（綠色）**：標題以「🟢 [P1」開頭，標示准入買點、「T+1 確認突破・右側第一段 30%」與代號（確切字串以 `wall_break_entry.py` 為準）。欄位為「🧪 T+1 結構定案」與「📋 右側第一段建倉指令（固定 6 項執行參數）」：
-  1. 標的與階段（30 股）。
-  2. 資金調度指令：賣出 BOXX 股數 → 限價買入 30 股（佔總資金比例、剩餘 BOXX 覆蓋紅線）。
-  3. 硬停損單規格：成交後 30 秒內掛 STOP MARKET @ Stop。
-  4. 實算 R/R、目標頂牆、單筆最大止損與佔總資金比例。
-  5. 合規確認標籤：零股禁開 CC 與 -3x 對沖；當日准入推送計數（實際成交筆數請自行確認）；「同日停損鎖：無」；非總經淨空窗。
+- **P1（綠色）**：標題以「🟢 [P1」開頭，標示准入買點、「T+1 確認突破・右側第一段 30%（或 15%）」與代號（確切字串以 `wall_break_entry.py` 為準）。欄位為「🧪 T+1 結構定案」與「📋 右側第一段建倉指令（固定 6 項執行參數）」：
+  1. 標的與階段：`{SYM}｜通道 1 右側第一段蓄力試單（目標百股 30% = 30 股／或 15% = 15 股）`。
+  2. 資金調度指令：賣出 BOXX 股數 → 限價買入 30／15 股（佔總資金比例、剩餘 BOXX 覆蓋紅線）。
+  3. 硬停損單規格：成交後 30 秒內掛設單一張 STOP MARKET @ Stop。
+  4. 實算盈虧比與最大虧損：R/R、目標頂牆、空間、單筆最大止損與佔總資金比例。
+  5. 合規確認標籤：零股禁開 CC 與 -3x 對沖｜當日准入推送計數（實際成交筆數請自行確認）｜「同日停損鎖：無」｜非總經淨空窗｜**MDD 等級**（`正常`／`黃燈降檔 15%・單槽`／…）｜**通道 1 槽位**（`used/max`）｜**BOXX 佔比**（`xx.x%（下限 ≥ 40%）`）；若限價落於 `$150–$265` 加註「**中價位效率標的（$150–$265）**」；無財報日加註「財報日未知（請自行確認）」。
   6. 微觀結構與委託單：現價、Gamma Flip 與緩衝、Pin Magnet、新頂牆。
-- **P2（金色）**：標題「🟡 [P2 結構確認・暫列觀察名單] SYM（T+1 確認突破・不追價）」。判定為維持 100% BOXX、今日零下單。欄位為「🧪 T+1 結構定案（事實確認）」、「⛔ 阻擋進場硬鎖（命中 N 項否決條件）」與「📌 後續追蹤解鎖條件」。
+- **P2（金色）**：標題「🟡 [P2 結構確認・暫列觀察名單] SYM（T+1 確認突破・不追價）」。判定為維持 100% BOXX、今日零下單。欄位為「🧪 T+1 結構定案（事實確認）」、「⛔ 阻擋進場硬鎖（命中 N 項否決條件）」與「📌 後續追蹤解鎖條件」（解鎖字樣依 MDD 等級顯示啟動右側 30%（30 股）或 15%（15 股）建倉）。
 
 **同日停損鎖與未接線欄位**：同日停損鎖已接線 `MODE_LIVE`（盤中偵測多單停損觸價即寫入日狀態，卡片評估時讀取；當日已觸發或狀態讀寫失敗皆 fail-closed 降為 P2）。實際成交筆數系統仍不追蹤，卡片請使用者自行確認；熔斷只依系統已認領的 P1 張數計算。
 **即期釘住標註（週四／週五）**：以 edge 的 `pin_noise`（契約見 [`../architecture/03_dual_service_and_proxy.md`](../architecture/03_dual_service_and_proxy.md) §2.6）呼叫 `classify_pin_noise`，比對對象為評估當下的即時 CallWall；判定規則見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.20。四種狀態都**不影響閘門與 P1／P2 分級**：
@@ -233,6 +242,7 @@ $$
 - 每日去重鍵：P1 為 `wall_break_t1p1_{uid}_{SYM}_{YYYYMMDD}`；`FUND` 觀察卡（升級、撞上限或確認期內全閘門通過結算）為 `wall_break_t1fund_{uid}_{SYM}_{YYYYMMDD}`；其餘結算 P2 沿用 `wall_break_t1_{uid}_{SYM}_BREAKOUT_{YYYYMMDD}`（日期皆為事件日）。
 - `DispatchRecord`：P1 為 `ENTRY`／`TRUE_BREAKOUT_T1_P1`／`WALL_BREAK_T1_P1`（`exposure_ratio` 0.3）；P2 為 `INFO`／`TRUE_BREAKOUT_T1_P2`／`WALL_BREAK_T1_P2`。
 - `WALL_BREAK_ALERT_ENABLED` 關閉時只蒐集資料，不認領、不推播；使用者關閉 `alpha_wall_break` 時同樣不認領。
+- **MDD 紅燈鎖定攔截**：`pipeline.py` 在進入認領前檢查 `mdd_guard_service.is_red_lockout_active(user_id)`；處於紅燈鎖定（含讀取失敗 fail-closed）時，T+1 卡片（P1 與 P2）皆不推播且不認領，避免消耗 `wall_break_t1_sent`。
 
 ---
 
@@ -249,7 +259,11 @@ $$
 | `SKEW_BULLISH_MAX_PCT` | `50.0` | 突破方向 Skew 百分位上限 | `nexus_core/market_analysis/wall_break.py` |
 | `SKEW_BEARISH_MIN_PCT` | `80.0` | 跌破方向 Skew 百分位下限，亦為突破方向 `skew` FAIL 門檻（$p > 80$；惟同時滿足 `LONG_GAMMA`＋日線 `SQZ` 擴張＋動態 `CallWall` 向上重錨定時豁免改判為 `UNKNOWN`（中性）） | `nexus_core/market_analysis/wall_break.py` |
 | `GEX_HYSTERESIS_RATIO` | `1.10` | T+1 新牆 GEX 對舊牆 GEX 的遲滯倍數 | `nexus_core/market_analysis/wall_break.py` |
-| `T1_STAGE1_SHARES`／`T1_FULL_SHARES` | `30`／`100` | 進場卡第一段股數與百股目標 | `nexus_core/market_analysis/wall_break_entry.py` |
+| `T1_STAGE1_SHARES`／`T1_FULL_SHARES` | `30`／`100` | 進場卡正常第一段預設股數與百股目標 | `nexus_core/market_analysis/wall_break_entry.py` |
+| `NORMAL_STAGE1_SHARES`／`YELLOW_STAGE1_SHARES` | `30`／`15` | 體制 A 第一段試單股數（正常 30 股／MDD 黃燈降檔 15 股） | `nexus_core/market_analysis/push_engine/capital_guard.py` |
+| `MAX_REGIME_A_SLOTS`／`YELLOW_REGIME_A_SLOTS` | `2`／`1` | 通道 1 並行槽位上限（正常 2 檔／MDD 黃燈降檔 1 檔） | `nexus_core/market_analysis/push_engine/capital_guard.py` |
+| `FULL_LOT_MAX_NAV_PCT`／`BOXX_MIN_NAV_PCT` | `45.0`／`40.0` | 單檔百股佔 NAV 上限（45%）與買後 BOXX 佔 NAV 下限（40%） | `nexus_core/market_analysis/push_engine/capital_guard.py` |
+| `MID_PRICE_MIN`／`MID_PRICE_MAX` | `150.0`／`265.0` | P1 合規標籤「中價位效率標的（$150–$265）」判定區間 | `nexus_core/market_analysis/push_engine/capital_guard.py` |
 | `T1_DAILY_P1_CAP` | `2` | 每位使用者每 ET 日 P1 上限（沿用 `DAILY_CIRCUIT_BREAKER_MAX_TRADES`） | `nexus_core/market_analysis/wall_break_entry.py` |
 | `CH1_MIN_RR`／`CH1_WALL_MIN_ROOM_PCT` | `1.50`／`1.5%` | 閘門④門檻 | `nexus_core/market_analysis/push_engine/channel1_right_side.py` |
 | `CH1_RISK_ATR15_MULT`／`CH1_RISK_MIN_PCT`／`CH1_RISK_MAX_PCT` | `2.5`／`2.0%`／`8.0%` | 每股風險與停損寬度 | `nexus_core/market_analysis/push_engine/channel1_right_side.py` |
@@ -313,7 +327,11 @@ $$
 - `nexus_core/market_analysis/wall_break_entry.py`
   - T+1 進場卡純函式：5 道閘門、結構再核對、資金試算、P1/P2 卡片資料
 - `nexus_core/services/wall_break_entry_service.py`
-  - 進場卡資料接線（體制、動能、時段、總經、微觀結構、帳戶快照）
+  - 進場卡資料接線（體制、動能、時段、總經、微觀結構、帳戶快照、MDD 等級與通道 1 槽位）
+- `nexus_core/market_analysis/push_engine/capital_guard.py`
+  - 體制 A 資金規則（30／15 股、雙槽／單槽、45%／40% 上下限與中價位判定）
+- `nexus_core/services/mdd_guard_service.py`、`nexus_core/market_analysis/mdd_guard.py`
+  - 30D 滾動回撤守門等級查詢與紅燈封鎖（`is_red_lockout_active`）
 - `nexus_core/services/account_snapshot.py`
   - NAV、BOXX 持股與報價、標的持股、安全提領紅線（缺值嚴格區分）
 - `nexus_core/services/wall_break_service.py`

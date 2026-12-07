@@ -30,6 +30,7 @@ Analyst Agent 是與「Watchlist 30 分鐘深度心跳」（見 [`../architectur
 - **批次量化雷達總覽表（嚴控 $\le 10$ 欄）**：搭配自選與持倉掃描的批次量化雷達表（`build_radar_scan_embed`）嚴格限制於 `10` 欄以內（`<= 10` 欄），升級整合 **`MTF共振`**（多時間框架擠壓與趨勢共振燈號）、**`R/R (停損)`**（潛在盈虧比與對應結構停損價位）、**`事件/痛點`**（近期財報／總經事件倒數與 Max Pain 重力位），並將隱含波動率與預期波幅 Z-Score 整併為單一複合欄位 **`IV / EM-Z`**，兼顧量化資訊完整度與行動／桌面終端單行不折行可讀性。
 
 - **第二則 DM：宏觀逃頂簡報**：同一個 `dispatch_pre_market_briefing()` 對每位使用者另送 `🧭 宏觀逃頂：總經流動性狀態與逃頂評分 (Macro Escape Matrix)`（`strategy_runner.run_fomc_escape_window_analysis` → `create_fomc_escape_window_embed`，通知類型 `briefing_pre_market`）。Embed 採 `NexusEmbed` 三欄位去重排版（`📊 多因子監測結果` 呈現四因子流動性狀態、`🛡️ 宏觀逃頂綜合評分` 呈現五因子逃頂評分與衛星亢奮廣度、`💡 推演邏輯與風控分析` 呈現流動性推演與動作指引，同一因子嚴禁跨欄重複）；因子 4 取自 `get_market_regime()` 與進場閘門同源，動作指引依逃頂分級給單一建議（NORMAL 維持持有；WATCH／ELEVATED／CRITICAL 考慮 SPY 保護性 Put；UNKNOWN 資料不足）。不再有「逃頂窗口」與位移天數，也不含任何減倉建議；規格見 [`../macro_sentiment/01_macro_escape_top_matrix.md`](../macro_sentiment/01_macro_escape_top_matrix.md) §2.8。
+- **30D 滾動回撤守門欄位（09:00 ET 盤前簡報）**：`dispatch_pre_market_briefing()` 會呼叫 `services/mdd_guard_service.py::build_mdd_report_field(uid)`，將 **`🛡️ 30D 滾動回撤守門`** 欄位（`mdd_fields`）附於盤前簡報 Embed 末端（不拋例外），呈現：`30D 回撤`（不足 2 筆有效快照顯示「資料不足（NAV 快照少於 2 筆）」）、`30D 峰值淨值`、`距 -3.5% 黃燈安全空間`、`距 -4.8% 紅燈安全空間`、`目前 MDD 等級`（`正常`／`黃燈降檔 15%・單槽`／`紅燈鎖定（剩 N 個交易日）`／`讀取失敗（新倉推播暫停，fail-closed）`／`現金儲備未設定，MDD 守門停用`）與 `資料日期`（標註盤中即時／收盤；若收盤讀值早於最近已收盤交易日則加註「（資料過舊）」）。
 
 ### 2.2 孤兒路徑（未接入生產排程，僅供測試）
 `market_analysis/analyst_runners/earnings_runner.py::run_premarket_earnings()` 實作了一套更重量級的管線（標的分析數上限 10 檔、`days_left <= 2` 深/淺掃描分流、透過 `SentimentEngine.calculate_pcr` 計算 PCR、公司檔案解析、LLM 上下文剪裁、`asyncio.Semaphore(3)` 速率限制），輸出獨立的 `create_earnings_report_embed()`（`📊 Nexus Seeker 盤前財報與估值調整`）。`AnalystAgent.run_premarket_earnings` 只是它的一層薄包裝，但**目前排程、slash command 或任何 `dispatch_*` 方法都沒有呼叫它**——只有 `tests/unit/test_analyst_agent.py` 會執行到。應視為未接線的遺留程式碼，而非生產環境實際的財報雷達行為，除非未來重新接回某條實際的派送路徑。
@@ -67,6 +68,7 @@ Analyst Agent 是與「Watchlist 30 分鐘深度心跳」（見 [`../architectur
    - **LLM `raw_data` 契約**（與嵌入同一次結算，由 `run_portfolio_status()` 提供 `MacroRiskMetrics` 與逐部位摘要）：`report_status`（`ok`／`failed`／`no_positions`）、`macro_snapshot`（`vix`、`vix_tier`、`spy_price`，價格 ≤ 0 為 None）、`pnl_attribution_since_entry`（`scope`、`total_net_pnl`、`alpha_selection_pnl`、`hedge_pnl`、`unpriced_count`）、`aggregate_risk_metrics`（`total_theta`、`total_beta_delta`、`net_delta_exposure_pct`、`margin_heat_pct`、`total_margin_used`、`withdrawal_runway`）、`positions`（至多 20 筆：`symbol`、`type`、`direction`、`quantity`、`dte`、`iv_pct`、`iv_rank_pct`、`pnl_pct`）、`sectors`、`poly_events`、`spy_max_pain`。
    - **Vega 單位**：報告 Vega 為未加權的「$ / IV +1 點」，Vanna 仍為 Beta 加權（顯示 ÷100）。
    - **板塊輪動聚焦矩陣**：將 11 大廣義市場板塊分組為 `🔥 領漲板塊 (Top Inflows)` 與 `❄️ 領跌板塊 (Top Outflows)`，優化行動裝置可讀性。
+   - **30D 滾動回撤守門欄位（16:15 ET 收盤後，UTC+8 冬令 05:15／夏令 04:15）**：`dispatch_post_market_intelligence()` 在未發生結算失敗（`not report_failed`）時，將 `build_mdd_report_field(uid)` 附加於 `downside_fields` 末端，輸出與盤前簡報同構的 **`🛡️ 30D 滾動回撤守門`** 欄位（含 `30D 回撤`、`30D 峰值淨值`、`距 -3.5% 黃燈安全空間`、`距 -4.8% 紅燈安全空間`、`目前 MDD 等級`與`資料日期`；定義見 [`../risk_portfolio/07_downside_risk_sortino_var_cvar.md`](../risk_portfolio/07_downside_risk_sortino_var_cvar.md) §2.9）。
 
 ## 5. 核心程式碼檔案路徑關聯
 
@@ -75,4 +77,5 @@ Analyst Agent 是與「Watchlist 30 分鐘深度心跳」（見 [`../architectur
 - `nexus_core/services/trading_service.py`：`get_pre_market_alerts_data()`
 - `nexus_core/cogs/embed_builders/order_embeds/pre_market_briefing.py`：`build_pre_market_briefing_embed()`
 - `nexus_core/cogs/embed_builders/order_embeds/post_market_intelligence.py`：`build_post_market_intelligence_embed()`
+- `nexus_core/services/mdd_guard_service.py`、`nexus_core/market_analysis/mdd_guard.py`：`build_mdd_report_field()`、`format_mdd_report_field()`（盤前／盤後簡報「🛡️ 30D 滾動回撤守門」欄位）
 - `nexus_core/tests/unit/test_analyst_agent.py`：孤兒路徑目前唯一的呼叫方
