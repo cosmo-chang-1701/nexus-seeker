@@ -16,10 +16,11 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
 import market_time
+from database import push_engine_state as push_state
 from database.cache import get_kv_cache
 from database.calendar_cache import get_cached_earnings
 from database.wall_break import get_latest_wall_anchor_before, get_wall_break_event
-from market_analysis import atr_utils, index_microstructure
+from market_analysis import atr_utils, index_microstructure, vwap_utils
 from market_analysis.gex_pin_structure import (
     SUPPORT_FAILURE_MAX_DIST_PCT,
     support_failure_line,
@@ -27,6 +28,7 @@ from market_analysis.gex_pin_structure import (
 from market_analysis.option_expiry_calendar import monthly_opex_date
 from market_analysis.push_engine.clock import to_et
 from market_analysis.push_engine.common import MomentumSnapshot, momentum_from_matrix
+from market_analysis.push_engine.sto_cap import StoCapRecord
 from market_analysis.sentiment import max_pain as max_pain_module
 from market_analysis.sentiment_engine import SentimentEngine
 from market_analysis.squeeze_entry import timeframes
@@ -84,6 +86,9 @@ class Ch1MarketSnapshot:
     data_gaps: tuple[str, ...]
     skew_percentile: Optional[float] = None  # 降級／無效一律 None
     skew_percentile_source: Optional[str] = None
+    session_vwap: Optional[float] = None
+    sto_cap_records: tuple[StoCapRecord, ...] = ()
+    sto_cap_records_ok: bool = True
 
 
 # ── 基本轉換 ──────────────────────────────────────────────────────────
@@ -431,6 +436,28 @@ async def load_ch1_market_snapshot(
     if monthly_target is None:
         gaps.append("月選到期日未知")
 
+    session_vwap: Optional[float] = None
+    try:
+        session_vwap = _positive(
+            await vwap_utils.fetch_session_vwap(symbol, force_refresh=False)
+        )
+        if session_vwap is None:
+            gaps.append("Session VWAP 缺失")
+    except Exception as e:
+        _failed("Session VWAP ", e)
+
+    sto_cap_records: tuple[StoCapRecord, ...] = ()
+    sto_cap_records_ok = True
+    try:
+        sto_cap_records = tuple(
+            await asyncio.to_thread(
+                push_state.get_active_sto_caps, push_state.MODE_DRY_RUN, symbol
+            )
+        )
+    except Exception as e:
+        sto_cap_records_ok = False
+        _failed("STO 封頂狀態", e)
+
     return Ch1MarketSnapshot(
         symbol=symbol,
         now_et=now_et,
@@ -458,4 +485,7 @@ async def load_ch1_market_snapshot(
         data_gaps=tuple(gaps),
         skew_percentile=skew_percentile,
         skew_percentile_source=skew_percentile_source,
+        session_vwap=session_vwap,
+        sto_cap_records=sto_cap_records,
+        sto_cap_records_ok=sto_cap_records_ok,
     )

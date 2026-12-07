@@ -1,4 +1,5 @@
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+import math
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
 
 from . import logger
 from ._shared import (
@@ -9,7 +10,33 @@ from ._shared import (
 )
 from .constants import CORE_DEFENSE_ETF_SYMBOLS
 from .models import RolloverInstruction, RolloverScenario
-from .regime_hedge_sizing import CASH_EQUIVALENT_SYMBOLS
+from .regime_hedge_sizing import (
+    CASH_EQUIVALENT_SYMBOLS,
+    CORE_HEDGE_MIN_SHARES,
+    MINUS3X_ETF_SYMBOLS,
+)
+
+
+def is_inverse_3x_hedge_allowed_for_asset(asset: Mapping[str, Any]) -> bool:
+    """判斷單一持倉是否允許開啟 −3x 反向 ETF 對沖。
+
+    通道 4（CH4）、明確設定 `allow_inverse_3x=False`，或股數未滿 100 股之零股一律嚴禁。
+    """
+    channel = str(asset.get("channel") or "").strip().upper()
+    if channel == "CH4":
+        return False
+    if asset.get("allow_inverse_3x") is False:
+        return False
+    raw_qty = asset.get("quantity", 0.0)
+    if raw_qty is None or isinstance(raw_qty, bool):
+        return False
+    try:
+        qty = float(raw_qty)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(qty) or abs(qty) < CORE_HEDGE_MIN_SHARES:
+        return False
+    return True
 
 
 def _is_option_asset(asset: Dict[str, Any]) -> bool:
@@ -224,6 +251,17 @@ async def evaluate_margin_defense_impl(
         sell_action = "BTC" if is_short_option else "STC"
 
         target_asset = "CASH"
+        is_ch4_or_banned = (
+            str(asset.get("channel") or "").strip().upper() == "CH4"
+            or asset.get("allow_inverse_3x") is False
+        )
+        if (
+            is_ch4_or_banned
+            or not is_inverse_3x_hedge_allowed_for_asset(asset)
+            or target_asset in MINUS3X_ETF_SYMBOLS
+        ):
+            # 規格 §二.2.4：通道 4／零股嚴禁開啟 −3x 反向 ETF 對沖，強制僅保留現金
+            target_asset = "CASH"
         buy_label = "保留現金（補足現金儲備，消除追繳風險）"
         strategy_desc = f"{sell_action} 100% 部位以保留現金 (消除保證金追繳風險)"
         # 用詞刻意採強制語氣（平倉/釋放/補足），與本情境 🚨 強制平倉的標題
@@ -239,6 +277,10 @@ async def evaluate_margin_defense_impl(
             f"{symbol} 個股結構無勝率 (結構性破位 或 主力空頭封殺)。\n"
             f"{dest_reason}"
         )
+        if is_ch4_or_banned:
+            reason_text += (
+                "\n通道 4 零股嚴禁開啟 −3x 反向 ETF 對沖，僅保留現金／轉泊 BOXX"
+            )
 
         # --- 強制清倉前檢查既有委託單，避免矛盾指令或重複疊加下單 ---
         has_gtc_buy_conflict = any(

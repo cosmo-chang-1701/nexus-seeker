@@ -29,10 +29,13 @@ REGIME_C_MIN_VIX: float = DEEP_BREAKDOWN_MIN_VIX
 REGIME_C_MIN_VTS_EXCLUSIVE: float = DEEP_BREAKDOWN_MIN_VTS
 REGIME_A_MIN_BUFFER_PCT: float = 0.0
 UNLOCK_FULL_CC_MIN_BUFFER_PCT: float = 1.5
+CH4_MDD_CLOSE_THRESHOLD: float = -0.035
+CH4_MDD_RED_THRESHOLD: float = -0.048
 _EPS: float = 1e-9
 
 
 Regime = Literal["A", "B", "C", "UNKNOWN"]
+RegimeBZone = Literal["SHALLOW", "DEEP"]
 
 
 @dataclass(frozen=True)
@@ -49,6 +52,8 @@ class RegimeDecision:
     allow_inverse_etf: bool
     minus1x_band_pct: Optional[tuple[float, float]]
     reasons: tuple[str, ...]
+    allow_channel4: bool = False
+    regime_b_zone: Optional[RegimeBZone] = None
 
 
 def compute_spx_buffer_pct(
@@ -85,16 +90,34 @@ def _unknown(buffer: Optional[float], reason: str) -> RegimeDecision:
     )
 
 
+def _mdd_blocks_ch4(rolling_30d_mdd: Optional[float], mdd_level: Optional[str]) -> bool:
+    """MDD 處於黃／紅燈，或 30 日滾動回撤 ≤ -3.5% 時，阻擋通道 4 新倉。"""
+    if mdd_level in ("YELLOW_COOLDOWN", "RED_LOCKOUT"):
+        return True
+    if (
+        rolling_30d_mdd is not None
+        and not isinstance(rolling_30d_mdd, bool)
+        and math.isfinite(rolling_30d_mdd)
+        and rolling_30d_mdd <= CH4_MDD_CLOSE_THRESHOLD + _EPS
+    ):
+        return True
+    return False
+
+
 def route_regime(
     spot: Optional[float],
     gamma_flip: Optional[float],
     vix: Optional[float],
     vts_ratio: Optional[float],
     cc_open_blocked: Optional[bool],
+    *,
+    rolling_30d_mdd: Optional[float] = None,
+    mdd_level: Optional[str] = None,
 ) -> RegimeDecision:
     """依 SPX（SPY 代理）相對 Gamma Flip 的緩衝與 VIX／VTS 路由體制。
 
-    cc_open_blocked 為 None（未知）視同被擋。
+    cc_open_blocked 為 None（未知）視同被擋；體制 B 另區分淺負（-1.0% ≤ 緩衝 < 0%）與深負（< -1.0%），
+    僅體制 A 與體制 B 淺負允許通道 4 新倉（且受 MDD 黃／紅燈或 30 日 MDD ≤ -3.5% 阻擋）。
     """
     buffer = compute_spx_buffer_pct(spot, gamma_flip)
     if buffer is None:
@@ -119,8 +142,10 @@ def route_regime(
                 f"體制 C：緩衝 {buf_txt} 低於 {REGIME_C_MAX_BUFFER_PCT:+.1f}%，"
                 f"VIX {float(vix or 0.0):.2f} ≥ {REGIME_C_MIN_VIX:.1f}，"
                 f"VTS {float(vts_ratio or 0.0):.3f} > {REGIME_C_MIN_VTS_EXCLUSIVE:.2f}；"
-                "封鎖通道 1／2／3，開放 P0 避險路徑",
+                "封鎖通道 1／2／3／4，開放 P0 避險路徑",
             ),
+            allow_channel4=False,
+            regime_b_zone=None,
         )
 
     # 深層破位但 VIX／VTS 未知：無法排除 C，不能誤判為 B。
@@ -132,6 +157,8 @@ def route_regime(
             f"緩衝 {buf_txt} 已深層破位，但 VIX 或 VTS 未知，無法判定是否為體制 C",
         )
 
+    mdd_blocked = _mdd_blocks_ch4(rolling_30d_mdd, mdd_level)
+
     if buffer >= REGIME_A_MIN_BUFFER_PCT:
         unlock = buffer > UNLOCK_FULL_CC_MIN_BUFFER_PCT + _EPS and (
             cc_open_blocked is False
@@ -142,6 +169,12 @@ def route_regime(
             cc_txt = "緩衝未超過解鎖門檻，不解鎖完整 CC"
         else:
             cc_txt = "CC 開倉被擋或未知，不解鎖完整 CC"
+        reasons_a: list[str] = [
+            f"體制 A：緩衝 {buf_txt} ≥ {REGIME_A_MIN_BUFFER_PCT:.1f}%，"
+            f"僅開放通道 1；{cc_txt}"
+        ]
+        if mdd_blocked:
+            reasons_a.append("30 日 MDD 觸及警戒或燈號阻擋，封鎖通道 4 新倉")
         return RegimeDecision(
             regime="A",
             spx_buffer_pct=buffer,
@@ -152,11 +185,28 @@ def route_regime(
             allow_minus3x=False,
             allow_inverse_etf=False,
             minus1x_band_pct=None,
-            reasons=(
-                f"體制 A：緩衝 {buf_txt} ≥ {REGIME_A_MIN_BUFFER_PCT:.1f}%，"
-                f"僅開放通道 1；{cc_txt}",
-            ),
+            reasons=tuple(reasons_a),
+            allow_channel4=not mdd_blocked,
+            regime_b_zone=None,
         )
+
+    if buffer >= REGIME_C_MAX_BUFFER_PCT - _EPS:
+        zone: RegimeBZone = "SHALLOW"
+        allow_ch4 = not mdd_blocked
+    else:
+        zone = "DEEP"
+        allow_ch4 = False
+
+    reasons_b: list[str] = [
+        f"體制 B：緩衝 {buf_txt} 位於 Flip 下方但未達體制 C；"
+        "開放通道 2／3，封鎖通道 1 與 −3x，僅允許 −1x（PSQ／SH）"
+    ]
+    if zone == "DEEP":
+        reasons_b.append(
+            "體制 B 深負區域（< -1.0%）：封鎖通道 4 新倉（既有通道 4 部位免強平）"
+        )
+    elif mdd_blocked:
+        reasons_b.append("30 日 MDD 觸及警戒或燈號阻擋，封鎖通道 4 新倉")
 
     return RegimeDecision(
         regime="B",
@@ -168,8 +218,36 @@ def route_regime(
         allow_minus3x=False,
         allow_inverse_etf=True,
         minus1x_band_pct=(TIER1_PSQ_MIN_PCT, TIER1_PSQ_MAX_PCT),
-        reasons=(
-            f"體制 B：緩衝 {buf_txt} 位於 Flip 下方但未達體制 C；"
-            "開放通道 2／3，封鎖通道 1 與 −3x，僅允許 −1x（PSQ／SH）",
-        ),
+        reasons=tuple(reasons_b),
+        allow_channel4=allow_ch4,
+        regime_b_zone=zone,
     )
+
+
+def is_channel4_force_liquidate(
+    regime: RegimeDecision,
+    *,
+    rolling_30d_mdd: Optional[float] = None,
+    mdd_level: Optional[str] = None,
+) -> tuple[bool, tuple[str, ...]]:
+    """判斷既有通道 4 部位是否須立即 P0 清倉轉泊 BOXX。
+
+    體制 C 或 MDD 黃／紅燈（含 30 日回撤 ≤ -3.5%）時強制清倉；
+    體制 B 深負區域（DEEP）只要未達體制 C 且 MDD 健康，僅封鎖新倉、不強制平倉。
+    """
+    reasons: list[str] = []
+    if regime.regime == "C":
+        reasons.append("體制 C 三鎖觸發：通道 4 既有部位立即 P0 清倉轉泊 BOXX")
+    if mdd_level in ("YELLOW_COOLDOWN", "RED_LOCKOUT"):
+        reasons.append(f"MDD 燈號為 {mdd_level}：通道 4 既有部位立即 P0 清倉轉泊 BOXX")
+    if (
+        rolling_30d_mdd is not None
+        and not isinstance(rolling_30d_mdd, bool)
+        and math.isfinite(rolling_30d_mdd)
+        and rolling_30d_mdd <= CH4_MDD_CLOSE_THRESHOLD + _EPS
+    ):
+        reasons.append(
+            f"30 日滾動 MDD {rolling_30d_mdd * 100:.2f}% ≤ "
+            f"{CH4_MDD_CLOSE_THRESHOLD * 100:.1f}%：通道 4 既有部位立即 P0 清倉轉泊 BOXX"
+        )
+    return (bool(reasons), tuple(reasons))

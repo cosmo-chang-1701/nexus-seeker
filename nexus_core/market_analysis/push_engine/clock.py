@@ -38,6 +38,9 @@ POST_CLOSE_SCAN_ET = time(16, 15)
 
 _TAIL_CORE_OFFSET = timedelta(minutes=30)
 _POST_CLOSE_OFFSET = timedelta(minutes=15)
+_TAIL_WINDOW_START_OFFSET = timedelta(minutes=40)
+_TAIL_WINDOW_END_OFFSET = timedelta(minutes=20)
+_NEXT_OPEN_WINDOW_HOURS = 8
 _LOOKBACK_DAYS = 10
 
 
@@ -115,3 +118,63 @@ def session_anchor_date(now: datetime, is_trading_day: Callable[[date], bool]) -
         if d < today or now_et.time() >= SESSION_OPEN_ET:
             return d
     raise ValueError(f"回溯 {_LOOKBACK_DAYS} 天內找不到交易日")
+
+
+def tail_confirm_window_for_date(
+    trade_date: date, session_close_et: Optional[time] = None
+) -> tuple[datetime, datetime]:
+    """回傳該交易日尾盤確認視窗的 ET 起訖時間 [close - 40m, close - 20m)。
+
+    常規日為 15:20–15:40 ET；半日市（如 13:00 收盤）為 12:20–12:40 ET。
+    """
+    close_t = session_close_et if session_close_et is not None else REGULAR_CLOSE_ET
+    close_dt = datetime.combine(trade_date, close_t, tzinfo=ET_TZ)
+    return (
+        close_dt - _TAIL_WINDOW_START_OFFSET,
+        close_dt - _TAIL_WINDOW_END_OFFSET,
+    )
+
+
+def tail_confirm_window_utc8_label(on_date: date) -> str:
+    """尾盤確認視窗（15:20–15:40 ET）的 UTC+8 標籤（冬令 04:20–04:40／夏令 03:20–03:40）。"""
+    return utc8_window_label(TAIL_WINDOW_ET, on_date)
+
+
+def last_regular_session_before(
+    event_time_utc: datetime, is_trading_day: Callable[[date], bool]
+) -> Optional[date]:
+    """回傳總經事件前最近一個尾盤視窗（15:40 ET）早於事件時間的正規交易日。
+
+    僅當該事件落於下一交易日 09:30 ET 開盤前或開盤後 8 小時內時回傳該交易日；否則回傳 None。
+    naive datetime 一律拒絕。
+    """
+    event_et = to_et(event_time_utc)
+    event_date = event_et.date()
+
+    session_date: Optional[date] = None
+    for back in range(_LOOKBACK_DAYS + 1):
+        d = event_date - timedelta(days=back)
+        if not is_trading_day(d):
+            continue
+        _, tail_end_et = tail_confirm_window_for_date(d)
+        if tail_end_et < event_et:
+            session_date = d
+            break
+
+    if session_date is None:
+        return None
+
+    next_session: Optional[date] = None
+    for ahead in range(1, _LOOKBACK_DAYS + 1):
+        d = session_date + timedelta(days=ahead)
+        if is_trading_day(d):
+            next_session = d
+            break
+
+    if next_session is None:
+        return None
+
+    next_open_et = datetime.combine(next_session, SESSION_OPEN_ET, tzinfo=ET_TZ)
+    if event_et <= next_open_et + timedelta(hours=_NEXT_OPEN_WINDOW_HOURS):
+        return session_date
+    return None

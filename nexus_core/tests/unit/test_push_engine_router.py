@@ -11,7 +11,10 @@ from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     TIER1_PSQ_MIN_PCT,
 )
 from market_analysis.push_engine.router import (
+    CH4_MDD_CLOSE_THRESHOLD,
+    CH4_MDD_RED_THRESHOLD,
     compute_spx_buffer_pct,
+    is_channel4_force_liquidate,
     route_regime,
 )
 
@@ -149,3 +152,76 @@ def test_reasons_contain_used_numbers() -> None:
     assert "+2.00%" in a.reasons[0]
     b = route_regime(_spot(-0.5), FLIP, 15.0, 0.9, False)
     assert "-0.50%" in b.reasons[0]
+
+
+def test_ch4_regime_routing_shallow_vs_deep_and_mdd() -> None:
+    assert CH4_MDD_CLOSE_THRESHOLD == -0.035
+    assert CH4_MDD_RED_THRESHOLD == -0.048
+
+    # 體制 A：MDD 健康時放行通道 4；MDD <= -3.5% 或黃／紅燈時封鎖通道 4（通道 1 不受影響）
+    a_ok = route_regime(
+        _spot(1.0), FLIP, 15.0, 0.9, False, rolling_30d_mdd=-0.0349, mdd_level="NORMAL"
+    )
+    assert a_ok.regime == "A"
+    assert a_ok.allow_channel4 is True
+    assert a_ok.regime_b_zone is None
+
+    a_mdd = route_regime(_spot(1.0), FLIP, 15.0, 0.9, False, rolling_30d_mdd=-0.035)
+    assert a_mdd.allow_channel1 is True
+    assert a_mdd.allow_channel4 is False
+
+    a_yellow = route_regime(
+        _spot(1.0), FLIP, 15.0, 0.9, False, mdd_level="YELLOW_COOLDOWN"
+    )
+    assert a_yellow.allow_channel4 is False
+
+    # 體制 B 淺負區（-1.0% <= buffer < 0%）：允許通道 4 新倉
+    b_shallow = route_regime(_spot(-1.0), FLIP, 30.0, 1.2, False)
+    assert b_shallow.regime == "B"
+    assert b_shallow.regime_b_zone == "SHALLOW"
+    assert b_shallow.allow_channel4 is True
+
+    b_shallow_mdd = route_regime(
+        _spot(-0.5), FLIP, 18.0, 0.9, False, rolling_30d_mdd=-0.035
+    )
+    assert b_shallow_mdd.regime == "B"
+    assert b_shallow_mdd.regime_b_zone == "SHALLOW"
+    assert b_shallow_mdd.allow_channel4 is False
+
+    # 體制 B 深負區（buffer < -1.0% 且未達 C 三鎖）：封鎖通道 4 新倉但仍開放 2／3 與 -1x
+    b_deep = route_regime(_spot(-1.01), FLIP, 21.9, 1.2, False)
+    assert b_deep.regime == "B"
+    assert b_deep.regime_b_zone == "DEEP"
+    assert b_deep.allow_channel4 is False
+    assert b_deep.allow_channel2 and b_deep.allow_channel3 and b_deep.allow_inverse_etf
+
+    # 體制 C 與 UNKNOWN：封鎖通道 4
+    c_dec = route_regime(_spot(-1.5), FLIP, 22.5, 1.1, False)
+    assert c_dec.allow_channel4 is False
+    assert c_dec.regime_b_zone is None
+    u_dec = route_regime(None, FLIP, 20.0, 1.0, False)
+    assert u_dec.allow_channel4 is False
+    assert u_dec.regime_b_zone is None
+
+
+def test_is_channel4_force_liquidate() -> None:
+    b_deep = route_regime(_spot(-1.5), FLIP, 21.0, 1.2, False)
+    assert b_deep.regime_b_zone == "DEEP"
+    # 深負體制 B 但 MDD 健康 → 僅封鎖新倉、不強制平倉
+    liq_deep, reasons_deep = is_channel4_force_liquidate(
+        b_deep, rolling_30d_mdd=-0.0349, mdd_level="NORMAL"
+    )
+    assert liq_deep is False
+    assert reasons_deep == ()
+
+    # 體制 C → 立即 P0 強平
+    c_dec = route_regime(_spot(-1.5), FLIP, 22.5, 1.1, False)
+    liq_c, reasons_c = is_channel4_force_liquidate(c_dec, rolling_30d_mdd=-0.01)
+    assert liq_c is True and reasons_c
+
+    # 30 日 MDD <= -3.5% 或 <= -4.8% 或黃／紅燈 → 立即 P0 強平
+    a_ok = route_regime(_spot(1.0), FLIP, 15.0, 0.9, False)
+    assert is_channel4_force_liquidate(a_ok, rolling_30d_mdd=-0.035)[0] is True
+    assert is_channel4_force_liquidate(a_ok, rolling_30d_mdd=-0.048)[0] is True
+    assert is_channel4_force_liquidate(a_ok, mdd_level="YELLOW_COOLDOWN")[0] is True
+    assert is_channel4_force_liquidate(a_ok, mdd_level="RED_LOCKOUT")[0] is True

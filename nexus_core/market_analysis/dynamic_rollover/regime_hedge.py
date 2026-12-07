@@ -198,6 +198,8 @@ async def evaluate_regime_hedge_impl(
                 sym,
                 float(a.get("current_value", 0.0) or 0.0),
                 shares=shares_val,
+                channel=a.get("channel"),
+                allow_inverse_3x=a.get("allow_inverse_3x"),
             )
         )
 

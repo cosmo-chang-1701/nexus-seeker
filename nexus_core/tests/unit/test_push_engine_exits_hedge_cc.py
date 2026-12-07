@@ -484,3 +484,68 @@ def test_cc_close_carries_stop_restore_warning() -> None:
     )
     card = build_p0_card(decision, datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc))
     assert card.red_line == CC_STOP_RESTORE_WARNING
+
+
+def test_dispatch_regime_c_channel4_excluded_from_core_minus3x_and_cc_red_line() -> (
+    None
+):
+    ch4 = HoldingView(
+        "NVDA",
+        200,
+        20_000.0,
+        True,
+        channel="CH4",
+        allow_covered_call=False,
+        allow_inverse_3x=False,
+    )
+    d = dispatch_regime_c([ch4], False, True)
+    assert d.branch == "ODD_LOT_ONLY"
+    assert not d.minus3x_allowed
+    assert d.red_line is None
+    assert "通道 4 零股（NVDA）立即清倉轉泊 BOXX（嚴禁 −3x 對沖）" in d.lines
+
+    # 僅設定 allow_inverse_3x=False 同樣視為通道 4 禁對沖
+    banned = HoldingView("AAPL", 150, 15_000.0, None, allow_inverse_3x=False)
+    d_ban = dispatch_regime_c([banned], False, True)
+    assert d_ban.branch == "ODD_LOT_ONLY"
+    assert not d_ban.minus3x_allowed
+    assert d_ban.red_line is None
+    assert "通道 4 零股（AAPL）立即清倉轉泊 BOXX（嚴禁 −3x 對沖）" in d_ban.lines
+
+    # 混合正常核心倉：Ch4 不會觸發 CC 紅字，且附帶 Ch4 清倉指示
+    core = HoldingView("MSFT", 200, 40_000.0, False, channel="CH1")
+    d_mix = dispatch_regime_c([ch4, core], False, True)
+    assert d_mix.branch == "CORE_HEDGE"
+    assert d_mix.minus3x_allowed
+    assert d_mix.red_line is None
+    assert "通道 4 零股（NVDA）立即清倉轉泊 BOXX（嚴禁 −3x 對沖）" in d_mix.lines
+
+    # 停損日封鎖分支同樣附帶 Ch4 清倉指示且不觸發 CC 紅字
+    d_stop = dispatch_regime_c([ch4], True, True)
+    assert d_stop.branch == "BLOCKED_STOPOUT"
+    assert not d_stop.minus3x_allowed
+    assert d_stop.red_line is None
+    assert "通道 4 零股（NVDA）立即清倉轉泊 BOXX（嚴禁 −3x 對沖）" in d_stop.lines
+
+    # 非 CH4 核心倉但明確 allow_covered_call=False 時亦不誤觸發 CC 紅字
+    no_cc_core = HoldingView(
+        "MSFT", 200, 40_000.0, True, channel="CH1", allow_covered_call=False
+    )
+    d_no_cc = dispatch_regime_c([no_cc_core], False, True)
+    assert d_no_cc.branch == "CORE_HEDGE"
+    assert d_no_cc.red_line is None
+
+
+def test_evaluate_cc_sell_rejects_channel4_and_allow_covered_call_false() -> None:
+    d_ch4 = evaluate_cc_sell("NVDA", True, 200, 199.0, WALL, channel="CH4")
+    assert not d_ch4.should_act
+    assert d_ch4.action == "HOLD"
+    assert d_ch4.reasons == ("通道 4 零股嚴禁賣出 Covered Call",)
+
+    d_flag = evaluate_cc_sell("NVDA", True, 200, 199.0, WALL, allow_covered_call=False)
+    assert not d_flag.should_act
+    assert d_flag.action == "HOLD"
+    assert d_flag.reasons == ("通道 4 零股嚴禁賣出 Covered Call",)
+
+    # 既有呼叫（未帶關鍵字參數）維持相容
+    assert evaluate_cc_sell("NVDA", True, 100, 199.0, WALL).should_act

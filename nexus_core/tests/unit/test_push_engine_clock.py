@@ -16,8 +16,11 @@ from market_analysis.push_engine.clock import (
     is_half_day,
     is_us_dst,
     is_within,
+    last_regular_session_before,
     post_close_scan_time,
     session_anchor_date,
+    tail_confirm_window_for_date,
+    tail_confirm_window_utc8_label,
     tail_core_time,
     to_et,
     utc8_window_label,
@@ -128,3 +131,39 @@ def test_session_anchor_date_no_trading_day() -> None:
 
     with pytest.raises(ValueError):
         session_anchor_date(_et(2026, 12, 2, 10, 0), _never)
+
+
+def test_tail_confirm_window_and_utc8_labels() -> None:
+    full_start, full_end = tail_confirm_window_for_date(date(2026, 12, 3))
+    assert full_start == _et(2026, 12, 3, 15, 20)
+    assert full_end == _et(2026, 12, 3, 15, 40)
+
+    half_start, half_end = tail_confirm_window_for_date(date(2026, 11, 27), time(13, 0))
+    assert half_start == _et(2026, 11, 27, 12, 20)
+    assert half_end == _et(2026, 11, 27, 12, 40)
+
+    assert (
+        tail_confirm_window_utc8_label(date(2026, 12, 3)) == "04:20–04:40 UTC+8（冬令）"
+    )
+    assert (
+        tail_confirm_window_utc8_label(date(2026, 7, 2)) == "03:20–03:40 UTC+8（夏令）"
+    )
+
+
+def test_last_regular_session_before() -> None:
+    # 週五 08:30 ET 非農（冬令 21:30 UTC+8）→ 前一個尾盤為週四 2026-12-03
+    nfp_fri = _et(2026, 12, 4, 8, 30).astimezone(timezone.utc)
+    assert last_regular_session_before(nfp_fri, _weekday) == date(2026, 12, 3)
+
+    # 週三 14:00 ET 利率決策（冬令次日 03:00 UTC+8）→ 前一個尾盤為週二 2026-12-08
+    fomc_wed = _et(2026, 12, 9, 14, 0).astimezone(timezone.utc)
+    assert last_regular_session_before(fomc_wed, _weekday) == date(2026, 12, 8)
+
+    # 週一 08:30 ET CPI → 跨週末回到週五 2026-12-04
+    cpi_mon = _et(2026, 12, 7, 8, 30).astimezone(timezone.utc)
+    assert last_regular_session_before(cpi_mon, _weekday) == date(2026, 12, 4)
+
+    # naive datetime 拒絕；無交易日回傳 None
+    with pytest.raises(ValueError):
+        last_regular_session_before(datetime(2026, 12, 4, 13, 30), _weekday)
+    assert last_regular_session_before(nfp_fri, lambda d: False) is None

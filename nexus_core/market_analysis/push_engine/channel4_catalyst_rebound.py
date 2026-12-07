@@ -1,0 +1,635 @@
+"""推播引擎通道 4：催化劑反彈戰術零股（Catalyst Rebound Tactical Odd-Lot）。
+
+純函式模組：不做 I/O、不讀資料庫、不呼叫 `now()`、不匯入 `discord`；時間由呼叫端傳入。
+核心規範：
+- 適用體制：僅體制 A 與體制 B 淺負（-1.0% ≤ 緩衝 < 0%），且受 MDD 門檻（≤ -3.5%／黃紅燈）封鎖；
+  豁免 `W > 0` 與 `3D > 0` 長週期動能條件。
+- 最多同時持有 1 檔通道 4 部位。
+- 四道硬鎖：可驗證催化劑、(+) LONG_GAMMA 與催化動能及 VWAP、有效天花板空間 ≥ 2.0% 與 Max Pain
+  偏離 ≤ 18.0%、嚴禁 Covered Call 與 −3x 反向槓桿。
+- 停損採用 US $0.01 Tick（ROUND_HALF_UP）量化，單筆寬度 > 6.0% 或不足 1 股即放棄訊號。
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Callable, Iterable, Optional
+
+from market_analysis.push_engine.capital_guard import (
+    available_equity_budget,
+    compute_ch4_shares,
+    is_high_price_leader,
+)
+from market_analysis.push_engine.clock import to_et
+from market_analysis.push_engine.common import (
+    CH4_ACTION_BREAKEVEN_LOCK,
+    CH4_ACTION_LIQUIDATE,
+    CH4_ACTION_MACRO_FLATTEN,
+    CH4_ACTION_TIME_STOP,
+    CH4_MAX_ACTIVE,
+    DataQuality,
+    EntryEvaluation,
+    EntryStatus,
+    MomentumSnapshot,
+    evaluate_common_vetoes,
+    risk_reward_ratio,
+)
+from market_analysis.push_engine.router import (
+    RegimeDecision,
+    is_channel4_force_liquidate,
+)
+from market_analysis.push_engine.silence_gate import (
+    Ch4MacroExemptionInputs,
+    MacroEvent,
+    evaluate_ch4_macro_blackout,
+)
+from market_analysis.push_engine.sto_cap import (
+    StoCapRecord,
+    effective_confirmed_sto_cap,
+)
+
+__all__ = [
+    "CH4_ACTION_BREAKEVEN_LOCK",
+    "CH4_ACTION_LIQUIDATE",
+    "CH4_ACTION_MACRO_FLATTEN",
+    "CH4_ACTION_TIME_STOP",
+    "CH4_BREAKEVEN_LOCK_MULT",
+    "CH4_BREAKEVEN_TRIGGER_GAIN_PCT",
+    "CH4_BRIDGE_BTO_MIN_DTE",
+    "CH4_HIGH_PRICE_BRIDGE_BONUS",
+    "CH4_MAX_ACTIVE",
+    "CH4_MAX_HOLD_TRADING_DAYS",
+    "CH4_MIN_ROOM_PCT",
+    "CH4_STOP_ATR15_MULT",
+    "CH4_STOP_MAX_PCT",
+    "CH4_STOP_MIN_PCT",
+    "CatalystEvidence",
+    "Ch4Inputs",
+    "Ch4Score",
+    "Ch4ScoreInputs",
+    "evaluate_channel4",
+    "rank_ch4_candidates",
+    "score_ch4_candidate",
+]
+
+CH4_MIN_ROOM_PCT: float = 2.0
+CH4_STOP_ATR15_MULT: float = 1.5
+CH4_STOP_MIN_PCT: float = 2.5
+CH4_STOP_MAX_PCT: float = 6.0
+CH4_BRIDGE_BTO_MIN_DTE: int = 14
+CH4_HIGH_PRICE_BRIDGE_BONUS: float = 25.0
+CH4_BREAKEVEN_TRIGGER_GAIN_PCT: float = 3.0
+CH4_BREAKEVEN_LOCK_MULT: float = 1.002
+CH4_MAX_HOLD_TRADING_DAYS: int = 3
+
+_PRIORITY: str = "P1"
+_EPS: float = 1e-9
+_TICK_CENT: Decimal = Decimal("0.01")
+_STO_NON_HARD_PRIORITY: dict[str, int] = {
+    "PENDING_NEXT_DAY_OI": 0,
+    "PROVISIONAL_CAP_WARNING": 1,
+    "INTRAWEEK_PRESSURE": 2,
+    "WEEKLY_PIN_NOISE": 3,
+}
+_CATALYST_POINTS_EACH: float = 10.0
+_MOMENTUM_OK_POINTS: float = 15.0
+_GREEN_DOT_POINTS: float = 5.0
+_D_EXPANDING_POINTS: float = 5.0
+_M15_POSITIVE_POINTS: float = 10.0
+_ROOM_POINTS_PER_PCT: float = 2.0
+_ROOM_PCT_CAP: float = 10.0
+_RVOL_BONUS_MAX: float = 10.0
+_RVOL_BONUS_BASE: float = 1.0
+_RVOL_BONUS_MIN: float = 1.2
+_RVOL_BONUS_MULT: float = 5.0
+
+
+@dataclass(frozen=True)
+class CatalystEvidence:
+    """通道 4 可驗證催化劑證據（須至少符合一項機構或基本面催化條件）。"""
+
+    tier1_bank_upgrade: bool = False
+    major_commercial_deal: bool = False
+    ddp_double_hit: bool = False
+    catalyst_summary: Optional[str] = None
+
+    @property
+    def is_valid(self) -> bool:
+        """任一可驗證催化條件為真即通過鎖 1 檢核。"""
+        return (
+            self.tier1_bank_upgrade is True
+            or self.major_commercial_deal is True
+            or self.ddp_double_hit is True
+        )
+
+
+@dataclass(frozen=True)
+class Ch4Inputs:
+    """通道 4 評估輸入；價位缺失或未知以 None 表示（fail-closed）。"""
+
+    symbol: str
+    spot: float
+    nav: float
+    atr_15m: Optional[float]
+    session_vwap: Optional[float]
+    stock_gamma_flip: Optional[float]
+    call_wall: Optional[float]
+    near_pos_gex_invalidation_line: Optional[float]
+    momentum: MomentumSnapshot
+    max_pain: Optional[float]
+    earnings_date: Optional[date]
+    quality: DataQuality
+    catalyst: CatalystEvidence
+    sto_cap_records: tuple[StoCapRecord, ...] = ()
+    ch4_active_ticker: Optional[str] = None
+    current_non_boxx_equity: Optional[float] = None
+    rolling_30d_mdd: Optional[float] = None
+    mdd_level: Optional[str] = None
+    has_monthly_bto_call_dte14: bool = False
+    monthly_bto_call_dte: Optional[int] = None
+    macro_exemption: Optional[Ch4MacroExemptionInputs] = None
+    macro_events: tuple[MacroEvent, ...] = ()
+    calendar_known: bool = True
+    is_trading_day: Optional[Callable[[date], bool]] = None
+
+
+@dataclass(frozen=True)
+class Ch4ScoreInputs:
+    """通道 4 動態排序評分輸入。"""
+
+    symbol: str
+    spot: Optional[float]
+    nav: Optional[float]
+    call_wall: Optional[float]
+    momentum: MomentumSnapshot
+    catalyst: CatalystEvidence = CatalystEvidence()
+    has_monthly_bto_call_dte14: bool = False
+    monthly_bto_call_dte: Optional[int] = None
+    rvol_15m: Optional[float] = None
+    confirmed_sto_cap_strike: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class Ch4Score:
+    """通道 4 動態排序評分結果。"""
+
+    symbol: str
+    score: float
+    base_score: float
+    high_price_bridge_bonus: float
+    high_price_bridge: bool
+    notes: tuple[str, ...] = ()
+
+
+def _finite(value: Optional[float]) -> bool:
+    return value is not None and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _positive(value: Optional[float]) -> bool:
+    return _finite(value) and value is not None and value > 0
+
+
+def _has_bridge_bto_flow(
+    has_monthly_bto_call_dte14: bool, monthly_bto_call_dte: Optional[int]
+) -> bool:
+    if has_monthly_bto_call_dte14 is True:
+        return True
+    return (
+        monthly_bto_call_dte is not None
+        and not isinstance(monthly_bto_call_dte, bool)
+        and monthly_bto_call_dte >= CH4_BRIDGE_BTO_MIN_DTE
+    )
+
+
+def _inspect_sto_caps(
+    records: tuple[StoCapRecord, ...], spot: float
+) -> tuple[Optional[StoCapRecord], Optional[str], Optional[float], list[str]]:
+    """彙整 STO 封頂狀態：僅 CONFIRMED_HARD_CAP 參與天花板計算，其餘僅附註記。"""
+    confirmed = effective_confirmed_sto_cap(records, spot)
+    notes: list[str] = []
+    spot_ok = _positive(spot)
+
+    non_hard: list[StoCapRecord] = []
+    has_cleared = False
+    for rec in records:
+        if rec.status == "CLEARED":
+            has_cleared = True
+            continue
+        if rec.status == "CONFIRMED_HARD_CAP":
+            continue
+        if not spot_ok or (_finite(rec.strike) and rec.strike > spot):
+            non_hard.append(rec)
+
+    for rec in non_hard:
+        if rec.status == "WEEKLY_PIN_NOISE":
+            notes.append(
+                f"STO 短週期雜訊提示（{rec.strike:.2f}C，DTE {rec.dte_at_detection}）：不構成硬封頂，不阻擋通道 4 進場"
+            )
+        elif rec.status == "INTRAWEEK_PRESSURE":
+            notes.append(
+                f"STO 週內壓力提示（{rec.strike:.2f}C，DTE {rec.dte_at_detection}）：不構成硬封頂，不阻擋通道 4 進場"
+            )
+        elif rec.status == "PROVISIONAL_CAP_WARNING":
+            notes.append(
+                f"STO 盤中暫定封頂警示（{rec.strike:.2f}C，DTE {rec.dte_at_detection}）：待盤後與次日 OI 驗證，不阻擋通道 4 進場"
+            )
+        elif rec.status == "PENDING_NEXT_DAY_OI":
+            notes.append(
+                f"STO 待次日 OI 驗證警示（{rec.strike:.2f}C，DTE {rec.dte_at_detection}）：尚未升級為硬封頂，不阻擋通道 4 進場"
+            )
+
+    if confirmed is not None:
+        return confirmed, confirmed.status, confirmed.strike, notes
+    if non_hard:
+        selected = min(
+            non_hard,
+            key=lambda r: (
+                _STO_NON_HARD_PRIORITY.get(r.status, 99),
+                r.strike,
+                r.expiry,
+            ),
+        )
+        return None, selected.status, selected.strike, notes
+    if has_cleared:
+        return None, "CLEARED", None, notes
+    return None, None, None, notes
+
+
+def _result(
+    inputs: Ch4Inputs,
+    status: EntryStatus,
+    reasons: list[str],
+    notes: list[str],
+    *,
+    shares: int = 0,
+    capital_pct: Optional[float] = None,
+    stop: Optional[float] = None,
+    risk: Optional[float] = None,
+    reward: Optional[float] = None,
+    rr: Optional[float] = None,
+    max_loss: Optional[float] = None,
+    premium: Optional[float] = None,
+    breakout_wall: Optional[float] = None,
+    new_call_wall: Optional[float] = None,
+    high_price_bridge: bool = False,
+    sto_cap_status: Optional[str] = None,
+    sto_cap_strike: Optional[float] = None,
+    macro_deadline_utc8: Optional[str] = None,
+) -> EntryEvaluation:
+    entry = status == "ENTRY"
+    vwap_val = (
+        float(inputs.session_vwap)
+        if inputs.session_vwap is not None and _positive(inputs.session_vwap)
+        else None
+    )
+    return EntryEvaluation(
+        channel="CH4",
+        symbol=inputs.symbol,
+        status=status,
+        priority=_PRIORITY if entry else None,
+        stage=None,
+        target_shares=shares if entry else 0,
+        target_capital_pct=capital_pct if entry else None,
+        entry_price=inputs.spot if entry else None,
+        stop_price=stop if entry else None,
+        risk_per_share=risk,
+        reward_per_share=reward,
+        rr=rr,
+        max_loss_pct_nav=max_loss if entry else None,
+        max_pain_premium_pct=premium,
+        breakout_wall=breakout_wall,
+        new_call_wall=new_call_wall,
+        reasons=tuple(reasons),
+        notes=tuple(notes),
+        risk_basis=(
+            f"max({CH4_STOP_ATR15_MULT:.1f}×ATR15, {CH4_STOP_MIN_PCT:.1f}%×現價, 近端正GEX失效線)"
+            if entry
+            else None
+        ),
+        session_vwap=vwap_val,
+        high_price_bridge=high_price_bridge if entry else False,
+        allow_covered_call=False,
+        allow_inverse_3x=False,
+        sto_cap_status=sto_cap_status,
+        sto_cap_strike=sto_cap_strike,
+        macro_close_deadline_utc8=macro_deadline_utc8,
+    )
+
+
+def evaluate_channel4(
+    inputs: Ch4Inputs, regime: RegimeDecision, now: datetime
+) -> EntryEvaluation:
+    """評估通道 4 催化劑反彈戰術零股進場；回傳 ENTRY／VETOED／BLOCKED。"""
+    today_et = to_et(now).date()
+    confirmed_cap, sto_status, sto_strike, sto_notes = _inspect_sto_caps(
+        inputs.sto_cap_records, inputs.spot
+    )
+
+    blocked: list[str] = []
+    liquidate, mdd_reasons = is_channel4_force_liquidate(
+        regime,
+        rolling_30d_mdd=inputs.rolling_30d_mdd,
+        mdd_level=inputs.mdd_level,
+    )
+    if not regime.allow_channel4:
+        if regime.regime == "B" and regime.regime_b_zone == "DEEP":
+            blocked.append("體制 B 深負區域（< -1.0%）：封鎖通道 4 新倉")
+        elif regime.regime == "A" or (
+            regime.regime == "B" and regime.regime_b_zone == "SHALLOW"
+        ):
+            if not liquidate:
+                blocked.append("體制路由已因 MDD / 風險閘門關閉通道 4 新倉")
+        elif regime.regime != "C":
+            blocked.append(
+                f"體制 {regime.regime} 不開放通道 4 新倉（僅體制 A 與體制 B 淺負）"
+            )
+    if liquidate:
+        blocked.extend(mdd_reasons)
+    if inputs.ch4_active_ticker is not None and inputs.ch4_active_ticker.strip():
+        blocked.append(
+            f"已持有通道 4 部位 {inputs.ch4_active_ticker}（最多 {CH4_MAX_ACTIVE} 檔）"
+        )
+    if blocked:
+        return _result(
+            inputs,
+            "BLOCKED",
+            blocked,
+            sto_notes,
+            sto_cap_status=sto_status,
+            sto_cap_strike=sto_strike,
+        )
+
+    macro_deadline: Optional[str] = None
+    macro_notes: list[str] = list(sto_notes)
+    if inputs.macro_events or not inputs.calendar_known:
+        macro_gate = evaluate_ch4_macro_blackout(
+            inputs.macro_events,
+            now,
+            inputs.calendar_known,
+            inputs.macro_exemption,
+            is_trading_day=inputs.is_trading_day,
+        )
+        if not macro_gate.allowed:
+            return _result(
+                inputs,
+                "BLOCKED",
+                list(macro_gate.reasons),
+                macro_notes,
+                sto_cap_status=sto_status,
+                sto_cap_strike=sto_strike,
+            )
+        macro_deadline = macro_gate.tail_flatten_deadline_utc8
+        if macro_gate.exempted and macro_deadline is not None:
+            macro_notes.append(
+                f"總經 Tier-1 縮窗豁免放行，強制尾盤平倉截止時間：{macro_deadline}"
+            )
+
+    if not (_positive(inputs.spot) and _positive(inputs.nav)):
+        return _result(
+            inputs,
+            "VETOED",
+            ["資料否決：現價或總資產（NAV）無效"],
+            macro_notes,
+            sto_cap_status=sto_status,
+            sto_cap_strike=sto_strike,
+            macro_deadline_utc8=macro_deadline,
+        )
+
+    veto = evaluate_common_vetoes(
+        "CH4",
+        spot=inputs.spot,
+        max_pain=inputs.max_pain,
+        earnings_date=inputs.earnings_date,
+        today_et=today_et,
+        quality=inputs.quality,
+    )
+    reasons: list[str] = list(veto.reasons)
+    notes: list[str] = [*macro_notes, *veto.notes]
+
+    # 鎖 1：可驗證基本面或機構催化劑
+    if not inputs.catalyst.is_valid:
+        reasons.append(
+            "鎖 1 未過：缺少可驗證的基本面或機構催化劑（Tier-1 投行升評／重大商業合約／DDP 雙重命中）"
+        )
+
+    # 鎖 2：(+) LONG_GAMMA、日線催化動能（豁免 W／3D 與擠壓解除）、15m > 0、站上當日 VWAP
+    if not _positive(inputs.stock_gamma_flip):
+        reasons.append("資料否決：個股 Gamma Flip 缺失或無效")
+    else:
+        assert inputs.stock_gamma_flip is not None
+        if inputs.spot <= inputs.stock_gamma_flip:
+            reasons.append(
+                f"鎖 2 未過：現價 {inputs.spot:.2f} 未高於個股 Gamma Flip {inputs.stock_gamma_flip:.2f}（非正 Gamma 環境）"
+            )
+
+    if not inputs.momentum.d_catalyst_momentum_ok:
+        reasons.append("鎖 2 未過：日線催化動能未達標（須綠點、負軸收斂或為正）")
+    elif inputs.momentum.d_squeeze_status in ("⚪ 解除", "Release"):
+        notes.append("日線擠壓狀態為解除（Release），通道 4 催化反彈豁免擠壓限制")
+
+    if not _finite(inputs.momentum.m15) or (inputs.momentum.m15 or 0.0) <= 0:
+        reasons.append("鎖 2 未過：15 分鐘動能（15m）未轉正或缺失")
+
+    if not _positive(inputs.session_vwap):
+        reasons.append("資料否決：當日 VWAP 缺失或無效")
+    else:
+        assert inputs.session_vwap is not None
+        if inputs.spot < inputs.session_vwap - _EPS:
+            reasons.append(
+                f"鎖 2 未過：現價 {inputs.spot:.2f} 低於當日 VWAP {inputs.session_vwap:.2f}"
+            )
+
+    # 鎖 3：有效天花板（min(CallWall, 已確認 STO 硬封頂)）上方空間 ≥ 2.0%
+    ceiling: Optional[float] = None
+    if not _positive(inputs.call_wall):
+        reasons.append("資料否決：CallWall 缺失或無效")
+    else:
+        assert inputs.call_wall is not None
+        ceiling = inputs.call_wall
+        if confirmed_cap is not None:
+            ceiling = min(ceiling, confirmed_cap.strike)
+        room_pct = (ceiling - inputs.spot) / inputs.spot * 100.0
+        if room_pct < CH4_MIN_ROOM_PCT - _EPS:
+            reasons.append(
+                f"鎖 3 未過：上方有效空間 {room_pct:.2f}% < {CH4_MIN_ROOM_PCT:.1f}%（天花板 {ceiling:.2f}）"
+            )
+
+    # 停損距離計算與 US $0.01 Tick 量化
+    stop_price: Optional[float] = None
+    effective_risk: Optional[float] = None
+    reward: Optional[float] = None
+    rr: Optional[float] = None
+    if not _positive(inputs.atr_15m):
+        reasons.append("資料否決：15 分 ATR 缺失或無效")
+    else:
+        assert inputs.atr_15m is not None
+        spot_dec = Decimal(str(inputs.spot))
+        atr_dist_dec = Decimal(str(CH4_STOP_ATR15_MULT)) * Decimal(str(inputs.atr_15m))
+        min_dist_dec = spot_dec * Decimal(str(CH4_STOP_MIN_PCT)) / Decimal("100")
+        gex_dist_dec = Decimal("0")
+        if (
+            _positive(inputs.near_pos_gex_invalidation_line)
+            and inputs.near_pos_gex_invalidation_line is not None
+            and inputs.near_pos_gex_invalidation_line < inputs.spot
+        ):
+            gex_dist_dec = spot_dec - Decimal(
+                str(inputs.near_pos_gex_invalidation_line)
+            )
+        raw_stop_dist_dec = max(atr_dist_dec, min_dist_dec, gex_dist_dec)
+        max_stop_dist_dec = spot_dec * Decimal(str(CH4_STOP_MAX_PCT)) / Decimal("100")
+        if raw_stop_dist_dec > max_stop_dist_dec + Decimal("1e-9"):
+            pct_width = float(raw_stop_dist_dec / spot_dec * Decimal("100"))
+            reasons.append(
+                f"停損寬度 {pct_width:.2f}% 超過上限 {CH4_STOP_MAX_PCT:.1f}%，放棄本筆訊號"
+            )
+        else:
+            stop_dist_q = raw_stop_dist_dec.quantize(_TICK_CENT, rounding=ROUND_HALF_UP)
+            stop_dec = spot_dec - stop_dist_q
+            stop_price = round(float(stop_dec), 2)
+            effective_risk = float(spot_dec - Decimal(str(stop_price)))
+            if ceiling is not None:
+                reward = ceiling - inputs.spot
+                rr = risk_reward_ratio(reward, effective_risk)
+
+    if reasons or stop_price is None or effective_risk is None or stop_price <= 0:
+        return _result(
+            inputs,
+            "VETOED",
+            reasons or ["資料否決：停損價計算無效"],
+            notes,
+            risk=effective_risk,
+            reward=reward,
+            rr=rr,
+            premium=veto.max_pain_premium_pct,
+            new_call_wall=ceiling,
+            sto_cap_status=sto_status,
+            sto_cap_strike=sto_strike,
+            macro_deadline_utc8=macro_deadline,
+        )
+
+    # 跨通道權益預算與零股計算（6% 名目 / 0.30% NAV 風險 / 剩餘預算）
+    budget = available_equity_budget(
+        regime.regime, inputs.nav, inputs.current_non_boxx_equity
+    )
+    sizing = compute_ch4_shares(inputs.nav, inputs.spot, stop_price, budget)
+    if sizing.abandoned or sizing.shares < 1:
+        return _result(
+            inputs,
+            "VETOED",
+            list(sizing.reasons)
+            or ["可用預算或風險額度不足以買進 1 股，放棄本筆通道 4 進場"],
+            notes,
+            risk=effective_risk,
+            reward=reward,
+            rr=rr,
+            premium=veto.max_pain_premium_pct,
+            new_call_wall=ceiling,
+            sto_cap_status=sto_status,
+            sto_cap_strike=sto_strike,
+            macro_deadline_utc8=macro_deadline,
+        )
+
+    bridge = is_high_price_leader(inputs.spot, inputs.nav) and _has_bridge_bto_flow(
+        inputs.has_monthly_bto_call_dte14, inputs.monthly_bto_call_dte
+    )
+    if bridge:
+        notes.append(
+            "[高價龍頭跨通道銜接] 屬高價龍頭且具月選 BTO Call（DTE ≥ 14），禁止轉正併入通道 1，維持通道 4 獨立運轉"
+        )
+    notes.append("零股催化反彈部位嚴禁開立 Covered Call（CC）或買入 −3x 反向槓桿 ETF")
+
+    entry_reason = (
+        "通道 4 四道鎖全過：具可驗證催化劑、正 Gamma 且站上 VWAP、"
+        f"有效空間充足（停損 ${stop_price:.2f}、{sizing.shares} 股）"
+    )
+    return _result(
+        inputs,
+        "ENTRY",
+        [entry_reason],
+        notes,
+        shares=sizing.shares,
+        capital_pct=sizing.nominal_pct_nav,
+        stop=stop_price,
+        risk=effective_risk,
+        reward=reward,
+        rr=rr,
+        max_loss=sizing.risk_pct_nav,
+        premium=veto.max_pain_premium_pct,
+        new_call_wall=ceiling,
+        high_price_bridge=bridge,
+        sto_cap_status=sto_status,
+        sto_cap_strike=sto_strike,
+        macro_deadline_utc8=macro_deadline,
+    )
+
+
+def score_ch4_candidate(inp: Ch4ScoreInputs) -> Ch4Score:
+    """計算單一通道 4 候選標的之動態排序分數；高價龍頭且具 DTE ≥ 14 月選 BTO Call 加權。"""
+    base = 0.0
+    if inp.catalyst is not None:
+        catalyst_hits = sum(
+            1
+            for flag in (
+                inp.catalyst.tier1_bank_upgrade,
+                inp.catalyst.major_commercial_deal,
+                inp.catalyst.ddp_double_hit,
+            )
+            if flag is True
+        )
+        base += _CATALYST_POINTS_EACH * catalyst_hits
+
+    mom = inp.momentum
+    if mom.d_catalyst_momentum_ok:
+        base += _MOMENTUM_OK_POINTS
+    if mom.d_green_dot:
+        base += _GREEN_DOT_POINTS
+    if mom.d_expanding:
+        base += _D_EXPANDING_POINTS
+    if _positive(mom.m15):
+        base += _M15_POSITIVE_POINTS
+
+    ceiling: Optional[float] = inp.call_wall if _positive(inp.call_wall) else None
+    if _positive(inp.confirmed_sto_cap_strike):
+        assert inp.confirmed_sto_cap_strike is not None
+        ceiling = (
+            inp.confirmed_sto_cap_strike
+            if ceiling is None
+            else min(ceiling, inp.confirmed_sto_cap_strike)
+        )
+    if _positive(inp.spot) and ceiling is not None:
+        assert inp.spot is not None
+        room_pct = (ceiling - inp.spot) / inp.spot * 100.0
+        base += _ROOM_POINTS_PER_PCT * min(max(room_pct, 0.0), _ROOM_PCT_CAP)
+
+    if _positive(inp.rvol_15m):
+        assert inp.rvol_15m is not None
+        if inp.rvol_15m >= _RVOL_BONUS_MIN - _EPS:
+            base += min(
+                (inp.rvol_15m - _RVOL_BONUS_BASE) * _RVOL_BONUS_MULT,
+                _RVOL_BONUS_MAX,
+            )
+
+    bridge = is_high_price_leader(inp.spot, inp.nav) and _has_bridge_bto_flow(
+        inp.has_monthly_bto_call_dte14, inp.monthly_bto_call_dte
+    )
+    bonus = CH4_HIGH_PRICE_BRIDGE_BONUS if bridge else 0.0
+    notes: tuple[str, ...] = ("[高價龍頭跨通道銜接]",) if bridge else ()
+    return Ch4Score(
+        symbol=inp.symbol,
+        score=base + bonus,
+        base_score=base,
+        high_price_bridge_bonus=bonus,
+        high_price_bridge=bridge,
+        notes=notes,
+    )
+
+
+def rank_ch4_candidates(items: Iterable[Ch4ScoreInputs]) -> list[Ch4Score]:
+    """依動態總分由高至低排序通道 4 候選標的；同分依代號字母序排列。"""
+    return sorted(
+        (score_ch4_candidate(item) for item in items),
+        key=lambda s: (-s.score, s.symbol),
+    )

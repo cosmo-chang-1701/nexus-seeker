@@ -28,13 +28,22 @@ from market_analysis.push_engine.ch1_mechanisms import (
     RetestPlan,
     empty_pin_result,
 )
-from market_analysis.push_engine.channel1_right_side import Ch1Inputs
+from market_analysis.push_engine.channel1_right_side import (
+    Ch1Inputs,
+    evaluate_channel1 as real_evaluate_channel1,
+)
 from market_analysis.push_engine.common import (
     EntryEvaluation,
     EntryStatus,
     MomentumSnapshot,
 )
 from market_analysis.push_engine.silence_gate import SessionContext
+from market_analysis.push_engine.sto_cap import (
+    StoCapRecord,
+    create_intraday_sto_cap,
+    review_sto_cap_post_market,
+    verify_sto_cap_next_day_oi,
+)
 from services.account_snapshot import AccountSnapshot
 from services.push_engine_ch1_inputs import Ch1MarketSnapshot, EdgePinNoise
 from tests.unit.test_push_engine_dry_run import Harness, M, at, h
@@ -968,3 +977,163 @@ def test_new_module_never_references_dm_or_notify() -> None:
 def test_new_module_has_no_suppressions() -> None:
     text = _new_source()
     assert "# type: ignore" not in text and "# noqa" not in text
+
+
+# ── STO 封頂接線與盤中初檢持久化 ──────────────────────────────────────────
+async def test_ch1_passes_sto_cap_records_confirmed_vs_provisional(
+    c: Ch1Harness,
+) -> None:
+    provisional = create_intraday_sto_cap(
+        "NVDA", "2026-12-18", 100.5, 16, 1000, 800, WED.isoformat()
+    )
+    confirmed = verify_sto_cap_next_day_oi(
+        review_sto_cap_post_market(provisional, post_market_is_sto=True),
+        next_day_oi=1500,
+        confirmed_trade_date=WED.isoformat(),
+    )
+    c.snapshot_fields = {
+        "spot": 100.0,
+        "call_wall": 115.0,
+        "stock_gamma_flip": 95.0,
+        "structure_invalidation": 97.0,
+        "momentum": MomentumSnapshot(w=1.0, d3=1.0, d=1.0, m65=1.0),
+        "sto_cap_records": (provisional,),
+    }
+    with patch(f"{N}.evaluate_channel1", side_effect=real_evaluate_channel1):
+        await run(c, WED, 11, 45)
+        prov_row = c.ch1_rows()[-1]
+        assert (
+            prov_row["payload"]["diagnostics"]["sto_cap_status"]
+            == "PROVISIONAL_CAP_WARNING"
+        )
+        assert not any("確認 STO 硬封頂" in r for r in prov_row["reasons"])
+
+        # 改為 CONFIRMED_HARD_CAP 後，100.50 的硬封頂應壓縮上方空間而否決（即使影子 UOA 通過）
+        c.snapshot_fields["sto_cap_records"] = (confirmed,)
+        await run(c, WED, 12, 20)
+        conf_row = c.ch1_rows()[-1]
+        assert (
+            conf_row["payload"]["diagnostics"]["sto_cap_status"] == "CONFIRMED_HARD_CAP"
+        )
+        assert conf_row["payload"]["diagnostics"]["sto_cap_strike"] == 100.5
+        assert conf_row["payload"]["diagnostics"]["shadow"]["status"] == "VETOED"
+
+
+async def test_ch1_persists_intraday_sto_candidates_and_preserves_confirmed(
+    c: Ch1Harness,
+) -> None:
+    existing_confirmed = verify_sto_cap_next_day_oi(
+        review_sto_cap_post_market(
+            create_intraday_sto_cap(
+                "NVDA", "2026-12-18", 120.0, 16, 1000, 800, "2026-12-01"
+            ),
+            post_market_is_sto=True,
+        ),
+        next_day_oi=1500,
+        confirmed_trade_date="2026-12-02",
+    )
+    c.snapshot_fields = {"sto_cap_records": (existing_confirmed,)}
+    uoa_payload = {
+        "physical_cap_strikes": [
+            {
+                "strike": 102.0,
+                "type": "CALL",
+                "action": "STO",
+                "expiry": "2026-12-04",
+                "dte": 2,
+                "sto_dte_bucket": "WEEKLY_PIN_NOISE",
+                "volume": 600,
+                "oi": 500,
+                "ratio": 1.2,
+            },
+            {
+                "strike": 106.0,
+                "type": "CALL",
+                "action": "STO",
+                "expiry": "2026-12-05",
+                "dte": 3,
+                "sto_dte_bucket": "INTRAWEEK_PRESSURE",
+                "volume": 700,
+                "oi": 500,
+                "ratio": 1.4,
+            },
+            {
+                "strike": 112.0,
+                "type": "CALL",
+                "action": "🔴 賣出開倉 (STO - Bid)",
+                "expiry": "2026-12-18",
+                "dte": 16,
+                "sto_dte_bucket": "MIDTERM_TWO_STAGE",
+                "volume": 900,
+                "oi": 800,
+                "ratio": 1.125,
+            },
+            {
+                "strike": 120.0,
+                "type": "CALL",
+                "action": "STO",
+                "expiry": "2026-12-18",
+                "dte": 16,
+                "sto_dte_bucket": "MIDTERM_TWO_STAGE",
+                "volume": 1000,
+                "oi": 800,
+                "ratio": 1.25,
+            },
+        ]
+    }
+    saved: list[tuple[str, StoCapRecord]] = []
+
+    async def capture_upsert(mode: str, rec: StoCapRecord) -> None:
+        saved.append((mode, rec))
+
+    with (
+        patch(f"{N}.get_kv_cache", return_value=uoa_payload),
+        patch.object(push_state, "upsert_sto_cap", side_effect=capture_upsert),
+    ):
+        await run(c, WED, 11, 45)
+
+    assert all(m == push_state.MODE_DRY_RUN for m, _ in saved)
+    by_strike = {rec.strike: rec for _, rec in saved}
+    assert set(by_strike) == {102.0, 106.0, 112.0}
+    assert by_strike[102.0].status == "WEEKLY_PIN_NOISE"
+    assert by_strike[106.0].status == "INTRAWEEK_PRESSURE"
+    assert by_strike[112.0].status == "PROVISIONAL_CAP_WARNING"
+    # 既有的 CONFIRMED_HARD_CAP（120.0）不得被盤中掃描覆寫回 PROVISIONAL_CAP_WARNING
+    assert 120.0 not in by_strike
+    # 本輪 Ch1Inputs 收到既有硬封頂加上新寫入的暫定/短週期紀錄
+    assert len(c.evaluated[0].sto_cap_records) == 4
+
+
+async def test_ch1_sto_cap_snapshot_failure_skips_intraday_upsert(
+    c: Ch1Harness,
+) -> None:
+    uoa_payload = {
+        "physical_cap_strikes": [
+            {
+                "strike": 120.0,
+                "type": "CALL",
+                "action": "STO",
+                "expiry": "2026-12-18",
+                "dte": 16,
+                "sto_dte_bucket": "MIDTERM_TWO_STAGE",
+                "volume": 1000,
+                "oi": 800,
+                "ratio": 1.25,
+            }
+        ]
+    }
+    upsert_mock = patch.object(
+        push_state, "upsert_sto_cap", side_effect=AssertionError("should not upsert")
+    )
+
+    for fields in (
+        {"sto_cap_records_ok": False, "data_gaps": ()},
+        {"sto_cap_records_ok": True, "data_gaps": ("STO 封頂狀態讀取失敗",)},
+    ):
+        c.snapshot_fields = fields
+        with (
+            patch(f"{N}.get_kv_cache", return_value=uoa_payload),
+            upsert_mock,
+        ):
+            await run(c, WED, 11, 45)
+        assert c.evaluated[-1].sto_cap_records == ()

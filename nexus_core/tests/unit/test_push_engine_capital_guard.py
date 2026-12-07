@@ -7,14 +7,25 @@ from typing import Any, Optional
 import pytest
 
 from market_analysis.push_engine.capital_guard import (
+    CH4_MAX_LOSS_PCT_NAV,
+    CH4_MAX_NOMINAL_PCT,
+    HIGH_PRICE_LEADER_USD,
+    REGIME_A_MAX_EQUITY_PCT,
+    REGIME_B_WITH_CH4_BOXX_MIN_PCT,
+    REGIME_B_WITH_CH4_MAX_TOTAL_PCT,
     Ch1Limits,
+    Ch4SizingResult,
     RegimeACheck,
     RegimeBCapCheck,
+    available_equity_budget,
     boxx_after_buy_pct,
+    can_merge_ch4_into_ch1,
     ch1_limits,
     check_regime_b_cap,
+    compute_ch4_shares,
     count_regime_a_slots,
     evaluate_regime_a_capital,
+    is_high_price_leader,
     is_mid_price,
     regime_b_line,
 )
@@ -201,3 +212,126 @@ def test_regime_b_line() -> None:
     assert regime_b_line(16.0, 1, 2, 1, 1) == (
         "體制 B 雙軌曝險 16.0% / 22%（通道2: 1/2・通道3: 1/1）"
     )
+
+
+def test_ch4_capital_constants() -> None:
+    assert REGIME_B_WITH_CH4_MAX_TOTAL_PCT == 25.0
+    assert REGIME_B_WITH_CH4_BOXX_MIN_PCT == 75.0
+    assert REGIME_A_MAX_EQUITY_PCT == 60.0
+    assert CH4_MAX_NOMINAL_PCT == 6.0
+    assert CH4_MAX_LOSS_PCT_NAV == 0.30
+    assert HIGH_PRICE_LEADER_USD == 450.0
+
+
+def test_is_high_price_leader_boundaries() -> None:
+    assert is_high_price_leader(450.0, 100_000.0) is False
+    assert is_high_price_leader(450.01, 100_000.0) is True
+    # 即使低於 45% NAV，只要股價 > $450 仍屬高價龍頭
+    assert is_high_price_leader(450.01, 200_000.0) is True
+    # 即使股價 < $450，只要百股 > 45% NAV 仍屬高價龍頭
+    assert is_high_price_leader(225.0, 50_000.0) is False
+    assert is_high_price_leader(225.01, 50_000.0) is True
+    for bad in (None, NAN, INF, True, 0.0, -10.0):
+        assert is_high_price_leader(bad, 100_000.0) is False
+        assert is_high_price_leader(200.0, bad) is False
+
+
+def test_can_merge_ch4_into_ch1() -> None:
+    ok, reasons = can_merge_ch4_into_ch1(
+        spot=200.0, nav=100_000.0, regime="A", w=1.0, d3=0.5, avg_cost=190.0
+    )
+    assert ok is True and reasons == ()
+
+    # 百股 > 45% NAV 嚴禁併入
+    high_ok, high_reasons = can_merge_ch4_into_ch1(
+        spot=450.01, nav=100_000.0, regime="A", w=1.0, d3=0.5, avg_cost=400.0
+    )
+    assert high_ok is False and any("45% NAV" in r for r in high_reasons)
+
+    # 非體制 A、動能未轉正、或未獲利（spot <= avg_cost）皆禁止
+    assert (
+        can_merge_ch4_into_ch1(
+            spot=200.0, nav=100_000.0, regime="B", w=1.0, d3=0.5, avg_cost=190.0
+        )[0]
+        is False
+    )
+    assert (
+        can_merge_ch4_into_ch1(
+            spot=200.0, nav=100_000.0, regime="A", w=0.0, d3=0.5, avg_cost=190.0
+        )[0]
+        is False
+    )
+    assert (
+        can_merge_ch4_into_ch1(
+            spot=200.0, nav=100_000.0, regime="A", w=1.0, d3=-0.1, avg_cost=190.0
+        )[0]
+        is False
+    )
+    assert (
+        can_merge_ch4_into_ch1(
+            spot=190.0, nav=100_000.0, regime="A", w=1.0, d3=0.5, avg_cost=190.0
+        )[0]
+        is False
+    )
+    assert (
+        can_merge_ch4_into_ch1(
+            spot=200.0, nav=100_000.0, regime="A", w=None, d3=0.5, avg_cost=None
+        )[0]
+        is False
+    )
+
+
+def test_available_equity_budget_and_regime_b_compression() -> None:
+    assert available_equity_budget("A", 100_000.0, 40_000.0) == pytest.approx(20_000.0)
+    assert available_equity_budget("A", 100_000.0, 65_000.0) == pytest.approx(0.0)
+
+    # 體制 B 已佔 22%（Ch2+Ch3）→ 通道 4 僅餘 3%（$3,000）可用預算
+    assert available_equity_budget("B", 100_000.0, 22_000.0) == pytest.approx(3_000.0)
+    assert available_equity_budget("B", 100_000.0, 26_000.0) == pytest.approx(0.0)
+
+    assert available_equity_budget("C", 100_000.0, 0.0) == pytest.approx(0.0)
+    assert available_equity_budget("UNKNOWN", 100_000.0, 0.0) == pytest.approx(0.0)
+
+    for bad in (None, NAN, INF, True, -1.0):
+        assert available_equity_budget("A", 100_000.0, bad) is None
+        assert available_equity_budget("A", bad, 0.0) is None
+    assert available_equity_budget("A", 0.0, 0.0) is None
+
+
+def test_compute_ch4_shares_nominal_risk_and_compression() -> None:
+    # 受 6% 名目上限約束（$6,000 / $200 = 30 股 < $300 / $1 = 300 股）
+    r_nom = compute_ch4_shares(100_000.0, 200.0, 199.0, 10_000.0)
+    assert isinstance(r_nom, Ch4SizingResult)
+    assert r_nom.abandoned is False
+    assert r_nom.shares == 30
+    assert r_nom.nominal_cap == pytest.approx(6_000.0)
+    assert r_nom.nominal_pct_nav == pytest.approx(6.0)
+    assert r_nom.risk_pct_nav == pytest.approx(0.03)
+
+    # 受 0.30% NAV 風險上限約束（$300 / $10 = 30 股 < $6,000 / $100 = 60 股）
+    r_risk = compute_ch4_shares(100_000.0, 100.0, 90.0, 10_000.0)
+    assert r_risk.abandoned is False
+    assert r_risk.shares == 30
+    assert r_risk.risk_pct_nav == pytest.approx(0.30)
+
+    # 體制 B 22% 已占用 → 剩餘 3%（$3,000）壓縮通道 4 至 <= 3%
+    budget = available_equity_budget("B", 100_000.0, 22_000.0)
+    r_comp = compute_ch4_shares(100_000.0, 100.0, 98.0, budget)
+    assert r_comp.abandoned is False
+    assert r_comp.shares == 30
+    assert r_comp.nominal_pct_nav == pytest.approx(3.0)
+
+    # 不足 1 股 → abandoned=True, shares=0
+    r_small = compute_ch4_shares(100_000.0, 4_000.0, 3_900.0, 3_000.0)
+    assert r_small.abandoned is True and r_small.shares == 0
+    r_zero_budget = compute_ch4_shares(100_000.0, 100.0, 95.0, 0.0)
+    assert r_zero_budget.abandoned is True and r_zero_budget.shares == 0
+
+    # 停損 >= 進場或無效輸入 → fail-closed
+    assert compute_ch4_shares(100_000.0, 100.0, 100.0, 6_000.0).abandoned is True
+    assert compute_ch4_shares(100_000.0, 100.0, 101.0, 6_000.0).abandoned is True
+    for bad in (None, NAN, INF, True, -1.0):
+        assert compute_ch4_shares(bad, 100.0, 95.0, 6_000.0).abandoned is True
+        assert compute_ch4_shares(100_000.0, bad, 95.0, 6_000.0).abandoned is True
+        assert compute_ch4_shares(100_000.0, 100.0, bad, 6_000.0).abandoned is True
+        assert compute_ch4_shares(100_000.0, 100.0, 95.0, bad).abandoned is True

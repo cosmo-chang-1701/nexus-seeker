@@ -10,40 +10,57 @@ from database.core import get_migrations
 from database.migrations import v100_add_push_engine_state as mig_v100
 from database.push_engine_state import (
     ACTION_BREAKDOWN_EXECUTE,
+    ACTION_CH4_TIME_STOP,
     ACTION_MINUS3X_LIQUIDATE,
     ACTION_STATUS_CANCELLED,
     ACTION_STATUS_PENDING,
     ACTION_STATUS_REMINDED,
     CHANNEL_CH1,
+    CHANNEL_CH4,
     CHANNEL_RS_LEADER,
     CHANNEL_STAGE0,
     MODE_DRY_RUN,
     MODE_LIVE,
     OPEX_REEVAL_STATUSES,
+    Ch4Meta,
     DryRunLogEntry,
     EnginePosition,
     add_opex_reeval_item,
     archive_opex_reeval_week,
+    ch4_position,
     complete_opex_reeval_item,
     expire_opex_reeval_items,
     get_actions_for_date,
+    get_active_sto_caps,
     get_cc_flags,
+    get_ch4_meta,
+    get_confirmed_sto_caps,
     get_cooldown,
     get_daily_state,
     get_dry_run_log,
     get_engine_positions,
     get_opex_reeval_items,
+    get_pending_oi_sto_caps,
     increment_active_trades,
     log_dry_run,
     mark_long_stopout,
+    remove_ch4_meta,
     remove_engine_position,
     rs_leader_position,
     schedule_action,
     set_cc_flag,
     set_cooldown,
     stage0_active_tickers,
+    unlock_weekly_sto_caps,
     update_action_status,
+    upsert_ch4_meta,
     upsert_engine_position,
+    upsert_sto_cap,
+)
+from market_analysis.push_engine.sto_cap import (
+    create_intraday_sto_cap,
+    review_sto_cap_post_market,
+    verify_sto_cap_next_day_oi,
 )
 
 _TABLES = (
@@ -63,6 +80,8 @@ _CLEAN_STATEMENTS = (
     "DELETE FROM push_engine_scheduled_actions",
     "DELETE FROM push_engine_dry_run_log",
     "DELETE FROM push_engine_opex_reeval",
+    "DELETE FROM push_engine_sto_caps",
+    "DELETE FROM push_engine_ch4_meta",
 )
 
 
@@ -93,7 +112,7 @@ def test_migration_v100_present_and_contiguous() -> None:
     assert mig_v100.description
     versions = [m["version"] for m in get_migrations() if m["version"] >= 90]
     assert versions == list(range(90, max(versions) + 1))
-    assert max(versions) == 102
+    assert max(versions) == 103
     for table in _TABLES:
         assert f"CREATE TABLE IF NOT EXISTS {table}" in mig_v100.sql
 
@@ -401,3 +420,128 @@ def test_get_opex_items_read_failure_raises() -> None:
     ):
         with pytest.raises(RuntimeError):
             get_opex_reeval_items(MODE_DRY_RUN, ("PENDING",))
+
+
+def test_ch4_position_and_constants() -> None:
+    assert CHANNEL_CH4 == "CH4"
+    assert ACTION_CH4_TIME_STOP == "CH4_TIME_STOP"
+    assert ch4_position([_pos("AMD", CHANNEL_STAGE0)]) is None
+    pos = ch4_position(
+        [
+            _pos("TSLA", CHANNEL_CH4, avg_cost=300.0),
+            _pos("NVDA", CHANNEL_CH4, avg_cost=120.0),
+            _pos("AMD", CHANNEL_CH1),
+        ]
+    )
+    assert pos is not None and pos.symbol == "NVDA" and pos.channel == CHANNEL_CH4
+
+
+@pytest.mark.asyncio
+async def test_sto_cap_crud_queries_and_weekly_unlock() -> None:
+    pltr_pin = create_intraday_sto_cap(
+        "pltr", "2026-12-04", 70.0, 0, 800, 500, "2026-12-04"
+    )
+    pltr_intra = create_intraday_sto_cap(
+        "pltr", "2026-12-11", 75.0, 4, 600, 500, "2026-12-07"
+    )
+    net_prov = create_intraday_sto_cap(
+        "net", "2026-12-18", 400.0, 14, 1500, 1000, "2026-12-04"
+    )
+    arm_pending = review_sto_cap_post_market(
+        create_intraday_sto_cap(
+            "arm", "2026-12-24", 185.0, 20, 4000, 1200, "2026-12-04"
+        ),
+        post_market_is_sto=True,
+    )
+    nvda_confirmed = verify_sto_cap_next_day_oi(
+        review_sto_cap_post_market(
+            create_intraday_sto_cap(
+                "nvda", "2026-12-24", 150.0, 20, 2000, 1000, "2026-12-03"
+            ),
+            post_market_is_sto=True,
+        ),
+        next_day_oi=2200,
+        confirmed_trade_date="2026-12-04",
+    )
+
+    for rec in (pltr_pin, pltr_intra, net_prov, arm_pending, nvda_confirmed):
+        await upsert_sto_cap(MODE_DRY_RUN, rec)
+
+    assert len(get_active_sto_caps(MODE_DRY_RUN)) == 5
+    assert [r.symbol for r in get_active_sto_caps(MODE_DRY_RUN, symbol="pltr")] == [
+        "PLTR",
+        "PLTR",
+    ]
+    assert [r.symbol for r in get_pending_oi_sto_caps(MODE_DRY_RUN)] == ["ARM"]
+    confirmed = get_confirmed_sto_caps(MODE_DRY_RUN)
+    assert len(confirmed) == 1
+    assert confirmed[0].symbol == "NVDA"
+    assert confirmed[0].oi_delta == 1200
+    assert confirmed[0].confirmed_trade_date == "2026-12-04"
+    assert get_active_sto_caps(MODE_LIVE) == []
+
+    # 週五收盤只解鎖 DTE <= 4，保留 DTE >= 5
+    unlocked = await unlock_weekly_sto_caps(MODE_DRY_RUN)
+    assert unlocked == 2
+    remaining = get_active_sto_caps(MODE_DRY_RUN)
+    assert [r.symbol for r in remaining] == ["ARM", "NET", "NVDA"]
+    assert get_active_sto_caps(MODE_DRY_RUN, symbol="PLTR") == []
+
+    # NET 盤後轉 BTO 解除
+    net_cleared = review_sto_cap_post_market(net_prov, post_market_is_sto=False)
+    await upsert_sto_cap(MODE_DRY_RUN, net_cleared)
+    assert [r.symbol for r in get_active_sto_caps(MODE_DRY_RUN)] == ["ARM", "NVDA"]
+
+    # 重複解鎖已無短週期項目
+    assert await unlock_weekly_sto_caps(MODE_DRY_RUN) == 0
+
+
+@pytest.mark.asyncio
+async def test_ch4_meta_crud_and_isolation() -> None:
+    assert get_ch4_meta(1, MODE_DRY_RUN, "nvda") is None
+    await upsert_ch4_meta(
+        1,
+        MODE_DRY_RUN,
+        Ch4Meta(
+            symbol="nvda",
+            stop_price=118.5,
+            breakeven_locked=True,
+            high_price_bridge=135.0,
+            catalyst_summary="財報後跳空延續",
+        ),
+    )
+    got = get_ch4_meta(1, MODE_DRY_RUN, "NVDA")
+    assert got == Ch4Meta(
+        symbol="NVDA",
+        stop_price=118.5,
+        breakeven_locked=True,
+        high_price_bridge=135.0,
+        catalyst_summary="財報後跳空延續",
+    )
+    assert get_ch4_meta(2, MODE_DRY_RUN, "NVDA") is None
+    assert get_ch4_meta(1, MODE_LIVE, "NVDA") is None
+
+    # 非有限浮點數寫入時轉 NULL
+    await upsert_ch4_meta(
+        1,
+        MODE_DRY_RUN,
+        Ch4Meta(
+            symbol="NVDA",
+            stop_price=float("nan"),
+            breakeven_locked=False,
+            high_price_bridge=float("inf"),
+            catalyst_summary=None,
+        ),
+    )
+    updated = get_ch4_meta(1, MODE_DRY_RUN, "nvda")
+    assert updated == Ch4Meta(
+        symbol="NVDA",
+        stop_price=None,
+        breakeven_locked=False,
+        high_price_bridge=None,
+        catalyst_summary=None,
+    )
+
+    assert await remove_ch4_meta(1, MODE_DRY_RUN, "nvda") == 1
+    assert await remove_ch4_meta(1, MODE_DRY_RUN, "nvda") == 0
+    assert get_ch4_meta(1, MODE_DRY_RUN, "NVDA") is None

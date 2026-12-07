@@ -17,6 +17,8 @@ from typing import Any, Literal, Optional
 from market_analysis.mdd_guard import MDD_LEVEL_LABELS, STATE_YELLOW
 from market_analysis.push_engine.capital_guard import (
     BOXX_MIN_NAV_PCT,
+    CH4_MAX_LOSS_PCT_NAV,
+    CH4_MAX_NOMINAL_PCT,
     MID_PRICE_MAX,
     MID_PRICE_MIN,
     regime_b_line,
@@ -25,16 +27,21 @@ from market_analysis.push_engine.ch1_mechanisms import PinNoiseResult, RetestPla
 from market_analysis.push_engine.channel2_stage0 import STAGE0_MAX_TICKERS
 from market_analysis.push_engine.channel3_rs_leader import RS_MAX_ACTIVE
 from market_analysis.push_engine.clock import format_utc8
-from market_analysis.push_engine.silence_gate import (
-    DAILY_CIRCUIT_BREAKER_MAX_TRADES,
-)
 from market_analysis.push_engine.common import (
+    CH4_ACTION_LIQUIDATE,
+    CH4_ACTION_MACRO_FLATTEN,
+    CH4_ACTION_TIME_STOP,
+    CH4_MAX_ACTIVE,
+    CH4_MAX_PAIN_MAX_DEVIATION_PCT,
     MAX_PAIN_MAX_PREMIUM_PCT,
     MAX_PAIN_PREMIUM_EPS,
     EntryEvaluation,
     EntryKind,
     ExitDecision,
     max_loss_pct_of_nav,
+)
+from market_analysis.push_engine.silence_gate import (
+    DAILY_CIRCUIT_BREAKER_MAX_TRADES,
 )
 
 # 成交後掛硬停損的時限（秒）
@@ -47,15 +54,43 @@ ADD_ON_STOP_NOTE: str = "先撤舊單再合併掛單一張最新總股數 STOP M
 MISSING_TEXT: str = "缺值"
 _EPS: float = 1e-9
 
+# 通道 4 單筆硬停損寬度上限（%）
+CH4_MAX_STOP_WIDTH_PCT: float = 6.0
+
 _CHANNEL_LABEL: dict[str, str] = {
     "CH1": "通道 1",
     "STAGE0": "通道 2",
     "RS_LEADER": "通道 3",
+    "CH4": f"通道 4（<= {CH4_MAX_NOMINAL_PCT:.1f}%／T+3）",
 }
 # 進場子型態在 P1 合規行附加的標籤
 _ENTRY_KIND_TAG: dict[str, str] = {
     "SLOW_BULL_EXEMPT": "慢牛豁免",
     "RETEST": "回踩切入",
+}
+# STO 封頂狀態之繁體中文顯示標籤（明確區分 DTE 雜訊／週內壓力／盤中暫定警示／確認硬封頂）
+_STO_CAP_STATUS_LABEL: dict[str, str] = {
+    "WEEKLY_PIN_NOISE": "週選釘住雜訊（DTE 0–2，非中線封頂）",
+    "INTRAWEEK_PRESSURE": "週內壓力參考（DTE 3–4，非硬封頂）",
+    "PROVISIONAL_CAP_WARNING": "盤中暫定封頂警示（不阻擋進場，待盤後與次日 OI 驗證）",
+    "PENDING_NEXT_DAY_OI": "盤後仍為 STO，待次日開盤前 OI 增量驗證",
+    "CONFIRMED_HARD_CAP": "兩階段確認硬封頂",
+    "CLEARED": "已解除封頂警示",
+}
+# 通道 4 P0 緊急出場動作之繁體中文標題與預設紅字提示
+_CH4_P0_ACTION_META: dict[str, tuple[str, str]] = {
+    CH4_ACTION_TIME_STOP: (
+        "通道 4 T+3 時間停損",
+        "通道 4 持有達 T+3 時間停損上限，立即市價全數出清轉泊 BOXX",
+    ),
+    CH4_ACTION_LIQUIDATE: (
+        "通道 4 強制清倉",
+        "體制 C 或 30 日 MDD 觸及 −3.5% 強制清倉，立即市價全數出清轉泊 BOXX",
+    ),
+    CH4_ACTION_MACRO_FLATTEN: (
+        "通道 4 總經前夕尾盤平倉",
+        "總經 Tier-1 事件前最後正規尾盤未保本，立即市價全數出清轉泊 BOXX",
+    ),
 }
 _BAD_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_])[+-]?(nan|inf|infinity)(?![A-Za-z0-9_])", re.I
@@ -121,6 +156,7 @@ class ComplianceSnapshot:
     regime_b_total_pct: Optional[float] = None
     ch2_count: Optional[int] = None
     ch3_count: Optional[int] = None
+    ch4_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -227,7 +263,7 @@ def _compliance_line(
     premium_pct: Optional[float],
 ) -> str:
     parts: list[str] = []
-    if compliance.is_odd_lot:
+    if channel == "CH4" or compliance.is_odd_lot:
         parts.append("零股禁開 CC / 禁開 -3x")
     else:
         parts.append("整股：可評估 CC")
@@ -237,7 +273,15 @@ def _compliance_line(
     parts.append(f"同日停損鎖：{compliance.has_long_stopout_today}")
     parts.append(f"第 0 段持有 {compliance.stage0_count}/{STAGE0_MAX_TICKERS}")
     parts.append(f"通道 3 持有 {compliance.rs_leader_count}/{RS_MAX_ACTIVE}")
-    if channel is not None and channel in MAX_PAIN_MAX_PREMIUM_PCT:
+    if channel == "CH4":
+        parts.append(f"通道 4 持有 {compliance.ch4_count}/{CH4_MAX_ACTIVE}")
+        limit = CH4_MAX_PAIN_MAX_DEVIATION_PCT
+        if premium_pct is None or not math.isfinite(premium_pct):
+            parts.append(f"Max Pain 偏離 {MISSING_TEXT}（≤{limit:.0f}% 無法判定）")
+        else:
+            verdict = "PASS" if premium_pct <= limit + MAX_PAIN_PREMIUM_EPS else "FAIL"
+            parts.append(f"Max Pain 偏離 {premium_pct:+.1f}% (≤{limit:.0f}% {verdict})")
+    elif channel is not None and channel in MAX_PAIN_MAX_PREMIUM_PCT:
         limit = MAX_PAIN_MAX_PREMIUM_PCT[channel]
         if premium_pct is None or not math.isfinite(premium_pct):
             parts.append(f"Max Pain 乖離 {MISSING_TEXT}（≤{limit:.0f}% 無法判定）")
@@ -302,6 +346,22 @@ def _pin_inline(pin: Optional[PinNoiseResult]) -> str:
     return ""
 
 
+def _sto_cap_inline(status: Optional[str], strike: Optional[float]) -> str:
+    """P1 微結構行的 STO 封頂狀態附註；未設定時為空字串。"""
+    if status is None:
+        return ""
+    clean_status = _clean(status.strip())
+    if not clean_status:
+        return ""
+    label = _STO_CAP_STATUS_LABEL.get(clean_status, clean_status)
+    strike_text = (
+        f" @ {_wall(strike)}"
+        if strike is not None and math.isfinite(strike) and strike > 0
+        else ""
+    )
+    return f" ｜ STO {clean_status}（{label}{strike_text}）"
+
+
 def _funding_line(funding: FundingInstruction, symbol: str) -> str:
     if funding.buy_shares <= 0 or funding.boxx_shares_to_sell < 0:
         raise CardRefused("資金調度股數無效，拒絕出卡")
@@ -347,11 +407,6 @@ def build_p1_card(
 
     symbol = evaluation.symbol
     channel_label = _CHANNEL_LABEL.get(evaluation.channel, evaluation.channel)
-    stage_text = _p1_stage_text(
-        evaluation.entry_kind,
-        evaluation.stage,
-        15 if compliance.mdd_level == STATE_YELLOW else 30,
-    )
     if evaluation.priority != "P1":
         raise CardRefused(f"P1 卡要求 priority 為 P1，實際為 {evaluation.priority}")
     if funding.buy_shares != evaluation.target_shares:
@@ -360,19 +415,38 @@ def build_p1_card(
             f"{evaluation.target_shares} 不一致，拒絕出卡"
         )
     priority = evaluation.priority
-    item1 = (
-        f"{symbol}｜{channel_label}｜{stage_text}｜{priority}｜"
-        f"買入 {evaluation.target_shares} 股"
-    )
+    is_ch4 = evaluation.channel == "CH4"
+    if is_ch4:
+        bridge_suffix = "｜[高價龍頭跨通道銜接]" if evaluation.high_price_bridge else ""
+        item1 = (
+            f"{symbol}｜{channel_label}｜{priority}｜"
+            f"買入 {evaluation.target_shares} 股{bridge_suffix}"
+        )
+    else:
+        stage_text = _p1_stage_text(
+            evaluation.entry_kind,
+            evaluation.stage,
+            15 if compliance.mdd_level == STATE_YELLOW else 30,
+        )
+        item1 = (
+            f"{symbol}｜{channel_label}｜{stage_text}｜{priority}｜"
+            f"買入 {evaluation.target_shares} 股"
+        )
 
     item2 = _funding_line(funding, symbol)
 
     dist_pct = (entry - stop) / entry * 100.0
     basis = f"／{_clean(evaluation.risk_basis)}" if evaluation.risk_basis else ""
-    item3 = (
-        f"成交後 {STOP_PLACEMENT_SECONDS} 秒內掛 STOP MARKET @ {_money(stop)}"
-        f"（距離 −{dist_pct:.2f}%{basis}）"
-    )
+    if is_ch4:
+        item3 = (
+            f"成交後 {STOP_PLACEMENT_SECONDS} 秒內掛 STOP MARKET @ {_money(stop)}"
+            f"（距離 −{dist_pct:.2f}%｜停損寬度 <= {CH4_MAX_STOP_WIDTH_PCT:.1f}%{basis}）"
+        )
+    else:
+        item3 = (
+            f"成交後 {STOP_PLACEMENT_SECONDS} 秒內掛 STOP MARKET @ {_money(stop)}"
+            f"（距離 −{dist_pct:.2f}%{basis}）"
+        )
 
     loss_usd = (entry - stop) * evaluation.target_shares
     if evaluation.max_loss_pct_nav is not None and math.isfinite(
@@ -394,7 +468,13 @@ def build_p1_card(
         if rr is not None and math.isfinite(rr)
         else f"R/R {MISSING_TEXT}"
     )
-    item4 = f"{rr_text} ｜ 單筆最大止損 {_money(loss_usd)} ({pct_text})"
+    if is_ch4:
+        item4 = (
+            f"{rr_text} ｜ 單筆最大止損 {_money(loss_usd)} "
+            f"({pct_text}，上限 <= {CH4_MAX_LOSS_PCT_NAV:.2f}% NAV)"
+        )
+    else:
+        item4 = f"{rr_text} ｜ 單筆最大止損 {_money(loss_usd)} ({pct_text})"
 
     item5 = _compliance_line(
         compliance,
@@ -404,14 +484,30 @@ def build_p1_card(
     tag = _ENTRY_KIND_TAG.get(evaluation.entry_kind or "")
     if tag is not None:
         item5 += f" ｜ {tag}"
+    if is_ch4:
+        if evaluation.high_price_bridge:
+            item5 += " ｜ [高價龍頭跨通道銜接]"
+        deadline = (evaluation.macro_close_deadline_utc8 or "").strip()
+        if deadline:
+            item5 += f" ｜ 總經尾盤淨空截止 {_clean(deadline)}"
 
-    micro = [f"現價 {_money(entry)}"]
-    micro.append(f"原突破牆 {_wall(evaluation.breakout_wall)}")
-    micro.append(f"新頂牆 {_wall(evaluation.new_call_wall)}")
+    if is_ch4:
+        micro = [
+            f"現價 {_money(entry)}",
+            f"Session VWAP {_money(evaluation.session_vwap)}",
+            f"上檔壓力牆 {_wall(evaluation.new_call_wall)}",
+        ]
+    else:
+        micro = [
+            f"現價 {_money(entry)}",
+            f"原突破牆 {_wall(evaluation.breakout_wall)}",
+            f"新頂牆 {_wall(evaluation.new_call_wall)}",
+        ]
     item6 = " / ".join(micro)
     if _finite(evaluation.breakout_wall):
         item6 += f" ｜ 尾盤防守線鎖定 {_wall(evaluation.breakout_wall)}"
     item6 += _pin_inline(evaluation.pin_noise)
+    item6 += _sto_cap_inline(evaluation.sto_cap_status, evaluation.sto_cap_strike)
     if is_add_on:
         item6 += f" ｜ {ADD_ON_STOP_NOTE}"
 
@@ -472,10 +568,18 @@ def build_p0_card(decision: ExitDecision, generated_at: datetime) -> P0CardPaylo
     """
     if not decision.should_act or decision.priority != "P0":
         raise CardRefused("P0 卡要求 should_act 為真且 priority 為 P0")
+    ch4_meta = _CH4_P0_ACTION_META.get(decision.action)
+    action_label = ch4_meta[0] if ch4_meta is not None else _clean(decision.action)
+    if decision.red_line:
+        red_line: Optional[str] = _clean(decision.red_line)
+    elif ch4_meta is not None:
+        red_line = ch4_meta[1]
+    else:
+        red_line = None
     lines = tuple(_clean(t) for t in (*decision.reasons, *decision.notes))
     return P0CardPayload(
-        title=f"[P0 緊急風控] {decision.symbol}｜{_clean(decision.action)}",
-        red_line=_clean(decision.red_line) if decision.red_line else None,
+        title=f"[P0 緊急風控] {decision.symbol}｜{action_label}",
+        red_line=red_line,
         lines=lines,
         footer=format_utc8(generated_at),
     )
@@ -552,15 +656,32 @@ def _pin_noise_lines(
     )
 
 
+def _sto_provisional_cap_lines(evaluation: EntryEvaluation) -> tuple[str, ...]:
+    channel_label = _CHANNEL_LABEL.get(evaluation.channel, evaluation.channel)
+    strike_line = (
+        "盤中偵測上方履約價出現 STO Call 賣方壓制訊號"
+        if evaluation.sto_cap_strike is None
+        else f"盤中偵測履約價 {_wall(evaluation.sto_cap_strike)} 出現 STO Call 賣方壓制訊號"
+    )
+    lines: list[str] = [
+        f"{evaluation.symbol}｜{channel_label}｜PROVISIONAL_CAP_WARNING（盤中 STO 暫定封頂警示）",
+        strike_line,
+        "不直接阻擋當下進場：待盤後（16:15 ET）方向確認及次日開盤前 OI 增量兩階段驗證",
+    ]
+    extra = evaluation.notes or evaluation.reasons
+    lines.extend(_clean(t) for t in extra)
+    return tuple(lines)
+
+
 def build_p2_card(evaluation: EntryEvaluation, generated_at: datetime) -> P2CardPayload:
     """組裝 P2 觀察卡（不下單）。
 
-    watch_kind 為回踩埋伏／即期釘住時輸出專屬版面；否則為逼近觀察，
-    文字取自 notes，缺則退回 reasons。
+    watch_kind 為回踩埋伏／即期釘住／盤中 STO 暫時壓制警示時輸出專屬版面；
+    否則為逼近觀察，文字取自 notes，缺則退回 reasons。
 
     Raises:
-        CardRefused: status 非 WATCH、回踩埋伏缺少計畫或關鍵數值，
-            或釘住觀察缺少 NOISE 判定。
+        CardRefused: status 非 WATCH、回踩埋伏缺少計畫或關鍵數值、
+            釘住觀察缺少 NOISE 判定，或 STO 暫時壓制警示帶入衝突狀態。
     """
     if evaluation.status != "WATCH":
         raise CardRefused(f"P2 卡要求 status 為 WATCH，實際為 {evaluation.status}")
@@ -579,6 +700,13 @@ def build_p2_card(evaluation: EntryEvaluation, generated_at: datetime) -> P2Card
             raise CardRefused("即期釘住觀察卡要求釘住判定為 NOISE，拒絕出卡")
         title = f"[P2 即期週選釘住觀察] {symbol}"
         lines = _pin_noise_lines(symbol, stage_text, pin)
+    elif evaluation.watch_kind == "STO_PROVISIONAL_CAP":
+        if evaluation.sto_cap_status not in (None, "PROVISIONAL_CAP_WARNING"):
+            raise CardRefused(
+                f"盤中 STO 暫時壓制警示卡不支援狀態 {evaluation.sto_cap_status}，拒絕出卡"
+            )
+        title = f"[P2 盤中 STO 暫時壓制警示] {symbol}"
+        lines = _sto_provisional_cap_lines(evaluation)
     else:
         title = f"[P2 逼近觀察] {symbol}"
         source = evaluation.notes or evaluation.reasons

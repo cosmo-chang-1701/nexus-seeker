@@ -16,6 +16,12 @@ from market_analysis.push_engine.channel1_right_side import (
 from market_analysis.push_engine.clock import ET_TZ
 from market_analysis.push_engine.common import DataQuality, MomentumSnapshot
 from market_analysis.push_engine.router import Regime, RegimeDecision
+from market_analysis.push_engine.sto_cap import (
+    StoCapRecord,
+    create_intraday_sto_cap,
+    review_sto_cap_post_market,
+    verify_sto_cap_next_day_oi,
+)
 
 NOW = datetime(2026, 12, 2, 12, 0, tzinfo=ET_TZ)
 
@@ -400,3 +406,105 @@ def test_stage3_unlock_not_required_by_inputs_but_by_regime() -> None:
 )
 def test_stage3_vetoes(kw: dict[str, Any]) -> None:
     assert evaluate_channel1(_stage3(**kw), _regime(), NOW).status == "VETOED"
+
+
+def _confirmed_sto(symbol: str, strike: float) -> StoCapRecord:
+    return verify_sto_cap_next_day_oi(
+        review_sto_cap_post_market(
+            create_intraday_sto_cap(
+                symbol, "2026-12-24", strike, 20, 4000, 1200, "2026-12-01"
+            ),
+            post_market_is_sto=True,
+        ),
+        next_day_oi=2400,
+        confirmed_trade_date="2026-12-02",
+    )
+
+
+@pytest.mark.parametrize("squeeze_status", ["⚪ 解除", "Release"])
+def test_acceptance_scenario_1_tsla_release_passes_stage1(
+    squeeze_status: str,
+) -> None:
+    """驗收情境 1（TSLA）：「⚪ 解除」／Release 不影響第一段純數值正動能進場。"""
+    m = MomentumSnapshot(
+        w=25.78,
+        d3=23.87,
+        d=30.3,
+        m65=8.5,
+        d_color="LightBlue",
+        d_squeeze_status=squeeze_status,
+    )
+    r = evaluate_channel1(_inp(symbol="TSLA", momentum=m), _regime(), NOW)
+    assert r.status == "ENTRY", r.reasons
+    assert r.entry_kind == "STANDARD"
+
+
+@pytest.mark.parametrize(
+    ("dte", "post_market_is_sto", "expected_status", "note_needle"),
+    [
+        (0, None, "WEEKLY_PIN_NOISE", "STO 短週期釘住雜訊"),
+        (3, None, "INTRAWEEK_PRESSURE", "STO 週內壓力參考"),
+        (14, None, "PROVISIONAL_CAP_WARNING", "STO 暫定封頂警示"),
+        (14, True, "PENDING_NEXT_DAY_OI", "STO 待次日 OI 驗證"),
+    ],
+)
+def test_non_confirmed_sto_records_never_veto_ch1(
+    dte: int,
+    post_market_is_sto: bool | None,
+    expected_status: str,
+    note_needle: str,
+) -> None:
+    """未升級為 CONFIRMED_HARD_CAP 的四種 STO 狀態皆僅附註與標記，不限制空間或阻擋進場。"""
+    rec = create_intraday_sto_cap(
+        "NET", "2026-12-18", 101.0, dte, 1500, 1000, "2026-12-01"
+    )
+    if post_market_is_sto is True:
+        rec = review_sto_cap_post_market(rec, post_market_is_sto=True)
+    assert rec.status == expected_status
+
+    r = evaluate_channel1(
+        _inp(symbol="NET", call_wall=110.0, sto_cap_records=(rec,)), _regime(), NOW
+    )
+    assert r.status == "ENTRY", r.reasons
+    assert r.sto_cap_status == expected_status
+    assert r.sto_cap_strike == 101.0
+    assert any(note_needle in n for n in r.notes), r.notes
+
+
+def test_confirmed_hard_cap_blocks_when_room_insufficient_and_allows_when_wide() -> (
+    None
+):
+    """ARM 兩階段確認硬封頂：空間不足 1.5% 則牆距鎖否決；空間足夠則放行並標記。"""
+    tight = _confirmed_sto("ARM", 101.4)
+    r_tight = evaluate_channel1(
+        _inp(symbol="ARM", call_wall=110.0, sto_cap_records=(tight,)), _regime(), NOW
+    )
+    assert r_tight.status == "VETOED"
+    assert any("牆距鎖" in x for x in r_tight.reasons)
+    assert r_tight.sto_cap_status == "CONFIRMED_HARD_CAP"
+    assert r_tight.sto_cap_strike == 101.4
+
+    wide = _confirmed_sto("ARM", 105.0)
+    r_wide = evaluate_channel1(
+        _inp(symbol="ARM", call_wall=110.0, sto_cap_records=(wide,)), _regime(), NOW
+    )
+    assert r_wide.status == "ENTRY", r_wide.reasons
+    assert r_wide.sto_cap_status == "CONFIRMED_HARD_CAP"
+    assert r_wide.sto_cap_strike == 105.0
+    assert r_wide.reward_per_share == pytest.approx(5.0)
+
+
+def test_stage2_sto_confirmed_blocks_provisional_passes() -> None:
+    """第二段同樣只受 CONFIRMED_HARD_CAP 限制，不受暫定警示阻擋。"""
+    prov = create_intraday_sto_cap(
+        "NET", "2026-12-18", 111.0, 14, 1500, 1000, "2026-12-01"
+    )
+    r_prov = evaluate_channel1(_stage2(sto_cap_records=(prov,)), _regime(), NOW)
+    assert r_prov.status == "ENTRY", r_prov.reasons
+    assert r_prov.sto_cap_status == "PROVISIONAL_CAP_WARNING"
+
+    conf = _confirmed_sto("ARM", 111.0)
+    r_conf = evaluate_channel1(_stage2(sto_cap_records=(conf,)), _regime(), NOW)
+    assert r_conf.status == "VETOED"
+    assert any("牆距鎖" in x for x in r_conf.reasons)
+    assert r_conf.sto_cap_status == "CONFIRMED_HARD_CAP"

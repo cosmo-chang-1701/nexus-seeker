@@ -17,6 +17,7 @@ from market_analysis.uoa_telemetry import (
 )
 from services.bounded_cache import BoundedCache
 from market_analysis.greeks import calculate_greeks
+from market_analysis.push_engine.sto_cap import classify_sto_dte_bucket
 
 
 logger = logging.getLogger(__name__)
@@ -594,6 +595,7 @@ async def detect_uoa_with_physical_caps(
                     cap_trade_input, current_price=spot_price
                 )
                 if cap_result.action == "🔴 賣出開倉 (STO - Bid)":
+                    cap_dte = max(0, int(cap_result.dte))
                     physical_cap_strikes.append(
                         {
                             "strike": strike,
@@ -602,6 +604,8 @@ async def detect_uoa_with_physical_caps(
                             "volume": int(vol),
                             "oi": int(oi),
                             "expiry": exp,
+                            "dte": cap_dte,
+                            "sto_dte_bucket": classify_sto_dte_bucket(cap_dte),
                             "action": "STO",
                             "notional_value": vol * trade_price * 100.0,
                         }
