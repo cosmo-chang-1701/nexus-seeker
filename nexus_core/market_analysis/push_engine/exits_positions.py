@@ -12,8 +12,18 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Optional
 
-from market_analysis.push_engine.common import Channel, ExitDecision
-from market_analysis.push_engine.router import Regime
+from market_analysis.push_engine.common import (
+    CH4_ACTION_BREAKEVEN_LOCK,
+    CH4_ACTION_LIQUIDATE,
+    CH4_ACTION_TIME_STOP,
+    Channel,
+    ExitDecision,
+)
+from market_analysis.push_engine.router import (
+    Regime,
+    RegimeDecision,
+    is_channel4_force_liquidate,
+)
 
 # 第 0 段最長持有交易日（含）：達此天數無條件獲利了結轉泊
 STAGE0_MAX_HOLD_TRADING_DAYS: int = 5
@@ -25,9 +35,18 @@ BREAKDOWN_RECENT_ENTRY_TRADING_DAYS: int = 5
 BREAKDOWN_SWING_LOOKBACK_SESSIONS: int = 10
 # 價格比較容差：避免浮點誤差造成邊界誤判
 PRICE_EPS: float = 1e-9
+# 通道 4 保本鎖利門檻（+3.0%）與上移倍率（+0.2%）
+CH4_BREAKEVEN_TRIGGER_GAIN_PCT: float = 3.0
+CH4_BREAKEVEN_LOCK_MULT: float = 1.002
+# 通道 4 最長持有交易日（T+3）
+CH4_MAX_HOLD_TRADING_DAYS: int = 3
 
 _NO_ACT_PRIORITY = "NONE"
 _BREAKDOWN_NOTE = "次日 09:55 ET（冬令 22:55／夏令 21:55 UTC+8）重推提醒，10:00 ET 開盤穩定後無條件砍倉"
+_CH4_TIME_STOP_NOTE = (
+    "次日 09:55 ET（冬令 22:55／夏令 21:55 UTC+8）推播預備提醒，"
+    "10:00–10:05 ET（冬令 23:00–23:05／夏令 22:00–22:05 UTC+8）開盤穩定後執行清倉轉泊 BOXX"
+)
 
 
 def _valid_price(value: Optional[float]) -> bool:
@@ -236,3 +255,164 @@ def detect_long_stop_touches(
                 seen.add(key)
                 result.append(key)
     return tuple(result)
+
+
+def evaluate_ch4_breakeven_lock(
+    symbol: str,
+    entry_price: Optional[float],
+    current_price: Optional[float],
+    current_stop_price: Optional[float],
+    first_call_wall: Optional[float],
+) -> ExitDecision:
+    """通道 4 保本鎖定判定：浮盈 ≥ +3.0% 或觸及第一 CallWall（且現價嚴格高於保本目標）時，建議將 STOP MARKET 上移至 +0.2%。
+
+    若既有停損價已達標（≥ round(entry_price × 1.002, 2)）則不再重複觸發；輸入無效一律 fail-closed 不動作。
+    """
+    action = CH4_ACTION_BREAKEVEN_LOCK
+    if (
+        isinstance(entry_price, bool)
+        or isinstance(current_price, bool)
+        or not _valid_price(entry_price)
+        or not _valid_price(current_price)
+    ):
+        return _hold(symbol, action, "進場價或現價缺失／無效，不動作")
+    if current_stop_price is not None and (
+        isinstance(current_stop_price, bool) or not _valid_price(current_stop_price)
+    ):
+        return _hold(symbol, action, "目前停損價無效，不動作")
+    if first_call_wall is not None and isinstance(first_call_wall, bool):
+        return _hold(symbol, action, "第一 CallWall 參數無效，不動作")
+
+    assert entry_price is not None and current_price is not None
+    breakeven_stop = round(entry_price * CH4_BREAKEVEN_LOCK_MULT, 2)
+    if (
+        current_stop_price is not None
+        and current_stop_price >= breakeven_stop - PRICE_EPS
+    ):
+        return _hold(
+            symbol,
+            action,
+            f"通道 4 停損 {current_stop_price:.2f} 已達保本鎖定目標 {breakeven_stop:.2f}，不重複動作",
+        )
+
+    gain_pct = (current_price - entry_price) / entry_price * 100.0
+    hit_gain = gain_pct >= CH4_BREAKEVEN_TRIGGER_GAIN_PCT - PRICE_EPS
+    wall_touched = (
+        first_call_wall is not None
+        and _valid_price(first_call_wall)
+        and current_price >= first_call_wall - PRICE_EPS
+    )
+    hit_wall = wall_touched and current_price > breakeven_stop + PRICE_EPS
+    if not (hit_gain or hit_wall):
+        if wall_touched and first_call_wall is not None:
+            return _hold(
+                symbol,
+                action,
+                f"通道 4 雖觸及第一 CallWall {first_call_wall:.2f}，但現價 {current_price:.2f} 未嚴格高於保本目標 {breakeven_stop:.2f}，暫不上移停損",
+            )
+        return _hold(
+            symbol,
+            action,
+            f"通道 4 尚未達保本鎖定條件（浮盈 {gain_pct:+.2f}% < +{CH4_BREAKEVEN_TRIGGER_GAIN_PCT:.1f}%，且未觸及第一 CallWall）",
+        )
+
+    reasons: list[str] = []
+    if hit_gain:
+        reasons.append(
+            f"通道 4 帳面浮盈 {gain_pct:+.2f}% ≥ +{CH4_BREAKEVEN_TRIGGER_GAIN_PCT:.1f}%"
+        )
+    if hit_wall and first_call_wall is not None:
+        reasons.append(
+            f"現價 {current_price:.2f} 觸及第一 CallWall {first_call_wall:.2f}"
+        )
+    reasons.append(
+        f"建議將 STOP MARKET 上移至 {breakeven_stop:.2f}（+0.2% 保本鎖），或部分獲利了結轉泊 BOXX"
+    )
+    return ExitDecision(
+        symbol=symbol,
+        action=action,
+        priority="P0",
+        should_act=True,
+        reasons=tuple(reasons),
+        notes=(
+            f"STOP MARKET 上移目標：{breakeven_stop:.2f}",
+            "亦可選擇部分鎖利轉泊 BOXX",
+        ),
+        red_line=f"STOP MARKET {breakeven_stop:.2f}",
+    )
+
+
+def evaluate_ch4_time_stop(
+    symbol: str,
+    holding_trading_days: Optional[int],
+    broke_resistance: bool,
+    breakeven_locked: bool,
+) -> ExitDecision:
+    """通道 4 T+3 時間停損判定：持有滿 3 交易日、未突破阻力且未鎖保本，排程次日開盤清倉轉泊 BOXX。"""
+    action = CH4_ACTION_TIME_STOP
+    if (
+        holding_trading_days is None
+        or isinstance(holding_trading_days, bool)
+        or holding_trading_days < 0
+    ):
+        return _hold(symbol, action, "持有交易日數缺失或無效，不動作")
+    if holding_trading_days < CH4_MAX_HOLD_TRADING_DAYS:
+        return _hold(
+            symbol,
+            action,
+            f"通道 4 持有 {holding_trading_days} 交易日，未達 T+{CH4_MAX_HOLD_TRADING_DAYS} 時間停損",
+        )
+    if broke_resistance is True:
+        return _hold(symbol, action, "通道 4 已突破上方阻力，免除 T+3 時間停損")
+    if breakeven_locked is True:
+        return _hold(
+            symbol, action, "通道 4 已鎖定保本停損（+0.2%），免除 T+3 時間停損"
+        )
+    return ExitDecision(
+        symbol=symbol,
+        action=action,
+        priority="P0",
+        should_act=True,
+        reasons=(
+            f"通道 4 持有達 T+{holding_trading_days} 交易日（≥ T+{CH4_MAX_HOLD_TRADING_DAYS}），"
+            "未突破阻力且未鎖定保本停損，觸發時間停損清倉轉泊 BOXX",
+        ),
+        notes=(_CH4_TIME_STOP_NOTE,),
+        schedule_next_day=True,
+    )
+
+
+def evaluate_ch4_regime_or_mdd_exit(
+    symbol: str,
+    regime: RegimeDecision,
+    *,
+    rolling_30d_mdd: Optional[float] = None,
+    mdd_level: Optional[str] = None,
+) -> ExitDecision:
+    """通道 4 體制 C 與 MDD（≤ -3.5%／黃紅燈）強制清倉判定；體制 B 深負且 MDD 健康時免強平。"""
+    action = CH4_ACTION_LIQUIDATE
+    liquidate, reasons = is_channel4_force_liquidate(
+        regime,
+        rolling_30d_mdd=rolling_30d_mdd,
+        mdd_level=mdd_level,
+    )
+    if liquidate:
+        return ExitDecision(
+            symbol=symbol,
+            action=action,
+            priority="P0",
+            should_act=True,
+            reasons=reasons,
+            notes=("立即清倉通道 4 零股並將資金轉泊 BOXX",),
+        )
+    if regime.regime == "B" and regime.regime_b_zone == "DEEP":
+        return _hold(
+            symbol,
+            action,
+            "體制 B 深負區域（< -1.0%）且 MDD 健康：僅封鎖通道 4 新倉，既有部位續抱免強平",
+        )
+    return _hold(
+        symbol,
+        action,
+        f"體制 {regime.regime} 未觸發體制 C 且 MDD 健康，通道 4 既有部位不強制清倉",
+    )
