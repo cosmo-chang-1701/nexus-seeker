@@ -26,6 +26,12 @@ YELLOW_STAGE1_SHARES: int = 15
 REGIME_B_MAX_TOTAL_PCT: float = 22.0
 REGIME_B_BOXX_MIN_NAV_PCT: float = 78.0
 REGIME_B_MAX_STOP_LOSS_PCT_NAV: float = 1.4
+REGIME_B_WITH_CH4_MAX_TOTAL_PCT: float = 25.0
+REGIME_B_WITH_CH4_BOXX_MIN_PCT: float = 75.0
+REGIME_A_MAX_EQUITY_PCT: float = 60.0
+CH4_MAX_NOMINAL_PCT: float = 6.0
+CH4_MAX_LOSS_PCT_NAV: float = 0.30
+HIGH_PRICE_LEADER_USD: float = 450.0
 MID_PRICE_MIN: float = 150.0
 MID_PRICE_MAX: float = 265.0
 CAPITAL_EPS: float = 1e-9
@@ -62,6 +68,19 @@ class RegimeBCapCheck:
     allowed: bool
     total_pct: Optional[float]
     reason: Optional[str]
+    reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Ch4SizingResult:
+    """通道 4 零股倉位計算結果；無法買滿 1 股或輸入無效時 abandoned=True、shares=0。"""
+
+    shares: int
+    abandoned: bool
+    nominal_cap: Optional[float]
+    nominal_amount: float
+    nominal_pct_nav: float
+    risk_pct_nav: float
     reasons: tuple[str, ...] = ()
 
 
@@ -298,4 +317,161 @@ def regime_b_line(
     return (
         f"體制 B 雙軌曝險 {total_pct:.1f}% / 22%"
         f"（通道2: {ch2_count}/{ch2_max}・通道3: {ch3_count}/{ch3_max}）"
+    )
+
+
+def is_high_price_leader(spot: Optional[float], nav: Optional[float]) -> bool:
+    """是否為高價龍頭股（百股 > 45% NAV 或股價 > $450）；無效輸入回傳 False。"""
+    if not (_positive(spot) and _positive(nav)):
+        return False
+    assert spot is not None and nav is not None
+    if FULL_LOT_SHARES * spot > nav * FULL_LOT_MAX_NAV_PCT / 100.0 + CAPITAL_EPS:
+        return True
+    return spot > HIGH_PRICE_LEADER_USD + CAPITAL_EPS
+
+
+def can_merge_ch4_into_ch1(
+    *,
+    spot: Optional[float],
+    nav: Optional[float],
+    regime: str,
+    w: Optional[float],
+    d3: Optional[float],
+    avg_cost: Optional[float],
+) -> tuple[bool, tuple[str, ...]]:
+    """評估通道 4 部位是否允許轉正併入通道 1。
+
+    百股 > 45% NAV 的高價股嚴禁轉正；僅於體制 A、W > 0、3D > 0 且現價高於均價時放行。
+    """
+    reasons: list[str] = []
+    spot_ok = _positive(spot)
+    nav_ok = _positive(nav)
+    if not (spot_ok and nav_ok):
+        reasons.append("現價或總資產（NAV）無效，禁止併入通道 1")
+    else:
+        assert spot is not None and nav is not None
+        if FULL_LOT_SHARES * spot > nav * FULL_LOT_MAX_NAV_PCT / 100.0 + CAPITAL_EPS:
+            reasons.append("單檔百股超過 45% NAV，高價龍頭股禁止轉正併入通道 1")
+
+    if regime != "A":
+        reasons.append(f"目前體制為 {regime}（需為體制 A），禁止併入通道 1")
+
+    if w is None or not _finite(w) or w <= 0:
+        reasons.append("週線動能（W）未轉正或無效，禁止併入通道 1")
+    if d3 is None or not _finite(d3) or d3 <= 0:
+        reasons.append("3 日線動能（3D）未轉正或無效，禁止併入通道 1")
+
+    if not _positive(avg_cost):
+        reasons.append("持倉均價無效，禁止併入通道 1")
+    elif spot_ok:
+        assert spot is not None and avg_cost is not None
+        if spot <= avg_cost + CAPITAL_EPS:
+            reasons.append("現價未高於持倉均價，禁止併入通道 1")
+
+    return (not reasons, tuple(reasons))
+
+
+def available_equity_budget(
+    regime: str,
+    nav: Optional[float],
+    current_non_boxx_equity: Optional[float],
+) -> Optional[float]:
+    """依大盤體制計算尚可用的非 BOXX 權益類資產預算（美元）；輸入無效回傳 None。
+
+    體制 A 上限 60% NAV、體制 B（含通道 4）上限 25% NAV、體制 C／UNKNOWN 為 0.0。
+    """
+    if not (_positive(nav) and _non_negative(current_non_boxx_equity)):
+        return None
+    assert nav is not None and current_non_boxx_equity is not None
+    if regime == "A":
+        cap = nav * (REGIME_A_MAX_EQUITY_PCT / 100.0)
+        return max(0.0, cap - current_non_boxx_equity)
+    if regime == "B":
+        cap = nav * (REGIME_B_WITH_CH4_MAX_TOTAL_PCT / 100.0)
+        return max(0.0, cap - current_non_boxx_equity)
+    return 0.0
+
+
+def compute_ch4_shares(
+    nav: Optional[float],
+    entry_price: Optional[float],
+    stop_price: Optional[float],
+    available_budget: Optional[float],
+) -> Ch4SizingResult:
+    """依雙重上限計算通道 4 零股股數：min(6% NAV, 可用預算) 與單筆 0.30% NAV 風險。
+
+    無法買滿 1 股或任何輸入無效時，fail-closed 回傳 shares=0、abandoned=True。
+    """
+    reasons: list[str] = []
+    nav_ok = _positive(nav)
+    entry_ok = _positive(entry_price)
+    stop_ok = _positive(stop_price)
+    budget_ok = _non_negative(available_budget)
+
+    if not nav_ok:
+        reasons.append("總資產（NAV）無效（fail-closed）")
+    if not entry_ok:
+        reasons.append("進場價無效（fail-closed）")
+    if not stop_ok:
+        reasons.append("停損價無效（fail-closed）")
+    if not budget_ok:
+        reasons.append("可用權益預算無效（fail-closed）")
+
+    if reasons:
+        return Ch4SizingResult(
+            shares=0,
+            abandoned=True,
+            nominal_cap=None,
+            nominal_amount=0.0,
+            nominal_pct_nav=0.0,
+            risk_pct_nav=0.0,
+            reasons=tuple(reasons),
+        )
+
+    assert (
+        nav is not None
+        and entry_price is not None
+        and stop_price is not None
+        and available_budget is not None
+    )
+    risk_per_share = entry_price - stop_price
+    if risk_per_share <= CAPITAL_EPS:
+        return Ch4SizingResult(
+            shares=0,
+            abandoned=True,
+            nominal_cap=min(nav * (CH4_MAX_NOMINAL_PCT / 100.0), available_budget),
+            nominal_amount=0.0,
+            nominal_pct_nav=0.0,
+            risk_pct_nav=0.0,
+            reasons=("進場價須高於停損價，無法計算風險股數（fail-closed）",),
+        )
+
+    nominal_cap = min(nav * (CH4_MAX_NOMINAL_PCT / 100.0), available_budget)
+    risk_budget = nav * (CH4_MAX_LOSS_PCT_NAV / 100.0)
+    max_by_nominal = nominal_cap / entry_price
+    max_by_risk = risk_budget / risk_per_share
+    shares = int(math.floor(min(max_by_nominal, max_by_risk)))
+
+    if shares < 1:
+        return Ch4SizingResult(
+            shares=0,
+            abandoned=True,
+            nominal_cap=nominal_cap,
+            nominal_amount=0.0,
+            nominal_pct_nav=0.0,
+            risk_pct_nav=0.0,
+            reasons=("名目上限或風險預算不足以買進 1 股，放棄本筆通道 4 進場",),
+        )
+
+    nominal_amount = shares * entry_price
+    nominal_pct_nav = nominal_amount / nav * 100.0
+    risk_pct_nav = shares * risk_per_share / nav * 100.0
+    return Ch4SizingResult(
+        shares=shares,
+        abandoned=False,
+        nominal_cap=nominal_cap,
+        nominal_amount=nominal_amount,
+        nominal_pct_nav=nominal_pct_nav,
+        risk_pct_nav=risk_pct_nav,
+        reasons=(),
     )

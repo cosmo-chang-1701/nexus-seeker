@@ -18,10 +18,10 @@ if TYPE_CHECKING:
     from market_analysis.push_engine.ch1_mechanisms import PinNoiseResult, RetestPlan
     from market_analysis.squeeze_entry.timeframes import TimeframeState
 
-Channel = Literal["CH1", "STAGE0", "RS_LEADER"]
+Channel = Literal["CH1", "STAGE0", "RS_LEADER", "CH4"]
 EntryStatus = Literal["ENTRY", "WATCH", "VETOED", "BLOCKED"]
 EntryKind = Literal["STANDARD", "SLOW_BULL_EXEMPT", "RETEST"]
-WatchKind = Literal["RETEST_AMBUSH", "PIN_NOISE"]
+WatchKind = Literal["RETEST_AMBUSH", "PIN_NOISE", "STO_PROVISIONAL_CAP"]
 
 # 財報隔離天數（美東日曆日 0–2 天 ≈ 48 小時），沿用既有常數不重打
 EARNINGS_LOCK_DAYS: int = EARNINGS_ISOLATION_DAYS
@@ -36,10 +36,19 @@ MAX_PAIN_MAX_PREMIUM_PCT: dict[str, float] = {
     "RS_LEADER": 25.0,
 }
 
+# 通道 4 規範常數（與第二層評估器及推播卡片共用單一來源）
+CH4_MAX_ACTIVE: int = 1
+CH4_MAX_PAIN_MAX_DEVIATION_PCT: float = 18.0
+CH4_ACTION_BREAKEVEN_LOCK: str = "CH4_BREAKEVEN_LOCK"
+CH4_ACTION_TIME_STOP: str = "CH4_TIME_STOP"
+CH4_ACTION_LIQUIDATE: str = "LIQUIDATE_CH4"
+CH4_ACTION_MACRO_FLATTEN: str = "CH4_MACRO_FLATTEN"
+
 _CHANNEL_LABEL: dict[str, str] = {
     "CH1": "通道 1",
     "STAGE0": "通道 2",
     "RS_LEADER": "通道 3",
+    "CH4": "通道 4",
 }
 
 
@@ -55,16 +64,20 @@ class DataQuality:
 
 @dataclass(frozen=True)
 class MomentumSnapshot:
-    """W／3D／D／65m 的擠壓動能值與日線動能顏色。"""
+    """W／3D／D／65m／15m 的擠壓動能值、日線動能顏色、綠點與擠壓狀態。"""
 
     w: Optional[float] = None
     d3: Optional[float] = None
     d: Optional[float] = None
     m65: Optional[float] = None
     d_color: Optional[str] = None
+    m15: Optional[float] = None
+    d_green_dot: bool = False
+    d_prev: Optional[float] = None
+    d_squeeze_status: Optional[str] = None
 
     def all_positive(self, *fields: str) -> bool:
-        """指定欄位（w／d3／d／m65）皆有值且大於 0 才為真；未指定欄位時為假。"""
+        """指定欄位（w／d3／d／m65／m15）皆有值且大於 0 才為真；未指定欄位時為假。"""
         if not fields:
             return False
         for name in fields:
@@ -77,6 +90,32 @@ class MomentumSnapshot:
     def d_expanding(self) -> bool:
         """日線動能為正且顏色為 LightBlue（正且上升）。"""
         return self.d is not None and self.d > 0 and self.d_color == "LightBlue"
+
+    @property
+    def d_converging_from_negative(self) -> bool:
+        """日線動能仍為負值，但呈金黃色或較前值收斂上升。"""
+        return (
+            self.d is not None
+            and math.isfinite(self.d)
+            and self.d < 0
+            and (
+                self.d_color == "Golden"
+                or (
+                    self.d_prev is not None
+                    and math.isfinite(self.d_prev)
+                    and self.d > self.d_prev
+                )
+            )
+        )
+
+    @property
+    def d_catalyst_momentum_ok(self) -> bool:
+        """日線催化動能合格（綠點、負軸收斂或為正）；不受「⚪ 解除」／「Release」影響。"""
+        return (
+            self.d_green_dot
+            or self.d_converging_from_negative
+            or (self.d is not None and math.isfinite(self.d) and self.d > 0)
+        )
 
 
 def momentum_from_matrix(matrix: Mapping[str, TimeframeState]) -> MomentumSnapshot:
@@ -93,6 +132,9 @@ def momentum_from_matrix(matrix: Mapping[str, TimeframeState]) -> MomentumSnapsh
         d=_value("D"),
         m65=_value("65m"),
         d_color=None if d_state is None else d_state.momentum_color,
+        m15=_value("15m"),
+        d_green_dot=False if d_state is None else bool(d_state.green_dot),
+        d_squeeze_status=None if d_state is None else d_state.squeeze_level,
     )
 
 
@@ -113,6 +155,17 @@ def max_pain_premium_pct(spot: float, max_pain: Optional[float]) -> Optional[flo
     if not math.isfinite(spot):
         return None
     return (spot - max_pain) / max_pain * 100.0
+
+
+def max_pain_deviation_from_price_pct(
+    spot: float, max_pain: Optional[float]
+) -> Optional[float]:
+    """以現價為分母的 Max Pain 偏離百分比 (spot − MP) / spot × 100；輸入無效時為 None。"""
+    if max_pain is None or not math.isfinite(max_pain) or max_pain <= 0:
+        return None
+    if not math.isfinite(spot) or spot <= 0:
+        return None
+    return (spot - max_pain) / spot * 100.0
 
 
 def evaluate_common_vetoes(
@@ -154,9 +207,16 @@ def evaluate_common_vetoes(
     if not quality.micro_15m_available:
         reasons.append("資料否決：15 分 K 微觀資料不可用")
 
-    premium = max_pain_premium_pct(spot, max_pain)
-    limit = MAX_PAIN_MAX_PREMIUM_PCT[channel]
-    if not math.isfinite(spot):
+    if channel == "CH4":
+        premium = max_pain_deviation_from_price_pct(spot, max_pain)
+        limit = CH4_MAX_PAIN_MAX_DEVIATION_PCT
+        spot_invalid = not math.isfinite(spot) or spot <= 0
+    else:
+        premium = max_pain_premium_pct(spot, max_pain)
+        limit = MAX_PAIN_MAX_PREMIUM_PCT[channel]
+        spot_invalid = not math.isfinite(spot)
+
+    if spot_invalid:
         reasons.append("資料否決：現價無效")
     elif quality.max_pain_degraded:
         reasons.append("資料否決：Max Pain 資料降級")
@@ -235,6 +295,13 @@ class EntryEvaluation:
     slow_bull_exempt: bool = False
     retest: Optional["RetestPlan"] = None
     pin_noise: Optional["PinNoiseResult"] = None
+    session_vwap: Optional[float] = None
+    high_price_bridge: bool = False
+    allow_covered_call: Optional[bool] = None
+    allow_inverse_3x: Optional[bool] = None
+    sto_cap_status: Optional[str] = None
+    sto_cap_strike: Optional[float] = None
+    macro_close_deadline_utc8: Optional[str] = None
 
 
 @dataclass(frozen=True)
