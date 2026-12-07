@@ -15,6 +15,12 @@ from market_analysis.push_engine.channel3_rs_leader import (
 from market_analysis.push_engine.clock import ET_TZ
 from market_analysis.push_engine.common import DataQuality, MomentumSnapshot
 from market_analysis.push_engine.router import RegimeDecision, route_regime
+from market_analysis.push_engine.sto_cap import (
+    StoCapRecord,
+    create_intraday_sto_cap,
+    review_sto_cap_post_market,
+    verify_sto_cap_next_day_oi,
+)
 
 NOW = datetime(2026, 12, 2, 12, 0, tzinfo=ET_TZ)
 GOOD_Q = DataQuality(
@@ -219,3 +225,88 @@ def test_regime_b_inputs_default_to_unknown() -> None:
     fields = Ch3Inputs.__dataclass_fields__
     for name in ("stage0_pcts", "boxx_shares", "boxx_price", "open_stop_loss_pcts"):
         assert fields[name].default is None
+    assert fields["sto_cap_price"].default is None
+    assert fields["sto_cap_records"].default == ()
+
+
+def _confirmed_sto(symbol: str, strike: float) -> StoCapRecord:
+    return verify_sto_cap_next_day_oi(
+        review_sto_cap_post_market(
+            create_intraday_sto_cap(
+                symbol, "2026-12-24", strike, 20, 4000, 1200, "2026-12-01"
+            ),
+            post_market_is_sto=True,
+        ),
+        next_day_oi=2400,
+        confirmed_trade_date="2026-12-02",
+    )
+
+
+@pytest.mark.parametrize("squeeze_status", ["⚪ 解除", "Release"])
+def test_acceptance_scenario_1_tsla_release_passes_lock1(
+    squeeze_status: str,
+) -> None:
+    """驗收情境 1（TSLA）：W=+25.78, 3D=+23.87, D=+30.3 且「⚪ 解除」／Release 通過鎖 1。"""
+    tsla_mom = MomentumSnapshot(
+        w=25.78, d3=23.87, d=30.3, d_squeeze_status=squeeze_status
+    )
+    r = evaluate_channel3(_inp(symbol="TSLA", momentum=tsla_mom), _regime(), NOW)
+    assert r.status == "ENTRY", r.reasons
+
+
+@pytest.mark.parametrize(
+    ("dte", "post_market_is_sto", "expected_status", "note_needle"),
+    [
+        (0, None, "WEEKLY_PIN_NOISE", "STO 短週期釘住雜訊"),
+        (3, None, "INTRAWEEK_PRESSURE", "STO 週內壓力參考"),
+        (14, None, "PROVISIONAL_CAP_WARNING", "STO 暫定封頂警示"),
+        (14, True, "PENDING_NEXT_DAY_OI", "STO 待次日 OI 驗證"),
+    ],
+)
+def test_non_confirmed_sto_records_never_veto_ch3(
+    dte: int,
+    post_market_is_sto: bool | None,
+    expected_status: str,
+    note_needle: str,
+) -> None:
+    """四種未升級為 CONFIRMED_HARD_CAP 的 STO 狀態僅附註與標記，不否決通道 3 進場。"""
+    rec = create_intraday_sto_cap(
+        "NET", "2026-12-18", 106.0, dte, 1500, 1000, "2026-12-01"
+    )
+    if post_market_is_sto is True:
+        rec = review_sto_cap_post_market(rec, post_market_is_sto=True)
+    assert rec.status == expected_status
+
+    r = evaluate_channel3(_inp(symbol="NET", sto_cap_records=(rec,)), _regime(), NOW)
+    assert r.status == "ENTRY", r.reasons
+    assert r.sto_cap_status == expected_status
+    assert r.sto_cap_strike == 106.0
+    assert any(note_needle in n for n in r.notes), r.notes
+
+
+def test_confirmed_hard_cap_vetoes_when_room_below_2pct_and_allows_above() -> None:
+    """ARM 確認硬封頂：空間 < 2.0% 或 ≤ 現價否決；≥ 2.0% 放行並記錄有效上限。"""
+    # spot=105.0, new_call_wall=110.0；106.5 僅 1.43% 空間 → 否決
+    tight = _confirmed_sto("ARM", 106.5)
+    r_tight = evaluate_channel3(
+        _inp(symbol="ARM", sto_cap_records=(tight,)), _regime(), NOW
+    )
+    assert r_tight.status == "VETOED"
+    assert any("確認 STO 硬封頂" in x for x in r_tight.reasons)
+    assert r_tight.sto_cap_status == "CONFIRMED_HARD_CAP"
+    assert r_tight.sto_cap_strike == 106.5
+
+    # sto_cap_price <= spot → 否決
+    r_at_spot = evaluate_channel3(_inp(sto_cap_price=105.0), _regime(), NOW)
+    assert r_at_spot.status == "VETOED"
+    assert any("無上行空間" in x for x in r_at_spot.reasons)
+
+    # 107.1 恰好 2.0% 空間（< new_call_wall 110.0）→ 放行且附註有效上限
+    edge = _confirmed_sto("ARM", 107.1)
+    r_edge = evaluate_channel3(
+        _inp(symbol="ARM", sto_cap_records=(edge,)), _regime(), NOW
+    )
+    assert r_edge.status == "ENTRY", r_edge.reasons
+    assert r_edge.sto_cap_status == "CONFIRMED_HARD_CAP"
+    assert r_edge.sto_cap_strike == 107.1
+    assert any("有效上限受確認 STO 硬封頂" in n for n in r_edge.notes)

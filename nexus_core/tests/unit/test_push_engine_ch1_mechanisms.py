@@ -28,6 +28,11 @@ from market_analysis.push_engine.common import (
     MomentumSnapshot,
 )
 from market_analysis.push_engine.router import RegimeDecision
+from market_analysis.push_engine.sto_cap import (
+    create_intraday_sto_cap,
+    review_sto_cap_post_market,
+    verify_sto_cap_next_day_oi,
+)
 
 TUE = datetime(2026, 12, 1, 12, 0, tzinfo=ET_TZ)
 WED = datetime(2026, 12, 2, 12, 0, tzinfo=ET_TZ)
@@ -235,6 +240,39 @@ def test_slow_bull_ignored_in_strict_mode() -> None:
     assert _has(r.reasons, "R/R 不足：需 ≥ 2.20")
 
 
+@pytest.mark.parametrize("squeeze_status", ["⚪ 解除", "Release"])
+def test_acceptance_scenario_1_tsla_release_passes_slow_bull_exempt(
+    squeeze_status: str,
+) -> None:
+    """驗收情境 1（TSLA）：W=+25.78, 3D=+23.87, D=+30.3 且「⚪ 解除」／Release 通過慢牛豁免。"""
+    c = slow_bull_stage1_exempt(
+        w=25.78,
+        d3=23.87,
+        d=30.3,
+        spot=100.0,
+        stock_gamma_flip=96.0,
+        current_call_wall=101.30,
+        prev_call_wall=100.50,
+        squeeze_status=squeeze_status,
+    )
+    assert c.exempt and c.reasons == ()
+
+    tsla = _bull(
+        symbol="TSLA",
+        momentum=MomentumSnapshot(
+            w=25.78,
+            d3=23.87,
+            d=30.3,
+            m65=12.5,
+            d_color="LightBlue",
+            d_squeeze_status=squeeze_status,
+        ),
+    )
+    r = _run(tsla)
+    assert r.status == "ENTRY", r.reasons
+    assert r.entry_kind == "SLOW_BULL_EXEMPT" and r.slow_bull_exempt
+
+
 # ── 回踩 ──
 
 
@@ -288,6 +326,37 @@ def test_retest_respects_sto_cap() -> None:
     r = _run(_in_zone(sto_cap_price=100.5))
     assert r.status == "VETOED", r.reasons
     assert r.retest is not None and r.retest.current_call_wall == 100.5
+
+
+def test_retest_caps_only_on_confirmed_hard_cap_not_provisional() -> None:
+    """回踩牆位僅受 CONFIRMED_HARD_CAP 封頂；PROVISIONAL_CAP_WARNING 不封頂亦不阻擋。"""
+    provisional = create_intraday_sto_cap(
+        "NET", "2026-12-18", 100.5, 14, 1500, 1000, "2026-12-01"
+    )
+    assert provisional.status == "PROVISIONAL_CAP_WARNING"
+    r_prov = _run(_in_zone(sto_cap_records=(provisional,)))
+    assert r_prov.status == "ENTRY" and r_prov.entry_kind == "RETEST", r_prov.reasons
+    assert r_prov.retest is not None and r_prov.retest.current_call_wall == 101.7
+    assert r_prov.sto_cap_status == "PROVISIONAL_CAP_WARNING"
+    assert r_prov.sto_cap_strike == 100.5
+    assert _has(r_prov.notes, "STO 暫定封頂警示")
+
+    confirmed = verify_sto_cap_next_day_oi(
+        review_sto_cap_post_market(
+            create_intraday_sto_cap(
+                "ARM", "2026-12-24", 100.5, 20, 4000, 1000, "2026-12-01"
+            ),
+            post_market_is_sto=True,
+        ),
+        next_day_oi=2500,
+        confirmed_trade_date="2026-12-02",
+    )
+    assert confirmed.status == "CONFIRMED_HARD_CAP"
+    r_conf = _run(_in_zone(sto_cap_records=(confirmed,)))
+    assert r_conf.status == "VETOED"
+    assert r_conf.retest is not None and r_conf.retest.current_call_wall == 100.5
+    assert r_conf.sto_cap_status == "CONFIRMED_HARD_CAP"
+    assert r_conf.sto_cap_strike == 100.5
 
 
 def test_retest_in_zone_live_check_failure_vetoed() -> None:
