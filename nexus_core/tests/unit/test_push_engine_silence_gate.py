@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
 
 import pytest
 
-from market_analysis.push_engine.clock import ET_TZ
+from market_analysis.push_engine.clock import ET_TZ, TW_TZ
+from market_analysis.push_engine.common import CH4_ACTION_MACRO_FLATTEN
 from market_analysis.push_engine.silence_gate import (
+    CH4_EXEMPT_MIN_ADV_DOLLAR,
+    CH4_EXEMPT_MIN_EARNINGS_HOURS,
+    CH4_EXEMPT_MIN_ROLLING_30D_MDD,
+    CH4_EXEMPT_MIN_RVOL_15M,
+    CH4_MACRO_NEXT_OPEN_WINDOW_HOURS,
+    MACRO_TIER1_EXTENDED_PRE_HOURS,
+    Ch4MacroExemptionInputs,
     CooldownRecord,
     DailyCounters,
     GateDecision,
@@ -20,6 +28,8 @@ from market_analysis.push_engine.silence_gate import (
     active_macro_blackout,
     classify_macro_tier,
     cooldown_key,
+    evaluate_ch4_macro_blackout,
+    evaluate_ch4_macro_overnight_flatten,
     evaluate_silence_gate,
     signal_rank,
 )
@@ -250,3 +260,197 @@ def test_mdd_red_lockout_blocks(priority: Priority, kind: SignalKind) -> None:
 def test_mdd_red_lockout_allows_exits(kind: SignalKind) -> None:
     d = _gate(_req("P0", kind), _et(12, 0), daily=DailyCounters(0, False, True))
     assert d.allowed, d.reasons
+
+
+def _weekday(d: date) -> bool:
+    return d.weekday() < 5
+
+
+def _et_date(y: int, m: int, d: int, hh: int, mm: int) -> datetime:
+    return datetime(y, m, d, hh, mm, tzinfo=ET_TZ)
+
+
+def test_ch4_macro_constants() -> None:
+    assert MACRO_TIER1_EXTENDED_PRE_HOURS == 48.0
+    assert CH4_EXEMPT_MIN_EARNINGS_HOURS == 72.0
+    assert CH4_EXEMPT_MIN_RVOL_15M == 1.2
+    assert CH4_EXEMPT_MIN_ADV_DOLLAR == 500_000_000.0
+    assert CH4_EXEMPT_MIN_ROLLING_30D_MDD == -0.025
+    assert CH4_MACRO_NEXT_OPEN_WINDOW_HOURS == 8.0
+
+
+def test_ch4_macro_blackout_exemption_and_boundaries() -> None:
+    nfp = (MacroEvent("Nonfarm Payrolls", _utc(_et_date(2026, 12, 4, 8, 30)), "US"),)
+    ok_ex = Ch4MacroExemptionInputs(
+        hours_to_earnings=72.01,
+        rvol_15m=1.2,
+        avg_daily_dollar_volume=500_000_001.0,
+        rolling_30d_mdd=-0.0249,
+    )
+
+    # T-8h 內永遠封鎖（即使符合四項豁免）
+    in_8h = evaluate_ch4_macro_blackout(
+        nfp, _utc(_et_date(2026, 12, 4, 0, 30)), True, ok_ex
+    )
+    assert not in_8h.allowed and not in_8h.exempted
+
+    # T-48h～T-8h 且四項全部符合 → 放行並帶出冬令 UTC+8 尾盤強平截止時間
+    in_48h = evaluate_ch4_macro_blackout(
+        nfp, _utc(_et_date(2026, 12, 3, 12, 0)), True, ok_ex, is_trading_day=_weekday
+    )
+    assert in_48h.allowed is True
+    assert in_48h.exempted is True
+    assert in_48h.tail_flatten_deadline_utc8 == "2026-12-04 04:20–04:40 UTC+8（冬令）"
+
+    # T-48h 邊界：缺豁免資料或任一門檻未達即阻擋
+    assert not evaluate_ch4_macro_blackout(
+        nfp, _utc(_et_date(2026, 12, 2, 8, 30)), True, None
+    ).allowed
+    for bad_ex in (
+        Ch4MacroExemptionInputs(72.0, 1.2, 500_000_001.0, -0.0249),
+        Ch4MacroExemptionInputs(72.01, 1.19, 500_000_001.0, -0.0249),
+        Ch4MacroExemptionInputs(72.01, 1.2, 500_000_000.0, -0.0249),
+        Ch4MacroExemptionInputs(72.01, 1.2, 500_000_001.0, -0.025),
+        Ch4MacroExemptionInputs(None, 1.5, 600_000_000.0, -0.01),
+    ):
+        res = evaluate_ch4_macro_blackout(
+            nfp, _utc(_et_date(2026, 12, 3, 12, 0)), True, bad_ex
+        )
+        assert not res.allowed and not res.exempted
+
+    # T-48h 之外放行且不帶豁免旗標
+    outside = evaluate_ch4_macro_blackout(
+        nfp, _utc(_et_date(2026, 12, 2, 8, 29)), True, None
+    )
+    assert outside.allowed and not outside.exempted
+    assert outside.tail_flatten_deadline_utc8 is None
+
+    # 日曆未知 fail-closed；naive 時間拒絕
+    assert not evaluate_ch4_macro_blackout(
+        (), _utc(_et_date(2026, 12, 3, 12, 0)), False
+    ).allowed
+    with pytest.raises(ValueError):
+        evaluate_ch4_macro_blackout(nfp, datetime(2026, 12, 3, 12, 0), True, ok_ex)
+
+
+def test_ch4_macro_overnight_flatten_nfp_fomc_dst_and_closed_hours() -> None:
+    # 1. 冬令週五 08:30 ET 非農（21:30 UTC+8）→ 週四 15:20–15:40 ET（04:20–04:40 UTC+8）觸發 P0
+    nfp_winter = (
+        MacroEvent("Nonfarm Payrolls", _utc(_et_date(2026, 12, 4, 8, 30)), "US"),
+    )
+    thu_tail = _utc(_et_date(2026, 12, 3, 15, 30))
+    d_nfp = evaluate_ch4_macro_overnight_flatten(
+        "NVDA",
+        now_utc=thu_tail,
+        entry_price=100.0,
+        stop_price=100.19,  # < 100.20（未鎖保本）
+        events=nfp_winter,
+        calendar_known=True,
+        is_trading_day=_weekday,
+    )
+    assert d_nfp.should_act is True
+    assert d_nfp.priority == "P0"
+    assert d_nfp.action == CH4_ACTION_MACRO_FLATTEN
+    assert "04:20–04:40 UTC+8（冬令）" in d_nfp.reasons[0]
+
+    # 2. 已鎖定保本停損（>= entry * 1.002）→ 續抱不平倉
+    d_locked = evaluate_ch4_macro_overnight_flatten(
+        "NVDA",
+        now_utc=thu_tail,
+        entry_price=100.0,
+        stop_price=100.2,
+        events=nfp_winter,
+        calendar_known=True,
+        is_trading_day=_weekday,
+    )
+    assert d_locked.should_act is False
+
+    # 3. 次日 14:00 ET FOMC 利率決策（冬令次日 03:00 UTC+8）→ 週二 15:20 ET 觸發 P0
+    fomc_wed = (
+        MacroEvent(
+            "Fed Interest Rate Decision", _utc(_et_date(2026, 12, 9, 14, 0)), "US"
+        ),
+    )
+    tue_tail_start = _utc(_et_date(2026, 12, 8, 15, 20))
+    d_fomc = evaluate_ch4_macro_overnight_flatten(
+        "NVDA",
+        now_utc=tue_tail_start,
+        entry_price=100.0,
+        stop_price=None,
+        events=fomc_wed,
+        calendar_known=True,
+        is_trading_day=_weekday,
+    )
+    assert d_fomc.should_act is True and d_fomc.priority == "P0"
+
+    # 4. 夏令週五 08:30 EDT 非農 → 週四 15:25 EDT（03:25 UTC+8 夏令）觸發 P0
+    nfp_summer = (
+        MacroEvent("Nonfarm Payrolls", _utc(_et_date(2026, 7, 3, 8, 30)), "US"),
+    )
+    d_summer = evaluate_ch4_macro_overnight_flatten(
+        "NVDA",
+        now_utc=_utc(_et_date(2026, 7, 2, 15, 25)),
+        entry_price=100.0,
+        stop_price=98.0,
+        events=nfp_summer,
+        calendar_known=True,
+        is_trading_day=_weekday,
+    )
+    assert d_summer.should_act is True
+    assert "03:20–03:40 UTC+8（夏令）" in d_summer.reasons[0]
+
+    # 5. 嚴禁盤外觸發：13:30 UTC+8（冬／夏令皆為美股休市）、15:19 ET、15:40 ET、03:30 ET 維護窗
+    closed_1330_tw_winter = datetime(2026, 12, 4, 13, 30, tzinfo=TW_TZ).astimezone(
+        timezone.utc
+    )
+    closed_1330_tw_summer = datetime(2026, 7, 3, 13, 30, tzinfo=TW_TZ).astimezone(
+        timezone.utc
+    )
+    for bad_now in (
+        closed_1330_tw_winter,
+        closed_1330_tw_summer,
+        _utc(_et_date(2026, 12, 3, 15, 19)),
+        _utc(_et_date(2026, 12, 3, 15, 40)),
+        _utc(_et_date(2026, 12, 4, 3, 30)),  # 03:00–04:00 ET maintenance
+        _utc(_et_date(2026, 12, 5, 15, 30)),  # 週末
+    ):
+        res = evaluate_ch4_macro_overnight_flatten(
+            "NVDA",
+            now_utc=bad_now,
+            entry_price=100.0,
+            stop_price=95.0,
+            events=nfp_winter,
+            calendar_known=True,
+            is_trading_day=_weekday,
+        )
+        assert res.should_act is False
+
+    # 6. 非 Tier-1（如 FOMC Minutes / ADP）或超過次日 O+8h 視窗不觸發
+    non_t1 = (
+        MacroEvent("FOMC Meeting Minutes", _utc(_et_date(2026, 12, 4, 14, 0)), "US"),
+    )
+    assert (
+        evaluate_ch4_macro_overnight_flatten(
+            "NVDA",
+            now_utc=thu_tail,
+            entry_price=100.0,
+            stop_price=95.0,
+            events=non_t1,
+            calendar_known=True,
+            is_trading_day=_weekday,
+        ).should_act
+        is False
+    )
+    two_days_later = (MacroEvent("CPI", _utc(_et_date(2026, 12, 7, 8, 30)), "US"),)
+    assert (
+        evaluate_ch4_macro_overnight_flatten(
+            "NVDA",
+            now_utc=thu_tail,
+            entry_price=100.0,
+            stop_price=95.0,
+            events=two_days_later,
+            calendar_known=True,
+            is_trading_day=_weekday,
+        ).should_act
+        is False
+    )

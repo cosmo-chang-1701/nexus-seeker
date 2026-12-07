@@ -7,6 +7,12 @@ from typing import Any, Optional
 import pytest
 
 from market_analysis.push_engine.common import (
+    CH4_ACTION_BREAKEVEN_LOCK,
+    CH4_ACTION_LIQUIDATE,
+    CH4_ACTION_MACRO_FLATTEN,
+    CH4_ACTION_TIME_STOP,
+    CH4_MAX_ACTIVE,
+    CH4_MAX_PAIN_MAX_DEVIATION_PCT,
     EARNINGS_LOCK_DAYS,
     GEX_MAX_AGE_MINUTES,
     MAX_PAIN_MAX_PREMIUM_PCT,
@@ -15,8 +21,10 @@ from market_analysis.push_engine.common import (
     EntryEvaluation,
     ExitDecision,
     MomentumSnapshot,
+    WatchKind,
     evaluate_common_vetoes,
     max_loss_pct_of_nav,
+    max_pain_deviation_from_price_pct,
     max_pain_premium_pct,
     momentum_from_matrix,
     risk_reward_ratio,
@@ -74,6 +82,12 @@ def test_constants() -> None:
     assert EARNINGS_LOCK_DAYS == EARNINGS_ISOLATION_DAYS == 2
     assert GEX_MAX_AGE_MINUTES == 30.0
     assert MAX_PAIN_MAX_PREMIUM_PCT == {"CH1": 15.0, "STAGE0": 15.0, "RS_LEADER": 25.0}
+    assert CH4_MAX_ACTIVE == 1
+    assert CH4_MAX_PAIN_MAX_DEVIATION_PCT == 18.0
+    assert CH4_ACTION_BREAKEVEN_LOCK == "CH4_BREAKEVEN_LOCK"
+    assert CH4_ACTION_TIME_STOP == "CH4_TIME_STOP"
+    assert CH4_ACTION_LIQUIDATE == "LIQUIDATE_CH4"
+    assert CH4_ACTION_MACRO_FLATTEN == "CH4_MACRO_FLATTEN"
 
 
 def test_all_clear_passes() -> None:
@@ -290,5 +304,86 @@ def test_entry_evaluation_defaults_and_frozen() -> None:
         reasons=(),
     )
     assert e.notes == () and e.risk_basis is None
+    assert e.session_vwap is None
+    assert e.high_price_bridge is False
+    assert e.allow_covered_call is None
+    assert e.allow_inverse_3x is None
+    assert e.sto_cap_status is None
+    assert e.sto_cap_strike is None
+    assert e.macro_close_deadline_utc8 is None
     with pytest.raises(dataclasses.FrozenInstanceError):
         e.symbol = "X"  # type: ignore[misc]
+
+
+def test_max_pain_deviation_from_price_pct_and_ch4_veto() -> None:
+    assert max_pain_deviation_from_price_pct(100.0, 82.0) == pytest.approx(18.0)
+    assert max_pain_deviation_from_price_pct(120.0, 100.0) == pytest.approx(
+        16.6666666667
+    )
+    assert max_pain_premium_pct(120.0, 100.0) == pytest.approx(20.0)
+    assert max_pain_deviation_from_price_pct(0.0, 100.0) is None
+    assert max_pain_deviation_from_price_pct(-10.0, 100.0) is None
+    assert max_pain_deviation_from_price_pct(100.0, 0.0) is None
+    assert max_pain_deviation_from_price_pct(100.0, None) is None
+    assert max_pain_deviation_from_price_pct(float("nan"), 100.0) is None
+
+    # 現價 120 / MP 100：以 MP 為分母 +20%，以現價為分母 +16.67% ≤ 18% → CH4 放行
+    ok = evaluate_common_vetoes(
+        "CH4",
+        spot=120.0,
+        max_pain=100.0,
+        earnings_date=None,
+        today_et=TODAY,
+        quality=GOOD,
+    )
+    assert ok.passed is True
+    assert ok.max_pain_premium_pct == pytest.approx(16.6666666667)
+
+    # 邊界 18.0% 放行、18.1% 否決
+    edge_ok = _veto("CH4", spot=100.0, max_pain=82.0)
+    assert edge_ok == (True, ())
+    bad_passed, bad_reasons = _veto("CH4", spot=100.0, max_pain=81.9)
+    assert bad_passed is False
+    assert bad_reasons == ("Max Pain 正乖離 +18.1%（通道 4 上限 18.0%）",)
+
+    zero_spot = _veto("CH4", spot=0.0, max_pain=100.0)
+    assert zero_spot == (False, ("資料否決：現價無效",))
+
+
+def test_momentum_snapshot_ch4_fields_and_release_invariant() -> None:
+    d_release = dataclasses.replace(
+        _tf("D", -0.5, "Golden"),
+        green_dot=True,
+        squeeze_level="⚪ 解除",
+    )
+    m = momentum_from_matrix({"D": d_release, "15m": _tf("15m", 0.8, "LightBlue")})
+    assert m.m15 == 0.8
+    assert m.d_green_dot is True
+    assert m.d_squeeze_status == "⚪ 解除"
+    assert m.all_positive("m15")
+    assert m.d_converging_from_negative is True
+    assert m.d_catalyst_momentum_ok is True
+
+    # Release / ⚪ 解除 絕不被當成負向因子
+    pos_release = MomentumSnapshot(d=1.2, d_squeeze_status="Release")
+    assert pos_release.d_catalyst_momentum_ok is True
+    pos_zh_release = MomentumSnapshot(d=1.2, d_squeeze_status="⚪ 解除")
+    assert pos_zh_release.d_catalyst_momentum_ok is True
+
+    # 負軸動能收斂：Golden 或 d > d_prev
+    assert MomentumSnapshot(
+        d=-0.4, d_prev=-0.8, d_color="Red"
+    ).d_converging_from_negative
+    assert not MomentumSnapshot(
+        d=-0.8, d_prev=-0.4, d_color="Red"
+    ).d_converging_from_negative
+    assert not MomentumSnapshot(
+        d=-0.8, d_prev=-0.4, d_color="Red"
+    ).d_catalyst_momentum_ok
+    assert not MomentumSnapshot(
+        d=float("nan"), d_green_dot=False
+    ).d_catalyst_momentum_ok
+
+    # WatchKind 包含 STO_PROVISIONAL_CAP
+    wk: WatchKind = "STO_PROVISIONAL_CAP"
+    assert wk == "STO_PROVISIONAL_CAP"

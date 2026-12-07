@@ -7,17 +7,26 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
-from typing import Literal, Optional, Sequence
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Callable, Literal, Optional, Sequence
 
 from market_analysis.push_engine.clock import (
+    ET_TZ,
     MOMENTUM_GAP_WINDOW_ET,
     OPEN_SPREAD_WINDOW_ET,
+    SESSION_OPEN_ET,
+    TW_TZ,
+    format_utc8,
     is_half_day,
     is_within,
+    last_regular_session_before,
+    tail_confirm_window_for_date,
+    tail_confirm_window_utc8_label,
     to_et,
 )
+from market_analysis.push_engine.common import CH4_ACTION_MACRO_FLATTEN, ExitDecision
 
 Priority = Literal["P0", "P1", "P2"]
 SignalKind = Literal[
@@ -34,10 +43,18 @@ SignalKind = Literal[
 ]
 
 MACRO_TIER1_PRE_HOURS = 8.0
+MACRO_TIER1_EXTENDED_PRE_HOURS = 48.0
 MACRO_TIER2_PRE_HOURS = 4.0
 MACRO_POST_MINUTES = 30.0
 DAILY_CIRCUIT_BREAKER_MAX_TRADES = 2
 SIGNAL_COOLDOWN_MINUTES = 60.0
+CH4_EXEMPT_MIN_EARNINGS_HOURS = 72.0
+CH4_EXEMPT_MIN_RVOL_15M = 1.2
+CH4_EXEMPT_MIN_ADV_DOLLAR = 500_000_000.0
+CH4_EXEMPT_MIN_ROLLING_30D_MDD = -0.025
+CH4_MACRO_NEXT_OPEN_WINDOW_HOURS = 8.0
+_EPS = 1e-9
+_NEXT_SESSION_LOOKAHEAD_DAYS = 10
 
 # 不使用單獨的 "FOMC"／"非農"：會誤中會議紀要、經濟預測與小非農（ADP）。
 MACRO_TIER1_TERMS: tuple[str, ...] = (
@@ -106,6 +123,27 @@ class GateDecision:
     reasons: tuple[str, ...]
     cooldown_key: Optional[str]
     new_cooldown: Optional[CooldownRecord]
+
+
+@dataclass(frozen=True)
+class Ch4MacroExemptionInputs:
+    """通道 4 在總經 Tier-1 事件 T-48h～T-8h 區間的縮窗豁免條件。"""
+
+    hours_to_earnings: Optional[float]
+    rvol_15m: Optional[float]
+    avg_daily_dollar_volume: Optional[float]
+    rolling_30d_mdd: Optional[float]
+
+
+@dataclass(frozen=True)
+class Ch4MacroGateResult:
+    """通道 4 總經黑窗判定結果（含縮窗豁免與尾盤強平截止時間）。"""
+
+    allowed: bool
+    exempted: bool
+    reasons: tuple[str, ...]
+    blocking_event: Optional[str] = None
+    tail_flatten_deadline_utc8: Optional[str] = None
 
 
 def classify_macro_tier(name: str) -> Optional[int]:
@@ -213,4 +251,239 @@ def evaluate_silence_gate(
         reasons=tuple(reasons),
         cooldown_key=key,
         new_cooldown=new_cd,
+    )
+
+
+def _finite_float(value: Optional[float]) -> bool:
+    return value is not None and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _default_weekday_trading_day(d: date) -> bool:
+    return d.weekday() < 5
+
+
+def _ch4_exemption_failures(
+    exemption: Optional[Ch4MacroExemptionInputs],
+) -> list[str]:
+    if exemption is None:
+        return ["缺少通道 4 縮窗豁免檢核資料（fail-closed）"]
+
+    failures: list[str] = []
+    if (
+        not _finite_float(exemption.hours_to_earnings)
+        or exemption.hours_to_earnings is None
+        or exemption.hours_to_earnings <= CH4_EXEMPT_MIN_EARNINGS_HOURS + _EPS
+    ):
+        failures.append(f"距財報須 > {CH4_EXEMPT_MIN_EARNINGS_HOURS:.0f} 小時")
+    if (
+        not _finite_float(exemption.rvol_15m)
+        or exemption.rvol_15m is None
+        or exemption.rvol_15m < CH4_EXEMPT_MIN_RVOL_15M - _EPS
+    ):
+        failures.append(f"15 分 K 相對量須 ≥ {CH4_EXEMPT_MIN_RVOL_15M:.1f}")
+    if (
+        not _finite_float(exemption.avg_daily_dollar_volume)
+        or exemption.avg_daily_dollar_volume is None
+        or exemption.avg_daily_dollar_volume <= CH4_EXEMPT_MIN_ADV_DOLLAR + _EPS
+    ):
+        failures.append("日均成交金額須 > 5 億美元")
+    if (
+        not _finite_float(exemption.rolling_30d_mdd)
+        or exemption.rolling_30d_mdd is None
+        or exemption.rolling_30d_mdd <= CH4_EXEMPT_MIN_ROLLING_30D_MDD + _EPS
+    ):
+        failures.append(
+            f"30 日滾動 MDD 須 > {CH4_EXEMPT_MIN_ROLLING_30D_MDD * 100:.1f}%"
+        )
+    return failures
+
+
+def evaluate_ch4_macro_blackout(
+    events: Sequence[MacroEvent],
+    now_utc: datetime,
+    calendar_known: bool,
+    exemption: Optional[Ch4MacroExemptionInputs] = None,
+    *,
+    is_trading_day: Optional[Callable[[date], bool]] = None,
+) -> Ch4MacroGateResult:
+    """評估通道 4 總經黑窗：T-8h～T+30m 一律封鎖；T-48h～T-8h 須四項豁免全過才放行。"""
+    to_et(now_utc)
+    if not calendar_known:
+        return Ch4MacroGateResult(
+            allowed=False,
+            exempted=False,
+            reasons=("總經日曆未知（fail-closed）",),
+        )
+
+    post = timedelta(minutes=MACRO_POST_MINUTES)
+    reasons: list[str] = []
+    blocking_event: Optional[str] = None
+    exempted_events: list[MacroEvent] = []
+
+    for ev in events:
+        if (ev.country or "").strip().upper() not in _US_COUNTRIES:
+            continue
+        tier = classify_macro_tier(ev.name)
+        if tier is None:
+            continue
+        if tier == 2:
+            start_t2 = ev.event_time_utc - timedelta(hours=MACRO_TIER2_PRE_HOURS)
+            end_t2 = ev.event_time_utc + post
+            if start_t2 <= now_utc < end_t2:
+                reasons.append(f"總經 Tier-2 黑窗：{ev.name}")
+                if blocking_event is None:
+                    blocking_event = ev.name
+            continue
+
+        pre_8h = ev.event_time_utc - timedelta(hours=MACRO_TIER1_PRE_HOURS)
+        pre_48h = ev.event_time_utc - timedelta(hours=MACRO_TIER1_EXTENDED_PRE_HOURS)
+        end_t1 = ev.event_time_utc + post
+        if pre_8h <= now_utc < end_t1:
+            reasons.append(f"總經 Tier-1 黑窗（T-8h 內）：{ev.name}")
+            if blocking_event is None:
+                blocking_event = ev.name
+        elif pre_48h <= now_utc < pre_8h:
+            failures = _ch4_exemption_failures(exemption)
+            if failures:
+                reasons.append(
+                    f"總經 Tier-1 通道 4 黑窗（T-48h～T-8h 未豁免）：{ev.name}"
+                    f"（{'；'.join(failures)}）"
+                )
+                if blocking_event is None:
+                    blocking_event = ev.name
+            else:
+                exempted_events.append(ev)
+
+    if reasons:
+        return Ch4MacroGateResult(
+            allowed=False,
+            exempted=False,
+            reasons=tuple(reasons),
+            blocking_event=blocking_event,
+            tail_flatten_deadline_utc8=None,
+        )
+
+    if exempted_events:
+        earliest = min(exempted_events, key=lambda item: item.event_time_utc)
+        trading_fn = is_trading_day or _default_weekday_trading_day
+        session_date = last_regular_session_before(earliest.event_time_utc, trading_fn)
+        if session_date is not None:
+            win_start_et, _ = tail_confirm_window_for_date(session_date)
+            win_date_tw = win_start_et.astimezone(TW_TZ).strftime("%Y-%m-%d")
+            deadline_utc8 = (
+                f"{win_date_tw} {tail_confirm_window_utc8_label(session_date)}"
+            )
+        else:
+            deadline_utc8 = format_utc8(
+                earliest.event_time_utc - timedelta(hours=MACRO_TIER1_PRE_HOURS)
+            )
+        return Ch4MacroGateResult(
+            allowed=True,
+            exempted=True,
+            reasons=(),
+            blocking_event=None,
+            tail_flatten_deadline_utc8=deadline_utc8,
+        )
+
+    return Ch4MacroGateResult(
+        allowed=True,
+        exempted=False,
+        reasons=(),
+        blocking_event=None,
+        tail_flatten_deadline_utc8=None,
+    )
+
+
+def _ch4_macro_hold(symbol: str, reason: str) -> ExitDecision:
+    return ExitDecision(
+        symbol=symbol,
+        action=CH4_ACTION_MACRO_FLATTEN,
+        priority="NONE",
+        should_act=False,
+        reasons=(reason,),
+    )
+
+
+def evaluate_ch4_macro_overnight_flatten(
+    symbol: str,
+    *,
+    now_utc: datetime,
+    entry_price: float,
+    stop_price: Optional[float],
+    events: Sequence[MacroEvent],
+    calendar_known: bool,
+    is_trading_day: Callable[[date], bool],
+    session_close_et: Optional[time] = None,
+) -> ExitDecision:
+    """通道 4 總經前夕可執行尾盤平倉判定。
+
+    僅於交易日尾盤確認視窗（常規 15:20–15:40 ET，冬令 04:20–04:40／夏令 03:20–03:40 UTC+8）觸發；
+    美股休市或盤外時段（如 13:30 UTC+8）一律不動作。
+    若下一正規交易日開盤 O + 8h 內有美股 Tier-1 事件且尚未鎖定保本停損（≥ entry × 1.002），執行 P0 平倉。
+    """
+    now_et = to_et(now_utc)
+    if not calendar_known:
+        return _ch4_macro_hold(symbol, "總經日曆未知，不觸發通道 4 總經前夕尾盤平倉")
+    if not _finite_float(entry_price) or entry_price <= 0:
+        return _ch4_macro_hold(symbol, "進場價無效，不觸發通道 4 總經前夕尾盤平倉")
+
+    today_et = now_et.date()
+    if not is_trading_day(today_et):
+        return _ch4_macro_hold(symbol, "非美股交易日，不觸發通道 4 總經前夕尾盤平倉")
+
+    win_start_et, win_end_et = tail_confirm_window_for_date(today_et, session_close_et)
+    if not (win_start_et <= now_et < win_end_et):
+        return _ch4_macro_hold(
+            symbol, "非尾盤確認可執行視窗（15:20–15:40 ET），不觸發總經前夕平倉"
+        )
+
+    next_trading_day: Optional[date] = None
+    for ahead in range(1, _NEXT_SESSION_LOOKAHEAD_DAYS + 1):
+        candidate = today_et + timedelta(days=ahead)
+        if is_trading_day(candidate):
+            next_trading_day = candidate
+            break
+    if next_trading_day is None:
+        return _ch4_macro_hold(symbol, "找不到下一正規交易日，不觸發總經前夕平倉")
+
+    next_open_et = datetime.combine(next_trading_day, SESSION_OPEN_ET, tzinfo=ET_TZ)
+    window_end_utc = next_open_et.astimezone(timezone.utc) + timedelta(
+        hours=CH4_MACRO_NEXT_OPEN_WINDOW_HOURS
+    )
+
+    matched_names: list[str] = []
+    for ev in events:
+        if (ev.country or "").strip().upper() not in _US_COUNTRIES:
+            continue
+        if classify_macro_tier(ev.name) != 1:
+            continue
+        if now_utc < ev.event_time_utc <= window_end_utc:
+            matched_names.append(ev.name)
+
+    if not matched_names:
+        return _ch4_macro_hold(
+            symbol, "下一交易日開盤窗口前／內無美股 Tier-1 總經事件，不觸發平倉"
+        )
+
+    if (
+        stop_price is not None
+        and _finite_float(stop_price)
+        and stop_price >= entry_price * 1.002 - _EPS
+    ):
+        return _ch4_macro_hold(
+            symbol,
+            f"已鎖定保本停損（{stop_price:.2f} ≥ {entry_price * 1.002:.2f}），可抱單過總經事件",
+        )
+
+    window_label = tail_confirm_window_utc8_label(today_et)
+    return ExitDecision(
+        symbol=symbol,
+        action=CH4_ACTION_MACRO_FLATTEN,
+        priority="P0",
+        should_act=True,
+        reasons=(
+            f"總經 Tier-1 事件前最後正規尾盤確認（{window_label}）："
+            f"{'、'.join(matched_names)} 將於下一交易日開盤窗口前／內登場，"
+            "且未鎖定保本停損，執行 P0 平倉",
+        ),
     )
