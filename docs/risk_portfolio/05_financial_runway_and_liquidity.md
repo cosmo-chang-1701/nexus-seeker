@@ -116,6 +116,7 @@ flowchart TD
 
 ### 5.1 資料缺漏
 - **當日無 NAV 快照**（非交易日、16:15 任務失敗）：沿用最近一筆快照，面板標註快照日期；超過 5 個交易日未更新則不推播警示，只在面板顯示「資料過期」。
+- **NAV 快照新增 `mdd` 鍵（30D 滾動回撤守門用）**：自該功能部署日起，16:15 ET 寫入 `portfolio_nav_daily` 時會在 `positions_json` 附加 `"mdd"` 鍵（`{"v": 1, "ok": true/false, "base_date": "<前一筆 ok 快照日>", "returns": {sym: r}, "cash_unset": true}`，見 [`07_downside_risk_sortino_var_cvar.md`](07_downside_risk_sortino_var_cvar.md) §2.9）。全數出清成現金時，`_liquidated_row` 仍會寫入當日快照列讓出清當日的損益留在 MDD 指數中；未帶 `mdd.v == 1` 的舊快照列由 MDD 守門忽略，不影響提領跑道原本對 `nav`／`shares`／`closes` 欄位的讀取。
 - **CPI 抓取失敗**：沿用快取中最近一筆已公布值；從未抓到 CPI 時以 $W_0$ 不調整計算，並在提醒中註明「未含通膨調整」。
 - **Beta 無法計算**（持股歷史不足一年等）：使用 `STRESS_BETA_FALLBACK = 1.3`，並在警示中註明。
 
@@ -178,7 +179,7 @@ $$\text{可動用現金} = \text{現金儲備} + \text{現金等價物市值} - 
    - 測試：`nexus_core/tests/unit/test_withdrawal_runway_service.py`、`test_embed_builder.py`、`test_notification_toggles.py`。
 
 **沿用的既有元件**：
-- `nexus_core/services/downside_risk_service.py`：`portfolio_nav_daily` NAV 快照（16:15 ET）。
+- `nexus_core/services/downside_risk_service.py`：`portfolio_nav_daily` NAV 快照（16:15 ET，含 `positions_json["mdd"]` 鍵與 `_liquidated_row`）。
 - `nexus_core/market_analysis/downside_monitor.py`：重新武裝緩衝的設計（`DRAWDOWN_REARM_BUFFER`）。
 - `nexus_core/services/macro_signal_service.py`：`fetch_fred_series()`（FRED CSV 抓取）。
 - `nexus_core/market_analysis/risk_engine.py`：`calculate_beta()`。

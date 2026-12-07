@@ -281,6 +281,69 @@ def test_snapshot_fields_render_without_data() -> None:
     assert all(len(f.value or "") <= 1024 for f in embed.fields)
 
 
+# ---------------------------------------------------------------------------
+# 收盤任務：MDD 資料缺值時列照寫、ok=false
+# ---------------------------------------------------------------------------
+
+
+async def _run_job_for_mdd(db_conn: Any, uid: int) -> dict:
+    bot = MagicMock()
+    bot._is_leader_instance = True
+    bot.queue_dm = AsyncMock()
+    closes = {
+        s: _closes([100.0, 101.0], start="2026-09-22") for s in ("AAA", "BBB", "CCC")
+    }
+    with (
+        patch.object(svc, "_fetch_closes", new=AsyncMock(return_value=closes)),
+        patch("services.llm_service.is_memory_safe", return_value=True),
+        patch("market_time.is_market_open", return_value=False),
+    ):
+        await svc.run_daily_downside_job(bot, date(2026, 9, 23))
+    row = db_conn.execute(
+        "SELECT positions_json FROM portfolio_nav_daily WHERE user_id = ?", (uid,)
+    ).fetchone()
+    assert row is not None
+    result: dict = json.loads(row[0])["mdd"]
+    return result
+
+
+@pytest.mark.asyncio
+async def test_daily_job_complete_data_is_ok(db_conn: Any) -> None:
+    database.upsert_user_config(4301, cash_reserve=1_000.0)
+    _insert_asset(db_conn, 4301, "AAA", "HOLDING", {"quantity": 10})
+    mdd = await _run_job_for_mdd(db_conn, 4301)
+    assert mdd == {"v": 1, "ok": True, "base_date": None, "returns": {}}
+
+
+@pytest.mark.asyncio
+async def test_daily_job_missing_holding_quantity(db_conn: Any) -> None:
+    database.upsert_user_config(4302, cash_reserve=1_000.0)
+    _insert_asset(db_conn, 4302, "AAA", "HOLDING", {"quantity": 10})
+    _insert_asset(db_conn, 4302, "BBB", "HOLDING", {"avg_cost": 1})
+    assert (await _run_job_for_mdd(db_conn, 4302))["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_daily_job_missing_trade_quantity(db_conn: Any) -> None:
+    database.upsert_user_config(4303, cash_reserve=1_000.0)
+    _insert_asset(db_conn, 4303, "AAA", "HOLDING", {"quantity": 10})
+    _insert_asset(db_conn, 4303, "CCC", "TRADE", {"opt_type": "put"})
+    assert (await _run_job_for_mdd(db_conn, 4303))["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_daily_job_cash_unset(db_conn: Any) -> None:
+    _insert_asset(db_conn, 4304, "AAA", "HOLDING", {"quantity": 10})
+    mdd = await _run_job_for_mdd(db_conn, 4304)
+    assert mdd["ok"] is False
+    assert mdd["cash_unset"] is True
+
+
+# ---------------------------------------------------------------------------
+# 23/5 延長時段與交易日去重
+# ---------------------------------------------------------------------------
+
+
 def test_get_cached_series_symbols_returns_sorted_unique() -> None:
     assert svc.get_cached_series_symbols() == []
 

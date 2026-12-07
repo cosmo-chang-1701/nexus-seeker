@@ -20,6 +20,7 @@
 ### 1.3 適用範圍
 - 離線回測：2025 轉倉回測引擎已刪除（結論見 `docs/strategies/04` §2.10）；日線策略回測（`calibration/regime_momentum_backtest.py`、`static_allocation_backtest.py`）沿用同一套指標。
 - 即時投組監控：`services/downside_risk_service.py` 以使用者目前的部位建構模擬報酬序列，盤中檢查回撤、收盤檢查回撤與 CVaR，經 `risk_portfolio_downside` 頻道推播；盤後戰報與 VTR 週報附上快照欄位。
+- **30D 滾動回撤守門（MDD Guard）**：`market_analysis/mdd_guard.py` 與 `services/mdd_guard_service.py` 以 16:15 ET 累積的新格式淨值指數（§2.9）追蹤近 30 個交易日回撤，於盤中每 15 分鐘與 16:15 ET 收盤判定 `NORMAL`／`YELLOW_COOLDOWN`／`RED_LOCKOUT` 燈號，經 `risk_portfolio_downside` 推播黃燈 `[P2]`／紅燈 `[P0]` 清倉回 `BOXX` 建議，並封鎖紅燈期間所有新倉推播；盤前／盤後戰報皆附「🛡️ 30D 滾動回撤守門」欄位。
 - 任何新的績效或風險評估（包括通知成效評估）都必須呼叫同一個模組 `market_analysis/downside_risk.py`，不得另行實作。
 
 ### 1.4 即時監控：為什麼推播回撤與 CVaR，而不推播 Sortino
@@ -101,6 +102,28 @@ $$
 - **尾部體制轉換**：近 63 日 $\text{CVaR}_{95} \ge 1.5 \times$ 過去 60 個交易日滾動 63 日 $\text{CVaR}_{95}$ 的中位數。
 - CVaR 條件只在「進入」時推播一次，持續超出不重複；條件解除後再次進入才會再推。
 
+### 2.9 30D 滾動回撤守門（MDD Guard，D2 現金流中性淨值指數）
+不同於 §2.6 的固定權重一年模擬回測與 §2.8 的年度階梯提醒，**30D 滾動回撤守門**以部署日起逐日寫入 `portfolio_nav_daily.positions_json["mdd"]`（`v = 1` 且 `ok = true`）的新格式快照建構現金流中性指數，只採計自部署日以後連續的實盤損益（舊格式列一律忽略，不回溯補算；全數出清成現金時仍透過 `_liquidated_row` 寫入當日列，使出清當日損益留在指數中）。
+
+設相鄰兩筆有效快照為 $d-1$ 與 $d$（須滿足 `cur.base_date == prev.date`），投組日報酬、累積淨值指數、30D 滾動回撤與安全空間為：
+$$
+r_d = \frac{\sum_i q_{i,d-1} \left(P_{i,d} - P_{i,d-1}\right)}{\text{NAV}_{d-1}} = \frac{\sum_i q_{i,d-1} \, P_{i,d-1} \, r_{i,d}}{\text{NAV}_{d-1}}, \qquad I_0 = 1.0, \qquad I_d = I_{d-1}(1 + r_d)
+$$
+$$
+dd = \frac{I_{\text{cur}}}{\max I_{30}} - 1, \qquad \text{黃燈安全空間} = dd - (-3.5\%), \qquad \text{紅燈安全空間} = dd - (-4.8\%)
+$$
+其中 $\max I_{30}$ 取含今日在內最近 `MDD_WINDOW_SIZE` = $30$ 個 NYSE 交易日（至少 $2$ 個有效值）的指數峰值。個股報酬 $r_{i,d}$ 由 `downside_risk_service._build_mdd_payload` 於同一次日線抓取（`force_refresh=True`，同一還原口徑）計算 $P^{\text{同源}}_{i,d} / P^{\text{同源}}_{i,d-1} - 1$；盤中即時評估 `intraday_reading` 則取報價源同源的現價與前收比值 $(P_{\text{live}} / P_{\text{prev}} - 1)$，現金等價物（`CASH_EQUIVALENT_SYMBOLS`）缺報價時損益計 $0$ 但計入覆蓋率權重，且總曝險權重覆蓋率須達 `MDD_MIN_LIVE_COVERAGE` = $80\%$（含容差 $\varepsilon = 10^{-12}$）。
+
+**為何入金、提領、手動改現金儲備與股票分割不會誤觸**：$r_d$ 以**前一列持股 $q_{i,d-1}$ × 前一列收盤 $P_{i,d-1}$ × 個股同口徑報酬 $r_{i,d}$** 計算損益並除以 $\text{NAV}_{d-1}$；入金、提領或手動修改 `cash_reserve` 僅改變當日或隔日的現金與 $\text{NAV}$，既不改變 $q_{i,d-1}$ 也不產生非零的 $r_{i,d}$；而股票分割在同一次抓取的還原日線序列（或同報價源的現價／前收比值）下相互抵消，因此四者皆不會被算成投組損益而誤觸回撤守門。
+
+**戰報呈現欄位（`format_mdd_report_field`）**：盤前（09:00 ET）與盤後（16:15 ET）戰報皆固定附上欄位 **`🛡️ 30D 滾動回撤守門`**（`MDD_FIELD_NAME`），逐行列示：
+- `30D 回撤`（有效快照 $< 2$ 筆時顯示「資料不足（NAV 快照少於 2 筆）」）
+- `30D 峰值淨值`（以 $\text{NAV}_{\text{cur}} / (1 + dd)$ 反推）
+- `距 -3.5% 黃燈安全空間`（$dd - (-3.5\%)$）
+- `距 -4.8% 紅燈安全空間`（$dd - (-4.8\%)$）
+- `目前 MDD 等級`（`正常`／`黃燈降檔 15%・單槽`／`紅燈鎖定（剩 N 個交易日）`／`讀取失敗（新倉推播暫停，fail-closed）`／`現金儲備未設定，MDD 守門停用`）
+- `資料日期`（標註「盤中即時」或「收盤」；若收盤讀值早於最近已收盤交易日則加註「（資料過舊）」）
+
 ---
 
 ## 3. 決策邏輯與狀態機 / 流程圖
@@ -140,6 +163,25 @@ flowchart TD
     CVaR -- 是 --> Notify
 ```
 
+**30D 滾動回撤守門（MDD Guard）燈號狀態機**：
+
+```mermaid
+stateDiagram-v2
+    [*] --> NORMAL: INITIAL_MDD_STATE (red_armed=True)
+    NORMAL --> YELLOW_COOLDOWN: 盤中或收盤 dd <= -3.5% (寫入 pending_push=YELLOW)
+    NORMAL --> RED_LOCKOUT: 盤中或收盤 red_armed 且 dd <= -4.8% (鎖 T+1..T+3 交易日, pending_push=RED)
+    YELLOW_COOLDOWN --> RED_LOCKOUT: 盤中或收盤 red_armed 且 dd <= -4.8% (鎖 T+1..T+3 交易日, pending_push=RED)
+    RED_LOCKOUT --> YELLOW_DISARMED: 僅 T+4 收盤 eod=True 且 trade_date > red_lockout_until (red_armed=False)
+    state "YELLOW_COOLDOWN (red_armed=False)" as YELLOW_DISARMED
+    YELLOW_DISARMED --> YELLOW_COOLDOWN: 僅收盤 eod=True 且 dd > -4.8% (red_armed=True 重新武裝)
+    YELLOW_DISARMED --> NORMAL: 僅收盤 eod=True 且 dd >= 0 (回到 30D 峰值, red_armed=True)
+    YELLOW_COOLDOWN --> NORMAL: 僅收盤 eod=True 且 dd >= 0 (回到 30D 峰值, red_armed=True)
+```
+
+- **時點與僅收盤解除／再武裝**：盤中每 15 分鐘（`portfolio_monitor.py` 呼叫 `run_mdd_intraday_checks`，早於同輪所有開倉推播）與 16:15 ET 收盤（`after_market.py` 於 `run_daily_downside_job` 寫入 NAV 快照後呼叫 `run_mdd_eod_job`）皆評估進入門檻；**盤中只允許進入黃／紅燈，絕不解除或重新武裝**（`eod=False` 不解除）。
+- **T+1..T+3 鎖定與 T+4 解除**：紅燈觸發日為 $T$，鎖定期間為 $T+1$ 至 $T+3$ 個 NYSE 交易日（`red_lockout_until = nth_trading_day_after(T, 3)`）；進入第 $T+4$ 個交易日起查詢函式 `effective_view` 即以唯讀視圖呈現為 `YELLOW_COOLDOWN`（`red_armed = False`），並於 $T+4$ 16:15 ET 收盤評估正式寫庫解除鎖定（`EVENT_RED_RELEASED`）。解除後紅燈暫不武裝（`red_armed = False`），須待後續收盤 $dd > -4.8\%$ 時才重新武裝，或 $dd \ge 0$ 時直接回歸 `NORMAL`（`red_armed = True`），避免連續在 $-4.8\%$ 以下反覆觸發 3 日清倉鎖定。
+- **黃燈與紅燈行為**：黃燈（`[P2]`）將通道 1／T+1 第一段試單由 30 股降為 15 股（15%，慢牛豁免同為 15%）且通道 1 並行槽位由 2 降為 1；紅燈（`[P0]`）附非 `BOXX` 期權與現股清倉清單建議全數清倉回 `BOXX`，鎖定期內封鎖所有新倉／加倉／CC 賣出／反向 ETF 買入／移入股票提醒，放行出場資金一律轉 `BOXX`（詳見 [`../platform/03_notification_center.md`](../platform/03_notification_center.md)）。
+
 **2025 回測現況（2026-09-23 重跑）**：Defensive Sortino 1.45、Aggressive 1.13，皆低於 B&H 1.73，超額報酬 vs 減碼 B&H 分別為 −2.08 / −4.44 pp；唯一在 Sortino 上超越 B&H 的組合是 Aggressive + `PYRAMID_ADD`（1.87，+1.01 pp）。逃頂三級階梯雖使 MDD 與 CVaR95 下降，Sortino 卻降至 0.21（Aggressive），是「以截斷上行換取低回撤」的典型。詳見 [`../strategies/04_dynamic_rollover_state_machine.md`](../strategies/04_dynamic_rollover_state_machine.md) §2.10 與 [`../architecture/05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.12。
 
 ---
@@ -163,6 +205,12 @@ flowchart TD
 | `CVAR_EXPANSION_RATIO` | $1.5$ | 尾部體制轉換倍數（PRE_CALIBRATION） | 同上 |
 | `_FALLBACK_OPTION_DELTA` | $\pm 0.5$ | 舊期權資料缺原始 Delta 時的近似（Call 正、Put 負） | `services/downside_risk_service.py` |
 | `_MIN_LIVE_PRICE_COVERAGE` | $80\%$ | 盤中報酬所需的即時報價權重覆蓋率 | 同上 |
+| `MDD_YELLOW_DD` | $-0.035$ ($-3.5\%$) | 30D 滾動回撤黃燈降檔門檻（第一段 15 股、通道 1 單槽） | `nexus_core/market_analysis/mdd_guard.py` |
+| `MDD_RED_DD` | $-0.048$ ($-4.8\%$) | 30D 滾動回撤紅燈鎖定門檻（需 `red_armed=True`） | `nexus_core/market_analysis/mdd_guard.py` |
+| `MDD_EPS` | $10^{-12}$ | 30D 回撤守門浮點比較容差（閾值與覆蓋率皆套用） | `nexus_core/market_analysis/mdd_guard.py` |
+| `MDD_WINDOW_SIZE` | $30$ | 30D 滾動回撤視窗長度（NYSE 交易日） | `nexus_core/market_analysis/mdd_guard.py` |
+| `RED_LOCKOUT_TRADING_DAYS` | $3$ | 紅燈強制鎖定交易日數（T+1..T+3 鎖定，T+4 解除） | `nexus_core/market_analysis/mdd_guard.py` |
+| `MDD_MIN_LIVE_COVERAGE` | $0.8$ ($80\%$) | 30D 回撤守門盤中即時報價覆蓋率下限 | `nexus_core/market_analysis/mdd_guard.py` |
 
 ---
 
@@ -178,6 +226,11 @@ flowchart TD
 - **盤中不抓歷史**：盤中檢查只使用 08:45 預熱或 16:15 建好的快取序列；程序在盤中重啟且尚未預熱時，當天盤中不檢查，16:15 收盤任務照常執行。
 - **盤中建構丟棄今日 K 棒**：yfinance 日線在盤中會含未完成的今日 K 棒，建構時丟棄，使「最後收盤價」恆為前一交易日收盤。
 - **頻道關閉不前進武裝狀態**：推播未送達時回撤階梯狀態不前進，使用者重新開啟後仍會收到仍在回撤中的階梯。武裝狀態鍵刻意使用 `downside_state_` 前綴（不在 03:00 ET 去重清理白名單內），否則三天後會在仍處回撤中時重複推播同一階。
+- **30D MDD 守門 fail-closed 與推播不遺失**：
+  - 任一持股／期權口數缺值、現金儲備未設定或讀取失敗、`base_date` 不連續、日線缺 K 棒或非正值、或盤中即時報價覆蓋率 $< 80\%$ 時，`eod_reading`／`intraday_reading` 一律回傳 `None`，不轉換狀態（絕不把缺值當 0）。
+  - 收盤時若本日 NAV 快照缺漏或 `ok=False`，不得以前一日讀值轉換燈號，但仍推進紅燈鎖定期（`trade_date > red_lockout_until` 時解除）與補送未送達推播。
+  - `is_red_lockout_active` 與 `mdd_guard_state` 讀取（含資料毀損拋 `ValueError`）任何失敗一律 **fail-closed 視為紅燈鎖定**，阻擋新倉推播；戰報若狀態讀取失敗顯示「讀取失敗（新倉推播暫停，fail-closed）」，現金儲備未設定顯示「現金儲備未設定，MDD 守門停用」。
+  - `pending_push` 隨狀態先存檔，僅在 `notify(risk_portfolio_downside)` 回傳 `True` 時清除；頻道關閉時保留待後續補送（過期的紅燈待推播絕不補發清倉訊息；尚未送達的紅燈推播不得被黃燈覆蓋）。去重前綴 `mdd_guard_` 已列入 `database/cache.py` 每日清理白名單。
 - **遷移順序**：`v082` 依賴遷移執行器「只套用大於目前最大版本」的行為；部署時必須先套用 `v081`（通知頻道分類重整），否則 `v081` 會被永久跳過。
 - **判讀政策**：若新判準推翻既有預設（例如 `RiskAppetite.AGGRESSIVE` 的採用前提），只在文件與報告中標記並交由人工決策，不自動變更預設值。
 
@@ -193,3 +246,8 @@ flowchart TD
 - `nexus_core/cogs/embed_builders/alert_embeds/downside_alerts.py`：`create_portfolio_downside_alert_embed()`、`create_downside_snapshot_fields()`。
 - `nexus_core/cogs/trading/pre_market.py`（08:45 預熱）、`cogs/trading/portfolio_monitor.py`（盤中檢查、VTR 週報快照）、`cogs/trading/after_market.py`（16:15 收盤任務）、`cogs/analyst_agent.py`（盤後戰報快照）。
 - `nexus_core/tests/unit/test_downside_monitor.py`、`test_downside_risk_service.py`：階梯與重新武裝、CVaR 只在進入時推播、加碼不被算成報酬、盤中只走快取、頻道關閉不前進狀態。
+- `nexus_core/market_analysis/mdd_guard.py`：30D 滾動回撤守門純邏輯（D2 現金流中性淨值指數、狀態機、`effective_view`、戰報欄位格式化與常數）。
+- `nexus_core/services/mdd_guard_service.py`：MDD 守門唯讀查詢（`is_red_lockout_active`、`get_effective_mdd_view`、`build_mdd_report_field`）與收盤／盤中判定推播（`run_mdd_eod_job`、`run_mdd_intraday_checks`）。
+- `nexus_core/database/mdd_guard_state.py`、`nexus_core/database/migrations/v102_add_mdd_guard_state.py`：`mdd_guard_state` 狀態表與遷移。
+- `nexus_core/cogs/embed_builders/alert_embeds/mdd_alerts.py`：`create_mdd_yellow_embed()`、`create_mdd_red_embed()`。
+- `nexus_core/market_analysis/mdd_lockout_policy.py`：紅燈鎖定攔截、出場轉 `BOXX` 改寫與盤中報價萃取（`extract_mdd_quotes`）。

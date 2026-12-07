@@ -14,6 +14,7 @@ import pathlib
 from collections.abc import Generator
 from dataclasses import replace
 from datetime import date, datetime, timezone
+from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import patch
 
@@ -308,6 +309,13 @@ def c(h: Harness) -> Generator[Ch1Harness, None, None]:
             push_state, "complete_opex_reeval_item", side_effect=env._complete
         ),
         patch.object(push_state, "expire_opex_reeval_items", side_effect=env._expire),
+        patch(
+            "services.mdd_guard_service.get_effective_mdd_view",
+            return_value=SimpleNamespace(state="NORMAL"),
+        ),
+        patch(f"{N}._t1_p1_symbols", return_value=set()),
+        patch(f"{N}.get_holding_quantities_strict", return_value={}),
+        patch(f"{N}.load_option_liquidity", return_value=None),
     ]
     for p in patches:
         p.start()

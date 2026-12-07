@@ -65,9 +65,9 @@ $$
 $$
 \text{Decay Pct} = \frac{\text{Entry Premium} - \text{Current Premium}}{\text{Entry Premium}}
 $$
-1. **階梯停利規則**：
-   - $\text{Decay Pct} \ge 50\%$：發出 `BTC 50%` 局部停利建議，鎖定半數權利金。
-   - $\text{Decay Pct} \ge 80\%$：發出 `BTC 100%` 全額平倉建議，解除保證金佔用。
+1. **分型態停利規則**：
+   - **空頭 CALL（Covered Call）**：$\text{Decay Pct} \ge 50\%$（`_COVERED_CALL_FULL_CLOSE_DECAY_PCT = 0.50`，含容差 $\varepsilon = 10^{-9}$）即發出 **`BTC 100%` 全額平倉**（`LIQUIDATE`）建議，無局部停利，嚴禁 Roll Down 凹單。🔴 **警告**：平倉釋放現貨後，須立即重新掛回該批 100 股之 `STOP MARKET` 硬停損單（另有次交易日排程引擎 `CcCloseSchedulerCog` 於獲利 ≥ 50%、DTE ≤ 21 或距財報 ≤ 48 小時三條件任一成立時推播 09:55 ET 預告與 10:00–10:05 ET 執行卡，見 [`11_push_engine_v22.md`](11_push_engine_v22.md) §2.15）。
+   - **空頭 PUT（Cash-Secured Put, CSP）**：維持兩段階梯——$\text{Decay Pct} \ge 50\%$ 發出 `BTC 50%` 局部停利建議，鎖定半數權利金；$\text{Decay Pct} \ge 80\%$ 發出 `BTC 100%` 全額平倉建議，解除現金擔保佔用。
 2. **末日合約防護**：
    $$
    \text{DTE} \le \text{\_HOLDING\_DTE\_FORCED\_SETTLEMENT\_THRESHOLD} = 1
@@ -203,7 +203,7 @@ stateDiagram-v2
     投資組合資產評估 --> SATELLITE_REBALANCE: SATELLITE 例行微觀結構出場/超額
     投資組合資產評估 --> MARGIN_DEFENSE: 大盤負 Gamma 危機 + GTC 現金赤字 > 現金儲備＋現金等價物
     投資組合資產評估 --> REGIME_HEDGE: NORMAL 持股跌破 PutWall（第一級）或大盤危機（第二級）；本輪無 MARGIN_DEFENSE
-    投資組合資產評估 --> COVERED_CALL_PROFIT_LOCK: 賣方期權時間價值衰減 >= 50%
+    投資組合資產評估 --> COVERED_CALL_PROFIT_LOCK: CALL 衰減 >= 50% 全額平倉 / CSP >= 50% 局部・80% 全額
     投資組合資產評估 --> MACRO_TOP_ESCAPE_DEFENSE: 宏觀逃頂評分達 WATCH 以上
     投資組合資產評估 --> FUNDAMENTAL_BROKEN: 基本面護城河破滅分析確認（僅告知）
     投資組合資產評估 --> TRANSITION_ENGINE: 左側部位帶量站穩 VWAP & GammaFlip
@@ -268,8 +268,9 @@ flowchart TD
 | `REGIME_HEDGE_TIER1_DRY_RUN` | `true`（環境變數，預設） | 第一級乾跑：只寫去重鍵、log 與 `rollover_audit_log` 稽核列、不推播；第二級不受影響 | `nexus_core/config.py` |
 | `_HOLDING_DTE_FORCED_SETTLEMENT_THRESHOLD` | `1` | DTE $\le 1$ 強制結算平倉轉倉 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_HOLDING_DTE_LOCKOUT_THRESHOLD` | `7` | DTE $< 7$ 封鎖新開倉與轉倉部署 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
-| `_COVERED_CALL_PROFIT_LOCK_PARTIAL_DECAY_PCT` | `0.50` ($50\%$) | 賣方權利金衰減達 50% 時 BTC 回補 50% | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
-| `_COVERED_CALL_PROFIT_LOCK_FULL_DECAY_PCT` | `0.80` ($80\%$) | 賣方權利金衰減達 80% 時 BTC 100% 全額平倉 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
+| `_COVERED_CALL_FULL_CLOSE_DECAY_PCT` | `0.50` ($50\%$) | 空頭 CALL（Covered Call）權利金衰減達 50% 即 `BTC 100%` 全額平倉（無局部停利；含容差 `_COVERED_CALL_FULL_CLOSE_EPS = 1e-9`） | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
+| `_COVERED_CALL_PROFIT_LOCK_PARTIAL_DECAY_PCT` | `0.50` ($50\%$) | 空頭 PUT（CSP）權利金衰減達 50% 時 `BTC 50%`（`_COVERED_CALL_PROFIT_LOCK_PARTIAL_RATIO = 0.5`）局部停利（僅適用 CSP） | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
+| `_COVERED_CALL_PROFIT_LOCK_FULL_DECAY_PCT` | `0.80` ($80\%$) | 空頭 PUT（CSP）權利金衰減達 80% 時 `BTC 100%` 全額平倉（僅適用 CSP） | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_TRANSITION_PATH1_VWAP_VOLUME_MULT` | `1.5` | `TRANSITION_ENGINE` 保本上移：15m 收盤站穩 VWAP 放量倍數 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_SHORT_ENTRY_ACCOUNT_RISK_PCT` | `0.005` ($0.5\%$) | `SHORT_ENTRY` 單筆帳戶風險上限 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_SHORT_ENTRY_MAX_INSTRUCTIONS_PER_CYCLE` | `1` | `SHORT_ENTRY` 每位使用者每週期上限 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |

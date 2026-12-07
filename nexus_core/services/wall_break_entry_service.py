@@ -16,8 +16,14 @@ from typing import Any, Optional
 
 import market_time
 from database.calendar_cache import get_macro_month_status, read_macro_events_between
+from database.connection import get_read_connection
+from database.holdings import get_holding_quantities_strict
 from market_analysis import index_microstructure
 from market_analysis.gex_pin_structure import find_pin_magnet
+from market_analysis.push_engine.capital_guard import (
+    ch1_limits,
+    count_regime_a_slots,
+)
 from market_analysis.push_engine.ch1_mechanisms import (
     classify_pin_noise,
     is_pin_weekday,
@@ -34,6 +40,7 @@ from market_analysis.push_engine.silence_gate import MacroEvent, SessionContext
 from market_analysis.squeeze_entry import timeframes
 from market_analysis.wall_break import T1StructureMetrics
 from market_analysis.wall_break_entry import (
+    T1_STAGE1_SHARES,
     T1AccountInputs,
     T1Card,
     T1EntryDecision,
@@ -45,6 +52,7 @@ from market_analysis.wall_break_entry import (
     plan_t1_funding,
 )
 from models.schemas import WatchlistEvaluation
+from services import mdd_guard_service
 from services.account_snapshot import AccountSnapshot, load_account_snapshot
 from services.calendar_service import calendar_service
 from services.push_engine_ch1_inputs import load_ch1_market_snapshot
@@ -299,6 +307,56 @@ async def evaluate_t1_market(
     )
 
 
+async def _load_mdd_level(user_id: int, today: date) -> Optional[str]:
+    try:
+        view = await mdd_guard_service.get_effective_mdd_view(user_id, today)
+        return view.state
+    except Exception as e:
+        logger.warning(f"T+1 MDD 狀態讀取失敗 (UID: {user_id}): {e}")
+        return None
+
+
+def _read_p1_symbols(user_id: int) -> list[Optional[str]]:
+    """曾對該使用者送出 T+1 P1 准入卡的標的；事件列已清除者為 None。唯讀。"""
+    conn = get_read_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT e.symbol FROM wall_break_t1_sent s
+            LEFT JOIN wall_break_events e ON e.id = s.event_id
+            WHERE s.user_id = ? AND s.tier = 'P1'
+            """,
+            (user_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [None if row[0] is None else str(row[0]).upper() for row in rows]
+
+
+def _count_slots_sync(user_id: int, sym: str) -> Optional[int]:
+    """通道 1 槽位：收過 P1 准入卡「且」目前仍持有的標的數；無法判定回傳 None。"""
+    sent = _read_p1_symbols(user_id)
+    if not sent:
+        return 0
+    holdings = get_holding_quantities_strict(user_id)
+    known = {s for s in sent if s is not None}
+    if None in sent:
+        # 無法辨識的准入紀錄：只要還有其他可能對應的持股，就不得當作未佔槽
+        others = {s: q for s, q in holdings.items() if s not in known}
+        if count_regime_a_slots(others, exclude=(sym,)) != 0:
+            return None
+    occupied = {s: q for s, q in holdings.items() if s in known}
+    return count_regime_a_slots(occupied, exclude=(sym,))
+
+
+async def _load_ch1_slots(user_id: int, sym: str) -> Optional[int]:
+    try:
+        return await asyncio.to_thread(_count_slots_sync, user_id, sym.upper())
+    except Exception as e:
+        logger.warning(f"[{sym}] T+1 通道 1 槽位讀取失敗 (UID: {user_id}): {e}")
+        return None
+
+
 async def build_t1_user_card_with_account(
     bot: Any,
     user_id: int,
@@ -315,6 +373,13 @@ async def build_t1_user_card_with_account(
     funding_reasons: tuple[str, ...] = ()
     window_reason: Optional[str] = None
     loaded_account = account
+    mdd_level = await _load_mdd_level(user_id, to_et(now_et).date())
+    limits = ch1_limits(mdd_level)
+    stage1_shares = (
+        limits.stage1_shares
+        if limits is not None and limits.stage1_shares > 0
+        else T1_STAGE1_SHARES
+    )
     if decision.all_passed:
         if is_within(now_et, CONFIRMATION_WINDOW_ET):
             if loaded_account is None:
@@ -330,6 +395,8 @@ async def build_t1_user_card_with_account(
                     symbol_held_qty=loaded_account.held_qty.get(sym.upper()),
                     red_line=loaded_account.red_line,
                     unknown_reasons=loaded_account.unknown_reasons,
+                    mdd_level=mdd_level,
+                    ch1_slots_used=await _load_ch1_slots(user_id, sym),
                 ),
             )
         else:
@@ -351,6 +418,7 @@ async def build_t1_user_card_with_account(
         p1_sent_today,
         has_long_stopout_today=has_long_stopout_today,
         window_reason=window_reason,
+        stage1_shares=stage1_shares,
     )
     return card, loaded_account
 

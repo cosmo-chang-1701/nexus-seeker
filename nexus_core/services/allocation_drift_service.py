@@ -27,6 +27,7 @@ from market_analysis.allocation_drift import (
     reserve_amount,
     state_to_json,
 )
+from services import mdd_guard_service
 from services.downside_risk_service import (
     get_users_with_positions,
     load_nav_snapshots,
@@ -126,6 +127,14 @@ async def _evaluate_user(
     outside = is_outside(b)
     reason = reminder_due(trading_date, outside, state, target)
     sent = False
+    # 紅燈鎖定（含讀取失敗）只攔「移入股票」；狀態不推進，解除後補送
+    if (
+        reason
+        and b.move_amount > 0
+        and await mdd_guard_service.is_red_lockout_active(uid)
+    ):
+        logger.info(f"[AllocationDrift] uid={uid} MDD 紅燈鎖定，不推播移入股票提醒")
+        reason = None
     if reason:
         sent = await notify(
             bot,

@@ -34,14 +34,14 @@
 | | | `defense_hedge_advice` | VIX 急升 SPY 對沖股數（`hedge_monitor_service.py`）＋NRO 掃描的 Re-hedge 建議 |
 | | | `defense_structure_break` | 結構失效類出場分層、逃頂保護性 Put（`MACRO_TOP_ESCAPE_DEFENSE`）、顧問模式的結構失效告知 |
 | | | `defense_gamma_fragility` | 持倉淨 Gamma < −20、IV 優勢掃描的高 IV 事件風險警告（`is_high_risk_vol`） |
-| | | `risk_portfolio_downside` | 投組下行風險：距一年高點回撤跨越 −10%／−15%／−20% 階梯（盤中與收盤檢查），或 1 日 CVaR95 超出 `risk_limit` 推導的預算／尾部體制轉換（收盤檢查）。去重前綴 `downside_dd_`／`downside_cvar_`；推播未送達時武裝狀態不前進（`services/downside_risk_service.py`） |
+| | | `risk_portfolio_downside` | 投組下行風險與 30D 滾動回撤守門：（1）距一年高點回撤跨越 −10%／−15%／−20% 階梯（盤中與收盤檢查），或 1 日 CVaR95 超出 `risk_limit` 推導的預算／尾部體制轉換（收盤檢查），去重前綴 `downside_dd_`／`downside_cvar_`（`services/downside_risk_service.py`）；（2）**30D 滾動回撤守門**：觸及 −3.5% 黃燈 `[P2]` 降檔冷卻或 −4.8% 紅燈 `[P0]` 清倉回 100% `BOXX`（附期權／現股清倉清單，盤中與收盤檢查），去重前綴 `mdd_guard_`（`mdd_guard_yellow_`／`mdd_guard_red_`），未送達狀態保留於 `mdd_guard_state.pending_push` 直到 `notify()` 回傳 `True`（`services/mdd_guard_service.py`、[`../risk_portfolio/07_downside_risk_sortino_var_cvar.md`](../risk_portfolio/07_downside_risk_sortino_var_cvar.md) §2.9） |
 | | | `risk_withdrawal_runway` | 提領跑道（收盤檢查）：壓力跑道跌破 3／2／1 年門檻（回升至門檻 + 0.5 年才重新武裝；NAV 快照過期時不推播），以及提領前置提醒（前一個月 15 日起）與提領月份首個交易日的提領額與賣出清單。去重前綴 `runway_warn_`／`runway_remind_`；狀態鍵 `runway_state_` 不列入去重清理，推播未送達時狀態不前進（`services/withdrawal_runway_service.py`，見 [`../risk_portfolio/05_financial_runway_and_liquidity.md`](../risk_portfolio/05_financial_runway_and_liquidity.md)） |
-| | | `risk_allocation_drift` | 配置偏離提醒（收盤檢查）：股票占比偏離宣告目標 `target_equity_pct` ≥ 5 pp 時，於首次超標當天與仍超標時每月第一次執行推播（固定比例、不擇時，總經狀態僅作註記；有提領設定時扣除下次提領預留，缺當日跑道快照則略過）。去重前綴 `alloc_drift_remind_`；狀態鍵 `alloc_drift_state_` 不列入去重清理，推播未送達時狀態不前進（`services/allocation_drift_service.py`，見 [`../strategies/09_static_allocation_rebalance.md`](../strategies/09_static_allocation_rebalance.md) §7） |
+| | | `risk_allocation_drift` | 配置偏離提醒（收盤檢查）：股票占比偏離宣告目標 `target_equity_pct` ≥ 5 pp 時，於首次超標當天與仍超標時每月第一次執行推播（固定比例、不擇時，總經狀態僅作註記；有提領設定時扣除下次提領預留，缺當日跑道快照則略過）。**MDD 紅燈鎖定（含讀取失敗）期間抑制「移入股票（`move_amount > 0`）」提醒，且狀態不推進（解除後補送）**；「移出股票」照常推播。去重前綴 `alloc_drift_remind_`；狀態鍵 `alloc_drift_state_` 不列入去重清理，推播未送達時狀態不前進（`services/allocation_drift_service.py`，見 [`../strategies/09_static_allocation_rebalance.md`](../strategies/09_static_allocation_rebalance.md) §7） |
 | 🚀 上行捕捉 | `UPSIDE_CAPTURE` | `advisory_entry_signal` | 自選標的進場顧問（依進場路由通過時推播：擠壓進場為進場價／停損／檔位與部位比例、無目標價；左側另含目標） |
 | | | `entry_pyramid_add` | `PYRAMID_ADD`、`TRANSITION_ENGINE`（停損上推）、`CORE_DEPLOYMENT` |
 | | | `alpha_short_entry` | `SHORT_ENTRY` 做空進場（校準中，歸雜訊；另受 `SHORT_ENTRY_DRY_RUN` 控制） |
 | ✂️ 上行削減 | `UPSIDE_TRIM` | `defense_option_rollover` | TP1–TP3 分批、衛星再平衡、動態保本（`SL_TRAILING_BREAKEVEN`） |
-| | | `trim_covered_call` | Covered Call 解套、CC Overlay、`COVERED_CALL_PROFIT_LOCK` |
+| | | `trim_covered_call` | Covered Call 解套、CC Overlay、`COVERED_CALL_PROFIT_LOCK`（CALL ≥ 50% 即 100% BTC 全額平倉）、以及 **Covered Call 次交易日平倉排程**（`CcCloseSchedulerCog`：獲利 ≥ 50%／DTE ≤ 21／距財報 ≤ 48 小時任一成立時，推播次交易日 09:55 ET 預告與 10:00–10:05 ET 執行卡，去重前綴 `cc_close_`：`cc_close_remind_`／`cc_close_exec_`） |
 | | | `trim_profit_lock` | DITM 深價內期權獲利鎖定 |
 | | | `advisory_core_levels` | 顧問模式目標區位階告知（去重鍵 `advisory_exit_{uid}_{SYMBOL}_{EXIT_TIER}_{YYYYMMDD}`） |
 | 📡 盤中情報 | `INTEL` | `heartbeat_symbol_deep` | 30 分鐘個股深度戰場心跳（`IntradayScanPipeline`，含期權合約規劃） |
@@ -105,6 +105,23 @@
 - **Polymarket 參數分離**：非布林帳戶設定（`polymarket_threshold`、`polymarket_use_llm`、`polymarket_slippage`）乾淨地放在 `/settings`（`AccountSettingsView`），讓 `/notif_settings` 保持純粹、專注於通知頻道。
 - **100% 向後相容別名引擎**：使用舊版鍵值（如 `hb_options_structure`、`ddp_alert`、`profit_lock_alert`、`wti_oil_alert`、`oil_alert`、`defense_portfolio_risk`）查詢或更新時，會透過 `LEGACY_KEY_ALIASES` 透明解析至新的鍵值。
 
+#### 2.2.6 30D MDD 紅燈鎖定期間的推播攔截／放行矩陣
+
+當 `services/mdd_guard_service.is_red_lockout_active(user_id)` 為 `True`（含狀態表讀取失敗或資料毀損時的 **fail-closed 視為鎖定**），系統於以下路徑執行統一的「封鎖新倉、放行出場且資金一律轉入 `BOXX`」政策（規則核心在 `market_analysis/mdd_lockout_policy.py` 與 `market_analysis/push_engine/silence_gate.py`）：
+
+| 類別／路徑 | 紅燈期間處置 | 具體規則與備註 |
+| :--- | :---: | :--- |
+| 動態轉倉：開倉／加碼／買 Put／反向 ETF 買入 | **攔截** | `red_lockout_block_reason()` 攔截 `action` ∈ `{OPEN_PYRAMID, OPEN_SHORT, BUY_PROTECTIVE_PUT}`、`scenario` ∈ `{CORE_DEPLOYMENT, PYRAMID_ADD, SHORT_ENTRY}`、非純現金等價物出場之 `HEDGE_TIER1`/`HEDGE_TIER2`（即含買入 `-1x`/`-3x` 腿者），以及 `target_core` 為反向 ETF 之指令（`portfolio_monitor.py`） |
+| Covered Call 備兌解鎖推薦（`trim_covered_call`） | **攔截** | `portfolio_monitor.py` 呼叫 `is_red_lockout_active` 為真時略過，不觸發 `recommend_covered_calls` 推播 |
+| 30 分鐘進場顧問（`advisory_entry_signal`） | **攔截** | `intraday_pipeline/pipeline.py` 檢查 `is_red_lockout_active` 後略過，不推播多／空進場建議 |
+| T+1 確認突破進場卡（`alpha_wall_break`） | **攔截** | `intraday_pipeline/pipeline.py` 檢查 `is_red_lockout_active` 後略過，P1 與 P2 皆不推播且不認領 `wall_break_t1_sent` |
+| 自動掃描開倉情報（`scan.py`） | **攔截** | 自動掃描略過 DDP（`alpha_market_signals`，全員紅燈時不寫財季去重）、低 IV 廉價期權（`alpha_market_signals`）、NRO 期權掃描與執行決策（`alpha_option_scan`）；手動強制掃描僅回覆管理員 |
+| 配置偏離「移入股票」提醒（`risk_allocation_drift`） | **攔截** | `allocation_drift_service.py` 於 `move_amount > 0`（建議由現金／BOXX 移入股票）且紅燈鎖定時抑制推播、不推進狀態，解除後補送 |
+| 推播引擎 v2.2 靜默防火牆（`silence_gate.py`） | **攔截（含 P0）** | `MDD_RED_LOCKOUT_BLOCKED_KINDS` 封鎖 `NEW_POSITION`、`ADD_POSITION`、`MINUS3X_BUY`、`CC_SELL`、`HEDGE_SWITCH`（連 P0 與白名單亦無法豁免；乾跑記為 `SILENCED`） |
+| 動態轉倉：出場／減碼／停利／賣方平倉／純減碼避險 | **放行（轉 BOXX）** | 照常推播，但經 `anti_washout.py` 與 `redirect_exit_instruction()`／`_redirect_embed_rotation_text()` **將賣出後目標一律改寫為 `BOXX`**（附「紅燈鎖定：賣出後資金一律轉入 BOXX」警語，清除原目標的 `trigger_condition_text`／`limit_price`）；`CcCloseSchedulerCog`（`trim_covered_call`）與 `MARGIN_DEFENSE` 照常放行 |
+| 配置偏離「移出股票」提醒（`risk_allocation_drift`） | **放行** | `move_amount < 0`（減碼回現金）不受紅燈抑制 |
+| 左尾風險警示、情報追蹤與定時戰報 | **放行** | `risk_portfolio_downside`（含 MDD 黃／紅燈推播）、`risk_withdrawal_runway`、`defense_margin_call`（純減碼轉現金等價物）、`defense_structure_break`（目標轉 `BOXX`）、`defense_gamma_fragility`（高 IV 事件風險）、`defense_hedge_advice`（Re-hedge）、`defense_macro_tail_risk`、`defense_event_calendar`、`defense_fundamental_thesis`、`heartbeat_symbol_deep`、`telemetry_orders`、`alpha_wall_break`（盤中候選／T+1 確認跌破）、`briefing_*`；靜默白名單之 `EXIT`、`CC_CLOSE`、`PRE_EXECUTION_REMINDER`、`SCHEDULED_EXECUTION`、`BOXX_SWEEP` 亦照常放行 |
+
 ## 3. UI 元件管線（`cogs/settings_ui.py` & `cogs/terminal.py`）
 
 `/settings` 與 `/notif_settings`（定義於 `cogs/terminal.py`）皆使用 `cogs/settings_ui.py` 中定義的 ephemeral Discord Views：
@@ -149,7 +166,9 @@ self.update_settings._callback = compat_callback
 - `nexus_core/database/migrations/v081_split_notification_channels.py`：依下行風險影響拆分頻道並以母頻道回填
 - `nexus_core/tests/unit/test_rollover_channel_routing.py`：轉倉情境／出場分層 → 頻道對照的窮舉測試
 - `nexus_core/database/migrations/v079_add_portfolio_mode.py`：`portfolio_mode` 欄位遷移
-- `nexus_core/database/cache.py`：`_KV_CACHE_DEDUP_KEY_PREFIXES` 每日去重旗標清理白名單
+- `nexus_core/database/cache.py`：`_KV_CACHE_DEDUP_KEY_PREFIXES` 每日去重旗標清理白名單（含 `mdd_guard_`、`cc_close_`）
+- `nexus_core/services/mdd_guard_service.py`、`nexus_core/market_analysis/mdd_lockout_policy.py`：30D MDD 守門推播（`risk_portfolio_downside`）與紅燈鎖定攔截／出場轉 `BOXX` 原則
+- `nexus_core/cogs/trading/cc_close_scheduler.py`、`nexus_core/cogs/embed_builders/alert_embeds/cc_close_alerts.py`：Covered Call 次日平倉提醒與執行推播（`trim_covered_call`）
 - `nexus_core/tests/unit/test_kv_cache_dedup_whitelist.py`：AST 掃描強制新增去重旗標必須登記白名單
 - `nexus_core/tests/unit/test_settings_interactive.py`：互動設定視圖與 Modal 單元測試
 - `nexus_core/tests/unit/test_notification_toggles.py`：通知偏好資料庫開關與視圖單元測試

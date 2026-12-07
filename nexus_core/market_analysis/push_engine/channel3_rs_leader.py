@@ -11,6 +11,10 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Optional
 
+from market_analysis.push_engine.capital_guard import (
+    boxx_after_buy_pct,
+    check_regime_b_cap,
+)
 from market_analysis.push_engine.clock import CONFIRMATION_WINDOW_ET, is_within, to_et
 from market_analysis.push_engine.common import (
     DataQuality,
@@ -58,6 +62,11 @@ class Ch3Inputs:
     earnings_date: Optional[date]
     quality: DataQuality
     rs_leader_active_ticker: Optional[str]
+    # 以下為體制 B 合併檢核輸入；None 表示未知（阻擋），確實沒有時傳 ()
+    stage0_pcts: Optional[tuple[float, ...]] = None
+    boxx_shares: Optional[float] = None
+    boxx_price: Optional[float] = None
+    open_stop_loss_pcts: Optional[tuple[Optional[float], ...]] = None
 
 
 def _result(
@@ -202,6 +211,26 @@ def evaluate_channel3(
         )
 
     stop = spot - risk
+    candidate_pct = shares * spot / inputs.nav * 100.0
+    max_loss = max_loss_pct_of_nav(shares, spot, stop, inputs.nav)
+    cap = check_regime_b_cap(
+        inputs.stage0_pcts,
+        0.0,  # 已持有 RS Leader 者於前段即阻擋
+        candidate_pct,
+        boxx_after_pct=boxx_after_buy_pct(
+            inputs.boxx_shares, inputs.boxx_price, shares * spot, inputs.nav
+        ),
+        existing_stop_loss_pcts=inputs.open_stop_loss_pcts,
+        candidate_stop_loss_pct=max_loss,
+    )
+    if not cap.allowed:
+        return _result(
+            inputs,
+            "BLOCKED",
+            cap.reasons,
+            notes=veto.notes,
+            premium=veto.max_pain_premium_pct,
+        )
     return EntryEvaluation(
         channel="RS_LEADER",
         symbol=inputs.symbol,
@@ -209,13 +238,13 @@ def evaluate_channel3(
         priority="P1",
         stage=None,
         target_shares=shares,
-        target_capital_pct=shares * spot / inputs.nav * 100.0,
+        target_capital_pct=candidate_pct,
         entry_price=spot,
         stop_price=stop,
         risk_per_share=risk,
         reward_per_share=None,
         rr=None,
-        max_loss_pct_nav=max_loss_pct_of_nav(shares, spot, stop, inputs.nav),
+        max_loss_pct_nav=max_loss,
         max_pain_premium_pct=veto.max_pain_premium_pct,
         breakout_wall=cw,
         new_call_wall=new_cw,

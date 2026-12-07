@@ -1,0 +1,66 @@
+"""30D 滾動回撤守門推播 Embed。"""
+
+from datetime import date
+from typing import Optional
+
+import discord
+
+from cogs.embed_builders._core import NexusEmbed
+from cogs.embed_builders.alert_embeds.mdd_alerts import (
+    create_mdd_red_embed,
+    create_mdd_yellow_embed,
+)
+from market_analysis.mdd_guard import DrawdownReading
+
+FIELD = ("🛡️ 30D 滾動回撤守門", "值", False)
+
+
+def _reading(dd: float) -> DrawdownReading:
+    return DrawdownReading("2026-12-01", dd, 1.0, 1.0 + dd, 100.0, 2, False)
+
+
+def _liquidation(embed: discord.Embed) -> str:
+    value = next(f.value for f in embed.fields if f.name == "📋 清倉清單")
+    assert value is not None
+    return value
+
+
+def test_yellow_embed() -> None:
+    embed = create_mdd_yellow_embed(_reading(-0.035), FIELD)
+    assert embed.title is not None and embed.title.startswith("🟡 [P2]")
+    assert embed.color == NexusEmbed(color=discord.Color.gold()).color
+    text = embed.description or ""
+    assert "30D 回撤 -3.50% 已觸及 -3.5% 黃燈門檻" in text
+    assert "本系統僅提供建議，不會自動下單。" in text
+    assert [f.name for f in embed.fields] == [FIELD[0]]
+
+
+def test_red_embed() -> None:
+    embed = create_mdd_red_embed(
+        _reading(-0.048), date(2026, 12, 4), ["AAA：賣出 1 股"], FIELD
+    )
+    assert embed.title is not None and embed.title.startswith("🔴 [P0]")
+    assert embed.color == NexusEmbed(color=discord.Color.red()).color
+    text = embed.description or ""
+    assert "立即清空所有非 BOXX 部位" in text
+    assert "至 2026-12-04 收盤" in text
+    assert "本系統僅提供建議，不會自動下單。" in text
+    assert _liquidation(embed) == "AAA：賣出 1 股"
+
+
+def test_resend_never_claims_current_breach() -> None:
+    readings: list[Optional[DrawdownReading]] = [None, _reading(-0.01)]
+    for reading in readings:
+        embed = create_mdd_red_embed(reading, date(2026, 12, 4), [], FIELD)
+        text = embed.description or ""
+        assert "曾觸及 -4.8% 紅燈門檻（補送通知）" in text
+        assert _liquidation(embed) == "無非 BOXX 部位"
+
+
+def test_long_liquidation_list_keeps_whole_lines() -> None:
+    lines = [f"SYM{i:03d}：賣出 100 股" for i in range(200)]
+    value = _liquidation(create_mdd_red_embed(None, date(2026, 12, 4), lines, FIELD))
+    *kept, tail = value.split("\n")
+    assert kept == lines[: len(kept)]
+    assert tail == f"…等 {200 - len(kept)} 項"
+    assert len(value) <= 1024

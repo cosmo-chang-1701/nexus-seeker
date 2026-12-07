@@ -1,5 +1,6 @@
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
 
+from market_analysis import mdd_lockout_policy
 from market_analysis.option_guidance import is_spread_illiquid
 from market_analysis.sentiment.history_storage import get_indicator_percentile
 from market_analysis.sentiment.skew_taxonomy import SKEW_INDICATOR
@@ -1399,6 +1400,7 @@ def _net_and_build_rebalance_instruction(
     default_sell_ratio: float,
     asset_class: str = "SPOT",
     asset_id: Optional[int] = None,
+    red_lockout: bool = False,
 ) -> RolloverInstruction:
     """套用既有委託單淨額扣抵並組裝 instruction dict：一般清倉/灰階判定分支與
     常規比例修剪分支皆遵循「report 決定 final_action → 依情境算出預設
@@ -1445,6 +1447,14 @@ def _net_and_build_rebalance_instruction(
         "exit_tier": report.get("exit_tier"),
     }
 
+    if red_lockout:
+        # 置於開頭，避免 embed 截斷時遺失
+        instruction["reason"] = (
+            f"{mdd_lockout_policy.RED_LOCKOUT_EXIT_NOTE}\n{net_reason}"
+        )
+        if net_action in ("LIQUIDATE", "REDUCE"):
+            instruction["buy_action_label"] = f"轉入 {report['final_target']}"
+
     new_ratchet_stop = report.get("new_ratchet_stop")
     if new_ratchet_stop is not None and asset_id is not None:
         instruction["asset_id"] = asset_id
@@ -1462,6 +1472,7 @@ def _build_forced_settlement_instruction(
     quantity: float,
     current_value: float,
     dte: int,
+    red_lockout: bool = False,
 ) -> RolloverInstruction:
     """DTE<=1 末日結算保護 (EXPIRATION_SETTLEMENT_ALERT)：完全略過錨點/破位
     判定與停損計算，無條件產生 LIQUIDATE 指令，轉倉至**同標的**次月主力合約
@@ -1479,7 +1490,7 @@ def _build_forced_settlement_instruction(
         is_forced_settlement=True,
         is_same_symbol_reentry=False,
     )
-    return {
+    instruction: RolloverInstruction = {
         "symbol": symbol,
         "action": "LIQUIDATE",
         "sell_ratio": 1.0,
@@ -1499,6 +1510,19 @@ def _build_forced_settlement_instruction(
         "extreme_breach_detail_block": None,
         "instrument_type": asset_class,
     }
+    if red_lockout:
+        # 紅燈鎖定：只出場，不建議展期
+        cash = mdd_lockout_policy.RED_LOCKOUT_CASH_TARGET
+        instruction["reason"] = (
+            f"{mdd_lockout_policy.RED_LOCKOUT_EXIT_NOTE}\n"
+            "🆘 **末日結算保護 (Forced Settlement Protection)**\n"
+            f"{symbol} 合約 DTE={dte}（<= {_HOLDING_DTE_FORCED_SETTLEMENT_THRESHOLD}），"
+            "已進入最後結算週期，無條件強制平倉，嚴禁透過擴大停損空間抗單。" + tax_note
+        )
+        instruction["target_core"] = cash
+        instruction["suggested_strategy"] = f"100% {sell_action} → 轉入 {cash}"
+        instruction["buy_action_label"] = f"轉入 {cash}"
+    return instruction
 
 
 async def check_satellite_rebalancing_impl(
@@ -1567,6 +1591,16 @@ async def check_satellite_rebalancing_impl(
         _macro_tier_cache["tier"] = tier
         return tier
 
+    _red_cache: list[bool] = []
+
+    async def _resolve_red_lockout() -> bool:
+        # 有出場指令要產生時才讀取；讀取失敗視為鎖定 (fail-closed)
+        if not _red_cache:
+            from services import mdd_guard_service
+
+            _red_cache.append(await mdd_guard_service.is_red_lockout_active(user_id))
+        return _red_cache[0]
+
     for asset in portfolio_assets:
         if asset.get("asset_class") == "SATELLITE":
             symbol: str = str(asset.get("symbol", ""))
@@ -1600,6 +1634,7 @@ async def check_satellite_rebalancing_impl(
                             quantity=quantity,
                             current_value=current_value,
                             dte=dte,
+                            red_lockout=await _resolve_red_lockout(),
                         )
                     )
                     continue
@@ -1898,7 +1933,11 @@ async def check_satellite_rebalancing_impl(
                 # 核心資產 (VOO)，嚴禁在停損時又去追逐另一檔高波動衛星標的
                 # (避免 Hot Potato Rotation 擴大虧損)；僅 TP 分層 (獲利了結
                 # 輪動) 才尋找下一個高 EV 自選標的。
-                if tp_tier is not None:
+                red_lockout = await _resolve_red_lockout()
+                if red_lockout:
+                    # 紅燈鎖定：不輪動，賣出資金一律轉入現金等價物
+                    next_target = mdd_lockout_policy.RED_LOCKOUT_CASH_TARGET
+                elif tp_tier is not None:
                     next_target = engine._find_best_rollover_target(
                         user_id, exclude_symbols=satellite_symbols
                     )
@@ -1935,6 +1974,7 @@ async def check_satellite_rebalancing_impl(
                     default_sell_ratio,
                     asset_class,
                     asset_id=asset.get("asset_id"),
+                    red_lockout=red_lockout,
                 )
                 # 顧問模式 (B&H)：把減碼/換股指令轉為位階告知或丟棄。轉換必須在
                 # 迴圈內完成（指令上沒有 spot/call wall），且 `continue` 照舊執行，
@@ -1967,10 +2007,14 @@ async def check_satellite_rebalancing_impl(
                     excess_value / abs(current_value) if current_value != 0 else 0.0
                 )
 
+                red_lockout = await _resolve_red_lockout()
                 report = await engine._generate_rule_based_rebalance_report(
                     symbol,
                     metrics,
                     requested_action="REDUCE",
+                    target=mdd_lockout_policy.RED_LOCKOUT_CASH_TARGET
+                    if red_lockout
+                    else "VOO",
                     asset_class=asset_class,
                     active_orders=user_orders,
                     position_shares=quantity,
@@ -2000,6 +2044,7 @@ async def check_satellite_rebalancing_impl(
                     default_sell_ratio,
                     asset_class,
                     asset_id=asset.get("asset_id"),
+                    red_lockout=red_lockout,
                 )
                 if is_advisory_asset(asset):
                     # 比例控管的 REDUCE (exit_tier=None) 對 B&H 是雜訊 → 丟棄；

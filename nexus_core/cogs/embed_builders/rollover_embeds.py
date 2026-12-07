@@ -16,6 +16,7 @@ from cogs.embed_builders._embed_helpers import (
     _ansi_tree_lines,
     _add_ansi_table_fields,
 )
+from market_analysis.push_engine.exits_hedge_cc import CC_STOP_RESTORE_WARNING
 from ui.panel_renderer import truncate_with_boundary
 
 logger = logging.getLogger(__name__)
@@ -770,7 +771,9 @@ def create_covered_call_profit_lock_embed(
     )
 
     safe_reason = truncate_with_boundary(reason, _EMBED_DESCRIPTION_SAFE_LIMIT)
+    stop_warning = "" if is_csp else f"🔴 **{CC_STOP_RESTORE_WARNING}**\n"
     embed.description = (
+        f"{stop_warning}"
         "**🟢【建議動作：買回平倉 (BTC) 鎖定收益】權利金已大幅衰減，時間價值收租完成**"
         f"\n\n{safe_reason}"
     )

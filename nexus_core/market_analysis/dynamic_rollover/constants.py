@@ -159,11 +159,14 @@ _FORCED_SETTLEMENT_ROLL_MIN_DTE: int = 22
 _FORCED_SETTLEMENT_ROLL_MAX_DTE: int = 45
 
 # --- Covered Call 權利金衰減停利 (covered_call_profit_lock.py) 具名常數 ---
-# 僅適用於既有的空頭 CALL 部位 (Covered Call)；空頭 PUT (CSP) 不在範圍內。
 # decay_pct = (entry_premium - current_premium) / entry_premium。
+# PARTIAL_DECAY／FULL_DECAY／PARTIAL_RATIO 三者僅適用空頭 PUT (CSP)。
 _COVERED_CALL_PROFIT_LOCK_PARTIAL_DECAY_PCT: float = 0.50  # 達此衰減幅度局部停利
 _COVERED_CALL_PROFIT_LOCK_FULL_DECAY_PCT: float = 0.80  # 達此衰減幅度全額停利
 _COVERED_CALL_PROFIT_LOCK_PARTIAL_RATIO: float = 0.5  # 局部停利門檻的 BTC 比例
+# 空頭 CALL (Covered Call)：衰減達此幅度即 100% 全額平倉（無局部停利）。
+_COVERED_CALL_FULL_CLOSE_DECAY_PCT: float = 0.50
+_COVERED_CALL_FULL_CLOSE_EPS: float = 1e-9  # 邊界浮點容差
 
 # --- 反向ETF對照表（opportunity_cost.py／calibration/universe.py 使用）---
 # 個股直接映射清單：僅收錄使用者確認、具備官方單股反向ETF商品的標的，每檔標的視

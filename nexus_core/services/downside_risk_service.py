@@ -21,6 +21,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any, Mapping, Optional
@@ -32,7 +33,8 @@ import config
 import database
 import market_time
 from database.connection import execute_write_many_async, get_read_connection
-from database.user_settings import get_user_risk_limit
+from database.holdings import _strict_quantity, get_holding_quantities_strict
+from database.user_settings import get_cash_reserve_strict, get_user_risk_limit
 from market_analysis.downside_monitor import (
     LOOKBACK_DAYS,
     DownsideSnapshot,
@@ -43,6 +45,7 @@ from market_analysis.downside_monitor import (
     evaluate_drawdown_tier,
     realized_returns_from_snapshots,
 )
+from market_analysis.mdd_guard import MddSnapshot
 from services.notification_dispatcher import notify
 
 logger = logging.getLogger(__name__)
@@ -384,6 +387,201 @@ def load_nav_snapshots(
 
 
 # ---------------------------------------------------------------------------
+# 30D 回撤守門資料（positions_json["mdd"]）
+# ---------------------------------------------------------------------------
+
+
+def load_mdd_snapshots(
+    user_id: int, limit: int = LOOKBACK_DAYS + 1, before: Optional[str] = None
+) -> list[MddSnapshot]:
+    """讀取帶 `mdd.v == 1` 的 NAV 列（含 ok=false）；舊格式列一律忽略。依日期遞增。"""
+    conn = get_read_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT date, nav, positions_json FROM portfolio_nav_daily "
+            "WHERE user_id = ? AND (? IS NULL OR date < ?) ORDER BY date DESC LIMIT ?",
+            (user_id, before, before, limit),
+        )
+        rows = cur.fetchall()
+    finally:
+        conn.close()
+    out: list[MddSnapshot] = []
+    for d, nav, pj in rows:
+        payload = json.loads(pj) if pj else {}
+        mdd = payload.get("mdd")
+        if not isinstance(mdd, dict) or mdd.get("v") != 1:
+            continue
+        base_date = mdd.get("base_date")
+        out.append(
+            MddSnapshot(
+                date=str(d),
+                nav=float(nav),
+                shares={k: float(v) for k, v in payload.get("shares", {}).items()},
+                closes={k: float(v) for k, v in payload.get("closes", {}).items()},
+                ok=mdd.get("ok") is True,
+                base_date=None if base_date is None else str(base_date),
+                returns=dict(mdd.get("returns") or {}),
+                cash_unset=mdd.get("cash_unset") is True,
+            )
+        )
+    return sorted(out, key=lambda s: s.date)
+
+
+def _load_mdd_base(user_id: int, date_str: str) -> Optional[MddSnapshot]:
+    """本日之前最近一筆 ok 列。"""
+    rows = load_mdd_snapshots(user_id, before=date_str)
+    return next((s for s in reversed(rows) if s.ok), None)
+
+
+def _read_mdd_inputs(user_id: int) -> tuple[bool, Optional[float], bool]:
+    """回傳 (持倉數量與現金皆已知, 現金儲備, 現金是否確定未設定)。"""
+    cash: Optional[float] = None
+    cash_unset = False
+    try:
+        cash = get_cash_reserve_strict(user_id)
+        cash_unset = cash is None
+        quantities = get_holding_quantities_strict(user_id)
+        conn = get_read_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT metadata FROM assets "
+                "WHERE user_id = ? AND context_type = 'TRADE'",
+                (user_id,),
+            )
+            trades = cur.fetchall()
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning(f"[DownsideRisk] uid={user_id} MDD 輸入讀取失敗: {e}")
+        return False, cash, cash_unset
+    known = (
+        cash is not None
+        and all(q is not None for q in quantities.values())
+        and all(_strict_quantity(row[0]) is not None for row in trades)
+    )
+    return known, cash, cash_unset
+
+
+def _close_on(series: Optional[pd.Series], day: date) -> Optional[float]:
+    """序列中指定日期的收盤價；缺 K 棒或非有限正數回 None（不沿用鄰近日）。"""
+    if series is None:
+        return None
+    for idx, value in series.items():
+        if pd.Timestamp(idx).date() == day:
+            price = float(value)
+            return price if math.isfinite(price) and price > 0.0 else None
+    return None
+
+
+async def _build_mdd_payload(
+    user_id: int,
+    trading_date: date,
+    shares: Mapping[str, float],
+    row_closes: Mapping[str, float],
+    nav: float,
+) -> dict[str, Any]:
+    """建構 `positions_json["mdd"]`。永不拋例外：任何失敗都只讓本列 ok=false。"""
+    payload: dict[str, Any] = {
+        "v": 1,
+        "ok": False,
+        "base_date": None,
+        "returns": {},
+    }
+    try:
+        known, _, cash_unset = await asyncio.to_thread(_read_mdd_inputs, user_id)
+        if cash_unset:
+            payload["cash_unset"] = True
+        base = await asyncio.to_thread(
+            _load_mdd_base, user_id, trading_date.isoformat()
+        )
+        if base is not None:
+            payload["base_date"] = base.date
+        if not known or not math.isfinite(nav) or nav <= 0.0:
+            return payload
+        for sym, qty in shares.items():
+            close = row_closes.get(sym)
+            if not math.isfinite(qty) or (
+                qty != 0.0
+                and (close is None or not math.isfinite(close) or close <= 0.0)
+            ):
+                return payload
+        base_symbols: list[str] = []
+        base_day: Optional[date] = None
+        if base is not None:
+            if not all(math.isfinite(q) for q in base.shares.values()):
+                return payload
+            base_day = date.fromisoformat(base.date)
+            base_symbols = [s for s, q in base.shares.items() if q != 0.0]
+        need = sorted(set(base_symbols) | {s for s, q in shares.items() if q != 0.0})
+        # 兩個日期的價格必須取自同一次抓取（同一還原口徑）
+        closes = await _fetch_closes(need, force_refresh=True) if need else {}
+        if any(_close_on(closes.get(s), trading_date) is None for s in need):
+            return payload
+        returns: dict[str, float] = {}
+        for sym in base_symbols:
+            assert base_day is not None
+            p0 = _close_on(closes.get(sym), base_day)
+            p1 = _close_on(closes.get(sym), trading_date)
+            if p0 is None or p1 is None:
+                return payload
+            returns[sym] = p1 / p0 - 1.0
+        payload["returns"] = returns
+        payload["ok"] = True
+    except Exception as e:
+        logger.warning(f"[DownsideRisk] uid={user_id} MDD 資料建構失敗: {e}")
+    return payload
+
+
+async def _with_mdd(
+    row: tuple[int, str, float, str], trading_date: date
+) -> tuple[int, str, float, str]:
+    user_id, date_str, nav, positions_json = row
+    payload = json.loads(positions_json)
+    payload["mdd"] = await _build_mdd_payload(
+        user_id, trading_date, payload["shares"], payload["closes"], nav
+    )
+    return (user_id, date_str, nav, json.dumps(payload))
+
+
+def _had_holdings(user_id: int, date_str: str) -> bool:
+    """前一筆快照或最近一筆 ok 快照是否有非零持股。"""
+    previous = [s for s in load_nav_snapshots(user_id, limit=2) if s.date < date_str]
+    if previous and any(q != 0.0 for q in previous[-1].shares.values()):
+        return True
+    base = _load_mdd_base(user_id, date_str)
+    return base is not None and any(q != 0.0 for q in base.shares.values())
+
+
+async def _liquidated_row(
+    user_id: int, trading_date: date
+) -> Optional[tuple[int, str, float, str]]:
+    """全數出清成現金時仍寫入本日列，讓出清當日的損益留在指數中。"""
+    date_str = trading_date.isoformat()
+    exposure = await asyncio.to_thread(load_portfolio_exposure, user_id)
+    if exposure.symbols or not await asyncio.to_thread(
+        _had_holdings, user_id, date_str
+    ):
+        return None
+    known, cash, _ = await asyncio.to_thread(_read_mdd_inputs, user_id)
+    if not known or cash is None or not math.isfinite(cash) or cash <= 0.0:
+        return None
+    payload = {"shares": {}, "closes": {}, "cash": cash, "option_premium": 0.0}
+    return await _with_mdd((user_id, date_str, cash, json.dumps(payload)), trading_date)
+
+
+def _get_snapshot_users() -> list[int]:
+    conn = get_read_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT DISTINCT user_id FROM portfolio_nav_daily")
+        return [int(r[0]) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
 # 判定與推播
 # ---------------------------------------------------------------------------
 
@@ -513,6 +711,11 @@ async def run_daily_downside_job(bot: Any, trading_date: date) -> None:
     if not _job_allowed(bot):
         return
     uids = await asyncio.to_thread(get_users_with_positions)
+    try:
+        snapshot_uids = await asyncio.to_thread(_get_snapshot_users)
+        uids = sorted(set(uids) | set(snapshot_uids))
+    except Exception as e:
+        logger.warning(f"[DownsideRisk] NAV 快照使用者讀取失敗: {e}")
     date_str = trading_date.isoformat()
     today_str = trading_date.strftime("%Y%m%d")
     nav_rows: list[tuple[int, str, float, str]] = []
@@ -520,8 +723,16 @@ async def run_daily_downside_job(bot: Any, trading_date: date) -> None:
         try:
             series = await build_portfolio_return_series(uid, force=True)
             if series is None:
+                liquidated = await _liquidated_row(uid, trading_date)
+                if liquidated is not None:
+                    nav_rows.append(liquidated)
                 continue
-            nav_rows.append(nav_snapshot_row(series, date_str))
+            row = nav_snapshot_row(series, date_str)
+            try:
+                row = await _with_mdd(row, trading_date)
+            except Exception as e:
+                logger.warning(f"[DownsideRisk] uid={uid} MDD 資料寫入失敗: {e}")
+            nav_rows.append(row)
             snapshot = compute_snapshot(series.returns, config.RISK_FREE_RATE)
             if snapshot is None:
                 continue

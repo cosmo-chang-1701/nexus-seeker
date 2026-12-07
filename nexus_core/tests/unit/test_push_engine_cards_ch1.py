@@ -164,7 +164,7 @@ def test_p1_pin_unknown_inline() -> None:
 def test_p1_standard_unchanged() -> None:
     card = _p1()
     assert card.items[0] == "BE｜通道 1｜第 1 段｜P1｜買入 30 股"
-    assert card.items[4].endswith("(≤15% PASS)")
+    assert card.items[4].endswith("(≤15% PASS) ｜ MDD 等級：缺值")
     assert card.items[5] == "現價 $100.00 / 原突破牆 缺值 / 新頂牆 $106"
 
 

@@ -14,6 +14,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Optional
 
+from market_analysis.mdd_guard import MDD_LEVEL_LABELS, STATE_YELLOW
+from market_analysis.push_engine.capital_guard import (
+    BOXX_MIN_NAV_PCT,
+    MID_PRICE_MAX,
+    MID_PRICE_MIN,
+    regime_b_line,
+)
 from market_analysis.push_engine.ch1_mechanisms import PinNoiseResult, RetestPlan
 from market_analysis.push_engine.channel2_stage0 import STAGE0_MAX_TICKERS
 from market_analysis.push_engine.channel3_rs_leader import RS_MAX_ACTIVE
@@ -106,6 +113,14 @@ class ComplianceSnapshot:
     has_long_stopout_today: bool
     stage0_count: int
     rs_leader_count: int
+    mdd_level: Optional[str] = None
+    ch1_slots_used: Optional[int] = None
+    ch1_slots_max: Optional[int] = None
+    boxx_after_pct: Optional[float] = None
+    mid_price: bool = False
+    regime_b_total_pct: Optional[float] = None
+    ch2_count: Optional[int] = None
+    ch3_count: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -229,14 +244,42 @@ def _compliance_line(
         else:
             verdict = "PASS" if premium_pct <= limit + MAX_PAIN_PREMIUM_EPS else "FAIL"
             parts.append(f"Max Pain 乖離 {premium_pct:+.1f}% (≤{limit:.0f}% {verdict})")
+    if channel == "CH1":
+        label = MDD_LEVEL_LABELS.get(compliance.mdd_level or "", MISSING_TEXT)
+        parts.append(f"MDD 等級：{label}")
+        used, slots_max = compliance.ch1_slots_used, compliance.ch1_slots_max
+        if used is not None and slots_max is not None:
+            parts.append(f"通道 1 槽位 {used}/{slots_max}")
+        boxx = compliance.boxx_after_pct
+        if boxx is not None and math.isfinite(boxx):
+            parts.append(f"BOXX 佔比 {boxx:.1f}%（下限 ≥ {BOXX_MIN_NAV_PCT:.0f}%）")
+        if compliance.mid_price:
+            parts.append(f"中價位效率標的（${MID_PRICE_MIN:.0f}–${MID_PRICE_MAX:.0f}）")
+    total = compliance.regime_b_total_pct
+    if (
+        channel in ("STAGE0", "RS_LEADER")
+        and total is not None
+        and math.isfinite(total)
+    ):
+        parts.append(
+            regime_b_line(
+                total,
+                compliance.ch2_count or 0,
+                STAGE0_MAX_TICKERS,
+                compliance.ch3_count or 0,
+                RS_MAX_ACTIVE,
+            )
+        )
     return " ｜ ".join(parts)
 
 
-def _p1_stage_text(entry_kind: Optional[EntryKind], stage: Optional[int]) -> str:
+def _p1_stage_text(
+    entry_kind: Optional[EntryKind], stage: Optional[int], stage1_pct: int = 30
+) -> str:
     if entry_kind == "SLOW_BULL_EXEMPT":
         if stage != 1:
             raise CardRefused("慢牛豁免僅適用於第 1 段，拒絕出卡")
-        return "右側第一段慢牛豁免建倉（30%）"
+        return f"右側第一段慢牛豁免建倉（{stage1_pct}%）"
     base = f"第 {stage} 段" if stage is not None else "階段未定"
     if entry_kind == "RETEST":
         return f"右側回踩舊 CallWall 限價切入（{base}）"
@@ -304,7 +347,11 @@ def build_p1_card(
 
     symbol = evaluation.symbol
     channel_label = _CHANNEL_LABEL.get(evaluation.channel, evaluation.channel)
-    stage_text = _p1_stage_text(evaluation.entry_kind, evaluation.stage)
+    stage_text = _p1_stage_text(
+        evaluation.entry_kind,
+        evaluation.stage,
+        15 if compliance.mdd_level == STATE_YELLOW else 30,
+    )
     if evaluation.priority != "P1":
         raise CardRefused(f"P1 卡要求 priority 為 P1，實際為 {evaluation.priority}")
     if funding.buy_shares != evaluation.target_shares:

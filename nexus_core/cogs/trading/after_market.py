@@ -77,6 +77,14 @@ class AfterMarketCog(commands.Cog):
         except Exception as e:
             logger.error(f"投組下行風險收盤檢查失敗: {e}")
 
+        # 30D 滾動回撤守門：須在 NAV 快照寫入之後（services/mdd_guard_service.py）
+        try:
+            from services.mdd_guard_service import run_mdd_eod_job
+
+            await run_mdd_eod_job(self.bot, today)
+        except Exception as e:
+            logger.error(f"MDD 守門收盤判定失敗: {e}")
+
         # 總經訊號乾跑記錄：計算候選總經指標與三態判定，只寫入 macro_signal_log /
         # macro_regime_log，不推播、不影響任何建議（services/macro_signal_service.py）
         try:

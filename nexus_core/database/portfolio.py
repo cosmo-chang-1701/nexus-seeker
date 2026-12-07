@@ -331,6 +331,36 @@ def get_all_trade_positions() -> Any:
         conn.close()
 
 
+def get_trade_positions_strict() -> list[dict[str, Any]]:
+    """全站 TRADE 部位的原始 metadata（唯讀）；缺鍵一律為 None，不補預設值。
+
+    讀取失敗直接拋出（不得當成「沒有部位」）。metadata 無法解析的列仍回傳，
+    欄位全為 None，由呼叫端依缺值處理。
+    """
+    conn = get_read_connection()
+    try:
+        records = conn.execute(
+            "SELECT id, user_id, symbol, metadata FROM assets "
+            "WHERE context_type = 'TRADE' ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    rows: list[dict[str, Any]] = []
+    for record_id, user_id, symbol, meta_json in records:
+        try:
+            meta = json.loads(meta_json) if meta_json else {}
+        except ValueError:
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+        row: dict[str, Any] = {"id": record_id, "user_id": user_id, "symbol": symbol}
+        for key in ("opt_type", "strike", "expiry", "entry_price", "quantity"):
+            row[key] = meta.get(key)
+        rows.append(row)
+    return rows
+
+
 def get_user_portfolio_stats(user_id: Any):  # type: ignore
     """
     [Database Layer] 結算使用者當前投資組合的總體風險數據 (暫行簡化版)。
