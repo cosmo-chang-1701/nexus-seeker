@@ -871,3 +871,192 @@ async def test_slow_path_ma20_insufficient_bars_yields_none() -> None:
         snapshot = saved_snapshots.get("radar_terminal_NVDA")
         assert snapshot is not None
         assert snapshot["ma20"] is None
+
+
+@pytest.mark.asyncio
+async def test_slow_path_excludes_weekly_pin_sto_and_applies_skew_exempt_overrides() -> (
+    None
+):
+    """F-13/F-21：SPCX DTE=0 Call STO 不觸發 physical_cap_above_spot；結構／動能劣化時取消高 Skew 豁免。"""
+    mixin = RadarDataMixin()
+    dates = pd.date_range("2025-01-02", periods=260, freq="B")
+    df_daily = pd.DataFrame(
+        {
+            "Open": [100.0 + i * 0.2 for i in range(260)],
+            "High": [102.0 + i * 0.2 for i in range(260)],
+            "Low": [99.0 + i * 0.2 for i in range(260)],
+            "Close": [101.0 + i * 0.2 for i in range(260)],
+            "Volume": [1_000_000.0] * 260,
+        },
+        index=dates,
+    )
+
+    async def _run_case(
+        symbol: str,
+        *,
+        price: float,
+        caps: list[dict[str, Any]],
+        gex_metrics: dict[str, Any],
+    ) -> dict[str, Any]:
+        saved: dict[str, Any] = {}
+
+        async def _save_kv(k: str, v: Any) -> None:
+            saved[k] = v
+
+        se = "market_analysis.sentiment_engine.SentimentEngine."
+        with (
+            patch(
+                "services.market_data_service.get_quote",
+                new_callable=AsyncMock,
+                return_value={"c": price, "volume": 1000},
+            ),
+            patch(
+                "services.market_data_service.get_history_df",
+                new_callable=AsyncMock,
+                return_value=df_daily,
+            ),
+            patch(
+                "database.squeeze_cache.get_squeeze_cache",
+                return_value={
+                    "is_expired": False,
+                    "is_squeezing": False,
+                    "momentum": 12.0,
+                    "direction": "🟢",
+                },
+            ),
+            patch(
+                "market_analysis.index_microstructure.fetch_symbol_gex_metrics",
+                new_callable=AsyncMock,
+                return_value=gex_metrics,
+            ),
+            patch(
+                "market_analysis.atr_utils.fetch_atr_15m",
+                new_callable=AsyncMock,
+                return_value=1.0,
+            ),
+            patch(
+                se + "detect_uoa_with_physical_caps",
+                new_callable=AsyncMock,
+                return_value=([], caps),
+            ),
+            patch(se + "calculate_pcr", new_callable=AsyncMock, return_value={}),
+            patch(
+                se + "calculate_skew",
+                new_callable=AsyncMock,
+                return_value={"skew": 4.0, "skew_percentile": 95.0},
+            ),
+            patch(
+                se + "fetch_and_calculate_iv_metrics",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(
+                se + "get_unified_max_pain",
+                new_callable=AsyncMock,
+                return_value={"max_pain": price, "is_stale": False},
+            ),
+            patch(se + "get_expected_move", new_callable=AsyncMock, return_value={}),
+            patch("database.market_cache.save_wall_levels", new_callable=AsyncMock),
+            patch(
+                "database.market_cache.get_market_cache",
+                return_value={"previous_call_wall": gex_metrics["call_wall"] - 10.0},
+            ),
+            patch("database.cache.save_kv_cache", side_effect=_save_kv),
+            patch("database.cache.get_kv_cache_with_age", return_value=(None, 0.0)),
+            patch("database.cache.get_kv_cache_session_fresh", return_value=None),
+            patch(
+                "cogs.unified_terminal.radar_data._load_cached_earnings_timing",
+                return_value=(None, None),
+            ),
+            patch("services.llm_service.is_memory_safe", return_value=False),
+        ):
+            await mixin._fetch_sym_radar_data_slow_raw(symbol)
+        snap: dict[str, Any] = saved[f"radar_terminal_{symbol}"]
+        return snap
+
+    # 1. SPCX: DTE=0 WEEKLY_PIN_NOISE 不觸發 physical_cap_above_spot；DTE=5 MIDTERM 觸發
+    spcx_pin_snap = await _run_case(
+        "SPCX",
+        price=129.0,
+        caps=[
+            {
+                "type": "CALL",
+                "strike": 131.0,
+                "dte": 0,
+                "sto_dte_bucket": "WEEKLY_PIN_NOISE",
+            }
+        ],
+        gex_metrics={
+            "put_wall": 120.0,
+            "call_wall": 140.0,
+            "net_gex": 5_000_000.0,
+            "gex_profile": {},
+        },
+    )
+    assert spcx_pin_snap["physical_cap_above_spot"] is False
+
+    spcx_mid_snap = await _run_case(
+        "SPCX",
+        price=129.0,
+        caps=[
+            {
+                "type": "CALL",
+                "strike": 131.0,
+                "dte": 5,
+                "sto_dte_bucket": "MIDTERM_TWO_STAGE",
+            }
+        ],
+        gex_metrics={
+            "put_wall": 120.0,
+            "call_wall": 140.0,
+            "net_gex": 5_000_000.0,
+            "gex_profile": {},
+        },
+    )
+    assert spcx_mid_snap["physical_cap_above_spot"] is True
+
+    # 2. 對照組（無上方泥淖、無逼近負 PutWall、動能正向）維持高 Skew 豁免 -> is_divergence=False
+    clean_snap = await _run_case(
+        "CLEAN",
+        price=371.0,
+        caps=[],
+        gex_metrics={
+            "put_wall": 340.0,
+            "call_wall": 410.0,
+            "net_gex": 5_000_000.0,
+            "gex_profile": {"340.0": 10_000_000.0, "410.0": 90_000_000.0},
+        },
+    )
+    assert clean_snap["is_divergence"] is False
+
+    # 3. NET: 上方負 Gamma 泥淖 ($375 / -84.3M) -> 取消高 Skew 豁免 -> is_divergence=True
+    net_swamp_snap = await _run_case(
+        "NET",
+        price=371.0,
+        caps=[],
+        gex_metrics={
+            "put_wall": 340.0,
+            "call_wall": 410.0,
+            "net_gex": 5_000_000.0,
+            "gex_profile": {
+                "340.0": 10_000_000.0,
+                "375.0": -84_300_000.0,
+                "410.0": 90_000_000.0,
+            },
+        },
+    )
+    assert net_swamp_snap["is_divergence"] is True
+
+    # 3. INTC: $55.60 逼近 $55.0 負 GEX PutWall -> 取消高 Skew 豁免 -> is_divergence=True
+    intc_neg_pw_snap = await _run_case(
+        "INTC",
+        price=55.60,
+        caps=[],
+        gex_metrics={
+            "put_wall": 55.0,
+            "call_wall": 70.0,
+            "net_gex": 5_000_000.0,
+            "gex_profile": {"55.0": -12_000_000.0, "70.0": 20_000_000.0},
+        },
+    )
+    assert intc_neg_pw_snap["is_divergence"] is True

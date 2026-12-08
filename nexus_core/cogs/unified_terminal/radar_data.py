@@ -5,6 +5,7 @@ import logging
 import math
 from datetime import datetime, timezone
 from typing import Any, Optional
+from market_analysis.push_engine.sto_cap import is_weekly_pin_noise_sto
 from market_analysis.sentiment.skew_taxonomy import (
     SKEW_DIVERGENCE_HIGH_PERCENTILE,
     SKEW_DIVERGENCE_LOW_PERCENTILE,
@@ -989,6 +990,7 @@ class RadarDataMixin:
             str(s.get("type", "")).upper().startswith("C")
             and float(s.get("strike", 0.0) or 0.0) > price
             and (not s.get("structure_leg") or bool(s.get("spread_credit")))
+            and not is_weekly_pin_noise_sto(s)
             for s in physical_cap_strikes
         )
         gex_prof = gex_data.get("gex_profile", {}) if isinstance(gex_data, dict) else {}
@@ -1354,12 +1356,34 @@ class RadarDataMixin:
             and isinstance(psq_res.get("is_sqz_expanding"), bool)
             else None
         )
+        w_entry = (psq_matrix_serialized or {}).get("W") or {}
+        d3_entry = (psq_matrix_serialized or {}).get("3D") or {}
+        m15_entry = (psq_matrix_serialized or {}).get("15m") or {}
+        has_overhead_swamp = (
+            isinstance(overhead_neg_swamp, (tuple, list))
+            and len(overhead_neg_swamp) > 0
+            and float(overhead_neg_swamp[0] or 0.0) > 0.0
+        )
+        near_neg_pw = (
+            p_wall_val > 0.0
+            and price > 0.0
+            and (price - p_wall_val) / price <= 0.02
+            and pw_gex < 0.0
+        )
         is_skew_exempt_val = is_long_gamma_sqz_callwall_exempt(
             gex_data.get("net_gex") if isinstance(gex_data, dict) else 0.0,
             sqz_mom_val if mom_val is not None else None,
             call_wall=c_wall_val if c_wall_val > 0 else None,
             previous_call_wall=prev_call_wall_val if prev_call_wall_val > 0 else None,
             is_sqz_expanding=is_sqz_exp_val,
+            spot=price if price > 0 else None,
+            gamma_flip=gamma_flip if gamma_flip > 0 else None,
+            w_momentum=w_entry.get("momentum_value"),
+            d3_momentum=d3_entry.get("momentum_value"),
+            m15_momentum=m15_entry.get("momentum_value"),
+            m15_color=m15_entry.get("momentum_color"),
+            has_overhead_neg_swamp=has_overhead_swamp,
+            near_neg_put_wall=near_neg_pw,
         )
 
         radar_terminal_payload: dict[str, Any] = {
