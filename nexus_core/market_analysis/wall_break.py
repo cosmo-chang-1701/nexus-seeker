@@ -11,6 +11,7 @@ from dataclasses import dataclass, fields
 from datetime import datetime
 from typing import Any, Literal, Mapping, Optional, Sequence
 
+from market_analysis.push_engine.sto_cap import is_weekly_pin_noise_sto
 from market_analysis.sentiment.skew_taxonomy import is_long_gamma_sqz_callwall_exempt
 
 Direction = Literal["BREAKOUT", "BREAKDOWN"]
@@ -343,6 +344,7 @@ def _gate_flow(
                 and strike is not None
                 and float(strike) > close
                 and not u.get("level_breached")
+                and not is_weekly_pin_noise_sto(u)
             ):
                 return GateResult(
                     "flow", "選擇權流向", "FAIL", f"STO Call ${float(strike):g} 封頂"

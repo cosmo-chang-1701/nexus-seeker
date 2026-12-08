@@ -565,9 +565,9 @@ class Ch1DryRunPhases:
                 and math.isfinite(float(ratio_raw))
                 else (sto_vol / prev_oi if prev_oi > 0 else None)
             )
-            if not has_bucket and (
-                sto_vol <= 0 or ratio_val is None or ratio_val < 0.8
-            ):
+            if sto_vol <= 0:
+                continue
+            if not has_bucket and (ratio_val is None or ratio_val < 0.8):
                 continue
 
             dte_val = _parse_nonneg_int(entry.get("dte"))
@@ -581,6 +581,7 @@ class Ch1DryRunPhases:
             if existing is not None and existing.status in (
                 "PENDING_NEXT_DAY_OI",
                 "CONFIRMED_HARD_CAP",
+                "CLEARED",
             ):
                 continue
 
@@ -1052,7 +1053,7 @@ class Ch1DryRunPhases:
             or not age <= GEX_MAX_AGE_MINUTES
         ):
             return  # 維持 ARCHIVED，下一輪重試
-        room, _, rr = spot_geometry(
+        room, risk, rr = spot_geometry(
             spot=spot,
             target=wall,
             atr_15m=snap.atr_15m,
@@ -1063,8 +1064,10 @@ class Ch1DryRunPhases:
         )
         meets = (
             room is not None
+            and risk is not None
             and rr is not None
             and room >= CH1_WALL_MIN_ROOM_PCT
+            and risk <= CH1_RISK_MAX_PCT / 100.0 * spot + 1e-9
             and rr >= CH1_MIN_RR
         )
         room_text = _MISSING if room is None else f"{room:+.2f}%"

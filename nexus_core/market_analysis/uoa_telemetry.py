@@ -3,6 +3,8 @@ from datetime import datetime, date
 from zoneinfo import ZoneInfo
 from typing import Optional, List, Union
 
+from market_analysis.push_engine.sto_cap import STO_WEEKLY_PIN_MAX_DTE
+
 # Define NYSE timezone for options calculations
 ny_tz = ZoneInfo("America/New_York")
 
@@ -308,7 +310,14 @@ def classify_uoa_trade(
                 f" (DTE={dte}, OI={oi_str}, 佔比={ratio_str})，短線承接現價附近賣壓，非遠端地板"
             )
         elif is_call:
-            if ratio >= 2.0:
+            if 0 <= dte <= STO_WEEKLY_PIN_MAX_DTE:
+                scale_desc = "巨額開倉賣出" if ratio >= 2.0 else "開倉賣出"
+                intent = (
+                    f"📌 {ticker_tag}在 {strike_str} {scale_desc} {volume_str} 口 CALL"
+                    f" ({dte_tag}, OI={oi_str}, 佔比={ratio_str})，屬 WEEKLY_PIN_NOISE"
+                    "（即期釘住雜訊，非中線物理硬封頂，收盤到期歸零後自動解除）"
+                )
+            elif ratio >= 2.0:
                 intent = (
                     f"🛡️ {ticker_tag}機構在 {strike_str} 巨額開倉賣出 {volume_str} 口 CALL"
                     f" (DTE={dte}, OI={oi_str}, 佔比={ratio_str})，機構高位 STO 築頂收租，物理鎖死上方天花板"
@@ -316,7 +325,7 @@ def classify_uoa_trade(
             else:
                 intent = (
                     f"🛡️ {ticker_tag}機構在 {strike_str} 開倉賣出 {volume_str} 口 CALL"
-                    f" (OI={oi_str}, 佔比={ratio_str})，物理封頂鎖死上方天花板"
+                    f" ({dte_tag}, OI={oi_str}, 佔比={ratio_str})，物理封頂鎖死上方天花板"
                 )
         else:  # PUT
             if ratio >= 2.0:
@@ -327,7 +336,7 @@ def classify_uoa_trade(
             else:
                 intent = (
                     f"🛡️ {ticker_tag}機構在 {strike_str} 開倉賣出 {volume_str} 口 PUT"
-                    f" (OI={oi_str}, 佔比={ratio_str})，強力構築下行支撐地板"
+                    f" ({dte_tag}, OI={oi_str}, 佔比={ratio_str})，強力構築下行支撐地板"
                 )
 
     elif direction_note:
