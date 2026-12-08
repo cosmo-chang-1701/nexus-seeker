@@ -215,3 +215,114 @@ def test_format_and_dedupe() -> None:
 def test_none_catalysts() -> None:
     opt: Optional[list[Any]] = None
     assert key_events(opt) == []
+
+
+def test_tsla_negative_gamma_intraday_15m_vwap_and_put_bto_block() -> None:
+    matrix = {
+        **_m(5.0, 4.0, 10.0),
+        "15m": N(momentum_value=-7.65, momentum_color="Red"),
+    }
+    v = evaluate_track_gate(
+        _inp(
+            matrix=matrix,
+            priority_basis=BASIS,
+            spot=360.32,
+            net_gex=-42_100_000.0,
+            gamma_flip=412.50,
+            session_vwap=362.79,
+            intraday=True,
+            uoa=[
+                {
+                    "type": "PUT",
+                    "action": "🟢 買入開倉 (BTO - Ask)",
+                    "volume": 13234,
+                    "level_breached": False,
+                    "intent": "🚨 機構買進看跌保護",
+                }
+            ],
+        )
+    )
+    assert v.blocked
+    assert v.label == "⏸ 觀察名單"
+    assert "負 Gamma（嚴禁右側追多，僅限通道 2 左側試單）" in v.reasons
+    assert "15m 動能轉負" in v.reasons
+    assert "現價低於 VWAP（待尾盤站回 VWAP 評估）" in v.reasons
+    assert "大額 Put BTO 賣壓" in v.reasons
+    assert "🥇" not in v.line() and "✅" not in v.line()
+
+
+def test_below_gamma_flip_alone_blocks_even_with_positive_net_gex() -> None:
+    v = evaluate_track_gate(
+        _inp(spot=367.73, net_gex=500_000.0, gamma_flip=370.0, priority_basis=BASIS)
+    )
+    assert v.blocked
+    assert "負 Gamma（嚴禁右側追多，僅限通道 2 左側試單）" in v.reasons
+
+
+def test_intraday_only_checks_15m_and_vwap() -> None:
+    matrix = {**_m(5.0, 4.0, 10.0), "15m": N(momentum_value=-7.65)}
+    v = evaluate_track_gate(
+        _inp(
+            matrix=matrix,
+            spot=360.32,
+            net_gex=500_000.0,
+            gamma_flip=350.0,
+            session_vwap=362.79,
+            intraday=False,
+        )
+    )
+    assert not v.blocked
+
+
+def test_put_bto_respects_whale_hedge_breach_and_volume_threshold() -> None:
+    ignored = [
+        {
+            "type": "PUT",
+            "action": "BTO",
+            "volume": 15000,
+            "level_breached": False,
+            "intent": "巨鯨避險｜Whale_Hedge",
+        },
+        {
+            "type": "PUT",
+            "action": "BTO",
+            "volume": 15000,
+            "level_breached": True,
+            "intent": "看跌",
+        },
+        {
+            "type": "PUT",
+            "action": "BTO",
+            "volume": 4999,
+            "level_breached": False,
+            "intent": "看跌",
+        },
+        {
+            "type": "PUT",
+            "action": "STO",
+            "volume": 20000,
+            "level_breached": False,
+            "intent": "賣方托底",
+        },
+    ]
+    assert not evaluate_track_gate(_inp(uoa=ignored)).blocked
+
+    heavy = [
+        {
+            "type": "PUT",
+            "action": "BTO",
+            "volume": 5000,
+            "level_breached": False,
+            "intent": "看跌",
+        }
+    ]
+    v = evaluate_track_gate(_inp(uoa=heavy))
+    assert v.blocked and "大額 Put BTO 賣壓" in v.reasons
+
+
+def test_crwd_wide_squeeze_stop_blocks() -> None:
+    assert not evaluate_track_gate(_inp(squeeze_stop_pct=8.0)).blocked
+    v = evaluate_track_gate(_inp(squeeze_stop_pct=26.97, priority_basis=BASIS))
+    assert v.blocked
+    assert v.label == "⏸ 觀察名單"
+    assert "停損過寬 27.0% > 8.0%" in v.reasons

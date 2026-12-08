@@ -196,6 +196,82 @@ def test_ssot_exemption_requires_all_three_conditions() -> None:
     )
 
 
+def test_ssot_exemption_deterioration_overrides() -> None:
+    """F-11 回歸：低於 Gamma Flip、W/3D 轉負、15m 轉負或減速、上方負泥淖、逼近負 PutWall 一律取消豁免。"""
+    base_kwargs: dict[str, Any] = {
+        "call_wall": 380.0,
+        "previous_call_wall": 370.0,
+        "spot": 372.0,
+        "gamma_flip": 370.0,
+        "w_momentum": 1.2,
+        "d3_momentum": 0.8,
+        "m15_momentum": 0.4,
+        "m15_color": "LightBlue",
+        "has_overhead_neg_swamp": False,
+        "near_neg_put_wall": False,
+    }
+    assert is_long_gamma_sqz_callwall_exempt(1_000_000.0, 2.0, **base_kwargs) is True
+
+    # NET：現價 $367.73 低於 Gamma Flip $370
+    assert (
+        is_long_gamma_sqz_callwall_exempt(
+            1_000_000.0, 2.0, **{**base_kwargs, "spot": 367.73, "gamma_flip": 370.0}
+        )
+        is False
+    )
+    # 哨兵值 0.0 不應誤觸發低於 Flip
+    assert (
+        is_long_gamma_sqz_callwall_exempt(
+            1_000_000.0, 2.0, **{**base_kwargs, "spot": 367.73, "gamma_flip": 0.0}
+        )
+        is True
+    )
+
+    # NET：15m 黃燈減速 (DarkBlue) 與上方負 Gamma 泥淖 ($375 / 84.3M)
+    assert (
+        is_long_gamma_sqz_callwall_exempt(
+            1_000_000.0, 2.0, **{**base_kwargs, "m15_color": "DarkBlue"}
+        )
+        is False
+    )
+    assert (
+        is_long_gamma_sqz_callwall_exempt(
+            1_000_000.0, 2.0, **{**base_kwargs, "has_overhead_neg_swamp": True}
+        )
+        is False
+    )
+
+    # INTC / SNDK：週線或 3 日線動能為負
+    assert (
+        is_long_gamma_sqz_callwall_exempt(
+            1_000_000.0, 2.0, **{**base_kwargs, "w_momentum": -1.5}
+        )
+        is False
+    )
+    assert (
+        is_long_gamma_sqz_callwall_exempt(
+            1_000_000.0, 2.0, **{**base_kwargs, "d3_momentum": -0.4}
+        )
+        is False
+    )
+
+    # INTC：逼近負 Gamma 助跌 PutWall ($55.60 vs $55)
+    assert (
+        is_long_gamma_sqz_callwall_exempt(
+            1_000_000.0, 2.0, **{**base_kwargs, "near_neg_put_wall": True}
+        )
+        is False
+    )
+
+    # SKHY：15m 動能轉負
+    assert (
+        is_long_gamma_sqz_callwall_exempt(
+            1_000_000.0, 2.0, **{**base_kwargs, "m15_momentum": -0.3}
+        )
+        is False
+    )
+
+
 def test_broad_market_positive_and_priority_rank() -> None:
     assert is_broad_market_positive("NORMAL") is True
     assert is_broad_market_positive("SHORT_GAMMA_CRITICAL") is False

@@ -4,6 +4,7 @@
 """
 
 from datetime import datetime, timezone
+import math
 from typing import Any, List, Optional
 
 import discord
@@ -11,6 +12,7 @@ import discord
 from cogs.embed_builders._core import NexusEmbed
 from cogs.embed_builders._ansi_utils import _render_aligned_table
 from cogs.embed_builders._embed_helpers import _add_ansi_field_safely
+from market_analysis.squeeze_entry.rules import MAX_STOP_WIDTH_PCT
 
 _TF_ORDER = ("W", "3D", "D", "65m", "15m", "5m")
 
@@ -127,6 +129,18 @@ def create_squeeze_entry_embed(
     matrix = getattr(evaluation, "matrix", None) or {}
     resistance = getattr(evaluation, "resistance", None)
 
+    stop_dist_pct: Optional[float] = None
+    if (
+        entry_price is not None
+        and stop_loss is not None
+        and math.isfinite(entry_price)
+        and math.isfinite(stop_loss)
+        and entry_price > 0.0
+        and 0.0 < stop_loss < entry_price
+    ):
+        stop_dist_pct = (entry_price - stop_loss) / entry_price * 100.0
+    wide_stop = stop_dist_pct is not None and stop_dist_pct > MAX_STOP_WIDTH_PCT
+
     no_data = getattr(result, "status", None) == "NO_DATA"
     embed = NexusEmbed(
         title=f"🗜️ {symbol} 多時間框架擠壓進場檢核"
@@ -134,7 +148,7 @@ def create_squeeze_entry_embed(
         description=gate_note,
         color=(
             discord.Color.green()
-            if passed and not gate_note
+            if passed and not gate_note and not wide_stop
             else discord.Color.dark_magenta()
         ),
         timestamp=datetime.now(timezone.utc),
@@ -148,7 +162,9 @@ def create_squeeze_entry_embed(
     tier = getattr(result, "tier", None)
     triggers = getattr(result, "triggers", None) or []
     status_text = _STATUS_TEXT.get(status, status)
-    if gate_note and status == "ENTRY":
+    if wide_stop and status == "ENTRY":
+        status_text = "⏸ 觀察名單（停損超寬淘汰）"
+    elif gate_note and status == "ENTRY":
         status_text = "⏸ 進場訊號（全局判定：觀察名單）"
     verdict = [
         "```ansi",
@@ -207,6 +223,10 @@ def create_squeeze_entry_embed(
             and stop_loss >= entry_price
             else "（D 擠壓區間低點與 20SMA 較低者 − 0.5×ATR₁D）"
         )
+        if wide_stop and stop_dist_pct is not None:
+            _stop_note += (
+                f" ⚠ 停損超寬（-{stop_dist_pct:.2f}% > {MAX_STOP_WIDTH_PCT:.1f}%）"
+            )
 
         _add_ansi_field_safely(
             embed,
@@ -215,7 +235,7 @@ def create_squeeze_entry_embed(
                 "```ansi",
                 f" ├─ 進場價: {_px(entry_price)}",
                 f" ├─ 參考停損: {_px(stop_loss)}{_stop_note}",
-                f" └─ {'部位上限' if gate_note else '建議部位'}: "
+                f" └─ {'部位上限' if (gate_note or wide_stop) else '建議部位'}: "
                 f"{f'總資產 {size_pct:g}%' if size_pct else 'N/A'}",
                 "```",
             ],

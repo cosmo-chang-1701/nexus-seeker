@@ -13,6 +13,7 @@ from market_analysis.gex_wall_depth import (  # noqa: F401
     GEX_WALL_MIN_DEPTH_RATIO,
     thin_wall_threshold,
 )
+from market_analysis.push_engine.sto_cap import is_weekly_pin_noise_sto
 
 from services.background_tasks import spawn_background
 from services.bounded_cache import BoundedCache
@@ -1345,6 +1346,8 @@ def detect_uoa_sto_call_physical_cap(
         if entry.get("spread_role") == "SHORT_LEG" and not (
             include_credit_short_legs and entry.get("spread_credit")
         ):
+            continue
+        if is_weekly_pin_noise_sto(entry):
             continue
         strike = float(entry.get("strike", 0.0) or 0.0)
         ratio = float(entry.get("ratio", 0.0) or 0.0)

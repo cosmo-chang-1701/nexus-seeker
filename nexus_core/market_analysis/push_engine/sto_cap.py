@@ -11,9 +11,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+import numbers
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 STO_WEEKLY_PIN_MAX_DTE: int = 2
 STO_INTRAWEEK_MIN_DTE: int = 3
@@ -80,6 +81,22 @@ def classify_sto_dte_bucket(dte: int) -> StoDteBucket:
     if dte <= STO_INTRAWEEK_MAX_DTE:
         return "INTRAWEEK_PRESSURE"
     return "MIDTERM_TWO_STAGE"
+
+
+def is_weekly_pin_noise_sto(item: Mapping[str, Any]) -> bool:
+    """判定 UOA／封頂字典項目是否屬 DTE <= 2 的週選釘住雜訊（WEEKLY_PIN_NOISE）。"""
+    if item.get("sto_dte_bucket") == "WEEKLY_PIN_NOISE":
+        return True
+    dte = item.get("dte")
+    if dte is not None and not isinstance(dte, bool) and isinstance(dte, numbers.Real):
+        dte_num = float(dte)
+        if (
+            math.isfinite(dte_num)
+            and 0 <= dte_num
+            and int(dte_num) <= STO_WEEKLY_PIN_MAX_DTE
+        ):
+            return True
+    return False
 
 
 def create_intraday_sto_cap(

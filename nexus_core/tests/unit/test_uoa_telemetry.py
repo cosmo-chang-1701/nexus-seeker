@@ -381,3 +381,57 @@ def test_classify_uoa_trade_ratio_below_one_marks_open_close_unknown() -> None:
     result = classify_uoa_trade(trade, reference_date="2026-10-07", current_price=168.0)
     assert "STO" in result.action
     assert "開／平倉未定" in result.intent
+    assert "DTE=23" in result.intent
+
+
+@pytest.mark.parametrize(
+    ("expiry", "expected_dte_tag"),
+    [
+        ("2026-10-07", "0DTE"),
+        ("2026-10-08", "DTE=1"),
+        ("2026-10-09", "DTE=2"),
+    ],
+)
+@pytest.mark.parametrize("volume", [3000, 1500])
+def test_classify_uoa_trade_sto_call_weekly_pin_noise(
+    expiry: str, expected_dte_tag: str, volume: int
+) -> None:
+    """DTE 0–2 的價外 Call STO 須標記為 WEEKLY_PIN_NOISE，且 ratio < 2.0 亦須顯示 DTE。"""
+    trade = UOATradeInput(
+        strike_price=131.0,
+        option_type="CALL",
+        trade_price=0.80,
+        bid_price=0.80,
+        ask_price=1.00,
+        volume=volume,
+        open_interest=1000,
+        expiry=expiry,
+        symbol="SPCX",
+    )
+    result = classify_uoa_trade(trade, reference_date="2026-10-07", current_price=125.0)
+    assert result.action == "🔴 賣出開倉 (STO - Bid)"
+    assert expected_dte_tag in result.intent
+    assert "WEEKLY_PIN_NOISE" in result.intent
+    assert "即期釘住雜訊，非中線物理硬封頂，收盤到期歸零後自動解除" in result.intent
+    assert "物理封頂鎖死上方天花板" not in result.intent
+    assert "機構高位 STO 築頂收租" not in result.intent
+
+
+def test_classify_uoa_trade_sto_call_dte3_low_ratio_keeps_ceiling_and_dte() -> None:
+    """DTE >= 3 且 ratio < 2.0 的價外 Call STO 維持天花板語意並顯示 DTE。"""
+    trade = UOATradeInput(
+        strike_price=220.0,
+        option_type="CALL",
+        trade_price=1.15,
+        bid_price=1.15,
+        ask_price=1.30,
+        volume=1500,
+        open_interest=1000,
+        expiry="2026-10-10",
+        symbol="NVDA",
+    )
+    result = classify_uoa_trade(trade, reference_date="2026-10-07", current_price=200.0)
+    assert result.action == "🔴 賣出開倉 (STO - Bid)"
+    assert "DTE=3" in result.intent
+    assert "物理封頂鎖死上方天花板" in result.intent
+    assert "WEEKLY_PIN_NOISE" not in result.intent

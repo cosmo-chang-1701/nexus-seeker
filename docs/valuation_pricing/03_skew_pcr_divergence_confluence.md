@@ -85,7 +85,11 @@ $$\text{Micro Divergence} \iff (\text{SQZ Momentum} > 0) \land (\text{Skew Perce
 其中 $\text{StrongStructureExempt} \iff (\text{LONG\_GAMMA} \land \text{ExpandingDailySQZ} \land \text{DynamicCallWallUpwardReanchoring})$。
 常態輸出結果：
 $$\text{Status Label} = \text{🚫 偽突破 (嚴禁單腿看多)}$$
-- **強結構高 Skew 豁免與第一順位追蹤**：當標的同時處於 **`LONG_GAMMA`**（個股 $\text{NetGEX} > 0$）、**日線 `SQZ` 動能擴張**（expanding daily `SQZ`）與**動態 `CallWall` 向上重錨定**（Upward Re-anchoring）時，High Skew 屬於機構對多頭漲勢的保護性對沖而非單純出貨，**不得**僅因高 Skew 恐慌賣出或一概標記為偽突破；且一旦**大盤轉正**，該標的立即晉升為**第一順位**追蹤標的。
+- **強結構高 Skew 豁免與第一順位追蹤**：當標的同時處於 **`LONG_GAMMA`**（個股 $\text{NetGEX} > 0$）、**日線 `SQZ` 動能擴張**（expanding daily `SQZ`）與**動態 `CallWall` 向上重錨定**（Upward Re-anchoring）時，High Skew 屬於機構對多頭漲勢的保護性對沖而非單純出貨，**不得**僅因高 Skew 恐慌賣出或一概標記為偽突破；且一旦**大盤轉正**，該標的立即晉升為**第一順位**追蹤標的。上述結構／動能否決條件（任一成立即取消豁免並回傳 `False`）包含：
+  - 現價低於 Gamma Flip（$\text{Spot} > 0$、$\text{GammaFlip} > 0$ 且 $\text{Spot} < \text{GammaFlip}$）；
+  - 週線或 3 日線動能轉負（`w_momentum < 0` 或 `d3_momentum < 0`）；
+  - 15 分線動能轉負或減速（`m15_momentum < 0` 或 `m15_color == "DarkBlue"`）；
+  - 上方存在負 Gamma 泥淖（`has_overhead_neg_swamp=True`）或逼近負 Gamma 助跌 PutWall（`near_neg_put_wall=True`）。
 
 ### 2.5 三重結構性風險合流複合邏輯 (Triple Structural Risk Confluence)
 定義三個正交的布林微觀結構命題：
@@ -166,6 +170,8 @@ flowchart TD
 | `uoa_aligned_actions` | `["BTO CALL", "STO PUT"]` | 視為實質看多/托底的異常期權交易動作定義 | `nexus_core/cogs/embed_builders/market_embeds.py` |
 | `_MIN_PERCENTILE_SAMPLES` | `20` 筆 | 高頻回退池樣本數低於此值時百分位直接回傳 `None`，而非用不足樣本假造極端值 | `nexus_core/market_analysis/sentiment/history_storage.py` |
 | `SKEW_D25` | 歷史指標命名空間 | 真 25-Delta Skew 的專屬 history key，與改版前的 `SKEW`（±5% 價平代理）樣本互不混用 | `nexus_core/market_analysis/sentiment/skew_taxonomy.py` |
+| `STOP_WIDTH_MAX_PCT` | `8.0`（%） | `/x` 全局追蹤閘門之擠壓停損寬度上限，與 `MAX_STOP_WIDTH_PCT` 對齊 | `nexus_core/cogs/embed_builders/_x_track_gate.py` |
+| `HEAVY_PUT_BTO_MIN_VOLUME` | `5000`（口） | `/x` 全局追蹤閘門之非 `Whale_Hedge` 且未跌破履約價 PUT BTO 賣壓阻擋門檻 | `nexus_core/cogs/embed_builders/_x_track_gate.py` |
 
 ---
 
@@ -247,10 +253,15 @@ elif (
 
 `/x` 面板頂部（embed description）以單一「🚦 判定」作為唯一的追蹤決策出口，實作為 `cogs/embed_builders/_x_track_gate.py` 的純函式 `evaluate_track_gate(TrackGateInput) -> TrackGateVerdict`（不做 I/O、不讀時鐘，事件剩餘時間 `tte_hours` 由呼叫端傳入）。輸出：`🚦 判定: ✅ 追蹤名單`、`🚦 判定: 🥇 優先追蹤（{依據}）` 或 `🚦 判定: ⏸ 觀察名單（阻擋：{原因1}｜{原因2}…）`。
 
-**三類阻擋條件**（任一成立即 ⏸ 觀察名單，原因以「｜」並列，順序固定為動能、事件、資料）：
+**八項阻擋條件**（任一成立即 ⏸ 觀察名單，原因以「｜」並列；當僅命中既有動能／事件／資料條件時，順序維持動能、事件、資料）：
 1. **W／3D 動能轉弱**：在週線（W）與 3 日線（3D）上，`momentum_value < 0` 才算轉弱（正值但遞減〔DarkBlue〕只顯示在動能欄，**不阻擋**）。兩者皆負 → `W/3D 動能轉弱`，只有一個 → `W 動能轉弱` 或 `3D 動能轉弱`；矩陣沒有負值但現貨擠壓判定的 `reason` 以「⏸️ 多頭前提不成立」開頭 → `現貨多頭前提不成立`。
-2. **高衝擊事件臨近**：窗口 `GATE_EVENT_WINDOW_HOURS = 60.0`（PRE_CALIBRATION，2.5 天；取 60h 而非 48h，使非農 2.2 天前也阻擋）。關鍵事件集合：非農、CPI、FOMC（利率決議；會議紀要與記者會不計）、ISM、PCE、財報（尚未公布者）；小非農（ADP）、JOLTs、失業率、密大**不阻擋**。同一事件名稱只取最近一筆，依剩餘時間升冪輸出，例 `ISM 1.2d／非農 2.2d`；窗口外（如非農 80 小時）不阻擋。
-3. **期權資料降級或關鍵欄位缺失**：GEX 為快取降級（`_is_stale_cache`）、或 IV 來源為 `STORED_IV`／`HV_PROXY`／`UNAVAILABLE`／未知 → `期權快取`；否則檢查缺失欄位並合併成一條 `關鍵欄位缺失（…）`：IVR 缺失（累積期除外）與 Volume PCR 缺失分別列為 `IVR`、`Vol PCR`，兩者皆缺印 `關鍵欄位缺失（IVR／Vol PCR）`。盤前 Volume PCR 視為封盤（呼叫端非盤中一律傳 `volume_pcr=None`），因此盤前 IV 為 STORED_IV 的標的永遠是「期權快取」⏸。
+2. **個股負 Gamma 降級（`SHORT_GAMMA`）**：當個股 `net_gex < 0`，或 `spot > 0`、`gamma_flip > 0` 且 `spot < gamma_flip` 時觸發 → `負 Gamma（嚴禁右側追多，僅限通道 2 左側試單）`（降級為僅限通道 2 左側試單，禁止輸出 `✅ 追蹤名單`／`🥇 優先追蹤`／`🟢 可進場`）。同步地，`watchlist_embeds.py` 之 Gamma 體制標籤亦優先檢查 `effective_c_val < gamma_flip_val`（兩者皆 $> 0$）：只要現價低於 Gamma Flip，即使全鏈 `net_gex > 50,000` 亦分類為 `🔴 SHORT_GAMMA (低於 Gamma Flip，助漲助跌)`，不得顯示 `🟢 LONG_GAMMA`。
+3. **盤中 15m 動能轉負**：盤中（`intraday=True`）且 `matrix["15m"].momentum_value < 0` → `15m 動能轉負`。
+4. **盤中現價低於當日 Session VWAP**：盤中（`intraday=True`）、`spot > 0`、當日 `session_vwap > 0`（僅採 `session_vwap_date is None` 或等於紐約當日 `today_ny` 者，排除前日 VWAP）且 `spot < session_vwap` → `現價低於 VWAP（待尾盤站回 VWAP 評估）`。
+5. **大額非避險 Put BTO 賣壓**：UOA 清單存在 `type == "PUT"`、`"BTO"` in `action`、`not level_breached`、`"Whale_Hedge"` not in `intent` 且 `volume >= HEAVY_PUT_BTO_MIN_VOLUME`（`5000`）之合約 → `大額 Put BTO 賣壓`。
+6. **擠壓停損過寬**：擠壓判定為 `ENTRY` 或 `VETOED`、$0 < \text{stop} < \text{spot}$ 且停損寬度 $> \text{STOP\_WIDTH\_MAX\_PCT}$（`8.0%`）→ `停損過寬 {pct:.1f}% > 8.0%`。
+7. **高衝擊事件臨近**：窗口 `GATE_EVENT_WINDOW_HOURS = 60.0`（PRE_CALIBRATION，2.5 天；取 60h 而非 48h，使非農 2.2 天前也阻擋）。關鍵事件集合：非農、CPI、FOMC（利率決議；會議紀要與記者會不計）、ISM、PCE、財報（尚未公布者）；小非農（ADP）、JOLTs、失業率、密大**不阻擋**。同一事件名稱只取最近一筆，依剩餘時間升冪輸出，例 `ISM 1.2d／非農 2.2d`；窗口外（如非農 80 小時）不阻擋。
+8. **期權資料降級或關鍵欄位缺失**：GEX 為快取降級（`_is_stale_cache`）、或 IV 來源為 `STORED_IV`／`HV_PROXY`／`UNAVAILABLE`／未知 → `期權快取`；否則檢查缺失欄位並合併成一條 `關鍵欄位缺失（…）`：IVR 缺失（累積期除外）與 Volume PCR 缺失分別列為 `IVR`、`Vol PCR`，兩者皆缺印 `關鍵欄位缺失（IVR／Vol PCR）`。盤前 Volume PCR 視為封盤（呼叫端非盤中一律傳 `volume_pcr=None`），因此盤前 IV 為 STORED_IV 的標的永遠是「期權快取」⏸。
    - **IVR 累積期不阻擋**：`iv_rank is None` 且 `0 < iv_history_count < iv_history_required` 時視為樣本累積中，只在 ℹ️ 折疊列顯示 `IVR (38/60)`，**不**列為阻擋（常數 `IVR_ACCUMULATION_BLOCKS = False`，PRE_CALIBRATION）。10/01 母體重建後每檔僅 37–43／60 筆，若照字面把「IVR 缺失」當阻擋，所有標的會一律 ⏸；只有累積期以外的缺失（抓取失敗）才列 `關鍵欄位缺失（IVR）`。
 
 **對賣 Put 行的影響**：閘門阻擋（`verdict.blocked`）且賣 Put 為展開狀態時，主行由 `✅ {n} 口（…）` 改為 `⏸ 上限 {n} 口（全局判定：觀察名單｜…）`，口數與子行不變；收合（⛔）行不受影響（格式見 [`../risk_portfolio/02_vix_battle_ladder_and_kelly.md`](../risk_portfolio/02_vix_battle_ladder_and_kelly.md) §5.8）。現貨擠壓判定為 `ENTRY` 時，主行同樣由 `🟢 可進場 …` 改為 `⏸ 進場訊號 T{n} → 部位上限 x%（全局判定：觀察名單）`（見 [`../strategies/10_multi_timeframe_squeeze_entry.md`](../strategies/10_multi_timeframe_squeeze_entry.md) §5.x）；僅改呈現，引擎判定與推播不變。
@@ -270,7 +281,7 @@ elif (
 - **三重結構性風險合流與微觀背離閘道**:
   - `nexus_core/cogs/embed_builders/market_embeds.py`: lines 930–940 (微觀背離), lines 1100–1122 (DTE$\ge$7 機構買盤審計), lines 1263–1274 (三重合流處置)
 - **/x 全局追蹤閘門（🚦）**:
-  - `nexus_core/cogs/embed_builders/_x_track_gate.py`: `evaluate_track_gate()`、`TrackGateInput`、`TrackGateVerdict`、`key_events()`、`events_within()`、`main_layout_events()`、`GATE_EVENT_WINDOW_HOURS`、`IVR_ACCUMULATION_BLOCKS`
+  - `nexus_core/cogs/embed_builders/_x_track_gate.py`: `evaluate_track_gate()`、`TrackGateInput`、`TrackGateVerdict`、`key_events()`、`events_within()`、`main_layout_events()`、`GATE_EVENT_WINDOW_HOURS`、`IVR_ACCUMULATION_BLOCKS`、`STOP_WIDTH_MAX_PCT`、`HEAVY_PUT_BTO_MIN_VOLUME`
 - **Skew 百分位母體與門檻常數**:
   - `nexus_core/market_analysis/sentiment/canonical_history.py`: `resample_daily_close()`、`compute_canonical_stats()`、`snapshot_trading_day()`、`purge_stale_canonical_history()`
   - `nexus_core/market_analysis/sentiment/history_storage.py`: `get_indicator_percentile_detail()`（規範母體優先、高頻池回退）、`purge_stale_sentiment_history()`

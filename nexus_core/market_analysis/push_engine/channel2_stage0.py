@@ -187,7 +187,12 @@ def evaluate_channel2(
     # 鎖 3：尾盤反轉 K 且站上 VWAP
     if not inputs.tail_reversal_candle:
         reasons.append("鎖 3：尾盤無放量長下影或陽線反轉")
-    if not _finite(inputs.session_vwap) or inputs.spot < (inputs.session_vwap or 0.0):
+    if (
+        not _finite(inputs.session_vwap)
+        or isinstance(inputs.session_vwap, bool)
+        or (inputs.session_vwap or 0.0) <= 0
+        or inputs.spot < (inputs.session_vwap or 0.0)
+    ):
         reasons.append("鎖 3：現價未站上當日 VWAP")
 
     # 停損與風險

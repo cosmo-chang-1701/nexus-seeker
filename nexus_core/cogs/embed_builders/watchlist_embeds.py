@@ -767,9 +767,24 @@ def create_watchlist_signal_embed(
                 except (ValueError, TypeError):
                     net_gex_float = None
 
+                from market_analysis.index_microstructure import (
+                    GAMMA_FLIP_MATERIALITY_DISPLAY,
+                    estimate_material_gamma_flip,
+                    estimate_symbol_gamma_flip,
+                    gamma_flip_materiality,
+                )
+
+                gamma_flip_val = estimate_symbol_gamma_flip(gex_prof, effective_c_val)
+
                 regime_line = ""
                 if net_gex_float is not None:
-                    if abs(net_gex_float) <= 50000.0:
+                    if (
+                        gamma_flip_val > 0
+                        and effective_c_val > 0
+                        and effective_c_val < gamma_flip_val
+                    ):
+                        regime_label = "🔴 SHORT_GAMMA (低於 Gamma Flip，助漲助跌)"
+                    elif abs(net_gex_float) <= 50000.0:
                         regime_label = "⚖️ NEUTRAL_GAMMA (中性均衡)"
                     elif net_gex_float > 50000.0:
                         regime_label = "🟢 LONG_GAMMA (自穩定壓制波動)"
@@ -779,15 +794,6 @@ def create_watchlist_signal_embed(
                         "+" if net_gex_float > 0 else ("-" if net_gex_float < 0 else "")
                     )
                     regime_line = f"Net GEX Regime (全鏈加總): {net_gex_sign}{abs(net_gex_float)/1000:.0f}K ({regime_label})"
-
-                from market_analysis.index_microstructure import (
-                    GAMMA_FLIP_MATERIALITY_DISPLAY,
-                    estimate_material_gamma_flip,
-                    estimate_symbol_gamma_flip,
-                    gamma_flip_materiality,
-                )
-
-                gamma_flip_val = estimate_symbol_gamma_flip(gex_prof, effective_c_val)
                 flip_line = ""
                 flip_noise_note = ""
                 if gamma_flip_val > 0 and effective_c_val > 0:

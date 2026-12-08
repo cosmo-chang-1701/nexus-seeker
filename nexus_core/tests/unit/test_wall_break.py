@@ -516,3 +516,95 @@ def test_structure_metrics_json_roundtrip_and_bad_json_none() -> None:
     assert payload["old_wall_oi_prev"] is None and payload["old_wall_oi_now"] is None
     for bad in (None, "", "{", "[]", "1", '{"schema": 2}', 5):
         assert T1StructureMetrics.from_json(bad) is None
+
+
+def test_flow_breakout_excludes_weekly_pin_noise_sto() -> None:
+    """SPCX DTE=0 $131.0C STO 與 DTE<=2／WEEKLY_PIN_NOISE 不得令 BREAKOUT flow FAIL。"""
+    b = bar(close=128.0)
+    spcx_pin = {
+        "type": "CALL",
+        "action": PROD_STO,
+        "strike": 131.0,
+        "dte": 0,
+        "sto_dte_bucket": "WEEKLY_PIN_NOISE",
+    }
+    bto = {"type": "CALL", "action": PROD_BTO, "strike": 130.0}
+
+    assert gate(up(b, opts(uoa=[spcx_pin])), "flow").status == "UNKNOWN"
+    assert gate(up(b, opts(uoa=[spcx_pin, bto])), "flow").status == "PASS"
+    assert (
+        gate(
+            up(
+                b,
+                opts(
+                    uoa=[{"type": "CALL", "action": "STO", "strike": 131.0, "dte": 2}]
+                ),
+            ),
+            "flow",
+        ).status
+        == "UNKNOWN"
+    )
+    assert (
+        gate(
+            up(
+                b,
+                opts(
+                    uoa=[
+                        {
+                            "type": "CALL",
+                            "action": "STO",
+                            "strike": 131.0,
+                            "sto_dte_bucket": "WEEKLY_PIN_NOISE",
+                        }
+                    ]
+                ),
+            ),
+            "flow",
+        ).status
+        == "UNKNOWN"
+    )
+
+    # DTE >= 3 與舊格式無 dte 仍觸發 STO Call 封頂 FAIL
+    midterm_sto = {
+        "type": "CALL",
+        "action": PROD_STO,
+        "strike": 135.0,
+        "dte": 5,
+        "sto_dte_bucket": "MIDTERM_TWO_STAGE",
+    }
+    g = gate(up(b, opts(uoa=[midterm_sto, bto])), "flow")
+    assert g.status == "FAIL" and "STO Call $135 封頂" in g.detail
+
+
+def test_skew_breakout_exemption_requires_sqz_expanding_and_above_gamma_flip() -> None:
+    """高 Skew 豁免須透過 SSOT 檢查 is_sqz_expanding 與 spot >= gamma_flip。"""
+    b = bar(close=103.0)
+    base_kwargs: dict[str, Any] = {
+        "skew_percentile": 92.0,
+        "skew_is_fallback": False,
+        "net_gex": 500_000.0,
+        "sqz_momentum": 1.5,
+        "call_wall": 110.0,
+        "previous_call_wall": 100.0,
+        "is_sqz_expanding": True,
+        "gamma_flip": 101.0,
+    }
+    exempt = gate(up(b, opts(**base_kwargs)), "skew")
+    assert exempt.status == "UNKNOWN"
+    assert "豁免高 Skew 否決" in exempt.detail
+
+    # SQZ 動能雖 > 0 但未擴張（is_sqz_expanding=False）-> 不得豁免
+    not_expanding = gate(
+        up(b, opts(**{**base_kwargs, "is_sqz_expanding": False})), "skew"
+    )
+    assert not_expanding.status == "FAIL"
+    assert up(b, opts(**{**base_kwargs, "is_sqz_expanding": False})).verdict == "FAKE"
+
+    # 現價低於 Gamma Flip（bar.close < opt.gamma_flip）-> 不得豁免
+    below_flip = gate(up(b, opts(**{**base_kwargs, "gamma_flip": 105.0})), "skew")
+    assert below_flip.status == "FAIL"
+    assert up(b, opts(**{**base_kwargs, "gamma_flip": 105.0})).verdict == "FAKE"
+
+    # 現價剛好站上 Gamma Flip（bar.close == opt.gamma_flip）-> 允許豁免
+    at_flip = gate(up(b, opts(**{**base_kwargs, "gamma_flip": 103.0})), "skew")
+    assert at_flip.status == "UNKNOWN"

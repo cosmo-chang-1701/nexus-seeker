@@ -926,6 +926,21 @@ async def test_opex_reeval_label_below_normal(c: Ch1Harness) -> None:
     assert payload["label"].endswith("→ 仍未達標")
 
 
+async def test_opex_reeval_rejects_excess_risk_even_when_room_and_rr_pass(
+    c: Ch1Harness,
+) -> None:
+    """停損風險超過 8.0% 時，即使空間與 R/R 達標亦不得回報達標。"""
+    c.item("2026-12-04", "ARCHIVED")
+    # spot=100, call_wall=125 -> room=+25%; invalidation=90 -> risk=10.0 (>8%), rr=2.5 (>=1.5)
+    c.snapshot_fields = {"call_wall": 125.0, "structure_invalidation": 90.0}
+    await run(c, MON, 10, 0)
+    payload = reeval_row(c)["payload"]
+    assert payload["room_pct"] == pytest.approx(25.0)
+    assert payload["rr"] == pytest.approx(2.5)
+    assert payload["meets_normal"] is False
+    assert payload["label"].endswith("→ 仍未達標")
+
+
 async def test_opex_reeval_archives_missed_pending_first(c: Ch1Harness) -> None:
     c.item("2026-12-04", "PENDING")
     await run(c, MON, 10, 0)
@@ -1137,3 +1152,167 @@ async def test_ch1_sto_cap_snapshot_failure_skips_intraday_upsert(
         ):
             await run(c, WED, 11, 45)
         assert c.evaluated[-1].sto_cap_records == ()
+
+
+async def test_ch1_persists_rejects_zero_vol_and_preserves_cleared(
+    c: Ch1Harness,
+) -> None:
+    """帶有 sto_dte_bucket 仍須拒收 sto_vol<=0，且不得將既有 CLEARED 覆寫回暫定警示。"""
+    cleared_rec = review_sto_cap_post_market(
+        create_intraday_sto_cap(
+            "NVDA", "2026-12-18", 125.0, 16, 1000, 800, "2026-12-01"
+        ),
+        post_market_is_sto=False,
+    )
+    assert cleared_rec.status == "CLEARED"
+    c.snapshot_fields = {"sto_cap_records": (cleared_rec,)}
+
+    uoa_payload = {
+        "physical_cap_strikes": [
+            {
+                "strike": 115.0,
+                "type": "CALL",
+                "action": "STO",
+                "expiry": "2026-12-18",
+                "dte": 16,
+                "sto_dte_bucket": "MIDTERM_TWO_STAGE",
+                "volume": 0,
+                "oi": 500,
+                "ratio": 1.2,
+            },
+            {
+                "strike": 125.0,
+                "type": "CALL",
+                "action": "STO",
+                "expiry": "2026-12-18",
+                "dte": 16,
+                "sto_dte_bucket": "MIDTERM_TWO_STAGE",
+                "volume": 1200,
+                "oi": 800,
+                "ratio": 1.5,
+            },
+        ]
+    }
+    saved: list[tuple[str, StoCapRecord]] = []
+
+    async def capture_upsert(mode: str, rec: StoCapRecord) -> None:
+        saved.append((mode, rec))
+
+    with (
+        patch(f"{N}.get_kv_cache", return_value=uoa_payload),
+        patch.object(push_state, "upsert_sto_cap", side_effect=capture_upsert),
+    ):
+        await run(c, WED, 11, 45)
+
+    assert saved == []
+    assert c.evaluated[0].sto_cap_records == (cleared_rec,)
+
+
+# ── session_vwap 與重倉 PUT BTO 接線 ──────────────────────────────────
+async def test_ch1_forwards_session_vwap_and_blocks_below_vwap(
+    c: Ch1Harness,
+) -> None:
+    """_ch1_user 須轉發 snap.session_vwap 至 Ch1Inputs，spot < session_vwap 時阻擋進場。"""
+    captured: list[Ch1Inputs] = []
+
+    def _spy_eval(inp: Ch1Inputs, reg: Any, now: datetime) -> EntryEvaluation:
+        captured.append(inp)
+        return real_evaluate_channel1(inp, reg, now)
+
+    c.snapshot_fields = {
+        "spot": 100.0,
+        "call_wall": 115.0,
+        "stock_gamma_flip": 95.0,
+        "structure_invalidation": 97.0,
+        "momentum": MomentumSnapshot(w=1.0, d3=1.0, d=1.0, m65=1.0, m15=0.2),
+        "session_vwap": 101.0,
+    }
+    with (
+        patch(f"{N}.get_kv_cache", return_value=None),
+        patch(f"{N}.evaluate_channel1", side_effect=_spy_eval),
+    ):
+        await run(c, WED, 11, 45)
+    assert captured[0].session_vwap == 101.0
+    assert captured[0].has_heavy_put_bto is False
+    row = c.ch1_rows()[-1]
+    assert row["verdict"] == "INFO"
+    assert any("VWAP" in r for r in row["reasons"])
+    assert row["payload"]["diagnostics"]["shadow"]["status"] == "VETOED"
+
+
+async def test_ch1_wires_heavy_put_bto_from_uoa_cache(c: Ch1Harness) -> None:
+    """uoa_{SYM} 含未突破、非 Whale_Hedge、volume >= 5000 的 PUT BTO 時阻擋 CH1 Stage 1。"""
+    captured: list[Ch1Inputs] = []
+
+    def _spy_eval(inp: Ch1Inputs, reg: Any, now: datetime) -> EntryEvaluation:
+        captured.append(inp)
+        return real_evaluate_channel1(inp, reg, now)
+
+    c.snapshot_fields = {
+        "spot": 100.0,
+        "call_wall": 115.0,
+        "stock_gamma_flip": 95.0,
+        "structure_invalidation": 97.0,
+        "momentum": MomentumSnapshot(w=1.0, d3=1.0, d=1.0, m65=1.0, m15=0.2),
+        "session_vwap": 99.5,
+    }
+
+    # 非重倉（<5000）、Whale_Hedge 或已突破 level_breached 的 PUT BTO 皆不得誤殺
+    benign_uoa = [
+        {
+            "type": "PUT",
+            "action": "🟢 買入開倉 (BTO - Ask)",
+            "strike": 95.0,
+            "volume": 4999,
+        },
+        {
+            "type": "PUT",
+            "action": "BTO",
+            "strike": 95.0,
+            "volume": 8000,
+            "intent": "看跌｜Whale_Hedge (巨鯨避險)",
+        },
+        {
+            "type": "PUT",
+            "action": "BTO",
+            "strike": 105.0,
+            "volume": 8000,
+            "level_breached": True,
+        },
+    ]
+    with (
+        patch(f"{N}.get_kv_cache", return_value=benign_uoa),
+        patch(f"{N}.evaluate_channel1", side_effect=_spy_eval),
+    ):
+        await run(c, WED, 11, 45)
+    assert captured[0].has_heavy_put_bto is False
+    assert not any("Put BTO" in r for r in c.ch1_rows()[-1]["reasons"])
+
+    # 未突破非避險重倉 PUT BTO（volume >= 5000）-> has_heavy_put_bto=True 並阻擋
+    captured.clear()
+    heavy_uoa = [
+        *benign_uoa,
+        {
+            "type": "PUT",
+            "action": "🟢 買入開倉 (BTO - Ask)",
+            "strike": 95.0,
+            "volume": 5000,
+            "intent": "主觀看跌押注",
+            "level_breached": False,
+        },
+    ]
+    with (
+        patch(f"{N}.get_kv_cache", return_value=heavy_uoa),
+        patch(f"{N}.evaluate_channel1", side_effect=_spy_eval),
+    ):
+        await run(c, WED, 12, 20)
+    assert captured[0].has_heavy_put_bto is True
+    row = c.ch1_rows()[-1]
+    assert row["verdict"] == "INFO"
+    assert any("Put BTO" in r for r in row["reasons"])
+    assert row["payload"]["diagnostics"]["shadow"]["status"] == "VETOED"
+
+    # UOA 快取讀取失敗時 fail-safe 為 False
+    with patch(f"{N}.get_kv_cache", side_effect=RuntimeError("db error")):
+        await run(c, WED, 12, 55)
+    assert c.evaluated[-1].has_heavy_put_bto is False

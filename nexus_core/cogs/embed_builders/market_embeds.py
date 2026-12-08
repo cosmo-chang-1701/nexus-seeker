@@ -54,6 +54,7 @@ from market_analysis.insights_engine import (
     RiskInsightsContext,
     classify_putwall_gex,
 )
+from market_analysis.push_engine.sto_cap import is_weekly_pin_noise_sto
 from market_analysis.room_threshold import resolve_atr_15m
 from market_analysis.trading_orchestration import (
     RRP_MATERIAL_BALANCE_BILLIONS,
@@ -87,6 +88,7 @@ _RADAR_STO_CELL_MAX_CHARS = 24
 _RADAR_STO_UOA_CELL_MAX_CHARS = 56
 _RADAR_FREE_TEXT_CELL_MAX_CHARS = 72
 _RADAR_RR_MIN_THRESHOLD = 2.20
+_RADAR_MAX_STOP_WIDTH_PCT = 0.08
 
 
 # 薩姆規則早期預警水位 (低於觸發門檻 SAHM_THRESHOLD 的黃色警戒起點)
@@ -127,8 +129,12 @@ def _clip_cell(text: str, max_chars: int) -> str:
 
 
 def _radar_sto_eligible(item: dict[str, Any]) -> bool:
-    """過濾 STO 項目，排除跨式及借方價差賣出腿，保留單腿及貸方價差賣出腿。"""
+    """過濾 STO 項目，排除跨式、借方價差賣出腿及 DTE<=2 Call 週選釘住雜訊。"""
     if not isinstance(item, dict):
+        return False
+    if str(item.get("type", "")).upper().startswith("C") and is_weekly_pin_noise_sto(
+        item
+    ):
         return False
     # 若為 UOA 項（帶 structure 或 spread_role）
     if "structure" in item or "spread_role" in item:
@@ -332,6 +338,170 @@ def _extract_radar_gex_and_callwall_meta(
     return net_gex, call_wall, prev_call_wall, put_wall, reanchored_up
 
 
+def _extract_tf_state(
+    psq_matrix: Any, tf: str
+) -> tuple[Optional[float], Optional[str]]:
+    """自 psq_matrix 萃取指定時間框架的 (momentum_value, momentum_color)。"""
+    if not isinstance(psq_matrix, dict):
+        return None, None
+    entry = psq_matrix.get(tf)
+    if entry is None:
+        return None, None
+    if isinstance(entry, dict):
+        raw_mom = entry.get("momentum_value")
+        if raw_mom is None:
+            raw_mom = entry.get("momentum")
+        raw_color = entry.get("momentum_color")
+        color = raw_color if isinstance(raw_color, str) and raw_color else None
+        return _to_float_or_none(raw_mom), color
+    if isinstance(entry, (int, float)) and not isinstance(entry, bool):
+        return _to_float_or_none(entry), None
+    raw_mom = getattr(entry, "momentum_value", None)
+    if raw_mom is None:
+        raw_mom = getattr(entry, "momentum", None)
+    raw_color = getattr(entry, "momentum_color", None)
+    color = raw_color if isinstance(raw_color, str) and raw_color else None
+    return _to_float_or_none(raw_mom), color
+
+
+def _has_overhead_neg_swamp(raw: Any) -> bool:
+    """判斷是否存在有效的上方負 Gamma 泥淖壓力（排除 (0.0, 0.0) 哨兵值）。"""
+    if raw is None or isinstance(raw, bool):
+        return bool(raw)
+    if isinstance(raw, (tuple, list)):
+        if not raw:
+            return False
+        strike = _to_float_or_none(raw[0])
+        return strike is not None and strike > 0.0
+    if isinstance(raw, dict):
+        if "strike" in raw:
+            strike = _to_float_or_none(raw.get("strike"))
+            return strike is not None and strike > 0.0
+        return bool(raw)
+    val = _to_float_or_none(raw)
+    return val is not None and val > 0.0
+
+
+def _extract_radar_structural_context(r: Dict[str, Any]) -> Dict[str, Any]:
+    """統一萃取雷達列的高 Skew 豁免與磁吸壓抑共用結構／多週期動能上下文。"""
+    raw_quote = r.get("quote")
+    quote: Dict[str, Any] = raw_quote if isinstance(raw_quote, dict) else {}
+    price_val = _safe_float(quote.get("c"), 0.0)
+
+    raw_radar_cache = r.get("radar_cache")
+    radar_cache: Dict[str, Any] = (
+        raw_radar_cache if isinstance(raw_radar_cache, dict) else {}
+    )
+    raw_gex_prof = r.get("gex_profile_data")
+    gex_prof_data: Dict[str, Any] = (
+        raw_gex_prof if isinstance(raw_gex_prof, dict) else {}
+    )
+    raw_gex_metrics = r.get("gex_metrics")
+    gex_metrics: Dict[str, Any] = (
+        raw_gex_metrics if isinstance(raw_gex_metrics, dict) else {}
+    )
+    raw_profile = gex_prof_data.get("gex_profile")
+    if not isinstance(raw_profile, dict):
+        raw_profile = gex_metrics.get("gex_profile")
+    gex_profile: Dict[Any, Any] = raw_profile if isinstance(raw_profile, dict) else {}
+
+    _, _, _, put_wall, _ = _extract_radar_gex_and_callwall_meta(r)
+
+    gamma_flip = 0.0
+    for candidate in (
+        r.get("gamma_flip"),
+        gex_prof_data.get("gamma_flip"),
+        gex_metrics.get("gamma_flip"),
+        radar_cache.get("gamma_flip"),
+    ):
+        cand_f = _to_float_or_none(candidate)
+        if cand_f is not None and cand_f > 0.0:
+            gamma_flip = cand_f
+            break
+    if gamma_flip <= 0.0 and gex_profile and price_val > 0.0:
+        gamma_flip = estimate_symbol_gamma_flip(gex_profile, price_val)
+
+    overhead_neg_swamp_raw = r.get("overhead_neg_gex_swamp")
+    if overhead_neg_swamp_raw is None:
+        overhead_neg_swamp_raw = radar_cache.get("overhead_neg_gex_swamp")
+    if overhead_neg_swamp_raw is None:
+        overhead_neg_swamp_raw = gex_prof_data.get("overhead_neg_gex_swamp")
+    has_overhead_neg_swamp = _has_overhead_neg_swamp(overhead_neg_swamp_raw)
+    overhead_neg_swamp: Optional[tuple[float, float]] = None
+    if (
+        isinstance(overhead_neg_swamp_raw, (tuple, list))
+        and len(overhead_neg_swamp_raw) >= 2
+    ):
+        sw_k = _to_float_or_none(overhead_neg_swamp_raw[0])
+        sw_gex = _to_float_or_none(overhead_neg_swamp_raw[1])
+        if sw_k is not None and sw_gex is not None:
+            overhead_neg_swamp = (sw_k, sw_gex)
+
+    put_wall_gex: Optional[float] = None
+    if r.get("put_wall_gex") is not None:
+        put_wall_gex = _to_float_or_none(r.get("put_wall_gex"))
+    elif radar_cache.get("put_wall_gex") is not None:
+        put_wall_gex = _to_float_or_none(radar_cache.get("put_wall_gex"))
+    elif put_wall > 0.0 and gex_profile:
+        raw_pw_gex: Any = None
+        if str(put_wall) in gex_profile:
+            raw_pw_gex = gex_profile.get(str(put_wall))
+        elif put_wall.is_integer() and str(int(put_wall)) in gex_profile:
+            raw_pw_gex = gex_profile.get(str(int(put_wall)))
+        elif put_wall in gex_profile:
+            raw_pw_gex = gex_profile.get(put_wall)
+        if raw_pw_gex is not None:
+            put_wall_gex = _to_float_or_none(raw_pw_gex)
+
+    near_neg_put_wall = (
+        put_wall > 0.0
+        and price_val > 0.0
+        and (price_val - put_wall) / price_val <= 0.02
+        and put_wall_gex is not None
+        and put_wall_gex < 0.0
+    )
+
+    raw_matrix = r.get("psq_matrix") or radar_cache.get("psq_matrix")
+    psq_matrix: Optional[Dict[str, Any]] = (
+        raw_matrix if isinstance(raw_matrix, dict) else None
+    )
+    w_mom, _ = _extract_tf_state(psq_matrix, "W")
+    d3_mom, _ = _extract_tf_state(psq_matrix, "3D")
+    m15_mom, m15_color = _extract_tf_state(psq_matrix, "15m")
+
+    return {
+        "price_val": price_val,
+        "put_wall": put_wall,
+        "gamma_flip": gamma_flip,
+        "overhead_neg_swamp": overhead_neg_swamp,
+        "overhead_neg_swamp_raw": overhead_neg_swamp_raw,
+        "has_overhead_neg_swamp": has_overhead_neg_swamp,
+        "put_wall_gex": put_wall_gex,
+        "near_neg_put_wall": near_neg_put_wall,
+        "psq_matrix": psq_matrix,
+        "w_momentum": w_mom,
+        "d3_momentum": d3_mom,
+        "m15_momentum": m15_mom,
+        "m15_color": m15_color,
+    }
+
+
+def _skew_exempt_structural_kwargs(struct_ctx: Dict[str, Any]) -> Dict[str, Any]:
+    """將結構／多週期上下文轉為 `is_long_gamma_sqz_callwall_exempt()` 關鍵字參數。"""
+    price_val = _safe_float(struct_ctx.get("price_val"), 0.0)
+    gamma_flip = _safe_float(struct_ctx.get("gamma_flip"), 0.0)
+    return {
+        "spot": price_val if price_val > 0.0 else None,
+        "gamma_flip": gamma_flip if gamma_flip > 0.0 else None,
+        "w_momentum": struct_ctx.get("w_momentum"),
+        "d3_momentum": struct_ctx.get("d3_momentum"),
+        "m15_momentum": struct_ctx.get("m15_momentum"),
+        "m15_color": struct_ctx.get("m15_color"),
+        "has_overhead_neg_swamp": bool(struct_ctx.get("has_overhead_neg_swamp")),
+        "near_neg_put_wall": bool(struct_ctx.get("near_neg_put_wall")),
+    }
+
+
 def _is_radar_row_skew_exempt(r: Dict[str, Any]) -> bool:
     """判定單一雷達列是否符合 LONG_GAMMA + 日線 SQZ 擴張 + CallWall 上移高 Skew 豁免。"""
     if not isinstance(r, dict):
@@ -340,6 +510,7 @@ def _is_radar_row_skew_exempt(r: Dict[str, Any]) -> bool:
     net_gex, call_wall, prev_call_wall, _, reanchored_up = (
         _extract_radar_gex_and_callwall_meta(r)
     )
+    struct_ctx = _extract_radar_structural_context(r)
     return is_long_gamma_sqz_callwall_exempt(
         net_gex,
         sqz_mom if not sqz_missing else None,
@@ -347,6 +518,7 @@ def _is_radar_row_skew_exempt(r: Dict[str, Any]) -> bool:
         previous_call_wall=prev_call_wall if prev_call_wall > 0 else None,
         call_wall_reanchored_up=reanchored_up,
         is_sqz_expanding=is_sqz_expanding,
+        **_skew_exempt_structural_kwargs(struct_ctx),
     )
 
 
@@ -370,6 +542,11 @@ def _psq_tf_light(entry: Any) -> str:
     if mc == "Red":
         return "🔴"
     if mc == "Neutral":
+        if mom is not None:
+            if mom > 0:
+                return "🟢"
+            if mom < 0:
+                return "🔴"
         return "⚪"
 
     if direction in ("🟢", "Long"):
@@ -450,6 +627,8 @@ def _format_rr_stop_cell(
                 continue
             if not str(item.get("type", "")).upper().startswith("C"):
                 continue
+            if is_weekly_pin_noise_sto(item):
+                continue
             strike = _safe_float(item.get("strike"), 0.0)
             if math.isfinite(strike) and strike > price_val:
                 overhead_caps.append(strike)
@@ -481,7 +660,13 @@ def _format_rr_stop_cell(
 
     stop_price = round(price_val - risk, 2)
     rr = round(reward / risk, 2)
-    icon = "✅" if rr >= _RADAR_RR_MIN_THRESHOLD else "⛔"
+    stop_width_pct = risk / price_val
+    icon = (
+        "✅"
+        if rr >= _RADAR_RR_MIN_THRESHOLD
+        and stop_width_pct <= _RADAR_MAX_STOP_WIDTH_PCT + 1e-9
+        else "⛔"
+    )
     stop_fmt = f"${stop_price:.2f}" if stop_price < 10 else f"${stop_price:.1f}"
     return f"{icon}{rr:.2f}x ({stop_fmt})"
 
@@ -1441,14 +1626,54 @@ def build_radar_scan_embed(
                 ):
                     is_magnetic = True
 
-            # 負 Gamma 時做市商順勢追殺，Max Pain 磁吸不成立；須在標籤前判定
+            # 負 Gamma／結構轉弱時 Max Pain 磁吸不成立；須在標籤前判定
+            struct_ctx = _extract_radar_structural_context(r)
+            gamma_flip = _safe_float(struct_ctx.get("gamma_flip"), 0.0)
+            overhead_neg_swamp: Optional[tuple[float, float]] = struct_ctx.get(
+                "overhead_neg_swamp"
+            )
+            overhead_neg_swamp_raw: Any = struct_ctx.get("overhead_neg_swamp_raw")
+            has_overhead_neg_swamp = bool(struct_ctx.get("has_overhead_neg_swamp"))
+            pw_gex_val: Optional[float] = struct_ctx.get("put_wall_gex")
+            near_neg_put_wall = bool(struct_ctx.get("near_neg_put_wall"))
+            psq_matrix = struct_ctx.get("psq_matrix")
+            w_mom: Optional[float] = struct_ctx.get("w_momentum")
+            d3_mom: Optional[float] = struct_ctx.get("d3_momentum")
+            m15_mom: Optional[float] = struct_ctx.get("m15_momentum")
+            m15_color: Optional[str] = struct_ctx.get("m15_color")
+
             net_gex = 0.0
             if "gex_profile_data" in r and isinstance(r["gex_profile_data"], dict):
                 net_gex = _safe_float(r["gex_profile_data"].get("net_gex"))
             elif "gex_metrics" in r and isinstance(r["gex_metrics"], dict):
                 net_gex = _safe_float(r["gex_metrics"].get("net_gex"))
-            is_neg_gamma = net_gex < 0 or (
-                put_wall > 0 and price_val > 0 and price_val < put_wall
+            is_neg_gamma = (
+                net_gex < 0
+                or (put_wall > 0 and price_val > 0 and price_val < put_wall)
+                or (gamma_flip > 0 and price_val > 0 and price_val < gamma_flip)
+            )
+            raw_radar_cache_early = r.get("radar_cache")
+            raw_radar_cache_dp = (
+                raw_radar_cache_early.get("dp")
+                if isinstance(raw_radar_cache_early, dict)
+                else None
+            )
+            dp_eff = _to_float_or_none(
+                dp_raw if dp_raw is not None else raw_radar_cache_dp
+            )
+            magnet_suppressed = (
+                is_neg_gamma
+                or (dp_eff is not None and dp_eff <= -5.0)
+                or (
+                    w_mom is not None
+                    and w_mom < 0.0
+                    and d3_mom is not None
+                    and d3_mom < 0.0
+                )
+                or (m15_mom is not None and m15_mom < 0.0)
+                or m15_color == "DarkBlue"
+                or near_neg_put_wall
+                or has_overhead_neg_swamp
             )
 
             # 判定狀態標籤 (透過 InsightsEngine 核心風控鐵律)
@@ -1460,6 +1685,10 @@ def build_radar_scan_embed(
                     status_label = "負Gamma超跌 ⚠️"
                 elif is_neg_gamma and dist_pct < 0.0:
                     status_label = "負Gamma ⚠️"
+                elif magnet_suppressed and dist_pct <= -5.0:
+                    status_label = "結構未止跌 ⚠️"
+                elif magnet_suppressed and dist_pct < 0.0:
+                    status_label = "動能轉弱 ⚠️"
                 elif dist_pct < -10.0:
                     status_label = "超跌磁吸 🚀"
                 elif -10.0 <= dist_pct <= -5.0:
@@ -1512,12 +1741,6 @@ def build_radar_scan_embed(
             pos_gex_below = (
                 _safe_float(r.get("positive_gex_below"))
                 if r.get("positive_gex_below") is not None
-                else None
-            )
-            overhead_neg_swamp = r.get("overhead_neg_gex_swamp")
-            pw_gex_val = (
-                _safe_float(r.get("put_wall_gex"))
-                if r.get("put_wall_gex") is not None
                 else None
             )
             _gpd = r.get("gex_profile_data")
@@ -1608,6 +1831,15 @@ def build_radar_scan_embed(
                             insights.append(
                                 f"• ⚠️ 負 Gamma 環境 Max Pain 磁吸不成立，既有限價買單 ID: {matched_order['id']} (${matched_order['limit_price']:.2f}) 建議重新評估。"
                             )
+                    elif magnet_suppressed:
+                        if matched_order:
+                            insights.append(
+                                f"• ⚠️ 結構／動能未止跌，Max Pain 磁吸不成立，既有限價買單 ID: {matched_order['id']} (${matched_order['limit_price']:.2f}) 建議重新評估。"
+                            )
+                        else:
+                            insights.append(
+                                f"• ⚠️ 價格逼近本週波動下緣 (${em_low:.2f})，但結構／動能未止跌，痛點磁吸不成立，勿抄底。"
+                            )
                     elif matched_order:
                         insights.append(
                             f"• 🚀 價格已極度逼近本週波動下緣 (${em_low:.2f})，且距離 Max Pain 有 {dist_pct:+.1f}% 的多頭磁吸引力，系統已自動激活 ID: {matched_order['id']} 坑底捕獸夾 (${matched_order['limit_price']:.2f})。"
@@ -1651,6 +1883,7 @@ def build_radar_scan_embed(
                 ),
                 call_wall_reanchored_up=reanchored_up_meta,
                 is_sqz_expanding=is_sqz_expanding,
+                **_skew_exempt_structural_kwargs(struct_ctx),
             )
             is_priority_one = priority_tracking_rank(is_skew_exempt, row_regime) == 1
 
@@ -1673,6 +1906,11 @@ def build_radar_scan_embed(
                     "gex_status": "NEGATIVE_GAMMA_ZONE"
                     if is_neg_gamma
                     else "POSITIVE_GAMMA",
+                    "gamma_flip": gamma_flip if gamma_flip > 0.0 else None,
+                    "put_wall_gex": pw_gex_val,
+                    "dp": dp_eff,
+                    "overhead_neg_gex_swamp": overhead_neg_swamp_raw,
+                    "psq_matrix": psq_matrix,
                     "uoa_calls_vol": uoa_calls_vol,
                     "uoa_puts_vol": uoa_puts_vol,
                     "skew_percentile": r.get("skew_percentile"),
@@ -2297,6 +2535,8 @@ def build_radar_scan_embed(
                     tactical_adv = f"🔴 跌破底牆 ${put_wall:.1f}，已破防守位，負 Gamma Delta 拋售風險"
             elif dist_pct <= -5.0 and is_neg_gamma:
                 tactical_adv = "🔴 負 Gamma，痛點磁吸不成立，勿抄底"
+            elif dist_pct <= -5.0 and magnet_suppressed:
+                tactical_adv = "⚠️ 結構／動能未止跌，痛點磁吸不成立，勿抄底"
             elif dist_pct <= -5.0:
                 tactical_adv = f"🟢 超跌磁吸，預期向 ${max_pain_strike:.1f} 收斂"
             elif dist_pct >= 10.0:

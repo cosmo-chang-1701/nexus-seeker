@@ -573,6 +573,23 @@ def test_stop_distance_near_gex_and_over_6pct_abandon() -> None:
     assert res_wide_gex.status == "VETOED"
     assert any("超過上限 6.0%" in r for r in res_wide_gex.reasons)
 
+    # 量化前 raw = 1.5 * 0.4034 = 0.6051 <= 0.6054 (6.0%)；
+    # ROUND_HALF_UP 至 $0.01 後 effective_risk = 0.61 (6.05%) > 6.0% -> 必須否決
+    res_post_quant_over = evaluate_channel4(
+        _base_inputs(
+            spot=10.09,
+            session_vwap=10.0,
+            stock_gamma_flip=9.5,
+            call_wall=11.0,
+            max_pain=9.8,
+            atr_15m=0.4034,
+        ),
+        REGIME_A,
+        NOW_ET,
+    )
+    assert res_post_quant_over.status == "VETOED"
+    assert any("超過上限 6.0%" in r for r in res_post_quant_over.reasons)
+
 
 def test_macro_blackout_exemption_and_tail_flatten_wiring() -> None:
     nfp_utc = datetime(2026, 12, 4, 8, 30, tzinfo=ET_TZ).astimezone(timezone.utc)

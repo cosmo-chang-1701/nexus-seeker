@@ -137,14 +137,55 @@ def is_long_gamma_sqz_callwall_exempt(
     *,
     call_wall_reanchored_up: bool = False,
     is_sqz_expanding: Optional[bool] = None,
+    spot: Optional[float] = None,
+    gamma_flip: Optional[float] = None,
+    w_momentum: Optional[float] = None,
+    d3_momentum: Optional[float] = None,
+    m15_momentum: Optional[float] = None,
+    m15_color: Optional[str] = None,
+    has_overhead_neg_swamp: bool = False,
+    near_neg_put_wall: bool = False,
 ) -> bool:
     """高 Skew 豁免單一來源判定（SSOT）。
 
-    同時滿足下列三項才回傳 ``True``：
+    同時滿足下列三項且無任一結構／動能否決條件時才回傳 ``True``：
     1. ``net_gex > 0``（處於 ``LONG_GAMMA`` 做市商抑波環境）
     2. 日線 ``SQZ`` 動能正向擴張（``sqz_momentum > 0`` 且 ``is_sqz_expanding`` 非 ``False``）
     3. ``CallWall`` 動態上移（``call_wall_reanchored_up=True`` 或 ``call_wall > previous_call_wall > 0``）
+
+    結構／動能否決條件（任一成立即回傳 ``False``）：
+    - 現價低於 Gamma Flip（``spot > 0``、``gamma_flip > 0`` 且 ``spot < gamma_flip``）
+    - 週線或 3 日線動能轉負（``w_momentum < 0`` 或 ``d3_momentum < 0``）
+    - 15 分線動能轉負或減速（``m15_momentum < 0`` 或 ``m15_color == "DarkBlue"``）
+    - 上方存在負 Gamma 泥淖（``has_overhead_neg_swamp=True``）
+    - 逼近負 Gamma 助跌 PutWall（``near_neg_put_wall=True``）
     """
+    if has_overhead_neg_swamp or near_neg_put_wall:
+        return False
+
+    spot_val = _finite_float(spot)
+    flip_val = _finite_float(gamma_flip)
+    if (
+        spot_val is not None
+        and flip_val is not None
+        and spot_val > 0.0
+        and flip_val > 0.0
+        and spot_val < flip_val
+    ):
+        return False
+
+    w_mom = _finite_float(w_momentum)
+    if w_mom is not None and w_mom < 0.0:
+        return False
+
+    d3_mom = _finite_float(d3_momentum)
+    if d3_mom is not None and d3_mom < 0.0:
+        return False
+
+    m15_mom = _finite_float(m15_momentum)
+    if (m15_mom is not None and m15_mom < 0.0) or m15_color == "DarkBlue":
+        return False
+
     ng = _finite_float(net_gex)
     if ng is None or ng <= 0.0:
         return False
