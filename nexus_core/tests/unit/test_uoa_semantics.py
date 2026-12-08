@@ -26,8 +26,15 @@ BTO = "🟢 買入開倉 (BTO - Ask)"
 STO = "🔴 賣出開倉 (STO - Bid)"
 
 
-def _trade(strike: float, opt: str, side: str, volume: int = 5000) -> UOATradeInput:
-    exp = (datetime.now().date() + timedelta(days=2)).isoformat()
+def _trade(
+    strike: float,
+    opt: str,
+    side: str,
+    volume: int = 5000,
+    *,
+    days: int = 2,
+) -> UOATradeInput:
+    exp = (datetime.now().date() + timedelta(days=days)).isoformat()
     bid, ask = 10.0, 11.0
     price = ask if side == "BTO" else bid
     return UOATradeInput(
@@ -83,7 +90,9 @@ def test_itm_sto_call_is_not_a_ceiling() -> None:
 
 
 def test_otm_sto_call_is_still_a_ceiling() -> None:
-    res = classify_uoa_trade(_trade(2000.0, "CALL", "STO"), current_price=1893.0)
+    res = classify_uoa_trade(
+        _trade(2000.0, "CALL", "STO", days=7), current_price=1893.0
+    )
     assert "鎖死上方天花板" in res.intent
 
 
@@ -350,3 +359,48 @@ def test_credit_spread_short_leg_semantics() -> None:
     )
     assert s["spread_credit"] is False
     assert "多腿組合" in s["spread_label"]
+
+
+def test_weekly_pin_noise_sto_excluded_from_physical_cap() -> None:
+    """DTE 0–2（或標記 WEEKLY_PIN_NOISE）的 Call STO 不得觸發物理硬封頂，DTE >= 5 維持觸發。"""
+    spcx_dte0 = {
+        "expiry": "2026-12-04",
+        "type": "CALL",
+        "action": STO,
+        "strike": 131.0,
+        "volume": 3500,
+        "ratio": 4.2,
+        "dte": 0,
+        "sto_dte_bucket": "WEEKLY_PIN_NOISE",
+    }
+    assert detect_uoa_sto_call_physical_cap([spcx_dte0], 125.0) == (False, 0.0)
+    assert detect_uoa_sto_call_physical_cap(
+        [{"type": "CALL", "action": "STO", "strike": 131.0, "ratio": 3.0, "dte": 2}],
+        125.0,
+    ) == (False, 0.0)
+    assert detect_uoa_sto_call_physical_cap(
+        [
+            {
+                "type": "CALL",
+                "action": "STO",
+                "strike": 131.0,
+                "ratio": 3.0,
+                "sto_dte_bucket": "WEEKLY_PIN_NOISE",
+            }
+        ],
+        125.0,
+    ) == (False, 0.0)
+    # DTE >= 5 與未帶 dte 的舊格式維持觸發
+    assert detect_uoa_sto_call_physical_cap(
+        [
+            {
+                "type": "CALL",
+                "action": "STO",
+                "strike": 135.0,
+                "ratio": 2.5,
+                "dte": 7,
+                "sto_dte_bucket": "MIDTERM_TWO_STAGE",
+            }
+        ],
+        125.0,
+    ) == (True, 135.0)

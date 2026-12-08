@@ -926,6 +926,21 @@ async def test_opex_reeval_label_below_normal(c: Ch1Harness) -> None:
     assert payload["label"].endswith("→ 仍未達標")
 
 
+async def test_opex_reeval_rejects_excess_risk_even_when_room_and_rr_pass(
+    c: Ch1Harness,
+) -> None:
+    """停損風險超過 8.0% 時，即使空間與 R/R 達標亦不得回報達標。"""
+    c.item("2026-12-04", "ARCHIVED")
+    # spot=100, call_wall=125 -> room=+25%; invalidation=90 -> risk=10.0 (>8%), rr=2.5 (>=1.5)
+    c.snapshot_fields = {"call_wall": 125.0, "structure_invalidation": 90.0}
+    await run(c, MON, 10, 0)
+    payload = reeval_row(c)["payload"]
+    assert payload["room_pct"] == pytest.approx(25.0)
+    assert payload["rr"] == pytest.approx(2.5)
+    assert payload["meets_normal"] is False
+    assert payload["label"].endswith("→ 仍未達標")
+
+
 async def test_opex_reeval_archives_missed_pending_first(c: Ch1Harness) -> None:
     c.item("2026-12-04", "PENDING")
     await run(c, MON, 10, 0)
@@ -1137,3 +1152,57 @@ async def test_ch1_sto_cap_snapshot_failure_skips_intraday_upsert(
         ):
             await run(c, WED, 11, 45)
         assert c.evaluated[-1].sto_cap_records == ()
+
+
+async def test_ch1_persists_rejects_zero_vol_and_preserves_cleared(
+    c: Ch1Harness,
+) -> None:
+    """帶有 sto_dte_bucket 仍須拒收 sto_vol<=0，且不得將既有 CLEARED 覆寫回暫定警示。"""
+    cleared_rec = review_sto_cap_post_market(
+        create_intraday_sto_cap(
+            "NVDA", "2026-12-18", 125.0, 16, 1000, 800, "2026-12-01"
+        ),
+        post_market_is_sto=False,
+    )
+    assert cleared_rec.status == "CLEARED"
+    c.snapshot_fields = {"sto_cap_records": (cleared_rec,)}
+
+    uoa_payload = {
+        "physical_cap_strikes": [
+            {
+                "strike": 115.0,
+                "type": "CALL",
+                "action": "STO",
+                "expiry": "2026-12-18",
+                "dte": 16,
+                "sto_dte_bucket": "MIDTERM_TWO_STAGE",
+                "volume": 0,
+                "oi": 500,
+                "ratio": 1.2,
+            },
+            {
+                "strike": 125.0,
+                "type": "CALL",
+                "action": "STO",
+                "expiry": "2026-12-18",
+                "dte": 16,
+                "sto_dte_bucket": "MIDTERM_TWO_STAGE",
+                "volume": 1200,
+                "oi": 800,
+                "ratio": 1.5,
+            },
+        ]
+    }
+    saved: list[tuple[str, StoCapRecord]] = []
+
+    async def capture_upsert(mode: str, rec: StoCapRecord) -> None:
+        saved.append((mode, rec))
+
+    with (
+        patch(f"{N}.get_kv_cache", return_value=uoa_payload),
+        patch.object(push_state, "upsert_sto_cap", side_effect=capture_upsert),
+    ):
+        await run(c, WED, 11, 45)
+
+    assert saved == []
+    assert c.evaluated[0].sto_cap_records == (cleared_rec,)

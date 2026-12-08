@@ -516,3 +516,61 @@ def test_structure_metrics_json_roundtrip_and_bad_json_none() -> None:
     assert payload["old_wall_oi_prev"] is None and payload["old_wall_oi_now"] is None
     for bad in (None, "", "{", "[]", "1", '{"schema": 2}', 5):
         assert T1StructureMetrics.from_json(bad) is None
+
+
+def test_flow_breakout_excludes_weekly_pin_noise_sto() -> None:
+    """SPCX DTE=0 $131.0C STO 與 DTE<=2／WEEKLY_PIN_NOISE 不得令 BREAKOUT flow FAIL。"""
+    b = bar(close=128.0)
+    spcx_pin = {
+        "type": "CALL",
+        "action": PROD_STO,
+        "strike": 131.0,
+        "dte": 0,
+        "sto_dte_bucket": "WEEKLY_PIN_NOISE",
+    }
+    bto = {"type": "CALL", "action": PROD_BTO, "strike": 130.0}
+
+    assert gate(up(b, opts(uoa=[spcx_pin])), "flow").status == "UNKNOWN"
+    assert gate(up(b, opts(uoa=[spcx_pin, bto])), "flow").status == "PASS"
+    assert (
+        gate(
+            up(
+                b,
+                opts(
+                    uoa=[{"type": "CALL", "action": "STO", "strike": 131.0, "dte": 2}]
+                ),
+            ),
+            "flow",
+        ).status
+        == "UNKNOWN"
+    )
+    assert (
+        gate(
+            up(
+                b,
+                opts(
+                    uoa=[
+                        {
+                            "type": "CALL",
+                            "action": "STO",
+                            "strike": 131.0,
+                            "sto_dte_bucket": "WEEKLY_PIN_NOISE",
+                        }
+                    ]
+                ),
+            ),
+            "flow",
+        ).status
+        == "UNKNOWN"
+    )
+
+    # DTE >= 3 與舊格式無 dte 仍觸發 STO Call 封頂 FAIL
+    midterm_sto = {
+        "type": "CALL",
+        "action": PROD_STO,
+        "strike": 135.0,
+        "dte": 5,
+        "sto_dte_bucket": "MIDTERM_TWO_STAGE",
+    }
+    g = gate(up(b, opts(uoa=[midterm_sto, bto])), "flow")
+    assert g.status == "FAIL" and "STO Call $135 封頂" in g.detail

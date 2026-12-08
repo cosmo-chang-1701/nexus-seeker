@@ -18,6 +18,7 @@ from market_analysis.push_engine.sto_cap import (
     classify_sto_dte_bucket,
     create_intraday_sto_cap,
     effective_confirmed_sto_cap,
+    is_weekly_pin_noise_sto,
     review_sto_cap_post_market,
     unlock_if_friday_close,
     verify_sto_cap_next_day_oi,
@@ -271,3 +272,34 @@ def test_effective_confirmed_sto_cap_selects_lowest_above_spot() -> None:
     assert effective_confirmed_sto_cap([provisional, pending], spot=170.0) is None
     assert effective_confirmed_sto_cap(records, spot=float("nan")) is None
     assert effective_confirmed_sto_cap(records, spot=0.0) is None
+
+
+def test_is_weekly_pin_noise_sto_predicate() -> None:
+    """驗證 is_weekly_pin_noise_sto 對 DTE、分桶標籤與缺值／無效值的邊界行為。"""
+    for dte in (0, 1, 2, 2.0):
+        assert is_weekly_pin_noise_sto({"dte": dte}) is True
+
+    assert is_weekly_pin_noise_sto({"sto_dte_bucket": "WEEKLY_PIN_NOISE"}) is True
+    assert is_weekly_pin_noise_sto({"dte": 3}) is False
+    assert is_weekly_pin_noise_sto({"dte": 7}) is False
+    assert is_weekly_pin_noise_sto({"sto_dte_bucket": "INTRAWEEK_PRESSURE"}) is False
+    assert is_weekly_pin_noise_sto({"sto_dte_bucket": "MIDTERM_TWO_STAGE"}) is False
+    assert (
+        is_weekly_pin_noise_sto({"sto_dte_bucket": "INTRAWEEK_PRESSURE", "dte": 3})
+        is False
+    )
+    assert (
+        is_weekly_pin_noise_sto({"sto_dte_bucket": "MIDTERM_TWO_STAGE", "dte": 5})
+        is False
+    )
+
+    # 舊呼叫端未提供 dte 與 sto_dte_bucket 時保持 False
+    assert is_weekly_pin_noise_sto({}) is False
+    assert (
+        is_weekly_pin_noise_sto({"strike": 131.0, "type": "CALL", "action": "STO"})
+        is False
+    )
+
+    # 無效值 fail-safe 回傳 False
+    for bad in (-1, -0.5, True, False, None, "1", float("nan"), float("inf")):
+        assert is_weekly_pin_noise_sto({"dte": bad}) is False
