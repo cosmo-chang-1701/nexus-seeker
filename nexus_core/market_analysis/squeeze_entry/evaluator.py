@@ -40,6 +40,8 @@ async def evaluate_symbol(
     hard_vetoes: Optional[List[str]] = None,
     downgrade_reason: Optional[str] = None,
     now_ny: Optional[datetime] = None,
+    session_vwap: Optional[float] = None,
+    is_short_gamma: bool = False,
 ) -> SqueezeEvaluation:
     if now_ny is None:
         now_ny = datetime.now(market_time.ny_tz).replace(tzinfo=None)
@@ -57,5 +59,13 @@ async def evaluate_symbol(
                 d_conf, spot, atr_1d, m65.last_close if m65 is not None else None
             )
 
-    result = evaluate_squeeze_entry(matrix, resistance, hard_vetoes, downgrade_reason)
+    result = evaluate_squeeze_entry(
+        matrix,
+        resistance,
+        hard_vetoes,
+        downgrade_reason,
+        spot=spot,
+        session_vwap=session_vwap,
+        is_short_gamma=is_short_gamma,
+    )
     return SqueezeEvaluation(result, matrix, resistance, rsi_reentry=rsi_reentry)

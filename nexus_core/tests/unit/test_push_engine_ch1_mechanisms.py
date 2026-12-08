@@ -291,12 +291,13 @@ def test_retest_ambush_stage1() -> None:
 
 
 def test_retest_entry_in_zone_stage1() -> None:
-    # D = 0.0 讓豁免不成立；常態 R/R 1.35 < 1.50
+    # prev_call_wall=None 讓豁免不成立；常態 R/R 1.35 < 1.50
     r = _run(
         _retest(
             spot=99.0,
             call_wall=101.7,
-            momentum=D_ZERO,
+            prev_call_wall=None,
+            momentum=MomentumSnapshot(w=1, d3=1, d=1.0, m65=1),
             structure_invalidation=98.0,
         )
     )
@@ -308,9 +309,13 @@ def test_retest_entry_in_zone_stage1() -> None:
 
 
 def _in_zone(**kw: Any) -> Ch1Inputs:
-    """第一段區內進場基準（D = 0.0 讓豁免不成立）。"""
+    """第一段區內進場基準（prev_call_wall=None 讓豁免不成立）。"""
     base = _retest(
-        spot=99.0, call_wall=101.7, momentum=D_ZERO, structure_invalidation=98.0
+        spot=99.0,
+        call_wall=101.7,
+        prev_call_wall=None,
+        momentum=MomentumSnapshot(w=1, d3=1, d=1.0, m65=1),
+        structure_invalidation=98.0,
     )
     return replace(base, **kw)
 
@@ -403,10 +408,11 @@ def test_retest_rr_below_threshold_vetoed() -> None:
 
 
 def test_retest_stage1_uses_retest_old_wall_not_creep_wall() -> None:
-    # D = 0.0 使豁免不成立；creep 牆 104 不在 profile，若誤用即不出卡
-    r = _run(_retest(prev_call_wall=104.0, momentum=D_ZERO))
+    # 牆距與 R/R 不足使豁免路徑仍未過；creep 牆 104 不在 profile，若誤用即不出卡
+    mom = MomentumSnapshot(w=1, d3=1, d=1.0, m65=1)
+    r = _run(_retest(prev_call_wall=104.0, momentum=mom))
     assert r.retest is not None and r.retest.prev_call_wall == 100.0
-    none = _run(_retest(prev_call_wall=104.0, momentum=D_ZERO, retest_old_wall=None))
+    none = _run(_retest(prev_call_wall=104.0, momentum=mom, retest_old_wall=None))
     assert none.status == "VETOED" and none.retest is None
 
 

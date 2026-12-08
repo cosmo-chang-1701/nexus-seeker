@@ -15,6 +15,7 @@
 看圖決定比替他擋掉合適（使用者 2026-10-04 決定）。
 """
 
+import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -27,9 +28,11 @@ from market_analysis.squeeze_entry.timeframes import (
 
 TIER_SIZE_PCT: Dict[int, float] = {1: 1.0, 2: 1.5, 3: 2.5}
 TIER_LABEL: Dict[int, str] = {1: "T1", 2: "T2", 3: "T3"}
+MAX_STOP_WIDTH_PCT: float = 8.0
 _MIN_SQUEEZE_FOR_WATCH = 2
 _MIN_SQUEEZE_MULTI = 3
 _STOP_ATR_BUFFER = 0.5
+_STOP_WIDTH_EPS = 1e-9
 
 # 狀態值（供推播、前向記錄與面板共用）
 STATUS_ENTRY = "ENTRY"  # 達 T1 以上且無否決 → 可推播
@@ -112,12 +115,20 @@ def evaluate_squeeze_entry(
     resistance: Optional[ResistanceContext],
     hard_vetoes: Optional[List[str]] = None,
     downgrade_reason: Optional[str] = None,
+    spot: Optional[float] = None,
+    max_stop_width_pct: float = MAX_STOP_WIDTH_PCT,
+    session_vwap: Optional[float] = None,
+    is_short_gamma: bool = False,
 ) -> SqueezeEntryResult:
     """依多時間框架擠壓矩陣判定進場等級。
 
     Args:
         hard_vetoes: 任何一項成立即不給建議（Regime IV 宏觀鎖定、財報／總經閥）。
         downgrade_reason: 非 None 時等級降一級（逃頂警戒 tier != NORMAL）。
+        spot: 現價（用於停損寬度與 Session VWAP 防呆）。
+        max_stop_width_pct: 停損寬度上限（%，預設 ``MAX_STOP_WIDTH_PCT`` = 8.0）。
+        session_vwap: 當日 Session VWAP（提供且 > 0 時要求現價站上）。
+        is_short_gamma: 個股是否處於負 Gamma（``SHORT_GAMMA`` 時嚴禁右側追多）。
     """
     if "D" not in matrix:
         return SqueezeEntryResult(
@@ -170,13 +181,43 @@ def evaluate_squeeze_entry(
         )
         return SqueezeEntryResult(status, None, None, stop, reason, [], count, note)
 
-    if hard_vetoes:
+    effective_vetoes: List[str] = list(hard_vetoes) if hard_vetoes else []
+    if is_short_gamma is True:
+        effective_vetoes.append(
+            "個股處於負 Gamma（SHORT_GAMMA），嚴禁右側追多，僅限通道 2 左側評估"
+        )
+    spot_valid = spot is not None and math.isfinite(spot) and spot > 0
+    if (
+        spot_valid
+        and spot is not None
+        and session_vwap is not None
+        and math.isfinite(session_vwap)
+        and session_vwap > 0
+        and spot < session_vwap
+    ):
+        effective_vetoes.append(
+            f"現價 ${spot:.2f} 低於 Session VWAP ${session_vwap:.2f}，淘汰右側訊號"
+        )
+    if (
+        spot_valid
+        and spot is not None
+        and stop is not None
+        and math.isfinite(stop)
+        and stop < spot
+    ):
+        stop_width_pct = (spot - stop) / spot * 100.0
+        if stop_width_pct > max_stop_width_pct + _STOP_WIDTH_EPS:
+            effective_vetoes.append(
+                f"停損寬度 {stop_width_pct:.2f}% 超過上限 {max_stop_width_pct:.1f}%，淘汰訊號"
+            )
+
+    if effective_vetoes:
         return SqueezeEntryResult(
             STATUS_VETOED,
             tier,
             None,
             stop,
-            "⛔ " + "；".join(hard_vetoes),
+            "⛔ " + "；".join(effective_vetoes),
             triggers,
             count,
             note,

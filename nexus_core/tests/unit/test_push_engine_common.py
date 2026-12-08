@@ -381,6 +381,12 @@ def test_momentum_snapshot_ch4_fields_and_release_invariant() -> None:
         d=-0.8, d_prev=-0.4, d_color="Red"
     ).d_catalyst_momentum_ok
     assert not MomentumSnapshot(
+        d=-0.8, d_color="Red", d_green_dot=True
+    ).d_catalyst_momentum_ok
+    assert not MomentumSnapshot(
+        d=0.0, d_color="Red", d_green_dot=True
+    ).d_catalyst_momentum_ok
+    assert not MomentumSnapshot(
         d=float("nan"), d_green_dot=False
     ).d_catalyst_momentum_ok
 

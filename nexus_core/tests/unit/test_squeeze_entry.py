@@ -15,6 +15,7 @@ from market_analysis.squeeze_entry.resistance import (
     detect_resistance,
 )
 from market_analysis.squeeze_entry.rules import (
+    MAX_STOP_WIDTH_PCT,
     STATUS_ENTRY,
     STATUS_NO_DATA,
     STATUS_NONE,
@@ -778,3 +779,74 @@ async def test_evaluate_symbol_populates_rsi_reentry_and_keeps_positional_defaul
     assert ev.rsi_reentry is not None
     assert ev.rsi_reentry.weekly_state == WEEKLY_NO_DATA
     assert ev.rsi_reentry.daily_rsi is not None
+
+
+def test_crwd_wide_stop_and_below_vwap_vetoed() -> None:
+    """F-05 回歸（CRWD）：停損寬度 -26.97%（> 8.0%）與現價低於 Session VWAP 皆淘汰。"""
+    assert MAX_STOP_WIDTH_PCT == 8.0
+    m = _matrix(D={"green_dot": True, "squeeze_range_low": None, "sma_20": 75.03})
+    # spot=100.0, stop=75.03 - 0.5*4.0 = 73.03 -> 停損寬度 26.97% > 8.0%
+    r_wide = evaluate_squeeze_entry(m, _NO_RES, spot=100.0)
+    assert r_wide.status == STATUS_VETOED
+    assert r_wide.passed is False
+    assert r_wide.size_pct is None
+    assert "26.97%" in r_wide.reason and "8.0%" in r_wide.reason
+
+    # 停損寬度恰為 8.0% 放行、8.01% 淘汰
+    m_edge = _matrix(D={"green_dot": True, "squeeze_range_low": None, "sma_20": 94.0})
+    r_edge = evaluate_squeeze_entry(m_edge, _NO_RES, spot=100.0, session_vwap=100.0)
+    assert r_edge.status == STATUS_ENTRY and r_edge.size_pct == 2.5
+
+    m_over = _matrix(D={"green_dot": True, "squeeze_range_low": None, "sma_20": 93.99})
+    r_over = evaluate_squeeze_entry(m_over, _NO_RES, spot=100.0)
+    assert r_over.status == STATUS_VETOED and r_over.size_pct is None
+
+    # 現價低於 Session VWAP 淘汰右側訊號
+    r_vwap = evaluate_squeeze_entry(m_edge, _NO_RES, spot=100.0, session_vwap=101.5)
+    assert r_vwap.status == STATUS_VETOED
+    assert r_vwap.size_pct is None
+    assert "Session VWAP" in r_vwap.reason and "$101.50" in r_vwap.reason
+
+
+def test_tsla_short_gamma_vetoed() -> None:
+    """F-05 回歸（TSLA）：個股處於負 Gamma（SHORT_GAMMA）嚴禁右側追多。"""
+    m = _matrix(D={"green_dot": True, "squeeze_range_low": None, "sma_20": 99.0})
+    r = evaluate_squeeze_entry(
+        m, _NO_RES, spot=100.0, session_vwap=99.0, is_short_gamma=True
+    )
+    assert r.status == STATUS_VETOED
+    assert r.passed is False
+    assert r.size_pct is None
+    assert "SHORT_GAMMA" in r.reason
+
+
+async def test_evaluate_symbol_forwards_vwap_and_short_gamma() -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from market_analysis.squeeze_entry import evaluate_symbol
+
+    df_d = _daily(pd.bdate_range("2026-01-02", periods=25))
+    m = _matrix(D={"green_dot": True, "squeeze_range_low": None, "sma_20": 99.0})
+    with patch(
+        "market_analysis.squeeze_entry.evaluator.fetch_psq_matrix",
+        AsyncMock(return_value=(m, df_d)),
+    ):
+        ev_sg = await evaluate_symbol(
+            "TSLA",
+            100.0,
+            now_ny=datetime(2026, 2, 10, 11, 0),
+            session_vwap=99.0,
+            is_short_gamma=True,
+        )
+        assert ev_sg.result.status == STATUS_VETOED
+        assert "SHORT_GAMMA" in ev_sg.result.reason
+
+        ev_vwap = await evaluate_symbol(
+            "CRWD",
+            100.0,
+            now_ny=datetime(2026, 2, 10, 11, 0),
+            session_vwap=102.0,
+            is_short_gamma=False,
+        )
+        assert ev_vwap.result.status == STATUS_VETOED
+        assert "Session VWAP" in ev_vwap.result.reason
