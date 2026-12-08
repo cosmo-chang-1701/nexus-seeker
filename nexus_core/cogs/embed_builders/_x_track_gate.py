@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Mapping, Optional, Sequence
 
 # PRE_CALIBRATION：2.5 天，Golden 要求非農 2.2d 也阻擋
@@ -15,6 +16,10 @@ GATE_EVENT_WINDOW_HOURS: float = 60.0
 MAIN_EVENT_MAX_DAYS: float = 3.0
 # IVR 樣本累積中是否阻擋（D6）
 IVR_ACCUMULATION_BLOCKS: bool = False
+# 與 squeeze_entry.rules.MAX_STOP_WIDTH_PCT 對齊：停損寬度超過 8.0% 淘汰
+STOP_WIDTH_MAX_PCT: float = 8.0
+# 非 Whale_Hedge 且未跌破履約價的 PUT BTO 賣壓門檻
+HEAVY_PUT_BTO_MIN_VOLUME: int = 5000
 
 _HOURS_PER_DAY: float = 24.0
 _MOMENTUM_TIMEFRAMES: tuple[str, ...] = ("W", "3D")
@@ -140,6 +145,13 @@ class TrackGateInput:
     volume_pcr: Optional[float]
     # 呼叫端依當下數據組出的「符合優先追蹤」依據文字；None＝不符合
     priority_basis: Optional[str]
+    spot: Optional[float] = None
+    net_gex: Optional[float] = None
+    gamma_flip: Optional[float] = None
+    session_vwap: Optional[float] = None
+    intraday: bool = False
+    uoa: Optional[Sequence[Any]] = None
+    squeeze_stop_pct: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -155,6 +167,22 @@ class TrackGateVerdict:
         return f"🚦 判定: {self.label}"
 
 
+def _finite_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _entry_field(entry: Any, key: str) -> Any:
+    if isinstance(entry, Mapping):
+        return entry.get(key)
+    return getattr(entry, key, None)
+
+
 def _momentum_reason(inp: TrackGateInput) -> Optional[str]:
     weak: list[str] = []
     matrix = inp.matrix or {}
@@ -162,7 +190,7 @@ def _momentum_reason(inp: TrackGateInput) -> Optional[str]:
         state = matrix.get(tf)
         if state is None:
             continue
-        value = getattr(state, "momentum_value", None)
+        value = _finite_float(_entry_field(state, "momentum_value"))
         if value is not None and value < 0:
             weak.append(tf)
     if len(weak) == len(_MOMENTUM_TIMEFRAMES):
@@ -171,6 +199,76 @@ def _momentum_reason(inp: TrackGateInput) -> Optional[str]:
         return f"{weak[0]} 動能轉弱"
     if (inp.squeeze_reason or "").startswith(_BULL_PREMISE_FAILED_PREFIX):
         return _REASON_BULL_PREMISE
+    return None
+
+
+def _short_gamma_reason(inp: TrackGateInput) -> Optional[str]:
+    net_gex = _finite_float(inp.net_gex)
+    spot = _finite_float(inp.spot)
+    flip = _finite_float(inp.gamma_flip)
+    below_flip = (
+        spot is not None
+        and spot > 0.0
+        and flip is not None
+        and flip > 0.0
+        and spot < flip
+    )
+    if (net_gex is not None and net_gex < 0.0) or below_flip:
+        return "負 Gamma（嚴禁右側追多，僅限通道 2 左側試單）"
+    return None
+
+
+def _intraday_m15_reason(inp: TrackGateInput) -> Optional[str]:
+    if not inp.intraday:
+        return None
+    state = (inp.matrix or {}).get("15m")
+    if state is None:
+        return None
+    value = _finite_float(_entry_field(state, "momentum_value"))
+    if value is not None and value < 0.0:
+        return "15m 動能轉負"
+    return None
+
+
+def _intraday_vwap_reason(inp: TrackGateInput) -> Optional[str]:
+    if not inp.intraday:
+        return None
+    spot = _finite_float(inp.spot)
+    vwap = _finite_float(inp.session_vwap)
+    if (
+        spot is not None
+        and spot > 0.0
+        and vwap is not None
+        and vwap > 0.0
+        and spot < vwap
+    ):
+        return "現價低於 VWAP（待尾盤站回 VWAP 評估）"
+    return None
+
+
+def _heavy_put_bto_reason(inp: TrackGateInput) -> Optional[str]:
+    for entry in inp.uoa or ():
+        opt_type = str(_entry_field(entry, "type") or "").upper()
+        action = str(_entry_field(entry, "action") or "").upper()
+        breached = bool(_entry_field(entry, "level_breached"))
+        intent = str(_entry_field(entry, "intent") or "")
+        vol = _finite_float(_entry_field(entry, "volume"))
+        if (
+            opt_type == "PUT"
+            and "BTO" in action
+            and not breached
+            and "Whale_Hedge" not in intent
+            and vol is not None
+            and vol >= HEAVY_PUT_BTO_MIN_VOLUME
+        ):
+            return "大額 Put BTO 賣壓"
+    return None
+
+
+def _wide_stop_reason(inp: TrackGateInput) -> Optional[str]:
+    stop_pct = _finite_float(inp.squeeze_stop_pct)
+    if stop_pct is not None and stop_pct > STOP_WIDTH_MAX_PCT:
+        return f"停損過寬 {stop_pct:.1f}% > {STOP_WIDTH_MAX_PCT:.1f}%"
     return None
 
 
@@ -199,7 +297,17 @@ def _data_reason(inp: TrackGateInput) -> Optional[str]:
 
 def evaluate_track_gate(inp: TrackGateInput) -> TrackGateVerdict:
     momentum = _momentum_reason(inp)
-    reasons = tuple(r for r in (momentum, _event_reason(inp), _data_reason(inp)) if r)
+    candidates = (
+        momentum,
+        _short_gamma_reason(inp),
+        _intraday_m15_reason(inp),
+        _intraday_vwap_reason(inp),
+        _heavy_put_bto_reason(inp),
+        _wide_stop_reason(inp),
+        _event_reason(inp),
+        _data_reason(inp),
+    )
+    reasons = tuple(r for r in candidates if r)
     if reasons:
         label = _LABEL_WATCH
     elif inp.priority_basis:

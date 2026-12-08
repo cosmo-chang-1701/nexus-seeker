@@ -777,3 +777,158 @@ def test_wide_spread_line(ratio: float, shown: bool) -> None:
     text = _all(_render(net_data(spread_ratio=ratio)))
     assert ("流動性: ⚠️ 點差 18.2%" in text) is shown
     assert ("流動性:" in text) is shown
+
+
+# 26. TSLA / CRWD 全局閘門覆寫 ----------------------------------------------------
+
+
+def test_tsla_negative_gamma_and_intraday_overrides_block_x_panel() -> None:
+    d = _live_data(
+        symbol="TSLA",
+        price=360.32,
+        quote={"c": 360.32, "pc": 365.0, "dp": -1.28, "t": int(INTRADAY.timestamp())},
+        session_vwap=362.79,
+        session_vwap_date=INTRADAY.date(),
+        call_wall_reanchored_up=True,
+        market_regime="NORMAL",
+        psq_result={
+            "is_squeezing": True,
+            "momentum": 10.0,
+            "squeeze_level": "Mid",
+            "direction": "Long",
+            "vix_momentum_label": "NORMAL",
+        },
+        gex_profile_data={
+            "spot": 360.32,
+            "net_gex": -42_100_000.0,
+            "call_wall": 400.0,
+            "put_wall": 350.0,
+            "expiry": "2026-12-04",
+            "_is_stale_cache": False,
+            "gex_profile": {
+                "350.0": -1.5e7,
+                "360.0": -2.0e7,
+                "400.0": 1.0e7,
+                "412.5": 2.5e7,
+            },
+        },
+        squeeze_eval=_squeeze(
+            _positive_matrix(**{"15m": _tf(-7.65, "Red")}),
+            status="ENTRY",
+            tier=2,
+            size_pct=1.5,
+            stop=350.0,
+            triggers=["D Green Dot"],
+            reason="ok",
+        ),
+        uoa=[
+            {
+                "expiry": "2026-12-18",
+                "strike": 360.0,
+                "type": "PUT",
+                "volume": 13234,
+                "oi": 2000,
+                "ratio": 6.62,
+                "ratio_str": "6.62x",
+                "trade_type": "SWEEP",
+                "trade_type_inferred": True,
+                "action": "🟢 買入開倉 (BTO - Ask)",
+                "trade_price": 8.5,
+                "bid_price": 8.4,
+                "ask_price": 8.6,
+                "intent": "🚨 大單買進看跌保護",
+                "classified_spot": 360.32,
+                "level_breached": False,
+            }
+        ],
+    )
+    e = _render(d, INTRADAY, True, flip=412.50)
+    desc = e.description or ""
+    full = _all(e)
+    assert "⏸ 觀察名單" in desc
+    assert "負 Gamma（嚴禁右側追多，僅限通道 2 左側試單）" in desc
+    assert "15m 動能轉負" in desc
+    assert "現價低於 VWAP（待尾盤站回 VWAP 評估）" in desc
+    assert "大額 Put BTO 賣壓" in desc
+    assert "✅ 追蹤名單" not in desc
+    assert "🥇 優先追蹤" not in desc
+    assert "🟢 可進場" not in full
+    assert "⏸ 進場訊號" in full
+
+
+def test_crwd_wide_stop_stage1_vetoed_overrides_x_panel() -> None:
+    from market_analysis.squeeze_entry.resistance import ResistanceContext
+    from market_analysis.squeeze_entry.rules import (
+        STATUS_VETOED,
+        evaluate_squeeze_entry,
+    )
+    from market_analysis.squeeze_entry.timeframes import TimeframeState
+
+    def _state(
+        tf: str,
+        mv: float,
+        color: str,
+        *,
+        sq: bool = True,
+        low: Optional[float] = None,
+        sma: float = 250.0,
+    ) -> TimeframeState:
+        return TimeframeState(
+            timeframe=tf,
+            squeeze_level="Mid" if sq else "Release",
+            is_squeezing=sq,
+            momentum_value=mv,
+            momentum_color=color,
+            green_dot=False,
+            green_dot_bars_ago=None,
+            turbo=False,
+            squeeze_range_low=low,
+            sma_20=sma,
+            last_close=255.44,
+            bar_ts="2026-12-01",
+        )
+
+    matrix = {
+        "W": _state("W", 5.0, "LightBlue", sq=True),
+        "3D": _state("3D", 4.0, "LightBlue", sq=True),
+        "D": _state("D", 12.0, "LightBlue", sq=True, low=191.55, sma=195.0),
+        "65m": _state("65m", 2.0, "LightBlue", sq=False),
+        "15m": _state("15m", 1.0, "LightBlue", sq=False),
+        "5m": _state("5m", 0.5, "LightBlue", sq=False),
+    }
+    res = ResistanceContext(
+        atr_1d=10.0, overhead=None, is_approaching=False, broken=None
+    )
+    sq_res = evaluate_squeeze_entry(matrix, res, spot=255.44)
+    assert sq_res.status == STATUS_VETOED
+    assert sq_res.stop == 186.55
+
+    d = _live_data(
+        symbol="CRWD",
+        price=255.44,
+        quote={"c": 255.44, "pc": 254.0, "dp": 0.57, "t": int(INTRADAY.timestamp())},
+        session_vwap=254.0,
+        session_vwap_date=INTRADAY.date(),
+        gex_profile_data={
+            "spot": 255.44,
+            "net_gex": 5_000_000.0,
+            "call_wall": 270.0,
+            "put_wall": 240.0,
+            "expiry": "2026-12-04",
+            "_is_stale_cache": False,
+            "gex_profile": {
+                "240.0": 2.0e7,
+                "255.0": 3.0e7,
+                "270.0": 4.0e7,
+            },
+        },
+        squeeze_eval=SimpleNamespace(matrix=matrix, result=sq_res),
+    )
+    e = _render(d, INTRADAY, True, flip=230.0)
+    desc = e.description or ""
+    full = _all(e)
+    assert "⏸ 觀察名單" in desc
+    assert "停損過寬 27.0% > 8.0%" in desc
+    assert "✅ 追蹤名單" not in desc
+    assert "🟢 可進場" not in full
+    assert "現貨擠壓: ⛔ 否決" in full

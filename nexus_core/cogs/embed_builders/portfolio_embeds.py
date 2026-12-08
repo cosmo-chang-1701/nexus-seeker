@@ -1179,6 +1179,7 @@ class _GexView:
     neg_gamma_hint: bool = False
     call_wall_hug: Optional[float] = None
     call_wall_px: Optional[float] = None
+    gamma_flip: Optional[float] = None
     fold_items: List[str] = field(default_factory=list)
 
 
@@ -1409,6 +1410,7 @@ def _fill_gex_view(
     # --- Gamma Flip（雜訊判定與濾噪值僅呈現，閘門不動）---
     flip_val = estimate_symbol_gamma_flip(gex_prof, eff)
     flip: Optional[float] = flip_val if flip_val > 0 else None
+    view.gamma_flip = flip
     flip_noise = False
     flip_filtered: Optional[float] = None
     if flip is not None:
@@ -1683,12 +1685,56 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
     ivr_accumulating = ivr_num is None and 0 < hist_cnt < hist_req
 
     # 高 Skew 豁免（SSOT）與優先追蹤條件
+    cb_triggered = bool(data.get("circuit_breaker_triggered", False))
+    gex_view = _build_gex_view(data, symbol, spot, now_ny, cb_triggered)
     gex_metrics_raw = data.get("gex_metrics")
     gex_for_exempt: Dict[str, Any] = (
         gex_dict
         if gex_dict
         else (gex_metrics_raw if isinstance(gex_metrics_raw, dict) else {})
     )
+    sq_eval = data.get("squeeze_eval")
+    raw_matrix = getattr(sq_eval, "matrix", None)
+    matrix: Optional[Mapping[str, Any]] = (
+        raw_matrix if isinstance(raw_matrix, Mapping) else None
+    )
+    sq_res = getattr(sq_eval, "result", None)
+
+    def _tf_mom(tf_name: str) -> tuple[Optional[float], Optional[str]]:
+        if matrix is None:
+            return None, None
+        st = matrix.get(tf_name)
+        if st is None:
+            return None, None
+        if isinstance(st, Mapping):
+            color_raw = st.get("momentum_color")
+            return _to_float_or_none(st.get("momentum_value")), (
+                str(color_raw) if color_raw is not None else None
+            )
+        color_raw = getattr(st, "momentum_color", None)
+        return _to_float_or_none(getattr(st, "momentum_value", None)), (
+            str(color_raw) if color_raw is not None else None
+        )
+
+    w_momentum, _ = _tf_mom("W")
+    d3_momentum, _ = _tf_mom("3D")
+    m15_momentum, m15_color = _tf_mom("15m")
+
+    raw_gamma_flip = gex_view.gamma_flip
+    if raw_gamma_flip is None:
+        cand_flip = _to_float_or_none(
+            gex_for_exempt.get("gamma_flip")
+            if gex_for_exempt.get("gamma_flip") is not None
+            else data.get("gamma_flip")
+        )
+        if cand_flip is not None and cand_flip > 0.0:
+            raw_gamma_flip = cand_flip
+    gamma_flip: Optional[float] = (
+        raw_gamma_flip
+        if (raw_gamma_flip is not None and raw_gamma_flip > 0.0)
+        else None
+    )
+
     psq_for_exempt = data.get("psq_result")
     if hasattr(psq_for_exempt, "momentum_value"):
         psq_mom: Optional[float] = _to_float_or_none(
@@ -1736,6 +1782,12 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
             or gex_for_exempt.get("call_wall_reanchored_up")
         ),
         is_sqz_expanding=sqz_expanding if isinstance(sqz_expanding, bool) else None,
+        spot=spot if spot > 0.0 else None,
+        gamma_flip=gamma_flip,
+        w_momentum=w_momentum,
+        d3_momentum=d3_momentum,
+        m15_momentum=m15_momentum,
+        m15_color=m15_color,
     )
     market_regime = (
         str(data.get("market_regime"))
@@ -1768,12 +1820,6 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
         elif dp_val < -3.0 and ivr_num is not None and ivr_num < 15.0:
             is_structural_divergence = True
 
-    sq_eval = data.get("squeeze_eval")
-    raw_matrix = getattr(sq_eval, "matrix", None)
-    matrix: Optional[Mapping[str, Any]] = (
-        raw_matrix if isinstance(raw_matrix, Mapping) else None
-    )
-    sq_res = getattr(sq_eval, "result", None)
     catalysts = _clean_catalysts(data.get("catalysts"))
 
     # 盤前／盤後 Vol PCR 視為封盤（None）；0 亦視為缺失
@@ -1781,6 +1827,33 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
     vol_pcr_valid: Optional[float] = (
         vol_pcr_raw
         if (intraday and vol_pcr_raw is not None and vol_pcr_raw > 0)
+        else None
+    )
+
+    vwap = _to_float_or_none(data.get("session_vwap"))
+    vwap_date = data.get("session_vwap_date")
+    intraday_vwap: Optional[float] = (
+        vwap
+        if (
+            intraday
+            and vwap is not None
+            and vwap > 0.0
+            and (vwap_date is None or vwap_date == today_ny)
+        )
+        else None
+    )
+    sq_status = str(getattr(sq_res, "status", "") or "") if sq_res is not None else ""
+    sq_stop_val = (
+        _to_float_or_none(getattr(sq_res, "stop", None)) if sq_res is not None else None
+    )
+    squeeze_stop_pct: Optional[float] = (
+        (spot - sq_stop_val) / spot * 100.0
+        if (
+            sq_status in ("ENTRY", "VETOED")
+            and sq_stop_val is not None
+            and spot > 0.0
+            and 0.0 < sq_stop_val < spot
+        )
         else None
     )
 
@@ -1797,6 +1870,13 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
             iv_history_required=hist_req,
             volume_pcr=vol_pcr_valid,
             priority_basis=priority_basis,
+            spot=spot if spot > 0.0 else None,
+            net_gex=net_gex_exempt,
+            gamma_flip=gamma_flip,
+            session_vwap=intraday_vwap,
+            intraday=intraday,
+            uoa=data.get("uoa"),
+            squeeze_stop_pct=squeeze_stop_pct,
         )
     )
     # 「🔐 進場檢核」頁籤沿用使用者在主面板看到的同一份判定，不另行重算
@@ -1953,9 +2033,7 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
         )
 
     anchor_parts: List[str] = []
-    vwap = _to_float_or_none(data.get("session_vwap"))
     if vwap is not None and vwap > 0 and spot > 0:
-        vwap_date = data.get("session_vwap_date")
         vwap_name = (
             "前日 VWAP" if vwap_date is not None and vwap_date != today_ny else "VWAP"
         )
@@ -2012,8 +2090,6 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
     _add_ansi_field_safely(embed, "💹 報價與波動 (Quote & Vol)", quote_lines)
 
     # ------------------------------------------------------------------ 🧲 GEX
-    cb_triggered = bool(data.get("circuit_breaker_triggered", False))
-    gex_view = _build_gex_view(data, symbol, spot, now_ny, cb_triggered)
     if gex_view.rendered:
         _add_ansi_field_safely(
             embed, gex_view.name, ["```ansi", *gex_view.lines, "```"]

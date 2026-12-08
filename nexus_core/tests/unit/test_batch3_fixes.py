@@ -147,6 +147,45 @@ def test_watchlist_signal_embed_includes_regime_and_gamma_flip() -> None:
     assert "Gamma Flip (轉正履約價): $150.00" in gex_field.value
 
 
+def test_watchlist_signal_embed_below_gamma_flip_is_short_gamma() -> None:
+    """現價低於 Gamma Flip 時，即使全鏈 Net GEX > +50K 亦歸類為 SHORT_GAMMA。"""
+    metrics = EnhancedWatchlistMetrics(
+        symbol="AAPL",
+        exchange="NASDAQ",
+        current_price=145.0,
+        beta=1.0,
+        buy_zone_status="WATCH",
+        buy_price_phase1=140.0,
+        buy_price_phase2=135.0,
+        buy_price_phase3=130.0,
+        sell_zone_status="WATCH",
+        sell_price_phase1=160.0,
+        sell_price_phase2=165.0,
+        sell_price_phase3=170.0,
+        volume_poc=148.0,
+        relative_strength_spy=1.0,
+        option_skew_state="平穩",
+    )
+    symbol_gex = {
+        "spot": 145.0,
+        "net_gex": 150_000.0,
+        "call_wall": 160.0,
+        "put_wall": 140.0,
+        "gex_profile": {140.0: -500_000.0, 150.0: 0.0, 160.0: 500_000.0},
+    }
+    embed = create_watchlist_signal_embed(
+        symbol="AAPL",
+        metrics=metrics,
+        symbol_gex=symbol_gex,
+        alert_level="green",
+    )
+    assert embed is not None
+    gex_field = next(f for f in embed.fields if f.name and "Gamma 曝險分布" in f.name)
+    assert gex_field.value is not None
+    assert "🔴 SHORT_GAMMA (低於 Gamma Flip，助漲助跌)" in gex_field.value
+    assert "🟢 LONG_GAMMA" not in gex_field.value
+
+
 @pytest.mark.asyncio
 @pytest.mark.slow
 async def test_intraday_pipeline_putwall_breach_wick_filtering() -> None:
