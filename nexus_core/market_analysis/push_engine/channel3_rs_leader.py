@@ -80,6 +80,9 @@ class Ch3Inputs:
     open_stop_loss_pcts: Optional[tuple[Optional[float], ...]] = None
     sto_cap_price: Optional[float] = None
     sto_cap_records: tuple[StoCapRecord, ...] = ()
+    stock_gamma_flip: Optional[float] = None
+    session_vwap: Optional[float] = None
+    has_heavy_put_bto: bool = False
 
 
 def _resolve_sto_cap(
@@ -90,7 +93,12 @@ def _resolve_sto_cap(
     """解析 STO 封頂紀錄；僅 CONFIRMED_HARD_CAP 與顯式硬上限可約束上限，其餘僅作備註。"""
     confirmed = effective_confirmed_sto_cap(records, spot)
     hard_candidates: list[float] = []
-    if sto_cap_price is not None and math.isfinite(sto_cap_price):
+    if (
+        sto_cap_price is not None
+        and not isinstance(sto_cap_price, bool)
+        and math.isfinite(sto_cap_price)
+        and sto_cap_price > 0
+    ):
         hard_candidates.append(sto_cap_price)
     if confirmed is not None:
         hard_candidates.append(confirmed.strike)
@@ -102,7 +110,13 @@ def _resolve_sto_cap(
             f"確認 STO 硬封頂 ${confirmed.strike:.2f}（{confirmed.expiry}）納入上限評估"
         )
 
-    info_records = [r for r in records if r.status in _INFO_STO_LABELS]
+    spot_ok = math.isfinite(spot) and spot > 0
+    info_records = [
+        r
+        for r in records
+        if r.status in _INFO_STO_LABELS
+        and (not spot_ok or (math.isfinite(r.strike) and r.strike > spot))
+    ]
     for rec in info_records:
         _, label = _INFO_STO_LABELS[rec.status]
         sto_notes.append(
@@ -167,7 +181,12 @@ def _result(
 
 
 def _valid(value: Optional[float]) -> bool:
-    return value is not None and math.isfinite(value) and value > 0
+    return (
+        value is not None
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )
 
 
 def evaluate_channel3(
@@ -309,6 +328,55 @@ def evaluate_channel3(
             inputs,
             "VETOED",
             veto.reasons,
+            notes=all_notes,
+            premium=veto.max_pain_premium_pct,
+            sto_cap_status=sto_cap_status,
+            sto_cap_strike=sto_cap_strike,
+        )
+
+    if inputs.stock_gamma_flip is not None and (
+        not _valid(inputs.stock_gamma_flip) or spot <= inputs.stock_gamma_flip
+    ):
+        return _result(
+            inputs,
+            "VETOED",
+            ("現價未站上個股 Gamma Flip（或 Flip 無效）",),
+            notes=all_notes,
+            premium=veto.max_pain_premium_pct,
+            sto_cap_status=sto_cap_status,
+            sto_cap_strike=sto_cap_strike,
+        )
+    if inputs.session_vwap is not None and (
+        not _valid(inputs.session_vwap) or spot < inputs.session_vwap - _EPS
+    ):
+        return _result(
+            inputs,
+            "VETOED",
+            ("現價低於當日 VWAP（或 VWAP 無效）",),
+            notes=all_notes,
+            premium=veto.max_pain_premium_pct,
+            sto_cap_status=sto_cap_status,
+            sto_cap_strike=sto_cap_strike,
+        )
+    if inputs.momentum.m15 is not None and (
+        isinstance(inputs.momentum.m15, bool)
+        or not math.isfinite(inputs.momentum.m15)
+        or inputs.momentum.m15 <= 0
+    ):
+        return _result(
+            inputs,
+            "VETOED",
+            ("15 分鐘動能（15m）須 > 0",),
+            notes=all_notes,
+            premium=veto.max_pain_premium_pct,
+            sto_cap_status=sto_cap_status,
+            sto_cap_strike=sto_cap_strike,
+        )
+    if inputs.has_heavy_put_bto is True:
+        return _result(
+            inputs,
+            "VETOED",
+            ("偵測到重倉 Put BTO 空方流，禁止右側進場",),
             notes=all_notes,
             premium=veto.max_pain_premium_pct,
             sto_cap_status=sto_cap_status,

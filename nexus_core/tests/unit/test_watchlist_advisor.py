@@ -766,3 +766,97 @@ async def test_squeeze_advice_pushes_squeeze_embed() -> None:
     builder.assert_called_once()
     assert builder.call_args.kwargs["passed"] is True
     p.bot.queue_dm.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("radar_payload", "expected_short_gamma", "expected_vwap"),
+    [
+        ({"gex_profile_data": {"net_gex": -100.0}}, True, None),
+        ({"gex_metrics": {"net_gex": -50.0}}, True, None),
+        ({"radar_cache": {"net_gex": -1.0}}, True, None),
+        ({"gex_profile_data": {"gamma_flip": 105.0}}, True, None),
+        ({"gex_metrics": {"put_wall": 102.0}}, True, None),
+        (
+            {
+                "session_vwap": 99.5,
+                "gex_profile_data": {
+                    "net_gex": 500.0,
+                    "gamma_flip": 95.0,
+                    "put_wall": 92.0,
+                },
+            },
+            False,
+            99.5,
+        ),
+    ],
+)
+async def test_squeeze_long_forwards_vwap_and_short_gamma_from_radar(
+    radar_payload: Dict[str, Any],
+    expected_short_gamma: bool,
+    expected_vwap: Optional[float],
+) -> None:
+    from market_analysis.squeeze_entry import SqueezeEvaluation
+    from market_analysis.squeeze_entry.rules import SqueezeEntryResult
+
+    result = SqueezeEntryResult("ENTRY", 1, 1.0, 95.0, "✅ T1")
+    evaluate = AsyncMock(return_value=SqueezeEvaluation(result, {}, None))
+    with (
+        patch(
+            "market_analysis.squeeze_entry.vetoes.resolve_long_entry_vetoes",
+            AsyncMock(return_value=([], None)),
+        ),
+        patch("market_analysis.squeeze_entry.evaluate_symbol", evaluate),
+    ):
+        await entry_advisor._evaluate_squeeze_long(
+            "RIGHT_SIDE", "TSLA", 100.0, radar=radar_payload
+        )
+    call = evaluate.await_args
+    assert call is not None
+    assert call.args == ("TSLA", 100.0, [], None)
+    assert call.kwargs["is_short_gamma"] is expected_short_gamma
+    assert call.kwargs["session_vwap"] == expected_vwap
+
+
+async def test_squeeze_long_explicit_vwap_overrides_radar_and_dynamic_forwards() -> (
+    None
+):
+    from market_analysis.dynamic_rollover.models import RegimeMarketData
+    from market_analysis.squeeze_entry import SqueezeEvaluation
+    from market_analysis.squeeze_entry.rules import SqueezeEntryResult
+
+    result = SqueezeEntryResult("ENTRY", 1, 1.0, 95.0, "✅ T1")
+    evaluate = AsyncMock(return_value=SqueezeEvaluation(result, {}, None))
+    with (
+        patch(
+            "market_analysis.squeeze_entry.vetoes.resolve_long_entry_vetoes",
+            AsyncMock(return_value=([], None)),
+        ),
+        patch("market_analysis.squeeze_entry.evaluate_symbol", evaluate),
+    ):
+        await entry_advisor._evaluate_squeeze_long(
+            "DYNAMIC",
+            "NVDA",
+            100.0,
+            radar={"session_vwap": 95.0},
+            session_vwap=101.25,
+        )
+    call = evaluate.await_args
+    assert call is not None
+    assert call.kwargs["session_vwap"] == 101.25
+
+    squeeze_mock = AsyncMock(return_value=_SQZ_OK)
+    classify_mock = AsyncMock(
+        return_value=(
+            DynamicRegime.REGIME_III_RIGHT_MOMENTUM,
+            "突破",
+            RegimeMarketData(df_15m=None, session_vwap=98.75, atr_15m=1.2),
+        )
+    )
+    with (
+        patch.object(entry_advisor, "_evaluate_squeeze_long", squeeze_mock),
+        patch(_PATH_CLASSIFY, classify_mock),
+    ):
+        await entry_advisor._evaluate_uncached("DYNAMIC", "NVDA", _RADAR, 100.0, None)
+    sq_call = squeeze_mock.await_args
+    assert sq_call is not None
+    assert sq_call.kwargs["session_vwap"] == 98.75

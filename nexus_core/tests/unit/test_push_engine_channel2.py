@@ -209,6 +209,14 @@ def test_lock3_candle_and_vwap() -> None:
         evaluate_channel2(_inputs(session_vwap=None), _regime(), _now()).status
         == "VETOED"
     )
+    assert (
+        evaluate_channel2(_inputs(session_vwap=0.0), _regime(), _now()).status
+        == "VETOED"
+    )
+    assert (
+        evaluate_channel2(_inputs(session_vwap=-10.0), _regime(), _now()).status
+        == "VETOED"
+    )
 
 
 def test_common_veto_earnings_and_notes() -> None:

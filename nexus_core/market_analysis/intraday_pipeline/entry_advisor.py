@@ -23,6 +23,7 @@
 
 import asyncio
 import logging
+import math
 from typing import Any, Dict, Literal, Mapping, NamedTuple, Optional
 
 from market_analysis.evaluation_recorder import current_bar_ts
@@ -79,12 +80,48 @@ def _fail_safe(strategy: str, why: str) -> EntryAdvice:
     )
 
 
-def _positive(value: Any) -> Optional[float]:
+def _optional_float(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
     try:
         f = float(value)
     except (TypeError, ValueError):
         return None
-    return f if f == f and f > 0 else None
+    return f if math.isfinite(f) else None
+
+
+def _positive(value: Any) -> Optional[float]:
+    f = _optional_float(value)
+    return f if f is not None and f > 0 else None
+
+
+def _is_short_gamma_from_radar(radar: Optional[Mapping[str, Any]], spot: float) -> bool:
+    """依個股 GEX 拓撲判斷是否處於負 Gamma（net_gex < 0、現價低於 Flip 或 PutWall）。"""
+    if not isinstance(radar, Mapping):
+        return False
+    sources: list[Mapping[str, Any]] = []
+    for key in ("gex_profile_data", "gex_metrics", "radar_cache"):
+        sub = radar.get(key)
+        if isinstance(sub, Mapping):
+            sources.append(sub)
+    sources.append(radar)
+
+    net_gex: Optional[float] = None
+    gamma_flip: Optional[float] = None
+    put_wall: Optional[float] = None
+    for src in sources:
+        if net_gex is None:
+            net_gex = _optional_float(src.get("net_gex"))
+        if gamma_flip is None:
+            gamma_flip = _positive(src.get("gamma_flip"))
+        if put_wall is None:
+            put_wall = _positive(src.get("put_wall"))
+
+    return (
+        (net_gex is not None and net_gex < 0.0)
+        or (gamma_flip is not None and spot > 0 and spot < gamma_flip)
+        or (put_wall is not None and spot > 0 and spot < put_wall)
+    )
 
 
 async def _compute_long_levels(
@@ -216,6 +253,7 @@ async def _evaluate_squeeze_long(
     regime_reason: Optional[str] = None,
     *,
     radar: Optional[Mapping[str, Any]] = None,
+    session_vwap: Optional[float] = None,
 ) -> EntryAdvice:
     """多頭建倉：多時間框架擠壓規則（取代右側六重鐵律，見 docs/strategies/10）。
 
@@ -226,8 +264,24 @@ async def _evaluate_squeeze_long(
     from market_analysis.squeeze_entry import evaluate_symbol
     from market_analysis.squeeze_entry.vetoes import resolve_long_entry_vetoes
 
+    eff_vwap = _positive(session_vwap)
+    if eff_vwap is None and isinstance(radar, Mapping):
+        eff_vwap = _positive(radar.get("session_vwap"))
+        if eff_vwap is None:
+            rc = radar.get("radar_cache")
+            if isinstance(rc, Mapping):
+                eff_vwap = _positive(rc.get("session_vwap"))
+    is_short_gamma = _is_short_gamma_from_radar(radar, spot)
+
     vetoes, downgrade = await resolve_long_entry_vetoes(symbol)
-    ev = await evaluate_symbol(symbol, spot, vetoes, downgrade)
+    ev = await evaluate_symbol(
+        symbol,
+        spot,
+        vetoes,
+        downgrade,
+        session_vwap=eff_vwap,
+        is_short_gamma=is_short_gamma,
+    )
     r = ev.result
     shadow = await _compute_shadow(spot, radar, ev, r)
     evaluation_recorder.record_squeeze_entry(
@@ -340,7 +394,13 @@ async def _evaluate_uncached(
             # （Regime IV 宏觀分支）由擠壓路徑的否決條件獨立判定；個股 Call Wall
             # 封頂改由擠壓路徑的壓力區閘門處理（見 docs/strategies/10 §1）。
             return await _evaluate_squeeze_long(
-                strategy, symbol, spot, regime_value, regime_reason, radar=radar
+                strategy,
+                symbol,
+                spot,
+                regime_value,
+                regime_reason,
+                radar=radar,
+                session_vwap=getattr(market_data, "session_vwap", None),
             )
     else:
         return await _evaluate_squeeze_long(strategy, symbol, spot, radar=radar)

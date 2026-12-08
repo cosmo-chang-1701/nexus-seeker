@@ -310,3 +310,49 @@ def test_confirmed_hard_cap_vetoes_when_room_below_2pct_and_allows_above() -> No
     assert r_edge.sto_cap_status == "CONFIRMED_HARD_CAP"
     assert r_edge.sto_cap_strike == 107.1
     assert any("有效上限受確認 STO 硬封頂" in n for n in r_edge.notes)
+
+
+def test_ch3_optional_flip_vwap_m15_and_heavy_put_bto_guards() -> None:
+    assert (
+        evaluate_channel3(_inp(stock_gamma_flip=100.0), _regime(), NOW).status
+        == "ENTRY"
+    )
+    for bad_flip in (105.0, 106.0, 0.0, float("nan")):
+        assert (
+            evaluate_channel3(_inp(stock_gamma_flip=bad_flip), _regime(), NOW).status
+            == "VETOED"
+        )
+
+    assert evaluate_channel3(_inp(session_vwap=105.0), _regime(), NOW).status == "ENTRY"
+    for bad_vwap in (106.0, 0.0, float("nan")):
+        assert (
+            evaluate_channel3(_inp(session_vwap=bad_vwap), _regime(), NOW).status
+            == "VETOED"
+        )
+
+    m_ok = MomentumSnapshot(w=1.0, d3=1.0, d=1.0, m15=0.1)
+    assert evaluate_channel3(_inp(momentum=m_ok), _regime(), NOW).status == "ENTRY"
+    for bad_m15 in (0.0, -0.5, float("nan")):
+        m_bad = MomentumSnapshot(w=1.0, d3=1.0, d=1.0, m15=bad_m15)
+        assert (
+            evaluate_channel3(_inp(momentum=m_bad), _regime(), NOW).status == "VETOED"
+        )
+
+    assert (
+        evaluate_channel3(_inp(has_heavy_put_bto=True), _regime(), NOW).status
+        == "VETOED"
+    )
+
+
+def test_ch3_resolve_sto_cap_rejects_non_positive_and_below_spot_info() -> None:
+    r_zero = evaluate_channel3(_inp(sto_cap_price=0.0), _regime(), NOW)
+    assert r_zero.status == "ENTRY"
+    assert r_zero.sto_cap_status is None
+
+    below = create_intraday_sto_cap(
+        "NVDA", "2026-12-18", 104.0, 14, 1500, 1000, "2026-12-01"
+    )
+    r_below = evaluate_channel3(_inp(sto_cap_records=(below,)), _regime(), NOW)
+    assert r_below.status == "ENTRY"
+    assert r_below.sto_cap_status is None
+    assert not any("104.00" in n for n in r_below.notes)

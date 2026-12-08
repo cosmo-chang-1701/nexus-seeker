@@ -490,7 +490,14 @@ def evaluate_channel4(
             stop_dec = spot_dec - stop_dist_q
             stop_price = round(float(stop_dec), 2)
             effective_risk = float(spot_dec - Decimal(str(stop_price)))
-            if ceiling is not None:
+            if Decimal(str(effective_risk)) > max_stop_dist_dec + Decimal("1e-9"):
+                pct_width = float(
+                    Decimal(str(effective_risk)) / spot_dec * Decimal("100")
+                )
+                reasons.append(
+                    f"停損寬度 {pct_width:.2f}% 超過上限 {CH4_STOP_MAX_PCT:.1f}%，放棄本筆訊號"
+                )
+            elif ceiling is not None:
                 reward = ceiling - inputs.spot
                 rr = risk_reward_ratio(reward, effective_risk)
 

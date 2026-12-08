@@ -170,7 +170,7 @@ $$
 \text{R/R} = \frac{\text{Reward}}{\text{Risk}}
 $$
 
-第一段 R/R 門檻為 $\ge 1.50 - \varepsilon$（Q2：計畫預設值）；`strict_mode = True` 時改為 $\ge 2.20 - \varepsilon$。非嚴格模式下仍會在備註記錄「嚴格模式（R/R ≥ 2.20）通過／未通過」。第二段 R/R 固定要求 $\ge 2.20 - \varepsilon$；第三段不檢查 R/R。第一段動能（Q6）：W、3D、65m 須皆 > 0，日線 D 須 $\ge 0$（含 0；D 顏色為 Golden 時僅附備註）。
+第一段 R/R 門檻為 $\ge 1.50 - \varepsilon$（Q2：計畫預設值）；`strict_mode = True` 時改為 $\ge 2.20 - \varepsilon$。非嚴格模式下仍會在備註記錄「嚴格模式（R/R ≥ 2.20）通過／未通過」。第二段 R/R 固定要求 $\ge 2.20 - \varepsilon$；第三段不檢查 R/R。第一段動能（Q6）：W、3D、D、65m 須皆 $> 0$（不接受 $D = 0$；D 顏色為 Golden 時僅附備註）。全三段（第一、二、三段）皆須滿足現價 $>$ 個股 Gamma Flip（且 Flip $> 0$）；選填欄位 `session_vwap` 若有提供須滿足 $\text{session\_vwap} > 0$ 且 $S \ge \text{session\_vwap} - \varepsilon$，`momentum.m15` 若有提供須 $> 0$，`has_heavy_put_bto = True` 即否決；第三段覆寫為合併停損 `merged_stop_price` 後，同樣受 $S - \text{Stop}_{\text{merged}} \le 8.0\% \times S + \varepsilon$ 風險上限約束。`_resolve_sto_cap` 僅採計 `sto_cap_price > 0`（忽略非正數），且非硬封頂提示紀錄過濾為 `strike > spot`。
 
 加碼鎖（皆含 $\varepsilon = 10^{-9}$ 容差）：
 
@@ -251,7 +251,7 @@ $$
 n = \min\Big(\Big\lfloor \tfrac{10\% \cdot \text{NAV}}{S} \Big\rfloor,\ \Big\lfloor \tfrac{1.0\% \cdot \text{NAV}}{\text{Risk}} \Big\rfloor\Big)
 $$
 
-$n \le 0$ 即否決。同時最多持有 1 檔（`RS_MAX_ACTIVE`），已有任何 RS Leader 持倉時回傳 `BLOCKED`。若存在已通過兩階段驗證之確認 STO 硬封頂 $C_{\text{STO}}$（`CONFIRMED_HARD_CAP` 或顯式 `sto_cap_price`，見 §2.22），須滿足 $C_{\text{STO}} > S$ 且上行空間 $(C_{\text{STO}} - S)/S \times 100\% \ge 2.0\% - \varepsilon$（`RS_MIN_STO_CAP_ROOM_PCT`），有效上限取 $\min(W_1, C_{\text{STO}})$；未確認警示與短週期僅附註記不阻擋進場。進場前並須通過 §2.12.1 體制 B 雙軌合併上限檢核。
+$n \le 0$ 即否決。同時最多持有 1 檔（`RS_MAX_ACTIVE`），已有任何 RS Leader 持倉時回傳 `BLOCKED`。若存在已通過兩階段驗證之確認 STO 硬封頂 $C_{\text{STO}}$（`CONFIRMED_HARD_CAP` 或顯式 `sto_cap_price > 0`，見 §2.22；`_resolve_sto_cap` 忽略非正數 `sto_cap_price` 並過濾非硬封頂提示為 `strike > spot`），須滿足 $C_{\text{STO}} > S$ 且上行空間 $(C_{\text{STO}} - S)/S \times 100\% \ge 2.0\% - \varepsilon$（`RS_MIN_STO_CAP_ROOM_PCT`），有效上限取 $\min(W_1, C_{\text{STO}})$；未確認警示與短週期僅附註記不阻擋進場。選填欄位 `stock_gamma_flip` 若有提供須有效且 $S > \text{Flip}$，`session_vwap` 若有提供須有效且 $S \ge \text{session\_vwap} - \varepsilon$，`momentum.m15` 若有提供須 $> 0$，`has_heavy_put_bto = True` 即否決。進場前並須通過 §2.12.1 體制 B 雙軌合併上限檢核。
 
 #### 2.12.1 體制 B 雙軌合併上限與跨通道權益預算（`capital_guard.py::check_regime_b_cap`, `available_equity_budget`）
 
@@ -424,12 +424,12 @@ $$
 \text{all\_positive}(f_1, \dots, f_k) \iff \forall f \in \{f_1,\dots,f_k\},\; M_f > 0
 $$
 
-- **通道 1 第一段／慢牛豁免**：`all_positive("w", "d3", "m65")` 與 $D \ge 0$（慢牛豁免為 $W > 0 \wedge 3D > 0 \wedge D > 0$）；`slow_bull_stage1_exempt(..., squeeze_status=...)` 將 `squeeze_status` 保留為審計用顯式契約參數，不否定數值 $> 0$。
+- **通道 1 第一段／慢牛豁免**：`all_positive("w", "d3", "m65")` 與嚴格 $D > 0$（不接受 $D = 0$；慢牛豁免亦同為 $W > 0 \wedge 3D > 0 \wedge D > 0$）；`slow_bull_stage1_exempt(..., squeeze_status=...)` 將 `squeeze_status` 保留為審計用顯式契約參數，不否定數值 $> 0$。
 - **通道 3 鎖 1**：`all_positive("w", "d3", "d")`，完全獨立於 `d_squeeze_status`。
-- **通道 4 鎖 2 日線催化動能（`d_catalyst_momentum_ok`）**：僅須滿足綠點、負軸收斂（$D < 0$ 且為 `Golden` 或 $D > D_{\text{prev}}$）或 $D > 0$；若同時出現 `"⚪ 解除"`／`"Release"`，僅於 `notes` 附註豁免擠壓限制，不構成否決：
+- **通道 4 鎖 2 日線催化動能（`d_catalyst_momentum_ok`）**：僅須滿足 $D > 0$、負軸收斂（$D < 0$ 且為 `Golden` 或 $D > D_{\text{prev}}$），或非負軸鈍化下之綠點（`d_green_dot` 且 $D$ 非已知 $\le 0$）；若同時出現 `"⚪ 解除"`／`"Release"`，僅於 `notes` 附註豁免擠壓限制，不構成否決：
 
 $$
-\text{d\_catalyst\_momentum\_ok} \iff \text{d\_green\_dot} \;\vee\; \Big(D < 0 \wedge \big(\text{d\_color} = \text{Golden} \vee D > D_{\text{prev}}\big)\Big) \;\vee\; (D > 0)
+\text{d\_catalyst\_momentum\_ok} \iff (D > 0) \;\vee\; \Big(D < 0 \wedge \big(\text{d\_color} = \text{Golden} \vee D > D_{\text{prev}}\big)\Big) \;\vee\; \big(\text{d\_green\_dot} \wedge \neg(D \le 0)\big)
 $$
 
 ### 2.22 STO Call 物理封頂 DTE 三分桶與兩階段 OI 驗證（`sto_cap.py`）
@@ -486,7 +486,7 @@ d_{\text{raw}} = \max\!\big(1.5 \times \text{ATR}_{15m},\; 2.5\% \times S,\; S -
 $$
 
    - 若 $d_{\text{raw}} > 6.0\% \times S + 10^{-9}$（`CH4_STOP_MAX_PCT = 6.0`），放棄訊號（`VETOED`）。
-   - 否則取 $d_q = \text{round}_{0.01}(d_{\text{raw}})$，$\text{Stop} = \text{round}(S - d_q, 2)$，每股實算風險 $R = S - \text{Stop}$。
+   - 否則取 $d_q = \text{round}_{0.01}(d_{\text{raw}})$，$\text{Stop} = \text{round}(S - d_q, 2)$，每股實算風險 $R = S - \text{Stop}$；並於 `$0.01` 量化後再次檢核 $R \le 6.0\% \times S + 10^{-9}$，若進位推升停損寬度嚴格超過 `6.0%` 仍放棄訊號（`VETOED`）。
    - 結合跨通道可用權益預算 $\text{Budget}_{\text{avail}}$（體制 A 總權益 $\le 60\%$ NAV／BOXX $\ge 40\%$；體制 B 含通道 4 總權益 $\le 25\%$ NAV／BOXX $\ge 75\%$），計算買入零股數：
 
 $$
@@ -657,11 +657,11 @@ flowchart TD
     B3 -- 是 --> V0["共通否決 CH1<br/>財報／資料新鮮度／Max Pain ≤ 15%"]
     V0 --> V1["偽突破鎖<br/>現價 ≤ 鎖定牆 且 Skew 百分位 &gt; 90<br/>（第三段不套用；豁免見 §5.2）"]
     V1 --> V2["牆距鎖：到牆或 STO 上限空間 ≥ 1.5%<br/>(慢牛豁免 1.0%) 且報酬 &gt; 0"]
-    V2 --> V3["風險：ATR15 與結構失效線須存在<br/>風險 ≤ 8% 現價"]
+    V2 --> V3["風險：ATR15 與結構失效線須存在、風險 ≤ 8% 現價<br/>全三段：現價 &gt; 個股 Flip；選填 VWAP／15m &gt; 0／無重倉 Put BTO"]
     V3 --> ST{"目標段位"}
-    ST -- "第一段" --> S1["W、3D、65m &gt; 0，D ≥ 0<br/>現價 &gt; 個股 Flip<br/>UOA 掃單階梯<br/>R/R ≥ 1.50（嚴格 2.20，豁免 0.60）<br/>0→1 鎖（僅 held_stage = 0）"]
+    ST -- "第一段" --> S1["W、3D、D、65m &gt; 0<br/>UOA 掃單階梯<br/>R/R ≥ 1.50（嚴格 2.20，豁免 0.60）<br/>0→1 鎖（僅 held_stage = 0）"]
     ST -- "第二段" --> S2["帶量突破原牆、原牆翻支撐<br/>新牆 &gt; 原牆 且 &gt; 現價<br/>現價 &gt; 原牆、R/R ≥ 2.20<br/>D &gt; 0 且淺藍擴張<br/>1→2 鎖"]
-    ST -- "第三段" --> S3["現價 &lt; 新牆 × 0.995<br/>2→3 鎖（總均價、合併停損）<br/>unlock_full_cc"]
+    ST -- "第三段" --> S3["現價 &lt; 新牆 × 0.995<br/>2→3 鎖（總均價、合併停損 ≤ 8% 風險）<br/>unlock_full_cc"]
     S1 --> R1{"累積原因為空?"}
     S2 --> R1
     S3 --> R1
@@ -992,7 +992,7 @@ flowchart TD
 以下為通道評估器採用的計畫預設值（Q 編號為計畫文件的問題編號），同樣不是外部驗證出的事實，數值若調整須與程式常數同步：
 
 9. **Q2（R/R）**：通道 1 第一段 R/R 門檻採 1.50（`CH1_MIN_RR`），嚴格 2.20（`CH1_STRICT_MIN_RR`）僅在 `strict_mode` 時作為門檻，否則只記錄於備註；第二段固定 2.20。
-10. **Q6（PSQ 動能）**：「PSQ」指 PowerSqueeze 動能。通道 1 第一段要求 W、3D、65m 皆 > 0，日線 D 嚴格採 $D \ge 0$（含 0，D 為 Golden 色時放行但附備註）；第二段要求 D > 0 且顏色為淺藍（擴張）。
+10. **Q6（PSQ 動能）**：「PSQ」指 PowerSqueeze 動能。通道 1 第一段要求 W、3D、D、65m 皆 $> 0$（嚴格採 $D > 0$，不接受 $D = 0$；D 為 Golden 色時放行但附備註）；第二段要求 D > 0 且顏色為淺藍（擴張）。
 11. **Q16（通道 2 反彈）**：反彈 R/R ≥ 1.50（`STAGE0_MIN_REBOUND_RR`）、停損緩衝 2.0%（`STAGE0_STOP_BUFFER_PCT`）；規格範圍下界 1.5% 只記錄、不參與計算。
 12. **Q17（通道 3 P2）**：現價低於原 CallWall 0～2.0%（含容差）且尚未放量突破，才給 P2 逼近觀察。
 13. **Q18（第三段牆緩衝）**：第三段現價須低於新 CallWall × (1 − 0.5%)。
@@ -1030,11 +1030,12 @@ flowchart TD
 **通道 1 邊界**
 
 - **BLOCKED 順序**：先判體制（須為 Regime A 且 `allow_channel1`），再判時窗（11:30–15:20 ET，半開區間），最後判段位。`held_stage` 不在 {None, 0, 1, 2}（例如 3、−1）一律 BLOCKED，不加碼。
-- **結構失效線缺失即否決**：ATR15 缺失或 ≤ 0 否決；ATR15 有效但結構失效線缺失（或非有限值）也否決，不以其他價位代替。風險剛好等於現價 8% 放行，超過才否決。
+- **結構失效線缺失即否決**：ATR15 缺失或 ≤ 0 否決；ATR15 有效但結構失效線缺失（或非有限值）也否決，不以其他價位代替。風險剛好等於現價 8% 放行，超過才否決（第三段覆寫合併停損後同樣受 8% 上限約束）。
+- **全段位 Flip 與選填防護**：第一、二、三段皆強制現價嚴格高於個股 Gamma Flip（且 Flip $> 0$）；若傳入 `session_vwap` 須 $> 0$ 且現價 $\ge \text{session\_vwap} - \varepsilon$；若傳入 `momentum.m15` 須 $> 0$；`has_heavy_put_bto = True` 直接否決。`_resolve_sto_cap` 僅採計 `sto_cap_price > 0`，且非硬封頂提示僅保留 `strike > spot`。
 - **牆距鎖**：空間 $< 1.5\%$ 否決，剛好 1.5% 放行；目標價為牆與 STO 上限的較小者，缺 STO 上限時只看牆。第三段維持套用牆距鎖（規格未明文排除）；第三段的 0.5% 牆緩衝恆被 1.5% 牆距鎖涵蓋，兩者並存。
 - **偽突破鎖**：僅在「現價 ≤ 鎖定牆」時檢查（第二段的鎖定牆為原 CallWall，原 CallWall 無效時退回 `call_wall`；第一段為 `call_wall`；第三段不套用）。鎖定牆本身缺失或無效時，整個 Skew 鎖被略過（連 Skew 缺失也不否決）。Skew 百分位缺失否決；嚴格大於 90 才否決，剛好 90 放行。豁免條件為個股 Gamma Flip 有效、現價 ≥ Flip 且 CallWall 已向上重錨定，三者同時成立；豁免不能補救 Skew 缺失。
 - **R/R 比較**：皆以 $\ge$ 門檻 $-\ \varepsilon$ 判定，剛好等於門檻放行。第三段不檢查 R/R，但仍計算並回報。**已知限制**：第三段的 `rr` 以覆寫停損前的風險（§2.10 的 max 公式）計算，而回傳的 `risk_per_share` 與停損已覆寫為合併停損（風險 $= S - \text{Stop}_{\text{merged}}$），兩者不一致；後續任務處理。
-- **加碼鎖**：0→1 鎖只在 `held_stage = 0` 時檢查（現價須高於第 0 段均價；持股已達 30 股則否決；目標為 30 減持股）；1→2、2→3 鎖缺均價（或停損）即否決。第三段另須 `unlock_full_cc` 為真，且停損取合併停損、風險 $= S - \text{Stop}_{\text{merged}}$。
+- **加碼鎖**：0→1 鎖只在 `held_stage = 0` 時檢查（現價須高於第 0 段均價；持股已達 30 股則否決；目標為 30 減持股）；1→2、2→3 鎖缺均價（或停損）即否決。第三段另須 `unlock_full_cc` 為真，且停損取合併停損、風險 $= S - \text{Stop}_{\text{merged}}$（須 $\le 8.0\% \times S + \varepsilon$）。
 - **輸出**：ENTRY 的優先級為 P1，進場價為現價；不回報資金佔比與最大虧損佔比；第二段回報原牆為突破牆。
 
 **通道 2 邊界**
@@ -1042,15 +1043,16 @@ flowchart TD
 - **BLOCKED**：不在 15:20–15:40 ET、體制不開放通道 2、已持有同標的（禁止攤平；代號不做大小寫正規化）、或持有標的已達 2 檔，原因一併列出。同標的已持有時不再檢查檔數。
 - **資料否決優先**：現價、NAV、前收、今開、盤中低點、ATR1D 非有限值，或現有第 0 段持倉佔比非有限／為負，或現價、NAV、ATR1D ≤ 0，立即回傳 VETOED，不再計算後續鎖。
 - **鎖 1**：W 動能 > 0 或週線 RSI ≤ 30（含 30，兩者擇一）；基本面爆雷另外否決。
-- **鎖 2／3**：殺幅剛好 1.5×ATR1D 放行；現價 **≥** 當日 VWAP 放行（剛好等於不否決）；VWAP 缺失否決。
+- **鎖 2／3**：殺幅剛好 1.5×ATR1D 放行；現價 **≥** 當日 VWAP 放行（剛好等於不否決）；VWAP 缺失或 `≤ 0` 否決。
 - **部位**：總額度餘額為 $12\% - u$，已超過時以 0 計；單筆 6%、虧損 0.2% NAV 之外，最大 15 股。零股允許，股數 < 1 否決；股數 < 10 仍可進場但附備註。風險 ≤ 0（停損不低於現價）時否決並不回報風險。
 
 **通道 3 邊界**
 
-- **判斷順序**：體制 → 已有 RS Leader 持倉（任何代號，含同一標的）→ 現價有效 → 鎖 1（W／3D／D 皆 > 0）→ 原 CallWall 有效 → 突破判定 → 時窗 → 新 CallWall → 共通否決 → ATR15 → 風險上限 → 股數。
+- **判斷順序**：體制 → 已有 RS Leader 持倉（任何代號，含同一標的）→ 現價有效 → 鎖 1（W／3D／D 皆 > 0）→ 原 CallWall 有效 → 突破判定 → 時窗 → 新 CallWall → 確認 STO 硬封頂 → 共通否決 → 選填防護（Flip、VWAP、15m $> 0$、無重倉 Put BTO）→ ATR15 → 風險上限 → 股數。
 - **WATCH 不受時窗限制**：逼近觀察在任何時間皆可產生；現價剛好等於原牆（距離 0）不算逼近，剛好 2.0% 算。放量突破但不在 11:30–15:20 ET 為 BLOCKED，不是 WATCH。
 - **已知限制（WATCH 先於共通否決）**：P2 WATCH 在共通否決之前回傳，因此財報窗內、資料過期或 Max Pain 乖離超過 25% 時仍可能產生 WATCH。Q17 未要求 WATCH 通過共通否決，維持現行行為，後續再評估。
 - **風險**：停損寬度剛好 10% 放行；通道 3 無結構失效線，也不計算 R/R。股數 = 10% NAV 與 1% NAV 風險兩者較小者，為 0 即否決。
+- **STO 過濾**：`_resolve_sto_cap` 僅採計 `sto_cap_price > 0`（忽略非正數），且非硬封頂提示僅保留 `strike > spot`。
 
 **通道 4 與 STO 封頂邊界**
 
