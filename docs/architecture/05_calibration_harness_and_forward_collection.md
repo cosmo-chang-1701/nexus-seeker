@@ -284,7 +284,7 @@ FROM regime_evaluation_log WHERE evaluator = 'ENTRY_SHORT' GROUP BY vix_band, de
 1. 前向紀錄（`regime_evaluation_log`，`evaluator = 'ENTRY_SQUEEZE'`、`decision = 1`）累積 $\ge 30$ 個獨立事件（同標的同等級 10 個交易日內只計第一次），且三個等級各自 $\ge 5$ 個。
 2. 以 03:30 labeler 的前向標註比較「`decision = 1`」與同期間 `decision = 0` 的 20 日報酬：超額報酬不得為負。
 3. 日線事件研究（[`../strategies/10_multi_timeframe_squeeze_entry.md`](../strategies/10_multi_timeframe_squeeze_entry.md) §3.2）已顯示 W／3D／D 層級**沒有**顯著擇時優勢；盤中時間框架（65m／15m／5m）只能靠前向紀錄證明。若前向結果同樣 $|t| < 2$，推播的價值僅止於「把使用者自己的判斷規則自動化、省去看盤」，翻轉與否由使用者決定，不得宣稱有 alpha。
-4. 抽查至少 3 檔標的的 W／3D／65m K 棒與 TradingView 一致（切分規則已依 TradingView Bar alignment 實作，此項只防資料源差異）。
+4. 抽查至少 3 檔標的的 W／3D／65m K 棒與 Alpaca SIP 重組值一致（`feed=sip`、`adjustment=all`；W 與 3D 由日線、65m 由 1 分 K 依系統切法重組）。此項只防資料源差異，不驗證切法本身（切分規則依 TradingView Bar alignment 實作；使用者未使用 TradingView，2026-12-09 決定改以 Alpaca 比對）。**2026-12-09 已通過**：AAPL／NVDA／TSLA 各取最近 6 根 W、6 根 3D、12 根 65m；W 與 3D 各 72 個開高低收值皆差在 0.011 美元內；65m 的 144 個值中 126 個差在 0.011 美元內、4 個差超過 0.05%（最大 0.72%，為開盤價；PSQ 不使用開盤價）。
 
 G.2／G.3 另需處理組 20 日報酬已可得的事件分布於 $\ge 20$ 個不同事件日（`SQUEEZE_MIN_DATES`）才判讀 t 值：事件日過少時日期叢集 bootstrap 退化，信賴區間與 t 值失去意義。不足時報表仍列出超額與 CI 供描述，但 `t_stat`、`g2_passed` 皆為空值，G.2 顯示「樣本不足（交易日數 n／20）」，G.3 顯示「交易日數不足（n／20），不判讀 t 值」，不輸出「達標」或「達統計顯著」。
 
