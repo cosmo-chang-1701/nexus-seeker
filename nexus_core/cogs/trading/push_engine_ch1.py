@@ -135,6 +135,8 @@ _EXCLUDED: frozenset[str] = (
 _STATUS_PENDING = "PENDING"
 _STATUS_ARCHIVED = "ARCHIVED"
 _MISSING = "缺值"
+_HEAVY_PUT_BTO_MIN_VOLUME: int = 5000
+_UOA_UNLOADED: object = object()
 
 # 目前只有影子路徑能寫入重估清單，故歸檔／重估列一律以此常數標示來源。
 # 接上真實 UOA 來源時，必須改為逐項標示來源。
@@ -311,6 +313,36 @@ def _parse_nonneg_int(value: Any) -> Optional[int]:
     return int(num)
 
 
+async def _load_uoa_cache(symbol: str) -> Any:
+    """讀取 `uoa_{SYM}` 快取；不存在或讀取失敗時 fail-safe 回傳 None。"""
+    try:
+        return await asyncio.to_thread(get_kv_cache, f"uoa_{symbol.upper()}")
+    except Exception as exc:
+        logger.warning(f"[PushEngineDryRun] {symbol} 讀取 UOA 快取失敗: {exc}")
+        return None
+
+
+def _has_heavy_put_bto(raw_uoa: Any) -> bool:
+    """檢查 `uoa_{SYM}` 快取是否含未突破、非避險之重倉（>= 5000 口）PUT BTO。"""
+    for entry in _extract_sto_candidates(raw_uoa):
+        opt_type = str(entry.get("type") or entry.get("opt_type") or "").strip().upper()
+        if opt_type != "PUT":
+            continue
+        action = str(entry.get("action") or "").upper()
+        if "BTO" not in action:
+            continue
+        if "whale_hedge" in str(entry.get("intent") or "").lower():
+            continue
+        if entry.get("level_breached"):
+            continue
+        if entry.get("structure") == "STRADDLE":
+            continue
+        vol = _parse_nonneg_int(entry.get("volume"))
+        if vol is not None and vol >= _HEAVY_PUT_BTO_MIN_VOLUME:
+            return True
+    return False
+
+
 def _sto_cap_key(record: StoCapRecord) -> tuple[str, float, str]:
     return (record.expiry, round(record.strike, 4), record.opt_type.upper())
 
@@ -468,7 +500,11 @@ class Ch1DryRunPhases:
         from services.calendar_service import calendar_service
 
         spot = float("nan") if snap.spot is None else snap.spot
-        updated_caps = await self._persist_intraday_sto_caps(tick, symbol, snap)
+        raw_uoa = await _load_uoa_cache(symbol)
+        has_heavy_put_bto = _has_heavy_put_bto(raw_uoa)
+        updated_caps = await self._persist_intraday_sto_caps(
+            tick, symbol, snap, raw_uoa=raw_uoa
+        )
         if updated_caps != snap.sto_cap_records:
             snap = replace(snap, sto_cap_records=updated_caps)
         pin = _classify_pin(snap, tick, spot)
@@ -488,7 +524,16 @@ class Ch1DryRunPhases:
         for user_id in users:
             try:
                 await self._ch1_user(
-                    tick, user_id, symbol, snap, pin, earnings, regime, spot, score
+                    tick,
+                    user_id,
+                    symbol,
+                    snap,
+                    pin,
+                    earnings,
+                    regime,
+                    spot,
+                    score,
+                    has_heavy_put_bto=has_heavy_put_bto,
                 )
             except Exception:
                 logger.exception(
@@ -496,7 +541,12 @@ class Ch1DryRunPhases:
                 )
 
     async def _persist_intraday_sto_caps(
-        self, tick: _Tick, symbol: str, snap: Ch1MarketSnapshot
+        self,
+        tick: _Tick,
+        symbol: str,
+        snap: Ch1MarketSnapshot,
+        *,
+        raw_uoa: Any = _UOA_UNLOADED,
     ) -> tuple[StoCapRecord, ...]:
         """階段 1：正規盤讀取 `uoa_{SYM}`，將 STO Call 物理封頂候選寫入狀態機。"""
         if not self.host._in_regular_session(tick):
@@ -509,11 +559,8 @@ class Ch1DryRunPhases:
                 f"[PushEngineDryRun] {symbol} STO 封頂狀態讀取失敗，略過盤中初檢寫入（fail-closed）"
             )
             return snap.sto_cap_records
-        try:
-            raw_uoa = await asyncio.to_thread(get_kv_cache, f"uoa_{symbol.upper()}")
-        except Exception as exc:
-            logger.warning(f"[PushEngineDryRun] {symbol} 讀取 UOA 快取失敗: {exc}")
-            return snap.sto_cap_records
+        if raw_uoa is _UOA_UNLOADED:
+            raw_uoa = await _load_uoa_cache(symbol)
         candidates = _extract_sto_candidates(raw_uoa)
         if not candidates:
             return snap.sto_cap_records
@@ -639,6 +686,8 @@ class Ch1DryRunPhases:
         regime: RegimeDecision,
         spot: float,
         score: Ch1Score,
+        *,
+        has_heavy_put_bto: bool = False,
     ) -> None:
         base = _diagnostics(snap, pin, earnings=earnings)
         try:
@@ -712,6 +761,8 @@ class Ch1DryRunPhases:
             pin_noise=pin,
             retest_old_wall=snap.retest_old_wall,
             sto_cap_records=snap.sto_cap_records,
+            session_vwap=snap.session_vwap,
+            has_heavy_put_bto=has_heavy_put_bto,
         )
         evaluation = evaluate_channel1(inputs, regime, tick.now_et)
         diag = _diagnostics(snap, pin, earnings=earnings, evaluation=evaluation)
