@@ -104,10 +104,25 @@ class InsightsEngine:
         ) or context.cb_triggered
         is_near_max_pain = abs(context.max_pain_deviation_pct) <= 0.05
 
-        # 多頭推進 / 蓄力突破 判斷
+        # 底牆保衛 (Narrative Trap Override)：須先於多頭突破判斷執行
+        if context.put_wall > 0 and context.current_price > 0:
+            distance = (
+                context.current_price - context.put_wall
+            ) / context.current_price
+
+            if distance <= 0.02 and context.net_gex_status == "NEGATIVE_GAMMA_ZONE":
+                # 強制覆蓋所有磁吸回升標籤
+                return (
+                    "[底牆保衛 / 嚴防破位踩踏]",
+                    "🛑 底牆保衛 / 嚴防破位踩踏",
+                    "STOP_ALL_BUY",
+                )
+
+        # 多頭推進 / 蓄力突破 判斷（負 Gamma 區間禁止觸發）
         is_bullish_breakout = False
         if (
-            context.expected_move_lower is not None
+            context.net_gex_status != "NEGATIVE_GAMMA_ZONE"
+            and context.expected_move_lower is not None
             and context.expected_move_upper is not None
         ):
             em_midpoint = (
@@ -122,20 +137,6 @@ class InsightsEngine:
                 "🟢 多頭推進 / 蓄力突破",
                 None,
             )
-
-        # 底牆保衛 (Narrative Trap Override)
-        if context.put_wall > 0 and context.current_price > 0:
-            distance = (
-                context.current_price - context.put_wall
-            ) / context.current_price
-
-            if distance <= 0.02 and context.net_gex_status == "NEGATIVE_GAMMA_ZONE":
-                # 強制覆蓋所有磁吸回升標籤
-                return (
-                    "[底牆保衛 / 嚴防破位踩踏]",
-                    "🛑 底牆保衛 / 嚴防破位踩踏",
-                    "STOP_ALL_BUY",
-                )
 
         if is_near_max_pain and not status_label:
             status_label = "價格接近最大痛點，維持震盪"
