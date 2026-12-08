@@ -807,14 +807,14 @@ def test_fixed_income_hedging_whitelist() -> None:
 
 
 def test_bullish_momentum_tag_priority() -> None:
-    """測試強勢突破標的正確短路，不觸發跌破底牆"""
+    """測試正 Gamma 強勢突破標的正確短路，且負 Gamma 區間禁止回傳多頭推進。"""
     from market_analysis.insights_engine import RiskInsightsContext, InsightsEngine
 
     context = RiskInsightsContext(
         symbol="AVGO",
         current_price=388.69,
         put_wall=360.0,  # fallback putwall
-        net_gex_status="NEGATIVE_GAMMA_ZONE",
+        net_gex_status="POSITIVE_GAMMA",
         term_structure=1.0,
         uoa_institutional_short_call=False,
         iv_rank=0.5,
@@ -829,6 +829,24 @@ def test_bullish_momentum_tag_priority() -> None:
     dmp_label, status_label, suggestion = InsightsEngine.generate_cro_insight(context)
     assert status_label == "🟢 多頭推進 / 蓄力突破"
     assert "底牆保衛" not in (status_label or "")
+
+    neg_context = RiskInsightsContext(
+        symbol="AVGO",
+        current_price=388.69,
+        put_wall=360.0,
+        net_gex_status="NEGATIVE_GAMMA_ZONE",
+        term_structure=1.0,
+        uoa_institutional_short_call=False,
+        iv_rank=0.5,
+        max_pain_deviation_pct=0.029,
+        can_trade_spreads=True,
+        cash_reserve_protection=True,
+        expected_move_lower=377.29,
+        expected_move_upper=400.09,
+        sqz_mom=9.2,
+    )
+    _, neg_status, _ = InsightsEngine.generate_cro_insight(neg_context)
+    assert neg_status != "🟢 多頭推進 / 蓄力突破"
 
 
 def test_gex_empty_heatmap_degradation() -> Any:
