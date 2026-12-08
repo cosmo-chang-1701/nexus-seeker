@@ -14,6 +14,7 @@ from typing import Any, Optional
 from unittest.mock import patch
 
 from cogs.embed_builders.market_embeds import (
+    _format_rr_stop_cell,
     _radar_sto_eligible,
     build_radar_scan_embed,
 )
@@ -419,3 +420,100 @@ def test_hvn_lvn_near_alerts_safely_read_vp_data() -> None:
     )
     table, _, _ = _build([row_none_vp])
     assert "TEST" in table
+
+
+def test_radar_sto_eligible_excludes_weekly_pin_noise_calls() -> None:
+    """DTE <= 2 或 WEEKLY_PIN_NOISE 之 Call STO 必須從雷達物理封頂判定排除。"""
+    assert (
+        _radar_sto_eligible(
+            {
+                "strike": 131.0,
+                "type": "CALL",
+                "action": "STO",
+                "dte": 0,
+                "sto_dte_bucket": "WEEKLY_PIN_NOISE",
+            }
+        )
+        is False
+    )
+    assert _radar_sto_eligible({"strike": 131.0, "type": "CALL", "dte": 2}) is False
+    # 同為 DTE <= 2 的 PUT STO 仍可保留於 STO 顯示清單（僅排除 Call 雜訊）
+    assert _radar_sto_eligible({"strike": 95.0, "type": "PUT", "dte": 0}) is True
+    # DTE >= 5 中期封頂仍維持合資格
+    assert (
+        _radar_sto_eligible(
+            {
+                "strike": 131.0,
+                "type": "CALL",
+                "dte": 5,
+                "sto_dte_bucket": "MIDTERM_TWO_STAGE",
+            }
+        )
+        is True
+    )
+
+
+def test_spcx_dte0_weekly_pin_noise_does_not_veto_or_cap_rr() -> None:
+    """SPCX DTE=0 WEEKLY_PIN_NOISE Call STO 不得觸發 STO 封頂禁止進場或壓縮 R/R。"""
+    dte0_call_sto = {
+        "strike": 131.0,
+        "type": "CALL",
+        "action": "STO",
+        "dte": 0,
+        "sto_dte_bucket": "WEEKLY_PIN_NOISE",
+        "volume": 2000,
+        "oi": 500,
+    }
+    row = _scan_row(
+        symbol="SPCX",
+        quote={"c": 129.0, "dp": 1.0},
+        gex_metrics={"put_wall": 124.0, "call_wall": 145.0, "net_gex": 5_000_000.0},
+        psq_result={"momentum": 5.0, "direction": "Long", "is_squeezing": False},
+        uoa=[dte0_call_sto],
+        radar_cache={
+            "sto_strikes": [dte0_call_sto],
+            "physical_cap_above_spot": False,
+        },
+        atr_15m=0.8,
+    )
+    # 模擬接近 Call Wall（143.0 vs 145.0）時，DTE=0 Call STO 也不得觸發 STO 禁止進場
+    row_near_cw = _scan_row(
+        symbol="SPCX",
+        quote={"c": 143.0, "dp": 1.0},
+        gex_metrics={"put_wall": 124.0, "call_wall": 145.0, "net_gex": 5_000_000.0},
+        psq_result={"momentum": 5.0, "direction": "Long", "is_squeezing": False},
+        uoa=[{**dte0_call_sto, "strike": 144.0}],
+        radar_cache={
+            "sto_strikes": [{**dte0_call_sto, "strike": 144.0}],
+            "physical_cap_above_spot": False,
+        },
+    )
+    table_near_cw, _, _ = _build([row_near_cw])
+    assert "禁止進場：偵測到 STO 物理封頂" not in table_near_cw
+
+    # 直接驗證 _format_rr_stop_cell 忽略 DTE=0 WEEKLY_PIN_NOISE Call STO 封頂
+    # price=129, call_wall=145 -> reward=16; put_wall=124, atr_15m=0.8 -> stop=123.6, risk=5.4 -> rr=2.96x
+    rr_cell = _format_rr_stop_cell(
+        129.0,
+        145.0,
+        124.0,
+        0.8,
+        [dte0_call_sto],
+        [dte0_call_sto],
+        None,
+    )
+    assert rr_cell == "✅2.96x ($123.6)"
+    table_main, _, _ = _build([row])
+    assert "✅2.96x ($123.6)" in table_main
+
+
+def test_format_rr_stop_cell_enforces_8pct_stop_width_cap() -> None:
+    """即使 R/R >= 2.20x，只要停損寬度 > 8.0%，一律標示 ⛔ 而非 ✅。"""
+    # price=100, call_wall=130 -> reward=30; put_wall=91, atr_15m=1.0 -> stop=90.5, risk=9.5 (9.5% > 8.0%)
+    # rr = 30 / 9.5 = 3.16x >= 2.20，但停損寬度超標 -> 必須為 ⛔
+    wide_cell = _format_rr_stop_cell(100.0, 130.0, 91.0, 1.0, [], [], None)
+    assert wide_cell == "⛔3.16x ($90.5)"
+
+    # 邊界內：risk = 8.0 (8.0% <= 8.0%), reward = 20.0 -> rr = 2.50x >= 2.20 -> ✅
+    ok_cell = _format_rr_stop_cell(100.0, 120.0, 92.5, 1.0, [], [], None)
+    assert ok_cell == "✅2.50x ($92.0)"

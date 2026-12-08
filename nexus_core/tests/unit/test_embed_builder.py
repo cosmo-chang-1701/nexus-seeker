@@ -1448,7 +1448,8 @@ def test_build_radar_scan_embed() -> None:
     assert "🧠 核心 AI 暨持倉量化雷達" in get_embed_text(embed)
     assert "AMD" in get_embed_text(embed)
     assert "MRVL" in get_embed_text(embed)
-    assert "超跌磁吸" in get_embed_text(embed)
+    assert "痛點磁吸不成立" in get_embed_text(embed)
+    assert "超跌磁吸" not in get_embed_text(embed)
     assert "籌碼斷層" in get_embed_text(embed)
 
 
