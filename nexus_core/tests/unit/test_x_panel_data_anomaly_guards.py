@@ -99,6 +99,33 @@ def test_a_push_stop_below_entry_unchanged() -> None:
     assert "較低者" in text and "錨點已失守" not in text
 
 
+def test_crwd_wide_stop_squeeze_entry_embed_demoted() -> None:
+    import discord
+
+    ev = SimpleNamespace(
+        result=SimpleNamespace(
+            status="ENTRY", tier=2, size_pct=1.5, triggers=["D"], reason="T2"
+        ),
+        matrix={},
+        resistance=None,
+    )
+    embed = create_squeeze_entry_embed(
+        "CRWD",
+        ev,
+        passed=True,
+        reason="T2",
+        entry_price=255.44,
+        stop_loss=186.55,
+    )
+    text = "\n".join(f.value or "" for f in embed.fields)
+    assert embed.color != discord.Color.green()
+    assert "✅ 建議建倉" not in text
+    assert "⏸ 觀察名單（停損超寬淘汰）" in text
+    assert "部位上限: 總資產 1.5%" in text and "建議部位" not in text
+    assert "⚠ 停損超寬（-26.97% > 8.0%）" in text
+    assert "（D 擠壓區間低點與 20SMA 較低者 − 0.5×ATR₁D）" in text
+
+
 # --- B Kelly 0 口原因 ---------------------------------------------------------
 
 
