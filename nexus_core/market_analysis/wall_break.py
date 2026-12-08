@@ -63,6 +63,8 @@ class OptionsSnapshot:
     sqz_momentum: Optional[float] = None
     call_wall: Optional[float] = None
     previous_call_wall: Optional[float] = None
+    is_sqz_expanding: Optional[bool] = None
+    gamma_flip: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -379,7 +381,9 @@ def _gate_flow(
     )
 
 
-def _gate_skew(t: WallBreakTrigger, opt: OptionsSnapshot) -> GateResult:
+def _gate_skew(
+    t: WallBreakTrigger, bar: BarSnapshot, opt: OptionsSnapshot
+) -> GateResult:
     pct = opt.skew_percentile
     if pct is None or opt.skew_is_fallback:
         return GateResult("skew", "偏斜百分位", "UNKNOWN", "Skew 百分位資料不足")
@@ -392,6 +396,9 @@ def _gate_skew(t: WallBreakTrigger, opt: OptionsSnapshot) -> GateResult:
             opt.sqz_momentum,
             opt.call_wall,
             opt.previous_call_wall,
+            is_sqz_expanding=opt.is_sqz_expanding,
+            spot=bar.close,
+            gamma_flip=opt.gamma_flip,
         ):
             return GateResult(
                 "skew",
@@ -437,7 +444,7 @@ def classify_wall_break(
     rvol = _gate_rvol(bar)
     dayv = _gate_day_volume(bar)
     flow = _gate_flow(trigger, bar, options)
-    skew = _gate_skew(trigger, options)
+    skew = _gate_skew(trigger, bar, options)
     lgex = _gate_local_gex(trigger, options)
     gates = (pen, body, rvol, dayv, flow, skew, lgex)
 

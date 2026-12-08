@@ -574,3 +574,37 @@ def test_flow_breakout_excludes_weekly_pin_noise_sto() -> None:
     }
     g = gate(up(b, opts(uoa=[midterm_sto, bto])), "flow")
     assert g.status == "FAIL" and "STO Call $135 封頂" in g.detail
+
+
+def test_skew_breakout_exemption_requires_sqz_expanding_and_above_gamma_flip() -> None:
+    """高 Skew 豁免須透過 SSOT 檢查 is_sqz_expanding 與 spot >= gamma_flip。"""
+    b = bar(close=103.0)
+    base_kwargs: dict[str, Any] = {
+        "skew_percentile": 92.0,
+        "skew_is_fallback": False,
+        "net_gex": 500_000.0,
+        "sqz_momentum": 1.5,
+        "call_wall": 110.0,
+        "previous_call_wall": 100.0,
+        "is_sqz_expanding": True,
+        "gamma_flip": 101.0,
+    }
+    exempt = gate(up(b, opts(**base_kwargs)), "skew")
+    assert exempt.status == "UNKNOWN"
+    assert "豁免高 Skew 否決" in exempt.detail
+
+    # SQZ 動能雖 > 0 但未擴張（is_sqz_expanding=False）-> 不得豁免
+    not_expanding = gate(
+        up(b, opts(**{**base_kwargs, "is_sqz_expanding": False})), "skew"
+    )
+    assert not_expanding.status == "FAIL"
+    assert up(b, opts(**{**base_kwargs, "is_sqz_expanding": False})).verdict == "FAKE"
+
+    # 現價低於 Gamma Flip（bar.close < opt.gamma_flip）-> 不得豁免
+    below_flip = gate(up(b, opts(**{**base_kwargs, "gamma_flip": 105.0})), "skew")
+    assert below_flip.status == "FAIL"
+    assert up(b, opts(**{**base_kwargs, "gamma_flip": 105.0})).verdict == "FAKE"
+
+    # 現價剛好站上 Gamma Flip（bar.close == opt.gamma_flip）-> 允許豁免
+    at_flip = gate(up(b, opts(**{**base_kwargs, "gamma_flip": 103.0})), "skew")
+    assert at_flip.status == "UNKNOWN"

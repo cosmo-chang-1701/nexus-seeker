@@ -742,3 +742,115 @@ async def test_anchor_older_than_previous_session_skips_post_close() -> None:
         )
     assert out.intraday == []
     e.quote.assert_not_called()
+
+
+# ------------------------------------------------------------------ Skew 豁免欄位接線
+
+
+async def test_wall_break_service_wires_sqz_expanding_and_gamma_flip() -> None:
+    """驗證 WallBreakMonitor 將 is_sqz_expanding 與 gamma_flip 傳遞至 OptionsSnapshot。"""
+    from market_analysis.wall_break import OptionsSnapshot, classify_wall_break
+
+    await _anchor()
+    df = make_15m(overrides={"11:15": BREAK_BAR})
+
+    def _ev(
+        *,
+        is_sqz_expanding: Any = True,
+        gex_override: Optional[dict[str, Any]] = None,
+    ) -> Any:
+        ev = make_eval(skew=92.0, gex=gex_override)
+        ev.metrics.squeeze_momentum = 1.5
+        ev.metrics.is_sqz_expanding = is_sqz_expanding
+        return ev
+
+    captured: list[OptionsSnapshot] = []
+    real_classify = classify_wall_break
+
+    def _spy_classify(trig: Any, bar: Any, opts: OptionsSnapshot) -> Any:
+        captured.append(opts)
+        return real_classify(trig, bar, opts)
+
+    # 1. symbol_gex 含 gamma_flip=102.0 (> spot 101.0) 與 is_sqz_expanding=True -> 低於 Flip 否決豁免
+    gex_below_flip = {
+        "call_wall": 105.0,
+        "put_wall": 85.0,
+        "net_gex": 500_000.0,
+        "previous_call_wall": 100.0,
+        "gamma_flip": 102.0,
+        "gex_profile": {"100": 5000.0, "105": 9000.0},
+        "expiry": "2026-10-30",
+    }
+    with (
+        env(intraday=df),
+        patch(
+            "services.wall_break_service.classify_wall_break", side_effect=_spy_classify
+        ),
+    ):
+        out = await WallBreakMonitor(detect_only=True).process_symbol(
+            "NVDA", _ev(is_sqz_expanding=True, gex_override=gex_below_flip)
+        )
+    assert len(captured) == 1
+    assert captured[0].is_sqz_expanding is True
+    assert captured[0].gamma_flip == 102.0
+    assert out.intraday[0].verdict == "FAKE"
+
+    # 2. 無顯式 gamma_flip 時由 profile 估算（98 < 100 負轉正 -> flip=100.0 <= spot 101.0）；
+    #    但 is_sqz_expanding=False -> 拒絕高 Skew 豁免 -> FAKE
+    await execute_write_async("DELETE FROM wall_break_events")
+    captured.clear()
+    gex_profile_flip = {
+        "call_wall": 105.0,
+        "put_wall": 85.0,
+        "net_gex": 500_000.0,
+        "previous_call_wall": 100.0,
+        "gex_profile": {"98": -2000.0, "100": 5000.0, "105": 9000.0},
+        "expiry": "2026-10-30",
+    }
+    with (
+        env(intraday=df),
+        patch(
+            "services.wall_break_service.classify_wall_break", side_effect=_spy_classify
+        ),
+    ):
+        out_sqz_false = await WallBreakMonitor(detect_only=True).process_symbol(
+            "NVDA", _ev(is_sqz_expanding=False, gex_override=gex_profile_flip)
+        )
+    assert len(captured) == 1
+    assert captured[0].is_sqz_expanding is False
+    assert captured[0].gamma_flip == 100.0
+    assert out_sqz_false.intraday[0].verdict == "FAKE"
+
+    # 3. 兩者皆符合（is_sqz_expanding=True 且 spot 101.0 >= flip 100.0）-> 高 Skew 獲豁免
+    await execute_write_async("DELETE FROM wall_break_events")
+    captured.clear()
+    with (
+        env(intraday=df),
+        patch(
+            "services.wall_break_service.classify_wall_break", side_effect=_spy_classify
+        ),
+    ):
+        out_ok = await WallBreakMonitor(detect_only=True).process_symbol(
+            "NVDA", _ev(is_sqz_expanding=True, gex_override=gex_profile_flip)
+        )
+    assert len(captured) == 1
+    assert captured[0].is_sqz_expanding is True
+    assert captured[0].gamma_flip == 100.0
+    assert out_ok.intraday[0].verdict != "FAKE"
+
+    # 4. 非布林 is_sqz_expanding 退回 None，過期 GEX 時 gamma_flip 為 None
+    await execute_write_async("DELETE FROM wall_break_events")
+    captured.clear()
+    gex_stale = {**gex_below_flip, "_is_stale_cache": True}
+    with (
+        env(intraday=df),
+        patch(
+            "services.wall_break_service.classify_wall_break", side_effect=_spy_classify
+        ),
+    ):
+        await WallBreakMonitor(detect_only=True).process_symbol(
+            "NVDA", _ev(is_sqz_expanding="not_a_bool", gex_override=gex_stale)
+        )
+    assert len(captured) == 1
+    assert captured[0].is_sqz_expanding is None
+    assert captured[0].gamma_flip is None

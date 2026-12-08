@@ -30,6 +30,7 @@ from database.wall_break import (
     upsert_wall_anchor,
 )
 from market_analysis.atr_utils import compute_atr_15m_from_df
+from market_analysis.index_microstructure import estimate_symbol_gamma_flip
 from market_analysis.push_engine.clock import CONFIRMATION_WINDOW_ET, is_within
 from market_analysis.price_volume_alert import (
     compute_time_of_day_volume_stats,
@@ -353,6 +354,23 @@ class WallBreakMonitor:
                     or _wall_or_none(getattr(metrics, "previous_call_wall", None))
                     or a_call
                 )
+                raw_sqz_exp = getattr(metrics, "is_sqz_expanding", None)
+                is_sqz_expanding = (
+                    raw_sqz_exp if isinstance(raw_sqz_exp, bool) else None
+                )
+                gamma_flip: Optional[float] = None
+                if gex_fresh:
+                    raw_gf = _opt_float(
+                        symbol_gex.get("gamma_flip") or symbol_gex.get("zero_gamma")
+                    )
+                    if raw_gf is not None and raw_gf > 0:
+                        gamma_flip = raw_gf
+                    elif profile:
+                        est_gf = _opt_float(
+                            estimate_symbol_gamma_flip(profile, bar.close)
+                        )
+                        if est_gf is not None and est_gf > 0:
+                            gamma_flip = est_gf
                 options = OptionsSnapshot(
                     gex_profile=profile if gex_fresh else {},
                     skew_percentile=metrics.skew_percentile,
@@ -364,6 +382,8 @@ class WallBreakMonitor:
                     sqz_momentum=_opt_float(getattr(metrics, "squeeze_momentum", None)),
                     call_wall=call_wall if gex_fresh else None,
                     previous_call_wall=prev_cw if gex_fresh else None,
+                    is_sqz_expanding=is_sqz_expanding,
+                    gamma_flip=gamma_flip,
                 )
                 result = classify_wall_break(trig, bar, options)
 
