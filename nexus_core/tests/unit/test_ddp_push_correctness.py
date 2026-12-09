@@ -207,7 +207,6 @@ def _scan_cog(reports: List[Dict[str, Any]], record_result: bool = True) -> Any:
             {"symbol": "AAA", "status": "x", "strategy": "S", "is_high_risk_vol": False}
         ]
     )
-    ts.run_market_scan = AsyncMock(return_value={})
     cog.trading_service = ts
     return cog
 
@@ -254,6 +253,34 @@ async def test_auto_scan_pushes_only_new_fiscal_period() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_by", ["channel", "alert_mode"])
+async def test_auto_scan_without_recipients_keeps_fiscal_quota(blocked_by: str) -> None:
+    cog = _scan_cog([_REPORT])
+    p1, p2, p3, p4, p5 = _scan_patches()
+    if blocked_by == "channel":
+        p3 = patch(
+            "cogs.trading.scan.is_channel_enabled",
+            new_callable=AsyncMock,
+            return_value=False,
+        )
+    with p1, p2, p3, p4, p5, patch(
+        "cogs.trading.scan.notify", new_callable=AsyncMock
+    ) as m_notify, patch(
+        "services.mdd_guard_service.is_red_lockout_active",
+        new=AsyncMock(return_value=False),
+    ), patch.object(
+        cog,
+        "_should_send_alert",
+        new_callable=AsyncMock,
+        return_value=blocked_by != "alert_mode",
+    ):
+        await cog._run_market_scan_logic(is_auto=True)
+
+    cog.trading_service.ddp_inspector.record_signal.assert_not_awaited()
+    m_notify.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_forced_scan_replies_only_to_admin() -> None:
     cog = _scan_cog([_REPORT])
     admin = MagicMock()
@@ -262,9 +289,7 @@ async def test_forced_scan_replies_only_to_admin() -> None:
     p1, p2, p3, p4, p5 = _scan_patches()
     with p1, p2, p3, p4, p5, patch(
         "cogs.trading.scan.notify", new_callable=AsyncMock
-    ) as m_notify, patch(
-        "cogs.trading.scan.notify_many", new_callable=AsyncMock
-    ), patch.object(
+    ) as m_notify, patch.object(
         cog, "_should_send_alert", new_callable=AsyncMock, return_value=True
     ):
         await cog._run_market_scan_logic(is_auto=False, triggered_by=admin)
