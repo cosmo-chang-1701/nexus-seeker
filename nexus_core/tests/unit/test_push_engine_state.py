@@ -40,7 +40,9 @@ from database.push_engine_state import (
     get_dry_run_log,
     get_latest_action,
     get_engine_positions,
+    get_open_actions_before,
     get_opex_reeval_items,
+    has_open_action,
     get_pending_oi_sto_caps,
     increment_active_trades,
     log_dry_run,
@@ -571,3 +573,84 @@ async def test_get_latest_action_returns_newest(db_conn: Any) -> None:
     assert latest.execute_trade_date == "2026-12-04"
     assert latest.user_id == 1
     assert get_latest_action(1, "DRY", "NVDA 2027-01-15 C150", "CC_CLOSE") is None
+
+
+@pytest.mark.asyncio
+async def test_has_open_action_by_user_mode_kind_and_status(db_conn: Any) -> None:
+    kind = ACTION_MINUS3X_LIQUIDATE
+    assert has_open_action(1, MODE_LIVE, kind) is False  # 空表為 False（讀取成功）
+
+    await schedule_action(1, MODE_LIVE, "SQQQ", kind, "r", "2026-12-03", "2026-12-04")
+    assert has_open_action(1, MODE_LIVE, kind) is True
+    assert has_open_action(2, MODE_LIVE, kind) is False  # 其他使用者
+    assert has_open_action(1, MODE_DRY_RUN, kind) is False  # 其他模式
+    assert has_open_action(1, MODE_LIVE, ACTION_CH4_TIME_STOP) is False  # 其他種類
+
+    [action] = get_actions_for_date(MODE_LIVE, "2026-12-04")
+    await update_action_status(action.id, ACTION_STATUS_REMINDED)
+    assert has_open_action(1, MODE_LIVE, kind) is True  # REMINDED 仍未結案
+    await update_action_status(action.id, "EXECUTED")
+    assert has_open_action(1, MODE_LIVE, kind) is False
+    await update_action_status(action.id, ACTION_STATUS_CANCELLED)
+    assert has_open_action(1, MODE_LIVE, kind) is False
+
+
+def test_has_open_action_rejects_unknown_mode_and_propagates_read_failure() -> None:
+    with pytest.raises(ValueError):
+        has_open_action(1, "PAPER", ACTION_MINUS3X_LIQUIDATE)
+    with patch(
+        "database.push_engine_state.get_read_connection",
+        side_effect=RuntimeError("db down"),
+    ):
+        with pytest.raises(RuntimeError):
+            has_open_action(1, MODE_LIVE, ACTION_MINUS3X_LIQUIDATE)
+
+
+@pytest.mark.asyncio
+async def test_has_open_action_min_execute_date_bounds_stale_rows(db_conn: Any) -> None:
+    kind = ACTION_MINUS3X_LIQUIDATE
+    await schedule_action(1, MODE_LIVE, "SQQQ", kind, "r", "2026-11-18", "2026-11-19")
+
+    assert has_open_action(1, MODE_LIVE, kind) is True  # 無下限：任何年齡都算
+    assert has_open_action(1, MODE_LIVE, kind, "2026-11-19") is True  # 下限含當日
+    assert has_open_action(1, MODE_LIVE, kind, "2026-11-20") is False  # 更舊者不計入
+    assert has_open_action(2, MODE_LIVE, kind, "2026-11-01") is False
+
+
+@pytest.mark.asyncio
+async def test_get_open_actions_before_has_no_age_cap(db_conn: Any) -> None:
+    kind = ACTION_MINUS3X_LIQUIDATE
+    for symbol, exec_day in (("SQQQ", "2026-01-05"), ("SPXU", "2026-12-03")):
+        await schedule_action(1, MODE_LIVE, symbol, kind, "r", "2026-01-02", exec_day)
+    await schedule_action(1, MODE_LIVE, "SOXS", kind, "r", "2026-12-03", "2026-12-04")
+    await schedule_action(
+        2, MODE_DRY_RUN, "SQQQ", kind, "r", "2026-01-02", "2026-01-05"
+    )
+    await schedule_action(
+        1, MODE_LIVE, "SQQQ", ACTION_CH4_TIME_STOP, "r", "2026-01-02", "2026-01-06"
+    )
+    [done] = [
+        a for a in get_actions_for_date(MODE_LIVE, "2026-12-03") if a.symbol == "SPXU"
+    ]
+    await update_action_status(done.id, ACTION_STATUS_CANCELLED)  # 已結案不列入
+
+    rows = get_open_actions_before(MODE_LIVE, kind, "2026-12-04")
+
+    assert [(r.symbol, r.execute_trade_date) for r in rows] == [("SQQQ", "2026-01-05")]
+    assert [
+        r.symbol for r in get_open_actions_before(MODE_LIVE, kind, "2026-12-05")
+    ] == [
+        "SQQQ",
+        "SOXS",
+    ]
+
+
+def test_get_open_actions_before_validates_mode_and_propagates_read_failure() -> None:
+    with pytest.raises(ValueError):
+        get_open_actions_before("PAPER", ACTION_MINUS3X_LIQUIDATE, "2026-12-04")
+    with patch(
+        "database.push_engine_state.get_read_connection",
+        side_effect=RuntimeError("db down"),
+    ):
+        with pytest.raises(RuntimeError):
+            get_open_actions_before(MODE_LIVE, ACTION_MINUS3X_LIQUIDATE, "2026-12-04")

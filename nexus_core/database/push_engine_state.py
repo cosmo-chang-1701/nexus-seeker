@@ -380,6 +380,91 @@ def get_latest_action(
     )
 
 
+def has_open_action(
+    user_id: int,
+    mode: str,
+    action_kind: str,
+    min_execute_date: Optional[str] = None,
+) -> bool:
+    """使用者在指定模式下，是否有該種類尚未結案（PENDING／REMINDED）的排程動作。
+
+    `min_execute_date`（ISO 日期，含）若有給，只計入 `execute_trade_date >= min_execute_date`
+    的列，讓太舊、永遠沒人收尾的殘留列不會永久壓制呼叫端（例如體制避險建議）。
+    讀取失敗直接拋出，由呼叫端決定 fail-closed，不得當成「沒有未結案動作」。
+    """
+    _validate_mode(mode)
+    conn = get_read_connection()
+    try:
+        row = conn.execute(
+            """
+            SELECT 1
+            FROM push_engine_scheduled_actions
+            WHERE user_id = ? AND mode = ? AND action_kind = ?
+              AND status IN (?, ?)
+              AND (? IS NULL OR execute_trade_date >= ?)
+            LIMIT 1
+            """,
+            (
+                user_id,
+                mode,
+                action_kind,
+                ACTION_STATUS_PENDING,
+                ACTION_STATUS_REMINDED,
+                min_execute_date,
+                min_execute_date,
+            ),
+        ).fetchone()
+    finally:
+        conn.close()
+    return row is not None
+
+
+def get_open_actions_before(
+    mode: str, action_kind: str, before_execute_date: str
+) -> list[ScheduledAction]:
+    """所有 `execute_trade_date < before_execute_date` 且尚未結案（PENDING／REMINDED）的排程。
+
+    不設年齡上限（依執行日、id 排序），供排程 Cog 逐筆收尾逾期與殘留列。
+    讀取失敗直接拋出，由呼叫端決定 fail-closed，不得當成「沒有未結案動作」。
+    """
+    _validate_mode(mode)
+    conn = get_read_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, user_id, symbol, action_kind, reason,
+                   created_trade_date, execute_trade_date, status
+            FROM push_engine_scheduled_actions
+            WHERE mode = ? AND action_kind = ?
+              AND status IN (?, ?)
+              AND execute_trade_date < ?
+            ORDER BY execute_trade_date, id
+            """,
+            (
+                mode,
+                action_kind,
+                ACTION_STATUS_PENDING,
+                ACTION_STATUS_REMINDED,
+                before_execute_date,
+            ),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [
+        ScheduledAction(
+            id=int(r[0]),
+            user_id=int(r[1]),
+            symbol=str(r[2]),
+            action_kind=str(r[3]),
+            reason=r[4],
+            created_trade_date=str(r[5]),
+            execute_trade_date=str(r[6]),
+            status=str(r[7]),
+        )
+        for r in rows
+    ]
+
+
 def get_dry_run_log(
     trade_date: str,
     user_id: Optional[int] = None,

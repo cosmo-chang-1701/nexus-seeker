@@ -1,10 +1,16 @@
 """兩級體制避險引擎 (market_analysis.dynamic_rollover.regime_hedge) 單元測試。"""
 
-from typing import Any, Dict, List, Optional
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, Iterator, List, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
 
+import config
+from market_time import is_nyse_trading_day
+from database import push_engine_state as push_state
 from market_analysis.dynamic_rollover import DynamicRolloverEngine
 from market_analysis.index_microstructure import MarketRegimeInputs
 from market_analysis.dynamic_rollover.regime_hedge_timing import MacroFreezeStatus
@@ -440,3 +446,171 @@ async def test_stop_short_excludes_channel4_liquidation_from_minus3x() -> None:
     assert plan_mixed.mode == "STOP_SHORT"
     assert [leg.symbol for leg in plan_mixed.legs] == ["SQQQ"]
     assert any("NVDA" in n and "通道 4" in n for n in plan_mixed.notes)
+
+
+# ---------------------------------------------------------------------------
+# 推播引擎 −3x 實推接管（D11）：雙旗標皆開時舊版 EXIT_MINUS3X 不再推送
+# ---------------------------------------------------------------------------
+_LEGACY_EXIT_REASON = (
+    "🛑 **−3x 波段出場紀律（次日無條件平倉）**\n"
+    "大盤 Regime: `SHORT_GAMMA_CRITICAL`；平倉標的：SQQQ。"
+)
+_HAS_OPEN = "database.push_engine_state.has_open_action"
+
+
+def _today_et() -> date:
+    return datetime.now(ZoneInfo("America/New_York")).date()
+
+
+@contextmanager
+def _flags(live: bool, minus3x: bool) -> Iterator[None]:
+    with (
+        patch.object(config, "PUSH_ENGINE_LIVE_ENABLED", live),
+        patch.object(config, "PUSH_ENGINE_LIVE_MINUS3X_ENABLED", minus3x),
+    ):
+        yield
+
+
+def _exit_assets() -> List[Dict[str, Any]]:
+    """SQQQ 持有滿 10 個交易日：舊版時間上限規則必然觸發出場。"""
+    return [
+        _asset("SQQQ", 10000.0, holding_trading_days=10),
+        _asset("NVDA", 40000.0),
+    ]
+
+
+async def test_legacy_exit_minus3x_unchanged_when_flags_off() -> None:
+    with _flags(False, False), patch(_HAS_OPEN, side_effect=AssertionError("不得讀取")):
+        out = await _run(_exit_assets(), "SHORT_GAMMA_CRITICAL")
+
+    assert len(out) == 1
+    ins = out[0]
+    assert ins["action"] == "EXIT_MINUS3X"
+    assert ins["reason"] == _LEGACY_EXIT_REASON
+    assert ins["suggested_strategy"] == "無條件次日平倉 −3x（SQQQ）→ 轉入 BOXX"
+    assert ins["target_core"] == "BOXX"
+    assert ins["hedge_plan"].mode == "EXIT_MINUS3X"
+    assert ins["hedge_plan"].liquidate_symbols == ("SQQQ",)
+    assert ins["hedge_plan"].legs == ()
+
+
+@pytest.mark.parametrize("flags", [(True, False), (False, True)])
+async def test_legacy_exit_minus3x_unchanged_when_only_one_flag_on(
+    flags: tuple[bool, bool],
+) -> None:
+    with _flags(*flags), patch(_HAS_OPEN, side_effect=AssertionError("不得讀取")):
+        out = await _run(_exit_assets(), "SHORT_GAMMA_CRITICAL")
+
+    assert [i["action"] for i in out] == ["EXIT_MINUS3X"]
+    assert out[0]["reason"] == _LEGACY_EXIT_REASON
+
+
+async def test_both_flags_on_suppress_legacy_exit_and_do_not_fall_through() -> None:
+    # NVDA 無勝率：若落入避險試算，會產出 HEDGE_TIER2（出場日反而建議加碼 −3x）
+    with _flags(True, True):
+        out = await _run(_exit_assets(), "SHORT_GAMMA_CRITICAL", no_edge=True)
+
+    assert out == []
+
+
+async def test_both_flags_on_pending_live_action_returns_empty() -> None:
+    await push_state.schedule_action(
+        1,
+        "LIVE",
+        "SQQQ",
+        "MINUS3X_LIQUIDATE",
+        "r",
+        "2026-12-03",
+        _today_et().isoformat(),
+    )
+    assets = [_asset("NVDA", 50000.0, put_wall=120.0)]
+    with _flags(False, False):  # 對照：旗標關閉時照常產出第一級
+        assert [i["action"] for i in await _run(assets, "NORMAL")] == ["HEDGE_TIER1"]
+    with _flags(True, True):
+        assert await _run(assets, "NORMAL") == []
+
+
+async def test_both_flags_on_reminded_live_action_also_returns_empty() -> None:
+    day = _today_et().isoformat()
+    await push_state.schedule_action(
+        1, "LIVE", "SQQQ", "MINUS3X_LIQUIDATE", "r", "2026-12-03", day
+    )
+    [action] = push_state.get_actions_for_date("LIVE", day)
+    await push_state.update_action_status(action.id, "REMINDED")
+    with _flags(True, True):
+        out = await _run([_asset("NVDA", 50000.0, put_wall=120.0)], "NORMAL")
+
+    assert out == []
+
+
+@pytest.mark.parametrize(
+    ("mode", "kind", "status", "user"),
+    [
+        ("DRY_RUN", "MINUS3X_LIQUIDATE", "PENDING", 1),  # 乾跑命名空間不算
+        ("LIVE", "CC_CLOSE", "PENDING", 1),  # 其他種類不算
+        ("LIVE", "MINUS3X_LIQUIDATE", "EXECUTED", 1),  # 已結案不算
+        ("LIVE", "MINUS3X_LIQUIDATE", "CANCELLED", 1),
+        ("LIVE", "MINUS3X_LIQUIDATE", "PENDING", 2),  # 其他使用者不算
+    ],
+)
+async def test_both_flags_on_non_blocking_actions_keep_normal_hedge(
+    mode: str, kind: str, status: str, user: int
+) -> None:
+    day = _today_et().isoformat()
+    await push_state.schedule_action(user, mode, "SQQQ", kind, "r", "2026-12-03", day)
+    [action] = push_state.get_actions_for_date(mode, day)
+    await push_state.update_action_status(action.id, status)
+    with _flags(True, True):
+        out = await _run([_asset("NVDA", 50000.0, put_wall=120.0)], "NORMAL")
+
+    assert [i["action"] for i in out] == ["HEDGE_TIER1"]
+
+
+async def test_both_flags_on_pending_read_failure_fails_closed() -> None:
+    with _flags(True, True), patch(_HAS_OPEN, side_effect=RuntimeError("db down")):
+        out = await _run([_asset("NVDA", 50000.0, put_wall=120.0)], "NORMAL")
+
+    assert out == []  # 讀取失敗不當成「沒有排程」：不產生任何避險建議
+
+
+async def test_both_flags_on_held_minus3x_without_exit_keeps_hedging() -> None:
+    # SQQQ 持有僅 3 日、緩衝 −2%（< −1%）、VTS 1.2：舊版出場規則皆未觸發
+    assets = [
+        _asset("SQQQ", 10000.0, holding_trading_days=3),
+        _asset("NVDA", 50000.0, put_wall=120.0),
+    ]
+    inputs = _inputs(vts=1.2, spot=98.0, flip=100.0, regime="NORMAL")
+    with _flags(True, True):
+        out = await _run(assets, "NORMAL", inputs=inputs)
+
+    assert [i["action"] for i in out] == ["HEDGE_TIER1"]
+
+
+async def test_both_flags_on_stale_open_row_never_suppresses_hedging() -> None:
+    # 執行日早於前一交易日（遠超過回看窗）的殘留列：排程 Cog 會收尾，但在那之前
+    # 絕不可永久壓制該使用者的全部避險建議
+    stale = (_today_et() - timedelta(days=30)).isoformat()
+    await push_state.schedule_action(
+        1, "LIVE", "SQQQ", "MINUS3X_LIQUIDATE", "r", "2026-01-01", stale
+    )
+    assert push_state.has_open_action(1, "LIVE", "MINUS3X_LIQUIDATE") is True
+    with _flags(True, True):
+        out = await _run([_asset("NVDA", 50000.0, put_wall=120.0)], "NORMAL")
+
+    assert [i["action"] for i in out] == ["HEDGE_TIER1"]
+
+
+async def test_both_flags_on_previous_trading_day_row_still_suppresses() -> None:
+    # 前一交易日的未結案列（今日 09:55 才會逾期收尾）仍屬有效的未結案出場
+    prev = _today_et() - timedelta(days=1)
+    for _ in range(10):
+        if is_nyse_trading_day(prev):
+            break
+        prev -= timedelta(days=1)
+    await push_state.schedule_action(
+        1, "LIVE", "SQQQ", "MINUS3X_LIQUIDATE", "r", "2026-01-01", prev.isoformat()
+    )
+    with _flags(True, True):
+        out = await _run([_asset("NVDA", 50000.0, put_wall=120.0)], "NORMAL")
+
+    assert out == []
