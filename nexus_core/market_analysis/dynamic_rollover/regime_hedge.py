@@ -10,9 +10,11 @@
 """
 
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
+
+import config
 
 from . import logger
 from ._shared import format_cash_impact, sum_gtc_buy_commitment
@@ -88,6 +90,17 @@ def _resolve_holding_trading_days(
         return None
 
 
+def _previous_trading_day(today: date) -> date:
+    """today 之前最近一個 NYSE 交易日（最多回看 10 天；找不到拋 ValueError）。"""
+    from market_time import is_nyse_trading_day
+
+    for back in range(1, 11):
+        candidate = today - timedelta(days=back)
+        if is_nyse_trading_day(candidate):
+            return candidate
+    raise ValueError("回看 10 天內找不到交易日")
+
+
 def _pick_tier1_inverse_symbol(symbols: List[str]) -> str:
     """標普 500 寬基持倉以 SH（-1x）對沖，其餘沿用 PSQ（-1x）。"""
     if symbols and all(s.upper() in BROAD_SP500_SYMBOLS for s in symbols):
@@ -160,6 +173,37 @@ async def evaluate_regime_hedge_impl(
         if str(a.get("symbol", "")).upper() in MINUS3X_ETF_SYMBOLS
         and float(a.get("quantity", 0.0) or 0.0) > 0.0
     ]
+
+    # 推播引擎 −3x 清倉實推啟用時（兩旗標皆開）以推播引擎為準：使用者已有未結案的 LIVE
+    # 清倉排程就不再產生任何避險建議（避免在出場日建議加碼 −3x）；排程讀取失敗 fail-closed。
+    live_minus3x = config.minus3x_live_enabled()
+    if live_minus3x:
+        from database.push_engine_state import (
+            ACTION_MINUS3X_LIQUIDATE,
+            MODE_LIVE,
+            has_open_action,
+        )
+
+        try:
+            # 只計入「前一交易日起」的未結案排程：更舊的殘留列（排程 Cog 會逐筆收尾）
+            # 絕不可永久壓制避險建議
+            floor_day = _previous_trading_day(datetime.now(_NY_TZ).date())
+            pending_liquidation = has_open_action(
+                user_id,
+                MODE_LIVE,
+                ACTION_MINUS3X_LIQUIDATE,
+                floor_day.isoformat(),
+            )
+        except Exception as e:
+            logger.error(
+                f"[REGIME_HEDGE] 讀取 −3x 清倉排程失敗，fail-closed 略過體制避險: {e}"
+            )
+            return []
+        if pending_liquidation:
+            logger.info(
+                f"[REGIME_HEDGE] 使用者 {user_id} 有未結案的 −3x 清倉排程，略過體制避險"
+            )
+            return []
 
     if (
         regime
@@ -250,6 +294,14 @@ async def evaluate_regime_hedge_impl(
             dec = evaluate_minus3x_exit(sym, days, vts_val, spot_val, flip_val)
             if dec.should_exit:
                 exit_decisions.append(dec)
+        if exit_decisions and live_minus3x:
+            # 推播引擎接管 −3x 出場（D11）：不推送舊版 EXIT_MINUS3X 卡，也不落入避險試算
+            # （出場日不得建議新增 −3x）；出場提醒由 minus3x_live_scheduler 負責。
+            logger.info(
+                f"[REGIME_HEDGE] 使用者 {user_id} −3x 出場訊號由推播引擎接管，"
+                "略過舊版 EXIT_MINUS3X"
+            )
+            return []
         if exit_decisions:
             exit_syms_set = {d.symbol for d in exit_decisions}
             exit_syms = tuple(sorted(exit_syms_set))
