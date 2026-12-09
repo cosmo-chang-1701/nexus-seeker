@@ -43,6 +43,8 @@ _KV_CACHE_DEDUP_KEY_PREFIXES: tuple[str, ...] = (
     "wall_break_",
     "mdd_guard_",
     "cc_close_",
+    "event_cal_alert_",
+    "hedge_spike_alert_",
 )
 # 新增任何「每日去重旗標」寫入點時，必須同步加入上方白名單，否則旗標會永久堆積；
 # 由 tests/unit/test_kv_cache_dedup_whitelist.py 以 AST 掃描強制。
@@ -414,3 +416,22 @@ __all__ = [
     "purge_stale_kv_cache_dedup_keys",
     "purge_stale_kv_cache_by_prefix",
 ]
+
+
+def get_kv_cache_or_raise(key: str) -> Optional[Any]:
+    """同 get_kv_cache()，但讀取失敗時讓例外往上拋，而不是吞掉後回傳 None。
+
+    供必須區分「查無旗標」與「讀取失敗」的去重判斷使用（讀取失敗 ≠ 未提醒）。
+    """
+    conn = None
+    try:
+        conn = get_read_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT value FROM kv_cache WHERE key = ?", (key,))
+        row = cursor.fetchone()
+        if row:
+            return json.loads(row[0])
+        return None
+    finally:
+        if conn:
+            conn.close()

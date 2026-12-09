@@ -1,17 +1,17 @@
 from typing import Any
 import asyncio
 import logging
-from datetime import datetime
 from zoneinfo import ZoneInfo
 from typing import List
 
 from cogs.embed_builder import create_proactive_event_alert_embed
+import database
+from database.cache import get_kv_cache_or_raise
 from database import get_full_user_context
 from services.calendar_service import calendar_service
 from database.user_settings import get_all_user_ids
-import market_time
 
-from services.market_data_service import BoundedCache, get_quote
+from services.market_data_service import get_quote
 from services.notification_dispatcher import is_channel_enabled, notify_many
 
 logger = logging.getLogger(__name__)
@@ -185,18 +185,31 @@ class EventMonitor:
 
     def __init__(self, bot: Any):
         self.bot = bot
-        # Cache to track alerted events to prevent spam
-        # Key: (user_id, event_type, event_id, event_date)
-        # Max 2000 entries should be enough for many users and events
-        self._alerted_cache = BoundedCache(max_size=2000)
 
-    async def check_upcoming_events(self) -> None:
+    def is_leader(self) -> bool:
+        """只有明確為 leader 的實例才會檢查並推播事件預警。"""
+        return getattr(self.bot, "_is_leader_instance", False) is True
+
+    @staticmethod
+    def _dedup_suffix(uid: int, e: Any) -> str:
+        """單一事件持久化去重鍵 `event_cal_alert_` 之後的部分（重啟、藍綠部署後仍有效）。"""
+        if e.type == "ECONOMIC":
+            event_id = getattr(e, "event", "unknown")
+            event_date = getattr(e, "time", "unknown")
+        else:
+            event_id = getattr(e, "symbol", "unknown")
+            event_date = getattr(e, "date", "unknown")
+        return f"{uid}_{e.type}_{event_id}_{event_date}"
+
+    async def check_upcoming_events(self) -> bool:
         """
         Scan all users' portfolios for upcoming high-impact events.
+
+        回傳是否實際執行了檢查；非 leader 實例回傳 False（呼叫端可稍後重試）。
         """
-        if not market_time.is_market_open():
-            # Still check even if closed, as we want proactive alerts
-            pass
+        if not self.is_leader():
+            logger.info("[EventMonitor] 非 leader 實例，略過事件預警檢查。")
+            return False
 
         user_ids = await asyncio.to_thread(get_all_user_ids)
 
@@ -218,32 +231,32 @@ class EventMonitor:
                     if not (0 < e.tte_hours < 48.0):
                         continue
 
-                    # Create a unique key for deduplication
-                    if e.type == "ECONOMIC":
-                        # For economic events, use event name and ISO time
-                        event_id = getattr(e, "event", "unknown")
-                        event_date = getattr(e, "time", "unknown")
-                    else:
-                        # For earnings, use symbol and date
-                        event_id = getattr(e, "symbol", "unknown")
-                        event_date = getattr(e, "date", "unknown")
-
-                    alert_key = f"{uid}_{e.type}_{event_id}_{event_date}"
-
-                    if alert_key not in self._alerted_cache:
-                        critical_events.append(e)
-                        pending_keys.append(alert_key)
+                    alert_key = f"event_cal_alert_{self._dedup_suffix(uid, e)}"
+                    try:
+                        already = await asyncio.to_thread(
+                            get_kv_cache_or_raise, alert_key
+                        )
+                    except Exception as read_err:
+                        # 讀取失敗不等於「未提醒」：本輪略過此事件，避免重複轟炸
+                        logger.warning(
+                            f"讀取事件去重旗標失敗，本輪略過 {alert_key}: {read_err}"
+                        )
+                        continue
+                    if already:
+                        continue
+                    critical_events.append(e)
+                    pending_keys.append(alert_key)
 
                 # 只有實際入列後才標記，避免送出失敗的事件被當成已提醒
                 if critical_events and await self._send_event_alert(
                     uid, critical_events
                 ):
-                    now = datetime.now()
                     for alert_key in pending_keys:
-                        self._alerted_cache[alert_key] = now
+                        await database.save_kv_cache(alert_key, 1)
 
             except Exception as e:
                 logger.error(f"Error checking events for user {uid}: {e}")
+        return True
 
     async def _send_event_alert(self, user_id: int, events: List[Any]) -> bool:
         """
@@ -279,12 +292,3 @@ class EventMonitor:
         return await notify_many(
             self.bot, user_id, "defense_event_calendar", list(embeds)
         )
-
-
-# Helper to start the monitor
-async def start_event_monitor(bot: Any):  # type: ignore
-    monitor = EventMonitor(bot)
-    while True:
-        await monitor.check_upcoming_events()
-        # Check every 4 hours
-        await asyncio.sleep(4 * 3600)

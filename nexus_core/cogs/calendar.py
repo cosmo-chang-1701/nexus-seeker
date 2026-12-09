@@ -34,10 +34,43 @@ class CalendarCog(commands.Cog):
         from services.event_monitor import EventMonitor
 
         self.monitor = EventMonitor(bot)
+        self._leader_retry_task: asyncio.Task[None] | None = None
         self.event_checker.start()
 
     def cog_unload(self) -> None:  # type: ignore
         self.event_checker.cancel()
+        self._cancel_leader_retry()
+
+    # 4 小時迴圈在 leader 選舉完成前就會首次執行；非 leader 時以短間隔重試，
+    # 直到成為 leader 或下一次例行檢查接手，避免部署後第一輪事件預警遺失。
+    _LEADER_RETRY_SECONDS: float = 180.0
+    _LEADER_RETRY_MAX_ATTEMPTS: int = 75  # 約 3.75 小時，小於 4 小時的例行週期
+
+    def _cancel_leader_retry(self) -> None:
+        task = self._leader_retry_task
+        self._leader_retry_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _retry_event_check_until_leader(self) -> None:
+        for _ in range(self._LEADER_RETRY_MAX_ATTEMPTS):
+            await asyncio.sleep(self._LEADER_RETRY_SECONDS)
+            try:
+                if await self.monitor.check_upcoming_events():
+                    return
+            except Exception as e:
+                # 第一次例外即停止重試；下一次例行檢查（4 小時週期）會再試
+                logger.warning(f"[EventMonitor] 重試事件預警檢查失敗: {e}")
+                return
+
+    async def _run_event_alert_check(self) -> None:
+        """只有 leader 才會真的檢查；非 leader 則排程短間隔重試。"""
+        self._cancel_leader_retry()
+        if await self.monitor.check_upcoming_events():
+            return
+        self._leader_retry_task = asyncio.create_task(
+            self._retry_event_check_until_leader()
+        )
 
     @tasks.loop(hours=4)
     async def event_checker(self) -> None:
@@ -51,7 +84,7 @@ class CalendarCog(commands.Cog):
             await calendar_service.update_cpi_deviation()
         except Exception as e:
             logger.warning(f"週期性更新 CPI 偏差數據失敗: {e}")
-        await self.monitor.check_upcoming_events()
+        await self._run_event_alert_check()
 
     @event_checker.before_loop
     async def before_event_checker(self) -> None:

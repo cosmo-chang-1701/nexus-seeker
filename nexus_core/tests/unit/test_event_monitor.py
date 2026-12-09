@@ -6,6 +6,13 @@ import pytest
 from services.event_monitor import EventMonitor
 
 
+def _leader_bot() -> MagicMock:
+    bot = MagicMock()
+    bot.queue_dm = AsyncMock()
+    bot._is_leader_instance = True
+    return bot
+
+
 @pytest.mark.asyncio
 async def test_send_event_alert_uses_embed_builder() -> None:
     bot = MagicMock()
@@ -45,10 +52,30 @@ async def test_send_event_alert_uses_embed_builder() -> None:
     bot.queue_dm.assert_awaited_once_with(123, embed=embed)
 
 
+class _Kv:
+    def __init__(self) -> None:
+        self.store: dict[str, int] = {}
+
+    def get(self, key: str) -> int | None:
+        return self.store.get(key)
+
+
+kv = _Kv()
+
+
+async def _save(key: str, value: int) -> bool:
+    kv.store[key] = value
+    return True
+
+
+@pytest.fixture(autouse=True)
+def _reset_kv() -> None:
+    kv.store.clear()
+
+
 @pytest.mark.asyncio
 async def test_check_upcoming_events_deduplicates_alerts() -> None:
-    bot = MagicMock()
-    bot.queue_dm = AsyncMock()
+    bot = _leader_bot()
     monitor = EventMonitor(bot)
     event = SimpleNamespace(
         type="ECONOMIC",
@@ -59,6 +86,8 @@ async def test_check_upcoming_events_deduplicates_alerts() -> None:
 
     with (
         patch("services.event_monitor.get_all_user_ids", return_value=[123]),
+        patch("services.event_monitor.get_kv_cache_or_raise", side_effect=kv.get),
+        patch("database.save_kv_cache", new=_save),
         patch(
             "services.event_monitor.calendar_service.get_portfolio_events",
             new=AsyncMock(return_value=[event]),
@@ -74,8 +103,7 @@ async def test_check_upcoming_events_deduplicates_alerts() -> None:
 @pytest.mark.asyncio
 async def test_muted_events_are_not_marked_and_arrive_after_unmute() -> None:
     """過去先把事件標記為已提醒、到 _send_event_alert 才查開關，靜音期間的事件永久遺失。"""
-    bot = MagicMock()
-    bot.queue_dm = AsyncMock()
+    bot = _leader_bot()
     monitor = EventMonitor(bot)
     event = SimpleNamespace(
         type="EARNINGS", symbol="NVDA", date="2026-05-21", tte_hours=20
@@ -84,6 +112,8 @@ async def test_muted_events_are_not_marked_and_arrive_after_unmute() -> None:
     enabled = {"on": False}
     with (
         patch("services.event_monitor.get_all_user_ids", return_value=[123]),
+        patch("services.event_monitor.get_kv_cache_or_raise", side_effect=kv.get),
+        patch("database.save_kv_cache", new=_save),
         patch(
             "services.event_monitor.calendar_service.get_portfolio_events",
             new=AsyncMock(return_value=[event]),
@@ -106,13 +136,14 @@ async def test_muted_events_are_not_marked_and_arrive_after_unmute() -> None:
 
 @pytest.mark.asyncio
 async def test_failed_send_is_not_marked() -> None:
-    bot = MagicMock()
-    bot.queue_dm = AsyncMock()
+    bot = _leader_bot()
     monitor = EventMonitor(bot)
     event = SimpleNamespace(type="ECONOMIC", event="CPI", time="t", tte_hours=6)
 
     with (
         patch("services.event_monitor.get_all_user_ids", return_value=[123]),
+        patch("services.event_monitor.get_kv_cache_or_raise", side_effect=kv.get),
+        patch("database.save_kv_cache", new=_save),
         patch(
             "services.event_monitor.calendar_service.get_portfolio_events",
             new=AsyncMock(return_value=[event]),
@@ -125,3 +156,112 @@ async def test_failed_send_is_not_marked() -> None:
         await monitor.check_upcoming_events()
 
     assert mock_send.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_restart_new_instance_does_not_resend() -> None:
+    event = SimpleNamespace(type="ECONOMIC", event="CPI", time="t", tte_hours=6)
+    with (
+        patch("services.event_monitor.get_all_user_ids", return_value=[123]),
+        patch(
+            "services.event_monitor.calendar_service.get_portfolio_events",
+            new=AsyncMock(return_value=[event]),
+        ),
+        patch("database.is_notification_enabled", return_value=True),
+        patch("services.event_monitor.get_kv_cache_or_raise", side_effect=kv.get),
+        patch("database.save_kv_cache", new=_save),
+        patch.object(
+            EventMonitor, "_send_event_alert", new=AsyncMock(return_value=True)
+        ) as mock_send,
+    ):
+        await EventMonitor(_leader_bot()).check_upcoming_events()
+        await EventMonitor(_leader_bot()).check_upcoming_events()
+
+    mock_send.assert_awaited_once()
+    assert "event_cal_alert_123_ECONOMIC_CPI_t" in kv.store
+
+
+@pytest.mark.asyncio
+async def test_follower_does_nothing() -> None:
+    bot = MagicMock()
+    bot._is_leader_instance = False
+    monitor = EventMonitor(bot)
+    with (
+        patch("services.event_monitor.get_all_user_ids") as users,
+        patch.object(monitor, "_send_event_alert", new=AsyncMock()) as mock_send,
+    ):
+        assert await monitor.check_upcoming_events() is False
+
+    users.assert_not_called()
+    mock_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_kv_read_failure_skips_event() -> None:
+    event = SimpleNamespace(type="ECONOMIC", event="CPI", time="t", tte_hours=6)
+    monitor = EventMonitor(_leader_bot())
+    with (
+        patch("services.event_monitor.get_all_user_ids", return_value=[123]),
+        patch(
+            "services.event_monitor.calendar_service.get_portfolio_events",
+            new=AsyncMock(return_value=[event]),
+        ),
+        patch("database.is_notification_enabled", return_value=True),
+        patch("database.cache.get_read_connection", side_effect=RuntimeError("down")),
+        patch("database.save_kv_cache", new=AsyncMock()) as mock_save,
+        patch.object(monitor, "_send_event_alert", new=AsyncMock()) as mock_send,
+    ):
+        await monitor.check_upcoming_events()
+
+    mock_send.assert_not_awaited()
+    mock_save.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_calendar_cog_retries_until_leader() -> None:
+    """部署後 4 小時迴圈早於 leader 選舉：非 leader 時要短間隔重試，成為 leader 後補跑。"""
+    import asyncio
+
+    from cogs.calendar import CalendarCog
+
+    cog = CalendarCog.__new__(CalendarCog)
+    cog._leader_retry_task = None
+    cog._LEADER_RETRY_SECONDS = 0.01
+    results = [False, False, True]
+    cog.monitor = MagicMock()
+    cog.monitor.check_upcoming_events = AsyncMock(side_effect=results)
+
+    await cog._run_event_alert_check()
+    assert cog._leader_retry_task is not None
+    await asyncio.wait_for(cog._leader_retry_task, timeout=2)
+
+    assert cog.monitor.check_upcoming_events.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_calendar_cog_cancels_pending_retry_on_rerun_and_unload() -> None:
+    import asyncio
+
+    from cogs.calendar import CalendarCog
+
+    cog = CalendarCog.__new__(CalendarCog)
+    cog._leader_retry_task = None
+    cog._LEADER_RETRY_SECONDS = 3600.0
+    cog.monitor = MagicMock()
+    cog.monitor.check_upcoming_events = AsyncMock(return_value=False)
+    cog.event_checker = MagicMock()
+
+    await cog._run_event_alert_check()
+    first = cog._leader_retry_task
+    assert first is not None and not first.done()
+
+    await cog._run_event_alert_check()
+    await asyncio.sleep(0)
+    assert first.cancelled()
+    second = cog._leader_retry_task
+    assert second is not None and second is not first and not second.done()
+
+    cog.cog_unload()
+    await asyncio.sleep(0)
+    assert second.cancelled()
+    assert cog._leader_retry_task is None
