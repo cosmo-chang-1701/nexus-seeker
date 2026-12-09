@@ -140,3 +140,77 @@ def test_requests_pierce_silence_gate() -> None:
             request, now, session, events, True, DailyCounters(2, True), None
         )
         assert decision.allowed and decision.whitelisted
+
+
+# ── 重推判斷 ──────────────────────────────────────────────────────────
+from market_analysis.push_engine.cc_close_schedule import (  # noqa: E402
+    CC_CLOSE_REPUSH_TRADING_DAYS,
+    cc_close_reason_kinds,
+    should_repush_cc_close,
+    trading_days_between,
+)
+
+
+def _weekday(day: date) -> bool:
+    return day.weekday() < 5
+
+
+_PREV = date(2026, 12, 4)  # 週五
+
+
+def test_repush_constant() -> None:
+    assert CC_CLOSE_REPUSH_TRADING_DAYS == 5
+
+
+def test_trading_days_between_skips_weekend() -> None:
+    assert trading_days_between(_PREV, date(2026, 12, 7), _weekday) == 1
+    assert trading_days_between(_PREV, _PREV, _weekday) == 0
+
+
+def test_reason_kinds_by_condition() -> None:
+    assert cc_close_reason_kinds("NVDA", 50.0, 30, None) == ("PROFIT",)
+    assert cc_close_reason_kinds("NVDA", None, 21, None) == ("DTE",)
+    assert cc_close_reason_kinds("NVDA", None, None, 30.0) == ("EARNINGS",)
+    assert cc_close_reason_kinds("NVDA", None, 2, None) == ("DTE",)
+    assert cc_close_reason_kinds("NVDA", None, 3, None, 0) == ("DTE", "EXPIRY")
+    assert cc_close_reason_kinds("NVDA", None, 3, None, 3) == ("DTE",)
+    assert cc_close_reason_kinds("NVDA", None, 3, None, -1) == ("DTE",)
+    assert cc_close_reason_kinds("NVDA", None, 22, None) == ()
+
+
+@pytest.mark.parametrize(
+    "status,prev,prev_kinds,new_day,new_kinds,expected",
+    [
+        (None, None, None, date(2026, 12, 7), ("DTE",), True),
+        ("CANCELLED", _PREV, ("DTE",), date(2026, 12, 7), ("DTE",), True),
+        ("EXECUTED", _PREV, ("DTE",), date(2026, 12, 7), ("DTE",), False),
+        (
+            "EXECUTED",
+            _PREV,
+            ("DTE", "EXPIRY"),
+            date(2026, 12, 7),
+            ("DTE", "EXPIRY"),
+            True,
+        ),
+        ("PENDING", _PREV, ("DTE",), date(2026, 12, 7), ("DTE",), True),
+        ("REMINDED", _PREV, ("DTE",), date(2026, 12, 7), ("DTE",), True),
+        ("PENDING", _PREV, ("DTE",), _PREV, ("DTE",), False),
+        ("EXECUTED", _PREV, ("DTE",), date(2026, 12, 7), ("DTE", "PROFIT"), True),
+        ("EXECUTED", _PREV, ("DTE",), date(2026, 12, 7), ("DTE", "EXPIRY"), True),
+        ("EXECUTED", _PREV, None, date(2026, 12, 7), ("DTE",), True),
+        ("EXECUTED", _PREV, ("DTE",), date(2026, 12, 10), ("DTE",), False),
+        ("EXECUTED", _PREV, ("DTE",), date(2026, 12, 11), ("DTE",), True),
+    ],
+)
+def test_should_repush(
+    status: Optional[str],
+    prev: Optional[date],
+    prev_kinds: Optional[tuple[str, ...]],
+    new_day: date,
+    new_kinds: tuple[str, ...],
+    expected: bool,
+) -> None:
+    assert (
+        should_repush_cc_close(status, prev, prev_kinds, new_day, new_kinds, _weekday)
+        is expected
+    )

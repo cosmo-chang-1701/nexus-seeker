@@ -6,6 +6,12 @@
 - 次一交易日 09:55 ET 預告、10:00–10:05 ET 推播執行卡；兩次都重核仍為短部位。
 - 狀態只存 `push_engine_scheduled_actions`（LIVE），以 UNIQUE、狀態轉移與
   當日去重鍵保證重啟與重複 tick 不重送。
+- 單一不重複訊號：同合約、觸發種類（PROFIT／DTE／EARNINGS／EXPIRY，不比內嵌
+  數字的原因字串）未新增，且距前次已送達排程未滿 5 個交易日，不再排程；
+  前次已取消、前次過期仍未送達或內容無法解析則放行。
+- EXPIRY（執行日 DTE ≤ 2）不受重推窗限制，每日都排。
+- 頻道關閉時排程標記 CANCELLED、不推播；`notify` 回 False（已送過）仍推進狀態。
+- 送出前與更新狀態前皆重新確認 leader，非 leader 不改狀態。
 - 部位讀取失敗不視為「沒有部位」：不排程、不取消，下一分鐘重試。
 """
 
@@ -35,22 +41,25 @@ from database.push_engine_state import (
     MODE_LIVE,
     ScheduledAction,
     get_actions_for_date,
+    get_latest_action,
     schedule_action,
     update_action_status,
 )
 from discord.ext import commands, tasks
 from market_analysis.push_engine.cc_close_schedule import (
     cc_action_symbol,
+    cc_close_reason_kinds,
     cc_close_trigger_reasons,
     cc_profit_pct,
     execution_label,
     next_trading_day,
     reminder_label,
     schedule_phase,
+    should_repush_cc_close,
     should_schedule_cc_close,
 )
 from market_analysis.push_engine.clock import ET_TZ, post_close_scan_time, to_et
-from services.notification_dispatcher import notify
+from services.notification_dispatcher import is_channel_enabled, notify
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +126,7 @@ class _Candidate:
     profit_pct: Optional[float]
     close_mid: Optional[float]
     reasons: tuple[str, ...]
+    kinds: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -162,6 +172,18 @@ def _parse_payload(raw: Optional[str]) -> Optional[_Payload]:
         profit_pct=_finite(data.get("profit_pct")),
         reasons=tuple(reasons),
     )
+
+
+def _previous_kinds(raw: Optional[str]) -> Optional[tuple[str, ...]]:
+    """前次排程 payload 的觸發種類；缺欄位或無法解析回傳 None（由呼叫端放行）。"""
+    try:
+        data = json.loads(raw or "")
+    except ValueError:
+        return None
+    kinds = data.get("reason_kinds") if isinstance(data, dict) else None
+    if not isinstance(kinds, list) or not all(isinstance(k, str) for k in kinds):
+        return None
+    return tuple(kinds)
 
 
 def _held_contracts(
@@ -362,23 +384,66 @@ class CcCloseSchedulerCog(commands.Cog):
             if not should_schedule_cc_close(symbol, profit, dte, hours):
                 continue
             reasons = cc_close_trigger_reasons(symbol, profit, dte, hours)
+            kinds = cc_close_reason_kinds(
+                symbol, profit, dte, hours, (expiry - nxt).days
+            )
 
             key = (int(row["user_id"]), action_symbol)
             found = candidates.get(key)
             if found is None:
                 candidates[key] = _Candidate(
-                    symbol, expiry, strike, contracts, profit, mid, reasons
+                    symbol, expiry, strike, contracts, profit, mid, reasons, kinds
                 )
                 continue
             # 同合約多批次：口數只加總符合條件者，獲利取較低的已知值
             found.contracts += contracts
+            # 觸發種類取聯集（刻意：任一批次的觸發都算，與取最低獲利批次的原因文字無關）
+            found.kinds = tuple(dict.fromkeys((*found.kinds, *kinds)))
             if profit is not None and (
                 found.profit_pct is None or profit < found.profit_pct
             ):
                 found.profit_pct = profit
                 found.reasons = reasons
 
+        # 先全部判定再寫入：任一前次紀錄讀取失敗即整輪略過（不當成「無前次」）
+        to_schedule: list[tuple[int, str, _Candidate]] = []
         for (user_id, action_symbol), item in candidates.items():
+            try:
+                previous = await asyncio.to_thread(
+                    get_latest_action,
+                    user_id,
+                    MODE_LIVE,
+                    action_symbol,
+                    ACTION_CC_CLOSE,
+                )
+            except Exception as exc:
+                logger.error(f"[CcClose] 前次排程讀取失敗，本輪略過稍後重試: {exc}")
+                return None
+            previous_kinds: Optional[tuple[str, ...]] = None
+            previous_date: Optional[date] = None
+            if previous is not None:
+                previous_kinds = _previous_kinds(previous.reason)
+                if previous_kinds is None:
+                    logger.warning(
+                        f"[CcClose] {action_symbol} 前次排程缺觸發種類或無法解析，放行一次"
+                    )
+                previous_date = _parse_expiry(previous.execute_trade_date)
+            if await asyncio.to_thread(
+                should_repush_cc_close,
+                None if previous is None else previous.status,
+                previous_date,
+                previous_kinds,
+                nxt,
+                item.kinds,
+                market_time.is_nyse_trading_day,
+            ):
+                to_schedule.append((user_id, action_symbol, item))
+            else:
+                logger.info(
+                    f"[CcClose] {action_symbol} 觸發未變且仍在重推窗內，不重複排程"
+                )
+
+        for user_id, action_symbol, item in to_schedule:
             payload = json.dumps(
                 {
                     "underlying": item.underlying,
@@ -388,6 +453,7 @@ class CcCloseSchedulerCog(commands.Cog):
                     "profit_pct": item.profit_pct,
                     "close_mid": item.close_mid,
                     "reasons": list(item.reasons),
+                    "reason_kinds": list(item.kinds),
                 },
                 ensure_ascii=False,
             )
@@ -430,6 +496,9 @@ class CcCloseSchedulerCog(commands.Cog):
             except Exception:
                 logger.exception(f"[CcClose] 排程 {action.id} 推播失敗，下一分鐘重試")
 
+    def _is_leader(self) -> bool:
+        return bool(getattr(self.bot, "_is_leader_instance", False))
+
     async def _send_one(
         self,
         today: date,
@@ -437,6 +506,8 @@ class CcCloseSchedulerCog(commands.Cog):
         action: ScheduledAction,
         rows: list[dict[str, Any]],
     ) -> None:
+        if not self._is_leader():
+            return
         payload = _parse_payload(action.reason)
         if payload is None:
             logger.warning(f"[CcClose] 排程 {action.id} 內容無效，已取消")
@@ -474,6 +545,18 @@ class CcCloseSchedulerCog(commands.Cog):
             dedup_key = f"cc_close_exec_{action.user_id}_{action.id}"
             status = ACTION_STATUS_EXECUTED
 
+        channel_on = await is_channel_enabled(action.user_id, "trim_covered_call")
+        if not self._is_leader():
+            return
+        if not channel_on:
+            logger.info(
+                f"[CcClose] 排程 {action.id} 使用者 {action.user_id} 已關閉"
+                "備兌買權平倉通知，標記取消、不推播"
+            )
+            await update_action_status(action.id, ACTION_STATUS_CANCELLED)
+            return
+
+        # notify 回 False 可能是重啟前已送過（去重鍵已存在），狀態仍須前進
         await notify(
             self.bot,
             action.user_id,
@@ -481,6 +564,8 @@ class CcCloseSchedulerCog(commands.Cog):
             embed=embed,
             dedup_key=dedup_key,
         )
+        if not self._is_leader():
+            return
         await update_action_status(action.id, status)
 
     async def _expire(self, today: date) -> None:
