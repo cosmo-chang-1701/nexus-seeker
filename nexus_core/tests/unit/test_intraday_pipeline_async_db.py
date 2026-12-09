@@ -96,7 +96,7 @@ async def test_run_loop_iteration_db_reads_off_loop() -> None:
     pipeline.is_running = True
     mock_now = datetime(2026, 6, 5, 10, 0, 0, tzinfo=ZoneInfo("America/New_York"))
 
-    # 非綠燈標的，才會走完整心跳 embed 路徑（觸發持倉／標籤讀取）。
+    # 非綠燈標的，才會走 UOA 刷新路徑。
     evaluation = SimpleNamespace(
         metrics=SimpleNamespace(
             symbol="MU",
@@ -149,54 +149,11 @@ async def test_run_loop_iteration_db_reads_off_loop() -> None:
             side_effect=_recorder("get_user_watchlist", calls, value=[("MU", 1)]),
         ),
         patch(
-            "database.get_user_notification_settings",
-            side_effect=_recorder(
-                "get_user_notification_settings",
-                calls,
-                value={"heartbeat_symbol_deep": True},
-            ),
+            "market_analysis.sentiment_engine.SentimentEngine.detect_uoa",
+            AsyncMock(return_value=[]),
         ),
-        patch(
-            "database.get_user_holdings",
-            side_effect=_recorder("get_user_holdings", calls, value=[]),
-        ),
-        patch(
-            "database.get_all_trade_positions",
-            side_effect=_recorder("get_all_trade_positions", calls, value=[]),
-        ),
-        patch(
-            "database.is_symbol_in_portfolio",
-            side_effect=_recorder("is_symbol_in_portfolio", calls, value=False),
-        ),
-        patch(
-            "database.watchlist_tags.get_watchlist_tags",
-            side_effect=_recorder("get_watchlist_tags", calls, value=[]),
-        ),
-        patch(
-            "services.trading_service.get_adjusted_user_capital",
-            AsyncMock(return_value=120000.0),
-        ),
-        patch(
-            "market_analysis.intraday_pipeline.pipeline.calculate_dynamic_trading_signals",
-            return_value={},
-        ),
-        patch(
-            "market_analysis.intraday_pipeline.pipeline.derive_watchlist_option_guidance",
-            return_value="option guidance",
-        ),
-        patch(
-            "market_analysis.intraday_pipeline.pipeline.build_watchlist_option_plan",
-            AsyncMock(return_value="option-plan"),
-        ),
-        patch(
-            "market_analysis.intraday_pipeline.build_watchlist_skew_rule_commentary",
-            return_value="rule-skew-commentary",
-        ),
-        patch(
-            "cogs.embed_builder.create_watchlist_signal_embed",
-            return_value=MagicMock(),
-        ),
-        patch("services.notification_dispatcher.notify", AsyncMock()),
+        patch("database.cache.save_kv_cache", AsyncMock()),
+        patch("database.uoa_history.save_uoa_observations", AsyncMock()),
         patch.object(
             pipeline._wall_break_monitor,
             "process_symbol",
@@ -226,11 +183,6 @@ async def test_run_loop_iteration_db_reads_off_loop() -> None:
         "get_all_user_ids",
         "get_full_user_context",
         "get_user_watchlist",
-        "get_user_notification_settings",
-        "get_user_holdings",
-        "get_all_trade_positions",
-        "is_symbol_in_portfolio",
-        "get_watchlist_tags",
     }
     names = {name for name, _ in calls}
     assert expected <= names, expected - names
