@@ -101,7 +101,6 @@ LEGACY_KEY_ALIASES: dict[str, str] = {
     # Briefings
     "pre_market_briefing": "briefing_pre_market",
     "post_market_intelligence": "briefing_post_market",
-    "weekly_vtr_report": "briefing_weekly_vtr",
     # Intraday Telemetry
     # hb_options_structure / hb_execution_risk 原本指向 heartbeat_watchlist（15 分鐘
     # 自選雷達，已移除），別名一併拿掉：殘留列不再對應任何頻道，讀取時直接略過。
@@ -118,11 +117,9 @@ LEGACY_KEY_ALIASES: dict[str, str] = {
     "deadlock_recovery_alert": "defense_option_rollover",
     "volatility_risk_alert": "defense_macro_tail_risk",
     "vix_tail_risk_alert": "defense_macro_tail_risk",
-    # Alpha & Polymarket & Commodities
+    # Alpha & Commodities
     "ddp_alert": "alpha_market_signals",
     "volatility_alert": "alpha_market_signals",
-    "polymarket_whale_alert": "alpha_polymarket",
-    "polymarket_prob_shift_alert": "alpha_polymarket",
     "wti_oil_alert": "alpha_wti_oil",
     "oil_alert": "alpha_wti_oil",
     # Obsolete Radar filters alias to alpha/defense

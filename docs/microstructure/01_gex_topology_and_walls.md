@@ -131,7 +131,7 @@ flowchart TD
 ## 5. 邊界條件、風控熔斷與例外處理
 
 1. **單薄紙牆的保守落空設計**：
-   在 `_scan_gex_walls` 掃描函式中，當某履約價被分類為 `THIN_SUPPORT_WALL` 時，代碼刻意不為其建立有效支撐回傳，使其維持 `support_wall = 0.0`。此舉杜絕了系統對低於 `thin_wall_threshold(ADV)`（§2 的成交額正規化門檻，下限 500k）之微弱紙牆產生錯誤的避險信任。成交額讀自 `gex_profile_data["adv_dollar_20d"]`，雷達、`/x` 與 NRO 掃描 Regime 分類以同一公式注入（20 日均量 × 現價）；缺值時薄牆門檻退回 500k。
+   在 `_scan_gex_walls` 掃描函式中，當某履約價被分類為 `THIN_SUPPORT_WALL` 時，代碼刻意不為其建立有效支撐回傳，使其維持 `support_wall = 0.0`。此舉杜絕了系統對低於 `thin_wall_threshold(ADV)`（§2 的成交額正規化門檻，下限 500k）之微弱紙牆產生錯誤的避險信任。成交額讀自 `gex_profile_data["adv_dollar_20d"]`，雷達（`radar_data.py`）與 `/x`（`symbol_deep_dive.py` 經 `with_adv_dollar_20d`）以同一公式注入（20 日均量 × 現價）；缺值時薄牆門檻退回 500k。
 2. **負 Gamma 泥淖的極值唯一性**：
    若現價上方存在多個 $\le -5,000,000$ 的負 GEX 峰值，`find_overhead_negative_gex_swamp` 透過 `argmin` 鎖定最深凹陷的最小 GEX 履約價，提供做市商最強砸盤拋售阻力的精確定位。
 3. **數據畸形與非數值過濾**：
@@ -145,8 +145,8 @@ flowchart TD
 5. **edge GEX 只涵蓋最近一檔到期日（已知結構限制）**：
    `nexus_edge_scraper/gex_scraper.py` 解析的是 Yahoo 期權頁的預設表格，也就是最近一檔到期日，牆的深度因此普遍偏淺（週選集中的大型股較不受影響）。深度比門檻是在同一個限制下校準的，所以兩者一致；若日後 edge 改為多到期日加總，`GEX_WALL_MIN_DEPTH_RATIO` 必須重新校準。
 6. **熱力圖局部視窗 ≠ 全鏈 Net GEX（呈現口徑）**：
-   （2026-12 起 `/x` 改為錨定式熱力圖：不再固定現價 ±3 檔，而是 CallWall、最大磁鐵、現價、Flip、PutWall 五個錨點必收，再依 $|\text{GEX}|$ 補位至 6–8 列、雜訊門檻 $0.2$，標頭為 `🧲 GEX 結構與體制 (Net …｜…)`；選取規則與 `find_pin_magnet()`、失效／加速線見 [`02_wall_physical_constraints.md`](02_wall_physical_constraints.md) §5 第 8 點。以下 ±3 檔描述僅適用心跳等其他呼叫端。）
-   分析中心與心跳的「曝險熱力圖」只畫離現價最近的 ±3 檔（共 7 檔）履約價，`Net GEX Regime` 則是 edge 回傳的全鏈 $\sum_{i=1}^N 	ext{GEX}(K_i)$（與 `gex_profile` 全部履約價加總完全相等）。視窗外履約價的貢獻可達表列加總的數倍，兩者本來就不應相等；畫面上分別標示「(現價±3檔，非全鏈)」與「(全鏈加總)」，避免被誤讀為加總算錯。
+   （2026-12 起 `/x` 改為錨定式熱力圖：不再固定現價 ±3 檔，而是 CallWall、最大磁鐵、現價、Flip、PutWall 五個錨點必收，再依 $|\text{GEX}|$ 補位至 6–8 列、雜訊門檻 $0.2$，標頭為 `🧲 GEX 結構與體制 (Net …｜…)`；選取規則與 `find_pin_magnet()`、失效／加速線見 [`02_wall_physical_constraints.md`](02_wall_physical_constraints.md) §5 第 8 點。以下 ±3 檔描述是已移除的 30 分鐘個股深度心跳卡的舊版呈現，目前沒有呼叫端使用，僅保留其「表列部分履約價 ≠ 全鏈」的觀念。）
+   （舊版）分析中心與心跳的「曝險熱力圖」只畫離現價最近的 ±3 檔（共 7 檔）履約價，`Net GEX Regime` 則是 edge 回傳的全鏈 $\sum_{i=1}^N 	ext{GEX}(K_i)$（與 `gex_profile` 全部履約價加總完全相等）。視窗外履約價的貢獻可達表列加總的數倍，兩者本來就不應相等；畫面上分別標示「(現價±3檔，非全鏈)」與「(全鏈加總)」，避免被誤讀為加總算錯。
 
 7. **個股 GEX 降級備援順序與年齡上限**：
    `fetch_symbol_gex_metrics()` 在即時 scrape 回傳空／全 0 profile、HTTP 失敗、例外或 `TUNNEL_URL` 未設定（盤前與夜間常見）時，從「本機 kv 舊快取」與「edge 背景快照」中挑**資料時間最新且 profile 有效**者；`force_live=True` 亦適用。候選資料超過 `_GEX_STALE_FALLBACK_MAX_AGE_SECONDS`（96 小時，涵蓋長週末）則視為不可信，回傳空 fallback。所有降級結果帶 `_is_stale_cache=True` 與 `_data_ts`（快照實際產生的 epoch 秒），呼叫端據此顯示資料時間；牆突破錨點仍只採用非 `_is_stale_cache` 的資料。即時 profile 無效時**不寫入 kv**（舊資料不會被重設為新鮮，空 profile 也不會被當作新鮮快取）；`_is_stale_cache` 與 `_data_ts` 不落地。非 `force_live` 的 SWR 降級時，若 edge 背景快照比 kv 新（超過 `_GEX_SWR_WRITEBACK_MIN_ADVANCE_SECONDS` 60 秒容差）、profile 有效且未超過 96 小時，以其真實資料時間寫回 kv（不標記為新鮮），讓直接讀 kv 的 `/x` 批次雷達追上最新 edge 快照。此 SWR 寫回與 edge 新鮮快照（未超過 30 分鐘）直接回傳前的寫回共用 `_write_back_edge_gex()`，寫入前會重讀一次 kv：現值若 profile 有效、非舊版殘留，且資料時間（`data_timestamp`，缺值或為 0 時退回 `timestamp`）不早於該快照減 60 秒容差，就不寫回（`_kv_gex_supersedes()`；資料時間無法解析者視為可覆蓋），避免蓋掉讀 edge 期間背景即時抓取剛寫入的資料；重讀或寫入失敗只記日誌、不影響回傳值（`get_kv_cache()` 讀取失敗時回 `None`，視同無現值而照常嘗試寫入）。重讀與寫入佇列之間仍有毫秒級競態（未做 DB 層 CAS）：最壞情況是這段空檔剛寫入的較新 kv 被本次的 edge 快照（同一份或較舊）覆蓋，下一次成功抓取即恢復。profile 有效的定義為：現價 ±25% 內至少 3 個 |值| > 1e-4 的相異履約價（現價缺失時改為全 profile 至少 3 個非零履約價；PRE_CALIBRATION），夜間 OI 未就緒只剩單一遠端履約價的 profile 視為無效，新鮮 kv／edge 捷徑與即時寫入 kv 皆套用同一規則。舊版程式（#185 前）曾把重新蓋章的舊資料連同 `_is_stale_cache=True` 寫入 kv，這類殘留條目的信封時間不可信，一律視為資料時間未知：不走 30 分鐘新鮮捷徑，也會被 96 小時上限排除而不優先於 edge 快照。edge 端 `scrape_symbol_gex_core` 同樣套用此有效性規則（無效時直接回 `FALLBACK_GEX`），背景輪詢也不會以稀疏或 fallback 結果覆蓋 `gex_snapshot` 或寫入 `gex_snapshot_history`（需重新部署 edge 才生效）。

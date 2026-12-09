@@ -1,8 +1,10 @@
 from typing import Any
+import asyncio
 import pytest
 from unittest.mock import AsyncMock, patch
 
-from services.polymarket_service import PolymarketService
+from services import polymarket_service as poly_mod
+from services.polymarket_service import OrderBook, PolymarketService
 
 
 class MockBot:
@@ -17,6 +19,13 @@ class MockBot:
 def poly_service() -> Any:
     bot = MockBot()
     return PolymarketService(bot)
+
+
+@pytest.fixture(autouse=True)
+def _memory_safe() -> Any:
+    """預設記憶體安全，避免容器實際負載影響背景補抓測試。"""
+    with patch("services.polymarket_service.is_memory_safe", return_value=True):
+        yield
 
 
 def test_is_relevant_market_whitelist(poly_service: Any) -> Any:
@@ -80,51 +89,6 @@ def test_is_relevant_market_mixed(poly_service: Any):  # type: ignore
     # Now that we prioritize blacklist, hitting NBA/NFL should return False
     # even though "Election" is in allow_keywords.
     assert poly_service._is_relevant_market(market_info) is False
-
-
-@pytest.mark.asyncio
-async def test_push_notification_uses_embed_builder(poly_service: Any):  # type: ignore
-    embed = object()
-    market_info = {
-        "question": "Will NVDA beat earnings?",
-        "event_slug": "nvda-earnings",
-    }
-    trade = {"side": "BUY", "price": 0.74}
-    uoa_correlation = {
-        "uoa": {
-            "symbol": "NVDA",
-            "expiry": "2026-06-19",
-            "strike": 150,
-            "type": "CALL",
-        },
-        "classification": {
-            "classification": "方向性押注",
-            "confidence": 0.88,
-            "explanation": "同步觀察到買權放量。",
-        },
-    }
-
-    with patch(
-        "services.polymarket_service.create_polymarket_whale_alert_embed",
-        return_value=embed,
-    ) as mock_create:
-        await poly_service._push_notification(
-            123,
-            "市場預期財報後仍有延續動能。",
-            market_info,
-            trade,
-            65000.0,
-            10000.0,
-            uoa_correlation,
-        )
-
-    mock_create.assert_called_once()
-    kwargs = mock_create.call_args.kwargs
-    assert kwargs["intent_label"] == "強力看多"
-    assert kwargs["win_rate"] == 74.0
-    assert kwargs["is_high_conviction"] is True
-    assert kwargs["event_slug"] == "nvda-earnings"
-    assert poly_service.bot.queued_dms == [(123, embed)]
 
 
 def test_is_relevant_market_unblocked_stocks(poly_service: Any) -> None:
@@ -303,3 +267,158 @@ async def test_get_symbol_markets_isolates_per_term_failure(poly_service: Any) -
 
     assert len(result) == 1
     assert result[0]["slug"] == "nvda-earnings"
+
+
+async def _drain(svc: Any) -> None:
+    while svc._book_fetch_tasks:
+        await asyncio.gather(*list(svc._book_fetch_tasks))
+
+
+@pytest.mark.asyncio
+async def test_ws_trade_for_uncached_asset_fetches_book_once_without_push(
+    poly_service: Any,
+) -> None:
+    """未快取 asset 的成交事件：連續兩筆只補抓一次 book，且不推播、不排私訊。"""
+    trade = {"event_type": "trade", "asset_id": "tok", "price": 0.2, "size": 1e6}
+    fetched: list[list[str]] = []
+
+    async def _fake_init(asset_ids: list[str]) -> None:
+        fetched.append(list(asset_ids))
+        await asyncio.sleep(0)
+        for aid in asset_ids:
+            poly_service._order_books[aid] = OrderBook(token_id=aid)
+
+    with patch.object(poly_service, "_initialize_order_books", side_effect=_fake_init):
+        poly_service._handle_ws_payload(trade)
+        poly_service._handle_ws_payload([trade, trade])
+        await _drain(poly_service)
+
+    assert fetched == [["tok"]]
+    assert "tok" in poly_service._order_books
+    assert poly_service._book_fetch_inflight == set()
+    assert poly_service.bot.queued_dms == []
+
+
+@pytest.mark.asyncio
+async def test_ws_trade_for_cached_asset_triggers_no_fetch(poly_service: Any) -> None:
+    poly_service._order_books["tok"] = OrderBook(token_id="tok")
+    with patch.object(
+        poly_service, "_initialize_order_books", new_callable=AsyncMock
+    ) as mock_init:
+        poly_service._handle_ws_payload(
+            [
+                {"event_type": "trade", "asset_id": "tok", "price": 0.2},
+                {"event_type": "last_trade_price", "asset_id": "tok", "price": 0.9},
+            ]
+        )
+        await _drain(poly_service)
+    mock_init.assert_not_called()
+    assert poly_service.bot.queued_dms == []
+
+
+@pytest.mark.asyncio
+async def test_book_fetch_cap_blocks_new_assets(poly_service: Any) -> None:
+    """同時進行數達上限時，不同 asset 的成交事件不再排程；有空位後下一筆可重試。"""
+    gate = asyncio.Event()
+    fetched: list[str] = []
+
+    async def _blocked_init(asset_ids: list[str]) -> None:
+        fetched.extend(asset_ids)
+        await gate.wait()
+
+    with patch.object(
+        poly_service, "_initialize_order_books", side_effect=_blocked_init
+    ):
+        for i in range(poly_mod.BOOK_FETCH_MAX_INFLIGHT):
+            poly_service._handle_ws_payload(
+                {"event_type": "trade", "asset_id": f"a{i}", "price": 0.5}
+            )
+        await asyncio.sleep(0)
+        assert (
+            len(poly_service._book_fetch_inflight) == poly_mod.BOOK_FETCH_MAX_INFLIGHT
+        )
+
+        poly_service._handle_ws_payload(
+            {"event_type": "trade", "asset_id": "extra", "price": 0.5}
+        )
+        assert "extra" not in poly_service._book_fetch_inflight
+        assert "extra" not in fetched
+
+        gate.set()
+        await _drain(poly_service)
+        poly_service._handle_ws_payload(
+            {"event_type": "trade", "asset_id": "extra", "price": 0.5}
+        )
+        await _drain(poly_service)
+    assert "extra" in fetched
+
+
+@pytest.mark.asyncio
+async def test_book_fetch_skipped_when_memory_unsafe(poly_service: Any) -> None:
+    with patch(
+        "services.polymarket_service.is_memory_safe", return_value=False
+    ), patch.object(
+        poly_service, "_initialize_order_books", new_callable=AsyncMock
+    ) as mock_init:
+        poly_service._handle_ws_payload(
+            {"event_type": "trade", "asset_id": "tok", "price": 0.5}
+        )
+        await _drain(poly_service)
+    mock_init.assert_not_called()
+    assert poly_service._book_fetch_inflight == set()
+
+
+@pytest.mark.asyncio
+async def test_book_fetch_failure_clears_inflight_and_allows_retry(
+    poly_service: Any,
+) -> None:
+    calls: list[str] = []
+
+    async def _failing_init(asset_ids: list[str]) -> None:
+        calls.extend(asset_ids)
+        raise RuntimeError("boom")
+
+    trade = {"event_type": "trade", "asset_id": "tok", "price": 0.5}
+    with patch.object(
+        poly_service, "_initialize_order_books", side_effect=_failing_init
+    ):
+        poly_service._handle_ws_payload(trade)
+        await _drain(poly_service)
+        assert poly_service._book_fetch_inflight == set()
+        poly_service._handle_ws_payload(trade)
+        await _drain(poly_service)
+    assert calls == ["tok", "tok"]
+
+
+@pytest.mark.asyncio
+async def test_stop_cancels_book_fetch_tasks_and_clears_state(
+    poly_service: Any,
+) -> None:
+    async def _never(asset_ids: list[str]) -> None:
+        await asyncio.Event().wait()
+
+    with patch.object(poly_service, "_initialize_order_books", side_effect=_never):
+        poly_service._handle_ws_payload(
+            {"event_type": "trade", "asset_id": "tok", "price": 0.5}
+        )
+        task = next(iter(poly_service._book_fetch_tasks))
+        poly_service.stop()
+        assert poly_service._book_fetch_tasks == set()
+        assert poly_service._book_fetch_inflight == set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert task.cancelled()
+
+
+def test_ws_order_book_update_still_updates_book(poly_service: Any) -> None:
+    poly_service._handle_ws_payload(
+        [
+            {
+                "event_type": "order_book_update",
+                "asset_id": "tok",
+                "side": "buy",
+                "price": 0.4,
+                "size": 10,
+            }
+        ]
+    )
+    assert poly_service._order_books["tok"].bids == {0.4: 10.0}

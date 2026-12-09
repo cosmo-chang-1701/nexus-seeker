@@ -42,7 +42,6 @@ from market_analysis.dynamic_rollover.models import (
 from market_analysis.dynamic_rollover.constants import (
     _TRANSITION_PATH1_VWAP_VOLUME_MULT,
 )
-from market_analysis.ghost_trader import GhostTrader
 from market_analysis.mdd_lockout_policy import (
     RED_LOCKOUT_CASH_TARGET,
     extract_mdd_quotes,
@@ -50,10 +49,8 @@ from market_analysis.mdd_lockout_policy import (
     redirect_exit_instruction,
 )
 from cogs.embed_builder import (
-    build_vtr_stats_embed,
     create_profit_lock_alert_embed,
     create_gamma_fragility_embed,
-    create_option_defense_alert_embed,
 )
 from cogs.embed_builders.regime_hedge_embeds import create_regime_hedge_embed
 from cogs.embed_builders.rollover_embeds import (
@@ -575,19 +572,6 @@ class PortfolioMonitorCog(commands.Cog):
                         "defense_gamma_fragility",
                         embed=create_gamma_fragility_embed(event),
                         dedup_key=f"gamma_fragility_alert_{uid}_{risk_today_str}",
-                    )
-
-                elif event["type"] == "MARGIN_API":
-                    from cogs.embed_builders.alert_embeds import (
-                        create_margin_api_alert_embed,
-                    )
-
-                    await notify(
-                        self.bot,
-                        uid,
-                        "defense_margin_call",
-                        embed=create_margin_api_alert_embed(event["ratio"]),
-                        dedup_key=f"margin_api_alert_{uid}_{risk_today_str}",
                     )
 
             import asyncio
@@ -1352,6 +1336,22 @@ class PortfolioMonitorCog(commands.Cog):
                         if await asyncio.to_thread(database.get_kv_cache, dedup_key):
                             continue
 
+                        # 賣出備兌買權建議每位使用者/標的/日最多一次：與
+                        # cc_unlock 路徑共用同一把鍵。
+                        cc_sell_call_key: Optional[str] = None
+                        if ins.get("is_covered_call_overlay"):
+                            cc_sell_call_key = (
+                                f"cc_unlock_{u_id}_{ins['symbol'].upper()}_{today_str}"
+                            )
+                            if await asyncio.to_thread(
+                                database.get_kv_cache, cc_sell_call_key
+                            ):
+                                logger.info(
+                                    f"[CoveredCall] uid={u_id} {ins['symbol']} "
+                                    "今日已發送賣出買權建議，略過 Overlay 推播"
+                                )
+                                continue
+
                         scenario_label = _SCENARIO_LABELS.get(scenario, "動態轉倉")
                         # 若為 HOLD 狀態且無減倉動作，通常不主動洗版，但若有指示則發送安心防守卡
                         rollover_type = (
@@ -1602,6 +1602,8 @@ class PortfolioMonitorCog(commands.Cog):
                                 DELIVERY_QUEUED if _delivered else DELIVERY_NOT_QUEUED
                             )
                         await database.save_kv_cache(dedup_key, 1)
+                        if _delivered and cc_sell_call_key is not None:
+                            await database.save_kv_cache(cc_sell_call_key, 1)
 
                         # 動態調整狀態切換引擎的一次性狀態 (pyramided / lockout)
                         # 只在建議「確實送到使用者手上」之後才提交。若在引擎內
@@ -1703,11 +1705,11 @@ class PortfolioMonitorCog(commands.Cog):
         await self.bot.wait_until_ready()
 
     # ==========================================
-    # 🚀 VTR 監控與風險即時預警 (每 30 分鐘)
+    # 🚀 VTR 持倉管理 (每 30 分鐘，不推播)
     # ==========================================
     @tasks.loop(minutes=30)
     async def monitor_vtr_task(self) -> None:
-        """每 30 分鐘檢查 VTR，並在轉倉/平倉時即時通知"""
+        """每 30 分鐘靜默執行 VTR 持倉管理與轉倉；績效由終端介面按需查詢。"""
         if not getattr(self.bot, "_is_leader_instance", True):
             return
         if not market_time.is_market_open():
@@ -1715,146 +1717,12 @@ class PortfolioMonitorCog(commands.Cog):
 
         logger.info("👻 [GhostTrader] 開始掃描 VTR 持倉與風險檢查...")
         try:
-            results = await self.trading_service.monitor_vtr_and_calculate_hedging()
-
-            for res in results:
-                trade_info = res.get("trade_info", {})
-                if not trade_info:
-                    continue
-
-                hedge = res.get("hedge")
-                uid = res.get("uid")
-                if uid is None:
-                    continue
-
-                tags = trade_info.get("tags", [])
-                is_ditm = any("DITM" in str(tag) for tag in tags)
-
-                user_capital = res.get("user_capital")
-                if not user_capital or user_capital <= 0:
-                    user_capital = 1.0
-
-                exposure_pct = (
-                    res.get("current_total_delta", 0.0)
-                    * res.get("spy_price", 0.0)
-                    / user_capital
-                ) * 100
-
-                if is_ditm:
-                    exit_reason = next(
-                        (
-                            tag.split(":", 1)[1]
-                            for tag in tags
-                            if tag.startswith("exit_reason:")
-                        ),
-                        "N/A",
-                    )
-                    action_taken = (
-                        "已平倉 (Closed)"
-                        if trade_info.get("status") == "CLOSED"
-                        else "已自動轉倉 (向上/向後轉倉)"
-                    )
-
-                    if await is_channel_enabled(uid, "vtr_virtual_trades"):
-                        embed = create_option_defense_alert_embed(
-                            is_live=False,
-                            symbol=trade_info.get("symbol", "N/A"),
-                            status_icon="🛡️"
-                            if trade_info.get("status") == "ROLLED"
-                            else "🔴",
-                            action_taken=action_taken,
-                            pnl=float(trade_info.get("pnl", 0.0)),
-                            exposure_pct=exposure_pct,
-                            exit_reason=exit_reason,
-                            hedge=hedge,
-                        )
-                        await notify(self.bot, uid, "vtr_virtual_trades", embed=embed)
-                else:
-                    if await is_channel_enabled(uid, "vtr_virtual_trades"):
-                        status_icon = (
-                            "🔄" if trade_info.get("status") == "ROLLED" else "🔴"
-                        )
-                        action_taken_str = (
-                            "已自動轉倉 (Rolled)"
-                            if trade_info.get("status") == "ROLLED"
-                            else "已自動平倉 (Closed)"
-                        )
-                        await notify(
-                            self.bot,
-                            uid,
-                            "vtr_virtual_trades",
-                            embed=create_option_defense_alert_embed(
-                                is_live=False,
-                                symbol=trade_info.get("symbol", "N/A"),
-                                status_icon=status_icon,
-                                action_taken=action_taken_str,
-                                pnl=float(trade_info.get("pnl", 0.0)),
-                                exposure_pct=exposure_pct,
-                                regime=res.get("regime"),
-                                target_delta=res.get("target_delta"),
-                                hedge=hedge,
-                            ),
-                        )
-
+            await self.trading_service.manage_vtr_positions()
         except Exception as e:
-            logger.error(f"VTR 對沖連動任務錯誤: {e}")
+            logger.error(f"VTR 持倉管理任務錯誤: {e}")
 
     @monitor_vtr_task.before_loop
     async def before_monitor_vtr_task(self) -> None:
-        await self.bot.wait_until_ready()
-
-    # ==========================================
-    # 🚀 每週 VTR 績效週報 (美東週五 17:05)
-    # ==========================================
-    @tasks.loop(time=time(hour=17, minute=5, tzinfo=ny_tz))
-    async def weekly_vtr_report_task(self) -> None:
-        """每週五收盤後：自動推送 VTR 績效週報"""
-        if not getattr(self.bot, "_is_leader_instance", True):
-            return
-        import asyncio
-        from datetime import datetime as _dt
-
-        now = _dt.now(ny_tz)
-        if now.weekday() != 4:
-            return
-
-        logger.info("📅 [Weekly Report] 偵測到週五收盤，開始產生績效週報...")
-
-        all_watchlists = await asyncio.to_thread(database.get_all_watchlist)
-        unique_users = set(row[0] for row in all_watchlists)
-
-        for uid in unique_users:
-            try:
-                if not await is_channel_enabled(uid, "briefing_weekly_vtr"):
-                    continue
-                stats = await GhostTrader.get_vtr_performance_stats(uid)
-                if stats["total_trades"] > 0:
-                    user = await self.bot.fetch_user(uid)
-                    downside_fields = None
-                    try:
-                        from cogs.embed_builders.alert_embeds.downside_alerts import (
-                            create_downside_snapshot_fields,
-                        )
-                        from services.downside_risk_service import (
-                            get_downside_snapshots,
-                        )
-
-                        simulated, realized = await get_downside_snapshots(uid)
-                        downside_fields = create_downside_snapshot_fields(
-                            simulated, realized
-                        )
-                    except Exception as e:
-                        logger.warning(f"週報下行風險快照失敗 (uid={uid}): {e}")
-                    embed = build_vtr_stats_embed(
-                        user.display_name, stats, downside_fields=downside_fields
-                    )
-                    await notify(self.bot, uid, "briefing_weekly_vtr", embed=embed)
-                    logger.info(f"✅ 週報已發送給用戶 {uid}")
-            except Exception as e:
-                logger.error(f"發送週報給 {uid} 失敗: {e}")
-
-    @weekly_vtr_report_task.before_loop
-    async def before_weekly_vtr_report_task(self) -> None:
         await self.bot.wait_until_ready()
 
 

@@ -5,7 +5,6 @@ This module groups all report-oriented embed construction functions, including:
 - Position transition suggestions (create_transition_suggestion_embed)
 - Virtual Trading Room (VTR) performance stats (build_vtr_stats_embed)
 - Quantitative scan reports (build_scan_report)
-- Hedge re-entry recommendations (create_rehedge_embed)
 - Davis Double Play detection reports (create_ddp_embed)
 - Cheap volatility detection alerts (create_volatility_embed)
 - Hedge effectiveness analysis fields (build_hedge_analysis_field)
@@ -556,42 +555,6 @@ def build_scan_report(result: Dict[str, Any]) -> Any:
     embed.set_footer(
         text=f"環境感知: VIX {vix_text} {vix_status} | WTI {oil_text} | 基準 SPY: {fmt_or_dash(result.get('spy_price'), '.1f', prefix='$')}"
     )
-
-    return embed
-
-
-def create_rehedge_embed(rehedge_info: Dict[str, Any]) -> discord.Embed:
-    """
-    建構「自動避險回補建議」的 Discord Embed 面板。
-    """
-    priority = rehedge_info.get("priority", "NORMAL")
-    color = (
-        discord.Color.gold() if priority == "NORMAL" else discord.Color.red()
-    )  # 黃色或紅色
-
-    symbol = rehedge_info.get("symbol", "SPY")
-    suggested_qty = rehedge_info.get("suggested_spy_qty", 0)
-    reason = rehedge_info.get("reason", "偵測到曝險異常或市場轉弱")
-
-    embed = NexusEmbed(
-        title="🛡️ 防禦啟動：自動避險回補建議",
-        color=color,
-        description=f"標的: **{symbol}**",
-    )
-
-    _add_ansi_field_safely(
-        embed, "🚨 觸發原因", _ansi_tree_lines([f"{_ANSI_W}{reason}{_ANSI_0}"])
-    )
-
-    action_val = (
-        f"賣出 (Short) {_ANSI_W}{suggested_qty}{_ANSI_0} 股 SPY"
-        if suggested_qty > 0
-        else f"買入 (Long) {_ANSI_W}{abs(suggested_qty)}{_ANSI_0} 股 SPY"
-    )
-    _add_ansi_field_safely(embed, "🛠️ 建議動作", _ansi_tree_lines([action_val]))
-
-    embed.set_footer(text="提示：當前趨勢已走弱，掛回避險可鎖定現有獲利。")
-    embed.timestamp = datetime.now(timezone.utc)
 
     return embed
 

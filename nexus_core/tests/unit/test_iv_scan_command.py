@@ -80,38 +80,3 @@ def _make_decision(kind: str) -> Any:
         position_sizing=None,
         exit_strategy=None,
     )
-
-
-def test_execution_embed_for_dm_is_nexus_embed() -> None:
-    """NRO 掃描過去把 dict 直接傳給 queue_dm，入列時 `.to_dict()` 拋錯並中斷整輪
-    掃描推播；私訊路徑必須拿到 NexusEmbed（色票、footer 契約一致）。"""
-    from cogs.embed_builders import CURATED_PALETTE, NexusEmbed
-    from cogs.embed_builders.alert_embeds.execution_decision import (
-        create_execution_decision_embed,
-    )
-
-    standby = create_execution_decision_embed(_make_decision("STANDBY"))
-    assert isinstance(standby, NexusEmbed)
-    assert standby.color is not None and standby.color.value in CURATED_PALETTE
-    assert "STANDBY" in (standby.title or "")
-    assert "Nexus" not in (standby.title or "")
-
-    for kind in ("SHIELD", "SPEAR", "STANDBY"):
-        embed = create_execution_decision_embed(_make_decision(kind))
-        assert isinstance(embed, NexusEmbed)
-        assert embed.color is not None and embed.color.value in CURATED_PALETTE
-        d = embed.to_dict()
-        names = [f["name"] for f in d["fields"]]
-        assert "⚡ 觸發原因" in names
-        assert all(f["inline"] is False for f in d["fields"])
-        assert d["footer"]["text"] == "🌌 Nexus Seeker • 執行決策矩陣 v1.0"
-        assert "icon_url" not in d["footer"]
-
-    shield = create_execution_decision_embed(_make_decision("SHIELD")).to_dict()
-    blob = "\n".join(f["value"] for f in shield["fields"])
-    assert "Module A (The Shield)" in blob and "$100.00" in blob and "2.00%" in blob
-    assert "MA20_BREAK" in blob and "已啟用" in blob and "├─" in blob and "└─" in blob
-    spear = create_execution_decision_embed(_make_decision("SPEAR")).to_dict()
-    blob = "\n".join(f["value"] for f in spear["fields"])
-    assert "Module B (The Spear)" in blob and "10.00%" in blob and "$5,000" in blob
-    assert "-$12.50/日" in blob

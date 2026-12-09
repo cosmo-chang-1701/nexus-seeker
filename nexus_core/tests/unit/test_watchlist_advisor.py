@@ -141,7 +141,7 @@ async def _dispatch(
     return kv
 
 
-# ── 既有心跳契約不變 ──────────────────────────────────────────────
+# ── 既有評估契約不變 ──────────────────────────────────────────────
 
 
 def test_scenario_literal_unchanged() -> None:
@@ -150,12 +150,12 @@ def test_scenario_literal_unchanged() -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_loop_heartbeat_then_advisor_per_ticker_without_quote_fetch() -> None:
-    """_run_loop 每檔標的先送心跳、再跑進場顧問；不依賴 enable_analyst_agent。
+async def test_run_loop_uoa_then_advisor_per_ticker_without_quote_fetch() -> None:
+    """_run_loop 每檔標的先刷新 UOA、再跑進場顧問；不依賴 enable_analyst_agent。
 
     以行為取代原本的原始碼字串索引：驅動一輪迴圈，兩檔非 green 標的各自
-    先 `notify` 心跳、後 `_dispatch_entry_advisor_alert`，整輪結束只各 flush 一次，
-    且不再抓 VIX／SPY 報價。
+    先 `_refresh_uoa_cache`、後 `_dispatch_entry_advisor_alert`，整輪結束只各
+    flush 一次，且不再抓 VIX／SPY 報價。
     """
     from zoneinfo import ZoneInfo
 
@@ -168,15 +168,11 @@ async def test_run_loop_heartbeat_then_advisor_per_ticker_without_quote_fetch() 
     async def fake_evaluate(ticker: str) -> Any:
         return _eval(alert_level="red", scenario="hard-hedge")
 
-    async def fake_notify(bot: Any, uid: int, channel: str, **kw: Any) -> None:
-        events.append(("heartbeat", str(kw["embed"].ticker)))
+    async def fake_refresh(ticker: str) -> None:
+        events.append(("uoa", ticker))
 
     async def fake_advisor(uid: int, ticker: str, *a: Any, **k: Any) -> None:
         events.append(("advisor", ticker))
-
-    async def fake_build_embed(watchlist_eval: Any, *a: Any, **k: Any) -> Any:
-        # 以「最近一次 evaluate 的標的」無法對應，改由 side-effect 計數推導標的
-        return SimpleNamespace(ticker=("AAPL", "MSFT")[len(events) // 2])
 
     async def stop_sleep(secs: Any) -> None:
         pipeline.is_running = False
@@ -199,17 +195,9 @@ async def test_run_loop_heartbeat_then_advisor_per_ticker_without_quote_fetch() 
         patch("database.get_all_user_ids", return_value=[42]),
         patch("database.get_full_user_context", return_value=user_ctx),
         patch("database.get_user_watchlist", return_value=[("AAPL", 1), ("MSFT", 1)]),
-        patch("database.get_user_notification_settings", return_value={}),
         patch.object(pipeline, "evaluate_watchlist_symbol", fake_evaluate),
-        patch.object(pipeline, "_build_watchlist_heartbeat_embed", fake_build_embed),
+        patch.object(pipeline, "_refresh_uoa_cache", fake_refresh),
         patch.object(pipeline, "_dispatch_entry_advisor_alert", fake_advisor),
-        patch.object(
-            pipeline,
-            "_load_tactical_option_positions_by_user",
-            AsyncMock(return_value={}),
-        ),
-        patch.object(pipeline, "_compute_user_tactical_exposure", return_value=0.0),
-        patch("services.notification_dispatcher.notify", fake_notify),
         patch("market_analysis.evaluation_recorder.flush_evaluations", flush_eval),
         patch(
             "services.notification_dispatch_recorder.flush_dispatch_records",
@@ -223,9 +211,9 @@ async def test_run_loop_heartbeat_then_advisor_per_ticker_without_quote_fetch() 
         await pipeline._run_loop()
 
     assert events == [
-        ("heartbeat", "AAPL"),
+        ("uoa", "AAPL"),
         ("advisor", "AAPL"),
-        ("heartbeat", "MSFT"),
+        ("uoa", "MSFT"),
         ("advisor", "MSFT"),
     ]
     flush_eval.assert_awaited_once()

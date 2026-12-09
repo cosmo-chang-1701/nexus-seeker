@@ -217,92 +217,6 @@ def test_analysis_whatif_renderer_shows_warning_not_verdict() -> None:
     assert USER_CONTEXT_LOAD_FAILED_WARNING in bad
 
 
-# ---------------------------------------------------------------- market_scan
-async def _run_market_scan_ctx(failed: bool) -> AsyncMock:
-    import pandas as pd
-    from services.trading_service import TradingService
-
-    svc = TradingService(MagicMock())
-    spy_df = pd.DataFrame({"Close": [500.0]})
-    collateral = AsyncMock(return_value=(None, None))
-    with (
-        patch("database.get_all_watchlist", return_value=[(7, "AAA", 1)]),
-        patch("database.holdings.get_all_holdings", return_value=[]),
-        patch(
-            "services.market_data_service.get_spy_history_df",
-            new_callable=AsyncMock,
-            return_value=spy_df,
-        ),
-        patch(
-            "services.market_data_service.get_macro_environment",
-            new_callable=AsyncMock,
-            return_value={"vix": 15.0, "oil": 70.0, "vix_change": 0.0},
-        ),
-        patch.object(
-            svc,
-            "_scan_single_target",
-            new=AsyncMock(
-                return_value=(("AAA", 0.0), {"is_option_valid": False, "symbol": "AAA"})
-            ),
-        ),
-        patch("database.get_full_user_context", return_value=_ctx(failed)),
-        patch(
-            "market_analysis.portfolio.refresh_portfolio_greeks",
-            new_callable=AsyncMock,
-        ),
-        patch("market_analysis.risk_engine.load_available_collateral", collateral),
-    ):
-        await svc.run_market_scan(is_auto=True)
-    return collateral
-
-
-@pytest.mark.asyncio
-async def test_market_scan_skips_user_with_failed_context() -> None:
-    assert (await _run_market_scan_ctx(False)).await_count == 1
-    assert (await _run_market_scan_ctx(True)).await_count == 0
-
-
-# ---------------------------------------------------------------- vtr
-async def _run_vtr(failed: bool) -> list[dict[str, Any]]:
-    from services.trading_service import TradingService
-
-    svc = TradingService(MagicMock())
-    svc.vtr_engine = MagicMock()
-    svc.vtr_engine.manage_virtual_positions = AsyncMock()
-    svc.vtr_engine.execute_virtual_roll = AsyncMock()
-    svc.vtr_engine.get_transition_candidates = AsyncMock(return_value=[])
-    opens = iter([[{"id": 1}], []])
-    with (
-        patch(
-            "database.virtual_trading.get_all_open_virtual_trades",
-            side_effect=lambda: next(opens),
-        ),
-        patch(
-            "database.virtual_trading.get_virtual_trades",
-            return_value=[{"id": 1, "user_id": 7}],
-        ),
-        patch(
-            "services.market_data_service.get_quote",
-            new_callable=AsyncMock,
-            return_value={"c": 500.0},
-        ),
-        patch("database.get_full_user_context", return_value=_ctx(failed)),
-        patch(
-            "market_analysis.hedging.get_market_regime_target",
-            new_callable=AsyncMock,
-            return_value=(10.0, "Balanced"),
-        ),
-    ):
-        return await svc.monitor_vtr_and_calculate_hedging()
-
-
-@pytest.mark.asyncio
-async def test_vtr_skips_hedge_for_failed_context() -> None:
-    ok = await _run_vtr(False)
-    assert len(ok) == 1 and ok[0]["uid"] == 7
-    assert await _run_vtr(True) == []
-
-
 # ---------------------------------------------------------------- margin_defense
 async def _run_margin(failed: bool) -> list[Any]:
     engine = DynamicRolloverEngine()
@@ -412,22 +326,6 @@ async def test_hedging_effectiveness_skips_history_write_when_failed() -> None:
     out, add = await _run(True)
     assert out == perf
     add.assert_not_called()
-
-
-def test_hedging_advice_unchanged_when_context_failed() -> None:
-    from market_analysis import hedging
-
-    def _run(failed: bool) -> dict[str, Any]:
-        advice = {"action": "RE_HEDGE", "suggested_spy_qty": 10.0, "reason": "r"}
-        with patch(
-            "database.get_full_user_context",
-            return_value=_ctx(failed, dynamic_tau=0.5),
-        ):
-            return hedging.get_tuned_risk_advice(7, advice)
-
-    assert _run(False)["suggested_spy_qty"] == 5.0
-    bad = _run(True)
-    assert bad["suggested_spy_qty"] == 10.0 and bad["reason"] == "r"
 
 
 # ---------------------------------------------------------------- settings
@@ -588,45 +486,6 @@ async def test_pipeline_skips_user_with_failed_context() -> None:
 
 # ---------------------------------------------------------------- scan_cog
 @pytest.mark.asyncio
-async def test_scan_cog_skips_alerts_and_vtr_when_context_failed() -> None:
-    from cogs.trading.scan import MarketScanCog
-
-    async def _run(failed: bool) -> tuple[AsyncMock, AsyncMock, MagicMock]:
-        cog = MarketScanCog(MagicMock())
-        data = {"symbol": "AAA", "alert_type": "OPTION", "price": 100.0}
-        vtr = AsyncMock()
-        notify_many = AsyncMock()
-        scan_embed = MagicMock(return_value=MagicMock())
-        cog.trading_service.run_market_scan = AsyncMock(  # type: ignore[method-assign]
-            return_value={7: [data]}
-        )
-        cog.trading_service.execute_vtr_auto_entry = vtr  # type: ignore[method-assign]
-        with (
-            patch("database.get_all_watchlist", return_value=[]),
-            patch("database.get_full_user_context", return_value=_ctx(failed)),
-            patch("database.get_watchlist_alert_state", return_value=None),
-            patch(
-                "cogs.trading.scan.should_send_priority_alert",
-                new=AsyncMock(return_value=(True, None)),
-            ),
-            patch("cogs.trading.scan.notify_many", notify_many),
-            patch("cogs.trading.scan.notify", AsyncMock()),
-            patch("cogs.trading.scan.create_scan_embed", scan_embed),
-        ):
-            await cog._run_market_scan_logic(is_auto=True)
-        return vtr, notify_many, scan_embed
-
-    vtr, notify_many, scan_embed = await _run(False)
-    vtr.assert_awaited_once()
-    scan_embed.assert_called_once()
-    assert scan_embed.call_args.args[1] == 50_000.0
-    vtr, notify_many, scan_embed = await _run(True)
-    vtr.assert_not_awaited()
-    notify_many.assert_not_awaited()
-    scan_embed.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_scan_cog_iv_scan_skipped_when_context_failed() -> None:
     from cogs.trading.scan import MarketScanCog
 
@@ -635,7 +494,6 @@ async def test_scan_cog_iv_scan_skipped_when_context_failed() -> None:
         iv_scan = AsyncMock(return_value=[])
         cog.trading_service.run_ddp_scan = AsyncMock(return_value=[])  # type: ignore[method-assign]
         cog.trading_service.run_iv_opportunity_scan = iv_scan  # type: ignore[method-assign]
-        cog.trading_service.run_market_scan = AsyncMock(return_value={})  # type: ignore[method-assign]
         with (
             patch("database.get_all_watchlist", return_value=[(7, "AAA", 1)]),
             patch("database.get_full_user_context", return_value=_ctx(failed)),

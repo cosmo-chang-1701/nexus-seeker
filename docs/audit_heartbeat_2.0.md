@@ -1,5 +1,7 @@
 # Nexus Seeker 標的分析中心 2.0 戰場心跳 (IntradayScanPipeline) 全鏈路演算法正確性稽核報告
 
+> **歷史文件**：本稽核報告為 2026-09-11 當時快照；其所述的個股 30 分鐘深度心跳 DM 已移除（現行行為見 `docs/architecture/01_dual_watchlist_pipelines.md`），內文不再更新。
+
 **發布日期**：2026-09-11
 **審計範疇**：Nexus Seeker `IntradayScanPipeline`（每半小時戰場心跳）全鏈路演算法與微觀結構風控
 **架構基準**：Low-RAM VPS (1GB RAM) / SQLite-first / Discord DM Delivery / Zero-LLM Latency First

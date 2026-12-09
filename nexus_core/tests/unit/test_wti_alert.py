@@ -342,6 +342,53 @@ async def test_wti_monitor_alert_dispatch(mock_bot: Any) -> None:
     await cog.cog_unload()
 
 
+@pytest.mark.asyncio
+async def test_wti_monitor_notify_false_writes_no_dedup_flag(mock_bot: Any) -> None:
+    """notify() 回傳 False（未入列）時不得寫入 WTI 每日去重旗標。"""
+    cog = WtiMonitorCog(mock_bot)
+
+    with patch(
+        "services.market_data_service.get_quote", new_callable=AsyncMock
+    ) as mock_quote, patch("database.get_all_user_ids", return_value=[1001]), patch(
+        "database.is_notification_enabled", return_value=True
+    ), patch(
+        "database.wti_config.get_wti_config", new_callable=AsyncMock
+    ) as mock_cfg, patch("database.get_kv_cache", return_value=None), patch(
+        "database.get_kv_cache_with_age", return_value=(None, None)
+    ), patch("database.save_kv_cache", new_callable=AsyncMock) as mock_save, patch(
+        "cogs.trading.wti_monitor.analyze_wti", new_callable=AsyncMock
+    ) as mock_analyze, patch(
+        "cogs.trading.wti_monitor.notify", new_callable=AsyncMock, return_value=False
+    ) as mock_notify:
+        mock_quote.return_value = {"c": 98.0, "dp": 3.5}
+        mock_cfg.return_value = WtiAlertConfig(
+            upper_price=95.0, lower_price=65.0, pct_change_threshold=3.0
+        )
+        mock_analyze.return_value = WtiAnalysisResult(
+            alert_type=WtiAlertType.UPPER_BREACH,
+            technicals=WtiTechnicals(price=98.0),
+            oil_risk_weight=0.5,
+            trigger_price=98.0,
+            threshold_value=95.0,
+        )
+
+        await cog._evaluate_wti_alerts()
+
+        assert mock_notify.await_count >= 1
+        assert (
+            mock_notify.await_args_list[-1]
+            .kwargs["dedup_key"]
+            .startswith("wti_alert_1001_")
+        )
+        assert not [
+            c
+            for c in mock_save.await_args_list
+            if str(c.args[0]).startswith("wti_alert_")
+        ]
+
+    await cog.cog_unload()
+
+
 # ============================================================================
 # 5. Database Notification Settings & Alias Resolution Tests
 # ============================================================================

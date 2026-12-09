@@ -248,7 +248,7 @@ async def test_mdd_hook_runs_once_before_engine(hook_error: bool) -> None:
 # ── 掃描推播 ──────────────────────────────────────────────
 
 
-async def _run_scan(red: bool) -> tuple[AsyncMock, AsyncMock, AsyncMock]:
+async def _run_scan(red: bool) -> tuple[AsyncMock, AsyncMock]:
     cog = MarketScanCog(MagicMock())
     service = cog.trading_service
     service.run_ddp_scan = AsyncMock(  # type: ignore[method-assign]
@@ -257,65 +257,34 @@ async def _run_scan(red: bool) -> tuple[AsyncMock, AsyncMock, AsyncMock]:
     record = AsyncMock(return_value=True)
     service.ddp_inspector.record_signal = record  # type: ignore[method-assign]
     service.run_iv_opportunity_scan = AsyncMock(  # type: ignore[method-assign]
-        return_value=[
-            {"symbol": "AAA", "strategy": "CHEAP"},
-            {"symbol": "AAA", "strategy": "CRUSH", "is_high_risk_vol": True},
-        ]
-    )
-    service.run_market_scan = AsyncMock(  # type: ignore[method-assign]
-        return_value={
-            7: [
-                {
-                    "symbol": "AAA",
-                    "alert_type": "OPTION",
-                    "execution_decision": {"x": 1},
-                    "rehedge_info": {"y": 1},
-                }
-            ]
-        }
+        return_value=[{"symbol": "AAA", "strategy": "CRUSH", "is_high_risk_vol": True}]
     )
     notify = AsyncMock(return_value=True)
-    notify_many = AsyncMock()
     with _lockout(red), patch(
         "cogs.trading.scan.database.get_all_watchlist", return_value=[(7, "AAA", 1)]
     ), patch(
         "cogs.trading.scan.database.get_full_user_context",
-        return_value=_ctx(False, option_alert_mode=1, enable_vtr=False),
-    ), patch(
-        "cogs.trading.scan.database.get_watchlist_alert_state", return_value=None
-    ), patch(
-        "cogs.trading.scan.should_send_priority_alert",
-        new=AsyncMock(return_value=(True, "")),
+        return_value=_ctx(False, option_alert_mode=1),
     ), patch(
         "cogs.trading.scan.is_channel_enabled", new=AsyncMock(return_value=True)
     ), patch("cogs.embed_builder.create_ddp_embed", return_value=MagicMock()), patch(
         "cogs.embed_builder.create_volatility_embed", return_value=MagicMock()
-    ), patch(
-        "cogs.embed_builders.create_execution_decision_embed",
-        return_value=MagicMock(),
-    ), patch("cogs.trading.scan.create_scan_embed", return_value=MagicMock()), patch(
-        "cogs.trading.scan.create_rehedge_embed", return_value=MagicMock()
     ), patch.object(cog, "_should_send_alert", new=AsyncMock(return_value=True)), patch(
         "cogs.trading.scan.notify", notify
-    ), patch("cogs.trading.scan.notify_many", notify_many):
+    ):
         await cog._run_market_scan_logic(is_auto=True)
-    return notify, notify_many, record
+    return notify, record
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("red", [True, False])
 async def test_scan_pushes(red: bool) -> None:
-    notify, notify_many, record = await _run_scan(red)
+    notify, record = await _run_scan(red)
     keys = [str(c.kwargs.get("dedup_key", "")) for c in notify.await_args_list]
-    channels = _channels(notify)
     assert any(k.startswith("ddp_alert_") for k in keys) is (not red)
     assert record.await_count == (0 if red else 1)
-    assert any("CHEAP" in k for k in keys) is (not red)
+    # 高 IV 事件風險屬左尾防護，不受 MDD 紅燈限制
     assert any("CRUSH" in k for k in keys)
-    assert ("alpha_option_scan" in channels) is (not red)
-    many = [c.args[2] for c in notify_many.await_args_list]
-    assert ("alpha_option_scan" in many) is (not red)
-    assert "defense_hedge_advice" in many
 
 
 # ── 配置偏離 ──────────────────────────────────────────────

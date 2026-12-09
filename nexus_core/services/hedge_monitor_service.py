@@ -3,6 +3,8 @@ import asyncio
 import logging
 
 import database
+import market_time
+from database.cache import get_kv_cache_or_raise
 from services.notification_dispatcher import is_channel_enabled, notify
 from cogs.embed_builder import create_hedge_alert_embed
 from database.user_settings import get_full_user_context
@@ -186,15 +188,33 @@ class HedgeMonitorService:
         if abs(adj_delta) > 50:
             instr_text = "⚠️ [緊急對沖指令] " + instr_text
 
-        # 4. LLM Narration —— 頻道關閉時不呼叫 LLM（推播不會送出，敘述無人閱讀）。
-        #    下方的 VTR 對沖紀錄與 hedge_alerts 仍照常寫入：它們餵給 Brinson 歸因，
-        #    不應因使用者靜音通知而出現缺口。
-        if await is_channel_enabled(user_id, "defense_hedge_advice"):
+        # 4. LLM Narration —— 頻道關閉、或同一 23/5 交易日同一 VIX 檔位已推過時，不呼叫
+        #    LLM（推播不會送出，敘述無人閱讀）。下方的 VTR 對沖紀錄與 hedge_alerts
+        #    仍照常寫入：它們餵給 Brinson 歸因，不應因靜音或去重而出現缺口。
+        tier_name = str(get_vix_tier(vix_level)["name"])
+        session_date = market_time.get_23x5_session_date().strftime("%Y%m%d")
+        # 最高檔（VIX 35–999）範圍極寬：每 10 個 VIX 點一個子桶，
+        # 否則首次 Extreme 警報後同一交易日的進一步升級會全部靜默。
+        if get_vix_tier(vix_level) is VIX_LADDER_CONFIG[-1]:
+            tier_name = f"{tier_name}_{int(vix_level // 10)}"
+        dedup_key = f"hedge_spike_alert_{user_id}_{tier_name}_{session_date}"
+        should_notify = await is_channel_enabled(user_id, "defense_hedge_advice")
+        if should_notify:
+            try:
+                already_sent = await asyncio.to_thread(get_kv_cache_or_raise, dedup_key)
+            except Exception as e:
+                # 讀取失敗 ≠ 已推播。保護性警報寧可重複也不能漏發（且沒有重試機制），
+                # 故視為尚未推播並照常送出。
+                logger.warning(f"讀取 {dedup_key} 失敗，視為未推播並照常送出: {e}")
+                already_sent = None
+            if already_sent:
+                should_notify = False
+        if should_notify:
             narration = await self._generate_narration(
                 user_id, metrics.model_dump(), adj_delta, vix_level
             )
         else:
-            narration = "（通知已關閉，未生成 AI 敘述）"
+            narration = "（通知已關閉或本交易日已提醒，未生成 AI 敘述）"
 
         # 5. Polymarket Snapshot mechanism
         poly_snapshot = None
@@ -234,6 +254,8 @@ class HedgeMonitorService:
         )
 
         # 7. Discord Alert
+        if not should_notify:
+            return
         await self._send_discord_alert(
             user_id,
             vix_level,
@@ -245,6 +267,7 @@ class HedgeMonitorService:
             narration,
             alert_id,
             poly_snapshot,
+            dedup_key=dedup_key,
         )
 
     async def _generate_narration(
@@ -321,6 +344,7 @@ class HedgeMonitorService:
         narration: Any,
         alert_id: Any,
         poly_snapshot: Any = None,
+        dedup_key: str | None = None,
     ):
         if not await is_channel_enabled(user_id, "defense_hedge_advice"):
             logger.info(
@@ -343,4 +367,10 @@ class HedgeMonitorService:
             alert_id=alert_id,
             poly_snapshot=poly_snapshot,
         )
-        await notify(self.bot, user_id, "defense_hedge_advice", embed=embed)
+        await notify(
+            self.bot,
+            user_id,
+            "defense_hedge_advice",
+            embed=embed,
+            dedup_key=dedup_key,
+        )

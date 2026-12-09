@@ -536,6 +536,52 @@ async def test_monitor_dispatches_and_dedups(mock_bot: Any, db_conn: Any) -> Non
 
 
 @pytest.mark.asyncio
+async def test_monitor_notify_false_writes_no_dedup_flag(
+    mock_bot: Any, db_conn: Any
+) -> None:
+    """notify() 回傳 False（未入列）時不得寫入去重旗標，下次評估仍可重送。"""
+    uid = 777334
+    await upsert_watch(uid, "AAPL", 100.0, WatchDirection.ABOVE, 1.5)
+    triggering_bar = Confirmed15mBar(
+        symbol="AAPL",
+        bar_time=datetime(2026, 11, 11, 10, 0),
+        close=110.0,
+        volume=3000.0,
+        avg_volume=1000.0,
+    )
+    cog = PriceVolumeAlertMonitorCog(mock_bot)
+
+    with (
+        patch(
+            "cogs.trading.price_volume_alert_monitor.get_confirmed_15m_bar",
+            new_callable=AsyncMock,
+            return_value=triggering_bar,
+        ),
+        patch(
+            "cogs.trading.price_volume_alert_monitor.notify",
+            new_callable=AsyncMock,
+            return_value=False,
+        ) as mock_notify,
+        patch("database.save_kv_cache", new_callable=AsyncMock) as mock_save,
+        patch(
+            "cogs.trading.price_volume_alert_monitor._now_et",
+            return_value=datetime(2026, 11, 11, 10, 3, tzinfo=market_time.ny_tz),
+        ),
+    ):
+        await cog._evaluate_price_volume_alerts()
+
+        assert mock_notify.await_count >= 1
+        assert (
+            mock_notify.await_args_list[-1]
+            .kwargs["dedup_key"]
+            .startswith(f"price_volume_alert_{uid}_AAPL_")
+        )
+        mock_save.assert_not_called()
+
+    await cog.cog_unload()
+
+
+@pytest.mark.asyncio
 async def test_monitor_skips_when_notification_disabled(
     mock_bot: Any, db_conn: Any
 ) -> None:

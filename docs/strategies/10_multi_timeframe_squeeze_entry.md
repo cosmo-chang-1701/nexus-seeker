@@ -21,7 +21,7 @@
 
 ### 1.3 適用範圍
 
-- 進場顧問（30 分鐘心跳的 `advisory_entry_signal`）與 `/x` 的「進場檢核」頁籤：交易策略為 `RIGHT_SIDE`，或 `DYNAMIC` 且 Regime 不是 I（左側）／V（做空）時。
+- 進場顧問（30 分鐘深度掃描的 `advisory_entry_signal`）與 `/x` 的「進場檢核」頁籤：交易策略為 `RIGHT_SIDE`，或 `DYNAMIC` 且 Regime 不是 I（左側）／V（做空）時。
 - `PYRAMID_ADD` 條件二～四。
 - 左側（[`03_left_side_mean_reversion_ironclad.md`](03_left_side_mean_reversion_ironclad.md)）與做空（[`07_short_side_breakdown_ironclad.md`](07_short_side_breakdown_ironclad.md)）鐵律不受影響。
 
@@ -40,7 +40,7 @@
 | 15m | 5 日 15m | — | 起始 + 15 分 + 60 秒 ≤ 現在 |
 | 5m | 1 個月 5m | — | 起始 + 5 分 + 60 秒 ≤ 現在 |
 
-**判定只用已收盤 K 棒**；盤中那一根另算一份「未確認預覽」只供顯示。日內 K 棒（5m／15m／65m）收盤後還要再過 60 秒 Yahoo 定案寬限（`_BAR_SETTLE_GRACE_SECONDS`）才算已確認，因為深度心跳的 :10／:40 剛好落在 5m 邊界（與 11:40 的 65m 邊界），剛收盤的那一根可能尚未定案；寬限內的 K 棒只進預覽。3D 以年度為錨，分組邊界每天不變——若以資料視窗起點分組，每多一天整串 3D K 棒都會位移。W（週一至週五、週五收）與 65m（每日自開盤起算）也與 TradingView 的切法一致。
+**判定只用已收盤 K 棒**；盤中那一根另算一份「未確認預覽」只供顯示。日內 K 棒（5m／15m／65m）收盤後還要再過 60 秒 Yahoo 定案寬限（`_BAR_SETTLE_GRACE_SECONDS`）才算已確認，因為深度掃描的 :10／:40 剛好落在 5m 邊界（與 11:40 的 65m 邊界），剛收盤的那一根可能尚未定案；寬限內的 K 棒只進預覽。3D 以年度為錨，分組邊界每天不變——若以資料視窗起點分組，每多一天整串 3D K 棒都會位移。W（週一至週五、週五收）與 65m（每日自開盤起算）也與 TradingView 的切法一致。
 
 ### 2.2 PowerSqueeze 指標（`psq_engine.py`）
 
@@ -133,7 +133,7 @@ flowchart TD
 
 - 每次評估都寫 `regime_evaluation_log`（`evaluator = ENTRY_SQUEEZE`，`sub_mode` 存狀態、`conditions_mask` 存等級、矩陣與壓力區存 `features_json`），乾跑期間照常記錄。
 - 去重鍵以等級入鍵（`advisory_entry_{uid}_{SYM}_SQZ_T{n}_{日期}`）：同日 T1 升級為 T3 是新的、更強的訊號，會再推播一次。
-- 心跳非 green（防禦訊號）時不推播進場，與左側／做空路徑一致。
+- 評估非 green（防禦訊號）時不推播進場，與左側／做空路徑一致。
 
 ### 3.2 日線事件研究結果（2026-10-04）
 

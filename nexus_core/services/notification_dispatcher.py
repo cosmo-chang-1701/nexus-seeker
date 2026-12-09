@@ -38,6 +38,14 @@ async def is_channel_enabled(user_id: int, channel: NotificationKey) -> bool:
     return bool(database.is_notification_enabled(user_id, channel))
 
 
+def _is_follower(bot: Any) -> bool:
+    """明確標示為非 leader（`_is_leader_instance is False`）才視為 follower。
+
+    測試替身（如 MagicMock）沒有設定此屬性時不是 False，維持原行為。
+    """
+    return getattr(bot, "_is_leader_instance", None) is False
+
+
 async def notify(
     bot: Any,
     user_id: int,
@@ -57,7 +65,12 @@ async def notify(
     `record` 為可行動通知的反事實描述；只在實際入列後交給
     `services/notification_dispatch_recorder.record_dispatch()`，供 03:30 ET 標註
     「照做 vs 持有」的 Sortino / MDD / CVaR 差異。
+
+    非 leader 實例的 `bot.queue_dm` 會靜默丟棄訊息，因此在做任何 I/O 之前直接回傳
+    False，避免空燒去重旗標而讓 leader 之後無法補發。
     """
+    if _is_follower(bot):
+        return False
     if not await is_channel_enabled(user_id, channel):
         return False
     if dedup_key is not None:
@@ -84,8 +97,13 @@ async def notify_many(
     dedup_key: Optional[str] = None,
     record: Optional[DispatchRecord] = None,
 ) -> bool:
-    """同一則通知由多個 embed 組成（例如分頁雷達）時使用：開關與去重只判斷一次。"""
+    """同一則通知由多個 embed 組成（例如分頁雷達）時使用：開關與去重只判斷一次。
+
+    非 leader 實例同 `notify()`：不做任何 I/O，直接回傳 False。
+    """
     if not embeds:
+        return False
+    if _is_follower(bot):
         return False
     if not await is_channel_enabled(user_id, channel):
         return False

@@ -200,6 +200,60 @@ async def test_dynamic_market_scanner_triggers_on_vix_surge(mock_bot: Any) -> No
 
 
 @pytest.mark.asyncio
+async def test_dynamic_market_scanner_notify_false_writes_no_cooldown(
+    mock_bot: Any,
+) -> None:
+    """notify() 回傳 False（未入列）時不得寫入黑天鵝每日冷卻旗標。"""
+    with patch("market_time.is_market_open", return_value=True), patch(
+        "services.llm_service.is_memory_safe", return_value=True
+    ), patch("services.market_data_service.get_quote") as mock_quote, patch(
+        "services.market_data_service.get_vix_term_structure"
+    ) as mock_vts, patch(
+        "market_analysis.index_microstructure.fetch_core_macro_metrics",
+        new_callable=AsyncMock,
+    ), patch(
+        "cogs.trading.scheduler._sync_edge_watchlist",
+        new_callable=AsyncMock,
+    ), patch("database.get_all_watchlist", return_value=[]), patch(
+        "database.get_all_user_ids", return_value=[123456789]
+    ), patch("database.is_notification_enabled", return_value=True), patch(
+        "database.get_kv_cache", return_value=None
+    ), patch("database.save_kv_cache", new_callable=AsyncMock) as mock_save, patch(
+        "services.notification_dispatcher.notify",
+        new_callable=AsyncMock,
+        return_value=False,
+    ) as mock_notify:
+        mock_quote.side_effect = (
+            lambda sym: {"c": 32.5} if sym == "^VIX" else {"c": 5000.0}
+        )
+        mock_vts.return_value = {
+            "vts_ratio": 1.02,
+            "vts_state": "Backwardation",
+            "is_valid": True,
+            "vix_front": 32.5,
+            "vix_back": 31.8,
+        }
+
+        cog = SchedulerCog(mock_bot)
+        await cog.dynamic_market_scanner()
+
+        assert mock_notify.await_count == 1
+        assert (
+            mock_notify.await_args_list[-1]
+            .kwargs["dedup_key"]
+            .startswith("macro_tail_risk_alert_123456789_")
+        )
+        assert not [
+            c
+            for c in mock_save.await_args_list
+            if str(c.args[0]).startswith("macro_tail_risk_alert_")
+        ]
+
+        cog.intraday_pipeline.stop()
+        cog.dynamic_market_scanner.cancel()
+
+
+@pytest.mark.asyncio
 async def test_dynamic_market_scanner_triggers_on_severe_vts_inversion(
     mock_bot: Any,
 ) -> None:

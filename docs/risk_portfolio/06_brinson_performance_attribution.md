@@ -38,7 +38,7 @@ $$\text{PnL}_{\alpha} = \sum_{i \notin \text{HEDGE}} (P_{i, \text{curr}} - P_{i,
 $$\Delta_{\alpha} = \sum_{i \notin \text{HEDGE}} \Delta_{\text{SPY}, i}$$
 
 #### 2. 市場系統性對沖效益 ($\text{PnL}_{\text{hedge}}$)
-來自大盤反向避險、VTR 對沖或指數防衛合約（標註為 `trade_category == 'HEDGE'`）：
+來自大盤反向避險、VTR 對沖紀錄或指數防衛合約（標註為 `trade_category == 'HEDGE'`）：
 $$\text{PnL}_{\text{hedge}} = \sum_{j \in \text{HEDGE}} (P_{j, \text{curr}} - P_{j, \text{entry}}) \times Q_j \times 100$$
 其對應的等效 SPY 一階敏感度為：
 $$\Delta_{\text{hedge}} = \sum_{j \in \text{HEDGE}} \Delta_{\text{SPY}, j}$$
@@ -166,7 +166,7 @@ effectiveness = (
 
 $$\Delta_{\text{portfolio}} < 0 \;\nRightarrow\; \text{存在可解除的對沖}$$
 
-`market_analysis/hedging.py::suggest_hedge_unlock()` 早期正是踩了這個坑：它把「組合總 Delta < 0」直接等同於「有對沖掛著」，於是在多頭共振訊號出現時發出 `UNLOCK_HEDGE`、`reduce_spy_qty = |總 Delta|`——實際效果是建議使用者平掉自己的做空部位。現行實作改為呼叫 `_sum_hedge_only_delta()`，只加總 `trade_category == "HEDGE"` 的部位，扣除 alpha 空頭後若已無淨對沖就不發出建議。
+`market_analysis/hedging.py` 早期的解除對沖建議函式正是踩了這個坑：它把「組合總 Delta < 0」直接等同於「有對沖掛著」，於是在多頭共振訊號出現時發出 `UNLOCK_HEDGE`，實際效果是建議使用者平掉自己的做空部位；後來改為只加總 `trade_category == "HEDGE"` 的部位。該函式（連同重新對沖建議函式）已因無任何呼叫端而移除；`hedging.py` 仍保留 `_sum_hedge_only_delta()` 輔助函式，但目前沒有呼叫端。「`trade_category` 是對沖與做空 alpha 的唯一依據」仍是對沖績效引擎的分類原則。
 
 ⚠️ 連帶影響：`cogs/terminal/trades.py` 在建倉時對 `symbol ∈ {SPY, QQQ, IWM}` 且 `quantity < 0` 的部位自動標記為 `HEDGE`。若使用者的做空論點**就是**放空大盤指數，該部位會被歸入 $\Delta_{\text{hedge}}$，使 $\text{Hedge Ratio}$ 虛高並可能誤報 `OVER_HEDGED`。此自動標記規則在做空系統上線後已不再永遠正確，是本篇已知的分類邊界。
 

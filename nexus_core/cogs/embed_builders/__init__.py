@@ -10,7 +10,7 @@
   scan_embeds.py      — Sentiment Scan、Macro Scan、FOMC、Stress Test、Covered Call、Earnings、Sector Flow
   alert_embeds.py     — Option Scan、PSQ、News、Polymarket、Quote、各類警報、Execution Decision
   portfolio_embeds.py — Holdings、Trades、Strategic Dash、Tactical Symbol/Hedge
-  watchlist_embeds.py — Watchlist 清單、心跳 Signal、總覽
+  watchlist_embeds.py — Watchlist 清單、總覽
   report_embeds.py    — Portfolio Report、Transition、VTR、Scan Report、Rehedge、DDP、Volatility、AI Analysis
   settings_embeds.py  — Notification Settings、Account Settings、Info、Error
   market_embeds.py    — Max Pain、Financial Runway、System Health、Asset Promotion、
@@ -91,7 +91,6 @@ from cogs.embed_builders.scan_embeds import (
 
 # ── Alert Embeds ──────────────────────────────────────────────────────────────
 from cogs.embed_builders.alert_embeds import (
-    create_execution_decision_embed,
     create_scan_embed,
     create_psq_embed,
     create_news_scan_embed,
@@ -119,7 +118,6 @@ from cogs.embed_builders.squeeze_entry_embeds import create_squeeze_entry_embed
 # ── Watchlist Embeds ──────────────────────────────────────────────────────────
 from cogs.embed_builders.watchlist_embeds import (
     create_watchlist_embed,
-    create_watchlist_signal_embed,
     create_watchlist_overview_embed,
     create_bulk_watchlist_result_embed,
     create_set_watchlist_result_embed,
@@ -131,7 +129,6 @@ from cogs.embed_builders.report_embeds import (
     create_transition_suggestion_embed,
     build_vtr_stats_embed,
     build_scan_report,
-    create_rehedge_embed,
     create_ddp_embed,
     create_volatility_embed,
     build_hedge_analysis_field,
@@ -179,8 +176,6 @@ from cogs.embed_builders.hedge_embeds import (
     create_proactive_event_alert_embed,
     create_memory_alert_embed,
     create_power_alert_embed,
-    create_polymarket_whale_alert_embed,
-    create_option_defense_alert_embed,
     create_volatility_risk_alert_embed,
 )
 
@@ -271,7 +266,6 @@ __all__ = [
     "create_gamma_fragility_embed",
     "create_ditm_transition_alert_embed",
     "create_vtr_settlement_notice_embed",
-    "create_execution_decision_embed",
     # Portfolio embeds
     "create_holdings_embed",
     "create_trades_embed",
@@ -282,7 +276,6 @@ __all__ = [
     "create_squeeze_entry_embed",
     # Watchlist embeds
     "create_watchlist_embed",
-    "create_watchlist_signal_embed",
     "create_watchlist_overview_embed",
     "create_bulk_watchlist_result_embed",
     "create_set_watchlist_result_embed",
@@ -291,7 +284,6 @@ __all__ = [
     "create_transition_suggestion_embed",
     "build_vtr_stats_embed",
     "build_scan_report",
-    "create_rehedge_embed",
     "create_ddp_embed",
     "create_volatility_embed",
     "build_hedge_analysis_field",
@@ -327,8 +319,6 @@ __all__ = [
     "create_proactive_event_alert_embed",
     "create_memory_alert_embed",
     "create_power_alert_embed",
-    "create_polymarket_whale_alert_embed",
-    "create_option_defense_alert_embed",
     "create_volatility_risk_alert_embed",
     # Order embeds
     "_build_active_order_ansi_card",

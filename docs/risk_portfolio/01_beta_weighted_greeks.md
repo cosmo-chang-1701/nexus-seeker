@@ -17,7 +17,7 @@ Gamma 衡量 Delta 隨標的價格變動的加速度。當從個別標的資產 
 1. **Delta Dollars（淨方向性美元曝險）**；
 2. **Portfolio Heat %（組合熱度百分比）**；
 3. **Daily Theta（每日無風險時間價值現金流）**。
-當組合熱度逼近警戒上限（80%）時，風控系統將自動觸發部位縮減或反向指數期權對沖（VTR 對沖機制）。
+當組合熱度逼近警戒上限（80%）時，風控系統限制開新倉並提示部位縮減或反向指數期權對沖；VTR 不會自動建立對沖部位（VTR 僅靜默管理既有虛擬持倉）。
 
 ### 1.4 多空共存下的「帶號 vs 量值」二分原則
 做空進場系統（`SHORT_SIDE` / Regime V，見 [`../strategies/07_short_side_breakdown_ironclad.md`](../strategies/07_short_side_breakdown_ironclad.md)）上線後，投資組合中同時存在多頭與空頭部位。此時本篇所有公式必須嚴格區分兩類量：
@@ -147,7 +147,7 @@ flowchart TD
     NextPos -- 是 --> HeatCheck[計算 Portfolio Heat = |Total Delta SPY| * SPY / Capital]
 
     HeatCheck --> LimitEval{Portfolio Heat >= 80%?}
-    LimitEval -- 是 --> HeatAlarm["🚨 投資組合過熱警報<br/>限制開倉 / 觸發 VTR 對沖建議"]
+    LimitEval -- 是 --> HeatAlarm["🚨 投資組合過熱警報<br/>限制開倉 / 提示縮減或對沖"]
     LimitEval -- 否 --> SafeState["🟢 風控水位正常<br/>輸出 Portfolio Dashboard"]
 ```
 

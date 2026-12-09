@@ -389,9 +389,12 @@ class SchedulerCog(commands.Cog):
                         from services.notification_dispatcher import notify
 
                         await notify(
-                            self.bot, uid, "defense_macro_tail_risk", embed=embed
+                            self.bot,
+                            uid,
+                            "defense_macro_tail_risk",
+                            embed=embed,
+                            dedup_key=cooldown_key,
                         )
-                        await database.save_kv_cache(cooldown_key, 1)
                         logger.warning(
                             f"🦇 [黑天鵝/尾部風險警報已發送] 使用者: {uid}, 原因: {trigger_reason}"
                         )

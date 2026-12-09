@@ -209,8 +209,13 @@ class WtiMonitorCog(commands.Cog, name="WtiMonitorCog"):
                     )
 
                     embed = create_wti_alert_embed(analysis)
-                    await notify(self.bot, uid, "alpha_wti_oil", embed=embed)
-                    await database.save_kv_cache(cache_key, 1)
+                    await notify(
+                        self.bot,
+                        uid,
+                        "alpha_wti_oil",
+                        embed=embed,
+                        dedup_key=cache_key,
+                    )
 
                     logger.warning(
                         f"🛢️ [WTI Alert] 已發送 {alert_type.value} 警報給使用者 {uid} "

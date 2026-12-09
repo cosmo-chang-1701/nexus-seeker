@@ -23,15 +23,15 @@
 以 key-value 風格的 `user_notification_settings` 表管理個別開關（複合主鍵 `(user_id, notification_key)`，支援無限 schema-less 擴充）。頻道的 key、模組、標籤與屬性只在 `database/notification_channels.py` 的 `CHANNELS` 註冊表定義，`ALL_NOTIFICATION_KEYS`／`DEFAULT_NOTIFICATION_SETTINGS`／`PRESET_PROFILES`／`TRADING_MODULES` 皆由此衍生。
 
 #### 2.2.1 分類準則：依對 B&H 投組報酬分佈的影響分組
-使用者主策略為 Buy & Hold，評估以**索提諾比率為主**、MDD 與 VaR／CVaR 為輔（見 [`../risk_portfolio/07_downside_risk_sortino_var_cvar.md`](../risk_portfolio/07_downside_risk_sortino_var_cvar.md)）。Sortino 只懲罰低於 MAR 的報酬、不懲罰上行波動，因此頻道依其 `risk_role` 分為 5 種作用、6 個模組（共 30 個頻道）：
+使用者主策略為 Buy & Hold，評估以**索提諾比率為主**、MDD 與 VaR／CVaR 為輔（見 [`../risk_portfolio/07_downside_risk_sortino_var_cvar.md`](../risk_portfolio/07_downside_risk_sortino_var_cvar.md)）。Sortino 只懲罰低於 MAR 的報酬、不懲罰上行波動，因此頻道依其 `risk_role` 分為 5 種作用、6 個模組（共 25 個頻道）：
 
 | 模組 | `risk_role` | 頻道 | 內容 |
 |---|---|---|---|
-| 🛡️ 左尾防護 | `LEFT_TAIL`（`preset_immune`） | `defense_margin_call` | 保證金防禦（`MARGIN_DEFENSE`）＋兩級體制避險（`REGIME_HEDGE`）＋模擬保證金警戒（`MARGIN_API`，v081 前誤歸 `defense_portfolio_risk`） |
+| 🛡️ 左尾防護 | `LEFT_TAIL`（`preset_immune`） | `defense_margin_call` | 保證金防禦（`MARGIN_DEFENSE`）＋兩級體制避險（`REGIME_HEDGE`） |
 | | | `defense_fundamental_thesis` | SEC 財報護城河破滅 |
 | | | `defense_macro_tail_risk` | VIX ≥ 30／期限結構倒掛黑天鵝 |
 | | | `defense_event_calendar` | 48 小時內財報／經濟數據事件預警（`services/event_monitor.py`） |
-| | | `defense_hedge_advice` | VIX 急升 SPY 對沖股數（`hedge_monitor_service.py`）＋NRO 掃描的 Re-hedge 建議 |
+| | | `defense_hedge_advice` | VIX 急升 SPY 對沖股數（`hedge_monitor_service.py`） |
 | | | `defense_structure_break` | 結構失效類出場分層、逃頂保護性 Put（`MACRO_TOP_ESCAPE_DEFENSE`）、顧問模式的結構失效告知 |
 | | | `defense_gamma_fragility` | 持倉淨 Gamma < −20、IV 優勢掃描的高 IV 事件風險警告（`is_high_risk_vol`） |
 | | | `risk_portfolio_downside` | 投組下行風險與 30D 滾動回撤守門：（1）距一年高點回撤跨越 −10%／−15%／−20% 階梯（盤中與收盤檢查），或 1 日 CVaR95 超出 `risk_limit` 推導的預算／尾部體制轉換（收盤檢查），去重前綴 `downside_dd_`／`downside_cvar_`（`services/downside_risk_service.py`）；（2）**30D 滾動回撤守門**：觸及 −3.5% 黃燈 `[P2]` 降檔冷卻或 −4.8% 紅燈 `[P0]` 清倉回 100% `BOXX`（附期權／現股清倉清單，盤中與收盤檢查），去重前綴 `mdd_guard_`（`mdd_guard_yellow_`／`mdd_guard_red_`），未送達狀態保留於 `mdd_guard_state.pending_push` 直到 `notify()` 回傳 `True`（`services/mdd_guard_service.py`、[`../risk_portfolio/07_downside_risk_sortino_var_cvar.md`](../risk_portfolio/07_downside_risk_sortino_var_cvar.md) §2.9） |
@@ -44,18 +44,15 @@
 | | | `trim_covered_call` | Covered Call 解套、CC Overlay、`COVERED_CALL_PROFIT_LOCK`（CALL ≥ 50% 即 100% BTC 全額平倉）、以及 **Covered Call 次交易日平倉排程**（`CcCloseSchedulerCog`：獲利 ≥ 50%／DTE ≤ 21／距財報 ≤ 48 小時任一成立時，推播次交易日 09:55 ET 預告與 10:00–10:05 ET 執行卡，去重前綴 `cc_close_`：`cc_close_remind_`／`cc_close_exec_`） |
 | | | `trim_profit_lock` | DITM 深價內期權獲利鎖定 |
 | | | `advisory_core_levels` | 顧問模式目標區位階告知（去重鍵 `advisory_exit_{uid}_{SYMBOL}_{EXIT_TIER}_{YYYYMMDD}`） |
-| 📡 盤中情報 | `INTEL` | `heartbeat_symbol_deep` | 30 分鐘個股深度戰場心跳（`IntradayScanPipeline`，含期權合約規劃） |
-| | | `telemetry_orders` | 待成交掛單遙測對齊 |
-| | | `alpha_market_signals` | DDP、廉價期權（Gamma Squeeze SPEAR 已於 2026-10-17 退役） |
-| | | `alpha_option_scan` | NRO 期權掃描執行決策、期權掃描卡（PowerSqueeze 戰情推播已退役；掃描僅推送符合現行策略的訊號，見 `08_scheduled_jobs_and_background_pipelines.md`） |
+| 📡 盤中情報 | `INTEL` | `telemetry_orders` | 待成交掛單遙測對齊 |
+| | | `alpha_market_signals` | 僅 DDP（戴維斯雙擊；廉價期權推播與 Gamma Squeeze SPEAR 已退役） |
 | | | `alpha_price_volume_watch` | 個股 15 分鐘價量突破（自訂門檻） |
 | | | `alpha_wall_break` | 🧱 GEX 牆突破／跌破確認推播（自選標的，未校準）：前一交易日收盤牆被突破／跌破的盤中候選與 T+1 確認；FAKE／UNDETERMINED 只記錄不推播。`INTRADAY`、雜訊、預設開啟，環境變數 `WALL_BREAK_ALERT_ENABLED` 可整體關閉推播；T+1 確認突破改發進場卡：P1 含買進指令（賣出 BOXX、限價買入第一段 30 股、硬停損，系統不代下單），P2 為觀察名單；去重前綴 `wall_break_`，進場卡另用 `wall_break_t1p1_`（P1）與 `wall_break_t1fund_`（升級 P2）鍵，並以持久表 `wall_break_t1_sent` 先認領後推送，每人每 ET 日最多 2 張 P1（`services/wall_break_service.py`，見 [`../microstructure/07_wall_break_verification.md`](../microstructure/07_wall_break_verification.md)） |
-| 🌐 全天候情報 | `INTEL` | `alpha_polymarket`、`alpha_wti_oil` | Polymarket 巨鯨與機率突變；WTI 原油（自訂門檻） |
-| 📋 定時戰報與系統 | `BRIEFING` | `briefing_pre_market`、`briefing_post_market`、`briefing_weekly_vtr` | 盤前／盤後／VTR 週報 |
-| | | `vtr_virtual_trades` | 虛擬交易室自動轉倉／平倉（紙上交易，不涉及真實部位） |
+| 🌐 全天候情報 | `INTEL` | `alpha_wti_oil` | WTI 原油（自訂門檻） |
+| 📋 定時戰報與系統 | `BRIEFING` | `briefing_pre_market`、`briefing_post_market` | 盤前／盤後戰報 |
 | | | `system_lifecycle` | 機器人啟動／關閉廣播（**預設關閉**） |
 
-`📡 盤中情報` 模組說明文字已改為中性描述（「盤中個股深度心跳（含期權合約規劃）、掛單遙測、DDP／廉價期權、NRO 期權掃描與價量突破警報」），不再提自選雷達；新增 `alpha_wall_break` 後，該模組亦涵蓋 GEX 牆突破／跌破確認推播。原本同屬此模組的 `heartbeat_watchlist`（15 分鐘批次量化雷達，`cogs/trading/heartbeat.py`）與 `intel_market_scenario`（自選股市場情境事件，`market_analysis/scenario_classifier.py`）已隨推播來源一併移除，見 §2.2.4。雷達面板仍可由 `/x` 手動查詢（詳見 [`../architecture/01_dual_watchlist_pipelines.md`](../architecture/01_dual_watchlist_pipelines.md)）。進場顧問的去重鍵為 `advisory_entry_{uid}_{SYMBOL}_{Regime 或策略}_{YYYYMMDD}`；擠壓路徑以等級入鍵：`advisory_entry_{uid}_{SYMBOL}_SQZ_T{n}_{YYYYMMDD}`（同日 T1 升級為 T3 是更強的新訊號，會再發一次）。
+`📡 盤中情報` 模組說明文字現為「掛單遙測、DDP、價量突破警報與 GEX 牆突破／跌破確認推播」，`🌐 全天候情報` 現為「WTI 原油價格警報」，`📋 定時戰報與系統` 現為「盤前盤後戰報與機器人啟停通知」。原本同屬此模組的 `heartbeat_watchlist`（15 分鐘批次量化雷達，`cogs/trading/heartbeat.py`）與 `intel_market_scenario`（自選股市場情境事件，`market_analysis/scenario_classifier.py`）已隨推播來源一併移除，見 §2.2.4；另五個推播頻道已於遷移 `v104` 退役，見 §2.2.4 的退役說明。雷達面板仍可由 `/x` 手動查詢（詳見 [`../architecture/01_dual_watchlist_pipelines.md`](../architecture/01_dual_watchlist_pipelines.md)）。進場顧問的去重鍵為 `advisory_entry_{uid}_{SYMBOL}_{Regime 或策略}_{YYYYMMDD}`；擠壓路徑以等級入鍵：`advisory_entry_{uid}_{SYMBOL}_SQZ_T{n}_{YYYYMMDD}`（同日 T1 升級為 T3 是更強的新訊號，會再發一次）。
 
 #### 2.2.2 動態轉倉指令的頻道對照
 `database/notification_channels.py::resolve_rollover_channel()` 取代 `portfolio_monitor.py` 過去的 if/elif 鏈，優先序：
@@ -83,6 +80,8 @@
 
 遷移 `v087_remove_watchlist_radar_channels` 只刪除 `heartbeat_watchlist` 與 `intel_market_scenario` 兩個 key 的 `user_notification_settings` 列；指向 `heartbeat_watchlist` 的舊別名 `hb_options_structure`／`hb_execution_risk` 同步自 `LEGACY_KEY_ALIASES` 移除。`is_notification_enabled()` 對未知 key 回傳 `True`，因此下線頻道不得留下任何別名或呼叫點。
 
+遷移 `v104_remove_retired_push_channels` 退役五個推播已移除的頻道：`heartbeat_symbol_deep`（個股深度心跳）、`alpha_option_scan`（NRO 期權掃描）、`alpha_polymarket`（Polymarket 巨鯨）、`briefing_weekly_vtr`（VTR 週報）、`vtr_virtual_trades`（虛擬交易通知）。註冊表（`NotificationKey`、`CHANNELS`）、預設情境與 `/notif_settings` 不再列出這五個開關；`LEGACY_KEY_ALIASES` 同步移除指向它們的 `weekly_vtr_report`、`polymarket_whale_alert`、`polymarket_prob_shift_alert`，`v104` 以凍結的字面值刪除這五個 key 與三個舊別名鍵在 `user_notification_settings` 的列。`alpha_market_signals` 保留，現僅負責 DDP 推播（標籤已去掉廉價期權）；`ddp_alert`、`volatility_alert`、`radar_alpha_signals` 別名仍指向它。`tests/unit/test_retired_push_channels.py` 鎖定上述各處皆無殘留，並驗證 `v104` 只刪退役列。歷史遷移（`v061`／`v070`／`v078`／`v081`）是凍結快照，仍含這些字面值，不得改動。
+
 #### 2.2.5 UI（`NotificationSettingsView`，5 row 以內）
   - **核心 vs 進階**：面板預設只呈現三個會改變投組報酬分佈的**核心模組**（🛡️ 左尾防護、🚀 上行捕捉、✂️ 上行削減）；情報與戰報類模組收在「⚙️ 進階」裡。分組以註冊表的 `risk_role` 推導（模組內所有頻道皆為 `INTEL`／`BRIEFING` 即歸進階，`cogs/settings_ui.py::ADVANCED_MODULES`／`CORE_MODULES`），不寫死模組或頻道 key，註冊表新增頻道時自動跟上。收合只影響畫面呈現，**預設情境仍會一併套用到進階頻道**。
   - Row 0：模組選單（收合時只列核心模組；展開後列出全部模組；描述寫出該模組對 Sortino／回撤的作用）
@@ -95,9 +94,9 @@
   - embed：核心模組每個頻道顯示 `🟢/🔴 標籤` 與「頻率 · 作用」標籤（`channel_status_tags()`）；進階收合時只顯示一行摘要（例如「情報 N 項（M 開啟）、戰報 N 項（M 開啟）」，`build_advanced_summary()`），展開後才逐項列出。
 - **集中式推播入口（`services/notification_dispatcher.py`）**：所有主動推播一律經 `notify()`／`notify_many()`，順序固定為「頻道開關 → 去重讀取 → 入列持久化 DM 佇列 → 寫入去重旗標」：
   - 關閉的頻道不做任何 I/O、**不寫去重旗標**，使用者重新開啟後當日尚未送達的事件仍能送出；入列失敗不會燒掉旗標。
-  - 昂貴工作之前先以 `is_channel_enabled()` 判斷：Polymarket 巨鯨摘要的 LLM 呼叫、對沖警報的 LLM 敘述、Covered Call 解套推薦、IV 優勢掃描。對沖警報的 VTR 紀錄與 `hedge_alerts` 仍照常寫入（餵給 Brinson 歸因）。
+  - 昂貴工作之前先以 `is_channel_enabled()` 判斷：對沖警報的 LLM 敘述、Covered Call 解套推薦、IV 優勢掃描。對沖警報的 VTR 紀錄與 `hedge_alerts` 仍照常寫入（餵給 Brinson 歸因）。
   - 事件預警（`services/event_monitor.py`）改為先查開關、實際入列後才標記已提醒；過去先標記後查開關，靜音期間的事件永久遺失。
-  - 補上每日去重：DDP（`ddp_alert_`）、IV 優勢（`iv_alert_`）、DITM 獲利鎖定（`profit_lock_alert_`）、負 Gamma 斷層（`gamma_fragility_alert_`）、模擬保證金（`margin_api_alert_`）、掛單遙測（`telemetry_align_`，以建議價／量簽章區分，建議變動即視為新事件）、Polymarket 機率突變（`poly_prob_shift_`）。自動掃描才去重；DDP 另以財季去重（`ddp_signals` 的 symbol × fiscal_period 唯一索引，每標的每財季只推一次）。管理員強制掃描的 DDP／廉價期權只回覆管理員本人（IV 只掃管理員自己的自選），不私訊其他使用者、不寫入 `ddp_signals`。
+  - 補上每日去重：DDP（`ddp_alert_`）、IV 優勢（`iv_alert_`）、DITM 獲利鎖定（`profit_lock_alert_`）、負 Gamma 斷層（`gamma_fragility_alert_`）、掛單遙測（`telemetry_align_`，以建議價／量簽章區分，建議變動即視為新事件）。自動掃描才去重；DDP 另以財季去重（`ddp_signals` 的 symbol × fiscal_period 唯一索引，每標的每財季只推一次）。管理員強制掃描的 DDP 只回覆管理員本人（IV 只掃管理員自己的自選），不私訊其他使用者、不寫入 `ddp_signals`。
   - `/iv_scan` 只掃描、只回覆呼叫者自己的觀察清單（過去會私訊所有其他使用者）。
   - 頻道開關只決定「推不推」，不再決定雷達 embed「顯示什麼」：`build_radar_scan_embed` 過去依三個頻道開關以 emoji 子字串刪減洞察行，已移除。
   - `tests/unit/test_notification_dispatch_centralization.py` 以 AST 強制：`queue_dm(` 只能出現在 `bot.py`、dispatcher 與管理員專用的 `services/memory_manager.py`；傳入頻道參數的字串字面值必須是註冊表 key（拼錯的 key 會被 `is_notification_enabled` 當成未知 key 回傳 True，等於無聲繞過開關）。`test_kv_cache_dedup_whitelist.py` 亦掃描 `dedup_key=` 引數。
@@ -115,12 +114,12 @@
 | Covered Call 備兌解鎖推薦（`trim_covered_call`） | **攔截** | `portfolio_monitor.py` 呼叫 `is_red_lockout_active` 為真時略過，不觸發 `recommend_covered_calls` 推播 |
 | 30 分鐘進場顧問（`advisory_entry_signal`） | **攔截** | `intraday_pipeline/pipeline.py` 檢查 `is_red_lockout_active` 後略過，不推播多／空進場建議 |
 | T+1 確認突破進場卡（`alpha_wall_break`） | **攔截** | `intraday_pipeline/pipeline.py` 檢查 `is_red_lockout_active` 後略過，P1 與 P2 皆不推播且不認領 `wall_break_t1_sent` |
-| 自動掃描開倉情報（`scan.py`） | **攔截** | 自動掃描略過 DDP（`alpha_market_signals`，全員紅燈時不寫財季去重）、低 IV 廉價期權（`alpha_market_signals`）、NRO 期權掃描與執行決策（`alpha_option_scan`）；手動強制掃描僅回覆管理員 |
+| 自動掃描開倉情報（`scan.py`） | **攔截** | 自動掃描略過 DDP（`alpha_market_signals`，全員紅燈時不寫財季去重）；手動強制掃描僅回覆管理員 |
 | 配置偏離「移入股票」提醒（`risk_allocation_drift`） | **攔截** | `allocation_drift_service.py` 於 `move_amount > 0`（建議由現金／BOXX 移入股票）且紅燈鎖定時抑制推播、不推進狀態，解除後補送 |
 | 推播引擎 v2.2 靜默防火牆（`silence_gate.py`） | **攔截（含 P0）** | `MDD_RED_LOCKOUT_BLOCKED_KINDS` 封鎖 `NEW_POSITION`、`ADD_POSITION`、`MINUS3X_BUY`、`CC_SELL`、`HEDGE_SWITCH`（連 P0 與白名單亦無法豁免；乾跑記為 `SILENCED`） |
 | 動態轉倉：出場／減碼／停利／賣方平倉／純減碼避險 | **放行（轉 BOXX）** | 照常推播，但經 `anti_washout.py` 與 `redirect_exit_instruction()`／`_redirect_embed_rotation_text()` **將賣出後目標一律改寫為 `BOXX`**（附「紅燈鎖定：賣出後資金一律轉入 BOXX」警語，清除原目標的 `trigger_condition_text`／`limit_price`）；`CcCloseSchedulerCog`（`trim_covered_call`）與 `MARGIN_DEFENSE` 照常放行 |
 | 配置偏離「移出股票」提醒（`risk_allocation_drift`） | **放行** | `move_amount < 0`（減碼回現金）不受紅燈抑制 |
-| 左尾風險警示、情報追蹤與定時戰報 | **放行** | `risk_portfolio_downside`（含 MDD 黃／紅燈推播）、`risk_withdrawal_runway`、`defense_margin_call`（純減碼轉現金等價物）、`defense_structure_break`（目標轉 `BOXX`）、`defense_gamma_fragility`（高 IV 事件風險）、`defense_hedge_advice`（Re-hedge）、`defense_macro_tail_risk`、`defense_event_calendar`、`defense_fundamental_thesis`、`heartbeat_symbol_deep`、`telemetry_orders`、`alpha_wall_break`（盤中候選／T+1 確認跌破）、`briefing_*`；靜默白名單之 `EXIT`、`CC_CLOSE`、`PRE_EXECUTION_REMINDER`、`SCHEDULED_EXECUTION`、`BOXX_SWEEP` 亦照常放行 |
+| 左尾風險警示、情報追蹤與定時戰報 | **放行** | `risk_portfolio_downside`（含 MDD 黃／紅燈推播）、`risk_withdrawal_runway`、`defense_margin_call`（純減碼轉現金等價物）、`defense_structure_break`（目標轉 `BOXX`）、`defense_gamma_fragility`（高 IV 事件風險）、`defense_hedge_advice`（Re-hedge）、`defense_macro_tail_risk`、`defense_event_calendar`、`defense_fundamental_thesis`、`telemetry_orders`、`alpha_wall_break`（盤中候選／T+1 確認跌破）、`briefing_*`；靜默白名單之 `EXIT`、`CC_CLOSE`、`PRE_EXECUTION_REMINDER`、`SCHEDULED_EXECUTION`、`BOXX_SWEEP` 亦照常放行 |
 
 ## 3. UI 元件管線（`cogs/settings_ui.py` & `cogs/terminal.py`）
 
@@ -164,6 +163,8 @@ self.update_settings._callback = compat_callback
 - `nexus_core/database/migrations/v078_backfill_advisory_entry_signal.py`：以 `heartbeat_symbol_deep` 回填 `advisory_entry_signal`
 - `nexus_core/database/migrations/v097_add_wall_break_tables.py`：建立牆錨點與事件表，並依使用者明確的 `alpha_price_volume_watch` 設定回填 `alpha_wall_break`（比照 `v070`／`v078`，已靜音盤中雜訊者不會被悄悄重新訂閱）
 - `nexus_core/database/migrations/v081_split_notification_channels.py`：依下行風險影響拆分頻道並以母頻道回填
+- `nexus_core/database/migrations/v104_remove_retired_push_channels.py`：刪除五個退役推播頻道與三個舊別名鍵的使用者設定列
+- `nexus_core/tests/unit/test_retired_push_channels.py`：退役頻道不得殘留於註冊表、別名、預設情境的測試
 - `nexus_core/tests/unit/test_rollover_channel_routing.py`：轉倉情境／出場分層 → 頻道對照的窮舉測試
 - `nexus_core/database/migrations/v079_add_portfolio_mode.py`：`portfolio_mode` 欄位遷移
 - `nexus_core/database/cache.py`：`_KV_CACHE_DEDUP_KEY_PREFIXES` 每日去重旗標清理白名單（含 `mdd_guard_`、`cc_close_`）

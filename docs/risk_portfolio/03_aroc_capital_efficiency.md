@@ -145,4 +145,4 @@ projected_aroc = (
 - **訂單執行路由與拒絕攔截器**:
   - `nexus_core/services/trading_service/execution.py`: lines 175–181
 - **專業資產管理與 Covered Call 轉倉資本效率**:
-  - `nexus_core/market_analysis/pro_management.py`: lines 51–74 (`simulate_cc_transition()`, `TransitionResult`)
+  - `nexus_core/market_analysis/pro_management.py`: `simulate_pro_transition()`, `TransitionResult`（向前相容的 `simulate_cc_transition()` 包裝已移除）

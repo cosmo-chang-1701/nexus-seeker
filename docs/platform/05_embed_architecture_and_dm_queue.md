@@ -30,7 +30,7 @@
   - 品牌／系統框架：`0x5865F2`
   - 對沖／防禦性倉位：`0x1ABC9C`
   - 設定／管理介面：`0x9B59B6`
-  - 罕見市場事件（擠壓、巨鯨共振、尾部風險）：`0x8E44AD`
+  - 罕見市場事件（擠壓、尾部風險；Polymarket 巨鯨推播已移除，程式碼註解仍沿用舊稱）：`0x8E44AD`
   - 無數據／未定義／中性：`0x99AAB5`
   - VIX 戰情階梯（`config.VIX_LADDER_CONFIG`）的 `color_hex` 同樣只取上述色票（休兵＝中性、少買／摩拳擦掌＝警示、大買／重砲＝危險、All-in＝罕見事件）；層級之間的差異由 emoji 承擔，而非自訂色值。
 - **標準化 Footer 簽名**：每個 embed footer 動態格式化為 `"🌌 Nexus Seeker • [模組描述]"`，無重複前綴，並同步系統時間戳。`set_footer` 只寫模組描述，**不得自帶品牌字樣**（含 `Nexus Seeker`、`Nexus Risk Engine` 等前後綴，由 G3 強制）；文字為空或僅有品牌時，footer 為 `"🌌 Nexus Seeker"`，經 `from_dict` 往返保持冪等。
@@ -39,14 +39,14 @@
 ### 2.3 量化控制台與多模組 Embed 排版原則
 - **控制台美學（ANSI 包裹）**：所有含即時行情、量化數據、持倉或風險精算的內容，必須使用 ` ```ansi ` 程式碼區塊包裹以進行控制台渲染。
 - **樹狀縮排與結構標籤**：子項目統一使用分叉角 ` ├─ ` 與結尾角 ` └─ ` 符號進行多級縮排，輔以長度適配的 `-` 分隔線（長度以 `_visual_len` 計算），維護純文字網格的視覺層級。符號必須是完整的 `├─`／`└─`（不得寫成 `├ `、`└ ` 或 `├──`），由 G5 防線強制。
-- **欄位模組化與欄位分離**：除概覽摘要（Overview）或特定心跳大圖使用單一 description 整合外，任何包含多個邏輯子模組的 Embed 必須以多個 Discord Embed Fields 進行物理隔離。各欄位 Title 應搭配適當 Emoji 前綴，其 Value 則獨立包裹各自的 ` ```ansi ` 程式碼區塊，避免混雜。
+- **欄位模組化與欄位分離**：除概覽摘要（Overview）使用單一 description 整合外，任何包含多個邏輯子模組的 Embed 必須以多個 Discord Embed Fields 進行物理隔離。各欄位 Title 應搭配適當 Emoji 前綴，其 Value 則獨立包裹各自的 ` ```ansi ` 程式碼區塊，避免混雜。
 - **數據狀態後綴與降級防禦**：
   - 非交易時段、市場封盤或網路／API 異常導致即時數據不可用時，Embed Title 必須追加狀態後綴（如 ` [盤前數據未更新/降級模式]`），受影響指標應自動降級顯示為公允的預設字元（如 `--%`、`--`、`N/A`、`封盤中`）。
   - 成功讀取本地 SQLite 快取或歷史代理數據（如歷史波動率 proxy）時，Title 應註明來源屬性（如 ` [盤前/前日收盤]` 或 ` [盤前/HV代理]`），數值旁應附加 `(前日收盤 / 歷史波動率代理)` 標記，確保數據透明度。
   - 核心比對數值偏離公允區間超出特定閾值（例如價格偏離痛點 >30% 觸發斷路器）時，下游執行或操作指南需自動顯示 `N/A (已觸發斷路器)` 或相關警告，暫停輸出特定交易建議。
 - **啟發式代理數據揭露**：當某項使用者可見的判定／標籤是由**啟發式規則或代理指標**推算而來（而非真實的第一手數據源），必須在該欄位／圖例附近明確揭露，不能讓使用者誤以為是即時精確數據。現行案例：
-  - UOA SWEEP/BLOCK/CROSS 分類（`_format_uoa_field()`、`watchlist_embeds.py` 心跳 UOA 表格）：由成交量整數手數形狀 + Bid/Ask 執行價位置兩套啟發式訊號組合而成，非真實 order-type tape 資料，表格下方固定附註揭露文字。
-  - UOA ΔOI 欄位（`watchlist_embeds.py` 心跳 UOA 表格）：`uoa_detector` 在上游未提供實際未平倉變動時，以 `volume - open_interest` 代理推估，非真實 ΔOI；欄位標為 `ΔOI*` 並於表格下方附註揭露。
+  - UOA SWEEP/BLOCK/CROSS 分類（`_format_uoa_field()`，見 `portfolio_embeds.py` 與 `scan_embeds/sentiment_scan.py` 的 UOA 表格；30 分鐘個股深度心跳卡已移除）：由成交量整數手數形狀 + Bid/Ask 執行價位置兩套啟發式訊號組合而成，非真實 order-type tape 資料，表格下方固定附註揭露文字。
+  - UOA ΔOI 欄位（`portfolio_embeds.py` 與 `scan_embeds/sentiment_scan.py` 的 UOA 表格）：`uoa_detector` 在上游未提供實際未平倉變動時，以 `volume - open_interest` 代理推估，非真實 ΔOI；欄位標為 `ΔOI*` 並於表格下方附註揭露。
   - 🧲 共振磁吸／高階磁吸過濾（Radar Terminal `build_radar_scan_embed` 圖例、`magnetic_filters` 下拉選單描述）：以成交量分佈 Volume-POC (HVN) 與做市商 Put Wall 差距在 1% 內作為共振判定。
   - UOA Volume/OI 比例欄位：OI 是前一交易日收盤的未平倉量，非盤中即時數據（選擇權市場結構性限制，任何資料源皆同，非本平台獨有），比例欄位分母固定使用此值，表格下方固定附註揭露文字。
   - 新增此類代理判定時，比照上述既有案例的措辭與位置（表格／圖例附近、簡短一行）加入揭露，而非省略。
@@ -69,6 +69,7 @@
 - 過長文字會自動切分
 - 切分時會保留 fenced code block 的完整性
 - 藉此防範 Discord `content <= 2000` 字元限制導致的失敗
+- 非 leader 實例的 `queue_dm` 會靜默丟棄訊息，因此集中式推播入口 `notify()`／`notify_many()`（`services/notification_dispatcher.py`）在 `_is_leader_instance is False` 時，於做任何 I/O 之前直接回傳 `False`，不讀開關、不查去重、不寫去重旗標，避免空燒旗標而讓 leader 之後無法補發；以 `is False` 判定，測試替身未設定此屬性時維持原行為。
 
 撰寫或修改通知相關文件時，DM 佇列應被視為**持久化、具重試語意**的投遞機制，而非 fire-and-forget（發送後不管）。
 
