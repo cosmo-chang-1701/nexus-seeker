@@ -30,9 +30,10 @@ BOXX 歸集、尾盤核心、收盤後 15 分驗證）評估 −3x 清倉、排�
   只會多寫 INFO 列的去重（STATE／逾期／資料無效）則改為跳過寫入（寧可少寫、不重複）。
   失敗結果不快取，下一個 tick 重讀。已知限制：`log_dry_run` 自身寫入失敗會被
   `push_engine_state` 吞掉，之後回推時可能使用較舊的 REGIME 基準。
-- 已知缺口（Stage 5 輸入轉接層前須處理）：`database/holdings.py` 的 `get_user_holdings`
-  會把缺少的 `quantity` 補成 0.0，本模組的 NaN 防護看不到，缺值會被讀成「沒有持倉」，
-  可能導向 PURE_SHORT；該檔不在本任務白名單內，故未修改。
+- 持倉股數以 `get_holding_quantities_strict` 嚴格讀取（已補上先前的已知缺口）：
+  `get_user_holdings` 會把缺少的 `quantity` 補成 0.0，故僅取其 `avg_cost`／`acquired_at`
+  等中繼資料，股數一律取自嚴格讀取；缺值或無效為 NaN（未知、走保守分支），不當成「沒有持倉」。
+  嚴格讀取拋例外時沿用各呼叫端既有的讀取失敗路徑。
 - 「無基差背離之系統性拋售」沒有資料來源，一律傳 None（未確認），−3x 保持禁止；
   體制 C 分派日誌 payload 帶 `reason_tags` 供乾跑統計區分「沒有資料來源」。
 """
@@ -58,7 +59,7 @@ from cogs.trading.push_engine_ch1 import (
 from database import push_engine_state as push_state
 from database.cache import get_kv_cache
 from database.calendar_cache import get_macro_month_status, read_macro_events_between
-from database.holdings import get_user_holdings
+from database.holdings import get_holding_quantities_strict, get_user_holdings
 from database.orders import get_all_active_orders
 from database.portfolio import get_user_portfolio
 from database.user_settings import get_all_user_ids, get_cash_reserve_strict
@@ -283,11 +284,33 @@ def _holding_trading_days(acquired_at: object, trade_date: date) -> Optional[int
 def _quantity(row: dict[str, Any]) -> float:
     """持倉股數；缺失或無效回 NaN（不當成 0）。
 
-    注意：`get_user_holdings` 會先把缺少的 quantity 補成 0.0，此處無法分辨「真的 0」
-    與「缺值」，詳見模組 docstring 的已知缺口。
+    列資料須經 `_read_holdings_strict` 取得（股數已改為嚴格讀取值）。
     """
     value = _finite(row.get("quantity"))
     return float("nan") if value is None else value
+
+
+def _read_holdings_strict(user_id: int) -> list[dict[str, Any]]:
+    """同步讀取持倉列（須在執行緒中呼叫）；股數取自嚴格讀取，缺值或無效為 NaN。
+
+    中繼資料（avg_cost、acquired_at）仍來自 `get_user_holdings`；其 quantity 會把缺值
+    補成 0.0，故以嚴格讀取值覆寫。同標的多列時嚴格值為合計，只保留第一列避免重複計算。
+    任一讀取拋例外即向上拋出，由呼叫端視為未知。
+    """
+    rows = get_user_holdings(user_id)
+    strict = get_holding_quantities_strict(user_id)
+    result: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:
+        symbol = str(row.get("symbol") or "").upper()
+        if symbol in seen:
+            continue
+        seen.add(symbol)
+        qty = strict.get(symbol)
+        merged = dict(row)
+        merged["quantity"] = float("nan") if qty is None else qty
+        result.append(merged)
+    return result
 
 
 def _is_minus3x_held(row: dict[str, Any]) -> bool:
@@ -984,7 +1007,7 @@ class PushEngineDryRunCog(commands.Cog):
         """現貨持倉檢視；讀不到時回一筆「未知」持倉，讓分派走保守分支。"""
         unknown = [HoldingView("?", float("nan"), float("nan"), None)]
         try:
-            rows = await asyncio.to_thread(get_user_holdings, user_id)
+            rows = await asyncio.to_thread(_read_holdings_strict, user_id)
         except Exception as exc:
             logger.warning(f"[PushEngineDryRun] 讀取使用者 {user_id} 持倉失敗: {exc}")
             return unknown
@@ -1160,7 +1183,7 @@ class PushEngineDryRunCog(commands.Cog):
     async def _still_held(self, user_id: int, symbol: str) -> Optional[bool]:
         """標的是否仍有持倉；讀取失敗或股數無效回 None（未知）。"""
         try:
-            rows = await asyncio.to_thread(get_user_holdings, user_id)
+            rows = await asyncio.to_thread(_read_holdings_strict, user_id)
         except Exception as exc:
             logger.warning(f"[PushEngineDryRun] 讀取使用者 {user_id} 持倉失敗: {exc}")
             return None
@@ -1757,7 +1780,7 @@ class PushEngineDryRunCog(commands.Cog):
     async def _minus3x_user(
         self, tick: _Tick, node: str, user_id: int, next_date: date
     ) -> None:
-        rows = await asyncio.to_thread(get_user_holdings, user_id)
+        rows = await asyncio.to_thread(_read_holdings_strict, user_id)
         held: list[dict[str, Any]] = []
         for row in rows:
             if not _is_minus3x_held(row):
@@ -1766,6 +1789,9 @@ class PushEngineDryRunCog(commands.Cog):
             if not math.isfinite(qty):
                 logger.warning(
                     f"[PushEngineDryRun] 使用者 {user_id} 的 {row.get('symbol')} 股數無效，略過"
+                )
+                await self._record_unknown_quantity(
+                    tick, node, user_id, str(row["symbol"]).upper()
                 )
                 continue
             if qty > 0:
@@ -1816,6 +1842,33 @@ class PushEngineDryRunCog(commands.Cog):
                 reasons=(*decision.reasons, f"排程於 {next_date.isoformat()} 清倉"),
                 payload=card,
             )
+
+    async def _record_unknown_quantity(
+        self, tick: _Tick, node: str, user_id: int, symbol: str
+    ) -> None:
+        """−3x 持倉股數未知：寫 INFO 資料缺口列（每使用者、標的、節點去重），不當成「未持有」。"""
+        gap_rows = await self._log_rows(tick)
+        if gap_rows is None:
+            return  # 日誌未知：寧可少寫，不重複
+        for row in gap_rows:
+            payload = row.get("payload")
+            if (
+                row.get("event_kind") == EVENT_DATA_GAP
+                and row.get("user_id") == user_id
+                and row.get("symbol") == symbol
+                and isinstance(payload, dict)
+                and payload.get("node") == node
+            ):
+                return
+        await self._record(
+            tick,
+            user_id=user_id,
+            event_kind=EVENT_DATA_GAP,
+            verdict=VERDICT_INFO,
+            reasons=(f"{symbol} 持股數量資料無效，無法評估清倉（未視為未持有）",),
+            symbol=symbol,
+            payload={"node": node},
+        )
 
     async def _record_data_gap(
         self,
