@@ -217,7 +217,7 @@ elif (
 - **非標準母體**：`OI_PCR` 不在 `CANONICAL_INDICATORS`，不進入任何百分位母體。
 
 ### 5.4 Skew 百分位的統計母體與樣本邊界防護 (Canonical Daily Population & Edge Guards)
-`calculate_skew()` 的呼叫點遍布心跳、終端指令、Analyst runner 與委託單遙測，每次呼叫都寫入一筆 `sentiment_history`，取樣頻率不固定。舊實作以「最近 500 列」為母體，實際只涵蓋兩三週且相鄰樣本高度自相關：安靜期的微小跳動即可衝上高分位，連續數週的恐慌反而被當成常態。現行實作改為**雙軌**：
+`calculate_skew()` 的呼叫點遍布深度掃描、終端指令、Analyst runner 與委託單遙測，每次呼叫都寫入一筆 `sentiment_history`，取樣頻率不固定。舊實作以「最近 500 列」為母體，實際只涵蓋兩三週且相鄰樣本高度自相關：安靜期的微小跳動即可衝上高分位，連續數週的恐慌反而被當成常態。現行實作改為**雙軌**：
 
 - **高頻日誌** `sentiment_history`：照常逐次寫入，保留 60 個交易日，只作為盤中觀測來源與冷啟動回退池。
 - **日級規範母體** `sentiment_daily_canonical`（v080）：每標的 × 交易日 × 指標（`SKEW_D25`、`PCR`）恰好一筆，保留約 260 個交易日。寫入點有三個，共用同一個重採樣定義 `resample_daily_close()`：v080 migration 回填、16:15 ET `dynamic_after_market_report` 收盤快照、08:45 ET `pre_market_risk_monitor` 補寫前一交易日。三者皆為純 DB 重採樣、不抓網路（收盤後期權鏈 bid/ask 常歸零、IV 失真，盤後重抓的「收盤值」不可靠），寫入為 `INSERT OR IGNORE`，已寫入的交易日不會被覆寫。
@@ -268,7 +268,7 @@ elif (
 
 **標章歸屬**：三類條件皆不成立時才可能出現標章。呼叫端依當下數據組出「符合優先追蹤」的依據文字（`priority_basis`，例 `Skew 豁免＋大盤 NORMAL＋正 Gamma`，沿用 `priority_tracking_rank(is_skew_exempt, market_regime)` 判定是否符合）傳入閘門：有依據 → `🥇 優先追蹤（{依據}）`，無 → `✅ 追蹤名單`。**/x 不再使用固定字串 `PRIORITY_TRACKING_BADGE`、也不輸出「#1」固定名次**——該名次原本只要 Skew 豁免＋大盤 NORMAL 就回常數 1，從不與其他標的比較；標章也只能從閘門出現，情緒行或其他欄位不得再印。
 
-**範圍與不變項**：此閘門是 /x 的**呈現層**判定。`/market`（`market_embeds.py`）、推播（`intraday_pipeline/*`）、`insight_generator`、15 分鐘掃描與 Kelly 的優先追蹤標章與判定**維持原樣**；`evaluate_squeeze_entry()`、IVR 賣方鎖定與所有進場閘門不動。閘門內的主版面事件過濾（`main_layout_events()`，≤ `MAIN_EVENT_MAX_DAYS = 3.0` 天）只影響「事件警示」顯示，不影響 Kelly 的 Vanna 折價（見 [`../risk_portfolio/02_vix_battle_ladder_and_kelly.md`](../risk_portfolio/02_vix_battle_ladder_and_kelly.md) §5.8）。所有門檻皆為具名常數，模組內不寫死標的、履約價或名次。
+**範圍與不變項**：此閘門是 /x 的**呈現層**判定。`/market`（`market_embeds.py`）、推播（`intraday_pipeline/*`）、`insight_generator` 與 Kelly 的優先追蹤標章與判定**維持原樣**；`evaluate_squeeze_entry()`、IVR 賣方鎖定與所有進場閘門不動。閘門內的主版面事件過濾（`main_layout_events()`，≤ `MAIN_EVENT_MAX_DAYS = 3.0` 天）只影響「事件警示」顯示，不影響 Kelly 的 Vanna 折價（見 [`../risk_portfolio/02_vix_battle_ladder_and_kelly.md`](../risk_portfolio/02_vix_battle_ladder_and_kelly.md) §5.8）。所有門檻皆為具名常數，模組內不寫死標的、履約價或名次。
 
 ---
 

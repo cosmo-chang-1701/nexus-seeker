@@ -6,7 +6,7 @@
 
 - 宏觀事件依**月份**快取（動態從 `nexus_edge_scraper` 查詢 TradingView 取得）
 - 財報事件依**標的**快取（透過 Finnhub API 取得）
-- Watchlist 心跳、日曆視圖、盤前警示、Analyst Agent 流程全部共用同一套 SQLite 快取路徑
+- Watchlist 深度掃描、日曆視圖、盤前警示、Analyst Agent 流程全部共用同一套 SQLite 快取路徑
 
 新增功能時，**不應**在既有日曆輔助函式已存在的情況下，繞過它直接呼叫原始市場日曆 API。
 
@@ -28,6 +28,6 @@
 
 - `nexus_core/services/calendar_service.py`：共用日曆閘道，月度宏觀快取與標的財報快取
 - `nexus_core/market_analysis/macro_calendar_translator.py`：150+ 總經事件翻譯庫、`FED_OFFICIALS_MAP`、`translate_macro_event()`
-- `nexus_core/cogs/calendar.py`：宏觀與財報日曆指令入口，`event_checker`（每 4 小時）排程
+- `nexus_core/cogs/calendar.py`：宏觀與財報日曆指令入口，`event_checker`（每 4 小時）排程；其 48 小時事件預警僅 leader 檢查，非 leader 以 3 分鐘間隔重試
 - `nexus_core/database/calendar_cache.py`：月度宏觀事件重寫（保留 FedWatch 欄位）、財報快取讀寫（含 `get_cached_earnings_many` 批次讀取）
 - `nexus_core/services/macro_refresh_service.py`：`/force_macro_update` 與 CLI `admin force-macro-update` 共用的強制刷新流程

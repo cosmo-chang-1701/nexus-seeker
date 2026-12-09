@@ -66,7 +66,7 @@ Nexus Seeker 把做市商 GEX 結構、總經日曆、SEC 財報、輿情與預�
 - **`/market` 總經情報中心**：SPX、VIX 期限結構、US10Y、大盤 Gamma Flip、CME FedWatch、FRED 總經數據（含薩姆規則）、RRP 與 Fed 資產負債表。
 - **`/calendar` 總經與財報日曆**：150 多項總經事件與 30 多位聯準會官員名稱中文化，14 日前瞻。
 - **`/fa` 基本面雷達**：基本面事件、治理閘門與估值概覽。
-- **輿情與預測市場**：Polymarket 成交量加權看多勝率（VWBP）與巨鯨異動、權威新聞。
+- **輿情與預測市場**：Polymarket 成交量加權看多勝率（VWBP，供 `/poly_list`、`/x` 與對沖快照查詢，不再主動推播）、權威新聞。
 - **WTI 原油警報**：絕對價位與 30 分鐘波動雙軌觸發，標註能源關聯持倉。
 - **個股價量突破警報**：自訂目標價與放量倍數，以 15 分鐘 K 棒收盤確認。
 
@@ -76,22 +76,22 @@ Nexus Seeker 把做市商 GEX 結構、總經日曆、SEC 財報、輿情與預�
 - **盤前／盤後報告**：盤前 09:00 ET 綜合報告；盤後 16:15 ET 結算，含 Brinson 歸因與板塊資金流向。
 - **掛單遙測**：待成交掛單與現價的實時對齊及撤退線；`/stress_test` 計算 GTC 掛單成交後的現金赤字。
 - **期權工具**：`/event_impact` Greeks What-if 模擬、`/cc_recovery` Covered Call 解套篩選、`/iv_rank`、`/skew_scan`、`/max_pain`。
-- **虛擬交易室（VTR）**：紙上交易與對沖歸因，不涉及真實部位。
+- **虛擬交易室（VTR）**：紙上交易與對沖歸因，不涉及真實部位；持倉管理於盤中每 30 分鐘靜默執行，不推播，績效以 `/vtr_stats`、`/vtr_list` 按需查詢。
 
 ---
 
 ## 🔔 通知管理
 
-`/notif_settings` 將 28 個推播頻道分為 6 個模組：
+`/notif_settings` 將 25 個推播頻道分為 6 個模組：
 
 | 模組 | 用途 |
 |---|---|
 | 🛡️ 左尾防護 | 截斷下行；預設情境不會關閉 |
 | 🚀 上行捕捉 | 進場與順勢加碼 |
 | ✂️ 上行削減 | 停利分批、Covered Call、獲利鎖定、目標區告知 |
-| 📡 盤中情報 | 個股 30 分鐘深度心跳、掛單遙測、期權掃描、價量突破 |
-| 🌐 全天候情報 | Polymarket、WTI 原油 |
-| 📋 定時報告與系統 | 盤前盤後報告、VTR 週報、機器人啟停 |
+| 📡 盤中情報 | 掛單遙測、DDP、價量突破、GEX 牆突破確認 |
+| 🌐 全天候情報 | WTI 原油 |
+| 📋 定時報告與系統 | 盤前盤後報告、機器人啟停 |
 
 預設情境：**🧭 B&H 防守**（建議）、🎯 精準交易、🔕 盤中靜音、🛡️ 戰備全開。
 
@@ -164,9 +164,9 @@ nexus-seeker/
 │   ├── bot.py               # Bot 進入點與健康監控
 │   ├── cogs/                # Discord 指令、背景排程與 UI 元件
 │   ├── market_analysis/     # 量化引擎（掃描管線、提領跑道、總經訊號）
-│   ├── services/            # 外部 API 封裝（日曆、LLM、Polymarket 等）
+│   ├── services/            # 外部 API 封裝（日曆、LLM、Polymarket 訂單簿等）
 │   ├── database/            # SQLite Schema、遷移與通知頻道定義
-│   ├── risk_engine/         # 風控路由與 NRO
+│   ├── risk_engine/         # 風控路由（自選標的戰術路由 nro.py）
 │   ├── ui/                  # ANSI 格式化與表格渲染
 │   └── tests/               # 單元與整合測試
 ├── nexus_edge_scraper/      # 邊緣爬蟲服務（Playwright）

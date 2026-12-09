@@ -162,7 +162,7 @@ flowchart TD
     TailCut --> OutputPosition
 ```
 
-交易意圖分流（`optimize_position_risk` / `analyze_symbol` / Stage 1 Macro / VTR 共用同一個分類）：
+交易意圖分流（`optimize_position_risk` / `analyze_symbol` / Stage 1 Macro 共用同一個分類；VTR 自動進場已隨 NRO 掃描移除）：
 
 ```mermaid
 flowchart TD
@@ -191,6 +191,8 @@ flowchart TD
 | **大買 (Aggressive)** | $[24.0, 30.0)$ | `True` | $-0.20$ | $1.2\times$ | $1.00\times$ | `None` | `True` | 🔴 紅色 |
 | **重砲進場 (Heavy)** | $[30.0, 35.0)$ | `True` | $-0.25$ | $1.5\times$ | $0.50\times$ | `None` | `True` | 🔴 深紅 |
 | **All-in (Extreme)** | $[35.0, 999.0)$ | `True` | $-0.35$ | $2.0\times$ | $0.00\times$（禁止新空單） | $0.50$ (Half-Kelly，做空不適用) | `True`（做空禁止） | 🟥 暗紅 |
+
+上表「VTR 許可」（`vtr_entry_allowed`）為保留的設定欄位：VTR 自動進場已隨 NRO 期權掃描移除，目前沒有讀取端；VTR 持倉管理僅處理既有虛擬部位。
 
 ### 4.2 歷史分位數與風控參數 (`VIX_QUANTILE_BOUNDS`)
 
@@ -276,12 +278,10 @@ NRO 倉位模型的 $\text{val\_adj\_unit\_delta}$ 需要知道一筆**尚未成
 
 | 消費端 | 修正 |
 | :--- | :--- |
-| NRO 掃描策略對齊 | 15 分鐘掃描在 `optimize_position_risk` 之前先過閘門：`STO_CALL` 限 RSI $\le 65$ 且持股 $\ge 100$ 股（口數再以 $\lfloor \text{持股}/100 \rfloor$ 封頂）；`BTO_PUT` 限 `SHORT_SIDE`／`DYNAMIC`＋Regime V |
 | `optimize_position_risk` | Dormant 拒絕限 `PREMIUM_SELL`；做空改用倒 U 形乘數，$0$ 時回傳 0 口（宏觀資料缺失時同樣判定）；All-in 繞過與分位數 Kelly 放大不適用做空；PCR $< 0.6$ 減碼限 `DIRECTIONAL_LONG`（原本連 `BTO_PUT` 也被砍） |
 | `strategy/analyze.py` | `vix_sizing_multiplier` 依意圖取值；`kelly_fraction_override` 不套用於做空；輸出 `trade_intent` |
 | `trading_service/execution.py` Stage 1 | STO 拒絕限 `PREMIUM_SELL`；新增做空乘數 $0$ 拒絕 |
-| `trading_service/vtr.py` | 做空建倉依做空乘數 $> 0$；其餘沿用 `vtr_entry_allowed` |
-| `trading_service/market_scan.py` 與 VIX 狀態欄位 | 顯示意圖專屬乘數並標示「做空倉位乘數」；`0.0` 不再被 `or` 當成缺值而顯示為 $1.0$ |
+| VIX 狀態欄位 | 顯示意圖專屬乘數並標示「做空倉位乘數」；`0.0` 不再被 `or` 當成缺值而顯示為 $1.0$ |
 | `ExecutionRouter` | `MarketCondition.side`（預設 `LONG`）查 `kelly_priors.py`；目前只發多頭訊號，行為不變 |
 
 **校準證據**：2026-09 的離線試跑顯示做空期望值隨 VIX 單調惡化（VIX $\ge 35$ 為 $-0.30\text{R}$，區間完全在零以下），支持極端區乘數為 $0$，但不支持中段乘數 $1.0$；凱利勝率實測亦低於現行先驗。當時未修改常數，基準數據與調整準則見 [`05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.8–§5.9。
@@ -305,7 +305,7 @@ if vix_spot is not None and vix_spot >= 35.0:
 
 ### 5.x /x 面板 Kelly 欄位的單位（2026-10-07）
 
-`/x` 的「安全建倉額度」以**賣出 16Δ Put**為參考單位。單口 β 加權 Delta（SPY 等值股數）與 NRO 掃描同定義：
+`/x` 的「安全建倉額度」以**賣出 16Δ Put**為參考單位。單口 β 加權 Delta（SPY 等值股數）與 NRO 風險優化器（`optimize_position_risk`）同定義：
 
 $$\text{unit\_weighted\_delta} = 0.16 \times \beta \times \frac{S}{S_{SPY}} \times 100$$
 
@@ -332,13 +332,13 @@ CSP 上限的可動用現金只計現金儲備減未平倉 Short Put 擔保金�
 
 **純 β（移除 IV÷VIX 比）**：`optimize_position_risk()` 新增 keyword 參數 `iv_ratio_adjust: bool = True`。為 `True`（預設、既有行為）時單口 Delta 為 $\text{unit\_weighted\_delta} \times \dfrac{\text{stock\_iv}}{\max(\text{spy\_iv},\ 0.01)} \times \text{position\_delta\_sign}$；`False` 時只用 β 加權 Delta：
 $$\text{val\_adj\_unit\_delta} = \text{unit\_weighted\_delta} \times \text{position\_delta\_sign}$$
-理由是 β 已含系統性風險，再乘 IV÷VIX 比會 Beta 與 IV 雙重計量。**只有 `/x`**（`symbol_deep_dive.py`）傳 `iv_ratio_adjust=False`，且此時 `iv_ratio_stock_iv`／`iv_ratio_ref_iv`／`iv_ratio_ref_source` 一律回 `None`；**15 分鐘掃描（`market_scan.py`）、terminal/analysis 與其他呼叫端不傳此參數，維持預設 `True`，逐位元不變**。副作用：高 IV／低 VIX 標的的 `/x` 建議口數會比舊版大（舊版 IV÷VIX = 5x 的標的最多放大約 5 倍），屬刻意的風控放寬；`/x` 因此也不再間接受引擎 ×1.4 事件加載影響（見 [`../valuation_pricing/04_ivr_regime_and_seller_lockout.md`](../valuation_pricing/04_ivr_regime_and_seller_lockout.md) §5.4）。
+理由是 β 已含系統性風險，再乘 IV÷VIX 比會 Beta 與 IV 雙重計量。**只有 `/x`**（`symbol_deep_dive.py`）傳 `iv_ratio_adjust=False`，且此時 `iv_ratio_stock_iv`／`iv_ratio_ref_iv`／`iv_ratio_ref_source` 一律回 `None`；**terminal/analysis 與其他呼叫端不傳此參數（15 分鐘巡邏已不再呼叫優化器），維持預設 `True`，逐位元不變**。副作用：高 IV／低 VIX 標的的 `/x` 建議口數會比舊版大（舊版 IV÷VIX = 5x 的標的最多放大約 5 倍），屬刻意的風控放寬；`/x` 因此也不再間接受引擎 ×1.4 事件加載影響（見 [`../valuation_pricing/04_ivr_regime_and_seller_lockout.md`](../valuation_pricing/04_ivr_regime_and_seller_lockout.md) §5.4）。
 
 **獨立係數（僅呈現欄位）**：`OptimizationResult` 新增兩個預設 `None` 的欄位，不參與 sizing，只揭露已套用的係數：
 - `event_haircut`：重用 §2.5 的日曆 Vanna 折價（TTE < 72 小時），$= \text{round}(1/w_{\text{vanna}}, 4)$，範圍約 $0.40$–$0.67$（$w \in [1.5, 2.5]$）；無事件或 TTE $\ge 72$h 為 `None`。`/x` 現在傳入 `event_tte_hours`：`symbol_deep_dive.nearest_event_tte_hours(catalysts)` 取 14 天內**最近一個 TTE $\ge 0$ 且尚未公布**的關鍵事件（財報，或非農、CPI、FOMC、ISM、PCE 等關鍵總經事件）的剩餘小時數，存為 `data["kelly_event_tte_hours"]`；舊版 `/x` 不傳此參數，只有 ×1.4 間接壓低口數，事件折價形同缺席。
 - `degraded_haircut`：資料降級縮減（§5.1b），套用時 $0.5$（`_DATA_DEGRADED_HAIRCUT`，**不變**），否則 `None`。
 
-兩者與 IV 彼此獨立；其他呼叫端的 `event_tte_hours` 傳法不變（如 `market_scan.py` 原本就傳）。
+兩者與 IV 彼此獨立；目前只有 `/x`（`symbol_deep_dive.py`）傳入 `event_tte_hours`，`terminal/analysis.py` 等其他呼叫端的傳法不變。
 
 **賣 Put (16Δ) 收合／展開規則**（呈現層，不改 sizing）：
 - **賣方前提標記**：IVR（累積期缺失為 `—`、其他缺失或負值 `⚠`、`is_selling_locked_by_ivr()` 為 `❌`、否則 `✅`）；**結算窗一律 `—（未指定到期）`**——`/x` 的 Kelly 以 `現價 × 100` 為每口擔保、沒有指定到期日，無從判定是否落在 DTE ≤ 1 結算窗，故不再給 `✅`；牆淨GEX、局部Γ 沿用原判定；事件：主版面事件非空（≤ 3 天）或 `event_haircut` 有值 → `⚠️`，否則 `✅`。
@@ -346,7 +346,7 @@ $$\text{val\_adj\_unit\_delta} = \text{unit\_weighted\_delta} \times \text{posit
 - **展開**：口數 $> 0$ 且無 `❌` 時印 `✅ {n} 口（名目≈…，βΔ佔資金 x%）`，子行依序為 `每口: β=… → ≈… 股 SPY 等值`、`賣方前提: IVR… 結算窗—（未指定到期） 牆淨GEX… 局部Γ… 事件…`，有 warnings 才印 `系統風控: …`。`kelly_sizing` 缺失時一行 `— 資料不足`。
 - **展開但全局判定阻擋**：`🚦 判定` 是唯一決策出口，當 `verdict.blocked` 為真（⏸ 觀察名單，見 [`../valuation_pricing/03_skew_pcr_divergence_confluence.md`](../valuation_pricing/03_skew_pcr_divergence_confluence.md) §5.6）時，展開分支的主行改為 `賣 Put (16Δ): ⏸ 上限 {n} 口（全局判定：觀察名單｜名目≈…，βΔ佔資金 x%）`（無名目時不印名目），不打 `✅`；口數與子行不變。收合（⛔）規則優先於本條。現貨擠壓的 `ENTRY` 主行亦有對應的 ⏸ 呈現（見 [`../strategies/10_multi_timeframe_squeeze_entry.md`](../strategies/10_multi_timeframe_squeeze_entry.md) §5.x）。
 
-**不變項（明確聲明）**：`/market`、推播、15 分鐘掃描、terminal/analysis 的 Kelly 計算與優先追蹤標章**一律不變**；VIX 階梯、倒 U 形乘數、擔保上限（§5.7）、×0.5 降級與 Vanna 折價公式皆不動，本節只改 `/x` 的單口 Delta 口徑、事件折價是否傳入，以及呈現收合規則。
+**不變項（明確聲明）**：`/market`、推播、terminal/analysis 的 Kelly 計算與優先追蹤標章**一律不變**；VIX 階梯、倒 U 形乘數、擔保上限（§5.7）、×0.5 降級與 Vanna 折價公式皆不動，本節只改 `/x` 的單口 Delta 口徑、事件折價是否傳入，以及呈現收合規則。
 
 ## 6. 核心程式碼檔案路徑關聯
 
@@ -364,7 +364,6 @@ $$\text{val\_adj\_unit\_delta} = \text{unit\_weighted\_delta} \times \text{posit
   - `nexus_core/market_analysis/strategy/liquidity_risk.py`: lines 234–259
 - **下單路由與執行閘門**:
   - `nexus_core/services/trading_service/execution.py`: `_validate_trade_pipeline()` Stage 1
-  - `nexus_core/services/trading_service/vtr.py`: `execute_vtr_auto_entry()`
   - `nexus_core/market_analysis/strategy/analyze.py`: VIX 戰情階梯閘門區段
 - **使用者風險偏好參數化** (見 §1.4／§4.4／§5.5):
   - `nexus_core/database/migrations/v076_add_risk_appetite.py`: 新增 `user_settings.risk_appetite` 欄位

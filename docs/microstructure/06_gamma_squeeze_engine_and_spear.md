@@ -1,7 +1,7 @@
 # Gamma Squeeze 引擎與 SPEAR 進攻訊號體系技術規格書（已退役）
 
 > **已退役（2026-10-17）**：`NexusGammaSqueezeEngine` 與其 SPEAR 進攻訊號已整體移除，本文件僅保留為退役紀錄與歷史設計摘要，不再描述任何現行模組。檔名維持不變，以免外部連結與文件完整性檢查失效。
-> 注意：`services/execution_router.py` 內 NRO 執行矩陣的「SPEAR／Module B」是另一套機制，不在本次退役範圍。
+> 注意：`services/execution_router.py` 內執行矩陣的「SPEAR／Module B」是另一套機制，不在本次退役範圍。
 
 ## 1. 核心哲學與適用市場環境
 
@@ -88,7 +88,7 @@ flowchart TD
 ## 5. 邊界條件、風控熔斷與例外處理
 
 1. **不得復活舊路徑**：任何新的長線進場需求，一律走擠壓進場規格（`../strategies/10_multi_timeframe_squeeze_entry.md`），不得重建 SPEAR。
-2. **`enable_analyst_agent` 語意縮減**：此旗標現僅控制 AI 評論，與 30 分鐘深度心跳的推播無關。
+2. **`enable_analyst_agent` 語意縮減**：此旗標現僅控制 AI 評論，與 30 分鐘深度掃描的推播無關。
 3. **去重鍵殘留**：`gamma_squeeze_alert_` 前綴已不再寫入，也已從 `purge_stale_kv_cache_dedup_keys()` 的前綴白名單移除。`kv_cache` 沒有 TTL，部署前留下的少數舊鍵不會被自動清除，成為無作用的殘列（已接受，可選擇一次性手動刪除）。
 
 ---
@@ -97,5 +97,5 @@ flowchart TD
 
 退役後仍存在、與原 SPEAR 掛載點相關的檔案：
 
-- `nexus_core/market_analysis/intraday_pipeline/pipeline.py`：`IntradayScanPipeline`（30 分鐘深度心跳，不再掛載 SPEAR）
+- `nexus_core/market_analysis/intraday_pipeline/pipeline.py`：`IntradayScanPipeline`（30 分鐘深度掃描，不再掛載 SPEAR）
 - `nexus_core/market_analysis/squeeze_entry/evaluator.py`：多時間框架擠壓進場評估（取代方）
