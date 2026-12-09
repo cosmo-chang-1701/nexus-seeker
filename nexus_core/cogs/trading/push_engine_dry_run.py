@@ -1393,7 +1393,7 @@ class PushEngineDryRunCog(commands.Cog):
         return "EMITTED"
 
     async def _phase_ch4(self, tick: _Tick) -> None:
-        """盤中通道 4 持倉守護：體制 C／MDD -3.5% 強制清倉與 +3.0%／首道 CallWall 保本鎖。"""
+        """盤中通道 4 持倉守護：體制 C／MDD -5.0% 強制清倉與 +3.0%／首道 CallWall 保本鎖。"""
         if not self._in_regular_session(tick):
             return
         users = await self._all_user_ids()

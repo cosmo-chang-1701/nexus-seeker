@@ -385,11 +385,11 @@ def test_ch4_regime_or_mdd_exit_rules() -> None:
     assert d_c.should_act is True and d_c.priority == "P0"
     assert d_c.action == CH4_ACTION_LIQUIDATE
 
-    # 30 日 MDD <= -3.5% 或黃／紅燈 -> P0 清倉
-    d_mdd = evaluate_ch4_regime_or_mdd_exit("MU", reg_a, rolling_30d_mdd=-0.035)
+    # 30 日 MDD <= -5.0% 或黃／紅燈 -> P0 清倉
+    d_mdd = evaluate_ch4_regime_or_mdd_exit("MU", reg_a, rolling_30d_mdd=-0.05)
     assert d_mdd.should_act is True and d_mdd.action == CH4_ACTION_LIQUIDATE
     assert not evaluate_ch4_regime_or_mdd_exit(
-        "MU", reg_a, rolling_30d_mdd=-0.0349, mdd_level="NORMAL"
+        "MU", reg_a, rolling_30d_mdd=-0.0499, mdd_level="NORMAL"
     ).should_act
 
     for lvl in ("YELLOW_COOLDOWN", "RED_LOCKOUT"):

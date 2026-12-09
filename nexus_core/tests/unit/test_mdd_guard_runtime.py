@@ -94,7 +94,7 @@ def _dedup(mock: AsyncMock) -> str:
 async def test_yellow_at_exact_boundary_and_idempotent(
     db_conn: Any, notify_mock: AsyncMock
 ) -> None:
-    _drop(db_conn, -0.035)
+    _drop(db_conn, -0.05)
     await svc.run_mdd_eod_job(_bot(), D1)
     state = load_mdd_state(UID)
     assert state is not None and state.state == "YELLOW_COOLDOWN"
@@ -114,7 +114,7 @@ async def test_yellow_at_exact_boundary_and_idempotent(
 async def test_red_at_exact_boundary_lists_positions_and_locks(
     db_conn: Any, notify_mock: AsyncMock
 ) -> None:
-    _drop(db_conn, -0.048)
+    _drop(db_conn, -0.068)
     _asset(db_conn, "HOLDING", "AAA", {"quantity": 10})
     _asset(db_conn, "HOLDING", "BOXX", {"quantity": 5})
     option = {"opt_type": "put", "strike": 90, "expiry": "2026-12-18"}
@@ -146,7 +146,7 @@ async def test_red_at_exact_boundary_lists_positions_and_locks(
 async def test_undelivered_push_is_resent_once(
     db_conn: Any, notify_mock: AsyncMock, failure: Any
 ) -> None:
-    _drop(db_conn, -0.048)
+    _drop(db_conn, -0.068)
     notify_mock.side_effect = [failure, True]
     await svc.run_mdd_eod_job(_bot(), D1)
     state = load_mdd_state(UID)
@@ -165,7 +165,7 @@ async def test_undelivered_push_is_resent_once(
 async def test_intraday_resends_pending_without_reading(
     db_conn: Any, notify_mock: AsyncMock
 ) -> None:
-    _drop(db_conn, -0.048)
+    _drop(db_conn, -0.068)
     notify_mock.side_effect = [False, True]
     await svc.run_mdd_eod_job(_bot(), D1)
     with patch.object(market_time, "is_market_open", return_value=True):
@@ -178,7 +178,7 @@ async def test_intraday_resends_pending_without_reading(
 
 
 async def _leave_red_pending(db_conn: Any, notify_mock: AsyncMock) -> None:
-    _drop(db_conn, -0.048)
+    _drop(db_conn, -0.068)
     notify_mock.return_value = False
     await svc.run_mdd_eod_job(_bot(), D1)
     state = load_mdd_state(UID)
@@ -230,7 +230,7 @@ async def test_non_yellow_view_drops_pending_yellow(
 async def test_existing_dedup_flag_counts_as_delivered(
     db_conn: Any, notify_mock: AsyncMock
 ) -> None:
-    _drop(db_conn, -0.048)
+    _drop(db_conn, -0.068)
     await database.save_kv_cache(f"mdd_guard_red_{UID}_20261201", True)
     await svc.run_mdd_eod_job(_bot(), D1)
     assert _pending() is None
@@ -241,7 +241,7 @@ async def test_existing_dedup_flag_counts_as_delivered(
 async def test_disabled_channel_keeps_pending_until_reenabled(
     db_conn: Any, notify_mock: AsyncMock
 ) -> None:
-    _drop(db_conn, -0.048)
+    _drop(db_conn, -0.068)
     with patch("database.is_notification_enabled", return_value=False):
         await svc.run_mdd_eod_job(_bot(), D1)
     assert _pending() == "RED"
@@ -264,7 +264,7 @@ async def test_intraday_uses_et_date_of_aware_now(
     with patch.object(market_time, "is_market_open", return_value=True):
         await svc.run_mdd_intraday_checks(
             _bot(),
-            {"AAA": (95.0, 100.0)},
+            {"AAA": (93.0, 100.0)},
             datetime(2026, 12, 2, 1, tzinfo=timezone.utc),
         )
     state = load_mdd_state(UID)
@@ -289,7 +289,7 @@ async def test_deposit_and_withdrawal_are_not_drawdown(
 async def test_missing_today_snapshot_does_not_transition(
     db_conn: Any, notify_mock: AsyncMock
 ) -> None:
-    _drop(db_conn, -0.05)
+    _drop(db_conn, -0.07)
     await svc.run_mdd_eod_job(_bot(), date(2026, 12, 2))
     state = load_mdd_state(UID)
     assert state is not None and state.state == "NORMAL"
@@ -300,7 +300,7 @@ async def test_missing_today_snapshot_does_not_transition(
 async def test_state_read_failure_writes_nothing(
     db_conn: Any, notify_mock: AsyncMock
 ) -> None:
-    _drop(db_conn, -0.05)
+    _drop(db_conn, -0.07)
     save = AsyncMock()
     with (
         patch.object(svc, "load_mdd_state", side_effect=ValueError("corrupt")),
@@ -315,7 +315,7 @@ async def test_state_read_failure_writes_nothing(
 async def test_follower_instance_does_nothing(
     db_conn: Any, notify_mock: AsyncMock
 ) -> None:
-    _drop(db_conn, -0.05)
+    _drop(db_conn, -0.07)
     bot = _bot()
     bot._is_leader_instance = False
     await svc.run_mdd_eod_job(bot, D1)
@@ -334,7 +334,7 @@ async def _intraday(quote: tuple[float, float]) -> None:
 async def test_intraday_drop_triggers_red(db_conn: Any, notify_mock: AsyncMock) -> None:
     _row(db_conn, date(2026, 11, 27), 1000.0, 100.0)
     _row(db_conn, D0, 1000.0, 100.0, 0.0, date(2026, 11, 27))
-    await _intraday((95.0, 100.0))
+    await _intraday((93.0, 100.0))
     state = load_mdd_state(UID)
     assert state is not None and state.state == "RED_LOCKOUT"
     notify_mock.assert_awaited_once()
@@ -347,7 +347,7 @@ async def test_intraday_rebound_never_releases_yellow(
 ) -> None:
     _row(db_conn, date(2026, 11, 27), 1000.0, 100.0)
     _row(db_conn, D0, 1000.0, 100.0, 0.0, date(2026, 11, 27))
-    await _intraday((96.0, 100.0))
+    await _intraday((94.0, 100.0))
     await _intraday((110.0, 100.0))
     state = load_mdd_state(UID)
     assert state is not None and state.state == "YELLOW_COOLDOWN"
@@ -368,8 +368,8 @@ async def test_pre_market_briefing_contains_mdd_field(db_conn: Any) -> None:
     for text in (
         "30D 回撤",
         "30D 峰值淨值",
-        "距 -3.5% 黃燈安全空間",
-        "距 -4.8% 紅燈安全空間",
+        "距 -5.0% 黃燈安全空間",
+        "距 -6.8% 紅燈安全空間",
         "目前 MDD 等級",
     ):
         assert text in value

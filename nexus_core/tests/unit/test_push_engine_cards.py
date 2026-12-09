@@ -637,7 +637,7 @@ def test_sto_cap_status_badges_all_have_distinct_labels() -> None:
         (
             CH4_ACTION_LIQUIDATE,
             "通道 4 強制清倉",
-            "30 日滾動 MDD -3.50% <= -3.5%／體制 C，強制清倉轉泊 BOXX",
+            "30 日滾動 MDD -5.00% <= -5.0%／體制 C，強制清倉轉泊 BOXX",
         ),
         (
             CH4_ACTION_MACRO_FLATTEN,

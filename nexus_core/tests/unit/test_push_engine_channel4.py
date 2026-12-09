@@ -407,9 +407,9 @@ def test_acceptance_scenario_4_regime_b_compression_and_blocks() -> None:
     res_c = evaluate_channel4(_base_inputs(), REGIME_C, NOW_ET)
     assert res_c.status == "BLOCKED"
 
-    # MDD <= -3.5% 或 黃／紅燈 -> 封鎖新倉
+    # MDD <= -5.0% 或 黃／紅燈 -> 封鎖新倉
     assert (
-        evaluate_channel4(_base_inputs(rolling_30d_mdd=-0.035), REGIME_A, NOW_ET).status
+        evaluate_channel4(_base_inputs(rolling_30d_mdd=-0.05), REGIME_A, NOW_ET).status
         == "BLOCKED"
     )
     for lvl in ("YELLOW_COOLDOWN", "RED_LOCKOUT"):
@@ -420,7 +420,7 @@ def test_acceptance_scenario_4_regime_b_compression_and_blocks() -> None:
 
     # 體制路由因 MDD 關閉通道 4 新倉（即使 Ch4Inputs.rolling_30d_mdd=None），理由不得自相矛盾
     reg_a_mdd_blocked = route_regime(
-        FLIP * 1.02, FLIP, 15.0, 0.9, False, rolling_30d_mdd=-0.035
+        FLIP * 1.02, FLIP, 15.0, 0.9, False, rolling_30d_mdd=-0.05
     )
     assert reg_a_mdd_blocked.regime == "A"
     assert reg_a_mdd_blocked.allow_channel4 is False
@@ -432,7 +432,7 @@ def test_acceptance_scenario_4_regime_b_compression_and_blocks() -> None:
     assert not any("僅體制 A 與體制 B 淺負" in r for r in res_a_mdd_router.reasons)
 
     reg_b_shallow_mdd_blocked = route_regime(
-        FLIP * 0.995, FLIP, 18.0, 0.95, False, rolling_30d_mdd=-0.035
+        FLIP * 0.995, FLIP, 18.0, 0.95, False, rolling_30d_mdd=-0.05
     )
     assert reg_b_shallow_mdd_blocked.regime == "B"
     assert reg_b_shallow_mdd_blocked.regime_b_zone == "SHALLOW"

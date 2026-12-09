@@ -155,18 +155,18 @@ def test_reasons_contain_used_numbers() -> None:
 
 
 def test_ch4_regime_routing_shallow_vs_deep_and_mdd() -> None:
-    assert CH4_MDD_CLOSE_THRESHOLD == -0.035
-    assert CH4_MDD_RED_THRESHOLD == -0.048
+    assert CH4_MDD_CLOSE_THRESHOLD == -0.05
+    assert CH4_MDD_RED_THRESHOLD == -0.068
 
-    # 體制 A：MDD 健康時放行通道 4；MDD <= -3.5% 或黃／紅燈時封鎖通道 4（通道 1 不受影響）
+    # 體制 A：MDD 健康時放行通道 4；MDD <= -5.0% 或黃／紅燈時封鎖通道 4（通道 1 不受影響）
     a_ok = route_regime(
-        _spot(1.0), FLIP, 15.0, 0.9, False, rolling_30d_mdd=-0.0349, mdd_level="NORMAL"
+        _spot(1.0), FLIP, 15.0, 0.9, False, rolling_30d_mdd=-0.0499, mdd_level="NORMAL"
     )
     assert a_ok.regime == "A"
     assert a_ok.allow_channel4 is True
     assert a_ok.regime_b_zone is None
 
-    a_mdd = route_regime(_spot(1.0), FLIP, 15.0, 0.9, False, rolling_30d_mdd=-0.035)
+    a_mdd = route_regime(_spot(1.0), FLIP, 15.0, 0.9, False, rolling_30d_mdd=-0.05)
     assert a_mdd.allow_channel1 is True
     assert a_mdd.allow_channel4 is False
 
@@ -182,7 +182,7 @@ def test_ch4_regime_routing_shallow_vs_deep_and_mdd() -> None:
     assert b_shallow.allow_channel4 is True
 
     b_shallow_mdd = route_regime(
-        _spot(-0.5), FLIP, 18.0, 0.9, False, rolling_30d_mdd=-0.035
+        _spot(-0.5), FLIP, 18.0, 0.9, False, rolling_30d_mdd=-0.05
     )
     assert b_shallow_mdd.regime == "B"
     assert b_shallow_mdd.regime_b_zone == "SHALLOW"
@@ -209,7 +209,7 @@ def test_is_channel4_force_liquidate() -> None:
     assert b_deep.regime_b_zone == "DEEP"
     # 深負體制 B 但 MDD 健康 → 僅封鎖新倉、不強制平倉
     liq_deep, reasons_deep = is_channel4_force_liquidate(
-        b_deep, rolling_30d_mdd=-0.0349, mdd_level="NORMAL"
+        b_deep, rolling_30d_mdd=-0.0499, mdd_level="NORMAL"
     )
     assert liq_deep is False
     assert reasons_deep == ()
@@ -219,9 +219,9 @@ def test_is_channel4_force_liquidate() -> None:
     liq_c, reasons_c = is_channel4_force_liquidate(c_dec, rolling_30d_mdd=-0.01)
     assert liq_c is True and reasons_c
 
-    # 30 日 MDD <= -3.5% 或 <= -4.8% 或黃／紅燈 → 立即 P0 強平
+    # 30 日 MDD <= -5.0% 或 <= -6.8% 或黃／紅燈 → 立即 P0 強平
     a_ok = route_regime(_spot(1.0), FLIP, 15.0, 0.9, False)
-    assert is_channel4_force_liquidate(a_ok, rolling_30d_mdd=-0.035)[0] is True
-    assert is_channel4_force_liquidate(a_ok, rolling_30d_mdd=-0.048)[0] is True
+    assert is_channel4_force_liquidate(a_ok, rolling_30d_mdd=-0.05)[0] is True
+    assert is_channel4_force_liquidate(a_ok, rolling_30d_mdd=-0.068)[0] is True
     assert is_channel4_force_liquidate(a_ok, mdd_level="YELLOW_COOLDOWN")[0] is True
     assert is_channel4_force_liquidate(a_ok, mdd_level="RED_LOCKOUT")[0] is True
