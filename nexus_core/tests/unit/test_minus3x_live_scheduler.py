@@ -1253,7 +1253,7 @@ async def test_cc_close_scheduler_ignores_minus3x_rows(env: Env) -> None:
     cc_notify = AsyncMock(return_value=True)
     with patch("cogs.trading.cc_close_scheduler.notify", cc_notify):
         cc_cog = CcCloseSchedulerCog(env.cog.bot)
-        for when in (REMIND, EXEC, at(FRI, 10, 6)):  # 含 10:05 之後的 EXPIRED 取消階段
+        for when in (REMIND, EXEC, at(FRI, 10, 16)):  # 含 10:15 之後的 EXPIRED 取消階段
             await cc_cog.run_tick(when)
 
     cc_notify.assert_not_awaited()

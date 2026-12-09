@@ -362,7 +362,7 @@ def test_ch4_time_stop_boundaries_and_schedule() -> None:
     assert d.action == CH4_ACTION_TIME_STOP
     assert d.schedule_next_day is True
     assert any("22:55" in n and "21:55" in n for n in d.notes)
-    assert any("23:00–23:05" in n and "22:00–22:05" in n for n in d.notes)
+    assert any("23:00–23:15" in n and "22:00–22:15" in n for n in d.notes)
 
     assert not evaluate_ch4_time_stop("MU", 2, False, False).should_act
     assert not evaluate_ch4_time_stop("MU", 3, True, False).should_act

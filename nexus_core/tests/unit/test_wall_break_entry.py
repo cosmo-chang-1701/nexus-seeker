@@ -231,8 +231,37 @@ def test_momentum_nan_fails() -> None:
 
 
 def test_momentum_gap_window_blocks_and_confirmation_window_passes() -> None:
-    assert "動能斷層期" in firewall(now=at(10, 10))
+    assert "動能斷層期" in firewall(now=at(10, 20))
     assert evaluate_t1_entry_gates(inputs(now=at(11, 30))).all_passed
+
+
+def test_first_round_window_blocks_winter_and_boundaries() -> None:
+    text = firewall(now=at(10, 10))
+    assert "首輪例行限價執行期 10:00–10:15 ET（23:00–23:15 UTC+8（冬令））" in text
+    unlock = gate(evaluate_t1_entry_gates(inputs(now=at(10, 10))), "firewall").unlock
+    assert "動能斷層期結束（23:15–00:30 UTC+8（冬令） 之後）" in unlock
+    assert "首輪例行限價執行期" in firewall(now=at(10, 0))
+    assert "首輪例行限價執行期" in firewall(
+        now=datetime(2026, 12, 1, 10, 14, 59, tzinfo=ET_TZ)
+    )
+    assert "首輪例行限價執行期" not in firewall(now=at(10, 15))
+    assert "動能斷層期" in firewall(now=at(10, 15))
+    assert "動能斷層期" in firewall(now=at(10, 20))
+    assert "首輪例行限價執行期" not in firewall(now=at(10, 20))
+
+
+def test_first_round_window_blocks_summer() -> None:
+    def summer(h: int, m: int) -> str:
+        return firewall(now=datetime(2026, 7, 8, h, m, tzinfo=ET_TZ))
+
+    text = summer(10, 10)
+    assert "首輪例行限價執行期 10:00–10:15 ET（22:00–22:15 UTC+8（夏令））" in text
+    d = evaluate_t1_entry_gates(inputs(now=datetime(2026, 7, 8, 10, 10, tzinfo=ET_TZ)))
+    assert (
+        "動能斷層期結束（22:15–23:30 UTC+8（夏令） 之後）" in gate(d, "firewall").unlock
+    )
+    assert "動能斷層期" in summer(10, 15)
+    assert "首輪例行限價執行期" not in summer(10, 15)
 
 
 def test_open_spread_window_blocks() -> None:

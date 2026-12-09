@@ -1,6 +1,6 @@
 """新倉靜默防火牆（純函式）。
 
-規則：開盤點差期／動能斷層期、半日市、總經 Tier-1/Tier-2 黑窗、每日 2 筆熔斷、
+規則：開盤點差期（09:30–10:00）／首輪例行限價執行期（10:00–10:15）／動能斷層期（10:15–11:30）、半日市、總經 Tier-1/Tier-2 黑窗、每日 2 筆熔斷、
 多單 −3x 停損鎖、60 分鐘可被升級覆寫的冷卻，以及 P0／排程白名單。
 不做 I/O、不讀系統時間；`now` 由呼叫端傳入。
 """
@@ -14,6 +14,7 @@ from typing import Callable, Literal, Optional, Sequence
 
 from market_analysis.push_engine.clock import (
     ET_TZ,
+    FIRST_ROUND_EXECUTION_WINDOW_ET,
     MOMENTUM_GAP_WINDOW_ET,
     OPEN_SPREAD_WINDOW_ET,
     SESSION_OPEN_ET,
@@ -223,8 +224,12 @@ def evaluate_silence_gate(
                 reasons.append("非正規交易時段")
             elif is_within(now, OPEN_SPREAD_WINDOW_ET):
                 reasons.append("開盤點差期（09:30–10:00 ET）禁止新倉")
+            elif is_within(now, FIRST_ROUND_EXECUTION_WINDOW_ET):
+                reasons.append(
+                    "首輪例行限價執行期（10:00–10:15 ET）僅放行白名單排程執行，禁止新倉"
+                )
             elif is_within(now, MOMENTUM_GAP_WINDOW_ET):
-                reasons.append("動能斷層期（10:00–11:30 ET）禁止新倉")
+                reasons.append("動能斷層期（10:15–11:30 ET）禁止新倉")
 
         blackout = active_macro_blackout(events, now, calendar_known)
         if blackout is not None:

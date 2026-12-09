@@ -139,6 +139,51 @@ def test_open_window_edges() -> None:
     assert "非正規交易時段" in d.reasons
 
 
+_FIRST_ROUND_TW = [
+    (
+        datetime(2026, 12, 2, 23, 10, tzinfo=TW_TZ),
+        datetime(2026, 12, 2, 23, 15, tzinfo=TW_TZ),
+    ),
+    (
+        datetime(2026, 7, 8, 22, 10, tzinfo=TW_TZ),
+        datetime(2026, 7, 8, 22, 15, tzinfo=TW_TZ),
+    ),
+]
+
+
+@pytest.mark.parametrize(("inside", "boundary"), _FIRST_ROUND_TW)
+def test_first_round_window_blocks_new_entry_only(
+    inside: datetime, boundary: datetime
+) -> None:
+    d = _gate(_req(), inside)
+    assert not d.allowed
+    assert any("首輪例行限價執行期" in r for r in d.reasons)
+    assert not any("動能斷層期" in r for r in d.reasons)
+    cases: tuple[tuple[Priority, SignalKind], ...] = (
+        ("P0", "SCHEDULED_EXECUTION"),
+        ("P1", "CC_CLOSE"),
+        ("P2", "BOXX_SWEEP"),
+        ("P1", "EXIT"),
+    )
+    for priority, kind in cases:
+        w = _gate(_req(priority, kind), inside)
+        assert w.allowed and not w.reasons, kind
+    # 10:14:59 仍為首輪；10:15 進入動能斷層期
+    last = _gate(_req(), boundary - timedelta(seconds=1))
+    assert any("首輪例行限價執行期" in r for r in last.reasons)
+    gap = _gate(_req(), boundary)
+    assert not gap.allowed
+    assert any("動能斷層期" in r for r in gap.reasons)
+    assert not any("首輪例行限價執行期" in r for r in gap.reasons)
+
+
+def test_first_round_no_gap_in_blocking_09_30_to_11_30() -> None:
+    minute = _et(9, 30)
+    while minute < _et(11, 30):
+        assert not _gate(_req(), minute).allowed, minute
+        minute += timedelta(minutes=1)
+
+
 def test_p2_blocked_like_p1_and_non_trading_day() -> None:
     assert not _gate(_req("P2"), _et(10, 0)).allowed
     assert not _gate(_req(), _et(12, 0), session=CLOSED).allowed
