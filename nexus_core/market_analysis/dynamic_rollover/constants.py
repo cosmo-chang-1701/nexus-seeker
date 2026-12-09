@@ -42,9 +42,9 @@ _COVERED_CALL_MIN_SHARES: int = 100  # 1 口最低股數門檻
 _COVERED_CALL_MAX_LOTS: int = (
     1  # 使用者明確規格：固定 1 口，未來若放寬為 N 口只需調整此常數
 )
-# 賣方 DTE ≤ 21 會觸發 risk_engine／ghost_trader 平倉，故進場下限須 ≥ 22。
-_COVERED_CALL_MIN_DTE: int = 22
-_COVERED_CALL_MAX_DTE: int = 30
+# 進場須 > 21（通用賣方 DTE ≤ 21 平倉）且 > 14（CC 平倉 DTE ≤ 14）；採 25–35。
+_COVERED_CALL_MIN_DTE: int = 25
+_COVERED_CALL_MAX_DTE: int = 35
 
 # --- 原右側六重嚴格過濾鐵律 (opportunity_cost.py，已退役) 具名常數 ---
 # ⚠️ 右側六重鐵律已於 2026-10 退役：進場確認函式與條件一至四、六已刪除，

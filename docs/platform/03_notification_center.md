@@ -41,7 +41,7 @@
 | | | `entry_pyramid_add` | `PYRAMID_ADD`、`TRANSITION_ENGINE`（停損上推）、`CORE_DEPLOYMENT` |
 | | | `alpha_short_entry` | `SHORT_ENTRY` 做空進場（校準中，歸雜訊；另受 `SHORT_ENTRY_DRY_RUN` 控制） |
 | ✂️ 上行削減 | `UPSIDE_TRIM` | `defense_option_rollover` | TP1–TP3 分批、衛星再平衡、動態保本（`SL_TRAILING_BREAKEVEN`） |
-| | | `trim_covered_call` | Covered Call 解套、CC Overlay、`COVERED_CALL_PROFIT_LOCK`（現僅管理 CSP：權利金衰減 ≥ 50% 局部 BTC、≥ 80% 全額 BTC；短 CALL 的 50% 全額平倉分支已退役，由下列排程單一訊號涵蓋，見 [`../strategies/04_dynamic_rollover_state_machine.md`](../strategies/04_dynamic_rollover_state_machine.md)）、以及 **Covered Call 次交易日平倉排程**（`CcCloseSchedulerCog`：獲利 ≥ 50%／DTE ≤ 21／距財報 ≤ 48 小時任一成立時，推播次交易日 09:55 ET 預告與 10:00–10:05 ET 執行卡，去重前綴 `cc_close_`：`cc_close_remind_`／`cc_close_exec_`） |
+| | | `trim_covered_call` | Covered Call 解套、CC Overlay、`COVERED_CALL_PROFIT_LOCK`（現僅管理 CSP：權利金衰減 ≥ 50% 局部 BTC、≥ 80% 全額 BTC；短 CALL 的 50% 全額平倉分支已退役，由下列排程單一訊號涵蓋，見 [`../strategies/04_dynamic_rollover_state_machine.md`](../strategies/04_dynamic_rollover_state_machine.md)）、以及 **Covered Call 次交易日平倉排程**（`CcCloseSchedulerCog`：獲利 ≥ 50%／DTE ≤ 14／距財報 ≤ 48 小時任一成立時，推播次交易日 09:55 ET 預告與 10:00–10:15 ET 執行卡，去重前綴 `cc_close_`：`cc_close_remind_`／`cc_close_exec_`） |
 | | | `trim_profit_lock` | DITM 深價內期權獲利鎖定 |
 | | | `advisory_core_levels` | 顧問模式目標區位階告知（去重鍵 `advisory_exit_{uid}_{SYMBOL}_{EXIT_TIER}_{YYYYMMDD}`） |
 | 📡 盤中情報 | `INTEL` | `telemetry_orders` | 待成交掛單遙測對齊 |
