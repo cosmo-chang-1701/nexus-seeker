@@ -671,9 +671,7 @@ SQUEEZE_T_THRESHOLD = 2.0
 SQUEEZE_BENCHMARK = "VOO"
 SQUEEZE_MARKET_BAND = 0.02
 SQUEEZE_G3_NOTE = "無顯著擇時優勢，翻轉僅為自動化使用者規則，不得宣稱 alpha（§5.8 G-3）"
-SQUEEZE_G4_REMINDER = (
-    "G.4 人工抽查：至少 3 檔標的的 W／3D／65m K 棒須與 TradingView 一致（本報表不計算）"
-)
+SQUEEZE_G4_REMINDER = "G.4 人工抽查：W／3D／65m K 棒與 Alpaca SIP 重組值比對，2026-12-09 已通過（docs/architecture/05 §5.8 G.4；本報表不計算）"
 SQUEEZE_FOOTER = "本段只供人工審核；`SQUEEZE_ENTRY_DRY_RUN` 是否翻轉由使用者決定。"
 PRICE_UNAVAILABLE = "價格不可得"
 

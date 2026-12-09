@@ -1216,14 +1216,16 @@ class PortfolioMonitorCog(commands.Cog):
                         user_short_calls.get(u_id, []),
                     )
 
-                    # 🚀 SHORT_ENTRY：獨立的做空進場訊號，候選依下行空間 × 空頭動能挑出。
+                    # 🚀 SHORT_ENTRY：獨立的做空進場訊號，候選依下行空間 × 空頭動能挑出
+                    # (PSQ 由日線即時計算)。
                     # 本週期若已有保證金防禦指令，引擎內部抑制新開空單。
                     if u_id in short_strategy_user_ids:
                         short_candidates: List[ShortCandidateInput] = []
-                        short_symbol = self.rollover_engine._find_best_short_target(
-                            u_id,
-                            {a["symbol"] for a in portfolio_assets},
-                            shared_cache,
+                        short_symbol = (
+                            await self.rollover_engine._find_best_short_target(
+                                u_id,
+                                {a["symbol"] for a in portfolio_assets},
+                            )
                         )
                         if short_symbol:
                             short_radar = radar_cache_map.get(short_symbol)

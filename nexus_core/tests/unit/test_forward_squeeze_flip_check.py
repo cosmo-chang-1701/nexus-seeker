@@ -16,6 +16,7 @@ from calibration.forward_log import (
     SHADOW_MIN_N,
     SHADOW_RETIRED_KEYS,
     SHADOW_VERDICT_RETIRED,
+    SQUEEZE_G4_REMINDER,
     _derived_flags,
     _independent_events,
     _prepare,
@@ -562,3 +563,9 @@ def test_rr22_legacy_no_features_column() -> None:
     ]
     assert e["n_null"] == 4
     assert e["verdict"] == SHADOW_VERDICT_RETIRED
+
+
+def test_g4_reminder_refers_to_alpaca_check() -> None:
+    assert "Alpaca SIP" in SQUEEZE_G4_REMINDER
+    assert "2026-12-09" in SQUEEZE_G4_REMINDER
+    assert "TradingView" not in SQUEEZE_G4_REMINDER

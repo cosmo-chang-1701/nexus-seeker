@@ -147,7 +147,7 @@ $b$ 取 $\min$：永遠不信任高於先驗的賠率。$f_{\text{kelly}} \le 0$
 
 $$\text{Base} = \frac{\text{Spot} - \text{EM}_{\text{lower}}}{\text{Spot}} > 0.05, \qquad \text{PSQ} \le 30, \qquad \text{Score} = \text{Base} \times \frac{100 - \text{PSQ}}{100}$$
 
-預期波幅本身對稱，排序的方向性完全來自 PSQ 權重；門檻只看 $\text{Base}$（與多頭同一口徑），權重只用於排序。排除已持有、核心防禦 ETF、反向 ETF（做空反向 ETF 等於做多大盤）、財報緩衝期內標的、過期或降級的 `market_cache`。零網路 I/O：只讀 `market_cache` 與共享雷達快取快照。
+預期波幅本身對稱，排序的方向性完全來自 PSQ 權重；門檻只看 $\text{Base}$（與多頭同一口徑），權重只用於排序。排除已持有、核心防禦 ETF、反向 ETF（做空反向 ETF 等於做多大盤）、財報緩衝期內標的、過期或降級的 `market_cache`。候選挑選分兩段：先以 `market_cache` 零網路過濾（上述排除條件與 Base 門檻）；只對通過者以 `get_history_df(symbol, period="2y", interval="1d")` 抓日線（與多時間框架擠壓矩陣共用同一快取鍵，經 `yahoo` 限流閘門，併發上限 3），去掉今日未收盤 K 棒後以 `analyze_psq` 計算 PSQ。抓取失敗、資料不足或動能值非有限數時略過該標的（fail-closed）；記憶體超過 85% 時本輪不挑候選。不讀共享雷達快取（`bot._latest_radar_data_cache` 沒有寫入端）。
 
 ---
 
