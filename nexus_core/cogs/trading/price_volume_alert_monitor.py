@@ -205,6 +205,7 @@ class PriceVolumeAlertMonitorCog(commands.Cog, name="PriceVolumeAlertMonitorCog"
                     watch.user_id,
                     "alpha_price_volume_watch",
                     embed=embed,
+                    dedup_key=cache_key,
                     record=DispatchRecord(
                         symbol=watch.symbol,
                         signal_kind=(
@@ -217,7 +218,6 @@ class PriceVolumeAlertMonitorCog(commands.Cog, name="PriceVolumeAlertMonitorCog"
                         price=bar.close,
                     ),
                 )
-                await database.save_kv_cache(cache_key, 1)
 
                 logger.warning(
                     f"📊 [價量監測] 已發送 {watch.symbol} 警報給使用者 {watch.user_id} "
