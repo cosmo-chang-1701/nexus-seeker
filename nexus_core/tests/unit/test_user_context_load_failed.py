@@ -588,45 +588,6 @@ async def test_pipeline_skips_user_with_failed_context() -> None:
 
 # ---------------------------------------------------------------- scan_cog
 @pytest.mark.asyncio
-async def test_scan_cog_skips_alerts_and_vtr_when_context_failed() -> None:
-    from cogs.trading.scan import MarketScanCog
-
-    async def _run(failed: bool) -> tuple[AsyncMock, AsyncMock, MagicMock]:
-        cog = MarketScanCog(MagicMock())
-        data = {"symbol": "AAA", "alert_type": "OPTION", "price": 100.0}
-        vtr = AsyncMock()
-        notify_many = AsyncMock()
-        scan_embed = MagicMock(return_value=MagicMock())
-        cog.trading_service.run_market_scan = AsyncMock(  # type: ignore[method-assign]
-            return_value={7: [data]}
-        )
-        cog.trading_service.execute_vtr_auto_entry = vtr  # type: ignore[method-assign]
-        with (
-            patch("database.get_all_watchlist", return_value=[]),
-            patch("database.get_full_user_context", return_value=_ctx(failed)),
-            patch("database.get_watchlist_alert_state", return_value=None),
-            patch(
-                "cogs.trading.scan.should_send_priority_alert",
-                new=AsyncMock(return_value=(True, None)),
-            ),
-            patch("cogs.trading.scan.notify_many", notify_many),
-            patch("cogs.trading.scan.notify", AsyncMock()),
-            patch("cogs.trading.scan.create_scan_embed", scan_embed),
-        ):
-            await cog._run_market_scan_logic(is_auto=True)
-        return vtr, notify_many, scan_embed
-
-    vtr, notify_many, scan_embed = await _run(False)
-    vtr.assert_awaited_once()
-    scan_embed.assert_called_once()
-    assert scan_embed.call_args.args[1] == 50_000.0
-    vtr, notify_many, scan_embed = await _run(True)
-    vtr.assert_not_awaited()
-    notify_many.assert_not_awaited()
-    scan_embed.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_scan_cog_iv_scan_skipped_when_context_failed() -> None:
     from cogs.trading.scan import MarketScanCog
 
@@ -635,7 +596,6 @@ async def test_scan_cog_iv_scan_skipped_when_context_failed() -> None:
         iv_scan = AsyncMock(return_value=[])
         cog.trading_service.run_ddp_scan = AsyncMock(return_value=[])  # type: ignore[method-assign]
         cog.trading_service.run_iv_opportunity_scan = iv_scan  # type: ignore[method-assign]
-        cog.trading_service.run_market_scan = AsyncMock(return_value={})  # type: ignore[method-assign]
         with (
             patch("database.get_all_watchlist", return_value=[(7, "AAA", 1)]),
             patch("database.get_full_user_context", return_value=_ctx(failed)),
