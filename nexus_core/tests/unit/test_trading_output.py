@@ -1,6 +1,5 @@
 import threading
-from datetime import datetime, tzinfo
-from typing import Any, Self
+from typing import Any
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -398,7 +397,8 @@ async def test_pre_market_risk_monitor_triggers_pre_warm() -> None:
 
 
 @pytest.mark.asyncio
-async def test_monitor_vtr_task_uses_ditm_helper() -> None:
+async def test_monitor_vtr_task_manages_positions_without_push() -> None:
+    """VTR 持倉管理照常執行，但結果不再推播任何私訊。"""
     bot = MagicMock()
     bot.queue_dm = AsyncMock()
 
@@ -419,42 +419,7 @@ async def test_monitor_vtr_task_uses_ditm_helper() -> None:
                 "current_total_delta": 25.0,
                 "spy_price": 500.0,
                 "user_capital": 100000.0,
-            }
-        ]
-    )
-    embed = object()
-
-    with (
-        patch(
-            "cogs.trading.portfolio_monitor.market_time.is_market_open",
-            return_value=True,
-        ),
-        patch(
-            "cogs.trading.portfolio_monitor.create_option_defense_alert_embed",
-            return_value=embed,
-        ) as mock_builder,
-    ):
-        await cog.monitor_vtr_task()
-
-    mock_builder.assert_called_once()
-    kwargs = mock_builder.call_args.kwargs
-    assert kwargs["is_live"] is False
-    assert kwargs["symbol"] == "TSLA"
-    assert kwargs["action_taken"] == "已平倉 (Closed)"
-    assert kwargs["exposure_pct"] == 12.5
-    bot.queue_dm.assert_awaited_once_with(1, embed=embed)
-
-
-@pytest.mark.asyncio
-async def test_monitor_vtr_task_uses_settlement_helper_for_non_ditm() -> None:
-    bot = MagicMock()
-    bot.queue_dm = AsyncMock()
-
-    with patch("discord.ext.tasks.Loop.start"):
-        cog = PortfolioMonitorCog(bot)
-
-    cog.trading_service.monitor_vtr_and_calculate_hedging = AsyncMock(  # type: ignore
-        return_value=[
+            },
             {
                 "uid": 1,
                 "trade_info": {
@@ -463,36 +428,21 @@ async def test_monitor_vtr_task_uses_settlement_helper_for_non_ditm() -> None:
                     "pnl": 420.0,
                     "tags": [],
                 },
-                "hedge": {"action": "買入 3 股 SPY", "gap": 3},
-                "current_total_delta": 10.0,
-                "spy_price": 500.0,
-                "user_capital": 100000.0,
-                "regime": "Balanced",
-                "target_delta": 8.0,
-            }
+            },
         ]
     )
-    embed = object()
 
     with (
         patch(
             "cogs.trading.portfolio_monitor.market_time.is_market_open",
             return_value=True,
         ),
-        patch(
-            "cogs.trading.portfolio_monitor.create_option_defense_alert_embed",
-            return_value=embed,
-        ) as mock_builder,
+        patch("database.is_notification_enabled", return_value=True),
     ):
         await cog.monitor_vtr_task()
 
-    mock_builder.assert_called_once()
-    kwargs = mock_builder.call_args.kwargs
-    assert kwargs["is_live"] is False
-    assert kwargs["status_icon"] == "🔄"
-    assert kwargs["symbol"] == "QQQ"
-    assert kwargs["regime"] == "Balanced"
-    bot.queue_dm.assert_awaited_once_with(1, embed=embed)
+    cog.trading_service.monitor_vtr_and_calculate_hedging.assert_awaited_once()
+    bot.queue_dm.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -559,59 +509,6 @@ async def test_sync_edge_watchlist_survives_edge_failure() -> None:
         ),
     ):
         await _sync_edge_watchlist()
-
-
-@pytest.mark.asyncio
-async def test_monitor_vtr_task_handles_missing_trade_info() -> None:
-    bot = MagicMock()
-    bot.queue_dm = AsyncMock()
-
-    with patch("discord.ext.tasks.Loop.start"):
-        cog = PortfolioMonitorCog(bot)
-
-    cog.trading_service.monitor_vtr_and_calculate_hedging = AsyncMock(  # type: ignore
-        return_value=[
-            {
-                "uid": 1,
-                "type": "TRANSITION_SUGGESTION",
-                "symbol": "AAPL",
-                "pnl_pct": 10.0,
-                "pnl_usd": 100.0,
-                "transition_result": {},
-                "stock_price": 175.0,
-            },
-            {
-                "uid": 2,
-                "trade_info": {
-                    "symbol": "TSLA",
-                    "status": "CLOSED",
-                    "pnl": 1250.0,
-                    "tags": ["DITM", "exit_reason:Delta 接近 1.0"],
-                },
-                "hedge": {"action": "賣出 10 股 SPY", "gap": 10},
-                "current_total_delta": 25.0,
-                "spy_price": 500.0,
-                "user_capital": 100000.0,
-            },
-        ]
-    )
-    embed = object()
-
-    with (
-        patch(
-            "cogs.trading.portfolio_monitor.market_time.is_market_open",
-            return_value=True,
-        ),
-        patch(
-            "cogs.trading.portfolio_monitor.create_option_defense_alert_embed",
-            return_value=embed,
-        ) as mock_builder,
-    ):
-        await cog.monitor_vtr_task()
-
-    # Verify only the valid trade (uid 2) triggered an alert and queued a DM
-    mock_builder.assert_called_once()
-    bot.queue_dm.assert_awaited_once_with(2, embed=embed)
 
 
 @pytest.mark.asyncio
@@ -1629,41 +1526,6 @@ async def test_monitor_real_portfolio_task_holdings_and_trades_read_off_event_lo
     assert sorted(name for name, _ in reads) == ["holdings", "trades"]
     for name, ident in reads:
         assert ident != loop_thread, f"{name} 仍在 event loop 執行緒讀取"
-
-
-@pytest.mark.asyncio
-async def test_weekly_vtr_report_task_reads_watchlist_off_event_loop() -> None:
-    """VTR 週報的全體觀察清單讀取屬同步 SQLite 讀取，
-    須離開 event loop 執行緒。"""
-    bot = MagicMock()
-    bot.queue_dm = AsyncMock()
-
-    with patch("discord.ext.tasks.Loop.start"):
-        cog = PortfolioMonitorCog(bot)
-
-    class _Friday(datetime):
-        @classmethod
-        def now(cls, tz: tzinfo | None = None) -> Self:
-            # 2026-11-27 為週五
-            return cls(2026, 11, 27, 17, 5, tzinfo=tz)
-
-    loop_thread = threading.get_ident()
-    reads: list[int] = []
-
-    def _watchlist() -> list[tuple[int, str, bool]]:
-        reads.append(threading.get_ident())
-        return [(1, "AAPL", True)]
-
-    with (
-        patch("datetime.datetime", _Friday),
-        patch("database.get_all_watchlist", side_effect=_watchlist),
-        patch("database.is_notification_enabled", return_value=False),
-    ):
-        await cog.weekly_vtr_report_task()
-
-    assert len(reads) == 1, f"觀察清單應恰好讀取一次: {reads}"
-    assert reads[0] != loop_thread, "觀察清單仍在 event loop 執行緒讀取"
-    bot.queue_dm.assert_not_awaited()
 
 
 @pytest.mark.asyncio
