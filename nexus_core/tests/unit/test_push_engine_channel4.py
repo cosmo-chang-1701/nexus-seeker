@@ -5,7 +5,7 @@
 2. PLTR／NET／ARM：STO 短週期雜訊與盤中暫定警示不阻擋進場；兩階段確認後才成硬封頂。
 3. PANW／NET：VWAP 硬鎖、高價龍頭 `[高價龍頭跨通道銜接]` 排序加權與嚴禁併入通道 1。
 4. 體制 B 深／淺分區、Ch2+Ch3 22% 壓縮通道 4 至 ≤ 3%、體制 C 與 MDD 阻擋。
-5. MU 與 CBRS 精確 $0.01 Tick 停損與股數算術、> 6.0% 放棄與總經黑窗縮窗豁免。
+5. MU 與 CBRS 精確 $0.01 Tick 停損與股數算術、> 8.5% 放棄與總經黑窗縮窗豁免。
 """
 
 from __future__ import annotations
@@ -452,7 +452,7 @@ def test_acceptance_scenario_4_regime_b_compression_and_blocks() -> None:
     assert any("TSLA" in r for r in res_active.reasons)
 
 
-# ---------- 驗收情境 5：MU 與 CBRS 精確停損與股數、> 6.0% 放棄與總經黑窗 ----------
+# ---------- 驗收情境 5：MU 與 CBRS 精確停損與股數、> 8.5% 放棄與總經黑窗 ----------
 def test_acceptance_scenario_5_mu_and_cbrs_exact_sizing_and_stop() -> None:
     nav = 95_316.71
 
@@ -523,8 +523,8 @@ def test_acceptance_scenario_5_mu_and_cbrs_exact_sizing_and_stop() -> None:
     assert cbrs_res.allow_inverse_3x is False
 
 
-def test_stop_distance_near_gex_and_over_6pct_abandon() -> None:
-    # 近端正 GEX 失效線主導停損（5.0% <= 6.0%）
+def test_stop_distance_near_gex_and_over_8_5pct_abandon() -> None:
+    # 近端正 GEX 失效線主導停損（5.0% <= 8.5%）
     res_gex = evaluate_channel4(
         _base_inputs(
             spot=100.0,
@@ -541,7 +541,7 @@ def test_stop_distance_near_gex_and_over_6pct_abandon() -> None:
     assert res_gex.status == "ENTRY"
     assert res_gex.stop_price == 95.0
 
-    # 停損寬度 6.01% > 6.0% -> VETOED 放棄訊號
+    # 停損寬度 8.505% > 8.5% -> VETOED 放棄訊號
     res_wide_atr = evaluate_channel4(
         _base_inputs(
             spot=100.0,
@@ -549,32 +549,32 @@ def test_stop_distance_near_gex_and_over_6pct_abandon() -> None:
             stock_gamma_flip=94.0,
             call_wall=110.0,
             max_pain=95.0,
-            atr_15m=4.01,  # 1.5 * 4.01 = 6.015 > 6.0
+            atr_15m=5.67,  # 1.5 * 5.67 = 8.505 > 8.5
         ),
         REGIME_A,
         NOW_ET,
     )
     assert res_wide_atr.status == "VETOED"
-    assert any("超過上限 6.0%" in r for r in res_wide_atr.reasons)
+    assert any("超過上限 8.5%" in r for r in res_wide_atr.reasons)
 
     res_wide_gex = evaluate_channel4(
         _base_inputs(
             spot=100.0,
             session_vwap=99.0,
-            stock_gamma_flip=93.0,
+            stock_gamma_flip=90.0,
             call_wall=110.0,
             max_pain=95.0,
             atr_15m=1.0,
-            near_pos_gex_invalidation_line=93.99,  # 6.01% > 6.0%
+            near_pos_gex_invalidation_line=91.49,  # 8.51% > 8.5%
         ),
         REGIME_A,
         NOW_ET,
     )
     assert res_wide_gex.status == "VETOED"
-    assert any("超過上限 6.0%" in r for r in res_wide_gex.reasons)
+    assert any("超過上限 8.5%" in r for r in res_wide_gex.reasons)
 
-    # 量化前 raw = 1.5 * 0.4034 = 0.6051 <= 0.6054 (6.0%)；
-    # ROUND_HALF_UP 至 $0.01 後 effective_risk = 0.61 (6.05%) > 6.0% -> 必須否決
+    # 量化前 raw = 1.5 * 0.5715 = 0.85725 <= 0.85765 (8.5%)；
+    # ROUND_HALF_UP 至 $0.01 後 effective_risk = 0.86 (8.52%) > 8.5% -> 必須否決
     res_post_quant_over = evaluate_channel4(
         _base_inputs(
             spot=10.09,
@@ -582,13 +582,50 @@ def test_stop_distance_near_gex_and_over_6pct_abandon() -> None:
             stock_gamma_flip=9.5,
             call_wall=11.0,
             max_pain=9.8,
-            atr_15m=0.4034,
+            atr_15m=0.5715,
         ),
         REGIME_A,
         NOW_ET,
     )
     assert res_post_quant_over.status == "VETOED"
-    assert any("超過上限 6.0%" in r for r in res_post_quant_over.reasons)
+    assert any("超過上限 8.5%" in r for r in res_post_quant_over.reasons)
+
+
+def _width_inputs(line: float) -> Ch4Inputs:
+    return _base_inputs(
+        spot=100.0,
+        session_vwap=99.0,
+        stock_gamma_flip=90.0,
+        call_wall=110.0,
+        max_pain=95.0,
+        atr_15m=1.0,
+        near_pos_gex_invalidation_line=line,
+    )
+
+
+def test_ch4_width_7_5_passes_and_shrinks() -> None:
+    res = evaluate_channel4(_width_inputs(92.5), REGIME_A, NOW_ET)
+    assert res.status == "ENTRY"
+    assert res.stop_price == 92.5
+    assert res.target_shares == 40  # 名目上限可買 60 股，被 0.30% NAV 風險項縮減
+    assert res.max_loss_pct_nav is not None
+    assert res.max_loss_pct_nav <= 0.30 + 1e-9
+    assert any("−15% 跳空壓力" in n and "0.60% NAV" in n for n in res.notes)
+    assert any("限縮股數" in n for n in res.notes)
+
+
+def test_ch4_width_8_5_boundary_passes() -> None:
+    res = evaluate_channel4(_width_inputs(91.5), REGIME_A, NOW_ET)
+    assert res.status == "ENTRY"
+    assert res.target_shares == 35
+    assert res.max_loss_pct_nav is not None
+    assert res.max_loss_pct_nav <= 0.30 + 1e-9
+
+
+def test_ch4_width_8_6_rejected() -> None:
+    res = evaluate_channel4(_width_inputs(91.4), REGIME_A, NOW_ET)
+    assert res.status == "VETOED"
+    assert any("停損寬度 8.60% 超過上限 8.5%" in r for r in res.reasons)
 
 
 def test_macro_blackout_exemption_and_tail_flatten_wiring() -> None:

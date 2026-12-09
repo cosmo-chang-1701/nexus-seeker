@@ -298,6 +298,18 @@ def test_available_equity_budget_and_regime_b_compression() -> None:
     assert available_equity_budget("A", 0.0, 0.0) is None
 
 
+def test_ch4_width_7_5_risk_term_shrinks_shares() -> None:
+    r = compute_ch4_shares(100_000.0, 100.0, 92.5, 60_000.0)
+    assert r.shares == 40  # 名目可買 60 股，風險項限縮為 40 股
+    assert r.risk_pct_nav == pytest.approx(0.30)
+
+
+def test_ch4_width_8_5_risk_term_shrinks_shares() -> None:
+    r = compute_ch4_shares(100_000.0, 100.0, 91.5, 60_000.0)
+    assert r.shares == 35
+    assert r.risk_pct_nav <= 0.30 + 1e-9
+
+
 def test_compute_ch4_shares_nominal_risk_and_compression() -> None:
     # 受 6% 名目上限約束（$6,000 / $200 = 30 股 < $300 / $1 = 300 股）
     r_nom = compute_ch4_shares(100_000.0, 200.0, 199.0, 10_000.0)

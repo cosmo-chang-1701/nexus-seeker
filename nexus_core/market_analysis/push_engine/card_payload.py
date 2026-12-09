@@ -32,12 +32,15 @@ from market_analysis.push_engine.common import (
     CH4_ACTION_MACRO_FLATTEN,
     CH4_ACTION_TIME_STOP,
     CH4_MAX_ACTIVE,
+    CH4_GAP_SHOCK_PCT,
     CH4_MAX_PAIN_MAX_DEVIATION_PCT,
+    CH4_STOP_MAX_PCT,
     MAX_PAIN_MAX_PREMIUM_PCT,
     MAX_PAIN_PREMIUM_EPS,
     EntryEvaluation,
     EntryKind,
     ExitDecision,
+    gap_shock_loss_pct_of_nav,
     max_loss_pct_of_nav,
 )
 from market_analysis.push_engine.silence_gate import (
@@ -55,7 +58,7 @@ MISSING_TEXT: str = "缺值"
 _EPS: float = 1e-9
 
 # 通道 4 單筆硬停損寬度上限（%）
-CH4_MAX_STOP_WIDTH_PCT: float = 6.0
+CH4_MAX_STOP_WIDTH_PCT: float = CH4_STOP_MAX_PCT
 
 _CHANNEL_LABEL: dict[str, str] = {
     "CH1": "通道 1",
@@ -469,9 +472,14 @@ def build_p1_card(
         else f"R/R {MISSING_TEXT}"
     )
     if is_ch4:
+        gap_notional = evaluation.target_shares * entry
+        gap_pct = gap_shock_loss_pct_of_nav(gap_notional, nav)
+        gap_text = MISSING_TEXT if gap_pct is None else f"{gap_pct:.2f}%"
         item4 = (
             f"{rr_text} ｜ 單筆最大止損 {_money(loss_usd)} "
             f"({pct_text}，上限 <= {CH4_MAX_LOSS_PCT_NAV:.2f}% NAV)"
+            f" ｜ −{CH4_GAP_SHOCK_PCT:.0f}% 跳空損失 {_money(gap_notional * CH4_GAP_SHOCK_PCT / 100.0)}"
+            f"（{gap_text} NAV）"
         )
     else:
         item4 = f"{rr_text} ｜ 單筆最大止損 {_money(loss_usd)} ({pct_text})"
