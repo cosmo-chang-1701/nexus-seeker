@@ -11,10 +11,6 @@ from zoneinfo import ZoneInfo
 from market_time import ny_tz, is_market_open, is_within_post_close_window
 from models.schemas import WatchlistEvaluation
 
-from market_analysis.signal_calculator import (
-    calculate_dynamic_trading_signals,
-    compute_deployed_tactical_value,
-)
 from market_analysis.push_engine.clock import CONFIRMATION_WINDOW_ET, is_within
 from market_analysis.push_engine.exits_positions import (
     StopOrderView,
@@ -26,11 +22,6 @@ from market_analysis.wall_break_entry import (
     T1_STAGE1_SHARES,
     T1EntryDecision,
 )
-from market_analysis.option_guidance import (
-    derive_watchlist_option_guidance,
-    build_watchlist_option_plan,
-)
-
 from market_analysis.intraday_pipeline.evaluation import evaluate_watchlist_symbol
 from services import mdd_guard_service
 from market_analysis.sentiment.skew_taxonomy import (
@@ -42,15 +33,15 @@ from market_analysis.sentiment.skew_taxonomy import (
 
 logger = logging.getLogger(__name__)
 
-# 深度心跳對齊時間點 (每小時 :10/:40 ET)。
+# 深度掃描對齊時間點 (每小時 :10/:40 ET)。
 # 為什麼：避開 :00/:15/:30/:45 巡邏與 :02/:17/:32/:47 價量監測的尖峰，
 # 且 :10/:40 時 edge 期權快照（約 30 分鐘一換）與 15m/30m K 棒皆已定案。
 _PIPELINE_SLOT_MINUTES: tuple[int, ...] = (10, 40)
 # GEX 牆突破快速偵測時槽 (每小時 :03/:18/:33/:48 ET)。
 # 為什麼：15m K 棒收盤後約 1–2 分鐘 Yahoo 才定案；:02 為價量監測、:05 為持倉監控、
-# :10/:40 為深度心跳，故選 :03 錯開尖峰，把偵測延遲壓到約 3 分鐘。
+# :10/:40 為深度掃描，故選 :03 錯開尖峰，把偵測延遲壓到約 3 分鐘。
 _WALL_BREAK_FAST_SLOT_MINUTES: tuple[int, ...] = (3, 18, 33, 48)
-# 快速路徑可用的深度評估最大年齡：深度心跳週期 30 分鐘＋餘裕。更舊代表深度心跳
+# 快速路徑可用的深度評估最大年齡：深度掃描週期 30 分鐘＋餘裕。更舊代表深度掃描
 # 被跳過，GEX 快照不可信，交給下一次深度掃描的最近 2 根 K 棒補偵測。
 _FAST_EVAL_MAX_AGE_SECONDS = 40 * 60
 
@@ -60,7 +51,7 @@ _MIN_SLOT_SLEEP_SECONDS = 60.0
 
 # 相鄰兩輪掃描開始時間的最小間隔（20 分鐘，即 30 分鐘週期的 2/3）。
 # 為什麼：開盤後或重啟後第一輪不在 :10/:40 時槽上，若結束後直接取「下一個時槽」，
-# 可能 1 分鐘內又跑一輪，使非 green 標的收到兩則相同的深度心跳 DM。
+# 可能 1 分鐘內又跑一輪，造成重複抓取期權鏈與重複評估。
 _MIN_SCAN_GAP_SECONDS = 20 * 60.0
 
 
@@ -142,7 +133,7 @@ def _seconds_until_next_slot(
 class IntradayScanPipeline:
     """
     盤中量化掃描與對沖背景處理管道。
-    每 30 分鐘執行一次，產出自選標的深度心跳與進場顧問通知。
+    每 30 分鐘執行一次，刷新 UOA 快取，並派發進場顧問與 GEX 牆突破通知。
     """
 
     def __init__(self, bot: Any):
@@ -157,7 +148,7 @@ class IntradayScanPipeline:
         from services.wall_break_service import WallBreakMonitor
 
         self._wall_break_monitor = WallBreakMonitor()
-        # 快速偵測路徑：detect_only 監控器不寫錨點、不做 T+1；評估快取取自深度心跳。
+        # 快速偵測路徑：detect_only 監控器不寫錨點、不做 T+1；評估快取取自深度掃描。
         self._wall_break_fast_monitor = WallBreakMonitor(detect_only=True)
         self._latest_evals: dict[str, tuple[datetime, WatchlistEvaluation]] = {}
         self._deep_cycle_running = False
@@ -185,362 +176,44 @@ class IntradayScanPipeline:
     ) -> Optional[WatchlistEvaluation]:
         return await evaluate_watchlist_symbol(symbol)
 
-    async def _load_tactical_option_positions_by_user(self) -> Dict[int, list]:
-        """一次讀出全站未到期的 TRADE 部位並依 user_id 分組。
+    async def _refresh_uoa_cache(self, symbol: str) -> None:
+        """刷新單一標的的 UOA 快取與歷史（資料步驟，與任何通知頻道設定無關）。
 
-        `get_all_trade_positions()` 是全表掃描，過去在使用者迴圈內逐人呼叫等於
-        U 次全表掃描；且它是同步 sqlite3，直接在 async 迴圈裡呼叫會阻塞 event
-        loop。改為每輪只讀一次並丟到執行緒，符合本 repo 既有的
-        O(U×S) → O(S) 去重慣例。
-
-        讀取失敗回傳空 dict：曝險會低估、閘門變寬鬆，但不會中斷整輪掃描。
+        讀取端：推播引擎 CH1 的重倉 PUT BTO 否決與 STO 上限、`/x` 終端。
+        抓取失敗只記警告且不寫入，避免用空清單覆蓋既有的有效資料。
+        避險標的 (BOXX／BIL) 不抓取、不寫入。
         """
-        import database
+        sym = symbol.upper()
+        if sym in ("BOXX", "BIL"):
+            return
 
-        def _load() -> Dict[int, list]:
-            grouped: Dict[int, list] = {}
-            today_str = datetime.now(ny_tz).strftime("%Y-%m-%d")
-            for pos in database.get_all_trade_positions():
-                expiry = str(pos.get("expiry") or "")
-                # get_all_trade_positions() 的 docstring 提醒呼叫端需自行確保過期
-                # 合約已歸檔（本管線沒有先呼叫 get_all_portfolio()），故在此濾除。
-                if expiry and expiry < today_str:
-                    continue
-                grouped.setdefault(int(pos.get("user_id", 0)), []).append(pos)
-            return grouped
-
-        try:
-            return await asyncio.to_thread(_load)
-        except Exception as e:
-            logger.warning(f"讀取全站期權部位以計算戰術曝險失敗: {e}")
-            return {}
-
-    async def _load_user_spot_holdings(self, user_id: int) -> list[Any]:
-        """於執行緒讀取單一使用者的現貨持倉，供戰術曝險統計使用。
-
-        讀取失敗回傳空 list（與 `_compute_user_tactical_exposure` 的降級語意一致）。
-        """
-        import database
-
-        try:
-            return await asyncio.to_thread(database.get_user_holdings, user_id)
-        except Exception as e:
-            logger.warning(f"讀取現貨持倉以計算戰術曝險失敗 (uid={user_id}): {e}")
-            return []
-
-    def _compute_user_tactical_exposure(
-        self,
-        user_id: int,
-        *,
-        spot_holdings: Any = None,
-        option_positions: Any = None,
-    ) -> float:
-        """算出該使用者目前已部署的戰術（衛星）曝險，供資金退守的組合層限額使用。
-
-        期權部位刻意用 `get_all_trade_positions()` 而非 `get_user_portfolio()`：
-        後者開頭會呼叫 `archive_expired_portfolio_records()`，那是一個全表歸檔
-        **寫入**，不該由這條唯讀的曝險統計路徑、更不該在每檔標的的迴圈裡觸發。
-
-        `get_all_trade_positions()` 的 docstring 提醒呼叫端需自行確保過期合約已
-        歸檔（本管線沒有先呼叫 `get_all_portfolio()`），因此這裡直接依 `expiry`
-        濾掉已到期的合約。就算漏掉一兩筆，效果也只是高估曝險、使限額更保守，
-        而且這些列不會被拿去打任何報價請求。
-
-        任何查詢失敗一律回傳目前已累加的值（最差就是 0.0）：那只會讓閘門變寬鬆
-        而非誤擋，且 rationale 會照實顯示已部署金額，數字不對看得出來。
-        """
-        import database
-
-        try:
-            rows = (
-                spot_holdings
-                if spot_holdings is not None
-                else database.get_user_holdings(user_id)
-            )
-        except Exception as e:
-            logger.warning(f"讀取現貨持倉以計算戰術曝險失敗 (uid={user_id}): {e}")
-            rows = []
-
-        if option_positions is None:
-            option_positions = []
-            try:
-                today_str = datetime.now(ny_tz).strftime("%Y-%m-%d")
-                for pos in database.get_all_trade_positions():
-                    if int(pos.get("user_id", 0)) != int(user_id):
-                        continue
-                    expiry = str(pos.get("expiry") or "")
-                    if expiry and expiry < today_str:
-                        continue
-                    option_positions.append(pos)
-            except Exception as e:
-                logger.warning(f"讀取期權部位以計算戰術曝險失敗 (uid={user_id}): {e}")
-
-        return compute_deployed_tactical_value(
-            spot_holdings=rows,
-            option_positions=option_positions,
-        )
-
-    async def _build_watchlist_heartbeat_embed(
-        self,
-        evaluation: WatchlistEvaluation,
-        user_context: Any,
-        notif_settings: dict | None = None,
-        deployed_tactical_value: float | None = None,
-    ) -> Any:
-        import database
-        from cogs.embed_builder import create_watchlist_signal_embed
-
-        # 註：此處原本會呼叫 ui.formatter.generate_ansi_watchlist_report() 產生完整
-        # ANSI 報表並以 report_body 傳入 embed，但 create_watchlist_signal_embed()
-        # 從未讀取該參數，等於白算一份報表。已一併移除。
-        user_id = int(getattr(user_context, "user_id", 0))
-
-        def _read_embed_db() -> tuple[bool, Any, Any, Optional[float]]:
-            # 所有同步 SQLite 讀取集中於執行緒，不阻塞 event loop (AGENTS.md §1)。
-            has_pos = (
-                database.is_symbol_in_portfolio(user_id, evaluation.metrics.symbol)
-                if user_id
-                else False
-            )
-            tags: Any = []
-            rows: Any = []
-            dtv: Optional[float] = deployed_tactical_value
-            if user_id:
-                from database.watchlist_tags import get_watchlist_tags
-
-                tags = get_watchlist_tags(str(user_id), evaluation.metrics.symbol)
-                rows = database.get_user_holdings(user_id)
-
-                # 資金退守閘門的組合層限額需要「目前已部署的戰術曝險」。呼叫端
-                # (_run_loop) 每位使用者只算一次並傳進來；未提供時就地補算，讓其他
-                # 呼叫端與測試不必知道這個參數。
-                if dtv is None:
-                    dtv = self._compute_user_tactical_exposure(
-                        user_id, spot_holdings=rows
-                    )
-            return has_pos, tags, rows, dtv
-
-        (
-            has_position,
-            symbol_tags,
-            holdings_rows,
-            deployed_tactical_value,
-        ) = await asyncio.to_thread(_read_embed_db)
-
-        holding_row = None
-        if user_id:
-            user_holdings = {
-                str(row.get("symbol", "")).upper(): row for row in holdings_rows
-            }
-            holding_row = user_holdings.get(evaluation.metrics.symbol.upper())
-
-        if deployed_tactical_value is None:
-            deployed_tactical_value = 0.0
-
-        holding_quantity = None
-        holding_avg_cost = None
-        holding_pnl_pct = None
-        if holding_row is not None and float(holding_row.get("quantity", 0.0)) > 0.0:
-            holding_quantity = float(holding_row["quantity"])
-            holding_avg_cost = float(holding_row.get("avg_cost", 0.0))
-            if holding_avg_cost > 0.0:
-                current_px = evaluation.metrics.current_price
-                holding_pnl_pct = (current_px - holding_avg_cost) / holding_avg_cost
-
-        base_capital = float(
-            getattr(
-                user_context,
-                "capital",
-                getattr(user_context, "total_capital", 100000.0),
-            )
-        )
-        user_capital = base_capital
-        if user_id:
-            try:
-                from services.trading_service import get_adjusted_user_capital
-
-                user_capital = await get_adjusted_user_capital(user_id, base_capital)
-            except Exception:
-                user_capital = base_capital
-        user_risk_limit = float(getattr(user_context, "risk_limit", 15.0))
-
-        has_upcoming_earnings = False
-        if evaluation.event_context is not None:
-            earnings_tte = getattr(evaluation.event_context, "earnings_tte_hours", None)
-            if earnings_tte is not None and earnings_tte <= 7 * 24:
-                has_upcoming_earnings = True
-
-        # 計算動態買賣點現貨及對齊的期權操盤建議 (scale_atr_to_15m=True 修復 Top 4 量綱錯配)
-        signals = calculate_dynamic_trading_signals(
-            evaluation.metrics,
-            evaluation.tactical,
-            has_position=has_position,
-            holding_quantity=holding_quantity,
-            holding_avg_cost=holding_avg_cost,
-            capital=user_capital,
-            risk_limit=user_risk_limit,
-            has_upcoming_earnings=has_upcoming_earnings,
-            deployed_tactical_value=deployed_tactical_value,
-            scale_atr_to_15m=True,
-        )
-
-        option_guidance = derive_watchlist_option_guidance(
-            evaluation.metrics,
-            evaluation.tactical,
-            event_context=evaluation.event_context,
-            has_position=has_position,
-            suitable_buy_price=signals.get("suitable_buy_price"),
-            suitable_sell_price=signals.get("suitable_sell_price"),
-        )
-
-        option_plan = await build_watchlist_option_plan(
-            evaluation.metrics,
-            evaluation.tactical,
-            capital=user_capital,
-            risk_limit=user_risk_limit,
-            event_context=evaluation.event_context,
-            has_position=has_position,
-        )
-        # 延遲匯入：測試以 patch("market_analysis.intraday_pipeline.build_watchlist_skew_rule_commentary")
-        # 掛在套件層屬性上，模組層級 import 會凍結綁定而失效。
-        from market_analysis.intraday_pipeline import (
-            build_watchlist_skew_rule_commentary,
-        )
-
-        from market_analysis import index_microstructure
-
-        skew_commentary = build_watchlist_skew_rule_commentary(
-            evaluation.metrics,
-            evaluation.tactical,
-            event_context=evaluation.event_context,
-            symbol_gex=getattr(evaluation, "symbol_gex", None),
-            market_regime=getattr(
-                index_microstructure, "_market_regime_cache_value", None
-            ),
-        )
-
-        # 取得 embed 所需的補充數據（均已快取，額外開銷極低）
         from market_analysis.sentiment_engine import SentimentEngine
 
-        hb_symbol = evaluation.metrics.symbol
-        is_hedging = hb_symbol.upper() in ["BOXX", "BIL"]
-        hb_uoa_fetched_ok = False
-        # 註：此處原本另外抓一次 get_quote() 傳入 embed 的 quote 參數，但該參數
-        # 從未被讀取（現價一律取自 evaluation.metrics.current_price），純屬多餘的
-        # 網路呼叫，已一併移除。
         try:
-            if is_hedging:
-                hb_iv_metrics = None
-                hb_pcr_data = None
-                hb_uoa_list: list[dict[str, Any]] = []
-                hb_max_pain = None
-            else:
-                results = await asyncio.gather(
-                    SentimentEngine.fetch_and_calculate_iv_metrics(hb_symbol),
-                    SentimentEngine.calculate_pcr(hb_symbol),
-                    SentimentEngine.detect_uoa(hb_symbol),
-                    SentimentEngine.get_unified_max_pain(hb_symbol),
-                    return_exceptions=True,
-                )
-                r_iv, r_pcr, r_uoa, r_mp = results
+            result = await SentimentEngine.detect_uoa(sym)
+        except Exception as fetch_err:
+            logger.warning(f"[{sym}] UOA 數據取得失敗: {fetch_err}")
+            return
+        uoa_list: list[dict[str, Any]] = result if isinstance(result, list) else []
 
-                if isinstance(r_iv, BaseException):
-                    logger.warning(f"[{hb_symbol}] 心跳 IV 指標取得失敗: {r_iv}")
-                    hb_iv_metrics = None
-                else:
-                    hb_iv_metrics = r_iv
+        # 寫回 /x 終端共用的 kv_cache，避免 /x 對同一標的重複觸發昂貴的自癒偵測。
+        try:
+            from database.cache import save_kv_cache
 
-                if isinstance(r_pcr, BaseException):
-                    logger.warning(f"[{hb_symbol}] 心跳 PCR 數據取得失敗: {r_pcr}")
-                    hb_pcr_data = None
-                else:
-                    hb_pcr_data = r_pcr
+            await save_kv_cache(f"uoa_{sym}", uoa_list)
+        except Exception as cache_err:
+            logger.warning(f"[{sym}] UOA 快取寫回失敗: {cache_err}")
 
-                if isinstance(r_uoa, BaseException):
-                    logger.warning(f"[{hb_symbol}] 心跳 UOA 數據取得失敗: {r_uoa}")
-                    hb_uoa_list = []
-                    hb_uoa_fetched_ok = False
-                else:
-                    hb_uoa_list = r_uoa if isinstance(r_uoa, list) else []
-                    hb_uoa_fetched_ok = True
+        # 同一份資料另存一份可回看的歷史：上面的 kv_cache 是 upsert，每輪覆蓋前一輪。
+        # 目前 production 無讀取者（database/uoa_history.py::get_recent_uoa 僅定義
+        # 未被呼叫），此表僅寫入與保留期清理，不產生額外的期權鏈抓取成本。
+        try:
+            from database.uoa_history import save_uoa_observations
+            from market_analysis.evaluation_recorder import current_bar_ts
 
-                if isinstance(r_mp, BaseException):
-                    logger.warning(f"[{hb_symbol}] 心跳 Max Pain 取得失敗: {r_mp}")
-                    hb_max_pain = None
-                else:
-                    hb_max_pain = r_mp
-        except Exception as sup_err:
-            logger.warning(f"[{hb_symbol}] 心跳補充數據取得非預期失敗: {sup_err}")
-            hb_iv_metrics, hb_pcr_data, hb_uoa_list, hb_max_pain = (
-                None,
-                None,
-                [],
-                None,
-            )
-
-        if hb_uoa_fetched_ok:
-            # 心跳已花代價算好 UOA (併發抓多個到期日期權鏈)，寫回 /x 終端
-            # 共用的 kv_cache，避免 /x 對同一標的重複觸發昂貴的自癒偵測。
-            # 快取寫入失敗僅記錄警告，不影響本次心跳 embed 的正常組裝。
-            try:
-                from database.cache import save_kv_cache
-
-                await save_kv_cache(f"uoa_{hb_symbol.upper()}", hb_uoa_list)
-            except Exception as cache_err:
-                logger.warning(f"[{hb_symbol}] UOA 快取寫回失敗: {cache_err}")
-
-            # 同一份資料另存一份**可回看的歷史**：上面的 kv_cache 是
-            # ON CONFLICT DO UPDATE 的 upsert，每輪覆蓋前一輪，結構上無法回答
-            # 「最近 5 個交易日有沒有出現過機構買盤」。已退役的原右側條件四 (曾見 opportunity_cost.py，2026-10 刪除) 的 Regime III-B 時間窗需要歷史，故另寫 uoa_history。
-            # 目前 production 無讀取者（database/uoa_history.py::get_recent_uoa 僅定義未被呼叫），此表僅寫入與保留期清理。兩者共用同一份 hb_uoa_list，
-            # 不產生任何額外的期權鏈抓取成本。
-            try:
-                from database.uoa_history import save_uoa_observations
-                from market_analysis.evaluation_recorder import current_bar_ts
-
-                await save_uoa_observations(hb_symbol, current_bar_ts(), hb_uoa_list)
-            except Exception as hist_err:
-                logger.warning(f"[{hb_symbol}] UOA 歷史寫入失敗: {hist_err}")
-
-        embed = create_watchlist_signal_embed(
-            symbol=hb_symbol,
-            option_guidance=option_guidance,
-            event_risk_summary=(
-                evaluation.event_context.summary
-                if evaluation.event_context is not None
-                else "未偵測到近期重大事件"
-            ),
-            # 只傳型態字串：數值與分位由 embed builder 用它既有的
-            # skew_val_str / skew_per_str 安全格式化（option_skew 是
-            # Optional[float]，在此處直接 f"{...:+.2f}" 會在缺資料時拋
-            # TypeError，被逐檔 except 吞掉後整封心跳都會消失）。
-            skew_state=evaluation.metrics.option_skew_state,
-            alert_level=evaluation.tactical.alert_level,
-            option_plan=option_plan,
-            skew_commentary=skew_commentary,
-            has_position=has_position,
-            holding_quantity=holding_quantity,
-            holding_avg_cost=holding_avg_cost,
-            holding_pnl_pct=holding_pnl_pct,
-            suitable_buy_price=signals.get("suitable_buy_price"),
-            suitable_buy_shares=signals.get("suitable_buy_shares"),
-            suitable_sell_price=signals.get("suitable_sell_price"),
-            suitable_sell_shares=signals.get("suitable_sell_shares"),
-            buy_rationale=signals.get("buy_rationale"),
-            sell_rationale=signals.get("sell_rationale"),
-            toggles=notif_settings,
-            metrics=evaluation.metrics,
-            iv_metrics=hb_iv_metrics,
-            max_pain_data=hb_max_pain if isinstance(hb_max_pain, dict) else None,
-            pcr_data=hb_pcr_data if isinstance(hb_pcr_data, dict) else None,
-            uoa_list=hb_uoa_list if isinstance(hb_uoa_list, list) else None,
-            symbol_gex=evaluation.symbol_gex,
-            symbol_tags=symbol_tags,
-        )
-
-        if embed is not None:
-            setattr(embed, "_view", f"WatchlistHeartbeatView:{hb_symbol}")
-        return embed
+            await save_uoa_observations(sym, current_bar_ts(), uoa_list)
+        except Exception as hist_err:
+            logger.warning(f"[{sym}] UOA 歷史寫入失敗: {hist_err}")
 
     async def _resolve_candidate_radar(self, symbol: str) -> Optional[Dict[str, Any]]:
         """取得進場確認所需的 radar dict（quote / gex_profile_data / uoa / psq_result）。
@@ -592,13 +265,13 @@ class IntradayScanPipeline:
         Regime I／V 者）走各自的六重鐵律；其餘（`RIGHT_SIDE`、其他策略值，以及
         `DYNAMIC` 中非左側、非做空的 Regime）走多頭建倉的多時間框架擠壓。
 
-        與 30 分鐘心跳本體**完全獨立**：不新增 `scenario`、不覆寫 `tactical`、
+        與 30 分鐘深度掃描的其他步驟**完全獨立**：不新增 `scenario`、不覆寫 `tactical`、
         不受其他訊號約束，只受 `/notif_settings` 的
         `advisory_entry_signal` 控制。策略分派與 `/x` 進場鐵律頁籤一致
         (見 entry_advisor.py)。
 
         閘門依序（便宜的先擋；**任何一道擋下都不燒去重旗標**）：
-          1. 心跳非 green（SHIELD／Backwardation／premium-harvest）→ 不進場。
+          1. 評估非 green（SHIELD／Backwardation／premium-harvest）→ 不進場。
              左側收租與右側追價矛盾，防禦訊號也不該被進場訊號蓋過。
           2. 通知頻道。
           3. radar → 進場確認（乾跑期間照常記錄前向蒐集）。
@@ -839,7 +512,7 @@ class IntradayScanPipeline:
     ) -> None:
         """GEX 牆突破／跌破推播（通道 alpha_wall_break）。
 
-        與心跳、進場顧問完全獨立。資料蒐集（錨點、事件、T+1 結算）一律執行，
+        與進場顧問完全獨立。資料蒐集（錨點、事件、T+1 結算）一律執行，
         即使推播開關關閉——事件表是前向蒐集紀錄。只推真突破：盤中 CANDIDATE 與
         T+1 CONFIRMED；FAKE／UNDETERMINED 只記錄不推播。任何失敗只記錄警告。
         """
@@ -1149,7 +822,7 @@ class IntradayScanPipeline:
             await release_t1_send(event_id, user_id, claimed_tier)
 
     async def _run_wall_break_fast_pass(self) -> None:
-        """單輪快速偵測：用深度心跳快取的評估，僅重跑牆突破偵測（不新增期權鏈抓取）。
+        """單輪快速偵測：用深度掃描快取的評估，僅重跑牆突破偵測（不新增期權鏈抓取）。
 
         兩路徑可能偵測同一事件，但 wall_break_events 的 UNIQUE 鍵＋INSERT OR IGNORE
         保證只有新增者進入 outcome.intraday，因此不會重複推播。
@@ -1161,7 +834,7 @@ class IntradayScanPipeline:
         if not getattr(self.bot, "_is_leader_instance", True):
             return
         # 收盤後 15 分鐘內的 :03 時槽（16:03，半日市 13:03）仍放行一輪，讓最後一根
-        # 常規盤 15m K 棒（15:45–16:00）被評估；深度心跳 (_run_loop) 不受影響。
+        # 常規盤 15m K 棒（15:45–16:00）被評估；深度掃描 (_run_loop) 不受影響。
         if not is_market_open() and not is_within_post_close_window():
             return
         from services.llm_service import is_memory_safe
@@ -1291,7 +964,7 @@ class IntradayScanPipeline:
                     continue
 
                 # AGENTS.md §4：盤中背景迴圈一律受 85% RAM 閘門約束。本管線每輪
-                # 對每位使用者的每檔自選標的抓報價、期權鏈、GEX 並組裝 embed，
+                # 對每位使用者的每檔自選標的抓報價、期權鏈與 GEX，
                 # 記憶體吃緊時整輪略過，下一輪 (下一個 :10/:40) 再試。
                 from services.llm_service import is_memory_safe
 
@@ -1311,33 +984,24 @@ class IntradayScanPipeline:
                 self._wall_break_monitor.begin_cycle()
                 self._deep_cycle_running = True
                 logger.info(
-                    f"🤖 [Intraday Pipeline] 開盤心跳監測觸發。當前時段: {phase}"
+                    f"🤖 [Intraday Pipeline] 盤中深度掃描觸發。當前時段: {phase}"
                 )
 
                 # 2. 獲取所有使用者資訊，執行量化分析
                 import database
 
                 user_ids = await asyncio.to_thread(database.get_all_user_ids)
-                # 全站 TRADE 部位每輪只讀一次（非阻塞），供各使用者的戰術曝險統計取用。
-                trades_by_user = await self._load_tactical_option_positions_by_user()
+                # UOA 快取每輪每標的只刷新一次（跨使用者共用）。
+                uoa_refreshed: set[str] = set()
 
                 for uid in user_ids:
                     ctx = await asyncio.to_thread(database.get_full_user_context, uid)
                     if getattr(ctx, "load_failed", False) is True:
                         logger.error(
-                            f"[Intraday Pipeline] 使用者 {uid} 帳戶資料讀取失敗，本輪略過心跳推播"
+                            f"[Intraday Pipeline] 使用者 {uid} 帳戶資料讀取失敗，本輪略過掃描"
                         )
                         continue
                     # 掃描 watchlist 中的標的
-                    # 戰術曝險每位使用者每輪只算一次（含一次全站 TRADE 讀取），
-                    # 不在每檔標的的迴圈裡重複查詢。
-                    spot_rows = await self._load_user_spot_holdings(uid)
-                    user_tactical_exposure = self._compute_user_tactical_exposure(
-                        uid,
-                        spot_holdings=spot_rows,
-                        option_positions=trades_by_user.get(uid, []),
-                    )
-
                     watchlist = await asyncio.to_thread(
                         database.get_user_watchlist, uid
                     )
@@ -1396,42 +1060,11 @@ class IntradayScanPipeline:
                             if (
                                 watchlist_eval is not None
                                 and watchlist_eval.tactical.alert_level != "green"
+                                and ticker.upper() not in uoa_refreshed
                             ):
-                                # 這條深度心跳有自己的通知通道 (heartbeat_symbol_deep)；
-                                # 原本並存的 15 分鐘批次雷達推播已移除。
-                                # 一次讀取整份設定（走每使用者快取），不再對同一個
-                                # 開關各讀一次 is_notification_enabled 與完整 dict
-                                notif_settings = await asyncio.to_thread(
-                                    database.get_user_notification_settings, uid
-                                )
-                                hb_enabled = notif_settings.get(
-                                    "heartbeat_symbol_deep", True
-                                )
-
-                                if hb_enabled:
-                                    embed = await self._build_watchlist_heartbeat_embed(
-                                        watchlist_eval,
-                                        ctx,
-                                        notif_settings,
-                                        deployed_tactical_value=user_tactical_exposure,
-                                    )
-                                    if embed is not None:
-                                        from services.notification_dispatcher import (
-                                            notify,
-                                        )
-
-                                        await notify(
-                                            self.bot,
-                                            uid,
-                                            "heartbeat_symbol_deep",
-                                            embed=embed,
-                                        )
-                                else:
-                                    logger.info(
-                                        f"使用者 {uid} 已關閉所有心跳模組訂閱，略過心跳推送。"
-                                    )
-                            # 進場顧問獨立於心跳本體：心跳是否推播（通道關閉、綠燈）
-                            # 都不影響這裡，每檔標的每輪一律評估一次。
+                                uoa_refreshed.add(ticker.upper())
+                                await self._refresh_uoa_cache(ticker)
+                            # 進場顧問每檔標的每輪一律評估一次。
                             await self._dispatch_entry_advisor_alert(
                                 uid, ticker, watchlist_eval, ctx, now_ny
                             )

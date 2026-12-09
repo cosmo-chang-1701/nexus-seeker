@@ -226,7 +226,7 @@ def test_fast_monitor_is_detect_only() -> None:
     assert pipe._wall_break_monitor._detect_only is False
 
 
-# ------------------------------------------------------------------ 深度心跳寫入快取
+# ------------------------------------------------------------------ 深度掃描寫入快取
 
 
 async def test_deep_loop_records_latest_eval() -> None:
@@ -237,8 +237,6 @@ async def test_deep_loop_records_latest_eval() -> None:
     pipe.evaluate_watchlist_symbol = AsyncMock(return_value=ev)  # type: ignore[method-assign]
     pipe._dispatch_entry_advisor_alert = AsyncMock()  # type: ignore[method-assign]
     pipe._dispatch_wall_break_alerts = AsyncMock()  # type: ignore[method-assign]
-    pipe._load_tactical_option_positions_by_user = AsyncMock(return_value={})  # type: ignore[method-assign]
-    pipe._compute_user_tactical_exposure = MagicMock(return_value=0.0)  # type: ignore[method-assign]
 
     seen: dict[str, Any] = {}
 
