@@ -28,7 +28,7 @@ Nexus Seeker 的**動態轉倉引擎**（`DynamicRolloverEngine`）以**買入�
 ### 2.1 情境一：Covered Call 增強 (`CORE_DEPLOYMENT`)
 > 原「核心資金超額部署」（超額資金轉入 BOXX 的防禦分支、通過六重鐵律後買入候選標的的機會分支）已刪除：賣出 CORE 贏家做擇時輪動與 B&H 策略相悖。`target_allocation_pct` 設定與持倉頁的超限顯示仍保留。
 
-**Covered Call Overlay**：若 CORE 標的股數 $\ge 100$ 股（不足 `100` 股之零股無法對應標準 1 口期權合約，不開立 Covered Call，亦嚴禁於 §2.12 額外開立 `-3x` 反向避險單），大盤處於正常但標的上方受制於負 Gamma 泥淖或 STO Call 封頂（`get_spx_capped_from_above_signal` 為真），系統建議賣出 1 口 DTE 22–30 天的價外 Covered Call：
+**Covered Call Overlay**：若 CORE 標的股數 $\ge 100$ 股（不足 `100` 股之零股無法對應標準 1 口期權合約，不開立 Covered Call，亦嚴禁於 §2.12 額外開立 `-3x` 反向避險單），大盤處於正常但標的上方受制於負 Gamma 泥淖或 STO Call 封頂（`get_spx_capped_from_above_signal` 為真），系統建議賣出 1 口 DTE 25–35 天的價外 Covered Call：
 $$
 \text{Strike}_{\text{CoveredCall}} \ge \max(\text{Average Cost}, \; \text{Swamp Strike})
 $$
@@ -67,7 +67,7 @@ $$
 \text{Decay Pct} = \frac{\text{Entry Premium} - \text{Current Premium}}{\text{Entry Premium}}
 $$
 1. **分型態停利規則**：
-   - **空頭 CALL（Covered Call）**：此情境**不再**對短 CALL 發出建議（原先 $\text{Decay Pct} \ge 50\%$ 的 `BTC 100%` 全額平倉已退役；`_COVERED_CALL_FULL_CLOSE_DECAY_PCT` 常數僅保留於 `constants.py`，無讀取端）。短 CALL 的平倉改由次交易日排程引擎 `CcCloseSchedulerCog` 於獲利 ≥ 50%、DTE ≤ 21 或距財報 ≤ 48 小時三條件任一成立時推播 09:55 ET 預告與 10:00–10:05 ET 執行卡（見 [`11_push_engine_v22.md`](11_push_engine_v22.md) §2.15）。🔴 **警告**：平倉釋放現貨後，須立即重新掛回該批 100 股之 `STOP MARKET` 硬停損單；嚴禁 Roll Down 凹單。
+   - **空頭 CALL（Covered Call）**：此情境**不再**對短 CALL 發出建議（原先 $\text{Decay Pct} \ge 50\%$ 的 `BTC 100%` 全額平倉已退役；`_COVERED_CALL_FULL_CLOSE_DECAY_PCT` 常數僅保留於 `constants.py`，無讀取端）。短 CALL 的平倉改由次交易日排程引擎 `CcCloseSchedulerCog` 於獲利 ≥ 50%、DTE ≤ 14 或距財報 ≤ 48 小時三條件任一成立時推播 09:55 ET 預告與 10:00–10:15 ET 執行卡（見 [`11_push_engine_v22.md`](11_push_engine_v22.md) §2.15）。🔴 **警告**：平倉釋放現貨後，須立即重新掛回該批 100 股之 `STOP MARKET` 硬停損單；嚴禁 Roll Down 凹單。
    - **空頭 PUT（Cash-Secured Put, CSP）**：維持兩段階梯——$\text{Decay Pct} \ge 50\%$ 發出 `BTC 50%` 局部停利建議，鎖定半數權利金；$\text{Decay Pct} \ge 80\%$ 發出 `BTC 100%` 全額平倉建議，解除現金擔保佔用。
 2. **末日合約防護**（僅 CSP；短 CALL 已不經此情境）：
    $$
@@ -211,7 +211,7 @@ stateDiagram-v2
     投資組合資產評估 --> SHORT_ENTRY: SHORT_SIDE/DYNAMIC 使用者且做空六重鐵律通過
     投資組合資產評估 --> PYRAMID_ADD: 右側獲利倉且棘輪停損已鎖定成本之上
 
-    CORE_DEPLOYMENT --> CoveredCall增強: 賣出 1 口 DTE 22-30 天價外 Call
+    CORE_DEPLOYMENT --> CoveredCall增強: 賣出 1 口 DTE 25-35 天價外 Call
 
     MACRO_TOP_ESCAPE_DEFENSE --> 保護性Put: 建議買入 SPY Put（不減碼）
 

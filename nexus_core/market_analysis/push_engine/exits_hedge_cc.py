@@ -38,7 +38,7 @@ CORE_HEDGE_MINUS3X_MIN_PCT: float = 10.0
 CORE_HEDGE_MINUS3X_MAX_PCT: float = 35.0
 # CC 平倉：獲利門檻（計畫 Q12）、DTE 上限、財報前小時數上限
 CC_CLOSE_PROFIT_PCT: float = 50.0
-CC_CLOSE_MAX_DTE: int = 21
+CC_CLOSE_MAX_DTE: int = 14
 CC_CLOSE_EARNINGS_HOURS: float = 48.0
 # CC 賣出：現價須落在 CallWall 下方此百分比內（計畫 Q26）
 CC_SELL_WALL_PROXIMITY_PCT: float = 1.5
@@ -379,7 +379,7 @@ def evaluate_cc_close(
     dte: Optional[int],
     hours_to_earnings: Optional[float],
 ) -> ExitDecision:
-    """CC 平倉（P0）：獲利 ≥ 50%、DTE ≤ 21 或距財報 ≤ 48 小時，任一成立。
+    """CC 平倉（P0）：獲利 ≥ 50%、DTE ≤ 14 或距財報 ≤ 48 小時，任一成立。
 
     無效條件不判定（不觸發）並於 notes 註明；財報已過（小時數為負）不觸發。
     """

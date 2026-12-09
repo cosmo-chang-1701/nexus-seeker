@@ -186,9 +186,9 @@ def test_stopout_branch_no_red_line_when_not_needed(
 
 def test_np_types_for_dte_and_floats() -> None:
     np = pytest.importorskip("numpy")
-    d = evaluate_cc_close("NVDA", np.float32(10.0), np.int64(21), np.float64(500.0))
+    d = evaluate_cc_close("NVDA", np.float32(10.0), np.int64(14), np.float64(500.0))
     assert d.should_act and len(d.reasons) == 1 and "DTE" in d.reasons[0]
-    assert not evaluate_cc_close("NVDA", 10.0, np.int64(22), 500.0).should_act
+    assert not evaluate_cc_close("NVDA", 10.0, np.int64(15), 500.0).should_act
 
 
 def test_odd_lot_only() -> None:
@@ -392,10 +392,10 @@ def test_cc_close_profit_boundary() -> None:
     assert not _close(profit=-80.0).should_act
 
 
-def test_cc_close_dte_boundary() -> None:
-    d = _close(dte=21)
+def test_cc_close_dte_14_15_boundary() -> None:
+    d = _close(dte=14)
     assert d.should_act and len(d.reasons) == 1 and "DTE" in d.reasons[0]
-    assert not _close(dte=22).should_act
+    assert not _close(dte=15).should_act
     assert _close(dte=0).should_act
 
 
