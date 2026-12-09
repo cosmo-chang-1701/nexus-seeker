@@ -5,8 +5,6 @@ import market_time
 
 from ._shared import format_cash_impact
 from .constants import (
-    _COVERED_CALL_FULL_CLOSE_DECAY_PCT,
-    _COVERED_CALL_FULL_CLOSE_EPS,
     _COVERED_CALL_PROFIT_LOCK_FULL_DECAY_PCT,
     _COVERED_CALL_PROFIT_LOCK_PARTIAL_DECAY_PCT,
     _COVERED_CALL_PROFIT_LOCK_PARTIAL_RATIO,
@@ -19,8 +17,8 @@ from .structural_signals import evaluate_option_dte_tier
 class _CoveredCallProfitLockMixin:
     """賣方期權權利金衰減停利 (Short Option Premium Decay Profit-Lock)。
 
-    支援空頭 CALL (Covered Call) 與空頭 PUT (Cash-Secured Put, CSP)。
-    CALL：衰減 >= 50% 即 100% 全額平倉；PUT：>= 80% 全額、>= 50% 局部 50%。
+    僅支援空頭 PUT (Cash-Secured Put, CSP)：>= 80% 全額、>= 50% 局部 50%。
+    空頭 CALL (Covered Call) 已退役，改由 LIVE CcCloseSchedulerCog 單一平倉訊號涵蓋。
     與 Scenario 2/3/5 的機會成本/再平衡/核心部署完全獨立，只回答「既有空頭
     期權部位是否該提前 BTC 回補了結」這一個問題，不涉及任何轉倉/開倉決策，
     因此不參與 already_flagged_symbols 排除邏輯。
@@ -75,8 +73,12 @@ class _CoveredCallProfitLockMixin:
             )
 
             opt_type = str(pos.get("opt_type", "CALL")).upper()
-            is_csp = opt_type == "PUT"
-            strategy_label = "Cash-Secured Put (CSP)" if is_csp else "Covered Call"
+            if opt_type != "PUT":
+                # 短 CALL 已由 LIVE CcCloseSchedulerCog 單一平倉訊號涵蓋，
+                # 此處退役以免與其重複推播；僅保留 CSP（PUT）路徑。
+                continue
+            is_csp = True
+            strategy_label = "Cash-Secured Put (CSP)"
 
             dte_tier = evaluate_option_dte_tier(dte, "MANAGE_EXISTING")
             if dte_tier == "EXPIRATION_SETTLEMENT_ALERT":
@@ -102,20 +104,6 @@ class _CoveredCallProfitLockMixin:
                 )
             elif current_premium <= 0:
                 continue  # fail-safe：報價缺失，不猜測衰減幅度
-            elif not is_csp:
-                # Covered Call：50% 硬性全額平倉；未達門檻（含 NaN）不產生指令。
-                if not (
-                    decay_pct
-                    >= _COVERED_CALL_FULL_CLOSE_DECAY_PCT - _COVERED_CALL_FULL_CLOSE_EPS
-                ):
-                    continue
-                btc_ratio = 1.0
-                reason = (
-                    f"💡 **Covered Call 權利金衰減停利（50% 硬性全額平倉）**\n"
-                    f"{symbol} 原始權利金 ${entry_premium:.2f} → 現價權利金 "
-                    f"${current_premium:.2f}，衰減 {decay_pct:.1%}（達 50% 硬性平倉門檻），"
-                    f"建議 100% BTC 全額回補，嚴禁 Roll Down 凹單。"
-                )
             elif decay_pct >= _COVERED_CALL_PROFIT_LOCK_FULL_DECAY_PCT:
                 btc_ratio = 1.0
                 margin_released = strike_float * 100.0 * abs(quantity) * btc_ratio

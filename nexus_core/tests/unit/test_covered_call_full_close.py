@@ -1,4 +1,4 @@
-"""Covered Call 50% 硬性全額平倉與停損單重掛紅字。"""
+"""短 CALL 衰減停利退役（CSP 不變）與停損單重掛紅字。"""
 
 from __future__ import annotations
 
@@ -35,21 +35,12 @@ async def _run(position: dict[str, Any]) -> list[Any]:
 
 
 @pytest.mark.asyncio
-async def test_call_below_half_decay_is_noop() -> None:
-    assert await _run(_position(1.00, 0.501)) == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("entry,current", [(2.00, 1.00), (5.00, 2.00)])
-async def test_call_at_or_above_half_decay_liquidates_all(
+@pytest.mark.parametrize("entry,current", [(1.00, 0.501), (2.00, 1.00), (5.00, 2.00)])
+async def test_short_call_decay_no_longer_emits_instruction(
     entry: float, current: float
 ) -> None:
-    [ins] = await _run(_position(entry, current))
-    assert ins["action"] == "LIQUIDATE"
-    assert ins["sell_ratio"] == 1.0
-    assert ins["margin_released"] == 0.0
-    assert "50% 硬性全額平倉" in ins["reason"]
-    assert "嚴禁 Roll Down 凹單" in ins["reason"]
+    """短 CALL 衰減停利已退役（改由 LIVE CC 平倉排程單一訊號涵蓋）。"""
+    assert await _run(_position(entry, current)) == []
 
 
 @pytest.mark.asyncio
@@ -65,10 +56,9 @@ async def test_put_thresholds_unchanged(
 
 
 @pytest.mark.asyncio
-async def test_call_forced_settlement_unchanged() -> None:
-    [ins] = await _run(_position(5.0, 4.8, days=1))
-    assert ins["sell_ratio"] == 1.0
-    assert "結算保護" in ins["reason"]
+async def test_short_call_dte_one_forced_settlement_retired() -> None:
+    assert await _run(_position(5.0, 4.8, days=1)) == []
+    assert await _run(_position(5.0, 2.0, days=1)) == []
 
 
 @pytest.mark.parametrize(

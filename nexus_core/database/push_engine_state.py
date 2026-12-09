@@ -344,6 +344,42 @@ def get_actions_for_date(
     ]
 
 
+def get_latest_action(
+    user_id: int, mode: str, symbol: str, action_kind: str
+) -> Optional[ScheduledAction]:
+    """讀取同 (使用者, 模式, 合約, 動作種類) 最新一筆排程；從未排過回 None。
+
+    讀取失敗直接拋出，由呼叫端決定 fail-closed，不得當成「沒有紀錄」。
+    """
+    conn = get_read_connection()
+    try:
+        row = conn.execute(
+            """
+            SELECT id, user_id, symbol, action_kind, reason,
+                   created_trade_date, execute_trade_date, status
+            FROM push_engine_scheduled_actions
+            WHERE user_id = ? AND mode = ? AND symbol = ? AND action_kind = ?
+            ORDER BY execute_trade_date DESC, id DESC
+            LIMIT 1
+            """,
+            (user_id, mode, symbol.upper(), action_kind),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return ScheduledAction(
+        id=int(row[0]),
+        user_id=int(row[1]),
+        symbol=str(row[2]),
+        action_kind=str(row[3]),
+        reason=row[4],
+        created_trade_date=str(row[5]),
+        execute_trade_date=str(row[6]),
+        status=str(row[7]),
+    )
+
+
 def get_dry_run_log(
     trade_date: str,
     user_id: Optional[int] = None,

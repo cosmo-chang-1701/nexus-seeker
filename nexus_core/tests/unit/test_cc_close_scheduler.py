@@ -4,7 +4,7 @@ import json
 import logging
 from collections.abc import Generator
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -362,3 +362,235 @@ async def test_lots_of_same_contract_are_summed_and_capped_by_held(env: Env) -> 
     call = env.notify.await_args
     assert call is not None
     assert "× 1 口" in call.kwargs["embed"].description
+
+
+# ── 單一不重複訊號（D6）、頻道關閉與 leader（D8 相關）──────────────────
+MON = date(2026, 12, 7)
+TUE = date(2026, 12, 8)
+
+
+def payload_of(action: push_state.ScheduledAction) -> dict[str, Any]:
+    parsed: dict[str, Any] = json.loads(action.reason or "")
+    return parsed
+
+
+async def test_payload_stores_reason_kinds(env: Env) -> None:
+    env.add(expiry="2026-12-24")  # DTE 21
+
+    await env.cog.run_tick(at(THU, 16, 15))
+
+    [action] = env.actions()
+    assert payload_of(action)["reason_kinds"] == ["PROFIT", "DTE"]
+
+
+async def test_same_kinds_next_day_not_rescheduled(env: Env) -> None:
+    """DTE 20 → DTE 19：原因字串數字不同，但觸發種類相同，不重排。"""
+    env.add(expiry="2026-12-23", entry_price=1.0)  # 12/03 DTE 20
+    env.set_mid(1.0)  # 無獲利，只有 DTE
+    await env.cog.run_tick(at(THU, 16, 15))
+    await env.cog.run_tick(at(FRI, 9, 55))
+    await env.cog.run_tick(at(FRI, 10, 0))
+    assert env.statuses() == ["EXECUTED"]
+
+    await env.cog.run_tick(at(FRI, 16, 15))  # DTE 19
+
+    assert env.actions(MON) == []
+
+
+async def test_new_kind_reschedules(env: Env) -> None:
+    env.add(expiry="2026-12-23", entry_price=1.0)
+    env.set_mid(1.0)
+    await env.cog.run_tick(at(THU, 16, 15))
+    await env.cog.run_tick(at(FRI, 9, 55))
+    await env.cog.run_tick(at(FRI, 10, 0))
+
+    env.set_mid(0.4)  # 新增獲利條件
+    await env.cog.run_tick(at(FRI, 16, 15))
+
+    [action] = env.actions(MON)
+    assert payload_of(action)["reason_kinds"] == ["PROFIT", "DTE"]
+
+
+async def test_five_trading_days_later_reschedules(env: Env) -> None:
+    env.add(expiry="2026-12-23", entry_price=1.0)
+    env.set_mid(1.0)
+    await env.cog.run_tick(at(THU, 16, 15))  # 執行日 12/04
+    await env.cog.run_tick(at(FRI, 9, 55))
+    await env.cog.run_tick(at(FRI, 10, 0))
+
+    for day in (FRI, MON, TUE, date(2026, 12, 9)):
+        await env.cog.run_tick(at(day, 16, 15))  # 執行日 12/07–12/10：未滿 5 日
+        assert env.actions(env_next(day)) == []
+    assert env.actions(date(2026, 12, 10)) == []
+    await env.cog.run_tick(at(date(2026, 12, 10), 16, 15))  # 執行日 12/11：滿 5 日
+
+    assert len(env.actions(date(2026, 12, 11))) == 1
+
+
+async def test_expiry_within_window_always_reschedules(env: Env) -> None:
+    env.add(expiry="2026-12-10", entry_price=1.0)  # 12/03 DTE 7
+    env.set_mid(1.0)
+    await env.cog.run_tick(at(THU, 16, 15))
+    await env.cog.run_tick(at(FRI, 9, 55))
+    await env.cog.run_tick(at(FRI, 10, 0))
+
+    await env.cog.run_tick(at(FRI, 16, 15))  # 12/04 執行日 DTE 3：無新種類
+    assert env.actions(MON) == []
+    await env.cog.run_tick(at(MON, 16, 15))  # 12/07 執行日 12/08 DTE 2 → EXPIRY
+
+    [action] = env.actions(TUE)
+    assert "EXPIRY" in payload_of(action)["reason_kinds"]
+
+
+async def test_cancelled_previous_reschedules(env: Env) -> None:
+    env.add(expiry="2026-12-23", entry_price=1.0)
+    env.set_mid(1.0)
+    await env.cog.run_tick(at(THU, 16, 15))
+    [action] = env.actions()
+    await push_state.update_action_status(action.id, "CANCELLED")
+
+    await env.cog.run_tick(at(FRI, 16, 15))
+
+    assert len(env.actions(MON)) == 1
+
+
+async def test_previous_without_kinds_allows_once(env: Env) -> None:
+    env.add(expiry="2026-12-23", entry_price=1.0)
+    env.set_mid(1.0)
+    await env.cog.run_tick(at(THU, 16, 15))
+    [action] = env.actions()
+    legacy = payload_of(action)
+    del legacy["reason_kinds"]
+    env.db.execute(
+        "UPDATE push_engine_scheduled_actions SET reason = ? WHERE id = ?",
+        (json.dumps(legacy, ensure_ascii=False), action.id),
+    )
+    env.db.commit()
+
+    await env.cog.run_tick(at(FRI, 16, 15))
+    [second] = env.actions(MON)
+    await push_state.update_action_status(second.id, "EXECUTED")
+    await env.cog.run_tick(at(MON, 16, 15))  # 新紀錄已含種類 → 不再放行
+    assert env.actions(TUE) == []
+
+
+async def test_previous_read_failure_skips_whole_scan(env: Env) -> None:
+    env.add()
+
+    with patch(f"{M}.get_latest_action", side_effect=RuntimeError("x")):
+        assert await env.cog._scan(THU) is None
+    assert env.actions() == []
+
+    assert await env.cog._scan(THU) == []
+    assert len(env.actions()) == 1
+
+
+async def test_channel_off_cancels_without_notify(env: Env) -> None:
+    env.add()
+    await env.cog.run_tick(at(THU, 16, 15))
+
+    with patch(f"{M}.is_channel_enabled", AsyncMock(return_value=False)):
+        await env.cog.run_tick(at(FRI, 9, 55))
+
+    env.notify.assert_not_awaited()
+    assert env.statuses() == ["CANCELLED"]
+
+
+async def test_notify_false_with_channel_on_still_advances(env: Env) -> None:
+    env.add()
+    await env.cog.run_tick(at(THU, 16, 15))
+    env.notify.return_value = False  # 去重鍵已存在（重啟前已送過）
+
+    await env.cog.run_tick(at(FRI, 9, 55))
+    assert env.statuses() == ["REMINDED"]
+    await env.cog.run_tick(at(FRI, 10, 0))
+    assert env.statuses() == ["EXECUTED"]
+
+
+async def test_lost_leadership_before_status_update_keeps_status(env: Env) -> None:
+    env.add()
+    await env.cog.run_tick(at(THU, 16, 15))
+
+    async def lose_leader(*_: Any, **__: Any) -> bool:
+        env.cog.bot._is_leader_instance = False
+        return False
+
+    env.notify.side_effect = lose_leader
+    await env.cog.run_tick(at(FRI, 9, 55))
+
+    assert env.statuses() == ["PENDING"]
+
+
+async def test_not_leader_at_send_does_not_notify_or_update(env: Env) -> None:
+    env.add()
+    await env.cog.run_tick(at(THU, 16, 15))
+    [action] = env.actions()
+    env.cog.bot._is_leader_instance = False
+
+    await env.cog._send_one(
+        FRI, "REMINDER", action, [{"user_id": USER, "opt_type": "call"}]
+    )
+
+    env.notify.assert_not_awaited()
+    assert env.statuses() == ["PENDING"]
+
+
+def env_next(day: date) -> date:
+    nxt = day + timedelta(days=1)
+    while nxt.weekday() >= 5:
+        nxt += timedelta(days=1)
+    return nxt
+
+
+async def test_expiry_card_on_execution_day_despite_recent_card(env: Env) -> None:
+    """週一到期：週四卡已送達，週五盤後掃描仍須排週一卡且帶 EXPIRY。"""
+    env.add(expiry="2026-12-07", entry_price=1.0)
+    env.set_mid(1.0)
+    await env.cog.run_tick(at(THU, 16, 15))
+    await env.cog.run_tick(at(FRI, 9, 55))
+    await env.cog.run_tick(at(FRI, 10, 0))
+    assert env.statuses() == ["EXECUTED"]
+
+    await env.cog.run_tick(at(FRI, 16, 15))  # 掃描日 DTE 3，執行日 DTE 0
+
+    [action] = env.actions(MON)
+    assert "EXPIRY" in payload_of(action)["reason_kinds"]
+
+
+async def test_consecutive_expiry_days_each_reschedule(env: Env) -> None:
+    """週三到期：執行日 DTE 2（週一，跨週末）、1、0 的卡都要排，不受重推窗限制。"""
+    env.add(expiry="2026-12-09", entry_price=1.0)
+    env.set_mid(1.0)
+    wed = date(2026, 12, 9)
+
+    for scan_day, exec_day in ((FRI, MON), (MON, TUE), (TUE, wed)):
+        await env.cog.run_tick(at(scan_day, 16, 15))
+        [action] = env.actions(exec_day)
+        assert "EXPIRY" in payload_of(action)["reason_kinds"]
+        await push_state.update_action_status(action.id, "EXECUTED")
+
+
+async def test_past_pending_previous_does_not_suppress(env: Env) -> None:
+    env.add(expiry="2026-12-23", entry_price=1.0)
+    env.set_mid(1.0)
+    await env.cog.run_tick(at(THU, 16, 15))  # 12/04 排程，之後停機從未送出
+    assert env.statuses() == ["PENDING"]
+
+    await env.cog._scan(FRI)
+
+    assert len(env.actions(MON)) == 1
+
+
+async def test_lost_leadership_inside_channel_check_keeps_status(env: Env) -> None:
+    env.add()
+    await env.cog.run_tick(at(THU, 16, 15))
+
+    async def flip(*_: Any, **__: Any) -> bool:
+        env.cog.bot._is_leader_instance = False
+        return False
+
+    with patch(f"{M}.is_channel_enabled", flip):
+        await env.cog.run_tick(at(FRI, 9, 55))
+
+    env.notify.assert_not_awaited()
+    assert env.statuses() == ["PENDING"]

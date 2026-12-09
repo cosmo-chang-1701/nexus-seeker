@@ -3744,6 +3744,7 @@ async def test_evaluate_covered_call_profit_lock_full_decay_liquidates(
             "strike": 200.0,
             "quantity": -1.0,
             "entry_price": 5.0,
+            "opt_type": "PUT",
             "current_premium": 0.9,  # 衰減 = (5-0.9)/5 = 0.82 >= 0.80
         }
     ]
@@ -3759,10 +3760,10 @@ async def test_evaluate_covered_call_profit_lock_full_decay_liquidates(
 
 
 @pytest.mark.asyncio
-async def test_evaluate_covered_call_profit_lock_mid_decay_liquidates(
+async def test_evaluate_covered_call_profit_lock_short_call_mid_decay_retired(
     engine: DynamicRolloverEngine,
 ) -> None:
-    """Covered Call 權利金衰減達 50% (未達 80%) 時，即 100% 全額 BTC 平倉。"""
+    """短 CALL 衰減達 50% 不再產生指令（改由 LIVE CC 平倉排程涵蓋）。"""
     positions = [
         {
             "symbol": "AAPL",
@@ -3770,15 +3771,11 @@ async def test_evaluate_covered_call_profit_lock_mid_decay_liquidates(
             "strike": 200.0,
             "quantity": -1.0,
             "entry_price": 5.0,
-            "current_premium": 2.0,  # 衰減 = (5-2)/5 = 0.60，已達 0.50 硬性平倉門檻
+            "current_premium": 2.0,  # 衰減 0.60
         }
     ]
     instructions = await engine.evaluate_covered_call_profit_lock(1, positions)
-    assert len(instructions) == 1
-    ins = instructions[0]
-    assert ins["action"] == "LIQUIDATE"
-    assert ins["sell_ratio"] == 1.0
-    assert ins["decay_pct"] == pytest.approx(0.60)
+    assert instructions == []
 
 
 @pytest.mark.asyncio
@@ -3791,6 +3788,7 @@ async def test_evaluate_covered_call_profit_lock_below_threshold_is_noop(
             "symbol": "AAPL",
             "expiry": (datetime.now() + timedelta(days=20)).strftime("%Y-%m-%d"),
             "strike": 200.0,
+            "opt_type": "PUT",
             "quantity": -1.0,
             "entry_price": 5.0,
             "current_premium": 4.0,  # 衰減 = 0.20，未達門檻
@@ -3801,10 +3799,10 @@ async def test_evaluate_covered_call_profit_lock_below_threshold_is_noop(
 
 
 @pytest.mark.asyncio
-async def test_evaluate_covered_call_profit_lock_dte_forced_settlement(
+async def test_evaluate_covered_call_profit_lock_short_call_dte_settlement_retired(
     engine: DynamicRolloverEngine,
 ) -> None:
-    """DTE<=1 時無論衰減幅度或報價是否可得，一律強制 100% BTC 回補。"""
+    """短 CALL DTE<=1 末日結算卡已退役；CSP 版本見 csp_dte_forced_settlement。"""
     positions = [
         {
             "symbol": "AAPL",
@@ -3818,11 +3816,7 @@ async def test_evaluate_covered_call_profit_lock_dte_forced_settlement(
         }
     ]
     instructions = await engine.evaluate_covered_call_profit_lock(1, positions)
-    assert len(instructions) == 1
-    ins = instructions[0]
-    assert ins["action"] == "LIQUIDATE"
-    assert ins["sell_ratio"] == 1.0
-    assert "結算保護" in ins["reason"]
+    assert instructions == []
 
 
 @pytest.mark.asyncio
@@ -3836,6 +3830,7 @@ async def test_evaluate_covered_call_profit_lock_missing_quote_is_fail_safe(
             "symbol": "AAPL",
             "expiry": (datetime.now() + timedelta(days=20)).strftime("%Y-%m-%d"),
             "strike": 200.0,
+            "opt_type": "PUT",
             "quantity": -1.0,
             "entry_price": 5.0,
             "current_premium": 0.0,
@@ -3855,6 +3850,7 @@ async def test_evaluate_covered_call_profit_lock_missing_entry_premium_is_fail_s
             "symbol": "AAPL",
             "expiry": (datetime.now() + timedelta(days=20)).strftime("%Y-%m-%d"),
             "strike": 200.0,
+            "opt_type": "PUT",
             "quantity": -1.0,
             "entry_price": 0.0,
             "current_premium": 1.0,
@@ -4085,14 +4081,14 @@ async def test_short_option_profit_lock_csp_dte_forced_settlement(
 async def test_evaluate_covered_call_profit_lock_alias_compatibility(
     engine: DynamicRolloverEngine,
 ) -> None:
-    """驗證 evaluate_covered_call_profit_lock 與 evaluate_short_option_profit_lock 100% 相容。"""
+    """驗證 evaluate_covered_call_profit_lock 與 evaluate_short_option_profit_lock 100% 相容（CSP）。"""
     positions = [
         {
             "symbol": "AAPL",
             "expiry": (datetime.now().date() + timedelta(days=20)).strftime("%Y-%m-%d"),
             "strike": 200.0,
             "quantity": -1,
-            "opt_type": "CALL",
+            "opt_type": "PUT",
             "entry_price": 5.0,
             "current_premium": 0.8,
         }
@@ -4101,7 +4097,7 @@ async def test_evaluate_covered_call_profit_lock_alias_compatibility(
     res2 = await engine.evaluate_short_option_profit_lock(1, positions)
     assert len(res1) == 1 and len(res2) == 1
     assert res1[0]["reason"] == res2[0]["reason"]
-    assert res1[0]["is_csp"] is False
+    assert res1[0]["is_csp"] is True
 
 
 def test_create_covered_call_profit_lock_embed_csp_rendering() -> None:

@@ -38,6 +38,7 @@ from database.push_engine_state import (
     get_cooldown,
     get_daily_state,
     get_dry_run_log,
+    get_latest_action,
     get_engine_positions,
     get_opex_reeval_items,
     get_pending_oi_sto_caps,
@@ -545,3 +546,28 @@ async def test_ch4_meta_crud_and_isolation() -> None:
     assert await remove_ch4_meta(1, MODE_DRY_RUN, "nvda") == 1
     assert await remove_ch4_meta(1, MODE_DRY_RUN, "nvda") == 0
     assert get_ch4_meta(1, MODE_DRY_RUN, "NVDA") is None
+
+
+@pytest.mark.asyncio
+async def test_get_latest_action_returns_newest(db_conn: Any) -> None:
+    assert get_latest_action(1, "LIVE", "NVDA 2027-01-15 C150", "CC_CLOSE") is None
+    for exec_day in ("2026-12-03", "2026-12-04"):
+        await schedule_action(
+            1, "LIVE", "NVDA 2027-01-15 C150", "CC_CLOSE", exec_day, exec_day, exec_day
+        )
+    await schedule_action(
+        2,
+        "LIVE",
+        "NVDA 2027-01-15 C150",
+        "CC_CLOSE",
+        "other",
+        "2026-12-05",
+        "2026-12-05",
+    )
+
+    latest = get_latest_action(1, "LIVE", "NVDA 2027-01-15 C150", "CC_CLOSE")
+
+    assert latest is not None
+    assert latest.execute_trade_date == "2026-12-04"
+    assert latest.user_id == 1
+    assert get_latest_action(1, "DRY", "NVDA 2027-01-15 C150", "CC_CLOSE") is None
