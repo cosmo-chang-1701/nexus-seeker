@@ -8,12 +8,18 @@ from typing import Optional
 import pytest
 
 from market_analysis.push_engine.clock import ET_TZ, TW_TZ
-from market_analysis.push_engine.common import CH4_ACTION_MACRO_FLATTEN
+from market_analysis.push_engine.common import (
+    CH4_ACTION_MACRO_FLATTEN,
+    CH4_ACTION_MACRO_KEEP,
+    ExitDecision,
+)
 from market_analysis.push_engine.silence_gate import (
     CH4_EXEMPT_MIN_ADV_DOLLAR,
     CH4_EXEMPT_MIN_EARNINGS_HOURS,
     CH4_EXEMPT_MIN_ROLLING_30D_MDD,
     CH4_EXEMPT_MIN_RVOL_15M,
+    CH4_MACRO_KEEP_MAX_GAP_LOSS_PCT_NAV,
+    CH4_MACRO_KEEP_MIN_ROLLING_30D_MDD,
     CH4_MACRO_NEXT_OPEN_WINDOW_HOURS,
     MACRO_TIER1_EXTENDED_PRE_HOURS,
     Ch4MacroExemptionInputs,
@@ -499,3 +505,111 @@ def test_ch4_macro_overnight_flatten_nfp_fomc_dst_and_closed_hours() -> None:
         ).should_act
         is False
     )
+
+
+_KEEP_NFP = (MacroEvent("Nonfarm Payrolls", _utc(_et_date(2026, 12, 4, 8, 30)), "US"),)
+
+
+def _keep_eval(
+    *,
+    mdd: Optional[float],
+    notional: Optional[float],
+    nav: Optional[float],
+    stop: Optional[float] = 100.19,
+    now: Optional[datetime] = None,
+    events: tuple[MacroEvent, ...] = _KEEP_NFP,
+) -> ExitDecision:
+    return evaluate_ch4_macro_overnight_flatten(
+        "NVDA",
+        now_utc=now or _utc(_et_date(2026, 12, 3, 15, 30)),
+        entry_price=100.0,
+        stop_price=stop,
+        events=events,
+        calendar_known=True,
+        is_trading_day=_weekday,
+        rolling_30d_mdd=mdd,
+        position_notional=notional,
+        account_nav=nav,
+    )
+
+
+def test_ch4_macro_keep_constants() -> None:
+    assert CH4_MACRO_KEEP_MIN_ROLLING_30D_MDD == -0.02
+    assert CH4_MACRO_KEEP_MAX_GAP_LOSS_PCT_NAV == 0.5
+
+
+def test_ch4_macro_keep_low_risk_exception_keeps_stop() -> None:
+    d = _keep_eval(mdd=-0.019, notional=3000.0, nav=100_000.0)
+    assert d.should_act is False
+    assert d.action == CH4_ACTION_MACRO_KEEP
+    assert d.priority == "NONE"
+    text = d.reasons[0]
+    for token in ("低風險例外", "−1.90%", "0.45%", "STOP MARKET", "$100.19"):
+        assert token in text
+
+
+def test_ch4_macro_keep_p0_when_mdd_or_gap_fail() -> None:
+    for d, note in (
+        (_keep_eval(mdd=-0.021, notional=3000.0, nav=100_000.0), "−2.10% ≤ −2.00%"),
+        (
+            _keep_eval(mdd=-0.019, notional=3666.67, nav=100_000.0),
+            "0.55% NAV ≥ 0.50%",
+        ),
+    ):
+        assert d.should_act is True and d.priority == "P0"
+        assert d.action == CH4_ACTION_MACRO_FLATTEN
+        assert d.reasons[-1].startswith("低風險例外未成立：")
+        assert note in d.reasons[-1]
+
+
+def test_ch4_macro_keep_boundaries_are_p0() -> None:
+    at_mdd = _keep_eval(mdd=-0.02, notional=3000.0, nav=100_000.0)
+    at_gap = _keep_eval(mdd=-0.01, notional=5000.0, nav=150_000.0)
+    for d in (at_mdd, at_gap):
+        assert d.should_act is True and d.action == CH4_ACTION_MACRO_FLATTEN
+        assert "低風險例外未成立" in d.reasons[-1]
+
+
+@pytest.mark.parametrize(
+    "mdd,notional,nav,stop",
+    [
+        (None, 3000.0, 100_000.0, 100.19),
+        (float("nan"), 3000.0, 100_000.0, 100.19),
+        (True, 3000.0, 100_000.0, 100.19),
+        (-0.01, None, 100_000.0, 100.19),
+        (-0.01, float("nan"), 100_000.0, 100.19),
+        (-0.01, -1.0, 100_000.0, 100.19),
+        (-0.01, 0.0, 100_000.0, 100.19),
+        (0.01, 3000.0, 100_000.0, 100.19),
+        (-0.01, 3000.0, None, 100.19),
+        (-0.01, 3000.0, 0.0, 100.19),
+        (-0.01, 3000.0, float("nan"), 100.19),
+        (-0.01, 3000.0, 100_000.0, None),
+    ],
+)
+def test_ch4_macro_keep_missing_or_invalid_inputs_fail_closed(
+    mdd: Optional[float],
+    notional: Optional[float],
+    nav: Optional[float],
+    stop: Optional[float],
+) -> None:
+    d = _keep_eval(mdd=mdd, notional=notional, nav=nav, stop=stop)
+    assert d.should_act is True and d.priority == "P0"
+    assert d.action == CH4_ACTION_MACRO_FLATTEN
+    assert "低風險例外未成立" in d.reasons[-1]
+    assert "（fail-closed）" in d.reasons[-1]
+
+
+def test_ch4_macro_keep_existing_holds_never_keep() -> None:
+    locked = _keep_eval(mdd=-0.01, notional=1000.0, nav=100_000.0, stop=100.2)
+    outside = _keep_eval(
+        mdd=-0.01,
+        notional=1000.0,
+        nav=100_000.0,
+        now=_utc(_et_date(2026, 12, 3, 11, 0)),
+    )
+    no_event = _keep_eval(mdd=-0.01, notional=1000.0, nav=100_000.0, events=())
+    for d in (locked, outside, no_event):
+        assert d.should_act is False
+        assert d.action == CH4_ACTION_MACRO_FLATTEN
+        assert d.action != CH4_ACTION_MACRO_KEEP
