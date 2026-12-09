@@ -43,6 +43,10 @@ CH4_ACTION_BREAKEVEN_LOCK: str = "CH4_BREAKEVEN_LOCK"
 CH4_ACTION_TIME_STOP: str = "CH4_TIME_STOP"
 CH4_ACTION_LIQUIDATE: str = "LIQUIDATE_CH4"
 CH4_ACTION_MACRO_FLATTEN: str = "CH4_MACRO_FLATTEN"
+# 通道 4 單筆硬停損寬度上限（%）：寬度較大時由 0.30% NAV 風險預算自動縮減股數
+CH4_STOP_MAX_PCT: float = 8.5
+# 通道 4 跳空壓力情境（%）：停損失效、隔夜直接跳空的假設跌幅
+CH4_GAP_SHOCK_PCT: float = 15.0
 
 _CHANNEL_LABEL: dict[str, str] = {
     "CH1": "通道 1",
@@ -257,6 +261,21 @@ def max_loss_pct_of_nav(shares: int, entry: float, stop: float, nav: float) -> f
         return 0.0
     loss = max(entry - stop, 0.0) * shares
     return loss / nav * 100.0
+
+
+def gap_shock_loss_pct_of_nav(
+    notional: Optional[float],
+    nav: Optional[float],
+    shock_pct: float = CH4_GAP_SHOCK_PCT,
+) -> Optional[float]:
+    """跳空壓力損失佔 NAV 的百分比（例：0.45 代表 0.45%）；輸入無效時為 None。"""
+    for v in (notional, nav, shock_pct):
+        if v is None or isinstance(v, bool) or not math.isfinite(v):
+            return None
+    assert notional is not None and nav is not None
+    if notional < 0 or nav <= 0:
+        return None
+    return notional * shock_pct / 100.0 / nav * 100.0
 
 
 def shares_for_capital_pct(nav: float, pct: float, price: float) -> int:

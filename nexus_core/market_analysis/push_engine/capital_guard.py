@@ -400,6 +400,7 @@ def compute_ch4_shares(
 ) -> Ch4SizingResult:
     """依雙重上限計算通道 4 零股股數：min(6% NAV, 可用預算) 與單筆 0.30% NAV 風險。
 
+    停損寬度上限為 8.5%；寬度較大時由 0.30% NAV 風險項自動縮減股數（不改名目上限）。
     無法買滿 1 股或任何輸入無效時，fail-closed 回傳 shares=0、abandoned=True。
     """
     reasons: list[str] = []

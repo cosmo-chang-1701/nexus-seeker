@@ -7,7 +7,7 @@
 - 最多同時持有 1 檔通道 4 部位。
 - 四道硬鎖：可驗證催化劑、(+) LONG_GAMMA 與催化動能及 VWAP、有效天花板空間 ≥ 2.0% 與 Max Pain
   偏離 ≤ 18.0%、嚴禁 Covered Call 與 −3x 反向槓桿。
-- 停損採用 US $0.01 Tick（ROUND_HALF_UP）量化，單筆寬度 > 6.0% 或不足 1 股即放棄訊號。
+- 停損採用 US $0.01 Tick（ROUND_HALF_UP）量化，單筆寬度 > 8.5% 或不足 1 股即放棄訊號，寬度較大時由 0.30% NAV 風險預算自動縮減股數。
 """
 
 from __future__ import annotations
@@ -29,12 +29,15 @@ from market_analysis.push_engine.common import (
     CH4_ACTION_LIQUIDATE,
     CH4_ACTION_MACRO_FLATTEN,
     CH4_ACTION_TIME_STOP,
+    CH4_GAP_SHOCK_PCT,
     CH4_MAX_ACTIVE,
+    CH4_STOP_MAX_PCT,
     DataQuality,
     EntryEvaluation,
     EntryStatus,
     MomentumSnapshot,
     evaluate_common_vetoes,
+    gap_shock_loss_pct_of_nav,
     risk_reward_ratio,
 )
 from market_analysis.push_engine.router import (
@@ -78,7 +81,6 @@ __all__ = [
 CH4_MIN_ROOM_PCT: float = 2.0
 CH4_STOP_ATR15_MULT: float = 1.5
 CH4_STOP_MIN_PCT: float = 2.5
-CH4_STOP_MAX_PCT: float = 6.0
 CH4_BRIDGE_BTO_MIN_DTE: int = 14
 CH4_HIGH_PRICE_BRIDGE_BONUS: float = 25.0
 CH4_BREAKEVEN_TRIGGER_GAIN_PCT: float = 3.0
@@ -545,6 +547,21 @@ def evaluate_channel4(
     if bridge:
         notes.append(
             "[高價龍頭跨通道銜接] 屬高價龍頭且具月選 BTO Call（DTE ≥ 14），禁止轉正併入通道 1，維持通道 4 獨立運轉"
+        )
+    nominal_shares = int(math.floor((sizing.nominal_cap or 0.0) / inputs.spot))
+    if sizing.shares < nominal_shares:
+        width_pct = effective_risk / inputs.spot * 100.0
+        notes.append(
+            f"停損寬度 {width_pct:.2f}%：0.30% NAV 風險預算限縮股數為 {sizing.shares} 股"
+            f"（名目上限可買 {nominal_shares} 股）"
+        )
+    gap_notional = sizing.shares * inputs.spot
+    gap_loss_pct = gap_shock_loss_pct_of_nav(gap_notional, inputs.nav)
+    if gap_loss_pct is not None:
+        notes.append(
+            f"−{CH4_GAP_SHOCK_PCT:.0f}% 跳空壓力：{sizing.shares} 股 × ${inputs.spot:,.2f} × "
+            f"{CH4_GAP_SHOCK_PCT:.0f}% = ${gap_notional * CH4_GAP_SHOCK_PCT / 100.0:,.2f}"
+            f"（{gap_loss_pct:.2f}% NAV）"
         )
     notes.append("零股催化反彈部位嚴禁開立 Covered Call（CC）或買入 −3x 反向槓桿 ETF")
 
