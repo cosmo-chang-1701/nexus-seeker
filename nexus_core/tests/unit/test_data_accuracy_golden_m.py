@@ -429,19 +429,6 @@ def test_m9_euphoria_ratio_skips_unknown_skew() -> None:
 
 
 # ===========================================================================
-# M10：SPY 未知不得以備援常數換算曝險
-# ===========================================================================
-def test_m10_rehedge_skips_exposure_when_spy_unknown() -> None:
-    from market_analysis.hedging import evaluate_rehedge_necessity
-
-    u_ctx = MagicMock(capital=100000.0, total_weighted_delta=100.0, risk_limit=15.0)
-    # 100 股：舊版 SPY 補 670 → 曝險 67% > 15% 觸發 RE_HEDGE；SPY/VIX 未知時不判定。
-    assert evaluate_rehedge_necessity(u_ctx, {"price": 0.0}) is None
-    res = evaluate_rehedge_necessity(u_ctx, {"price": 0.0, "spy_price": 670.0})
-    assert res is not None and res["action"] == "RE_HEDGE"
-
-
-# ===========================================================================
 # M11：戰術曝險納入空頭現貨與裸賣 Call
 # ===========================================================================
 def test_m11_tactical_exposure_counts_shorts_and_naked_calls() -> None:

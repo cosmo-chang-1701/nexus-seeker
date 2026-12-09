@@ -2,80 +2,13 @@ from typing import Any
 import logging
 import asyncio
 import numpy as np
-from typing import Dict, Optional
+from typing import Dict
 from services import market_data_service
 from database.user_settings import UserContext
-from services.alert_filter import TrendState, MTFResult
 import database
 from datetime import datetime
 
 logger = logging.getLogger(__name__)
-
-
-def evaluate_rehedge_necessity(
-    u_ctx: UserContext, result: Dict[str, Any]
-) -> Optional[Dict[str, Any]]:
-    """評估是否需要重新掛回 SPY 避險。"""
-    current_price = result.get("price") or result.get("current_price", 0.0)
-    ema_8 = result.get("ema_8", 0.0)
-    ema_21 = result.get("ema_21", 0.0)
-    # VIX / SPY 未知時為 None（不補 18.0 / 670 備援常數）：未知的 VIX 不能
-    # 被當成「低於 20」，未知的 SPY 也不能拿來換算曝險，相關條件直接略過。
-    current_vix = result.get("macro_vix")
-    if current_vix is None:
-        current_vix = result.get("vix")
-    vix_change = result.get("macro_vix_change")
-    spy_price = result.get("spy_price")
-
-    rehedge_reason = None
-    if current_price > 0 and ema_8 > 0 and current_price < ema_8:
-        rehedge_reason = "📉 價格跌破 EMA 8 (動能轉弱)"
-    if current_price > 0 and ema_21 > 0 and current_price < ema_21:
-        rehedge_reason = "⚠️ 價格跌破 EMA 21 (趨勢反轉)"
-
-    if current_vix is not None and float(current_vix) > 20:
-        rehedge_reason = f"🌪️ VIX 突破 20 ({float(current_vix):.1f} 市場進入恐慌區)"
-    if vix_change is not None and float(vix_change) > 0.10:
-        rehedge_reason = f"⚡ VIX 單日大幅飆升 ({float(vix_change) * 100:+.1f}%)"
-
-    if u_ctx.capital > 0 and spy_price is not None and float(spy_price) > 0:
-        spy_price = float(spy_price)
-        current_exposure_pct = (
-            (u_ctx.total_weighted_delta * spy_price) / u_ctx.capital * 100
-        )
-        # 風險上限必須雙邊判定：早期版本只比 `> risk_limit`，導致淨空頭曝險
-        # (負值) 無論多大都永遠不會觸發個人風險上限——一個 -60% 淨 Delta 的
-        # 帳戶在舊邏輯下看起來完全安全。曝險的「大小」與方向無關，故取絕對值。
-        if abs(current_exposure_pct) > u_ctx.risk_limit:
-            _side = "淨空頭" if current_exposure_pct < 0 else "淨多頭"
-            rehedge_reason = (
-                f"🔥 {_side}總曝險 ({current_exposure_pct:+.1f}%) "
-                f"已超過個人風險上限 ({u_ctx.risk_limit}%)"
-            )
-            needed_spy_qty = u_ctx.total_weighted_delta
-            return {
-                "action": "RE_HEDGE",
-                "symbol": result.get("symbol", "SPY"),
-                "reason": rehedge_reason,
-                "suggested_spy_qty": round(needed_spy_qty, 2),
-                "priority": "HIGH",
-            }
-
-    if rehedge_reason:
-        needed_spy_qty = u_ctx.total_weighted_delta
-        return {
-            "action": "RE_HEDGE",
-            "symbol": result.get("symbol", "SPY"),
-            "reason": rehedge_reason,
-            "suggested_spy_qty": round(needed_spy_qty, 2),
-            "priority": "HIGH"
-            if (
-                current_price < ema_21
-                or (current_vix is not None and float(current_vix) > 25)
-            )
-            else "NORMAL",
-        }
-    return None
 
 
 def get_portfolio_exposure_status(
@@ -196,45 +129,6 @@ def _sum_hedge_only_delta(u_ctx: UserContext) -> float:
         except (IndexError, TypeError, ValueError):
             continue
     return total
-
-
-def suggest_hedge_unlock(
-    u_ctx: UserContext, result: Dict[str, Any], mtf: MTFResult
-) -> Optional[Dict[str, Any]]:
-    if not mtf.is_aligned or mtf.confirmed_direction != TrendState.BULLISH:
-        return None
-    current_vix = result.get("macro_vix")
-    vix_change = result.get("macro_vix_change")
-    # VIX 未知 → 不解除對沖 (fail-closed)。
-    if current_vix is None or vix_change is None:
-        return None
-    if float(current_vix) >= 18 or float(vix_change) >= 0:
-        return None
-    price, ema_8 = result.get("price", 0.0), result.get("ema_8", 0.0)
-    if not (ema_8 > 0 and (price - ema_8) / ema_8 >= 0.015):
-        return None
-    if result.get("weighted_delta", 0.0) <= 0 or u_ctx.total_weighted_delta >= 0:
-        return None
-    # 負的組合 Delta 不必然來自對沖——也可能是使用者刻意建立的做空 alpha
-    # 部位 (SHORT_SIDE / Regime V)。早期版本把「總 Delta < 0」直接等同於
-    # 「有對沖可解除」，於是在多頭共振訊號出現時建議 UNLOCK_HEDGE、
-    # reduce_spy_qty = |總 Delta|——實際上是在叫使用者平掉自己的做空論點。
-    #
-    # 只把標記為 HEDGE 的部位視為可解除的對沖曝險；扣掉 alpha 空頭之後若
-    # 已無淨對沖，就不該發出解除建議。
-    hedge_delta = _sum_hedge_only_delta(u_ctx)
-    if hedge_delta >= 0:
-        return None
-
-    potential_delta_shift = abs(hedge_delta)
-    return {
-        "action": "UNLOCK_HEDGE",
-        "symbol": result.get("symbol"),
-        "reason": "MTF 多頭共振 + VIX 低位 + 強勢動能突破",
-        "reduce_spy_qty": round(potential_delta_shift, 2),
-        "new_delta": round(u_ctx.total_weighted_delta + potential_delta_shift, 2),
-        "risk_note": "解除對沖將增加系統化曝險，建議設定 EMA 8 作為移動停利線",
-    }
 
 
 async def analyze_hedge_performance(
@@ -408,19 +302,3 @@ async def calculate_dynamic_tau(user_id: int, lookback_days: int = 7) -> float:
             database.upsert_user_config, user_id, dynamic_tau=final_tau
         )
     return final_tau
-
-
-def get_tuned_risk_advice(user_id: int, raw_advice: Dict[str, Any]) -> Dict[str, Any]:
-    # 這裡 u_ctx 獲取是同步的，因為它是在一個不方便 await 的地方被呼叫，或者是我們需要在 caller 處處理
-    # 為了方便，我們維持同步獲取，或者讓 caller 傳入 u_ctx
-    u_ctx = database.get_full_user_context(user_id)
-    if not (raw_advice and raw_advice.get("action") == "RE_HEDGE"):
-        return raw_advice
-    if getattr(u_ctx, "load_failed", False) is True:
-        # 帳戶資料讀取失敗：不以佔位 tau 校正建議口數。
-        return raw_advice
-    raw_advice["suggested_spy_qty"] = round(
-        raw_advice.get("suggested_spy_qty", 0) * u_ctx.dynamic_tau, 2
-    )
-    raw_advice["reason"] += f" (由 STHE 引擎自動校正係數: {u_ctx.dynamic_tau:.2f})"
-    return raw_advice

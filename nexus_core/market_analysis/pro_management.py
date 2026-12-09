@@ -72,22 +72,3 @@ def simulate_pro_transition(
         projected_aroc=projected_aroc,
         capital_efficiency_gain=efficiency_gain,
     )
-
-
-def simulate_cc_transition(
-    current_option_pnl: float,
-    current_stock_price: float,
-    target_cc_strike: float,
-    target_cc_premium: float,
-    lot_size: int = 100,
-) -> TransitionResult:
-    """
-    向前相容的 CC 演進模擬接口。
-    """
-    return simulate_pro_transition(
-        current_option_pnl=current_option_pnl,
-        current_stock_price=current_stock_price,
-        target_cc_strike=target_cc_strike,
-        target_cc_premium=target_cc_premium,
-        lot_size=lot_size,
-    )

@@ -1717,7 +1717,7 @@ class PortfolioMonitorCog(commands.Cog):
 
         logger.info("👻 [GhostTrader] 開始掃描 VTR 持倉與風險檢查...")
         try:
-            await self.trading_service.monitor_vtr_and_calculate_hedging()
+            await self.trading_service.manage_vtr_positions()
         except Exception as e:
             logger.error(f"VTR 持倉管理任務錯誤: {e}")
 
