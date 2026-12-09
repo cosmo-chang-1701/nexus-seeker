@@ -33,7 +33,6 @@ _KV_CACHE_DEDUP_KEY_PREFIXES: tuple[str, ...] = (
     "gamma_fragility_alert_",
     "margin_api_alert_",
     "telemetry_align_",
-    "poly_prob_shift_",
     "downside_dd_",
     "downside_cvar_",
     "runway_warn_",

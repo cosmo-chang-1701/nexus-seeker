@@ -3,20 +3,13 @@ import asyncio
 import json
 import logging
 import datetime
-import market_time
 import websockets
 import httpx
 from dataclasses import dataclass, field
 
-
-from cogs.embed_builder import create_polymarket_whale_alert_embed
-from database.user_settings import get_full_user_context, get_all_user_ids
-from database.notifications import is_notification_enabled
-from services.notification_dispatcher import is_channel_enabled, notify
-from services.llm_service import generate_polymarket_summary, classify_uoa_intent
-from market_analysis.sentiment_engine import SentimentEngine
 from services.bounded_cache import BoundedCache
 from services.http_gate import gated_request
+from services.llm_service import is_memory_safe
 
 import gc
 
@@ -30,6 +23,10 @@ GAMMA_API_BASE = "https://gamma-api.polymarket.com"
 # services/bounded_cache.py（過去這裡與 market_data_service.py 各自維護一份
 # 完全相同的 class，容量上限已分歧且無文件說明理由）。
 MAX_CACHE_SIZE = 2000
+
+# 成交事件觸發的背景補抓 order book 同時進行上限（每次抓取各自開 httpx client，
+# 需限制以免 1–2GB VPS 堆積；超過時略過，下一筆成交事件會再重試）。
+BOOK_FETCH_MAX_INFLIGHT = 4
 
 
 @dataclass
@@ -94,11 +91,13 @@ class PolymarketService:
             dict[str, Any]
         ] = []  # 儲存目前活躍市場的詳細資訊  # type: ignore
         self._order_books = BoundedCache(max_size=MAX_CACHE_SIZE)
-        self._last_prices = BoundedCache(max_size=MAX_CACHE_SIZE)
         self._search_cache = BoundedCache(max_size=200)
         self._monitor_task = None
         self._ping_task = None
         self._cleanup_task = None
+        # 成交事件觸發補抓 order book 的背景任務（去重：同一 asset 同時只抓一次）
+        self._book_fetch_inflight: set[str] = set()
+        self._book_fetch_tasks: set[asyncio.Task[Any]] = set()
         self._cache_lock = asyncio.Lock()
 
         # 狀態追蹤
@@ -657,7 +656,7 @@ class PolymarketService:
         self._monitor_task = asyncio.create_task(self._monitor_loop())  # type: ignore
         self._cleanup_task = asyncio.create_task(self._periodic_cleanup())  # type: ignore
         logger.info(
-            "🐋 Polymarket Whale Monitor Service started with Memory-Safe Bounded Cache."
+            "Polymarket market data feed started with Memory-Safe Bounded Cache."
         )
 
     def stop(self) -> None:
@@ -669,7 +668,11 @@ class PolymarketService:
             self._ping_task.cancel()
         if self._cleanup_task:
             self._cleanup_task.cancel()
-        logger.info("🛑 Polymarket Whale Monitor Service stopped.")
+        for task in list(self._book_fetch_tasks):
+            task.cancel()
+        self._book_fetch_tasks.clear()
+        self._book_fetch_inflight.clear()
+        logger.info("🛑 Polymarket market data feed stopped.")
 
     async def _periodic_cleanup(self) -> None:
         """每 15 分鐘執行一次強制垃圾回收與過期快取清理。"""
@@ -737,7 +740,7 @@ class PolymarketService:
 
                 async with ws:
                     self.is_connected = True
-                    # Subscribe to trades and order book updates
+                    # Subscribe to market channel（僅處理 order book 更新）
                     sub_msg = {
                         "type": "market",
                         "assets_ids": asset_ids,
@@ -745,7 +748,7 @@ class PolymarketService:
                     }
                     await ws.send(json.dumps(sub_msg))
                     logger.info(
-                        f"Subscribed to 'market' channel for {len(asset_ids)} assets (Trades + L2 updates)."
+                        f"Subscribed to 'market' channel for {len(asset_ids)} assets (L2 updates)."
                     )
 
                     # 啟動 PING 任務
@@ -763,21 +766,7 @@ class PolymarketService:
                         try:
                             data = json.loads(message)
 
-                            # 處理訊息
-                            if isinstance(data, dict):
-                                event_type = data.get("event_type")
-                                if event_type in ["trade", "last_trade_price"]:
-                                    await self._handle_trade(data)
-                                elif event_type == "order_book_update":
-                                    self._handle_order_book_update(data)
-
-                            elif isinstance(data, list):
-                                for item in data:
-                                    event_type = item.get("event_type")
-                                    if event_type in ["trade", "last_trade_price"]:
-                                        await self._handle_trade(item)
-                                    elif event_type == "order_book_update":
-                                        self._handle_order_book_update(item)
+                            self._handle_ws_payload(data)
 
                         except json.JSONDecodeError:
                             continue
@@ -829,6 +818,45 @@ class PolymarketService:
                     logger.debug(f"Failed to fetch initial book for {aid}: {e}")
                 # 請求間隔由 rate_gate 的 polymarket 閘門（min_interval=0.1s）負責
 
+    def _handle_ws_payload(self, data: Any) -> None:
+        """
+        分派 WS 訊息。order_book_update 更新本地 book；成交事件不推播，
+        僅在該 asset 尚無 book 時於背景補抓一次（維持 get_market_snapshot 的即時性）。
+        """
+        items = data if isinstance(data, list) else [data]
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            event_type = item.get("event_type")
+            if event_type == "order_book_update":
+                self._handle_order_book_update(item)
+            elif event_type in ("trade", "last_trade_price"):
+                self._schedule_book_fetch(item.get("asset_id"))
+
+    def _schedule_book_fetch(self, asset_id: Any) -> None:
+        """asset 無快取 book 且無進行中抓取時，排程背景補抓（不阻塞 WS 迴圈）。"""
+        if not asset_id:
+            return
+        aid = str(asset_id)
+        if aid in self._order_books or aid in self._book_fetch_inflight:
+            return
+        if len(self._book_fetch_inflight) >= BOOK_FETCH_MAX_INFLIGHT:
+            return
+        if not is_memory_safe():
+            return
+        self._book_fetch_inflight.add(aid)
+        task = asyncio.create_task(self._fetch_book_background(aid))
+        self._book_fetch_tasks.add(task)
+        task.add_done_callback(self._book_fetch_tasks.discard)
+
+    async def _fetch_book_background(self, aid: str) -> None:
+        try:
+            await self._initialize_order_books([aid])
+        except Exception as e:
+            logger.debug(f"Background book fetch failed for {aid}: {e}")
+        finally:
+            self._book_fetch_inflight.discard(aid)
+
     def _handle_order_book_update(self, data: Dict[str, Any]) -> Any:
         """處理增量 Order Book 更新"""
         asset_id = data.get("asset_id")
@@ -845,232 +873,6 @@ class PolymarketService:
 
         if side and price > 0:
             ob.update(side, price, size)
-
-    async def _handle_uoa_correlation(
-        self, symbol: str, whale_intent: str
-    ) -> Optional[Dict[str, Any]]:
-        """偵測異常期權活動 (UOA) 並與 Polymarket 意圖進行關聯分析"""
-        uoa_data = await SentimentEngine.detect_uoa(symbol)
-        if not uoa_data:
-            return None
-
-        # 進行 AI 分類
-        classification = await classify_uoa_intent(symbol, uoa_data[0], whale_intent)
-        return {"uoa": uoa_data[0], "classification": classification}
-
-    async def _handle_trade(self, trade: Dict[str, Any]) -> Any:
-        """
-        處理單筆交易：動態滑價門檻判定 -> 獲取背景 -> LLM 總結 -> 推播
-        """
-        try:
-            asset_id = trade.get("asset_id")
-            if asset_id is None:
-                return
-
-            price = float(trade.get("price", 0))
-            size = float(trade.get("size", 0))
-            usd_value = price * size
-
-            if usd_value <= 0:
-                return
-
-            # 🚨 檢查 Probability Shift (>15% Delta)
-            old_price = self._last_prices.get(asset_id)
-            if old_price is not None and abs(price - old_price) > 0.15:
-                # 取得問題與結果名稱
-                market_desc = None
-                for m in self._active_markets:
-                    for t in m.get("tokens", []):
-                        if t.get("token_id") == asset_id:
-                            market_desc = f"{m.get('question')} - {t.get('outcome')}"
-                            break
-                    if market_desc:
-                        break
-
-                if market_desc:
-                    from cogs.embed_builders.alert_embeds import (
-                        create_polymarket_prob_shift_embed,
-                    )
-
-                    # 每個市場結果每日每方向只推一次：過去 websocket 每筆成交只要
-                    # 相對上一筆偏移 > 15 點就推，劇烈震盪時同一市場可連發數十則。
-                    shift_dir = "UP" if price > old_price else "DOWN"
-                    shift_day = market_time.get_23x5_session_date().strftime("%Y%m%d")
-                    uids = get_all_user_ids()
-                    for uid in uids:
-                        if is_notification_enabled(uid, "alpha_polymarket"):
-                            embed = create_polymarket_prob_shift_embed(
-                                market_desc, old_price, price
-                            )
-                            # 使用 asyncio.create_task 避免阻塞 websocket 處理
-                            asyncio.create_task(
-                                notify(
-                                    self.bot,
-                                    uid,
-                                    "alpha_polymarket",
-                                    embed=embed,
-                                    dedup_key=(
-                                        f"poly_prob_shift_{uid}_{asset_id}_"
-                                        f"{shift_dir}_{shift_day}"
-                                    ),
-                                )
-                            )
-
-            self._last_prices[asset_id] = price
-
-            # 1. 計算動態門檻 (基於 2% 滑價所需金額)
-            ob = self._order_books.get(asset_id)
-            if not ob:
-                # 如果沒有快取，嘗試同步抓取一次
-                await self._initialize_order_books([asset_id])
-                ob = self._order_books.get(asset_id)
-
-            # 動態門檻判定
-            dynamic_threshold = 10000.0  # 預設回退值
-            if ob:
-                dynamic_threshold = ob.calculate_slippage_threshold(target_percent=0.02)
-
-            # 2. 篩選符合門檻的使用者
-            user_ids = get_all_user_ids()
-            target_users = []
-            for uid in user_ids:
-                context = get_full_user_context(uid)
-                meets_dynamic = usd_value >= dynamic_threshold
-                meets_static = (
-                    context.polymarket_threshold <= 0
-                    or usd_value >= context.polymarket_threshold
-                )
-
-                if meets_dynamic and meets_static:
-                    target_users.append(uid)
-
-            if not target_users:
-                return
-
-            # 3. 獲取市場背景資訊
-            condition_id = trade.get("condition_id")
-            market_info = await self._get_market_info(
-                str(asset_id), str(condition_id) if condition_id else None
-            )
-            if not market_info:
-                logger.warning(f"⚠️ 即使嘗試隨選抓取，仍無法獲取市場資訊: {asset_id}")
-                market_info = {
-                    "question": "未知市場",
-                    "description": "無法獲取市場詳細資訊",
-                }
-
-            # [Category Hard Gate] 篩選無關市場 (體育、娛樂等)
-            if not self._is_relevant_market(market_info):
-                return
-
-            logger.info(
-                f"🐋 Whale trade detected: {trade.get('side')} ${usd_value:,.2f} on asset {asset_id} (Dynamic Threshold: ${dynamic_threshold:,.2f})"
-            )
-
-            # 4. 嘗試關聯 UOA (如果標的包含股票代碼)
-            uoa_correlation = None
-            import re
-
-            symbol_match = re.search(
-                r"\b([A-Z]{1,5})\b", market_info.get("question", "")
-            )
-            if symbol_match:
-                symbol = symbol_match.group(1)
-                # 簡單白名單檢查以防過度掃描
-                if len(symbol) >= 2:
-                    details = self._resolve_trade_details(trade, market_info)
-                    uoa_correlation = await self._handle_uoa_correlation(
-                        symbol, details["intent"]
-                    )
-
-            # 5. 推播通知
-            summary_cache = None
-            base_details = self._resolve_trade_details(trade, market_info)
-
-            for uid in target_users:
-                context = get_full_user_context(uid)
-                user_dynamic_threshold = dynamic_threshold
-                if context.polymarket_slippage != 2.0 and ob:
-                    user_dynamic_threshold = ob.calculate_slippage_threshold(
-                        target_percent=context.polymarket_slippage / 100.0
-                    )
-
-                meets_dynamic = usd_value >= user_dynamic_threshold
-                meets_static = (
-                    context.polymarket_threshold <= 0
-                    or usd_value >= context.polymarket_threshold
-                )
-
-                if not (meets_dynamic and meets_static):
-                    continue
-
-                # 先查開關再生成 LLM 摘要：過去是摘要生成後才在 _push_notification
-                # 內查開關，關閉的使用者也會觸發一次 LLM 呼叫
-                if not await is_channel_enabled(uid, "alpha_polymarket"):
-                    continue
-
-                current_summary = "（未啟用 AI 分析）"
-                if context.polymarket_use_llm:
-                    if summary_cache is None:
-                        summary_cache = await generate_polymarket_summary(
-                            market_info, trade, usd_value, base_details
-                        )
-                    current_summary = summary_cache
-
-                await self._push_notification(
-                    uid,
-                    current_summary,
-                    market_info,
-                    trade,
-                    usd_value,
-                    user_dynamic_threshold,
-                    uoa_correlation,
-                )
-
-        except Exception as e:
-            logger.error(f"Failed to handle Polymarket trade: {e}")
-
-    async def _push_notification(
-        self,
-        user_id: int,
-        summary: str,
-        market_info: Dict[str, Any],
-        trade: Dict[str, Any],
-        usd_value: float,
-        dynamic_threshold: float,
-        uoa_correlation: Optional[Dict[str, Any]] = None,
-    ) -> Any:
-        """
-        封裝 Discord Embed (專業分析師格式) 並排入私訊佇列
-        """
-        if not await is_channel_enabled(user_id, "alpha_polymarket"):
-            logger.info(f"使用者 {user_id} 已關閉 alpha_polymarket，略過巨鯨交易警報。")
-            return
-        details = self._resolve_trade_details(trade, market_info)
-        win_rate = details["p_yes"] * 100
-
-        # 是否為高信心訊號 (大額交易 + UOA 關聯)
-        is_high_conviction = uoa_correlation is not None and usd_value > 50000
-        intent_prefix = str(details["intent"]).split("]")[0]
-        intent_label = (
-            intent_prefix[1:] if intent_prefix.startswith("[") else intent_prefix
-        )
-
-        embed = create_polymarket_whale_alert_embed(
-            intent_emoji=str(details["emoji"]),
-            intent_label=intent_label,
-            market_question=str(market_info.get("question", "未知市場")),
-            usd_value=usd_value,
-            dynamic_threshold=dynamic_threshold,
-            win_rate=win_rate,
-            is_high_conviction=is_high_conviction,
-            is_bullish=bool(details["is_bullish"]),
-            summary=summary,
-            event_slug=market_info.get("event_slug"),
-            uoa_correlation=uoa_correlation,
-        )
-
-        await notify(self.bot, user_id, "alpha_polymarket", embed=embed)
 
     async def _fetch_all_active_asset_ids(self) -> List[str]:
         """
@@ -1218,145 +1020,3 @@ class PolymarketService:
                 await asyncio.sleep(10)
         except Exception:
             pass
-
-    async def _get_market_info(
-        self, asset_id: str, condition_id: str | None = None
-    ) -> Optional[Dict[str, Any]]:
-        """
-        獲取市場背景資訊。優先從快取讀取，若無則嘗試從 Gamma API 抓取。
-        支援使用 asset_id 或 condition_id 查詢。
-        """
-        if asset_id in self._market_cache:
-            return self._market_cache[asset_id]  # type: ignore
-        if condition_id and condition_id in self._market_cache:
-            return self._market_cache[condition_id]  # type: ignore
-
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                # Gamma API 支援透過 token_id 或 condition_id 查詢
-                params = {}
-                if condition_id:
-                    params["condition_id"] = condition_id
-                else:
-                    params["token_id"] = asset_id
-
-                resp = await gated_request(
-                    "polymarket",
-                    client,
-                    "GET",
-                    f"{GAMMA_API_BASE}/markets",
-                    endpoint="gamma_market_lookup",
-                    params=params,
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    # Gamma API 返回通常是列表
-                    m = data[0] if isinstance(data, list) and data else None
-                    if m and isinstance(m, dict):
-                        # 格式化成與 _fetch_all_active_asset_ids 一致的結構
-                        q = m.get("question")
-                        clob_tokens_raw = m.get("clobTokenIds")
-                        outcomes_raw = m.get("outcomes")
-
-                        try:
-                            t_ids = (
-                                json.loads(clob_tokens_raw)
-                                if isinstance(clob_tokens_raw, str)
-                                else clob_tokens_raw
-                            )
-                            outcomes = (
-                                json.loads(outcomes_raw)
-                                if isinstance(outcomes_raw, str)
-                                else outcomes_raw
-                            )
-
-                            outcome_name = "未知選項"
-                            if isinstance(t_ids, list) and asset_id in t_ids:
-                                idx = t_ids.index(asset_id)
-                                if isinstance(outcomes, list) and idx < len(outcomes):
-                                    outcome_name = str(outcomes[idx]).strip().strip('"')
-
-                            event_slug = None
-                            if (
-                                "events" in m
-                                and m["events"]
-                                and isinstance(m["events"], list)
-                            ):
-                                event_slug = m["events"][0].get("slug")
-                            elif "event" in m and m["event"]:
-                                event_slug = m["event"].get("slug")
-
-                            formatted_info = {
-                                "question": q,
-                                "description": m.get("description"),
-                                "end_date": m.get("endDate"),
-                                "condition_id": m.get("conditionId"),
-                                "slug": m.get("slug"),
-                                "event_slug": event_slug,
-                                "outcome": outcome_name,
-                            }
-
-                            # 存入快取
-                            self._market_cache[asset_id] = formatted_info
-                            if formatted_info["condition_id"]:
-                                self._market_cache[formatted_info["condition_id"]] = (
-                                    formatted_info
-                                )
-
-                            return formatted_info
-                        except Exception as e:
-                            logger.error(f"Error parsing on-demand market info: {e}")
-        except Exception as e:
-            logger.error(
-                f"Error fetching market info for {asset_id}/{condition_id}: {e}"
-            )
-        return None
-
-    def _resolve_trade_details(
-        self, trade: Dict[str, Any], market_info: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        side_raw = trade.get("side", "BUY")
-        base_price = float(trade.get("price", 0))
-        outcome = str(market_info.get("outcome", "Yes")).upper()
-
-        if outcome == "YES":
-            if side_raw == "BUY":
-                intent = "[強力看多] (主動買入 YES)"
-                p_yes = base_price
-                p_no = 1 - base_price
-                is_bullish = True
-            else:
-                intent = "[獲利了結] (主動賣出 YES / 平倉)"
-                p_yes = base_price
-                p_no = 1 - base_price
-                is_bullish = False
-        elif outcome == "NO":
-            if side_raw == "BUY":
-                intent = "[強力看空] (主動買入 NO)"
-                p_no = base_price
-                p_yes = 1 - base_price
-                is_bullish = False
-            else:
-                intent = "[獲利了結] (主動賣出 NO / 平倉)"
-                p_no = base_price
-                p_yes = 1 - base_price
-                is_bullish = True
-        else:
-            if side_raw == "BUY":
-                intent = f"[主動選取] (主動買入 {outcome})"
-                p_yes = base_price
-                p_no = 1 - base_price
-                is_bullish = True
-            else:
-                intent = f"[獲利了結] (主動賣出 {outcome} / 平倉)"
-                p_yes = base_price
-                p_no = 1 - base_price
-                is_bullish = False
-
-        return {
-            "intent": intent,
-            "p_yes": p_yes,
-            "p_no": p_no,
-            "emoji": "🟢" if is_bullish else "🔴",
-            "is_bullish": is_bullish,
-        }

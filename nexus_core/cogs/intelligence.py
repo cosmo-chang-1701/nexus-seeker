@@ -6,10 +6,9 @@ from discord import app_commands
 import logging
 
 import database
-from services import news_service, market_data_service, llm_service
+from services import news_service, market_data_service
 from cogs.embed_builder import (
     create_error_embed,
-    create_info_embed,
     create_polymarket_list_embed,
     create_polymarket_status_embed,
     create_quote_embed,
@@ -23,7 +22,7 @@ logger = logging.getLogger(__name__)
 class IntelligenceCog(commands.Cog):
     """
     [Intelligence] Market Intelligence & Edge Detection Terminal.
-    Handles Polymarket whale tracking, social sentiment, and news intelligence.
+    Handles Polymarket market data, social sentiment, and news intelligence.
     """
 
     def __init__(self, bot: Any):
@@ -93,73 +92,6 @@ class IntelligenceCog(commands.Cog):
         status = self.bot.polymarket_service.get_status()
         embed = create_polymarket_status_embed(status)
         await interaction.response.send_message(embed=embed, ephemeral=True)
-
-    @app_commands.command(
-        name="test_poly_whale", description="🛠️ [開發者] 模擬 Polymarket 巨鯨交易推播"
-    )
-    @app_commands.describe(usd_value="模擬成交金額 (USD)", side="交易方向 (BUY/SELL)")
-    async def test_poly_whale(
-        self,
-        interaction: discord.Interaction,
-        usd_value: float = 50000.0,
-        side: str = "BUY",
-    ) -> Any:
-        await interaction.response.defer(ephemeral=True)
-
-        try:
-            # 1. 準備 Mock Data
-            mock_trade = {
-                "asset_id": "0xTEST",
-                "price": 0.5,
-                "size": usd_value / 0.5,
-                "side": side.upper(),
-                "event_type": "trade",
-            }
-
-            mock_market = {
-                "question": "Will Bitcoin reach $100,000 by end of 2026?",
-                "description": "This market resolves to Yes if BTC hits $100k according to CoinGecko by Dec 31, 2026.",
-                "outcome": "Yes" if side.upper() == "BUY" else "No",
-            }
-
-            # 2. 獲取 LLM 總結
-            summary = await llm_service.generate_polymarket_summary(
-                mock_market, mock_trade, usd_value
-            )
-
-            # 3. 使用 PolymarketService 的私訊推播邏輯 (或直接模擬)
-            if hasattr(self.bot, "polymarket_service"):
-                # 模擬動態門檻，預設為 $10,000 以便計算倍數
-                mock_threshold = 10000.0
-                await self.bot.polymarket_service._push_notification(
-                    interaction.user.id,
-                    summary,
-                    mock_market,
-                    mock_trade,
-                    usd_value,
-                    mock_threshold,
-                )
-                await interaction.followup.send(
-                    embed=create_info_embed(
-                        title="操作成功",
-                        message=f"✅ 已成功模擬並發送巨鯨交易通知 (${usd_value:,.2f}) 到您的私訊。",
-                    ),
-                    ephemeral=True,
-                )
-            else:
-                await interaction.followup.send(
-                    embed=create_error_embed(
-                        "Polymarket 服務未啟動。", title="系統錯誤"
-                    ),
-                    ephemeral=True,
-                )
-
-        except Exception as e:
-            logger.error(f"Polymarket 模擬失敗: {e}")
-            await interaction.followup.send(
-                embed=create_error_embed(f"模擬失敗: {e}", title="系統錯誤"),
-                ephemeral=True,
-            )
 
     @app_commands.command(
         name="test_risk_ui", description="🛠️ [開發者] 模擬高風險 LMND 掃描視覺成果"
