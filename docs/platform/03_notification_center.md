@@ -27,7 +27,7 @@
 
 | 模組 | `risk_role` | 頻道 | 內容 |
 |---|---|---|---|
-| 🛡️ 左尾防護 | `LEFT_TAIL`（`preset_immune`） | `defense_margin_call` | 保證金防禦（`MARGIN_DEFENSE`）＋兩級體制避險（`REGIME_HEDGE`） |
+| 🛡️ 左尾防護 | `LEFT_TAIL`（`preset_immune`） | `defense_margin_call` | 保證金防禦（`MARGIN_DEFENSE`）＋兩級體制避險（`REGIME_HEDGE`）；**另在 `PUSH_ENGINE_LIVE_ENABLED` 與 `PUSH_ENGINE_LIVE_MINUS3X_ENABLED` 兩旗標同時開啟時**，承載推播引擎 −3x 無條件清倉的 P0 決策／提醒／執行／逾期卡與「資料缺失，無法判定 −3x 出場」說明卡（`Minus3xLiveSchedulerCog`，去重前綴 `push_live_`；此時舊版 `REGIME_HEDGE` 的 `EXIT_MINUS3X` 卡不再推送，見 [`11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §5.5）；旗標預設關閉 |
 | | | `defense_fundamental_thesis` | SEC 財報護城河破滅 |
 | | | `defense_macro_tail_risk` | VIX ≥ 30／期限結構倒掛黑天鵝 |
 | | | `defense_event_calendar` | 48 小時內財報／經濟數據事件預警（`services/event_monitor.py`） |
@@ -41,7 +41,7 @@
 | | | `entry_pyramid_add` | `PYRAMID_ADD`、`TRANSITION_ENGINE`（停損上推）、`CORE_DEPLOYMENT` |
 | | | `alpha_short_entry` | `SHORT_ENTRY` 做空進場（校準中，歸雜訊；另受 `SHORT_ENTRY_DRY_RUN` 控制） |
 | ✂️ 上行削減 | `UPSIDE_TRIM` | `defense_option_rollover` | TP1–TP3 分批、衛星再平衡、動態保本（`SL_TRAILING_BREAKEVEN`） |
-| | | `trim_covered_call` | Covered Call 解套、CC Overlay、`COVERED_CALL_PROFIT_LOCK`（CALL ≥ 50% 即 100% BTC 全額平倉）、以及 **Covered Call 次交易日平倉排程**（`CcCloseSchedulerCog`：獲利 ≥ 50%／DTE ≤ 21／距財報 ≤ 48 小時任一成立時，推播次交易日 09:55 ET 預告與 10:00–10:05 ET 執行卡，去重前綴 `cc_close_`：`cc_close_remind_`／`cc_close_exec_`） |
+| | | `trim_covered_call` | Covered Call 解套、CC Overlay、`COVERED_CALL_PROFIT_LOCK`（現僅管理 CSP：權利金衰減 ≥ 50% 局部 BTC、≥ 80% 全額 BTC；短 CALL 的 50% 全額平倉分支已退役，由下列排程單一訊號涵蓋，見 [`../strategies/04_dynamic_rollover_state_machine.md`](../strategies/04_dynamic_rollover_state_machine.md)）、以及 **Covered Call 次交易日平倉排程**（`CcCloseSchedulerCog`：獲利 ≥ 50%／DTE ≤ 21／距財報 ≤ 48 小時任一成立時，推播次交易日 09:55 ET 預告與 10:00–10:05 ET 執行卡，去重前綴 `cc_close_`：`cc_close_remind_`／`cc_close_exec_`） |
 | | | `trim_profit_lock` | DITM 深價內期權獲利鎖定 |
 | | | `advisory_core_levels` | 顧問模式目標區位階告知（去重鍵 `advisory_exit_{uid}_{SYMBOL}_{EXIT_TIER}_{YYYYMMDD}`） |
 | 📡 盤中情報 | `INTEL` | `telemetry_orders` | 待成交掛單遙測對齊 |
@@ -57,7 +57,7 @@
 #### 2.2.2 動態轉倉指令的頻道對照
 `database/notification_channels.py::resolve_rollover_channel()` 取代 `portfolio_monitor.py` 過去的 if/elif 鏈，優先序：
 
-1. `MARGIN_DEFENSE`／`REGIME_HEDGE` → `defense_margin_call`（帳戶生存等級，任何分層都不改道）
+1. `MARGIN_DEFENSE`／`REGIME_HEDGE` → `defense_margin_call`（帳戶生存等級，任何分層都不改道）；推播引擎 −3x 清倉實推（雙旗標開啟時）同樣走 `defense_margin_call`，並以 `notify()` 的 `dedup_key`（`push_live_minus3x_{p0|gap|remind|exec|overdue}_…`）去重
 2. 結構失效類 exit tier（`STRUCTURE_BREAK_EXIT_TIERS`：`SL_STRUCTURAL`、`SL_REGIME_FLIP`、`SL_WHALE_PUT`、`SL_WHALE_CALL`、`EXTREME_TICK_BREACH`、`IVR_FAST_EXIT`）→ `defense_structure_break`（含顧問模式的結構失效告知）
 3. 顧問模式其餘告知（目標區）→ `advisory_core_levels`
 4. Covered Call Overlay → `trim_covered_call`
@@ -118,8 +118,9 @@
 | 配置偏離「移入股票」提醒（`risk_allocation_drift`） | **攔截** | `allocation_drift_service.py` 於 `move_amount > 0`（建議由現金／BOXX 移入股票）且紅燈鎖定時抑制推播、不推進狀態，解除後補送 |
 | 推播引擎 v2.2 靜默防火牆（`silence_gate.py`） | **攔截（含 P0）** | `MDD_RED_LOCKOUT_BLOCKED_KINDS` 封鎖 `NEW_POSITION`、`ADD_POSITION`、`MINUS3X_BUY`、`CC_SELL`、`HEDGE_SWITCH`（連 P0 與白名單亦無法豁免；乾跑記為 `SILENCED`） |
 | 動態轉倉：出場／減碼／停利／賣方平倉／純減碼避險 | **放行（轉 BOXX）** | 照常推播，但經 `anti_washout.py` 與 `redirect_exit_instruction()`／`_redirect_embed_rotation_text()` **將賣出後目標一律改寫為 `BOXX`**（附「紅燈鎖定：賣出後資金一律轉入 BOXX」警語，清除原目標的 `trigger_condition_text`／`limit_price`）；`CcCloseSchedulerCog`（`trim_covered_call`）與 `MARGIN_DEFENSE` 照常放行 |
+| 推播引擎 −3x 清倉實推（`Minus3xLiveSchedulerCog`，雙旗標開啟時） | **放行** | 清倉屬出場、不經靜默防火牆與紅燈封鎖清單（`MINUS3X_BUY` 才是被封鎖的買進動作）；頻道為 `defense_margin_call` |
 | 配置偏離「移出股票」提醒（`risk_allocation_drift`） | **放行** | `move_amount < 0`（減碼回現金）不受紅燈抑制 |
-| 左尾風險警示、情報追蹤與定時戰報 | **放行** | `risk_portfolio_downside`（含 MDD 黃／紅燈推播）、`risk_withdrawal_runway`、`defense_margin_call`（純減碼轉現金等價物）、`defense_structure_break`（目標轉 `BOXX`）、`defense_gamma_fragility`（高 IV 事件風險）、`defense_hedge_advice`（Re-hedge）、`defense_macro_tail_risk`、`defense_event_calendar`、`defense_fundamental_thesis`、`telemetry_orders`、`alpha_wall_break`（盤中候選／T+1 確認跌破）、`briefing_*`；靜默白名單之 `EXIT`、`CC_CLOSE`、`PRE_EXECUTION_REMINDER`、`SCHEDULED_EXECUTION`、`BOXX_SWEEP` 亦照常放行 |
+| 左尾風險警示、情報追蹤與定時戰報 | **放行** | `risk_portfolio_downside`（含 MDD 黃／紅燈推播）、`risk_withdrawal_runway`、`defense_margin_call`（純減碼轉現金等價物）、`defense_structure_break`（目標轉 `BOXX`）、`defense_gamma_fragility`（高 IV 事件風險）、`defense_hedge_advice`（僅 VIX 急升的 SPY 對沖建議；NRO 期權掃描的 Re-hedge 卡已隨該推播移除）、`defense_macro_tail_risk`、`defense_event_calendar`、`defense_fundamental_thesis`、`telemetry_orders`、`alpha_wall_break`（盤中候選／T+1 確認跌破）、`briefing_*`；靜默白名單之 `EXIT`、`CC_CLOSE`、`PRE_EXECUTION_REMINDER`、`SCHEDULED_EXECUTION`、`BOXX_SWEEP` 亦照常放行 |
 
 ## 3. UI 元件管線（`cogs/settings_ui.py` & `cogs/terminal.py`）
 
@@ -167,9 +168,10 @@ self.update_settings._callback = compat_callback
 - `nexus_core/tests/unit/test_retired_push_channels.py`：退役頻道不得殘留於註冊表、別名、預設情境的測試
 - `nexus_core/tests/unit/test_rollover_channel_routing.py`：轉倉情境／出場分層 → 頻道對照的窮舉測試
 - `nexus_core/database/migrations/v079_add_portfolio_mode.py`：`portfolio_mode` 欄位遷移
-- `nexus_core/database/cache.py`：`_KV_CACHE_DEDUP_KEY_PREFIXES` 每日去重旗標清理白名單（含 `mdd_guard_`、`cc_close_`）
+- `nexus_core/database/cache.py`：`_KV_CACHE_DEDUP_KEY_PREFIXES` 每日去重旗標清理白名單（含 `mdd_guard_`、`cc_close_`、`push_live_`）
 - `nexus_core/services/mdd_guard_service.py`、`nexus_core/market_analysis/mdd_lockout_policy.py`：30D MDD 守門推播（`risk_portfolio_downside`）與紅燈鎖定攔截／出場轉 `BOXX` 原則
 - `nexus_core/cogs/trading/cc_close_scheduler.py`、`nexus_core/cogs/embed_builders/alert_embeds/cc_close_alerts.py`：Covered Call 次日平倉提醒與執行推播（`trim_covered_call`）
+- `nexus_core/cogs/trading/minus3x_live_scheduler.py`：推播引擎 −3x 清倉實推（`defense_margin_call`；雙旗標預設關閉）
 - `nexus_core/tests/unit/test_kv_cache_dedup_whitelist.py`：AST 掃描強制新增去重旗標必須登記白名單
 - `nexus_core/tests/unit/test_settings_interactive.py`：互動設定視圖與 Modal 單元測試
 - `nexus_core/tests/unit/test_notification_toggles.py`：通知偏好資料庫開關與視圖單元測試
