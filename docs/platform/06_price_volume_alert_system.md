@@ -58,7 +58,7 @@
 - **K 棒時段有效性與新鮮度守衛（`_is_evaluable_session_bar`）**：
   - `include_extended=False`：僅允許 `bar_time.date() == now_et.date()` 且 `bar_time < close_et` 的常規盤 K 棒；前一場次的棒（例如隔日 `09:32` 讀到昨日 `15:45` 棒）以及起始時間在今日收盤時刻（含）之後的列（如 `16:00` 列）一律跳過。
   - `include_extended=True`：要求 K 棒與當前時刻屬於同一 23/5 交易日（`market_time.get_23x5_session_date(bar.bar_time) == market_time.get_23x5_session_date(now_et)`），且通過嚴格新鮮度檢查 $15\text{ 分鐘} \le (\text{now\_et} - \text{bar\_time}) \le 45\text{ 分鐘}$，避免無夜盤成交的冷門股拿數小時前舊棒觸發過期警報。
-- **KV Cache 防重複發送**：`price_volume_alert_{user_id}_{symbol}_{YYYYMMDD}` —— `YYYYMMDD` 取自 `market_time.get_23x5_session_date(bar.bar_time)`（常規盤等同 K 棒日曆日；跨午夜夜盤 `20:00–24:00 ET` 歸屬至隔日交易日，避免跨日被拆成兩個去重鍵）——每位使用者、每個標的、每個 23/5 交易日最多一則警報。
+- **KV Cache 防重複發送**：`price_volume_alert_{user_id}_{symbol}_{YYYYMMDD}` —— `YYYYMMDD` 取自 `market_time.get_23x5_session_date(bar.bar_time)`（常規盤等同 K 棒日曆日；跨午夜夜盤 `20:00–24:00 ET` 歸屬至隔日交易日，避免跨日被拆成兩個去重鍵）——每位使用者、每個標的、每個 23/5 交易日最多一則警報。去重旗標改由 `notify(dedup_key=...)` 寫入，只在警報實際入列後才寫，頻道關閉或入列失敗不會燒掉旗標。
 
 ## 6. 互動指令與 `/notif_settings`
 

@@ -136,7 +136,7 @@ $$
 
 兩者都是**收緊**而非放寬。
 
-**資料來源**：UOA 歷史由 30 分鐘深度心跳（`IntradayScanPipeline._build_watchlist_heartbeat_embed`）在計算完 UOA 後一併寫入 `uoa_history`（與既有的 `kv_cache` 快取共用同一份資料，零額外期權鏈抓取成本）。`kv_cache` 的 `uoa_{SYMBOL}` 是 `ON CONFLICT DO UPDATE` 的 upsert，每輪覆蓋前一輪，結構上無法回看，因此必須另立資料表。保留期 10 個交易日（覆蓋 5 個交易日窗並留一倍緩衝，以交易日計算，不必猜測連假長度），由 03:00 ET 離峰排程清理。
+**資料來源**：UOA 歷史由 30 分鐘深度掃描（`IntradayScanPipeline._refresh_uoa_cache`；個股深度心跳推播已移除，此資料步驟保留）在計算完 UOA 後一併寫入 `uoa_history`（與既有的 `kv_cache` 快取共用同一份資料，零額外期權鏈抓取成本）。`kv_cache` 的 `uoa_{SYMBOL}` 是 `ON CONFLICT DO UPDATE` 的 upsert，每輪覆蓋前一輪，結構上無法回看，因此必須另立資料表。保留期 10 個交易日（覆蓋 5 個交易日窗並留一倍緩衝，以交易日計算，不必猜測連假長度），由 03:00 ET 離峰排程清理。
 
 ### 2.5 條件五：二元宏觀與財報事件安全閥
 前四項通過後發動實體檢查：
@@ -317,7 +317,7 @@ flowchart TD
 - `nexus_core/market_analysis/atr_utils.py`：`fetch_atr_15m()`
 - `nexus_core/database/calendar_cache.py`：財報快取查詢 `get_cached_earnings()`
 - `nexus_core/market_analysis/dynamic_rollover/structural_signals.py`：條件一趨勢延續變體的持續站穩根數統計 `count_structure_held_bars()`（與路由層 `regime_classifier.py` 共用同一份演算法）
-- `nexus_core/database/uoa_history.py`：條件四回看窗的資料來源 `get_recent_uoa()` / 心跳寫入 `save_uoa_observations()` / 保留期清理 `purge_stale_uoa_history()`
+- `nexus_core/database/uoa_history.py`：條件四回看窗的資料來源 `get_recent_uoa()` / 深度掃描寫入 `save_uoa_observations()` / 保留期清理 `purge_stale_uoa_history()`
 - `nexus_core/database/migrations/v077_add_uoa_history.py`：`uoa_history` 資料表定義（去重鍵為 symbol + 15m bar + 合約識別，避免同一事實被多次記錄）
 - `nexus_core/market_time.py`：回看窗基準點 `get_trading_days_ago_utc()`（NYSE 行事曆，只計入已開盤的交易日）
 - `nexus_core/tests/unit/test_regime_iii_b_trend_continuation.py`：條件一／條件四兩項放寬的專屬測試，含「同一份資料在嚴格模式下必須不通過」的對照測項

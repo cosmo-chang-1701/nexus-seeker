@@ -160,6 +160,8 @@ migration v088（v1.14.1）清空 `historical_iv` 後，IVR 需累積 `min_histo
 
 `nexus_core/market_analysis/volatility_inspector.py` 的 `inspect_symbol` 一律使用正典 `SentimentEngine.fetch_and_calculate_iv_metrics()`（`IVMetrics`），不再讀 Yahoo `info["impliedVolatility"]`，也不再以最近到期 ATM 期權鏈 fallback，更不再用 HV20 區間自算「IV Rank」（IV Rank 母體嚴禁混入已實現波動率）。
 
+**推播範圍**：手動查詢（`/iv_scan`、`/iv_rank`、`/market` 面板的「高波動掃描」按鈕）仍使用此偵測器（`VolatilityInspector.run_scan`）；15 分鐘巡邏也仍會執行它，但現在只推播其「高 IV 事件風險」警告（`is_high_risk_vol` → 頻道 `defense_gamma_fragility`，去重鍵 `iv_alert_{uid}_{symbol}_{strategy}_{YYYYMMDD}`，每人每標的每策略每日一次）；低 IV 廉價期權機會的推播已移除。
+
 - **IVR 未知／非 LIVE_IV 即 fail-closed**：`iv_rank is None`、`current_iv` 為 `None` 或 $\le 0$、或 `iv_source != "LIVE_IV"` 時直接回傳 `None`，且在 EMA／GEX／到期日等昂貴呼叫之前返回；母體重建期（見 5.1）偵測器保持沉默而不是猜測。
 - **機會定義**：$\text{IVR} < 25\%$、$\text{IV} < \text{HV}_{20}$（`hv_20`）且具備動能；`iv_rank` 與 `iv_p` 皆為正典 IV Rank，另回報 `iv_source`、`iv_history_count`。
 - **IV Crush 警示**：僅在 $\text{IVR} > 80\%$ 且財報「尚未公布且 24 小時內」（`is_imminent and not is_released`）時成立；已公布（`tte_hours` 為負）不警示。策略文字順序：高風險事件（防禦）優先，其次財報 7 天內的牛市價差，其餘為單邊 Call。
@@ -171,7 +173,7 @@ migration v088（v1.14.1）清空 `historical_iv` 後，IVR 需累積 `min_histo
 
 **/x 呈現層**：`event_loading_applied` 為真時，「市場 IV」一律顯示 $\text{current\_iv} / 1.4$ 的還原值，括號內以「不額外加載事件乘數」說明；面板**不得出現「×1.4」字樣**。例：快照 `current_iv = 1.02738`（`event_loading_applied = true`）顯示 $73.4\%$，與市場實際報價一致。有跨式與 HV20 時括號列「跨式 IV/HV20 = r.rrx」（沒有跨式只有 HV20 則以顯示用 IV（事件加載時為 ÷1.4 還原值）列「IV/HV20」——事件加載且無跨式時照常印出；只有 `HV_PROXY` 且無跨式時不印比值）。7 日 1σ 區間在沒有跨式時 EM 與 IV 成正比，同樣 ÷1.4 還原（見 [`02_expected_move_and_max_pain.md`](02_expected_move_and_max_pain.md) §5.7）。
 
-**Kelly 不再受 ×1.4 間接影響**：/x 的 Kelly 改為純 β 計算（`optimize_position_risk(iv_ratio_adjust=False)`），不再以放大後的 `stock_iv` 計算 IV÷VIX 比，因此 ×1.4 不會再間接壓低 /x 建議口數；15 分鐘掃描與 terminal/analysis 仍沿用 IV 比，**逐位元不變**（見 [`../risk_portfolio/02_vix_battle_ladder_and_kelly.md`](../risk_portfolio/02_vix_battle_ladder_and_kelly.md) §5.8）。若要全域移除 ×1.4（含 IVR 與推播），屬引擎變更，需另案評估。
+**Kelly 不再受 ×1.4 間接影響**：/x 的 Kelly 改為純 β 計算（`optimize_position_risk(iv_ratio_adjust=False)`），不再以放大後的 `stock_iv` 計算 IV÷VIX 比，因此 ×1.4 不會再間接壓低 /x 建議口數；terminal/analysis 仍沿用 IV 比，**逐位元不變**（見 [`../risk_portfolio/02_vix_battle_ladder_and_kelly.md`](../risk_portfolio/02_vix_battle_ladder_and_kelly.md) §5.8）。若要全域移除 ×1.4（含 IVR 與推播），屬引擎變更，需另案評估。
 
 ## 6. 核心程式碼檔案路徑關聯
 

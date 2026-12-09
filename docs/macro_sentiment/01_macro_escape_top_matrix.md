@@ -137,7 +137,7 @@ $\Delta_{\beta\text{-weighted}}$ 直接複用 `user_ctx.total_weighted_delta`（
 
 **核心持倉（$\ge 100$ 股）與零股（$< 100$ 股）防禦優先序協調**：與兩級體制避險（[`../strategies/04_dynamic_rollover_state_machine.md`](../strategies/04_dynamic_rollover_state_machine.md) §2.12）一致，針對不足 `100` 股之零股嚴禁額外開立 `-3x` 反向 ETF 避險單（僅採直接現股減碼 $\to$ `BOXX`）；針對 $\ge 100$ 股核心部位面對系統性危機時，亦優先評估直接現股減碼 $\to$ `BOXX` 或單腿個股／大盤保護性 Put（Protective Put），僅在確認為無明顯基差背離之系統性拋售並通過深跌破位三重硬鎖時，始得動用 `-3x` 反向 ETF。
 
-⚠️ **保護性 Put 指令必須標記 `trade_category = "HEDGE"`**：`hedging._sum_hedge_only_delta` 以此欄位區分「對沖」與「刻意建立的方向性部位」，標記錯誤會導致對沖績效引擎誤判、在多頭共振訊號出現時建議使用者平掉自己的保護。
+⚠️ **保護性 Put 指令必須標記 `trade_category = "HEDGE"`**：對沖績效引擎（`hedging.analyze_hedge_performance`）以此欄位區分「對沖」與「刻意建立的方向性部位」，標記錯誤會使對沖績效與 Brinson 歸因失真。（原先依此欄位建議解除對沖的函式已隨死碼移除，不再有自動建議平掉保護的路徑。）
 
 ### 2.6 安全提領紅線（RRP 流動性退潮）
 `/market` 面板「安全提領紅線」由 `get_safety_payout_threshold()`（`market_analysis/trading_orchestration.py`）決定應保留的現金底線，依序判定：
@@ -188,7 +188,7 @@ $$\text{Payout} = \begin{cases}
 
 ```mermaid
 flowchart TD
-    Start([排程觸發: 04:00/08:45/15m 心跳]) --> FetchMacro[抓取 CME ZQ 期貨, CPI, WTI, VTS, Net GEX]
+    Start([排程觸發: 04:00/08:45/15m 巡邏]) --> FetchMacro[抓取 CME ZQ 期貨, CPI, WTI, VTS, Net GEX]
     FetchMacro --> SanityCheck{"數值合理性閘門<br/>Sanity Gating"}
 
     SanityCheck -- 異常/未解釋飽和 --> FallbackState["啟動 0.50 靜態備援<br/>macro_fedwatch_is_fallback=1"]
@@ -284,7 +284,7 @@ flowchart TD
 - **不減碼**：情境 6 只建議組合層級的保護性 Put（固定標的 `SPY`），不針對個別持倉，因此與 Buy & Hold 策略相容。
 
 ### 5.4 WATCH 級 `trade_category` 誤標的下游後果
-若買進的保護性 Put 未以 `trade_category = "HEDGE"` 登錄，`hedging._sum_hedge_only_delta` 會把它排除在「可解除的對沖曝險」之外，視為一筆刻意建立的方向性部位。後果不僅是統計失真：當多頭共振訊號出現、對沖建議引擎判斷「有對沖可解除」時，會反過來建議使用者**平掉自己剛買的保護**——這與 [`06_brinson_performance_attribution.md`](../risk_portfolio/06_brinson_performance_attribution.md) §5.3 記載的 `suggest_hedge_unlock()` 早期誤把「組合總 Delta < 0」等同於「有對沖掛著」是同一類錯誤。
+若買進的保護性 Put 未以 `trade_category = "HEDGE"` 登錄，對沖績效引擎會把它視為一筆刻意建立的方向性部位而排除在對沖曝險之外，造成統計與歸因失真。目前系統已沒有「多頭共振時建議解除對沖」的自動路徑（見 [`06_brinson_performance_attribution.md`](../risk_portfolio/06_brinson_performance_attribution.md) §5.3 的歷史說明），因此後果限於績效歸因，不會反過來建議使用者平掉自己的保護。
 
 ### 5.5 WATCH 級組合已淨平/淨空的 Fail-Safe
 `total_weighted_delta <= 0` 代表組合已無下檔方向性曝險（淨平或淨空），此時買進保護性 Put 在邏輯上是「加碼防護一個不存在的風險」，語意矛盾。系統偵測到此情形時直接回傳空指令列表，不建議任何動作。

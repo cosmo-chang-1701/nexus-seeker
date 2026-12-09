@@ -154,6 +154,8 @@ EPS（當季、去年同期）與營收（當季、前一季、去年同期）�
 
 **推播去重**：排程路徑每標的每個美東交易日只評估一次（記憶體日記憶，暫時性失敗不記憶）；DDP 以 `ddp_signals(symbol, fiscal_period)` 唯一索引（v096）限制每標的每財季只推播一次，`fiscal_period` 為最新已公布季報日期。`/ddp_scan` 與管理員強制掃描只回覆呼叫者，不寫入 `ddp_signals`、不消耗該財季的推播名額。
 
+**DDP 是 15 分鐘巡邏（`MarketScanCog`）唯一仍會推播的基本面訊號**（另一類是高 IV 事件風險警告）：廉價期權、NRO 期權掃描執行決策與 Re-hedge 推播已移除。自動掃描先篩出實際可接收者——開啟 `alpha_market_signals`、帳戶資料讀取成功、未處於 MDD 紅燈鎖定、且符合個人警報模式（`option_alert_mode`：關閉／全部／僅持倉）——**沒有任何可接收者時不寫入 `ddp_signals`**，名額不會被消耗，之後有人符合條件時仍可推播；有可接收者時才以 `record_signal()` 搶占該財季名額（回傳 `True` 才推），再對每位接收者依 `ddp_alert_{uid}_{SYMBOL}_{YYYYMMDD}` 每日去重推送。
+
 ### 5.3 TDP 缺失指標防誤判 (Incomplete Metrics Guard)
 在盤中即時雷達掃描中，若因期權鏈流動性不足或行情源中斷導致 `ma20`、`max_pain` 與 `volume_poc` 均為 `None`，若機械式比對 `current_price < metric` 會導致條件被繞過而誤判為折價成立。`skew_commentary.py:336` 設立安全閥：
 ```python

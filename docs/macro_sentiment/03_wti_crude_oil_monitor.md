@@ -127,7 +127,7 @@ flowchart TD
 
 ### 5.2 深夜靜默維護時段（Quiet Hours）與 23/5 交易日去重
 - `03:00` 至 `04:00 ET` 期間（對齊美股 23/5 每日結算維護空窗），監控器仍抓取 `CL=F` 報價並更新 SQLite 快取（`macro_wti` 與 `macro_wti_prev_30m`），維持 30 分鐘基準的連續性；但完全略過使用者評估與 Discord DM 派發。`CL=F` 休市時段則整輪略過。
-- KV Cache 去重鍵 `wti_alert_{uid}_{today_str}_{alert_type}` 之 `today_str` 採用 `market_time.get_23x5_session_date()`，使跨午夜夜盤（`20:00–24:00 ET`）與隔日盤中共用同一交易日去重窗口。
+- KV Cache 去重鍵 `wti_alert_{uid}_{today_str}_{alert_type}` 之 `today_str` 採用 `market_time.get_23x5_session_date()`，使跨午夜夜盤（`20:00–24:00 ET`）與隔日盤中共用同一交易日去重窗口。旗標由 `notify(dedup_key=...)` 寫入，只在警報實際入列後才寫（頻道關閉或入列失敗不燒旗標）。
 
 ### 5.3 能源關聯持倉自動標記
 - 當某用戶觸發警報時，系統自動交叉比對該用戶當前的自選清單（`get_user_watchlist`）與持倉（`get_user_holding_symbols`）。

@@ -210,7 +210,7 @@ flowchart TB
 
 | 序號 | 技術規格書檔案 | 核心主題與量化突破 | 關鍵量化門檻與約束 | 核心對應程式碼 |
 |:---|:---|:---|:---|:---|
-| 26 | [`01_dual_watchlist_pipelines.md`](architecture/01_dual_watchlist_pipelines.md) | 雙自選標的心跳管線架構與排程隔離 | 15m 自選雷達推播已移除（改為 `/x` 手動查詢）；30m 深度分析心跳獨立排程並受 85% RAM 閘門約束 | `market_analysis/intraday_pipeline/pipeline.py` |
+| 26 | [`01_dual_watchlist_pipelines.md`](architecture/01_dual_watchlist_pipelines.md) | 雙自選標的心跳管線架構與排程隔離 | 15m 自選雷達推播已移除（改為 `/x` 手動查詢）；30m 深度掃描（進場顧問、牆突破、UOA 快取更新；個股深度心跳推播已移除）獨立排程並受 85% RAM 閘門約束 | `market_analysis/intraday_pipeline/pipeline.py` |
 | 27 | [`02_pre_market_cache_aside.md`](architecture/02_pre_market_cache_aside.md) | 盤前 08:45 預熱與 SQLite Cache-Aside 機制 | 08:45 ET 盤前全標的預熱, 30s 冷卻, 2% 價格偏離度重算, SingleFlight 併發摺疊 | `cogs/trading/pre_market.py` |
 | 28 | [`03_dual_service_and_proxy.md`](architecture/03_dual_service_and_proxy.md) | 雙服務架構與三階式降級代理 | 第 1 階 Edge 快照 $\to$ 第 2 階 Playwright 實時 Scrape $\to$ 第 3 階 本地 yfinance 直連 | `services/market_data_service/options.py` |
 | 29 | [`04_engineering_standards.md`](architecture/04_engineering_standards.md) | 量化系統工程規範與 Discord 防爆分頁原則 | 10 標的分頁 (37.7% 安全裕度), `chunk_embeds` 雙約束背包, 單訊息就地換頁 | `cogs/embed_builders/market_embeds.py` |
@@ -277,7 +277,7 @@ graph LR
 
 1. **微服務邊界與降級策略**：研讀 [`03_dual_service_and_proxy.md`](architecture/03_dual_service_and_proxy.md)，理解 `nexus_core` 與 `nexus_edge_scraper` 職責分離及三階式降級穿透機制。
 2. **快取穿透防護與預熱**：研讀 [`02_pre_market_cache_aside.md`](architecture/02_pre_market_cache_aside.md)，掌握盤前 08:45 ET 批次計算、SingleFlight 併發請求摺疊與價格偏離快取自癒。
-3. **高併發定時任務排程**：研讀 [`01_dual_watchlist_pipelines.md`](architecture/01_dual_watchlist_pipelines.md)，掌握 15m 與 30m 心跳管線在資料來源、記憶體快取與通知頻道的完全隔離。
+3. **高併發定時任務排程**：研讀 [`01_dual_watchlist_pipelines.md`](architecture/01_dual_watchlist_pipelines.md)，掌握 15m 巡邏與 30m 深度掃描管線在資料來源、記憶體快取與通知頻道的完全隔離。
 4. **前端交互與防爆分頁**：研讀 [`04_engineering_standards.md`](architecture/04_engineering_standards.md)，掌握 Discord API 4096 字元限制下之雙約束背包演算法、單訊息就地換頁以及 SQLite 遷移引擎自癒。
 5. **參數校準與前向蒐集**：研讀 [`05_calibration_harness_and_forward_collection.md`](architecture/05_calibration_harness_and_forward_collection.md)，掌握哪些門檻現在就能回測、哪些只能從前向蒐集取得證據，以及「工具只產報告、人工審核後才改常數」的流程。
 
@@ -327,7 +327,7 @@ graph LR
 |:---|:---|
 | [`platform/01_analyst_agent_reporting.md`](platform/01_analyst_agent_reporting.md) | Analyst Agent 報告排程：盤前財報／估值調整、盤後綜合風險結算、正式路徑與孤兒路徑辨識 |
 | [`platform/02_order_management_and_telemetry.md`](platform/02_order_management_and_telemetry.md) | 委託單管理資料庫與 UI、遙測定價對齊引擎三向量 |
-| [`platform/03_notification_center.md`](platform/03_notification_center.md) | 互動設定架構、依下行風險影響分組的 6 模組 29 頻道通知中心、由屬性衍生的預設情境（含 B&H 防守） |
+| [`platform/03_notification_center.md`](platform/03_notification_center.md) | 互動設定架構、依下行風險影響分組的 6 模組 25 頻道通知中心、由屬性衍生的預設情境（含 B&H 防守） |
 | [`platform/04_calendar_translation_engine.md`](platform/04_calendar_translation_engine.md) | 事件日曆共用閘道、150+ 總經事件中英對照與聯準會官員演講解析引擎 |
 | [`platform/05_embed_architecture_and_dm_queue.md`](platform/05_embed_architecture_and_dm_queue.md) | Embed 輸出集中化規範、`NexusEmbed` 視覺一致性、持久化 DM 佇列投遞層 |
 | [`platform/06_price_volume_alert_system.md`](platform/06_price_volume_alert_system.md) | 個股 15 分鐘價量突破警報系統、K 棒完整性防呆、雙模警報支援 |

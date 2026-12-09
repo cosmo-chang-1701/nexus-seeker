@@ -93,7 +93,7 @@ $$
 
 ## 3. 決策邏輯與狀態機 / 流程圖
 
-**快速偵測路徑（15m K 收盤對齊）**：除了 :10/:40 深度心跳，`IntradayScanPipeline._run_wall_break_fast_loop` 在 :03/:18/:33/:48 ET 以深度心跳快取的 `WatchlistEvaluation`（年齡上限 40 分鐘，更舊代表深度心跳被跳過、GEX 快照不可信，改由下一次深度掃描的最近 2 根 K 棒補偵測）重跑偵測，把 15m K 收盤後的延遲由 10–25 分鐘壓到約 3 分鐘。快速路徑使用 `WallBreakMonitor(detect_only=True)`：**不寫今日錨點、不做 T+1 結算**（兩者只屬於深度心跳，今日牆以當日最後一次深度掃描為準），不新增任何期權鏈／GEX 抓取（僅在預檢觸及錨點牆時才與深度路徑一樣抓 15m K 線），判定門檻不變。深度掃描進行中時快速路徑略過。兩條路徑可能偵測同一事件，但 `wall_break_events` 的 `UNIQUE(symbol, trade_date, direction, trigger_kind)` 與 `INSERT OR IGNORE` 保證只有真正新增者進入推播，不會重複。**收盤後 16:03 補跑一輪**（半日市 13:03）：最後一根常規盤 15m K 棒（15:45–16:00）在 16:00 才定案，盤中最後一輪（15:48）只看得到 15:30 棒，因此快速路徑在 `market_time.is_within_post_close_window()`（收盤後 15 分鐘內，NYSE 行事曆，週末／假日不成立）內額外放行一輪；16:18 起不再執行，深度心跳 `_run_loop` 收盤後仍待機。錨點參考日一律取「今日場次之前最近一個已收盤交易日」（以今日 00:00 ET 呼叫 `get_last_completed_trading_date`），盤中與收盤後一致，否則收盤後會把前一交易日的錨點誤判為過期。獨立開關 `WALL_BREAK_FAST_PASS_ENABLED`。
+**快速偵測路徑（15m K 收盤對齊）**：除了 :10/:40 深度掃描，`IntradayScanPipeline._run_wall_break_fast_loop` 在 :03/:18/:33/:48 ET 以深度掃描快取的 `WatchlistEvaluation`（年齡上限 40 分鐘，更舊代表深度掃描被跳過、GEX 快照不可信，改由下一次深度掃描的最近 2 根 K 棒補偵測）重跑偵測，把 15m K 收盤後的延遲由 10–25 分鐘壓到約 3 分鐘。快速路徑使用 `WallBreakMonitor(detect_only=True)`：**不寫今日錨點、不做 T+1 結算**（兩者只屬於深度掃描，今日牆以當日最後一次深度掃描為準），不新增任何期權鏈／GEX 抓取（僅在預檢觸及錨點牆時才與深度路徑一樣抓 15m K 線），判定門檻不變。深度掃描進行中時快速路徑略過。兩條路徑可能偵測同一事件，但 `wall_break_events` 的 `UNIQUE(symbol, trade_date, direction, trigger_kind)` 與 `INSERT OR IGNORE` 保證只有真正新增者進入推播，不會重複。**收盤後 16:03 補跑一輪**（半日市 13:03）：最後一根常規盤 15m K 棒（15:45–16:00）在 16:00 才定案，盤中最後一輪（15:48）只看得到 15:30 棒，因此快速路徑在 `market_time.is_within_post_close_window()`（收盤後 15 分鐘內，NYSE 行事曆，週末／假日不成立）內額外放行一輪；16:18 起不再執行，深度掃描 `_run_loop` 收盤後仍待機。錨點參考日一律取「今日場次之前最近一個已收盤交易日」（以今日 00:00 ET 呼叫 `get_last_completed_trading_date`），盤中與收盤後一致，否則收盤後會把前一交易日的錨點誤判為過期。獨立開關 `WALL_BREAK_FAST_PASS_ENABLED`。
 
 ```mermaid
 flowchart TD
@@ -228,7 +228,7 @@ $$
 
 #### 3.3.5 推送時點
 
-只由 :10/:40 深度心跳處理；快速偵測路徑（`detect_only`）不結算也不升級。結算與進場評估都需要非過期的 GEX。
+只由 :10/:40 深度掃描處理；快速偵測路徑（`detect_only`）不結算也不升級。結算與進場評估都需要非過期的 GEX。
 
 - **結算推送**：T+1 結算出 CONFIRMED 的當輪即評估並推卡（最早 10:00 ET）。10:00–11:30 ET 內閘門②必不通過，故為 P2。若結算晚於 15:20 ET 且閘門全過，仍推 P2，卡上原因為「進場時窗：非 T+1 當日確認期 …，不發准入指令」。若結算恰好落在 11:30–15:20 ET 確認期內且閘門全過但因資金、停損鎖、結構數值或上限等條件降為 P2，其去重層級採 `FUND`。
 - **確認期升級**：11:30–15:20 ET 的後續各輪重估當日已定案的 CONFIRMED 突破事件。僅在結構再核對通過、閘門全過且結構數值可讀回時推送：資金條件滿足為 P1，否則（資金不足、當日上限等）為 P2。閘門或結構未過則不推。
@@ -273,7 +273,7 @@ $$
 | `wall_anchor` 保留期 | 14 日 | 03:00 ET 維護 `purge_stale_wall_break()` | `nexus_core/database/wall_break.py` |
 | `wall_break_events`／`wall_break_t1_sent` 保留期 | 180 日 | 同上 | `nexus_core/database/wall_break.py` |
 | `WALL_BREAK_ALERT_ENABLED` | 預設 `true` | 環境變數；僅抑制推播 | `nexus_core/config.py` |
-| `WALL_BREAK_FAST_PASS_ENABLED` | 預設 `true` | 環境變數；僅關閉 :03/:18/:33/:48 快速偵測，深度心跳偵測不受影響 | `nexus_core/config.py` |
+| `WALL_BREAK_FAST_PASS_ENABLED` | 預設 `true` | 環境變數；僅關閉 :03/:18/:33/:48 快速偵測，深度掃描偵測不受影響 | `nexus_core/config.py` |
 | `_WALL_BREAK_FAST_SLOT_MINUTES` | `(3, 18, 33, 48)` | 快速偵測時槽（15m K 收盤後約 3 分鐘；偵測延遲由 10–25 分鐘降至約 3 分鐘；收盤後 16:03／半日市 13:03 另補跑一輪以涵蓋收盤棒） | `nexus_core/market_analysis/intraday_pipeline/pipeline.py` |
 | `_FAST_EVAL_MAX_AGE_SECONDS` | `2400` (40 分鐘) | 快速路徑可用的深度評估快取最大年齡 | `nexus_core/market_analysis/intraday_pipeline/pipeline.py` |
 | 去重鍵前綴 | `wall_break_` | 已登記於每日去重清理白名單 | `nexus_core/database/cache.py` |
@@ -341,7 +341,7 @@ $$
 - `nexus_core/services/wall_break_service.py`
   - `WallBreakMonitor`: 錨點 upsert、precheck、UOA 抓取、事件落庫、T+1 結算與推播編排（每個標的每輪只評估一次，結果送給所有追蹤者）
 - `nexus_core/market_analysis/intraday_pipeline/pipeline.py`
-  - `IntradayScanPipeline`: 對每個自選標的呼叫 `WallBreakMonitor`，獨立於心跳警報等級與進場顧問
+  - `IntradayScanPipeline`: 對每個自選標的呼叫 `WallBreakMonitor`，獨立於評估警報等級與進場顧問
 - `nexus_core/database/wall_break.py`
   - `wall_anchor`／`wall_break_events` 存取層與 `purge_stale_wall_break()`
 - `nexus_core/database/migrations/v101_add_t1_metrics_and_opex_reeval.py`

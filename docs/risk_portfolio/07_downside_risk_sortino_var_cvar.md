@@ -19,12 +19,12 @@
 
 ### 1.3 適用範圍
 - 離線回測：2025 轉倉回測引擎已刪除（結論見 `docs/strategies/04` §2.10）；日線策略回測（`calibration/regime_momentum_backtest.py`、`static_allocation_backtest.py`）沿用同一套指標。
-- 即時投組監控：`services/downside_risk_service.py` 以使用者目前的部位建構模擬報酬序列，盤中檢查回撤、收盤檢查回撤與 CVaR，經 `risk_portfolio_downside` 頻道推播；盤後戰報與 VTR 週報附上快照欄位。
+- 即時投組監控：`services/downside_risk_service.py` 以使用者目前的部位建構模擬報酬序列，盤中檢查回撤、收盤檢查回撤與 CVaR，經 `risk_portfolio_downside` 頻道推播；盤後戰報附上快照欄位。
 - **30D 滾動回撤守門（MDD Guard）**：`market_analysis/mdd_guard.py` 與 `services/mdd_guard_service.py` 以 16:15 ET 累積的新格式淨值指數（§2.9）追蹤近 30 個交易日回撤，於盤中每 15 分鐘與 16:15 ET 收盤判定 `NORMAL`／`YELLOW_COOLDOWN`／`RED_LOCKOUT` 燈號，經 `risk_portfolio_downside` 推播黃燈 `[P2]`／紅燈 `[P0]` 清倉回 `BOXX` 建議，並封鎖紅燈期間所有新倉推播；盤前／盤後戰報皆附「🛡️ 30D 滾動回撤守門」欄位。
 - 任何新的績效或風險評估（包括通知成效評估）都必須呼叫同一個模組 `market_analysis/downside_risk.py`，不得另行實作。
 
 ### 1.4 即時監控：為什麼推播回撤與 CVaR，而不推播 Sortino
-Sortino 是一年尺度的平均意義指標，一天之內幾乎不動，也沒有「越過某條線就該行動」的自然門檻，因此只出現在戰報與週報中用於評估。會在數日內惡化到需要檢視部位的是左尾：**回撤深度**（B&H 投資人被迫認賠的直接原因）與**尾部損失的量級與體制轉換**（CVaR）。推播只由這兩者觸發。
+Sortino 是一年尺度的平均意義指標，一天之內幾乎不動，也沒有「越過某條線就該行動」的自然門檻，因此只出現在戰報中用於評估（VTR 週報已移除）。會在數日內惡化到需要檢視部位的是左尾：**回撤深度**（B&H 投資人被迫認賠的直接原因）與**尾部損失的量級與體制轉換**（CVaR）。推播只由這兩者觸發。
 
 ---
 
@@ -244,7 +244,7 @@ stateDiagram-v2
 - `nexus_core/services/downside_risk_service.py`：持倉曝險讀取、模擬報酬序列與快取、盤中 / 收盤檢查、NAV 快照寫入、戰報快照。
 - `nexus_core/database/migrations/v082_add_portfolio_nav_daily.py`：`portfolio_nav_daily` 表。
 - `nexus_core/cogs/embed_builders/alert_embeds/downside_alerts.py`：`create_portfolio_downside_alert_embed()`、`create_downside_snapshot_fields()`。
-- `nexus_core/cogs/trading/pre_market.py`（08:45 預熱）、`cogs/trading/portfolio_monitor.py`（盤中檢查、VTR 週報快照）、`cogs/trading/after_market.py`（16:15 收盤任務）、`cogs/analyst_agent.py`（盤後戰報快照）。
+- `nexus_core/cogs/trading/pre_market.py`（08:45 預熱）、`cogs/trading/portfolio_monitor.py`（盤中檢查）、`cogs/trading/after_market.py`（16:15 收盤任務）、`cogs/analyst_agent.py`（盤後戰報快照）。
 - `nexus_core/tests/unit/test_downside_monitor.py`、`test_downside_risk_service.py`：階梯與重新武裝、CVaR 只在進入時推播、加碼不被算成報酬、盤中只走快取、頻道關閉不前進狀態。
 - `nexus_core/market_analysis/mdd_guard.py`：30D 滾動回撤守門純邏輯（D2 現金流中性淨值指數、狀態機、`effective_view`、戰報欄位格式化與常數）。
 - `nexus_core/services/mdd_guard_service.py`：MDD 守門唯讀查詢（`is_red_lockout_active`、`get_effective_mdd_view`、`build_mdd_report_field`）與收盤／盤中判定推播（`run_mdd_eod_job`、`run_mdd_intraday_checks`）。
