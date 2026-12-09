@@ -51,6 +51,7 @@ from typing import Any, Literal, Optional
 import config
 import market_time
 from cogs.trading.push_engine_ch1 import (
+    CH1_ACCOUNT_TIMEOUT_SECONDS,
     EVENT_OPEX_ARCHIVE,
     Ch1DryRunPhases,
     _extract_sto_candidates,
@@ -88,7 +89,11 @@ from market_analysis.push_engine.clock import (
     tail_core_time,
     to_et,
 )
-from market_analysis.push_engine.common import ExitDecision
+from market_analysis.push_engine.common import (
+    CH4_ACTION_MACRO_KEEP,
+    ExitDecision,
+    gap_shock_loss_pct_of_nav,
+)
 from market_analysis.push_engine.exits_hedge_cc import (
     MINUS3X_UNDERLYING,
     HoldingView,
@@ -130,6 +135,7 @@ from market_analysis.trading_orchestration import (
 )
 from market_analysis.uoa_telemetry import UOATradeInput, classify_uoa_trade
 from services import market_data_service, mdd_guard_service
+from services.account_snapshot import load_account_snapshot
 from services.bounded_cache import BoundedCache
 from services.llm_service import is_memory_safe
 from services.market_data_service.quote import get_quote
@@ -166,6 +172,7 @@ EVENT_EXECUTION = "EXECUTION"
 EVENT_BOXX = "BOXX_SWEEP"
 EVENT_OVERDUE = "OVERDUE_ACTION"
 EVENT_DATA_GAP = "EXIT_DATA_INVALID"
+EVENT_CH4_MACRO_KEEP = "CH4_MACRO_KEEP"
 # 僅掃描控制面與日結去重所需的事件類別，避免高頻 CH1 / OPEX_REEVAL 列填滿 LOG_SCAN_LIMIT
 _CONTROL_EVENT_KINDS: tuple[str, ...] = (
     EVENT_REGIME,
@@ -175,6 +182,7 @@ _CONTROL_EVENT_KINDS: tuple[str, ...] = (
     EVENT_DATA_GAP,
     EVENT_OVERDUE,
     EVENT_OPEX_ARCHIVE,
+    EVENT_CH4_MACRO_KEEP,
 )
 
 VERDICT_WOULD_PUSH = "WOULD_PUSH"
@@ -1480,6 +1488,88 @@ class PushEngineDryRunCog(commands.Cog):
         ):
             await self._ch4_tail_macro_node(tick)
 
+    async def _ch4_rolling_mdd(self, tick: _Tick, user_id: int) -> Optional[float]:
+        try:
+            view = await mdd_guard_service.get_effective_mdd_view(
+                user_id, tick.trade_date
+            )
+            return _finite(getattr(view, "last_dd", None))
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取使用者 {user_id} MDD 檢視失敗: {exc}"
+            )
+            return None
+
+    async def _ch4_account_nav(self, user_id: int) -> Optional[float]:
+        try:
+            account = await asyncio.wait_for(
+                load_account_snapshot(self.bot, user_id, need_nav=True),
+                timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
+            )
+            return _finite(getattr(account, "nav", None))
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取使用者 {user_id} NAV 失敗（fail-closed）: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            return None
+
+    async def _record_ch4_macro_keep(
+        self,
+        tick: _Tick,
+        user_id: int,
+        symbol: str,
+        decision: ExitDecision,
+        mdd_val: Optional[float],
+        nav_val: Optional[float],
+        notional: Optional[float],
+        stop_price: Optional[float],
+    ) -> bool:
+        """記錄低風險保留 INFO 列（每 trade_date／user／symbol 一筆）；失敗回 False 以重試。"""
+        seen_key = f"{tick.date_text}:{user_id}:{symbol}:{decision.action}"
+        if self._ch4_exit_seen.get(seen_key):
+            return True
+        rows = await self._log_rows(tick)
+        if rows is None:
+            return False
+        if any(
+            row.get("event_kind") == EVENT_CH4_MACRO_KEEP
+            and row.get("user_id") == user_id
+            and str(row.get("symbol") or "").upper() == symbol
+            for row in rows
+        ):
+            self._ch4_exit_seen[seen_key] = True
+            return True
+        gap_pct = gap_shock_loss_pct_of_nav(notional, nav_val)
+        ok = await self._record(
+            tick,
+            user_id=user_id,
+            event_kind=EVENT_CH4_MACRO_KEEP,
+            verdict=VERDICT_INFO,
+            reasons=decision.reasons,
+            channel=push_state.CHANNEL_CH4,
+            symbol=symbol,
+            payload={
+                "action": CH4_ACTION_MACRO_KEEP,
+                "rolling_30d_mdd": mdd_val,
+                "gap_loss_pct_nav": gap_pct,
+                "stop_price": stop_price,
+            },
+        )
+        if not ok:
+            return False
+        if tick.log_rows is not None:
+            tick.log_rows.insert(
+                0,
+                {
+                    "event_kind": EVENT_CH4_MACRO_KEEP,
+                    "user_id": user_id,
+                    "symbol": symbol,
+                },
+            )
+        self._ch4_exit_seen[seen_key] = True
+        return True
+
     async def _ch4_tail_macro_node(self, tick: _Tick) -> None:
         if self._node_done(NODE_CH4_TAIL_MACRO, tick):
             return
@@ -1526,7 +1616,46 @@ class PushEngineDryRunCog(commands.Cog):
                     is_trading_day=market_time.is_nyse_trading_day,
                     session_close_et=tick.session.session_close_et,
                 )
+                mdd_val: Optional[float] = None
+                nav_val: Optional[float] = None
+                notional: Optional[float] = None
                 if decision.should_act:
+                    # 惰性載入：僅在首次判定為 P0 時才讀 MDD／NAV／現價，
+                    # 以評估低風險保留例外
+                    mdd_val = await self._ch4_rolling_mdd(tick, user_id)
+                    nav_val = await self._ch4_account_nav(user_id)
+                    shares_val = _finite(ch4_pos.shares)
+                    if shares_val is not None and shares_val > 0:
+                        last = await self._last_price(tick, symbol)
+                        if last is not None and last > 0:
+                            notional = shares_val * last
+                    decision = await asyncio.to_thread(
+                        evaluate_ch4_macro_overnight_flatten,
+                        symbol,
+                        now_utc=now_utc,
+                        entry_price=entry_price,
+                        stop_price=stop_price,
+                        events=events,
+                        calendar_known=known,
+                        is_trading_day=market_time.is_nyse_trading_day,
+                        session_close_et=tick.session.session_close_et,
+                        rolling_30d_mdd=mdd_val,
+                        position_notional=notional,
+                        account_nav=nav_val,
+                    )
+                if decision.action == CH4_ACTION_MACRO_KEEP:
+                    if not await self._record_ch4_macro_keep(
+                        tick,
+                        user_id,
+                        symbol,
+                        decision,
+                        mdd_val,
+                        nav_val,
+                        notional,
+                        stop_price,
+                    ):
+                        retry_needed = True
+                elif decision.should_act:
                     outcome = await self._emit_ch4_p0_once(
                         tick, user_id, symbol, decision
                     )

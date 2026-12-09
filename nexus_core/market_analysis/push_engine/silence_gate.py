@@ -27,7 +27,12 @@ from market_analysis.push_engine.clock import (
     tail_confirm_window_utc8_label,
     to_et,
 )
-from market_analysis.push_engine.common import CH4_ACTION_MACRO_FLATTEN, ExitDecision
+from market_analysis.push_engine.common import (
+    CH4_ACTION_MACRO_FLATTEN,
+    CH4_ACTION_MACRO_KEEP,
+    ExitDecision,
+    gap_shock_loss_pct_of_nav,
+)
 
 Priority = Literal["P0", "P1", "P2"]
 SignalKind = Literal[
@@ -55,6 +60,10 @@ CH4_EXEMPT_MIN_ADV_DOLLAR = 500_000_000.0
 CH4_EXEMPT_MIN_ROLLING_30D_MDD = -0.025
 CH4_MACRO_NEXT_OPEN_WINDOW_HOURS = 8.0
 _EPS = 1e-9
+
+# 通道 4 總經前夕低風險保留例外（30 日滾動 MDD 為 ≤ 0 的小數，例 -0.019）
+CH4_MACRO_KEEP_MIN_ROLLING_30D_MDD: float = -0.02
+CH4_MACRO_KEEP_MAX_GAP_LOSS_PCT_NAV: float = 0.5
 _NEXT_SESSION_LOOKAHEAD_DAYS = 10
 
 # 不使用單獨的 "FOMC"／"非農"：會誤中會議紀要、經濟預測與小非農（ADP）。
@@ -263,6 +272,11 @@ def _finite_float(value: Optional[float]) -> bool:
     return value is not None and not isinstance(value, bool) and math.isfinite(value)
 
 
+def _pct_text(value: float) -> str:
+    """百分比文字，負號以 U+2212 顯示。"""
+    return f"{value:.2f}%".replace("-", "−")
+
+
 def _default_weekday_trading_day(d: date) -> bool:
     return d.weekday() < 5
 
@@ -419,12 +433,18 @@ def evaluate_ch4_macro_overnight_flatten(
     calendar_known: bool,
     is_trading_day: Callable[[date], bool],
     session_close_et: Optional[time] = None,
+    rolling_30d_mdd: Optional[float] = None,
+    position_notional: Optional[float] = None,
+    account_nav: Optional[float] = None,
 ) -> ExitDecision:
     """通道 4 總經前夕可執行尾盤平倉判定。
 
     僅於交易日尾盤確認視窗（常規 15:20–15:40 ET，冬令 04:20–04:40／夏令 03:20–03:40 UTC+8）觸發；
     美股休市或盤外時段（如 13:30 UTC+8）一律不動作。
     若下一正規交易日開盤 O + 8h 內有美股 Tier-1 事件且尚未鎖定保本停損（≥ entry × 1.002），執行 P0 平倉。
+    低風險保留例外：30 日滾動 MDD > −2.0% 且 −15% 跳空損失 < 0.50% NAV 時，
+    不發 P0 而回傳保留通知（action = CH4_MACRO_KEEP、should_act=False）；
+    MDD、NAV、部位名目或停損價任一缺值／無效即例外不成立，維持原 P0（fail-closed）。
     """
     now_et = to_et(now_utc)
     if not calendar_known:
@@ -480,6 +500,55 @@ def evaluate_ch4_macro_overnight_flatten(
             f"已鎖定保本停損（{stop_price:.2f} ≥ {entry_price * 1.002:.2f}），可抱單過總經事件",
         )
 
+    stop_ok = (
+        stop_price is not None
+        and not isinstance(stop_price, bool)
+        and _finite_float(stop_price)
+        and stop_price > 0
+    )
+    mdd_ok = (
+        rolling_30d_mdd is not None
+        and not isinstance(rolling_30d_mdd, bool)
+        and _finite_float(rolling_30d_mdd)
+        and rolling_30d_mdd <= _EPS  # MDD 為 ≤ 0 的小數；正值視為無效
+    )
+    gap_pct: Optional[float] = None
+    if position_notional is not None and position_notional > 0:
+        gap_pct = gap_shock_loss_pct_of_nav(position_notional, account_nav)
+    if (
+        stop_ok
+        and stop_price is not None
+        and mdd_ok
+        and rolling_30d_mdd is not None
+        and rolling_30d_mdd > CH4_MACRO_KEEP_MIN_ROLLING_30D_MDD + _EPS
+        and gap_pct is not None
+        and gap_pct < CH4_MACRO_KEEP_MAX_GAP_LOSS_PCT_NAV - _EPS
+    ):
+        return ExitDecision(
+            symbol=symbol,
+            action=CH4_ACTION_MACRO_KEEP,
+            priority="NONE",
+            should_act=False,
+            reasons=(
+                f"低風險例外：30 日滾動 MDD {_pct_text(rolling_30d_mdd * 100)}（> −2.00%）"
+                f"且 −15% 跳空損失 {gap_pct:.2f}% NAV（< 0.50%），"
+                f"保留原 STOP MARKET @ ${stop_price:,.2f}，"
+                f"不執行總經前夕平倉（{'、'.join(matched_names)}）",
+            ),
+        )
+
+    failures: list[str] = []
+    if not stop_ok:
+        failures.append("停損價缺值（fail-closed）")
+    if not mdd_ok or rolling_30d_mdd is None:
+        failures.append("30 日 MDD 缺值（fail-closed）")
+    elif rolling_30d_mdd <= CH4_MACRO_KEEP_MIN_ROLLING_30D_MDD + _EPS:
+        failures.append(f"30 日 MDD {_pct_text(rolling_30d_mdd * 100)} ≤ −2.00%")
+    if gap_pct is None:
+        failures.append("NAV 或部位名目缺值（fail-closed）")
+    elif gap_pct >= CH4_MACRO_KEEP_MAX_GAP_LOSS_PCT_NAV - _EPS:
+        failures.append(f"−15% 跳空損失 {gap_pct:.2f}% NAV ≥ 0.50%")
+
     window_label = tail_confirm_window_utc8_label(today_et)
     return ExitDecision(
         symbol=symbol,
@@ -490,5 +559,6 @@ def evaluate_ch4_macro_overnight_flatten(
             f"總經 Tier-1 事件前最後正規尾盤確認（{window_label}）："
             f"{'、'.join(matched_names)} 將於下一交易日開盤窗口前／內登場，"
             "且未鎖定保本停損，執行 P0 平倉",
+            "低風險例外未成立：" + "；".join(failures),
         ),
     )

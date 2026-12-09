@@ -10,6 +10,7 @@ from market_analysis.push_engine.common import (
     CH4_ACTION_BREAKEVEN_LOCK,
     CH4_ACTION_LIQUIDATE,
     CH4_ACTION_MACRO_FLATTEN,
+    CH4_ACTION_MACRO_KEEP,
     CH4_ACTION_TIME_STOP,
     CH4_MAX_ACTIVE,
     CH4_GAP_SHOCK_PCT,
@@ -91,6 +92,10 @@ def test_constants() -> None:
     assert CH4_ACTION_TIME_STOP == "CH4_TIME_STOP"
     assert CH4_ACTION_LIQUIDATE == "LIQUIDATE_CH4"
     assert CH4_ACTION_MACRO_FLATTEN == "CH4_MACRO_FLATTEN"
+
+
+def test_ch4_macro_keep_action_constant() -> None:
+    assert CH4_ACTION_MACRO_KEEP == "CH4_MACRO_KEEP"
 
 
 def test_gap_shock_constants_and_values() -> None:
