@@ -300,7 +300,7 @@ $$
 
 - 只有 CLOSE_BEYOND 事件在 T+1 結算；WICK_REJECT 事件直接終局為 FAKE，沒有 T+1 列。盤中為 FAKE 的 CLOSE_BEYOND 事件仍會結算並記錄。
 - 只推播盤中 CANDIDATE 與 T+1 CONFIRMED；FAKE／UNDETERMINED 只記錄。
-- 逾期未結算（事件日後第一個 NYSE 交易日之外才輪到結算）的 CLOSE_BEYOND 事件寫入 `t1_verdict = 'EXPIRED'`，只紀錄、不推播。日後任何校準必須排除 EXPIRED 列（目前尚無校準報表讀取 `t1_verdict`）。
+- 逾期未結算（事件日後第一個 NYSE 交易日之外才輪到結算）的 CLOSE_BEYOND 事件寫入 `t1_verdict = 'EXPIRED'`，只紀錄、不推播。日後任何校準必須排除 EXPIRED 列；`wall-break-report`（[`../architecture/05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.21）只在 T+1 階段排除 `EXPIRED` 與未結算列（其盤中觀測照常採用）。
 - 去重鍵：`wall_break_{uid}_{SYM}_{direction}_{trigger}_{YYYYMMDD}` 與 `wall_break_t1_{uid}_{SYM}_{direction}_{YYYYMMDD}`；突破方向進場卡的鍵與持久去重見 §3.3.6。
 - 盤中候選與跌破 T+1 的 `DispatchRecord`，signal_kind 為 `INFO`、scenario 為標籤（進場卡的紀錄見 §3.3.6；只有被推播的案例會進 `notify`，故為 `TRUE_BREAKOUT`／`TRUE_BREAKDOWN`，T+1 加後綴 `_T1`）、action 為 `WALL_BREAK_CLOSE_BEYOND`（盤中候選）或 `WALL_BREAK_T1_CLOSE_BEYOND`（T+1 確認）。WICK_REJECT、FAKE、UNDETERMINED 不會派發，因此沒有派發紀錄。
 - 通知頻道 `alpha_wall_break`（📡 盤中情報、`INTEL`、`INTRADAY`、雜訊、預設開啟），標籤「🧱 GEX 牆突破／跌破確認推播 (自選標的，未校準)」，可於 `/notif_settings` 開關。遷移 `v097` 依使用者明確的 `alpha_price_volume_watch` 設定回填，已靜音盤中雜訊者不會被悄悄重新訂閱。
@@ -316,7 +316,7 @@ $$
 
 ### 5.5 校準狀態
 
-所有門檻皆為 `PRE_CALIBRATION`。`wall_break_events` 是供日後校準的前向蒐集紀錄（T+1 結構數值另存 `t1_metrics_json`）；在完成校準前，判讀結果不得作為已驗證的訊號，本文件亦不宣稱任何命中率。
+所有門檻皆為 `PRE_CALIBRATION`。`wall_break_events` 是供日後校準的前向蒐集紀錄（T+1 結構數值另存 `t1_metrics_json`）；在完成校準前，判讀結果不得作為已驗證的訊號，本文件亦不宣稱任何命中率。推播事後走勢以 `python -m calibration wall-break-report`（[`../architecture/05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.21）評估；門檻維持 `PRE_CALIBRATION`，該報告只供人工審核、不決定任何事項。
 
 ---
 
@@ -336,6 +336,8 @@ $$
   - 30D 滾動回撤守門等級查詢與紅燈封鎖（`is_red_lockout_active`）
 - `nexus_core/services/account_snapshot.py`
   - NAV、BOXX 持股與報價、標的持股、安全提領紅線（缺值嚴格區分）
+- `nexus_core/calibration/wall_break_report.py`
+  - 推播事後走勢離線評估（唯讀，架構文件 05 §5.21）
 - `nexus_core/services/wall_break_service.py`
   - `WallBreakMonitor`: 錨點 upsert、precheck、UOA 抓取、事件落庫、T+1 結算與推播編排（每個標的每輪只評估一次，結果送給所有追蹤者）
 - `nexus_core/market_analysis/intraday_pipeline/pipeline.py`
