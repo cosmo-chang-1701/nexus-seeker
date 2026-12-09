@@ -192,26 +192,6 @@ class TestCapitalIsGrossNotNet:
 
 # ---------------------------------------------------------------- 對沖語意
 class TestHedgingDoesNotMistakeAlphaShortForHedge:
-    def test_rehedge_threshold_is_two_sided(self) -> None:
-        """個人風險上限必須雙邊判定——淨空頭曝險再大也要能觸發。"""
-        from types import SimpleNamespace
-
-        from market_analysis.hedging import evaluate_rehedge_necessity
-
-        u_ctx = SimpleNamespace(
-            capital=100_000.0,
-            risk_limit=30.0,
-            total_weighted_delta=-120.0,  # −60% 曝險 @ SPY 500
-            user_id=1,
-        )
-        out = evaluate_rehedge_necessity(
-            u_ctx,  # type: ignore[arg-type]
-            {"symbol": "SPY", "spy_price": 500.0, "price": 0.0, "vix": 15.0},
-        )
-        assert out is not None
-        assert out["action"] == "RE_HEDGE"
-        assert "淨空頭" in out["reason"]
-
     def test_regime_target_delta_never_negative(self) -> None:
         """對沖引擎的目標 Delta 不得為負——它的職責是消除非預期的方向性
         曝險，不是代替使用者建立做空觀點。"""

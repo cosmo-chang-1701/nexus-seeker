@@ -10,7 +10,7 @@ from openai import (
     RateLimitError,
 )
 from pydantic import BaseModel, Field, ConfigDict
-from typing import Literal, cast, Any
+from typing import Literal, Any
 
 from config import LLM_API_BASE, LLM_MODEL_NAME, API_KEY
 from services import api_budget
@@ -196,79 +196,11 @@ class AnalystReport(BaseModel):
     )
 
 
-class PolymarketAnalysis(BaseModel):
-    model_config = ConfigDict()
-    event_background: str = Field(description="簡短的事件背景，說明該預測市場在賭什麼")
-    whale_logic: str = Field(
-        description="分析此筆大額交易可能的動機、對沖行為或內線情報推測"
-    )
-    market_sentiment: str = Field(description="目前市場的整體情緒、賠率分布與預期偏差")
-    one_line_verdict: str = Field(
-        description="一句話的核心總結，必須包含看多/看空的方向性結論"
-    )
-
-
-class UOAIntentMapping(BaseModel):
-    model_config = ConfigDict()
-    classification: Literal[
-        "Institutional Hedging",
-        "Speculative Directional Betting",
-        "Arbitrage",
-        "Unknown",
-    ] = Field(description="活動分類")
-    confidence: float = Field(description="信心指數 (0.0 - 1.0)")
-    explanation: str = Field(description="簡短解釋分類理由 (繁體中文)")
-
-
 class WatchlistRoundupCommentary(BaseModel):
     model_config = ConfigDict()
     commentary: str = Field(
         description="針對本輪 watchlist 多標的重點的簡短總覽，必須使用繁體中文並控制在 180 字內"
     )
-
-
-async def classify_uoa_intent(
-    symbol: str, uoa_data: dict, whale_intent: str | None = None
-) -> dict:
-    """
-    結合 UOA 數據與 Polymarket 巨鯨意圖，判定異常活動性質。
-    """
-    if not is_memory_safe():
-        logger.warning("🚨 [記憶體警報] 系統資源不足，跳過 UOA LLM 分析。")
-        return {
-            "classification": "Unknown",
-            "confidence": 0,
-            "explanation": "系統記憶體負載過高，已自動降級。",
-        }
-
-    system_prompt = """
-    你是 Nexus Seeker 的異常期權活動分析專家。
-    請分析給定的 UOA (Unusual Option Activity) 數據，並結合 Polymarket 巨鯨的意圖 (若有提供)，判定該交易的性質。
-    你必須使用繁體中文 (Traditional Chinese) 填寫所有非枚舉的回傳欄位 (例如 explanation)，並遵循台灣期權交易術語。
-    """
-
-    user_prompt = f"標的: {symbol}\nUOA 數據: {json.dumps(uoa_data, ensure_ascii=False)}\n巨鯨意圖: {whale_intent or '無'}"
-
-    try:
-        response = await llm_parse(
-            model=LLM_MODEL_NAME,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            response_format=UOAIntentMapping,
-        )
-        parsed = response.choices[0].message.parsed
-        if parsed is None:
-            raise ValueError("Parsed result is None")
-        return cast(dict[Any, Any], parsed.model_dump())
-    except Exception as e:
-        logger.error(f"UOA 分類失敗: {e}")
-        return {
-            "classification": "Unknown",
-            "confidence": 0,
-            "explanation": "AI 分析不可用",
-        }
 
 
 async def evaluate_trade_risk(symbol: str, strategy: str, news_context: str) -> dict:
@@ -470,75 +402,3 @@ async def generate_watchlist_roundup_commentary(raw_data: dict) -> str:
         )
 
     return "\n\n".join(roundup_parts)[:250]
-
-
-async def generate_polymarket_summary(
-    market_info: dict,
-    trade_data: dict,
-    usd_value: float,
-    trade_details: dict | None = None,
-) -> str:
-    """
-    針對 Polymarket 巨鯨交易生成高度結構化的 Markdown 分析報告。
-    """
-    intent_desc = (
-        trade_details.get("intent", "未知意圖") if trade_details else "未知意圖"
-    )
-    sentiment_tag = (
-        "看多 (Bullish)"
-        if (trade_details and trade_details.get("is_bullish"))
-        else "看空 (Bearish)"
-    )
-
-    system_prompt = f"""
-    你是一位華爾街頂尖預測市場策略師。
-    請針對 Polymarket 的大額交易提供深度、結構化的 Markdown 分析。
-
-    ## 核心邏輯架構：
-    1. **背景 (Background)**：用一句話點出該事件的當前核心矛盾。
-    2. **巨鯨邏輯 (Logic)**：分析該資金是在「下注方向」還是在「套利/對沖」。大額買入 "NO" 代表該巨鯨認為事件「極高機率不會發生」。
-    3. **情緒與偏離 (Sentiment)**：目前的市場價格是否過度樂觀或悲觀？
-    4. **結論 (Verdict)**：給出明確的方向性定論。
-
-    ## 寫作風格：
-    - 使用**繁體中文 (Traditional Chinese)**。
-    - 語氣必須冷靜、專業、避免廢話。
-    - **嚴格遵守量化引擎判定**：此筆交易判定為「{sentiment_tag}」，你的分析必須支持此結論。
-    """
-
-    user_prompt = f"""
-    ### 原始交易數據
-    - **事件標題**: {market_info.get('question', 'Unknown')}
-    - **事件描述**: {market_info.get('description', 'No description available')}
-    - **交易動作**: {trade_data.get('side', 'Unknown')} {market_info.get('outcome', 'YES/NO')}
-    - **成交價格**: {trade_data.get('price', 0)} (隱含機率)
-    - **交易總值**: ${usd_value:,.2f}
-    - **量化意圖**: {intent_desc}
-    """
-
-    try:
-        response = await llm_parse(
-            model=LLM_MODEL_NAME,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            response_format=PolymarketAnalysis,
-        )
-
-        # 使用 Markdown 優化輸出格式
-        res = response.choices[0].message.parsed
-        if res is None:
-            return "⚠️ 無法解析 AI 結構化總結，請參考原始交易數據。"
-
-        formatted_md = (
-            f"> **背景摘要**\n> {res.event_background}\n\n"
-            f"💡 **巨鯨動機分析**\n- {res.whale_logic}\n\n"
-            f"📊 **市場情緒評估**\n- {res.market_sentiment}\n\n"
-            f"📌 **核心結論**\n**{res.one_line_verdict}**"
-        )
-        return formatted_md
-
-    except Exception as e:
-        logger.error(f"Failed to generate structured polymarket summary: {e}")
-        return "⚠️ 無法生成 AI 結構化總結，請參考原始交易數據。"

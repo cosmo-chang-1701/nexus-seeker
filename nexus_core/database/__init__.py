@@ -134,9 +134,7 @@ from .watchlist import (
     get_all_watchlist,
     get_user_watchlist,
     get_user_watchlist_by_symbol,
-    get_watchlist_alert_state,
     set_user_watchlist,
-    update_watchlist_alert_state,
 )
 
 __all__ = [
@@ -217,7 +215,6 @@ __all__ = [
     "get_virtual_trade_by_id",
     "get_virtual_trades",
     "get_watch_candidates",
-    "get_watchlist_alert_state",
     "init_db",
     "is_notification_enabled",
     "is_symbol_in_portfolio",
@@ -255,7 +252,6 @@ __all__ = [
     "update_holding_greeks",
     "update_portfolio_greeks",
     "update_virtual_trade_greeks",
-    "update_watchlist_alert_state",
     "upsert_sec_filing_cursor",
     "upsert_user_config",
     "upsert_watch",

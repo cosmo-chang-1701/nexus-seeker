@@ -405,32 +405,7 @@ async def test_monitor_vtr_task_manages_positions_without_push() -> None:
     with patch("discord.ext.tasks.Loop.start"):
         cog = PortfolioMonitorCog(bot)
 
-    cog.trading_service.monitor_vtr_and_calculate_hedging = AsyncMock(  # type: ignore
-        return_value=[
-            {
-                "uid": 1,
-                "trade_info": {
-                    "symbol": "TSLA",
-                    "status": "CLOSED",
-                    "pnl": 1250.0,
-                    "tags": ["DITM", "exit_reason:Delta 接近 1.0"],
-                },
-                "hedge": {"action": "賣出 10 股 SPY", "gap": 10},
-                "current_total_delta": 25.0,
-                "spy_price": 500.0,
-                "user_capital": 100000.0,
-            },
-            {
-                "uid": 1,
-                "trade_info": {
-                    "symbol": "QQQ",
-                    "status": "ROLLED",
-                    "pnl": 420.0,
-                    "tags": [],
-                },
-            },
-        ]
-    )
+    cog.trading_service.manage_vtr_positions = AsyncMock(return_value=None)  # type: ignore
 
     with (
         patch(
@@ -441,7 +416,7 @@ async def test_monitor_vtr_task_manages_positions_without_push() -> None:
     ):
         await cog.monitor_vtr_task()
 
-    cog.trading_service.monitor_vtr_and_calculate_hedging.assert_awaited_once()
+    cog.trading_service.manage_vtr_positions.assert_awaited_once()
     bot.queue_dm.assert_not_awaited()
 
 

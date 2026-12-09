@@ -277,37 +277,6 @@ class GhostTrader:
                 f"🔴 VTR 自動平倉 [{trade['id']}] {trade['symbol']} {trade['opt_type']} {trade['strike']} 原因:{reason} Exit:{actual_exit_price:.2f}"
             )
 
-    async def get_transition_candidates(self) -> Any:
-        """
-        找出適合從投機部位演進至現股/Covered Call 的候選交易。
-        候選條件：SPECULATIVE 類別、買方部位、獲利率 > 30%
-        """
-        open_trades = await asyncio.to_thread(get_all_open_virtual_trades)
-        candidates = []
-        for trade in open_trades:
-            if trade.get("trade_category") != "SPECULATIVE" or trade["quantity"] <= 0:
-                continue
-
-            mid, _ = await self.get_option_mid_price(
-                trade["symbol"], trade["opt_type"], trade["strike"], trade["expiry"]
-            )
-            if mid is None:
-                continue
-
-            pnl_pct = (mid - trade["entry_price"]) / trade["entry_price"]
-            if pnl_pct >= 0.30:  # 30% 獲利門檻
-                candidates.append(
-                    {
-                        "trade": trade,
-                        "current_mid": mid,
-                        "pnl_pct": pnl_pct,
-                        "pnl_usd": (mid - trade["entry_price"])
-                        * trade["quantity"]
-                        * 100,
-                    }
-                )
-        return candidates
-
     async def execute_virtual_roll(self) -> None:
         """自動轉倉邏輯 (Async)"""
         open_trades = await asyncio.to_thread(get_all_open_virtual_trades)

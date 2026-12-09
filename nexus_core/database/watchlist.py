@@ -85,66 +85,6 @@ def delete_watchlist_symbol(user_id: Any, symbol: Any):  # type: ignore
     )
 
 
-# ==========================================
-# 訊號追蹤 (Anti-Whipsaw State) CRUD
-# ==========================================
-def get_watchlist_alert_state(user_id: Any, symbol: Any):  # type: ignore
-    """取得標的上一次觸發訊號的狀態快照"""
-    conn = get_read_connection()
-    cursor = conn.cursor()
-    try:
-        cursor.execute(
-            "SELECT metadata FROM assets WHERE user_id = ? AND symbol = ? AND context_type = 'WATCH'",
-            (user_id, symbol.upper()),
-        )
-        row = cursor.fetchone()
-        if row is None or row[0] is None:
-            return None
-
-        meta = json.loads(row[0])
-        if "last_cross_dir" not in meta:
-            return None
-
-        return {
-            "last_cross_dir": meta.get("last_cross_dir"),
-            "last_cross_price": meta.get("last_cross_price"),
-            "last_cross_time": meta.get("last_cross_time"),
-        }
-    finally:
-        conn.close()
-
-
-def update_watchlist_alert_state(
-    user_id: Any, symbol: Any, direction: Any, price: Any, timestamp: Any
-) -> bool:
-    """記錄本次觸發的訊號狀態"""
-    conn = get_read_connection()
-    try:
-        # 先獲取現有 metadata
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT metadata FROM assets WHERE user_id = ? AND symbol = ? AND context_type = 'WATCH'",
-            (user_id, symbol.upper()),
-        )
-        row = cursor.fetchone()
-    finally:
-        conn.close()
-
-    if not row:
-        return False
-
-    meta = json.loads(row[0]) if row[0] else {}
-    meta["last_cross_dir"] = direction
-    meta["last_cross_price"] = price
-    meta["last_cross_time"] = timestamp
-
-    execute_write(
-        "UPDATE assets SET metadata = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND symbol = ? AND context_type = 'WATCH'",
-        (json.dumps(meta), user_id, symbol.upper()),
-    )
-    return True
-
-
 def set_user_watchlist(user_id: Any, symbols: list[str]) -> tuple[int, list[str]]:
     """以原子操作覆蓋特定使用者的觀察清單 (WATCH)"""
     from services.asset_manager import AssetManager
