@@ -212,6 +212,20 @@ class Harness:
             raise value
         return value
 
+    def _holding_quantities(self, user_id: int) -> dict[str, Optional[float]]:
+        """嚴格讀取替身：缺值或非有限數值為 None（與正式實作一致）。"""
+        rows = self._holdings(user_id)
+        result: dict[str, Optional[float]] = {}
+        for row in rows:
+            qty = row.get("quantity")
+            ok = (
+                isinstance(qty, (int, float))
+                and not isinstance(qty, bool)
+                and math.isfinite(qty)
+            )
+            result[str(row["symbol"]).upper()] = float(qty) if ok else None
+        return result
+
     def _portfolio(self, user_id: int) -> Any:
         value = self.portfolio.get(user_id, [])
         if isinstance(value, Exception):
@@ -282,6 +296,10 @@ def h() -> Generator[Harness, None, None]:
         patch.object(push_state, "set_cooldown", new_callable=AsyncMock),
         patch("cogs.trading.push_engine_ch1.get_all_watchlist", return_value=[]),
         patch("services.mdd_guard_service.is_red_lockout_active", return_value=False),
+        patch(
+            f"{M}.get_holding_quantities_strict",
+            side_effect=harness._holding_quantities,
+        ),
     ]
     started = [p.start() for p in patches]
     harness.mocks = {
