@@ -466,7 +466,7 @@ def test_embed_title_truncated_and_empty_p0_description() -> None:
     assert embed.description == "（無詳細內容）"
 
 
-def test_ch4_p1_six_items_and_all_fields() -> None:
+def test_ch4_p1_six_items_and_all_fields_gap_shock() -> None:
     ev = EntryEvaluation(
         channel="CH4",
         symbol="NVDA",
@@ -515,9 +515,10 @@ def test_ch4_p1_six_items_and_all_fields() -> None:
     assert card.items[1] == "賣出 BOXX 43 股 → 限價買入 NVDA 10 股 @ $500.00"
     assert "STOP MARKET @ $475.00" in card.items[2]
     assert "−5.00%" in card.items[2]
-    assert "<= 6.0%" in card.items[2]
+    assert "<= 8.5%" in card.items[2]
     assert "R/R = 1.60 : 1" in card.items[3]
     assert "$250.00 (0.25%，上限 <= 0.30% NAV)" in card.items[3]
+    assert "−15% 跳空損失 $750.00（0.75% NAV）" in card.items[3]
     assert "零股禁開 CC / 禁開 -3x" in card.items[4]
     assert "通道 4 持有 0/1" in card.items[4]
     assert "Max Pain 偏離 +12.0% (≤18% PASS)" in card.items[4]

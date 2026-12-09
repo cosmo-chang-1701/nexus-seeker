@@ -11,6 +11,7 @@ import pytest
 from market_analysis.push_engine.cc_contract_screen import (
     CcCandidate,
     CcContractPick,
+    cc_open_iv_floor_pct,
     select_cc_contract,
 )
 
@@ -69,10 +70,6 @@ def test_rejects_inputs(overrides: dict[str, Any], text: str) -> None:
 @pytest.mark.parametrize(
     "changes,accepted",
     [
-        ({"expiry": TODAY + timedelta(days=21)}, False),
-        ({"expiry": TODAY + timedelta(days=22)}, True),
-        ({"expiry": TODAY + timedelta(days=30)}, True),
-        ({"expiry": TODAY + timedelta(days=31)}, False),
         ({"delta": 0.199}, False),
         ({"delta": 0.20}, True),
         ({"delta": 0.25}, True),
@@ -100,12 +97,76 @@ def test_candidate_boundaries(changes: dict[str, Any], accepted: bool) -> None:
 
 
 def test_picks_closest_to_call_wall_then_dte_then_higher_strike() -> None:
-    far = replace(BASE, strike=120.0)
-    near = replace(BASE, strike=111.0)
+    day30 = TODAY + timedelta(days=30)
+    far = replace(BASE, strike=120.0, expiry=day30)
+    near = replace(BASE, strike=111.0, expiry=day30)
     assert _pick(far, near).contract == near
 
-    low = replace(BASE, strike=109.0)
+    low = replace(BASE, strike=109.0, expiry=day30)
     assert _pick(low, near).contract == near
 
-    shorter = replace(low, expiry=TODAY + timedelta(days=23))
+    shorter = replace(low, expiry=TODAY + timedelta(days=26))
     assert _pick(near, shorter).contract == shorter
+
+
+@pytest.mark.parametrize(
+    "days,accepted", [(24, False), (25, True), (35, True), (36, False)]
+)
+def test_cc_open_dte_25_35_boundaries(days: int, accepted: bool) -> None:
+    pick = _pick(replace(BASE, expiry=TODAY + timedelta(days=days)))
+    assert (pick.contract is not None) is accepted
+
+
+@pytest.mark.parametrize(
+    "vix,iv,accepted",
+    [
+        (19.9, 36.0, True),
+        (19.9, 35.0, True),
+        (19.9, 34.9, False),
+        (20.0, 36.0, False),
+        (20.0, 45.0, True),
+        (20.0, 46.0, True),
+        (None, 36.0, False),
+        (None, 45.0, True),
+        (float("nan"), 36.0, False),
+        (float("inf"), 36.0, False),
+        (True, 36.0, False),
+        (0.0, 36.0, False),
+        (-1.0, 36.0, False),
+        (19.9, 85.1, False),
+        (19.9, 85.0, True),
+    ],
+)
+def test_cc_open_vix_floor_screen(vix: Any, iv: float, accepted: bool) -> None:
+    pick = _pick(replace(BASE, iv_pct=iv), vix=vix)
+    assert (pick.contract is not None) is accepted
+
+
+@pytest.mark.parametrize(
+    "vix,floor",
+    [
+        (19.9, 35.0),
+        (20.0, 45.0),
+        (35.0, 45.0),
+        (None, 45.0),
+        (float("nan"), 45.0),
+        (float("inf"), 45.0),
+        (True, 45.0),
+        (0.0, 45.0),
+        (-1.0, 45.0),
+        ("19", 45.0),
+    ],
+)
+def test_cc_open_vix_floor_pct_function(vix: Any, floor: float) -> None:
+    assert cc_open_iv_floor_pct(vix) == floor
+
+
+def test_cc_open_vix_floor_no_match_text() -> None:
+    low = _pick(replace(BASE, iv_pct=30.0), vix=19.9).reasons[0]
+    assert "DTE 25–35" in low and "IV 35%–85%" in low
+    assert "VIX 19.90 < 20.0，IV 下限 35%" in low
+    high = _pick(replace(BASE, iv_pct=30.0), vix=25.0).reasons[0]
+    assert "IV 45%–85%" in high and "VIX 25.00 ≥ 20.0，IV 下限 45%" in high
+    missing = _pick(replace(BASE, iv_pct=30.0)).reasons[0]
+    assert "DTE 25–35" in missing and "IV 45%–85%" in missing
+    assert "VIX 缺值或無效，採嚴格 IV 下限 45%" in missing

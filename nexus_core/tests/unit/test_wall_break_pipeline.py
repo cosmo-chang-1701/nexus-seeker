@@ -306,7 +306,7 @@ async def test_settle_confirmed_breakout_in_gap_pushes_p2_legacy_key() -> None:
     assert kwargs["record"].action == "WALL_BREAK_T1_P2"
     assert kwargs["record"].signal_kind == "INFO"
     text = _embed_text(sent)
-    assert "[P2 結構確認・暫列觀察名單]" in text and "動能斷層期" in text
+    assert "[P2 結構確認・暫列觀察名單]" in text and "首輪例行限價執行期" in text
     assert "CSP" not in text and "回踩" not in text
     assert _sent_rows() == [(1, "P2")]
 

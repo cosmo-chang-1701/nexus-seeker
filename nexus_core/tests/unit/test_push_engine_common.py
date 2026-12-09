@@ -10,9 +10,12 @@ from market_analysis.push_engine.common import (
     CH4_ACTION_BREAKEVEN_LOCK,
     CH4_ACTION_LIQUIDATE,
     CH4_ACTION_MACRO_FLATTEN,
+    CH4_ACTION_MACRO_KEEP,
     CH4_ACTION_TIME_STOP,
     CH4_MAX_ACTIVE,
+    CH4_GAP_SHOCK_PCT,
     CH4_MAX_PAIN_MAX_DEVIATION_PCT,
+    CH4_STOP_MAX_PCT,
     EARNINGS_LOCK_DAYS,
     GEX_MAX_AGE_MINUTES,
     MAX_PAIN_MAX_PREMIUM_PCT,
@@ -23,6 +26,7 @@ from market_analysis.push_engine.common import (
     MomentumSnapshot,
     WatchKind,
     evaluate_common_vetoes,
+    gap_shock_loss_pct_of_nav,
     max_loss_pct_of_nav,
     max_pain_deviation_from_price_pct,
     max_pain_premium_pct,
@@ -88,6 +92,37 @@ def test_constants() -> None:
     assert CH4_ACTION_TIME_STOP == "CH4_TIME_STOP"
     assert CH4_ACTION_LIQUIDATE == "LIQUIDATE_CH4"
     assert CH4_ACTION_MACRO_FLATTEN == "CH4_MACRO_FLATTEN"
+
+
+def test_ch4_macro_keep_action_constant() -> None:
+    assert CH4_ACTION_MACRO_KEEP == "CH4_MACRO_KEEP"
+
+
+def test_gap_shock_constants_and_values() -> None:
+    assert CH4_STOP_MAX_PCT == 8.5
+    assert CH4_GAP_SHOCK_PCT == 15.0
+    assert gap_shock_loss_pct_of_nav(3_000.0, 100_000.0) == pytest.approx(0.45)
+    assert gap_shock_loss_pct_of_nav(5_000.0, 100_000.0) == pytest.approx(0.75)
+    assert gap_shock_loss_pct_of_nav(0.0, 100_000.0) == 0.0
+    assert gap_shock_loss_pct_of_nav(1_000.0, 50_000.0, 20.0) == pytest.approx(0.4)
+
+
+@pytest.mark.parametrize(
+    "notional,nav",
+    [
+        (None, 100_000.0),
+        (1_000.0, None),
+        (True, 100_000.0),
+        (1_000.0, True),
+        (float("nan"), 100_000.0),
+        (1_000.0, float("inf")),
+        (-1.0, 100_000.0),
+        (1_000.0, 0.0),
+        (1_000.0, -5.0),
+    ],
+)
+def test_gap_shock_invalid_inputs_return_none(notional: Any, nav: Any) -> None:
+    assert gap_shock_loss_pct_of_nav(notional, nav) is None
 
 
 def test_all_clear_passes() -> None:

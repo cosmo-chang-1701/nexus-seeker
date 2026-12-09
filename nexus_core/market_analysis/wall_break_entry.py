@@ -28,6 +28,7 @@ from market_analysis.push_engine.channel1_right_side import (
 )
 from market_analysis.push_engine.clock import (
     CONFIRMATION_WINDOW_ET,
+    FIRST_ROUND_EXECUTION_WINDOW_ET,
     MOMENTUM_GAP_WINDOW_ET,
     OPEN_SPREAD_WINDOW_ET,
     format_utc8,
@@ -251,9 +252,15 @@ def _gate_firewall(inp: T1MarketInputs) -> tuple[T1Gate, tuple[str, ...]]:
         label = utc8_window_label(OPEN_SPREAD_WINDOW_ET, today)
         reasons.append(f"開盤點差期 09:30–10:00 ET（{label}）禁止新倉")
         other_hit = True
+    if is_within(inp.now, FIRST_ROUND_EXECUTION_WINDOW_ET):
+        label = utc8_window_label(FIRST_ROUND_EXECUTION_WINDOW_ET, today)
+        reasons.append(
+            f"首輪例行限價執行期 10:00–10:15 ET（{label}）僅放行白名單排程執行，禁止新倉"
+        )
+        gap_hit = True
     if is_within(inp.now, MOMENTUM_GAP_WINDOW_ET):
         label = utc8_window_label(MOMENTUM_GAP_WINDOW_ET, today)
-        reasons.append(f"動能斷層期 10:00–11:30 ET（{label}）禁止新倉")
+        reasons.append(f"動能斷層期 10:15–11:30 ET（{label}）禁止新倉")
         gap_hit = True
     blackout = active_macro_blackout(inp.macro_events, inp.now, inp.calendar_known)
     if blackout is not None:

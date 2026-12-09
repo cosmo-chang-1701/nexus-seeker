@@ -24,7 +24,7 @@ def _cards(
         profit_pct=profit,
         reasons=reasons,
         reminder_label="22:55 UTC+8（冬令）",
-        execution_label="23:00–23:05 UTC+8（冬令）",
+        execution_label="23:00–23:15 UTC+8（冬令）",
     )
     execution = create_cc_close_execution_embed(
         underlying="NVDA",
@@ -33,7 +33,7 @@ def _cards(
         contracts=2.0,
         profit_pct=profit,
         reasons=reasons,
-        execution_label="23:00–23:05 UTC+8（冬令）",
+        execution_label="23:00–23:15 UTC+8（冬令）",
     )
     return reminder, execution
 
@@ -52,11 +52,11 @@ def test_card_has_stop_warning_and_fixed_lines(index: int) -> None:
 
 @pytest.mark.parametrize("index", [0, 1])
 def test_card_shows_actual_reason_and_missing_profit(index: int) -> None:
-    card = _cards(None, ("DTE 18 ≤ 21",))[index]
+    card = _cards(None, ("DTE 10 ≤ 14",))[index]
     text = card.description or ""
 
-    assert "DTE 18 ≤ 21" in (card.title or "")
-    assert "觸發依據：DTE 18 ≤ 21" in text
+    assert "DTE 10 ≤ 14" in (card.title or "")
+    assert "觸發依據：DTE 10 ≤ 14" in text
     assert "缺值" in text
     assert "0.0%" not in text
     assert "50%" not in text + (card.title or "")

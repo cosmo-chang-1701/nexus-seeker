@@ -1,7 +1,7 @@
-"""推播引擎 CC 平倉次日排程輔助（純函式）：09:55 ET 提醒、10:00–10:05 ET 執行。
+"""推播引擎 CC 平倉次日排程輔助（純函式）：09:55 ET 提醒、10:00–10:15 ET 執行。
 
 不做 I/O、不讀系統時間；時間一律由呼叫端傳入，naive datetime 一律拒絕。
-觸發條件完全沿用 `evaluate_cc_close`（獲利 ≥ 50%、DTE ≤ 21、距財報 ≤ 48 小時
+觸發條件完全沿用 `evaluate_cc_close`（獲利 ≥ 50%、DTE ≤ 14、距財報 ≤ 48 小時
 任一成立）；缺值的條件不判定，不當 0。
 """
 
@@ -15,6 +15,7 @@ from typing import Literal, Optional
 
 from market_analysis.push_engine.clock import (
     ET_TZ,
+    FIRST_ROUND_EXECUTION_WINDOW_ET,
     TW_TZ,
     EtWindow,
     is_us_dst,
@@ -31,7 +32,11 @@ _STATUS_CANCELLED = "CANCELLED"
 CC_CLOSE_ACTION_KIND: str = "CC_CLOSE"
 CC_CLOSE_SIGNAL_CHANNEL: str = "CC"
 CC_CLOSE_REMINDER_WINDOW_ET = EtWindow(time(9, 55), time(10, 0), "CC 平倉提醒")
-CC_CLOSE_EXECUTION_WINDOW_ET = EtWindow(time(10, 0), time(10, 5), "CC 平倉執行")
+CC_CLOSE_EXECUTION_WINDOW_ET = EtWindow(
+    FIRST_ROUND_EXECUTION_WINDOW_ET.start,
+    FIRST_ROUND_EXECUTION_WINDOW_ET.end,
+    "CC 平倉執行",
+)
 
 # 同一合約、同一組觸發種類在此交易日數內不重複排程（每日重推 = 噪音）
 CC_CLOSE_REPUSH_TRADING_DAYS: int = 5

@@ -15,15 +15,39 @@ from typing import Optional
 
 CC_OPEN_IV_MIN_PCT: float = 45.0
 CC_OPEN_IV_MAX_PCT: float = 85.0
-CC_OPEN_DTE_MIN: int = 22
-CC_OPEN_DTE_MAX: int = 30
+CC_OPEN_IV_MIN_PCT_LOW_VIX: float = 35.0
+CC_OPEN_IV_VIX_THRESHOLD: float = 20.0
+CC_OPEN_DTE_MIN: int = 25
+CC_OPEN_DTE_MAX: int = 35
 CC_OPEN_DELTA_MIN: float = 0.20
 CC_OPEN_DELTA_MAX: float = 0.25
 _EPS: float = 1e-9
 _SHARES_PER_CONTRACT: int = 100
-_NO_MATCH_REASON: str = (
-    "無合約同時符合 DTE 22–30、Delta 0.20–0.25、IV 45%–85% 與單腳 Call 條件"
-)
+
+
+def cc_open_iv_floor_pct(vix: object) -> float:
+    """依 VIX 決定 CC 開倉 IV 下限（%）：VIX 缺值／無效一律採嚴格 45%。"""
+    v = _finite(vix)
+    if v is None or v <= 0.0:
+        return CC_OPEN_IV_MIN_PCT
+    if v < CC_OPEN_IV_VIX_THRESHOLD - _EPS:
+        return CC_OPEN_IV_MIN_PCT_LOW_VIX
+    return CC_OPEN_IV_MIN_PCT
+
+
+def _no_match_reason(vix: object, floor: float) -> str:
+    v = _finite(vix)
+    if v is None or v <= 0.0:
+        note = f"VIX 缺值或無效，採嚴格 IV 下限 {floor:.0f}%"
+    elif v < CC_OPEN_IV_VIX_THRESHOLD - _EPS:
+        note = f"VIX {v:.2f} < {CC_OPEN_IV_VIX_THRESHOLD:.1f}，IV 下限 {floor:.0f}%"
+    else:
+        note = f"VIX {v:.2f} ≥ {CC_OPEN_IV_VIX_THRESHOLD:.1f}，IV 下限 {floor:.0f}%"
+    return (
+        f"無合約同時符合 DTE {CC_OPEN_DTE_MIN}–{CC_OPEN_DTE_MAX}、Delta "
+        f"{CC_OPEN_DELTA_MIN:.2f}–{CC_OPEN_DELTA_MAX:.2f}、"
+        f"IV {floor:.0f}%–{CC_OPEN_IV_MAX_PCT:.0f}%（{note}）與單腳 Call 條件"
+    )
 
 
 @dataclass(frozen=True)
@@ -71,7 +95,9 @@ def _within(value: float, low: float, high: float) -> bool:
     return low - _EPS <= value <= high + _EPS
 
 
-def _eligible(candidate: CcCandidate, today: date) -> Optional[_Eligible]:
+def _eligible(
+    candidate: CcCandidate, today: date, iv_floor: float
+) -> Optional[_Eligible]:
     if str(candidate.opt_type).upper() != "CALL":
         return None
     dte = (candidate.expiry - today).days
@@ -81,7 +107,7 @@ def _eligible(candidate: CcCandidate, today: date) -> Optional[_Eligible]:
     if strike is None or strike <= 0.0:
         return None
     iv = _finite(candidate.iv_pct)
-    if iv is None or not _within(iv, CC_OPEN_IV_MIN_PCT, CC_OPEN_IV_MAX_PCT):
+    if iv is None or not _within(iv, iv_floor, CC_OPEN_IV_MAX_PCT):
         return None
     delta = _finite(candidate.delta)
     if delta is None or not _within(delta, CC_OPEN_DELTA_MIN, CC_OPEN_DELTA_MAX):
@@ -105,6 +131,7 @@ def select_cc_contract(
     call_wall: Optional[float],
     unlock_full_cc: bool,
     shares: Optional[float],
+    vix: Optional[float] = None,
 ) -> CcContractPick:
     """挑選 CC 開倉合約：履約價最近 CallWall，其次 DTE 較短、履約價較高。"""
     if unlock_full_cc is not True:
@@ -122,9 +149,10 @@ def select_cc_contract(
     if wall is None or wall <= 0.0:
         return _reject("CallWall 缺失或無效（fail-closed）")
 
-    pool = [e for c in candidates if (e := _eligible(c, today)) is not None]
+    floor = cc_open_iv_floor_pct(vix)
+    pool = [e for c in candidates if (e := _eligible(c, today, floor)) is not None]
     if not pool:
-        return _reject(_NO_MATCH_REASON)
+        return _reject(_no_match_reason(vix, floor))
     best = min(pool, key=lambda e: (abs(e.strike - wall), e.dte, -e.strike))
     reason = (
         f"選定 {best.candidate.expiry.isoformat()} ${best.strike:.2f}C："

@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from market_analysis.dynamic_rollover import constants as ro_constants
+from market_analysis.push_engine.cc_contract_screen import CC_OPEN_DTE_MIN
+from market_analysis.push_engine.exits_hedge_cc import CC_CLOSE_MAX_DTE
 from market_analysis.risk_engine import evaluate_defense_status
 from market_analysis.strategy.indicators import (
     SHORT_OPTION_EXIT_DTE,
@@ -114,3 +116,9 @@ def test_seller_at_min_entry_dte_not_flagged_gamma_trap() -> None:
         dte=SHORT_OPTION_MIN_ENTRY_DTE,
     )
     assert "DTE ≤ 21" not in status
+
+
+def test_cc_open_window_above_cc_close_threshold() -> None:
+    assert CC_OPEN_DTE_MIN > CC_CLOSE_MAX_DTE
+    assert CC_OPEN_DTE_MIN > SHORT_OPTION_EXIT_DTE
+    assert ro_constants._COVERED_CALL_MIN_DTE > CC_CLOSE_MAX_DTE

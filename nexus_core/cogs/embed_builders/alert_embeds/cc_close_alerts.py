@@ -70,7 +70,7 @@ def create_cc_close_execution_embed(
     reasons: Sequence[str],
     execution_label: str,
 ) -> discord.Embed:
-    """10:00–10:05 ET 平倉執行卡。"""
+    """10:00–10:15 ET 平倉執行卡。"""
     trigger = "、".join(reasons)
     return _build(
         f"🔴 [P0 執行] {underlying} Covered Call 買回平倉（BTC）｜{trigger}",

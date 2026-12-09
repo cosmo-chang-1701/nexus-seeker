@@ -25,7 +25,10 @@ class EtWindow:
 
 
 OPEN_SPREAD_WINDOW_ET = EtWindow(time(9, 30), time(10, 0), "開盤價差期")
-MOMENTUM_GAP_WINDOW_ET = EtWindow(time(10, 0), time(11, 30), "動能缺口期")
+FIRST_ROUND_EXECUTION_WINDOW_ET = EtWindow(
+    time(10, 0), time(10, 15), "首輪例行限價執行期"
+)
+MOMENTUM_GAP_WINDOW_ET = EtWindow(time(10, 15), time(11, 30), "動能缺口期")
 CONFIRMATION_WINDOW_ET = EtWindow(time(11, 30), time(15, 20), "確認期")
 TAIL_WINDOW_ET = EtWindow(time(15, 20), time(15, 40), "尾盤期")
 

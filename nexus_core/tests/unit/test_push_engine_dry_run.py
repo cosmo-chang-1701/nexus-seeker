@@ -300,6 +300,11 @@ def h() -> Generator[Harness, None, None]:
             f"{M}.get_holding_quantities_strict",
             side_effect=harness._holding_quantities,
         ),
+        # 預設無 NAV：低風險保留例外不成立，既有尾盤測試維持 P0
+        patch(
+            f"{M}.load_account_snapshot",
+            new=AsyncMock(return_value=SimpleNamespace(nav=None)),
+        ),
     ]
     started = [p.start() for p in patches]
     harness.mocks = {
@@ -2743,3 +2748,149 @@ async def test_sto_stage2b_preopen_and_pre_market_hook(h: Harness) -> None:
     ):
         await pre_cog.pre_market_risk_monitor()
     mock_preopen.assert_awaited_once_with(date(2026, 12, 3), now_et=fake_now)
+
+
+_KEEP_CPI = [
+    {"event": "美國 CPI 年率", "event_time": "2026-12-07T13:30:00Z", "country": "US"}
+]
+FRI = date(2026, 12, 4)
+
+
+async def _seed_keep_position(
+    h: Harness, stop: float = 96.0, locked: bool = False
+) -> None:
+    await push_state.upsert_engine_position(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.EnginePosition(
+            symbol="NVDA",
+            channel=push_state.CHANNEL_CH4,
+            stage=None,
+            shares=20.0,
+            avg_cost=100.0,
+            capital_pct=2.0,
+            breakout_wall=120.0,
+            opened_trade_date=WED.isoformat(),
+        ),
+    )
+    await push_state.upsert_ch4_meta(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.Ch4Meta(symbol="NVDA", stop_price=stop, breakeven_locked=locked),
+    )
+    h.prices["NVDA"] = 101.0
+
+
+def _keep_patches(mdd: float, snapshot: Any) -> tuple[Any, Any, Any]:
+    return (
+        patch(f"{M}.read_macro_events_between", return_value=_KEEP_CPI),
+        patch(
+            "services.mdd_guard_service.get_effective_mdd_view",
+            new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=mdd)),
+        ),
+        patch(f"{M}.load_account_snapshot", new=snapshot),
+    )
+
+
+def _macro_flatten_rows(h: Harness) -> list[dict[str, Any]]:
+    return [
+        r
+        for r in h.log_entries("EXIT")
+        if isinstance(r.get("payload"), dict)
+        and r["payload"].get("action") == "CH4_MACRO_FLATTEN"
+    ]
+
+
+async def test_ch4_macro_keep_records_info_row_and_no_flatten(h: Harness) -> None:
+    await _seed_keep_position(h)
+    p1, p2, p3 = _keep_patches(
+        -0.01, AsyncMock(return_value=SimpleNamespace(nav=100_000.0))
+    )
+    cog = h.new_cog()
+    with p1, p2, p3:
+        await cog.run_tick(at(FRI, 15, 25))
+        await cog.run_tick(at(FRI, 15, 30))
+    keeps = h.log_entries("CH4_MACRO_KEEP")
+    assert len(keeps) == 1
+    assert keeps[0]["verdict"] == "INFO"
+    assert keeps[0]["channel"] == "CH4"
+    assert keeps[0]["payload"]["action"] == "CH4_MACRO_KEEP"
+    assert keeps[0]["payload"]["stop_price"] == 96.0
+    assert _macro_flatten_rows(h) == []
+
+
+async def test_ch4_macro_keep_p0_when_mdd_too_deep(h: Harness) -> None:
+    await _seed_keep_position(h)
+    p1, p2, p3 = _keep_patches(
+        -0.021, AsyncMock(return_value=SimpleNamespace(nav=100_000.0))
+    )
+    with p1, p2, p3:
+        await h.new_cog().run_tick(at(FRI, 15, 25))
+    assert len(_macro_flatten_rows(h)) == 1
+    assert h.log_entries("CH4_MACRO_KEEP") == []
+
+
+async def test_ch4_macro_keep_p0_when_nav_unavailable(h: Harness) -> None:
+    for snapshot in (
+        AsyncMock(side_effect=RuntimeError("boom")),
+        AsyncMock(return_value=SimpleNamespace(nav=None)),
+    ):
+        h.db_rows.clear()
+        await _seed_keep_position(h)
+        p1, p2, p3 = _keep_patches(-0.01, snapshot)
+        with p1, p2, p3:
+            await h.new_cog().run_tick(at(FRI, 15, 25))
+        assert len(_macro_flatten_rows(h)) == 1
+        assert h.log_entries("CH4_MACRO_KEEP") == []
+
+
+async def test_ch4_macro_keep_dedupe_across_cog_instances(h: Harness) -> None:
+    await _seed_keep_position(h)
+    p1, p2, p3 = _keep_patches(
+        -0.01, AsyncMock(return_value=SimpleNamespace(nav=100_000.0))
+    )
+    with p1, p2, p3:
+        await h.new_cog().run_tick(at(FRI, 15, 25))
+        await h.new_cog().run_tick(at(FRI, 15, 30))
+    assert len(h.log_entries("CH4_MACRO_KEEP")) == 1
+    assert _macro_flatten_rows(h) == []
+
+
+async def test_ch4_macro_keep_lazy_load_skipped_when_locked_or_no_event(
+    h: Harness,
+) -> None:
+    # 盤中守護階段本身會讀 MDD，故以尾盤節點專用的載入 helper 作為觀測點
+    snapshot = AsyncMock(return_value=SimpleNamespace(nav=100_000.0))
+    mdd_helper = AsyncMock(return_value=-0.01)
+
+    # 已鎖保本：第一次判定即 hold，不得為保留例外載入 NAV／MDD
+    await _seed_keep_position(h, stop=100.2, locked=True)
+    with (
+        patch(f"{M}.read_macro_events_between", return_value=_KEEP_CPI),
+        patch(
+            "services.mdd_guard_service.get_effective_mdd_view",
+            new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+        ),
+        patch(f"{M}.load_account_snapshot", new=snapshot),
+        patch.object(PushEngineDryRunCog, "_ch4_rolling_mdd", new=mdd_helper),
+    ):
+        await h.new_cog().run_tick(at(FRI, 15, 25))
+    snapshot.assert_not_awaited()
+    mdd_helper.assert_not_awaited()
+
+    # 無 Tier-1 事件
+    await _seed_keep_position(h)
+    h.db_rows.clear()
+    with (
+        patch(f"{M}.read_macro_events_between", return_value=[]),
+        patch(
+            "services.mdd_guard_service.get_effective_mdd_view",
+            new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+        ),
+        patch(f"{M}.load_account_snapshot", new=snapshot),
+        patch.object(PushEngineDryRunCog, "_ch4_rolling_mdd", new=mdd_helper),
+    ):
+        await h.new_cog().run_tick(at(FRI, 15, 25))
+    snapshot.assert_not_awaited()
+    mdd_helper.assert_not_awaited()
+    assert h.log_entries("CH4_MACRO_KEEP") == []

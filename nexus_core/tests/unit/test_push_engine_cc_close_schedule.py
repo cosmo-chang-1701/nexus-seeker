@@ -8,6 +8,7 @@ from typing import Optional
 import pytest
 
 from market_analysis.push_engine.cc_close_schedule import (
+    CC_CLOSE_EXECUTION_WINDOW_ET,
     cc_action_symbol,
     cc_close_trigger_reasons,
     cc_profit_pct,
@@ -19,7 +20,7 @@ from market_analysis.push_engine.cc_close_schedule import (
     schedule_phase,
     should_schedule_cc_close,
 )
-from market_analysis.push_engine.clock import ET_TZ
+from market_analysis.push_engine.clock import ET_TZ, FIRST_ROUND_EXECUTION_WINDOW_ET
 from market_analysis.push_engine.silence_gate import (
     DailyCounters,
     MacroEvent,
@@ -65,15 +66,15 @@ def test_profit_pct_invalid(entry: Optional[float], mid: Optional[float]) -> Non
     [
         (49.9, None, None, 0),
         (50.0, None, None, 1),
-        (None, 22, None, 0),
-        (None, 21, None, 1),
+        (None, 15, None, 0),
+        (None, 14, None, 1),
         (None, None, 48.1, 0),
         (None, None, 48.0, 1),
         (None, None, 0.0, 1),
         (None, None, -0.1, 0),
         (None, None, None, 0),
         (float("nan"), None, float("nan"), 0),
-        (50.0, 21, 48.0, 3),
+        (50.0, 14, 48.0, 3),
     ],
 )
 def test_trigger_boundaries(
@@ -106,11 +107,13 @@ def test_next_trading_day() -> None:
         ((9, 55, 0), "REMINDER"),
         ((9, 59, 59), "REMINDER"),
         ((10, 0, 0), "EXECUTION"),
-        ((10, 4, 59), "EXECUTION"),
-        ((10, 5, 0), "EXPIRED"),
+        ((10, 14, 59), "EXECUTION"),
+        ((10, 15, 0), "EXPIRED"),
     ],
 )
-def test_schedule_phase(clock: tuple[int, int, int], phase: str) -> None:
+def test_cc_close_window_ten_fifteen_phases(
+    clock: tuple[int, int, int], phase: str
+) -> None:
     assert schedule_phase(_et(*clock)) == phase
     assert schedule_phase(_et(*clock).astimezone(timezone.utc)) == phase
 
@@ -122,9 +125,9 @@ def test_schedule_phase_rejects_naive() -> None:
 
 def test_labels() -> None:
     assert reminder_label(DAY) == "22:55 UTC+8（冬令）"
-    assert execution_label(DAY) == "23:00–23:05 UTC+8（冬令）"
+    assert execution_label(DAY) == "23:00–23:15 UTC+8（冬令）"
     assert reminder_label(date(2026, 7, 7)) == "21:55 UTC+8（夏令）"
-    assert execution_label(date(2026, 7, 7)) == "22:00–22:05 UTC+8（夏令）"
+    assert execution_label(date(2026, 7, 7)) == "22:00–22:15 UTC+8（夏令）"
 
 
 def test_requests_pierce_silence_gate() -> None:
@@ -169,13 +172,13 @@ def test_trading_days_between_skips_weekend() -> None:
 
 def test_reason_kinds_by_condition() -> None:
     assert cc_close_reason_kinds("NVDA", 50.0, 30, None) == ("PROFIT",)
-    assert cc_close_reason_kinds("NVDA", None, 21, None) == ("DTE",)
+    assert cc_close_reason_kinds("NVDA", None, 14, None) == ("DTE",)
     assert cc_close_reason_kinds("NVDA", None, None, 30.0) == ("EARNINGS",)
     assert cc_close_reason_kinds("NVDA", None, 2, None) == ("DTE",)
     assert cc_close_reason_kinds("NVDA", None, 3, None, 0) == ("DTE", "EXPIRY")
     assert cc_close_reason_kinds("NVDA", None, 3, None, 3) == ("DTE",)
     assert cc_close_reason_kinds("NVDA", None, 3, None, -1) == ("DTE",)
-    assert cc_close_reason_kinds("NVDA", None, 22, None) == ()
+    assert cc_close_reason_kinds("NVDA", None, 15, None) == ()
 
 
 @pytest.mark.parametrize(
@@ -214,3 +217,8 @@ def test_should_repush(
         should_repush_cc_close(status, prev, prev_kinds, new_day, new_kinds, _weekday)
         is expected
     )
+
+
+def test_cc_close_execution_window_aligned_with_first_round() -> None:
+    assert CC_CLOSE_EXECUTION_WINDOW_ET.start == FIRST_ROUND_EXECUTION_WINDOW_ET.start
+    assert CC_CLOSE_EXECUTION_WINDOW_ET.end == FIRST_ROUND_EXECUTION_WINDOW_ET.end

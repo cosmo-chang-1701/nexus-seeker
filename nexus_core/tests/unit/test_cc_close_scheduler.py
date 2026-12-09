@@ -131,7 +131,7 @@ async def test_reminder_then_execution_once(env: Env) -> None:
     assert call.kwargs["dedup_key"].startswith("cc_close_remind_")
     text = call.kwargs["embed"].description
     assert "22:55 UTC+8（冬令）" in text
-    assert "23:00–23:05 UTC+8（冬令）" in text
+    assert "23:00–23:15 UTC+8（冬令）" in text
     assert env.statuses() == ["REMINDED"]
 
     await env.cog.run_tick(at(FRI, 10, 0))
@@ -154,7 +154,7 @@ async def test_summer_labels(env: Env) -> None:
     assert call is not None
     text = call.kwargs["embed"].description
     assert "21:55 UTC+8（夏令）" in text
-    assert "22:00–22:05 UTC+8（夏令）" in text
+    assert "22:00–22:15 UTC+8（夏令）" in text
 
 
 async def test_closed_position_is_cancelled(env: Env) -> None:
@@ -181,14 +181,63 @@ async def test_missing_quantity_at_send_is_not_held(env: Env) -> None:
     assert env.statuses() == ["CANCELLED"]
 
 
-async def test_pending_expires_at_10_05(env: Env) -> None:
+async def test_pending_expires_at_10_15_ten_fifteen(env: Env) -> None:
     env.add()
     await env.cog.run_tick(at(THU, 16, 15))
 
-    await env.cog.run_tick(at(FRI, 10, 5))
+    await env.cog.run_tick(at(FRI, 10, 15))
 
     env.notify.assert_not_awaited()
     assert env.statuses() == ["CANCELLED"]
+
+
+async def test_execution_at_10_10_ten_fifteen_window(env: Env) -> None:
+    env.add()
+    await env.cog.run_tick(at(THU, 16, 15))  # PENDING
+
+    await env.cog.run_tick(at(FRI, 10, 10))
+
+    assert env.notify.await_count == 1
+    call = env.notify.await_args
+    assert call is not None
+    assert call.kwargs["dedup_key"].startswith("cc_close_exec_")
+    assert env.statuses() == ["EXECUTED"]
+
+
+async def test_reminded_execution_at_10_10_ten_fifteen_window(env: Env) -> None:
+    env.add()
+    await env.cog.run_tick(at(THU, 16, 15))
+    await env.cog.run_tick(at(FRI, 9, 55))
+    assert env.statuses() == ["REMINDED"]
+
+    await env.cog.run_tick(at(FRI, 10, 10))
+
+    call = env.notify.await_args
+    assert call is not None
+    assert call.kwargs["dedup_key"].startswith("cc_close_exec_")
+    assert env.statuses() == ["EXECUTED"]
+
+
+async def test_summer_execution_at_10_10_ten_fifteen_window(env: Env) -> None:
+    env.add(expiry="2026-08-21")
+    await env.cog.run_tick(at(date(2026, 7, 8), 16, 15))
+
+    await env.cog.run_tick(at(date(2026, 7, 9), 10, 10))
+
+    call = env.notify.await_args
+    assert call is not None
+    assert call.kwargs["dedup_key"].startswith("cc_close_exec_")
+    assert env.statuses(date(2026, 7, 9)) == ["EXECUTED"]
+
+
+async def test_summer_pending_expires_at_10_15_ten_fifteen(env: Env) -> None:
+    env.add(expiry="2026-08-21")
+    await env.cog.run_tick(at(date(2026, 7, 8), 16, 15))
+
+    await env.cog.run_tick(at(date(2026, 7, 9), 10, 15))
+
+    env.notify.assert_not_awaited()
+    assert env.statuses(date(2026, 7, 9)) == ["CANCELLED"]
 
 
 async def test_positions_read_failure_changes_nothing(env: Env) -> None:
@@ -288,7 +337,7 @@ async def test_half_day_prescan_at_12_50(env: Env) -> None:
 
 
 async def test_dte_trigger_needs_no_quote(env: Env) -> None:
-    env.add(expiry="2026-12-24")  # 距 12/03 恰 21 天
+    env.add(expiry="2026-12-17")  # 距 12/03 恰 14 天
     env.set_mid(0.0, "MISSING")
 
     await env.cog.run_tick(at(THU, 16, 15))
@@ -297,12 +346,12 @@ async def test_dte_trigger_needs_no_quote(env: Env) -> None:
     call = env.notify.await_args
     assert call is not None
     embed = call.kwargs["embed"]
-    assert "DTE 21 ≤ 21" in embed.title
+    assert "DTE 14 ≤ 14" in embed.title
     assert "前一交易日收盤獲利：缺值" in embed.description
 
 
-async def test_dte_22_alone_does_not_trigger(env: Env) -> None:
-    env.add(expiry="2026-12-25")
+async def test_dte_15_alone_does_not_trigger(env: Env) -> None:
+    env.add(expiry="2026-12-18")
     env.set_mid(1.9)
 
     await env.cog.run_tick(at(THU, 16, 15))
@@ -375,7 +424,7 @@ def payload_of(action: push_state.ScheduledAction) -> dict[str, Any]:
 
 
 async def test_payload_stores_reason_kinds(env: Env) -> None:
-    env.add(expiry="2026-12-24")  # DTE 21
+    env.add(expiry="2026-12-17")  # DTE 14
 
     await env.cog.run_tick(at(THU, 16, 15))
 
@@ -384,21 +433,21 @@ async def test_payload_stores_reason_kinds(env: Env) -> None:
 
 
 async def test_same_kinds_next_day_not_rescheduled(env: Env) -> None:
-    """DTE 20 → DTE 19：原因字串數字不同，但觸發種類相同，不重排。"""
-    env.add(expiry="2026-12-23", entry_price=1.0)  # 12/03 DTE 20
+    """DTE 13 → DTE 12：原因字串數字不同，但觸發種類相同，不重排。"""
+    env.add(expiry="2026-12-16", entry_price=1.0)  # 12/03 DTE 13
     env.set_mid(1.0)  # 無獲利，只有 DTE
     await env.cog.run_tick(at(THU, 16, 15))
     await env.cog.run_tick(at(FRI, 9, 55))
     await env.cog.run_tick(at(FRI, 10, 0))
     assert env.statuses() == ["EXECUTED"]
 
-    await env.cog.run_tick(at(FRI, 16, 15))  # DTE 19
+    await env.cog.run_tick(at(FRI, 16, 15))  # DTE 12
 
     assert env.actions(MON) == []
 
 
 async def test_new_kind_reschedules(env: Env) -> None:
-    env.add(expiry="2026-12-23", entry_price=1.0)
+    env.add(expiry="2026-12-16", entry_price=1.0)
     env.set_mid(1.0)
     await env.cog.run_tick(at(THU, 16, 15))
     await env.cog.run_tick(at(FRI, 9, 55))
@@ -412,7 +461,7 @@ async def test_new_kind_reschedules(env: Env) -> None:
 
 
 async def test_five_trading_days_later_reschedules(env: Env) -> None:
-    env.add(expiry="2026-12-23", entry_price=1.0)
+    env.add(expiry="2026-12-16", entry_price=1.0)
     env.set_mid(1.0)
     await env.cog.run_tick(at(THU, 16, 15))  # 執行日 12/04
     await env.cog.run_tick(at(FRI, 9, 55))
@@ -443,7 +492,7 @@ async def test_expiry_within_window_always_reschedules(env: Env) -> None:
 
 
 async def test_cancelled_previous_reschedules(env: Env) -> None:
-    env.add(expiry="2026-12-23", entry_price=1.0)
+    env.add(expiry="2026-12-16", entry_price=1.0)
     env.set_mid(1.0)
     await env.cog.run_tick(at(THU, 16, 15))
     [action] = env.actions()
@@ -455,7 +504,7 @@ async def test_cancelled_previous_reschedules(env: Env) -> None:
 
 
 async def test_previous_without_kinds_allows_once(env: Env) -> None:
-    env.add(expiry="2026-12-23", entry_price=1.0)
+    env.add(expiry="2026-12-16", entry_price=1.0)
     env.set_mid(1.0)
     await env.cog.run_tick(at(THU, 16, 15))
     [action] = env.actions()
@@ -571,7 +620,7 @@ async def test_consecutive_expiry_days_each_reschedule(env: Env) -> None:
 
 
 async def test_past_pending_previous_does_not_suppress(env: Env) -> None:
-    env.add(expiry="2026-12-23", entry_price=1.0)
+    env.add(expiry="2026-12-16", entry_price=1.0)
     env.set_mid(1.0)
     await env.cog.run_tick(at(THU, 16, 15))  # 12/04 排程，之後停機從未送出
     assert env.statuses() == ["PENDING"]
