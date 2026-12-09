@@ -790,13 +790,55 @@ python -m calibration fetch-alpaca-1h --universe VOO,NVDA,META,GOOGL,TSLA,MU,PLT
 
 **執行**：`python -m calibration advisor-ytd-report --snapshot-db /app/.calibration_cache/snapshot.db`（容器內執行參數見 `AGENTS.md` 的 Testing 段落；可加 `--ytd-start`（預設 `2026-01-02`）、`--ytd-end`（預設＝面板最後一個交易日）、`--offline`、`--universe`；既有的 `--start`／`--end` 屬於 Alpaca 指令，本命令不使用）。非 `--offline` 時會先補抓日線與財報日。`--offline` 且日線快取缺少選股池、SPY、QQQ 或 ^VIX 時輸出中文訊息並以代碼 2 結束。輸出 `{out_dir}/calibration/advisor-ytd-report_{stamp}/results.json` 與 `report.md`。
 
+### 5.21 GEX 牆突破推播事後走勢評估（`wall-break-report`）
+
+**目的**：事後檢視 GEX 牆突破／跌破推播（[`../microstructure/07_wall_break_verification.md`](../microstructure/07_wall_break_verification.md)）發出後，價格是否朝推播方向走得比大盤多。本命令唯讀、只產出報告：不寫任何資料庫、不改參數、不改通知。
+
+**資料**：`--snapshot-db` 的 `wall_break_events` 與 `notification_dispatch_log`（只取 `channel = 'alpha_wall_break'`；派送表不存在時略過對帳，事件表不存在則直接失敗）；各事件標的與 `VOO` 的調整後日線收盤（沿用 `macro_forward_report.load_prices`）。單一標的抓取失敗或無資料記為「價格不可得」；`VOO` 不可得則整份報告不產出。交易日曆＝美東今日**之前**的 `VOO` 日期，今日（含）以後的 K 棒不採用。
+
+**分組與參考日**：只評估 `CLOSE_BEYOND`（`WICK_REJECT` 只計入涵蓋率）；同一 (標的, 日期, 方向) 重複會記為涵蓋率錯誤。各分組再依方向拆成 `BREAKOUT`／`BREAKDOWN`。
+
+| 階段 | 參考日 $d_0$ | 分組（★＝推播組） |
+| :--- | :--- | :--- |
+| 盤中 | `trade_date` | `CANDIDATE`★／`FAKE`／`UNDETERMINED` |
+| T+1 | `t1_trade_date` | `CONFIRMED`★／`FAKE`／`UNDETERMINED` |
+
+`t1_verdict` 為 NULL（未結算）與 `EXPIRED`（逾期）的列**只從 T+1 階段**排除並計數（其盤中觀測照常採用）；有判定但缺 `t1_trade_date` 記為「資料不一致」；未知的判定字串歸「其他」，不重新對應。
+
+**視窗與帶方向超額報酬**：$h \in \{1, 5, 10\}$ 個交易日，主要視窗 $h = 5$。令 $s = +1$（`BREAKOUT`）或 $-1$（`BREAKDOWN`）：
+$$
+r = \frac{S_{d_0+h}}{S_{d_0}} - 1,\quad v = \frac{VOO_{d_0+h}}{VOO_{d_0}} - 1,\quad \text{signed\_ret} = s \cdot r,\quad \text{signed\_excess} = s \cdot (r - v)
+$$
+排除原因逐組逐視窗計數：「價格不可得」（整檔無資料）、「價格缺漏」（$d_0$ 未晚於日曆最後一日卻不是日曆日，或該標的缺 $d_0$／$d_0+h$ 收盤；絕不移到鄰近日期）、「視窗未滿」（$d_0+h$ 超出日曆，含 $d_0$ 晚於日曆最後一日，例如當日事件或 `VOO` 資料落後）。缺值永遠不當作 0。
+
+**統計**：每組列出 n、交易日數、平均帶方向報酬與超額、以 $d_0$ 叢集的 bootstrap 95% CI（交易日數 < 2 時不給 CI）、勝率（超額 > 0）與 Wilson 區間。推播組另列對同階段同方向 `FAKE` 組的差（僅描述）。「全部推播」列合併盤中 `CANDIDATE` 與 T+1 `CONFIRMED`（兩方向），**每個事件只計一筆**：取最早的推播階段（盤中已是 `CANDIDATE` 者一律用盤中觀測，即使其視窗被排除也不退回 T+1），各視窗的 n、交易日數與排除筆數同此規則。
+
+**判讀**（只對推播組與「全部推播」、主要視窗的帶方向超額）：
+
+| 條件（依序） | 判讀 |
+| :--- | :--- |
+| n < `MIN_EVENTS`（30）或交易日數 < `MIN_DATES`（20） | 樣本不足（僅描述，不判讀），並列出尚缺事件數與交易日數 |
+| CI 不可得 | 無法判定 |
+| CI 下界 > 0 | 支持保留 |
+| CI 上界 ≤ 0 | 不支持保留（人工審核） |
+| 其他 | 無法判定 |
+
+**非重疊敏感度**：同 (標的, 方向) 依 $d_0$ 排序（「全部推播」列跨階段一起挑選），只保留日曆序距上一筆保留事件 ≥ 5 者，列出 n 與平均超額（不下判讀）；與主結果正負相反時標註「重疊敏感：方向相反」。
+
+**推播對帳**：`scenario` 含 `BREAKDOWN` 為跌破，否則為突破。`WALL_BREAK_CLOSE_BEYOND` 以 (標的, `trade_date`, 方向) 對盤中 `CANDIDATE`；`WALL_BREAK_T1*` 以 (標的, `t1_trade_date`, 方向) 對 T+1 `CONFIRMED`。`trade_date` 早於最早事件日的派送（事件列已逾 180 天保留期）不列入對帳，另計為「超出事件保留期」。多使用者的重複派送只算一次，推播價取該事件最早一筆。報告列出各 action 對得上／對不上的筆數，以及判定應推播卻沒有派送紀錄的事件。另以描述性欄位列出「推播價→當日收盤」帶方向報酬（盤中用事件 K 棒收盤、T+1 用派送價；不給 CI）；$S_{d_0}$／參考價超出 $[2/3, 1.5]$ 記為「價格口徑不符（疑似分割）」。
+
+**限制**：使用調整後日線；基準價是 $d_0$ 收盤（推播當下到收盤的變動只作描述）；對 `VOO` 的超額沒有扣除產業 beta；樣本涵蓋一段大盤下跌與反彈；事件只保留 180 天；牆突破門檻皆為 `PRE_CALIBRATION`；本報告不改變任何行為，調整必須人工審核後另開 PR。
+
+**執行**：`python -m calibration wall-break-report --snapshot-db /app/.calibration_cache/snapshot.db`（容器內執行參數見 `AGENTS.md` 的 Testing 段落；可加 `--seed`，預設 7、bootstrap 2000 次）。未帶 `--snapshot-db` 或帶 `--offline`（本命令需抓日線，不支援）時以代碼 2 結束。輸出 `{out_dir}/calibration/wall-break-report_{stamp}/results.json` 與 `report.md`。
+
 ## 6. 核心程式碼檔案路徑關聯
 
 - **離線事件研究** (`nexus_core/calibration/`)
-  - `nexus_core/calibration/__main__.py`：CLI（`fetch | run | forward-report | all | micro-snapshot | micro-report | regime-stop-report | advisor-ytd-report | skew-proxy | notif-report | macro-forward-report | fetch-alpaca-1h | alpaca-seam`）
+  - `nexus_core/calibration/__main__.py`：CLI（`fetch | run | forward-report | all | micro-snapshot | micro-report | regime-stop-report | advisor-ytd-report | skew-proxy | notif-report | macro-forward-report | wall-break-report | fetch-alpaca-1h | alpaca-seam`）
   - `nexus_core/calibration/alpaca_history.py`：Alpaca SIP 歷史 1h 線（常規時段聚合、成交量分割調整、區間取代、同根 K 棒資料品質判定）（§5.16）
   - `nexus_core/calibration/notif_report.py`：通知成效「照做 vs 持有」報告（§5.14）
   - `nexus_core/calibration/macro_forward_report.py`：總經訊號乾跑前向報告（§5.15）
+  - `nexus_core/calibration/wall_break_report.py`：GEX 牆突破推播事後走勢評估（§5.21）
   - `nexus_core/calibration/microstructure.py`：GEX 牆體深度與週 EM 統計、守住率標註（§5.13）
   - `nexus_core/calibration/regime_stop_report.py`：體制停損 κ 離線比較（§5.19）
   - `nexus_core/calibration/advisor_backtest.py`：MQA 機械化日線回測引擎（BS 定價、指標、事件封鎖、左右側規則）（§5.20）
@@ -827,4 +869,4 @@ python -m calibration fetch-alpaca-1h --universe VOO,NVDA,META,GOOGL,TSLA,MU,PLT
   - `nexus_core/cogs/trading/scheduler.py`：`regime_outcome_labeler`（03:30 ET）
   - `nexus_core/cogs/trading/portfolio_monitor.py`、`nexus_core/cogs/unified_terminal/symbol_view.py`：評估來源標記與 flush
 - **前向蒐集 (edge)**：`nexus_edge_scraper/database.py`（`gex_snapshot_history`、`em_snapshot_history`）、`nexus_edge_scraper/scheduler.py`（盤中 GEX 輪詢、收盤後 `record_em_snapshot_once()`）、`nexus_edge_scraper/local_api/cache_and_sync.py`（歷史端點）
-- **測試**：`nexus_core/tests/unit/test_outcome_labeling.py`、`test_regime_evaluation_forward_collection.py`、`test_calibration_events.py`、`test_calibration_stats.py`、`test_calibration_registry.py`、`test_calibration_report_and_offline.py`.py`、`test_exit_tier_forward_collection.py`、`test_calibration_microstructure.py`、`test_calibration_edge_history.py`、`test_notification_dispatch_outcome.py`、`test_macro_signals.py`、`test_macro_signal_service.py`、`test_macro_forward_report.py`、`nexus_edge_scraper/tests/test_em_snapshot.py`、`nexus_core/tests/unit/.py`
+- **測試**：`nexus_core/tests/unit/test_outcome_labeling.py`、`test_regime_evaluation_forward_collection.py`、`test_calibration_events.py`、`test_calibration_stats.py`、`test_calibration_registry.py`、`test_calibration_report_and_offline.py`.py`、`test_exit_tier_forward_collection.py`、`test_calibration_microstructure.py`、`test_calibration_edge_history.py`、`test_notification_dispatch_outcome.py`、`test_macro_signals.py`、`test_macro_signal_service.py`、`test_macro_forward_report.py`、`test_wall_break_report.py`、`nexus_edge_scraper/tests/test_em_snapshot.py`、`nexus_core/tests/unit/.py`

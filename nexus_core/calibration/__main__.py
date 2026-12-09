@@ -1,4 +1,4 @@
-"""python -m calibration {fetch|run|forward-report|all|micro-snapshot|micro-report|regime-stop-report|advisor-ytd-report|skew-proxy|notif-report|macro-forward-report|fetch-alpaca-1h|alpaca-seam|fetch-fred}"""
+"""python -m calibration {fetch|run|forward-report|all|micro-snapshot|micro-report|regime-stop-report|advisor-ytd-report|skew-proxy|notif-report|macro-forward-report|wall-break-report|fetch-alpaca-1h|alpaca-seam|fetch-fred}"""
 
 import argparse
 import asyncio
@@ -32,6 +32,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
             "notif-report",
             "macro-forward-report",
             "fundamental-forward-report",
+            "wall-break-report",
             "fetch-alpaca-1h",
             "alpaca-seam",
             "fetch-fred",
@@ -62,7 +63,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
         default=None,
         help=(
             "forward-report / notif-report / macro-forward-report / fundamental-forward-report / advisor-ytd-report：以唯讀模式讀取複製來的 production 快照；"
-            "未指定時用 NEXUS_DB_NAME"
+            "未指定時用 NEXUS_DB_NAME。regime-stop-report / wall-break-report 必填"
         ),
     )
     parser.add_argument(
@@ -148,6 +149,9 @@ async def _main(args: argparse.Namespace) -> int:
         target = write_notif_report(Path(cfg.out_dir), result)
         print(f"報告已輸出：{target.parent}")
         return 0
+
+    if args.command == "wall-break-report":
+        return await _run_wall_break(args, cfg)
 
     if args.command == "macro-forward-report":
         import config
@@ -287,6 +291,48 @@ async def _squeeze_flip_check(
         )
     except Exception as e:
         return {"status": f"擠壓檢核計算失敗: {e}"}
+
+
+async def _run_wall_break(args: argparse.Namespace, cfg: CalibrationConfig) -> int:
+    """GEX 牆突破推播事後走勢評估。唯讀快照，只寫報告。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from calibration.wall_break_report import (
+        BENCHMARK,
+        DEFAULT_SEED,
+        build_report,
+        load_closes,
+        load_events,
+        write_report,
+    )
+
+    if not args.snapshot_db:
+        print(
+            "wall-break-report 需要 --snapshot-db <snapshot.db>（事件表來源）",
+            file=sys.stderr,
+        )
+        return 2
+    if args.offline:
+        print("wall-break-report 不支援 --offline", file=sys.stderr)
+        return 2
+    events, dispatches = load_events(Path(args.snapshot_db))
+    symbols = sorted({str(e["symbol"]).upper() for e in events} | {BENCHMARK})
+    closes = await load_closes(symbols)
+    try:
+        result = build_report(
+            events,
+            dispatches,
+            closes,
+            as_of=datetime.now(ZoneInfo("America/New_York")).date(),
+            seed=args.seed if args.seed is not None else DEFAULT_SEED,
+        )
+    except ValueError as e:
+        print(f"無法產生報告：{e}", file=sys.stderr)
+        return 2
+    target = write_report(Path(cfg.out_dir), result)
+    print(f"報告已輸出：{target.parent}")
+    return 0
 
 
 async def _run_advisor_ytd(args: argparse.Namespace, cfg: CalibrationConfig) -> int:
