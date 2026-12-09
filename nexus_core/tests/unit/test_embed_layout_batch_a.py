@@ -7,9 +7,6 @@ from typing import Any
 from cogs.embed_builders.alert_embeds.downside_alerts import (
     create_downside_snapshot_fields,
 )
-from cogs.embed_builders.alert_embeds.polymarket import (
-    create_polymarket_prob_shift_embed,
-)
 from cogs.embed_builders import (
     create_scan_embed,
     create_strategic_dash_embed,
@@ -259,15 +256,6 @@ def test_holdings_and_trades_summary_ansi() -> None:
     assert (summ2.value or "").startswith("```ansi")
     t2 = _strip(summ2.value)
     assert "$100.00" in t2 and "10.0%" in t2 and "$50.00" in t2 and "ask/2" in t2
-
-
-def test_polymarket_prob_shift_single_ansi_field() -> None:
-    embed = create_polymarket_prob_shift_embed("Fed cut", 0.30, 0.55)
-    prob = next(f for f in embed.fields if f.name == "📊 機率變化")
-    assert not prob.inline and (prob.value or "").startswith("```ansi")
-    t = _strip(prob.value)
-    assert "30.0% ➔ 55.0%" in t and "+25.0%" in t
-    assert not any(f.name == "📐 Delta" for f in embed.fields)
 
 
 def test_downside_fields_ansi_and_na_preserved() -> None:

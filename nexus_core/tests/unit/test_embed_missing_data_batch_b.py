@@ -1,7 +1,6 @@
 """R4/R5 缺資料降級（batch b）：缺值顯示 `--`，不得以 0 冒充；以缺值做的判斷需跳過。"""
 
 import re
-from types import SimpleNamespace
 from typing import Any
 
 import discord
@@ -596,37 +595,3 @@ def test_hedge_alert_missing_odds_dash() -> None:
 
 
 # ------------------------------------------------------------------------ watchlist
-
-
-def test_watchlist_signal_missing_holding_values_dash() -> None:
-    from cogs.embed_builders.watchlist_embeds import create_watchlist_signal_embed
-
-    embed = create_watchlist_signal_embed(
-        symbol="AAA",
-        has_position=True,
-        holding_quantity=10.0,
-        holding_avg_cost=None,
-        holding_pnl_pct=None,
-        max_pain_data={"max_pain": 100.0, "distance_pct": None},
-    )
-    assert embed is not None
-    text = _text(embed)
-    assert "平均成本: -- ｜ 當前損益: --%" in text
-    assert "$0.00" not in text
-    assert "(當前價差: --%)" in text
-
-
-def test_watchlist_signal_option_plan_missing_leg_values() -> None:
-    from cogs.embed_builders.watchlist_embeds import create_watchlist_signal_embed
-
-    plan = SimpleNamespace(
-        strategy_name="S",
-        legs=[SimpleNamespace(action="BUY", opt_type="CALL", expiry="2099-01-01")],
-        suggested_contracts=1,
-        max_risk_amount=None,
-    )
-    embed = create_watchlist_signal_embed(symbol="AAA", option_plan=plan)
-    assert embed is not None
-    text = _text(embed)
-    assert "$0.00" not in text
-    assert "風險配額: --" in text

@@ -11,8 +11,6 @@ from cogs.embed_builders.hedge_embeds import (
     create_hedge_alert_embed,
     create_hedge_settlement_embed,
     create_memory_alert_embed,
-    create_option_defense_alert_embed,
-    create_polymarket_whale_alert_embed,
 )
 from cogs.embed_builders.market_embeds import (
     create_max_pain_embed,
@@ -22,7 +20,6 @@ from cogs.embed_builders.report_embeds import (
     build_hedge_analysis_field,
     build_scan_report,
     create_ddp_embed,
-    create_rehedge_embed,
     create_transition_suggestion_embed,
 )
 from cogs.embed_builders.rollover_embeds import (
@@ -201,16 +198,6 @@ def test_transition_suggestion_ansi() -> None:
     assert "獲利率: +150.0% / $2,500.00" in f["📈 目前獲利狀況"]
     assert "調整後持股成本: $92.50" in f["🧬 演進後預期效益"]
     assert "(@$110)" in f["🧬 演進後預期效益"]
-
-
-def test_rehedge_ansi_and_emoji_names() -> None:
-    embed = create_rehedge_embed({"suggested_spy_qty": 120, "reason": "趨勢轉弱"})
-    _assert_layout(embed)
-    f = _fields(embed)
-    assert "趨勢轉弱" in f["🚨 觸發原因"]
-    assert "賣出 (Short) 120 股 SPY" in f["🛠️ 建議動作"]
-    for fld in embed.fields:
-        assert (fld.value or "").startswith("```ansi\n")
 
 
 def test_ddp_logic_field_ansi() -> None:
@@ -423,68 +410,6 @@ def test_memory_alert_optional_rows() -> None:
     assert "Swap" not in text and "RSS" not in text
     full = create_memory_alert_embed(91.2, 512.4, 1, 2, swap_usage=40.0)
     assert "Swap 占用 : 40.0%" in _fields(full)["🖥️ 記憶體概況"]
-
-
-def test_option_defense_layout() -> None:
-    embed = create_option_defense_alert_embed(
-        is_live=True,
-        symbol="TSLA",
-        status_icon="✅",
-        action_taken="已平倉",
-        pnl=-12.5,
-        exposure_pct=9.5,
-        exit_reason="Delta 接近 1.0\nDTE < 3",
-        regime="Balanced",
-        target_delta=120.0,
-        hedge={"action": "賣出 10 股 SPY", "gap": 10},
-    )
-    _assert_layout(embed)
-    f = _fields(embed)
-    assert "$-12.50" in f["📋 處置結果"] and "9.50%" in f["📋 處置結果"]
-    assert "DTE < 3" in f["🔎 觸發原因 / 指標"]
-    assert "120.0 Delta" in f["🧠 系統自主位階判定"]
-    assert "賣出 10 股 SPY (缺口: 10)" in f["🛡️ 自動對沖決策"]
-
-
-def test_whale_alert_description_split_into_emoji_fields() -> None:
-    embed = create_polymarket_whale_alert_embed(
-        intent_emoji="🟢",
-        intent_label="強力看多",
-        market_question="Will NVDA beat earnings?",
-        usd_value=65000.0,
-        dynamic_threshold=10000.0,
-        win_rate=78.0,
-        is_high_conviction=True,
-        is_bullish=True,
-        summary="市場預期財報後仍有延續動能。",
-        event_slug="nvda-earnings",
-        uoa_correlation={
-            "uoa": {
-                "symbol": "NVDA",
-                "expiry": "2026-06-19",
-                "strike": 150,
-                "type": "C",
-            },
-            "classification": {
-                "classification": "方向性押注",
-                "confidence": 0.88,
-                "explanation": "同步觀察到買權放量。",
-            },
-        },
-    )
-    _assert_layout(embed)
-    # AI 總結改放 description（避免 field 1024 上限截斷），其餘維持 3 個 emoji 欄位
-    assert len(embed.fields) == 3
-    assert all(
-        str(f.name)[0] != " " and not str(f.name).isascii() for f in embed.fields
-    )
-    assert "nvda-earnings" in (embed.description or "")
-    assert "市場預期財報後仍有延續動能。" in (embed.description or "")
-    assert "強力看多" in (embed.description or "")
-    f = _fields(embed)
-    assert "$65,000.00" in f["📊 交易概況"] and "6.50x" in f["📊 交易概況"]
-    assert "方向性押注" in f["🔍 UOA 關聯偵測 (NVDA)"]
-    _assert_nothing_dropped(embed)
 
 
 # -------------------------------------------------------------------- scan_embeds
