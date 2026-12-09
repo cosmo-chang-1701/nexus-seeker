@@ -18,8 +18,8 @@ from typing import Callable, Mapping, Optional, Sequence
 from market_analysis.downside_monitor import NavSnapshot
 
 MDD_WINDOW_SIZE = 30
-MDD_YELLOW_DD = -0.035
-MDD_RED_DD = -0.048
+MDD_YELLOW_DD = -0.050
+MDD_RED_DD = -0.068
 MDD_EPS = 1e-12
 RED_LOCKOUT_TRADING_DAYS = 3
 MDD_MIN_LIVE_COVERAGE = 0.8
@@ -489,8 +489,8 @@ def format_mdd_report_field(
     lines = [
         f"30D 回撤：{dd_text}",
         f"30D 峰值淨值：{peak}",
-        f"距 -3.5% 黃燈安全空間：{yellow}",
-        f"距 -4.8% 紅燈安全空間：{red}",
+        f"距 {MDD_YELLOW_DD * 100:.1f}% 黃燈安全空間：{yellow}",
+        f"距 {MDD_RED_DD * 100:.1f}% 紅燈安全空間：{red}",
         f"目前 MDD 等級：{level}",
     ]
     if reading is not None:

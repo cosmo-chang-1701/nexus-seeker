@@ -389,7 +389,7 @@ def evaluate_ch4_regime_or_mdd_exit(
     rolling_30d_mdd: Optional[float] = None,
     mdd_level: Optional[str] = None,
 ) -> ExitDecision:
-    """通道 4 體制 C 與 MDD（≤ -3.5%／黃紅燈）強制清倉判定；體制 B 深負且 MDD 健康時免強平。"""
+    """通道 4 體制 C 與 MDD（≤ -5.0%／黃紅燈）強制清倉判定；體制 B 深負且 MDD 健康時免強平。"""
     action = CH4_ACTION_LIQUIDATE
     liquidate, reasons = is_channel4_force_liquidate(
         regime,

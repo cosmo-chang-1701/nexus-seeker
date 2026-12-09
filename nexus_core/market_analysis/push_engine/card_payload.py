@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Optional
 
-from market_analysis.mdd_guard import MDD_LEVEL_LABELS, STATE_YELLOW
+from market_analysis.mdd_guard import MDD_LEVEL_LABELS, MDD_YELLOW_DD, STATE_YELLOW
 from market_analysis.push_engine.capital_guard import (
     BOXX_MIN_NAV_PCT,
     CH4_MAX_LOSS_PCT_NAV,
@@ -88,7 +88,7 @@ _CH4_P0_ACTION_META: dict[str, tuple[str, str]] = {
     ),
     CH4_ACTION_LIQUIDATE: (
         "通道 4 強制清倉",
-        "體制 C 或 30 日 MDD 觸及 −3.5% 強制清倉，立即市價全數出清轉泊 BOXX",
+        f"體制 C 或 30 日 MDD 觸及 −{abs(MDD_YELLOW_DD) * 100:.1f}% 強制清倉，立即市價全數出清轉泊 BOXX",
     ),
     CH4_ACTION_MACRO_FLATTEN: (
         "通道 4 總經前夕尾盤平倉",

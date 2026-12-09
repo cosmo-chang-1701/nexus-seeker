@@ -40,19 +40,19 @@ def ev(
 
 
 def yellow() -> g.MddState:
-    return ev(g.INITIAL_MDD_STATE, -0.04).state
+    return ev(g.INITIAL_MDD_STATE, -0.055).state
 
 
 def red() -> g.MddState:
-    return ev(g.INITIAL_MDD_STATE, -0.048).state
+    return ev(g.INITIAL_MDD_STATE, -0.068).state
 
 
 def test_yellow_entry_boundary() -> None:
-    t = ev(g.INITIAL_MDD_STATE, -0.035)
+    t = ev(g.INITIAL_MDD_STATE, -0.05)
     assert t.state.state == g.STATE_YELLOW
     assert t.events == (g.EVENT_YELLOW_ENTERED,)
     assert t.state.pending_push == "YELLOW"
-    assert ev(g.INITIAL_MDD_STATE, -0.0349).state.state == g.STATE_NORMAL
+    assert ev(g.INITIAL_MDD_STATE, -0.0499).state.state == g.STATE_NORMAL
 
 
 def test_yellow_hold_and_release() -> None:
@@ -65,13 +65,13 @@ def test_yellow_hold_and_release() -> None:
 
 
 def test_red_entry_boundary() -> None:
-    t = ev(g.INITIAL_MDD_STATE, -0.048)
+    t = ev(g.INITIAL_MDD_STATE, -0.068)
     assert t.state.state == g.STATE_RED
     assert t.events == (g.EVENT_RED_ENTERED,)
     assert t.state.red_lockout_until == date(2026, 12, 4)
     assert t.state.red_lockout_remaining_trading_days == 3
     assert t.state.pending_push == "RED"
-    assert ev(g.INITIAL_MDD_STATE, -0.0479).state.state == g.STATE_YELLOW
+    assert ev(g.INITIAL_MDD_STATE, -0.0679).state.state == g.STATE_YELLOW
 
 
 @pytest.mark.parametrize("day,remaining", [(1, 3), (2, 3), (3, 2), (4, 1)])
@@ -96,7 +96,7 @@ def test_effective_view_after_lockout_and_corrupt() -> None:
 def test_holiday_lockout() -> None:
     t = g.evaluate_mdd(
         g.INITIAL_MDD_STATE,
-        reading(-0.05),
+        reading(-0.07),
         date(2026, 11, 25),
         eod=True,
         is_trading_day=holiday_aware,
@@ -105,15 +105,15 @@ def test_holiday_lockout() -> None:
 
 
 def test_red_release_rearm_and_reentry() -> None:
-    released = ev(red(), -0.05, date(2026, 12, 7))
+    released = ev(red(), -0.07, date(2026, 12, 7))
     assert released.events == (g.EVENT_RED_RELEASED,)
     assert released.state.state == g.STATE_YELLOW
     assert released.state.red_armed is False
     assert released.state.pending_push == "RED"
-    armed = ev(released.state, -0.047, date(2026, 12, 8))
+    armed = ev(released.state, -0.067, date(2026, 12, 8))
     assert armed.state.red_armed is True
     assert armed.state.state == g.STATE_YELLOW
-    again = ev(armed.state, -0.049, date(2026, 12, 9))
+    again = ev(armed.state, -0.069, date(2026, 12, 9))
     assert again.state.state == g.STATE_RED
     assert again.events == (g.EVENT_RED_ENTERED,)
 
@@ -123,17 +123,17 @@ def test_red_release_straight_to_normal_keeps_pending_red() -> None:
     assert t.events == (g.EVENT_RED_RELEASED, g.EVENT_YELLOW_RELEASED)
     assert t.state.state == g.STATE_NORMAL
     assert t.state.pending_push == "RED"
-    assert ev(t.state, -0.04, date(2026, 12, 8)).state.pending_push == "RED"
+    assert ev(t.state, -0.055, date(2026, 12, 8)).state.pending_push == "RED"
 
 
 @pytest.mark.parametrize(
     "prev,dd,day",
     [
-        (g.INITIAL_MDD_STATE, -0.05, T),
-        (g.INITIAL_MDD_STATE, -0.04, T),
+        (g.INITIAL_MDD_STATE, -0.07, T),
+        (g.INITIAL_MDD_STATE, -0.055, T),
         (
-            g.MddState(g.STATE_RED, False, T, date(2026, 12, 4), 3, 1.0, -0.05, T),
-            -0.05,
+            g.MddState(g.STATE_RED, False, T, date(2026, 12, 4), 3, 1.0, -0.07, T),
+            -0.07,
             date(2026, 12, 7),
         ),
     ],
@@ -291,8 +291,8 @@ def test_report_field_example() -> None:
     assert value.split("\n") == [
         "30D 回撤：-2.13%",
         "30D 峰值淨值：$100,000.00",
-        "距 -3.5% 黃燈安全空間：+1.37%",
-        "距 -4.8% 紅燈安全空間：+2.67%",
+        "距 -5.0% 黃燈安全空間：+2.87%",
+        "距 -6.8% 紅燈安全空間：+4.67%",
         "目前 MDD 等級：正常",
         "資料日期：2026-12-01（收盤）",
     ]
@@ -305,8 +305,8 @@ def test_report_field_variants() -> None:
     assert lines == [
         "30D 回撤：資料不足（NAV 快照少於 2 筆）",
         "30D 峰值淨值：資料不足（NAV 快照少於 2 筆）",
-        "距 -3.5% 黃燈安全空間：資料不足（NAV 快照少於 2 筆）",
-        "距 -4.8% 紅燈安全空間：資料不足（NAV 快照少於 2 筆）",
+        "距 -5.0% 黃燈安全空間：資料不足（NAV 快照少於 2 筆）",
+        "距 -6.8% 紅燈安全空間：資料不足（NAV 快照少於 2 筆）",
         "目前 MDD 等級：讀取失敗（新倉推播暫停，fail-closed）",
     ]
     unset = g.format_mdd_report_field(view(), None, cash_unset=True)[1]

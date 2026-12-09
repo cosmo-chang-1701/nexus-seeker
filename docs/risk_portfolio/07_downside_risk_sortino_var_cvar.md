@@ -110,7 +110,7 @@ $$
 r_d = \frac{\sum_i q_{i,d-1} \left(P_{i,d} - P_{i,d-1}\right)}{\text{NAV}_{d-1}} = \frac{\sum_i q_{i,d-1} \, P_{i,d-1} \, r_{i,d}}{\text{NAV}_{d-1}}, \qquad I_0 = 1.0, \qquad I_d = I_{d-1}(1 + r_d)
 $$
 $$
-dd = \frac{I_{\text{cur}}}{\max I_{30}} - 1, \qquad \text{黃燈安全空間} = dd - (-3.5\%), \qquad \text{紅燈安全空間} = dd - (-4.8\%)
+dd = \frac{I_{\text{cur}}}{\max I_{30}} - 1, \qquad \text{黃燈安全空間} = dd - (-5.0\%), \qquad \text{紅燈安全空間} = dd - (-6.8\%)
 $$
 其中 $\max I_{30}$ 取含今日在內最近 `MDD_WINDOW_SIZE` = $30$ 個 NYSE 交易日（至少 $2$ 個有效值）的指數峰值。個股報酬 $r_{i,d}$ 由 `downside_risk_service._build_mdd_payload` 於同一次日線抓取（`force_refresh=True`，同一還原口徑）計算 $P^{\text{同源}}_{i,d} / P^{\text{同源}}_{i,d-1} - 1$；盤中即時評估 `intraday_reading` 則取報價源同源的現價與前收比值 $(P_{\text{live}} / P_{\text{prev}} - 1)$，現金等價物（`CASH_EQUIVALENT_SYMBOLS`）缺報價時損益計 $0$ 但計入覆蓋率權重，且總曝險權重覆蓋率須達 `MDD_MIN_LIVE_COVERAGE` = $80\%$（含容差 $\varepsilon = 10^{-12}$）。
 
@@ -119,10 +119,14 @@ $$
 **戰報呈現欄位（`format_mdd_report_field`）**：盤前（09:00 ET）與盤後（16:15 ET）戰報皆固定附上欄位 **`🛡️ 30D 滾動回撤守門`**（`MDD_FIELD_NAME`），逐行列示：
 - `30D 回撤`（有效快照 $< 2$ 筆時顯示「資料不足（NAV 快照少於 2 筆）」）
 - `30D 峰值淨值`（以 $\text{NAV}_{\text{cur}} / (1 + dd)$ 反推）
-- `距 -3.5% 黃燈安全空間`（$dd - (-3.5\%)$）
-- `距 -4.8% 紅燈安全空間`（$dd - (-4.8\%)$）
+- `距 -5.0% 黃燈安全空間`（$dd - (-5.0\%)$）
+- `距 -6.8% 紅燈安全空間`（$dd - (-6.8\%)$）
 - `目前 MDD 等級`（`正常`／`黃燈降檔 15%・單槽`／`紅燈鎖定（剩 N 個交易日）`／`讀取失敗（新倉推播暫停，fail-closed）`／`現金儲備未設定，MDD 守門停用`）
 - `資料日期`（標註「盤中即時」或「收盤」；若收盤讀值早於最近已收盤交易日則加註「（資料過舊）」）
+
+**紅線 7.5% 設計目標**：黃燈門檻為 $-5.0\%$（`MDD_YELLOW_DD`）、紅燈門檻為 $-6.8\%$（`MDD_RED_DD`），設計目標是將 30D 回撤控制在 $7.5\%$ 以內。這是**設計目標而非保證**：紅燈判定僅在盤中每 15 分鐘與 16:15 ET 收盤評估，跳空或兩次評估之間的跌幅可能使實際回撤超過 $-6.8\%$；$-6.8\%$ 與 $-7.5\%$ 之間的 $0.7$ 個百分點即是留給此類超跌的緩衝。再武裝線沿用 `MDD_RED_DD`（與紅燈門檻同值，不另立常數），通道 4 新倉封鎖／強制清倉門檻（`CH4_MDD_CLOSE_THRESHOLD`／`CH4_MDD_RED_THRESHOLD`）直接引用同兩個常數。
+
+**門檻調整的切換行為**（不遷移 `mdd_guard_state`）：部署時處於 `NORMAL` 且 $dd$ 介於 $-3.5\%$ 至 $-5.0\%$ 者維持 `NORMAL`（不再進黃燈）；已處於 `YELLOW_COOLDOWN` 者維持黃燈，直到收盤 $dd \ge 0$ 才解除（解除規則未改）；已處於 `RED_LOCKOUT` 者依既有 T+1..T+3 鎖定流程，期滿後轉黃燈，再武裝線為 $-6.8\%$。
 
 ---
 
@@ -168,18 +172,18 @@ flowchart TD
 ```mermaid
 stateDiagram-v2
     [*] --> NORMAL: INITIAL_MDD_STATE (red_armed=True)
-    NORMAL --> YELLOW_COOLDOWN: 盤中或收盤 dd <= -3.5% (寫入 pending_push=YELLOW)
-    NORMAL --> RED_LOCKOUT: 盤中或收盤 red_armed 且 dd <= -4.8% (鎖 T+1..T+3 交易日, pending_push=RED)
-    YELLOW_COOLDOWN --> RED_LOCKOUT: 盤中或收盤 red_armed 且 dd <= -4.8% (鎖 T+1..T+3 交易日, pending_push=RED)
+    NORMAL --> YELLOW_COOLDOWN: 盤中或收盤 dd <= -5.0% (寫入 pending_push=YELLOW)
+    NORMAL --> RED_LOCKOUT: 盤中或收盤 red_armed 且 dd <= -6.8% (鎖 T+1..T+3 交易日, pending_push=RED)
+    YELLOW_COOLDOWN --> RED_LOCKOUT: 盤中或收盤 red_armed 且 dd <= -6.8% (鎖 T+1..T+3 交易日, pending_push=RED)
     RED_LOCKOUT --> YELLOW_DISARMED: 僅 T+4 收盤 eod=True 且 trade_date > red_lockout_until (red_armed=False)
     state "YELLOW_COOLDOWN (red_armed=False)" as YELLOW_DISARMED
-    YELLOW_DISARMED --> YELLOW_COOLDOWN: 僅收盤 eod=True 且 dd > -4.8% (red_armed=True 重新武裝)
+    YELLOW_DISARMED --> YELLOW_COOLDOWN: 僅收盤 eod=True 且 dd > -6.8% (red_armed=True 重新武裝)
     YELLOW_DISARMED --> NORMAL: 僅收盤 eod=True 且 dd >= 0 (回到 30D 峰值, red_armed=True)
     YELLOW_COOLDOWN --> NORMAL: 僅收盤 eod=True 且 dd >= 0 (回到 30D 峰值, red_armed=True)
 ```
 
 - **時點與僅收盤解除／再武裝**：盤中每 15 分鐘（`portfolio_monitor.py` 呼叫 `run_mdd_intraday_checks`，早於同輪所有開倉推播）與 16:15 ET 收盤（`after_market.py` 於 `run_daily_downside_job` 寫入 NAV 快照後呼叫 `run_mdd_eod_job`）皆評估進入門檻；**盤中只允許進入黃／紅燈，絕不解除或重新武裝**（`eod=False` 不解除）。
-- **T+1..T+3 鎖定與 T+4 解除**：紅燈觸發日為 $T$，鎖定期間為 $T+1$ 至 $T+3$ 個 NYSE 交易日（`red_lockout_until = nth_trading_day_after(T, 3)`）；進入第 $T+4$ 個交易日起查詢函式 `effective_view` 即以唯讀視圖呈現為 `YELLOW_COOLDOWN`（`red_armed = False`），並於 $T+4$ 16:15 ET 收盤評估正式寫庫解除鎖定（`EVENT_RED_RELEASED`）。解除後紅燈暫不武裝（`red_armed = False`），須待後續收盤 $dd > -4.8\%$ 時才重新武裝，或 $dd \ge 0$ 時直接回歸 `NORMAL`（`red_armed = True`），避免連續在 $-4.8\%$ 以下反覆觸發 3 日清倉鎖定。
+- **T+1..T+3 鎖定與 T+4 解除**：紅燈觸發日為 $T$，鎖定期間為 $T+1$ 至 $T+3$ 個 NYSE 交易日（`red_lockout_until = nth_trading_day_after(T, 3)`）；進入第 $T+4$ 個交易日起查詢函式 `effective_view` 即以唯讀視圖呈現為 `YELLOW_COOLDOWN`（`red_armed = False`），並於 $T+4$ 16:15 ET 收盤評估正式寫庫解除鎖定（`EVENT_RED_RELEASED`）。解除後紅燈暫不武裝（`red_armed = False`），須待後續收盤 $dd > -6.8\%$ 時才重新武裝，或 $dd \ge 0$ 時直接回歸 `NORMAL`（`red_armed = True`），避免連續在 $-6.8\%$ 以下反覆觸發 3 日清倉鎖定。
 - **黃燈與紅燈行為**：黃燈（`[P2]`）將通道 1／T+1 第一段試單由 30 股降為 15 股（15%，慢牛豁免同為 15%）且通道 1 並行槽位由 2 降為 1；紅燈（`[P0]`）附非 `BOXX` 期權與現股清倉清單建議全數清倉回 `BOXX`，鎖定期內封鎖所有新倉／加倉／CC 賣出／反向 ETF 買入／移入股票提醒，放行出場資金一律轉 `BOXX`（詳見 [`../platform/03_notification_center.md`](../platform/03_notification_center.md)）。
 
 **2025 回測現況（2026-09-23 重跑）**：Defensive Sortino 1.45、Aggressive 1.13，皆低於 B&H 1.73，超額報酬 vs 減碼 B&H 分別為 −2.08 / −4.44 pp；唯一在 Sortino 上超越 B&H 的組合是 Aggressive + `PYRAMID_ADD`（1.87，+1.01 pp）。逃頂三級階梯雖使 MDD 與 CVaR95 下降，Sortino 卻降至 0.21（Aggressive），是「以截斷上行換取低回撤」的典型。詳見 [`../strategies/04_dynamic_rollover_state_machine.md`](../strategies/04_dynamic_rollover_state_machine.md) §2.10 與 [`../architecture/05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.12。
@@ -205,8 +209,8 @@ stateDiagram-v2
 | `CVAR_EXPANSION_RATIO` | $1.5$ | 尾部體制轉換倍數（PRE_CALIBRATION） | 同上 |
 | `_FALLBACK_OPTION_DELTA` | $\pm 0.5$ | 舊期權資料缺原始 Delta 時的近似（Call 正、Put 負） | `services/downside_risk_service.py` |
 | `_MIN_LIVE_PRICE_COVERAGE` | $80\%$ | 盤中報酬所需的即時報價權重覆蓋率 | 同上 |
-| `MDD_YELLOW_DD` | $-0.035$ ($-3.5\%$) | 30D 滾動回撤黃燈降檔門檻（第一段 15 股、通道 1 單槽） | `nexus_core/market_analysis/mdd_guard.py` |
-| `MDD_RED_DD` | $-0.048$ ($-4.8\%$) | 30D 滾動回撤紅燈鎖定門檻（需 `red_armed=True`） | `nexus_core/market_analysis/mdd_guard.py` |
+| `MDD_YELLOW_DD` | $-0.050$ ($-5.0\%$) | 30D 滾動回撤黃燈降檔門檻（第一段 15 股、通道 1 單槽） | `nexus_core/market_analysis/mdd_guard.py` |
+| `MDD_RED_DD` | $-0.068$ ($-6.8\%$) | 30D 滾動回撤紅燈鎖定門檻（需 `red_armed=True`） | `nexus_core/market_analysis/mdd_guard.py` |
 | `MDD_EPS` | $10^{-12}$ | 30D 回撤守門浮點比較容差（閾值與覆蓋率皆套用） | `nexus_core/market_analysis/mdd_guard.py` |
 | `MDD_WINDOW_SIZE` | $30$ | 30D 滾動回撤視窗長度（NYSE 交易日） | `nexus_core/market_analysis/mdd_guard.py` |
 | `RED_LOCKOUT_TRADING_DAYS` | $3$ | 紅燈強制鎖定交易日數（T+1..T+3 鎖定，T+4 解除） | `nexus_core/market_analysis/mdd_guard.py` |

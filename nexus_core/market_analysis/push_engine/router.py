@@ -22,6 +22,7 @@ from market_analysis.index_microstructure import (
     compute_gamma_flip_breach_pct,
     is_deep_breakdown_triple_lock,
 )
+from market_analysis.mdd_guard import MDD_RED_DD, MDD_YELLOW_DD
 
 # ── 門檻（皆沿用既有常數，不重複寫數字）──────────────────────────────
 REGIME_C_MAX_BUFFER_PCT: float = -GAMMA_FLIP_DEEP_BREACH_PCT
@@ -29,8 +30,8 @@ REGIME_C_MIN_VIX: float = DEEP_BREAKDOWN_MIN_VIX
 REGIME_C_MIN_VTS_EXCLUSIVE: float = DEEP_BREAKDOWN_MIN_VTS
 REGIME_A_MIN_BUFFER_PCT: float = 0.0
 UNLOCK_FULL_CC_MIN_BUFFER_PCT: float = 1.5
-CH4_MDD_CLOSE_THRESHOLD: float = -0.035
-CH4_MDD_RED_THRESHOLD: float = -0.048
+CH4_MDD_CLOSE_THRESHOLD: float = MDD_YELLOW_DD
+CH4_MDD_RED_THRESHOLD: float = MDD_RED_DD
 _EPS: float = 1e-9
 
 
@@ -91,7 +92,7 @@ def _unknown(buffer: Optional[float], reason: str) -> RegimeDecision:
 
 
 def _mdd_blocks_ch4(rolling_30d_mdd: Optional[float], mdd_level: Optional[str]) -> bool:
-    """MDD 處於黃／紅燈，或 30 日滾動回撤 ≤ -3.5% 時，阻擋通道 4 新倉。"""
+    """MDD 處於黃／紅燈，或 30 日滾動回撤 ≤ -5.0% 時，阻擋通道 4 新倉。"""
     if mdd_level in ("YELLOW_COOLDOWN", "RED_LOCKOUT"):
         return True
     if (
@@ -117,7 +118,7 @@ def route_regime(
     """依 SPX（SPY 代理）相對 Gamma Flip 的緩衝與 VIX／VTS 路由體制。
 
     cc_open_blocked 為 None（未知）視同被擋；體制 B 另區分淺負（-1.0% ≤ 緩衝 < 0%）與深負（< -1.0%），
-    僅體制 A 與體制 B 淺負允許通道 4 新倉（且受 MDD 黃／紅燈或 30 日 MDD ≤ -3.5% 阻擋）。
+    僅體制 A 與體制 B 淺負允許通道 4 新倉（且受 MDD 黃／紅燈或 30 日 MDD ≤ -5.0% 阻擋）。
     """
     buffer = compute_spx_buffer_pct(spot, gamma_flip)
     if buffer is None:
@@ -232,7 +233,7 @@ def is_channel4_force_liquidate(
 ) -> tuple[bool, tuple[str, ...]]:
     """判斷既有通道 4 部位是否須立即 P0 清倉轉泊 BOXX。
 
-    體制 C 或 MDD 黃／紅燈（含 30 日回撤 ≤ -3.5%）時強制清倉；
+    體制 C 或 MDD 黃／紅燈（含 30 日回撤 ≤ -5.0%）時強制清倉；
     體制 B 深負區域（DEEP）只要未達體制 C 且 MDD 健康，僅封鎖新倉、不強制平倉。
     """
     reasons: list[str] = []

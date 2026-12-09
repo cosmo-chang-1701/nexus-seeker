@@ -26,18 +26,18 @@ def _liquidation(embed: discord.Embed) -> str:
 
 
 def test_yellow_embed() -> None:
-    embed = create_mdd_yellow_embed(_reading(-0.035), FIELD)
+    embed = create_mdd_yellow_embed(_reading(-0.05), FIELD)
     assert embed.title is not None and embed.title.startswith("🟡 [P2]")
     assert embed.color == NexusEmbed(color=discord.Color.gold()).color
     text = embed.description or ""
-    assert "30D 回撤 -3.50% 已觸及 -3.5% 黃燈門檻" in text
+    assert "30D 回撤 -5.00% 已觸及 -5.0% 黃燈門檻" in text
     assert "本系統僅提供建議，不會自動下單。" in text
     assert [f.name for f in embed.fields] == [FIELD[0]]
 
 
 def test_red_embed() -> None:
     embed = create_mdd_red_embed(
-        _reading(-0.048), date(2026, 12, 4), ["AAA：賣出 1 股"], FIELD
+        _reading(-0.068), date(2026, 12, 4), ["AAA：賣出 1 股"], FIELD
     )
     assert embed.title is not None and embed.title.startswith("🔴 [P0]")
     assert embed.color == NexusEmbed(color=discord.Color.red()).color
@@ -53,7 +53,7 @@ def test_resend_never_claims_current_breach() -> None:
     for reading in readings:
         embed = create_mdd_red_embed(reading, date(2026, 12, 4), [], FIELD)
         text = embed.description or ""
-        assert "曾觸及 -4.8% 紅燈門檻（補送通知）" in text
+        assert "曾觸及 -6.8% 紅燈門檻（補送通知）" in text
         assert _liquidation(embed) == "無非 BOXX 部位"
 
 
