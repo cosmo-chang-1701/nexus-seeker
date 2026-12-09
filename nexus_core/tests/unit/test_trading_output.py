@@ -2115,7 +2115,7 @@ async def _run_short_entry_cycle(dry_run: bool) -> tuple[Any, ...]:
         cog = PortfolioMonitorCog(bot)
     cog.trading_service.audit_real_portfolio_risk = AsyncMock(return_value=[])  # type: ignore
     _mock_all_rollover_scenarios(cog)
-    cog.rollover_engine._find_best_short_target = MagicMock(return_value="AAA")  # type: ignore
+    cog.rollover_engine._find_best_short_target = AsyncMock(return_value="AAA")  # type: ignore
     cog.rollover_engine.evaluate_short_entry_opportunity = AsyncMock(  # type: ignore
         return_value=[_short_entry_instruction()]
     )
@@ -2190,6 +2190,10 @@ async def test_monitor_real_portfolio_task_short_entry_for_user_without_holdings
         mock_rotation_embed,
     ) = await _run_short_entry_cycle(dry_run=False)
 
+    cog.rollover_engine._find_best_short_target.assert_awaited_once()
+    target_call = cog.rollover_engine._find_best_short_target.await_args
+    assert target_call is not None
+    assert len(target_call.args) == 2 and not target_call.kwargs
     cog.rollover_engine.evaluate_short_entry_opportunity.assert_awaited_once()
     args = cog.rollover_engine.evaluate_short_entry_opportunity.await_args
     assert args is not None
@@ -2279,7 +2283,7 @@ async def _run_regime_hedge_cycle(
             return_value=satellite_instructions
         )
     if with_short_entry:
-        cog.rollover_engine._find_best_short_target = MagicMock(return_value="AAA")  # type: ignore
+        cog.rollover_engine._find_best_short_target = AsyncMock(return_value="AAA")  # type: ignore
         cog.rollover_engine.evaluate_short_entry_opportunity = AsyncMock(  # type: ignore
             return_value=[]
         )

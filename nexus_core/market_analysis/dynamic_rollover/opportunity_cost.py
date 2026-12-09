@@ -1,5 +1,8 @@
+import asyncio
+import dataclasses
+import math
 from datetime import datetime
-from typing import Any, Dict, Iterator, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 
 import market_time
 
@@ -201,51 +204,41 @@ class _OpportunityCostMixin:
                 best_symbol = sym_u
         return best_symbol
 
-    def _calculate_short_ev_proxy(
-        self, symbol: str, radar: Optional[Mapping[str, Any]]
-    ) -> float:
-        """做空候選的期望值代理：下行預期波幅 × 空頭動能權重。
+    def _short_candidate_base(self, symbol: str) -> Optional[float]:
+        """做空候選的下行空間 (零網路 I/O，只讀 market_cache)。
 
             base = (spot − expected_move_lower) / spot
-            score = base × (100 − PSQ) / 100
 
-        預期波幅本身是對稱的，真正讓排序具有方向性的是 PSQ 權重。門檻判定
-        只看 base (與多頭 `_calculate_ev_proxy` 同一個 `_EV_SPREAD_MIN_THRESHOLD`
-        口徑)，PSQ 權重只用於排序——否則做空候選的空間門檻會被權重暗中抬高。
-        PSQ 高於 `_SHORT_CANDIDATE_MAX_PSQ` (動能不夠弱)、base 未達門檻、或
-        market_cache 過期／降級時回傳 0.0。
+        market_cache 缺漏／過期／降級、數值缺漏或非有限數、下緣不在
+        (0, spot) 之間、或 base 未超過 `_EV_SPREAD_MIN_THRESHOLD` (與多頭
+        `_calculate_ev_proxy` 同一口徑) 時回傳 None。
         """
         from database.market_cache import get_market_cache
 
-        if not radar:
-            return 0.0
-        psq = self._normalize_power_squeeze(radar.get("psq_result") or {})
-        if psq > _SHORT_CANDIDATE_MAX_PSQ:
-            return 0.0
         row = get_market_cache(symbol)
         if not row or row.get("is_stale") or row.get("is_degraded"):
-            return 0.0
-        spot = float(row.get("reference_spot_price") or 0.0)
-        lower = float(row.get("expected_move_lower") or 0.0)
-        if spot <= 0.0 or lower <= 0.0 or lower >= spot:
-            return 0.0
+            return None
+        try:
+            spot = float(row.get("reference_spot_price"))  # type: ignore[arg-type]
+            lower = float(row.get("expected_move_lower"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(spot) and math.isfinite(lower)):
+            return None
+        if not (spot > 0.0 and 0.0 < lower < spot):
+            return None
         base = (spot - lower) / spot
-        if base <= _EV_SPREAD_MIN_THRESHOLD:
-            return 0.0
-        return float(base * (100.0 - psq) / 100.0)
+        if not (base > _EV_SPREAD_MIN_THRESHOLD):
+            return None
+        return float(base)
 
-    def _find_best_short_target(
-        self,
-        user_id: int,
-        exclude_symbols: Optional[set],
-        radar_snapshot: Mapping[str, Mapping[str, Any]],
-    ) -> Optional[str]:
-        """尋找最佳做空候選 (SHORT_ENTRY 情境)，無合格者回傳 None。
+    def _short_candidate_bases(
+        self, user_id: int, exclude_symbols: Optional[set]
+    ) -> List[Tuple[str, float]]:
+        """通過零網路過濾的做空候選 (代號, base)，維持 watchlist 順序。
 
         與 `_find_best_rollover_target` 共用 watchlist 迭代與排除規則，另外排除
-        反向 ETF (做空反向 ETF 等於做多大盤，方向相反)。零網路 I/O：只讀
-        market_cache 與呼叫端傳入的共享雷達快取快照 (`bot._latest_radar_data_cache`)；
-        快照中沒有資料的標的直接略過，不為了挑候選而逐檔抓取雷達。
+        反向 ETF (做空反向 ETF 等於做多大盤，方向相反)。
         """
         inverse_symbols = (
             set(INDEX_INVERSE_MAP.values())
@@ -256,20 +249,108 @@ class _OpportunityCostMixin:
                 for v in variants.values()
             }
         )
-        best_symbol: Optional[str] = None
-        best_score = 0.0
+        survivors: List[Tuple[str, float]] = []
         for sym_u in self._iter_rollover_candidates(user_id, exclude_symbols):
             if sym_u in inverse_symbols:
                 continue
-            score = self._calculate_short_ev_proxy(sym_u, radar_snapshot.get(sym_u))
-            if score > best_score:
-                best_score = score
-                best_symbol = sym_u
-        return best_symbol
+            base = self._short_candidate_base(sym_u)
+            if base is not None:
+                survivors.append((sym_u, base))
+        return survivors
+
+    async def _fetch_daily_psq(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """以已收盤日線即時計算 PSQ (dict 形式)。
+
+        抓取失敗、資料不足或動能值非有限數時回傳 None (fail-closed)。
+        """
+        try:
+            from market_analysis.psq_engine import analyze_psq
+            from market_analysis.squeeze_entry.timeframes import split_daily_confirmed
+            from services.market_data_service import get_history_df
+
+            df = await get_history_df(symbol, period="2y", interval="1d")
+            if df is None or df.empty:
+                return None
+            # 去掉今日未收盤的 K 棒
+            confirmed, _ = split_daily_confirmed(
+                df, datetime.now(market_time.ny_tz).date()
+            )
+            res = await asyncio.to_thread(analyze_psq, confirmed)
+            if res is None or not math.isfinite(res.momentum_value):
+                return None
+            return dataclasses.asdict(res)
+        except Exception as e:
+            logger.warning(f"做空候選 {symbol} 日線 PSQ 計算失敗: {e}")
+            return None
+
+    def _short_candidate_score(self, base: float, psq: Mapping[str, Any]) -> float:
+        """做空候選的期望值代理：下行預期波幅 × 空頭動能權重。
+
+            score = base × (100 − PSQ) / 100
+
+        預期波幅本身是對稱的，真正讓排序具有方向性的是 PSQ 權重。空間門檻只看
+        base (見 `_short_candidate_base`)，PSQ 權重只用於排序——否則做空候選的
+        空間門檻會被權重暗中抬高。PSQ 高於 `_SHORT_CANDIDATE_MAX_PSQ`
+        (動能不夠弱) 時回傳 0.0。
+        """
+        p = self._normalize_power_squeeze(dict(psq))
+        if p > _SHORT_CANDIDATE_MAX_PSQ:
+            return 0.0
+        return float(base * (100.0 - p) / 100.0)
+
+    async def _find_best_short_target(
+        self, user_id: int, exclude_symbols: Optional[set]
+    ) -> Optional[str]:
+        """尋找最佳做空候選 (SHORT_ENTRY 情境)，無合格者回傳 None。
+
+        兩段式：先以 market_cache 零網路過濾 (`_short_candidate_bases`)，只對
+        通過者以日線即時計算 PSQ (`_fetch_daily_psq`)。本函式不拋出例外，
+        因為呼叫端以單一 try 涵蓋所有使用者。
+        """
+        try:
+            survivors = await asyncio.to_thread(
+                self._short_candidate_bases, user_id, exclude_symbols
+            )
+        except Exception as e:
+            logger.error(f"user {user_id} 做空候選過濾失敗: {e}")
+            return None
+        if not survivors:
+            return None
+
+        try:
+            from services.llm_service import is_memory_safe
+
+            if not is_memory_safe():
+                logger.warning(f"記憶體不足，user {user_id} 本輪不挑做空候選")
+                return None
+
+            # 只限制本輪併發數 (與 portfolio_monitor 同一寫法)；限流由
+            # get_history_df 內的 yahoo 閘門負責。
+            sem = asyncio.Semaphore(3)
+
+            async def _fetch(symbol: str) -> Optional[Dict[str, Any]]:
+                async with sem:
+                    return await self._fetch_daily_psq(symbol)
+
+            results = await asyncio.gather(*(_fetch(sym) for sym, _ in survivors))
+
+            best_symbol: Optional[str] = None
+            best_score = 0.0
+            for (sym_u, base), psq in zip(survivors, results):
+                if psq is None:
+                    continue
+                score = self._short_candidate_score(base, psq)
+                if score > best_score:
+                    best_score = score
+                    best_symbol = sym_u
+            return best_symbol
+        except Exception as e:
+            logger.error(f"user {user_id} 做空候選挑選失敗: {e}")
+            return None
 
     def _normalize_power_squeeze(self, psq: Dict[str, Any]) -> float:
         """
-        將 analyze_psq() 產生的 PSQResult (dict 形式，如 radar cache 中的 psq_result)
+        將 analyze_psq() 產生的 PSQResult (dict 形式)
         正規化為 0-100 的 PowerSqueeze 分數，供 evaluate_opportunity_cost() 使用。
         重用既有的 squeeze_level / signal_direction / momentum_color / is_breakout_long/short
         分級，而非發明新的量化門檻。

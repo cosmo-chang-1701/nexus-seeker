@@ -1,16 +1,23 @@
 """SHORT_ENTRY 情境 (dynamic_rollover/short_entry_deployment.py) 與做空候選來源
 (opportunity_cost._find_best_short_target) 單元測試。"""
 
-from typing import Any, Optional
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from typing import Any, Iterator, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pandas as pd
 import pytest
 
+import market_time
 from market_analysis.dynamic_rollover import DynamicRolloverEngine, ShortCandidateInput
 from market_analysis.dynamic_rollover.models import DynamicRegime, RegimeMarketData
+from market_analysis.psq_engine import PSQResult
 from tests.unit.short_entry_helpers import make_short_entry_evaluation
 
 _DEPLOY = "market_analysis.dynamic_rollover.short_entry_deployment"
+_HISTORY = "services.market_data_service.get_history_df"
+_ANALYZE = "market_analysis.psq_engine.analyze_psq"
 
 
 @pytest.fixture
@@ -32,68 +39,121 @@ def _ctx(strategy: str = "SHORT_SIDE", capital: float = 100_000.0) -> MagicMock:
 
 
 # ---------------------------------------------------------------- 候選來源
+def _psq(level: str = "Release", direction: str = "Short") -> dict:
+    return {
+        "squeeze_level": level,
+        "signal_direction": direction,
+        "momentum_value": -1.0,
+        "momentum_color": "Red" if direction == "Short" else "LightBlue",
+        "is_breakout_long": False,
+        "is_breakout_short": False,
+    }
+
+
+def _daily_df(days_back: list[int]) -> pd.DataFrame:
+    today = datetime.now(market_time.ny_tz).date()
+    index = pd.DatetimeIndex(
+        [pd.Timestamp(today - timedelta(days=d)) for d in days_back]
+    )
+    return pd.DataFrame(
+        {"Open": 1.0, "High": 1.0, "Low": 1.0, "Close": 1.0, "Volume": 1.0},
+        index=index,
+    )
+
+
+def _psq_result(momentum: float = -1.0) -> PSQResult:
+    return PSQResult(
+        squeeze_level="Release",
+        is_squeezing=False,
+        momentum_value=momentum,
+        momentum_color="Red",
+        signal_direction="Short",
+        is_near_support=False,
+        is_breakout_long=False,
+        is_breakout_short=True,
+        sma_distance_pct=-2.0,
+        sma_20=100.0,
+    )
+
+
+_DEFAULT_ROW = {
+    "reference_spot_price": 100.0,
+    "expected_move_lower": 90.0,  # 下行預期波幅 10%
+    "is_stale": False,
+    "is_degraded": False,
+}
+
+
+@contextmanager
+def _candidate_env(
+    watchlist: list[str],
+    cache: Optional[dict] = None,
+    earnings: Optional[dict] = None,
+    memory_safe: bool = True,
+) -> Iterator[None]:
+    with (
+        patch(
+            "database.watchlist.get_user_watchlist",
+            return_value=[(s, 0.0) for s in watchlist],
+        ),
+        patch(
+            "database.calendar_cache.get_cached_earnings",
+            side_effect=lambda s: (earnings or {}).get(s),
+        ),
+        patch(
+            "database.market_cache.get_market_cache",
+            side_effect=lambda s: (cache or {}).get(s, _DEFAULT_ROW),
+        ),
+        patch("services.llm_service.is_memory_safe", return_value=memory_safe),
+    ):
+        yield
+
+
 class TestFindBestShortTarget:
     @staticmethod
-    def _run(
+    async def _run(
         engine: DynamicRolloverEngine,
         watchlist: list[str],
-        radar: dict,
+        psq_map: dict,
         cache: Optional[dict] = None,
         earnings: Optional[dict] = None,
         exclude: Optional[set] = None,
-    ) -> Optional[str]:
-        default_row = {
-            "reference_spot_price": 100.0,
-            "expected_move_lower": 90.0,  # 下行預期波幅 10%
-            "is_stale": False,
-            "is_degraded": False,
-        }
-        cache = cache or {}
+        memory_safe: bool = True,
+    ) -> tuple[Optional[str], AsyncMock]:
+        fetch = AsyncMock(side_effect=lambda s: psq_map.get(s))
         with (
-            patch(
-                "database.watchlist.get_user_watchlist",
-                return_value=[(s, 0.0) for s in watchlist],
-            ),
-            patch(
-                "database.calendar_cache.get_cached_earnings",
-                side_effect=lambda s: (earnings or {}).get(s),
-            ),
-            patch(
-                "database.market_cache.get_market_cache",
-                side_effect=lambda s: cache.get(s, default_row),
-            ),
+            _candidate_env(watchlist, cache, earnings, memory_safe),
+            patch.object(engine, "_fetch_daily_psq", fetch),
         ):
-            return engine._find_best_short_target(1, exclude or set(), radar)
+            return await engine._find_best_short_target(1, exclude or set()), fetch
 
-    def test_picks_bearish_candidate(self, engine: DynamicRolloverEngine) -> None:
-        radar = {"AAA": _bearish_radar()}
-        assert self._run(engine, ["AAA"], radar) == "AAA"
+    @pytest.mark.asyncio
+    async def test_picks_bearish_candidate(self, engine: DynamicRolloverEngine) -> None:
+        best, _ = await self._run(engine, ["AAA"], {"AAA": _psq()})
+        assert best == "AAA"
 
-    def test_excludes_holdings_core_etfs_and_inverse_etfs(
+    @pytest.mark.asyncio
+    async def test_excludes_holdings_core_etfs_and_inverse_etfs(
         self, engine: DynamicRolloverEngine
     ) -> None:
-        radar = {s: _bearish_radar() for s in ("AAA", "VOO", "SQQQ", "SH")}
-        assert (
-            self._run(engine, ["AAA", "VOO", "SQQQ", "SH"], radar, exclude={"aaa"})
-            is None
+        symbols = ["AAA", "VOO", "SQQQ", "SH"]
+        best, fetch = await self._run(
+            engine, symbols, {s: _psq() for s in symbols}, exclude={"aaa"}
         )
+        assert best is None
+        fetch.assert_not_awaited()
 
-    def test_excludes_symbol_without_radar_snapshot(
+    @pytest.mark.asyncio
+    async def test_bullish_momentum_is_filtered(
         self, engine: DynamicRolloverEngine
     ) -> None:
-        """零網路 I/O：快照裡沒有的標的直接略過，不為挑候選逐檔抓雷達。"""
-        assert self._run(engine, ["AAA"], {}) is None
+        best, _ = await self._run(engine, ["AAA"], {"AAA": _psq("High", "Long")})
+        assert best is None
 
-    def test_bullish_momentum_is_filtered(self, engine: DynamicRolloverEngine) -> None:
-        radar = {
-            "AAA": {"psq_result": {"squeeze_level": "High", "signal_direction": "Long"}}
-        }
-        assert self._run(engine, ["AAA"], radar) is None
-
-    def test_stale_cache_and_small_move_filtered(
+    @pytest.mark.asyncio
+    async def test_stale_cache_and_small_move_filtered(
         self, engine: DynamicRolloverEngine
     ) -> None:
-        radar = {"AAA": _bearish_radar(), "BBB": _bearish_radar()}
         cache = {
             "AAA": {
                 "reference_spot_price": 100.0,
@@ -102,27 +162,127 @@ class TestFindBestShortTarget:
             },
             "BBB": {"reference_spot_price": 100.0, "expected_move_lower": 97.0},
         }
-        assert self._run(engine, ["AAA", "BBB"], radar, cache=cache) is None
-
-    def test_earnings_buffer_excluded(self, engine: DynamicRolloverEngine) -> None:
-        from datetime import datetime, timedelta
-
-        soon = (datetime.now().date() + timedelta(days=1)).strftime("%Y-%m-%d")
-        radar = {"AAA": _bearish_radar()}
-        assert (
-            self._run(engine, ["AAA"], radar, earnings={"AAA": {"earnings_date": soon}})
-            is None
+        best, _ = await self._run(
+            engine, ["AAA", "BBB"], {"AAA": _psq(), "BBB": _psq()}, cache=cache
         )
+        assert best is None
 
-    def test_ranks_by_weaker_momentum(self, engine: DynamicRolloverEngine) -> None:
+    @pytest.mark.asyncio
+    async def test_earnings_buffer_excluded(
+        self, engine: DynamicRolloverEngine
+    ) -> None:
+        soon = (datetime.now().date() + timedelta(days=1)).strftime("%Y-%m-%d")
+        best, _ = await self._run(
+            engine,
+            ["AAA"],
+            {"AAA": _psq()},
+            earnings={"AAA": {"earnings_date": soon}},
+        )
+        assert best is None
+
+    @pytest.mark.asyncio
+    async def test_ranks_by_weaker_momentum(
+        self, engine: DynamicRolloverEngine
+    ) -> None:
         """同樣的下行空間，動能越弱 (PSQ 越低) 排序越前。"""
-        radar = {
-            "WEAK": _bearish_radar(),  # Release + Short -> 5
-            "MILD": {
-                "psq_result": {"squeeze_level": "Normal", "signal_direction": "Short"}
-            },  # 20
+        psq_map = {
+            "WEAK": _psq(),  # Release + Short -> 5
+            "MILD": _psq("Normal"),  # 20
         }
-        assert self._run(engine, ["MILD", "WEAK"], radar) == "WEAK"
+        best, _ = await self._run(engine, ["MILD", "WEAK"], psq_map)
+        assert best == "WEAK"
+
+    @pytest.mark.asyncio
+    async def test_fetches_only_market_cache_survivors(
+        self, engine: DynamicRolloverEngine
+    ) -> None:
+        cache = {
+            "STALE": {**_DEFAULT_ROW, "is_stale": True},
+            "SMALL": {**_DEFAULT_ROW, "expected_move_lower": 97.0},
+        }
+        _, fetch = await self._run(
+            engine, ["AAA", "STALE", "SMALL", "BBB", "SQQQ"], {}, cache=cache
+        )
+        assert sorted(c.args[0] for c in fetch.await_args_list) == ["AAA", "BBB"]
+
+    @pytest.mark.asyncio
+    async def test_none_result_is_skipped(self, engine: DynamicRolloverEngine) -> None:
+        best, _ = await self._run(engine, ["AAA", "BBB"], {"BBB": _psq()})
+        assert best == "BBB"
+
+    @pytest.mark.asyncio
+    async def test_history_error_does_not_stop_others(
+        self, engine: DynamicRolloverEngine
+    ) -> None:
+        async def _history(symbol: str, **_: Any) -> pd.DataFrame:
+            if symbol == "AAA":
+                raise RuntimeError("boom")
+            return _daily_df([2, 1])
+
+        with (
+            _candidate_env(["AAA", "BBB"]),
+            patch(_HISTORY, new=AsyncMock(side_effect=_history)),
+            patch(_ANALYZE, return_value=_psq_result()),
+        ):
+            assert await engine._find_best_short_target(1, set()) == "BBB"
+
+    @pytest.mark.asyncio
+    async def test_memory_unsafe_skips_fetch(
+        self, engine: DynamicRolloverEngine
+    ) -> None:
+        best, fetch = await self._run(
+            engine, ["AAA"], {"AAA": _psq()}, memory_safe=False
+        )
+        assert best is None
+        fetch.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_nan_expected_move_is_not_a_survivor(
+        self, engine: DynamicRolloverEngine
+    ) -> None:
+        cache = {"AAA": {**_DEFAULT_ROW, "expected_move_lower": float("nan")}}
+        best, fetch = await self._run(engine, ["AAA"], {"AAA": _psq()}, cache=cache)
+        assert best is None
+        fetch.assert_not_awaited()
+
+
+class TestFetchDailyPsq:
+    @pytest.mark.asyncio
+    async def test_empty_history_returns_none(
+        self, engine: DynamicRolloverEngine
+    ) -> None:
+        with patch(_HISTORY, new=AsyncMock(return_value=pd.DataFrame())):
+            assert await engine._fetch_daily_psq("AAA") is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("result", [None, _psq_result(float("nan"))])
+    async def test_unusable_result_returns_none(
+        self, engine: DynamicRolloverEngine, result: Optional[PSQResult]
+    ) -> None:
+        with (
+            patch(_HISTORY, new=AsyncMock(return_value=_daily_df([2, 1]))),
+            patch(_ANALYZE, return_value=result),
+        ):
+            assert await engine._fetch_daily_psq("AAA") is None
+
+    @pytest.mark.asyncio
+    async def test_today_bar_is_dropped_and_dict_returned(
+        self, engine: DynamicRolloverEngine
+    ) -> None:
+        history = AsyncMock(return_value=_daily_df([2, 1, 0]))
+        with (
+            patch(_HISTORY, new=history),
+            patch(_ANALYZE, return_value=_psq_result()) as analyze,
+        ):
+            out = await engine._fetch_daily_psq("AAA")
+        history.assert_awaited_once_with("AAA", period="2y", interval="1d")
+        passed = analyze.call_args.args[0]
+        assert list(passed.index) == list(_daily_df([2, 1]).index)
+        assert out is not None
+        assert out["signal_direction"] == "Short"
+        assert out["squeeze_level"] == "Release"
+        assert out["momentum_color"] == "Red"
+        assert out["is_breakout_short"] is True
 
 
 # ---------------------------------------------------------------- 情境
