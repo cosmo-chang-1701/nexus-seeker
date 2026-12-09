@@ -9,6 +9,7 @@ from market_analysis.push_engine.clock import (
     CONFIRMATION_WINDOW_ET,
     ET_TZ,
     EtWindow,
+    FIRST_ROUND_EXECUTION_WINDOW_ET,
     MOMENTUM_GAP_WINDOW_ET,
     OPEN_SPREAD_WINDOW_ET,
     TAIL_WINDOW_ET,
@@ -46,7 +47,12 @@ def test_to_et_converts_utc() -> None:
     [
         (_et(2026, 12, 1, 9, 59, 59), OPEN_SPREAD_WINDOW_ET, True),
         (_et(2026, 12, 1, 10, 0, 0), OPEN_SPREAD_WINDOW_ET, False),
-        (_et(2026, 12, 1, 10, 0, 0), MOMENTUM_GAP_WINDOW_ET, True),
+        (_et(2026, 12, 1, 10, 0, 0), FIRST_ROUND_EXECUTION_WINDOW_ET, True),
+        (_et(2026, 12, 1, 10, 14, 59), FIRST_ROUND_EXECUTION_WINDOW_ET, True),
+        (_et(2026, 12, 1, 10, 15, 0), FIRST_ROUND_EXECUTION_WINDOW_ET, False),
+        (_et(2026, 12, 1, 10, 0, 0), MOMENTUM_GAP_WINDOW_ET, False),
+        (_et(2026, 12, 1, 10, 14, 59), MOMENTUM_GAP_WINDOW_ET, False),
+        (_et(2026, 12, 1, 10, 15, 0), MOMENTUM_GAP_WINDOW_ET, True),
         (_et(2026, 12, 1, 11, 29, 59), MOMENTUM_GAP_WINDOW_ET, True),
         (_et(2026, 12, 1, 11, 30, 0), CONFIRMATION_WINDOW_ET, True),
         (_et(2026, 12, 1, 15, 20, 0), CONFIRMATION_WINDOW_ET, False),
@@ -85,6 +91,26 @@ def test_utc8_label_summer() -> None:
     assert utc8_window_label(OPEN_SPREAD_WINDOW_ET, date(2026, 7, 1)).startswith(
         "21:30"
     )
+
+
+def test_first_round_window_edges_and_momentum_handoff() -> None:
+    first, gap = FIRST_ROUND_EXECUTION_WINDOW_ET, MOMENTUM_GAP_WINDOW_ET
+    assert is_within(_et(2026, 12, 1, 10, 0, 0), first)
+    assert is_within(_et(2026, 12, 1, 10, 14, 59), first)
+    assert not is_within(_et(2026, 12, 1, 10, 15, 0), first)
+    assert not is_within(_et(2026, 12, 1, 10, 14, 59), gap)
+    assert is_within(_et(2026, 12, 1, 10, 15, 0), gap)
+    assert is_within(_et(2026, 12, 1, 11, 29, 59), gap)
+
+
+def test_first_round_and_momentum_labels() -> None:
+    winter, summer = date(2026, 12, 1), date(2026, 7, 1)
+    first = FIRST_ROUND_EXECUTION_WINDOW_ET
+    assert utc8_window_label(first, winter) == "23:00–23:15 UTC+8（冬令）"
+    assert utc8_window_label(first, summer) == "22:00–22:15 UTC+8（夏令）"
+    gap = MOMENTUM_GAP_WINDOW_ET
+    assert utc8_window_label(gap, winter) == "23:15–00:30 UTC+8（冬令）"
+    assert utc8_window_label(gap, summer) == "22:15–23:30 UTC+8（夏令）"
 
 
 def test_format_utc8_naive_raises() -> None:
