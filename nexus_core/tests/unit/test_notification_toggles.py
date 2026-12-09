@@ -27,11 +27,11 @@ def clean_db(db_conn: Any):  # type: ignore
 
 
 def test_default_all_enabled(db_conn: Any):  # type: ignore
-    """測試全新用戶 30 個通知頻道預設值（除機器人啟停通知外預設開啟）"""
+    """測試全新用戶 25 個通知頻道預設值（除機器人啟停通知外預設開啟）"""
     user_id = 999111
     settings = get_user_notification_settings(user_id)
     assert len(settings) == len(ALL_NOTIFICATION_KEYS)
-    assert len(ALL_NOTIFICATION_KEYS) == 30
+    assert len(ALL_NOTIFICATION_KEYS) == 25
 
     for key in ALL_NOTIFICATION_KEYS:
         expected = key != "system_lifecycle"
@@ -42,7 +42,7 @@ def test_default_all_enabled(db_conn: Any):  # type: ignore
 def test_toggle_single_setting(db_conn: Any):  # type: ignore
     """測試單一通知項目的切換 (ON/OFF)"""
     user_id = 999111
-    target_key = "heartbeat_symbol_deep"
+    target_key = "alpha_wall_break"
 
     # 1. 切換為關閉 (False)
     set_user_notification_setting(user_id, target_key, False)
@@ -172,7 +172,7 @@ async def test_notification_settings_view_preset_buttons(db_conn: Any):  # type:
     mock_interaction.response.edit_message = AsyncMock()
 
     await view.on_preset_focus(mock_interaction)
-    assert is_notification_enabled(user_id, "alpha_option_scan") is False
+    assert is_notification_enabled(user_id, "alpha_market_signals") is False
     assert is_notification_enabled(user_id, "defense_gamma_fragility") is True
 
     await view.on_preset_mute_intraday(mock_interaction)
@@ -183,7 +183,7 @@ async def test_notification_settings_view_preset_buttons(db_conn: Any):  # type:
     assert is_notification_enabled(user_id, "entry_pyramid_add") is True
 
     await view.on_preset_all_on(mock_interaction)
-    assert is_notification_enabled(user_id, "alpha_option_scan") is True
+    assert is_notification_enabled(user_id, "alpha_wall_break") is True
     assert is_notification_enabled(user_id, "alpha_market_signals") is True
 
 
@@ -295,8 +295,8 @@ async def test_toggle_select_callback_interaction(db_conn: Any):  # type: ignore
     mock_submit.response.edit_message = AsyncMock()
     await view.on_select_callback(mock_submit)
     assert is_notification_enabled(user_id, "telemetry_orders") is True
-    assert is_notification_enabled(user_id, "heartbeat_symbol_deep") is False
-    assert is_notification_enabled(user_id, "alpha_option_scan") is False
+    assert is_notification_enabled(user_id, "alpha_market_signals") is False
+    assert is_notification_enabled(user_id, "alpha_wall_break") is False
     # 其他模組不受影響
     assert is_notification_enabled(user_id, "defense_margin_call") is True
 
@@ -352,9 +352,7 @@ _LEGACY_PRESETS: dict[str, dict[str, bool]] = {
     "focus": {
         "briefing_pre_market": True,
         "briefing_post_market": True,
-        "briefing_weekly_vtr": True,
         "system_lifecycle": True,
-        "heartbeat_symbol_deep": False,
         "telemetry_orders": True,
         "advisory_entry_signal": True,
         "defense_option_rollover": True,
@@ -363,17 +361,13 @@ _LEGACY_PRESETS: dict[str, dict[str, bool]] = {
         "defense_macro_tail_risk": True,
         "advisory_core_levels": True,
         "alpha_market_signals": False,
-        "alpha_option_scan": False,
-        "alpha_polymarket": True,
         "alpha_wti_oil": True,
         "alpha_price_volume_watch": False,
     },
     "mute_intraday": {
         "briefing_pre_market": True,
         "briefing_post_market": True,
-        "briefing_weekly_vtr": True,
         "system_lifecycle": True,
-        "heartbeat_symbol_deep": False,
         "telemetry_orders": False,
         "advisory_entry_signal": False,
         "defense_option_rollover": False,
@@ -382,8 +376,6 @@ _LEGACY_PRESETS: dict[str, dict[str, bool]] = {
         "defense_macro_tail_risk": True,
         "advisory_core_levels": True,
         "alpha_market_signals": False,
-        "alpha_option_scan": False,
-        "alpha_polymarket": True,
         "alpha_wti_oil": True,
         "alpha_price_volume_watch": False,
     },
@@ -451,7 +443,6 @@ def test_full_preset_assertions_all_keys(db_conn: Any):  # type: ignore
         "alpha_short_entry": False,
         "trim_covered_call": True,
         "trim_profit_lock": True,
-        "vtr_virtual_trades": False,
         "risk_portfolio_downside": True,
         "risk_withdrawal_runway": True,
         "risk_allocation_drift": True,
@@ -468,7 +459,6 @@ def test_full_preset_assertions_all_keys(db_conn: Any):  # type: ignore
         "alpha_short_entry": False,
         "trim_covered_call": False,
         "trim_profit_lock": False,
-        "vtr_virtual_trades": False,
         "risk_portfolio_downside": True,
         "risk_withdrawal_runway": True,
         "risk_allocation_drift": True,
@@ -495,18 +485,13 @@ def test_full_preset_assertions_all_keys(db_conn: Any):  # type: ignore
         "trim_covered_call": False,
         "trim_profit_lock": False,
         "advisory_core_levels": False,
-        "heartbeat_symbol_deep": False,
         "telemetry_orders": False,
         "alpha_market_signals": False,
-        "alpha_option_scan": False,
         "alpha_price_volume_watch": True,
         "alpha_wall_break": False,
-        "alpha_polymarket": False,
         "alpha_wti_oil": True,
         "briefing_pre_market": True,
         "briefing_post_market": True,
-        "briefing_weekly_vtr": True,
-        "vtr_virtual_trades": False,
         "system_lifecycle": False,
     }
 
@@ -661,7 +646,11 @@ def test_v081_parent_map_matches_registry() -> None:
     # 但 v081 是凍結快照，對照表不得改動。
     frozen = {child: parent for child, parent in _CHILD_TO_PARENT if child in registry}
     assert frozen == registry
-    assert set(dict(_CHILD_TO_PARENT)) - set(registry) == {"intel_market_scenario"}
+    # vtr_virtual_trades 已於 v104 下線（同樣不得改動 v081 的凍結對照表）。
+    assert set(dict(_CHILD_TO_PARENT)) - set(registry) == {
+        "intel_market_scenario",
+        "vtr_virtual_trades",
+    }
 
 
 def test_v081_backfills_children_from_parents(db_conn: Any) -> None:
