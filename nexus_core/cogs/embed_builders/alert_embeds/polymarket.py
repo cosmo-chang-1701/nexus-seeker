@@ -1,4 +1,4 @@
-"""Polymarket 預測市場鯨魚追蹤與機率閃崩警報 Embed 建構函式。"""
+"""Polymarket 預測市場鯨魚追蹤清單與狀態 Embed 建構函式。"""
 
 import discord
 
@@ -7,7 +7,6 @@ from typing import Any, Dict, List, Optional
 
 from cogs.embed_builders._core import NexusEmbed
 from cogs.embed_builders._ansi_utils import _truncate_with_boundary
-from cogs.embed_builders._embed_helpers import _add_ansi_field_safely, _ansi_tree_lines
 
 
 def create_polymarket_list_embed(
@@ -139,37 +138,4 @@ def create_polymarket_status_embed(status: Dict[str, Any]) -> discord.Embed:
     ]
     embed.description = "\n".join(content)
     embed.set_footer(text="Polymarket Monitor")
-    return embed
-
-
-def create_polymarket_prob_shift_embed(
-    market: str, old_prob: float, new_prob: float
-) -> discord.Embed:
-    """建立 Polymarket 預測機率閃崩/暴拉警報 Embed。"""
-    delta = (new_prob - old_prob) * 100
-    emoji = "📈" if delta > 0 else "📉"
-    embed = NexusEmbed(
-        title="⚡ 警報：Polymarket 預測機率閃崩 / 暴拉",
-        description=f"偵測到 Polymarket 特定事件預測機率發生 {emoji} **劇烈波動** (> 15%)，Delta 突變！",
-        color=discord.Color.orange(),
-        timestamp=datetime.now(timezone.utc),
-    )
-    embed.add_field(name="🐋 市場名稱", value=f"**{market}**", inline=False)
-    delta_color = "\u001b[1;32m" if delta > 0 else "\u001b[1;31m"
-    _add_ansi_field_safely(
-        embed,
-        "📊 機率變化",
-        _ansi_tree_lines(
-            [
-                f"機率: \u001b[1;37m{old_prob*100:.1f}%\u001b[0m ➔ \u001b[1;37m{new_prob*100:.1f}%\u001b[0m",
-                f"Delta: {delta_color}{delta:+.1f}%\u001b[0m",
-            ]
-        ),
-    )
-    embed.add_field(
-        name="🔍 可能原因",
-        value="📰 **突發新聞、重大事件落地、或大戶倒貨重新定價**",
-        inline=False,
-    )
-    embed.set_footer(text="Polymarket AI Monitor")
     return embed

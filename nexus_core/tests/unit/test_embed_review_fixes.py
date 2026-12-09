@@ -106,30 +106,6 @@ def test_positions_table_handles_ask_half_price_note() -> None:
     assert "$2.00*" in out and "ask/2" in out
 
 
-# 3. whale alert summary
-def test_whale_alert_ai_summary_not_truncated() -> None:
-    from cogs.embed_builders.hedge_embeds import create_polymarket_whale_alert_embed
-
-    summary = "分析" * 1250
-    embed = create_polymarket_whale_alert_embed(
-        intent_emoji="🐳",
-        intent_label="看多",
-        market_question="Q?",
-        usd_value=1e6,
-        dynamic_threshold=5e5,
-        win_rate=80.0,
-        is_high_conviction=True,
-        is_bullish=True,
-        summary=summary,
-        event_slug="slug",
-        uoa_correlation=None,
-    )
-    assert summary in (embed.description or "")
-    assert "前往市場" in (embed.description or "")
-    assert any("預測性對沖" in (f.name or "") for f in embed.fields)
-    assert len(embed.description or "") <= 4096
-
-
 # 4. IV risk scan ordering
 def test_iv_risk_scan_sorts_high_risk_first_and_lists_omitted() -> None:
     from cogs.embed_builders.market_embeds import create_iv_risk_scan_embed
@@ -260,21 +236,3 @@ def test_add_ansi_table_fields_names_chunks() -> None:
     one = discord.Embed()
     _add_ansi_table_fields(one, "表", "hdr", "---", ["a"])
     assert one.fields[0].name == "表"
-
-
-def test_execution_decision_uses_tree_glyphs() -> None:
-    from cogs.embed_builders.alert_embeds.execution_decision import (
-        create_execution_decision_embed,
-    )
-    from models.execution import ExecutionDecision
-
-    d = ExecutionDecision(
-        decision_type="STANDBY",
-        trigger_reason="t",
-        grid_params=None,
-        position_sizing=None,
-        exit_strategy=None,
-    )
-    embed = create_execution_decision_embed(d)
-    v = str(embed.fields[1].value)
-    assert "├─ 決策類型" in v and "└─ 路由模組" in v

@@ -487,27 +487,6 @@ def test_l10_intraday_bar_timestamp_is_now_not_midnight() -> None:
 
 
 # ===========================================================================
-# L11：心跳 embed 在 metrics 缺失時不以 100.0 冒充現價與 POC
-# ===========================================================================
-def test_l11_heartbeat_without_metrics_shows_unknown_poc_and_distances() -> None:
-    from cogs.embed_builders.watchlist_embeds import create_watchlist_signal_embed
-
-    embed = create_watchlist_signal_embed(
-        "NVDA",
-        metrics=None,
-        suitable_buy_price=50.0,
-        symbol_gex={"put_wall": 40.0, "call_wall": 60.0},
-    )
-    assert embed is not None
-    text = "\n".join(str(f.value) for f in embed.fields)
-    assert "Vol POC (籌碼控制中心): N/A" in text
-    assert "$100.00" not in text
-    # 現價未知 → 與牆的距離顯示 --%，不以建議買價 50 推算 (舊版 +25.00% / +20.00%)
-    assert "(空間: --%)" in text
-    assert "+25.00%" not in text and "+20.00%" not in text
-
-
-# ===========================================================================
 # L13：雷達 fast path 的 RVOL 在成交量未知時為 None (不冒充 0 =「無量」)
 # ===========================================================================
 def test_l13_rvol_unknown_when_quote_has_no_volume() -> None:

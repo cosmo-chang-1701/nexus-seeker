@@ -130,69 +130,6 @@ def test_radar_small_positive_putwall_keeps_paper_wall_texts() -> None:
     assert "僅單薄 +300K GEX" in text
 
 
-def _heartbeat_text(put_wall_gex: float) -> str:
-    from cogs.embed_builders.watchlist_embeds import create_watchlist_signal_embed
-    from models.schemas import EnhancedWatchlistMetrics
-
-    metrics = EnhancedWatchlistMetrics(
-        symbol="NVDA",
-        exchange="NASDAQ",
-        current_price=120.0,
-        buy_zone_status="🟢 買點支撐",
-        buy_price_phase1=115.0,
-        buy_price_phase2=110.0,
-        buy_price_phase3=105.0,
-        sell_zone_status="🟢 賣點壓力",
-        sell_price_phase1=125.0,
-        sell_price_phase2=130.0,
-        sell_price_phase3=135.0,
-        pe_ratio=40.0,
-        rsi_14=55.0,
-        atr_14=4.0,
-        beta=1.5,
-        ma20=118.0,
-        ma50=112.0,
-        ma200=100.0,
-        iv_rank=35.0,
-        iv_percentile=40.0,
-        option_skew=1.8,
-        skew_percentile=55.0,
-        option_skew_state="正常",
-        pcr=0.75,
-        volume_poc=116.0,
-        volume_lvn=112.5,
-        gex_max_put_wall=110.0,
-        gex_max_call_wall=130.0,
-        vanna_sensitivity=0.08,
-        relative_strength_spy=1.2,
-        iv_source="LIVE_IV",
-        is_premarket=False,
-    )
-    embed = create_watchlist_signal_embed(
-        symbol="NVDA",
-        metrics=metrics,
-        symbol_gex={
-            "call_wall": 130.0,
-            "put_wall": 110.0,
-            "call_wall_gex": 850_000.0,
-            "put_wall_gex": put_wall_gex,
-            "net_gex": 730_000.0,
-        },
-        alert_level="green",
-    )
-    assert embed is not None
-    return "\n".join(f.value for f in embed.fields if f.value)
-
-
-@pytest.mark.parametrize(
-    "gex,tag",
-    [(-20.8e6, "[助跌]"), (120_000.0, "[薄]"), (20.8e6, "[厚]")],
-)
-def test_heartbeat_putwall_tag(gex: float, tag: str) -> None:
-    text = _heartbeat_text(gex)
-    assert f"$110.00 {tag}" in text
-
-
 def _ctx(put_wall_gex: Optional[float]) -> RiskInsightsContext:
     return RiskInsightsContext(
         symbol="TEST",

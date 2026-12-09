@@ -198,28 +198,6 @@ def create_vtr_settlement_notice_embed(
     return embed
 
 
-def create_margin_api_alert_embed(ratio: float) -> discord.Embed:
-    """建立保證金警戒與 API 斷線警告 Embed。"""
-    embed = NexusEmbed(
-        title="🚨 警報：保證金水位警戒與 API 斷線",
-        description="偵測到帳戶保證金水位異常或券商 API 連線中斷，請立即確認！",
-        color=discord.Color.dark_red(),
-        timestamp=datetime.now(timezone.utc),
-    )
-    _add_ansi_field_safely(
-        embed,
-        "📊 目前保證金使用率",
-        _ansi_tree_lines([f"使用率 : {_ANSI_R}{ratio*100:.2f}%{_ANSI_0}"]),
-    )
-    embed.add_field(
-        name="⚡ 優先指令",
-        value="🛡️ **立即降低曝險或補足保證金，避免面臨平倉 (Margin Call)**",
-        inline=False,
-    )
-    embed.set_footer(text="System & Margin Guard")
-    return embed
-
-
 def create_vix_tail_risk_embed(
     vts_ratio: float, vix: float, trigger_reason: Optional[str] = None
 ) -> discord.Embed:
