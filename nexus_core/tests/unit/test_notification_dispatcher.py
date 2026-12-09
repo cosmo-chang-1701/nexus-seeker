@@ -89,7 +89,7 @@ async def test_notify_many_checks_once_and_sends_all(db_conn: Any) -> None:
     bot = _bot()
     embeds = [MagicMock(), MagicMock(), MagicMock()]
     with patch("database.is_notification_enabled", return_value=True) as gate:
-        sent = await notify_many(bot, 7005, "heartbeat_symbol_deep", embeds)
+        sent = await notify_many(bot, 7005, "alpha_wall_break", embeds)
     assert sent is True
     assert gate.call_count == 1
     assert bot.queue_dm.await_count == 3
@@ -98,7 +98,7 @@ async def test_notify_many_checks_once_and_sends_all(db_conn: Any) -> None:
 @pytest.mark.asyncio
 async def test_notify_many_empty_is_noop(db_conn: Any) -> None:
     bot = _bot()
-    assert await notify_many(bot, 7006, "heartbeat_symbol_deep", []) is False
+    assert await notify_many(bot, 7006, "alpha_wall_break", []) is False
     bot.queue_dm.assert_not_awaited()
 
 
@@ -122,15 +122,15 @@ def test_settings_cache_invalidated_on_write(db_conn: Any) -> None:
 
 
 def test_get_notification_settings_many_single_query(db_conn: Any) -> None:
-    set_user_notification_setting(7201, "alpha_polymarket", False)
+    set_user_notification_setting(7201, "alpha_wti_oil", False)
     database.clear_notification_settings_cache()
     result = get_notification_settings_many([7201, 7202, 7201])
     assert set(result) == {7201, 7202}
-    assert result[7201]["alpha_polymarket"] is False
-    assert result[7202]["alpha_polymarket"] is True
+    assert result[7201]["alpha_wti_oil"] is False
+    assert result[7202]["alpha_wti_oil"] is True
     # 已預熱：之後的單一查詢不再開連線
     with patch("database.notifications.get_read_connection") as conn:
-        assert is_notification_enabled(7201, "alpha_polymarket") is False
+        assert is_notification_enabled(7201, "alpha_wti_oil") is False
     conn.assert_not_called()
 
 

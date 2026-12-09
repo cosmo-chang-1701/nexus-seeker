@@ -21,7 +21,7 @@ def test_migrations_from_v090_are_contiguous() -> None:
     versions = [m["version"] for m in get_migrations() if m["version"] >= 90]
     assert versions == list(range(90, max(versions) + 1))
     assert len(versions) == len(set(versions))
-    assert max(versions) == 103
+    assert max(versions) == 104
 
 
 def _primary_key(conn: sqlite3.Connection, table: str) -> list[str]:

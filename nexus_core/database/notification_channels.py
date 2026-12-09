@@ -56,20 +56,15 @@ NotificationKey = Literal[
     "trim_profit_lock",
     "advisory_core_levels",
     # 📡 盤中情報
-    "heartbeat_symbol_deep",
     "telemetry_orders",
     "alpha_market_signals",
-    "alpha_option_scan",
     "alpha_price_volume_watch",
     "alpha_wall_break",
     # 🌐 全天候情報
-    "alpha_polymarket",
     "alpha_wti_oil",
     # 📋 定時戰報與系統
     "briefing_pre_market",
     "briefing_post_market",
-    "briefing_weekly_vtr",
-    "vtr_virtual_trades",
     "system_lifecycle",
 ]
 
@@ -151,18 +146,17 @@ MODULES: tuple[NotificationModule, ...] = (
     NotificationModule(
         "intel_intraday",
         "📡 盤中情報",
-        "盤中個股深度心跳（含期權合約規劃）、掛單遙測、DDP／廉價期權、"
-        "NRO 期權掃描、價量突破警報與 GEX 牆突破／跌破確認推播。",
+        "掛單遙測、DDP、價量突破警報與 GEX 牆突破／跌破確認推播。",
     ),
     NotificationModule(
         "intel_always",
         "🌐 全天候情報",
-        "Polymarket 巨鯨與 WTI 原油，不受盤中時段影響。",
+        "WTI 原油價格警報，不受盤中時段影響。",
     ),
     NotificationModule(
         "briefings",
         "📋 定時戰報與系統",
-        "盤前盤後戰報、VTR 週報、虛擬交易通知與機器人啟停通知。",
+        "盤前盤後戰報與機器人啟停通知。",
     ),
 )
 
@@ -318,14 +312,6 @@ CHANNELS: tuple[NotificationChannel, ...] = (
     ),
     # ------------------------------------------------------------- 📡 盤中情報
     NotificationChannel(
-        "heartbeat_symbol_deep",
-        "intel_intraday",
-        "🧱 個股 30 分鐘深度戰場心跳 (微觀結構、Skew、UOA)",
-        "INTEL",
-        "INTRADAY",
-        noise=True,
-    ),
-    NotificationChannel(
         "telemetry_orders",
         "intel_intraday",
         "🌌 待成交掛單實時對齊與撤退線",
@@ -335,15 +321,7 @@ CHANNELS: tuple[NotificationChannel, ...] = (
     NotificationChannel(
         "alpha_market_signals",
         "intel_intraday",
-        "✨ 戴維斯雙擊 (DDP) 與廉價期權",
-        "INTEL",
-        "INTRADAY",
-        noise=True,
-    ),
-    NotificationChannel(
-        "alpha_option_scan",
-        "intel_intraday",
-        "🧮 NRO 期權掃描與執行決策 (含 PowerSqueeze)",
+        "✨ 戴維斯雙擊 (DDP)",
         "INTEL",
         "INTRADAY",
         noise=True,
@@ -367,13 +345,6 @@ CHANNELS: tuple[NotificationChannel, ...] = (
     ),
     # ------------------------------------------------------------- 🌐 全天候情報
     NotificationChannel(
-        "alpha_polymarket",
-        "intel_always",
-        "🐳 Polymarket 巨鯨異動與預測機率突變",
-        "INTEL",
-        "ALWAYS",
-    ),
-    NotificationChannel(
         "alpha_wti_oil",
         "intel_always",
         "🛢️ WTI 原油價格警報 (閾值突破與劇烈波動)",
@@ -395,23 +366,6 @@ CHANNELS: tuple[NotificationChannel, ...] = (
         "📋 盤後 AI 深度覆盤 (16:15 ET)",
         "BRIEFING",
         "DAILY",
-    ),
-    NotificationChannel(
-        "briefing_weekly_vtr",
-        "briefings",
-        "📈 虛擬交易室 (VTR) 績效週報 (週五 17:05 ET)",
-        "BRIEFING",
-        "WEEKLY",
-    ),
-    # 虛擬 (紙上) 交易的自動轉倉 / 平倉，不涉及真實部位
-    NotificationChannel(
-        "vtr_virtual_trades",
-        "briefings",
-        "👻 虛擬交易室自動轉倉 / 平倉通知",
-        "BRIEFING",
-        "INTRADAY",
-        noise=True,
-        parent_key="defense_option_rollover",
     ),
     NotificationChannel(
         "system_lifecycle",
