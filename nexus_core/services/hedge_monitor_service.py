@@ -1,6 +1,7 @@
 from typing import Any
 import asyncio
 import logging
+import math
 
 import database
 import market_time
@@ -196,7 +197,9 @@ class HedgeMonitorService:
         # 最高檔（VIX 35–999）範圍極寬：每 10 個 VIX 點一個子桶，
         # 否則首次 Extreme 警報後同一交易日的進一步升級會全部靜默。
         if get_vix_tier(vix_level) is VIX_LADDER_CONFIG[-1]:
-            tier_name = f"{tier_name}_{int(vix_level // 10)}"
+            # +inf 無法分桶（inf // 10 為 NaN），固定用 INF 後綴，避免整段稽核與警報被略過。
+            bucket = int(vix_level // 10) if math.isfinite(vix_level) else "INF"
+            tier_name = f"{tier_name}_{bucket}"
         dedup_key = f"hedge_spike_alert_{user_id}_{tier_name}_{session_date}"
         should_notify = await is_channel_enabled(user_id, "defense_hedge_advice")
         if should_notify:

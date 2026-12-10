@@ -225,7 +225,9 @@ class AfterMarketCog(commands.Cog):
                     stats["users_queued"] += 1
                     logger.info(f"盤後風險結算報告已排入 DM 佇列，uid={uid}")
                 else:
-                    logger.info(f"盤後風險結算報告已被使用者關閉，跳過，uid={uid}")
+                    logger.info(
+                        f"盤後風險結算報告未入列（非 leader、頻道關閉或今日已送），uid={uid}"
+                    )
             except discord.Forbidden:
                 stats["users_skipped"] += 1
                 logger.warning(f"無法發送私訊給用戶 {uid}")

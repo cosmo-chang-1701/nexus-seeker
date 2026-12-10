@@ -12,6 +12,7 @@ migrations/v097_add_wall_break_tables.py。
 """
 
 import asyncio
+import json
 import logging
 import sqlite3
 from typing import Any, Mapping, Optional, Sequence
@@ -51,6 +52,9 @@ _INSERT_EVENT_SQL = (
 
 
 T1_SEND_TIERS: tuple[str, ...] = ("P1", "P2", "FUND")
+
+# 與 services/wall_break_service.py::T1_EXPIRED_VERDICT 同值（DB 層不匯入 service）。
+_T1_EXPIRED_VERDICT = "EXPIRED"
 
 
 def _dict_factory(cursor: sqlite3.Cursor, row: tuple) -> dict[str, Any]:
@@ -217,6 +221,32 @@ async def save_wall_break_t1(
     except Exception as e:
         logger.error(f"牆突破 T+1 結算寫入失敗 (id={event_id}): {e}")
         return False
+
+
+async def expire_stale_pending_t1_events(before_trade_date: str) -> int:
+    """將事件日早於 before_trade_date、仍未結算的收盤突破事件標為 EXPIRED。
+
+    回傳實際更新列數；失敗回傳 0。t1_trade_date 維持 NULL (從未做過結算掃描)。
+    """
+    try:
+        n = await execute_write_rowcount_async(
+            """
+            UPDATE wall_break_events
+            SET t1_verdict = ?, t1_label = '逾期未結算（未再掃描）',
+                t1_gates_json = ?, t1_checked_at = CURRENT_TIMESTAMP
+            WHERE t1_verdict IS NULL AND trigger_kind = 'CLOSE_BEYOND'
+              AND trade_date < ?
+            """,
+            (
+                _T1_EXPIRED_VERDICT,
+                json.dumps({"reason": "stale_sweep"}),
+                before_trade_date,
+            ),
+        )
+        return max(0, int(n))
+    except Exception as e:
+        logger.error(f"牆突破逾期未結算標記失敗: {e}")
+        return 0
 
 
 async def save_wall_break_t1_metrics(event_id: int, metrics_json: str) -> bool:
@@ -406,6 +436,7 @@ __all__ = [
     "get_wall_break_event",
     "get_pending_t1_events",
     "save_wall_break_t1",
+    "expire_stale_pending_t1_events",
     "purge_stale_wall_break",
     "save_wall_break_t1_metrics",
     "get_t1_confirmed_breakouts",

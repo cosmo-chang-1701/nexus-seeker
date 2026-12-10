@@ -156,3 +156,25 @@ async def test_top_tier_higher_bucket_renotifies() -> None:
     r = await _run(_service(), channel_on=True, sent_keys={_key(36.0)}, vix=52.0)
     r["notify"].assert_awaited_once()
     assert r["notify"].await_args.kwargs["dedup_key"] == _key(52.0)
+
+
+@pytest.mark.asyncio
+async def test_top_tier_dedup_key_uses_ten_point_bucket() -> None:
+    """期望鍵寫死：_key() 重算同一公式，抓不到公式本身的錯誤。"""
+    r = await _run(_service(), channel_on=True, sent_keys=set(), vix=52.0)
+    assert (
+        r["notify"].await_args.kwargs["dedup_key"]
+        == "hedge_spike_alert_42_All-in (Extreme)_5_20261209"
+    )
+
+
+@pytest.mark.asyncio
+async def test_infinite_vix_still_audits_and_notifies() -> None:
+    r = await _run(_service(), channel_on=True, sent_keys=set(), vix=float("inf"))
+    r["log_vtr"].assert_awaited_once()
+    r["save_alert"].assert_called_once()
+    r["notify"].assert_awaited_once()
+    assert (
+        r["notify"].await_args.kwargs["dedup_key"]
+        == "hedge_spike_alert_42_All-in (Extreme)_INF_20261209"
+    )
