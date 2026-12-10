@@ -36,6 +36,13 @@ BOXX 歸集、尾盤核心、收盤後 15 分驗證）評估 −3x 清倉、排�
   嚴格讀取拋例外時沿用各呼叫端既有的讀取失敗路徑。
 - 「無基差背離之系統性拋售」沒有資料來源，一律傳 None（未確認），−3x 保持禁止；
   體制 C 分派日誌 payload 帶 `reason_tags` 供乾跑統計區分「沒有資料來源」。
+- 體制參數組（基準／擴張）：新進場與通道 4 的保本觸發、時間停損、總經尾盤例外使用
+  出卡當下的生效參數組；通道 4 MDD 強平使用持久化的守門參數組。每位使用者每輪各讀
+  一次。守門參數組只在基準門檻判定要強平時才讀取（擴張版門檻較寬）；讀取失敗時沿用
+  基準版門檻的判定結果。開關關閉時仍照常讀取守門狀態（降檔遲滯），這是開關關閉時
+  唯一的額外 I/O。
+- 總經尾盤的浮盈例外（僅擴張版）要求使用者登錄的同標的 SELL STOP（GTC_90）涵蓋全部
+  引擎持股；委託讀取失敗或任一缺值視為沒有保護。
 """
 
 from __future__ import annotations
@@ -61,7 +68,7 @@ from database import push_engine_state as push_state
 from database.cache import get_kv_cache
 from database.calendar_cache import get_macro_month_status, read_macro_events_between
 from database.holdings import get_holding_quantities_strict, get_user_holdings
-from database.orders import get_all_active_orders
+from database.orders import get_all_active_orders, get_user_active_orders
 from database.portfolio import get_user_portfolio
 from database.user_settings import get_all_user_ids, get_cash_reserve_strict
 from discord.ext import commands, tasks
@@ -110,6 +117,10 @@ from market_analysis.push_engine.exits_positions import (
     evaluate_ch4_time_stop,
 )
 from market_analysis.push_engine.router import RegimeDecision, route_regime
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_CONSERVATIVE,
+    RegimeRiskProfile,
+)
 from market_analysis.push_engine.silence_gate import (
     DAILY_CIRCUIT_BREAKER_MAX_TRADES,
     CooldownRecord,
@@ -134,7 +145,7 @@ from market_analysis.trading_orchestration import (
     is_covered_call_unlock_allowed,
 )
 from market_analysis.uoa_telemetry import UOATradeInput, classify_uoa_trade
-from services import market_data_service, mdd_guard_service
+from services import market_data_service, mdd_guard_service, regime_profile_service
 from services.account_snapshot import load_account_snapshot
 from services.bounded_cache import BoundedCache
 from services.llm_service import is_memory_safe
@@ -321,6 +332,30 @@ def _read_holdings_strict(user_id: int) -> list[dict[str, Any]]:
     return result
 
 
+def _has_stop_market_protection(
+    orders: list[dict[str, Any]], symbol: str, shares: float
+) -> bool:
+    """是否有一張涵蓋全部持股、可保護隔夜部位的 STOP MARKET 賣單。
+
+    僅 GTC_90 能保護隔夜持倉；任一欄位缺值或無效的列不算。
+    """
+    for order in orders:
+        stop = _finite(order.get("stop_price"))
+        qty = _finite(order.get("quantity"))
+        if (
+            str(order.get("symbol") or "").upper() == symbol
+            and str(order.get("side") or "").upper() == "SELL"
+            and str(order.get("order_type") or "").upper() == "STOP"
+            and str(order.get("validity") or "").upper() == "GTC_90"
+            and stop is not None
+            and stop > 0
+            and qty is not None
+            and qty >= shares
+        ):
+            return True
+    return False
+
+
 def _is_minus3x_held(row: dict[str, Any]) -> bool:
     return str(row.get("symbol") or "").upper() in MINUS3X_UNDERLYING
 
@@ -393,6 +428,9 @@ class _Tick:
     regime_decision: Optional[RegimeDecision] = None
     gex_calls: dict[str, Optional[float]] = field(default_factory=dict)
     ch4_force_liquidated: set[tuple[int, str]] = field(default_factory=set)
+    # 體制參數組：每位使用者每輪最多讀一次；守門值 None 代表讀取失敗
+    entry_profiles: dict[int, RegimeRiskProfile] = field(default_factory=dict)
+    guard_profiles: dict[int, Optional[RegimeRiskProfile]] = field(default_factory=dict)
 
     @property
     def date_text(self) -> str:
@@ -540,6 +578,45 @@ class PushEngineDryRunCog(commands.Cog):
             return None
         self._cc_unlock = (now_et, allowed)
         return allowed
+
+    async def _live_regime(self, tick: _Tick) -> RegimeDecision:
+        inputs = await self._regime_inputs(tick)
+        unlock = await self._unlock_allowed(tick.now_et)
+        return route_regime(
+            inputs.spy_spot if inputs else None,
+            inputs.gamma_flip if inputs else None,
+            inputs.vix if inputs else None,
+            inputs.vts_ratio if inputs else None,
+            None if unlock is None else (not unlock),
+        )
+
+    async def _entry_profile(
+        self, tick: _Tick, user_id: int, regime: Optional[RegimeDecision] = None
+    ) -> RegimeRiskProfile:
+        """出卡當下生效的參數組；開關關閉時不做任何 I/O。"""
+        if not config.regime_profile_auto_switch_enabled():
+            return REGIME_PROFILE_CONSERVATIVE
+        cached = tick.entry_profiles.get(user_id)
+        if cached is not None:
+            return cached
+        decision = regime or tick.regime_decision or await self._live_regime(tick)
+        profile = await regime_profile_service.get_entry_profile(
+            user_id,
+            live_regime=decision.regime,
+            live_unlock_full_cc=decision.unlock_full_cc,
+        )
+        tick.entry_profiles[user_id] = profile
+        return profile
+
+    async def _guard_profile(
+        self, tick: _Tick, user_id: int
+    ) -> Optional[RegimeRiskProfile]:
+        """持久化的 MDD 守門參數組；讀取失敗回 None。"""
+        if user_id not in tick.guard_profiles:
+            tick.guard_profiles[
+                user_id
+            ] = await regime_profile_service.get_guard_profile(user_id)
+        return tick.guard_profiles[user_id]
 
     async def _last_price(self, tick: _Tick, symbol: str) -> Optional[float]:
         key = symbol.upper()
@@ -1348,6 +1425,9 @@ class PushEngineDryRunCog(commands.Cog):
         user_id: int,
         symbol: str,
         decision: ExitDecision,
+        *,
+        profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+        guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
     ) -> _Ch4EmitStatus:
         seen_key = f"{tick.date_text}:{user_id}:{symbol}:{decision.action}"
         if self._ch4_exit_seen.get(seen_key):
@@ -1368,7 +1448,12 @@ class PushEngineDryRunCog(commands.Cog):
             self._ch4_exit_seen[seen_key] = True
             return "ALREADY_EMITTED"
         try:
-            card = build_p0_card(decision, tick.now_et).to_dict()
+            card = build_p0_card(
+                decision,
+                tick.now_et,
+                profile=profile,
+                guard_profile=guard_profile,
+            ).to_dict()
         except CardRefused as exc:
             logger.warning(
                 f"[PushEngineDryRun] 通道 4 P0 卡被拒絕 ({symbol}, {decision.action}): {exc}"
@@ -1393,7 +1478,7 @@ class PushEngineDryRunCog(commands.Cog):
         return "EMITTED"
 
     async def _phase_ch4(self, tick: _Tick) -> None:
-        """盤中通道 4 持倉守護：體制 C／MDD -5.0% 強制清倉與 +3.0%／首道 CallWall 保本鎖。"""
+        """盤中通道 4 持倉守護：體制 C／MDD 黃燈線強制清倉與浮盈／首道 CallWall 保本鎖。"""
         if not self._in_regular_session(tick):
             return
         users = await self._all_user_ids()
@@ -1401,16 +1486,7 @@ class PushEngineDryRunCog(commands.Cog):
             return
         regime_decision = tick.regime_decision
         if regime_decision is None:
-            inputs = await self._regime_inputs(tick)
-            unlock = await self._unlock_allowed(tick.now_et)
-            cc_open_blocked: Optional[bool] = None if unlock is None else (not unlock)
-            regime_decision = route_regime(
-                inputs.spy_spot if inputs else None,
-                inputs.gamma_flip if inputs else None,
-                inputs.vix if inputs else None,
-                inputs.vts_ratio if inputs else None,
-                cc_open_blocked,
-            )
+            regime_decision = await self._live_regime(tick)
         for user_id in users:
             try:
                 await self._ch4_user_intraday(tick, user_id, regime_decision)
@@ -1442,6 +1518,7 @@ class PushEngineDryRunCog(commands.Cog):
                 f"[PushEngineDryRun] 讀取使用者 {user_id} MDD 檢視失敗: {exc}"
             )
 
+        guard = REGIME_PROFILE_CONSERVATIVE
         liq_decision = evaluate_ch4_regime_or_mdd_exit(
             symbol,
             regime_decision,
@@ -1449,7 +1526,22 @@ class PushEngineDryRunCog(commands.Cog):
             mdd_level=mdd_level,
         )
         if liq_decision.should_act:
-            await self._emit_ch4_p0_once(tick, user_id, symbol, liq_decision)
+            # 擴張版門檻較寬：只有基準版判定要強平時才需要讀守門參數組
+            loaded = await self._guard_profile(tick, user_id)
+            # 讀取失敗（None）沿用上面的基準版判定
+            if loaded is not None:
+                guard = loaded
+                liq_decision = evaluate_ch4_regime_or_mdd_exit(
+                    symbol,
+                    regime_decision,
+                    rolling_30d_mdd=rolling_30d_mdd,
+                    mdd_level=mdd_level,
+                    guard_profile=guard,
+                )
+        if liq_decision.should_act:
+            await self._emit_ch4_p0_once(
+                tick, user_id, symbol, liq_decision, guard_profile=guard
+            )
             tick.ch4_force_liquidated.add((user_id, symbol))
             return
 
@@ -1461,12 +1553,20 @@ class PushEngineDryRunCog(commands.Cog):
         first_call_wall = await self._symbol_call_wall(
             tick, symbol, fallback=ch4_pos.breakout_wall
         )
+        profile = await self._entry_profile(tick, user_id, regime_decision)
         be_decision = evaluate_ch4_breakeven_lock(
-            symbol, entry_price, spot, meta.stop_price, first_call_wall
+            symbol,
+            entry_price,
+            spot,
+            meta.stop_price,
+            first_call_wall,
+            profile=profile,
         )
         if not be_decision.should_act or entry_price is None:
             return
-        outcome = await self._emit_ch4_p0_once(tick, user_id, symbol, be_decision)
+        outcome = await self._emit_ch4_p0_once(
+            tick, user_id, symbol, be_decision, profile=profile
+        )
         if outcome in ("EMITTED", "ALREADY_EMITTED"):
             new_stop = round(entry_price * CH4_BREAKEVEN_LOCK_MULT, 2)
             await push_state.upsert_ch4_meta(
@@ -1513,6 +1613,21 @@ class PushEngineDryRunCog(commands.Cog):
                 f"{type(exc).__name__}: {exc}"
             )
             return None
+
+    async def _ch4_stop_protected(
+        self, user_id: int, symbol: str, shares: Optional[float]
+    ) -> bool:
+        held = _finite(shares)
+        if held is None or held <= 0:
+            return False
+        try:
+            orders = await asyncio.to_thread(get_user_active_orders, user_id)
+            return _has_stop_market_protection(orders, symbol, held)
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取使用者 {user_id} 委託單失敗，視為沒有停損保護: {exc}"
+            )
+            return False
 
     async def _record_ch4_macro_keep(
         self,
@@ -1619,16 +1734,24 @@ class PushEngineDryRunCog(commands.Cog):
                 mdd_val: Optional[float] = None
                 nav_val: Optional[float] = None
                 notional: Optional[float] = None
+                profile = REGIME_PROFILE_CONSERVATIVE
                 if decision.should_act:
                     # 惰性載入：僅在首次判定為 P0 時才讀 MDD／NAV／現價，
                     # 以評估低風險保留例外
                     mdd_val = await self._ch4_rolling_mdd(tick, user_id)
                     nav_val = await self._ch4_account_nav(user_id)
                     shares_val = _finite(ch4_pos.shares)
+                    last: Optional[float] = None
                     if shares_val is not None and shares_val > 0:
                         last = await self._last_price(tick, symbol)
                         if last is not None and last > 0:
                             notional = shares_val * last
+                    profile = await self._entry_profile(tick, user_id)
+                    protected = False
+                    if profile.ch4_macro_keep_min_gain_pct is not None:
+                        protected = await self._ch4_stop_protected(
+                            user_id, symbol, ch4_pos.shares
+                        )
                     decision = await asyncio.to_thread(
                         evaluate_ch4_macro_overnight_flatten,
                         symbol,
@@ -1642,6 +1765,9 @@ class PushEngineDryRunCog(commands.Cog):
                         rolling_30d_mdd=mdd_val,
                         position_notional=notional,
                         account_nav=nav_val,
+                        current_price=last,
+                        stop_market_protected=protected,
+                        profile=profile,
                     )
                 if decision.action == CH4_ACTION_MACRO_KEEP:
                     if not await self._record_ch4_macro_keep(
@@ -1657,7 +1783,7 @@ class PushEngineDryRunCog(commands.Cog):
                         retry_needed = True
                 elif decision.should_act:
                     outcome = await self._emit_ch4_p0_once(
-                        tick, user_id, symbol, decision
+                        tick, user_id, symbol, decision, profile=profile
                     )
                     if outcome == "LOG_UNAVAILABLE":
                         retry_needed = True
@@ -1729,13 +1855,14 @@ class PushEngineDryRunCog(commands.Cog):
             spot = await self._last_price(tick, symbol)
             if spot is not None and spot > wall:
                 broke_resistance = True
+        profile = await self._entry_profile(tick, user_id)
         decision = evaluate_ch4_time_stop(
-            symbol, days, broke_resistance, breakeven_locked
+            symbol, days, broke_resistance, breakeven_locked, profile=profile
         )
         if not decision.should_act:
             return
         try:
-            card = build_p0_card(decision, tick.now_et).to_dict()
+            card = build_p0_card(decision, tick.now_et, profile=profile).to_dict()
         except CardRefused as exc:
             logger.warning(
                 f"[PushEngineDryRun] 通道 4 T+3 時間停損卡被拒絕 ({symbol}): {exc}"
