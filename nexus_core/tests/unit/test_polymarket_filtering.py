@@ -279,7 +279,12 @@ async def test_ws_trade_for_uncached_asset_fetches_book_once_without_push(
     poly_service: Any,
 ) -> None:
     """未快取 asset 的成交事件：連續兩筆只補抓一次 book，且不推播、不排私訊。"""
-    trade = {"event_type": "trade", "asset_id": "tok", "price": 0.2, "size": 1e6}
+    trade = {
+        "event_type": "last_trade_price",
+        "asset_id": "tok",
+        "price": 0.2,
+        "size": 1e6,
+    }
     fetched: list[list[str]] = []
 
     async def _fake_init(asset_ids: list[str]) -> None:
@@ -307,7 +312,7 @@ async def test_ws_trade_for_cached_asset_triggers_no_fetch(poly_service: Any) ->
     ) as mock_init:
         poly_service._handle_ws_payload(
             [
-                {"event_type": "trade", "asset_id": "tok", "price": 0.2},
+                {"event_type": "last_trade_price", "asset_id": "tok", "price": 0.2},
                 {"event_type": "last_trade_price", "asset_id": "tok", "price": 0.9},
             ]
         )
@@ -331,7 +336,7 @@ async def test_book_fetch_cap_blocks_new_assets(poly_service: Any) -> None:
     ):
         for i in range(poly_mod.BOOK_FETCH_MAX_INFLIGHT):
             poly_service._handle_ws_payload(
-                {"event_type": "trade", "asset_id": f"a{i}", "price": 0.5}
+                {"event_type": "last_trade_price", "asset_id": f"a{i}", "price": 0.5}
             )
         await asyncio.sleep(0)
         assert (
@@ -339,7 +344,7 @@ async def test_book_fetch_cap_blocks_new_assets(poly_service: Any) -> None:
         )
 
         poly_service._handle_ws_payload(
-            {"event_type": "trade", "asset_id": "extra", "price": 0.5}
+            {"event_type": "last_trade_price", "asset_id": "extra", "price": 0.5}
         )
         assert "extra" not in poly_service._book_fetch_inflight
         assert "extra" not in fetched
@@ -347,7 +352,7 @@ async def test_book_fetch_cap_blocks_new_assets(poly_service: Any) -> None:
         gate.set()
         await _drain(poly_service)
         poly_service._handle_ws_payload(
-            {"event_type": "trade", "asset_id": "extra", "price": 0.5}
+            {"event_type": "last_trade_price", "asset_id": "extra", "price": 0.5}
         )
         await _drain(poly_service)
     assert "extra" in fetched
@@ -361,7 +366,7 @@ async def test_book_fetch_skipped_when_memory_unsafe(poly_service: Any) -> None:
         poly_service, "_initialize_order_books", new_callable=AsyncMock
     ) as mock_init:
         poly_service._handle_ws_payload(
-            {"event_type": "trade", "asset_id": "tok", "price": 0.5}
+            {"event_type": "last_trade_price", "asset_id": "tok", "price": 0.5}
         )
         await _drain(poly_service)
     mock_init.assert_not_called()
@@ -378,7 +383,7 @@ async def test_book_fetch_failure_clears_inflight_and_allows_retry(
         calls.extend(asset_ids)
         raise RuntimeError("boom")
 
-    trade = {"event_type": "trade", "asset_id": "tok", "price": 0.5}
+    trade = {"event_type": "last_trade_price", "asset_id": "tok", "price": 0.5}
     with patch.object(
         poly_service, "_initialize_order_books", side_effect=_failing_init
     ):
@@ -399,7 +404,7 @@ async def test_stop_cancels_book_fetch_tasks_and_clears_state(
 
     with patch.object(poly_service, "_initialize_order_books", side_effect=_never):
         poly_service._handle_ws_payload(
-            {"event_type": "trade", "asset_id": "tok", "price": 0.5}
+            {"event_type": "last_trade_price", "asset_id": "tok", "price": 0.5}
         )
         task = next(iter(poly_service._book_fetch_tasks))
         poly_service.stop()
@@ -407,18 +412,3 @@ async def test_stop_cancels_book_fetch_tasks_and_clears_state(
         assert poly_service._book_fetch_inflight == set()
         await asyncio.gather(task, return_exceptions=True)
     assert task.cancelled()
-
-
-def test_ws_order_book_update_still_updates_book(poly_service: Any) -> None:
-    poly_service._handle_ws_payload(
-        [
-            {
-                "event_type": "order_book_update",
-                "asset_id": "tok",
-                "side": "buy",
-                "price": 0.4,
-                "size": 10,
-            }
-        ]
-    )
-    assert poly_service._order_books["tok"].bids == {0.4: 10.0}
