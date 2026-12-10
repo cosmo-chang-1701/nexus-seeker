@@ -170,6 +170,23 @@ def minus3x_live_enabled() -> bool:
     return PUSH_ENGINE_LIVE_ENABLED is True and PUSH_ENGINE_LIVE_MINUS3X_ENABLED is True
 
 
+# 體制參數組自動切換 (基準／擴張) 的全域旗標，預設關閉；關閉時一律使用基準版參數
+# (market_analysis/regime_profile.py)。
+# 緊急關閉：部署時旗標值會寫進 swarm 服務規格（deploy.yml 的 --env-add／--env），
+# 單純重啟容器不會改變它。正確做法是二擇一（無須重建映像）：
+#   1. 把 GitHub Variable REGIME_PROFILE_AUTO_SWITCH_ENABLED 設為 false 後重新部署；
+#   2. 在主機直接執行 docker service update
+#      --env-add REGIME_PROFILE_AUTO_SWITCH_ENABLED=false <服務名稱>。
+REGIME_PROFILE_AUTO_SWITCH_ENABLED = (
+    get_env_or_secret("REGIME_PROFILE_AUTO_SWITCH_ENABLED", "false").lower() == "true"
+)
+
+
+def regime_profile_auto_switch_enabled() -> bool:
+    """體制參數組自動切換是否啟用：旗標必須嚴格為 True（每次呼叫即時讀取）。"""
+    return REGIME_PROFILE_AUTO_SWITCH_ENABLED is True
+
+
 # GEX 牆突破／跌破推播開關 (預設開啟)：只關閉推播，錨點與事件的資料蒐集照常進行。
 WALL_BREAK_ALERT_ENABLED = (
     get_env_or_secret("WALL_BREAK_ALERT_ENABLED", "true").lower() == "true"
