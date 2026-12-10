@@ -2,7 +2,6 @@
 
 This module groups all report-oriented embed construction functions, including:
 - Portfolio risk settlement reports (create_portfolio_report_embed)
-- Position transition suggestions (create_transition_suggestion_embed)
 - Virtual Trading Room (VTR) performance stats (build_vtr_stats_embed)
 - Quantitative scan reports (build_scan_report)
 - Davis Double Play detection reports (create_ddp_embed)
@@ -318,60 +317,6 @@ def create_portfolio_report_embed(  # type: ignore
             )
 
     embed.set_footer(text="盤後風險結算報告")
-    return embed
-
-
-def create_transition_suggestion_embed(data: Dict[str, Any]) -> discord.Embed:
-    """建構倉位演進建議 (Transition Suggestion) 的 Discord Embed"""
-    sym = data["symbol"]
-    pnl_pct = data["pnl_pct"] * 100
-    pnl_usd = data["pnl_usd"]
-    res = data["transition_result"]
-    stock_p = data["stock_price"]
-
-    embed = NexusEmbed(
-        title=f"🔄 倉位演進建議 | {sym}",
-        description="偵測到投機部位獲利豐厚，建議轉向「收租模式」以鎖定長期收益。",
-        color=discord.Color.gold(),
-        timestamp=datetime.now(timezone.utc),
-    )
-
-    # 目前獲利狀況
-    _add_ansi_field_safely(
-        embed,
-        "📈 目前獲利狀況",
-        _ansi_tree_lines(
-            [
-                f"獲利率: {_ANSI_W}{pnl_pct:+.1f}%{_ANSI_0} / {_ANSI_W}${pnl_usd:,.2f}{_ANSI_0}"
-            ]
-        ),
-    )
-
-    # 演進後效益
-    _add_ansi_field_safely(
-        embed,
-        "🧬 演進後預期效益",
-        _ansi_tree_lines(
-            [
-                f"調整後持股成本: {_ANSI_W}${res.adjusted_cost_basis:.2f}{_ANSI_0}",
-                f"相對現價折讓: {_ANSI_W}{res.capital_efficiency_gain:.1f}%{_ANSI_0} (現價: {_ANSI_W}${stock_p:.2f}{_ANSI_0})",
-                f"預期 CC 年化報酬 (AROC): {_ANSI_W}{res.projected_aroc:.1f}%{_ANSI_0} (@${res.cc_strike})",
-            ]
-        ),
-    )
-
-    # 操作指令建議
-    embed.add_field(
-        name="🛠️ 建議操作路徑",
-        value=(
-            f"1. **Synthetic Exit**: 獲利平倉目前 Option 部位。\n"
-            f"2. **Core Equity**: 使用獲利抵扣，購入 100 股現股。\n"
-            f"3. **Covered Call**: 賣出 `${res.cc_strike}` Call 啟動收租。\n\u200b"
-        ),
-        inline=False,
-    )
-
-    embed.set_footer(text="Position Evolution Engine | 專業投資者建議")
     return embed
 
 

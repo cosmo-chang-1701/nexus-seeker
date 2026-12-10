@@ -1,7 +1,6 @@
 """Phase 3b：report/market/rollover/hedge embed 的 ansi 樹狀化、取消 inline 網格、總長防線。"""
 
 import re
-from types import SimpleNamespace
 from typing import Any
 
 import discord
@@ -20,7 +19,6 @@ from cogs.embed_builders.report_embeds import (
     build_hedge_analysis_field,
     build_scan_report,
     create_ddp_embed,
-    create_transition_suggestion_embed,
 )
 from cogs.embed_builders.rollover_embeds import (
     create_dynamic_rollover_embed,
@@ -175,29 +173,6 @@ def test_scan_report_empty_ema_still_ansi() -> None:
 
 
 # --------------------------------------------------------------- report_embeds
-
-
-def test_transition_suggestion_ansi() -> None:
-    res = SimpleNamespace(
-        adjusted_cost_basis=92.5,
-        capital_efficiency_gain=7.5,
-        projected_aroc=18.2,
-        cc_strike=110,
-    )
-    embed = create_transition_suggestion_embed(
-        {
-            "symbol": "NVDA",
-            "pnl_pct": 1.5,
-            "pnl_usd": 2500.0,
-            "transition_result": res,
-            "stock_price": 100.0,
-        }
-    )
-    _assert_layout(embed)
-    f = _fields(embed)
-    assert "獲利率: +150.0% / $2,500.00" in f["📈 目前獲利狀況"]
-    assert "調整後持股成本: $92.50" in f["🧬 演進後預期效益"]
-    assert "(@$110)" in f["🧬 演進後預期效益"]
 
 
 def test_ddp_logic_field_ansi() -> None:

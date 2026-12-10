@@ -23,7 +23,6 @@ class VixTier(TypedDict):
     # VIX >= 35 直接為 0 (禁止新開空單)。上限 1.0，校準前不放大。
     short_sizing_multiplier: float
     kelly_fraction_override: Optional[float]
-    vtr_entry_allowed: bool
     emoji: str
     color_hex: int
 
@@ -99,7 +98,7 @@ ENABLE_OPTIONS_ROLLOVER_INGESTION = (
 OPTIONS_ROLLOVER_DRY_RUN = (
     get_env_or_secret("OPTIONS_ROLLOVER_DRY_RUN", "true").lower() == "true"
 )
-# 下方 SHORT_ENTRY／PYRAMID_ADD／REGIME_III_B／REGIME_HEDGE_TIER1 四個乾跑旗標
+# 下方 SHORT_ENTRY／PYRAMID_ADD／REGIME_HEDGE_TIER1 三個乾跑旗標
 # （不含夾在其間的 SQUEEZE_ENTRY_DRY_RUN，它只管自選標的進場顧問），以及上方的
 # OPTIONS_ROLLOVER_DRY_RUN，在 cogs/trading/portfolio_monitor.py 派發迴圈攔下的
 # 指令，只要通知頻道開啟且通過去重，仍照常寫入當日去重鍵與 rollover_audit_log
@@ -122,13 +121,6 @@ PYRAMID_ADD_DRY_RUN = get_env_or_secret("PYRAMID_ADD_DRY_RUN", "true").lower() =
 # 回測校準，依 docs/architecture/05 的翻轉準則檢視前向樣本後才由人工決定翻轉。
 SQUEEZE_ENTRY_DRY_RUN = (
     get_env_or_secret("SQUEEZE_ENTRY_DRY_RUN", "true").lower() == "true"
-)
-# Regime III-B 趨勢延續進場路徑 dry-run (預設開啟)：由 III-B 確認的機會成本轉倉／
-# 核心資金部署指令只寫稽核軌跡、不推播 DM。本路徑刻意放寬右側條件一與條件四，
-# 必然提高交易頻率與摩擦成本，依 docs/architecture/05 §5.8 的不對稱原則，
-# 「放寬門檻」一律需要前向紀錄背書才能翻轉為 false。
-REGIME_III_B_DRY_RUN = (
-    get_env_or_secret("REGIME_III_B_DRY_RUN", "true").lower() == "true"
 )
 # 兩級體制避險第一級 dry-run (預設開啟)：第一級（NORMAL 盤 PSQ 局部對沖）未經
 # 回測，先乾跑只寫去重鍵、log 與 rollover_audit_log 稽核列、不推播 DM，累積前向
@@ -293,7 +285,6 @@ VIX_LADDER_CONFIG: List[VixTier] = [
         "sizing_multiplier": 0.0,
         "short_sizing_multiplier": 0.5,
         "kelly_fraction_override": None,
-        "vtr_entry_allowed": False,
         "emoji": "⚪",
         "color_hex": 0x99AAB5,  # 中性：層級差異由 emoji 承擔，色值僅取色票語意
     },
@@ -306,7 +297,6 @@ VIX_LADDER_CONFIG: List[VixTier] = [
         "sizing_multiplier": 0.5,
         "short_sizing_multiplier": 0.75,
         "kelly_fraction_override": None,
-        "vtr_entry_allowed": True,
         "emoji": "🟡",
         "color_hex": 0xF39C12,  # 警示：層級差異由 emoji 承擔，色值僅取色票語意
     },
@@ -319,7 +309,6 @@ VIX_LADDER_CONFIG: List[VixTier] = [
         "sizing_multiplier": 1.0,
         "short_sizing_multiplier": 1.0,
         "kelly_fraction_override": None,
-        "vtr_entry_allowed": True,
         "emoji": "🟠",
         "color_hex": 0xF39C12,  # 警示：層級差異由 emoji 承擔，色值僅取色票語意
     },
@@ -332,7 +321,6 @@ VIX_LADDER_CONFIG: List[VixTier] = [
         "sizing_multiplier": 1.2,
         "short_sizing_multiplier": 1.0,
         "kelly_fraction_override": None,
-        "vtr_entry_allowed": True,
         "emoji": "🔴",
         "color_hex": 0xE74C3C,  # 危險：層級差異由 emoji 承擔，色值僅取色票語意
     },
@@ -345,7 +333,6 @@ VIX_LADDER_CONFIG: List[VixTier] = [
         "sizing_multiplier": 1.5,
         "short_sizing_multiplier": 0.5,
         "kelly_fraction_override": None,
-        "vtr_entry_allowed": True,
         "emoji": "🔴",
         "color_hex": 0xE74C3C,  # 危險：層級差異由 emoji 承擔，色值僅取色票語意
     },
@@ -358,7 +345,6 @@ VIX_LADDER_CONFIG: List[VixTier] = [
         "sizing_multiplier": 2.0,
         "short_sizing_multiplier": 0.0,
         "kelly_fraction_override": 0.50,
-        "vtr_entry_allowed": True,
         "emoji": "🟥",
         "color_hex": 0x8E44AD,  # 罕見事件：層級差異由 emoji 承擔，色值僅取色票語意
     },
