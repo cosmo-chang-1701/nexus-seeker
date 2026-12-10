@@ -13,6 +13,7 @@ from database.push_engine_state import (
     ACTION_CH4_TIME_STOP,
     ACTION_MINUS3X_LIQUIDATE,
     ACTION_STATUS_CANCELLED,
+    ACTION_STATUS_EXECUTED,
     ACTION_STATUS_PENDING,
     ACTION_STATUS_REMINDED,
     CHANNEL_CH1,
@@ -55,6 +56,7 @@ from database.push_engine_state import (
     set_cooldown,
     stage0_active_tickers,
     unlock_weekly_sto_caps,
+    update_action_reason,
     update_action_status,
     upsert_ch4_meta,
     upsert_engine_position,
@@ -654,3 +656,35 @@ def test_get_open_actions_before_validates_mode_and_propagates_read_failure() ->
     ):
         with pytest.raises(RuntimeError):
             get_open_actions_before(MODE_LIVE, ACTION_MINUS3X_LIQUIDATE, "2026-12-04")
+
+
+@pytest.mark.parametrize(
+    "status", [ACTION_STATUS_REMINDED, ACTION_STATUS_EXECUTED, ACTION_STATUS_CANCELLED]
+)
+async def test_update_action_reason_only_touches_pending(
+    db_conn: Any, status: str
+) -> None:
+    for symbol in ("AAA", "BBB"):
+        await schedule_action(
+            1,
+            MODE_LIVE,
+            symbol,
+            ACTION_CH4_TIME_STOP,
+            "old",
+            "2026-12-03",
+            "2026-12-04",
+        )
+    rows = get_actions_for_date(MODE_LIVE, "2026-12-04")
+    pending_id, closed_id = rows[0].id, rows[1].id
+    await update_action_status(closed_id, status)
+
+    assert await update_action_reason(pending_id, "new") == 1
+    assert await update_action_reason(closed_id, "new") == 0
+
+    stored = get_actions_for_date(
+        MODE_LIVE, "2026-12-04", (ACTION_STATUS_PENDING, status)
+    )
+    assert [(a.reason, a.status) for a in stored] == [
+        ("new", ACTION_STATUS_PENDING),
+        ("old", status),
+    ]

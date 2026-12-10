@@ -699,7 +699,7 @@ async def get_option_chain_quote(
     """回傳單一合約報價 `{mid, iv, bid, ask, source}`。
 
     source 為 "MID" | "ASK_HALF" | "MISSING"（見 resolve_option_mid）；找不到
-    合約或例外時 mid=0.0、source="MISSING"。
+    合約、opt_type 非 call／put（不分大小寫）或例外時 mid=0.0、source="MISSING"。
     """
     missing: Dict[str, Any] = {
         "mid": 0.0,
@@ -708,11 +708,14 @@ async def get_option_chain_quote(
         "ask": 0.0,
         "source": "MISSING",
     }
+    side = str(opt_type or "").strip().lower()
+    if side not in ("call", "put"):
+        return missing
     try:
         opt_chain = await get_option_chain(symbol, expiry, prune_pct=None)
         if opt_chain is None:
             return missing
-        chain = opt_chain.calls if opt_type == "call" else opt_chain.puts
+        chain = opt_chain.calls if side == "call" else opt_chain.puts
         # 彈性匹配：尋找最接近的履約價 (防止浮點數誤差)
         contract = chain[(chain["strike"] - strike).abs() < 0.01]
 
