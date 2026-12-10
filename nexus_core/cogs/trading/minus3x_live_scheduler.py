@@ -12,7 +12,7 @@
   去重；排程寫入成功但推播失敗時，同日列仍在 PENDING，下一輪會再試推（不依賴「新排入」）。
   股數為負（空頭部位）不是多頭持有：靜默略過，與已知為 0 相同；缺值、NaN、非數值才是未知。
 - 次一交易日 09:55 推預執行提醒（PENDING → REMINDED）；10:00 起重新嚴格確認仍持有後推執行卡
-  （→ EXECUTED，並呼叫 `increment_active_trades(MODE_LIVE)`）；持倉讀取失敗或股數未知不動狀態、
+  （→ EXECUTED；清倉屬出場，不占每日熔斷額度）；持倉讀取失敗或股數未知不動狀態、
   寬限內每分鐘重試；確定已不持有則 CANCELLED（只記 log，不推播）。
 - 寬限（10:20）後仍未處理、且執行日在回看窗（7 個日曆日）內的排程，於 09:55 ET 之後推一張
   逾期 P0 卡後標 EXECUTED；確定已不持有者標 CANCELLED。逾期時持倉未知不當成未持有，照推。
@@ -74,7 +74,6 @@ from database.push_engine_state import (
     get_actions_for_date,
     get_latest_action,
     get_open_actions_before,
-    increment_active_trades,
     schedule_action,
     update_action_status,
 )
@@ -522,7 +521,7 @@ class Minus3xLiveSchedulerCog(commands.Cog):
             if exec_day is None or exec_day < stale_before:
                 await self._close_stale(action)
             elif now_et >= reminder_at:
-                await self._handle(today, now_et, "OVERDUE", action)
+                await self._handle(now_et, "OVERDUE", action)
 
         if now_et < reminder_at:
             return
@@ -537,7 +536,7 @@ class Minus3xLiveSchedulerCog(commands.Cog):
         for action in current or []:
             if phase == "REMINDER" and action.status != ACTION_STATUS_PENDING:
                 continue
-            await self._handle(today, now_et, phase, action)
+            await self._handle(now_et, phase, action)
 
     async def _held_state(self, user_id: int, symbol: str) -> tuple[Held, float]:
         """嚴格確認是否仍持有；讀取失敗、股數缺值或無效為 UNKNOWN。"""
@@ -549,15 +548,15 @@ class Minus3xLiveSchedulerCog(commands.Cog):
         return _classify(holdings.get(symbol.upper()))
 
     async def _handle(
-        self, today: date, now_et: datetime, phase: Phase, action: ScheduledAction
+        self, now_et: datetime, phase: Phase, action: ScheduledAction
     ) -> None:
         try:
-            await self._handle_one(today, now_et, phase, action)
+            await self._handle_one(now_et, phase, action)
         except Exception:
             logger.exception(f"[Minus3xLive] 排程 {action.id} 處理失敗，下一分鐘重試")
 
     async def _handle_one(
-        self, today: date, now_et: datetime, phase: Phase, action: ScheduledAction
+        self, now_et: datetime, phase: Phase, action: ScheduledAction
     ) -> None:
         if not self._is_leader():
             return
@@ -617,10 +616,7 @@ class Minus3xLiveSchedulerCog(commands.Cog):
         )
         if not self._is_leader():
             return
-        updated = await update_action_status(action.id, status)
-        if phase == "EXECUTION" and updated > 0:
-            # D14：實際執行才計入當日熔斷計數
-            await increment_active_trades(action.user_id, MODE_LIVE, today.isoformat())
+        await update_action_status(action.id, status)
 
     @staticmethod
     def _reason_line(action: ScheduledAction) -> str:

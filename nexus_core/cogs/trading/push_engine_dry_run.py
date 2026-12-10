@@ -19,9 +19,7 @@ BOXX 歸集、尾盤核心、收盤後 15 分驗證）評估 −3x 清倉、排�
   C → UNKNOWN → C 不算再次轉入；C → UNKNOWN → A → C 才算第二次轉入。
 - 使用者清單讀取失敗（`get_all_user_ids` 吞例外回空清單）視為失敗而非「沒有使用者」：
   不寫 REGIME 列、不標記節點完成，下一個 tick 重試。
-- 熔斷缺口：排程執行會呼叫 `increment_active_trades`（避險切換屬規格列舉的熔斷事件，
-  且隔離在乾跑命名空間）；規格也把「停損」算進熔斷，但 `mark_long_stopout` 不增加
-  `active_trades_today`。此缺口刻意不處理，留待翻轉實推前決定。
+- 熔斷額度只計新倉：排程執行（−3x 清倉、通道 4 時間停損）屬出場，不呼叫 `increment_active_trades`、不占每日熔斷額度。規格也把「停損」算進熔斷，但 `mark_long_stopout` 不增加 `active_trades_today`；目前也沒有任何新倉路徑遞增計數，此缺口留待翻轉實推前決定。
 - 總經日曆以嚴格讀取取得；讀取失敗一律「空事件＋日曆未知」交給防火牆，非白名單
   訊號（通道 1）因此 fail-closed。
 - 通道 1 評估與 OpEx 歸檔／重估見 `cogs/trading/push_engine_ch1.py`。
@@ -1334,8 +1332,6 @@ class PushEngineDryRunCog(commands.Cog):
         )
         if updated <= 0:
             return
-        await push_state.increment_active_trades(action.user_id, MODE, tick.date_text)
-        tick.daily.pop(action.user_id, None)
         card = self._action_card(tick, action, "排程執行")
         await self._gate_and_record(
             tick,

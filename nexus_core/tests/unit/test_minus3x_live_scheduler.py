@@ -624,7 +624,9 @@ async def test_reminder_not_resent_after_reminded_but_execution_follows(
 
 
 # ── 10:00 執行 ───────────────────────────────────────────────────────
-async def test_execution_card_marks_executed_and_counts_live_trade(env: Env) -> None:
+async def test_execution_card_marks_executed_without_consuming_circuit_breaker(
+    env: Env,
+) -> None:
     await env.seed()
     env.hold(quantity=123.0)
 
@@ -637,7 +639,7 @@ async def test_execution_card_marks_executed_and_counts_live_trade(env: Env) -> 
     assert call is not None
     assert call.kwargs["dedup_key"].startswith(f"push_live_minus3x_exec_{USER}_")
     assert "123" in call.kwargs["embed"].description
-    assert env.active_trades() == 1  # D14：LIVE 命名空間計一筆
+    assert env.active_trades() == 0  # 熔斷額度只計新倉：−3x 清倉不占
     dry = push_state.get_daily_state(USER, "DRY_RUN", FRI.isoformat())
     assert dry.active_trades_today == 0
 
@@ -756,7 +758,7 @@ async def test_notify_false_still_advances_status(env: Env) -> None:
     await env.cog.run_tick(EXEC)
 
     assert env.statuses() == ["EXECUTED"]
-    assert env.active_trades() == 1
+    assert env.active_trades() == 0  # 熔斷額度只計新倉：−3x 清倉不占
 
 
 async def test_leader_lost_during_send_leaves_status(env: Env) -> None:
