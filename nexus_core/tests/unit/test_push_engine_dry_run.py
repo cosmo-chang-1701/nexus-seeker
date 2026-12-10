@@ -702,13 +702,11 @@ async def test_nodes_fire_once_at_boundary_ticks(h: Harness) -> None:
     assert len(h.log_entries("REMINDER")) == 1
     assert len(h.log_entries("EXECUTION")) == 1
     assert h.actions[1].status == push_state.ACTION_STATUS_EXECUTED
-    h.mocks["increment"].assert_awaited_once_with(
-        1, push_state.MODE_DRY_RUN, "2026-12-02"
-    )
+    h.mocks["increment"].assert_not_awaited()  # 熔斷額度只計新倉
     await cog.run_tick(at(WED, 10, 5, 1))
     assert len(h.log_entries("REMINDER")) == 1
     assert len(h.log_entries("EXECUTION")) == 1
-    assert h.mocks["increment"].await_count == 1
+    h.mocks["increment"].assert_not_awaited()
     assert_only_dry_run_modes(h)
 
 
@@ -786,7 +784,19 @@ async def test_execution_restart_does_not_repeat_executed(h: Harness) -> None:
     await h.new_cog().run_tick(at(WED, 10, 0, 1))
     await h.new_cog().run_tick(at(WED, 10, 5, 1))  # 重啟後的新實例
     assert len(h.log_entries("EXECUTION")) == 1
-    assert h.mocks["increment"].await_count == 1
+    h.mocks["increment"].assert_not_awaited()
+
+
+async def test_scheduled_exits_never_consume_circuit_breaker(h: Harness) -> None:
+    """熔斷額度只計新倉：−3x 清倉與通道 4 時間停損執行後都不遞增計數。"""
+    h.add_action(1)
+    h.add_action(2, symbol="NVDA", kind=push_state.ACTION_CH4_TIME_STOP)
+    h.holdings[1] = [minus3x_row(), stock_row("NVDA", 10.0)]
+    await h.new_cog().run_tick(at(WED, 10, 0, 1))
+    assert h.actions[1].status == push_state.ACTION_STATUS_EXECUTED
+    assert h.actions[2].status == push_state.ACTION_STATUS_EXECUTED
+    assert len(h.log_entries("EXECUTION")) == 2
+    h.mocks["increment"].assert_not_awaited()
 
 
 async def test_execution_cancels_when_position_gone(h: Harness) -> None:
@@ -1577,7 +1587,6 @@ def test_module_writes_only_through_push_engine_state_writers() -> None:
     writers = {
         "log_dry_run",
         "mark_long_stopout",
-        "increment_active_trades",
         "set_cooldown",
         "schedule_action",
         "update_action_status",
@@ -1597,6 +1606,7 @@ def test_module_writes_only_through_push_engine_state_writers() -> None:
         "ch4_position",
     }
     assert writers <= called
+    assert "increment_active_trades" not in called
     assert called <= writers | readers | {"DryRunLogEntry"}
     assert "execute_write" not in _module_source().replace("execute_write_", "")
 
