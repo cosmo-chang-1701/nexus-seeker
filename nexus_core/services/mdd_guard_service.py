@@ -2,6 +2,10 @@
 
 推播不得遺失：狀態機在轉換時寫入 `pending_push` 並隨狀態先存檔，只有 `notify()`
 回傳 True 才清除；否則下一次盤中或收盤評估重送。系統只提供建議，不下單。
+
+燈號門檻取自守門參數組（guard profile）。收盤任務先以上一次收盤持久化的參數組判定，
+之後才觀測體制並更新選擇器，因此切換參數組不會影響當次判定。參數組狀態讀取失敗時
+略過該使用者，不得以基準版門檻代替（擴張版持倉會被較緊的紅燈線誤判清倉）。
 """
 
 from __future__ import annotations
@@ -10,10 +14,11 @@ import asyncio
 import json
 import logging
 import math
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Any, Mapping, Optional
 
+import config
 import database
 import market_time
 from cogs.embed_builders.alert_embeds.mdd_alerts import (
@@ -27,6 +32,8 @@ from database.mdd_guard_state import (
     load_mdd_state,
     save_mdd_state,
 )
+from database.regime_profile_state import load_profile_state, save_profile_state
+from database.user_settings import get_regime_profile_mode_strict
 from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     CASH_EQUIVALENT_SYMBOLS,
 )
@@ -49,12 +56,31 @@ from market_analysis.mdd_guard import (
     format_mdd_report_field,
     intraday_reading,
     previous_trading_day,
+    thresholds_for,
+)
+from market_analysis.push_engine.router import route_regime
+from market_analysis.regime_profile import (
+    INITIAL_SELECTOR_STATE,
+    PROFILE_MODE_AUTO,
+    PROFILE_MODE_LOCKED,
+    REGIME_PROFILE_CONSERVATIVE,
+    ProfileObservation,
+    ProfileSelectorState,
+    RegimeRiskProfile,
+    guard_profile_of,
+    profile_by_name,
+    select_regime_profile,
+    yellow_level_label,
 )
 from services.notification_dispatcher import is_channel_enabled, notify
+from services.regime_profile_service import get_guard_profile
 
 logger = logging.getLogger(__name__)
 
 _MARKET_CLOSE_HOUR_ET = 16
+# 體制觀測的等待上限；逾時視為未知，避免卡住燈號推播
+_REGIME_OBSERVATION_TIMEOUT_SECONDS = 60.0
+_GUARD_READ_FAILED_NOTE = "守門參數讀取失敗：本欄以基準門檻顯示，實際燈號以推播為準"
 
 
 def _today_et() -> date:
@@ -111,6 +137,127 @@ def _load_reading_sync(
     return reading, cash_unset, _latest_closed_trading_day(today)
 
 
+# ---------------------------------------------------------------------------
+# 體制參數組
+# ---------------------------------------------------------------------------
+
+
+async def _load_selector_state(user_id: int) -> ProfileSelectorState:
+    """查無列回初始狀態；讀取失敗直接拋出：呼叫端略過該使用者。"""
+    return (
+        await asyncio.to_thread(load_profile_state, user_id) or INITIAL_SELECTOR_STATE
+    )
+
+
+async def _read_profile_mode(user_id: int) -> str:
+    try:
+        return await asyncio.to_thread(get_regime_profile_mode_strict, user_id)
+    except Exception as e:
+        logger.warning(
+            f"[MddGuard] uid={user_id} 體制風控模式讀取失敗，視為固定基準: {e}"
+        )
+        return PROFILE_MODE_LOCKED
+
+
+async def _entry_text_profile(
+    user_id: int, state: Optional[ProfileSelectorState] = None
+) -> RegimeRiskProfile:
+    """倉位文字使用的參數組（不影響燈號門檻）；任何讀取失敗回基準版。"""
+    if not config.regime_profile_auto_switch_enabled():
+        return REGIME_PROFILE_CONSERVATIVE
+    if state is None:
+        try:
+            state = await _load_selector_state(user_id)
+        except Exception as e:
+            logger.warning(f"[MddGuard] uid={user_id} 體制參數組狀態讀取失敗: {e}")
+            return REGIME_PROFILE_CONSERVATIVE
+    if await _read_profile_mode(user_id) != PROFILE_MODE_AUTO:
+        return REGIME_PROFILE_CONSERVATIVE
+    return profile_by_name(state.entry_profile)
+
+
+@dataclass(frozen=True)
+class _RegimeObservation:
+    regime: Optional[str] = None
+    spx_buffer_pct: Optional[float] = None
+    unlock_full_cc: Optional[bool] = None
+
+
+async def _fetch_regime_observation() -> _RegimeObservation:
+    from market_analysis import index_microstructure, trading_orchestration
+
+    try:
+        inputs = await index_microstructure.get_market_regime_inputs()
+    except Exception as e:
+        logger.warning(f"[MddGuard] 取得體制輸入失敗: {e}")
+        inputs = None
+    try:
+        unlock: Optional[bool] = bool(
+            await trading_orchestration.is_covered_call_unlock_allowed()
+        )
+    except Exception as e:
+        logger.warning(f"[MddGuard] 查詢 CC 解鎖狀態失敗，視同被擋: {e}")
+        unlock = None
+    decision = route_regime(
+        inputs.spy_spot if inputs else None,
+        inputs.gamma_flip if inputs else None,
+        inputs.vix if inputs else None,
+        inputs.vts_ratio if inputs else None,
+        None if unlock is None else (not unlock),
+    )
+    return _RegimeObservation(
+        decision.regime, decision.spx_buffer_pct, decision.unlock_full_cc
+    )
+
+
+async def _observe_regime() -> _RegimeObservation:
+    """收盤體制觀測；開關關閉時不做任何 I/O，任何失敗回未知。"""
+    if not config.regime_profile_auto_switch_enabled():
+        return _RegimeObservation()
+    try:
+        return await asyncio.wait_for(
+            _fetch_regime_observation(), _REGIME_OBSERVATION_TIMEOUT_SECONDS
+        )
+    except Exception as e:
+        logger.warning(f"[MddGuard] 體制觀測失敗，視為未知: {e!r}")
+        return _RegimeObservation()
+
+
+async def _update_selector(
+    user_id: int,
+    prev_sel: ProfileSelectorState,
+    observation: _RegimeObservation,
+    trade_date: date,
+    mdd_state: str,
+    reading: Optional[DrawdownReading],
+) -> None:
+    """依本次收盤觀測更新並持久化選擇器；失敗只記錄，不影響 MDD 判定與推播。"""
+    try:
+        switch_enabled = config.regime_profile_auto_switch_enabled()
+        mode = (
+            await _read_profile_mode(user_id) if switch_enabled else PROFILE_MODE_LOCKED
+        )
+        obs = ProfileObservation(
+            trade_date=trade_date,
+            regime=observation.regime,
+            spx_buffer_pct=observation.spx_buffer_pct,
+            unlock_full_cc=observation.unlock_full_cc,
+            mdd_state=mdd_state,
+            last_dd=None if reading is None else reading.dd,
+        )
+        new_sel = await asyncio.to_thread(
+            select_regime_profile,
+            prev_sel,
+            obs,
+            switch_enabled=switch_enabled,
+            mode=mode,
+            is_trading_day=market_time.is_nyse_trading_day,
+        )
+        await save_profile_state(user_id, new_sel)
+    except Exception as e:
+        logger.error(f"[MddGuard] uid={user_id} 體制參數組更新失敗: {e}")
+
+
 async def build_mdd_report_field(
     user_id: int, today_et: Optional[date] = None
 ) -> tuple[str, str, bool]:
@@ -130,9 +277,20 @@ async def build_mdd_report_field(
         )
     except Exception as e:
         logger.warning(f"[MddGuard] uid={user_id} NAV 快照讀取失敗: {e}")
-    return format_mdd_report_field(
-        view, reading, cash_unset=cash_unset, latest_closed_date=latest_closed
+    guard = await get_guard_profile(user_id)
+    shown = guard or REGIME_PROFILE_CONSERVATIVE
+    entry = await _entry_text_profile(user_id)
+    name, value, inline = format_mdd_report_field(
+        view,
+        reading,
+        cash_unset=cash_unset,
+        latest_closed_date=latest_closed,
+        thresholds=thresholds_for(shown),
+        yellow_label=yellow_level_label(entry),
     )
+    if guard is None:
+        value = f"{value}\n{_GUARD_READ_FAILED_NOTE}"
+    return name, value, inline
 
 
 # ---------------------------------------------------------------------------
@@ -229,11 +387,14 @@ async def _dispatch_events(
     transition: MddTransition,
     reading: Optional[DrawdownReading],
     today_et: date,
+    guard: RegimeRiskProfile,
+    entry: RegimeRiskProfile,
 ) -> None:
     """送出 `pending_push` 所指的通知（含先前未送達者）。
 
     呼叫前 `transition.state` 必須已存檔。燈號已不符 `pending_push` 或去重旗標已存在
     時清除旗標而不送；頻道關閉時保留旗標。過期的紅燈鎖定絕不發出清倉訊息。
+    `guard` 為本次判定實際使用的參數組，`entry` 只用於倉位文字。
     """
     for event in transition.events:
         if event in (EVENT_YELLOW_RELEASED, EVENT_RED_RELEASED):
@@ -265,7 +426,12 @@ async def _dispatch_events(
         if await asyncio.to_thread(database.get_kv_cache, dedup):
             await save_mdd_state(user_id, delivered_state)
             return
-        report_field = format_mdd_report_field(view, reading)
+        report_field = format_mdd_report_field(
+            view,
+            reading,
+            thresholds=thresholds_for(guard),
+            yellow_label=yellow_level_label(entry),
+        )
         if pending == PENDING_RED:
             assert state.red_lockout_until is not None
             embed = create_mdd_red_embed(
@@ -273,9 +439,12 @@ async def _dispatch_events(
                 state.red_lockout_until,
                 await _liquidation_lines(user_id, today_et),
                 report_field,
+                profile=guard,
             )
         else:
-            embed = create_mdd_yellow_embed(reading, report_field)
+            embed = create_mdd_yellow_embed(
+                reading, report_field, profile=guard, entry_profile=entry
+            )
         if await notify(
             bot, user_id, "risk_portfolio_downside", embed=embed, dedup_key=dedup
         ):
@@ -316,6 +485,15 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
     except Exception as e:
         logger.error(f"[MddGuard] 使用者清單讀取失敗: {e}")
         return
+    # 非交易日不更新選擇器（否則下一交易日的升檔連續天數會重算）
+    try:
+        selector_day = await asyncio.to_thread(
+            market_time.is_nyse_trading_day, trading_date
+        )
+    except Exception as e:
+        logger.error(f"[MddGuard] 交易日判定失敗，本次不更新體制參數組: {e}")
+        selector_day = False
+    observation: Optional[_RegimeObservation] = None  # 每輪只觀測一次
     for uid in sorted(set(holders) | set(tracked)):
         try:
             try:
@@ -325,6 +503,9 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
                 logger.error(f"[MddGuard] uid={uid} NAV 快照讀取失敗: {e}")
                 reading = None
             prev = await _load_previous_state(uid)
+            # 先以上一次收盤持久化的參數組判定，之後才更新選擇器
+            prev_sel = await _load_selector_state(uid)
+            guard = guard_profile_of(prev_sel)
             transition = await asyncio.to_thread(
                 evaluate_mdd,
                 prev,
@@ -332,9 +513,24 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
                 trading_date,
                 eod=True,
                 is_trading_day=market_time.is_nyse_trading_day,
+                thresholds=thresholds_for(guard),
             )
             await save_mdd_state(uid, transition.state)
-            await _dispatch_events(bot, uid, transition, reading, trading_date)
+            entry = await _entry_text_profile(uid, prev_sel)
+            if selector_day:
+                if observation is None:
+                    observation = await _observe_regime()
+                await _update_selector(
+                    uid,
+                    prev_sel,
+                    observation,
+                    trading_date,
+                    transition.state.state,
+                    reading,
+                )
+            await _dispatch_events(
+                bot, uid, transition, reading, trading_date, guard, entry
+            )
         except Exception as e:
             logger.error(f"[MddGuard] 收盤判定 uid={uid} 失敗: {e}")
 
@@ -387,6 +583,12 @@ async def run_mdd_intraday_checks(
             prev = await _load_previous_state(uid)
             if reading is None and prev.pending_push is None:
                 continue
+            guard = await get_guard_profile(uid)
+            if guard is None:
+                logger.error(
+                    f"[MddGuard] uid={uid} 體制參數組讀取失敗，略過本輪盤中判定"
+                )
+                continue
             transition = await asyncio.to_thread(
                 evaluate_mdd,
                 prev,
@@ -394,9 +596,15 @@ async def run_mdd_intraday_checks(
                 today,
                 eod=False,
                 is_trading_day=market_time.is_nyse_trading_day,
+                thresholds=thresholds_for(guard),
             )
             if transition.changed:
                 await save_mdd_state(uid, transition.state)
-            await _dispatch_events(bot, uid, transition, reading, today)
+            entry = (
+                REGIME_PROFILE_CONSERVATIVE
+                if transition.state.pending_push is None
+                else await _entry_text_profile(uid)
+            )
+            await _dispatch_events(bot, uid, transition, reading, today, guard, entry)
         except Exception as e:
             logger.error(f"[MddGuard] 盤中判定 uid={uid} 失敗: {e}")

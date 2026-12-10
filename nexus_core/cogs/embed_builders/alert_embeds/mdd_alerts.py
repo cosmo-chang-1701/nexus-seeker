@@ -1,6 +1,9 @@
 """30D 滾動回撤守門的黃燈 [P2] / 紅燈 [P0] 推播。
 
 `reading` 為 None 或當下回撤已回到門檻之上時，代表本則是先前未送達的補送通知。
+
+`profile` 決定燈號門檻（守門參數組），`entry_profile` 決定倉位文字（新進場參數組）；
+兩者在降檔遲滯期間可能不同。
 """
 
 from __future__ import annotations
@@ -11,11 +14,10 @@ from typing import Optional, Sequence
 import discord
 
 from cogs.embed_builders._core import NexusEmbed
-from market_analysis.mdd_guard import (
-    MDD_EPS,
-    MDD_RED_DD,
-    MDD_YELLOW_DD,
-    DrawdownReading,
+from market_analysis.mdd_guard import MDD_EPS, DrawdownReading
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_CONSERVATIVE,
+    RegimeRiskProfile,
 )
 
 _LIQUIDATION_FIELD_LIMIT = 1000
@@ -49,13 +51,24 @@ def _liquidation_text(lines: Sequence[str]) -> str:
 
 
 def create_mdd_yellow_embed(
-    reading: Optional[DrawdownReading], report_field: tuple[str, str, bool]
+    reading: Optional[DrawdownReading],
+    report_field: tuple[str, str, bool],
+    *,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    entry_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> discord.Embed:
+    stage1 = entry_profile.ch1_stage_shares[0]
+    yellow_stage1 = entry_profile.ch1_yellow_stage1_shares
     description = [
         _trigger_line(
-            reading, MDD_YELLOW_DD, "黃燈", "進入黃燈降檔冷卻（YELLOW_COOLDOWN）"
+            reading,
+            profile.mdd_yellow_dd,
+            "黃燈",
+            "進入黃燈降檔冷卻（YELLOW_COOLDOWN）",
         ),
-        "通道 1 第一段試單由 30% 降為 15%（慢牛豁免同為 15%），通道 1 並行槽位由 2 降為 1。",
+        f"通道 1 第一段試單由 {stage1}% 降為 {yellow_stage1}%"
+        f"（慢牛豁免同為 {yellow_stage1}%），通道 1 並行槽位由 "
+        f"{entry_profile.ch1_max_slots} 降為 {entry_profile.ch1_yellow_slots}。",
         "解除條件：收盤淨值指數回到 30D 峰值。",
         _ADVISORY_ONLY,
     ]
@@ -75,14 +88,17 @@ def create_mdd_red_embed(
     lock_until: date,
     liquidation_lines: Sequence[str],
     report_field: tuple[str, str, bool],
+    *,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> discord.Embed:
+    red_dd = profile.mdd_red_dd
     description = [
-        _trigger_line(reading, MDD_RED_DD, "紅燈", "觸發紅燈強制靜默（RED_LOCKOUT）"),
+        _trigger_line(reading, red_dd, "紅燈", "觸發紅燈強制靜默（RED_LOCKOUT）"),
         "立即清空所有非 BOXX 部位（先買回／賣出平倉期權，再賣出現股），資金全數轉回 BOXX。",
         f"紅燈鎖定 3 個交易日（至 {lock_until.isoformat()} 收盤），"
         "期間封鎖所有新倉推播（通道 1／2／3 與 -3x 買入）。",
         "第 4 個交易日自動轉入黃燈降檔冷卻；"
-        f"紅燈須待 30D 回撤回升至 {MDD_RED_DD * 100:.1f}% 以上才重新武裝。",
+        f"紅燈須待 30D 回撤回升至 {red_dd * 100:.1f}% 以上才重新武裝。",
         _ADVISORY_ONLY,
     ]
     embed = NexusEmbed(
