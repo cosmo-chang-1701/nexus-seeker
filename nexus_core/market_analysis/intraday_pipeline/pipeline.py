@@ -180,9 +180,9 @@ class IntradayScanPipeline:
         """刷新單一標的的 UOA 快取與歷史（資料步驟，與任何通知頻道設定無關）。
 
         讀取端：推播引擎 CH1 的重倉 PUT BTO 否決與 STO 上限、`/x` 終端。
-        注意：`SentimentEngine.detect_uoa` 會自行吞下抓取錯誤並回傳空清單，因此抓取
-        失敗時 `uoa_{sym}` 會被空清單覆蓋；只有例外逸出 `detect_uoa` 時才記警告
-        並略過寫入。
+        抓取失敗（無到期日、現價無效、任一目標到期日期權鏈抓取失敗或偵測例外）時
+        `detect_uoa(strict=True)` 會拋出 `UoaFetchError`，此處記警告並略過 kv 與歷史寫入，
+        保留舊快照；抓取成功但沒有異常活動時照常以空清單覆寫。
         避險標的 (BOXX／BIL) 不抓取、不寫入。
         """
         sym = symbol.upper()
@@ -192,9 +192,9 @@ class IntradayScanPipeline:
         from market_analysis.sentiment_engine import SentimentEngine
 
         try:
-            result = await SentimentEngine.detect_uoa(sym)
+            result = await SentimentEngine.detect_uoa(sym, strict=True)
         except Exception as fetch_err:
-            logger.warning(f"[{sym}] UOA 數據取得失敗: {fetch_err}")
+            logger.warning(f"[{sym}] UOA 數據取得失敗，保留舊快取: {fetch_err}")
             return
         uoa_list: list[dict[str, Any]] = result if isinstance(result, list) else []
 
