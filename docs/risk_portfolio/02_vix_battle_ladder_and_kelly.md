@@ -292,6 +292,8 @@ NRO 倉位模型的 $\text{val\_adj\_unit\_delta}$ 需要知道一筆**尚未成
 
 新增 `user_settings.risk_appetite` 欄位（`v076` migration，`TEXT DEFAULT 'DEFENSIVE'`，無 `CHECK` 約束）時的硬性驗收標準：**未設定或設定失敗的使用者，行為必須與改動前逐位元相同**。`resolve_risk_profile()` 讀取失敗（例如 `get_full_user_context` 例外）時三個消費端一律各自 `try/except` 回退 `resolve_risk_profile(None)` → `DEFENSIVE`，其數值與改動前的硬編碼常數完全相等，不存在「讀取失敗時退回一個新預設值」的分歧空間。`tests/unit/test_risk_appetite.py` 對三個消費端各有專屬的 `DEFENSIVE` 逐位元不變回歸測試。
 
+`risk_appetite`（`RiskProfile`／`resolve_risk_profile()`，TP1 減碼比例與衛星預算）與「體制風控模式」`regime_profile_mode`（`RegimeRiskProfile`，MDD 守門門檻與倉位上限的基準／擴張切換）是兩個互不影響的設定，後者見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.24。
+
 ### 5.6 All-in 模式的宏觀修正因子繞過 (Bypass Attenuation in All-in Mode)
 在一般市場狀況下，若原油暴漲或 Skew 偏大，宏觀修正因子（$d_{\text{oil}}, d_{\text{regime}}$）會衰減風險限額。然而，當 $\text{VIX} \ge 35.0$ 時，系統判定這屬於歷史級世紀大底，此時若繼續套用原油或偏斜衰減將錯失最佳逆向建倉良機。因此 `risk_engine.py:296` 特別設計：
 ```python

@@ -112,6 +112,8 @@ $$
 $$
 dd = \frac{I_{\text{cur}}}{\max I_{30}} - 1, \qquad \text{黃燈安全空間} = dd - (-5.0\%), \qquad \text{紅燈安全空間} = dd - (-6.8\%)
 $$
+上式的 $-5.0\%$／$-6.8\%$ 是**基準組**門檻；本節以下未特別註明者皆同。擴張組代入 $-8.5\%$／$-11.0\%$（見本節末「基準／擴張兩組門檻與降檔遲滯」）。
+
 其中 $\max I_{30}$ 取含今日在內最近 `MDD_WINDOW_SIZE` = $30$ 個 NYSE 交易日（至少 $2$ 個有效值）的指數峰值。個股報酬 $r_{i,d}$ 由 `downside_risk_service._build_mdd_payload` 於同一次日線抓取（`force_refresh=True`，同一還原口徑）計算 $P^{\text{同源}}_{i,d} / P^{\text{同源}}_{i,d-1} - 1$；盤中即時評估 `intraday_reading` 則取報價源同源的現價與前收比值 $(P_{\text{live}} / P_{\text{prev}} - 1)$，現金等價物（`CASH_EQUIVALENT_SYMBOLS`）缺報價時損益計 $0$ 但計入覆蓋率權重，且總曝險權重覆蓋率須達 `MDD_MIN_LIVE_COVERAGE` = $80\%$（含容差 $\varepsilon = 10^{-12}$）。
 
 **為何入金、提領、手動改現金儲備與股票分割不會誤觸**：$r_d$ 以**前一列持股 $q_{i,d-1}$ × 前一列收盤 $P_{i,d-1}$ × 個股同口徑報酬 $r_{i,d}$** 計算損益並除以 $\text{NAV}_{d-1}$；入金、提領或手動修改 `cash_reserve` 僅改變當日或隔日的現金與 $\text{NAV}$，既不改變 $q_{i,d-1}$ 也不產生非零的 $r_{i,d}$；而股票分割在同一次抓取的還原日線序列（或同報價源的現價／前收比值）下相互抵消，因此四者皆不會被算成投組損益而誤觸回撤守門。
@@ -124,9 +126,26 @@ $$
 - `目前 MDD 等級`（`正常`／`黃燈降檔 15%・單槽`／`紅燈鎖定（剩 N 個交易日）`／`讀取失敗（新倉推播暫停，fail-closed）`／`現金儲備未設定，MDD 守門停用`）
 - `資料日期`（標註「盤中即時」或「收盤」；若收盤讀值早於最近已收盤交易日則加註「（資料過舊）」）
 
-**紅線 7.5% 設計目標**：黃燈門檻為 $-5.0\%$（`MDD_YELLOW_DD`）、紅燈門檻為 $-6.8\%$（`MDD_RED_DD`），設計目標是將 30D 回撤控制在 $7.5\%$ 以內。這是**設計目標而非保證**：紅燈判定僅在盤中每 15 分鐘與 16:15 ET 收盤評估，跳空或兩次評估之間的跌幅可能使實際回撤超過 $-6.8\%$；$-6.8\%$ 與 $-7.5\%$ 之間的 $0.7$ 個百分點即是留給此類超跌的緩衝。再武裝線沿用 `MDD_RED_DD`（與紅燈門檻同值，不另立常數），通道 4 新倉封鎖／強制清倉門檻（`CH4_MDD_CLOSE_THRESHOLD`／`CH4_MDD_RED_THRESHOLD`）直接引用同兩個常數。
+**紅線設計目標（基準 7.5%／擴張 12.0%）**：基準組黃燈門檻為 $-5.0\%$（`MDD_YELLOW_DD`）、紅燈門檻為 $-6.8\%$（`MDD_RED_DD`），設計目標是將 30D 回撤控制在 $7.5\%$ 以內。這是**設計目標而非保證**：紅燈判定僅在盤中每 15 分鐘與 16:15 ET 收盤評估，跳空或兩次評估之間的跌幅可能使實際回撤超過 $-6.8\%$；$-6.8\%$ 與 $-7.5\%$ 之間的 $0.7$ 個百分點即是留給此類超跌的緩衝。再武裝線沿用 `MDD_RED_DD`（與紅燈門檻同值，不另立常數），通道 4 新倉封鎖／強制清倉門檻（`CH4_MDD_CLOSE_THRESHOLD`／`CH4_MDD_RED_THRESHOLD`）直接引用同兩個常數（此為基準值；執行期取守門參數組的黃燈線）。擴張組黃燈 $-8.5\%$、紅燈與再武裝線 $-11.0\%$，設計目標為將 30D 回撤控制在 $12.0\%$ 以內（中間 $1.0$ 個百分點為緩衝），同樣**是設計目標而非保證**。**降檔遲滯期間，有效的設計目標仍是 12.0%**，即使旗標已關閉或使用者已改回固定基準。
 
 **門檻調整的切換行為**（不遷移 `mdd_guard_state`）：部署時處於 `NORMAL` 且 $dd$ 介於 $-3.5\%$ 至 $-5.0\%$ 者維持 `NORMAL`（不再進黃燈）；已處於 `YELLOW_COOLDOWN` 者維持黃燈，直到收盤 $dd \ge 0$ 才解除（解除規則未改）；已處於 `RED_LOCKOUT` 者依既有 T+1..T+3 鎖定流程，期滿後轉黃燈，再武裝線為 $-6.8\%$。
+
+#### 基準／擴張兩組門檻與降檔遲滯
+
+守門門檻依持久化的守門參數組（`regime_profile_state.guard_profile`）決定；查無狀態列即基準組。升降檔條件見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.24。
+
+| 門檻 | 基準 | 擴張 |
+| :--- | :--- | :--- |
+| 黃燈（含通道 4 MDD 強平） | $-5.0\%$ | $-8.5\%$ |
+| 紅燈與再武裝線 | $-6.8\%$ | $-11.0\%$ |
+| 設計目標（非保證） | $7.5\%$ | $12.0\%$ |
+
+- 燈號狀態機、紅燈鎖定 3 個交易日與黃燈解除規則（$dd \ge 0$）兩組相同。
+- **評估順序**：16:15 ET 先用上一次持久化的參數組判定燈號，再更新選擇器；新門檻自下一次評估起生效。
+- **降檔遲滯**：進場參數降回基準後，守門門檻維持擴張組，直到某次收盤 $dd > -5.0\%$ 且不在紅燈鎖定中。關閉全域旗標**不會**立即恢復基準門檻。
+- 戰報欄位的兩行安全空間依守門組門檻顯示；黃燈的等級文字與黃燈推播的倉位文字依進場組（基準「30% 降為 15%、槽位 2 降 1」，擴張「40% 降為 20%、槽位 3 降 1」，其中百分比實為 100 股一手中的股數）。遲滯期間兩者可能不同組。
+- **狀態讀取失敗**：`regime_profile_state` 讀取失敗（含資料毀損）時略過該使用者本次收盤或盤中評估，含未送達推播的重送，只記 log；不以基準門檻代替。資料毀損會使該使用者持續被略過。戰報此時以基準門檻顯示並加註「守門參數讀取失敗」。
+- **回滾風險**：啟用過擴張組後回滾到沒有本功能的版本，回撤在 $-6.8\%$～$-11.0\%$ 的擴張守門使用者會立刻被基準紅線判紅燈（見 `11` §5.5）。
 
 ---
 
@@ -184,6 +203,7 @@ stateDiagram-v2
 
 - **時點與僅收盤解除／再武裝**：盤中每 15 分鐘（`portfolio_monitor.py` 呼叫 `run_mdd_intraday_checks`，早於同輪所有開倉推播）與 16:15 ET 收盤（`after_market.py` 於 `run_daily_downside_job` 寫入 NAV 快照後呼叫 `run_mdd_eod_job`）皆評估進入門檻；**盤中只允許進入黃／紅燈，絕不解除或重新武裝**（`eod=False` 不解除）。
 - **T+1..T+3 鎖定與 T+4 解除**：紅燈觸發日為 $T$，鎖定期間為 $T+1$ 至 $T+3$ 個 NYSE 交易日（`red_lockout_until = nth_trading_day_after(T, 3)`）；進入第 $T+4$ 個交易日起查詢函式 `effective_view` 即以唯讀視圖呈現為 `YELLOW_COOLDOWN`（`red_armed = False`），並於 $T+4$ 16:15 ET 收盤評估正式寫庫解除鎖定（`EVENT_RED_RELEASED`）。解除後紅燈暫不武裝（`red_armed = False`），須待後續收盤 $dd > -6.8\%$ 時才重新武裝，或 $dd \ge 0$ 時直接回歸 `NORMAL`（`red_armed = True`），避免連續在 $-6.8\%$ 以下反覆觸發 3 日清倉鎖定。
+- **參數組**：上圖與本段的數值為基準組；擴張組的進入／再武裝門檻代入 $-8.5\%$／$-11.0\%$（§2.9）。
 - **黃燈與紅燈行為**：黃燈（`[P2]`）將通道 1／T+1 第一段試單由 30 股降為 15 股（15%，慢牛豁免同為 15%）且通道 1 並行槽位由 2 降為 1；紅燈（`[P0]`）附非 `BOXX` 期權與現股清倉清單建議全數清倉回 `BOXX`，鎖定期內封鎖所有新倉／加倉／CC 賣出／反向 ETF 買入／移入股票提醒，放行出場資金一律轉 `BOXX`（詳見 [`../platform/03_notification_center.md`](../platform/03_notification_center.md)）。
 
 **2025 回測現況（2026-09-23 重跑）**：Defensive Sortino 1.45、Aggressive 1.13，皆低於 B&H 1.73，超額報酬 vs 減碼 B&H 分別為 −2.08 / −4.44 pp；唯一在 Sortino 上超越 B&H 的組合是 Aggressive + `PYRAMID_ADD`（1.87，+1.01 pp）。逃頂三級階梯雖使 MDD 與 CVaR95 下降，Sortino 卻降至 0.21（Aggressive），是「以截斷上行換取低回撤」的典型。詳見 [`../strategies/04_dynamic_rollover_state_machine.md`](../strategies/04_dynamic_rollover_state_machine.md) §2.10 與 [`../architecture/05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.12。
@@ -211,6 +231,8 @@ stateDiagram-v2
 | `_MIN_LIVE_PRICE_COVERAGE` | $80\%$ | 盤中報酬所需的即時報價權重覆蓋率 | 同上 |
 | `MDD_YELLOW_DD` | $-0.050$ ($-5.0\%$) | 30D 滾動回撤黃燈降檔門檻（第一段 15 股、通道 1 單槽） | `nexus_core/market_analysis/mdd_guard.py` |
 | `MDD_RED_DD` | $-0.068$ ($-6.8\%$) | 30D 滾動回撤紅燈鎖定門檻（需 `red_armed=True`） | `nexus_core/market_analysis/mdd_guard.py` |
+| `REGIME_PROFILE_AGGRESSIVE.mdd_yellow_dd` / `.mdd_red_dd` / `.mdd_design_target_dd` | $-0.085$ / $-0.110$ / $-0.120$ | 擴張組黃燈、紅燈（再武裝）與設計目標；基準組為 $-0.050$ / $-0.068$ / $-0.075$ | `nexus_core/market_analysis/regime_profile.py` |
+| `UPGRADE_DEBOUNCE_EOD_COUNT` | $3$ | 升為擴張組所需的連續交易日收盤數 | `nexus_core/market_analysis/regime_profile.py` |
 | `MDD_EPS` | $10^{-12}$ | 30D 回撤守門浮點比較容差（閾值與覆蓋率皆套用） | `nexus_core/market_analysis/mdd_guard.py` |
 | `MDD_WINDOW_SIZE` | $30$ | 30D 滾動回撤視窗長度（NYSE 交易日） | `nexus_core/market_analysis/mdd_guard.py` |
 | `RED_LOCKOUT_TRADING_DAYS` | $3$ | 紅燈強制鎖定交易日數（T+1..T+3 鎖定，T+4 解除） | `nexus_core/market_analysis/mdd_guard.py` |
@@ -252,6 +274,7 @@ stateDiagram-v2
 - `nexus_core/tests/unit/test_downside_monitor.py`、`test_downside_risk_service.py`：階梯與重新武裝、CVaR 只在進入時推播、加碼不被算成報酬、盤中只走快取、頻道關閉不前進狀態。
 - `nexus_core/market_analysis/mdd_guard.py`：30D 滾動回撤守門純邏輯（D2 現金流中性淨值指數、狀態機、`effective_view`、戰報欄位格式化與常數）。
 - `nexus_core/services/mdd_guard_service.py`：MDD 守門唯讀查詢（`is_red_lockout_active`、`get_effective_mdd_view`、`build_mdd_report_field`）與收盤／盤中判定推播（`run_mdd_eod_job`、`run_mdd_intraday_checks`）。
+- `nexus_core/market_analysis/regime_profile.py`、`nexus_core/services/regime_profile_service.py`、`nexus_core/database/regime_profile_state.py`：基準／擴張守門參數組、降檔遲滯與狀態讀寫。
 - `nexus_core/database/mdd_guard_state.py`、`nexus_core/database/migrations/v102_add_mdd_guard_state.py`：`mdd_guard_state` 狀態表與遷移。
 - `nexus_core/cogs/embed_builders/alert_embeds/mdd_alerts.py`：`create_mdd_yellow_embed()`、`create_mdd_red_embed()`。
 - `nexus_core/market_analysis/mdd_lockout_policy.py`：紅燈鎖定攔截、出場轉 `BOXX` 改寫與盤中報價萃取（`extract_mdd_quotes`）。

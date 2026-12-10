@@ -16,6 +16,7 @@
 - `enable_vtr`、`enable_psq_watchlist`（已退役：PSQ 戰情推播已移除，改由擠壓進場顧問，欄位保留但不再產生警報）、`monthly_expense`、`tax_reserve_rate`、`cash_reserve`
 - `trading_strategy`（`RIGHT_SIDE` / `LEFT_SIDE` / `SHORT_SIDE` / `DYNAMIC`，遷移 `v068`，預設 `RIGHT_SIDE`）——詳見 [`../strategies/01_regime_routing_matrix.md`](../strategies/01_regime_routing_matrix.md)。這是第一個既非布林開關、也非自由文字數值欄位的設定，因此 `AccountSettingsView.on_select_callback()` 新增了**第三分支**：一個固定 4 選項的 `TradingStrategySelectView`，直接寫入資料庫並導回父視圖，不經過 Modal（仿照 `ui/watchlist_tags.py` 的 Select 子類作法）。
   - `SHORT_SIDE`（做空交易）是後續新增的第四個值。因該欄位是 `TEXT DEFAULT 'RIGHT_SIDE'` 且無 `CHECK` 約束，新增 enum 值**不需要**新的 migration。選單描述文字刻意標明方向（「做多・逆勢均值回歸」／「做空・結構破位追空」），避免使用者把「左側」誤讀為「做空」——左側本質仍是做多。
+- `regime_profile_mode`（遷移 `v105`，預設 `LOCKED_CONSERVATIVE`）——「🧭 體制風控模式」，選項「固定基準」與「自動擴張」（`AUTO_SWITCH`），以固定 2 選項的 `RegimeProfileModeSelectView` 直接寫入。自動擴張另需全域旗標 `REGIME_PROFILE_AUTO_SWITCH_ENABLED`（預設關閉）；與 `risk_appetite` 無關。規則見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.24。
 - `portfolio_mode`（遷移 `v079`）——**已停用**：欄位保留但不再讀寫；多頭現貨的停利停損一律顧問化（見 [`../strategies/05_dual_track_anti_washout_stop_loss.md`](../strategies/05_dual_track_anti_washout_stop_loss.md) §3.1）。
 - 也整合了**自選股標籤系統**：允許使用者透過互動下拉選單與 Modal，為自選股資產附加自訂分類標籤（如 `TECH`、`CORE`，`ui/watchlist_tags.py`）。此標籤引擎也完整暴露於 `/list_watch` 指令輸出中，透過在地化的「🏷️ 原地編輯標籤」捷徑按鈕，實現自動重建並替換原始 Discord 視圖的無縫、類 SPA 編輯體驗。
 
