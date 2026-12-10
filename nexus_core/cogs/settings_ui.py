@@ -17,6 +17,11 @@ from cogs.embed_builder import (
     create_notification_settings_embed,
     create_account_settings_embed,
 )
+from market_analysis.regime_profile import PROFILE_MODES
+from services.regime_profile_service import (
+    PROFILE_MODE_DISPLAY,
+    describe_for_settings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -410,7 +415,12 @@ SETTINGS_LABELS = {
     ),
     "risk_appetite": (
         "⚖️ 風險偏好",
-        "選擇 TP1 減碼比例與衛星預算上限 (防禦/進攻；現貨多頭為顧問告知)",
+        "選擇 TP1 減碼比例與衛星預算上限 (防禦/進攻；現貨多頭為顧問告知)；與體制風控模式無關",
+        None,
+    ),
+    "regime_profile_mode": (
+        "🧭 體制風控模式",
+        "依大盤體制自動切換 MDD 守門與倉位上限；與『風險偏好』（TP1 減碼／衛星預算）無關",
         None,
     ),
     "target_equity_pct": (
@@ -450,6 +460,11 @@ TRADING_STRATEGY_DESCRIPTIONS = {
 RISK_APPETITE_DESCRIPTIONS = {
     "DEFENSIVE": "TP1 減碼 50%、衛星預算上限較低 (預設；現貨多頭為顧問告知，不賣出)",
     "AGGRESSIVE": "TP1 減碼 30%、衛星預算上限較高 (現貨多頭為顧問告知，不賣出)",
+}
+
+REGIME_PROFILE_MODE_DESCRIPTIONS = {
+    "LOCKED_CONSERVATIVE": "MDD 守門與倉位上限一律使用基準參數 (預設)",
+    "AUTO_SWITCH": "收盤條件連續確認後改用擴張參數，條件不符即回基準 (MDD 門檻降檔有遲滯)",
 }
 
 
@@ -672,6 +687,8 @@ class AccountSettingsView(discord.ui.View):
                 val_display = TRADING_STRATEGY_DISPLAY.get(str(raw_val), str(raw_val))
             elif key == "risk_appetite":
                 val_display = RISK_APPETITE_DISPLAY.get(str(raw_val), str(raw_val))
+            elif key == "regime_profile_mode":
+                val_display = PROFILE_MODE_DISPLAY.get(str(raw_val), str(raw_val))
             else:
                 val_display = str(raw_val)
 
@@ -744,6 +761,17 @@ class AccountSettingsView(discord.ui.View):
                 message="請選擇風險偏好參數組：",
             )
             await interaction.response.edit_message(embed=embed, view=view)
+        elif key == "regime_profile_mode":
+            # 固定 2 選項的體制風控模式選單，直接寫入 DB，不需 Modal
+            view = RegimeProfileModeSelectView(self.user_id, parent_view=self)
+            embed = create_info_embed(
+                title="🧭 選擇體制風控模式",
+                message=(
+                    "依大盤體制自動切換 MDD 守門與倉位上限；"
+                    "與「風險偏好」（TP1 減碼／衛星預算）無關。"
+                ),
+            )
+            await interaction.response.edit_message(embed=embed, view=view)
         else:
             # 針對數值/字串類型，彈出 Modal 視窗
             modal_val: Any
@@ -776,6 +804,7 @@ class AccountSettingsView(discord.ui.View):
             f"🧭 **宏觀逃頂前瞻防禦**: `{'🟢 開啟' if ctx.enable_macro_top_escape_defense else '🔴 關閉'}`",
             f"📐 **交易策略**: `{TRADING_STRATEGY_DISPLAY.get(ctx.trading_strategy, ctx.trading_strategy)}`",
             f"⚖️ **風險偏好**: `{RISK_APPETITE_DISPLAY.get(ctx.risk_appetite, ctx.risk_appetite)}`",
+            f"🧭 **體制風控模式**: {describe_for_settings(self.user_id)}",
         ]
 
         runway_settings = [
@@ -934,6 +963,62 @@ class RiskAppetiteSelectView(discord.ui.View):
         self.user_id = user_id
         self.parent_view = parent_view
         self.add_item(RiskAppetiteSelect(user_id, parent_view))
+
+
+class RegimeProfileModeSelect(discord.ui.Select):
+    """體制風控模式 (固定基準/自動擴張) 固定 2 選項選單，選中即直接寫入 DB 並
+    導回父層 AccountSettingsView（比照 RiskAppetiteSelect）。"""
+
+    def __init__(self, user_id: int, parent_view: "AccountSettingsView") -> None:
+        _ctx = database.get_full_user_context(user_id)
+        current = _ctx.regime_profile_mode
+        self._load_failed = getattr(_ctx, "load_failed", False) is True
+        options = [
+            discord.SelectOption(
+                label=PROFILE_MODE_DISPLAY[code],
+                value=code,
+                description=REGIME_PROFILE_MODE_DESCRIPTIONS[code],
+                default=(code == current),
+            )
+            for code in PROFILE_MODES
+        ]
+        super().__init__(
+            placeholder="請選擇體制風控模式...",
+            options=options,
+            custom_id="select_regime_profile_mode",
+        )
+        self.user_id = user_id
+        self.parent_view = parent_view
+
+    async def callback(self, interaction: discord.Interaction) -> Any:
+        if interaction.data is None or not isinstance(interaction.data, dict):
+            return
+        select_values = interaction.data.get("values")
+        if not select_values or not isinstance(select_values, list):
+            return
+
+        if self._load_failed:
+            await interaction.response.send_message(
+                _SETTINGS_LOAD_FAILED_MESSAGE, ephemeral=True
+            )
+            return
+
+        selected = str(select_values[0])
+        await asyncio.to_thread(
+            database.upsert_user_config, self.user_id, regime_profile_mode=selected
+        )
+
+        self.parent_view.refresh_items()
+        embed = self.parent_view.build_embed()
+        await interaction.response.edit_message(embed=embed, view=self.parent_view)
+
+
+class RegimeProfileModeSelectView(discord.ui.View):
+    def __init__(self, user_id: int, parent_view: "AccountSettingsView") -> None:
+        super().__init__(timeout=180)
+        self.user_id = user_id
+        self.parent_view = parent_view
+        self.add_item(RegimeProfileModeSelect(user_id, parent_view))
 
 
 class WtiConfigModal(discord.ui.Modal, title="🛢️ WTI 原油價格警報閾值設定"):

@@ -54,6 +54,8 @@ class UserContext:
     withdrawal_target_weights: Optional[str] = None  # JSON；None = 現有持股等權
     # 宣告的股票占比 0–100，其餘為 BOXX＋現金；-1 = 未啟用
     target_equity_pct: float = -1.0
+    # 體制風控模式: LOCKED_CONSERVATIVE（固定基準）/AUTO_SWITCH（自動擴張）
+    regime_profile_mode: str = "LOCKED_CONSERVATIVE"
     # True = 讀取帳戶資料失敗，其餘欄位僅為佔位值，呼叫端須 fail closed
     load_failed: bool = False
 
@@ -67,6 +69,18 @@ _VALID_TRADING_STRATEGIES: frozenset[str] = frozenset(
     {"RIGHT_SIDE", "LEFT_SIDE", "SHORT_SIDE", "DYNAMIC"}
 )
 _VALID_RISK_APPETITES: frozenset[str] = frozenset({"DEFENSIVE", "AGGRESSIVE"})
+# 必須與 market_analysis.regime_profile.PROFILE_MODES 同步 (database 層不直接
+# 匯入以避免循環相依；test_regime_profile_setting.py 有同步測試)。
+_VALID_REGIME_PROFILE_MODES: frozenset[str] = frozenset(
+    {"LOCKED_CONSERVATIVE", "AUTO_SWITCH"}
+)
+
+
+def _normalize_regime_profile_mode(value: Any) -> str:
+    """未知值、NULL 或型別不符一律回固定基準 (fail-closed)。"""
+    if isinstance(value, str) and value in _VALID_REGIME_PROFILE_MODES:
+        return value
+    return "LOCKED_CONSERVATIVE"
 
 
 # CPIAUCSL 自 1947-01 起有資料；基準月早於此或晚於本月都查不到 CPI，
@@ -144,6 +158,7 @@ def upsert_user_config(user_id: int, **kwargs) -> bool:  # type: ignore
             "withdrawal_months",
             "withdrawal_target_weights",
             "target_equity_pct",
+            "regime_profile_mode",
         }
         update_pairs = []
         values = []
@@ -180,6 +195,8 @@ def upsert_user_config(user_id: int, **kwargs) -> bool:  # type: ignore
                     # 必須與 dynamic_rollover.models.RiskAppetite 同步 (同上，
                     # 不直接匯入以避免循環相依)。未知值一律回退 DEFENSIVE。
                     value = value if value in _VALID_RISK_APPETITES else "DEFENSIVE"
+                elif key == "regime_profile_mode":
+                    value = _normalize_regime_profile_mode(value)
 
                 elif key == "target_equity_pct":
                     # < 0 → -1.0（未啟用）；0 是合法目標（全數 BOXX）；> 100 夾到 100
@@ -440,6 +457,24 @@ def get_cash_reserve_strict(user_id: int) -> Optional[float]:
     return value if math.isfinite(value) and value >= 0 else None
 
 
+def get_regime_profile_mode_strict(user_id: int) -> str:
+    """嚴格讀取體制風控模式。
+
+    查無設定列、NULL 或未知值回固定基準；DB 例外直接拋出，由呼叫端 fail-closed。
+    """
+    conn = get_read_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT regime_profile_mode FROM user_settings WHERE user_id = ?",
+            (user_id,),
+        )
+        row = cursor.fetchone()
+    finally:
+        conn.close()
+    return _normalize_regime_profile_mode(None if row is None else row[0])
+
+
 def get_full_user_context(user_id: int) -> UserContext:
     """
     帳戶上下文提供者 (User Context Provider)：
@@ -526,6 +561,9 @@ def get_full_user_context(user_id: int) -> UserContext:
             withdrawal_months=_get_val("withdrawal_months", "1,7"),
             withdrawal_target_weights=_get_val("withdrawal_target_weights", None),
             target_equity_pct=float(_get_val("target_equity_pct", -1.0)),
+            regime_profile_mode=_normalize_regime_profile_mode(
+                _get_val("regime_profile_mode", None)
+            ),
         )
 
     except Exception as e:
