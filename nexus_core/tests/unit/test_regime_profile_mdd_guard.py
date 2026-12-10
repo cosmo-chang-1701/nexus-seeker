@@ -21,13 +21,14 @@ T = date(2026, 12, 1)
 UNTIL = date(2026, 12, 4)
 AGGRESSIVE = g.thresholds_for(REGIME_PROFILE_AGGRESSIVE)
 
-# 以下字串擷取自接入參數組之前的版本，基準組必須逐字不變
+# 以下字串擷取自接入參數組之前的版本，基準組必須逐字不變；
+# 本次修訂刻意更動股數與現金等價物相關措辭
 _YELLOW_FIELD = (
     "30D 回撤：-5.12%\n"
     "30D 峰值淨值：$105,396.29\n"
     "距 -5.0% 黃燈安全空間：-0.12%\n"
     "距 -6.8% 紅燈安全空間：+1.68%\n"
-    "目前 MDD 等級：黃燈降檔 15%・單槽\n"
+    "目前 MDD 等級：黃燈降檔 首段 15 股・單槽\n"
     "資料日期：2026-12-01（收盤）"
 )
 _RED_FIELD = (
@@ -40,15 +41,16 @@ _RED_FIELD = (
 )
 _YELLOW_DESCRIPTION = (
     "30D 回撤 -5.12% 已觸及 -5.0% 黃燈門檻，進入黃燈降檔冷卻（YELLOW_COOLDOWN）。\n"
-    "通道 1 第一段試單由 30% 降為 15%（慢牛豁免同為 15%），通道 1 並行槽位由 2 降為 1。\n"
-    "解除條件：收盤淨值指數回到 30D 峰值。\n"
+    "通道 1 第一段試單由 30 股降為 15 股（慢牛豁免同為 15 股；三段合計一手 100 股），通道 1 並行槽位由 2 降為 1。\n"
+    "解除條件：收盤淨值指數回到 30D 峰值（期間曾出清者自出清日起算）；"
+    "收盤時已無 BOXX／BIL／SHV／SGOV 以外的任何部位，也視為回到峰值。\n"
     "本系統僅提供建議，不會自動下單。"
 )
 _RED_DESCRIPTION = (
     "30D 回撤 -7.01% 已觸及 -6.8% 紅燈門檻，觸發紅燈強制靜默（RED_LOCKOUT）。\n"
-    "立即清空所有非 BOXX 部位（先買回／賣出平倉期權，再賣出現股），資金全數轉回 BOXX。\n"
+    "立即清空 BOXX／BIL／SHV／SGOV 以外的所有部位（先買回／賣出平倉期權，再賣出現股），清倉資金轉回 BOXX。\n"
     "紅燈鎖定 3 個交易日（至 2026-12-04 收盤），期間封鎖所有新倉推播（通道 1／2／3 與 -3x 買入）。\n"
-    "第 4 個交易日自動轉入黃燈降檔冷卻；紅燈須待 30D 回撤回升至 -6.8% 以上才重新武裝。\n"
+    "第 4 個交易日自動轉入黃燈降檔冷卻（屆時已無 BOXX／BIL／SHV／SGOV 以外的部位則直接解除）；紅燈須待 30D 回撤回升至 -6.8% 以上才重新武裝。\n"
     "本系統僅提供建議，不會自動下單。"
 )
 
@@ -137,7 +139,7 @@ def test_baseline_embeds_are_unchanged() -> None:
         ["AAA：賣出 10 股"],
         (g.MDD_FIELD_NAME, _RED_FIELD, False),
     )
-    assert red.title == "🔴 [P0] 30D 滾動回撤紅燈：立即清倉回 100% BOXX"
+    assert red.title == "🔴 [P0] 30D 滾動回撤紅燈：立即清倉，資金轉回 BOXX"
     assert red.description == _RED_DESCRIPTION
     assert [(f.name, f.value) for f in red.fields] == [
         ("📋 清倉清單", "AAA：賣出 10 股"),
@@ -154,7 +156,7 @@ def test_aggressive_report_field_and_embeds() -> None:
     )
     assert "距 -8.5% 黃燈安全空間：-0.50%" in field[1]
     assert "距 -11.0% 紅燈安全空間：+2.00%" in field[1]
-    assert "目前 MDD 等級：黃燈降檔 20%・單槽" in field[1]
+    assert "目前 MDD 等級：黃燈降檔 首段 20 股・單槽" in field[1]
 
     yellow = create_mdd_yellow_embed(
         reading(-0.09),
@@ -164,7 +166,7 @@ def test_aggressive_report_field_and_embeds() -> None:
     )
     text = yellow.description or ""
     assert "已觸及 -8.5% 黃燈門檻" in text
-    assert "由 40% 降為 20%（慢牛豁免同為 20%）" in text
+    assert "由 40 股降為 20 股（慢牛豁免同為 20 股；三段合計一手 100 股）" in text
     assert "槽位由 3 降為 1" in text
 
     red = create_mdd_red_embed(
@@ -185,12 +187,12 @@ def test_guard_and_entry_profiles_can_diverge() -> None:
     )
     text = embed.description or ""
     assert "已觸及 -8.5% 黃燈門檻" in text
-    assert "由 30% 降為 15%（慢牛豁免同為 15%）" in text
+    assert "由 30 股降為 15 股（慢牛豁免同為 15 股；三段合計一手 100 股）" in text
     assert "槽位由 2 降為 1" in text
 
 
 def test_yellow_label_only_affects_yellow() -> None:
-    label = "黃燈降檔 20%・單槽"
+    label = "黃燈降檔 首段 20 股・單槽"
     assert g.mdd_level_label(view(g.STATE_NORMAL), yellow_label=label) == "正常"
     assert g.mdd_level_label(view(g.STATE_YELLOW), yellow_label=label) == label
     assert (

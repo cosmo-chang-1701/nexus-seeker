@@ -169,8 +169,10 @@ async def test_locked_mode_has_no_regime_io_and_baseline_output(
     assert _mdd().state == g.STATE_YELLOW
     env.notify.assert_awaited_once()
     text = env.embed().description or ""
-    assert "由 30% 降為 15%（慢牛豁免同為 15%）" in text
-    assert "目前 MDD 等級：黃燈降檔 15%・單槽" in str(env.embed().fields[0].value)
+    assert "由 30 股降為 15 股（慢牛豁免同為 15 股；三段合計一手 100 股）" in text
+    assert "目前 MDD 等級：黃燈降檔 首段 15 股・單槽" in str(
+        env.embed().fields[0].value
+    )
     state = _profile()
     assert (state.entry_profile, state.guard_profile) == (
         "CONSERVATIVE",
@@ -258,10 +260,10 @@ async def test_aggressive_yellow_text(db_conn: Any, env: Env) -> None:
     assert _mdd().state == g.STATE_YELLOW
     text = env.embed().description or ""
     assert "已觸及 -8.5% 黃燈門檻" in text
-    assert "由 40% 降為 20%" in text and "槽位由 3 降為 1" in text
+    assert "由 40 股降為 20 股" in text and "槽位由 3 降為 1" in text
     field = str(env.embed().fields[0].value)
     assert "距 -8.5% 黃燈" in field and "距 -11.0% 紅燈" in field
-    assert "黃燈降檔 20%・單槽" in field
+    assert "黃燈降檔 首段 20 股・單槽" in field
     _, report, _ = await svc.build_mdd_report_field(UID, D1)
     assert "距 -8.5% 黃燈" in report and "距 -11.0% 紅燈" in report
 
@@ -287,9 +289,9 @@ async def test_text_follows_entry_profile_when_guard_diverges(
     await svc.run_mdd_eod_job(_bot(), D1)
     text = env.embed().description or ""
     assert "已觸及 -8.5% 黃燈門檻" in text
-    assert "由 30% 降為 15%" in text and "槽位由 2 降為 1" in text
+    assert "由 30 股降為 15 股" in text and "槽位由 2 降為 1" in text
     field = str(env.embed().fields[0].value)
-    assert "距 -11.0% 紅燈" in field and "黃燈降檔 15%・單槽" in field
+    assert "距 -11.0% 紅燈" in field and "黃燈降檔 首段 15 股・單槽" in field
 
 
 # ---------------------------------------------------------------------------
@@ -429,7 +431,7 @@ async def test_mode_read_failure_locks_baseline_but_still_judges(
         await svc.run_mdd_eod_job(_bot(), D1)
     assert _mdd().state == g.STATE_YELLOW
     env.notify.assert_awaited_once()
-    assert "由 30% 降為 15%" in (env.embed().description or "")
+    assert "由 30 股降為 15 股" in (env.embed().description or "")
     state = _profile()
     assert (state.entry_profile, state.guard_profile) == ("CONSERVATIVE", "AGGRESSIVE")
     assert state.last_observed_trade_date == D1

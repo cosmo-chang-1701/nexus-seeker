@@ -7,8 +7,12 @@ import discord
 
 from cogs.embed_builders._core import NexusEmbed
 from cogs.embed_builders.alert_embeds.mdd_alerts import (
+    KEPT_CASH_EQUIVALENTS_TEXT,
     create_mdd_red_embed,
     create_mdd_yellow_embed,
+)
+from market_analysis.dynamic_rollover.regime_hedge_sizing import (
+    CASH_EQUIVALENT_SYMBOLS,
 )
 from market_analysis.mdd_guard import DrawdownReading
 
@@ -42,7 +46,7 @@ def test_red_embed() -> None:
     assert embed.title is not None and embed.title.startswith("🔴 [P0]")
     assert embed.color == NexusEmbed(color=discord.Color.red()).color
     text = embed.description or ""
-    assert "立即清空所有非 BOXX 部位" in text
+    assert "立即清空 BOXX／BIL／SHV／SGOV 以外的所有部位" in text
     assert "至 2026-12-04 收盤" in text
     assert "本系統僅提供建議，不會自動下單。" in text
     assert _liquidation(embed) == "AAA：賣出 1 股"
@@ -54,7 +58,7 @@ def test_resend_never_claims_current_breach() -> None:
         embed = create_mdd_red_embed(reading, date(2026, 12, 4), [], FIELD)
         text = embed.description or ""
         assert "曾觸及 -6.8% 紅燈門檻（補送通知）" in text
-        assert _liquidation(embed) == "無非 BOXX 部位"
+        assert _liquidation(embed) == "無 BOXX／BIL／SHV／SGOV 以外的部位"
 
 
 def test_long_liquidation_list_keeps_whole_lines() -> None:
@@ -64,3 +68,7 @@ def test_long_liquidation_list_keeps_whole_lines() -> None:
     assert kept == lines[: len(kept)]
     assert tail == f"…等 {200 - len(kept)} 項"
     assert len(value) <= 1024
+
+
+def test_kept_cash_equivalents_text_matches_liquidation_filter() -> None:
+    assert set(KEPT_CASH_EQUIVALENTS_TEXT.split("／")) == CASH_EQUIVALENT_SYMBOLS

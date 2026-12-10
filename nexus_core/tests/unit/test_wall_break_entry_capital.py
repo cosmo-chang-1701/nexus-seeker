@@ -89,7 +89,7 @@ def test_yellow_downsizes() -> None:
     assert card.tier == "P1"
     assert "右側第一段 15%" in card.title
     assert "目標百股 15% = 15 股" in card.body_lines[0]
-    assert "MDD 等級：黃燈降檔 15%・單槽" in card.body_lines[4]
+    assert "MDD 等級：黃燈降檔 首段 15 股・單槽" in card.body_lines[4]
     assert "通道 1 槽位 1/1" in card.body_lines[4]
 
 

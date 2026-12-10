@@ -171,7 +171,7 @@ async def test_t1_aggressive_boxx_floor_and_yellow_label() -> None:
         )
     assert card.tier == "P1"
     assert "20 股" in card.body_lines[0]
-    assert "MDD 等級：黃燈降檔 20%・單槽" in _compliance(card)
+    assert "MDD 等級：黃燈降檔 首段 20 股・單槽" in _compliance(card)
 
 
 @pytest.mark.parametrize("answer", [False, RuntimeError("boom")])

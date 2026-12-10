@@ -174,7 +174,7 @@ def profile_by_name(name: object) -> RegimeRiskProfile:
 
 def yellow_level_label(profile: RegimeRiskProfile) -> str:
     """黃燈燈號的顯示文字。"""
-    return f"黃燈降檔 {profile.ch1_yellow_stage1_shares}%・單槽"
+    return f"黃燈降檔 首段 {profile.ch1_yellow_stage1_shares} 股・單槽"
 
 
 @dataclass(frozen=True)

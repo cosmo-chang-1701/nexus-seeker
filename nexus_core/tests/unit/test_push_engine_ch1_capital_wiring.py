@@ -179,8 +179,8 @@ async def test_yellow_buys_15_single_slot_slow_bull(c: Ch1Harness, w: Wiring) ->
     row = await one(c)
     items = row["payload"]["card"]["items"]
     assert "買入 15 股" in items[0]
-    assert "右側第一段慢牛豁免建倉（15%）" in items[0]
-    assert "MDD 等級：黃燈降檔 15%・單槽" in items[4]
+    assert "右側第一段慢牛豁免建倉（15 股）" in items[0]
+    assert "MDD 等級：黃燈降檔 首段 15 股・單槽" in items[4]
     assert "通道 1 槽位 1/1" in items[4]
 
 

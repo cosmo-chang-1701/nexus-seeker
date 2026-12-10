@@ -41,7 +41,7 @@ PENDING_RED = "RED"
 MDD_FIELD_NAME = "🛡️ 30D 滾動回撤守門"
 MDD_LEVEL_LABELS = {
     STATE_NORMAL: "正常",
-    STATE_YELLOW: "黃燈降檔 15%・單槽",
+    STATE_YELLOW: "黃燈降檔 首段 15 股・單槽",
     STATE_RED: "紅燈鎖定",
 }
 _INSUFFICIENT = "資料不足（NAV 快照少於 2 筆）"
@@ -74,6 +74,7 @@ class MddSnapshot(NavSnapshot):
     base_date: Optional[str] = None
     returns: Mapping[str, float] = field(default_factory=dict)
     cash_unset: bool = False
+    open_options: bool = False
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,8 @@ class DrawdownReading:
     current_nav: Optional[float]
     window_values: int
     intraday: bool
+    # 從窗口內最近一筆零部位快照起算的回撤（僅黃燈使用）；無零部位快照為 None
+    yellow_dd: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -232,8 +235,35 @@ def rolling_drawdown(values: Sequence[float]) -> Optional[tuple[float, float]]:
     return float(values[-1]) / peak - 1.0, peak
 
 
+def is_flat_snapshot(snap: MddSnapshot, cash_equivalents: frozenset[str]) -> bool:
+    """沒有未平倉期權，且除現金等價物外沒有任何非零部位；數量非有限值一律不算零部位。"""
+    if snap.open_options:
+        return False
+    for sym, raw_qty in snap.shares.items():
+        qty = _finite(raw_qty)
+        if qty is None or (qty != 0.0 and sym.upper() not in cash_equivalents):
+            return False
+    return True
+
+
+def _yellow_drawdown(
+    window: Sequence[MddSnapshot],
+    values: Sequence[float],
+    cash_equivalents: frozenset[str],
+) -> Optional[float]:
+    """從最近一筆零部位快照起算的回撤；`values` 可比 `window` 多一個盤中即時值。"""
+    for i in range(len(window) - 1, -1, -1):
+        if is_flat_snapshot(window[i], cash_equivalents):
+            return float(values[-1]) / float(max(values[i:])) - 1.0
+    return None
+
+
 def eod_reading(
-    snapshots: Sequence[MddSnapshot], today: date, is_trading_day: TradingDayPredicate
+    snapshots: Sequence[MddSnapshot],
+    today: date,
+    is_trading_day: TradingDayPredicate,
+    *,
+    cash_equivalents: Optional[frozenset[str]] = None,
 ) -> Optional[DrawdownReading]:
     start = window_start(today, is_trading_day).isoformat()
     end = today.isoformat()
@@ -257,6 +287,11 @@ def eod_reading(
         current_nav=_positive(last.nav),
         window_values=len(values),
         intraday=False,
+        yellow_dd=(
+            None
+            if cash_equivalents is None
+            else _yellow_drawdown(window, values, cash_equivalents)
+        ),
     )
 
 
@@ -322,6 +357,7 @@ def intraday_reading(
         current_nav=nav * (1.0 + r),
         window_values=len(values),
         intraday=True,
+        yellow_dd=_yellow_drawdown(kept, values, cash_equivalents),
     )
 
 
@@ -338,7 +374,9 @@ def evaluate_mdd(
     eod: bool,
     is_trading_day: TradingDayPredicate,
     thresholds: MddThresholds = CONSERVATIVE_THRESHOLDS,
+    flat_account: bool = False,
 ) -> MddTransition:
+    """`flat_account` 僅在無讀值的收盤評估使用：已無部位時解除黃燈。"""
     s = prev
     events: list[str] = []
 
@@ -383,10 +421,22 @@ def evaluate_mdd(
 
     if reading is None:
         if eod:
+            if flat_account and s.state == STATE_YELLOW:
+                s = replace(
+                    s,
+                    state=STATE_NORMAL,
+                    pending_push=(
+                        None if s.pending_push == PENDING_YELLOW else s.pending_push
+                    ),
+                )
+                events.append(EVENT_YELLOW_RELEASED)
             s = replace(s, last_eval_trade_date=trade_date)
         return _done()
 
     dd = reading.dd
+    # 黃燈進出改看零部位快照起算的回撤；紅燈一律看完整 30D 回撤
+    yellow = _finite(reading.yellow_dd)
+    ydd = dd if yellow is None else yellow
     if eod and not s.red_armed and dd > thresholds.red_dd + MDD_EPS:
         s = replace(s, red_armed=True)
 
@@ -406,7 +456,7 @@ def evaluate_mdd(
             pending_push=PENDING_RED,
         )
         events.append(EVENT_RED_ENTERED)
-    elif s.state == STATE_NORMAL and dd <= thresholds.yellow_dd + MDD_EPS:
+    elif s.state == STATE_NORMAL and ydd <= thresholds.yellow_dd + MDD_EPS:
         # 尚未送達的紅燈推播不得被黃燈覆蓋
         s = replace(
             s,
@@ -416,11 +466,12 @@ def evaluate_mdd(
             ),
         )
         events.append(EVENT_YELLOW_ENTERED)
-    elif eod and s.state == STATE_YELLOW and dd >= -MDD_EPS:
+    elif eod and s.state == STATE_YELLOW and ydd >= -MDD_EPS:
         s = replace(
             s,
             state=STATE_NORMAL,
-            red_armed=True,
+            # 完整回撤仍在紅燈線以下時不得強制武裝，否則下一次評估立即紅燈
+            red_armed=s.red_armed or dd > thresholds.red_dd + MDD_EPS,
             pending_push=(None if s.pending_push == PENDING_YELLOW else s.pending_push),
         )
         events.append(EVENT_YELLOW_RELEASED)

@@ -26,6 +26,7 @@ from typing import Any, Mapping, Optional
 import database
 import market_time
 from cogs.embed_builders.alert_embeds.mdd_alerts import (
+    KEPT_CASH_EQUIVALENTS_TEXT,
     create_mdd_red_embed,
     create_mdd_yellow_embed,
 )
@@ -312,7 +313,9 @@ async def build_mdd_report_field(
 # 清倉清單
 # ---------------------------------------------------------------------------
 
-_LIQUIDATION_READ_FAILED = "持倉讀取失敗：請自行檢查並清空所有非 BOXX 部位"
+_LIQUIDATION_READ_FAILED = (
+    f"持倉讀取失敗：請自行檢查並清空 {KEPT_CASH_EQUIVALENTS_TEXT} 以外的所有部位"
+)
 _QTY_EPS = 1e-9
 
 
@@ -378,6 +381,16 @@ async def _liquidation_lines(user_id: int, today: Optional[date] = None) -> list
     except Exception as e:
         logger.error(f"[MddGuard] uid={user_id} 持倉讀取失敗: {e}")
         return [_LIQUIDATION_READ_FAILED]
+
+
+async def _is_account_flat(user_id: int, trading_date: date) -> bool:
+    """嚴格持倉讀取下清倉清單為空才算零部位；讀取失敗回 False（fail-closed）。"""
+    try:
+        lines = await asyncio.to_thread(_liquidation_lines_sync, user_id, trading_date)
+    except Exception as e:
+        logger.error(f"[MddGuard] uid={user_id} 持倉讀取失敗，不視為零部位: {e}")
+        return False
+    return not lines
 
 
 # ---------------------------------------------------------------------------
@@ -485,7 +498,12 @@ def _eod_reading_sync(user_id: int, trading_date: date) -> Optional[DrawdownRead
     # 本日列缺漏或不完整時不得以前一日讀值轉換狀態
     if not snaps or snaps[-1].date != date_str or not snaps[-1].ok:
         return None
-    return eod_reading(snaps, trading_date, market_time.is_nyse_trading_day)
+    return eod_reading(
+        snaps,
+        trading_date,
+        market_time.is_nyse_trading_day,
+        cash_equivalents=CASH_EQUIVALENT_SYMBOLS,
+    )
 
 
 async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
@@ -518,6 +536,12 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
                 logger.error(f"[MddGuard] uid={uid} NAV 快照讀取失敗: {e}")
                 reading = None
             prev = await _load_previous_state(uid)
+            # 沒有當日讀值時，以嚴格持倉讀取判定是否已無部位
+            flat = (
+                reading is None
+                and prev.state in (STATE_YELLOW, STATE_RED)
+                and await _is_account_flat(uid, trading_date)
+            )
             # 先以上一次收盤持久化的參數組判定，之後才更新選擇器
             prev_sel = await _load_judgement_selector(uid)
             guard = (
@@ -533,6 +557,7 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
                 eod=True,
                 is_trading_day=market_time.is_nyse_trading_day,
                 thresholds=thresholds_for(guard),
+                flat_account=flat,
             )
             await save_mdd_state(uid, transition.state)
             entry = (

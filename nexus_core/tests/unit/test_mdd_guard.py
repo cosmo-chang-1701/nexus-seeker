@@ -311,5 +311,139 @@ def test_report_field_variants() -> None:
     ]
     unset = g.format_mdd_report_field(view(), None, cash_unset=True)[1]
     assert unset.endswith("目前 MDD 等級：現金儲備未設定，MDD 守門停用")
-    assert g.mdd_level_label(view(g.STATE_YELLOW)) == "黃燈降檔 15%・單槽"
+    assert g.mdd_level_label(view(g.STATE_YELLOW)) == "黃燈降檔 首段 15 股・單槽"
     assert g.mdd_level_label(view(g.STATE_RED, 2)) == "紅燈鎖定（剩 2 個交易日）"
+
+
+# ---------------------------------------------------------------------------
+# 零部位視為回到峰值（僅黃燈）
+# ---------------------------------------------------------------------------
+
+CASH_EQ = frozenset({"BOXX", "BIL", "SHV", "SGOV"})
+YELLOW_STATE = replace(g.INITIAL_MDD_STATE, state=g.STATE_YELLOW)
+
+
+def flat_reading(dd: float, yellow_dd: Optional[float] = 0.0) -> g.DrawdownReading:
+    return replace(reading(dd), yellow_dd=yellow_dd)
+
+
+def evf(
+    prev: g.MddState,
+    r: Optional[g.DrawdownReading],
+    eod: bool = True,
+    flat_account: bool = False,
+    day: date = T,
+) -> g.MddTransition:
+    return g.evaluate_mdd(
+        prev,
+        r,
+        day,
+        eod=eod,
+        is_trading_day=weekday,
+        flat_account=flat_account,
+    )
+
+
+def test_flat_netted_options_are_not_flat() -> None:
+    rows = pair(shares={}, closes={}, open_options=True)
+    assert not g.is_flat_snapshot(rows[-1], CASH_EQ)
+    r = g.eod_reading(rows, T, weekday, cash_equivalents=CASH_EQ)
+    assert r is not None and r.yellow_dd is None
+
+
+@pytest.mark.parametrize(
+    ("shares", "expected"),
+    [
+        ({}, True),
+        ({"BOXX": 5.0, "SGOV": 2.0}, True),
+        ({"A": 0.0, "BIL": 3.0}, True),
+        ({"boxx": 1.0}, True),
+        ({"A": -1.0}, False),
+        ({"A": math.nan}, False),
+        ({"BOXX": math.nan}, False),
+    ],
+)
+def test_flat_snapshot_definition(shares: Mapping[str, float], expected: bool) -> None:
+    assert g.is_flat_snapshot(snap("2026-12-01", shares=shares), CASH_EQ) is expected
+
+
+def test_flat_last_row_zeroes_yellow_dd_only() -> None:
+    rows = pair(returns={"A": -0.06}, shares={}, closes={})
+    plain = g.eod_reading(rows, T, weekday)
+    r = g.eod_reading(rows, T, weekday, cash_equivalents=CASH_EQ)
+    assert plain is not None and r is not None
+    assert plain.yellow_dd is None and r.yellow_dd == 0.0
+    assert r.dd == plain.dd == pytest.approx(-0.06)
+
+
+def test_flat_base_then_reentry_measures_from_flat_row() -> None:
+    rows = [
+        snap("2026-11-27"),
+        snap("2026-11-30", "2026-11-27", {"A": -0.06}, shares={}, closes={}),
+        snap("2026-12-01", "2026-11-30"),
+        snap("2026-12-02", "2026-12-01", {"A": -0.01}),
+    ]
+    day = date(2026, 12, 2)
+    r = g.eod_reading(rows, day, weekday, cash_equivalents=CASH_EQ)
+    assert r is not None
+    assert r.yellow_dd == pytest.approx(-0.01)
+    assert r.dd == pytest.approx(0.94 * 0.99 - 1.0)
+    held = [rows[0], replace(rows[1], shares={"A": 100.0}, closes={"A": 100.0})]
+    none = g.eod_reading(held, date(2026, 11, 30), weekday, cash_equivalents=CASH_EQ)
+    assert none is not None and none.yellow_dd is None
+
+
+def test_flat_intraday_base_zeroes_yellow_dd() -> None:
+    rows = pair(returns={"A": -0.06}, shares={}, closes={})
+    r = g.intraday_reading(rows, {}, "2026-12-02", CASH_EQ, weekday)
+    assert r is not None
+    assert r.yellow_dd == 0.0 and r.dd == pytest.approx(-0.06)
+
+
+def test_flat_yellow_dd_does_not_block_red() -> None:
+    t = evf(g.INITIAL_MDD_STATE, flat_reading(-0.07))
+    assert t.state.state == g.STATE_RED and t.events == (g.EVENT_RED_ENTERED,)
+
+
+def test_flat_yellow_dd_prevents_yellow_reentry() -> None:
+    t = evf(g.INITIAL_MDD_STATE, flat_reading(-0.06))
+    assert t.state.state == g.STATE_NORMAL and t.events == ()
+
+
+def test_flat_yellow_release_keeps_red_armed() -> None:
+    t = evf(YELLOW_STATE, flat_reading(-0.06))
+    assert t.state.state == g.STATE_NORMAL and t.state.red_armed is True
+    assert t.events == (g.EVENT_YELLOW_RELEASED,)
+
+
+def test_flat_yellow_release_beyond_red_stays_disarmed() -> None:
+    r = flat_reading(-0.08)
+    t = evf(replace(YELLOW_STATE, red_armed=False), r)
+    assert t.state.state == g.STATE_NORMAL and t.state.red_armed is False
+    again = evf(t.state, r)
+    assert again.state.state == g.STATE_NORMAL and again.events == ()
+
+
+def test_flat_account_without_reading_releases_yellow() -> None:
+    prev = replace(
+        YELLOW_STATE,
+        red_armed=False,
+        last_dd=-0.06,
+        peak_index=1.1,
+        pending_push=g.PENDING_YELLOW,
+    )
+    t = evf(prev, None, flat_account=True)
+    assert t.events == (g.EVENT_YELLOW_RELEASED,)
+    assert t.state == replace(
+        prev, state=g.STATE_NORMAL, pending_push=None, last_eval_trade_date=T
+    )
+
+
+def test_flat_account_does_not_release_otherwise() -> None:
+    held = evf(YELLOW_STATE, None, flat_account=False)
+    assert held.state.state == g.STATE_YELLOW and held.events == ()
+    intraday = evf(YELLOW_STATE, None, eod=False, flat_account=True)
+    assert intraday.state == YELLOW_STATE
+    red = evf(g.INITIAL_MDD_STATE, reading(-0.07)).state
+    locked = evf(red, None, flat_account=True, day=date(2026, 12, 2))
+    assert locked.state.state == g.STATE_RED and locked.events == ()

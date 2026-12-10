@@ -190,8 +190,8 @@ $$
 
 僅在閘門全過且位於 T+1 當日確認期 11:30–15:20 ET 內試算。第一段目標股數 $q_1$ 與通道 1 並行槽位上限依使用者的 30D 滾動回撤守門（`mdd_guard_service.get_effective_mdd_view`）決定（`RED_LOCKOUT` 或狀態未知一律 fail-closed 不發 P1；且 `pipeline.py` 在進入認領前已由 `is_red_lockout_active` 整張不推播、不認領）：
 
-- **`NORMAL`**：$q_1 = \text{NORMAL\_STAGE1\_SHARES} = 30$ 股（30%）、並行槽位上限 `MAX_REGIME_A_SLOTS` = 2 檔。
-- **`YELLOW_COOLDOWN`**：$q_1 = \text{YELLOW\_STAGE1\_SHARES} = 15$ 股（15%）、並行槽位上限 `YELLOW_REGIME_A_SLOTS` = 1 檔。
+- **`NORMAL`**：$q_1 = \text{NORMAL\_STAGE1\_SHARES} = 30$ 股（一手 100 股中的 30 股）、並行槽位上限 `MAX_REGIME_A_SLOTS` = 2 檔。
+- **`YELLOW_COOLDOWN`**：$q_1 = \text{YELLOW\_STAGE1\_SHARES} = 15$ 股（一手 100 股中的 15 股）、並行槽位上限 `YELLOW_REGIME_A_SLOTS` = 1 檔。
 
 $$
 \text{Limit} = \text{round}(S, 2),\quad \text{Buy} = q_1 \times \text{Limit},\quad n_{\text{BOXX}} = \lceil \text{Buy} / P_{\text{BOXX}} - \varepsilon \rceil
@@ -218,7 +218,7 @@ $$
   2. 資金調度指令：賣出 BOXX 股數 → 限價買入 30／15 股（佔總資金比例、剩餘 BOXX 覆蓋紅線）。
   3. 硬停損單規格：成交後 30 秒內掛設單一張 STOP MARKET @ Stop。
   4. 實算盈虧比與最大虧損：R/R、目標頂牆、空間、單筆最大止損與佔總資金比例。
-  5. 合規確認標籤：零股禁開 CC 與 -3x 對沖｜當日准入推送計數（實際成交筆數請自行確認）｜「同日停損鎖：無」｜非總經淨空窗｜**MDD 等級**（`正常`／`黃燈降檔 15%・單槽`／…）｜**通道 1 槽位**（`used/max`）｜**BOXX 佔比**（`xx.x%（下限 ≥ 40%）`）；若限價落於 `$150–$265` 加註「**中價位效率標的（$150–$265）**」；無財報日加註「財報日未知（請自行確認）」。
+  5. 合規確認標籤：零股禁開 CC 與 -3x 對沖｜當日准入推送計數（實際成交筆數請自行確認）｜「同日停損鎖：無」｜非總經淨空窗｜**MDD 等級**（`正常`／`黃燈降檔 首段 15 股・單槽`／…）｜**通道 1 槽位**（`used/max`）｜**BOXX 佔比**（`xx.x%（下限 ≥ 40%）`）；若限價落於 `$150–$265` 加註「**中價位效率標的（$150–$265）**」；無財報日加註「財報日未知（請自行確認）」。
   6. 微觀結構與委託單：現價、Gamma Flip 與緩衝、Pin Magnet、新頂牆。
 - **P2（金色）**：標題「🟡 [P2 結構確認・暫列觀察名單] SYM（T+1 確認突破・不追價）」。判定為維持 100% BOXX、今日零下單。欄位為「🧪 T+1 結構定案（事實確認）」、「⛔ 阻擋進場硬鎖（命中 N 項否決條件）」與「📌 後續追蹤解鎖條件」（解鎖字樣依 MDD 等級顯示啟動右側 30%（30 股）或 15%（15 股）建倉）。
 

@@ -7,6 +7,7 @@ from typing import Any, Iterator, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
+import pandas as pd
 import pytest
 
 import database
@@ -130,7 +131,7 @@ async def test_red_at_exact_boundary_lists_positions_and_locks(
     notify_mock.assert_awaited_once()
     assert _dedup(notify_mock) == f"mdd_guard_red_{UID}_20261201"
     embed = _sent_embed(notify_mock)
-    assert "立即清空所有非 BOXX 部位" in str(embed.description)
+    assert "立即清空 BOXX／BIL／SHV／SGOV 以外的所有部位" in str(embed.description)
     listing = str(next(f.value for f in embed.fields if f.name == "📋 清倉清單"))
     assert "AAA：賣出 10 股" in listing
     assert "BBB 2026-12-18 $90 PUT：買回平倉 2 口" in listing
@@ -373,3 +374,158 @@ async def test_pre_market_briefing_contains_mdd_field(db_conn: Any) -> None:
         "目前 MDD 等級",
     ):
         assert text in value
+
+
+# ---------------------------------------------------------------------------
+# 零部位解除黃燈
+# ---------------------------------------------------------------------------
+
+D2 = date(2026, 12, 2)
+
+
+async def _set_yellow(uid: int = UID) -> None:
+    await save_mdd_state(uid, replace(INITIAL_MDD_STATE, state="YELLOW_COOLDOWN"))
+
+
+def _state_name(uid: int = UID) -> str:
+    state = load_mdd_state(uid)
+    assert state is not None
+    return state.state
+
+
+def _liquidation_day(db_conn: Any, ret: float) -> None:
+    """D0 持股、D1 全數出清（本日列 shares 為空）。"""
+    _row(db_conn, D0, 1000.0, 100.0)
+    payload = {
+        "shares": {},
+        "closes": {},
+        "open_options": False,
+        "mdd": {
+            "v": 1,
+            "ok": True,
+            "base_date": D0.isoformat(),
+            "returns": {"AAA": ret},
+        },
+    }
+    db_conn.execute(
+        "INSERT OR REPLACE INTO portfolio_nav_daily "
+        "(user_id, date, nav, positions_json) VALUES (?, ?, ?, ?)",
+        (UID, D1.isoformat(), 1000.0 * (1 + ret), json.dumps(payload)),
+    )
+    db_conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_flat_liquidation_row_releases_yellow_without_retrigger(
+    db_conn: Any, notify_mock: AsyncMock
+) -> None:
+    await _set_yellow()
+    _liquidation_day(db_conn, -0.06)
+    await svc.run_mdd_eod_job(_bot(), D1)
+    assert _state_name() == "NORMAL"
+    notify_mock.assert_not_awaited()
+
+    with patch.object(market_time, "is_market_open", return_value=True):
+        await svc.run_mdd_intraday_checks(
+            _bot(), {}, datetime(D2.year, D2.month, D2.day, 11, 0)
+        )
+    assert _state_name() == "NORMAL"
+    notify_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_flat_liquidation_day_loss_still_enters_red(
+    db_conn: Any, notify_mock: AsyncMock
+) -> None:
+    await _set_yellow()
+    _liquidation_day(db_conn, -0.07)
+    await svc.run_mdd_eod_job(_bot(), D1)
+    assert _state_name() == "RED_LOCKOUT"
+    notify_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_flat_account_without_row_releases_yellow(
+    db_conn: Any, notify_mock: AsyncMock
+) -> None:
+    await _set_yellow()
+    await svc.run_mdd_eod_job(_bot(), D1)
+    assert _state_name() == "NORMAL"
+    notify_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_flat_boxx_only_holding_releases_yellow(
+    db_conn: Any, notify_mock: AsyncMock
+) -> None:
+    await _set_yellow()
+    _asset(db_conn, "HOLDING", "BOXX", {"quantity": 5})
+    await svc.run_mdd_eod_job(_bot(), D1)
+    assert _state_name() == "NORMAL"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ctx", "meta"),
+    [
+        ("HOLDING", {"quantity": -3}),
+        (
+            "TRADE",
+            {"opt_type": "put", "strike": 90, "expiry": "2026-12-18", "quantity": -1},
+        ),
+        ("HOLDING", {}),
+    ],
+)
+async def test_flat_check_keeps_yellow_with_open_position(
+    db_conn: Any, notify_mock: AsyncMock, ctx: str, meta: dict[str, Any]
+) -> None:
+    await _set_yellow()
+    _asset(db_conn, ctx, "AAA", meta)
+    await svc.run_mdd_eod_job(_bot(), D1)
+    assert _state_name() == "YELLOW_COOLDOWN"
+
+
+@pytest.mark.asyncio
+async def test_flat_check_read_failure_keeps_yellow(
+    db_conn: Any, notify_mock: AsyncMock
+) -> None:
+    await _set_yellow()
+    with patch.object(
+        svc, "get_holding_quantities_strict", side_effect=RuntimeError("boom")
+    ):
+        await svc.run_mdd_eod_job(_bot(), D1)
+    assert _state_name() == "YELLOW_COOLDOWN"
+
+
+@pytest.mark.asyncio
+async def test_flat_release_is_per_user(db_conn: Any, notify_mock: AsyncMock) -> None:
+    other = UID + 1
+    await _set_yellow()
+    await _set_yellow(other)
+    _asset(db_conn, "HOLDING", "AAA", {"quantity": 1})
+    await svc.run_mdd_eod_job(_bot(), D1)
+    assert _state_name() == "YELLOW_COOLDOWN"
+    assert _state_name(other) == "NORMAL"
+
+
+@pytest.mark.asyncio
+async def test_flat_netted_short_strangle_keeps_yellow(
+    db_conn: Any, notify_mock: AsyncMock
+) -> None:
+    """同標的短 Put＋短 Call 的 Delta 淨額為 0，但仍是未平倉部位。"""
+    await _set_yellow()
+    database.upsert_user_config(UID, cash_reserve=10_000.0)
+    _row(db_conn, D0, 1000.0, 100.0)
+    option = {"strike": 90, "expiry": "2026-12-18", "quantity": -1}
+    _asset(db_conn, "TRADE", "AAA", {**option, "opt_type": "put"})
+    _asset(db_conn, "TRADE", "AAA", {**option, "opt_type": "call"})
+    closes = {"AAA": pd.Series([100.0, 98.0], index=pd.to_datetime([D0, D1]))}
+
+    with patch.object(dsvc, "_fetch_closes", new=AsyncMock(return_value=closes)):
+        await dsvc.run_daily_downside_job(_bot(), D1)
+    row = dsvc.load_mdd_snapshots(UID)[-1]
+    assert row.date == D1.isoformat() and row.ok
+    assert row.shares == {} and row.open_options is True
+
+    await svc.run_mdd_eod_job(_bot(), D1)
+    assert _state_name() == "YELLOW_COOLDOWN"

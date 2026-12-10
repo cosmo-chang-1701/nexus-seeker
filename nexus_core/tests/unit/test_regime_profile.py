@@ -257,7 +257,9 @@ def test_profile_by_name_and_yellow_label() -> None:
         rp.yellow_level_label(rp.REGIME_PROFILE_CONSERVATIVE)
         == (mdd_guard.MDD_LEVEL_LABELS[mdd_guard.STATE_YELLOW])
     )
-    assert rp.yellow_level_label(rp.REGIME_PROFILE_AGGRESSIVE) == ("黃燈降檔 20%・單槽")
+    assert rp.yellow_level_label(rp.REGIME_PROFILE_AGGRESSIVE) == (
+        "黃燈降檔 首段 20 股・單槽"
+    )
 
 
 # ── 選擇器 ────────────────────────────────────────────────────────────────

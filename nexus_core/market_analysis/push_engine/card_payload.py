@@ -367,12 +367,12 @@ def _compliance_line(
 
 
 def _p1_stage_text(
-    entry_kind: Optional[EntryKind], stage: Optional[int], stage1_pct: int = 30
+    entry_kind: Optional[EntryKind], stage: Optional[int], stage1_shares: int = 30
 ) -> str:
     if entry_kind == "SLOW_BULL_EXEMPT":
         if stage != 1:
             raise CardRefused("慢牛豁免僅適用於第 1 段，拒絕出卡")
-        return f"右側第一段慢牛豁免建倉（{stage1_pct}%）"
+        return f"右側第一段慢牛豁免建倉（{stage1_shares} 股）"
     base = f"第 {stage} 段" if stage is not None else "階段未定"
     if entry_kind == "RETEST":
         return f"右側回踩舊 CallWall 限價切入（{base}）"

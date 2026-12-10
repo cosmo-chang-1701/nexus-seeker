@@ -128,7 +128,7 @@ def _text(card: P1CardPayload | P2CardPayload) -> str:
 
 def test_p1_slow_bull_label_and_tag_and_loss() -> None:
     card = _p1(entry_kind="SLOW_BULL_EXEMPT", slow_bull_exempt=True)
-    assert "右側第一段慢牛豁免建倉（30%）" in card.items[0]
+    assert "右側第一段慢牛豁免建倉（30 股）" in card.items[0]
     assert "單筆最大止損 $60.00 (0.06%)" in card.items[3]
     assert "慢牛豁免" in card.items[4]
     assert len(card.items) == 6

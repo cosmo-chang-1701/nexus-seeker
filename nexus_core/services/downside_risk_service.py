@@ -354,6 +354,8 @@ def nav_snapshot_row(
         "closes": dict(series.last_closes),
         "cash": exposure.cash,
         "option_premium": exposure.option_premium,
+        # Delta 淨額可能恰好歸零而不列入 shares，故另記是否仍有期權
+        "open_options": bool(exposure.option_delta_shares),
     }
     return (series.user_id, trading_date, series.nav, json.dumps(payload))
 
@@ -423,6 +425,7 @@ def load_mdd_snapshots(
                 base_date=None if base_date is None else str(base_date),
                 returns=dict(mdd.get("returns") or {}),
                 cash_unset=mdd.get("cash_unset") is True,
+                open_options=payload.get("open_options") is True,
             )
         )
     return sorted(out, key=lambda s: s.date)
@@ -567,7 +570,13 @@ async def _liquidated_row(
     known, cash, _ = await asyncio.to_thread(_read_mdd_inputs, user_id)
     if not known or cash is None or not math.isfinite(cash) or cash <= 0.0:
         return None
-    payload = {"shares": {}, "closes": {}, "cash": cash, "option_premium": 0.0}
+    payload = {
+        "shares": {},
+        "closes": {},
+        "cash": cash,
+        "option_premium": 0.0,
+        "open_options": bool(exposure.option_delta_shares),
+    }
     return await _with_mdd((user_id, date_str, cash, json.dumps(payload)), trading_date)
 
 
