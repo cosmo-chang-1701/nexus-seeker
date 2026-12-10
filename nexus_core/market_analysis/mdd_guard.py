@@ -16,6 +16,7 @@ from datetime import date, timedelta
 from typing import Callable, Mapping, Optional, Sequence
 
 from market_analysis.downside_monitor import NavSnapshot
+from market_analysis.regime_profile import RegimeRiskProfile
 
 MDD_WINDOW_SIZE = 30
 MDD_YELLOW_DD = -0.050
@@ -48,6 +49,21 @@ _INSUFFICIENT = "資料不足（NAV 快照少於 2 筆）"
 _MAX_LOOKBACK_DAYS = 90
 
 TradingDayPredicate = Callable[[date], bool]
+
+
+@dataclass(frozen=True)
+class MddThresholds:
+    """燈號門檻（≤ 0 的小數）；`red_dd` 同時是紅燈再武裝線。"""
+
+    yellow_dd: float
+    red_dd: float
+
+
+CONSERVATIVE_THRESHOLDS = MddThresholds(MDD_YELLOW_DD, MDD_RED_DD)
+
+
+def thresholds_for(profile: RegimeRiskProfile) -> MddThresholds:
+    return MddThresholds(profile.mdd_yellow_dd, profile.mdd_red_dd)
 
 
 @dataclass(frozen=True)
@@ -321,6 +337,7 @@ def evaluate_mdd(
     *,
     eod: bool,
     is_trading_day: TradingDayPredicate,
+    thresholds: MddThresholds = CONSERVATIVE_THRESHOLDS,
 ) -> MddTransition:
     s = prev
     events: list[str] = []
@@ -370,10 +387,10 @@ def evaluate_mdd(
         return _done()
 
     dd = reading.dd
-    if eod and not s.red_armed and dd > MDD_RED_DD + MDD_EPS:
+    if eod and not s.red_armed and dd > thresholds.red_dd + MDD_EPS:
         s = replace(s, red_armed=True)
 
-    if s.red_armed and dd <= MDD_RED_DD + MDD_EPS:
+    if s.red_armed and dd <= thresholds.red_dd + MDD_EPS:
         until = nth_trading_day_after(
             trade_date, RED_LOCKOUT_TRADING_DAYS, is_trading_day
         )
@@ -389,7 +406,7 @@ def evaluate_mdd(
             pending_push=PENDING_RED,
         )
         events.append(EVENT_RED_ENTERED)
-    elif s.state == STATE_NORMAL and dd <= MDD_YELLOW_DD + MDD_EPS:
+    elif s.state == STATE_NORMAL and dd <= thresholds.yellow_dd + MDD_EPS:
         # 尚未送達的紅燈推播不得被黃燈覆蓋
         s = replace(
             s,
@@ -452,9 +469,13 @@ def effective_view(
 # ---------------------------------------------------------------------------
 
 
-def mdd_level_label(view: MddView) -> str:
+def mdd_level_label(
+    view: MddView, *, yellow_label: str = MDD_LEVEL_LABELS[STATE_YELLOW]
+) -> str:
     if view.state == STATE_RED:
         return f"{MDD_LEVEL_LABELS[STATE_RED]}（剩 {view.remaining_trading_days} 個交易日）"
+    if view.state == STATE_YELLOW:
+        return yellow_label
     return MDD_LEVEL_LABELS[view.state]
 
 
@@ -464,6 +485,8 @@ def format_mdd_report_field(
     *,
     cash_unset: bool = False,
     latest_closed_date: Optional[date] = None,
+    thresholds: MddThresholds = CONSERVATIVE_THRESHOLDS,
+    yellow_label: str = MDD_LEVEL_LABELS[STATE_YELLOW],
 ) -> tuple[str, str, bool]:
     if reading is not None:
         dd = reading.dd
@@ -474,8 +497,8 @@ def format_mdd_report_field(
             else "缺值"
         )
         dd_text = f"{dd * 100:.2f}%"
-        yellow = f"{(dd - MDD_YELLOW_DD) * 100:+.2f}%"
-        red = f"{(dd - MDD_RED_DD) * 100:+.2f}%"
+        yellow = f"{(dd - thresholds.yellow_dd) * 100:+.2f}%"
+        red = f"{(dd - thresholds.red_dd) * 100:+.2f}%"
     else:
         dd_text = peak = yellow = red = _INSUFFICIENT
 
@@ -484,13 +507,13 @@ def format_mdd_report_field(
     elif cash_unset:
         level = "現金儲備未設定，MDD 守門停用"
     else:
-        level = mdd_level_label(view)
+        level = mdd_level_label(view, yellow_label=yellow_label)
 
     lines = [
         f"30D 回撤：{dd_text}",
         f"30D 峰值淨值：{peak}",
-        f"距 {MDD_YELLOW_DD * 100:.1f}% 黃燈安全空間：{yellow}",
-        f"距 {MDD_RED_DD * 100:.1f}% 紅燈安全空間：{red}",
+        f"距 {thresholds.yellow_dd * 100:.1f}% 黃燈安全空間：{yellow}",
+        f"距 {thresholds.red_dd * 100:.1f}% 紅燈安全空間：{red}",
         f"目前 MDD 等級：{level}",
     ]
     if reading is not None:
