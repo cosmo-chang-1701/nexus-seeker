@@ -298,30 +298,74 @@ async def test_text_follows_entry_profile_when_guard_diverges(
 
 
 def _failing_load(user_id: int) -> Optional[ProfileSelectorState]:
+    """UID 的狀態列毀損。"""
     if user_id == UID:
         raise ValueError("corrupt")
     return load_profile_state(user_id)
 
 
+def _transient_load(user_id: int) -> Optional[ProfileSelectorState]:
+    """UID 的讀取遇到暫時性錯誤。"""
+    if user_id == UID:
+        raise OSError("disk I/O error")
+    return load_profile_state(user_id)
+
+
 @pytest.mark.asyncio
-async def test_eod_selector_read_failure_skips_only_that_user(
-    db_conn: Any, env: Env
+async def test_eod_corrupted_selector_evaluates_with_baseline(
+    db_conn: Any, env: Env, caplog: pytest.LogCaptureFixture
 ) -> None:
     seeded = await _seed("AGGRESSIVE", "AGGRESSIVE")
-    env.users = [UID, UID2]
     _navs(db_conn, {D0: 0.0, D1: -0.07})
-    _navs(db_conn, {D0: 0.0, D1: -0.07}, UID2)
-    with patch.object(svc, "load_profile_state", side_effect=_failing_load):
+    save_profile = AsyncMock()
+    with (
+        patch.object(svc, "load_profile_state", side_effect=_failing_load),
+        patch.object(svc, "save_profile_state", save_profile),
+    ):
         await svc.run_mdd_eod_job(_bot(), D1)
-    assert load_mdd_state(UID) is None
+    assert env.thresholds == [g.CONSERVATIVE_THRESHOLDS]
+    assert (_mdd().state, _mdd().pending_push) == (g.STATE_RED, None)
+    env.notify.assert_awaited_once()
+    assert "已觸及 -6.8% 紅燈門檻" in (env.embed().description or "")
+    save_profile.assert_not_awaited()
     assert _profile() == seeded
-    assert _mdd(UID2).state == g.STATE_RED
-    assert _profile(UID2).last_observed_trade_date == D1
-    assert [c.args[1] for c in env.notify.await_args_list] == [UID2]
+    assert any(
+        r.levelname == "ERROR"
+        and f"uid={UID}" in r.getMessage()
+        and "以基準門檻判定" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 @pytest.mark.asyncio
-async def test_intraday_selector_read_failure_skips_only_that_user(
+async def test_intraday_corrupted_selector_resends_pending_push(
+    db_conn: Any, env: Env
+) -> None:
+    _navs(db_conn, {D0: 0.0, D1: -0.07})
+    env.notify.return_value = False
+    await svc.run_mdd_eod_job(_bot(), D1)
+    assert _mdd().pending_push == g.PENDING_RED
+    seeded = _profile()
+    env.notify.reset_mock()
+    env.notify.return_value = True
+    save_profile = AsyncMock()
+    with (
+        patch.object(svc, "load_profile_state", side_effect=_failing_load),
+        patch.object(
+            regime_profile_service, "load_profile_state", side_effect=_failing_load
+        ),
+        patch.object(svc, "save_profile_state", save_profile),
+    ):
+        await _intraday(D2, (93.0, 93.0))
+    env.notify.assert_awaited_once()
+    assert env.thresholds[-1] == g.CONSERVATIVE_THRESHOLDS
+    assert (_mdd().state, _mdd().pending_push) == (g.STATE_RED, None)
+    save_profile.assert_not_awaited()
+    assert _profile() == seeded
+
+
+@pytest.mark.asyncio
+async def test_intraday_transient_selector_error_skips_without_red(
     db_conn: Any, env: Env
 ) -> None:
     seeded = await _seed("AGGRESSIVE", "AGGRESSIVE")
@@ -330,8 +374,9 @@ async def test_intraday_selector_read_failure_skips_only_that_user(
     _navs(db_conn, {D0: 0.0, D1: 0.0}, UID2)
     save_profile = AsyncMock()
     with (
+        patch.object(svc, "load_profile_state", side_effect=_transient_load),
         patch.object(
-            regime_profile_service, "load_profile_state", side_effect=_failing_load
+            regime_profile_service, "load_profile_state", side_effect=_transient_load
         ),
         patch.object(svc, "save_profile_state", save_profile),
     ):
@@ -340,6 +385,23 @@ async def test_intraday_selector_read_failure_skips_only_that_user(
     assert _profile() == seeded
     save_profile.assert_not_awaited()
     assert _mdd(UID2).state == g.STATE_RED
+    assert [c.args[1] for c in env.notify.await_args_list] == [UID2]
+
+
+@pytest.mark.asyncio
+async def test_eod_transient_selector_error_skips_only_that_user(
+    db_conn: Any, env: Env
+) -> None:
+    seeded = await _seed("AGGRESSIVE", "AGGRESSIVE")
+    env.users = [UID, UID2]
+    _navs(db_conn, {D0: 0.0, D1: -0.07})
+    _navs(db_conn, {D0: 0.0, D1: -0.07}, UID2)
+    with patch.object(svc, "load_profile_state", side_effect=_transient_load):
+        await svc.run_mdd_eod_job(_bot(), D1)
+    assert load_mdd_state(UID) is None
+    assert _profile() == seeded
+    assert _mdd(UID2).state == g.STATE_RED
+    assert _profile(UID2).last_observed_trade_date == D1
     assert [c.args[1] for c in env.notify.await_args_list] == [UID2]
 
 
@@ -381,7 +443,10 @@ async def test_report_marks_guard_read_failure(db_conn: Any, env: Env) -> None:
     ):
         _, value, _ = await svc.build_mdd_report_field(UID, D1)
     assert "距 -5.0% 黃燈" in value
-    assert "守門參數讀取失敗" in value
+    assert (
+        "守門參數讀取失敗：本欄暫以基準門檻（較嚴）顯示；"
+        "參數列毀損時燈號判定亦改用基準門檻"
+    ) in value
 
 
 # ---------------------------------------------------------------------------

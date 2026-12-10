@@ -12,7 +12,6 @@ from market_analysis import mdd_guard as g
 from market_analysis.push_engine import router
 
 T = date(2026, 12, 1)
-NEXT = date(2026, 12, 8)
 
 
 def weekday(d: date) -> bool:
@@ -46,7 +45,10 @@ def test_constants_and_single_source() -> None:
 def test_state_machine_boundaries() -> None:
     assert ev(g.INITIAL_MDD_STATE, -0.0499).state.state == g.STATE_NORMAL
     assert ev(g.INITIAL_MDD_STATE, -0.05).state.state == g.STATE_YELLOW
-    assert ev(g.INITIAL_MDD_STATE, -0.05 - g.MDD_EPS).state.state == g.STATE_YELLOW
+    # 容差內視為觸及門檻，容差外不算
+    within = -0.05 + g.MDD_EPS / 2
+    assert ev(g.INITIAL_MDD_STATE, within).state.state == g.STATE_YELLOW
+    assert ev(g.INITIAL_MDD_STATE, -0.05 + 1e-6).state.state == g.STATE_NORMAL
     assert ev(g.INITIAL_MDD_STATE, -0.0679).state.state == g.STATE_YELLOW
     assert ev(g.INITIAL_MDD_STATE, -0.068).state.state == g.STATE_RED
 
@@ -89,5 +91,5 @@ def test_red_embed_text_contains_new_rearm_line() -> None:
         reading(-0.068), date(2026, 12, 4), [], ("🛡️ 30D 滾動回撤守門", "值", False)
     )
     text = embed.description or ""
-    assert "-6.8%" in text
+    assert "紅燈須待 30D 回撤回升至 -6.8% 以上才重新武裝。" in text
     assert "-4.8%" not in text

@@ -371,9 +371,9 @@ async def _load_entry_profile(
 ) -> RegimeRiskProfile:
     """本次准入卡使用的參數組；任一條件不明一律基準版。
 
-    只有在持久化狀態為擴張且模式為自動時，才查詢即時 CC 解鎖狀態。
+    只有在體制 A、持久化狀態為擴張且模式為自動時，才查詢即時 CC 解鎖狀態。
     """
-    if regime is None:
+    if regime is None or regime.regime != "A":
         return REGIME_PROFILE_CONSERVATIVE
     mode, state, read_ok = await regime_profile_service.load_effective_inputs(user_id)
     if (

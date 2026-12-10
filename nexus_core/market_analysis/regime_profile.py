@@ -210,11 +210,12 @@ INITIAL_SELECTOR_STATE = ProfileSelectorState(
 
 
 def _is_finite_number(value: object) -> TypeGuard[float]:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # 超出 float 範圍的整數
+        return False
 
 
 def _dd_above(last_dd: Optional[float], threshold: float) -> bool:

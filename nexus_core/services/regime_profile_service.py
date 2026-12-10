@@ -1,8 +1,9 @@
 """體制參數組（基準／擴張）的唯讀服務：回答「目前生效哪一組、為什麼」。
 
 不寫入任何資料、不拋例外。讀取失敗一律 fail-closed：新進場回基準版；
-MDD 守門回 None，由呼叫端略過該使用者本次評估（不得拿基準版門檻代替，
-否則擴張版持倉會被較緊的紅燈線誤判）。
+MDD 守門回 None（不區分暫時性錯誤與狀態列毀損），由呼叫端處理。暫時性錯誤不得
+拿基準版門檻代替（擴張版持倉會被較緊的紅燈線誤判）。`mdd_guard_service` 的燈號
+判定自行讀取狀態以區分兩者：僅狀態列毀損時改以基準版門檻判定。
 """
 
 from __future__ import annotations
@@ -58,7 +59,8 @@ async def get_guard_profile(user_id: int) -> Optional[RegimeRiskProfile]:
     """MDD 守門使用的參數組。
 
     只看選擇器狀態（降檔遲滯期間，模式已改回固定基準仍可能是擴張版）。
-    查無列回基準版；讀取失敗回 None。
+    查無列回基準版；任何讀取失敗（含狀態列毀損）回 None，是否以基準版代替由
+    呼叫端決定。
     """
     try:
         state = await asyncio.to_thread(load_profile_state, user_id)
