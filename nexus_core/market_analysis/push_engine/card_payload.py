@@ -1,7 +1,8 @@
 """推播引擎第四層卡片內容（純資料）：P0／P1／P2／排程卡的文字組裝。
 
 純函式模組：不依賴 discord 套件、不做 I/O、不呼叫 `now()`；時間由呼叫端傳入，
-頁尾一律為「YYYY-MM-DD HH:MM UTC+8」。缺值或非有限數值不渲染成 nan，
+頁尾一律為「YYYY-MM-DD HH:MM UTC+8」。
+`profile` 決定倉位文字、`guard_profile` 決定 MDD 強平門檻文字，兩者預設基準版。缺值或非有限數值不渲染成 nan，
 關鍵欄位（進場價、停損價、股數）缺失時直接拒絕出卡（fail-closed）。
 """
 
@@ -16,15 +17,12 @@ from typing import Any, Literal, Optional
 
 from market_analysis.mdd_guard import MDD_LEVEL_LABELS, MDD_YELLOW_DD, STATE_YELLOW
 from market_analysis.push_engine.capital_guard import (
-    BOXX_MIN_NAV_PCT,
-    CH4_MAX_LOSS_PCT_NAV,
     CH4_MAX_NOMINAL_PCT,
     MID_PRICE_MAX,
     MID_PRICE_MIN,
     regime_b_line,
 )
 from market_analysis.push_engine.ch1_mechanisms import PinNoiseResult, RetestPlan
-from market_analysis.push_engine.channel2_stage0 import STAGE0_MAX_TICKERS
 from market_analysis.push_engine.channel3_rs_leader import RS_MAX_ACTIVE
 from market_analysis.push_engine.clock import format_utc8
 from market_analysis.push_engine.common import (
@@ -45,6 +43,11 @@ from market_analysis.push_engine.common import (
 )
 from market_analysis.push_engine.silence_gate import (
     DAILY_CIRCUIT_BREAKER_MAX_TRADES,
+)
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_CONSERVATIVE,
+    RegimeRiskProfile,
+    yellow_level_label,
 )
 
 # 成交後掛硬停損的時限（秒）
@@ -98,6 +101,41 @@ _CH4_P0_ACTION_META: dict[str, tuple[str, str]] = {
 _BAD_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_])[+-]?(nan|inf|infinity)(?![A-Za-z0-9_])", re.I
 )
+
+
+def _is_baseline(profile: RegimeRiskProfile) -> bool:
+    return profile.name == REGIME_PROFILE_CONSERVATIVE.name
+
+
+def _channel_label(channel: str, profile: RegimeRiskProfile) -> str:
+    """通道顯示名稱；僅通道 4 的名目上限與持有天數隨參數組變動。"""
+    if channel == "CH4" and not _is_baseline(profile):
+        return (
+            f"通道 4（<= {profile.ch4_max_nominal_pct:.1f}%"
+            f"／T+{profile.ch4_max_hold_trading_days}）"
+        )
+    return _CHANNEL_LABEL.get(channel, channel)
+
+
+def _ch4_p0_meta(
+    action: str, profile: RegimeRiskProfile, guard_profile: RegimeRiskProfile
+) -> Optional[tuple[str, str]]:
+    """通道 4 P0 標題與紅字；時間停損依 profile，MDD 強平門檻依 guard_profile。"""
+    if action == CH4_ACTION_TIME_STOP and not _is_baseline(profile):
+        days = profile.ch4_max_hold_trading_days
+        return (
+            f"通道 4 T+{days} 時間停損",
+            f"通道 4 持有達 T+{days} 時間停損上限，立即市價全數出清轉泊 BOXX",
+        )
+    meta = _CH4_P0_ACTION_META.get(action)
+    if action == CH4_ACTION_LIQUIDATE and not _is_baseline(guard_profile):
+        assert meta is not None
+        line = abs(guard_profile.mdd_yellow_dd) * 100
+        return (
+            meta[0],
+            f"體制 C 或 30 日 MDD 觸及 −{line:.1f}% 強制清倉，立即市價全數出清轉泊 BOXX",
+        )
+    return meta
 
 
 class CardRefused(ValueError):
@@ -264,6 +302,7 @@ def _compliance_line(
     *,
     channel: Optional[str],
     premium_pct: Optional[float],
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> str:
     parts: list[str] = []
     if channel == "CH4" or compliance.is_odd_lot:
@@ -274,7 +313,7 @@ def _compliance_line(
         f"熔斷 {compliance.active_trades_today}/{DAILY_CIRCUIT_BREAKER_MAX_TRADES}"
     )
     parts.append(f"同日停損鎖：{compliance.has_long_stopout_today}")
-    parts.append(f"第 0 段持有 {compliance.stage0_count}/{STAGE0_MAX_TICKERS}")
+    parts.append(f"第 0 段持有 {compliance.stage0_count}/{profile.stage0_max_tickers}")
     parts.append(f"通道 3 持有 {compliance.rs_leader_count}/{RS_MAX_ACTIVE}")
     if channel == "CH4":
         parts.append(f"通道 4 持有 {compliance.ch4_count}/{CH4_MAX_ACTIVE}")
@@ -293,13 +332,16 @@ def _compliance_line(
             parts.append(f"Max Pain 乖離 {premium_pct:+.1f}% (≤{limit:.0f}% {verdict})")
     if channel == "CH1":
         label = MDD_LEVEL_LABELS.get(compliance.mdd_level or "", MISSING_TEXT)
+        if compliance.mdd_level == STATE_YELLOW and not _is_baseline(profile):
+            label = yellow_level_label(profile)
         parts.append(f"MDD 等級：{label}")
         used, slots_max = compliance.ch1_slots_used, compliance.ch1_slots_max
         if used is not None and slots_max is not None:
             parts.append(f"通道 1 槽位 {used}/{slots_max}")
         boxx = compliance.boxx_after_pct
         if boxx is not None and math.isfinite(boxx):
-            parts.append(f"BOXX 佔比 {boxx:.1f}%（下限 ≥ {BOXX_MIN_NAV_PCT:.0f}%）")
+            floor = profile.ch1_boxx_min_nav_pct
+            parts.append(f"BOXX 佔比 {boxx:.1f}%（下限 ≥ {floor:.0f}%）")
         if compliance.mid_price:
             parts.append(f"中價位效率標的（${MID_PRICE_MIN:.0f}–${MID_PRICE_MAX:.0f}）")
     total = compliance.regime_b_total_pct
@@ -308,15 +350,19 @@ def _compliance_line(
         and total is not None
         and math.isfinite(total)
     ):
-        parts.append(
-            regime_b_line(
-                total,
-                compliance.ch2_count or 0,
-                STAGE0_MAX_TICKERS,
-                compliance.ch3_count or 0,
-                RS_MAX_ACTIVE,
+        ch2, ch3 = compliance.ch2_count or 0, compliance.ch3_count or 0
+        if _is_baseline(profile):
+            parts.append(
+                regime_b_line(
+                    total, ch2, profile.stage0_max_tickers, ch3, RS_MAX_ACTIVE
+                )
             )
-        )
+        else:
+            parts.append(
+                f"體制 B 雙軌曝險 {total:.1f}% / {profile.regime_b_max_total_pct:.0f}%"
+                f"（通道2: {ch2}/{profile.stage0_max_tickers}"
+                f"・通道3: {ch3}/{RS_MAX_ACTIVE}）"
+            )
     return " ｜ ".join(parts)
 
 
@@ -385,6 +431,8 @@ def build_p1_card(
     compliance: ComplianceSnapshot,
     nav: float,
     is_add_on: bool,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> P1CardPayload:
     """組裝 P1 准入買點卡（固定 6 項）。
 
@@ -409,7 +457,7 @@ def build_p1_card(
         raise CardRefused("目標股數必須為正，拒絕出卡")
 
     symbol = evaluation.symbol
-    channel_label = _CHANNEL_LABEL.get(evaluation.channel, evaluation.channel)
+    channel_label = _channel_label(evaluation.channel, profile)
     if evaluation.priority != "P1":
         raise CardRefused(f"P1 卡要求 priority 為 P1，實際為 {evaluation.priority}")
     if funding.buy_shares != evaluation.target_shares:
@@ -429,7 +477,11 @@ def build_p1_card(
         stage_text = _p1_stage_text(
             evaluation.entry_kind,
             evaluation.stage,
-            15 if compliance.mdd_level == STATE_YELLOW else 30,
+            (
+                profile.ch1_yellow_stage1_shares
+                if compliance.mdd_level == STATE_YELLOW
+                else profile.ch1_stage_shares[0]
+            ),
         )
         item1 = (
             f"{symbol}｜{channel_label}｜{stage_text}｜{priority}｜"
@@ -477,7 +529,7 @@ def build_p1_card(
         gap_text = MISSING_TEXT if gap_pct is None else f"{gap_pct:.2f}%"
         item4 = (
             f"{rr_text} ｜ 單筆最大止損 {_money(loss_usd)} "
-            f"({pct_text}，上限 <= {CH4_MAX_LOSS_PCT_NAV:.2f}% NAV)"
+            f"({pct_text}，上限 <= {profile.ch4_max_loss_pct_nav:.2f}% NAV)"
             f" ｜ −{CH4_GAP_SHOCK_PCT:.0f}% 跳空損失 {_money(gap_notional * CH4_GAP_SHOCK_PCT / 100.0)}"
             f"（{gap_text} NAV）"
         )
@@ -488,6 +540,7 @@ def build_p1_card(
         compliance,
         channel=evaluation.channel,
         premium_pct=evaluation.max_pain_premium_pct,
+        profile=profile,
     )
     tag = _ENTRY_KIND_TAG.get(evaluation.entry_kind or "")
     if tag is not None:
@@ -534,6 +587,8 @@ def build_cc_sell_card(
     compliance: ComplianceSnapshot,
     spot: float,
     call_wall: Optional[float],
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> P1CardPayload:
     """組裝 P1 CC 賣出卡；第一行紅字為先撤該批百股停損單。
 
@@ -557,7 +612,9 @@ def build_cc_sell_card(
     item2 = f"原因：{reasons}"
     item3 = f"{CC_CANCEL_STOP_LINE}，再賣出該批百股的 Covered Call"
     item4 = f"備註：{notes}" if notes else "備註：無"
-    item5 = _compliance_line(compliance, channel=None, premium_pct=None)
+    item5 = _compliance_line(
+        compliance, channel=None, premium_pct=None, profile=profile
+    )
     item6 = f"現價 {_money(spot)} / Call 牆 {_wall(call_wall)}"
     return P1CardPayload(
         title=f"[P1 CC 賣出] {decision.symbol}",
@@ -568,7 +625,13 @@ def build_cc_sell_card(
     )
 
 
-def build_p0_card(decision: ExitDecision, generated_at: datetime) -> P0CardPayload:
+def build_p0_card(
+    decision: ExitDecision,
+    generated_at: datetime,
+    *,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+) -> P0CardPayload:
     """組裝 P0 緊急風控卡；red_line（若有）置於首行，其後為原因與備註。
 
     Raises:
@@ -576,7 +639,7 @@ def build_p0_card(decision: ExitDecision, generated_at: datetime) -> P0CardPaylo
     """
     if not decision.should_act or decision.priority != "P0":
         raise CardRefused("P0 卡要求 should_act 為真且 priority 為 P0")
-    ch4_meta = _CH4_P0_ACTION_META.get(decision.action)
+    ch4_meta = _ch4_p0_meta(decision.action, profile, guard_profile)
     action_label = ch4_meta[0] if ch4_meta is not None else _clean(decision.action)
     if decision.red_line:
         red_line: Optional[str] = _clean(decision.red_line)
@@ -598,6 +661,9 @@ def build_regime_c_card(
     lines: Sequence[str],
     red_line: Optional[str],
     generated_at: datetime,
+    *,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> P0CardPayload:
     """組裝體制 C 的 P0 卡；只吃基本型別，紅字置於首行。"""
     return P0CardPayload(
@@ -664,8 +730,10 @@ def _pin_noise_lines(
     )
 
 
-def _sto_provisional_cap_lines(evaluation: EntryEvaluation) -> tuple[str, ...]:
-    channel_label = _CHANNEL_LABEL.get(evaluation.channel, evaluation.channel)
+def _sto_provisional_cap_lines(
+    evaluation: EntryEvaluation, profile: RegimeRiskProfile
+) -> tuple[str, ...]:
+    channel_label = _channel_label(evaluation.channel, profile)
     strike_line = (
         "盤中偵測上方履約價出現 STO Call 賣方壓制訊號"
         if evaluation.sto_cap_strike is None
@@ -681,7 +749,13 @@ def _sto_provisional_cap_lines(evaluation: EntryEvaluation) -> tuple[str, ...]:
     return tuple(lines)
 
 
-def build_p2_card(evaluation: EntryEvaluation, generated_at: datetime) -> P2CardPayload:
+def build_p2_card(
+    evaluation: EntryEvaluation,
+    generated_at: datetime,
+    *,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+) -> P2CardPayload:
     """組裝 P2 觀察卡（不下單）。
 
     watch_kind 為回踩埋伏／即期釘住／盤中 STO 暫時壓制警示時輸出專屬版面；
@@ -714,7 +788,7 @@ def build_p2_card(evaluation: EntryEvaluation, generated_at: datetime) -> P2Card
                 f"盤中 STO 暫時壓制警示卡不支援狀態 {evaluation.sto_cap_status}，拒絕出卡"
             )
         title = f"[P2 盤中 STO 暫時壓制警示] {symbol}"
-        lines = _sto_provisional_cap_lines(evaluation)
+        lines = _sto_provisional_cap_lines(evaluation, profile)
     else:
         title = f"[P2 逼近觀察] {symbol}"
         source = evaluation.notes or evaluation.reasons
@@ -723,7 +797,12 @@ def build_p2_card(evaluation: EntryEvaluation, generated_at: datetime) -> P2Card
 
 
 def build_schedule_card(
-    title: str, lines: Sequence[str], generated_at: datetime
+    title: str,
+    lines: Sequence[str],
+    generated_at: datetime,
+    *,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> ScheduleCardPayload:
     """組裝排程卡，例如「[排程] BOXX 歸集」。"""
     return ScheduleCardPayload(
