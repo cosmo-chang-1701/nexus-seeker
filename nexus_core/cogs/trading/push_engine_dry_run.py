@@ -39,8 +39,7 @@ BOXX 歸集、尾盤核心、收盤後 15 分驗證）評估 −3x 清倉、排�
 - 體制參數組（基準／擴張）：新進場與通道 4 的保本觸發、時間停損、總經尾盤例外使用
   出卡當下的生效參數組；通道 4 MDD 強平使用持久化的守門參數組。每位使用者每輪各讀
   一次。守門參數組只在基準門檻判定要強平時才讀取（擴張版門檻較寬）；讀取失敗時沿用
-  基準版門檻的判定結果。開關關閉時仍照常讀取守門狀態（降檔遲滯），這是開關關閉時
-  唯一的額外 I/O。
+  基準版門檻的判定結果。模式改回固定基準後仍照常讀取守門狀態（降檔遲滯）。
 - 總經尾盤的浮盈例外（僅擴張版）要求使用者登錄的同標的 SELL STOP（GTC_90）涵蓋全部
   引擎持股；委託讀取失敗或任一缺值視為沒有保護。
 """
@@ -118,8 +117,10 @@ from market_analysis.push_engine.exits_positions import (
 )
 from market_analysis.push_engine.router import RegimeDecision, route_regime
 from market_analysis.regime_profile import (
+    PROFILE_MODE_AUTO,
     REGIME_PROFILE_CONSERVATIVE,
     RegimeRiskProfile,
+    effective_entry_profile,
 )
 from market_analysis.push_engine.silence_gate import (
     DAILY_CIRCUIT_BREAKER_MAX_TRADES,
@@ -593,15 +594,25 @@ class PushEngineDryRunCog(commands.Cog):
     async def _entry_profile(
         self, tick: _Tick, user_id: int, regime: Optional[RegimeDecision] = None
     ) -> RegimeRiskProfile:
-        """出卡當下生效的參數組；開關關閉時不做任何 I/O。"""
-        if not config.regime_profile_auto_switch_enabled():
-            return REGIME_PROFILE_CONSERVATIVE
+        """出卡當下生效的參數組；未處於擴張狀態時不查即時體制。"""
         cached = tick.entry_profiles.get(user_id)
         if cached is not None:
             return cached
+        mode, state, read_ok = await regime_profile_service.load_effective_inputs(
+            user_id
+        )
+        if (
+            not read_ok
+            or mode != PROFILE_MODE_AUTO
+            or state is None
+            or state.entry_profile != "AGGRESSIVE"
+        ):
+            tick.entry_profiles[user_id] = REGIME_PROFILE_CONSERVATIVE
+            return REGIME_PROFILE_CONSERVATIVE
         decision = regime or tick.regime_decision or await self._live_regime(tick)
-        profile = await regime_profile_service.get_entry_profile(
-            user_id,
+        profile = effective_entry_profile(
+            state,
+            mode=mode,
             live_regime=decision.regime,
             live_unlock_full_cc=decision.unlock_full_cc,
         )

@@ -10,7 +10,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 import pytest
 
-import config
 import database
 import market_time
 from database.mdd_guard_state import load_mdd_state
@@ -80,7 +79,6 @@ def env(db_conn: Any) -> Iterator[Env]:
         patch("services.llm_service.is_memory_safe", return_value=True),
         patch.object(market_time, "is_nyse_trading_day", lambda d: d.weekday() < 5),
         patch.object(market_time, "is_market_open", return_value=True),
-        patch.object(config, "REGIME_PROFILE_AUTO_SWITCH_ENABLED", True),
         patch(_INPUTS, e.inputs),
         patch(_UNLOCK, e.unlock),
     ):
@@ -154,17 +152,17 @@ def _mdd(uid: int = UID) -> g.MddState:
 
 
 # ---------------------------------------------------------------------------
-# (a) 開關關閉
+# (a) 固定基準模式
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_flag_off_has_no_regime_io_and_baseline_output(
+async def test_locked_mode_has_no_regime_io_and_baseline_output(
     db_conn: Any, env: Env
 ) -> None:
     _navs(db_conn, {D0: 0.0, D1: -0.05})
-    with patch.object(config, "REGIME_PROFILE_AUTO_SWITCH_ENABLED", False):
-        await svc.run_mdd_eod_job(_bot(), D1)
+    database.upsert_user_config(UID, regime_profile_mode="LOCKED_CONSERVATIVE")
+    await svc.run_mdd_eod_job(_bot(), D1)
     env.inputs.assert_not_awaited()
     env.unlock.assert_not_awaited()
     assert env.thresholds == [g.CONSERVATIVE_THRESHOLDS]
@@ -178,17 +176,17 @@ async def test_flag_off_has_no_regime_io_and_baseline_output(
         "CONSERVATIVE",
         "CONSERVATIVE",
     )
-    assert state.reason_code == "FLAG_OFF"
+    assert state.reason_code == "MODE_LOCKED"
 
 
 @pytest.mark.asyncio
-async def test_flag_off_keeps_aggressive_guard_hysteresis(
+async def test_locked_mode_keeps_aggressive_guard_hysteresis(
     db_conn: Any, env: Env
 ) -> None:
     await _seed("AGGRESSIVE", "AGGRESSIVE")
     _navs(db_conn, {D0: 0.0, D1: -0.07})
-    with patch.object(config, "REGIME_PROFILE_AUTO_SWITCH_ENABLED", False):
-        await svc.run_mdd_eod_job(_bot(), D1)
+    database.upsert_user_config(UID, regime_profile_mode="LOCKED_CONSERVATIVE")
+    await svc.run_mdd_eod_job(_bot(), D1)
     assert env.thresholds == [g.thresholds_for(svc.profile_by_name("AGGRESSIVE"))]
     assert _mdd().state == g.STATE_NORMAL
     env.notify.assert_not_awaited()

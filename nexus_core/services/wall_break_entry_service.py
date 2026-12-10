@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Optional
 
-import config
 import market_time
 from database.calendar_cache import get_macro_month_status, read_macro_events_between
 from database.connection import get_read_connection
@@ -372,9 +371,9 @@ async def _load_entry_profile(
 ) -> RegimeRiskProfile:
     """本次准入卡使用的參數組；任一條件不明一律基準版。
 
-    只有在持久化狀態為擴張、開關開啟且模式為自動時，才查詢即時 CC 解鎖狀態。
+    只有在持久化狀態為擴張且模式為自動時，才查詢即時 CC 解鎖狀態。
     """
-    if regime is None or not config.regime_profile_auto_switch_enabled():
+    if regime is None:
         return REGIME_PROFILE_CONSERVATIVE
     mode, state, read_ok = await regime_profile_service.load_effective_inputs(user_id)
     if (
