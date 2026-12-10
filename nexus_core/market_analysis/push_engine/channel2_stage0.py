@@ -2,6 +2,7 @@
 
 純函式模組：不做 I/O、不讀資料庫、不呼叫 `now()`，時間由呼叫端傳入。
 與 `dynamic_rollover/left_side_entry.py` 的左側閘門為不同規則集，互不影響。
+部位上限取自 `profile`（省略時為基準組）。
 """
 
 from __future__ import annotations
@@ -26,6 +27,10 @@ from market_analysis.push_engine.common import (
     risk_reward_ratio,
 )
 from market_analysis.push_engine.router import RegimeDecision
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_CONSERVATIVE,
+    RegimeRiskProfile,
+)
 from market_analysis.rsi_reentry import WEEKLY_RSI_OVERSOLD
 
 STAGE0_MAX_TICKERS: int = 2
@@ -120,9 +125,16 @@ def _finite(*values: Optional[float]) -> bool:
 
 
 def evaluate_channel2(
-    inputs: Ch2Inputs, regime: RegimeDecision, now: datetime
+    inputs: Ch2Inputs,
+    regime: RegimeDecision,
+    now: datetime,
+    *,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> EntryEvaluation:
-    """評估通道 2 第 0 段試單：先擋（BLOCKED），再否決（VETOED），最後算股數與停損。"""
+    """評估通道 2 第 0 段試單：先擋（BLOCKED），再否決（VETOED），最後算股數與停損。
+
+    擴張組單檔仍為 6%、最多 2 檔（合計至多 12%），因此其合計上限 15% 不會綁定。
+    """
     blocked: list[str] = []
     if not is_within(now, TAIL_WINDOW_ET):
         blocked.append("非通道 2 進場時窗（15:20–15:40 ET）")
@@ -131,8 +143,8 @@ def evaluate_channel2(
     held = {sym for sym, _ in inputs.active_stage0}
     if inputs.symbol in held:
         blocked.append("已持有第 0 段部位，禁止攤平")
-    elif len(held) >= STAGE0_MAX_TICKERS:
-        blocked.append(f"第 0 段持有標的已達 {STAGE0_MAX_TICKERS} 檔，自動靜音")
+    elif len(held) >= profile.stage0_max_tickers:
+        blocked.append(f"第 0 段持有標的已達 {profile.stage0_max_tickers} 檔，自動靜音")
     if blocked:
         return _result(inputs, "BLOCKED", blocked, [])
 
@@ -219,26 +231,30 @@ def evaluate_channel2(
     pct = 0.0
     if risk > 0:
         single_cap = math.floor(
-            inputs.nav * STAGE0_MAX_SINGLE_PCT / 100.0 / inputs.spot
+            inputs.nav * profile.stage0_max_single_pct / 100.0 / inputs.spot
         )
         total_used = sum(p for _, p in inputs.active_stage0)
         total_cap = math.floor(
-            max(STAGE0_MAX_TOTAL_PCT - total_used, 0.0)
+            max(profile.stage0_max_total_pct - total_used, 0.0)
             / 100.0
             * inputs.nav
             / inputs.spot
             + _LOSS_EPS
         )
-        loss_cap = math.floor(inputs.nav * STAGE0_MAX_LOSS_PCT_NAV / 100.0 / risk)
+        loss_cap = math.floor(
+            inputs.nav * profile.stage0_max_loss_pct_nav / 100.0 / risk
+        )
         shares = min(STAGE0_TARGET_SHARES_MAX, single_cap, total_cap, loss_cap)
         while shares > 0 and (
             max_loss_pct_of_nav(shares, inputs.spot, stop, inputs.nav)
-            > STAGE0_MAX_LOSS_PCT_NAV + _LOSS_EPS
+            > profile.stage0_max_loss_pct_nav + _LOSS_EPS
         ):
             shares -= 1
         if shares < 1:
             reasons.append(
-                "部位否決：受單筆 6%／總 12%／虧損 0.2% NAV 上限，可買股數 < 1"
+                f"部位否決：受單筆 {profile.stage0_max_single_pct:g}%／"
+                f"總 {profile.stage0_max_total_pct:g}%／"
+                f"虧損 {profile.stage0_max_loss_pct_nav:g}% NAV 上限，可買股數 < 1"
             )
         else:
             pct = shares * inputs.spot / inputs.nav * 100.0
@@ -266,6 +282,7 @@ def evaluate_channel2(
         ),
         existing_stop_loss_pcts=inputs.open_stop_loss_pcts,
         candidate_stop_loss_pct=max_loss,
+        profile=profile,
     )
     if not cap.allowed:
         return _result(

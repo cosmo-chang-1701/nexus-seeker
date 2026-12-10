@@ -2,6 +2,8 @@
 
 純函式模組：不做 I/O、不讀資料庫、不呼叫 `now()`。缺值一律 fail-closed，系統只做建議。
 本模組不得匯入通道 2／3 評估器（它們匯入本模組）。
+
+各函式的 `profile` 省略時為基準參數組；模組常數保留為基準值供既有匯入端使用。
 """
 
 from __future__ import annotations
@@ -14,6 +16,10 @@ from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     CASH_EQUIVALENT_SYMBOLS,
     MINUS1X_ETF_SYMBOLS,
     MINUS3X_ETF_SYMBOLS,
+)
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_CONSERVATIVE,
+    RegimeRiskProfile,
 )
 
 MAX_REGIME_A_SLOTS: int = 2
@@ -100,12 +106,16 @@ def _positive(value: object) -> bool:
     return _finite(value) and value > 0
 
 
-def ch1_limits(level: Optional[str]) -> Optional[Ch1Limits]:
+def ch1_limits(
+    level: Optional[str],
+    *,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+) -> Optional[Ch1Limits]:
     """依 MDD 狀態回傳通道 1 第 1 段股數與槽位上限；未知狀態回傳 None。"""
     if level == "NORMAL":
-        return Ch1Limits(NORMAL_STAGE1_SHARES, MAX_REGIME_A_SLOTS)
+        return Ch1Limits(profile.ch1_stage_shares[0], profile.ch1_max_slots)
     if level == "YELLOW_COOLDOWN":
-        return Ch1Limits(YELLOW_STAGE1_SHARES, YELLOW_REGIME_A_SLOTS)
+        return Ch1Limits(profile.ch1_yellow_stage1_shares, profile.ch1_yellow_slots)
     if level == "RED_LOCKOUT":
         return Ch1Limits(0, 0)
     return None
@@ -164,10 +174,11 @@ def evaluate_regime_a_capital(
     slots_used: Optional[int],
     mdd_level: Optional[str],
     buy_shares: Optional[int] = None,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> RegimeACheck:
     """體制 A 通道 1 建倉資金檢核；蒐集所有阻擋原因。"""
     reasons: list[str] = []
-    limits = ch1_limits(mdd_level)
+    limits = ch1_limits(mdd_level, profile=profile)
     if limits is None:
         reasons.append("MDD 狀態未知（fail-closed）")
     elif limits.max_slots == 0:
@@ -203,11 +214,12 @@ def evaluate_regime_a_capital(
     boxx_after: Optional[float] = None
     suggested: Optional[int] = None
     if spot is not None and spot_ok and nav_ok and boxx_ok:
-        floor_pct = BOXX_MIN_NAV_PCT - CAPITAL_EPS
+        boxx_min = profile.ch1_boxx_min_nav_pct
+        floor_pct = boxx_min - CAPITAL_EPS
         boxx_after = boxx_after_buy_pct(boxx_shares, boxx_price, buy * spot, nav)
         if boxx_after is not None and boxx_after < floor_pct:
             reasons.append(
-                f"買入後 BOXX 佔比 {boxx_after:.2f}% 低於 {BOXX_MIN_NAV_PCT:.0f}% 下限"
+                f"買入後 BOXX 佔比 {boxx_after:.2f}% 低於 {boxx_min:.0f}% 下限"
             )
             suggested = 0
             for n in range(buy, 0, -1):
@@ -217,12 +229,10 @@ def evaluate_regime_a_capital(
                     break
             if suggested >= 1:
                 reasons.append(
-                    f"可改以 {suggested} 股建倉（維持 BOXX ≥ {BOXX_MIN_NAV_PCT:.0f}%）"
+                    f"可改以 {suggested} 股建倉（維持 BOXX ≥ {boxx_min:.0f}%）"
                 )
             else:
-                reasons.append(
-                    f"BOXX 已低於 {BOXX_MIN_NAV_PCT:.0f}% 下限，無可建倉股數"
-                )
+                reasons.append(f"BOXX 已低於 {boxx_min:.0f}% 下限，無可建倉股數")
 
     if buy <= 0 and not reasons:
         reasons.append("可買股數為 0")
@@ -249,8 +259,12 @@ def check_regime_b_cap(
     boxx_after_pct: Optional[float] = None,
     existing_stop_loss_pcts: Optional[Sequence[Optional[float]]] = None,
     candidate_stop_loss_pct: Optional[float] = None,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> RegimeBCapCheck:
     """體制 B 雙軌合併檢核：曝險 ≤ 22%、買後 BOXX ≥ 78%、停損虧損合計 ≤ 1.4% NAV。
+
+    上述數值取自 profile，兩組參數相同；擴張組含通道 4 的合計上限 35% 因此不會綁定
+    （雙軌 22% + 通道 4 名目 10% < 35%）。
 
     所有百分比皆為佔 NAV %。existing_stop_loss_pcts 為現有體制 B 部位各自的停損虧損，
     筆數少於現有部位數視為停損未知。任一缺值即阻擋，三項原因各自列出。
@@ -269,17 +283,21 @@ def check_regime_b_cap(
     else:
         stage0_sum = float(sum(stage0_pcts))
         total = stage0_sum + rs_leader_pct + candidate_pct
-        if total > REGIME_B_MAX_TOTAL_PCT + CAPITAL_EPS:
+        if total > profile.regime_b_max_total_pct + CAPITAL_EPS:
             reasons.append(
-                f"體制 B 雙軌曝險上限：新增後合計 {total:.2f}% 超過 22%"
+                f"體制 B 雙軌曝險上限：新增後合計 {total:.2f}% 超過 "
+                f"{profile.regime_b_max_total_pct:.0f}%"
                 f"（通道2 {stage0_sum:.2f}%・通道3 {rs_leader_pct:.2f}%・"
                 f"本筆 {candidate_pct:.2f}%）"
             )
 
     if boxx_after_pct is None or not _finite(boxx_after_pct):
         reasons.append("體制 B 買進後 BOXX 佔比未知（fail-closed）")
-    elif boxx_after_pct < REGIME_B_BOXX_MIN_NAV_PCT - CAPITAL_EPS:
-        reasons.append(f"體制 B 買進後 BOXX 佔比 {boxx_after_pct:.2f}% 低於 78% 下限")
+    elif boxx_after_pct < profile.regime_b_boxx_min_nav_pct - CAPITAL_EPS:
+        reasons.append(
+            f"體制 B 買進後 BOXX 佔比 {boxx_after_pct:.2f}% 低於 "
+            f"{profile.regime_b_boxx_min_nav_pct:.0f}% 下限"
+        )
 
     held = len(stage0_pcts or ())
     if rs_leader_pct is not None and _positive(rs_leader_pct):
@@ -300,8 +318,11 @@ def check_regime_b_cap(
         reasons.append("體制 B 停損虧損合計無法計算（部位停損未知或無效，fail-closed）")
     else:
         loss_total = sum(losses)
-        if loss_total > REGIME_B_MAX_STOP_LOSS_PCT_NAV + CAPITAL_EPS:
-            reasons.append(f"體制 B 停損虧損合計 {loss_total:.2f}% NAV 超過 1.4% 上限")
+        if loss_total > profile.regime_b_max_stop_loss_pct_nav + CAPITAL_EPS:
+            reasons.append(
+                f"體制 B 停損虧損合計 {loss_total:.2f}% NAV 超過 "
+                f"{profile.regime_b_max_stop_loss_pct_nav:g}% 上限"
+            )
 
     return RegimeBCapCheck(
         allowed=not reasons,
@@ -312,10 +333,16 @@ def check_regime_b_cap(
 
 
 def regime_b_line(
-    total_pct: float, ch2_count: int, ch2_max: int, ch3_count: int, ch3_max: int
+    total_pct: float,
+    ch2_count: int,
+    ch2_max: int,
+    ch3_count: int,
+    ch3_max: int,
+    *,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> str:
     return (
-        f"體制 B 雙軌曝險 {total_pct:.1f}% / 22%"
+        f"體制 B 雙軌曝險 {total_pct:.1f}% / {profile.regime_b_max_total_pct:.0f}%"
         f"（通道2: {ch2_count}/{ch2_max}・通道3: {ch3_count}/{ch3_max}）"
     )
 
@@ -375,19 +402,22 @@ def available_equity_budget(
     regime: str,
     nav: Optional[float],
     current_non_boxx_equity: Optional[float],
+    *,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> Optional[float]:
     """依大盤體制計算尚可用的非 BOXX 權益類資產預算（美元）；輸入無效回傳 None。
 
-    體制 A 上限 60% NAV、體制 B（含通道 4）上限 25% NAV、體制 C／UNKNOWN 為 0.0。
+    基準組：體制 A 上限 60% NAV、體制 B（含通道 4）上限 25% NAV（擴張組 80%／35%）；
+    體制 C／UNKNOWN 為 0.0。
     """
     if not (_positive(nav) and _non_negative(current_non_boxx_equity)):
         return None
     assert nav is not None and current_non_boxx_equity is not None
     if regime == "A":
-        cap = nav * (REGIME_A_MAX_EQUITY_PCT / 100.0)
+        cap = nav * (profile.regime_a_max_equity_pct / 100.0)
         return max(0.0, cap - current_non_boxx_equity)
     if regime == "B":
-        cap = nav * (REGIME_B_WITH_CH4_MAX_TOTAL_PCT / 100.0)
+        cap = nav * (profile.regime_b_with_ch4_max_total_pct / 100.0)
         return max(0.0, cap - current_non_boxx_equity)
     return 0.0
 
@@ -397,10 +427,15 @@ def compute_ch4_shares(
     entry_price: Optional[float],
     stop_price: Optional[float],
     available_budget: Optional[float],
+    *,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> Ch4SizingResult:
-    """依雙重上限計算通道 4 零股股數：min(6% NAV, 可用預算) 與單筆 0.30% NAV 風險。
+    """依雙重上限計算通道 4 零股股數：min(名目上限, 可用預算) 與單筆 NAV 風險上限。
 
-    停損寬度上限為 8.5%；寬度較大時由 0.30% NAV 風險項自動縮減股數（不改名目上限）。
+    基準組為 6% NAV 名目／0.30% NAV 風險；擴張組為 10%／0.60%。
+    停損寬度上限為 8.5%；寬度較大時由風險項自動縮減股數（不改名目上限）。
+    名目上限的綁定分界＝風險上限 ÷ 名目上限：基準組在停損寬度 < 5.0% 時綁定、
+    ≥ 5.0% 時不綁定；擴張組的分界是 6.0%。
     無法買滿 1 股或任何輸入無效時，fail-closed 回傳 shares=0、abandoned=True。
     """
     reasons: list[str] = []
@@ -440,15 +475,17 @@ def compute_ch4_shares(
         return Ch4SizingResult(
             shares=0,
             abandoned=True,
-            nominal_cap=min(nav * (CH4_MAX_NOMINAL_PCT / 100.0), available_budget),
+            nominal_cap=min(
+                nav * (profile.ch4_max_nominal_pct / 100.0), available_budget
+            ),
             nominal_amount=0.0,
             nominal_pct_nav=0.0,
             risk_pct_nav=0.0,
             reasons=("進場價須高於停損價，無法計算風險股數（fail-closed）",),
         )
 
-    nominal_cap = min(nav * (CH4_MAX_NOMINAL_PCT / 100.0), available_budget)
-    risk_budget = nav * (CH4_MAX_LOSS_PCT_NAV / 100.0)
+    nominal_cap = min(nav * (profile.ch4_max_nominal_pct / 100.0), available_budget)
+    risk_budget = nav * (profile.ch4_max_loss_pct_nav / 100.0)
     max_by_nominal = nominal_cap / entry_price
     max_by_risk = risk_budget / risk_per_share
     shares = int(math.floor(min(max_by_nominal, max_by_risk)))

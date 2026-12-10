@@ -13,6 +13,11 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Optional
 
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_CONSERVATIVE,
+    RegimeRiskProfile,
+)
+
 CC_OPEN_IV_MIN_PCT: float = 45.0
 CC_OPEN_IV_MAX_PCT: float = 85.0
 CC_OPEN_IV_MIN_PCT_LOW_VIX: float = 35.0
@@ -35,7 +40,16 @@ def cc_open_iv_floor_pct(vix: object) -> float:
     return CC_OPEN_IV_MIN_PCT
 
 
-def _no_match_reason(vix: object, floor: float) -> str:
+def _delta_bounds(profile: RegimeRiskProfile) -> tuple[float, float]:
+    """開倉 Delta 區間；基準版沿用本模組常數。"""
+    if profile.name == REGIME_PROFILE_CONSERVATIVE.name:
+        return CC_OPEN_DELTA_MIN, CC_OPEN_DELTA_MAX
+    return profile.cc_open_delta_min, profile.cc_open_delta_max
+
+
+def _no_match_reason(
+    vix: object, floor: float, delta_min: float, delta_max: float
+) -> str:
     v = _finite(vix)
     if v is None or v <= 0.0:
         note = f"VIX 缺值或無效，採嚴格 IV 下限 {floor:.0f}%"
@@ -45,7 +59,7 @@ def _no_match_reason(vix: object, floor: float) -> str:
         note = f"VIX {v:.2f} ≥ {CC_OPEN_IV_VIX_THRESHOLD:.1f}，IV 下限 {floor:.0f}%"
     return (
         f"無合約同時符合 DTE {CC_OPEN_DTE_MIN}–{CC_OPEN_DTE_MAX}、Delta "
-        f"{CC_OPEN_DELTA_MIN:.2f}–{CC_OPEN_DELTA_MAX:.2f}、"
+        f"{delta_min:.2f}–{delta_max:.2f}、"
         f"IV {floor:.0f}%–{CC_OPEN_IV_MAX_PCT:.0f}%（{note}）與單腳 Call 條件"
     )
 
@@ -96,7 +110,11 @@ def _within(value: float, low: float, high: float) -> bool:
 
 
 def _eligible(
-    candidate: CcCandidate, today: date, iv_floor: float
+    candidate: CcCandidate,
+    today: date,
+    iv_floor: float,
+    delta_min: float,
+    delta_max: float,
 ) -> Optional[_Eligible]:
     if str(candidate.opt_type).upper() != "CALL":
         return None
@@ -110,7 +128,7 @@ def _eligible(
     if iv is None or not _within(iv, iv_floor, CC_OPEN_IV_MAX_PCT):
         return None
     delta = _finite(candidate.delta)
-    if delta is None or not _within(delta, CC_OPEN_DELTA_MIN, CC_OPEN_DELTA_MAX):
+    if delta is None or not _within(delta, delta_min, delta_max):
         return None
     bid = _finite(candidate.bid)
     ask = _finite(candidate.ask)
@@ -132,6 +150,7 @@ def select_cc_contract(
     unlock_full_cc: bool,
     shares: Optional[float],
     vix: Optional[float] = None,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> CcContractPick:
     """挑選 CC 開倉合約：履約價最近 CallWall，其次 DTE 較短、履約價較高。"""
     if unlock_full_cc is not True:
@@ -150,9 +169,14 @@ def select_cc_contract(
         return _reject("CallWall 缺失或無效（fail-closed）")
 
     floor = cc_open_iv_floor_pct(vix)
-    pool = [e for c in candidates if (e := _eligible(c, today, floor)) is not None]
+    delta_min, delta_max = _delta_bounds(profile)
+    pool = [
+        e
+        for c in candidates
+        if (e := _eligible(c, today, floor, delta_min, delta_max)) is not None
+    ]
     if not pool:
-        return _reject(_no_match_reason(vix, floor))
+        return _reject(_no_match_reason(vix, floor, delta_min, delta_max))
     best = min(pool, key=lambda e: (abs(e.strike - wall), e.dte, -e.strike))
     reason = (
         f"選定 {best.candidate.expiry.isoformat()} ${best.strike:.2f}C："

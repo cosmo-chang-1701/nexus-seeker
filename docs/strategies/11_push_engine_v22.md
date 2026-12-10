@@ -3,6 +3,8 @@
 > 狀態：**規則引擎乾跑中（dry-run only），搭配部分已上線（LIVE）風控閘門**。本引擎的新倉通道與大多數排程判定目前仍只寫入乾跑決策日誌（`push_engine_dry_run_log`；該表每一列都是乾跑判定，無 `mode` 欄），**乾跑判定本身不發送任何 Discord 私訊（DM）**（下述已上線的 LIVE 項目除外）；**乾跑範圍**包括通道 1／2／3／4 評估器、動態評分與中價位／高價龍頭跨通道銜接加分、STO Call DTE 三分桶與兩階段 OI 驗證、體制 B 淺負／深負分區與 22%（含通道 4 合計 25%）上限、體制 C 分派與 −3x 乾跑排程，以及通道 4 盤中保本鎖／體制 C 與 MDD 清倉／總經尾盤平倉／T+3 時間停損。**已上線實推（LIVE）的部分**包含：30D 滾動回撤守門（MDD 煞車與紅燈封鎖）、T+1 實推卡的體制 A 資金／槽位／黃燈規則（`wall_break_entry.py`）、以及 Covered Call 次交易日平倉排程（`CcCloseSchedulerCog`；舊的短 CALL 權利金衰減 50% 硬性全額平倉已退役，由排程單一平倉訊號涵蓋）。另有 **−3x 無條件清倉**已接線實推（`Minus3xLiveSchedulerCog`），但由 `PUSH_ENGINE_LIVE_ENABLED` 與 `PUSH_ENGINE_LIVE_MINUS3X_ENABLED` 兩個旗標**同時為 true** 才啟用，**預設皆關閉且 fail-closed**（不開旗標時行為與僅乾跑完全相同，乾跑層仍照常在 `DRY_RUN` 命名空間評估 −3x；逐家族翻轉政策見 §5.5）。
 >
 > 本版涵蓋已合併的部分：第一層（靜默防火牆，含 MDD 紅燈鎖定與通道 4 總經 Tier-1 48h→8h 縮窗豁免及可執行尾盤平倉）、第二層（Regime A／B 淺負深負／C 路由器與通道 4 強平判定）、附錄 A（狀態表，含 v103 `push_engine_sto_caps` 與 `push_engine_ch4_meta`）、附錄 B（排程時刻對照，含 08:45 ET 盤前 STO OI 驗證）、第三層的共通否決積木、體制 A／B 資金守門與跨通道權益預算（`capital_guard.py`）、STO 物理封頂三桶與兩階段狀態機（`sto_cap.py`）、通道 1 動態評分（`ch1_scoring.py`）、CC 開倉篩選與平倉排程（`cc_contract_screen.py`、`cc_close_schedule.py`）、通道 1／2／3／4 的進場評估器、第四層（出場、避險、備兌買權與 BOXX 歸集的純規則，含通道 4 保本鎖／T+3／體制 C 與 MDD 清倉）與第五層（P0／P1／P2／排程卡片內容與 Embed 版面），皆為純函式或純資料。另有「dry-run 執行層」（§3.8）以乾跑方式呼叫這些規則，其行為已對照核可的 `push-dry-run-runner` 版本核對，內部細節請見 `docs/platform/08`，本文不描述。**執行期輸入轉接層僅部分接線**：通道 1 已有乾跑用的自選掃描（§3.9，含 `session_vwap`、`sto_cap_records` 快照與盤中 STO 初檢持久化，部分輸入無資料來源），通道 4 已有盤中守護／總經尾盤／盤後 T+3 與 STO 盤後／盤前驗證之乾跑排程接線（§3.8）；通道 2／3／4 新倉掃描、一般持倉出場判定與卡片的輸入組裝、−3x／破底／T+3 排程動作的實際執行仍為「後續階段補齊」，這些純函式只能由測試或乾跑呼叫端以固定輸入驅動（翻轉為實推的前置條件見 §5.5）。
+>
+> 部分風控與倉位參數另有「基準／擴張」雙模式（§2.24，旗標預設關閉）；本文未特別註明的數值皆為基準組。
 
 ## 1. 核心哲學與適用市場環境
 
@@ -531,6 +533,101 @@ $$
      $$\text{Base}_{\text{CH4}} = 10 N_{\text{cat}} + 15\,\mathbb{I}(\text{d\_cat\_ok}) + 5\,\mathbb{I}(\text{green\_dot}) + 5\,\mathbb{I}(\text{d\_expanding}) + 10\,\mathbb{I}(m_{15}>0) + 2\,\operatorname{clip}(\text{room\%},0,10) + \text{RVOL}_{\text{bonus}}$$
      其中 $\text{RVOL}_{\text{bonus}} = \operatorname{clip}\!\big(5(\text{RVOL}_{15m} - 1.0),\ 0,\ 10\big) \cdot \mathbb{I}(\text{RVOL}_{15m} \ge 1.2)$，總分 $\text{Score}_{\text{CH4}} = \text{Base}_{\text{CH4}} + 25.0 \cdot \mathbb{I}(\text{Bridge})$，同分依代號字母序排列。
 
+### 2.24 雙模式 regime profile（基準／擴張）
+
+`market_analysis/regime_profile.py` 把一部分風控與倉位參數整理成兩組：**基準**（`CONSERVATIVE`）與**擴張**（`AGGRESSIVE`）。本文其他章節、模組常數與 §4 常數表列的數值都是**基準組**；只有本節列出的欄位會隨參數組改變。兩組逐欄數值見 §4 的「體制參數組欄位」表。
+
+#### 兩道閘門與使用者設定
+
+擴張組須同時通過兩道閘門，任一未開即用基準組：
+
+1. **全域旗標** `REGIME_PROFILE_AUTO_SWITCH_ENABLED`（`config.py`，預設 `false`，只有嚴格為 `True` 才算開啟）。
+2. **個人模式** `user_settings.regime_profile_mode`：`/settings` 的「🧭 體制風控模式」，選項為「固定基準」（`LOCKED_CONSERVATIVE`，預設）與「自動擴張」（`AUTO_SWITCH`）。缺值、未知值與讀取失敗一律視為固定基準。
+
+`/settings` 顯示例：「設定：自動擴張／目前生效：基準（原因：體制 B）（依最近一次收盤評估）」。降檔遲滯期間改為分列「進場」與「MDD 門檻」兩段。此設定與「⚖️ 風險偏好」（`risk_appetite`，TP1 減碼與衛星預算）無關。
+
+#### 兩種生效參數組
+
+- **進場參數組（entry）**：段位股數、槽位、BOXX 下限、通道 4 出場參數等。出卡當下須同時符合：收盤持久化的 `entry_profile` 為擴張、旗標開啟、模式為自動擴張、即時體制為 A、即時 `unlock_full_cc` 為真；否則立即用基準組。
+- **守門參數組（guard）**：MDD 黃燈、紅燈（同時是再武裝線）與通道 4 的 MDD 強平門檻。只看持久化的 `guard_profile`，不看旗標、模式與即時體制。
+
+#### 收盤選擇器（16:15 ET）
+
+選擇器只在 NYSE 交易日的 MDD 收盤判定中推進，狀態存於 `regime_profile_state`。每位使用者先以**上一次持久化**的守門參數組判定 MDD，之後才更新選擇器，新的參數組自下一次評估起生效。
+
+令 $b$ 為 SPX 緩衝（§2.1）、$dd$ 為收盤 30D 回撤：
+
+$$
+\text{Maintain} \iff \text{旗標開啟} \wedge \text{自動擴張} \wedge \text{體制} = A \wedge b > 1.5\% \wedge \text{unlock\_full\_cc} \wedge \text{燈號} \in \{\text{NORMAL}, \text{YELLOW\_COOLDOWN}\}
+$$
+
+$$
+\text{UpgradeDay} \iff \text{Maintain} \wedge \text{燈號} = \text{NORMAL} \wedge dd > \text{目前守門參數組的黃燈線}
+$$
+
+- **升檔**：連續 `UPGRADE_DEBOUNCE_EOD_COUNT` = 3 個交易日收盤都符合 `UpgradeDay` 才升為擴張。任一日不符即歸零；漏掉一個交易日的觀測則從 1 重算；同一日重送不重複計數；非交易日不更新選擇器。
+- **維持**：已是擴張組時只需 `Maintain`，因此黃燈不會讓進場參數組降回基準（改用擴張組的黃燈股數與槽位）。
+- **降檔**：`Maintain` 任一項不成立（含紅燈、燈號未知）即在該次收盤降回基準。旗標開啟時的體制觀測失敗或逾時（60 秒）視為未知，同樣立即降檔。
+- **降檔遲滯**：原守門參數組為擴張時，即使進場已降回基準，MDD 門檻仍維持擴張組，直到某次收盤 $dd > -5.0\%$ **且**不在紅燈鎖定中。當日缺回撤讀值也維持遲滯。目的是避免回撤落在 −6.8%～−11.0% 時，因換成較緊的紅燈線而立即觸發清倉。
+- 旗標關閉時收盤任務仍讀寫 `regime_profile_state`（降檔遲滯需要），但不抓體制資料。
+
+```mermaid
+stateDiagram-v2
+    [*] --> BASE
+    BASE: 進場=基準／守門=基準
+    EXP: 進場=擴張／守門=擴張
+    HOLD: 進場=基準／守門=擴張（降檔遲滯）
+    BASE --> EXP: 連續 3 個交易日收盤符合升檔條件
+    EXP --> BASE: 維持條件不成立 且 dd > -5.0% 且非紅燈
+    EXP --> HOLD: 維持條件不成立 且回撤未回到 -5.0% 以上或紅燈
+    HOLD --> BASE: 收盤 dd > -5.0% 且非紅燈鎖定
+    HOLD --> EXP: 連續 3 個交易日收盤再次符合升檔條件
+```
+
+#### 讀取失敗的處置
+
+| 讀取失敗項目 | 處置 |
+| :--- | :--- |
+| 進場參數組（旗標、模式或狀態） | 用基準組 |
+| `regime_profile_state`（MDD 守門收盤與盤中） | **略過該使用者本次評估**（含未送達推播的重送），只記 log；不以基準門檻代替。資料列毀損會使該使用者持續被略過，須人工修復 |
+| `regime_profile_state`（通道 4 乾跑強平） | 沿用基準門檻的判定結果照常記錄 |
+
+此「略過」在旗標關閉時一樣適用，因為守門狀態照常讀取。
+
+#### 通道 1 段位與股數單位
+
+通道 1 的段位是 **100 股一手中的股數**，不是 NAV 百分比：基準 30／40／30（黃燈第一段 15），擴張 40／35／25（黃燈第一段 20）。黃燈推播與卡片上的「30% 降為 15%」「40% 降為 20%」實際是股數。第二、三段另以累計目標扣除現有持股為上限，跨參數組加碼不超過一手：
+
+$$
+n_k = \min\Big(s_k,\ \max\big(0,\ \textstyle\sum_{j \le k} s_j - q_{\text{held}}\big)\Big), \qquad k \in \{2, 3\}
+$$
+
+#### 通道 4 出場與總經前夕保留
+
+- 保本鎖浮盈門檻與時間停損天數取**當下生效**的進場參數組，不固定在進場時點。體制離開 A 或解鎖失效後，既有部位立即改用 +3.0%／T+3。
+- MDD 強平門檻取守門參數組（基準 −5.0%、擴張 −8.5%）；黃／紅燈與體制 C 照舊強平。
+- 總經前夕尾盤平倉的例外（依序）：(1) 停損已上移至保本（兩組相同）；(2) 低風險例外，基準 MDD > −2.0% 且 −15% 跳空損失 < 0.50% NAV，擴張 > −3.5% 且 < 0.75%；(3) **僅擴張組**：浮盈 ≥ +1.5% 且有 STOP MARKET 保護。
+- 「有 STOP MARKET 保護」以**使用者自填的 `active_orders`** 判定：同標的、`SELL`、`STOP`、`GTC_90`、`stop_price` > 0 且單一委託數量涵蓋全部引擎持股。這**不是券商確認**，也不檢查 90 天效期是否已過；讀取失敗或缺值視為沒有保護。
+- 低風險例外對全額部位幾乎到不了：它要求名目分別 < 3.33%／< 5.0% NAV，而全額部位在停損寬度上限 8.5% 時的名目仍約 3.53%（基準）／7.06%（擴張）。只有預算截斷或價格下跌時才可能成立。
+
+#### 不綁定的上限與前提更正
+
+- **通道 4 名目上限**（綁定分界＝風險上限 ÷ 名目上限）：擴張組 10% 在停損寬度 < 6.0% 時綁定，基準組 6% 的分界是 5.0%；寬度更大時由風險預算決定股數。
+- **通道 2**：單檔 6% × 最多 2 檔 = 12%，擴張組合計上限 15% 在進場時的比例下不綁定。通道 2 **沒有 8% 停損寬度上限**（停損由低點下移 2.0% 決定），兩組皆然。
+- **通道 3**：15% 資金 × 7.5% 寬度 = 1.125%，超過 1.1% 風險上限，故停損寬度 > 7.33% 時由風險上限綁定。
+- **體制 B**：雙軌 22%、BOXX ≥ 78%、停損合計 1.4% 兩組相同，會壓過通道 2／3 的放寬。22% + 通道 4 名目 10% = 32%，使擴張組的 35% 合計上限不綁定。
+- **體制 B 專屬參數不可達**：擴張組只在即時體制 A 時生效，所以通道 2、通道 3 與體制 B 合計上限的擴張值在現行切換規則下永遠不會生效。
+- **未實作**：體制 A 正向槓桿 ETF 上限（≤ 30%）與等效淨 Delta 上限 +160% 沒有對應程式，不在參數組內。
+- 五條底層限制（虧損不加碼、盤外禁新倉、體制 B 與零股禁 −3x、零股禁 CC、當日筆數熔斷與停損後 −3x 鎖）的判定函式不接受參數組；「單日停損 2 筆就鎖死」尚未實作（§5.5）。
+
+#### 實際觸及範圍
+
+| 範圍 | 隨參數組改變的內容 |
+| :--- | :--- |
+| 實推（LIVE） | 30D MDD 守門燈號、戰報欄位與黃／紅燈推播（守門組門檻；黃燈倉位文字取進場組）；T+1 准入卡的第一段股數、槽位、BOXX 下限與黃燈標籤 |
+| 乾跑 | 通道 1 評估與卡片；通道 4 持倉守護（保本鎖、時間停損、總經尾盤例外、MDD 強平）。通道 1 因 UOA 未接線實際不出 `ENTRY`（§3.9），引擎持倉表沒有生產寫入端（§5.5） |
+| 僅純函式（無執行期呼叫端） | 通道 2／3／4 新倉評估、體制 B 合併上限、跨通道權益預算、通道 4 總經 48h→8h 豁免門檻、CC 開倉 Delta 區間（0.20–0.25 → 0.25–0.30）。CC 平倉規則兩組相同 |
+
 ## 3. 決策邏輯與狀態機 / 流程圖
 
 ### 3.1 第二層：體制路由器
@@ -1001,6 +1098,43 @@ flowchart TD
 | `CC_CLOSE_REMINDER_WINDOW_ET`／`CC_CLOSE_EXECUTION_WINDOW_ET` | `09:55–10:00`／`10:00–10:15` | CC 平倉次交易日提醒與執行 ET 視窗 | `nexus_core/market_analysis/push_engine/cc_close_schedule.py` |
 | `CC_STOP_RESTORE_WARNING` | 「平倉釋放現貨後，立即重新掛回該批 100 股之 `STOP MARKET` 硬停損單」 | CC 平倉卡首行紅字警示 | `nexus_core/market_analysis/push_engine/exits_hedge_cc.py` |
 | `PUSH_ENGINE_DRY_RUN_LOG_ENABLED` | 預設 `"false"`（依 `push-dry-run-runner` 實作；上線後由使用者手動開啟） | dry-run 執行層的開關（§3.8） | `nexus_core/config.py` |
+| `REGIME_PROFILE_AUTO_SWITCH_ENABLED` | 預設 `"false"` | 體制參數組自動切換全域旗標（§2.24） | `nexus_core/config.py` |
+| `UPGRADE_DEBOUNCE_EOD_COUNT` | 3 | 升檔需連續成立的交易日收盤數 | `nexus_core/market_analysis/regime_profile.py` |
+| `UNLOCK_MIN_BUFFER_PCT` | 1.5 | 選擇器的 SPX 緩衝門檻（嚴格大於；與 `UNLOCK_FULL_CC_MIN_BUFFER_PCT` 相等） | `nexus_core/market_analysis/regime_profile.py` |
+| `PROFILE_MODE_LOCKED`／`PROFILE_MODE_AUTO` | `LOCKED_CONSERVATIVE`／`AUTO_SWITCH` | 個人模式（固定基準／自動擴張） | `nexus_core/market_analysis/regime_profile.py` |
+| `_REGIME_OBSERVATION_TIMEOUT_SECONDS` | 60.0 | 收盤體制觀測逾時（秒），逾時視為未知 | `nexus_core/services/mdd_guard_service.py` |
+
+### 體制參數組欄位（`RegimeRiskProfile`）
+
+`*_dd`／`*_mdd` 為 ≤ 0 的小數，`*_pct`／`*_pct_nav` 為百分數，段位為股數。定義於 `nexus_core/market_analysis/regime_profile.py`。
+
+| 欄位 | 基準 | 擴張 | 說明 |
+| :--- | :--- | :--- | :--- |
+| `mdd_yellow_dd` | −0.050 | −0.085 | MDD 黃燈線，亦為通道 4 MDD 封鎖與強平線 |
+| `mdd_red_dd` | −0.068 | −0.110 | MDD 紅燈線與再武裝線 |
+| `mdd_design_target_dd` | −0.075 | −0.120 | 設計目標（僅供顯示與文件，非保證） |
+| `ch4_exempt_min_rolling_30d_mdd` | −0.025 | −0.045 | 通道 4 總經縮窗豁免的 MDD 下限（嚴格大於） |
+| `ch4_macro_keep_min_rolling_30d_mdd` | −0.020 | −0.035 | 總經前夕低風險保留的 MDD 下限（嚴格大於） |
+| `ch4_macro_keep_max_gap_loss_pct_nav` | 0.50 | 0.75 | 低風險保留的跳空損失上限（嚴格小於） |
+| `ch4_macro_keep_min_gain_pct` | 無 | 1.5 | 浮盈保留例外門檻（另須 STOP MARKET 保護） |
+| `ch1_max_slots`／`ch1_yellow_slots` | 2／1 | 3／1 | 通道 1 槽位（正常／黃燈） |
+| `ch1_boxx_min_nav_pct` | 40 | 20 | 通道 1 買後 BOXX 下限 |
+| `ch1_stage_shares` | (30, 40, 30) | (40, 35, 25) | 三段股數 |
+| `ch1_yellow_stage1_shares` | 15 | 20 | 黃燈第一段股數 |
+| `regime_a_max_equity_pct` | 60 | 80 | 體制 A 非 BOXX 權益上限 |
+| `stage0_max_tickers`／`stage0_max_single_pct` | 2／6 | 2／6 | 通道 2 檔數與單檔上限 |
+| `stage0_max_total_pct` | 12 | 15 | 通道 2 合計上限 |
+| `stage0_max_loss_pct_nav` | 0.20 | 0.35 | 通道 2 單筆虧損上限 |
+| `rs_max_capital_pct` | 10 | 15 | 通道 3 單檔資金上限 |
+| `rs_risk_max_pct` | 10 | 7.5 | 通道 3 停損寬度上限 |
+| `rs_max_loss_pct_nav` | 1.0 | 1.1 | 通道 3 單筆虧損上限 |
+| `regime_b_max_total_pct`／`regime_b_boxx_min_nav_pct`／`regime_b_max_stop_loss_pct_nav` | 22／78／1.4 | 22／78／1.4 | 體制 B 雙軌上限 |
+| `regime_b_with_ch4_max_total_pct` | 25 | 35 | 體制 B 含通道 4 權益上限 |
+| `ch4_max_nominal_pct` | 6 | 10 | 通道 4 名目上限 |
+| `ch4_max_loss_pct_nav` | 0.30 | 0.60 | 通道 4 單筆虧損上限 |
+| `ch4_breakeven_trigger_gain_pct` | 3.0 | 2.5 | 保本鎖浮盈門檻 |
+| `ch4_max_hold_trading_days` | 3 | 4 | 時間停損天數 |
+| `cc_open_delta_min`／`cc_open_delta_max` | 0.20／0.25 | 0.25／0.30 | CC 開倉 Delta 區間 |
 
 ## 5. 邊界條件、風控熔斷與例外處理
 
@@ -1177,6 +1311,16 @@ flowchart TD
   - **通道 1–4 新倉進場**：通道 2／3／4 沒有執行期新倉掃描，通道 1 缺 UOA 掃單階梯、CallWall 重錨定與段位資料來源（§5.4、§3.9）。
   - **所有「通道歸屬」出場**（通道 4 保本鎖／強平／時間停損、通道 3 體制出場、第 0 段時間停損等）：引擎持倉表（`push_engine_positions`）沒有生產環境寫入端，持倉無法歸屬到通道，這些規則沒有真實輸入。
 
+#### 開啟 `REGIME_PROFILE_AUTO_SWITCH_ENABLED` 的前置條件、停用與回滾
+
+此旗標不新增實推家族，但開啟後會改變已上線的 MDD 守門門檻與 T+1 准入卡（§2.24）。旗標由 `.env.example` 與 `deploy.yml` 傳入，GitHub Variable 未設定時為 `false`。開啟前：
+
+1. **實作「單日停損 2 筆就鎖死當日新倉」**：目前不存在。現有的只有當日 2 筆進行中交易熔斷，以及多單停損後只鎖 −3x 買入；`mark_long_stopout` 不增加熔斷計數。此項未完成不得開啟。
+2. 確認 v105 遷移已套用（`user_settings.regime_profile_mode`、`regime_profile_state`）。
+
+- **停用（緊急關閉）**：單純重啟容器不會改變旗標值。把 GitHub Variable `REGIME_PROFILE_AUTO_SWITCH_ENABLED` 設為 `false` 後重新部署，或在主機執行 `docker service update --env-add REGIME_PROFILE_AUTO_SWITCH_ENABLED=false <服務名稱>`。進場參數立即回基準；**MDD 門檻不會立即恢復基準**，已在擴張守門組的使用者要等某次收盤回撤回到 −5.0% 以上且非紅燈鎖定才換回。使用者改選「固定基準」亦同。
+- **回滾版本的風險**：舊版程式不讀 `regime_profile_state`。若啟用後回滾，`guard_profile = 'AGGRESSIVE'` 且回撤在 −6.8%～−11.0% 的使用者（紅燈仍武裝時）會立刻被基準紅線判紅燈。停用功能應關旗標，不要回滾版本；回滾前須先確認 `regime_profile_state` 沒有任何 `guard_profile = 'AGGRESSIVE'` 的列。
+
 ## 6. 核心程式碼檔案路徑關聯
 
 - `nexus_core/market_analysis/push_engine/router.py`：`route_regime()`、`compute_spx_buffer_pct()`、`is_channel4_force_liquidate()`、`RegimeDecision`（第二層體制路由，含體制 B 淺負／深負分區與通道 4 強平判定）。
@@ -1208,6 +1352,8 @@ flowchart TD
 - dry-run 執行層（§3.8）：`nexus_core/cogs/trading/push_engine_dry_run.py`（含 `_phase_ch4`、`_ch4_tail_macro_node`、`_ch4_verify_node`、`_sto_post_close_node` 與盤前 `run_preopen_sto_oi_verification`）及 `nexus_core/cogs/trading/pre_market.py`（08:45 ET 盤前呼叫 `run_preopen_sto_oi_verification`）；排程契約見 [`docs/platform/08_scheduled_jobs_and_background_pipelines.md`](../platform/08_scheduled_jobs_and_background_pipelines.md)。
 - `nexus_core/market_analysis/dynamic_rollover/margin_defense.py`、`nexus_core/market_analysis/dynamic_rollover/regime_hedge_sizing.py`：動態轉倉同步強制通道 4／零股嚴禁 −3x 反向 ETF 對沖（`is_inverse_3x_hedge_allowed_for_asset()`、`_is_ch4_or_inverse_banned()`、`_is_odd_lot_long()`，並排除於 `HEDGE`／`STOP_SHORT` 板塊權重；CC 禁令由 `exits_hedge_cc.py` 的 `dispatch_regime_c()` 與 `evaluate_cc_sell()` 執行），並保留既有的 `EARNINGS_ISOLATION_DAYS`、`TIER1_PSQ_MIN_PCT`、`TIER1_PSQ_MAX_PCT`、`evaluate_minus3x_exit()`、`MINUS3X_ETF_SYMBOLS`、`CORE_HEDGE_MIN_SHARES`、`STOP_SHORT_*` 與 `NET_DELTA_FLOOR_PCT`。
 - `nexus_core/tests/unit/test_push_engine_common.py`、`test_push_engine_router.py`：共通否決與路由器的單元測試。
+- `nexus_core/market_analysis/regime_profile.py`：`RegimeRiskProfile`、`select_regime_profile()`、`effective_entry_profile()`、`guard_profile_of()`（雙模式參數組與選擇器狀態機，測試 `nexus_core/tests/unit/test_regime_profile.py`、`test_regime_profile_iron_laws.py`）。
+- `nexus_core/services/regime_profile_service.py`、`nexus_core/database/regime_profile_state.py`、`nexus_core/database/migrations/v105_add_regime_profile.py`：生效參數組唯讀服務、狀態表讀寫與遷移（收盤寫入在 `services/mdd_guard_service.py`）。
 - `nexus_core/market_analysis/rsi_reentry.py`：既有的 `WEEKLY_RSI_OVERSOLD`（通道 2 鎖 1 沿用）。
 - `nexus_core/database/push_engine_state.py`：每日計數、持倉、CC 旗標、冷卻、排程動作、乾跑日誌、OpEx 重估、STO 封頂驗證與通道 4 中繼資料的 CRUD。
 - `nexus_core/database/migrations/v100_add_push_engine_state.py`：v100 遷移，建立六張狀態表與索引。

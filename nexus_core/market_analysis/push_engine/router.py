@@ -3,6 +3,7 @@
 純函式模組：不做 I/O、不讀資料庫、不連網、不呼叫 datetime.now()。
 判定順序嚴格為 if / elif / else：C（深層破位）→ A（Flip 之上）→ B（其餘）。
 輸入不足以判定時回傳 UNKNOWN，所有通道旗標皆為 False（fail-closed）。
+通道 4 的 MDD 門檻取自 `guard_profile`（與燈號同一組），省略時為基準組。
 """
 
 from __future__ import annotations
@@ -23,6 +24,10 @@ from market_analysis.index_microstructure import (
     is_deep_breakdown_triple_lock,
 )
 from market_analysis.mdd_guard import MDD_RED_DD, MDD_YELLOW_DD
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_CONSERVATIVE,
+    RegimeRiskProfile,
+)
 
 # ── 門檻（皆沿用既有常數，不重複寫數字）──────────────────────────────
 REGIME_C_MAX_BUFFER_PCT: float = -GAMMA_FLIP_DEEP_BREACH_PCT
@@ -91,15 +96,20 @@ def _unknown(buffer: Optional[float], reason: str) -> RegimeDecision:
     )
 
 
-def _mdd_blocks_ch4(rolling_30d_mdd: Optional[float], mdd_level: Optional[str]) -> bool:
-    """MDD 處於黃／紅燈，或 30 日滾動回撤 ≤ -5.0% 時，阻擋通道 4 新倉。"""
+def _mdd_blocks_ch4(
+    rolling_30d_mdd: Optional[float],
+    mdd_level: Optional[str],
+    *,
+    guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+) -> bool:
+    """MDD 處於黃／紅燈，或 30 日滾動回撤 ≤ guard 黃燈線時，阻擋通道 4 新倉。"""
     if mdd_level in ("YELLOW_COOLDOWN", "RED_LOCKOUT"):
         return True
     if (
         rolling_30d_mdd is not None
         and not isinstance(rolling_30d_mdd, bool)
         and math.isfinite(rolling_30d_mdd)
-        and rolling_30d_mdd <= CH4_MDD_CLOSE_THRESHOLD + _EPS
+        and rolling_30d_mdd <= guard_profile.mdd_yellow_dd + _EPS
     ):
         return True
     return False
@@ -114,11 +124,13 @@ def route_regime(
     *,
     rolling_30d_mdd: Optional[float] = None,
     mdd_level: Optional[str] = None,
+    guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> RegimeDecision:
     """依 SPX（SPY 代理）相對 Gamma Flip 的緩衝與 VIX／VTS 路由體制。
 
     cc_open_blocked 為 None（未知）視同被擋；體制 B 另區分淺負（-1.0% ≤ 緩衝 < 0%）與深負（< -1.0%），
-    僅體制 A 與體制 B 淺負允許通道 4 新倉（且受 MDD 黃／紅燈或 30 日 MDD ≤ -5.0% 阻擋）。
+    僅體制 A 與體制 B 淺負允許通道 4 新倉（且受 MDD 黃／紅燈或 30 日 MDD ≤ guard 黃燈線阻擋：
+    基準組 -5.0%、擴張組 -8.5%）。
     """
     buffer = compute_spx_buffer_pct(spot, gamma_flip)
     if buffer is None:
@@ -158,7 +170,9 @@ def route_regime(
             f"緩衝 {buf_txt} 已深層破位，但 VIX 或 VTS 未知，無法判定是否為體制 C",
         )
 
-    mdd_blocked = _mdd_blocks_ch4(rolling_30d_mdd, mdd_level)
+    mdd_blocked = _mdd_blocks_ch4(
+        rolling_30d_mdd, mdd_level, guard_profile=guard_profile
+    )
 
     if buffer >= REGIME_A_MIN_BUFFER_PCT:
         unlock = buffer > UNLOCK_FULL_CC_MIN_BUFFER_PCT + _EPS and (
@@ -230,10 +244,11 @@ def is_channel4_force_liquidate(
     *,
     rolling_30d_mdd: Optional[float] = None,
     mdd_level: Optional[str] = None,
+    guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> tuple[bool, tuple[str, ...]]:
     """判斷既有通道 4 部位是否須立即 P0 清倉轉泊 BOXX。
 
-    體制 C 或 MDD 黃／紅燈（含 30 日回撤 ≤ -5.0%）時強制清倉；
+    體制 C 或 MDD 黃／紅燈（含 30 日回撤 ≤ guard 黃燈線）時強制清倉；
     體制 B 深負區域（DEEP）只要未達體制 C 且 MDD 健康，僅封鎖新倉、不強制平倉。
     """
     reasons: list[str] = []
@@ -245,10 +260,10 @@ def is_channel4_force_liquidate(
         rolling_30d_mdd is not None
         and not isinstance(rolling_30d_mdd, bool)
         and math.isfinite(rolling_30d_mdd)
-        and rolling_30d_mdd <= CH4_MDD_CLOSE_THRESHOLD + _EPS
+        and rolling_30d_mdd <= guard_profile.mdd_yellow_dd + _EPS
     ):
         reasons.append(
             f"30 日滾動 MDD {rolling_30d_mdd * 100:.2f}% ≤ "
-            f"{CH4_MDD_CLOSE_THRESHOLD * 100:.1f}%：通道 4 既有部位立即 P0 清倉轉泊 BOXX"
+            f"{guard_profile.mdd_yellow_dd * 100:.1f}%：通道 4 既有部位立即 P0 清倉轉泊 BOXX"
         )
     return (bool(reasons), tuple(reasons))
