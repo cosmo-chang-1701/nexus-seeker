@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import time
 import datetime
 import websockets
@@ -63,6 +64,29 @@ def _parse_volume(market: Mapping[str, Any]) -> float:
     except (TypeError, ValueError):
         return 0.0
     return volume if math.isfinite(volume) else 0.0
+
+
+def _category_field(market: Mapping[str, Any], *keys: str) -> str:
+    """依序讀取分類欄位（格式化與 Gamma 原始鍵名）；缺值或非字串回傳空字串。"""
+    for key in keys:
+        value = market.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def _is_excluded_category(market: Mapping[str, Any], question_upper: str) -> bool:
+    """依 Gamma 分類欄位判斷是否為體育、電競、天氣或娛樂文化市場。"""
+    if _category_field(market, "sports_market_type", "sportsMarketType"):
+        return True
+    fee_type = _category_field(market, "fee_type", "feeType")
+    # feeType 帶版本後綴（如 sports_fees_v3），以前綴比對
+    if fee_type.startswith(("sports_fees", "weather_fees")):
+        return True
+    if fee_type.startswith("culture_fees"):
+        # 公司營運數字（如遊戲銷量）例外，仍交由後續黑白名單判斷
+        return not re.search(r"\b(UNITS SOLD|SALES|REVENUE)\b", question_upper)
+    return False
 
 
 @dataclass
@@ -190,12 +214,15 @@ class PolymarketService:
         採用「黑名單優先」策略，確保娛樂、體育等非財經標的被絕對攔截，
         同時保護正牌美股（如 NFLX, SONY）、科技發布會與總經利率合約。
         """
-        import re
         from market_analysis.stock_alias_matrix import STOCK_ALIAS_MAP
 
         question = market_info.get("question", "").upper()
         description = (market_info.get("description") or "").upper()
         full_text = f"{question} {description}"
+
+        # 0. 分類欄位閘門 (先於白名單，白名單關鍵字無法覆蓋)
+        if _is_excluded_category(market_info, question):
+            return False
 
         # 1. 絕對排除黑名單 (精準定位體育、娛樂八卦與純天氣預測)
         deny_keywords = [
@@ -227,6 +254,12 @@ class PolymarketService:
             "WIMBLEDON",
             "OLYMPICS",
             "BALLON D'OR",
+            # 電競
+            "ESPORTS",
+            "COUNTER-STRIKE",
+            "DOTA",
+            "VALORANT",
+            "LEAGUE OF LEGENDS",
             # 娛樂頒獎與演藝八卦
             "OSCAR",
             "ACADEMY AWARDS",
@@ -251,6 +284,7 @@ class PolymarketService:
             "DIVORCE",
             "DATING",
             "BREAKUP",
+            "PERSON OF THE YEAR",
             # 天氣雜項
             "TEMPERATURE IN",
             "WEATHER IN",
@@ -554,6 +588,8 @@ class PolymarketService:
             "event_slug": event_slug,
             "closed": bool(m.get("closed", False)),
             "active": bool(m.get("active", True)),
+            "fee_type": m.get("feeType"),
+            "sports_market_type": m.get("sportsMarketType"),
         }
 
     async def search_markets(
