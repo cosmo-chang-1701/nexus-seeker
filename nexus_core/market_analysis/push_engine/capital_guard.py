@@ -200,15 +200,18 @@ def evaluate_regime_a_capital(
     slots_max = None if limits is None else limits.max_slots
     if used is None:
         reasons.append("通道 1 槽位數未知（fail-closed）")
-    elif slots_max is not None and used >= slots_max:
+    elif slots_max is not None and slots_max > 0 and used >= slots_max:
+        # slots_max == 0（紅燈）已由「禁止新倉」說明，不再重複報槽位已滿
         reasons.append(f"通道 1 槽位已滿 {used}/{slots_max}")
 
     full_lot_pct: Optional[float] = None
     if spot is not None and nav is not None and spot_ok and nav_ok:
         full_lot_pct = FULL_LOT_SHARES * spot / nav * 100.0
         if full_lot_pct > FULL_LOT_MAX_NAV_PCT + CAPITAL_EPS:
+            # 超限時顯示值無條件進位，避免看起來等於上限
+            shown_pct = math.ceil(full_lot_pct * 100) / 100
             reasons.append(
-                f"單檔百股 {full_lot_pct:.2f}% NAV 超過 {FULL_LOT_MAX_NAV_PCT:.0f}% 上限"
+                f"單檔百股 {shown_pct:.2f}% NAV 超過 {FULL_LOT_MAX_NAV_PCT:.0f}% 上限"
             )
 
     boxx_after: Optional[float] = None

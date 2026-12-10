@@ -82,7 +82,14 @@ def test_full_lot_cap_edge() -> None:
     assert ok.allowed, ok.reasons
     assert ok.full_lot_pct == pytest.approx(45.0)
     bad = _a(spot=450.01, boxx_shares=600.0)
-    assert bad.reasons == ("單檔百股 45.00% NAV 超過 45% 上限",)
+    assert bad.reasons == ("單檔百股 45.01% NAV 超過 45% 上限",)
+
+
+def test_full_lot_over_limit_never_displays_as_limit() -> None:
+    r = _a(spot=450.01, boxx_shares=600.0)
+    assert r.full_lot_pct == pytest.approx(45.001)
+    assert any("45.01%" in x for x in r.reasons)
+    assert not any("45.00%" in x for x in r.reasons)
 
 
 def test_yellow_sizing_and_slots() -> None:
@@ -96,6 +103,14 @@ def test_yellow_sizing_and_slots() -> None:
 def test_red_lockout() -> None:
     r = _a(mdd_level="RED_LOCKOUT", slots_used=0, buy_shares=None)
     assert not r.allowed and "MDD 紅燈鎖定：禁止新倉" in r.reasons
+
+
+@pytest.mark.parametrize("used", [0, 2])
+def test_red_lockout_has_no_slot_full_reason(used: int) -> None:
+    r = _a(mdd_level="RED_LOCKOUT", slots_used=used, buy_shares=None)
+    assert not r.allowed
+    assert "MDD 紅燈鎖定：禁止新倉" in r.reasons
+    assert not any("槽位已滿" in x for x in r.reasons)
 
 
 @pytest.mark.parametrize("level", [None, "FOO"])

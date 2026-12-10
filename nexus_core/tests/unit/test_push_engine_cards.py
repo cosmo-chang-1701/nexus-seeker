@@ -577,6 +577,32 @@ def test_ch4_p1_without_bridge_and_max_pain_fail_and_nan_safe() -> None:
     assert "inf" not in text
 
 
+@pytest.mark.parametrize("nav", [0.0, math.nan])
+def test_ch4_p1_invalid_nav_gap_shock_shows_missing(nav: float) -> None:
+    ev = _eval(
+        channel="CH4",
+        symbol="AMD",
+        stage=None,
+        target_shares=20,
+        entry_price=150.0,
+        stop_price=144.0,
+        max_loss_pct_nav=None,
+    )
+    funding = FundingInstruction(
+        boxx_shares_to_sell=26, boxx_price=118.5, buy_shares=20, limit_price=150.0
+    )
+    card = build_p1_card(
+        ev,
+        generated_at=WINTER,
+        funding=funding,
+        compliance=_comp(),
+        nav=nav,
+        is_add_on=False,
+    )
+    assert "（缺值 NAV）" in card.items[3]
+    assert "nan" not in "\n".join(card.items).lower()
+
+
 @pytest.mark.parametrize(
     "status",
     [

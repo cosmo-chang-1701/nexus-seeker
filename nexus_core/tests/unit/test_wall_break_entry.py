@@ -264,6 +264,17 @@ def test_first_round_window_blocks_summer() -> None:
     assert "首輪例行限價執行期" not in summer(10, 15)
 
 
+def test_firewall_has_no_gap_between_09_30_and_11_30() -> None:
+    labels = ("開盤點差期", "首輪例行限價執行期", "動能斷層期")
+    for total in range(9 * 60 + 30, 11 * 60 + 30):
+        h, m = divmod(total, 60)
+        text = firewall(now=at(h, m))
+        assert any(label in text for label in labels), (h, m)
+    unlocked = gate(evaluate_t1_entry_gates(inputs(now=at(11, 30))), "firewall")
+    after = "\n".join(unlocked.lines)
+    assert not any(label in after for label in labels)
+
+
 def test_open_spread_window_blocks() -> None:
     assert "開盤點差期" in firewall(now=at(9, 45))
 
