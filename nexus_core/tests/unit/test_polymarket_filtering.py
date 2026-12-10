@@ -412,3 +412,105 @@ async def test_stop_cancels_book_fetch_tasks_and_clears_state(
         assert poly_service._book_fetch_inflight == set()
         await asyncio.gather(task, return_exceptions=True)
     assert task.cancelled()
+
+
+def _both_shapes(
+    question: str,
+    fee_type: Any = None,
+    sports_market_type: Any = None,
+    description: str = "",
+) -> list[dict[str, Any]]:
+    """同一市場的兩種呼叫端形狀：格式化結構與 Gamma 原始 dict。"""
+    base = {"question": question, "description": description}
+    return [
+        {**base, "fee_type": fee_type, "sports_market_type": sports_market_type},
+        {**base, "feeType": fee_type, "sportsMarketType": sports_market_type},
+    ]
+
+
+def test_category_gate_sports_market_type_beats_whitelist(poly_service: Any) -> None:
+    """有 sportsMarketType 時，題目含白名單詞（隊名 FED）仍排除。"""
+    question = "Will FED win the match against Spirit?"
+    assert poly_service._is_relevant_market({"question": question}) is True
+    for market in _both_shapes(question, sports_market_type="moneyline"):
+        assert poly_service._is_relevant_market(market) is False
+
+
+@pytest.mark.parametrize("fee_type", ["sports_fees_v3", "weather_fees", "culture_fees"])
+def test_category_gate_rejects_excluded_fee_types(
+    poly_service: Any, fee_type: str
+) -> None:
+    for market in _both_shapes("Will Trump attend the event?", fee_type=fee_type):
+        assert poly_service._is_relevant_market(market) is False
+
+
+def test_category_gate_keeps_culture_units_sold_market(poly_service: Any) -> None:
+    """公司營運數字例外：豁免分類規則後由一般白名單（描述中的 revenue）放行。"""
+    description = (
+        "Resolves to the units sold figure Take-Two officially reports. "
+        "Figures for pre-orders, revenue or net bookings will not count."
+    )
+    for market in _both_shapes(
+        "How many GTA VI units sold reported before 2027?",
+        fee_type="culture_fees",
+        description=description,
+    ):
+        assert poly_service._is_relevant_market(market) is True
+
+
+def test_category_gate_exempted_culture_market_still_hits_blacklist(
+    poly_service: Any,
+) -> None:
+    for market in _both_shapes(
+        "Will Disney box office sales top $1B?", fee_type="culture_fees"
+    ):
+        assert poly_service._is_relevant_market(market) is False
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Esports: will Trump's favorite team win?",
+        "Counter-Strike: FED vs Spirit",
+        "Dota 2: FED vs Liquid",
+        "Valorant: FED vs Sentinels",
+        "League of Legends: FED vs T1",
+        "Will Trump be TIME Person of the Year?",
+    ],
+)
+def test_category_gate_keyword_fallback_without_category_fields(
+    poly_service: Any, question: str
+) -> None:
+    assert poly_service._is_relevant_market({"question": question}) is False
+
+
+@pytest.mark.parametrize(
+    "fee_type", ["economics_fees", "crypto_fees_v2", "zero_fees", None, 123]
+)
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Will the Fed cut rates in January?",
+        "Will Bitcoin reach $200k in 2027?",
+        "Will the H100 rental price fall below $2 per hour?",
+    ],
+)
+def test_category_gate_leaves_other_categories_unchanged(
+    poly_service: Any, question: str, fee_type: Any
+) -> None:
+    for market in _both_shapes(question, fee_type=fee_type):
+        assert poly_service._is_relevant_market(market) is True
+
+
+def test_category_gate_format_gamma_market_carries_category_keys(
+    poly_service: Any,
+) -> None:
+    formatted = poly_service._format_gamma_market(
+        {"question": "Q", "feeType": "sports_fees_v3", "sportsMarketType": "totals"}
+    )
+    assert formatted["fee_type"] == "sports_fees_v3"
+    assert formatted["sports_market_type"] == "totals"
+
+    missing = poly_service._format_gamma_market({"question": "Q"})
+    assert missing["fee_type"] is None
+    assert missing["sports_market_type"] is None
