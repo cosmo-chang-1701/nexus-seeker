@@ -282,11 +282,20 @@ async def test_snapshot_keeps_gamma_price_without_two_sided_book(
     poly_service: PolymarketService, frame: dict[str, Any]
 ) -> None:
     poly_service._active_markets = [
-        {"question": "Q", "tokens": [{"token_id": "a", "outcome": "Yes", "price": 0.8}]}
+        {
+            "question": "Q",
+            "tokens": [{"token_id": "a", "outcome": "Yes", "price": 0.8}],
+            "volumeNum": 1234.0,
+            "slug": "q-slug",
+            "event_slug": "q-event",
+        }
     ]
     poly_service._order_books["a"] = _book("a")
     before = await poly_service.get_market_snapshot()
     assert before[0]["odds_distribution"][0]["odds"] == 0.5  # (0.4 + 0.6) / 2
+    assert before[0]["volumeNum"] == 1234.0
+    assert before[0]["slug"] == "q-slug"
+    assert before[0]["event_slug"] == "q-event"
 
     poly_service._handle_ws_payload(frame)
     after = await poly_service.get_market_snapshot()
