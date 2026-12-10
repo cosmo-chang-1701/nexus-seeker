@@ -145,7 +145,7 @@ flowchart TD
 - 現行架構徹底解耦：Gamma Squeeze SPEAR 已於 2026-10-17 退役（見 [`../microstructure/06_gamma_squeeze_engine_and_spear.md`](../microstructure/06_gamma_squeeze_engine_and_spear.md)），`enable_analyst_agent` 僅控制 AI 評論；深度掃描管線不受它約束，其推播（進場顧問、牆突破）各自只受對應的 `/notif_settings` 頻道控制。
 
 ### 5.3 綠色常態過濾（Alert Level Gating）
-- 個股 30 分鐘深度心跳 DM 已移除：`tactical.alert_level != "green"`（例如出現超跌磁吸、需防壓回、突破阻力或負 Gamma 警戒）現在只決定該標的每輪是否刷新一次 UOA 快取（跨使用者共用，抓取失敗不覆寫既有資料），不再觸發任何 Embed 建構或 DM。
+- 個股 30 分鐘深度心跳 DM 已移除：`tactical.alert_level != "green"`（例如出現超跌磁吸、需防壓回、突破阻力或負 Gamma 警戒）現在只決定該標的每輪是否刷新一次 UOA 快取（跨使用者共用。注意：`detect_uoa` 會吞下抓取錯誤並回傳空清單，因此抓取失敗時 `uoa_{sym}` 會被空清單覆蓋；只有例外逸出 `detect_uoa` 時才略過寫入），不再觸發任何 Embed 建構或 DM。
 - 評估的三個出口（SHIELD／premium-harvest／WAIT）**沒有「進場」路由**，標的正常上漲時一律是 green。進場買點由**獨立的進場顧問派發**送達（見下 §5.4）：評估非 green 時（防禦或收租訊號）進場顧問**不評估**，避免進場訊號蓋過防禦訊號。
 
 ### 5.4 進場顧問（`_dispatch_entry_advisor_alert`）的邊界條件

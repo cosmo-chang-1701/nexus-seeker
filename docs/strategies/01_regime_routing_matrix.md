@@ -175,7 +175,6 @@ flowchart TD
 | `_REGIME_III_B_MIN_HELD_BARS` | `5` | 上述窗口中至少須站穩的根數；$5/6$ 容差允許 1 根洗盤針 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_REGIME_III_B_RSI_MIN` | `50.0` | 趨勢延續動能下限（多空軸） | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_REGIME_III_B_RSI_MAX` | `78.0` | 趨勢延續動能上限，防在超買頂部追高；刻意低於傳統超買線 $80$ | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
-| `REGIME_III_B_DRY_RUN` | `true`（預設） | III-B 確認出的指令只寫稽核軌跡、不推播 DM。翻轉判準已於 2026-11-27 退役（[`05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.8 D）；現行沒有任何指令帶 III-B 標記，本旗標目前攔不到指令 | `nexus_core/config.py` |
 | `_REGIME_I_VWAP_ATR_MULT` | `1.5` | 左側負乖離門檻：$\text{Spot} \le \text{VWAP} - 1.5 \times \text{ATR}_{15m}$ | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_REGIME_I_RSI_MAX` | `30.0` | 左側接刀 15m RSI 最高超賣門檻 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_REGIME_I_PUT_WALL_LOWER_PCT` | `-0.01` ($-1.0\%$) | 左側現價距 Put Wall 允許下穿洗盤之下界 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
@@ -184,6 +183,8 @@ flowchart TD
 | `_REGIME_V_RSI_MAX` | `45.0` | 破位追空 15m RSI 最高空頭門檻（鏡像推導值，未經回測校準） | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_REGIME_V_VOLUME_SURGE_MULT` | `1.5` | Regime V 的 15m 放量倍數門檻 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_BREAKDOWN_NEXT_STRIKE_ATR_1D_MULTIPLIER` | `2.0` | Regime V 次級負 GEX 節點空間之最低倍數 | `nexus_core/market_analysis/room_threshold.py` |
+
+III-B 原有的乾跑旗標已於 2026-12 移除：沒有任何指令帶 III-B 的 `entry_regime`，旗標攔不到任何指令。Regime III-B 的分類（本表常數）仍然保留。
 
 ---
 
@@ -217,7 +218,7 @@ flowchart TD
 - `nexus_core/market_analysis/intraday_pipeline/entry_advisor.py`：**自選標的進場顧問**對 Regime 分類與進場判定（左側／做空六重鐵律，以及多頭建倉的多時間框架擠壓）的消費端——`evaluate_entry_advice()` 與 `/x` 的「🔐 進場檢核」按鈕（`cogs/unified_terminal/symbol_view.py`）使用同一份策略／Regime 分派表，由 30 分鐘深度掃描以獨立通知頻道 `advisory_entry_signal` 推播（見 [`01_dual_watchlist_pipelines.md`](../architecture/01_dual_watchlist_pipelines.md) §5.4）。推播先受總閘門 `WATCHLIST_ADVISOR_DRY_RUN` 約束，擠壓路徑再受 `SQUEEZE_ENTRY_DRY_RUN`、做空路徑（Regime V／`SHORT_SIDE`）再受 `SHORT_ENTRY_DRY_RUN` 約束；前向蒐集 `source="WATCHLIST_ADVISOR"`
 - `nexus_core/market_analysis/evaluation_recorder.py`：Regime 分類、進場判定（左側／做空六重鐵律、多頭擠壓）與出場分層訊號的前向蒐集（見 [`05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md)）
 - `nexus_core/market_analysis/dynamic_rollover/models.py`：枚舉 `DynamicRegime`（含 `REGIME_III_B_TREND_CONTINUATION`）, `TradingStrategyMode` 及資料載體 `RegimeMarketData`
-- `nexus_core/tests/unit/test_regime_iii_b_trend_continuation.py`：Regime III-B 的分類優先序、$5/6$ 容差、同時段約束、條件一／條件四放寬與乾跑閘門測試
+- `nexus_core/tests/unit/test_regime_iii_b_trend_continuation.py`：Regime III-B 的分類優先序、$5/6$ 容差、同時段約束、條件一／條件四放寬的測試
 - `nexus_core/market_analysis/dynamic_rollover/constants.py`：所有門檻常數定義與物理約束
 - `nexus_core/market_analysis/dynamic_rollover/structural_signals.py`：正負 Gamma 牆體掃描 `_scan_gex_walls()`；Regime III-B 的持續站穩根數統計 `count_structure_held_bars()`（刻意放在這個 stdlib 葉模組，使路由層的 `regime_classifier.py` 與進場確認層的 `opportunity_cost.py` 條件一能共用同一份演算法而不產生循環相依）
 - `nexus_core/market_analysis/index_microstructure.py`：`detect_uoa_sto_call_physical_cap()`, `estimate_symbol_gamma_flip()`, `get_market_regime()`

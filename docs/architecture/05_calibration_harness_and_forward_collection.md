@@ -247,14 +247,14 @@ FROM regime_evaluation_log WHERE evaluator = 'ENTRY_SHORT' GROUP BY vix_band, de
 
 離線報告的建議值僅在「充足」欄為 ✅ 時才納入考慮；並應以至少 40 檔、涵蓋非多頭年份的標的池重跑確認，而不是只用當下的強勢自選清單。
 
-**D. 開啟 Regime III-B 趨勢延續推播（`REGIME_III_B_DRY_RUN`）——判準已退役（2026-11-27 使用者決定）**。以下四條原文僅供歷史參考，不再作為翻轉依據：
+**D. 開啟 Regime III-B 趨勢延續推播——判準已退役（2026-11-27 使用者決定），對應乾跑旗標已移除（2026-12）**。以下四條原文僅供歷史參考，不再作為翻轉依據：
 
 1. `ENTRY_RIGHT_B` 且 `decision = 1` 的已標註紀錄 $\ge 100$ 筆、橫跨 $\ge 30$ 個交易日。該路徑刻意使用**獨立的 evaluator 名稱**（而非沿用 `ENTRY_RIGHT`）：`regime_evaluation_log` 的去重鍵為 `(symbol, evaluator, source, bar_ts)`，同名會讓同一根 K 棒的嚴格／放寬兩套判定互相覆蓋，A/B 分離統計即不可能。
 2. `ENTRY_RIGHT_B` 的期望值**高於同期 `ENTRY_RIGHT`**。只贏過零不夠——若放寬後的期望值低於嚴格版，代表多出來的那些進場機會是負向的。
 3. （離線回測已封存，此項無法再量測；改以前向資料判定）原準則為 A/B 的**索提諾比率不下降**，且「超額報酬 vs 減碼 B&H（下行差對齊）」一列差異為正。總報酬上升但這一列下降，代表 III-B 只是把曝險加回去而未創造 alpha——那用調高 `max_satellite_budget_pct` 就能達成，不需要一條新的進場路徑。
 4. `uoa_history` 已累積 $\ge 5$ 個交易日（否則條件四的回看窗實質等同未放寬，樣本代表的不是放寬後的行為）。
 
-> **退役說明（2026-11-27 使用者決定）**：右側六重鐵律已於 2026-10-04 移除（commit `e8044d05`，v1.16.0），多頭建倉改由擠壓規則判定（`ENTRY_SQUEEZE`，翻轉依本節 G），`ENTRY_RIGHT`／`ENTRY_RIGHT_B` 自此沒有任何寫入端（快照最後一筆 `ENTRY_RIGHT_B` 為 2026-10-01，共 3 列），第 1、2 條結構上無法達成。現行程式中帶 `entry_regime` 的指令只來自做空進場（Regime V）與切換引擎路徑一（Regime I），沒有任何指令帶 III-B，`REGIME_III_B_DRY_RUN` 目前攔不到任何指令；旗標與程式保留，移除另案處理。本旗標不再有翻轉判準。
+> **退役說明（2026-11-27 使用者決定）**：右側六重鐵律已於 2026-10-04 移除（commit `e8044d05`，v1.16.0），多頭建倉改由擠壓規則判定（`ENTRY_SQUEEZE`，翻轉依本節 G），`ENTRY_RIGHT`／`ENTRY_RIGHT_B` 自此沒有任何寫入端（快照最後一筆 `ENTRY_RIGHT_B` 為 2026-10-01，共 3 列），第 1、2 條結構上無法達成。現行程式中帶 `entry_regime` 的指令只來自做空進場（Regime V）與切換引擎路徑一（Regime I），沒有任何指令帶 III-B，原乾跑旗標攔不到任何指令，已於 2026-12 移除；III-B 體制分類仍保留。本節不再有任何翻轉判準。
 
 > ⚠️ 回測的兩項已知侷限必須計入判讀：回測引擎只有 1h K 線，III-B 的「持續站穩」以 4 根 1h 代理 6 根 15m；且回測引擎**完全沒有 UOA 條件**，因此量測不到條件四回看窗放寬的效果。兩者都使回測**低估** production 的實際觸發頻率，結論應往保守方向折扣。
 
@@ -439,7 +439,7 @@ SELECT COUNT(*) FROM kv_cache WHERE key LIKE 'advisory_entry_%';
 
 **為什麼需要**：`SATELLITE_REBALANCE` 在 2025 回測的勝率只有 54.2%，代表結構性停損有近半數可能是被洗盤掃出。
 要找出是哪一層在製造假訊號，必須分層統計「觸發後的走勢」。但 `regime_evaluation_log` 原本只記錄 Regime 分類與
-進場鐵律，**從未記錄出場分層**；`rollover_audit_log` 也只存 scenario/action，沒有分層、現價與停損價，且只記通知頻道開啟並通過派發去重的指令（含乾跑攔下者；`delivery_status` 欄自 v099 起記錄 `QUEUED`（已排入推播佇列）／`DRY_RUN`（乾跑攔下）／`NOT_QUEUED`（派發途中頻道被關閉），更早的列為 NULL）。
+進場鐵律，**從未記錄出場分層**；`rollover_audit_log` 也只存 scenario/action，沒有分層、現價與停損價，且只記通知頻道開啟並通過派發去重的指令（含乾跑攔下者；`delivery_status` 欄自 v099 起記錄 `QUEUED`（已排入推播佇列）／`DRY_RUN`（乾跑攔下）／`NOT_QUEUED`（派發途中頻道被關閉，或實例已非 leader），更早的列為 NULL）。
 
 **前向記錄點**：`anti_washout.py::check_satellite_rebalancing_impl` 在 `_generate_rule_based_rebalance_report()`
 決定 `exit_tier` 之後、**顧問模式轉換之前**呼叫 `_record_exit_tier()` → `evaluation_recorder.record_exit_signal()`。

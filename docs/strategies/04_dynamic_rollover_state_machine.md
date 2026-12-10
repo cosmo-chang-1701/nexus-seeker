@@ -67,7 +67,7 @@ $$
 \text{Decay Pct} = \frac{\text{Entry Premium} - \text{Current Premium}}{\text{Entry Premium}}
 $$
 1. **分型態停利規則**：
-   - **空頭 CALL（Covered Call）**：此情境**不再**對短 CALL 發出建議（原先 $\text{Decay Pct} \ge 50\%$ 的 `BTC 100%` 全額平倉已退役；`_COVERED_CALL_FULL_CLOSE_DECAY_PCT` 常數僅保留於 `constants.py`，無讀取端）。短 CALL 的平倉改由次交易日排程引擎 `CcCloseSchedulerCog` 於獲利 ≥ 50%、DTE ≤ 14 或距財報 ≤ 48 小時三條件任一成立時推播 09:55 ET 預告與 10:00–10:15 ET 執行卡（見 [`11_push_engine_v22.md`](11_push_engine_v22.md) §2.15）。🔴 **警告**：平倉釋放現貨後，須立即重新掛回該批 100 股之 `STOP MARKET` 硬停損單；嚴禁 Roll Down 凹單。
+   - **空頭 CALL（Covered Call）**：此情境**不再**對短 CALL 發出建議（原先 $\text{Decay Pct} \ge 50\%$ 的 `BTC 100%` 全額平倉已退役，其常數亦已刪除）。短 CALL 的平倉改由次交易日排程引擎 `CcCloseSchedulerCog` 於獲利 ≥ 50%、DTE ≤ 14 或距財報 ≤ 48 小時三條件任一成立時推播 09:55 ET 預告與 10:00–10:15 ET 執行卡（見 [`11_push_engine_v22.md`](11_push_engine_v22.md) §2.15）。🔴 **警告**：平倉釋放現貨後，須立即重新掛回該批 100 股之 `STOP MARKET` 硬停損單；嚴禁 Roll Down 凹單。
    - **空頭 PUT（Cash-Secured Put, CSP）**：維持兩段階梯——$\text{Decay Pct} \ge 50\%$ 發出 `BTC 50%` 局部停利建議，鎖定半數權利金；$\text{Decay Pct} \ge 80\%$ 發出 `BTC 100%` 全額平倉建議，解除現金擔保佔用。
 2. **末日合約防護**（僅 CSP；短 CALL 已不經此情境）：
    $$
@@ -231,7 +231,7 @@ stateDiagram-v2
     PYRAMID_ADD --> 加碼訊號: 八項條件皆通過 (可重複觸發至 2 次)
 ```
 
-派送順序（`portfolio_monitor.monitor_real_portfolio_task`）：`SATELLITE_REBALANCE`（含 `TRANSITION_ENGINE` 與 `PYRAMID_ADD` 的per-asset 迴圈內評估）→ `CORE_DEPLOYMENT`（Covered Call Overlay）→ `MARGIN_DEFENSE` → `REGIME_HEDGE`（僅在本輪無非 `HOLD` 的 `MARGIN_DEFENSE` 時評估；其第二級要清倉的標的併入後續逃頂防禦的 `already_flagged`）→ `MACRO_TOP_ESCAPE_DEFENSE` → 賣方停利 → `SHORT_ENTRY`。`SHORT_ENTRY` 走 `alpha_market_signals` 通知頻道與專屬 embed（不掛 `RolloverActionView`，該按鈕試算的是 BUY 股數），受 `SHORT_ENTRY_DRY_RUN` 閘門控制；`REGIME_HEDGE` 走 `defense_margin_call`（左尾防護）頻道與專屬 embed（`create_regime_hedge_embed`，不掛互動按鈕），第一級受 `REGIME_HEDGE_TIER1_DRY_RUN`（預設 `true`）閘門控制、第二級照常推播；`PYRAMID_ADD` 與 `TRANSITION_ENGINE` 同走 `entry_pyramid_add` 通知頻道，受 `PYRAMID_ADD_DRY_RUN`（預設 `true`）閘門控制。另有一道**跨情境**閘門：由 Regime III-B（右側趨勢延續態，見 [`01_regime_routing_matrix.md`](01_regime_routing_matrix.md) §1）確認出的指令受 `REGIME_III_B_DRY_RUN`（預設 `true`）抑制，該閘門依 `instruction["entry_regime"]` 判斷而非 `scenario`。
+派送順序（`portfolio_monitor.monitor_real_portfolio_task`）：`SATELLITE_REBALANCE`（含 `TRANSITION_ENGINE` 與 `PYRAMID_ADD` 的per-asset 迴圈內評估）→ `CORE_DEPLOYMENT`（Covered Call Overlay）→ `MARGIN_DEFENSE` → `REGIME_HEDGE`（僅在本輪無非 `HOLD` 的 `MARGIN_DEFENSE` 時評估；其第二級要清倉的標的併入後續逃頂防禦的 `already_flagged`）→ `MACRO_TOP_ESCAPE_DEFENSE` → 賣方停利 → `SHORT_ENTRY`。`SHORT_ENTRY` 走 `alpha_market_signals` 通知頻道與專屬 embed（不掛 `RolloverActionView`，該按鈕試算的是 BUY 股數），受 `SHORT_ENTRY_DRY_RUN` 閘門控制；`REGIME_HEDGE` 走 `defense_margin_call`（左尾防護）頻道與專屬 embed（`create_regime_hedge_embed`，不掛互動按鈕），第一級受 `REGIME_HEDGE_TIER1_DRY_RUN`（預設 `true`）閘門控制、第二級照常推播；`PYRAMID_ADD` 與 `TRANSITION_ENGINE` 同走 `entry_pyramid_add` 通知頻道，受 `PYRAMID_ADD_DRY_RUN`（預設 `true`）閘門控制。原本另有一道針對 Regime III-B（右側趨勢延續態，見 [`01_regime_routing_matrix.md`](01_regime_routing_matrix.md) §1）的跨情境乾跑旗標，已於 2026-12 移除，因為沒有任何指令帶 III-B 的 `entry_regime`；III-B 體制分類仍保留。
 
 ### 3.2 DTE 三態狀態機決策階梯
 
@@ -269,7 +269,6 @@ flowchart TD
 | `REGIME_HEDGE_TIER1_DRY_RUN` | `true`（環境變數，預設） | 第一級乾跑：只寫去重鍵、log 與 `rollover_audit_log` 稽核列、不推播；第二級不受影響 | `nexus_core/config.py` |
 | `_HOLDING_DTE_FORCED_SETTLEMENT_THRESHOLD` | `1` | DTE $\le 1$ 強制結算平倉轉倉 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_HOLDING_DTE_LOCKOUT_THRESHOLD` | `7` | DTE $< 7$ 封鎖新開倉與轉倉部署 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
-| `_COVERED_CALL_FULL_CLOSE_DECAY_PCT` | `0.50` ($50\%$) | （已退役，無讀取端）原空頭 CALL（Covered Call）權利金衰減達 50% 即 `BTC 100%` 全額平倉的門檻；短 CALL 平倉現由 `CcCloseSchedulerCog` 涵蓋（含容差常數 `_COVERED_CALL_FULL_CLOSE_EPS = 1e-9` 同樣保留無讀取端） | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_COVERED_CALL_PROFIT_LOCK_PARTIAL_DECAY_PCT` | `0.50` ($50\%$) | 空頭 PUT（CSP）權利金衰減達 50% 時 `BTC 50%`（`_COVERED_CALL_PROFIT_LOCK_PARTIAL_RATIO = 0.5`）局部停利（僅適用 CSP） | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_COVERED_CALL_PROFIT_LOCK_FULL_DECAY_PCT` | `0.80` ($80\%$) | 空頭 PUT（CSP）權利金衰減達 80% 時 `BTC 100%` 全額平倉（僅適用 CSP） | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_TRANSITION_PATH1_VWAP_VOLUME_MULT` | `1.5` | `TRANSITION_ENGINE` 保本上移：15m 收盤站穩 VWAP 放量倍數 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
@@ -282,7 +281,6 @@ flowchart TD
 | `_PYRAMID_ACCOUNT_RISK_PCT` | `0.005` ($0.5\%$) | `PYRAMID_ADD` 單筆加碼帳戶風險上限 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_PYRAMID_KELLY_SCALE` / `_PYRAMID_KELLY_CAP` | `0.5` / `0.01` | `PYRAMID_ADD` 凱利分數縮放與上限 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `PYRAMID_ADD_DRY_RUN` | `true` | `PYRAMID_ADD` 只寫稽核紀錄不推播；翻轉判準見 [`05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.8 F | `nexus_core/config.py` |
-| `REGIME_III_B_DRY_RUN` | `true` | 由 Regime III-B（右側趨勢延續態）確認出的指令只寫稽核紀錄不推播。⚠️ 本閘門以指令的 `entry_regime` 欄位為鍵，**不是** `scenario`——III-B 放寬的是進場判定。現行沒有任何指令帶 III-B 標記；翻轉判準已於 2026-11-27 退役（[`05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.8 D） | `nexus_core/config.py` |
 
 ---
 
