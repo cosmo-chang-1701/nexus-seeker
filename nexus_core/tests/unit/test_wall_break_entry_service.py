@@ -15,10 +15,17 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from market_analysis.push_engine.clock import ET_TZ
+from market_analysis.push_engine.router import route_regime
+from market_analysis.regime_profile import (
+    PROFILE_MODE_AUTO,
+    REGIME_PROFILE_CONSERVATIVE,
+    ProfileSelectorState,
+)
 from market_analysis.wall_break import T1StructureMetrics
 from market_analysis.wall_break_entry import T1EntryDecision
 from services.account_snapshot import AccountSnapshot
 from services.wall_break_entry_service import (
+    _load_entry_profile,
     build_t1_user_card,
     build_t1_user_card_with_account,
     evaluate_t1_market,
@@ -280,3 +287,20 @@ async def test_build_t1_user_card_stopout_blocks_p1(card_sources: None) -> None:
     assert any("同日停損鎖" in line for line in card_true.body_lines)
     assert card_none.tier == "P2"
     assert any("同日停損鎖狀態讀取失敗" in line for line in card_none.body_lines)
+
+
+async def test_entry_profile_outside_regime_a_never_queries_unlock() -> None:
+    state = ProfileSelectorState(
+        "AGGRESSIVE", "AGGRESSIVE", 3, date(2026, 11, 30), "ACTIVE", "A"
+    )
+    unlock = AsyncMock(return_value=True)
+    inputs = AsyncMock(return_value=(PROFILE_MODE_AUTO, state, True))
+    with (
+        patch(f"{_M}.regime_profile_service.load_effective_inputs", new=inputs),
+        patch(f"{_M}.is_covered_call_unlock_allowed", new=unlock),
+    ):
+        regime = route_regime(598.0, 600.0, 15.0, 0.9, False)
+        assert regime.regime == "B"
+        profile = await _load_entry_profile(1, regime)
+    assert profile == REGIME_PROFILE_CONSERVATIVE
+    unlock.assert_not_awaited()

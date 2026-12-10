@@ -6,10 +6,11 @@ import math
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from itertools import product
-from typing import Any
+from typing import Any, Optional
 
 import pytest
 
+from cogs.trading.push_engine_dry_run import _has_stop_market_protection
 from market_analysis.push_engine import capital_guard as cg
 from market_analysis.push_engine import channel1_right_side as c1
 from market_analysis.push_engine import channel2_stage0 as c2
@@ -643,3 +644,35 @@ def test_gain_keep_branch_fail_closed(override: dict[str, Any]) -> None:
     result = _gain_case(**override)
     assert result.action == CH4_ACTION_MACRO_FLATTEN
     assert result.priority == "P0" and result.should_act
+
+
+_STOP_NOW = datetime(2026, 12, 4, 20, 25, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    ("created_at", "protected"),
+    [
+        ("2026-11-24 20:25:00", True),  # 10 天
+        ("2026-09-05 20:25:00", True),  # 恰 90 天
+        ("2026-09-04 20:25:00", False),  # 91 天
+        (None, False),
+        ("", False),
+        ("not-a-date", False),
+    ],
+)
+def test_gtc90_stop_protection_expires_after_90_days(
+    created_at: Optional[str], protected: bool
+) -> None:
+    order: dict[str, Any] = {
+        "symbol": "NVDA",
+        "side": "SELL",
+        "order_type": "STOP",
+        "validity": "GTC_90",
+        "stop_price": 96.0,
+        "quantity": 20.0,
+        "created_at": created_at,
+    }
+    assert (
+        _has_stop_market_protection([order], "NVDA", 20.0, now_utc=_STOP_NOW)
+        is protected
+    )

@@ -4,8 +4,13 @@
 回傳 True 才清除；否則下一次盤中或收盤評估重送。系統只提供建議，不下單。
 
 燈號門檻取自守門參數組（guard profile）。收盤任務先以上一次收盤持久化的參數組判定，
-之後才觀測體制並更新選擇器，因此切換參數組不會影響當次判定。參數組狀態讀取失敗時
-略過該使用者，不得以基準版門檻代替（擴張版持倉會被較緊的紅燈線誤判清倉）。
+之後才觀測體制並更新選擇器，因此切換參數組不會影響當次判定。
+
+參數組狀態讀取失敗分兩種：
+- 狀態列毀損（`ValueError`，重試不會恢復）：本次以較嚴的基準版門檻判定與重送通知，
+  且不覆寫該列；否則該使用者會永久略過 MDD 守門。
+- 暫時性錯誤（I/O、資料庫鎖定等）：略過該使用者本輪、下一輪重試，不得以基準版門檻
+  代替（擴張版持倉會被較緊的紅燈線誤判清倉，且紅燈鎖定無法撤銷）。
 """
 
 from __future__ import annotations
@@ -79,7 +84,10 @@ logger = logging.getLogger(__name__)
 _MARKET_CLOSE_HOUR_ET = 16
 # 體制觀測的等待上限；逾時視為未知，避免卡住燈號推播
 _REGIME_OBSERVATION_TIMEOUT_SECONDS = 60.0
-_GUARD_READ_FAILED_NOTE = "守門參數讀取失敗：本欄以基準門檻顯示，實際燈號以推播為準"
+_GUARD_READ_FAILED_NOTE = (
+    "守門參數讀取失敗：本欄暫以基準門檻（較嚴）顯示；"
+    "參數列毀損時燈號判定亦改用基準門檻"
+)
 
 
 def _today_et() -> date:
@@ -142,10 +150,24 @@ def _load_reading_sync(
 
 
 async def _load_selector_state(user_id: int) -> ProfileSelectorState:
-    """查無列回初始狀態；讀取失敗直接拋出：呼叫端略過該使用者。"""
+    """查無列回初始狀態；讀取失敗直接拋出（資料毀損為 `ValueError`）。"""
     return (
         await asyncio.to_thread(load_profile_state, user_id) or INITIAL_SELECTOR_STATE
     )
+
+
+async def _load_judgement_selector(user_id: int) -> Optional[ProfileSelectorState]:
+    """燈號判定用的選擇器狀態；僅狀態列毀損回 None（呼叫端改用基準版且不得覆寫）。
+
+    其他讀取例外直接拋出：呼叫端略過該使用者本輪。
+    """
+    try:
+        return await _load_selector_state(user_id)
+    except ValueError as e:
+        logger.error(
+            f"[MddGuard] uid={user_id} 體制參數組狀態列毀損，以基準門檻判定: {e}"
+        )
+        return None
 
 
 async def _read_profile_mode(user_id: int) -> str:
@@ -497,8 +519,12 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
                 reading = None
             prev = await _load_previous_state(uid)
             # 先以上一次收盤持久化的參數組判定，之後才更新選擇器
-            prev_sel = await _load_selector_state(uid)
-            guard = guard_profile_of(prev_sel)
+            prev_sel = await _load_judgement_selector(uid)
+            guard = (
+                REGIME_PROFILE_CONSERVATIVE
+                if prev_sel is None
+                else guard_profile_of(prev_sel)
+            )
             transition = await asyncio.to_thread(
                 evaluate_mdd,
                 prev,
@@ -509,8 +535,13 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
                 thresholds=thresholds_for(guard),
             )
             await save_mdd_state(uid, transition.state)
-            entry = await _entry_text_profile(uid, prev_sel)
-            if selector_day:
+            entry = (
+                REGIME_PROFILE_CONSERVATIVE
+                if prev_sel is None
+                else await _entry_text_profile(uid, prev_sel)
+            )
+            # 讀不出的狀態列絕不覆寫
+            if selector_day and prev_sel is not None:
                 mode = await _read_profile_mode(uid)
                 user_observation = _RegimeObservation()
                 if mode == PROFILE_MODE_AUTO:
@@ -581,12 +612,12 @@ async def run_mdd_intraday_checks(
             prev = await _load_previous_state(uid)
             if reading is None and prev.pending_push is None:
                 continue
-            guard = await get_guard_profile(uid)
-            if guard is None:
-                logger.error(
-                    f"[MddGuard] uid={uid} 體制參數組讀取失敗，略過本輪盤中判定"
-                )
-                continue
+            selector = await _load_judgement_selector(uid)
+            guard = (
+                REGIME_PROFILE_CONSERVATIVE
+                if selector is None
+                else guard_profile_of(selector)
+            )
             transition = await asyncio.to_thread(
                 evaluate_mdd,
                 prev,
@@ -600,7 +631,7 @@ async def run_mdd_intraday_checks(
                 await save_mdd_state(uid, transition.state)
             entry = (
                 REGIME_PROFILE_CONSERVATIVE
-                if transition.state.pending_push is None
+                if selector is None or transition.state.pending_push is None
                 else await _entry_text_profile(uid)
             )
             await _dispatch_events(bot, uid, transition, reading, today, guard, entry)
