@@ -59,9 +59,8 @@ class CalendarCog(commands.Cog):
                 if await self.monitor.check_upcoming_events():
                     return
             except Exception as e:
-                # 第一次例外即停止重試；下一次例行檢查（4 小時週期）會再試
+                # 單次例外不中止重試；總次數仍受 _LEADER_RETRY_MAX_ATTEMPTS 限制
                 logger.warning(f"[EventMonitor] 重試事件預警檢查失敗: {e}")
-                return
 
     async def _run_event_alert_check(self) -> None:
         """只有 leader 才會真的檢查；非 leader 則排程短間隔重試。"""
@@ -84,7 +83,11 @@ class CalendarCog(commands.Cog):
             await calendar_service.update_cpi_deviation()
         except Exception as e:
             logger.warning(f"週期性更新 CPI 偏差數據失敗: {e}")
-        await self._run_event_alert_check()
+        try:
+            await self._run_event_alert_check()
+        except Exception:
+            # tasks.loop 遇到未處理例外會永久停止，故在此攔截並留下堆疊
+            logger.exception("[EventMonitor] 事件預警檢查失敗，下一週期再試。")
 
     @event_checker.before_loop
     async def before_event_checker(self) -> None:

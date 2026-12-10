@@ -265,3 +265,49 @@ async def test_calendar_cog_cancels_pending_retry_on_rerun_and_unload() -> None:
     await asyncio.sleep(0)
     assert second.cancelled()
     assert cog._leader_retry_task is None
+
+
+@pytest.mark.asyncio
+async def test_calendar_cog_retry_continues_after_exception() -> None:
+    import asyncio
+
+    from cogs.calendar import CalendarCog
+
+    cog = CalendarCog.__new__(CalendarCog)
+    cog._leader_retry_task = None
+    cog._LEADER_RETRY_SECONDS = 0.01
+    cog.monitor = MagicMock()
+    cog.monitor.check_upcoming_events = AsyncMock(
+        side_effect=[False, RuntimeError("boom"), True]
+    )
+
+    await cog._run_event_alert_check()
+    assert cog._leader_retry_task is not None
+    await asyncio.wait_for(cog._leader_retry_task, timeout=2)
+
+    assert cog.monitor.check_upcoming_events.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_calendar_event_checker_swallows_check_exception() -> None:
+    """tasks.loop 遇未處理例外會永久停止，迴圈本體不得往外拋。"""
+    from cogs.calendar import CalendarCog
+
+    cog = CalendarCog.__new__(CalendarCog)
+    cog._leader_retry_task = None
+    cog.monitor = MagicMock()
+    cog.monitor.check_upcoming_events = AsyncMock(side_effect=RuntimeError("boom"))
+
+    with (
+        patch(
+            "cogs.calendar.calendar_service.update_fedwatch_probability",
+            new=AsyncMock(),
+        ),
+        patch(
+            "cogs.calendar.calendar_service.update_cpi_deviation",
+            new=AsyncMock(),
+        ),
+    ):
+        await CalendarCog.event_checker.coro(cog)
+
+    cog.monitor.check_upcoming_events.assert_awaited_once()

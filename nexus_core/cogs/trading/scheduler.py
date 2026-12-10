@@ -9,7 +9,7 @@ cogs/trading/scheduler.py
 from typing import Any
 import asyncio
 import logging
-from datetime import time
+from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from discord.ext import tasks, commands
@@ -139,8 +139,8 @@ class SchedulerCog(commands.Cog):
         except Exception as e:
             logger.error(f"過期合約歸檔失敗: {e}")
 
-        # UOA 歷史保留期清理：右側條件四的 Regime III-B 時間窗只回看 5 個交易日，
-        # 本表保留 10 個交易日，再久對 1GB VPS 只有成本沒有價值。
+        # UOA 歷史保留期清理：本表目前沒有正式環境的讀取端，保留供日後回看；
+        # 保留 10 個交易日，再久對 1GB VPS 只有成本沒有價值。
         try:
             from database.uoa_history import purge_stale_uoa_history
 
@@ -157,6 +157,16 @@ class SchedulerCog(commands.Cog):
             logger.info(f"🧹 [GEX 牆突破紀錄清理] 已清除 {purged_wb} 筆過期紀錄。")
         except Exception as e:
             logger.error(f"wall_break 保留期清理失敗: {e}")
+
+        # T+1 結算只在標的被深掃時執行；已離開自選或 GEX 長期過期的事件在此標為 EXPIRED。
+        try:
+            from database.wall_break import expire_stale_pending_t1_events
+
+            cutoff = (datetime.now(ny_tz).date() - timedelta(days=7)).isoformat()
+            expired_wb = await expire_stale_pending_t1_events(cutoff)
+            logger.info(f"🧹 [GEX 牆突破逾期結算] 已標記 {expired_wb} 筆為 EXPIRED。")
+        except Exception as e:
+            logger.error(f"wall_break 逾期未結算標記失敗: {e}")
 
         # 情緒指標保留期清理：高頻日誌保留 60 個交易日，日級規範母體保留約一年
         # (見 market_analysis/sentiment/canonical_history.py)。
@@ -239,7 +249,7 @@ class SchedulerCog(commands.Cog):
     @tasks.loop(time=scanner_times)
     async def dynamic_market_scanner(self) -> None:
         """美股 23/5 動態巡邏：每 15 分鐘心跳更新大盤總經快取與 VIX 尾部風險預警；
-        僅於常規交易時段 (RTH) 執行 SPY GEX、edge 自選同步與 NRO 期權掃描。"""
+        僅於常規交易時段 (RTH) 執行 SPY GEX、edge 自選同步，以及 DDP 與高 IV 事件風險警告掃描。"""
         if not getattr(self.bot, "_is_leader_instance", True):
             return
         is_rth = bool(market_time.is_market_open())
@@ -388,15 +398,20 @@ class SchedulerCog(commands.Cog):
                         )
                         from services.notification_dispatcher import notify
 
-                        await notify(
+                        queued = await notify(
                             self.bot,
                             uid,
                             "defense_macro_tail_risk",
                             embed=embed,
                             dedup_key=cooldown_key,
                         )
+                        status = (
+                            "已排入 DM 佇列"
+                            if queued
+                            else "未入列（非 leader、頻道關閉或今日已送）"
+                        )
                         logger.warning(
-                            f"🦇 [黑天鵝/尾部風險警報已發送] 使用者: {uid}, 原因: {trigger_reason}"
+                            f"🦇 [黑天鵝/尾部風險警報{status}] 使用者: {uid}, 原因: {trigger_reason}"
                         )
             elif not is_vix_valid and (
                 not isinstance(vix_q, dict) or vix_q.get("c", 0.0) <= 0.0
@@ -414,7 +429,7 @@ class SchedulerCog(commands.Cog):
         # 2. 同步自選與持倉標的清單給 nexus_edge_scraper（僅常規盤）
         await _sync_edge_watchlist()
 
-        # 3. NRO 掃描邏輯（僅常規盤）
+        # 3. DDP 與高 IV 事件風險警告掃描（僅常規盤）
         scan_cog = self.bot.get_cog("MarketScanCog")
         if scan_cog:
             await scan_cog._run_market_scan_logic(is_auto=True)

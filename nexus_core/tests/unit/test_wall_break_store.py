@@ -13,6 +13,7 @@ from database.wall_break import (
     all_users_sent_t1_p1,
     claim_t1_send,
     count_t1_p1_sent,
+    expire_stale_pending_t1_events,
     get_latest_wall_anchor_before,
     get_pending_t1_events,
     get_t1_confirmed_breakouts,
@@ -295,3 +296,43 @@ async def test_all_users_sent_t1_p1() -> None:
 
     await claim_t1_send(1, 8, "P1", "2026-10-30", 2)
     assert all_users_sent_t1_p1(1, [7, 8, 7]) is True
+
+
+async def test_expire_stale_pending_t1_events() -> None:
+    await insert_wall_break_event(_event(trade_date="2026-10-20"))
+    # 恰為截止日：條件為嚴格早於，不得標記
+    await insert_wall_break_event(_event(trade_date="2026-10-22"))
+    await insert_wall_break_event(_event(trade_date="2026-10-28"))
+    await insert_wall_break_event(
+        _event(trade_date="2026-10-20", trigger_kind="WICK_REJECT")
+    )
+    await _settled(trade_date="2026-10-19", t1_date="2026-10-20")
+
+    assert await expire_stale_pending_t1_events("2026-10-22") == 1
+
+    def _row(trade_date: str, kind: str = "CLOSE_BEYOND") -> dict[str, Any]:
+        row = get_wall_break_event("NVDA", trade_date, "BREAKOUT", kind)
+        assert row is not None
+        return row
+
+    old = _row("2026-10-20")
+    assert old["t1_verdict"] == "EXPIRED"
+    assert old["t1_label"] == "逾期未結算（未再掃描）"
+    assert old["t1_gates_json"] == '{"reason": "stale_sweep"}'
+    assert old["t1_checked_at"] is not None
+    assert old["t1_trade_date"] is None
+    assert _row("2026-10-22")["t1_verdict"] is None
+    assert _row("2026-10-28")["t1_verdict"] is None
+    assert _row("2026-10-20", "WICK_REJECT")["t1_verdict"] is None
+    settled = _row("2026-10-19")
+    assert (settled["t1_verdict"], settled["t1_label"]) == ("CONFIRMED", "X")
+    pending = get_pending_t1_events("NVDA", "2026-10-29")
+    assert [p["trade_date"] for p in pending] == ["2026-10-22", "2026-10-28"]
+
+
+async def test_expire_stale_pending_t1_events_write_failure_returns_zero() -> None:
+    with patch(
+        "database.wall_break.execute_write_rowcount_async",
+        side_effect=RuntimeError("boom"),
+    ):
+        assert await expire_stale_pending_t1_events("2026-10-22") == 0
