@@ -6,6 +6,7 @@ import pytest
 from market_analysis.portfolio import (
     PortfolioStatusOrchestrator,
     get_option_chain_mid_iv,
+    get_option_chain_quote,
 )
 
 
@@ -153,3 +154,33 @@ async def test_get_option_chain_mid_iv_uses_centralized_option_chain() -> None:
             "AAPL", "2026-07-20", 150.0, "call"
         )
         assert (mid, iv, bid, ask) == (0.0, 0.0, 0.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("opt_type", "expected_mid", "expected_source"),
+    [
+        ("CALL", 5.0, "MID"),
+        (" call ", 5.0, "MID"),
+        ("Put", 2.0, "MID"),
+        (None, 0.0, "MISSING"),
+        ("", 0.0, "MISSING"),
+        ("xyz", 0.0, "MISSING"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_option_chain_quote_normalises_opt_type(
+    opt_type: str | None, expected_mid: float, expected_source: str
+) -> None:
+    chain_mock = MagicMock()
+    chain_mock.calls = pd.DataFrame([{"strike": 150.0, "bid": 4.9, "ask": 5.1}])
+    chain_mock.puts = pd.DataFrame([{"strike": 150.0, "bid": 1.9, "ask": 2.1}])
+
+    with patch(
+        "market_analysis.portfolio.get_option_chain",
+        new_callable=AsyncMock,
+        return_value=chain_mock,
+    ):
+        quote = await get_option_chain_quote("AAPL", "2026-07-20", 150.0, opt_type)
+
+    assert quote["mid"] == pytest.approx(expected_mid)
+    assert quote["source"] == expected_source

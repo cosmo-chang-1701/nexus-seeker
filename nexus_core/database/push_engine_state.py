@@ -813,6 +813,18 @@ async def update_action_status(action_id: int, status: str) -> int:
     )
 
 
+async def update_action_reason(action_id: int, reason: str) -> int:
+    """改寫仍為 PENDING 的排程動作內容，回傳受影響筆數（其他狀態不動、回 0）。"""
+    return await execute_write_rowcount_async(
+        """
+        UPDATE push_engine_scheduled_actions
+        SET reason = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND status = ?
+        """,
+        (reason, action_id, ACTION_STATUS_PENDING),
+    )
+
+
 async def log_dry_run(entry: DryRunLogEntry) -> bool:
     """寫入乾跑決策日誌；成功回 True，失敗只記 log 並回 False，不中斷主流程。"""
     try:

@@ -643,3 +643,201 @@ async def test_lost_leadership_inside_channel_check_keeps_status(env: Env) -> No
 
     env.notify.assert_not_awaited()
     assert env.statuses() == ["PENDING"]
+
+
+# ── 同日合併與過期排程收尾 ──────────────────────────────────────────
+def earnings_in_30h() -> Any:
+    event = SimpleNamespace(tte_hours=30.0, is_released=False)
+    return patch.object(calendar_service, "_build_earnings_event", return_value=event)
+
+
+async def test_same_day_new_kind_merged_into_pending_row(env: Env) -> None:
+    env.add()
+    env.set_mid(0.96)  # 獲利 52%
+    await env.cog.run_tick(at(THU, 15, 50))
+    [action] = env.actions()
+    assert payload_of(action)["reason_kinds"] == ["PROFIT"]
+
+    env.set_mid(0.9)  # 獲利 55%
+    env.earnings.return_value = FRI
+    with earnings_in_30h():
+        await env.cog.run_tick(at(THU, 16, 15))
+
+        [merged] = env.actions()
+        assert merged.id == action.id
+        payload = payload_of(merged)
+        assert payload["reason_kinds"] == ["PROFIT", "EARNINGS"]
+        assert payload["reasons"] == [
+            "獲利 55.0% ≥ 50%",
+            "距財報 30.0 小時 ≤ 48 小時",
+        ]
+        assert payload["profit_pct"] == pytest.approx(55.0)
+        assert payload["close_mid"] == 0.9
+
+        await env.cog.run_tick(at(FRI, 10, 0))
+        assert env.statuses() == ["EXECUTED"]
+        await env.cog.run_tick(at(FRI, 16, 15))
+
+    assert env.actions(MON) == []
+
+
+async def test_merge_keeps_stored_profit_when_later_quote_missing(env: Env) -> None:
+    env.add()
+    env.set_mid(0.96)
+    await env.cog.run_tick(at(THU, 15, 50))
+
+    env.set_mid(0.0, "MISSING")
+    env.earnings.return_value = FRI
+    with earnings_in_30h():
+        await env.cog.run_tick(at(THU, 16, 15))
+
+    [action] = env.actions()
+    payload = payload_of(action)
+    assert payload["reasons"][0] == "獲利 52.0% ≥ 50%"
+    assert payload["profit_pct"] == pytest.approx(52.0)
+    assert payload["close_mid"] == 0.96
+
+
+async def test_merge_keeps_profit_numbers_with_stored_profit_line(env: Env) -> None:
+    """盤後獲利掉到 50% 以下：沿用的獲利行與卡片數字須出自同一次掃描。"""
+    env.add()
+    env.set_mid(0.96)  # 獲利 52%
+    await env.cog.run_tick(at(THU, 15, 50))
+
+    env.set_mid(1.1)  # 獲利 45%
+    env.earnings.return_value = FRI
+    with earnings_in_30h():
+        await env.cog.run_tick(at(THU, 16, 15))
+
+    [action] = env.actions()
+    payload = payload_of(action)
+    assert payload["reasons"] == ["獲利 52.0% ≥ 50%", "距財報 30.0 小時 ≤ 48 小時"]
+    assert payload["profit_pct"] == pytest.approx(52.0)
+    assert payload["close_mid"] == 0.96
+
+
+async def test_merge_orders_reason_families(env: Env) -> None:
+    env.add()
+    env.set_mid(1.9)  # 預掃只有財報
+    env.earnings.return_value = FRI
+    with earnings_in_30h():
+        await env.cog.run_tick(at(THU, 15, 50))
+
+    env.set_mid(0.9)  # 盤後只有獲利
+    env.earnings.return_value = None
+    await env.cog.run_tick(at(THU, 16, 15))
+
+    [action] = env.actions()
+    payload = payload_of(action)
+    assert payload["reasons"] == ["獲利 55.0% ≥ 50%", "距財報 30.0 小時 ≤ 48 小時"]
+    assert payload["reason_kinds"] == ["EARNINGS", "PROFIT"]
+
+
+async def test_merge_leaves_unparseable_row_unchanged(
+    env: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    env.add()
+    await push_state.schedule_action(
+        USER,
+        "LIVE",
+        "NVDA 2027-01-15 C150",
+        "CC_CLOSE",
+        "broken",
+        THU.isoformat(),
+        FRI.isoformat(),
+    )
+
+    with caplog.at_level(logging.WARNING, logger=M):
+        await env.cog.run_tick(at(THU, 16, 15))
+
+    [action] = env.actions()
+    assert action.reason == "broken"
+    assert "不併入本次掃描" in caplog.text
+
+
+async def test_merge_read_failure_leaves_row_unchanged(
+    env: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    env.add()
+    await env.cog.run_tick(at(THU, 15, 50))
+    [before] = env.actions()
+
+    env.earnings.return_value = FRI
+    latest = push_state.get_latest_action
+    calls: list[int] = []
+
+    def fail_second(
+        user_id: int, mode: str, symbol: str, kind: str
+    ) -> push_state.ScheduledAction | None:
+        calls.append(user_id)
+        if len(calls) > 1:
+            raise RuntimeError("x")
+        return latest(user_id, mode, symbol, kind)
+
+    with earnings_in_30h():
+        with patch(f"{M}.get_latest_action", fail_second):
+            await env.cog.run_tick(at(THU, 16, 15))
+
+        [after] = env.actions()
+        assert after.reason == before.reason
+        assert "當日排程讀取失敗" in caplog.text
+        assert env.cog._scanned_date is None
+
+        await env.cog.run_tick(at(THU, 16, 16))
+
+    [merged] = env.actions()
+    assert payload_of(merged)["reason_kinds"] == ["PROFIT", "EARNINGS"]
+    assert env.cog._scanned_date == THU
+
+
+async def schedule_stale(symbol: str, execute_day: date) -> None:
+    await push_state.schedule_action(
+        USER,
+        "LIVE",
+        symbol,
+        "CC_CLOSE",
+        "{}",
+        THU.isoformat(),
+        execute_day.isoformat(),
+    )
+
+
+async def test_past_dated_pending_action_cancelled_without_push(env: Env) -> None:
+    saturday = date(2026, 12, 5)  # 非交易日：當天 tick 直接返回
+    await schedule_stale("AAA", saturday)
+    await schedule_stale("BBB", saturday)
+    [_, reminded] = env.actions(saturday)
+    await push_state.update_action_status(reminded.id, "REMINDED")
+
+    await env.cog.run_tick(at(saturday, 10, 15))
+    assert env.statuses(saturday) == ["PENDING", "REMINDED"]
+    await env.cog.run_tick(at(MON, 10, 15))
+
+    assert env.statuses(saturday) == ["CANCELLED", "CANCELLED"]
+    env.notify.assert_not_awaited()
+
+
+async def test_past_rows_read_failure_does_not_break_tick(
+    env: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    await schedule_stale("AAA", THU)
+    env.add()
+
+    with patch(f"{M}.get_open_actions_before", side_effect=RuntimeError("x")):
+        await env.cog.run_tick(at(FRI, 16, 15))
+
+    assert env.statuses(THU) == ["PENDING"]
+    assert len(env.actions(MON)) == 1  # 同一 tick 的掃描照常
+    assert "過期排程讀取失敗" in caplog.text
+
+    await env.cog.run_tick(at(FRI, 16, 16))
+    assert env.statuses(THU) == ["CANCELLED"]
+
+
+async def test_non_leader_does_not_cancel_past_rows(env: Env) -> None:
+    await schedule_stale("AAA", THU)
+    env.cog.bot._is_leader_instance = False
+
+    await env.cog._expire(FRI)
+
+    assert env.statuses(THU) == ["PENDING"]
