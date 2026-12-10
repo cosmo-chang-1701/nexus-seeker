@@ -1050,22 +1050,177 @@ async def test_previous_day_negative_quantity_is_silent(env: Env) -> None:
     assert env.keys() == []
 
 
-@pytest.mark.parametrize("raw", ["garbage", {"since": "x", "days": {}}, {"days": 1}])
-async def test_corrupt_state_sends_nothing_and_is_not_treated_as_empty(
-    env: Env, raw: Any
-) -> None:
-    env.hold()
+def _write_raw_state(env: Env, raw: Any) -> None:
     env.db.execute(
         "INSERT OR REPLACE INTO kv_cache (key, value) VALUES (?, ?)",
         (mod.STATE_KEY, json.dumps(raw)),
     )
     env.db.commit()
 
+
+@pytest.mark.parametrize("raw", ["garbage", {"since": "x", "days": {}}, {"days": 1}])
+async def test_corrupt_state_without_since_is_rebuilt_from_today(
+    env: Env, raw: Any
+) -> None:
+    env.hold()
+    _write_raw_state(env, raw)
+
     await env.cog.run_tick(at(FRI, 9, 55))
-    await env.cog.run_tick(LATE)
+
+    assert env.keys() == []  # 啟用日不可考：不補送先前日子
+    assert env.state() == {"since": "2026-12-04", "days": {}, "disabled": False}
+
+
+async def test_corrupted_state_rebuilt_keeps_since_and_catches_up(env: Env) -> None:
+    env.hold()
+    _write_raw_state(env, {"since": WED.isoformat(), "days": "x"})
+
+    await env.cog.run_tick(at(FRI, 9, 55))
+
+    assert env.keys() == [_gap_key(USER, THU)]
+    state = env.state()
+    assert mod._State.from_json(state) is not None
+    assert state["since"] == "2026-12-02"
+    assert state["days"]["2026-12-03"]["complete"] is True
+
+
+async def test_non_bool_disabled_is_corruption_not_a_disable(env: Env) -> None:
+    env.hold()
+    _write_raw_state(env, {"since": WED.isoformat(), "days": {}, "disabled": "yes"})
+
+    await env.cog.run_tick(at(FRI, 9, 55))
+
+    assert env.keys() == [_gap_key(USER, THU)]
+    assert env.state()["disabled"] is False
+
+
+async def test_corrupted_state_keeps_explicit_disable(env: Env) -> None:
+    env.hold()
+    _write_raw_state(env, {"since": WED.isoformat(), "days": "x", "disabled": True})
+
+    await env.cog.run_tick(at(FRI, 9, 55))
 
     assert env.keys() == []
-    assert get_kv_cache(mod.STATE_KEY) == raw  # 不覆寫損毀狀態
+    assert env.state()["since"] == "2026-12-04"
+
+
+async def test_one_day_outage_without_disable_marker_still_catches_up(
+    env: Env,
+) -> None:
+    env.hold()
+    env.set_state(since=WED)  # 舊格式：沒有 disabled 鍵；THU 沒有任何紀錄
+    assert "disabled" not in env.state()
+
+    await env.cog.run_tick(at(FRI, 9, 55))
+
+    assert env.keys() == [_gap_key(USER, THU)]
+
+
+async def test_reenable_after_disable_skips_previous_day_gap(env: Env) -> None:
+    env.hold()
+    env.set_state(since=WED)
+    with patch.object(config, "PUSH_ENGINE_LIVE_MINUS3X_ENABLED", False):
+        await env.cog.run_tick(at(THU, 10, 0))
+    assert env.state()["disabled"] is True
+    assert env.state()["since"] == "2026-12-02"
+    env.notify.assert_not_awaited()
+
+    await env.cog.run_tick(at(FRI, 9, 55))
+
+    assert env.keys() == []
+    assert env.state()["since"] == "2026-12-04"
+    assert env.state()["disabled"] is False
+
+
+async def test_since_reset_write_failure_sends_nothing_and_retries(env: Env) -> None:
+    env.hold()
+    _write_raw_state(env, {"since": WED.isoformat(), "days": {}, "disabled": True})
+    with patch(f"{M}.save_kv_cache", AsyncMock(return_value=False)):
+        await env.cog.run_tick(at(FRI, 9, 55))
+    assert env.keys() == []
+    assert not env.cog._node_done("SINCE", FRI)
+
+    await env.cog.run_tick(at(FRI, 9, 56))
+
+    assert env.keys() == []
+    assert env.state()["since"] == "2026-12-04"
+
+
+@pytest.mark.parametrize(
+    "raw", [None, {"since": None, "days": {}}], ids=["no-state", "no-since"]
+)
+async def test_flags_off_never_enabled_writes_nothing(env: Env, raw: Any) -> None:
+    env.hold()
+    if raw is not None:
+        _write_raw_state(env, raw)
+    with patch.object(config, "PUSH_ENGINE_LIVE_ENABLED", False):
+        await env.cog.run_tick(TAIL)
+
+    assert env.state() == raw
+    assert env.actions() == []
+    env.notify.assert_not_awaited()
+
+
+@pytest.mark.parametrize("gap", ["inputs", "quantity"])
+async def test_no_gap_card_when_same_day_liquidation_row_exists(
+    env: Env, gap: str
+) -> None:
+    await env.seed(execute=FRI, created=THU)  # 尾盤已排程清倉
+    if gap == "inputs":
+        env.hold()
+        env.set_inputs(vts=math.nan)
+    else:
+        env.hold(quantity="abc")
+
+    await env.cog.run_tick(VERIFY)
+
+    assert not [k for k in env.keys() if "_gap_" in k]
+    assert env.state()["days"]["2026-12-03"]["handled"] == [f"{USER}:SQQQ"]
+    assert env.cog._node_done("VERIFY", THU)
+
+
+async def test_same_day_row_read_failure_sends_no_gap_card(env: Env) -> None:
+    env.hold()
+    env.set_inputs(vts=math.nan)
+    with patch(f"{M}.get_latest_action", side_effect=RuntimeError("x")):
+        await env.cog.run_tick(VERIFY)
+
+    env.notify.assert_not_awaited()
+    assert not env.cog._node_done("VERIFY", THU)
+
+
+async def test_pending_row_p0_retried_only_before_execution_day(env: Env) -> None:
+    p0_key = f"push_live_minus3x_p0_{USER}_SQQQ_20261203"
+    await env.seed(execute=FRI, created=THU)  # 已排程但 P0 卡未送出
+    env.hold()
+
+    await env.cog.run_tick(LATE)  # MISSED：執行日未到，以原去重鍵補推
+
+    assert env.keys() == [p0_key]
+    assert "VTS 0.90 < 1.00" in env.last_embed().description
+
+    env.sent.clear()  # 模擬長週末後去重鍵已被清理
+    env.set_state(since=WED)
+    restarted = Minus3xLiveSchedulerCog(env.cog.bot)
+    # 擋下 09:55 提醒，讓該列在執行日當天仍為 PENDING
+    with patch(f"{M}.get_actions_for_date", side_effect=RuntimeError("x")):
+        await restarted.run_tick(at(FRI, 9, 55))
+
+    assert env.statuses() == ["PENDING"]
+    assert env.keys() == []
+    assert env.state()["days"]["2026-12-03"]["complete"] is True
+
+
+async def test_state_read_failure_does_not_mark_window_done(env: Env) -> None:
+    env.hold()
+    with patch(f"{M}.get_kv_cache_or_raise", side_effect=RuntimeError("kv down")):
+        await env.cog.run_tick(TAIL)
+    assert not env.cog._node_done("TAIL", THU)
+
+    await env.cog.run_tick(at(THU, 15, 31))
+
+    assert env.cog._node_done("TAIL", THU)
+    assert env.state()["days"]["2026-12-03"]["complete"] is True
 
 
 async def test_state_read_failure_sends_nothing_but_evaluation_continues(

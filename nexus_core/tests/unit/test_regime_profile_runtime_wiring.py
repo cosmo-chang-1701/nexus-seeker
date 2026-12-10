@@ -329,6 +329,7 @@ def _order(**over: Any) -> dict[str, Any]:
         "validity": "GTC_90",
         "stop_price": 96.0,
         "quantity": 20.0,
+        "created_at": "2026-12-01 15:00:00",
     }
     row.update(over)
     return row
@@ -375,6 +376,8 @@ async def test_ch4_macro_gain_exception_with_stop_order(h: Harness) -> None:
         {"stop_price": None},
         {"quantity": None},
         {"symbol": "AMD"},
+        {"created_at": None},
+        {"created_at": "2026-09-04 15:00:00"},  # 距判定時刻逾 90 天
     ],
 )
 async def test_ch4_macro_gain_exception_rejects_unprotective_order(
@@ -383,6 +386,15 @@ async def test_ch4_macro_gain_exception_rejects_unprotective_order(
     await _tail_tick(h, MagicMock(return_value=[_order(**over)]))
     assert len(_macro_flatten_rows(h)) == 1
     assert h.log_entries("CH4_MACRO_KEEP") == []
+
+
+async def test_ch4_macro_gain_exception_ages_order_by_tick_time(h: Harness) -> None:
+    # 距判定時刻（2026-12-04）85 天：以 tick 時間而非系統時間計算效期
+    await _tail_tick(
+        h, MagicMock(return_value=[_order(created_at="2026-09-10 20:30:00")])
+    )
+    assert len(h.log_entries("CH4_MACRO_KEEP")) == 1
+    assert _macro_flatten_rows(h) == []
 
 
 async def test_ch4_macro_gain_exception_order_read_failure(h: Harness) -> None:

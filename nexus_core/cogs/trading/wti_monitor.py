@@ -209,7 +209,7 @@ class WtiMonitorCog(commands.Cog, name="WtiMonitorCog"):
                     )
 
                     embed = create_wti_alert_embed(analysis)
-                    await notify(
+                    queued = await notify(
                         self.bot,
                         uid,
                         "alpha_wti_oil",
@@ -217,8 +217,13 @@ class WtiMonitorCog(commands.Cog, name="WtiMonitorCog"):
                         dedup_key=cache_key,
                     )
 
+                    status = (
+                        "已排入 DM 佇列"
+                        if queued
+                        else "未入列（非 leader、頻道關閉或今日已送）"
+                    )
                     logger.warning(
-                        f"🛢️ [WTI Alert] 已發送 {alert_type.value} 警報給使用者 {uid} "
+                        f"🛢️ [WTI Alert] {alert_type.value} 警報{status}，使用者 {uid} "
                         f"(現價: ${current_price:.2f}, 閾值: {threshold})"
                     )
                 except Exception as e:

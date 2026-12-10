@@ -401,6 +401,7 @@ __all__ = [
     "save_kv_cache",
     "save_kv_cache_many",
     "get_kv_cache",
+    "get_kv_cache_or_raise",
     "get_kv_cache_with_age",
     "get_kv_cache_with_updated_at",
     "get_kv_cache_session_fresh",

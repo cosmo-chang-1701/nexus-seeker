@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pandas as pd
 import pytest
 
+from database.rollover_audit import DELIVERY_QUEUED
 from market_analysis.dynamic_rollover.models import DynamicRegime
 from market_analysis.dynamic_rollover.regime_classifier import classify_dynamic_regime
 from market_analysis.dynamic_rollover.structural_signals import (
@@ -334,7 +335,7 @@ class TestUoaHistoryRows:
 
 
 # ---------------------------------------------------------------------------
-# 7. 派發端乾跑閘門（跨情境，以 entry_regime 為鍵）
+# 7. 派發端：帶 III-B 標籤的指令照常推播（無專屬閘門）
 # ---------------------------------------------------------------------------
 def _iii_b_instruction() -> dict:
     return {
@@ -354,7 +355,7 @@ def _iii_b_instruction() -> dict:
     }
 
 
-async def _run_iii_b_cycle(dry_run: bool) -> tuple[Any, Any]:
+async def _run_iii_b_cycle() -> tuple[Any, Any]:
     import time as _time
 
     from cogs.trading.portfolio_monitor import PortfolioMonitorCog
@@ -417,21 +418,16 @@ async def _run_iii_b_cycle(dry_run: bool) -> tuple[Any, Any]:
             # RolloverActionView 還是 ManualOverrideView。
             return_value=MagicMock(),
         ),
-        patch("cogs.trading.portfolio_monitor.config.REGIME_III_B_DRY_RUN", dry_run),
     ):
         await cog.monitor_real_portfolio_task()
     return bot, mock_audit
 
 
-class TestDryRunGate:
+class TestIIIBDispatch:
     @pytest.mark.asyncio
-    async def test_dry_run_suppresses_dm_but_keeps_audit(self) -> None:
-        bot, mock_audit = await _run_iii_b_cycle(dry_run=True)
-        bot.queue_dm.assert_not_awaited()
-        mock_audit.assert_awaited()
-
-    @pytest.mark.asyncio
-    async def test_flag_off_delivers_dm(self) -> None:
-        """證明上一支的「不推播」是乾跑旗標造成的，而不是測試環境本來就不會推播。"""
-        bot, _mock_audit = await _run_iii_b_cycle(dry_run=False)
+    async def test_iii_b_instruction_is_delivered_like_any_other(self) -> None:
+        bot, mock_audit = await _run_iii_b_cycle()
         bot.queue_dm.assert_awaited()
+        mock_audit.assert_awaited()
+        assert mock_audit.await_args is not None
+        assert mock_audit.await_args.kwargs["delivery_status"] == DELIVERY_QUEUED

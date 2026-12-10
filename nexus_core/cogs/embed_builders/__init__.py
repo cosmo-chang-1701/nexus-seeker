@@ -72,7 +72,6 @@ from cogs.embed_builders._embed_helpers import (
     _add_liquidity_fields,
     _add_strategy_upgrade_fields,
     _add_risk_optimization_fields,
-    _add_hedge_unlock_fields,
     _add_ai_verification_fields,
 )
 
@@ -126,7 +125,6 @@ from cogs.embed_builders.watchlist_embeds import (
 # ── Report Embeds ─────────────────────────────────────────────────────────────
 from cogs.embed_builders.report_embeds import (
     create_portfolio_report_embed,
-    create_transition_suggestion_embed,
     build_vtr_stats_embed,
     build_scan_report,
     create_ddp_embed,
@@ -242,7 +240,6 @@ __all__ = [
     "_add_liquidity_fields",
     "_add_strategy_upgrade_fields",
     "_add_risk_optimization_fields",
-    "_add_hedge_unlock_fields",
     "_add_ai_verification_fields",
     # Scan embeds
     "_format_uoa_field",
@@ -281,7 +278,6 @@ __all__ = [
     "create_set_watchlist_result_embed",
     # Report embeds
     "create_portfolio_report_embed",
-    "create_transition_suggestion_embed",
     "build_vtr_stats_embed",
     "build_scan_report",
     "create_ddp_embed",

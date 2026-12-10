@@ -9,8 +9,9 @@
 本引擎只「算」：不寫 DB、不推播、不讀乾跑旗標（由呼叫端接線處理）。
 """
 
+import asyncio
 from dataclasses import replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
@@ -90,15 +91,26 @@ def _resolve_holding_trading_days(
         return None
 
 
-def _previous_trading_day(today: date) -> date:
-    """today 之前最近一個 NYSE 交易日（最多回看 10 天；找不到拋 ValueError）。"""
-    from market_time import is_nyse_trading_day
+def _has_pending_minus3x_liquidation(user_id: int) -> bool:
+    """使用者是否有未結案的 LIVE −3x 清倉排程（同步日曆與 SQLite，須在執行緒中呼叫）。
 
-    for back in range(1, 11):
-        candidate = today - timedelta(days=back)
-        if is_nyse_trading_day(candidate):
-            return candidate
-    raise ValueError("回看 10 天內找不到交易日")
+    只計入「前一交易日起」的列：更舊的殘留列（排程 Cog 會逐筆收尾）絕不可永久壓制避險建議。
+    讀取失敗直接拋出，由呼叫端 fail-closed。
+    """
+    import market_time
+    from database.push_engine_state import (
+        ACTION_MINUS3X_LIQUIDATE,
+        MODE_LIVE,
+        has_open_action,
+    )
+    from market_analysis.mdd_guard import previous_trading_day
+
+    floor_day = previous_trading_day(
+        datetime.now(_NY_TZ).date(), market_time.is_nyse_trading_day
+    )
+    return has_open_action(
+        user_id, MODE_LIVE, ACTION_MINUS3X_LIQUIDATE, floor_day.isoformat()
+    )
 
 
 def _pick_tier1_inverse_symbol(symbols: List[str]) -> str:
@@ -178,21 +190,9 @@ async def evaluate_regime_hedge_impl(
     # 清倉排程就不再產生任何避險建議（避免在出場日建議加碼 −3x）；排程讀取失敗 fail-closed。
     live_minus3x = config.minus3x_live_enabled()
     if live_minus3x:
-        from database.push_engine_state import (
-            ACTION_MINUS3X_LIQUIDATE,
-            MODE_LIVE,
-            has_open_action,
-        )
-
         try:
-            # 只計入「前一交易日起」的未結案排程：更舊的殘留列（排程 Cog 會逐筆收尾）
-            # 絕不可永久壓制避險建議
-            floor_day = _previous_trading_day(datetime.now(_NY_TZ).date())
-            pending_liquidation = has_open_action(
-                user_id,
-                MODE_LIVE,
-                ACTION_MINUS3X_LIQUIDATE,
-                floor_day.isoformat(),
+            pending_liquidation = await asyncio.to_thread(
+                _has_pending_minus3x_liquidation, user_id
             )
         except Exception as e:
             logger.error(

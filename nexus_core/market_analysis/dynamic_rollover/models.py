@@ -151,7 +151,7 @@ class DynamicRegime(str, Enum):
     )
     # 右側趨勢延續態：已在趨勢中、非突破瞬間。路由至多時間框架擠壓規則（現行）；
     # 分類條件一改判「持續站穩」、UOA 條件改為 _ENTRY_UOA_LOOKBACK_DAYS 交易日回看窗。
-    # 乾跑期間由 config.REGIME_III_B_DRY_RUN 在派發端攔截，不推播只記稽核。
+    # III-B 目前僅供分類與標籤顯示（前向紀錄、/x），派發端沒有對應的攔截閘門。
     REGIME_III_B_TREND_CONTINUATION = "REGIME_III_B_TREND_CONTINUATION"
     REGIME_IV_STRUCTURAL_CAP_CRISIS = (
         "REGIME_IV_STRUCTURAL_CAP_CRISIS"  # 結構封頂／危機態：強制鎖定

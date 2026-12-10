@@ -256,7 +256,7 @@ flowchart TD
    | `margin.py` 無 `stock` 分支 | 空頭現貨保證金恆為 $0$，`portfolio_heat` 顯示 $0\%$，$30\%/50\%$ 熱度煞車完全失效 | 新增 Reg-T 初始保證金（市值 $\times 50\%$） |
    | `calculate_auto_capital` 用帶號 `quantity` | 空頭從總資本中**扣除**自身名目，壓縮所有百分比的共同分母 | 改取絕對值（帳戶規模是量值） |
    | 重新對沖建議（`evaluate_rehedge_necessity`，已移除）單邊比較 | 淨空頭曝險再大都不觸發個人風險上限 | 當時改為 `abs(exposure) > risk_limit` 雙邊判定；該函式與其 Re-hedge 推播已因死碼清理移除 |
-   | 解除對沖建議（`suggest_hedge_unlock`，已移除）把負 Delta 等同對沖 | 在多頭共振訊號時建議平掉使用者刻意建立的做空論點 | 當時新增 `_sum_hedge_only_delta()`，僅計入 `trade_category == "HEDGE"` 的部位；函式已移除，輔助函式保留但無呼叫端 |
+   | 解除對沖建議（`suggest_hedge_unlock`，已移除）把負 Delta 等同對沖 | 在多頭共振訊號時建議平掉使用者刻意建立的做空論點 | 當時改為僅計入 `trade_category == "HEDGE"` 的部位；該建議函式與其輔助函式皆已移除 |
    | `anti_washout` 的 `current_alloc` 為負 | 衛星再平衡**永遠無法削減過大的空頭** | 分子分母同步取絕對值 |
    | `portfolio_monitor` 的 `total_val` 帶號加總 | 多空互相抵銷，高估其餘部位的配置比例 | 改取絕對值 |
    | `margin_defense` 的 `satellite_value` 帶號加總 | 空頭**降低**測得曝險，恰在槓桿最高時抑制保證金訊號 | 改取絕對值 |

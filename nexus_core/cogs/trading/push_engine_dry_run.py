@@ -166,6 +166,7 @@ EXECUTION_WINDOW_END = GRACE + timedelta(minutes=5)  # 10:00 起算至 10:20（�
 TAIL_WINDOW = timedelta(minutes=15)
 VERIFY_WINDOW = timedelta(minutes=15)
 OVERDUE_LOOKBACK_DAYS = 7
+_GTC_90_LIFETIME = timedelta(days=90)
 
 NODE_REMINDER = "REMINDER"
 NODE_EXECUTION = "EXECUTION"
@@ -333,12 +334,24 @@ def _read_holdings_strict(user_id: int) -> list[dict[str, Any]]:
     return result
 
 
+def _gtc90_still_live(created_at: object, now_utc: datetime) -> bool:
+    """GTC_90 委託是否仍在 90 天效期內；`created_at` 缺值或無法解析回 False。
+
+    `created_at` 為 SQLite `CURRENT_TIMESTAMP`（UTC，`YYYY-MM-DD HH:MM:SS`）。
+    """
+    try:
+        created = datetime.strptime(str(created_at), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return False
+    return now_utc - created.replace(tzinfo=timezone.utc) <= _GTC_90_LIFETIME
+
+
 def _has_stop_market_protection(
-    orders: list[dict[str, Any]], symbol: str, shares: float
+    orders: list[dict[str, Any]], symbol: str, shares: float, *, now_utc: datetime
 ) -> bool:
     """是否有一張涵蓋全部持股、可保護隔夜部位的 STOP MARKET 賣單。
 
-    僅 GTC_90 能保護隔夜持倉；任一欄位缺值或無效的列不算。
+    僅未逾 90 天效期的 GTC_90 能保護隔夜持倉；任一欄位缺值或無效的列不算。
     """
     for order in orders:
         stop = _finite(order.get("stop_price"))
@@ -348,6 +361,7 @@ def _has_stop_market_protection(
             and str(order.get("side") or "").upper() == "SELL"
             and str(order.get("order_type") or "").upper() == "STOP"
             and str(order.get("validity") or "").upper() == "GTC_90"
+            and _gtc90_still_live(order.get("created_at"), now_utc)
             and stop is not None
             and stop > 0
             and qty is not None
@@ -1626,14 +1640,19 @@ class PushEngineDryRunCog(commands.Cog):
             return None
 
     async def _ch4_stop_protected(
-        self, user_id: int, symbol: str, shares: Optional[float]
+        self,
+        user_id: int,
+        symbol: str,
+        shares: Optional[float],
+        *,
+        now_utc: datetime,
     ) -> bool:
         held = _finite(shares)
         if held is None or held <= 0:
             return False
         try:
             orders = await asyncio.to_thread(get_user_active_orders, user_id)
-            return _has_stop_market_protection(orders, symbol, held)
+            return _has_stop_market_protection(orders, symbol, held, now_utc=now_utc)
         except Exception as exc:
             logger.warning(
                 f"[PushEngineDryRun] 讀取使用者 {user_id} 委託單失敗，視為沒有停損保護: {exc}"
@@ -1761,7 +1780,7 @@ class PushEngineDryRunCog(commands.Cog):
                     protected = False
                     if profile.ch4_macro_keep_min_gain_pct is not None:
                         protected = await self._ch4_stop_protected(
-                            user_id, symbol, ch4_pos.shares
+                            user_id, symbol, ch4_pos.shares, now_utc=now_utc
                         )
                     decision = await asyncio.to_thread(
                         evaluate_ch4_macro_overnight_flatten,

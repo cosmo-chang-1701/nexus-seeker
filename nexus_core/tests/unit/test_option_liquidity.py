@@ -72,3 +72,25 @@ async def test_exception_is_none() -> None:
         f"{M}.get_all_option_expiries", AsyncMock(side_effect=RuntimeError("x"))
     ):
         assert await load_option_liquidity("NVDA", 200.0, TODAY) is None
+
+
+async def test_nan_strike_first_row_is_never_atm() -> None:
+    data = chain((float("nan"), 0.1, 1.0), (200.0, 0.95, 1.05))
+    result, _ = await run([expiry(30)], data)
+    assert result is True
+
+
+async def test_all_strikes_non_finite_is_none() -> None:
+    data = chain((float("nan"), 0.95, 1.05), (float("inf"), 0.95, 1.05))
+    result, _ = await run([expiry(30)], data)
+    assert result is None
+
+
+@pytest.mark.parametrize("spot", [float("nan"), float("inf"), 0.0, -1.0])
+async def test_invalid_spot_is_none(spot: float) -> None:
+    data = chain((200.0, 0.95, 1.05))
+    with (
+        patch(f"{M}.get_all_option_expiries", AsyncMock(return_value=[expiry(30)])),
+        patch(f"{M}.get_option_chain", AsyncMock(return_value=data)),
+    ):
+        assert await load_option_liquidity("NVDA", spot, TODAY) is None

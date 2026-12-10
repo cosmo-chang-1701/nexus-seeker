@@ -20,7 +20,6 @@ from cogs.embed_builders._embed_helpers import (
     _add_liquidity_fields,
     _add_strategy_upgrade_fields,
     _add_risk_optimization_fields,
-    _add_hedge_unlock_fields,
     _add_ai_verification_fields,
     _add_ansi_field_safely,
     _ansi_tree_lines,
@@ -86,7 +85,6 @@ def create_scan_embed(data: Any, user_capital: Any = 100000.0):  # type: ignore
 
     # 🚀 執行優化回饋顯示
     _add_risk_optimization_fields(embed, data, user_capital)
-    _add_hedge_unlock_fields(embed, data)
 
     add_news_field(embed, data.get("news_text"))
     _add_ai_verification_fields(embed, data)

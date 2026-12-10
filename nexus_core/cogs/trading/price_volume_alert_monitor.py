@@ -200,7 +200,7 @@ class PriceVolumeAlertMonitorCog(commands.Cog, name="PriceVolumeAlertMonitorCog"
             try:
                 embed = create_price_volume_alert_embed(watch, bar)
                 # 向上突破以「1 單位進場」、向下跌破以「持倉出場」衡量照做的效果
-                await notify(
+                queued = await notify(
                     self.bot,
                     watch.user_id,
                     "alpha_price_volume_watch",
@@ -219,8 +219,13 @@ class PriceVolumeAlertMonitorCog(commands.Cog, name="PriceVolumeAlertMonitorCog"
                     ),
                 )
 
+                status = (
+                    "已排入 DM 佇列"
+                    if queued
+                    else "未入列（非 leader、頻道關閉或今日已送）"
+                )
                 logger.warning(
-                    f"📊 [價量監測] 已發送 {watch.symbol} 警報給使用者 {watch.user_id} "
+                    f"📊 [價量監測] {watch.symbol} 警報{status}，使用者 {watch.user_id} "
                     f"(收盤: ${bar.close:.2f}, 目標: ${watch.target_price:.2f}, "
                     f"方向: {watch.direction.value})"
                 )

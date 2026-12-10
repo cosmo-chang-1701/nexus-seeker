@@ -6,6 +6,8 @@
 - 次一交易日 09:55 ET 預告、10:00–10:15 ET 推播執行卡；兩次都重核仍為短部位。
 - 狀態只存 `push_engine_scheduled_actions`（LIVE），以 UNIQUE、狀態轉移與
   當日去重鍵保證重啟與重複 tick 不重送。
+- 同日後續掃描出現新觸發種類時併入當日已排的 PENDING 列（每類條件只留一行）。
+- 執行日早於今日仍未結案的排程於下一交易日逾期階段取消、不推播。
 - 單一不重複訊號：同合約、觸發種類（PROFIT／DTE／EARNINGS／EXPIRY，不比內嵌
   數字的原因字串）未新增，且距前次已送達排程未滿 5 個交易日，不再排程；
   前次已取消、前次過期仍未送達或內容無法解析則放行。
@@ -42,7 +44,9 @@ from database.push_engine_state import (
     ScheduledAction,
     get_actions_for_date,
     get_latest_action,
+    get_open_actions_before,
     schedule_action,
+    update_action_reason,
     update_action_status,
 )
 from discord.ext import commands, tasks
@@ -66,6 +70,9 @@ logger = logging.getLogger(__name__)
 _SCAN_DEADLINE_ET = time(20, 0)
 _PRESCAN_LEAD = timedelta(minutes=10)
 _STRIKE_TOLERANCE = 1e-6
+# 卡片原因行的顯示順序（以首個空白前的條件名稱分類）
+_PROFIT_FAMILY = "獲利"
+_REASON_FAMILY_ORDER = (_PROFIT_FAMILY, "DTE", "距財報")
 
 SendKind = Literal["REMINDER", "EXECUTION"]
 
@@ -184,6 +191,43 @@ def _previous_kinds(raw: Optional[str]) -> Optional[tuple[str, ...]]:
     if not isinstance(kinds, list) or not all(isinstance(k, str) for k in kinds):
         return None
     return tuple(kinds)
+
+
+def _reason_family(reason: str) -> str:
+    return reason.split(" ", 1)[0]
+
+
+def _family_rank(family: str) -> int:
+    if family in _REASON_FAMILY_ORDER:
+        return _REASON_FAMILY_ORDER.index(family)
+    return len(_REASON_FAMILY_ORDER)
+
+
+def _merge_payload(raw: Optional[str], item: _Candidate) -> Optional[str]:
+    """將本次掃描併入既有排程內容；既有內容無法解析回傳 None（呼叫端不改寫）。
+
+    原因字串內嵌數字（兩次掃描不同），故每類條件只留一行：本次有則取本次，
+    否則沿用既有。`profit_pct`／`close_mid` 必須與獲利行出自同一次掃描：沿用
+    既有獲利行時兩者一併沿用；其餘情況本次已知取本次，否則沿用既有。
+    """
+    stored = _parse_payload(raw)
+    stored_kinds = _previous_kinds(raw)
+    if stored is None or stored_kinds is None:
+        return None
+    data: dict[str, Any] = json.loads(raw or "")
+    lines = {_reason_family(r): r for r in (*stored.reasons, *item.reasons)}
+    data["reasons"] = [lines[family] for family in sorted(lines, key=_family_rank)]
+    data["reason_kinds"] = list(dict.fromkeys((*stored_kinds, *item.kinds)))
+    data["contracts"] = item.contracts
+    keeps_stored_profit_line = any(
+        _reason_family(r) == _PROFIT_FAMILY for r in stored.reasons
+    ) and not any(_reason_family(r) == _PROFIT_FAMILY for r in item.reasons)
+    if not keeps_stored_profit_line:
+        if item.profit_pct is not None:
+            data["profit_pct"] = item.profit_pct
+        if item.close_mid is not None:
+            data["close_mid"] = item.close_mid
+    return json.dumps(data, ensure_ascii=False)
 
 
 def _held_contracts(
@@ -334,7 +378,10 @@ class CcCloseSchedulerCog(commands.Cog):
         return True
 
     async def _scan(self, today: date) -> Optional[list[str]]:
-        """掃描並排程；回傳缺報價合約清單，部位讀取失敗回傳 None。"""
+        """掃描並排程；回傳缺報價合約清單。
+
+        部位、前次排程或併入時的讀取失敗回傳 None（本輪不算完成，稍後重試）。
+        """
         try:
             rows = await asyncio.to_thread(get_trade_positions_strict)
         except Exception as exc:
@@ -443,6 +490,7 @@ class CcCloseSchedulerCog(commands.Cog):
                     f"[CcClose] {action_symbol} 觸發未變且仍在重推窗內，不重複排程"
                 )
 
+        merge_failed = False
         for user_id, action_symbol, item in to_schedule:
             payload = json.dumps(
                 {
@@ -457,7 +505,7 @@ class CcCloseSchedulerCog(commands.Cog):
                 },
                 ensure_ascii=False,
             )
-            await schedule_action(
+            inserted = await schedule_action(
                 user_id,
                 MODE_LIVE,
                 action_symbol,
@@ -466,7 +514,55 @@ class CcCloseSchedulerCog(commands.Cog):
                 today.isoformat(),
                 nxt.isoformat(),
             )
-        return unquoted
+            if not inserted and not await self._merge_scheduled(
+                user_id, action_symbol, item, today, nxt
+            ):
+                merge_failed = True
+        # 併入讀取失敗：其餘合約照常排完，但本輪不算完成（重跑為冪等）
+        return None if merge_failed else unquoted
+
+    async def _merge_scheduled(
+        self,
+        user_id: int,
+        action_symbol: str,
+        item: _Candidate,
+        today: date,
+        nxt: date,
+    ) -> bool:
+        """今日已排過同一合約：把本次掃描併入仍為 PENDING 的那一列。
+
+        僅讀取失敗回傳 False（呼叫端須重試）；其餘不併入的情況回傳 True。
+        """
+        try:
+            row = await asyncio.to_thread(
+                get_latest_action,
+                user_id,
+                MODE_LIVE,
+                action_symbol,
+                ACTION_CC_CLOSE,
+            )
+        except Exception as exc:
+            logger.error(f"[CcClose] {action_symbol} 當日排程讀取失敗，稍後重試: {exc}")
+            return False
+        if (
+            row is None
+            or row.created_trade_date != today.isoformat()
+            or row.execute_trade_date != nxt.isoformat()
+            or row.status != ACTION_STATUS_PENDING
+        ):
+            logger.info(
+                f"[CcClose] {action_symbol} 無今日建立的 PENDING 排程可併入，略過"
+            )
+            return True
+        merged = _merge_payload(row.reason, item)
+        if merged is None:
+            logger.warning(f"[CcClose] 排程 {row.id} 內容無法解析，不併入本次掃描")
+            return True
+        if not self._is_leader():
+            return True
+        if await update_action_reason(row.id, merged) == 0:
+            logger.warning(f"[CcClose] 排程 {row.id} 已非 PENDING，本次掃描未併入")
+        return True
 
     # ── 推播與逾期 ──────────────────────────────────────────────────
     async def _actions(
@@ -575,6 +671,25 @@ class CcCloseSchedulerCog(commands.Cog):
         for action in actions:
             logger.warning(
                 f"[CcClose] CC 平倉排程逾時未推播，已取消: {action.id} {action.symbol}"
+            )
+            await update_action_status(action.id, ACTION_STATUS_CANCELLED)
+
+        # 執行日已過仍未結案（臨時休市、整日停機）：卡片已過時，只取消不推播
+        try:
+            stale = await asyncio.to_thread(
+                lambda: get_open_actions_before(
+                    MODE_LIVE, ACTION_CC_CLOSE, today.isoformat()
+                )
+            )
+        except Exception as exc:
+            logger.error(f"[CcClose] 過期排程讀取失敗，下一分鐘重試: {exc}")
+            return
+        for action in stale:
+            if not self._is_leader():
+                return
+            logger.warning(
+                f"[CcClose] 執行日 {action.execute_trade_date} 已過仍未結案，已取消: "
+                f"{action.id} {action.symbol}"
             )
             await update_action_status(action.id, ACTION_STATUS_CANCELLED)
 

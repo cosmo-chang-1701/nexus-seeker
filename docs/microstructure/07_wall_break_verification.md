@@ -89,6 +89,8 @@ $$
 
 結算時效：待結算事件只能在事件日之後的第一個 NYSE 交易日結算（`T1_MAX_SESSION_GAP = 1`，以 `market_time.count_nyse_sessions_after` 計，假日不算、半日市算）。已逾期（相隔 $\ge 2$ 個交易日，例如長期停機或標的被移除後重新加入）者標記為 `EXPIRED`（逾期未結算），只紀錄、不評估、不推播，也不計入該輪的結算清單。今日非交易日（相隔 0）或日曆計算失敗時維持 pending，不得過期。
 
+**逾期清掃（03:00 ET 維護）**：上述判定只在標的被深度掃描且取得非過期 GEX 時才會執行；已離開自選清單或 GEX 長期過期的事件永遠輪不到。因此 03:00 ET 維護另以 `expire_stale_pending_t1_events()` 把事件日早於今日 7 個日曆日、`t1_verdict` 仍為空的 `CLOSE_BEYOND` 事件寫成 `EXPIRED`，標籤「逾期未結算（未再掃描）」（`t1_gates_json` 記 `{"reason": "stale_sweep"}`，`t1_trade_date` 維持空值，因為從未做過結算掃描）。
+
 ---
 
 ## 3. 決策邏輯與狀態機 / 流程圖
@@ -270,6 +272,7 @@ $$
 | `CONFIRMATION_WINDOW_ET` | `11:30–15:20 ET` | 資金試算與升級的確認期 | `nexus_core/market_analysis/push_engine/clock.py` |
 | T+1 最早時間 | `10:00 ET` | 當日第一個不早於 10:00 且 GEX 非過期的 30 分鐘掃描 | `nexus_core/services/wall_break_service.py` |
 | `T1_MAX_SESSION_GAP` | `1` | 事件日後最多 1 個 NYSE 交易日內結算，逾期標 `EXPIRED`（`T1_EXPIRED_VERDICT`） | `nexus_core/services/wall_break_service.py` |
+| 逾期清掃年限 | 7 個日曆日 | 03:00 ET 維護：事件日早於此仍未結算者標 `EXPIRED` | `nexus_core/cogs/trading/scheduler.py`、`nexus_core/database/wall_break.py` |
 | `wall_anchor` 保留期 | 14 日 | 03:00 ET 維護 `purge_stale_wall_break()` | `nexus_core/database/wall_break.py` |
 | `wall_break_events`／`wall_break_t1_sent` 保留期 | 180 日 | 同上 | `nexus_core/database/wall_break.py` |
 | `WALL_BREAK_ALERT_ENABLED` | 預設 `true` | 環境變數；僅抑制推播 | `nexus_core/config.py` |
@@ -300,7 +303,7 @@ $$
 
 - 只有 CLOSE_BEYOND 事件在 T+1 結算；WICK_REJECT 事件直接終局為 FAKE，沒有 T+1 列。盤中為 FAKE 的 CLOSE_BEYOND 事件仍會結算並記錄。
 - 只推播盤中 CANDIDATE 與 T+1 CONFIRMED；FAKE／UNDETERMINED 只記錄。
-- 逾期未結算（事件日後第一個 NYSE 交易日之外才輪到結算）的 CLOSE_BEYOND 事件寫入 `t1_verdict = 'EXPIRED'`，只紀錄、不推播。日後任何校準必須排除 EXPIRED 列；`wall-break-report`（[`../architecture/05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.21）只在 T+1 階段排除 `EXPIRED` 與未結算列（其盤中觀測照常採用）。
+- 逾期未結算（事件日後第一個 NYSE 交易日之外才輪到結算）的 CLOSE_BEYOND 事件寫入 `t1_verdict = 'EXPIRED'`，只紀錄、不推播；超過 7 個日曆日仍未被掃描結算者由 03:00 ET 逾期清掃同樣寫成 `EXPIRED`（§2.6）。日後任何校準必須排除 EXPIRED 列；`wall-break-report`（[`../architecture/05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.21）只在 T+1 階段排除 `EXPIRED` 與未結算列（其盤中觀測照常採用）。
 - 去重鍵：`wall_break_{uid}_{SYM}_{direction}_{trigger}_{YYYYMMDD}` 與 `wall_break_t1_{uid}_{SYM}_{direction}_{YYYYMMDD}`；突破方向進場卡的鍵與持久去重見 §3.3.6。
 - 盤中候選與跌破 T+1 的 `DispatchRecord`，signal_kind 為 `INFO`、scenario 為標籤（進場卡的紀錄見 §3.3.6；只有被推播的案例會進 `notify`，故為 `TRUE_BREAKOUT`／`TRUE_BREAKDOWN`，T+1 加後綴 `_T1`）、action 為 `WALL_BREAK_CLOSE_BEYOND`（盤中候選）或 `WALL_BREAK_T1_CLOSE_BEYOND`（T+1 確認）。WICK_REJECT、FAKE、UNDETERMINED 不會派發，因此沒有派發紀錄。
 - 通知頻道 `alpha_wall_break`（📡 盤中情報、`INTEL`、`INTRADAY`、雜訊、預設開啟），標籤「🧱 GEX 牆突破／跌破確認推播 (自選標的，未校準)」，可於 `/notif_settings` 開關。遷移 `v097` 依使用者明確的 `alpha_price_volume_watch` 設定回填，已靜音盤中雜訊者不會被悄悄重新訂閱。

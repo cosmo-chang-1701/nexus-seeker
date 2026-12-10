@@ -1,5 +1,6 @@
 """兩級體制避險引擎 (market_analysis.dynamic_rollover.regime_hedge) 單元測試。"""
 
+import threading
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Iterator, List, Optional
@@ -614,3 +615,28 @@ async def test_both_flags_on_previous_trading_day_row_still_suppresses() -> None
         out = await _run([_asset("NVDA", 50000.0, put_wall=120.0)], "NORMAL")
 
     assert out == []
+
+
+async def test_open_action_check_runs_off_event_loop() -> None:
+    loop_thread = threading.get_ident()
+    calendar_threads: List[int] = []
+    db_threads: List[int] = []
+
+    def _calendar(day: date) -> bool:
+        calendar_threads.append(threading.get_ident())
+        return True
+
+    def _has_open(*_: Any) -> bool:
+        db_threads.append(threading.get_ident())
+        return True  # 命中即返回，之後不再有其他日曆呼叫
+
+    with (
+        _flags(True, True),
+        patch("market_time.is_nyse_trading_day", _calendar),
+        patch(_HAS_OPEN, _has_open),
+    ):
+        out = await _run([_asset("NVDA", 50000.0, put_wall=120.0)], "NORMAL")
+
+    assert out == []
+    assert calendar_threads and loop_thread not in calendar_threads
+    assert db_threads and loop_thread not in db_threads

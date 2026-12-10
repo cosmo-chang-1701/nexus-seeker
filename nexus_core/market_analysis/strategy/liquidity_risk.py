@@ -184,7 +184,6 @@ def apply_vix_ladder(vix_spot: Optional[float]) -> VixTier:
     - sto_delta_cap: STO Delta 上限 (負數)
     - sizing_multiplier: 倉位大小乘數
     - kelly_fraction_override: 可選的 Kelly 分數覆寫
-    - vtr_entry_allowed: 是否允許 VTR 自動建倉
     """
     return get_vix_tier(vix_spot)
 

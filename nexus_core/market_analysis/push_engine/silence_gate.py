@@ -581,8 +581,14 @@ def evaluate_ch4_macro_overnight_flatten(
     failures: list[str] = []
     if not stop_ok:
         failures.append("停損價缺值（fail-closed）")
-    if not mdd_ok or rolling_30d_mdd is None:
+    if (
+        rolling_30d_mdd is None
+        or isinstance(rolling_30d_mdd, bool)
+        or not _finite_float(rolling_30d_mdd)
+    ):
         failures.append("30 日 MDD 缺值（fail-closed）")
+    elif not mdd_ok:
+        failures.append("30 日 MDD 為正值（無效，fail-closed）")
     elif rolling_30d_mdd <= keep_min_mdd + _EPS:
         failures.append(
             f"30 日 MDD {_pct_text(rolling_30d_mdd * 100)} ≤ {keep_mdd_text}"

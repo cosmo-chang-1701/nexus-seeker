@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from datetime import date
+from numbers import Real
 from typing import Optional
 
 from market_analysis.push_engine.ch1_scoring import (
@@ -19,7 +21,15 @@ logger = logging.getLogger(__name__)
 OPTION_LIQUIDITY_TIMEOUT_SECONDS: float = 10.0
 
 
+def _is_finite_number(value: object) -> bool:
+    return (
+        isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
+    )
+
+
 async def _load(symbol: str, spot: float, today: date) -> Optional[bool]:
+    if not _is_finite_number(spot) or spot <= 0:
+        return None
     expiries = await get_all_option_expiries(symbol)
     expiry = next(
         (
@@ -37,7 +47,10 @@ async def _load(symbol: str, spot: float, today: date) -> Optional[bool]:
     calls = None if chain is None else chain.calls
     if calls is None or calls.empty:
         return None
-    rows = calls.to_dict("records")
+    # NaN 履約價會讓 min 的比較恆為 False，必須先剔除
+    rows = [r for r in calls.to_dict("records") if _is_finite_number(r["strike"])]
+    if not rows:
+        return None
     atm = min(rows, key=lambda r: (abs(r["strike"] - spot), r["strike"]))
     return is_high_option_liquidity(atm.get("bid"), atm.get("ask"))
 

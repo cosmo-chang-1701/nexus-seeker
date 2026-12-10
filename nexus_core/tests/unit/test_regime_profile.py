@@ -393,11 +393,18 @@ def test_guard_hysteresis_on_regime_downgrade() -> None:
         ("NORMAL", None, "AGGRESSIVE"),
         ("NORMAL", math.nan, "AGGRESSIVE"),
         ("RED_LOCKOUT", -0.01, "AGGRESSIVE"),
+        (None, -0.01, "CONSERVATIVE"),
     ],
 )
-def test_guard_release(mdd_state: str, last_dd: Optional[float], guard: str) -> None:
+def test_guard_release(
+    mdd_state: Optional[str], last_dd: Optional[float], guard: str
+) -> None:
     state = _step(_held(), _obs(FRI, regime="B", mdd_state=mdd_state, last_dd=last_dd))
     assert state.guard_profile == guard
+
+
+def test_is_finite_number_rejects_oversized_int() -> None:
+    assert rp._is_finite_number(10**400) is False
 
 
 def test_upgrade_threshold_follows_current_guard_profile() -> None:

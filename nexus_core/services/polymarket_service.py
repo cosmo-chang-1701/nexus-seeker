@@ -2,6 +2,8 @@ from typing import Any, Dict, List, Optional, cast
 import asyncio
 import json
 import logging
+import math
+import time
 import datetime
 import websockets
 import httpx
@@ -28,6 +30,23 @@ MAX_CACHE_SIZE = 2000
 # 需限制以免 1–2GB VPS 堆積；超過時略過，下一筆成交事件會再重試）。
 BOOK_FETCH_MAX_INFLIGHT = 4
 
+# /book 抓取失敗（非 200 或例外）的 asset，在此秒數內 WS 路徑不再排程背景補抓。
+BOOK_FETCH_NEGATIVE_TTL_SECONDS = 300
+
+
+def _parse_level(level: Any) -> Optional[tuple[float, float]]:
+    """解析 WS 價位為 (price, size)；缺值、無法解析、非有限值或 price <= 0 回傳 None。"""
+    if not isinstance(level, dict):
+        return None
+    try:
+        price = float(level["price"])
+        size = float(level["size"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not math.isfinite(price) or not math.isfinite(size) or price <= 0:
+        return None
+    return price, size
+
 
 @dataclass
 class OrderBook:
@@ -46,40 +65,12 @@ class OrderBook:
             target[price] = size
         self.last_update_at = datetime.datetime.now(datetime.timezone.utc)
 
-    def get_mid_price(self) -> float:
+    def get_mid_price(self) -> Optional[float]:
+        """買賣一中間價；單邊或空 book、或結果非有限值時回傳 None。"""
         if not self.bids or not self.asks:
-            return 0.5
-        best_bid = max(self.bids.keys())
-        best_ask = min(self.asks.keys())
-        return (best_bid + best_ask) / 2
-
-    def calculate_slippage_threshold(self, target_percent: float = 0.02) -> float:
-        """
-        計算在指定滑價百分比 (預設 2%) 下，所需的累積交易金額 (USD)。
-        這代表了市場目前的流動性深度。
-        """
-        mid = self.get_mid_price()
-        if mid <= 0:
-            return 5000.0  # 安全回退值
-
-        # 計算買入側 (推升價格) 的流動性
-        target_price_buy = mid * (1 + target_percent)
-        cumulative_usd_buy = 0.0
-        for p in sorted(self.asks.keys()):
-            if p > target_price_buy:
-                break
-            cumulative_usd_buy += p * self.asks[p]
-
-        # 計算賣出側 (壓低價格) 的流動性
-        target_price_sell = mid * (1 - target_percent)
-        cumulative_usd_sell = 0.0
-        for p in sorted(self.bids.keys(), reverse=True):
-            if p < target_price_sell:
-                break
-            cumulative_usd_sell += p * self.bids[p]
-
-        # 取兩側流動性較高者作為巨鯨門檻，或設定最低保底
-        return max(cumulative_usd_buy, cumulative_usd_sell, 1000.0)
+            return None
+        mid = (max(self.bids.keys()) + min(self.asks.keys())) / 2
+        return mid if math.isfinite(mid) else None
 
 
 class PolymarketService:
@@ -98,6 +89,10 @@ class PolymarketService:
         # 成交事件觸發補抓 order book 的背景任務（去重：同一 asset 同時只抓一次）
         self._book_fetch_inflight: set[str] = set()
         self._book_fetch_tasks: set[asyncio.Task[Any]] = set()
+        # stop() 遞增；舊世代任務結束時不得清除新世代的 in-flight 標記
+        self._book_fetch_generation = 0
+        # asset_id -> 最近一次 /book 抓取失敗的 monotonic 時間
+        self._book_fetch_failed = BoundedCache(max_size=MAX_CACHE_SIZE)
         self._cache_lock = asyncio.Lock()
 
         # 狀態追蹤
@@ -123,7 +118,9 @@ class PolymarketService:
                     tid = t.get("token_id")
                     price = t.get("price", 0)
                     if tid in self._order_books:
-                        price = self._order_books[tid].get_mid_price()
+                        mid = self._order_books[tid].get_mid_price()
+                        if mid is not None:
+                            price = mid
 
                     token_snapshots.append(
                         {"outcome": t.get("outcome"), "odds": round(float(price), 4)}
@@ -662,6 +659,7 @@ class PolymarketService:
     def stop(self) -> None:
         self.running = False
         self.is_connected = False
+        self._book_fetch_generation += 1
         if self._monitor_task:
             self._monitor_task.cancel()
         if self._ping_task:
@@ -740,7 +738,8 @@ class PolymarketService:
 
                 async with ws:
                     self.is_connected = True
-                    # Subscribe to market channel（僅處理 order book 更新）
+                    # Subscribe to market channel（處理 book 快照、price_change 增量
+                    # 與 last_trade_price；其餘事件忽略）
                     sub_msg = {
                         "type": "market",
                         "assets_ids": asset_ids,
@@ -798,6 +797,7 @@ class PolymarketService:
         async with httpx.AsyncClient(timeout=10.0) as client:
             for aid in asset_ids:
                 try:
+                    book_before = self._order_books.get(aid)
                     resp = await gated_request(
                         "polymarket",
                         client,
@@ -806,32 +806,85 @@ class PolymarketService:
                         endpoint="clob_book",
                         params={"token_id": aid},
                     )
-                    if resp.status_code == 200:
+                    if resp.status_code != 200:
+                        self._book_fetch_failed[aid] = time.monotonic()
+                    else:
                         data = resp.json()
                         ob = OrderBook(token_id=aid)
                         for bid in data.get("bids", []):
                             ob.update("buy", float(bid["price"]), float(bid["size"]))
                         for ask in data.get("asks", []):
                             ob.update("sell", float(ask["price"]), float(ask["size"]))
-                        self._order_books[aid] = ob
+                        # 請求期間 WS book 事件已寫入較新的快照時，不以 REST 結果覆蓋
+                        current = self._order_books.get(aid)
+                        if current is None or current is book_before:
+                            self._order_books[aid] = ob
+                        self._book_fetch_failed.pop(aid, None)
                 except Exception as e:
+                    self._book_fetch_failed[aid] = time.monotonic()
                     logger.debug(f"Failed to fetch initial book for {aid}: {e}")
                 # 請求間隔由 rate_gate 的 polymarket 閘門（min_interval=0.1s）負責
 
     def _handle_ws_payload(self, data: Any) -> None:
         """
-        分派 WS 訊息。order_book_update 更新本地 book；成交事件不推播，
-        僅在該 asset 尚無 book 時於背景補抓一次（維持 get_market_snapshot 的即時性）。
+        分派 market channel 訊息（單一物件或陣列）。book 以完整快照取代本地 book，
+        price_change 對既有 book 套用增量；last_trade_price 不推播，僅在該 asset
+        尚無 book 時於背景補抓一次。其他事件一律忽略。
         """
         items = data if isinstance(data, list) else [data]
         for item in items:
             if not isinstance(item, dict):
                 continue
             event_type = item.get("event_type")
-            if event_type == "order_book_update":
-                self._handle_order_book_update(item)
-            elif event_type in ("trade", "last_trade_price"):
+            if event_type == "book":
+                self._apply_book_snapshot(item)
+            elif event_type == "price_change":
+                self._apply_price_changes(item)
+            elif event_type == "last_trade_price":
                 self._schedule_book_fetch(item.get("asset_id"))
+
+    def _apply_book_snapshot(self, item: Dict[str, Any]) -> None:
+        """以 book 事件的完整快照取代本地 book；缺 bids/asks 陣列時保留原狀。"""
+        asset_id = item.get("asset_id")
+        bids = item.get("bids")
+        asks = item.get("asks")
+        if not asset_id or not isinstance(bids, list) or not isinstance(asks, list):
+            return
+        aid = str(asset_id)
+        ob = OrderBook(token_id=aid)
+        for side, levels in (("buy", bids), ("sell", asks)):
+            for level in levels:
+                parsed = _parse_level(level)
+                if parsed is not None:
+                    ob.update(side, *parsed)
+        self._order_books[aid] = ob
+
+    def _apply_price_changes(self, item: Dict[str, Any]) -> None:
+        """
+        套用 price_change 增量。現行格式每筆自帶 asset_id（price_changes），
+        舊格式為頂層 asset_id + changes。沒有快照的 asset 不以增量建 book，改排程補抓。
+        """
+        changes = item.get("price_changes")
+        legacy_asset_id = None
+        if changes is None:
+            changes = item.get("changes")
+            legacy_asset_id = item.get("asset_id")
+        if not isinstance(changes, list):
+            return
+        for change in changes:
+            if not isinstance(change, dict):
+                continue
+            asset_id = change.get("asset_id") or legacy_asset_id
+            if not asset_id:
+                continue
+            aid = str(asset_id)
+            if aid not in self._order_books:
+                self._schedule_book_fetch(aid)
+                continue
+            side = str(change.get("side", "")).lower()
+            parsed = _parse_level(change)
+            if side in ("buy", "sell") and parsed is not None:
+                self._order_books[aid].update(side, *parsed)
 
     def _schedule_book_fetch(self, asset_id: Any) -> None:
         """asset 無快取 book 且無進行中抓取時，排程背景補抓（不阻塞 WS 迴圈）。"""
@@ -840,39 +893,31 @@ class PolymarketService:
         aid = str(asset_id)
         if aid in self._order_books or aid in self._book_fetch_inflight:
             return
+        failed_at = self._book_fetch_failed.get(aid)
+        if (
+            failed_at is not None
+            and time.monotonic() - failed_at < BOOK_FETCH_NEGATIVE_TTL_SECONDS
+        ):
+            return
         if len(self._book_fetch_inflight) >= BOOK_FETCH_MAX_INFLIGHT:
             return
         if not is_memory_safe():
             return
         self._book_fetch_inflight.add(aid)
-        task = asyncio.create_task(self._fetch_book_background(aid))
+        task = asyncio.create_task(
+            self._fetch_book_background(aid, self._book_fetch_generation)
+        )
         self._book_fetch_tasks.add(task)
         task.add_done_callback(self._book_fetch_tasks.discard)
 
-    async def _fetch_book_background(self, aid: str) -> None:
+    async def _fetch_book_background(self, aid: str, generation: int) -> None:
         try:
             await self._initialize_order_books([aid])
         except Exception as e:
             logger.debug(f"Background book fetch failed for {aid}: {e}")
         finally:
-            self._book_fetch_inflight.discard(aid)
-
-    def _handle_order_book_update(self, data: Dict[str, Any]) -> Any:
-        """處理增量 Order Book 更新"""
-        asset_id = data.get("asset_id")
-        if not asset_id:
-            return
-
-        if asset_id not in self._order_books:
-            self._order_books[asset_id] = OrderBook(token_id=asset_id)
-
-        ob = self._order_books[asset_id]
-        side = data.get("side")
-        price = float(data.get("price", 0))
-        size = float(data.get("size", 0))
-
-        if side and price > 0:
-            ob.update(side, price, size)
+            if generation == self._book_fetch_generation:
+                self._book_fetch_inflight.discard(aid)
 
     async def _fetch_all_active_asset_ids(self) -> List[str]:
         """

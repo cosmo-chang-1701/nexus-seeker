@@ -597,7 +597,27 @@ def test_ch4_macro_keep_missing_or_invalid_inputs_fail_closed(
     assert d.should_act is True and d.priority == "P0"
     assert d.action == CH4_ACTION_MACRO_FLATTEN
     assert "低風險例外未成立" in d.reasons[-1]
-    assert "（fail-closed）" in d.reasons[-1]
+    assert "fail-closed）" in d.reasons[-1]
+
+
+def test_ch4_macro_keep_zero_mdd_is_valid_and_keeps() -> None:
+    d = _keep_eval(mdd=0.0, notional=3000.0, nav=100_000.0)
+    assert d.should_act is False
+    assert d.action == CH4_ACTION_MACRO_KEEP
+
+
+def test_ch4_macro_keep_positive_mdd_reported_invalid_not_missing() -> None:
+    d = _keep_eval(mdd=0.01, notional=3000.0, nav=100_000.0)
+    assert d.should_act is True and d.priority == "P0"
+    assert "30 日 MDD 為正值（無效，fail-closed）" in d.reasons[-1]
+    assert "30 日 MDD 缺值" not in d.reasons[-1]
+
+
+@pytest.mark.parametrize("mdd", [None, float("nan"), float("inf"), True])
+def test_ch4_macro_keep_unusable_mdd_reported_missing(mdd: Optional[float]) -> None:
+    d = _keep_eval(mdd=mdd, notional=3000.0, nav=100_000.0)
+    assert "30 日 MDD 缺值（fail-closed）" in d.reasons[-1]
+    assert "為正值" not in d.reasons[-1]
 
 
 def test_ch4_macro_keep_existing_holds_never_keep() -> None:

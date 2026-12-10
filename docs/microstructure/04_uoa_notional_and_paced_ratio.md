@@ -156,11 +156,12 @@ flowchart TD
      永遠只有一列。它回答「**現在**有沒有機構掃單」。
    - `uoa_history`（migration `v077`）為**逐筆累積**，去重鍵為
      `(symbol, 15m bar, expiry, strike, type, action)`，回答「**最近 N 個交易日**
-     有沒有出現過機構買盤」。右側進場鐵律條件四的 Regime III-B 時間窗
-     （見 [`../strategies/02_right_side_momentum_ironclad.md`](../strategies/02_right_side_momentum_ironclad.md) §2.4.1）
-     是它目前唯一的消費者。
+     有沒有出現過機構買盤」。原消費者是右側進場鐵律條件四的 Regime III-B 時間窗
+     （見 [`../strategies/02_right_side_momentum_ironclad.md`](../strategies/02_right_side_momentum_ironclad.md) §2.4.1），
+     該鐵律已退役；目前 `get_recent_uoa()` 沒有任何正式環境讀取端，本表是刻意保留（供日後回看），
+     只寫入與清理。
    兩者共用同一份 `detect_uoa()` 結果，**不產生任何額外的期權鏈抓取成本**。
-   `uoa_history` 只落地條件四判定用得到的欄位（不含 delta/iv/bid/ask），
+   `uoa_history` 只落地原條件四判定用得到的欄位（不含 delta/iv/bid/ask），
    保留 10 個**交易日**（以 `get_trading_days_ago_utc(10, for_purge=True)` 計算截止點，
    與回看窗用同一把尺；行事曆查詢失敗時退回較長的日曆窗，寧可少刪），由 03:00 ET 離峰排程清理。
    ⚠️ `detect_uoa()` 只回傳名目價值**前 5 大**（`uoa_detector.py`），
@@ -199,7 +200,7 @@ flowchart TD
 
 ## 6. 核心程式碼檔案路徑關聯
 
-- `nexus_core/database/uoa_history.py`：可回看的 UOA 歷史存取層（`save_uoa_observations()` 由 30 分鐘深度掃描 `IntradayScanPipeline._refresh_uoa_cache` 寫入／`get_recent_uoa()` 供條件四回看窗讀取／`purge_stale_uoa_history()` 由 03:00 ET 排程清理）
+- `nexus_core/database/uoa_history.py`：可回看的 UOA 歷史存取層（`save_uoa_observations()` 由 30 分鐘深度掃描 `IntradayScanPipeline._refresh_uoa_cache` 寫入／`get_recent_uoa()` 讀取函式目前沒有正式環境讀取端，表刻意保留／`purge_stale_uoa_history()` 由 03:00 ET 排程清理）
 - `nexus_core/database/migrations/v077_add_uoa_history.py`：`uoa_history` 資料表與去重索引定義
 - `nexus_core/market_time.py`：回看窗基準點 `get_trading_days_ago_utc()`（NYSE 行事曆，只計入已開盤的交易日）
 
