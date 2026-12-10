@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Optional
 
+import config
 import market_time
 from database.calendar_cache import get_macro_month_status, read_macro_events_between
 from database.connection import get_read_connection
@@ -35,12 +36,21 @@ from market_analysis.push_engine.clock import (
     utc8_window_label,
 )
 from market_analysis.push_engine.common import momentum_from_matrix
-from market_analysis.push_engine.router import RegimeDecision, route_regime
+from market_analysis.push_engine.router import (
+    UNLOCK_FULL_CC_MIN_BUFFER_PCT,
+    RegimeDecision,
+    route_regime,
+)
 from market_analysis.push_engine.silence_gate import MacroEvent, SessionContext
+from market_analysis.regime_profile import (
+    PROFILE_MODE_AUTO,
+    REGIME_PROFILE_CONSERVATIVE,
+    RegimeRiskProfile,
+)
 from market_analysis.squeeze_entry import timeframes
+from market_analysis.trading_orchestration import is_covered_call_unlock_allowed
 from market_analysis.wall_break import T1StructureMetrics
 from market_analysis.wall_break_entry import (
-    T1_STAGE1_SHARES,
     T1AccountInputs,
     T1Card,
     T1EntryDecision,
@@ -52,7 +62,7 @@ from market_analysis.wall_break_entry import (
     plan_t1_funding,
 )
 from models.schemas import WatchlistEvaluation
-from services import mdd_guard_service
+from services import mdd_guard_service, regime_profile_service
 from services.account_snapshot import AccountSnapshot, load_account_snapshot
 from services.calendar_service import calendar_service
 from services.push_engine_ch1_inputs import load_ch1_market_snapshot
@@ -357,6 +367,39 @@ async def _load_ch1_slots(user_id: int, sym: str) -> Optional[int]:
         return None
 
 
+async def _load_entry_profile(
+    user_id: int, regime: Optional[RegimeDecision]
+) -> RegimeRiskProfile:
+    """本次准入卡使用的參數組；任一條件不明一律基準版。
+
+    只有在持久化狀態為擴張、開關開啟且模式為自動時，才查詢即時 CC 解鎖狀態。
+    """
+    if regime is None or not config.regime_profile_auto_switch_enabled():
+        return REGIME_PROFILE_CONSERVATIVE
+    mode, state, read_ok = await regime_profile_service.load_effective_inputs(user_id)
+    if (
+        not read_ok
+        or state is None
+        or state.entry_profile != "AGGRESSIVE"
+        or mode != PROFILE_MODE_AUTO
+    ):
+        return REGIME_PROFILE_CONSERVATIVE
+    allowed: Optional[bool] = None
+    try:
+        allowed = await is_covered_call_unlock_allowed()
+    except Exception as e:
+        logger.warning(f"T+1 CC 解鎖狀態查詢失敗 (UID: {user_id}): {e}")
+    buffer_pct = regime.spx_buffer_pct
+    live_unlock = (
+        allowed is True
+        and buffer_pct is not None
+        and buffer_pct > UNLOCK_FULL_CC_MIN_BUFFER_PCT + 1e-9
+    )
+    return await regime_profile_service.get_entry_profile(
+        user_id, live_regime=regime.regime, live_unlock_full_cc=live_unlock
+    )
+
+
 async def build_t1_user_card_with_account(
     bot: Any,
     user_id: int,
@@ -374,11 +417,12 @@ async def build_t1_user_card_with_account(
     window_reason: Optional[str] = None
     loaded_account = account
     mdd_level = await _load_mdd_level(user_id, to_et(now_et).date())
-    limits = ch1_limits(mdd_level)
+    profile = await _load_entry_profile(user_id, decision.regime)
+    limits = ch1_limits(mdd_level, profile=profile)
     stage1_shares = (
         limits.stage1_shares
         if limits is not None and limits.stage1_shares > 0
-        else T1_STAGE1_SHARES
+        else profile.ch1_stage_shares[0]
     )
     if decision.all_passed:
         if is_within(now_et, CONFIRMATION_WINDOW_ET):
@@ -397,6 +441,7 @@ async def build_t1_user_card_with_account(
                     unknown_reasons=loaded_account.unknown_reasons,
                     mdd_level=mdd_level,
                     ch1_slots_used=await _load_ch1_slots(user_id, sym),
+                    profile=profile,
                 ),
             )
         else:

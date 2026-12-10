@@ -12,9 +12,8 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Literal, Optional
 
-from market_analysis.mdd_guard import MDD_LEVEL_LABELS
+from market_analysis.mdd_guard import MDD_LEVEL_LABELS, STATE_YELLOW
 from market_analysis.push_engine.capital_guard import (
-    BOXX_MIN_NAV_PCT,
     ch1_limits,
     evaluate_regime_a_capital,
     is_mid_price,
@@ -45,6 +44,11 @@ from market_analysis.push_engine.silence_gate import (
     MacroEvent,
     SessionContext,
     active_macro_blackout,
+)
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_CONSERVATIVE,
+    RegimeRiskProfile,
+    yellow_level_label,
 )
 from market_analysis.wall_break import GEX_HYSTERESIS_RATIO, T1StructureMetrics
 
@@ -119,6 +123,7 @@ class T1EntryDecision:
     monthly_expiry: Optional[date]
     earnings_known: bool
     session: SessionContext
+    regime: Optional[RegimeDecision] = None  # 供呼叫端判定生效參數組
 
 
 @dataclass(frozen=True)
@@ -131,6 +136,7 @@ class T1AccountInputs:
     unknown_reasons: tuple[str, ...]
     mdd_level: Optional[str] = None  # None = 未知（fail-closed）
     ch1_slots_used: Optional[int] = None  # None = 未知（fail-closed）
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE
 
 
 @dataclass(frozen=True)
@@ -150,6 +156,7 @@ class T1Funding:
     slots_max: Optional[int] = None
     mdd_level: Optional[str] = None
     mid_price: bool = False
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE
 
 
 @dataclass(frozen=True)
@@ -435,6 +442,7 @@ def evaluate_t1_entry_gates(inp: T1MarketInputs) -> T1EntryDecision:
         monthly_expiry=inp.monthly_expiry,
         earnings_known=inp.earnings_date is not None,
         session=inp.session,
+        regime=inp.regime,
     )
 
 
@@ -467,7 +475,8 @@ def plan_t1_funding(
     if red_line is None:
         reasons.append("安全提領紅線未知（fail-closed）")
 
-    limits = ch1_limits(account.mdd_level)
+    profile = account.profile
+    limits = ch1_limits(account.mdd_level, profile=profile)
     if limits is None:
         reasons.append("MDD 狀態未知（fail-closed）")
     elif limits.max_slots == 0:
@@ -475,7 +484,7 @@ def plan_t1_funding(
     target = (
         limits.stage1_shares
         if limits is not None and limits.stage1_shares > 0
-        else T1_STAGE1_SHARES
+        else profile.ch1_stage_shares[0]
     )
 
     limit = round(spot, 2)
@@ -512,6 +521,7 @@ def plan_t1_funding(
             slots_used=account.ch1_slots_used,
             mdd_level=account.mdd_level,
             buy_shares=target,
+            profile=profile,
         )
         boxx_after = check.boxx_after_pct
         reasons.extend(r for r in check.reasons if r not in reasons)
@@ -545,6 +555,7 @@ def plan_t1_funding(
             slots_max=limits.max_slots,
             mdd_level=account.mdd_level,
             mid_price=is_mid_price(limit),
+            profile=profile,
         ),
         (),
     )
@@ -618,14 +629,18 @@ def _structure_lines(
 def _p1_body(
     symbol: str, decision: T1EntryDecision, funding: T1Funding, p1_sent_today: int
 ) -> tuple[str, ...]:
+    profile = funding.profile
+    mdd_label = MDD_LEVEL_LABELS.get(funding.mdd_level or "", _MISSING)
+    if funding.mdd_level == STATE_YELLOW:
+        mdd_label = yellow_level_label(profile)
     compliance = (
         "5. 合規確認標籤：零股禁開 CC 與 -3x 對沖"
         f"｜當日准入推送 {p1_sent_today}/{T1_DAILY_P1_CAP}（實際成交筆數請自行確認）"
         "｜同日停損鎖：無｜非總經淨空窗"
-        f"｜MDD 等級：{MDD_LEVEL_LABELS.get(funding.mdd_level or '', _MISSING)}"
+        f"｜MDD 等級：{mdd_label}"
         f"｜通道 1 槽位 {funding.slots_used_after}/{funding.slots_max}"
         f"｜BOXX 佔比 {_num(funding.boxx_after_pct, '.1f', '%')}"
-        f"（下限 ≥ {BOXX_MIN_NAV_PCT:.0f}%）"
+        f"（下限 ≥ {profile.ch1_boxx_min_nav_pct:.0f}%）"
     )
     if funding.mid_price:
         compliance += "｜中價位效率標的（$150–$265）"

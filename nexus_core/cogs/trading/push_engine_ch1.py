@@ -23,6 +23,8 @@
 - 日誌量：VETOED／BLOCKED 每標的 × 每使用者 × 每 30 分鐘一筆；單日達
   `LOG_SCAN_LIMIT`（5000）時體制階段中止、BOXX 歸集記為失敗。
 - OpEx：當週最後交易日收盤後 15 分歸檔；當週第一個交易日 10:00–15:20 ET 重估。
+- 段位股數、槽位、BOXX 下限與卡片文字依該使用者當下生效的參數組（基準／擴張，
+  由宿主 Cog 判定並於單輪內快取）；影子評估使用同一組。
 """
 
 from __future__ import annotations
@@ -93,6 +95,10 @@ from market_analysis.push_engine.common import (
     EntryEvaluation,
 )
 from market_analysis.mdd_guard import STATE_RED
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_CONSERVATIVE,
+    RegimeRiskProfile,
+)
 from market_analysis.push_engine.router import RegimeDecision, route_regime
 from market_analysis.push_engine.silence_gate import SignalRequest
 from market_analysis.push_engine.sto_cap import (
@@ -345,6 +351,18 @@ def _has_heavy_put_bto(raw_uoa: Any) -> bool:
 
 def _sto_cap_key(record: StoCapRecord) -> tuple[str, float, str]:
     return (record.expiry, round(record.strike, 4), record.opt_type.upper())
+
+
+def _evaluate_with_profile(
+    inputs: Ch1Inputs,
+    regime: RegimeDecision,
+    now: datetime,
+    profile: RegimeRiskProfile,
+) -> EntryEvaluation:
+    """基準版即純函式的預設值，只有擴張版需要明確傳入。"""
+    if profile.name == REGIME_PROFILE_CONSERVATIVE.name:
+        return evaluate_channel1(inputs, regime, now)
+    return evaluate_channel1(inputs, regime, now, profile=profile)
 
 
 def _held_ch1_slots(user_id: int, exclude: str) -> Optional[int]:
@@ -764,7 +782,8 @@ class Ch1DryRunPhases:
             session_vwap=snap.session_vwap,
             has_heavy_put_bto=has_heavy_put_bto,
         )
-        evaluation = evaluate_channel1(inputs, regime, tick.now_et)
+        profile = await self.host._entry_profile(tick, user_id, regime)
+        evaluation = _evaluate_with_profile(inputs, regime, tick.now_et, profile)
         diag = _diagnostics(snap, pin, earnings=earnings, evaluation=evaluation)
         diag["ch1_score"] = {
             "score": score.score,
@@ -774,13 +793,13 @@ class Ch1DryRunPhases:
             "option_liquidity_high": score.option_liquidity_high,
         }
         if evaluation.status == "ENTRY":
-            await self._ch1_entry(tick, user_id, evaluation, snap, diag)
+            await self._ch1_entry(tick, user_id, evaluation, snap, diag, profile)
         elif evaluation.status == "WATCH":
-            await self._ch1_watch(tick, user_id, evaluation, pin, diag)
+            await self._ch1_watch(tick, user_id, evaluation, pin, diag, profile)
         else:
             shadow: Optional[dict[str, Any]] = None
             if evaluation.status == "VETOED":
-                shadow = self._shadow(tick, inputs, regime)
+                shadow = self._shadow(tick, inputs, regime, profile)
                 diag["shadow"] = shadow
             logged = await self._info(tick, user_id, symbol, evaluation.reasons, diag)
             if (
@@ -801,12 +820,16 @@ class Ch1DryRunPhases:
         tick: _Tick,
         inputs: Ch1Inputs,
         regime: RegimeDecision,
+        profile: RegimeRiskProfile,
     ) -> dict[str, Any]:
         """假設 UOA 通過的影子評估；純計算診斷欄位，絕不出卡或先寫重估清單。"""
         symbol = inputs.symbol
         try:
-            result = evaluate_channel1(
-                replace(inputs, uoa_call_sweep_ladder=True), regime, tick.now_et
+            result = _evaluate_with_profile(
+                replace(inputs, uoa_call_sweep_ladder=True),
+                regime,
+                tick.now_et,
+                profile,
             )
             return {
                 "assumption": SHADOW_ASSUMPTION,
@@ -844,6 +867,7 @@ class Ch1DryRunPhases:
         evaluation: EntryEvaluation,
         snap: Ch1MarketSnapshot,
         diag: dict[str, Any],
+        profile: RegimeRiskProfile,
     ) -> None:
         symbol = evaluation.symbol
         stage = 1 if evaluation.stage is None else evaluation.stage
@@ -883,7 +907,7 @@ class Ch1DryRunPhases:
         slots_used = (
             None if held is None else held + tick.ch1_slots_reserved.get(user_id, 0)
         )
-        limits = ch1_limits(mdd_level)
+        limits = ch1_limits(mdd_level, profile=profile)
         # 紅燈的股數上限為 0：保留原目標股數出卡，交由靜默防火牆記為 SILENCED
         red = mdd_level == STATE_RED
         target = evaluation.target_shares
@@ -897,6 +921,7 @@ class Ch1DryRunPhases:
             slots_used=slots_used,
             mdd_level=mdd_level,
             buy_shares=target,
+            profile=profile,
         )
         if stage == 1 and not check.allowed:
             # 只有防火牆確定持有紅燈鎖時才放行到防火牆，否則在此阻擋
@@ -931,6 +956,7 @@ class Ch1DryRunPhases:
                 ),
                 nav=float("nan") if account.nav is None else account.nav,
                 is_add_on=stage >= 2,
+                profile=profile,
             )
         except CardRefused as exc:
             await self._info(tick, user_id, symbol, (str(exc),), diag)
@@ -962,10 +988,11 @@ class Ch1DryRunPhases:
         evaluation: EntryEvaluation,
         pin: PinNoiseResult,
         diag: dict[str, Any],
+        profile: RegimeRiskProfile,
     ) -> None:
         symbol = evaluation.symbol
         try:
-            card = build_p2_card(evaluation, tick.now_et)
+            card = build_p2_card(evaluation, tick.now_et, profile=profile)
         except CardRefused as exc:
             await self._info(tick, user_id, symbol, (str(exc),), diag)
             return
