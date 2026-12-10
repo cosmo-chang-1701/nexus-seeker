@@ -2,7 +2,8 @@
 
 不做 I/O、不讀系統時間；`now` 由呼叫端傳入。本模組獨立於既有擠壓進場路徑，
 不改動任何既有閘門。段位由 `held_stage` 決定：None／0 → 第一段（0 段持股補齊至 30 股）、
-1 → 第二段、2 → 第三段。
+1 → 第二段、2 → 第三段。各段股數取自 `profile.ch1_stage_shares`（省略時為基準組 30／40／30，
+以下股數以基準組為例）；第二、三段另以累計目標扣除現有持股為上限，跨參數組加碼不超過一手。
 """
 
 from __future__ import annotations
@@ -38,6 +39,10 @@ from market_analysis.push_engine.router import RegimeDecision
 from market_analysis.push_engine.sto_cap import (
     StoCapRecord,
     effective_confirmed_sto_cap,
+)
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_CONSERVATIVE,
+    RegimeRiskProfile,
 )
 
 CH1_FULL_SHARES: int = 100
@@ -234,6 +239,7 @@ def _check_stage1(
     notes: list[str],
     *,
     min_rr: float,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> tuple[list[str], list[str], int]:
     """第一段專屬條件；回傳（全部失敗原因, 其中的幾何原因, 目標股數）。"""
     fails: list[str] = []
@@ -256,13 +262,14 @@ def _check_stage1(
         f"嚴格模式（R/R ≥ {CH1_STRICT_MIN_RR:.2f}）"
         + ("通過" if strict_ok else "未通過")
     )
-    target = CH1_STAGE_SHARES[1]
+    stage1_shares = profile.ch1_stage_shares[0]
+    target = stage1_shares
     if i.held_stage == 0:
         if not _ok(i.stage0_avg_cost) or not i.spot > (i.stage0_avg_cost or 0.0):
             fails.append("0→1 鎖：現價須高於第 0 段均價（或均價缺失）")
-        if i.held_shares >= CH1_STAGE_SHARES[1]:
-            fails.append(f"第 0 段持股已達 {CH1_STAGE_SHARES[1]} 股，無需補齊")
-        target = CH1_STAGE_SHARES[1] - max(i.held_shares, 0)
+        if i.held_shares >= stage1_shares:
+            fails.append(f"第 0 段持股已達 {stage1_shares} 股，無需補齊")
+        target = stage1_shares - max(i.held_shares, 0)
     return fails, geometry, target
 
 
@@ -341,6 +348,7 @@ def evaluate_channel1(
     now: datetime,
     *,
     strict_mode: bool = False,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> EntryEvaluation:
     """評估通道 1 進場。
 
@@ -498,9 +506,17 @@ def evaluate_channel1(
     if reward is not None and risk is not None:
         rr = risk_reward_ratio(reward, risk)
 
-    target = CH1_STAGE_SHARES[stage]
+    target = profile.ch1_stage_shares[stage - 1]
+    if stage >= 2:
+        # 跨參數組加碼：不得超過本段累計目標扣除現有持股
+        cumulative = sum(profile.ch1_stage_shares[:stage])
+        target = min(target, max(0, cumulative - i.held_shares))
+        if target <= 0:
+            reasons.append(f"持股已達第 {stage} 段累計目標 {cumulative} 股，無需加碼")
     if stage == 1:
-        f, g, target = _check_stage1(i, rr, strict_mode, notes, min_rr=min_rr)
+        f, g, target = _check_stage1(
+            i, rr, strict_mode, notes, min_rr=min_rr, profile=profile
+        )
         reasons.extend(f)
         geometry.extend(g)
     elif stage == 2:
@@ -530,7 +546,7 @@ def evaluate_channel1(
     plan: Optional[RetestPlan] = None
     other = [r for r in reasons if r not in geometry]
     if not reasons:
-        if not (stage == 1 and target <= 0):
+        if target > 0:
             status = "ENTRY"
             # 豁免成立且常態門檻會失敗時，才標記為豁免進場。
             needed_exemption = exempt_active and (

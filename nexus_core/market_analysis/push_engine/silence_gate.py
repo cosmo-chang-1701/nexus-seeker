@@ -3,6 +3,7 @@
 規則：開盤點差期（09:30–10:00）／首輪例行限價執行期（10:00–10:15）／動能斷層期（10:15–11:30）、半日市、總經 Tier-1/Tier-2 黑窗、每日 2 筆熔斷、
 多單 −3x 停損鎖、60 分鐘可被升級覆寫的冷卻，以及 P0／排程白名單。
 不做 I/O、不讀系統時間；`now` 由呼叫端傳入。
+僅通道 4 的總經例外讀取 `profile`；`evaluate_silence_gate` 的規則與參數組無關。
 """
 
 from __future__ import annotations
@@ -32,6 +33,10 @@ from market_analysis.push_engine.common import (
     CH4_ACTION_MACRO_KEEP,
     ExitDecision,
     gap_shock_loss_pct_of_nav,
+)
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_CONSERVATIVE,
+    RegimeRiskProfile,
 )
 
 Priority = Literal["P0", "P1", "P2"]
@@ -283,10 +288,13 @@ def _default_weekday_trading_day(d: date) -> bool:
 
 def _ch4_exemption_failures(
     exemption: Optional[Ch4MacroExemptionInputs],
+    *,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> list[str]:
     if exemption is None:
         return ["缺少通道 4 縮窗豁免檢核資料（fail-closed）"]
 
+    min_mdd = profile.ch4_exempt_min_rolling_30d_mdd
     failures: list[str] = []
     if (
         not _finite_float(exemption.hours_to_earnings)
@@ -309,11 +317,9 @@ def _ch4_exemption_failures(
     if (
         not _finite_float(exemption.rolling_30d_mdd)
         or exemption.rolling_30d_mdd is None
-        or exemption.rolling_30d_mdd <= CH4_EXEMPT_MIN_ROLLING_30D_MDD + _EPS
+        or exemption.rolling_30d_mdd <= min_mdd + _EPS
     ):
-        failures.append(
-            f"30 日滾動 MDD 須 > {CH4_EXEMPT_MIN_ROLLING_30D_MDD * 100:.1f}%"
-        )
+        failures.append(f"30 日滾動 MDD 須 > {min_mdd * 100:.1f}%")
     return failures
 
 
@@ -324,6 +330,7 @@ def evaluate_ch4_macro_blackout(
     exemption: Optional[Ch4MacroExemptionInputs] = None,
     *,
     is_trading_day: Optional[Callable[[date], bool]] = None,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> Ch4MacroGateResult:
     """評估通道 4 總經黑窗：T-8h～T+30m 一律封鎖；T-48h～T-8h 須四項豁免全過才放行。"""
     to_et(now_utc)
@@ -362,7 +369,7 @@ def evaluate_ch4_macro_blackout(
             if blocking_event is None:
                 blocking_event = ev.name
         elif pre_48h <= now_utc < pre_8h:
-            failures = _ch4_exemption_failures(exemption)
+            failures = _ch4_exemption_failures(exemption, profile=profile)
             if failures:
                 reasons.append(
                     f"總經 Tier-1 通道 4 黑窗（T-48h～T-8h 未豁免）：{ev.name}"
@@ -436,6 +443,9 @@ def evaluate_ch4_macro_overnight_flatten(
     rolling_30d_mdd: Optional[float] = None,
     position_notional: Optional[float] = None,
     account_nav: Optional[float] = None,
+    current_price: Optional[float] = None,
+    stop_market_protected: Optional[bool] = None,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> ExitDecision:
     """通道 4 總經前夕可執行尾盤平倉判定。
 
@@ -445,6 +455,9 @@ def evaluate_ch4_macro_overnight_flatten(
     低風險保留例外：30 日滾動 MDD > −2.0% 且 −15% 跳空損失 < 0.50% NAV 時，
     不發 P0 而回傳保留通知（action = CH4_MACRO_KEEP、should_act=False）；
     MDD、NAV、部位名目或停損價任一缺值／無效即例外不成立，維持原 P0（fail-closed）。
+    擴張組的低風險例外門檻為 MDD > −3.5% 且跳空損失 < 0.75% NAV，另有浮盈例外（OR）：
+    浮盈 ≥ +1.5% 且 stop_market_protected is True 時同樣回傳保留通知；
+    current_price 缺值／無效或旗標非 True 一律不成立。基準組沒有浮盈例外。
     """
     now_et = to_et(now_utc)
     if not calendar_known:
@@ -512,6 +525,9 @@ def evaluate_ch4_macro_overnight_flatten(
         and _finite_float(rolling_30d_mdd)
         and rolling_30d_mdd <= _EPS  # MDD 為 ≤ 0 的小數；正值視為無效
     )
+    keep_min_mdd = profile.ch4_macro_keep_min_rolling_30d_mdd
+    keep_max_gap = profile.ch4_macro_keep_max_gap_loss_pct_nav
+    keep_mdd_text = _pct_text(keep_min_mdd * 100)
     gap_pct: Optional[float] = None
     if position_notional is not None and position_notional > 0:
         gap_pct = gap_shock_loss_pct_of_nav(position_notional, account_nav)
@@ -520,9 +536,9 @@ def evaluate_ch4_macro_overnight_flatten(
         and stop_price is not None
         and mdd_ok
         and rolling_30d_mdd is not None
-        and rolling_30d_mdd > CH4_MACRO_KEEP_MIN_ROLLING_30D_MDD + _EPS
+        and rolling_30d_mdd > keep_min_mdd + _EPS
         and gap_pct is not None
-        and gap_pct < CH4_MACRO_KEEP_MAX_GAP_LOSS_PCT_NAV - _EPS
+        and gap_pct < keep_max_gap - _EPS
     ):
         return ExitDecision(
             symbol=symbol,
@@ -530,24 +546,51 @@ def evaluate_ch4_macro_overnight_flatten(
             priority="NONE",
             should_act=False,
             reasons=(
-                f"低風險例外：30 日滾動 MDD {_pct_text(rolling_30d_mdd * 100)}（> −2.00%）"
-                f"且 −15% 跳空損失 {gap_pct:.2f}% NAV（< 0.50%），"
+                f"低風險例外：30 日滾動 MDD {_pct_text(rolling_30d_mdd * 100)}（> {keep_mdd_text}）"
+                f"且 −15% 跳空損失 {gap_pct:.2f}% NAV（< {keep_max_gap:.2f}%），"
                 f"保留原 STOP MARKET @ ${stop_price:,.2f}，"
                 f"不執行總經前夕平倉（{'、'.join(matched_names)}）",
             ),
         )
+
+    min_gain = profile.ch4_macro_keep_min_gain_pct
+    if (
+        min_gain is not None
+        and stop_market_protected is True
+        and current_price is not None
+        and _finite_float(current_price)
+        and current_price > 0
+    ):
+        gain_pct = (current_price - entry_price) / entry_price * 100.0
+        if gain_pct >= min_gain - _EPS:
+            stop_text = (
+                f" @ ${stop_price:,.2f}" if stop_ok and stop_price is not None else ""
+            )
+            return ExitDecision(
+                symbol=symbol,
+                action=CH4_ACTION_MACRO_KEEP,
+                priority="NONE",
+                should_act=False,
+                reasons=(
+                    f"浮盈例外：浮盈 {gain_pct:+.2f}%（≥ +{min_gain:.2f}%）"
+                    f"且已掛 STOP MARKET{stop_text}，"
+                    f"不執行總經前夕平倉（{'、'.join(matched_names)}）",
+                ),
+            )
 
     failures: list[str] = []
     if not stop_ok:
         failures.append("停損價缺值（fail-closed）")
     if not mdd_ok or rolling_30d_mdd is None:
         failures.append("30 日 MDD 缺值（fail-closed）")
-    elif rolling_30d_mdd <= CH4_MACRO_KEEP_MIN_ROLLING_30D_MDD + _EPS:
-        failures.append(f"30 日 MDD {_pct_text(rolling_30d_mdd * 100)} ≤ −2.00%")
+    elif rolling_30d_mdd <= keep_min_mdd + _EPS:
+        failures.append(
+            f"30 日 MDD {_pct_text(rolling_30d_mdd * 100)} ≤ {keep_mdd_text}"
+        )
     if gap_pct is None:
         failures.append("NAV 或部位名目缺值（fail-closed）")
-    elif gap_pct >= CH4_MACRO_KEEP_MAX_GAP_LOSS_PCT_NAV - _EPS:
-        failures.append(f"−15% 跳空損失 {gap_pct:.2f}% NAV ≥ 0.50%")
+    elif gap_pct >= keep_max_gap - _EPS:
+        failures.append(f"−15% 跳空損失 {gap_pct:.2f}% NAV ≥ {keep_max_gap:.2f}%")
 
     window_label = tail_confirm_window_utc8_label(today_et)
     return ExitDecision(

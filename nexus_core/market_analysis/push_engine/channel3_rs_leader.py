@@ -2,6 +2,7 @@
 
 純函式模組：不做 I/O、不讀資料庫、不呼叫 `now()`；時間由呼叫端傳入。
 「逼近觀察」（P2 WATCH）可於任何時間由純評估器產生；實際推播延後至輸入轉接層。
+資金、停損寬度與虧損上限取自 `profile`（省略時為基準組）。
 """
 
 from __future__ import annotations
@@ -30,6 +31,10 @@ from market_analysis.push_engine.sto_cap import (
     StoCapRecord,
     effective_confirmed_sto_cap,
 )
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_CONSERVATIVE,
+    RegimeRiskProfile,
+)
 
 RS_MAX_ACTIVE: int = 1
 RS_MAX_CAPITAL_PCT: float = 10.0
@@ -47,14 +52,23 @@ _INFO_STO_LABELS: dict[str, tuple[int, str]] = {
     "WEEKLY_PIN_NOISE": (3, "STO 短週期釘住雜訊"),
 }
 
-_P2_NOTE: str = (
-    "若 11:30 ET（冬令 00:30／夏令 23:30 UTC+8）後放量突破且新 CallWall 上移、"
-    "停損寬度 ≤ 10%，將自動升級為通道 3 P1"
-)
-_RISK_NOTES: tuple[str, ...] = (
-    "單檔上限 10% NAV、最多持有 1 檔",
-    "零股不得開 CC／−3x，且不得向下攤平",
-)
+
+def _p2_note(profile: RegimeRiskProfile) -> str:
+    return (
+        "若 11:30 ET（冬令 00:30／夏令 23:30 UTC+8）後放量突破且新 CallWall 上移、"
+        f"停損寬度 ≤ {profile.rs_risk_max_pct:g}%，將自動升級為通道 3 P1"
+    )
+
+
+def _risk_notes(profile: RegimeRiskProfile) -> tuple[str, ...]:
+    return (
+        f"單檔上限 {profile.rs_max_capital_pct:g}% NAV、最多持有 {RS_MAX_ACTIVE} 檔",
+        "零股不得開 CC／−3x，且不得向下攤平",
+    )
+
+
+_P2_NOTE: str = _p2_note(REGIME_PROFILE_CONSERVATIVE)
+_RISK_NOTES: tuple[str, ...] = _risk_notes(REGIME_PROFILE_CONSERVATIVE)
 
 
 @dataclass(frozen=True)
@@ -190,9 +204,17 @@ def _valid(value: Optional[float]) -> bool:
 
 
 def evaluate_channel3(
-    inputs: Ch3Inputs, regime: RegimeDecision, now: datetime
+    inputs: Ch3Inputs,
+    regime: RegimeDecision,
+    now: datetime,
+    *,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> EntryEvaluation:
-    """評估通道 3 進場；回傳 ENTRY／WATCH／VETOED／BLOCKED。"""
+    """評估通道 3 進場；回傳 ENTRY／WATCH／VETOED／BLOCKED。
+
+    擴張組 15% 資金 × 7.5% 最寬停損 = 1.125% > 1.1% NAV，故停損寬度 > 7.33% 時
+    虧損上限綁定（股數由虧損上限決定），其下由資金上限綁定。
+    """
     if not regime.allow_channel3:
         return _result(
             inputs, "BLOCKED", (f"體制 {regime.regime} 不開放通道 3（僅體制 B）",)
@@ -250,7 +272,7 @@ def evaluate_channel3(
                 (
                     f"逼近觀察：現價低於原 CallWall {gap_pct:.2f}%（≤ {RS_P2_APPROACH_PCT:.1f}%）",
                 ),
-                notes=(_P2_NOTE,) + sto_notes_t,
+                notes=(_p2_note(profile),) + sto_notes_t,
                 priority="P2",
                 sto_cap_status=sto_cap_status,
                 sto_cap_strike=sto_cap_strike,
@@ -396,20 +418,23 @@ def evaluate_channel3(
         )
     assert atr is not None
     risk = max(RS_RISK_ATR15_MULT * atr, RS_RISK_MIN_PCT / 100.0 * spot)
-    if risk > RS_RISK_MAX_PCT / 100.0 * spot + _EPS:
+    if risk > profile.rs_risk_max_pct / 100.0 * spot + _EPS:
         return _result(
             inputs,
             "VETOED",
-            (f"停損寬度 {risk / spot * 100.0:.2f}% 超過上限 {RS_RISK_MAX_PCT:.1f}%",),
+            (
+                f"停損寬度 {risk / spot * 100.0:.2f}% 超過上限 "
+                f"{profile.rs_risk_max_pct:.1f}%",
+            ),
             notes=all_notes,
             premium=veto.max_pain_premium_pct,
             sto_cap_status=sto_cap_status,
             sto_cap_strike=sto_cap_strike,
         )
 
-    cap_shares = shares_for_capital_pct(inputs.nav, RS_MAX_CAPITAL_PCT, spot)
+    cap_shares = shares_for_capital_pct(inputs.nav, profile.rs_max_capital_pct, spot)
     loss_shares = (
-        int(math.floor(inputs.nav * RS_MAX_LOSS_PCT_NAV / 100.0 / risk))
+        int(math.floor(inputs.nav * profile.rs_max_loss_pct_nav / 100.0 / risk))
         if math.isfinite(inputs.nav) and inputs.nav > 0
         else 0
     )
@@ -418,7 +443,10 @@ def evaluate_channel3(
         return _result(
             inputs,
             "VETOED",
-            ("可買股數為 0（NAV 不足以滿足 10% 資金與 1% 風險上限）",),
+            (
+                f"可買股數為 0（NAV 不足以滿足 {profile.rs_max_capital_pct:g}% 資金與 "
+                f"{profile.rs_max_loss_pct_nav:g}% 風險上限）",
+            ),
             notes=all_notes,
             premium=veto.max_pain_premium_pct,
             sto_cap_status=sto_cap_status,
@@ -437,6 +465,7 @@ def evaluate_channel3(
         ),
         existing_stop_loss_pcts=inputs.open_stop_loss_pcts,
         candidate_stop_loss_pct=max_loss,
+        profile=profile,
     )
     if not cap.allowed:
         return _result(
@@ -466,7 +495,7 @@ def evaluate_channel3(
         breakout_wall=cw,
         new_call_wall=new_cw,
         reasons=("通道 3 三道鎖皆過：放量突破原 CallWall 且新 CallWall 上移",),
-        notes=_RISK_NOTES + all_notes,
+        notes=_risk_notes(profile) + all_notes,
         risk_basis=f"max({RS_RISK_ATR15_MULT:.1f}×ATR15, {RS_RISK_MIN_PCT:.1f}%×現價)",
         sto_cap_status=sto_cap_status,
         sto_cap_strike=sto_cap_strike,

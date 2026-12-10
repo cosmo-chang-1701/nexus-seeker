@@ -8,6 +8,7 @@
 - 四道硬鎖：可驗證催化劑、(+) LONG_GAMMA 與催化動能及 VWAP、有效天花板空間 ≥ 2.0% 與 Max Pain
   偏離 ≤ 18.0%、嚴禁 Covered Call 與 −3x 反向槓桿。
 - 停損採用 US $0.01 Tick（ROUND_HALF_UP）量化，單筆寬度 > 8.5% 或不足 1 股即放棄訊號，寬度較大時由 0.30% NAV 風險預算自動縮減股數。
+- 以上數值以基準組為例：倉位與事件參數取自 `profile`，MDD 門檻取自 `guard_profile`。
 """
 
 from __future__ import annotations
@@ -52,6 +53,10 @@ from market_analysis.push_engine.silence_gate import (
 from market_analysis.push_engine.sto_cap import (
     StoCapRecord,
     effective_confirmed_sto_cap,
+)
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_CONSERVATIVE,
+    RegimeRiskProfile,
 )
 
 __all__ = [
@@ -322,7 +327,12 @@ def _result(
 
 
 def evaluate_channel4(
-    inputs: Ch4Inputs, regime: RegimeDecision, now: datetime
+    inputs: Ch4Inputs,
+    regime: RegimeDecision,
+    now: datetime,
+    *,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> EntryEvaluation:
     """評估通道 4 催化劑反彈戰術零股進場；回傳 ENTRY／VETOED／BLOCKED。"""
     today_et = to_et(now).date()
@@ -335,6 +345,7 @@ def evaluate_channel4(
         regime,
         rolling_30d_mdd=inputs.rolling_30d_mdd,
         mdd_level=inputs.mdd_level,
+        guard_profile=guard_profile,
     )
     if not regime.allow_channel4:
         if regime.regime == "B" and regime.regime_b_zone == "DEEP":
@@ -373,6 +384,7 @@ def evaluate_channel4(
             inputs.calendar_known,
             inputs.macro_exemption,
             is_trading_day=inputs.is_trading_day,
+            profile=profile,
         )
         if not macro_gate.allowed:
             return _result(
@@ -519,11 +531,13 @@ def evaluate_channel4(
             macro_deadline_utc8=macro_deadline,
         )
 
-    # 跨通道權益預算與零股計算（6% 名目 / 0.30% NAV 風險 / 剩餘預算）
+    # 跨通道權益預算與零股計算（名目上限 / NAV 風險上限 / 剩餘預算）
     budget = available_equity_budget(
-        regime.regime, inputs.nav, inputs.current_non_boxx_equity
+        regime.regime, inputs.nav, inputs.current_non_boxx_equity, profile=profile
     )
-    sizing = compute_ch4_shares(inputs.nav, inputs.spot, stop_price, budget)
+    sizing = compute_ch4_shares(
+        inputs.nav, inputs.spot, stop_price, budget, profile=profile
+    )
     if sizing.abandoned or sizing.shares < 1:
         return _result(
             inputs,
@@ -552,7 +566,8 @@ def evaluate_channel4(
     if sizing.shares < nominal_shares:
         width_pct = effective_risk / inputs.spot * 100.0
         notes.append(
-            f"停損寬度 {width_pct:.2f}%：0.30% NAV 風險預算限縮股數為 {sizing.shares} 股"
+            f"停損寬度 {width_pct:.2f}%：{profile.ch4_max_loss_pct_nav:.2f}% NAV "
+            f"風險預算限縮股數為 {sizing.shares} 股"
             f"（名目上限可買 {nominal_shares} 股）"
         )
     gap_notional = sizing.shares * inputs.spot
