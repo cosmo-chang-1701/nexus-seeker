@@ -12,7 +12,6 @@ import logging
 from dataclasses import replace
 from typing import Optional
 
-import config
 from database.regime_profile_state import load_profile_state
 from database.user_settings import get_regime_profile_mode_strict
 from market_analysis.regime_profile import (
@@ -58,7 +57,7 @@ async def load_effective_inputs(
 async def get_guard_profile(user_id: int) -> Optional[RegimeRiskProfile]:
     """MDD 守門使用的參數組。
 
-    只看選擇器狀態（降檔遲滯期間，開關或模式已改回基準仍可能是擴張版）。
+    只看選擇器狀態（降檔遲滯期間，模式已改回固定基準仍可能是擴張版）。
     查無列回基準版；讀取失敗回 None。
     """
     try:
@@ -77,16 +76,12 @@ async def get_entry_profile(
     live_regime: Optional[str],
     live_unlock_full_cc: Optional[bool],
 ) -> RegimeRiskProfile:
-    """新進場使用的參數組；開關關閉、無狀態或讀取失敗一律基準版。"""
-    switch_enabled = config.regime_profile_auto_switch_enabled()
-    if not switch_enabled:
-        return REGIME_PROFILE_CONSERVATIVE
+    """新進場使用的參數組；固定基準、無狀態或讀取失敗一律基準版。"""
     mode, state, read_ok = await load_effective_inputs(user_id)
     if not read_ok or state is None:
         return REGIME_PROFILE_CONSERVATIVE
     return effective_entry_profile(
         state,
-        switch_enabled=switch_enabled,
         mode=mode,
         live_regime=live_regime,
         live_unlock_full_cc=live_unlock_full_cc,
@@ -108,8 +103,7 @@ def describe_for_settings(user_id: int) -> str:
     if not read_ok:
         return "設定：讀取失敗／目前生效：基準（原因：帳戶設定讀取失敗）"
 
-    switch_enabled = config.regime_profile_auto_switch_enabled()
-    name, reason = explain_effective(mode, switch_enabled, state)
+    name, reason = explain_effective(mode, state)
     setting = PROFILE_MODE_DISPLAY.get(mode, PROFILE_MODE_DISPLAY[PROFILE_MODE_LOCKED])
     suffix = "（依最近一次收盤評估）"
 

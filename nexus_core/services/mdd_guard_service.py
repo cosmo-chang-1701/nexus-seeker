@@ -18,7 +18,6 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Any, Mapping, Optional
 
-import config
 import database
 import market_time
 from cogs.embed_builders.alert_embeds.mdd_alerts import (
@@ -163,14 +162,14 @@ async def _entry_text_profile(
     user_id: int, state: Optional[ProfileSelectorState] = None
 ) -> RegimeRiskProfile:
     """倉位文字使用的參數組（不影響燈號門檻）；任何讀取失敗回基準版。"""
-    if not config.regime_profile_auto_switch_enabled():
-        return REGIME_PROFILE_CONSERVATIVE
     if state is None:
         try:
             state = await _load_selector_state(user_id)
         except Exception as e:
             logger.warning(f"[MddGuard] uid={user_id} 體制參數組狀態讀取失敗: {e}")
             return REGIME_PROFILE_CONSERVATIVE
+    if state.entry_profile != "AGGRESSIVE":
+        return REGIME_PROFILE_CONSERVATIVE
     if await _read_profile_mode(user_id) != PROFILE_MODE_AUTO:
         return REGIME_PROFILE_CONSERVATIVE
     return profile_by_name(state.entry_profile)
@@ -211,9 +210,7 @@ async def _fetch_regime_observation() -> _RegimeObservation:
 
 
 async def _observe_regime() -> _RegimeObservation:
-    """收盤體制觀測；開關關閉時不做任何 I/O，任何失敗回未知。"""
-    if not config.regime_profile_auto_switch_enabled():
-        return _RegimeObservation()
+    """收盤體制觀測；任何失敗回未知。僅在有使用者選自動模式時呼叫。"""
     try:
         return await asyncio.wait_for(
             _fetch_regime_observation(), _REGIME_OBSERVATION_TIMEOUT_SECONDS
@@ -226,6 +223,7 @@ async def _observe_regime() -> _RegimeObservation:
 async def _update_selector(
     user_id: int,
     prev_sel: ProfileSelectorState,
+    mode: str,
     observation: _RegimeObservation,
     trade_date: date,
     mdd_state: str,
@@ -233,10 +231,6 @@ async def _update_selector(
 ) -> None:
     """依本次收盤觀測更新並持久化選擇器；失敗只記錄，不影響 MDD 判定與推播。"""
     try:
-        switch_enabled = config.regime_profile_auto_switch_enabled()
-        mode = (
-            await _read_profile_mode(user_id) if switch_enabled else PROFILE_MODE_LOCKED
-        )
         obs = ProfileObservation(
             trade_date=trade_date,
             regime=observation.regime,
@@ -249,7 +243,6 @@ async def _update_selector(
             select_regime_profile,
             prev_sel,
             obs,
-            switch_enabled=switch_enabled,
             mode=mode,
             is_trading_day=market_time.is_nyse_trading_day,
         )
@@ -518,12 +511,17 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
             await save_mdd_state(uid, transition.state)
             entry = await _entry_text_profile(uid, prev_sel)
             if selector_day:
-                if observation is None:
-                    observation = await _observe_regime()
+                mode = await _read_profile_mode(uid)
+                user_observation = _RegimeObservation()
+                if mode == PROFILE_MODE_AUTO:
+                    if observation is None:
+                        observation = await _observe_regime()
+                    user_observation = observation
                 await _update_selector(
                     uid,
                     prev_sel,
-                    observation,
+                    mode,
+                    user_observation,
                     trading_date,
                     transition.state.state,
                     reading,

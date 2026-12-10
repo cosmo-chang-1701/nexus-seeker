@@ -10,7 +10,6 @@ from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import config
 import pytest
 from cogs.trading.push_engine_dry_run import _Tick
 from market_analysis.push_engine.channel1_right_side import Ch1Inputs
@@ -19,6 +18,7 @@ from market_analysis.push_engine.silence_gate import SessionContext
 from market_analysis.regime_profile import (
     INITIAL_SELECTOR_STATE,
     PROFILE_MODE_AUTO,
+    PROFILE_MODE_LOCKED,
     REGIME_PROFILE_AGGRESSIVE,
     REGIME_PROFILE_CONSERVATIVE,
     ProfileSelectorState,
@@ -74,12 +74,11 @@ class Selector:
 
 @contextmanager
 def selector(
-    state: ProfileSelectorState = _AGGRESSIVE, *, flag: bool = True
+    state: ProfileSelectorState = _AGGRESSIVE, *, mode: str = PROFILE_MODE_AUTO
 ) -> Iterator[Selector]:
     load_state = MagicMock(return_value=state)
-    load_mode = MagicMock(return_value=PROFILE_MODE_AUTO)
+    load_mode = MagicMock(return_value=mode)
     with (
-        patch.object(config, "REGIME_PROFILE_AUTO_SWITCH_ENABLED", flag),
         patch(f"{_PS}.load_profile_state", new=load_state),
         patch(f"{_PS}.get_regime_profile_mode_strict", new=load_mode),
     ):
@@ -133,13 +132,11 @@ _BASELINE_LINE = (
 )
 
 
-async def test_t1_flag_off_has_no_new_io_and_baseline_card() -> None:
+async def test_t1_locked_mode_does_not_query_unlock_and_baseline_card() -> None:
     unlock = AsyncMock(return_value=True)
-    with selector(flag=False) as sel:
+    with selector(mode=PROFILE_MODE_LOCKED):
         card = await _t1_card(unlock)
     unlock.assert_not_awaited()
-    sel.load_state.assert_not_called()
-    sel.load_mode.assert_not_called()
     assert card.tier == "P1"
     assert "30 股" in card.body_lines[0]
     assert _compliance(card) == _BASELINE_LINE
@@ -278,45 +275,48 @@ async def test_ch4_force_liquidate_uses_guard_profile(
     expected: list[str],
 ) -> None:
     await _seed_keep_position(h)
-    # 開關已關閉：守門仍依持久化狀態（降檔遲滯）
-    with selector(state, flag=False), _view(dd):
+    # 已改回固定基準：守門仍依持久化狀態（降檔遲滯）
+    with selector(state, mode=PROFILE_MODE_LOCKED), _view(dd):
         await h.new_cog().run_tick(at(WED, 11, 0))
     assert _ch4_actions(h) == expected
 
 
-@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize("mode", [PROFILE_MODE_LOCKED, PROFILE_MODE_AUTO])
 async def test_ch4_guard_read_failure_uses_baseline_threshold(
-    h: Harness, no_wall: None, flag: bool
+    h: Harness, no_wall: None, mode: str
 ) -> None:
     await _seed_keep_position(h)
-    with selector(flag=flag) as sel, _view(-0.06):
+    with selector(mode=mode) as sel, _view(-0.06):
         sel.load_state.side_effect = RuntimeError("boom")
         await h.new_cog().run_tick(at(WED, 11, 0))
     assert _ch4_actions(h) == ["LIQUIDATE_CH4"]
 
 
-async def test_ch4_healthy_drawdown_flag_off_reads_no_profile(
+async def test_ch4_healthy_drawdown_locked_mode_skips_guard_and_orders(
     h: Harness, no_wall: None
 ) -> None:
     await _seed_keep_position(h)
     orders = MagicMock(return_value=[])
-    with selector(flag=False) as sel, _view(-0.01), patch(_ORDERS, new=orders):
-        await h.new_cog().run_tick(at(WED, 11, 0))
-    sel.load_state.assert_not_called()
+    with selector(mode=PROFILE_MODE_LOCKED) as sel, _view(-0.01):
+        with patch(_ORDERS, new=orders):
+            await h.new_cog().run_tick(at(WED, 11, 0))
+    # 只有進場參數組那一次讀取；健康回撤不讀守門狀態
+    sel.load_state.assert_called_once()
     orders.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    ("flag", "expected"), [(True, ["CH4_BREAKEVEN_LOCK"]), (False, [])]
+    ("mode", "expected"),
+    [(PROFILE_MODE_AUTO, ["CH4_BREAKEVEN_LOCK"]), (PROFILE_MODE_LOCKED, [])],
 )
 async def test_ch4_breakeven_trigger_follows_effective_profile(
-    h: Harness, no_wall: None, flag: bool, expected: list[str]
+    h: Harness, no_wall: None, mode: str, expected: list[str]
 ) -> None:
     await _seed_keep_position(h)
     h.inputs = INPUTS_A_WIDE
     # +2.7%：擴張版 +2.5% 觸發、基準版 +3.0% 不觸發
     h.prices["NVDA"] = 102.7
-    with selector(flag=flag), _view(-0.01):
+    with selector(mode=mode), _view(-0.01):
         await h.new_cog().run_tick(at(WED, 11, 0))
     assert _ch4_actions(h) == expected
 

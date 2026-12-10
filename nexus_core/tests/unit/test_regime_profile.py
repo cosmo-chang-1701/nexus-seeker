@@ -13,7 +13,6 @@ from typing import Optional
 
 import pytest
 
-import config
 from market_analysis import mdd_guard
 from market_analysis import regime_profile as rp
 from market_analysis.push_engine import (
@@ -126,13 +125,11 @@ def _obs(
 def _step(
     prev: rp.ProfileSelectorState,
     obs: rp.ProfileObservation,
-    switch_enabled: bool = True,
     mode: object = rp.PROFILE_MODE_AUTO,
 ) -> rp.ProfileSelectorState:
     return rp.select_regime_profile(
         prev,
         obs,
-        switch_enabled=switch_enabled,
         mode=mode,
         is_trading_day=_is_weekday,
     )
@@ -263,36 +260,20 @@ def test_profile_by_name_and_yellow_label() -> None:
     assert rp.yellow_level_label(rp.REGIME_PROFILE_AGGRESSIVE) == ("黃燈降檔 20%・單槽")
 
 
-def test_config_flag_strict_true(monkeypatch: pytest.MonkeyPatch) -> None:
-    for value, expected in ((True, True), (False, False), ("true", False), (1, False)):
-        monkeypatch.setattr(config, "REGIME_PROFILE_AUTO_SWITCH_ENABLED", value)
-        assert config.regime_profile_auto_switch_enabled() is expected
-
-
 # ── 選擇器 ────────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize(
-    ("switch_enabled", "mode", "reason"),
-    [
-        (False, rp.PROFILE_MODE_AUTO, rp.REASON_FLAG_OFF),
-        (True, rp.PROFILE_MODE_LOCKED, rp.REASON_MODE_LOCKED),
-        (True, None, rp.REASON_MODE_LOCKED),
-        (True, "auto_switch", rp.REASON_MODE_LOCKED),
-    ],
-)
-def test_disabled_is_always_conservative(
-    switch_enabled: bool, mode: object, reason: str
-) -> None:
+@pytest.mark.parametrize("mode", [rp.PROFILE_MODE_LOCKED, None, "auto_switch"])
+def test_non_auto_mode_is_always_conservative(mode: object) -> None:
     state = rp.INITIAL_SELECTOR_STATE
     for day in (MON, TUE, WED, THU):
-        state = _step(state, _obs(day), switch_enabled, mode)
+        state = _step(state, _obs(day), mode)
         assert (state.entry_profile, state.guard_profile) == (
             "CONSERVATIVE",
             "CONSERVATIVE",
         )
-        assert (state.upgrade_streak, state.reason_code) == (0, reason)
-    dropped = _step(_aggressive(), _obs(THU), switch_enabled, mode)
+        assert (state.upgrade_streak, state.reason_code) == (0, rp.REASON_MODE_LOCKED)
+    dropped = _step(_aggressive(), _obs(THU), mode)
     assert (dropped.entry_profile, dropped.upgrade_streak) == ("CONSERVATIVE", 0)
 
 
@@ -425,31 +406,24 @@ def test_upgrade_threshold_follows_current_guard_profile() -> None:
     assert (state.upgrade_streak, state.guard_profile) == (1, "AGGRESSIVE")
 
 
-@pytest.mark.parametrize(
-    ("switch_enabled", "mode"),
-    [(False, rp.PROFILE_MODE_AUTO), (True, rp.PROFILE_MODE_LOCKED)],
-)
-def test_guard_hysteresis_applies_when_disabled(
-    switch_enabled: bool, mode: object
-) -> None:
-    held = _step(_aggressive(), _obs(THU, last_dd=-0.07), switch_enabled, mode)
+def test_guard_hysteresis_applies_when_locked() -> None:
+    mode = rp.PROFILE_MODE_LOCKED
+    held = _step(_aggressive(), _obs(THU, last_dd=-0.07), mode)
     assert (held.entry_profile, held.guard_profile) == ("CONSERVATIVE", "AGGRESSIVE")
     assert held.reason_code == rp.REASON_GUARD_HOLD
-    released = _step(held, _obs(FRI, last_dd=-0.049), switch_enabled, mode)
+    released = _step(held, _obs(FRI, last_dd=-0.049), mode)
     assert released.guard_profile == "CONSERVATIVE"
 
 
 def test_effective_entry_profile() -> None:
     def effective(
         state: rp.ProfileSelectorState,
-        switch_enabled: bool = True,
         mode: object = rp.PROFILE_MODE_AUTO,
         live_regime: Optional[str] = "A",
         live_unlock: Optional[bool] = True,
     ) -> str:
         return rp.effective_entry_profile(
             state,
-            switch_enabled=switch_enabled,
             mode=mode,
             live_regime=live_regime,
             live_unlock_full_cc=live_unlock,
@@ -458,7 +432,6 @@ def test_effective_entry_profile() -> None:
     state = _aggressive()
     assert effective(state) == "AGGRESSIVE"
     assert effective(rp.INITIAL_SELECTOR_STATE) == "CONSERVATIVE"
-    assert effective(state, switch_enabled=False) == "CONSERVATIVE"
     assert effective(state, mode=rp.PROFILE_MODE_LOCKED) == "CONSERVATIVE"
     assert effective(state, mode=None) == "CONSERVATIVE"
     assert effective(state, live_regime="B") == "CONSERVATIVE"
@@ -470,26 +443,21 @@ def test_effective_entry_profile() -> None:
 def test_explain_effective() -> None:
     auto = rp.PROFILE_MODE_AUTO
     active = _aggressive()
-    assert rp.explain_effective(auto, False, active) == ("基準", "全域開關關閉")
-    assert rp.explain_effective(rp.PROFILE_MODE_LOCKED, False, None) == (
-        "基準",
-        "全域開關關閉",
-    )
     for mode in (rp.PROFILE_MODE_LOCKED, None, "???"):
-        assert rp.explain_effective(mode, True, active) == ("基準", "設定為固定基準")
-    assert rp.explain_effective(auto, True, None) == ("基準", "尚未評估")
-    assert rp.explain_effective(auto, True, rp.INITIAL_SELECTOR_STATE) == (
+        assert rp.explain_effective(mode, active) == ("基準", "設定為固定基準")
+    assert rp.explain_effective(auto, None) == ("基準", "尚未評估")
+    assert rp.explain_effective(auto, rp.INITIAL_SELECTOR_STATE) == (
         "基準",
         "尚未評估",
     )
-    stale = _step(rp.INITIAL_SELECTOR_STATE, _obs(), switch_enabled=False)
-    assert rp.explain_effective(auto, True, stale) == ("基準", "尚未評估")
-    assert rp.explain_effective(auto, True, active) == ("擴張", "條件成立")
-    assert rp.explain_effective(auto, True, _run(MON, TUE)) == (
+    stale = _step(rp.INITIAL_SELECTOR_STATE, _obs(), rp.PROFILE_MODE_LOCKED)
+    assert rp.explain_effective(auto, stale) == ("基準", "尚未評估")
+    assert rp.explain_effective(auto, active) == ("擴張", "條件成立")
+    assert rp.explain_effective(auto, _run(MON, TUE)) == (
         "基準",
         "升檔確認中 2/3",
     )
-    assert rp.explain_effective(auto, True, _held()) == (
+    assert rp.explain_effective(auto, _held()) == (
         "基準",
         "降檔遲滯：MDD 門檻維持擴張版直到回撤回到 −5.0% 以上",
     )

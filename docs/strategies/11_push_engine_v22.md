@@ -4,7 +4,7 @@
 >
 > 本版涵蓋已合併的部分：第一層（靜默防火牆，含 MDD 紅燈鎖定與通道 4 總經 Tier-1 48h→8h 縮窗豁免及可執行尾盤平倉）、第二層（Regime A／B 淺負深負／C 路由器與通道 4 強平判定）、附錄 A（狀態表，含 v103 `push_engine_sto_caps` 與 `push_engine_ch4_meta`）、附錄 B（排程時刻對照，含 08:45 ET 盤前 STO OI 驗證）、第三層的共通否決積木、體制 A／B 資金守門與跨通道權益預算（`capital_guard.py`）、STO 物理封頂三桶與兩階段狀態機（`sto_cap.py`）、通道 1 動態評分（`ch1_scoring.py`）、CC 開倉篩選與平倉排程（`cc_contract_screen.py`、`cc_close_schedule.py`）、通道 1／2／3／4 的進場評估器、第四層（出場、避險、備兌買權與 BOXX 歸集的純規則，含通道 4 保本鎖／T+3／體制 C 與 MDD 清倉）與第五層（P0／P1／P2／排程卡片內容與 Embed 版面），皆為純函式或純資料。另有「dry-run 執行層」（§3.8）以乾跑方式呼叫這些規則，其行為已對照核可的 `push-dry-run-runner` 版本核對，內部細節請見 `docs/platform/08`，本文不描述。**執行期輸入轉接層僅部分接線**：通道 1 已有乾跑用的自選掃描（§3.9，含 `session_vwap`、`sto_cap_records` 快照與盤中 STO 初檢持久化，部分輸入無資料來源），通道 4 已有盤中守護／總經尾盤／盤後 T+3 與 STO 盤後／盤前驗證之乾跑排程接線（§3.8）；通道 2／3／4 新倉掃描、一般持倉出場判定與卡片的輸入組裝、−3x／破底／T+3 排程動作的實際執行仍為「後續階段補齊」，這些純函式只能由測試或乾跑呼叫端以固定輸入驅動（翻轉為實推的前置條件見 §5.5）。
 >
-> 部分風控與倉位參數另有「基準／擴張」雙模式（§2.24，旗標預設關閉）；本文未特別註明的數值皆為基準組。
+> 部分風控與倉位參數另有「基準／擴張」雙模式（§2.24，使用者設定預設固定基準）；本文未特別註明的數值皆為基準組。
 
 ## 1. 核心哲學與適用市場環境
 
@@ -537,19 +537,18 @@ $$
 
 `market_analysis/regime_profile.py` 把一部分風控與倉位參數整理成兩組：**基準**（`CONSERVATIVE`）與**擴張**（`AGGRESSIVE`）。本文其他章節、模組常數與 §4 常數表列的數值都是**基準組**；只有本節列出的欄位會隨參數組改變。兩組逐欄數值見 §4 的「體制參數組欄位」表。
 
-#### 兩道閘門與使用者設定
+#### 使用者設定
 
-擴張組須同時通過兩道閘門，任一未開即用基準組：
+擴張組由使用者個人模式決定，沒有全域旗標：
 
-1. **全域旗標** `REGIME_PROFILE_AUTO_SWITCH_ENABLED`（`config.py`，預設 `false`，只有嚴格為 `True` 才算開啟）。
-2. **個人模式** `user_settings.regime_profile_mode`：`/settings` 的「🧭 體制風控模式」，選項為「固定基準」（`LOCKED_CONSERVATIVE`，預設）與「自動擴張」（`AUTO_SWITCH`）。缺值、未知值與讀取失敗一律視為固定基準。
+- **個人模式** `user_settings.regime_profile_mode`：`/settings` 的「🧭 體制風控模式」，選項為「固定基準」（`LOCKED_CONSERVATIVE`，預設）與「自動擴張」（`AUTO_SWITCH`）。缺值、未知值與讀取失敗一律視為固定基準。
 
 `/settings` 顯示例：「設定：自動擴張／目前生效：基準（原因：體制 B）（依最近一次收盤評估）」。降檔遲滯期間改為分列「進場」與「MDD 門檻」兩段。此設定與「⚖️ 風險偏好」（`risk_appetite`，TP1 減碼與衛星預算）無關。
 
 #### 兩種生效參數組
 
-- **進場參數組（entry）**：段位股數、槽位、BOXX 下限、通道 4 出場參數等。出卡當下須同時符合：收盤持久化的 `entry_profile` 為擴張、旗標開啟、模式為自動擴張、即時體制為 A、即時 `unlock_full_cc` 為真；否則立即用基準組。
-- **守門參數組（guard）**：MDD 黃燈、紅燈（同時是再武裝線）與通道 4 的 MDD 強平門檻。只看持久化的 `guard_profile`，不看旗標、模式與即時體制。
+- **進場參數組（entry）**：段位股數、槽位、BOXX 下限、通道 4 出場參數等。出卡當下須同時符合：收盤持久化的 `entry_profile` 為擴張、模式為自動擴張、即時體制為 A、即時 `unlock_full_cc` 為真；否則立即用基準組。
+- **守門參數組（guard）**：MDD 黃燈、紅燈（同時是再武裝線）與通道 4 的 MDD 強平門檻。只看持久化的 `guard_profile`，不看模式與即時體制。
 
 #### 收盤選擇器（16:15 ET）
 
@@ -558,7 +557,7 @@ $$
 令 $b$ 為 SPX 緩衝（§2.1）、$dd$ 為收盤 30D 回撤：
 
 $$
-\text{Maintain} \iff \text{旗標開啟} \wedge \text{自動擴張} \wedge \text{體制} = A \wedge b > 1.5\% \wedge \text{unlock\_full\_cc} \wedge \text{燈號} \in \{\text{NORMAL}, \text{YELLOW\_COOLDOWN}\}
+\text{Maintain} \iff \text{自動擴張} \wedge \text{體制} = A \wedge b > 1.5\% \wedge \text{unlock\_full\_cc} \wedge \text{燈號} \in \{\text{NORMAL}, \text{YELLOW\_COOLDOWN}\}
 $$
 
 $$
@@ -567,9 +566,9 @@ $$
 
 - **升檔**：連續 `UPGRADE_DEBOUNCE_EOD_COUNT` = 3 個交易日收盤都符合 `UpgradeDay` 才升為擴張。任一日不符即歸零；漏掉一個交易日的觀測則從 1 重算；同一日重送不重複計數；非交易日不更新選擇器。
 - **維持**：已是擴張組時只需 `Maintain`，因此黃燈不會讓進場參數組降回基準（改用擴張組的黃燈股數與槽位）。
-- **降檔**：`Maintain` 任一項不成立（含紅燈、燈號未知）即在該次收盤降回基準。旗標開啟時的體制觀測失敗或逾時（60 秒）視為未知，同樣立即降檔。
+- **降檔**：`Maintain` 任一項不成立（含紅燈、燈號未知）即在該次收盤降回基準。自動擴張使用者的體制觀測失敗或逾時（60 秒）視為未知，同樣立即降檔。
 - **降檔遲滯**：原守門參數組為擴張時，即使進場已降回基準，MDD 門檻仍維持擴張組，直到某次收盤 $dd > -5.0\%$ **且**不在紅燈鎖定中。當日缺回撤讀值也維持遲滯。目的是避免回撤落在 −6.8%～−11.0% 時，因換成較緊的紅燈線而立即觸發清倉。
-- 旗標關閉時收盤任務仍讀寫 `regime_profile_state`（降檔遲滯需要），但不抓體制資料。
+- 固定基準使用者的收盤任務仍讀寫 `regime_profile_state`（降檔遲滯需要）；沒有任何使用者選自動擴張時不抓體制資料。
 
 ```mermaid
 stateDiagram-v2
@@ -588,7 +587,7 @@ stateDiagram-v2
 
 | 讀取失敗項目 | 處置 |
 | :--- | :--- |
-| 進場參數組（旗標、模式或狀態） | 用基準組 |
+| 進場參數組（模式或狀態） | 用基準組 |
 | `regime_profile_state`（MDD 守門收盤與盤中） | **略過該使用者本次評估**（含未送達推播的重送），只記 log；不以基準門檻代替。資料列毀損會使該使用者持續被略過，須人工修復 |
 | `regime_profile_state`（通道 4 乾跑強平） | 沿用基準門檻的判定結果照常記錄 |
 
@@ -1098,7 +1097,6 @@ flowchart TD
 | `CC_CLOSE_REMINDER_WINDOW_ET`／`CC_CLOSE_EXECUTION_WINDOW_ET` | `09:55–10:00`／`10:00–10:15` | CC 平倉次交易日提醒與執行 ET 視窗 | `nexus_core/market_analysis/push_engine/cc_close_schedule.py` |
 | `CC_STOP_RESTORE_WARNING` | 「平倉釋放現貨後，立即重新掛回該批 100 股之 `STOP MARKET` 硬停損單」 | CC 平倉卡首行紅字警示 | `nexus_core/market_analysis/push_engine/exits_hedge_cc.py` |
 | `PUSH_ENGINE_DRY_RUN_LOG_ENABLED` | 預設 `"false"`（依 `push-dry-run-runner` 實作；上線後由使用者手動開啟） | dry-run 執行層的開關（§3.8） | `nexus_core/config.py` |
-| `REGIME_PROFILE_AUTO_SWITCH_ENABLED` | 預設 `"false"` | 體制參數組自動切換全域旗標（§2.24） | `nexus_core/config.py` |
 | `UPGRADE_DEBOUNCE_EOD_COUNT` | 3 | 升檔需連續成立的交易日收盤數 | `nexus_core/market_analysis/regime_profile.py` |
 | `UNLOCK_MIN_BUFFER_PCT` | 1.5 | 選擇器的 SPX 緩衝門檻（嚴格大於；與 `UNLOCK_FULL_CC_MIN_BUFFER_PCT` 相等） | `nexus_core/market_analysis/regime_profile.py` |
 | `PROFILE_MODE_LOCKED`／`PROFILE_MODE_AUTO` | `LOCKED_CONSERVATIVE`／`AUTO_SWITCH` | 個人模式（固定基準／自動擴張） | `nexus_core/market_analysis/regime_profile.py` |
@@ -1311,15 +1309,15 @@ flowchart TD
   - **通道 1–4 新倉進場**：通道 2／3／4 沒有執行期新倉掃描，通道 1 缺 UOA 掃單階梯、CallWall 重錨定與段位資料來源（§5.4、§3.9）。
   - **所有「通道歸屬」出場**（通道 4 保本鎖／強平／時間停損、通道 3 體制出場、第 0 段時間停損等）：引擎持倉表（`push_engine_positions`）沒有生產環境寫入端，持倉無法歸屬到通道，這些規則沒有真實輸入。
 
-#### 開啟 `REGIME_PROFILE_AUTO_SWITCH_ENABLED` 的前置條件、停用與回滾
+#### 啟用「自動擴張」的注意事項、停用與回滾
 
-此旗標不新增實推家族，但開啟後會改變已上線的 MDD 守門門檻與 T+1 准入卡（§2.24）。旗標由 `.env.example` 與 `deploy.yml` 傳入，GitHub Variable 未設定時為 `false`。開啟前：
+「自動擴張」不新增實推家族，但會改變已上線的 MDD 守門門檻與 T+1 准入卡（§2.24）。選用前須知：
 
-1. **實作「單日停損 2 筆就鎖死當日新倉」**：目前不存在。現有的只有當日 2 筆進行中交易熔斷，以及多單停損後只鎖 −3x 買入；`mark_long_stopout` 不增加熔斷計數。此項未完成不得開啟。
+1. **「單日停損 2 筆就鎖死當日新倉」尚未實作**。現有的只有當日 2 筆進行中交易熔斷，以及多單停損後只鎖 −3x 買入；`mark_long_stopout` 不增加熔斷計數。程式不會阻擋使用者在此項完成前選用「自動擴張」。
 2. 確認 v105 遷移已套用（`user_settings.regime_profile_mode`、`regime_profile_state`）。
 
-- **停用（緊急關閉）**：單純重啟容器不會改變旗標值。把 GitHub Variable `REGIME_PROFILE_AUTO_SWITCH_ENABLED` 設為 `false` 後重新部署，或在主機執行 `docker service update --env-add REGIME_PROFILE_AUTO_SWITCH_ENABLED=false <服務名稱>`。進場參數立即回基準；**MDD 門檻不會立即恢復基準**，已在擴張守門組的使用者要等某次收盤回撤回到 −5.0% 以上且非紅燈鎖定才換回。使用者改選「固定基準」亦同。
-- **回滾版本的風險**：舊版程式不讀 `regime_profile_state`。若啟用後回滾，`guard_profile = 'AGGRESSIVE'` 且回撤在 −6.8%～−11.0% 的使用者（紅燈仍武裝時）會立刻被基準紅線判紅燈。停用功能應關旗標，不要回滾版本；回滾前須先確認 `regime_profile_state` 沒有任何 `guard_profile = 'AGGRESSIVE'` 的列。
+- **停用**：使用者在 `/settings` 改選「固定基準」，無須部署。進場參數立即回基準；**MDD 門檻不會立即恢復基準**，已在擴張守門組的使用者要等某次收盤回撤回到 −5.0% 以上且非紅燈鎖定才換回。
+- **回滾版本的風險**：舊版程式不讀 `regime_profile_state`。若啟用後回滾，`guard_profile = 'AGGRESSIVE'` 且回撤在 −6.8%～−11.0% 的使用者（紅燈仍武裝時）會立刻被基準紅線判紅燈。停用功能應改回「固定基準」，不要回滾版本；回滾前須先確認 `regime_profile_state` 沒有任何 `guard_profile = 'AGGRESSIVE'` 的列。
 
 ## 6. 核心程式碼檔案路徑關聯
 

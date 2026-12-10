@@ -8,7 +8,6 @@ from unittest.mock import patch
 
 import pytest
 
-import config
 import database
 from database.regime_profile_state import save_profile_state
 from market_analysis.regime_profile import (
@@ -33,11 +32,10 @@ _STATE_READER = "services.regime_profile_service.load_profile_state"
 
 
 @pytest.fixture(autouse=True)
-def _clean(db_conn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+def _clean(db_conn: Any) -> None:
     db_conn.execute("DELETE FROM regime_profile_state")
     db_conn.execute("DELETE FROM user_settings WHERE user_id = ?", (_UID,))
     db_conn.commit()
-    monkeypatch.setattr(config, "REGIME_PROFILE_AUTO_SWITCH_ENABLED", True)
 
 
 def _state(
@@ -99,19 +97,6 @@ async def test_auto_without_row_is_not_evaluated() -> None:
 
 
 @pytest.mark.asyncio
-async def test_flag_off_returns_conservative_without_reading(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    await _setup(PROFILE_MODE_AUTO, _state(guard="CONSERVATIVE", entry="CONSERVATIVE"))
-    monkeypatch.setattr(config, "REGIME_PROFILE_AUTO_SWITCH_ENABLED", False)
-    with patch(_MODE_READER) as mode_reader, patch(_STATE_READER) as state_reader:
-        assert await _entry() == REGIME_PROFILE_CONSERVATIVE
-    mode_reader.assert_not_called()
-    state_reader.assert_not_called()
-    assert "目前生效：基準（原因：全域開關關閉）" in describe_for_settings(_UID)
-
-
-@pytest.mark.asyncio
 async def test_locked_mode_ignores_aggressive_state_for_entry() -> None:
     await _setup(PROFILE_MODE_LOCKED, _state())
     assert await _entry() == REGIME_PROFILE_CONSERVATIVE
@@ -163,19 +148,9 @@ async def test_describe_splits_entry_and_guard_on_hold(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "mode,flag,reason",
-    [
-        (PROFILE_MODE_AUTO, False, "全域開關關閉"),
-        (PROFILE_MODE_LOCKED, True, "設定為固定基準"),
-    ],
-)
-async def test_describe_shows_aggressive_guard_when_off_or_locked(
-    monkeypatch: pytest.MonkeyPatch, mode: str, flag: bool, reason: str
-) -> None:
-    await _setup(mode, _state())
-    monkeypatch.setattr(config, "REGIME_PROFILE_AUTO_SWITCH_ENABLED", flag)
+async def test_describe_shows_aggressive_guard_when_locked() -> None:
+    await _setup(PROFILE_MODE_LOCKED, _state())
     text = describe_for_settings(_UID)
-    assert f"進場：基準（原因：{reason}）" in text
+    assert "進場：基準（原因：設定為固定基準）" in text
     assert "MDD 門檻：擴張" in text
     assert await get_guard_profile(_UID) == REGIME_PROFILE_AGGRESSIVE

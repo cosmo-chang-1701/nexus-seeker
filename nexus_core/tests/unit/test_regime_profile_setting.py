@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, patch
 import discord
 import pytest
 
-import config
 import database
 from cogs.settings_ui import (
     SETTINGS_LABELS,
@@ -155,12 +154,9 @@ async def test_select_refuses_write_when_load_failed() -> None:
     assert interaction.response.send_message.call_args[1]["ephemeral"] is True
 
 
-def test_embed_shows_effective_profile_when_flag_off(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(config, "REGIME_PROFILE_AUTO_SWITCH_ENABLED", False)
+def test_embed_shows_effective_profile_before_first_evaluation() -> None:
     database.upsert_user_config(_UID, regime_profile_mode="AUTO_SWITCH")
     assert (
-        "🧭 **體制風控模式**: 設定：自動擴張／目前生效：基準（原因：全域開關關閉）"
+        "🧭 **體制風控模式**: 設定：自動擴張／目前生效：基準（原因：尚未評估）"
         in _embed_core_field()
     )

@@ -28,7 +28,6 @@ UPGRADE_DEBOUNCE_EOD_COUNT = 3
 # 與 push_engine.router.UNLOCK_FULL_CC_MIN_BUFFER_PCT 相等（由測試釘住）
 UNLOCK_MIN_BUFFER_PCT = 1.5
 
-REASON_FLAG_OFF = "FLAG_OFF"
 REASON_MODE_LOCKED = "MODE_LOCKED"
 REASON_REGIME_NOT_A = "REGIME_NOT_A"
 REASON_BUFFER_LOW = "BUFFER_LOW"
@@ -269,7 +268,6 @@ def select_regime_profile(
     prev: ProfileSelectorState,
     obs: ProfileObservation,
     *,
-    switch_enabled: bool,
     mode: object,
     is_trading_day: Callable[[date], bool],
     debounce_days: int = UPGRADE_DEBOUNCE_EOD_COUNT,
@@ -278,9 +276,7 @@ def select_regime_profile(
     entry: ProfileName = "CONSERVATIVE"
     streak = 0
 
-    if switch_enabled is not True:
-        reason = REASON_FLAG_OFF
-    elif mode != PROFILE_MODE_AUTO:
+    if mode != PROFILE_MODE_AUTO:
         reason = REASON_MODE_LOCKED
     else:
         blocker = _entry_blocker(obs)
@@ -326,7 +322,6 @@ def select_regime_profile(
 def effective_entry_profile(
     state: ProfileSelectorState,
     *,
-    switch_enabled: bool,
     mode: object,
     live_regime: Optional[str],
     live_unlock_full_cc: Optional[bool],
@@ -334,7 +329,6 @@ def effective_entry_profile(
     """新進場實際使用的參數組：收盤狀態與即時條件都成立才回擴張版。"""
     if (
         state.entry_profile == "AGGRESSIVE"
-        and switch_enabled is True
         and mode == PROFILE_MODE_AUTO
         and live_regime == "A"
         and live_unlock_full_cc is True
@@ -348,7 +342,6 @@ def guard_profile_of(state: ProfileSelectorState) -> RegimeRiskProfile:
     return profile_by_name(state.guard_profile)
 
 
-_TEXT_FLAG_OFF = "全域開關關閉"
 _TEXT_MODE_LOCKED = "設定為固定基準"
 _TEXT_NOT_EVALUATED = "尚未評估"
 
@@ -366,7 +359,6 @@ def reason_text(state: ProfileSelectorState) -> str:
         line = f"{abs(REGIME_PROFILE_CONSERVATIVE.mdd_yellow_dd) * 100:.1f}"
         return f"降檔遲滯：MDD 門檻維持擴張版直到回撤回到 −{line}% 以上"
     return {
-        REASON_FLAG_OFF: _TEXT_FLAG_OFF,
         REASON_MODE_LOCKED: _TEXT_MODE_LOCKED,
         REASON_BUFFER_LOW: f"SPX 緩衝未超過 +{UNLOCK_MIN_BUFFER_PCT}%",
         REASON_UNLOCK_FALSE: "經濟衰退警告或 CC 解鎖未成立",
@@ -377,17 +369,15 @@ def reason_text(state: ProfileSelectorState) -> str:
 
 
 def explain_effective(
-    mode: object, switch_enabled: bool, state: Optional[ProfileSelectorState]
+    mode: object, state: Optional[ProfileSelectorState]
 ) -> tuple[str, str]:
     """回傳（生效名稱「基準」或「擴張」, 原因）。"""
-    if switch_enabled is not True:
-        return "基準", _TEXT_FLAG_OFF
     if mode != PROFILE_MODE_AUTO:
         return "基準", _TEXT_MODE_LOCKED
     if state is None:
         return "基準", _TEXT_NOT_EVALUATED
     name = "擴張" if state.entry_profile == "AGGRESSIVE" else "基準"
-    # 開關或模式剛切換、尚未重新評估時，舊原因碼已不適用
-    if state.reason_code in (REASON_FLAG_OFF, REASON_MODE_LOCKED):
+    # 模式剛切換、尚未重新評估時，舊原因碼已不適用
+    if state.reason_code == REASON_MODE_LOCKED:
         return name, _TEXT_NOT_EVALUATED
     return name, reason_text(state)
