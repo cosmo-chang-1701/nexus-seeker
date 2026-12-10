@@ -229,11 +229,6 @@ def test_market_embeds_handles_invalid_call_wall_and_uses_15m_atr() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Point 5: watchlist_embeds safe strike parsing with math.isfinite
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
 # Point 6: short_side_entry _find_next_negative_gex_peak ATM exclusion
 # ---------------------------------------------------------------------------
 

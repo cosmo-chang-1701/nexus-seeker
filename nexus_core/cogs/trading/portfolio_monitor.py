@@ -34,7 +34,6 @@ from market_analysis.dynamic_rollover import (
     ShortCandidateInput,
 )
 from market_analysis.dynamic_rollover.models import (
-    DynamicRegime,
     RolloverInstruction,
     RolloverScenario,
     TradingStrategyMode,
@@ -1184,9 +1183,10 @@ class PortfolioMonitorCog(commands.Cog):
                     )
 
                     # 🚀 賣方期權時間價值衰減停利 — 與其他情境完全
-                    # 獨立，只處理既有空頭 CALL/PUT (CSP) 部位是否該提前 BTC 回補了結，
-                    # 不涉及任何轉倉/開倉決策，因此不參與 already_flagged_symbols
-                    # 排除邏輯，也不影響/受影響於上述任一情境。
+                    # 獨立，只處理既有空頭 PUT (CSP) 部位是否該提前 BTC 回補了結
+                    # （空頭 CALL 由 CcCloseSchedulerCog 涵蓋），不涉及任何轉倉/開倉決策，
+                    # 因此不參與 already_flagged_symbols 排除邏輯，也不影響/受影響於上述
+                    # 任一情境。
                     profit_lock_method = (
                         self.rollover_engine.evaluate_covered_call_profit_lock
                         if "evaluate_covered_call_profit_lock"
@@ -1320,12 +1320,12 @@ class PortfolioMonitorCog(commands.Cog):
                             # 升級至 ELEVATED／CRITICAL 時再推播一次。
                             dedup_key += f"_{ins['macro_tier']}"
                         if scenario == "COVERED_CALL_PROFIT_LOCK":
-                            # 同一標的可能同時存在多筆不同履約價/到期日/類型的賣方
-                            # 期權，通用 dedup_key 僅以 (symbol, action) 區分會讓
-                            # 其中一筆的警報意外壓制另一筆；額外納入 opt_type/strike/expiry
-                            # 與衰減門檻分級 (action 已隱含 LIQUIDATE=全額/
-                            # REDUCE=局部)，允許當日從局部門檻推進至全額門檻時
-                            # 仍能重新提醒一次。
+                            # 同一標的可能同時存在多筆不同履約價/到期日的空頭 PUT
+                            # (CSP；此情境不處理空頭 CALL)，通用 dedup_key 僅以
+                            # (symbol, action) 區分會讓其中一筆的警報意外壓制另一筆；
+                            # 額外納入 opt_type/strike/expiry。衰減門檻分級由 action
+                            # 區分 (LIQUIDATE=全額/REDUCE=局部)，允許當日從局部門檻
+                            # 推進至全額門檻時仍能重新提醒一次。
                             opt_t = str(ins.get("opt_type", "CALL")).upper()
                             dedup_key += (
                                 f"_{opt_t}_{ins.get('strike')}_{ins.get('expiry')}"
@@ -1550,13 +1550,6 @@ class PortfolioMonitorCog(commands.Cog):
                             scenario == "PYRAMID_ADD" and config.PYRAMID_ADD_DRY_RUN
                         )
                         is_regime_hedge_tier1_dry = is_regime_hedge_tier1_dry_run(ins)
-                        # Regime III-B 是**跨情境**的乾跑閘門：它放寬的是進場
-                        # 判定，因此以 entry_regime 為鍵，不能比照上面兩道用 scenario。
-                        is_regime_iii_b_dry_run = (
-                            ins.get("entry_regime")
-                            == DynamicRegime.REGIME_III_B_TREND_CONTINUATION.value
-                            and config.REGIME_III_B_DRY_RUN
-                        )
                         # 逃頂保護性 Put 是使用者 opt-in 的純告知 (無執行按鈕、
                         # 需自行下單)，不屬於上述「尚未驗證的期權轉倉指令」，
                         # 不受 OPTIONS_ROLLOVER_DRY_RUN 攔截。
@@ -1569,7 +1562,6 @@ class PortfolioMonitorCog(commands.Cog):
                             )
                             or is_short_entry_dry_run
                             or is_pyramid_add_dry_run
-                            or is_regime_iii_b_dry_run
                             or is_regime_hedge_tier1_dry
                         ):
                             dry_run_tag = (
@@ -1577,8 +1569,6 @@ class PortfolioMonitorCog(commands.Cog):
                                 if is_short_entry_dry_run
                                 else "PyramidAdd"
                                 if is_pyramid_add_dry_run
-                                else "RegimeIIIB"
-                                if is_regime_iii_b_dry_run
                                 else "RegimeHedgeTier1"
                                 if is_regime_hedge_tier1_dry
                                 else "OptionsRollover"

@@ -180,7 +180,9 @@ class IntradayScanPipeline:
         """刷新單一標的的 UOA 快取與歷史（資料步驟，與任何通知頻道設定無關）。
 
         讀取端：推播引擎 CH1 的重倉 PUT BTO 否決與 STO 上限、`/x` 終端。
-        抓取失敗只記警告且不寫入，避免用空清單覆蓋既有的有效資料。
+        注意：`SentimentEngine.detect_uoa` 會自行吞下抓取錯誤並回傳空清單，因此抓取
+        失敗時 `uoa_{sym}` 會被空清單覆蓋；只有例外逸出 `detect_uoa` 時才記警告
+        並略過寫入。
         避險標的 (BOXX／BIL) 不抓取、不寫入。
         """
         sym = symbol.upper()
@@ -205,8 +207,8 @@ class IntradayScanPipeline:
             logger.warning(f"[{sym}] UOA 快取寫回失敗: {cache_err}")
 
         # 同一份資料另存一份可回看的歷史：上面的 kv_cache 是 upsert，每輪覆蓋前一輪。
-        # 目前 production 無讀取者（database/uoa_history.py::get_recent_uoa 僅定義
-        # 未被呼叫），此表僅寫入與保留期清理，不產生額外的期權鏈抓取成本。
+        # database/uoa_history.py::get_recent_uoa 沒有 production 讀取者；此表是刻意
+        # 保留的，只做寫入與保留期清理，不產生額外的期權鏈抓取成本。
         try:
             from database.uoa_history import save_uoa_observations
             from market_analysis.evaluation_recorder import current_bar_ts

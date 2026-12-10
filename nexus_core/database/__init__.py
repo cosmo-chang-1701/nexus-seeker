@@ -1,6 +1,7 @@
 from .cache import (
     get_kv_cache,
     get_kv_cache_fresh,
+    get_kv_cache_or_raise,
     get_kv_cache_with_age,
     save_kv_cache,
 )
@@ -181,6 +182,7 @@ __all__ = [
     "get_insider_transactions",
     "get_kv_cache",
     "get_kv_cache_fresh",
+    "get_kv_cache_or_raise",
     "get_kv_cache_with_age",
     "get_latest_channel_checks",
     "get_latest_earnings_surprise",

@@ -94,43 +94,6 @@ def calculate_autonomous_hedge(
     return {"action": action, "quantity": qty}
 
 
-def _sum_hedge_only_delta(u_ctx: UserContext) -> float:
-    """僅加總標記為 HEDGE 的部位 Beta 加權 Delta。
-
-    用來把「刻意做空的 alpha 曝險」與「為了中和多頭而掛上的對沖」區分開。
-    兩者在 `total_weighted_delta` 裡是同一個負號，但語意完全相反：前者是
-    使用者的論點，後者是保險。
-
-    分類依據沿用 `analyze_hedge_performance` 既有的 `trade_category == "HEDGE"`
-    慣例（於 `cogs/terminal/trades.py` 建倉時寫入）。
-
-    任何資料缺失一律回傳 0.0（視為「沒有可解除的對沖」），fail-safe 方向是
-    不發出解除建議——誤發的代價是平掉使用者的部位，遠高於漏發。
-    """
-    try:
-        from database.portfolio import get_user_portfolio
-
-        rows = get_user_portfolio(u_ctx.user_id)
-    except Exception:
-        return 0.0
-    if not rows:
-        return 0.0
-
-    total = 0.0
-    for row in rows:
-        try:
-            # get_user_portfolio 的 tuple 佈局：
-            # (asset_id, symbol, opt_type, strike, expiry, entry_price,
-            #  quantity, stock_cost, weighted_delta, theta, gamma, category)
-            category = str(row[11] or "").upper()
-            if category != "HEDGE":
-                continue
-            total += float(row[8] or 0.0)
-        except (IndexError, TypeError, ValueError):
-            continue
-    return total
-
-
 async def analyze_hedge_performance(
     user_id: int, *, include_virtual: bool = True, include_holdings: bool = False
 ) -> Dict[str, Any]:

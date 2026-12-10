@@ -34,7 +34,6 @@ UOA_HEURISTIC_DISCLOSURE = (
     "⚠️ SWEEP/BLOCK 為成交量整數手數啟發式代理判定，非真實 order-type 逐筆 tape 數據。"
 )
 UOA_OI_PREV_DAY_NOTE = "⚠️ OI 為前一交易日收盤未平倉量，非盤中即時數據；比例欄位為當日累積量對此固定值的比值。"
-UOA_DELTA_OI_NOTE = "⚠️ ΔOI* 於上游未提供實際未平倉變動時，以「當日成交量 − 前一日 OI」代理推估，非真實 ΔOI。"
 
 
 def get_sqz_status_display(
@@ -1091,28 +1090,6 @@ def _add_risk_optimization_fields(embed: Any, data: Any, user_capital: Any = Non
 
         opt_lines = [" 偵測到風險超標，執行自動降規"] + _ansi_tree_lines(actions)
         _add_ansi_field_safely(embed, opt_title, opt_lines)
-
-
-def _add_hedge_unlock_fields(embed: Any, data: Any):  # type: ignore
-    """添加對沖解除建議欄位 (Hedge Unlocking)"""
-    unlock = data.get("hedge_unlock")
-    if not unlock:
-        return
-
-    symbol = data.get("symbol", "N/A")
-    suggested_qty = unlock.get("reduce_spy_qty", 0)
-    new_delta = unlock.get("new_delta", 0.0)
-    reason = unlock.get("reason", "")
-    risk_note = unlock.get("risk_note", "")
-
-    unlock_text = (
-        f"偵測到 **{symbol}** 強勢突破。目前您的 SPY 對沖正在產生 Hedge Drag。\n\n"
-        f"✅ **建議動作：** 買回/平倉 `{suggested_qty}` 股 SPY。\n"
-        f"🚀 **預計效應：** 釋放 Beta 動能，預計提升總組合 Delta 至 `{new_delta:+.1f}`。\n"
-        f"🛡️ **防禦補償：** {risk_note}\n\u200b"
-    )
-
-    embed.add_field(name=f"🔓 對沖優化建議 ({reason})", value=unlock_text, inline=False)
 
 
 def _add_ai_verification_fields(embed: Any, data: Any):  # type: ignore

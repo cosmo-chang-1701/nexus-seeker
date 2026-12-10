@@ -62,8 +62,8 @@ def _calculate_technical_indicators(df: Any):  # type: ignore
         return None
 
 
-# RSI 高於此值的 STO_CALL 屬右側賣 Call (追強賣 Covered Call)，NRO 掃描對齊閘門
-# (market_scan._strategy_alignment_reject_reason) 以同一常數攔截。
+# RSI 高於此值的 STO_CALL 屬右側賣 Call (追強賣 Covered Call)；目前僅
+# `_determine_strategy_signal` 使用此常數。
 STO_CALL_OVERBOUGHT_RSI = 65
 
 

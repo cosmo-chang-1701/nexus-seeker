@@ -59,7 +59,8 @@ class ScannerCommandsCog(commands.Cog):
             await interaction.followup.send(embed=embed)
 
     @app_commands.command(
-        name="iv_scan", description="立即對觀察清單執行波動率優勢 (Cheap IV) 偵測"
+        name="iv_scan",
+        description="立即對自己的觀察清單執行 IV 掃描（手動檢視，不推播）",
     )
     async def iv_scan(self, interaction: discord.Interaction) -> Any:
         await interaction.response.defer(ephemeral=False)

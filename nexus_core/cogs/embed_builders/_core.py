@@ -113,7 +113,7 @@ _COLOR_INFO = 0x3498DB  # 一般資訊 / 中性
 _COLOR_BRAND = 0x5865F2  # Nexus 品牌 / 系統框架
 _COLOR_DEFENSE = 0x1ABC9C  # 對沖 / 防禦性倉位
 _COLOR_ADMIN = 0x9B59B6  # 設定 / 管理介面
-_COLOR_SPECIAL = 0x8E44AD  # 罕見市場事件 (擠壓、巨鯨共振、尾部風險)
+_COLOR_SPECIAL = 0x8E44AD  # 罕見市場事件 (擠壓、大額異動、尾部風險)
 _COLOR_NEUTRAL = 0x99AAB5  # 無數據 / 未定義 / 中性
 
 # 公開的精選色票集合：所有 embed 顏色（含 config 的 VIX 層級色）都必須屬於此集合，
@@ -404,22 +404,6 @@ OPTION_DATA_TIMING_NOTE: str = (
 def format_gex_stale_suffix(is_stale_cache: bool) -> str:
     """GEX 快取降級標記後綴，供讀取 `_is_stale_cache` 旗標的 embed builder 共用。"""
     return " [快取 / API 降級]" if is_stale_cache else ""
-
-
-def format_market_cache_freshness_suffix(
-    is_stale: bool = False,
-    is_degraded: bool = False,
-    calculation_mode: str = "OI",
-    circuit_breaker_triggered: bool = False,
-) -> str:
-    """market_cache 表 (Max Pain) 新鮮度/降級標記後綴。優先序：斷路器 > OI 降級 > 快取過期。"""
-    if circuit_breaker_triggered:
-        return " (已觸發斷路器)"
-    if is_degraded or calculation_mode == "Volume":
-        return " (Volume 降級)"
-    if is_stale:
-        return " [快取 / API 降級]"
-    return ""
 
 
 def format_cache_age_suffix(
