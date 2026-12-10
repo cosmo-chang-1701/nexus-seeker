@@ -183,16 +183,16 @@ flowchart TD
 
 ### 4.1 VIX 戰情階梯 6 階矩陣 (`VIX_LADDER_CONFIG`)
 
-| 階梯名稱 (Tier) | VIX 區間 $[V_{\min}, V_{\max})$ | 訊號許可 (`allow_signal`) | STO Delta 上限 (`sto_delta_cap`) | 倉位乘數 (`sizing_multiplier`) | 做空倉位乘數 (`short_sizing_multiplier`) | 凱利覆寫 (`kelly_fraction_override`) | VTR 許可 | 狀態視覺 |
-|---|---|---|---|---|---|---|---|---|
-| **休兵 (Dormant)** | $[0.0, 15.0)$ | `False` | $0.00$ | $0.0\times$ | $0.50\times$ | `None` | `False`（做空依乘數 $> 0$） | ⚪ 灰色 |
-| **少買 (Caution)** | $[15.0, 18.0)$ | `True` | $-0.12$ | $0.5\times$ | $0.75\times$ | `None` | `True` | 🟡 金黃 |
-| **摩拳擦掌 (Ready)** | $[18.0, 24.0)$ | `True` | $-0.20$ | $1.0\times$ | $1.00\times$ | `None` | `True` | 🟠 橙色 |
-| **大買 (Aggressive)** | $[24.0, 30.0)$ | `True` | $-0.20$ | $1.2\times$ | $1.00\times$ | `None` | `True` | 🔴 紅色 |
-| **重砲進場 (Heavy)** | $[30.0, 35.0)$ | `True` | $-0.25$ | $1.5\times$ | $0.50\times$ | `None` | `True` | 🔴 深紅 |
-| **All-in (Extreme)** | $[35.0, 999.0)$ | `True` | $-0.35$ | $2.0\times$ | $0.00\times$（禁止新空單） | $0.50$ (Half-Kelly，做空不適用) | `True`（做空禁止） | 🟥 暗紅 |
+| 階梯名稱 (Tier) | VIX 區間 $[V_{\min}, V_{\max})$ | 訊號許可 (`allow_signal`) | STO Delta 上限 (`sto_delta_cap`) | 倉位乘數 (`sizing_multiplier`) | 做空倉位乘數 (`short_sizing_multiplier`) | 凱利覆寫 (`kelly_fraction_override`) | 狀態視覺 |
+|---|---|---|---|---|---|---|---|
+| **休兵 (Dormant)** | $[0.0, 15.0)$ | `False` | $0.00$ | $0.0\times$ | $0.50\times$ | `None` | ⚪ 灰色 |
+| **少買 (Caution)** | $[15.0, 18.0)$ | `True` | $-0.12$ | $0.5\times$ | $0.75\times$ | `None` | 🟡 金黃 |
+| **摩拳擦掌 (Ready)** | $[18.0, 24.0)$ | `True` | $-0.20$ | $1.0\times$ | $1.00\times$ | `None` | 🟠 橙色 |
+| **大買 (Aggressive)** | $[24.0, 30.0)$ | `True` | $-0.20$ | $1.2\times$ | $1.00\times$ | `None` | 🔴 紅色 |
+| **重砲進場 (Heavy)** | $[30.0, 35.0)$ | `True` | $-0.25$ | $1.5\times$ | $0.50\times$ | `None` | 🔴 深紅 |
+| **All-in (Extreme)** | $[35.0, 999.0)$ | `True` | $-0.35$ | $2.0\times$ | $0.00\times$（禁止新空單） | $0.50$ (Half-Kelly，做空不適用) | 🟥 暗紅 |
 
-上表「VTR 許可」（`vtr_entry_allowed`）為保留的設定欄位：VTR 自動進場已隨 NRO 期權掃描移除，目前沒有讀取端；VTR 持倉管理僅處理既有虛擬部位。
+VTR 自動進場已隨 NRO 期權掃描移除，原本的 VTR 許可設定欄位也已刪除；VTR 持倉管理僅處理既有虛擬部位。
 
 ### 4.2 歷史分位數與風控參數 (`VIX_QUANTILE_BOUNDS`)
 

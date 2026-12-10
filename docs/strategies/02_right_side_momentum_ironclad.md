@@ -289,8 +289,8 @@ flowchart TD
    同理，本表上線後的最初 5 個交易日內 `uoa_history` 必然尚未累積足量紀錄，條件四的實際行為與放寬前相同——這是預期中的暖機期，不是缺陷。
 7. **趨勢延續變體的同一交易時段約束**：
    條件一變體的 6 根回看窗必須全屬同一交易日，否則 fail-safe 不通過。完整理由見 [`01_regime_routing_matrix.md`](01_regime_routing_matrix.md) §5.3（`session_vwap` 為單一時段純量，跨日比較無意義）。實務效果是趨勢延續進場最早於 11:00 ET 才可能成立。
-8. **乾跑閘門為跨情境**：
-   `REGIME_III_B_DRY_RUN` 攔截的是**由 III-B 確認出來的指令**，而這些指令不限單一情境。因此該閘門以指令的 `entry_regime` 欄位為鍵，而非比照 `SHORT_ENTRY_DRY_RUN` / `PYRAMID_ADD_DRY_RUN` 以 `scenario` 為鍵。凡由 III-B 確認的指令都必須把 `entry_regime` 掛上，否則會繞過乾跑閘門直接推播。（2026-11-27 查證：現行沒有任何指令帶 III-B 標記，本閘門目前攔不到指令；翻轉判準已退役。）
+8. **III-B 乾跑旗標已移除（2026-12）**：
+   原本的跨情境乾跑旗標已移除，因為沒有任何指令帶 III-B 的 `entry_regime`，它攔不到任何指令。Regime III-B 本身仍保留在體制分類中（前向紀錄與 `/x` 標籤），派送端沒有對應閘門。
 9. **短路展示一致性保證**：
    當前四項條件有任一項未通過時，條件五與六不會發起任何 HTTP 或資料庫查詢，但在 `reasons` 陣列中主動寫入 `條件五⏭️` 與 `條件六⏭️`，避免前端視圖只渲染四項條件造成的使用者混淆。
 
@@ -317,7 +317,7 @@ flowchart TD
 - `nexus_core/market_analysis/atr_utils.py`：`fetch_atr_15m()`
 - `nexus_core/database/calendar_cache.py`：財報快取查詢 `get_cached_earnings()`
 - `nexus_core/market_analysis/dynamic_rollover/structural_signals.py`：條件一趨勢延續變體的持續站穩根數統計 `count_structure_held_bars()`（與路由層 `regime_classifier.py` 共用同一份演算法）
-- `nexus_core/database/uoa_history.py`：條件四回看窗的資料來源 `get_recent_uoa()` / 深度掃描寫入 `save_uoa_observations()` / 保留期清理 `purge_stale_uoa_history()`
+- `nexus_core/database/uoa_history.py`：原條件四回看窗的讀取函式 `get_recent_uoa()`（本鐵律退役後沒有正式環境讀取端，資料表刻意保留） / 深度掃描寫入 `save_uoa_observations()` / 保留期清理 `purge_stale_uoa_history()`
 - `nexus_core/database/migrations/v077_add_uoa_history.py`：`uoa_history` 資料表定義（去重鍵為 symbol + 15m bar + 合約識別，避免同一事實被多次記錄）
 - `nexus_core/market_time.py`：回看窗基準點 `get_trading_days_ago_utc()`（NYSE 行事曆，只計入已開盤的交易日）
 - `nexus_core/tests/unit/test_regime_iii_b_trend_continuation.py`：條件一／條件四兩項放寬的專屬測試，含「同一份資料在嚴格模式下必須不通過」的對照測項

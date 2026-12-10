@@ -166,7 +166,17 @@ flowchart TD
 ---
 
 ### 5.4 主動推播已全數移除（WebSocket 只負責訂單簿保鮮）
-`services/polymarket_service.py` 不再有任何 Discord 推播：Polymarket 巨鯨與機率突變推播、其推播冷卻與去重鍵，以及管理員測試指令都已移除，對應的通知頻道由遷移 `v104` 退役（key 清單見 [`../platform/03_notification_center.md`](../platform/03_notification_center.md)）。WebSocket 串流保留，只負責讓本地訂單簿保持新鮮，供 `/poly_list`、`/x` 輿情頁與對沖警報的市場快照（`get_market_snapshot`）讀取：成交事件（`trade`／`last_trade_price`）只在該資產尚無本地訂單簿時，於背景補抓一次，補抓同時最多 `BOOK_FETCH_MAX_INFLIGHT = 4` 筆，且 `is_memory_safe()` 不通過時略過，下一筆成交事件再重試；`order_book_update` 事件則直接更新本地訂單簿。本篇的 VWBP 判讀因此只出現在手動查詢的面板，不會主動打擾使用者。
+`services/polymarket_service.py` 不再有任何 Discord 推播：Polymarket 巨鯨與機率突變推播、其推播冷卻與去重鍵，以及管理員測試指令都已移除，對應的通知頻道由遷移 `v104` 退役（key 清單見 [`../platform/03_notification_center.md`](../platform/03_notification_center.md)）。WebSocket 串流保留，只負責讓本地訂單簿保持新鮮，供 `/poly_list`、`/x` 輿情頁與對沖警報的市場快照（`get_market_snapshot`）讀取。本篇的 VWBP 判讀因此只出現在手動查詢的面板，不會主動打擾使用者。
+
+WebSocket market channel 只處理下列事件（單一物件或陣列），其餘忽略：
+
+- `book`：完整快照，取代該資產的本地訂單簿（缺 `bids`／`asks` 陣列時保留原狀）。
+- `price_change`：增量更新，**只套用到已有快照的資產**；沒有快照的資產不以增量建簿，改排程補抓。
+- `last_trade_price`：不推播，只在該資產尚無本地訂單簿時於背景以 REST 補抓。
+
+背景補抓同時最多 `BOOK_FETCH_MAX_INFLIGHT = 4` 筆，`is_memory_safe()` 不通過時略過，之後的事件再重試；抓取失敗（非 200 或例外）的資產進入 `BOOK_FETCH_NEGATIVE_TTL_SECONDS = 300` 秒（5 分鐘）負快取，期間 WebSocket 路徑不再排程。REST 請求期間若 `book` 事件已寫入較新的快照，遲到的 REST 結果不覆蓋它。
+
+市場快照只在本地訂單簿**買賣兩邊都有掛單**時以買一／賣一中間價顯示賠率；單邊或空簿一律沿用 Gamma 價格。
 
 ### 5.x 最低池量門檻（2026-10-07）
 
@@ -179,7 +189,7 @@ flowchart TD
   - `_is_bearish_market_question`: 13 組看跌關鍵字反轉判定函式
   - `_get_matched_poly_markets`: Polymarket 合約別名過濾與線上回退
 - `nexus_core/services/polymarket_service.py`
-  - `PolymarketService`: 市場快照、搜尋與 WebSocket 訂單簿保鮮（`_schedule_book_fetch`，`BOOK_FETCH_MAX_INFLIGHT = 4`）；無任何推播
+  - `PolymarketService`: 市場快照、搜尋與 WebSocket 訂單簿保鮮（`_handle_ws_payload`、`_schedule_book_fetch`，`BOOK_FETCH_MAX_INFLIGHT = 4`、`BOOK_FETCH_NEGATIVE_TTL_SECONDS = 300`）；無任何推播
 - `nexus_core/market_analysis/stock_alias_matrix.py`
   - `StockAliasMatrix`: 4 層拓撲別名對齊庫
   - `_dynamic_alias_cache` / `clean_company_name`: 別名自動填充解析架構之 Tier 2 記憶體快取與公司名稱清理函式
