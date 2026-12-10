@@ -59,17 +59,17 @@ Specs = dict[str, tuple[str, ...]]
 
 BASELINE: Specs = {
     "ch1_yellow": (
-        "BE｜通道 1｜右側第一段慢牛豁免建倉（15%）｜P1｜買入 20 股",
+        "BE｜通道 1｜右側第一段慢牛豁免建倉（15 股）｜P1｜買入 20 股",
         _FUNDING_LINE,
         _STOP_LINE,
         _RR_LINE,
         _COMPLIANCE_HEAD + " ｜ Max Pain 乖離 +5.0% (≤15% PASS) ｜ "
-        "MDD 等級：黃燈降檔 15%・單槽 ｜ 通道 1 槽位 0/1 ｜ "
+        "MDD 等級：黃燈降檔 首段 15 股・單槽 ｜ 通道 1 槽位 0/1 ｜ "
         "BOXX 佔比 55.0%（下限 ≥ 40%） ｜ 中價位效率標的（$150–$265） ｜ 慢牛豁免",
         _MICRO_LINE,
     ),
     "ch1_normal": (
-        "BE｜通道 1｜右側第一段慢牛豁免建倉（30%）｜P1｜買入 20 股",
+        "BE｜通道 1｜右側第一段慢牛豁免建倉（30 股）｜P1｜買入 20 股",
         _FUNDING_LINE,
         _STOP_LINE,
         _RR_LINE,
@@ -270,10 +270,10 @@ def test_expanded_card_text() -> None:
     cards = _cards(WIDE)
     assert cards["ch4"][0] == "BE｜通道 4（<= 10.0%／T+4）｜P1｜買入 20 股"
     assert "上限 <= 0.60% NAV" in cards["ch4"][3]
-    assert "右側第一段慢牛豁免建倉（20%）｜P1｜買入 20 股" in cards["ch1_yellow"][0]
-    assert "MDD 等級：黃燈降檔 20%・單槽" in cards["ch1_yellow"][4]
+    assert "右側第一段慢牛豁免建倉（20 股）｜P1｜買入 20 股" in cards["ch1_yellow"][0]
+    assert "MDD 等級：黃燈降檔 首段 20 股・單槽" in cards["ch1_yellow"][4]
     assert "下限 ≥ 20%" in cards["ch1_yellow"][4]
-    assert "慢牛豁免建倉（40%）" in cards["ch1_normal"][0]
+    assert "慢牛豁免建倉（40 股）" in cards["ch1_normal"][0]
     assert "MDD 等級：正常" in cards["ch1_normal"][4]
     assert cards["stage0"][4] == BASELINE["stage0"][4]
     assert cards["p2_sto"][0].startswith("BE｜通道 4（<= 10.0%／T+4）｜")
