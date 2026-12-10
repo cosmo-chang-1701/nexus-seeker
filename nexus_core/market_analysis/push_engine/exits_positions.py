@@ -3,6 +3,7 @@
 純函式模組：不做 I/O、不讀資料庫、不呼叫 `now()`；日期與時間一律由呼叫端傳入。
 所有輸入皆 fail-closed：NaN／None／inf／負值一律回「不動作」並附原因，不拋例外、不放行。
 本模組只回傳 ExitDecision，不修改任何既有出場（regime_hedge、anti_washout 等）。
+通道 4 的保本觸發與時間停損取自 `profile`，MDD 強平門檻取自 `guard_profile`（省略時皆為基準組）。
 """
 
 from __future__ import annotations
@@ -23,6 +24,10 @@ from market_analysis.push_engine.router import (
     Regime,
     RegimeDecision,
     is_channel4_force_liquidate,
+)
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_CONSERVATIVE,
+    RegimeRiskProfile,
 )
 
 # 第 0 段最長持有交易日（含）：達此天數無條件獲利了結轉泊
@@ -263,8 +268,10 @@ def evaluate_ch4_breakeven_lock(
     current_price: Optional[float],
     current_stop_price: Optional[float],
     first_call_wall: Optional[float],
+    *,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> ExitDecision:
-    """通道 4 保本鎖定判定：浮盈 ≥ +3.0% 或觸及第一 CallWall（且現價嚴格高於保本目標）時，建議將 STOP MARKET 上移至 +0.2%。
+    """通道 4 保本鎖定判定：浮盈 ≥ +3.0%（擴張組 +2.5%）或觸及第一 CallWall（且現價嚴格高於保本目標）時，建議將 STOP MARKET 上移至 +0.2%。
 
     若既有停損價已達標（≥ round(entry_price × 1.002, 2)）則不再重複觸發；輸入無效一律 fail-closed 不動作。
     """
@@ -296,7 +303,8 @@ def evaluate_ch4_breakeven_lock(
         )
 
     gain_pct = (current_price - entry_price) / entry_price * 100.0
-    hit_gain = gain_pct >= CH4_BREAKEVEN_TRIGGER_GAIN_PCT - PRICE_EPS
+    trigger_pct = profile.ch4_breakeven_trigger_gain_pct
+    hit_gain = gain_pct >= trigger_pct - PRICE_EPS
     wall_touched = (
         first_call_wall is not None
         and _valid_price(first_call_wall)
@@ -313,14 +321,12 @@ def evaluate_ch4_breakeven_lock(
         return _hold(
             symbol,
             action,
-            f"通道 4 尚未達保本鎖定條件（浮盈 {gain_pct:+.2f}% < +{CH4_BREAKEVEN_TRIGGER_GAIN_PCT:.1f}%，且未觸及第一 CallWall）",
+            f"通道 4 尚未達保本鎖定條件（浮盈 {gain_pct:+.2f}% < +{trigger_pct:.1f}%，且未觸及第一 CallWall）",
         )
 
     reasons: list[str] = []
     if hit_gain:
-        reasons.append(
-            f"通道 4 帳面浮盈 {gain_pct:+.2f}% ≥ +{CH4_BREAKEVEN_TRIGGER_GAIN_PCT:.1f}%"
-        )
+        reasons.append(f"通道 4 帳面浮盈 {gain_pct:+.2f}% ≥ +{trigger_pct:.1f}%")
     if hit_wall and first_call_wall is not None:
         reasons.append(
             f"現價 {current_price:.2f} 觸及第一 CallWall {first_call_wall:.2f}"
@@ -347,8 +353,10 @@ def evaluate_ch4_time_stop(
     holding_trading_days: Optional[int],
     broke_resistance: bool,
     breakeven_locked: bool,
+    *,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> ExitDecision:
-    """通道 4 T+3 時間停損判定：持有滿 3 交易日、未突破阻力且未鎖保本，排程次日開盤清倉轉泊 BOXX。"""
+    """通道 4 T+3（擴張組 T+4）時間停損判定：持有滿期、未突破阻力且未鎖保本，排程次日開盤清倉轉泊 BOXX。"""
     action = CH4_ACTION_TIME_STOP
     if (
         holding_trading_days is None
@@ -356,17 +364,22 @@ def evaluate_ch4_time_stop(
         or holding_trading_days < 0
     ):
         return _hold(symbol, action, "持有交易日數缺失或無效，不動作")
-    if holding_trading_days < CH4_MAX_HOLD_TRADING_DAYS:
+    max_days = profile.ch4_max_hold_trading_days
+    if holding_trading_days < max_days:
         return _hold(
             symbol,
             action,
-            f"通道 4 持有 {holding_trading_days} 交易日，未達 T+{CH4_MAX_HOLD_TRADING_DAYS} 時間停損",
+            f"通道 4 持有 {holding_trading_days} 交易日，未達 T+{max_days} 時間停損",
         )
     if broke_resistance is True:
-        return _hold(symbol, action, "通道 4 已突破上方阻力，免除 T+3 時間停損")
+        return _hold(
+            symbol, action, f"通道 4 已突破上方阻力，免除 T+{max_days} 時間停損"
+        )
     if breakeven_locked is True:
         return _hold(
-            symbol, action, "通道 4 已鎖定保本停損（+0.2%），免除 T+3 時間停損"
+            symbol,
+            action,
+            f"通道 4 已鎖定保本停損（+0.2%），免除 T+{max_days} 時間停損",
         )
     return ExitDecision(
         symbol=symbol,
@@ -374,7 +387,7 @@ def evaluate_ch4_time_stop(
         priority="P0",
         should_act=True,
         reasons=(
-            f"通道 4 持有達 T+{holding_trading_days} 交易日（≥ T+{CH4_MAX_HOLD_TRADING_DAYS}），"
+            f"通道 4 持有達 T+{holding_trading_days} 交易日（≥ T+{max_days}），"
             "未突破阻力且未鎖定保本停損，觸發時間停損清倉轉泊 BOXX",
         ),
         notes=(_CH4_TIME_STOP_NOTE,),
@@ -388,13 +401,15 @@ def evaluate_ch4_regime_or_mdd_exit(
     *,
     rolling_30d_mdd: Optional[float] = None,
     mdd_level: Optional[str] = None,
+    guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> ExitDecision:
-    """通道 4 體制 C 與 MDD（≤ -5.0%／黃紅燈）強制清倉判定；體制 B 深負且 MDD 健康時免強平。"""
+    """通道 4 體制 C 與 MDD（≤ guard 黃燈線／黃紅燈）強制清倉判定；體制 B 深負且 MDD 健康時免強平。"""
     action = CH4_ACTION_LIQUIDATE
     liquidate, reasons = is_channel4_force_liquidate(
         regime,
         rolling_30d_mdd=rolling_30d_mdd,
         mdd_level=mdd_level,
+        guard_profile=guard_profile,
     )
     if liquidate:
         return ExitDecision(
