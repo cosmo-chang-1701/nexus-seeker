@@ -33,6 +33,11 @@
   股數未知）、且前一交易日尚無明確結果的 −3x 標的補送缺失卡（涵蓋跨午夜停機、週末與連假）。
   只回看到首次啟用日（啟用前的日子不算漏跑）。
 - 補送卡只送給「沒有被實際評估過」的使用者／標的；已評估、已排程清倉者不會收到「評估未完成」。
+- 刻意停用不是漏跑：旗標關閉期間（僅 leader、每日一次）在既有狀態記下 `disabled`，重新啟用後
+  首次啟用日改為當日。只認明確紀錄，絕不以經過時間推測（真實停機仍須補送）。
+- 永久狀態結構損毀（讀得到但無法解析）時重建：保留可解析的首次啟用日（否則取當日）與明確的
+  `disabled`，完成紀錄清空後覆寫；讀取失敗（例外）不重建，下一輪重試。
+- 當日已有清倉排程的標的不送資料缺失卡；該列仍 PENDING 且執行日未到時，以原去重鍵補推 P0 卡。
 
 安全邊界（刻意設計，不可放寬）：
 - NaN／None／未知股數與輸入一律走保守路徑，不通過判定、不當成 0、不排程清倉。
@@ -79,6 +84,7 @@ from market_analysis.index_microstructure import (
     MarketRegimeInputs,
     get_market_regime_inputs,
 )
+from market_analysis.mdd_guard import previous_trading_day
 from market_analysis.push_engine.card_payload import (
     CardRefused,
     P0CardPayload,
@@ -182,15 +188,6 @@ def _session_close_et(day: date) -> time:
     return parsed.replace(tzinfo=timezone.utc).astimezone(ET_TZ).time()
 
 
-def _previous_trading_day(day: date) -> date:
-    """`day` 之前最近一個 NYSE 交易日（同步，須在執行緒中呼叫；找不到拋 ValueError）。"""
-    for back in range(1, MAX_NEXT_DATE_LOOKAHEAD_DAYS + 1):
-        candidate = day - timedelta(days=back)
-        if market_time.is_nyse_trading_day(candidate):
-            return candidate
-    raise ValueError("回看範圍內找不到前一個交易日")
-
-
 def _at(day: date, clock: time) -> datetime:
     return datetime.combine(day, clock, tzinfo=ET_TZ)
 
@@ -254,10 +251,12 @@ class _State:
 
     `days[YYYY-MM-DD] = {"complete": bool, "handled": ["uid:SYMBOL", ...]}`；
     `handled` 代表該使用者／標的當日已得到明確結果（已評估，或已送資料缺失卡）。
+    `disabled` 代表旗標關閉期間明確記下的「刻意停用」；重新啟用時首次啟用日改為當日。
     """
 
     since: Optional[date] = None
     days: dict[str, dict[str, Any]] = field(default_factory=dict)
+    disabled: bool = False
     dirty: bool = False
 
     def _day(self, day: date) -> dict[str, Any]:
@@ -287,6 +286,11 @@ class _State:
 
     def set_since(self, day: date) -> None:
         self.since = day
+        self.disabled = False
+        self.dirty = True
+
+    def set_disabled(self) -> None:
+        self.disabled = True
         self.dirty = True
 
     def prune(self, today: date) -> None:
@@ -300,16 +304,18 @@ class _State:
         return {
             "since": None if self.since is None else self.since.isoformat(),
             "days": self.days,
+            "disabled": self.disabled,
         }
 
     @classmethod
     def from_json(cls, raw: object) -> Optional["_State"]:
-        """解析永久狀態；結構不符回 None（呼叫端視為讀取失敗，不當成空狀態）。"""
+        """解析永久狀態；結構不符回 None（呼叫端以 `rebuilt` 重建，不當成空狀態）。"""
         if not isinstance(raw, dict):
             return None
         since_raw = raw.get("since")
         days_raw = raw.get("days")
-        if not isinstance(days_raw, dict):
+        disabled = raw.get("disabled", False)
+        if not isinstance(days_raw, dict) or not isinstance(disabled, bool):
             return None
         since: Optional[date] = None
         if since_raw is not None:
@@ -331,7 +337,22 @@ class _State:
             ):
                 return None
             days[key] = {"complete": entry["complete"], "handled": list(handled)}
-        return cls(since=since, days=days)
+        return cls(since=since, days=days, disabled=disabled)
+
+    @classmethod
+    def rebuilt(cls, raw: object, fallback_since: Optional[date]) -> "_State":
+        """由損毀內容重建：只保留可解析的首次啟用日與明確的停用紀錄，完成紀錄清空。"""
+        since = fallback_since
+        disabled = False
+        if isinstance(raw, dict):
+            since_raw = raw.get("since")
+            if isinstance(since_raw, str):
+                try:
+                    since = date.fromisoformat(since_raw)
+                except ValueError:
+                    logger.error("[Minus3xLive] 首次啟用日無法解析，不沿用")
+            disabled = raw.get("disabled") is True
+        return cls(since=since, disabled=disabled, dirty=True)
 
 
 class Minus3xLiveSchedulerCog(commands.Cog):
@@ -361,8 +382,13 @@ class Minus3xLiveSchedulerCog(commands.Cog):
 
     # ── 公開入口 ─────────────────────────────────────────────────────
     async def run_tick(self, now: datetime) -> None:
-        """執行一輪；旗標未全開、非 leader、記憶體不安全或非交易日時為 no-op。"""
+        """執行一輪；非 leader、記憶體不安全或非交易日時為 no-op。
+
+        旗標未全開時只做一件事：在既有永久狀態記下「刻意停用」。
+        """
         if not config.minus3x_live_enabled():
+            if self._is_leader():
+                await self._mark_disabled(to_et(now).date())
             return
         if not self._is_leader():
             return
@@ -380,8 +406,11 @@ class Minus3xLiveSchedulerCog(commands.Cog):
         await self._run_prev_day_catchup(today, now_et)
 
     # ── 永久狀態 ─────────────────────────────────────────────────────
-    async def _load_state(self) -> Optional[_State]:
-        """讀取永久狀態；讀取失敗或結構損毀回 None（呼叫端不得當成「沒有紀錄」）。"""
+    async def _load_state(self, fallback_since: Optional[date]) -> Optional[_State]:
+        """讀取永久狀態；讀取失敗回 None（呼叫端不得當成「沒有紀錄」）。
+
+        結構損毀則重建（標為 dirty，下次儲存即覆寫），避免漏跑補送永久停擺。
+        """
         try:
             raw = await asyncio.to_thread(get_kv_cache_or_raise, STATE_KEY)
         except Exception as exc:
@@ -391,29 +420,51 @@ class Minus3xLiveSchedulerCog(commands.Cog):
             return _State()
         state = _State.from_json(raw)
         if state is None:
-            logger.error("[Minus3xLive] 永久狀態結構無效，本輪略過漏跑補送")
+            logger.error("[Minus3xLive] 永久狀態結構無效，重建狀態（完成紀錄清空）")
+            return _State.rebuilt(raw, fallback_since)
         return state
 
-    async def _save_state(self, state: Optional[_State], today: date) -> None:
+    async def _save_state(self, state: Optional[_State], today: date) -> bool:
+        """有變更才寫入；僅在寫入失敗時回 False。"""
         if state is None or not state.dirty:
-            return
+            return True
         state.prune(today)
         if await save_kv_cache(STATE_KEY, state.to_json()):
             state.dirty = False
-        else:
-            logger.warning("[Minus3xLive] 狀態寫入失敗（重啟後可能補送缺失卡）")
+            return True
+        logger.warning("[Minus3xLive] 狀態寫入失敗（重啟後可能補送缺失卡）")
+        return False
 
     async def _ensure_since(self, today: date) -> None:
-        """首次合格 tick 記下「首次啟用日」：啟用之前的日子不算漏跑，不送假警報。"""
+        """首次合格 tick 記下「首次啟用日」：啟用之前的日子不算漏跑，不送假警報。
+
+        停用後重新啟用同理：首次啟用日改為當日。讀寫失敗不記節點，下一分鐘重試。
+        """
         if self._node_done("SINCE", today):
             return
-        state = await self._load_state()
+        state = await self._load_state(today)
         if state is None:
             return
-        if state.since is None:
+        if state.since is None or state.disabled:
             state.set_since(today)
-            await self._save_state(state, today)
+        if not await self._save_state(state, today):
+            return
         self._mark_node("SINCE", today)
+        self._clear_node("DISABLED", today)
+
+    async def _mark_disabled(self, today: date) -> None:
+        """旗標關閉時記下「刻意停用」；從未啟用（無狀態或無首次啟用日）不寫入任何東西。"""
+        if self._node_done("DISABLED", today):
+            return
+        state = await self._load_state(None)
+        if state is None:
+            return
+        if state.since is not None and not state.disabled:
+            state.set_disabled()
+            if not await self._save_state(state, today):
+                return
+        self._mark_node("DISABLED", today)
+        self._clear_node("SINCE", today)
 
     # ── 次日提醒／執行／逾期 ─────────────────────────────────────────
     async def _read_actions(self, day: date) -> Optional[list[ScheduledAction]]:
@@ -641,6 +692,9 @@ class Minus3xLiveSchedulerCog(commands.Cog):
     def _mark_node(self, node: str, day: date) -> None:
         self._done[f"{node}:{day.isoformat()}"] = True
 
+    def _clear_node(self, node: str, day: date) -> None:
+        self._done.pop(f"{node}:{day.isoformat()}", None)
+
     async def _run_evaluations(self, today: date, now_et: datetime) -> None:
         try:
             close_et = await asyncio.to_thread(_session_close_et, today)
@@ -659,13 +713,14 @@ class Minus3xLiveSchedulerCog(commands.Cog):
         if node is not None:
             if self._node_done(node, today):
                 return
-            # 狀態讀取失敗時仍照常評估（決策冪等），只是不記錄完成與逐標的結果
-            state = await self._load_state()
-            if await self._evaluate_pass(today, now_et, node, state):
+            # 狀態讀取失敗時仍照常評估（決策冪等），但不記完成：視窗內下一分鐘重試，
+            # 否則之後的漏跑補送會對實際已評估者送「評估未完成」
+            state = await self._load_state(today)
+            done = await self._evaluate_pass(today, now_et, node, state)
+            if done and state is not None:
                 self._mark_node(node, today)
-                if state is not None:
-                    state.set_complete(today)
-                    await self._save_state(state, today)
+                state.set_complete(today)
+                await self._save_state(state, today)
             return
 
         if now_et >= verify_end and not self._node_done("MISSED", today):
@@ -681,13 +736,17 @@ class Minus3xLiveSchedulerCog(commands.Cog):
         if self._node_done("PREV", today):
             return
         try:
-            prev = await asyncio.to_thread(_previous_trading_day, today)
+            prev = await asyncio.to_thread(
+                previous_trading_day, today, market_time.is_nyse_trading_day
+            )
         except ValueError:
             logger.warning("[Minus3xLive] 找不到前一個交易日，略過漏跑補送")
             return
-        state = await self._load_state()
+        state = await self._load_state(today)
         if state is None:
             return
+        if state.disabled:
+            return  # 停用紀錄尚未重設（寫入失敗），下一分鐘重試
         if state.since is None:
             state.set_since(today)
             await self._save_state(state, today)
@@ -700,7 +759,7 @@ class Minus3xLiveSchedulerCog(commands.Cog):
         self, day: date, today: date, now_et: datetime, node: Node
     ) -> None:
         """`day` 的尾盤與盤後評估都沒完成：只對「沒有明確結果」的持有 −3x 標的補送缺失卡。"""
-        state = await self._load_state()
+        state = await self._load_state(today)
         if state is None:
             return  # 完成旗標未知：寧可不送，下一分鐘重試
         if state.is_complete(day):
@@ -811,7 +870,7 @@ class Minus3xLiveSchedulerCog(commands.Cog):
                 )
             elif held == "UNKNOWN":
                 # 股數未知不是 0：尾盤靜默重試，盤後才送資料缺失卡
-                ok = node != "TAIL" and await self._send_gap(
+                ok = node != "TAIL" and await self._send_gap_unless_scheduled(
                     day,
                     now_et,
                     user_id,
@@ -840,21 +899,19 @@ class Minus3xLiveSchedulerCog(commands.Cog):
         held: Held,
         state: Optional[_State],
     ) -> bool:
-        """漏跑補送：已有明確結果（已評估、已送缺失卡、已排程清倉）者一律不送。"""
+        """漏跑補送：已有明確結果（已評估、已送缺失卡、已排程清倉）者不送缺失卡。"""
         if state is None:
             return False
         if state.is_handled(day, user_id, symbol):
             return True
-        try:
-            latest = await asyncio.to_thread(
-                get_latest_action, user_id, MODE_LIVE, symbol, ACTION_MINUS3X_LIQUIDATE
-            )
-        except Exception as exc:
-            logger.error(f"[Minus3xLive] 排程讀取失敗，稍後重試: {exc}")
+        read_ok, row = await self._same_day_action(day, user_id, symbol)
+        if not read_ok:
             return False
-        if latest is not None and latest.created_trade_date == day.isoformat():
-            state.mark_handled(day, user_id, symbol)  # 當日已排程清倉並推過 P0 卡
-            return True
+        if row is not None:
+            ok = await self._settle_scheduled(day, now_et, user_id, symbol, row)
+            if ok:
+                state.mark_handled(day, user_id, symbol)
+            return ok
         label = "今日" if node == "MISSED" else f"前一交易日（{day.isoformat()}）"
         reasons = [f"{label}尾盤與盤後 −3x 評估皆未完成（系統停機、重啟或資源不足）"]
         if held == "UNKNOWN":
@@ -892,7 +949,9 @@ class Minus3xLiveSchedulerCog(commands.Cog):
                 return True  # 規則評估完成且未觸發
             if node == "TAIL":
                 return False  # 尾盤只重試；盤後視窗為最終判定
-            return await self._send_gap(day, now_et, user_id, symbol, gaps)
+            return await self._send_gap_unless_scheduled(
+                day, now_et, user_id, symbol, gaps
+            )
 
         # 先組卡：卡片被拒時不得留下沒有推播的排程
         liquidation = replace(
@@ -906,7 +965,7 @@ class Minus3xLiveSchedulerCog(commands.Cog):
             logger.error(f"[Minus3xLive] −3x 清倉卡被拒絕 ({symbol}): {exc}")
             if node == "TAIL":
                 return False
-            return await self._send_gap(
+            return await self._send_gap_unless_scheduled(
                 day, now_et, user_id, symbol, ("清倉卡產生失敗，無法推出決策",)
             )
 
@@ -944,6 +1003,13 @@ class Minus3xLiveSchedulerCog(commands.Cog):
                 return True
         if not self._is_leader():
             return False
+        await self._notify_p0(day, user_id, symbol, card)
+        return True
+
+    async def _notify_p0(
+        self, day: date, user_id: int, symbol: str, card: P0CardPayload
+    ) -> None:
+        """推 −3x 清倉 P0 卡；同一使用者、標的、決策日共用去重鍵（重推冪等）。"""
         await notify(
             self.bot,
             user_id,
@@ -951,7 +1017,72 @@ class Minus3xLiveSchedulerCog(commands.Cog):
             embed=build_push_p0_embed(card),
             dedup_key=f"push_live_minus3x_p0_{user_id}_{symbol}_{day:%Y%m%d}",
         )
+
+    async def _same_day_action(
+        self, day: date, user_id: int, symbol: str
+    ) -> tuple[bool, Optional[ScheduledAction]]:
+        """`day` 排入的清倉列：回 (讀取是否成功, 列或 None)。讀取失敗不是「沒有排程」。"""
+        try:
+            latest = await asyncio.to_thread(
+                get_latest_action, user_id, MODE_LIVE, symbol, ACTION_MINUS3X_LIQUIDATE
+            )
+        except Exception as exc:
+            logger.error(f"[Minus3xLive] 排程讀取失敗，稍後重試: {exc}")
+            return False, None
+        if latest is None or latest.created_trade_date != day.isoformat():
+            return True, None
+        return True, latest
+
+    async def _settle_scheduled(
+        self,
+        day: date,
+        now_et: datetime,
+        user_id: int,
+        symbol: str,
+        row: ScheduledAction,
+    ) -> bool:
+        """當日已排程清倉：仍 PENDING 且執行日未到者補推 P0 卡（已送過由去重鍵擋下）。
+
+        執行日當天起不補推（09:55 提醒接手，且去重鍵可能已被清理）。回傳是否完成。
+        """
+        if (
+            row.status != ACTION_STATUS_PENDING
+            or row.execute_trade_date <= now_et.date().isoformat()
+        ):
+            return True
+        decision = ExitDecision(
+            symbol=symbol,
+            action="−3x 無條件清倉",
+            priority="P0",
+            should_act=True,
+            reasons=(row.reason or "決策原因：未記錄",),
+            red_line=_LIQUIDATE_RED_LINE,
+        )
+        try:
+            card = build_p0_card(decision, now_et)
+        except CardRefused as exc:
+            logger.error(f"[Minus3xLive] −3x 清倉卡補推被拒絕 ({symbol}): {exc}")
+            return True  # 09:55 預執行提醒仍會送出
+        if not self._is_leader():
+            return False
+        await self._notify_p0(day, user_id, symbol, card)
         return True
+
+    async def _send_gap_unless_scheduled(
+        self,
+        day: date,
+        now_et: datetime,
+        user_id: int,
+        symbol: str,
+        reasons: tuple[str, ...],
+    ) -> bool:
+        """評估視窗的缺失卡：當日已排程清倉者不送（避免與清倉卡矛盾）。"""
+        read_ok, row = await self._same_day_action(day, user_id, symbol)
+        if not read_ok:
+            return False
+        if row is not None:
+            return await self._settle_scheduled(day, now_et, user_id, symbol, row)
+        return await self._send_gap(day, now_et, user_id, symbol, reasons)
 
     async def _send_gap(
         self,
