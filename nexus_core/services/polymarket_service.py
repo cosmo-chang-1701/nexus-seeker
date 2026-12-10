@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Dict, List, Mapping, Optional, cast
 import asyncio
 import json
 import logging
@@ -33,6 +33,14 @@ BOOK_FETCH_MAX_INFLIGHT = 4
 # /book 抓取失敗（非 200 或例外）的 asset，在此秒數內 WS 路徑不再排程背景補抓。
 BOOK_FETCH_NEGATIVE_TTL_SECONDS = 300
 
+# WS 訂閱上限：以整個市場為單位，不拆開同一市場的 token。2026-12-10 實測初始 book
+# 快照是單一訊息，500 個 token 約 2.0 MB；訂閱 1000 個以上 token 時伺服器不送初始快照。
+POLY_WS_MAX_SUBSCRIBED_TOKENS = 500
+# websockets 預設 max_size 為 1 MiB，約 200 個 token 的初始快照就會超過而以 1009 斷線。
+POLY_WS_MAX_MESSAGE_BYTES = 8 * 1024 * 1024
+GAMMA_MARKETS_PAGE_SIZE = 100
+GAMMA_MARKETS_MAX_PAGES = 10
+
 
 def _parse_level(level: Any) -> Optional[tuple[float, float]]:
     """解析 WS 價位為 (price, size)；缺值、無法解析、非有限值或 price <= 0 回傳 None。"""
@@ -46,6 +54,15 @@ def _parse_level(level: Any) -> Optional[tuple[float, float]]:
     if not math.isfinite(price) or not math.isfinite(size) or price <= 0:
         return None
     return price, size
+
+
+def _parse_volume(market: Mapping[str, Any]) -> float:
+    """解析 Gamma 市場成交量；缺值、無法解析或非有限值回傳 0.0。"""
+    try:
+        volume = float(market.get("volumeNum") or market.get("volume") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return volume if math.isfinite(volume) else 0.0
 
 
 @dataclass
@@ -130,6 +147,9 @@ class PolymarketService:
                     {
                         "question": m.get("question"),
                         "odds_distribution": token_snapshots,
+                        "volumeNum": m.get("volumeNum", 0.0),
+                        "slug": m.get("slug"),
+                        "event_slug": m.get("event_slug"),
                         "last_updated": datetime.datetime.now(
                             datetime.timezone.utc
                         ).isoformat(),
@@ -529,7 +549,7 @@ class PolymarketService:
             "description": m.get("description"),
             "end_date": m.get("endDate"),
             "tokens": tokens,
-            "volumeNum": float(m.get("volumeNum") or m.get("volume") or 0.0),
+            "volumeNum": _parse_volume(m),
             "slug": m.get("slug"),
             "event_slug": event_slug,
             "closed": bool(m.get("closed", False)),
@@ -718,15 +738,11 @@ class PolymarketService:
                 self.asset_count = len(asset_ids)
                 retry_delay = 5  # 重設延遲
 
-                # 預熱 Order Books
-                await self._initialize_order_books(
-                    asset_ids[:50]
-                )  # 先預熱前 50 個熱門資產
+                # 預熱依 24 小時成交量排序的前 50 個 token（約前 25 個市場）
+                await self._initialize_order_books(asset_ids[:50])
 
                 try:
-                    ws = await asyncio.wait_for(
-                        websockets.connect(POLY_WS_URL), timeout=10
-                    )
+                    ws = await asyncio.wait_for(self._connect_ws(), timeout=10)
                 except asyncio.TimeoutError:
                     logger.error(
                         f"Polymarket WS connection timed out. Retrying in {retry_delay}s..."
@@ -791,6 +807,10 @@ class PolymarketService:
             if self.running:
                 await asyncio.sleep(retry_delay)
                 retry_delay = min(retry_delay * 2, max_delay)
+
+    async def _connect_ws(self) -> Any:
+        """建立 market channel 連線；放寬單一訊息上限以容納初始 book 快照。"""
+        return await websockets.connect(POLY_WS_URL, max_size=POLY_WS_MAX_MESSAGE_BYTES)
 
     async def _initialize_order_books(self, asset_ids: List[str]) -> Any:
         """從 CLOB API 抓取初始 Order Book 快照"""
@@ -921,20 +941,27 @@ class PolymarketService:
 
     async def _fetch_all_active_asset_ids(self) -> List[str]:
         """
-        透過 Gamma API 獲取目前的活躍市場資產 ID，並預熱快取。
-        支援分頁以獲取更多活躍市場。
+        依 24 小時成交量由高到低掃描 Gamma 活躍市場，回傳要訂閱的 token（順序固定）。
+        只收通過類別閘門的市場，以整個市場為單位，最多 POLY_WS_MAX_SUBSCRIBED_TOKENS 個。
+        一個市場都沒取得時回傳空清單，並保留上一輪的市場資料。
         """
-        asset_ids = []
-        active_markets_data = []
+        token_ids: list[str] = []
+        seen_tokens: set[str] = set()
+        markets_data: list[dict[str, Any]] = []
+        cache_entries: dict[str, dict[str, Any]] = {}
+        cap_reached = False
 
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
-                for offset in range(0, 1000, 100):
+                for page in range(GAMMA_MARKETS_MAX_PAGES):
+                    offset = page * GAMMA_MARKETS_PAGE_SIZE
                     params: Dict[str, Any] = {
                         "active": "true",
                         "closed": "false",
-                        "limit": 100,
+                        "limit": GAMMA_MARKETS_PAGE_SIZE,
                         "offset": offset,
+                        "order": "volume24hr",
+                        "ascending": "false",
                     }
                     resp = await gated_request(
                         "polymarket",
@@ -944,116 +971,81 @@ class PolymarketService:
                         endpoint="gamma_markets",
                         params=params,
                     )
+                    if resp.status_code != 200:
+                        logger.warning(
+                            f"Gamma markets page at offset {offset} returned "
+                            f"HTTP {resp.status_code}; stop paging with "
+                            f"{len(markets_data)} markets collected."
+                        )
+                        break
 
-                    if resp.status_code == 200:
-                        markets = resp.json()
-                        if not markets:
-                            break
+                    markets = resp.json()
+                    if not markets:
+                        break
 
-                        for m in markets:
-                            q = m.get("question")
-                        clob_tokens_raw = m.get("clobTokenIds")
-                        if not clob_tokens_raw:
-                            continue
-
+                    for m in markets:
                         try:
-                            if isinstance(clob_tokens_raw, str):
-                                t_ids = json.loads(clob_tokens_raw)
-                            else:
-                                t_ids = clob_tokens_raw
-
-                            if not t_ids:
+                            raw_ids = m.get("clobTokenIds")
+                            if isinstance(raw_ids, str):
+                                raw_ids = json.loads(raw_ids)
+                            # 缺 clobTokenIds 時 _format_gamma_market 會補假 token，須先排除
+                            if not isinstance(raw_ids, list) or not raw_ids:
                                 continue
 
-                            outcomes_raw = m.get("outcomes", [])
-                            prices_raw = m.get("outcomePrices", [])
+                            info = self._format_gamma_market(m)
+                            if not self._is_relevant_market(info):
+                                continue
 
-                            try:
-                                if isinstance(outcomes_raw, str):
-                                    outcomes = json.loads(outcomes_raw)
-                                else:
-                                    outcomes = outcomes_raw
-
-                                if isinstance(prices_raw, str):
-                                    outcome_prices = json.loads(prices_raw)
-                                else:
-                                    outcome_prices = prices_raw
-
-                                outcomes = (
-                                    outcomes if isinstance(outcomes, list) else []
-                                )
-                                outcome_prices = (
-                                    outcome_prices
-                                    if isinstance(outcome_prices, list)
-                                    else []
-                                )
-                            except Exception:
-                                outcomes = []
-                                outcome_prices = []
-
-                            current_market_tokens = []
-                            event_slug = None
+                            fresh: dict[str, dict[str, Any]] = {
+                                t["token_id"]: t
+                                for t in info["tokens"]
+                                if t["token_id"] not in seen_tokens
+                            }
+                            if not fresh:
+                                continue
                             if (
-                                "events" in m
-                                and m["events"]
-                                and isinstance(m["events"], list)
+                                len(token_ids) + len(fresh)
+                                > POLY_WS_MAX_SUBSCRIBED_TOKENS
                             ):
-                                event_slug = m["events"][0].get("slug")
-                            elif "event" in m and m["event"]:
-                                event_slug = m["event"].get("slug")
+                                cap_reached = True
+                                break
 
-                            for i, tid in enumerate(t_ids):
-                                asset_ids.append(tid)
-
-                                outcome_name = (
-                                    str(outcomes[i]).strip().strip('"')
-                                    if i < len(outcomes)
-                                    else "未知選項"
-                                )
-                                current_price = (
-                                    outcome_prices[i] if i < len(outcome_prices) else 0
-                                )
-
-                                self._market_cache[tid] = {
-                                    "question": q,
-                                    "description": m.get("description"),
-                                    "end_date": m.get("endDate"),
-                                    "condition_id": m.get("conditionId"),
-                                    "slug": m.get("slug"),
-                                    "event_slug": event_slug,
-                                    "outcome": outcome_name,
+                            condition_id = m.get("conditionId")
+                            entries: dict[str, dict[str, Any]] = {
+                                tid: {
+                                    "question": info["question"],
+                                    "description": info["description"],
+                                    "end_date": info["end_date"],
+                                    "condition_id": condition_id,
+                                    "slug": info["slug"],
+                                    "event_slug": info["event_slug"],
+                                    "outcome": t["outcome"],
                                 }
-                                current_market_tokens.append(
-                                    {
-                                        "token_id": tid,
-                                        "outcome": outcome_name,
-                                        "price": current_price,
-                                    }
-                                )
+                                for tid, t in fresh.items()
+                            }
+                            if condition_id:
+                                entries[condition_id] = next(iter(entries.values()))
 
-                            active_markets_data.append(
-                                {
-                                    "question": q,
-                                    "description": m.get("description"),
-                                    "end_date": m.get("endDate"),
-                                    "tokens": current_market_tokens,
-                                    "volumeNum": float(m.get("volumeNum", 0.0)),
-                                    "slug": m.get("slug"),
-                                    "event_slug": event_slug,
-                                }
-                            )
-
-                            cond_id = m.get("conditionId")
-                            if cond_id:
-                                self._market_cache[cond_id] = self._market_cache[
-                                    t_ids[0]
-                                ]
-
+                            info["tokens"] = list(fresh.values())
+                            markets_data.append(info)
+                            token_ids.extend(fresh)
+                            seen_tokens.update(fresh)
+                            cache_entries.update(entries)
                         except Exception as e:
-                            logger.error(f"Error parsing tokens for market '{q}': {e}")
+                            logger.error(f"Error parsing Gamma market: {e}")
 
-            self._active_markets = active_markets_data
-            return list(set(asset_ids))
+                    if cap_reached or len(token_ids) >= POLY_WS_MAX_SUBSCRIBED_TOKENS:
+                        break
+
+            if not markets_data:
+                return []
+
+            self._active_markets = markets_data
+            # 只保留本輪訂閱的項目，避免多次重連後累積舊市場
+            self._market_cache.clear()
+            for key, entry in cache_entries.items():
+                self._market_cache[key] = entry
+            return token_ids
         except Exception as e:
             logger.error(f"Failed to fetch active asset IDs via Gamma API: {e}")
         return []

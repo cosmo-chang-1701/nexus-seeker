@@ -178,6 +178,8 @@ WebSocket market channel 只處理下列事件（單一物件或陣列），其�
 
 市場快照只在本地訂單簿**買賣兩邊都有掛單**時以買一／賣一中間價顯示賠率；單邊或空簿一律沿用 Gamma 價格。
 
+**訂閱範圍與上限（2026-12）**：每次（重新）連線前以 Gamma `/markets?active=true&closed=false&order=volume24hr&ascending=false` 分頁（每頁 100 筆、最多 10 頁）取得活躍市場，依 24 小時成交量由高到低逐一檢查；只保留有 `clobTokenIds` 且通過 `_is_relevant_market` 類別閘門的市場，以**整個市場**為單位（不拆開同一市場的 token）加入訂閱，直到 `POLY_WS_MAX_SUBSCRIBED_TOKENS = 500` 個 token（約 250 個二元市場）為止，達上限即停止翻頁。順序固定（依成交量），去重不打亂順序，預熱 `/book` 的前 50 個 token 因此屬於成交量最高的市場。某一頁回非 200 時記警告並停止翻頁、保留已取得的頁面；一個市場都沒有取得時回傳空清單、沿用上一輪的市場資料並稍後重試。`_active_markets`（`/poly_list`、`/x` 與對沖快照的資料來源）只含實際訂閱的市場，每一筆賠率都有即時訂單簿可用。連線時明確設定 `max_size = POLY_WS_MAX_MESSAGE_BYTES`（8 MiB）：伺服器把訂閱後的初始 `book` 快照合併成單一訊息，2026-12-10 實測 100／200／300／500／600 個 token 分別約 0.53／1.01／1.37／2.01／2.29 MB，websockets 預設上限 1 MiB 在約 200 個 token 時就會以 1009 斷線並無限重連；訂閱 1000 個以上 token 時伺服器則不送初始快照。記憶體估算：每個訂單簿約 6 KB 的 Python 物件，500 個約 3 MB，解析初始快照的暫時峰值約 20–30 MB，`_market_cache` 最多約 750 筆、不會觸發淘汰。市場快照（`get_market_snapshot`）每筆另帶 `volumeNum`、`slug`、`event_slug`，`/x` 的 VWBP 加權與合約連結因此可直接沿用快照。已知限制：市場清單只在（重新）連線時更新。
+
 ### 5.x 最低池量門檻（2026-10-07）
 
 總池量低於 `POLYMARKET_MIN_POOL_USD`（$100,000）時不判讀，回傳「⚪ 池量不足（$X，N檔），不判讀」，此字串不含「N% 巨鯨…」標籤，背離檢查視為缺值。0 成交量合約不納入加權（移除舊的 `max(vol, 1000)` 基底權重）。
@@ -189,7 +191,7 @@ WebSocket market channel 只處理下列事件（單一物件或陣列），其�
   - `_is_bearish_market_question`: 13 組看跌關鍵字反轉判定函式
   - `_get_matched_poly_markets`: Polymarket 合約別名過濾與線上回退
 - `nexus_core/services/polymarket_service.py`
-  - `PolymarketService`: 市場快照、搜尋與 WebSocket 訂單簿保鮮（`_handle_ws_payload`、`_schedule_book_fetch`，`BOOK_FETCH_MAX_INFLIGHT = 4`、`BOOK_FETCH_NEGATIVE_TTL_SECONDS = 300`）；無任何推播
+  - `PolymarketService`: 市場快照、搜尋與 WebSocket 訂單簿保鮮（`_handle_ws_payload`、`_schedule_book_fetch`，`BOOK_FETCH_MAX_INFLIGHT = 4`、`BOOK_FETCH_NEGATIVE_TTL_SECONDS = 300`）；無任何推播；訂閱上限 `POLY_WS_MAX_SUBSCRIBED_TOKENS = 500`、`POLY_WS_MAX_MESSAGE_BYTES = 8 MiB`（`_fetch_all_active_asset_ids`、`_monitor_loop`）
 - `nexus_core/market_analysis/stock_alias_matrix.py`
   - `StockAliasMatrix`: 4 層拓撲別名對齊庫
   - `_dynamic_alias_cache` / `clean_company_name`: 別名自動填充解析架構之 Tier 2 記憶體快取與公司名稱清理函式
