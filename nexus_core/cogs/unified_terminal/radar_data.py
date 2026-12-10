@@ -431,7 +431,8 @@ class RadarDataMixin:
                             )
                             from database.cache import save_kv_cache
 
-                            uoa_res = await SentimentEngine.detect_uoa(s)
+                            # 抓取失敗拋 UoaFetchError，略過寫入、保留舊快照。
+                            uoa_res = await SentimentEngine.detect_uoa(s, strict=True)
                             await save_kv_cache(
                                 f"uoa_{s.upper()}", list(uoa_res) if uoa_res else []
                             )
@@ -924,12 +925,16 @@ class RadarDataMixin:
 
         async def _get_uoa_with_physical_caps(
             symbol: str,
-        ) -> tuple[list[Any], list[dict[str, Any]]]:
+        ) -> tuple[list[Any], list[dict[str, Any]], bool]:
+            """第三個值為抓取是否成功；失敗時呼叫端不得把空清單寫入任何快取。"""
             try:
-                return await SentimentEngine.detect_uoa_with_physical_caps(symbol)  # type: ignore[no-any-return]
+                top5, caps = await SentimentEngine.detect_uoa_with_physical_caps(
+                    symbol, strict=True
+                )
+                return top5, caps, True
             except Exception as e:
                 logger.error(f"[{symbol}] Batch Scan 獲取 UOA/物理封頂 失敗: {e}")
-                return [], []
+                return [], [], False
 
         # 2. 情緒 (Skew)、UOA/物理封頂、IV、Max Pain、GEX、PCR
         # 彼此互不依賴，一律併入同一個 gather 平行執行，避免先前 Skew/UOA
@@ -951,7 +956,7 @@ class RadarDataMixin:
 
         (
             skew_data,
-            (uoa_data, physical_cap_strikes),
+            (uoa_data, physical_cap_strikes, uoa_fetched),
             iv_m,
             mp_data,
             gex_data,
@@ -1321,12 +1326,15 @@ class RadarDataMixin:
         # Save to kv_cache
         from database.cache import save_kv_cache, get_kv_cache_with_age
 
-        await save_kv_cache(f"uoa_{sym.upper()}", uoa_data or [])
-        # 讀回剛寫入的 updated_at，必須是即時查詢（不可用前面的快照）。
-        _, real_uoa_age = await asyncio.to_thread(
-            get_kv_cache_with_age, f"uoa_{sym.upper()}"
-        )
-        result["uoa_age_seconds"] = real_uoa_age
+        # 抓取失敗時不寫入，保留舊快照與其 updated_at。
+        real_uoa_age: float | None = result["uoa_age_seconds"]
+        if uoa_fetched:
+            await save_kv_cache(f"uoa_{sym.upper()}", uoa_data or [])
+            # 讀回剛寫入的 updated_at，必須是即時查詢（不可用前面的快照）。
+            _, real_uoa_age = await asyncio.to_thread(
+                get_kv_cache_with_age, f"uoa_{sym.upper()}"
+            )
+            result["uoa_age_seconds"] = real_uoa_age
 
         # 只在 POC 為本次新計算（vp_data.hvn）時寫入；備援值若存回會刷新自己的
         # updated_at，使交易日有效性永遠不會到期。
@@ -1437,9 +1445,10 @@ class RadarDataMixin:
             "squeeze_direction": psq_res.get("signal_direction", "⚪"),
             "dte_er": dte_er,
             "earnings_tte_hours": earnings_tte_hours,
-            "uoa": uoa_data,
             "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
         }
+        if uoa_fetched:
+            radar_terminal_payload["uoa"] = uoa_data
         if psq_res.get("momentum_color"):
             radar_terminal_payload["squeeze_momentum_color"] = psq_res["momentum_color"]
         if is_sqz_exp_val is not None:

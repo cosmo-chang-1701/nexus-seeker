@@ -154,6 +154,7 @@ flowchart TD
    - `kv_cache` 的 `uoa_{SYMBOL}`（由 30 分鐘深度掃描 `IntradayScanPipeline._refresh_uoa_cache` 寫入，供 `/x` 終端複用；個股深度心跳推播已移除，這一步是資料更新、與任何通知頻道無關，每輪每個非 green 標的只刷新一次）是
      `ON CONFLICT DO UPDATE` 的 **upsert**——每輪覆蓋前一輪，整張表每個標的
      永遠只有一列。它回答「**現在**有沒有機構掃單」。
+     抓取失敗（無到期日、現價無效、任一目標到期日期權鏈抓取例外或回傳空值、或偵測過程例外）時，三個寫入端——`IntradayScanPipeline._refresh_uoa_cache`、`/x` 快取未命中的 SWR 自癒、`/x` 慢路徑——皆以 `detect_uoa(..., strict=True)`／`detect_uoa_with_physical_caps(..., strict=True)` 呼叫，收到 `UoaFetchError` 即**略過寫入**（`uoa_history` 亦同），保留舊快照與其 `updated_at`，年齡照實累積，超過 `_UOA_SNAPSHOT_MAX_AGE_SECONDS` 由 `/x` 標示過期；慢路徑的 `radar_terminal_{SYM}` 快照該次不含 `uoa` 欄位，當次回傳給呼叫端的清單仍為空（不把舊資料帶進進場判斷）。只有「抓取成功但沒有異常活動」（含期權鏈修剪後為空、OI 未就緒）才以空清單覆寫。其他只讀取結果、不寫快取的呼叫端維持預設的寬鬆模式（失敗回空清單）。
    - `uoa_history`（migration `v077`）為**逐筆累積**，去重鍵為
      `(symbol, 15m bar, expiry, strike, type, action)`，回答「**最近 N 個交易日**
      有沒有出現過機構買盤」。原消費者是右側進場鐵律條件四的 Regime III-B 時間窗

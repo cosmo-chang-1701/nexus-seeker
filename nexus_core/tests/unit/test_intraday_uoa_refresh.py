@@ -98,7 +98,7 @@ async def _run_one_cycle(
 async def test_cycle_fetches_once_per_symbol_across_users_without_dm() -> None:
     detect, notify = await _run_one_cycle("yellow", [1, 2])
 
-    detect.assert_awaited_once_with("MU")
+    detect.assert_awaited_once_with("MU", strict=True)
     notify.assert_not_awaited()
 
 
