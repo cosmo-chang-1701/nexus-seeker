@@ -160,7 +160,9 @@ async def get_history_df(
 
     抓取失敗（回空）時，日線以上且 period 非 1d/2d/5d 的「長週期」若有逾期 < 24 小時的
     快取則沿用並記 warning；短期現值日線回空；
-    intraday 不做 stale 回退（跨 bar 的舊 K 棒比沒有資料更危險），維持回空。
+    intraday 絕不回退**已過期**的快取（跨 bar 的舊 K 棒比沒有資料更危險）；但抓取
+    失敗（如互動路徑的 `force_refresh`）而 bar 對齊快取**尚未到期**時（尚無新 bar
+    收盤），沿用該快取並記 warning，否則回空。
     """
     from services.single_flight import SingleFlightManager
 
@@ -205,6 +207,15 @@ async def get_history_df(
             cache_key,
         )
     if shared_df is None or shared_df.empty:
+        # intraday：只沿用尚未到期的 bar 對齊快取。到期判定用抓取後的當下時間，
+        # 抓取途中可能已跨過 bar 邊界。
+        if interval in _INTRADAY_BAR_SECONDS and cache_key in _history_cache:
+            cached_df, expiry = _history_cache[cache_key]
+            if time.time() < expiry:
+                logger.warning(
+                    f"[{symbol}] 抓取失敗，沿用未到期的日內快取（interval={interval}）"
+                )
+                return cached_df.copy()
         # stale-on-error：日線以上沿用逾期 < 24 小時的快取（不改 (df, expiry) 形狀）
         # 短期「現值」日線（period 1d/2d/5d，如 VIX／原油／跳空）不回退過期快取：
         # 其最後一根會隨成交更新，逾期資料比沒有資料更危險，失敗時回空由呼叫端 fail-safe。

@@ -19,6 +19,7 @@ from market_analysis.option_expiry_calendar import (
     nearest_weekly_and_monthly,
     pain_label,
 )
+from market_analysis.squeeze_entry.timeframes import AnnotatedPsqMatrix
 
 NY = ZoneInfo("America/New_York")
 
@@ -153,3 +154,20 @@ def test_rows_edge_cases() -> None:
     assert rows[2].endswith("12-01（盤中成型中） │ GD 2 根前")
     assert rows[4].endswith("15:45（成型中:🔴 高）")
     assert rows[5].endswith("│ Turbo")
+
+
+def test_rows_show_missing_reason() -> None:
+    golden_w = render_momentum_rows(_golden_matrix())[0]
+    m = AnnotatedPsqMatrix(
+        _golden_matrix(),  # type: ignore[arg-type]
+        {"W": "K 棒不足 26/40", "65m": "抓取失敗"},
+    )
+    for tf in ("W", "3D", "65m"):
+        del m[tf]
+    rows = render_momentum_rows(m)
+    flat = [re.sub(r"\s+", " ", r).strip() for r in rows]
+
+    assert flat[0] == "├─ W │ —（K 棒不足 26/40）"
+    assert flat[1] == "├─ 3D │ —（資料不足）"
+    assert flat[3] == "├─ 65m │ —（抓取失敗）"
+    assert all(len(rows[i]) < len(golden_w) for i in (0, 1, 3))

@@ -850,3 +850,85 @@ async def test_evaluate_symbol_forwards_vwap_and_short_gamma() -> None:
         )
         assert ev_vwap.result.status == STATUS_VETOED
         assert "Session VWAP" in ev_vwap.result.reason
+
+
+# ---------------------------------------------------------------------------
+# 缺列原因與空資料重試
+# ---------------------------------------------------------------------------
+async def _run_fetch(responses: Dict[str, list], cooling: bool) -> Any:
+    """以 interval → 依序回傳值的假資料跑一次 `fetch_psq_matrix`。"""
+    from unittest.mock import AsyncMock, patch
+
+    from market_analysis.squeeze_entry.timeframes import fetch_psq_matrix
+
+    calls: list = []
+
+    async def _history(symbol: str, **kwargs: Any) -> pd.DataFrame:
+        calls.append(kwargs["interval"])
+        return responses[kwargs["interval"]].pop(0)
+
+    with (
+        patch("services.llm_service.is_memory_safe", return_value=True),
+        patch("services.market_data_service.get_history_df", _history),
+        patch(
+            "services.market_data_service.is_yahoo_rate_limited",
+            return_value=cooling,
+        ),
+        patch("asyncio.sleep", new_callable=AsyncMock) as m_sleep,
+    ):
+        matrix, _ = await fetch_psq_matrix("TEST", datetime(2026, 10, 2, 16, 30))
+    return matrix, calls, m_sleep
+
+
+def _intraday(freq: str, periods: int) -> pd.DataFrame:
+    return _daily(pd.date_range("2026-10-01 09:30", periods=periods, freq=freq))
+
+
+@pytest.mark.asyncio
+async def test_fetch_psq_matrix_retries_empty_frames_once() -> None:
+    responses = {
+        "1d": [_daily(pd.bdate_range("2026-06-01", "2026-10-01"))],
+        "15m": [pd.DataFrame(), _intraday("15min", 60)],
+        "5m": [_intraday("5min", 60)],
+    }
+    matrix, calls, m_sleep = await _run_fetch(responses, cooling=False)
+
+    assert sorted(calls) == ["15m", "15m", "1d", "5m"]
+    assert "15m" in matrix
+    m_sleep.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_fetch_psq_matrix_skips_retry_in_cooldown_and_labels_fetch_failed() -> (
+    None
+):
+    responses = {
+        "1d": [pd.DataFrame()],
+        "15m": [_intraday("15min", 60)],
+        "5m": [_intraday("5min", 60)],
+    }
+    matrix, calls, m_sleep = await _run_fetch(responses, cooling=True)
+
+    assert sorted(calls) == ["15m", "1d", "5m"]
+    m_sleep.assert_not_awaited()
+    for tf in ("W", "3D", "D"):
+        assert tf not in matrix
+        assert matrix.missing_reasons[tf] == "抓取失敗"
+    assert isinstance(matrix, dict)
+
+
+def test_build_matrix_detail_reports_insufficient_bars() -> None:
+    from market_analysis.squeeze_entry.timeframes import _build_matrix_detail
+
+    df = _daily(pd.bdate_range("2026-04-01", periods=130))
+    now = datetime(2026, 12, 1, 11, 0)
+    matrix, reasons = _build_matrix_detail(df, None, None, now, {})
+    weekly, _ = resample_weekly(df, now.date())
+
+    assert reasons["W"] == f"K 棒不足 {len(weekly)}/40"
+    assert "D" in matrix and "D" not in reasons
+    assert "3D" not in matrix and "3D" not in reasons
+
+    plain = build_matrix(df, None, None, now, {})
+    assert not hasattr(plain, "missing_reasons") and isinstance(plain, dict)
+    assert plain.keys() == matrix.keys()

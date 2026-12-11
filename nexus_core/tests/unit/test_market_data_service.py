@@ -2543,3 +2543,40 @@ def test_invalidate_quote_cache_evicts_standard_and_extended() -> None:
     assert "AAPL__ext" not in _quote_cache
     assert "NVDA__ext" in _quote_cache
     _quote_cache.clear()
+
+
+async def _fetch_failure_with_cached_intraday(expiry_offset: float) -> Any:
+    """互動 `force_refresh` 抓取失敗，快取到期時間為現在 + offset。"""
+    from services.market_data_service import get_history_df, mark_interactive_request
+    from services.market_data_service.caches import _history_cache
+
+    _history_cache[("AAPL", "5d", "15m")] = (_ohlcv_df(), time.time() + expiry_offset)
+    with (
+        patch(
+            "services.market_data_service.history._safe_yf_history",
+            new_callable=AsyncMock,
+            return_value=None,
+        ) as m_fetch,
+        mark_interactive_request(),
+    ):
+        df = await get_history_df(
+            "AAPL", period="5d", interval="15m", force_refresh=True
+        )
+    m_fetch.assert_awaited_once()
+    return df
+
+
+@pytest.mark.asyncio
+async def test_interactive_intraday_fetch_failure_returns_unexpired_cache(
+    _yahoo_clean: Any,
+) -> None:
+    df = await _fetch_failure_with_cached_intraday(600)
+    assert df.equals(_ohlcv_df())
+
+
+@pytest.mark.asyncio
+async def test_interactive_intraday_fetch_failure_ignores_expired_cache(
+    _yahoo_clean: Any,
+) -> None:
+    df = await _fetch_failure_with_cached_intraday(-1)
+    assert df.empty
