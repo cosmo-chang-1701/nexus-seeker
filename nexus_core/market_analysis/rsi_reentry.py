@@ -18,10 +18,10 @@ import numpy as np
 import pandas as pd
 
 # ---------------------------------------------------------------------------
-# 具名常數（PRE_CALIBRATION／僅呈現與前向紀錄，不參與判定）
+# 具名常數（PRE_CALIBRATION；除 WEEKLY_RSI_OVERSOLD 外僅呈現與前向紀錄）
 # ---------------------------------------------------------------------------
 RSI_LENGTH: int = 14  # PRE_CALIBRATION／僅呈現與前向紀錄，不參與判定
-WEEKLY_RSI_OVERSOLD: float = 30.0  # PRE_CALIBRATION／僅呈現與前向紀錄，不參與判定
+WEEKLY_RSI_OVERSOLD: float = 30.0  # PRE_CALIBRATION；通道 2 鎖 1 用於判定
 WEEKLY_RSI_NEAR_OVERSOLD: float = 35.0  # PRE_CALIBRATION／僅呈現與前向紀錄，不參與判定
 WEEKLY_RSI_OVERBOUGHT: float = 70.0  # PRE_CALIBRATION／僅呈現與前向紀錄，不參與判定
 DAILY_RSI_OVERSOLD: float = 30.0  # PRE_CALIBRATION／僅呈現與前向紀錄，不參與判定

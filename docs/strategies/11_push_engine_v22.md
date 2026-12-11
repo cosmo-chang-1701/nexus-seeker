@@ -251,7 +251,7 @@ $$
 \text{突破} \iff \text{放量突破旗標} \wedge S > W_0, \qquad \text{WATCH} \iff \text{非突破} \wedge 0 < \frac{W_0 - S}{W_0} \times 100\% \le 2.0\% + \varepsilon
 $$
 
-進場另須 $W_1 > W_0$ 且 $W_1 > S$。風險與股數（無結構失效線，也不計算 R/R）：
+落在逼近區間時另須通過共通否決才回 WATCH（§5.2）。進場另須 $W_1 > W_0$ 且 $W_1 > S$。風險與股數（無結構失效線，也不計算 R/R）：
 
 $$
 \text{Risk} = \max\big(2.0 \times \text{ATR}_{15m},\ 2.0\% \times S\big) \le 10.0\% \times S + \varepsilon, \qquad \text{Stop} = S - \text{Risk}
@@ -829,7 +829,9 @@ flowchart TD
     D1 -- 否 --> X7["VETOED"]
     D1 -- 是 --> D2{"放量突破<br/>且現價 &gt; 原 CallWall?"}
     D2 -- 否 --> D3{"低於原牆 0 ~ 2.0%?"}
-    D3 -- 是 --> W3["WATCH P2（任何時間皆可）"]
+    D3 -- 是 --> D3V{"共通否決 RS_LEADER<br/>通過?"}
+    D3V -- 否 --> X11["VETOED"]
+    D3V -- 是 --> W3["WATCH P2（任何時間皆可）"]
     D3 -- 否 --> X8["VETOED：尚未突破"]
     D2 -- 是 --> D4{"在 11:30-15:20 ET?"}
     D4 -- 否 --> X9["BLOCKED：不在時窗"]
@@ -908,7 +910,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | P0 緊急風控 | `build_p0_card`、`build_regime_c_card` | 紅 | 標題 `[P0 緊急風控] 標的｜動作`（通道 4 P0 動作轉譯為「通道 4 T+3 時間停損」／「通道 4 強制清倉」／「通道 4 總經前夕尾盤平倉」；體制 C 為 `[P0 緊急風控] 體制 C｜分支`）；紅字（若有，或通道 4 P0 預設紅字 `_CH4_P0_ACTION_META`）置於描述首行，其後為原因與備註條列 |
 | P1 准入買點 | `build_p1_card` | 綠 | 固定六項：標的與階段、資金調度、硬停損單規格、實算盈虧比與最大虧損、合規確認標籤、微觀結構與委託單調校 |
-| P1 CC 賣出 | `build_cc_sell_card` | 綠 | 同為六項，但為 CC 專屬欄位：標的與動作、原因、先撤停損、備註、合規檢核、微結構；紅字為「先撤該批百股 STOP MARKET」 |
+| P1 CC 賣出 | `build_cc_sell_card` | 綠 | 同為六項，但為 CC 專屬欄位：標的與動作、原因、先撤停損、備註、合規檢核、微結構；紅字取自決策的 `red_line`，決策未帶時退回「先撤該批百股 STOP MARKET」 |
 | P2 觀察 | `build_p2_card` | 黃 | 僅提示、不下單。`RETEST_AMBUSH` 為「[P2 回踩埋伏預熱]」（限價區、預估 R/R 與門檻、距新牆空間、失效線、升級條件）；`PIN_NOISE` 為「[P2 即期週選釘住觀察]」（當週 CallWall、DTE、OI／GEX 占比、剔除週選後月線 CallWall、下週重估）；`STO_PROVISIONAL_CAP` 為「[P2 盤中 STO 暫時壓制警示]」（顯示 `PROVISIONAL_CAP_WARNING` 履約價並註明待盤後 16:15 ET 與次日開盤前 OI 兩階段驗證）；其他為「[P2 逼近觀察]」，文字取自 `notes`，缺則退回 `reasons`，再缺則為「無補充說明」 |
 | 排程 | `build_schedule_card` | 資訊藍 | 例如「[排程] BOXX 歸集」（Q22：中性色，不使用警示色） |
 
@@ -919,7 +921,7 @@ flowchart TD
 **fail-closed（`CardRefused`）**：資料不合規一律拒絕出卡而不是降級渲染。`CardRefused` 是 `ValueError` 的子類別；程式錯誤（例如 naive datetime、P1 卡項目數不是 6）仍為一般 `ValueError`。各建構函式的拒絕條件：
 
 - `build_p1_card`：評估狀態非 `ENTRY`；進場價或停損價缺失、非有限、≤ 0，或停損價不低於進場價；目標股數 ≤ 0；優先級非 P1；資金調度的買入股數 ≤ 0、賣出 BOXX 股數為負、價格非有限或 ≤ 0；資金調度買入股數與評估目標股數不一致；慢牛豁免進場時 `stage != 1`（僅適用於第 1 段）或最大虧損佔總資產比例算不出來。
-- `build_cc_sell_card`：決策 `should_act` 非真或優先級非 P1；動作名稱不含「CC」；零股（`is_odd_lot`）；現價非有限或 ≤ 0。
+- `build_cc_sell_card`：決策 `should_act` 非真或優先級非 P1；動作不是 `CC_SELL`（嚴格比對）；零股（`is_odd_lot`）；現價非有限或 ≤ 0。
 - `build_p0_card`：`should_act` 非真或優先級非 P0（因此「不動作」的 `NONE` 決定不能出卡）。
 - `build_p2_card`：狀態非 `WATCH`；回踩埋伏缺計畫、限價區／失效線／R/R 缺失或非有限、限價區下緣高於舊 CallWall（`floor > prev_call_wall`）、支撐失效線不低於限價區下緣（`failure_line >= floor`）、或預估 R/R 低於門檻（`rr < threshold`）；釘住觀察的判定不是 `NOISE`；`STO_PROVISIONAL_CAP` 帶入非 `None` 且非 `"PROVISIONAL_CAP_WARNING"` 之衝突 `sto_cap_status`。
 - `boxx_shares_to_fund`（籌措金額所需賣出的 BOXX 股數，無條件進位）：金額或 BOXX 價格非有限，或價格 ≤ 0；金額 ≤ 0 視為不需籌資，回 0。
@@ -933,7 +935,7 @@ flowchart TD
 
 ### 3.9 通道 1 乾跑與輸入轉接層
 
-`push_engine_ch1.py` 在同一開關與守門下評估通道 1（排程與節流見 platform/08）：只在正規交易時段內的 11:30–15:20 ET、每檔至少間隔 30 分鐘、每輪最多 6 檔。本輪到期標的先全部載入快照（並透過 `_persist_intraday_sto_caps` 將 `uoa_{SYM}` 中單腳 Call STO 候選寫入 `push_engine_sto_caps` 狀態機）並對中價位標的（$150–$265）呼叫 `load_option_liquidity`，再以 `rank_ch1_candidates` 依動態評分由高到低評估（評分寫入 `diag["ch1_score"]`）。逐使用者 fail-closed：引擎持倉讀取失敗、實際持倉未知、已持有實際部位（段位未接線）都只記 `INFO`。財報日用嚴格查詢，失敗時該標的本輪略過（記 `INFO`）；成功時取嚴格查詢值與快取值中「今天（ET）以後（含今天）」的較早者，兩者皆無則視為未知。若判定為 `ENTRY`，`_ch1_entry` 會讀取 `mdd_guard_service.get_effective_mdd_view` 與 `_held_ch1_slots`（收過 T+1 P1 准入卡且仍持有之標的數＋本輪已放行預留數）並以 `evaluate_regime_a_capital` 檢核 45%／40% 上限與黃燈 15 股／1 槽限制（紅燈鎖定時保留原股數出卡交給靜默防火牆記為 `SILENCED`）。
+`push_engine_ch1.py` 在同一開關與守門下評估通道 1（排程與節流見 platform/08）：只在正規交易時段內的 11:30–15:20 ET、每檔至少間隔 30 分鐘、每輪最多 6 檔。本輪到期標的先全部載入快照（並透過 `_persist_intraday_sto_caps` 將 `uoa_{SYM}` 中單腳 Call STO 候選寫入 `push_engine_sto_caps` 狀態機；通道 1 讀取 `uoa_{SYM}`（含重倉 Put BTO 否決與此寫入）僅採用 1800 秒內的快取（`_UOA_CACHE_MAX_AGE_SECONDS`，PRE_CALIBRATION），過期或年齡未知視同缺值）並對中價位標的（$150–$265）呼叫 `load_option_liquidity`，再以 `rank_ch1_candidates` 依動態評分由高到低評估（評分寫入 `diag["ch1_score"]`）。逐使用者 fail-closed：引擎持倉讀取失敗、實際持倉未知、已持有實際部位（段位未接線）都只記 `INFO`。財報日用嚴格查詢，失敗時該標的本輪略過（記 `INFO`）；成功時取嚴格查詢值與快取值中「今天（ET）以後（含今天）」的較早者，兩者皆無則視為未知。若判定為 `ENTRY`，`_ch1_entry` 會讀取 `mdd_guard_service.get_effective_mdd_view` 與 `_held_ch1_slots`（收過 T+1 P1 准入卡且仍持有之標的數＋本輪已放行預留數）並以 `evaluate_regime_a_capital` 檢核 45%／40% 上限與黃燈 15 股／1 槽限制（紅燈鎖定時保留原股數出卡交給靜默防火牆記為 `SILENCED`）。
 
 **轉接層（`services/push_engine_ch1_inputs.py`）可產出**：現價、ATR15、CallWall／PutWall、GEX profile、淨 GEX、GEX 年齡與是否過期、個股 Gamma Flip、結構失效線（現價下方距離 < 2% 的最高正 GEX 履約價 − 0.5×ATR15）、前次 CallWall（3 個交易日內最近一筆與目前不同者）、回踩舊牆與放量突破旗標（今日與前 2 個交易日的 `CLOSE_BEYOND` 突破事件，須盤中 `CANDIDATE` 或 T+1 `CONFIRMED` 且非 T+1 `FAKE`，舊牆低於目前 CallWall）、W／3D／D／65m 動能、Max Pain、財報日、`pin_noise`、目標月線、Skew 百分位、`session_vwap`（`vwap_utils.fetch_session_vwap`）與 `sto_cap_records`（`push_state.get_active_sto_caps`；讀取失敗設 `sto_cap_records_ok = False` 並跳過盤中初檢寫入以保持 fail-closed）。缺值一律為 `None`，原因記於 `data_gaps`。
 
@@ -1199,7 +1201,7 @@ flowchart TD
 - **全段位 Flip 與選填防護**：第一、二、三段皆強制現價嚴格高於個股 Gamma Flip（且 Flip $> 0$）；若傳入 `session_vwap` 須 $> 0$ 且現價 $\ge \text{session\_vwap} - \varepsilon$；若傳入 `momentum.m15` 須 $> 0$；`has_heavy_put_bto = True` 直接否決。`_resolve_sto_cap` 僅採計 `sto_cap_price > 0`，且非硬封頂提示僅保留 `strike > spot`。
 - **牆距鎖**：空間 $< 1.5\%$ 否決，剛好 1.5% 放行；目標價為牆與 STO 上限的較小者，缺 STO 上限時只看牆。第三段維持套用牆距鎖（規格未明文排除）；第三段的 0.5% 牆緩衝恆被 1.5% 牆距鎖涵蓋，兩者並存。
 - **偽突破鎖**：僅在「現價 ≤ 鎖定牆」時檢查（第二段的鎖定牆為原 CallWall，原 CallWall 無效時退回 `call_wall`；第一段為 `call_wall`；第三段不套用）。鎖定牆本身缺失或無效時，整個 Skew 鎖被略過（連 Skew 缺失也不否決）。Skew 百分位缺失否決；嚴格大於 90 才否決，剛好 90 放行。豁免條件為個股 Gamma Flip 有效、現價 ≥ Flip 且 CallWall 已向上重錨定，三者同時成立；豁免不能補救 Skew 缺失。
-- **R/R 比較**：皆以 $\ge$ 門檻 $-\ \varepsilon$ 判定，剛好等於門檻放行。第三段不檢查 R/R，但仍計算並回報。**已知限制**：第三段的 `rr` 以覆寫停損前的風險（§2.10 的 max 公式）計算，而回傳的 `risk_per_share` 與停損已覆寫為合併停損（風險 $= S - \text{Stop}_{\text{merged}}$），兩者不一致；後續任務處理。
+- **R/R 比較**：皆以 $\ge$ 門檻 $-\ \varepsilon$ 判定，剛好等於門檻放行。第三段不檢查 R/R，但仍計算並回報；第三段的 `rr` 以合併停損風險（$S - \text{Stop}_{\text{merged}}$）計算，與回傳的 `risk_per_share` 一致（風險或報酬 ≤ 0 時為缺值）。
 - **加碼鎖**：0→1 鎖只在 `held_stage = 0` 時檢查（現價須高於第 0 段均價；持股已達 30 股則否決；目標為 30 減持股）；1→2、2→3 鎖缺均價（或停損）即否決。第三段另須 `unlock_full_cc` 為真，且停損取合併停損、風險 $= S - \text{Stop}_{\text{merged}}$（須 $\le 8.0\% \times S + \varepsilon$）。
 - **輸出**：ENTRY 的優先級為 P1，進場價為現價；不回報資金佔比與最大虧損佔比；第二段回報原牆為突破牆。
 
@@ -1213,9 +1215,9 @@ flowchart TD
 
 **通道 3 邊界**
 
-- **判斷順序**：體制 → 已有 RS Leader 持倉（任何代號，含同一標的）→ 現價有效 → 鎖 1（W／3D／D 皆 > 0）→ 原 CallWall 有效 → 突破判定 → 時窗 → 新 CallWall → 確認 STO 硬封頂 → 共通否決 → 選填防護（Flip、VWAP、15m $> 0$、無重倉 Put BTO）→ ATR15 → 風險上限 → 股數。
+- **判斷順序**：體制 → 已有 RS Leader 持倉（任何代號，含同一標的）→ 現價有效 → 鎖 1（W／3D／D 皆 > 0）→ 原 CallWall 有效 → 突破判定（未突破且逼近時：共通否決 → WATCH）→ 時窗 → 新 CallWall → 確認 STO 硬封頂 → 共通否決 → 選填防護（Flip、VWAP、15m $> 0$、無重倉 Put BTO）→ ATR15 → 風險上限 → 股數。
 - **WATCH 不受時窗限制**：逼近觀察在任何時間皆可產生；現價剛好等於原牆（距離 0）不算逼近，剛好 2.0% 算。放量突破但不在 11:30–15:20 ET 為 BLOCKED，不是 WATCH。
-- **已知限制（WATCH 先於共通否決）**：P2 WATCH 在共通否決之前回傳，因此財報窗內、資料過期或 Max Pain 乖離超過 25% 時仍可能產生 WATCH。Q17 未要求 WATCH 通過共通否決，維持現行行為，後續再評估。
+- **WATCH 須先通過共通否決**：落在逼近區間時先檢查共通否決（財報窗、資料品質、Max Pain 乖離 ≤ 25% 等），未通過回 VETOED 並附否決原因，通過才回 P2 WATCH（附共通否決備註）。
 - **風險**：停損寬度剛好 10% 放行；通道 3 無結構失效線，也不計算 R/R。股數 = 10% NAV 與 1% NAV 風險兩者較小者，為 0 即否決。
 - **STO 過濾**：`_resolve_sto_cap` 僅採計 `sto_cap_price > 0`（忽略非正數），且非硬封頂提示僅保留 `strike > spot`。
 
@@ -1243,7 +1245,7 @@ flowchart TD
 
 - **關鍵欄位缺失即拒絕出卡**：進場價、停損價、股數、資金調度缺失或不合理一律拋 `CardRefused`，不渲染 nan、不以預設值代替（§3.7）。
 - **P1 進場卡**：資金調度的買入股數必須等於評估的目標股數；最大虧損佔 NAV 優先取評估結果，缺失時才以 NAV 重算，兩者皆不可得顯示「缺值」。
-- **P1 CC 卡**：零股一律拒絕；其紅字為卡片常數 `CC_CANCEL_STOP_LINE`，不是決策的 `red_line`（見 §5.4 後續清單）。
+- **P1 CC 卡**：零股一律拒絕；僅接受動作 `CC_SELL`；紅字取自決策的 `red_line`，決策未帶時退回卡片常數 `CC_CANCEL_STOP_LINE`。
 - **時間**：`generated_at` 必須帶時區，naive datetime 拋 `ValueError`（非 `CardRefused`）；頁尾為固定的 UTC+8 時間（換算自 ET，冬夏令的 ET 時刻對應見 §3.4）。
 
 ### 5.3 與既有規格之差異對照
@@ -1275,14 +1277,7 @@ flowchart TD
 - 推播引擎本身的 DM 發送（除上述已實推項目外）：後續階段補齊（乾跑判定一律只寫日誌）。
 - 排程動作的 LIVE 實際執行：`MINUS3X_LIQUIDATE` 已由 `Minus3xLiveSchedulerCog` 接線（雙旗標預設關閉，§5.5）；`BREAKDOWN_EXECUTE`、`CH4_TIME_STOP` 仍後續階段補齊（`CH4_TIME_STOP` 盤後寫入與 `DRY_RUN` 排程紀錄已接線乾跑執行層 §3.8；`CC_CLOSE` 已由 `CcCloseSchedulerCog` 接線 `MODE_LIVE` 推播提醒與執行卡）。
 - 已知限制與後續處理清單（皆不影響現行乾跑行為，後續任務處理）：
-  1. 通道 1 第三段的 `rr` 與 `risk_per_share` 不一致（見 §5.2）。
-  2. 通道 3 的 P2 WATCH 先於共通否決回傳，未通過共通否決也可能產生 WATCH（見 §5.2）。
-  3. `build_cc_sell_card` 丟棄 `decision.red_line`：卡片紅字固定為 `CC_CANCEL_STOP_LINE`，決策原有的完整紅字（「下單前必先撤銷該批百股之 STOP MARKET 硬停損單，嚴守一券一用」）不會出現在卡上。
-  4. `build_cc_sell_card` 以 `"CC" not in action.upper()` 判斷動作，應收斂為嚴格比對 `action == "CC_SELL"`。
-  5. `RegimeCDispatch.red_line` 必須在所有分支的卡片都渲染；`build_regime_c_card` 雖接受紅字參數，呼叫端須確保 `BLOCKED_STOPOUT`、`ODD_LOT_ONLY`、`CORE_HEDGE` 都傳入，不得遺漏。
-  6. v100 遷移（`v100_add_push_engine_state.py`）的 description 仍寫「所有表皆帶 mode」，與實際不符（乾跑日誌表沒有 `mode` 欄，見 §3.3）。
-  7. dry-run 執行層（`push-dry-run-runner`，已核可）的已知語意與缺口：(a) `systemic_no_basis_divergence` 沒有資料來源，一律傳 `None`，因此乾跑中 `CORE_HEDGE` 永遠禁 −3x；(b) 體制 C 的持倉視圖排除 BOXX、SQQQ、SPXU、SOXS、PSQ、SH，只持有這些標的的使用者會走 `PURE_SHORT`；原先 `get_user_holdings` 把缺少的 `quantity` 補成 0.0、缺值被讀成「沒有持倉」的缺口**已補上**：runner 現以 `get_holding_quantities_strict` 嚴格讀取股數（`_read_holdings_strict`，缺值或無效為 NaN＝未知、走保守分支，不當成未持有；−3x 持股未知時寫 `EXIT_DATA_INVALID` INFO 資料缺口列、每使用者／標的／節點去重），中繼資料仍取自 `get_user_holdings`；(c) 10:00 執行的排程動作（−3x 清倉、通道 4 時間停損）屬出場，**不**呼叫 `increment_active_trades`、不占每日 2 筆熔斷額度（2026-12 使用者決定：熔斷額度只計新倉）；目前沒有任何新倉路徑遞增計數，乾跑熔斷實際上不會觸發，卡片的「熔斷 n/2」恆為 0；(d) 熔斷缺口：`mark_long_stopout` 不增加 `active_trades_today`，與規格把停損算進熔斷不一致；(e) 當日日誌達 `LOG_SCAN_LIMIT`（5000 列）或讀取失敗時，體制階段當日每個 tick 都中止（不分派、不寫 `REGIME` 列）；runner **已改為只查控制面事件類別**（`_CONTROL_EVENT_KINDS`：`REGIME`、`EXIT`、`BOXX_SWEEP`、`STATE`、`EXIT_DATA_INVALID`、`OVERDUE_ACTION`、`OPEX_REEVAL_ARCHIVE`），高頻 CH1／`OPEX_REEVAL` 列不再填滿掃描額度，殘留風險僅在上述控制面事件單日仍超過 5000 列時；(f) 總經日曆已改為嚴格讀取，失敗以「空事件且日曆未知」交給防火牆，非白名單訊號（通道 1）因此 fail-closed；(g) `log_dry_run` 自身寫入失敗會被狀態層吞掉，之後回推時可能使用較舊的 `REGIME` 基準。
-- 程式碼待辦（不在本文件範圍）：`nexus_core/market_analysis/rsi_reentry.py` 第 24 行 `WEEKLY_RSI_OVERSOLD` 的註解（「不參與判定」）已過時，因通道 2 鎖 1 現已使用該常數；待程式碼任務更新註解。
+  1. dry-run 執行層（`push-dry-run-runner`，已核可）的已知語意與缺口：(a) `systemic_no_basis_divergence` 沒有資料來源，一律傳 `None`，因此乾跑中 `CORE_HEDGE` 永遠禁 −3x；(b) 體制 C 的持倉視圖排除 BOXX、SQQQ、SPXU、SOXS、PSQ、SH，只持有這些標的的使用者會走 `PURE_SHORT`；原先 `get_user_holdings` 把缺少的 `quantity` 補成 0.0、缺值被讀成「沒有持倉」的缺口**已補上**：runner 現以 `get_holding_quantities_strict` 嚴格讀取股數（`_read_holdings_strict`，缺值或無效為 NaN＝未知、走保守分支，不當成未持有；−3x 持股未知時寫 `EXIT_DATA_INVALID` INFO 資料缺口列、每使用者／標的／節點去重），中繼資料仍取自 `get_user_holdings`；(c) 10:00 執行的排程動作（−3x 清倉、通道 4 時間停損）屬出場，**不**呼叫 `increment_active_trades`、不占每日 2 筆熔斷額度（2026-12 使用者決定：熔斷額度只計新倉）；目前沒有任何新倉路徑遞增計數，乾跑熔斷實際上不會觸發，卡片的「熔斷 n/2」恆為 0；(d) 熔斷缺口：`mark_long_stopout` 不增加 `active_trades_today`，與規格把停損算進熔斷不一致；(e) 當日日誌達 `LOG_SCAN_LIMIT`（5000 列）或讀取失敗時，體制階段當日每個 tick 都中止（不分派、不寫 `REGIME` 列）；runner **已改為只查控制面事件類別**（`_CONTROL_EVENT_KINDS`：`REGIME`、`EXIT`、`BOXX_SWEEP`、`STATE`、`EXIT_DATA_INVALID`、`OVERDUE_ACTION`、`OPEX_REEVAL_ARCHIVE`），高頻 CH1／`OPEX_REEVAL` 列不再填滿掃描額度，殘留風險僅在上述控制面事件單日仍超過 5000 列時；(f) 總經日曆已改為嚴格讀取，失敗以「空事件且日曆未知」交給防火牆，非白名單訊號（通道 1）因此 fail-closed；(g) `log_dry_run` 自身寫入失敗會被狀態層吞掉，之後回推時可能使用較舊的 `REGIME` 基準。
 
 ### 5.5 翻轉為實推前置條件
 
@@ -1292,7 +1287,7 @@ flowchart TD
 1. **比較前向樣本**：累積足夠的乾跑日誌（`push_engine_dry_run_log`），把本引擎的 `WOULD_PUSH` 決策與同期既有推播逐項比較（觸發時點、標的、方向與漏報／多報），確認差異可解釋後才可翻轉；比較所需的樣本量與判讀門檻須先寫入規格，不得事後調整。
 2. **接線通道輸入轉接層**：補齊通道 1 缺少的資料來源、完成通道 2／3／4 新倉的執行期掃描與第四、五層的輸入轉接（§5.4），使通道評估、出場判定、卡片與排程動作都以真實資料驅動，並確認 §5.4 的已知限制清單已處理或明確接受。
 3. **LIVE 狀態對帳**：狀態表目前只寫入 `DRY_RUN` 命名空間（§3.3）。翻轉前須對帳 `LIVE` 命名空間的持倉、每日計數、冷卻與排程動作與實際帳戶一致，並決定 `DRY_RUN` 既有紀錄的處置，避免兩個命名空間的熔斷與冷卻互相污染。
-4. **決定 dry-run 已知語意是否沿用**：翻轉前須為 §5.4 第 7 項的 (a)～(g) 逐一決定處置——補上 `systemic_no_basis_divergence` 的資料來源、確認 BOXX 與反向 ETF 持倉的排除是否可接受、決定新倉在何處遞增每日熔斷計數（排程出場已確定不計入）、決定停損是否計入熔斷（熔斷缺口）、確認控制面事件單日不會超過 `LOG_SCAN_LIMIT`。（缺值讀成零持倉與依 event_kind 查詢日誌兩項缺口已補上，見 (b)、(e)。）
+4. **決定 dry-run 已知語意是否沿用**：翻轉前須為 §5.4 第 1 項的 (a)～(g) 逐一決定處置——補上 `systemic_no_basis_divergence` 的資料來源、確認 BOXX 與反向 ETF 持倉的排除是否可接受、決定新倉在何處遞增每日熔斷計數（排程出場已確定不計入）、決定停損是否計入熔斷（熔斷缺口）、確認控制面事件單日不會超過 `LOG_SCAN_LIMIT`。（缺值讀成零持倉與依 event_kind 查詢日誌兩項缺口已補上，見 (b)、(e)。）
 
 以上任一項未完成，不得翻轉。
 

@@ -392,6 +392,17 @@ def test_stage3_entry_and_locks() -> None:
     assert r.risk_per_share == pytest.approx(112.0 - 105.0)
 
 
+def test_stage3_rr_uses_merged_risk() -> None:
+    inputs = _stage3()
+    r = evaluate_channel1(inputs, _regime(), NOW)
+    assert r.status == "ENTRY" and r.stage == 3
+    assert inputs.new_call_wall is not None and inputs.merged_stop_price is not None
+    reward = inputs.new_call_wall - inputs.spot
+    risk = inputs.spot - inputs.merged_stop_price
+    assert r.risk_per_share == pytest.approx(risk)
+    assert r.rr == pytest.approx(reward / risk)
+
+
 def test_stage3_unlock_not_required_by_inputs_but_by_regime() -> None:
     r = evaluate_channel1(_stage3(), _regime(unlock=False), NOW)
     assert r.status == "VETOED"

@@ -590,17 +590,17 @@ def build_cc_sell_card(
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
     guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> P1CardPayload:
-    """組裝 P1 CC 賣出卡；第一行紅字為先撤該批百股停損單。
+    """組裝 P1 CC 賣出卡；紅字取自決策的 `red_line`，缺值時退回先撤該批百股停損單。
 
     欄位為 CC 專屬六項（標的與動作／原因／先撤停損／備註／合規檢核／微結構），
     與 P1 進場卡的六項不同（Lead 已接受此偏離）。
 
     Raises:
-        CardRefused: 決策不可執行、priority 非 P1、動作非 CC、零股、或現價無效。
+        CardRefused: 決策不可執行、priority 非 P1、動作非 CC_SELL、零股、或現價無效。
     """
     if not decision.should_act or decision.priority != "P1":
         raise CardRefused("CC 賣出卡要求 should_act 為真且 priority 為 P1")
-    if "CC" not in decision.action.upper():
+    if decision.action != "CC_SELL":
         raise CardRefused(f"動作 {decision.action} 不是 CC 賣出，拒絕出卡")
     if compliance.is_odd_lot:
         raise CardRefused("零股禁開 CC，拒絕出卡")
@@ -619,7 +619,9 @@ def build_cc_sell_card(
     return P1CardPayload(
         title=f"[P1 CC 賣出] {decision.symbol}",
         items=(item1, item2, item3, item4, item5, item6),
-        red_line=CC_CANCEL_STOP_LINE,
+        red_line=(
+            _clean(decision.red_line) if decision.red_line else CC_CANCEL_STOP_LINE
+        ),
         footer=format_utc8(generated_at),
         kind="P1_CC",
     )

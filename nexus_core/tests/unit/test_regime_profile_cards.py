@@ -97,7 +97,7 @@ BASELINE: Specs = {
         "現價 $200.00 / Session VWAP 缺值 / 上檔壓力牆 $220 ｜ 尾盤防守線鎖定 $198",
     ),
     "cc_sell": (
-        "BE｜動作：SELL_CC｜P1",
+        "BE｜動作：CC_SELL｜P1",
         "原因：逼近頂牆",
         "先撤該批百股 STOP MARKET，再賣出該批百股的 Covered Call",
         "備註：無",
@@ -207,7 +207,7 @@ def _cards(profile: Optional[RegimeRiskProfile]) -> Specs:
     )
     cc = ExitDecision(
         symbol="BE",
-        action="SELL_CC",
+        action="CC_SELL",
         priority="P1",
         should_act=True,
         reasons=("逼近頂牆",),

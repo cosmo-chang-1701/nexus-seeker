@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import market_time
 from database import push_engine_state as push_state
-from database.cache import get_kv_cache
+from database.cache import get_kv_cache_fresh
 from database.connection import get_read_connection
 from database.holdings import get_holding_quantities_strict
 from database.watchlist import get_all_watchlist
@@ -142,6 +142,8 @@ _STATUS_PENDING = "PENDING"
 _STATUS_ARCHIVED = "ARCHIVED"
 _MISSING = "缺值"
 _HEAVY_PUT_BTO_MIN_VOLUME: int = 5000
+# PRE_CALIBRATION：`uoa_{SYM}` 快取年齡上限（秒），沿用 UOA 30 分鐘新鮮度。
+_UOA_CACHE_MAX_AGE_SECONDS: float = 1800.0
 _UOA_UNLOADED: object = object()
 
 # 目前只有影子路徑能寫入重估清單，故歸檔／重估列一律以此常數標示來源。
@@ -320,9 +322,13 @@ def _parse_nonneg_int(value: Any) -> Optional[int]:
 
 
 async def _load_uoa_cache(symbol: str) -> Any:
-    """讀取 `uoa_{SYM}` 快取；不存在或讀取失敗時 fail-safe 回傳 None。"""
+    """讀取 `uoa_{SYM}` 快取；不存在、過期、年齡未知或讀取失敗時回傳 None。"""
     try:
-        return await asyncio.to_thread(get_kv_cache, f"uoa_{symbol.upper()}")
+        return await asyncio.to_thread(
+            get_kv_cache_fresh,
+            f"uoa_{symbol.upper()}",
+            _UOA_CACHE_MAX_AGE_SECONDS,
+        )
     except Exception as exc:
         logger.warning(f"[PushEngineDryRun] {symbol} 讀取 UOA 快取失敗: {exc}")
         return None

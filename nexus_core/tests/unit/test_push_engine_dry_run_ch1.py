@@ -1102,7 +1102,7 @@ async def test_ch1_persists_intraday_sto_candidates_and_preserves_confirmed(
         saved.append((mode, rec))
 
     with (
-        patch(f"{N}.get_kv_cache", return_value=uoa_payload),
+        patch(f"{N}.get_kv_cache_fresh", return_value=uoa_payload),
         patch.object(push_state, "upsert_sto_cap", side_effect=capture_upsert),
     ):
         await run(c, WED, 11, 45)
@@ -1147,7 +1147,7 @@ async def test_ch1_sto_cap_snapshot_failure_skips_intraday_upsert(
     ):
         c.snapshot_fields = fields
         with (
-            patch(f"{N}.get_kv_cache", return_value=uoa_payload),
+            patch(f"{N}.get_kv_cache_fresh", return_value=uoa_payload),
             upsert_mock,
         ):
             await run(c, WED, 11, 45)
@@ -1199,7 +1199,7 @@ async def test_ch1_persists_rejects_zero_vol_and_preserves_cleared(
         saved.append((mode, rec))
 
     with (
-        patch(f"{N}.get_kv_cache", return_value=uoa_payload),
+        patch(f"{N}.get_kv_cache_fresh", return_value=uoa_payload),
         patch.object(push_state, "upsert_sto_cap", side_effect=capture_upsert),
     ):
         await run(c, WED, 11, 45)
@@ -1228,7 +1228,7 @@ async def test_ch1_forwards_session_vwap_and_blocks_below_vwap(
         "session_vwap": 101.0,
     }
     with (
-        patch(f"{N}.get_kv_cache", return_value=None),
+        patch(f"{N}.get_kv_cache_fresh", return_value=None),
         patch(f"{N}.evaluate_channel1", side_effect=_spy_eval),
     ):
         await run(c, WED, 11, 45)
@@ -1238,6 +1238,37 @@ async def test_ch1_forwards_session_vwap_and_blocks_below_vwap(
     assert row["verdict"] == "INFO"
     assert any("VWAP" in r for r in row["reasons"])
     assert row["payload"]["diagnostics"]["shadow"]["status"] == "VETOED"
+
+
+async def test_ch1_uoa_cache_ignores_stale_snapshot(c: Ch1Harness) -> None:
+    """超過年齡上限或年齡未知的 uoa_{SYM} 視同缺值，不觸發重倉 PUT BTO 否決。"""
+    heavy_uoa = [{"type": "PUT", "action": "BTO", "strike": 95.0, "volume": 8000}]
+    c.snapshot_fields = {
+        "spot": 100.0,
+        "call_wall": 115.0,
+        "stock_gamma_flip": 95.0,
+        "structure_invalidation": 97.0,
+        "momentum": MomentumSnapshot(w=1.0, d3=1.0, d=1.0, m65=1.0, m15=0.2),
+        "session_vwap": 99.5,
+    }
+    cases: tuple[tuple[Optional[float], int, int, bool], ...] = (
+        (600.0, 11, 45, True),
+        (4000.0, 12, 20, False),
+        (None, 12, 55, False),
+    )
+    for age, hour, minute, fresh in cases:
+        with (
+            patch(
+                "database.cache.get_kv_cache_with_age",
+                return_value=(heavy_uoa, age),
+            ),
+            patch(f"{N}.evaluate_channel1", side_effect=real_evaluate_channel1) as spy,
+        ):
+            assert await ch1._load_uoa_cache("NVDA") == (heavy_uoa if fresh else None)
+            await run(c, WED, hour, minute)
+        assert spy.call_args_list[0].args[0].has_heavy_put_bto is fresh
+        reasons = c.ch1_rows()[-1]["reasons"]
+        assert any("Put BTO" in r for r in reasons) is fresh
 
 
 async def test_ch1_wires_heavy_put_bto_from_uoa_cache(c: Ch1Harness) -> None:
@@ -1281,7 +1312,7 @@ async def test_ch1_wires_heavy_put_bto_from_uoa_cache(c: Ch1Harness) -> None:
         },
     ]
     with (
-        patch(f"{N}.get_kv_cache", return_value=benign_uoa),
+        patch(f"{N}.get_kv_cache_fresh", return_value=benign_uoa),
         patch(f"{N}.evaluate_channel1", side_effect=_spy_eval),
     ):
         await run(c, WED, 11, 45)
@@ -1302,7 +1333,7 @@ async def test_ch1_wires_heavy_put_bto_from_uoa_cache(c: Ch1Harness) -> None:
         },
     ]
     with (
-        patch(f"{N}.get_kv_cache", return_value=heavy_uoa),
+        patch(f"{N}.get_kv_cache_fresh", return_value=heavy_uoa),
         patch(f"{N}.evaluate_channel1", side_effect=_spy_eval),
     ):
         await run(c, WED, 12, 20)
@@ -1313,6 +1344,6 @@ async def test_ch1_wires_heavy_put_bto_from_uoa_cache(c: Ch1Harness) -> None:
     assert row["payload"]["diagnostics"]["shadow"]["status"] == "VETOED"
 
     # UOA 快取讀取失敗時 fail-safe 為 False
-    with patch(f"{N}.get_kv_cache", side_effect=RuntimeError("db error")):
+    with patch(f"{N}.get_kv_cache_fresh", side_effect=RuntimeError("db error")):
         await run(c, WED, 12, 55)
     assert c.evaluated[-1].has_heavy_put_bto is False
