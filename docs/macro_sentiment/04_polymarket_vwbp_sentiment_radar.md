@@ -176,7 +176,7 @@ WebSocket market channel 只處理下列事件（單一物件或陣列），其�
 
 背景補抓同時最多 `BOOK_FETCH_MAX_INFLIGHT = 4` 筆，`is_memory_safe()` 不通過時略過，之後的事件再重試；抓取失敗（非 200 或例外）的資產進入 `BOOK_FETCH_NEGATIVE_TTL_SECONDS = 300` 秒（5 分鐘）負快取，期間 WebSocket 路徑不再排程。REST 請求期間若 `book` 事件已寫入較新的快照，遲到的 REST 結果不覆蓋它。
 
-市場快照只在本地訂單簿**買賣兩邊都有掛單**時以買一／賣一中間價顯示賠率；單邊或空簿一律沿用 Gamma 價格。
+市場快照只在本地訂單簿**買賣兩邊都有掛單**時以買一／賣一中間價顯示賠率；單邊或空簿一律沿用 Gamma 價格。快照會略過價格無效（缺值、無法解析、非有限值或不在 0 到 1 之間）的 token；所有 token 都無效的市場不列入。
 
 **訂閱範圍與上限（2026-12）**：每次（重新）連線前以 Gamma `/markets?active=true&closed=false&order=volume24hr&ascending=false` 分頁（每頁 100 筆、最多 10 頁）取得活躍市場，依 24 小時成交量由高到低逐一檢查；只保留有 `clobTokenIds` 且通過 `_is_relevant_market` 類別閘門的市場，以**整個市場**為單位（不拆開同一市場的 token）加入訂閱，直到 `POLY_WS_MAX_SUBSCRIBED_TOKENS = 500` 個 token（約 250 個二元市場）為止，達上限即停止翻頁。順序固定（依成交量），去重不打亂順序，預熱 `/book` 的前 50 個 token 因此屬於成交量最高的市場。某一頁回非 200 時記警告並停止翻頁、保留已取得的頁面；一個市場都沒有取得時回傳空清單、沿用上一輪的市場資料並稍後重試。`_active_markets`（`/poly_list`、`/x` 與對沖快照的資料來源）只含實際訂閱的市場，每一筆賠率都有即時訂單簿可用。連線時明確設定 `max_size = POLY_WS_MAX_MESSAGE_BYTES`（8 MiB）：伺服器把訂閱後的初始 `book` 快照合併成單一訊息，2026-12-10 實測 100／200／300／500／600 個 token 分別約 0.53／1.01／1.37／2.01／2.29 MB，websockets 預設上限 1 MiB 在約 200 個 token 時就會以 1009 斷線並無限重連；訂閱 1000 個以上 token 時伺服器則不送初始快照。記憶體估算：每個訂單簿約 6 KB 的 Python 物件，500 個約 3 MB，解析初始快照的暫時峰值約 20–30 MB，`_market_cache` 最多約 750 筆、不會觸發淘汰。市場快照（`get_market_snapshot`）每筆另帶 `volumeNum`、`slug`、`event_slug`，`/x` 的 VWBP 加權與合約連結因此可直接沿用快照。已知限制：市場清單只在（重新）連線時更新。
 

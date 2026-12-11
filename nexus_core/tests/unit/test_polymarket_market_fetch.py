@@ -184,6 +184,28 @@ async def test_duplicate_tokens_are_removed_in_stable_order(
     assert len(poly_service._market_cache) == 9
 
 
+async def test_gamma_parse_error_log_names_market(
+    poly_service: PolymarketService, caplog: pytest.LogCaptureFixture
+) -> None:
+    original = poly_service._format_gamma_market
+
+    def _format(m: dict[str, Any]) -> dict[str, Any]:
+        if m["slug"] == "market-0":
+            raise ValueError("boom")
+        return original(m)
+
+    page: list[Any] = [_market(0), "junk", _market(1)]
+    with patch.object(poly_service, "_format_gamma_market", side_effect=_format):
+        ids, _ = await _fetch(poly_service, _response(page))
+
+    assert ids == ["1-yes", "1-no"]
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 2
+    assert _market(0)["question"] in errors[0]
+    assert "market-0" in errors[0]
+    assert "str" in errors[1]
+
+
 async def test_connect_passes_enlarged_max_size(
     poly_service: PolymarketService,
 ) -> None:
