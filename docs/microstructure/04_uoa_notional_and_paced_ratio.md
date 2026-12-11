@@ -195,7 +195,7 @@ flowchart TD
     - `uoa` 非空；
     - `uoa_oi_missing` 不為 True（OI 已就緒，見第 11 點）；
     - 盤中時 `uoa_age_seconds` 為 `None` 或 $\le$ `UOA_MAX_AGE_SECONDS`（$1800$ 秒＝30 分鐘，PRE_CALIBRATION／僅呈現，沿用原 30 分鐘門檻）。
-    不展開時整個欄位不印，改在最後一欄 `ℹ️ 盤前／無效欄位已折疊` 標示：盤中、`uoa` 非空且資料年齡 $> 1800$ 秒標 `UOA (快取 {N}h)`，$N = \max(1, \text{round}(\text{age}/3600))$（即使同時 OI 未就緒也用此標籤）；其餘折疊情形標 `UOA`。年齡恰為 $1800$ 秒仍展開；展開時若有資料年齡，欄名由 `format_cache_age_suffix()` 加時間後綴（$\ge 1800$ 秒為「快取 / API 降級」字樣）。`level_breached` 與 GEX 的 `_is_stale_cache` **都不影響**折疊判定。注意：`/x` 目前即時抓取 UOA、資料流不帶 `uoa_age_seconds`（只有雷達路徑會設），因此 `UOA (快取 Nh)` 分支在 `/x` 實務上僅於上游提供該欄位時才會出現。
+    不展開時整個欄位不印，改在最後一欄 `ℹ️ 盤前／無效欄位已折疊` 標示：盤中、`uoa` 非空且資料年齡 $> 1800$ 秒標 `UOA (快取 {N}h)`，$N = \max(1, \text{round}(\text{age}/3600))$（即使同時 OI 未就緒也用此標籤）；其餘折疊情形標 `UOA`。年齡恰為 $1800$ 秒仍展開；展開時若有資料年齡，欄名由 `format_cache_age_suffix()` 加時間後綴（$\ge 1800$ 秒為「快取 / API 降級」字樣）。`level_breached` 與 GEX 的 `_is_stale_cache` **都不影響**折疊判定。注意：`/x` 目前即時抓取 UOA、資料流不帶 `uoa_age_seconds`（只有雷達路徑會設），因此 `UOA (快取 Nh)` 分支在 `/x` 實務上僅於上游提供該欄位時才會出現。雷達慢速路徑抓取失敗時不寫入任何快取：$1800$ 秒內的 `uoa_{SYM}` 快照沿用並帶真實年齡；超過 $1800$ 秒時清單為空、仍帶真實年齡；沒有快照（或年齡不明）時清單為空、年齡未知。
     展開時沿用原本的表格與註腳，並**先以面板統一現價重新核對穿越**：呼叫 `uoa_telemetry.reconcile_breached_levels(uoa, spot)`，使 `level_breached` 反映當下 spot 而非首次偵測時的 `classified_spot`（兩者可能相差約 1%，例：分類現價 333.4、面板現價 332.5，PUT 330 仍未穿越）。分類階段的首次偵測現價錨點（第 5 點）不變，只有「是否已穿越」以面板 spot 重判。
     `⚖️ MIDPOINT` 類 UOA 的方向標籤沿用原邏輯：帶 `direction_note` 時顯示 `❔ 未定`，否則顯示 `⚖️ CROSS`。
 

@@ -1335,6 +1335,20 @@ class RadarDataMixin:
                 get_kv_cache_with_age, f"uoa_{sym.upper()}"
             )
             result["uoa_age_seconds"] = real_uoa_age
+        else:
+            # 抓取失敗：沿用舊快照並帶真實年齡，不可回報年齡 0；本路徑只讀不寫。
+            from cogs.embed_builders.portfolio_embeds import UOA_MAX_AGE_SECONDS
+
+            stale_uoa, stale_age = await asyncio.to_thread(
+                get_kv_cache_with_age, f"uoa_{sym.upper()}"
+            )
+            real_uoa_age = None
+            if isinstance(stale_uoa, list) and stale_age is not None:
+                real_uoa_age = stale_age
+                # 過期成交不可餵給決策端（is_uoa_sweep），只保留年齡供面板標示。
+                if stale_age <= UOA_MAX_AGE_SECONDS:
+                    result["uoa"] = list(stale_uoa)
+            result["uoa_age_seconds"] = real_uoa_age
 
         # 只在 POC 為本次新計算（vp_data.hvn）時寫入；備援值若存回會刷新自己的
         # updated_at，使交易日有效性永遠不會到期。
