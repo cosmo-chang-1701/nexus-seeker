@@ -66,6 +66,19 @@ def _parse_volume(market: Mapping[str, Any]) -> float:
     return volume if math.isfinite(volume) else 0.0
 
 
+def _parse_odds(value: Any) -> Optional[float]:
+    """解析賠率；布林、缺值、無法解析、非有限值或超出 [0, 1] 回傳 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        odds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(odds) or not 0.0 <= odds <= 1.0:
+        return None
+    return odds
+
+
 def _category_field(market: Mapping[str, Any], *keys: str) -> str:
     """依序讀取分類欄位（格式化與 Gamma 原始鍵名）；缺值或非字串回傳空字串。"""
     for key in keys:
@@ -155,6 +168,7 @@ class PolymarketService:
             for m in target_markets:
                 tokens = m.get("tokens", [])
                 token_snapshots = []
+                skipped = 0
                 for t in tokens:
                     tid = t.get("token_id")
                     price = t.get("price", 0)
@@ -163,9 +177,21 @@ class PolymarketService:
                         if mid is not None:
                             price = mid
 
+                    odds = _parse_odds(price)
+                    if odds is None:
+                        skipped += 1
+                        continue
                     token_snapshots.append(
-                        {"outcome": t.get("outcome"), "odds": round(float(price), 4)}
+                        {"outcome": t.get("outcome"), "odds": round(odds, 4)}
                     )
+
+                if skipped:
+                    logger.warning(
+                        f"市場快照略過 {skipped} 個價格無效的 token"
+                        f"（question={m.get('question')!r}、slug={m.get('slug')!r}）"
+                    )
+                    if not token_snapshots:
+                        continue
 
                 snapshot.append(
                     {
@@ -1068,7 +1094,13 @@ class PolymarketService:
                             seen_tokens.update(fresh)
                             cache_entries.update(entries)
                         except Exception as e:
-                            logger.error(f"Error parsing Gamma market: {e}")
+                            # m 可能不是 dict（try 內即因此失敗），不可直接呼叫 .get
+                            label = (
+                                f"question={m.get('question')!r}、slug={m.get('slug')!r}"
+                                if isinstance(m, dict)
+                                else f"非物件的市場元素，型別 {type(m).__name__}"
+                            )
+                            logger.error(f"解析 Gamma 市場失敗（{label}）：{e}")
 
                     if cap_reached or len(token_ids) >= POLY_WS_MAX_SUBSCRIBED_TOKENS:
                         break

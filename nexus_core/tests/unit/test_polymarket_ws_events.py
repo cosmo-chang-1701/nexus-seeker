@@ -340,3 +340,46 @@ async def test_rest_response_replaces_unchanged_book(
     ):
         await poly_service._initialize_order_books(["a"])
     assert poly_service._order_books["a"].bids == {0.1: 1.0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_price",
+    [None, "", "abc", "nan", True, 1.5],
+    ids=["none", "empty", "non_numeric", "nan", "bool", "out_of_range"],
+)
+async def test_snapshot_skips_invalid_token_price(
+    poly_service: PolymarketService,
+    caplog: pytest.LogCaptureFixture,
+    bad_price: Any,
+) -> None:
+    poly_service._active_markets = [
+        {
+            "question": "部分異常",
+            "slug": "partial-slug",
+            "tokens": [
+                {"token_id": "a", "outcome": "Yes", "price": bad_price},
+                {"token_id": "b", "outcome": "No", "price": "0.3"},
+            ],
+        },
+        {
+            "question": "全部異常",
+            "slug": "all-bad-slug",
+            "tokens": [{"token_id": "c", "outcome": "Yes", "price": bad_price}],
+        },
+        {
+            "question": "正常",
+            "slug": "ok-slug",
+            "tokens": [{"token_id": "d", "outcome": "Yes", "price": 0.8}],
+        },
+    ]
+
+    snapshot = await poly_service.get_market_snapshot()
+
+    assert [m["question"] for m in snapshot] == ["部分異常", "正常"]
+    assert snapshot[0]["odds_distribution"] == [{"outcome": "No", "odds": 0.3}]
+    assert snapshot[1]["odds_distribution"] == [{"outcome": "Yes", "odds": 0.8}]
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 2
+    assert "部分異常" in warnings[0] and "partial-slug" in warnings[0]
+    assert "全部異常" in warnings[1] and "all-bad-slug" in warnings[1]
