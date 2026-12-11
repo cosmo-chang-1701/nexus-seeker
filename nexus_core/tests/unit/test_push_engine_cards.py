@@ -18,6 +18,7 @@ from cogs.embed_builders.push_engine_embeds import (
     build_push_schedule_embed,
 )
 from market_analysis.push_engine.card_payload import (
+    CC_CANCEL_STOP_LINE,
     ComplianceSnapshot,
     FundingInstruction,
     P1CardPayload,
@@ -262,13 +263,36 @@ def test_naive_datetime_rejected() -> None:
 def _cc_decision(**over: Any) -> ExitDecision:
     base = ExitDecision(
         symbol="BE",
-        action="SELL_CC",
+        action="CC_SELL",
         priority="P1",
         should_act=True,
         reasons=("逼近頂牆",),
         notes=(),
     )
     return dataclasses.replace(base, **over)
+
+
+def _build_cc(decision: ExitDecision) -> P1CardPayload:
+    return build_cc_sell_card(
+        decision,
+        generated_at=WINTER,
+        compliance=dataclasses.replace(_comp(), is_odd_lot=False),
+        spot=201.5,
+        call_wall=235.0,
+    )
+
+
+def test_cc_sell_card_uses_decision_red_line() -> None:
+    text = "下單前必先撤銷該批百股之 STOP MARKET 硬停損單，嚴守一券一用"
+    assert _build_cc(_cc_decision(red_line=text)).red_line == text
+    assert _build_cc(_cc_decision(red_line=None)).red_line == CC_CANCEL_STOP_LINE
+
+
+def test_cc_sell_card_requires_exact_action() -> None:
+    for action in ("SELL_CC", "CC_CLOSE"):
+        with pytest.raises(CardRefused):
+            _build_cc(_cc_decision(action=action))
+    assert _build_cc(_cc_decision(action="CC_SELL")).kind == "P1_CC"
 
 
 def test_cc_sell_card() -> None:

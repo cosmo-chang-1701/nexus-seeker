@@ -1,7 +1,7 @@
 version = 100
 description = (
     "新增推播引擎 v2.2 狀態表（每日計數、持倉通道、CC 旗標、冷卻、排程動作、乾跑決策日誌）；"
-    "所有表皆帶 mode（DRY_RUN | LIVE），本輪僅寫入 DRY_RUN"
+    "五張狀態表帶 mode（DRY_RUN | LIVE），乾跑決策日誌表不帶 mode；本輪僅寫入 DRY_RUN"
 )
 
 # 每日計數採惰性重置：trade_date 與當日 session_date 不同時，讀取端視為 0 / False。

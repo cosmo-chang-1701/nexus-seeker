@@ -531,6 +531,8 @@ def evaluate_channel1(
             stop = i.merged_stop_price
             # 第三段停損取合併停損，風險與停損保持一致。
             risk = i.spot - i.merged_stop_price
+            # R/R 須以同一個（合併停損）風險重算；第三段只回報、不據以判定。
+            rr = None if reward is None else risk_reward_ratio(reward, risk)
             if (
                 math.isfinite(i.spot)
                 and i.spot > 0

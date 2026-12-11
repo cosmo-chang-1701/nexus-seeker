@@ -173,6 +173,14 @@ def test_p2_watch_any_time() -> None:
     assert _watch(99.0, early) == "WATCH"
 
 
+def test_watch_blocked_by_common_veto() -> None:
+    near = {"spot": 99.0, "volume_breakout": False}
+    r = evaluate_channel3(_inp(**near, earnings_date=date(2026, 12, 3)), _regime(), NOW)
+    assert r.status == "VETOED"
+    assert any("財報" in reason for reason in r.reasons)
+    assert evaluate_channel3(_inp(**near), _regime(), NOW).status == "WATCH"
+
+
 def test_window_edges() -> None:
     for h, mi, exp in (
         (11, 29, "BLOCKED"),

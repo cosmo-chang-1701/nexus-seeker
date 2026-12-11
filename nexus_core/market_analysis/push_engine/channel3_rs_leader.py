@@ -266,13 +266,32 @@ def evaluate_channel3(
     if not broke:
         gap_pct = (cw - spot) / cw * 100.0
         if 0.0 < gap_pct <= RS_P2_APPROACH_PCT + _EPS:
+            # 逼近觀察同樣須先通過共通否決
+            veto = evaluate_common_vetoes(
+                "RS_LEADER",
+                spot=spot,
+                max_pain=inputs.max_pain,
+                earnings_date=inputs.earnings_date,
+                today_et=to_et(now).date(),
+                quality=inputs.quality,
+            )
+            if not veto.passed:
+                return _result(
+                    inputs,
+                    "VETOED",
+                    veto.reasons,
+                    notes=veto.notes + sto_notes_t,
+                    premium=veto.max_pain_premium_pct,
+                    sto_cap_status=sto_cap_status,
+                    sto_cap_strike=sto_cap_strike,
+                )
             return _result(
                 inputs,
                 "WATCH",
                 (
                     f"逼近觀察：現價低於原 CallWall {gap_pct:.2f}%（≤ {RS_P2_APPROACH_PCT:.1f}%）",
                 ),
-                notes=(_p2_note(profile),) + sto_notes_t,
+                notes=(_p2_note(profile),) + veto.notes + sto_notes_t,
                 priority="P2",
                 sto_cap_status=sto_cap_status,
                 sto_cap_strike=sto_cap_strike,
