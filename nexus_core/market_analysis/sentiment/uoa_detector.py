@@ -114,7 +114,7 @@ async def _fetch_and_combine_chains(
     回傳 (spot_price, [(expiry, df_combined, total_chain_volume), ...])。
     若現價無效或無到期日資料，回傳 (0.0, [])。
     strict=True 時，無到期日、現價無效或任一目標到期日的期權鏈抓取失敗皆拋出
-    `UoaFetchError`。
+    `UoaFetchError`，且本函式不記 log（由呼叫端記一次）。
     """
     expiries = await market_data_service.get_all_option_expiries(symbol)
     if not expiries:
@@ -128,15 +128,19 @@ async def _fetch_and_combine_chains(
         quote = await market_data_service.get_quote(symbol)
         spot_price = quote.get("c", 0.0) if quote else 0.0
     except Exception as e:
-        logger.warning(f"[{symbol}] 取得現價失敗: {e}")
+        if not strict:
+            logger.warning(f"[{symbol}] 取得現價失敗: {e}")
         quote_error = e
 
     if spot_price <= 0:
+        if strict:
+            reason = f": {quote_error}" if quote_error else ""
+            raise UoaFetchError(
+                f"[{symbol}] 現價取得失敗或無效{reason}"
+            ) from quote_error
         logger.error(
             f"[{symbol}] 現價異常或為零 ({spot_price})，熔斷期權鏈處理以防 Greeks 誤判。"
         )
-        if strict:
-            raise UoaFetchError(f"[{symbol}] 現價取得失敗或無效") from quote_error
         return 0.0, []
 
     target_expiries = expiries[:max_expiries]
@@ -149,12 +153,14 @@ async def _fetch_and_combine_chains(
     results: List[Tuple[str, pd.DataFrame, float]] = []
     for exp, chain in zip(target_expiries, chains):
         if isinstance(chain, BaseException) or not chain:
-            if isinstance(chain, BaseException):
-                logger.error(f"[{symbol}] 獲取到期日 {exp} 期權鏈失敗: {chain}")
+            cause = chain if isinstance(chain, BaseException) else None
             if strict:
-                raise UoaFetchError(f"[{symbol}] 到期日 {exp} 期權鏈抓取失敗") from (
-                    chain if isinstance(chain, BaseException) else None
-                )
+                reason = f": {cause}" if cause else ""
+                raise UoaFetchError(
+                    f"[{symbol}] 到期日 {exp} 期權鏈抓取失敗{reason}"
+                ) from cause
+            if cause:
+                logger.error(f"[{symbol}] 獲取到期日 {exp} 期權鏈失敗: {chain}")
             continue
 
         dfs = []
@@ -500,11 +506,12 @@ async def detect_uoa(
         return sorted(uoa_list, key=lambda x: x["notional_value"], reverse=True)[:5]
 
     except Exception as e:
-        logger.error(f"[{symbol}] UOA 偵測嚴重失敗: {e}", exc_info=True)
         _chain_oi_missing_cache[symbol] = None
+        # strict 抓取失敗由呼叫端記一次，偵測器不重複記錄。
+        if strict and isinstance(e, UoaFetchError):
+            raise
+        logger.error(f"[{symbol}] UOA 偵測嚴重失敗: {e}", exc_info=True)
         if strict:
-            if isinstance(e, UoaFetchError):
-                raise
             raise UoaFetchError(f"[{symbol}] UOA 偵測嚴重失敗: {e}") from e
         return []
 
@@ -676,10 +683,11 @@ async def detect_uoa_with_physical_caps(
         return top5_uoa_list, physical_cap_strikes
 
     except Exception as e:
-        logger.error(f"[{symbol}] UOA 物理封頂偵測嚴重失敗: {e}", exc_info=True)
         _chain_oi_missing_cache[symbol] = None
+        # strict 抓取失敗由呼叫端記一次，偵測器不重複記錄。
+        if strict and isinstance(e, UoaFetchError):
+            raise
+        logger.error(f"[{symbol}] UOA 物理封頂偵測嚴重失敗: {e}", exc_info=True)
         if strict:
-            if isinstance(e, UoaFetchError):
-                raise
             raise UoaFetchError(f"[{symbol}] UOA 物理封頂偵測嚴重失敗: {e}") from e
         return [], []

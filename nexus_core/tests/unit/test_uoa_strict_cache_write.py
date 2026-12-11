@@ -1,5 +1,6 @@
 """UOA 抓取失敗不得以空清單覆寫任何快取；抓取成功但沒有異常活動仍照常覆寫。"""
 
+import logging
 from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -21,6 +22,15 @@ _CAPS_DETECT = (
     "market_analysis.sentiment_engine.SentimentEngine.detect_uoa_with_physical_caps"
 )
 _FAILURES = ["no_expiries", "spot_raises", "spot_zero", "chain_raises", "chain_none"]
+_DETECTOR_LOGGER = "market_analysis.sentiment.uoa_detector"
+# 非 strict 各失敗情境原本的偵測器 log 等級（無到期日、期權鏈回 None 本就不記錄）。
+_LENIENT_LOG_LEVELS: dict[str, list[int]] = {
+    "no_expiries": [],
+    "spot_raises": [logging.WARNING, logging.ERROR],
+    "spot_zero": [logging.ERROR],
+    "chain_raises": [logging.ERROR],
+    "chain_none": [],
+}
 
 
 class _Chain:
@@ -73,6 +83,41 @@ async def test_lenient_default_returns_empty_on_fetch_failure(case: str) -> None
         assert await detect_uoa_with_physical_caps("FAIL") == ([], [])
 
 
+def _detector_levels(caplog: pytest.LogCaptureFixture) -> list[int]:
+    return [
+        r.levelno
+        for r in caplog.records
+        if r.name == _DETECTOR_LOGGER and r.levelno >= logging.WARNING
+    ]
+
+
+@pytest.mark.parametrize("case", _FAILURES)
+async def test_strict_fetch_failure_not_logged_by_detector(
+    case: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger=_DETECTOR_LOGGER)
+    p_exp, p_quote, p_chain = _market_data_patches(case)
+    with p_exp, p_quote, p_chain:
+        for detect in (detect_uoa, detect_uoa_with_physical_caps):
+            with pytest.raises(UoaFetchError):
+                await detect("FAIL", strict=True)
+    assert _detector_levels(caplog) == []
+
+
+@pytest.mark.parametrize("case", _FAILURES)
+async def test_non_strict_fetch_failure_still_logged(
+    case: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger=_DETECTOR_LOGGER)
+    p_exp, p_quote, p_chain = _market_data_patches(case)
+    with p_exp, p_quote, p_chain:
+        assert await detect_uoa("FAIL", strict=False) == []
+        assert _detector_levels(caplog) == _LENIENT_LOG_LEVELS[case]
+        caplog.clear()
+        assert await detect_uoa_with_physical_caps("FAIL", strict=False) == ([], [])
+        assert _detector_levels(caplog) == _LENIENT_LOG_LEVELS[case]
+
+
 async def test_strict_wraps_unexpected_detection_error() -> None:
     with patch.object(
         uoa_detector,
@@ -121,7 +166,10 @@ async def test_pipeline_empty_result_overwrites() -> None:
     save_history.assert_awaited_once_with("MU", "bar-ts", [])
 
 
-async def _run_slow_path(detect: AsyncMock) -> tuple[dict[str, Any], dict[str, Any]]:
+async def _run_slow_path(
+    detect: AsyncMock,
+    uoa_snapshot: tuple[Any, Optional[float]] = (None, 0.0),
+) -> tuple[dict[str, Any], dict[str, Any]]:
     df_hist = pd.DataFrame(
         {
             "Open": [100.0] * 25,
@@ -159,6 +207,10 @@ async def _run_slow_path(detect: AsyncMock) -> tuple[dict[str, Any], dict[str, A
         },
         "market_analysis.atr_utils.fetch_atr_15m": 1.5,
     }
+
+    def _kv_with_age(key: str) -> tuple[Any, Optional[float]]:
+        return uoa_snapshot if key == "uoa_NVDA" else (None, 0.0)
+
     patchers: list[Any] = [
         patch(target, new_callable=AsyncMock, return_value=value)
         for target, value in returns.items()
@@ -170,7 +222,7 @@ async def _run_slow_path(detect: AsyncMock) -> tuple[dict[str, Any], dict[str, A
             return_value={"is_expired": False, "is_squeezing": False, "momentum": 0.0},
         ),
         patch("database.cache.save_kv_cache", side_effect=_save_kv),
-        patch("database.cache.get_kv_cache_with_age", return_value=(None, 0.0)),
+        patch("database.cache.get_kv_cache_with_age", side_effect=_kv_with_age),
     ]
     for patcher in patchers:
         patcher.start()
@@ -189,6 +241,32 @@ async def test_slow_path_fetch_error_skips_uoa_caches() -> None:
     assert result["uoa"] == []
     assert "uoa_NVDA" not in saved
     assert "uoa" not in saved["radar_terminal_NVDA"]
+
+
+@pytest.mark.parametrize("age", [600.0, 4000.0])
+async def test_slow_path_fetch_error_falls_back_to_cached_uoa(age: float) -> None:
+    snapshot = [{"strike": 130.0, "notional_value": 1.0}]
+    result, saved = await _run_slow_path(
+        AsyncMock(side_effect=UoaFetchError("down")), (snapshot, age)
+    )
+
+    # 超過 1800 秒的成交不交給決策端，但年齡仍如實回報供面板標示過期。
+    assert result["uoa"] == (snapshot if age <= 1800.0 else [])
+    assert result["uoa_age_seconds"] == age
+    assert result["_freshness"]["uoa_age_seconds"] == age
+    assert "uoa_NVDA" not in saved
+    assert "uoa" not in saved["radar_terminal_NVDA"]
+
+
+async def test_slow_path_fetch_error_without_cache_has_unknown_age() -> None:
+    result, saved = await _run_slow_path(
+        AsyncMock(side_effect=UoaFetchError("down")), (None, None)
+    )
+
+    assert result["uoa"] == []
+    assert result["uoa_age_seconds"] is None
+    assert result["_freshness"]["uoa_age_seconds"] is None
+    assert "uoa_NVDA" not in saved
 
 
 @pytest.mark.parametrize("uoa", [[], [{"strike": 130.0, "notional_value": 1.0}]])
