@@ -72,12 +72,15 @@ def render_momentum_rows(
     if not matrix:
         return []
     lines: list[str] = []
+    reasons = getattr(matrix, "missing_reasons", None)
     last = len(_TF_ORDER) - 1
     for i, tf in enumerate(_TF_ORDER):
         prefix = " └─" if i == last else " ├─"
         st = matrix.get(tf) if hasattr(matrix, "get") else None
         if st is None:
-            lines.append(f"{prefix} {tf:<3} │ —（資料不足）")
+            reason = reasons.get(tf) if isinstance(reasons, Mapping) else None
+            label = reason if isinstance(reason, str) and reason else "資料不足"
+            lines.append(f"{prefix} {tf:<3} │ —（{label}）")
             continue
         sq_raw = str(getattr(st, "squeeze_level", ""))
         sqz = _SQZ_LABEL.get(sq_raw, "—")

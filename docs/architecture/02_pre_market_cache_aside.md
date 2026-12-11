@@ -166,7 +166,7 @@ flowchart TD
 
 背景路徑的 intraday（< 1d）`force_refresh=True` 在 `get_history_df` 開頭被忽略，改由上述 bar 對齊快取承接（同一輪多個模組共用同一份）；互動路徑（`/x`，已標記 interactive）與日線 `force_refresh` 行為不變。
 
-**stale-on-error**：抓取失敗（回空）時，僅日線以上（`1d`／`5d`／`1wk`／`1mo`／`3mo`）、period **不屬於** `1d`／`2d`／`5d`（短期現值日線失敗回空 DataFrame）且快取逾期 ≤ 24 小時才回傳過期快取並記 warning；intraday 一律不做 stale 回退（跨 bar 的舊 K 棒比沒有資料更危險），維持回空由呼叫端 fail-safe。
+**stale-on-error**：抓取失敗（回空）時，僅日線以上（`1d`／`5d`／`1wk`／`1mo`／`3mo`）、period **不屬於** `1d`／`2d`／`5d`（短期現值日線失敗回空 DataFrame）且快取逾期 ≤ 24 小時才回傳過期快取並記 warning；intraday 一律不使用**已過期**的快取（跨 bar 的舊 K 棒比沒有資料更危險）；但抓取失敗（實務上是互動路徑的 `force_refresh`）而 bar 對齊快取**尚未到期**時（尚無新 bar 收盤），回傳該快取並記 warning，其餘維持回空由呼叫端 fail-safe。
 
 **IV 快取**：記憶體 `_IV_CACHE_TTL` 由 900 秒改 1800 秒（edge 期權快照約 30 分鐘才換一次）；盤中 SQLite kv `iv_metrics_*` 年齡超過 `_EDGE_SNAPSHOT_MAX_AGE_SECONDS`（1800 秒）視為 miss 並重算，盤外日鍵整日有效。kv 讀取經 `asyncio.to_thread`，不在 event loop 同步讀 SQLite。
 
@@ -212,7 +212,7 @@ flowchart TD
 - `nexus_core/services/market_data_service/caches.py`
   - `history_cache_expiry`: 歷史 K 線依 interval × 交易時段 × `prepost` 決定到期時間（純函式）
 - `nexus_core/services/market_data_service/history.py`
-  - `get_history_df`: bar 對齊快取（`prepost=True` 採 4-tuple 隔離鍵）、背景 intraday `force_refresh` 忽略、日線 stale-on-error
+  - `get_history_df`: bar 對齊快取（`prepost=True` 採 4-tuple 隔離鍵）、背景 intraday `force_refresh` 忽略、日線 stale-on-error、日內抓取失敗沿用未到期快取
 - `nexus_core/services/market_data_service/quote.py`
   - `get_quote`: 支援 `include_extended=True` 延長時段隔離快取（`{symbol}__ext`）與 `2d`/`5m` `prepost=True` 回退
 - `nexus_core/market_time.py`

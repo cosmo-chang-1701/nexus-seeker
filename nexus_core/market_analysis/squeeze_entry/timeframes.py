@@ -12,7 +12,7 @@
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -47,6 +47,11 @@ _DAILY_PERIOD = "2y"  # W 需 ≥ 40 根已收盤週線（PSQ length × 2）
 _INTRADAY_15M_PERIOD = "5d"  # 與 atr_utils.fetch_atr_15m 同 key，可共乘快取
 _INTRADAY_5M_PERIOD = "1mo"  # 65m 需 ≥ 40 根 ≈ 7 個交易日的 5m
 
+# 缺列原因（僅供 /x 顯示，不參與任何規則）
+MISSING_FETCH_FAILED = "抓取失敗"
+_MIN_CONFIRMED_BARS = 40  # 與 `analyze_psq` 的 length × 2 對齊
+_EMPTY_FRAME_RETRY_DELAY_SECONDS = 1.5
+
 
 @dataclass(frozen=True)
 class TimeframeState:
@@ -70,6 +75,14 @@ class TimeframeState:
 
 
 PsqMatrix = Dict[str, TimeframeState]
+
+
+class AnnotatedPsqMatrix(Dict[str, TimeframeState]):
+    """附帶缺列原因的 PSQ 矩陣；當一般 dict 使用時行為不變。"""
+
+    def __init__(self, states: PsqMatrix, missing_reasons: Dict[str, str]) -> None:
+        super().__init__(states)
+        self.missing_reasons: Dict[str, str] = missing_reasons
 
 
 # ---------------------------------------------------------------------------
@@ -261,6 +274,67 @@ def compute_state(
     return _to_state(tf, res, confirmed, preview)
 
 
+def _is_empty(df: Optional[pd.DataFrame]) -> bool:
+    return df is None or df.empty
+
+
+def _build_matrix_detail(
+    df_daily: Optional[pd.DataFrame],
+    df_15m: Optional[pd.DataFrame],
+    df_5m: Optional[pd.DataFrame],
+    now_ny: datetime,
+    session_ordinal: Dict[date, int],
+) -> Tuple[PsqMatrix, Dict[str, str]]:
+    """組裝六欄 PSQ 矩陣，並回傳缺席時間框架的原因（原因不明者不列）。"""
+    matrix: PsqMatrix = {}
+    reasons: Dict[str, str] = {}
+    today = now_ny.date()
+
+    def _add(
+        tf: str, confirmed: pd.DataFrame, full: Optional[pd.DataFrame] = None
+    ) -> None:
+        st = compute_state(tf, confirmed, full)
+        if st:
+            matrix[tf] = st
+        elif 0 < len(confirmed) < _MIN_CONFIRMED_BARS:
+            reasons[tf] = f"K 棒不足 {len(confirmed)}/{_MIN_CONFIRMED_BARS}"
+
+    if df_daily is not None and not df_daily.empty:
+        d_conf, _ = split_daily_confirmed(df_daily, today)
+        _add("D", d_conf, df_daily)
+
+        w_conf, w_live = resample_weekly(df_daily, today)
+        if w_live:
+            w_full, _ = resample_weekly(df_daily, today + timedelta(days=7))
+        else:
+            w_full = None
+        _add("W", w_conf, w_full)
+
+        t_conf, _ = resample_three_day(df_daily, session_ordinal, today)
+        _add("3D", t_conf)
+
+    if df_5m is not None and not df_5m.empty:
+        m65 = resample_65m(df_5m)
+        m65_conf, _ = split_intraday_confirmed(m65, 65, now_ny)
+        _add("65m", m65_conf, m65)
+        m5_conf, _ = split_intraday_confirmed(df_5m, 5, now_ny)
+        _add("5m", m5_conf, df_5m)
+
+    if df_15m is not None and not df_15m.empty:
+        m15_conf, _ = split_intraday_confirmed(df_15m, 15, now_ny)
+        _add("15m", m15_conf, df_15m)
+
+    for frame, tfs in (
+        (df_daily, HIGHER_TIMEFRAMES),
+        (df_5m, ("65m", "5m")),
+        (df_15m, ("15m",)),
+    ):
+        if _is_empty(frame):
+            reasons.update({tf: MISSING_FETCH_FAILED for tf in tfs})
+
+    return matrix, reasons
+
+
 def build_matrix(
     df_daily: Optional[pd.DataFrame],
     df_15m: Optional[pd.DataFrame],
@@ -269,46 +343,7 @@ def build_matrix(
     session_ordinal: Dict[date, int],
 ) -> PsqMatrix:
     """由三份原始 K 線組裝六欄 PSQ 矩陣；資料不足的時間框架直接缺席。"""
-    matrix: PsqMatrix = {}
-    today = now_ny.date()
-
-    if df_daily is not None and not df_daily.empty:
-        d_conf, _ = split_daily_confirmed(df_daily, today)
-        st = compute_state("D", d_conf, df_daily)
-        if st:
-            matrix["D"] = st
-
-        w_conf, w_live = resample_weekly(df_daily, today)
-        if w_live:
-            w_full, _ = resample_weekly(df_daily, today + timedelta(days=7))
-        else:
-            w_full = None
-        st = compute_state("W", w_conf, w_full)
-        if st:
-            matrix["W"] = st
-
-        t_conf, t_live = resample_three_day(df_daily, session_ordinal, today)
-        st = compute_state("3D", t_conf)
-        if st:
-            matrix["3D"] = st
-
-    if df_5m is not None and not df_5m.empty:
-        m65 = resample_65m(df_5m)
-        m65_conf, _ = split_intraday_confirmed(m65, 65, now_ny)
-        st = compute_state("65m", m65_conf, m65)
-        if st:
-            matrix["65m"] = st
-        m5_conf, _ = split_intraday_confirmed(df_5m, 5, now_ny)
-        st = compute_state("5m", m5_conf, df_5m)
-        if st:
-            matrix["5m"] = st
-
-    if df_15m is not None and not df_15m.empty:
-        m15_conf, _ = split_intraday_confirmed(df_15m, 15, now_ny)
-        st = compute_state("15m", m15_conf, df_15m)
-        if st:
-            matrix["15m"] = st
-
+    matrix, _ = _build_matrix_detail(df_daily, df_15m, df_5m, now_ny, session_ordinal)
     return matrix
 
 
@@ -334,12 +369,13 @@ async def fetch_psq_matrix(
     """抓取並組裝 PSQ 矩陣；回傳 (矩陣, 原始日線) 供壓力區偵測重用同一份日線。
 
     記憶體超過 85% 時回傳空矩陣（呼叫端視為資料不足、fail-closed）。
+    抓到空資料的來源在 Yahoo 未冷卻時重抓一次；矩陣為 `AnnotatedPsqMatrix`。
     """
     import asyncio
 
     import market_time
     from services.llm_service import is_memory_safe
-    from services.market_data_service import get_history_df
+    from services.market_data_service import get_history_df, is_yahoo_rate_limited
 
     if not is_memory_safe():
         logger.warning(f"[{symbol}] 記憶體過載，略過多時間框架擠壓計算")
@@ -348,17 +384,42 @@ async def fetch_psq_matrix(
     if now_ny is None:
         now_ny = datetime.now(market_time.ny_tz).replace(tzinfo=None)
 
-    df_daily, df_15m, df_5m = await asyncio.gather(
-        get_history_df(symbol, period=_DAILY_PERIOD, interval="1d"),
+    requests: Dict[str, Dict[str, Any]] = {
+        "1d": {"period": _DAILY_PERIOD, "interval": "1d"},
         # 15m／5m 的 force_refresh 在背景路徑由 bar 對齊快取承接（到期 = 下一根 bar
         # 收盤 + 60 秒），同輪多模組共用同一份；互動路徑才真的強刷。
-        get_history_df(
-            symbol, period=_INTRADAY_15M_PERIOD, interval="15m", force_refresh=True
-        ),
-        get_history_df(
-            symbol, period=_INTRADAY_5M_PERIOD, interval="5m", force_refresh=True
-        ),
-    )
+        "15m": {
+            "period": _INTRADAY_15M_PERIOD,
+            "interval": "15m",
+            "force_refresh": True,
+        },
+        "5m": {
+            "period": _INTRADAY_5M_PERIOD,
+            "interval": "5m",
+            "force_refresh": True,
+        },
+    }
+
+    async def _fetch(names: List[str]) -> Dict[str, pd.DataFrame]:
+        results = await asyncio.gather(
+            *(get_history_df(symbol, **requests[n]) for n in names)
+        )
+        return dict(zip(names, results))
+
+    frames = await _fetch(list(requests))
+    missing = [n for n in requests if _is_empty(frames[n])]
+    if missing:
+        cooling = is_yahoo_rate_limited()
+        if not cooling:
+            await asyncio.sleep(_EMPTY_FRAME_RETRY_DELAY_SECONDS)
+            frames.update(await _fetch(missing))
+            missing = [n for n in missing if _is_empty(frames[n])]
+        if missing:
+            note = "Yahoo 限流冷卻中，略過重試" if cooling else "重試一次後仍為空"
+            logger.warning(
+                f"[{symbol}] 多時間框架 K 線抓取失敗（{'、'.join(missing)}）：{note}"
+            )
+    df_daily, df_15m, df_5m = frames["1d"], frames["15m"], frames["5m"]
 
     ordinals: Dict[date, int] = {}
     if df_daily is not None and not df_daily.empty:
@@ -369,7 +430,7 @@ async def fetch_psq_matrix(
         except Exception as e:
             logger.warning(f"[{symbol}] NYSE 交易日序號計算失敗，略過 3D: {e}")
 
-    matrix = await asyncio.to_thread(
-        build_matrix, df_daily, df_15m, df_5m, now_ny, ordinals
+    matrix, reasons = await asyncio.to_thread(
+        _build_matrix_detail, df_daily, df_15m, df_5m, now_ny, ordinals
     )
-    return matrix, df_daily
+    return AnnotatedPsqMatrix(matrix, reasons), df_daily
