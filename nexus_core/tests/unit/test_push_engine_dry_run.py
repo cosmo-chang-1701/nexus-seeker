@@ -1433,6 +1433,66 @@ async def test_gate_macro_calendar_unknown_blocks_non_whitelisted(h: Harness) ->
     assert any("日曆未知" in r for r in decision.reasons)
 
 
+async def test_gate_and_record_commits_cooldown_only_after_notify_succeeds(
+    h: Harness,
+) -> None:
+    cog = h.new_cog()
+    tick = await _tick_at(cog, at(WED, 11, 45))
+    req = SignalRequest(
+        priority="P1", kind="NEW_POSITION", symbol="NVDA", channel="STAGE0", stage=0
+    )
+    embed = NexusEmbed(title="測試", description="測試")
+
+    h.mocks["notify"].return_value = False
+    dec_false = await cog._gate_and_record(
+        tick,
+        1,
+        req,
+        event_kind="CH2_ENTRY",
+        reasons=("測試",),
+        payload={},
+        channel="STAGE0",
+        embed=embed,
+        notif_channel="push_engine_p1_entry",
+        dedup_key="push_live_test_false",
+    )
+    assert dec_false.allowed is True
+    h.mocks["set_cooldown"].assert_not_called()
+
+    h.mocks["notify"].side_effect = RuntimeError("dm failed")
+    dec_err = await cog._gate_and_record(
+        tick,
+        1,
+        req,
+        event_kind="CH2_ENTRY",
+        reasons=("測試",),
+        payload={},
+        channel="STAGE0",
+        embed=embed,
+        notif_channel="push_engine_p1_entry",
+        dedup_key="push_live_test_err",
+    )
+    assert dec_err.allowed is True
+    h.mocks["set_cooldown"].assert_not_called()
+
+    h.mocks["notify"].side_effect = None
+    h.mocks["notify"].return_value = True
+    dec_ok = await cog._gate_and_record(
+        tick,
+        1,
+        req,
+        event_kind="CH2_ENTRY",
+        reasons=("測試",),
+        payload={},
+        channel="STAGE0",
+        embed=embed,
+        notif_channel="push_engine_p1_entry",
+        dedup_key="push_live_test_ok",
+    )
+    assert dec_ok.allowed is True
+    h.mocks["set_cooldown"].assert_awaited_once()
+
+
 # ════════════════════════════════════════════════════════════════════
 # DST、半日市、時區
 # ════════════════════════════════════════════════════════════════════

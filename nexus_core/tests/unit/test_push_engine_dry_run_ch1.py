@@ -1437,3 +1437,42 @@ async def test_ch4_runtime_scan_skips_nav_when_prechecks_fail(c: Ch1Harness) -> 
     assert c.nav_calls == 0
     assert c.base.log_entries(ch1.EVENT_CH4) == []
     c.base.mocks["notify"].assert_not_awaited()
+
+
+async def test_ch1_entry_compliance_reports_real_stage0_and_rs_leader_counts(
+    c: Ch1Harness,
+) -> None:
+    c.result = evaluation("ENTRY", entry_kind="SLOW_BULL_EXEMPT", slow_bull_exempt=True)
+    c.positions = [
+        push_state.EnginePosition(
+            symbol="AMD",
+            channel=push_state.CHANNEL_STAGE0,
+            stage=0,
+            shares=10.0,
+            avg_cost=100.0,
+            capital_pct=1.0,
+            breakout_wall=None,
+            opened_trade_date=WED.isoformat(),
+        ),
+        push_state.EnginePosition(
+            symbol="MSFT",
+            channel=push_state.CHANNEL_RS_LEADER,
+            stage=None,
+            shares=20.0,
+            avg_cost=200.0,
+            capital_pct=4.0,
+            breakout_wall=195.0,
+            opened_trade_date=WED.isoformat(),
+        ),
+    ]
+    await run(c, WED, 11, 45)
+    row = only_row(c)
+    item5 = row["payload"]["card"]["items"][4]
+    assert "第 0 段持有 1/2" in item5
+    assert "通道 3 持有 1/1" in item5
+
+
+async def test_phase_ch1_reuses_tick_regime_decision(c: Ch1Harness) -> None:
+    with patch(f"{N}.route_regime", wraps=ch1.route_regime) as spy_route:
+        await run(c, WED, 11, 45)
+    spy_route.assert_not_called()

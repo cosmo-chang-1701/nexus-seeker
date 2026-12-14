@@ -53,7 +53,9 @@ import math
 import numbers
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, cast
+
+import pandas as pd
 
 import config
 import market_time
@@ -77,6 +79,7 @@ from database.notification_channels import NotificationKey
 from database.orders import get_all_active_orders, get_user_active_orders
 from database.portfolio import get_user_portfolio
 from database.user_settings import get_all_user_ids, get_cash_reserve_strict
+from database.wall_break import get_wall_break_event
 from discord.ext import commands, tasks
 from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     MINUS1X_ETF_SYMBOLS,
@@ -84,6 +87,7 @@ from market_analysis.dynamic_rollover.regime_hedge_sizing import (
 )
 from market_analysis.index_microstructure import (
     MarketRegimeInputs,
+    estimate_symbol_gamma_flip,
     fetch_symbol_gex_metrics,
     get_market_regime_inputs,
 )
@@ -105,6 +109,7 @@ from market_analysis.push_engine.clock import (
 )
 from market_analysis.push_engine.common import (
     CH4_ACTION_MACRO_KEEP,
+    Channel,
     ExitDecision,
     gap_shock_loss_pct_of_nav,
 )
@@ -116,12 +121,19 @@ from market_analysis.push_engine.exits_hedge_cc import (
     evaluate_minus3x_liquidation,
 )
 from market_analysis.push_engine.exits_positions import (
+    BREAKDOWN_RECENT_ENTRY_TRADING_DAYS,
+    BREAKDOWN_SWING_LOOKBACK_SESSIONS,
     CH4_BREAKEVEN_LOCK_MULT,
+    PRICE_EPS,
     StopOrderView,
     detect_long_stop_touches,
     evaluate_ch4_breakeven_lock,
     evaluate_ch4_regime_or_mdd_exit,
     evaluate_ch4_time_stop,
+    evaluate_post_close_breakdown,
+    evaluate_rs_leader_regime_exit,
+    evaluate_stage0_time_stop,
+    evaluate_tail_confirmation,
 )
 from market_analysis.push_engine.router import RegimeDecision, route_regime
 from market_analysis.regime_profile import (
@@ -184,6 +196,8 @@ NODE_CH4_TAIL_MACRO = "CH4_TAIL_MACRO"
 NODE_VERIFY = "POST_CLOSE_VERIFY"
 NODE_CH4_VERIFY = "CH4_POST_CLOSE_VERIFY"
 NODE_STO_VERIFY = "STO_POST_CLOSE_VERIFY"
+NODE_POS_TAIL = "POS_TAIL_CONFIRM"
+NODE_POS_VERIFY = "POS_POST_CLOSE_VERIFY"
 
 # 乾跑日誌列的 event_kind
 EVENT_REGIME = "REGIME"
@@ -234,6 +248,20 @@ def _finite(value: object) -> Optional[float]:
         return None
     result = float(value)
     return result if math.isfinite(result) else None
+
+
+def _finite_number_or_str(value: object) -> Optional[float]:
+    """有限數值或數字字串轉 float；供 JSON 反序列化字串鍵解析。"""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            result = float(text)
+        except ValueError:
+            return None
+        return result if math.isfinite(result) else None
+    return _finite(value)
 
 
 def _json_safe(value: object) -> Optional[float]:
@@ -449,6 +477,10 @@ class _Tick:
     daily: dict[int, DailyCounters] = field(default_factory=dict)
     # 本輪已放行的通道 1 第 1 段乾跑進場數（佔槽位）
     ch1_slots_reserved: dict[int, int] = field(default_factory=dict)
+    # 本輪已放行的體制 B 乾跑進場保留額度（第 0 段、RS Leader 與預估停損佔 NAV %）
+    stage0_reserved: dict[int, list[tuple[str, float]]] = field(default_factory=dict)
+    rs_leader_reserved: dict[int, tuple[str, float]] = field(default_factory=dict)
+    regime_b_stop_loss_reserved: dict[int, list[float]] = field(default_factory=dict)
     regime_decision: Optional[RegimeDecision] = None
     gex_calls: dict[str, Optional[float]] = field(default_factory=dict)
     ch4_force_liquidated: set[tuple[int, str]] = field(default_factory=set)
@@ -473,6 +505,7 @@ class PushEngineDryRunCog(commands.Cog):
         self._session_cache: BoundedCache = BoundedCache(max_size=16)
         self._stopout_seen: BoundedCache = BoundedCache(max_size=512)
         self._ch4_exit_seen: BoundedCache = BoundedCache(max_size=256)
+        self._pos_exit_seen: BoundedCache = BoundedCache(max_size=256)
         self._regime_state: Optional[_RegimeMemory] = None
         self._overdue_seen: BoundedCache = BoundedCache(max_size=256)
         self._cc_unlock: Optional[tuple[datetime, Optional[bool]]] = None
@@ -806,9 +839,14 @@ class PushEngineDryRunCog(commands.Cog):
 
     # ── 靜默防火牆＋冷卻＋日誌 ─────────────────────────────────────────
     async def _gate(
-        self, tick: _Tick, user_id: int, request: SignalRequest
+        self,
+        tick: _Tick,
+        user_id: int,
+        request: SignalRequest,
+        *,
+        commit_cooldown: bool = True,
     ) -> GateDecision:
-        """讀冷卻 → 評估靜默防火牆 → WOULD_PUSH 後寫回冷卻。"""
+        """讀冷卻 → 評估靜默防火牆 →（若 commit_cooldown）WOULD_PUSH 後寫回冷卻。"""
         events, known = await self._macro_context(tick)
         counters = await self._daily_counters(tick, user_id)
         key = cooldown_key(request.symbol, request.channel)
@@ -830,7 +868,8 @@ class PushEngineDryRunCog(commands.Cog):
             request, tick.now_et, tick.session, events, known, counters, cooldown
         )
         if (
-            decision.allowed
+            commit_cooldown
+            and decision.allowed
             and decision.new_cooldown is not None
             and decision.cooldown_key
         ):
@@ -890,7 +929,10 @@ class PushEngineDryRunCog(commands.Cog):
         notif_channel: Optional[NotificationKey] = None,
         dedup_key: Optional[str] = None,
     ) -> GateDecision:
-        decision = await self._gate(tick, user_id, request)
+        has_live_dm = embed is not None and notif_channel is not None
+        decision = await self._gate(
+            tick, user_id, request, commit_cooldown=not has_live_dm
+        )
         verdict = VERDICT_WOULD_PUSH if decision.allowed else VERDICT_SILENCED
         all_reasons = (*reasons, *decision.reasons)
         await self._record(
@@ -904,19 +946,36 @@ class PushEngineDryRunCog(commands.Cog):
             channel=channel,
             payload=payload,
         )
-        if decision.allowed and embed is not None and notif_channel is not None:
+        if decision.allowed and has_live_dm:
+            assert embed is not None and notif_channel is not None
+            sent = False
             try:
-                await notify(
-                    self.bot,
-                    user_id,
-                    notif_channel,
-                    embed=embed,
-                    dedup_key=dedup_key,
+                sent = bool(
+                    await notify(
+                        self.bot,
+                        user_id,
+                        notif_channel,
+                        embed=embed,
+                        dedup_key=dedup_key,
+                    )
                 )
             except Exception as exc:
                 logger.warning(
                     f"[PushEngineDryRun] 使用者 {user_id} 即時推播失敗 ({notif_channel}): {exc}"
                 )
+            if sent and decision.new_cooldown is not None and decision.cooldown_key:
+                try:
+                    await push_state.set_cooldown(
+                        user_id,
+                        MODE,
+                        decision.cooldown_key,
+                        decision.new_cooldown.rank,
+                        decision.new_cooldown.until_utc,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        f"[PushEngineDryRun] 寫入冷卻失敗 ({decision.cooldown_key}): {exc}"
+                    )
         return decision
 
     # ── 第 2 項：STOP 觸價 → mark_long_stopout ──────────────────────────
@@ -1051,6 +1110,8 @@ class PushEngineDryRunCog(commands.Cog):
         known_now = current if decision.regime != "UNKNOWN" else previous_known
         if previous_logged == current:
             self._regime_state = _RegimeMemory(tick.date_text, current, known_now)
+            if decision.regime == "C":
+                await self._evaluate_rs_leader_regime_c_positions(tick, decision)
             return
 
         # 先分派、最後才寫 REGIME 列：中途崩潰時，重啟後仍會偵測到「尚未記錄的轉入」，
@@ -1076,6 +1137,8 @@ class PushEngineDryRunCog(commands.Cog):
             payload=self._regime_payload(decision, inputs),
         )
         self._regime_state = _RegimeMemory(tick.date_text, current, known_now)
+        if decision.regime == "C":
+            await self._evaluate_rs_leader_regime_c_positions(tick, decision)
 
     @staticmethod
     def _regime_payload(
@@ -1356,6 +1419,7 @@ class PushEngineDryRunCog(commands.Cog):
         if action.action_kind in (
             push_state.ACTION_MINUS3X_LIQUIDATE,
             push_state.ACTION_CH4_TIME_STOP,
+            push_state.ACTION_BREAKDOWN_EXECUTE,
         ):
             held = await self._still_held(action.user_id, action.symbol)
             if held is None:
@@ -1665,6 +1729,7 @@ class PushEngineDryRunCog(commands.Cog):
         window = _window(tick.trade_date, start, TAIL_WINDOW)
         if _in_window(tick.now_et, window):
             await self._minus3x_node(tick, NODE_TAIL)
+            await self._pos_tail_node(tick)
         if self._in_regular_session(tick) and _in_window(
             tick.now_et,
             tail_confirm_window_for_date(
@@ -1891,7 +1956,461 @@ class PushEngineDryRunCog(commands.Cog):
         if _in_window(tick.now_et, window):
             await self._minus3x_node(tick, NODE_VERIFY)
             await self._ch4_verify_node(tick)
+            await self._pos_verify_node(tick)
             await self._sto_post_close_node(tick)
+
+    # ── 追蹤持倉（CH1 / STAGE0 / RS_LEADER）出場規則接線 ───────────────────
+    async def _emit_pos_exit_p0_once(
+        self,
+        tick: _Tick,
+        user_id: int,
+        symbol: str,
+        channel: str,
+        decision: ExitDecision,
+        *,
+        dedup_key: str,
+        extra_reasons: tuple[str, ...] = (),
+    ) -> _Ch4EmitStatus:
+        seen_key = f"{tick.date_text}:{user_id}:{symbol}:{channel}:{decision.action}"
+        if self._pos_exit_seen.get(seen_key):
+            return "ALREADY_EMITTED"
+        rows = await self._log_rows(tick)
+        if rows is None:
+            return "LOG_UNAVAILABLE"
+        already = any(
+            row.get("event_kind") == EVENT_EXIT
+            and row.get("user_id") == user_id
+            and row.get("symbol") == symbol
+            and row.get("channel") == channel
+            and isinstance(row.get("payload"), dict)
+            and row["payload"].get("action") == decision.action
+            for row in rows
+        )
+        if already:
+            self._pos_exit_seen[seen_key] = True
+            return "ALREADY_EMITTED"
+        try:
+            card_obj = build_p0_card(decision, tick.now_et)
+            card = card_obj.to_dict()
+        except CardRefused as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 追蹤持倉 P0 卡被拒絕 ({symbol}, {decision.action}): {exc}"
+            )
+            return "REFUSED"
+        card["action"] = decision.action
+        await self._gate_and_record(
+            tick,
+            user_id,
+            SignalRequest(
+                priority="P0",
+                kind="EXIT",
+                symbol=symbol,
+                channel=channel,
+            ),
+            event_kind=EVENT_EXIT,
+            reasons=(*decision.reasons, *extra_reasons),
+            payload=card,
+            channel=channel,
+            embed=build_push_p0_embed(card_obj),
+            notif_channel="push_engine_p0_risk",
+            dedup_key=dedup_key,
+        )
+        self._pos_exit_seen[seen_key] = True
+        return "EMITTED"
+
+    async def _evaluate_rs_leader_regime_c_positions(
+        self, tick: _Tick, regime_decision: RegimeDecision
+    ) -> None:
+        if regime_decision.regime != "C":
+            return
+        users = await self._all_user_ids()
+        if users is None:
+            return
+        for user_id in users:
+            try:
+                positions = await asyncio.to_thread(
+                    push_state.get_engine_positions, user_id, MODE
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"[PushEngineDryRun] 讀取使用者 {user_id} 引擎持倉失敗: {exc}"
+                )
+                continue
+            for pos in positions:
+                if pos.channel != push_state.CHANNEL_RS_LEADER:
+                    continue
+                if pos.shares is not None and pos.shares == 0:
+                    continue
+                symbol = pos.symbol.upper()
+                exit_dec = evaluate_rs_leader_regime_exit(
+                    symbol, regime_decision.regime
+                )
+                if not exit_dec.should_act:
+                    continue
+                await self._emit_pos_exit_p0_once(
+                    tick,
+                    user_id,
+                    symbol,
+                    pos.channel,
+                    exit_dec,
+                    dedup_key=f"push_live_pos_exit_{user_id}_{symbol}_REGIME_C_{tick.date_text}",
+                )
+
+    @staticmethod
+    def _negative_gex_put_wall(gex: Any) -> Optional[float]:
+        if not isinstance(gex, dict):
+            return None
+        put_wall = _finite(gex.get("put_wall"))
+        if put_wall is None or put_wall <= 0:
+            return None
+        profile = gex.get("gex_profile")
+        if not isinstance(profile, dict) or not profile:
+            return None
+        for k, v in profile.items():
+            strike = _finite_number_or_str(k)
+            val = _finite(v)
+            if (
+                strike is not None
+                and val is not None
+                and math.isclose(strike, put_wall, rel_tol=0.0, abs_tol=1e-4)
+            ):
+                return put_wall if val < 0 else None
+        return None
+
+    @staticmethod
+    def _clean_gex_profile(raw: Any) -> dict[float, float]:
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[float, float] = {}
+        for k, v in raw.items():
+            strike = _finite_number_or_str(k)
+            val = _finite(v)
+            if strike is not None and val is not None:
+                out[strike] = val
+        return out
+
+    @staticmethod
+    def _swing_low_from_daily_df(
+        df_daily: Any,
+        trade_date: date,
+        sessions: int = BREAKDOWN_SWING_LOOKBACK_SESSIONS,
+    ) -> Optional[float]:
+        if (
+            df_daily is None
+            or getattr(df_daily, "empty", True)
+            or "Low" not in df_daily.columns
+        ):
+            return None
+        if hasattr(df_daily.index, "date"):
+            prior = df_daily[df_daily.index.date < trade_date]
+        else:
+            prior = df_daily
+        lows = pd.to_numeric(prior["Low"], errors="coerce").dropna()
+        if lows.empty:
+            return None
+        val = _finite(float(lows.tail(sessions).min()))
+        return val if val is not None and val > 0 else None
+
+    async def _pos_tail_node(self, tick: _Tick) -> None:
+        if self._node_done(NODE_POS_TAIL, tick):
+            return
+        users = await self._all_user_ids()
+        if users is None:
+            return
+        tracked_channels = (
+            push_state.CHANNEL_CH1,
+            push_state.CHANNEL_STAGE0,
+            push_state.CHANNEL_RS_LEADER,
+        )
+        user_positions: list[tuple[int, push_state.EnginePosition]] = []
+        failures = 0
+        for user_id in users:
+            try:
+                positions = await asyncio.to_thread(
+                    push_state.get_engine_positions, user_id, MODE
+                )
+            except Exception as exc:
+                failures += 1
+                logger.warning(
+                    f"[PushEngineDryRun] 讀取使用者 {user_id} 引擎持倉失敗: {exc}"
+                )
+                continue
+            for pos in positions:
+                if pos.channel in tracked_channels and (
+                    pos.shares is None or pos.shares != 0
+                ):
+                    user_positions.append((user_id, pos))
+        if not user_positions:
+            if failures == 0:
+                self._mark_node(NODE_POS_TAIL, tick)
+            return
+
+        gex_cache: dict[str, Any] = {}
+        retry_needed = False
+        for user_id, pos in user_positions:
+            symbol = pos.symbol.upper()
+            try:
+                close_price = await self._last_price(tick, symbol)
+                d_momentum = await self._underlying_momentum(tick, symbol)
+                if symbol not in gex_cache:
+                    try:
+                        gex_cache[symbol] = await fetch_symbol_gex_metrics(symbol)
+                    except Exception as exc:
+                        logger.warning(
+                            f"[PushEngineDryRun] 取得 {symbol} GEX 指標失敗: {exc}"
+                        )
+                        gex_cache[symbol] = None
+                neg_pw = self._negative_gex_put_wall(gex_cache[symbol])
+                breakout_wall = (
+                    _finite(pos.breakout_wall)
+                    if pos.channel == push_state.CHANNEL_RS_LEADER
+                    else None
+                )
+                decision = evaluate_tail_confirmation(
+                    symbol,
+                    cast(Channel, pos.channel),
+                    close_price,
+                    neg_pw,
+                    breakout_wall,
+                    d_momentum,
+                )
+                if decision.should_act:
+                    outcome = await self._emit_pos_exit_p0_once(
+                        tick,
+                        user_id,
+                        symbol,
+                        pos.channel,
+                        decision,
+                        dedup_key=f"push_live_pos_exit_{user_id}_{symbol}_TAIL_{tick.date_text}",
+                    )
+                    if outcome == "LOG_UNAVAILABLE":
+                        retry_needed = True
+            except Exception:
+                failures += 1
+                logger.exception(
+                    f"[PushEngineDryRun] 使用者 {user_id} {symbol} 尾盤確認評估失敗"
+                )
+        if failures == 0 and not retry_needed:
+            self._mark_node(NODE_POS_TAIL, tick)
+
+    async def _pos_verify_node(self, tick: _Tick) -> None:
+        if self._node_done(NODE_POS_VERIFY, tick):
+            return
+        next_date = await asyncio.to_thread(_next_trading_date, tick.trade_date)
+        if next_date is None:
+            logger.warning(
+                "[PushEngineDryRun] 找不到下一個交易日，略過追蹤持倉盤後檢核"
+            )
+            return
+        users = await self._all_user_ids()
+        if users is None:
+            return
+        tracked_channels = (
+            push_state.CHANNEL_CH1,
+            push_state.CHANNEL_STAGE0,
+            push_state.CHANNEL_RS_LEADER,
+        )
+        user_positions: list[tuple[int, push_state.EnginePosition]] = []
+        failures = 0
+        for user_id in users:
+            try:
+                positions = await asyncio.to_thread(
+                    push_state.get_engine_positions, user_id, MODE
+                )
+            except Exception as exc:
+                failures += 1
+                logger.warning(
+                    f"[PushEngineDryRun] 讀取使用者 {user_id} 引擎持倉失敗: {exc}"
+                )
+                continue
+            for pos in positions:
+                if pos.channel in tracked_channels and (
+                    pos.shares is None or pos.shares != 0
+                ):
+                    user_positions.append((user_id, pos))
+        if not user_positions:
+            if failures == 0:
+                self._mark_node(NODE_POS_VERIFY, tick)
+            return
+
+        gex_cache: dict[str, Any] = {}
+        swing_cache: dict[str, Optional[float]] = {}
+        holdings_cache: dict[int, dict[str, Any]] = {}
+        retry_needed = False
+
+        for user_id, pos in user_positions:
+            symbol = pos.symbol.upper()
+            try:
+                opened_raw: Any = pos.opened_trade_date
+                if opened_raw is None:
+                    if user_id not in holdings_cache:
+                        rows = await asyncio.to_thread(get_user_holdings, user_id)
+                        holdings_cache[user_id] = {
+                            str(r.get("symbol") or "").upper(): r.get("acquired_at")
+                            for r in rows
+                        }
+                    opened_raw = holdings_cache[user_id].get(symbol)
+                days = await asyncio.to_thread(
+                    _holding_trading_days, opened_raw, tick.trade_date
+                )
+                close_price = await self._last_price(tick, symbol)
+
+                if pos.channel == push_state.CHANNEL_STAGE0:
+                    if symbol not in gex_cache:
+                        try:
+                            gex_cache[symbol] = await fetch_symbol_gex_metrics(symbol)
+                        except Exception as exc:
+                            logger.warning(
+                                f"[PushEngineDryRun] 取得 {symbol} GEX 指標失敗: {exc}"
+                            )
+                            gex_cache[symbol] = None
+                    gex = gex_cache[symbol]
+                    call_wall = (
+                        _finite(gex.get("call_wall")) if isinstance(gex, dict) else None
+                    )
+                    flip: Optional[float] = None
+                    if isinstance(gex, dict) and close_price is not None:
+                        profile = self._clean_gex_profile(gex.get("gex_profile"))
+                        if profile:
+                            flip = _finite(
+                                estimate_symbol_gamma_flip(profile, close_price)
+                            )
+                    touched_flip_or_cw = bool(
+                        close_price is not None
+                        and (
+                            (
+                                flip is not None
+                                and flip > 0
+                                and close_price >= flip - PRICE_EPS
+                            )
+                            or (
+                                call_wall is not None
+                                and call_wall > 0
+                                and close_price >= call_wall - PRICE_EPS
+                            )
+                        )
+                    )
+                    event = await asyncio.to_thread(
+                        get_wall_break_event,
+                        symbol,
+                        tick.date_text,
+                        "BREAKOUT",
+                        "CLOSE_BEYOND",
+                    )
+                    volume_breakout = bool(
+                        event is not None
+                        and event.get("t1_verdict") != "FAKE"
+                        and (
+                            event.get("verdict") == "CANDIDATE"
+                            or event.get("t1_verdict") == "CONFIRMED"
+                        )
+                    )
+                    reclaimed_flip = bool(
+                        close_price is not None
+                        and flip is not None
+                        and flip > 0
+                        and close_price > flip + PRICE_EPS
+                        and volume_breakout
+                    )
+                    unrealized_pnl: Optional[float] = None
+                    avg_cost = _finite(pos.avg_cost)
+                    if (
+                        close_price is not None
+                        and avg_cost is not None
+                        and avg_cost > 0
+                    ):
+                        qty_val = _finite(pos.shares)
+                        shares_mul = qty_val if qty_val is not None else 1.0
+                        unrealized_pnl = (close_price - avg_cost) * shares_mul
+                    s0_dec = evaluate_stage0_time_stop(
+                        symbol,
+                        days,
+                        touched_flip_or_cw,
+                        volume_breakout,
+                        reclaimed_flip,
+                        unrealized_pnl,
+                    )
+                    if s0_dec.should_act:
+                        outcome = await self._emit_pos_exit_p0_once(
+                            tick,
+                            user_id,
+                            symbol,
+                            pos.channel,
+                            s0_dec,
+                            dedup_key=f"push_live_pos_exit_{user_id}_{symbol}_VERIFY_{s0_dec.action}_{tick.date_text}",
+                        )
+                        if outcome == "LOG_UNAVAILABLE":
+                            retry_needed = True
+
+                if (
+                    days is not None
+                    and 0 <= days <= BREAKDOWN_RECENT_ENTRY_TRADING_DAYS
+                ):
+                    if symbol not in swing_cache:
+                        try:
+                            df_daily = await market_data_service.get_history_df(
+                                symbol, period="1y", interval="1d"
+                            )
+                            swing_cache[symbol] = self._swing_low_from_daily_df(
+                                df_daily, tick.trade_date
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                f"[PushEngineDryRun] 取得 {symbol} 10 日波段低點失敗: {exc}"
+                            )
+                            swing_cache[symbol] = None
+                    bd_dec = evaluate_post_close_breakdown(
+                        symbol,
+                        cast(Channel, pos.channel),
+                        days,
+                        close_price,
+                        swing_cache[symbol],
+                    )
+                    if bd_dec.should_act:
+                        extra_reasons: tuple[str, ...] = ()
+                        if bd_dec.schedule_next_day:
+                            try:
+                                build_p0_card(bd_dec, tick.now_et)
+                            except CardRefused as exc:
+                                logger.warning(
+                                    f"[PushEngineDryRun] 盤後破底 P0 卡被拒絕 ({symbol}): {exc}"
+                                )
+                                continue
+                            # 先確認日誌可讀，避免排程成功後因日誌失敗重試時重複鍵跳過 P0 警報
+                            log_rows = await self._log_rows(tick)
+                            if log_rows is None:
+                                retry_needed = True
+                                continue
+                            scheduled = await push_state.schedule_action(
+                                user_id,
+                                MODE,
+                                symbol,
+                                push_state.ACTION_BREAKDOWN_EXECUTE,
+                                "；".join(bd_dec.reasons),
+                                tick.date_text,
+                                next_date.isoformat(),
+                            )
+                            if not scheduled:
+                                continue
+                            extra_reasons = (f"排程於 {next_date.isoformat()} 砍倉",)
+                        outcome = await self._emit_pos_exit_p0_once(
+                            tick,
+                            user_id,
+                            symbol,
+                            pos.channel,
+                            bd_dec,
+                            dedup_key=f"push_live_pos_exit_{user_id}_{symbol}_VERIFY_{bd_dec.action}_{tick.date_text}",
+                            extra_reasons=extra_reasons,
+                        )
+                        if outcome == "LOG_UNAVAILABLE":
+                            retry_needed = True
+            except Exception:
+                failures += 1
+                logger.exception(
+                    f"[PushEngineDryRun] 使用者 {user_id} {symbol} 盤後持倉檢核失敗"
+                )
+        if failures == 0 and not retry_needed:
+            self._mark_node(NODE_POS_VERIFY, tick)
 
     async def _ch4_verify_node(self, tick: _Tick) -> None:
         if self._node_done(NODE_CH4_VERIFY, tick):

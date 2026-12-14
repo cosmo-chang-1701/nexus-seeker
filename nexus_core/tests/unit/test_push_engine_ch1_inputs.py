@@ -462,3 +462,138 @@ def test_modules_never_reference_notify() -> None:
         assert not (forbidden & seen)
         for word in ("queue_dm", "notify", "NotificationKey", "MODE_LIVE"):
             assert word not in text
+
+
+async def test_snapshot_ch2_inputs_populated_only_when_requested(env: _Env) -> None:
+    env.quote.return_value = {"c": 94.0, "pc": 100.0, "o": 99.0, "l": 92.5}
+    dates = pd.bdate_range("2026-01-01", periods=100)
+    df_daily = pd.DataFrame(
+        {
+            "Open": [95.0] * 100,
+            "High": [100.0] * 100,
+            "Low": [92.0] * 100,
+            "Close": [94.0] * 100,
+            "Volume": [1_000_000] * 100,
+        },
+        index=dates,
+    )
+    bar_ok = MagicMock(
+        open=93.0,
+        low=92.5,
+        close=94.0,
+        volume=1500.0,
+        avg_volume=1000.0,
+        tod_avg_volume=None,
+    )
+
+    with (
+        patch.object(
+            mod.market_data_service,
+            "get_history_df",
+            new=AsyncMock(return_value=df_daily),
+        ) as mock_hist,
+        patch.object(
+            mod.price_volume_alert,
+            "get_confirmed_15m_bar",
+            new=AsyncMock(return_value=bar_ok),
+        ) as mock_15m,
+        patch.object(
+            mod,
+            "get_active_governance_flags",
+            return_value=[],
+        ) as mock_flags,
+    ):
+        snap_ch1 = await mod.load_ch1_market_snapshot(
+            "nvda", NOW, include_ch2_inputs=False
+        )
+        assert snap_ch1.prev_close == 100.0
+        assert snap_ch1.today_open == 99.0
+        assert snap_ch1.intraday_low == 92.5
+        assert snap_ch1.atr_1d is None
+        assert snap_ch1.sma_60 is None
+        assert snap_ch1.touched_support is False
+        assert snap_ch1.tail_reversal_candle is False
+        mock_hist.assert_not_awaited()
+        mock_15m.assert_not_awaited()
+        mock_flags.assert_not_called()
+
+        snap_ch2 = await mod.load_ch1_market_snapshot(
+            "nvda", NOW, include_ch2_inputs=True
+        )
+        mock_hist.assert_awaited_once_with("NVDA", period="1y", interval="1d")
+        assert snap_ch2.atr_1d == pytest.approx(8.0)
+        assert snap_ch2.sma_60 == pytest.approx(94.0)
+        assert snap_ch2.lvn_lower_edge is not None
+        assert snap_ch2.upper_target is not None
+        assert snap_ch2.touched_support is True
+        assert snap_ch2.support_label is not None
+        assert "季線 SMA60" in snap_ch2.support_label
+        assert snap_ch2.tail_reversal_candle is True
+        assert snap_ch2.is_fundamental_blowup is False
+
+
+async def test_snapshot_ch2_tail_reversal_and_governance_fail_closed(env: _Env) -> None:
+    env.quote.return_value = {"c": 94.0, "pc": 100.0, "o": 99.0, "l": 92.5}
+    # 長下影但收黑且放量 -> True；量縮 -> False；讀取失敗 -> False
+    wick_bar = MagicMock(
+        open=94.2,
+        low=92.0,
+        close=94.0,
+        volume=1200.0,
+        avg_volume=1000.0,
+        tod_avg_volume=None,
+    )
+    low_vol_bar = MagicMock(
+        open=93.0,
+        low=92.0,
+        close=94.0,
+        volume=900.0,
+        avg_volume=1000.0,
+        tod_avg_volume=None,
+    )
+    with (
+        patch.object(
+            mod.market_data_service,
+            "get_history_df",
+            new=AsyncMock(return_value=None),
+        ),
+        patch.object(
+            mod.price_volume_alert,
+            "get_confirmed_15m_bar",
+            new=AsyncMock(return_value=wick_bar),
+        ),
+        patch.object(
+            mod,
+            "get_active_governance_flags",
+            return_value=[MagicMock(severity="CRITICAL")],
+        ),
+    ):
+        snap_crit = await mod.load_ch1_market_snapshot(
+            "nvda", NOW, include_ch2_inputs=True
+        )
+        assert snap_crit.tail_reversal_candle is True
+        assert snap_crit.is_fundamental_blowup is True
+
+    with (
+        patch.object(
+            mod.market_data_service,
+            "get_history_df",
+            new=AsyncMock(return_value=None),
+        ),
+        patch.object(
+            mod.price_volume_alert,
+            "get_confirmed_15m_bar",
+            new=AsyncMock(return_value=low_vol_bar),
+        ),
+        patch.object(
+            mod,
+            "get_active_governance_flags",
+            side_effect=RuntimeError("db down"),
+        ),
+    ):
+        snap_err = await mod.load_ch1_market_snapshot(
+            "nvda", NOW, include_ch2_inputs=True
+        )
+        assert snap_err.tail_reversal_candle is False
+        assert snap_err.is_fundamental_blowup is True
+        assert "治理爆雷旗標讀取失敗" in snap_err.data_gaps
