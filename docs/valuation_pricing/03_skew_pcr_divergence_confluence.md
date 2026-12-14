@@ -251,24 +251,42 @@ elif (
 
 ### 5.6 /x 全局追蹤閘門（🚦 判定，2026-12，僅呈現）
 
-`/x` 面板頂部（embed description）以單一「🚦 判定」作為唯一的追蹤決策出口，實作為 `cogs/embed_builders/_x_track_gate.py` 的純函式 `evaluate_track_gate(TrackGateInput) -> TrackGateVerdict`（不做 I/O、不讀時鐘，事件剩餘時間 `tte_hours` 由呼叫端傳入）。輸出：`🚦 判定: ✅ 追蹤名單`、`🚦 判定: 🥇 優先追蹤（{依據}）` 或 `🚦 判定: ⏸ 觀察名單（阻擋：{原因1}｜{原因2}…）`。
+`/x` 面板頂部（embed description）以單一「🚦 判定」作為唯一的追蹤決策出口，實作為 `cogs/embed_builders/_x_track_gate.py` 的純函式 `evaluate_track_gate(TrackGateInput) -> TrackGateVerdict`（不做 I/O、不讀時鐘，事件剩餘時間 `tte_hours` 由呼叫端傳入）。輸出：`🚦 判定: ✅ 追蹤名單`、`🚦 判定: 🥇 優先追蹤（{依據}）` 或 `🚦 判定: {觀察名單標籤}（阻擋：{原因1}｜{原因2}…）`（標籤見下方「標籤優先序」）。
 
-**八項阻擋條件**（任一成立即 ⏸ 觀察名單，原因以「｜」並列；當僅命中既有動能／事件／資料條件時，順序維持動能、事件、資料）：
+**阻擋條件**（任一成立即 ⏸ 觀察名單，原因以「｜」並列；下列 1–8 當僅命中動能／事件／資料條件時，順序維持動能、事件、資料。9–11 為與雷達共用的防護規則，實作於 `market_analysis/x_guards.py`，原因順序為數據降級、宏觀排在最前，STO 排在 VWAP 之後）：
 1. **W／3D 動能轉弱**：在週線（W）與 3 日線（3D）上，`momentum_value < 0` 才算轉弱（正值但遞減〔DarkBlue〕只顯示在動能欄，**不阻擋**）。兩者皆負 → `W/3D 動能轉弱`，只有一個 → `W 動能轉弱` 或 `3D 動能轉弱`；矩陣沒有負值但現貨擠壓判定的 `reason` 以「⏸️ 多頭前提不成立」開頭 → `現貨多頭前提不成立`。
 2. **個股負 Gamma 降級（`SHORT_GAMMA`）**：當個股 `net_gex < 0`，或 `spot > 0`、`gamma_flip > 0` 且 `spot < gamma_flip` 時觸發 → `負 Gamma（嚴禁右側追多，僅限通道 2 左側試單）`（降級為僅限通道 2 左側試單，禁止輸出 `✅ 追蹤名單`／`🥇 優先追蹤`／`🟢 可進場`）。同步地，`watchlist_embeds.py` 之 Gamma 體制標籤亦優先檢查 `effective_c_val < gamma_flip_val`（兩者皆 $> 0$）：只要現價低於 Gamma Flip，即使全鏈 `net_gex > 50,000` 亦分類為 `🔴 SHORT_GAMMA (低於 Gamma Flip，助漲助跌)`，不得顯示 `🟢 LONG_GAMMA`。
 3. **盤中 15m 動能轉負**：盤中（`intraday=True`）且 `matrix["15m"].momentum_value < 0` → `15m 動能轉負`。
 4. **盤中現價低於當日 Session VWAP**：盤中（`intraday=True`）、`spot > 0`、當日 `session_vwap > 0`（僅採 `session_vwap_date is None` 或等於紐約當日 `today_ny` 者，排除前日 VWAP）且 `spot < session_vwap` → `現價低於 VWAP（待尾盤站回 VWAP 評估）`。
 5. **大額非避險 Put BTO 賣壓**：UOA 清單存在 `type == "PUT"`、`"BTO"` in `action`、`not level_breached`、`"Whale_Hedge"` not in `intent` 且 `volume >= HEAVY_PUT_BTO_MIN_VOLUME`（`5000`）之合約 → `大額 Put BTO 賣壓`。
 6. **擠壓停損過寬**：擠壓判定為 `ENTRY` 或 `VETOED`、$0 < \text{stop} < \text{spot}$ 且停損寬度 $> \text{STOP\_WIDTH\_MAX\_PCT}$（`8.0%`）→ `停損過寬 {pct:.1f}% > 8.0%`。
-7. **高衝擊事件臨近**：窗口 `GATE_EVENT_WINDOW_HOURS = 60.0`（PRE_CALIBRATION，2.5 天；取 60h 而非 48h，使非農 2.2 天前也阻擋）。關鍵事件集合：非農、CPI、FOMC（利率決議；會議紀要與記者會不計）、ISM、PCE、財報（尚未公布者）；小非農（ADP）、JOLTs、失業率、密大**不阻擋**。同一事件名稱只取最近一筆，依剩餘時間升冪輸出，例 `ISM 1.2d／非農 2.2d`；窗口外（如非農 80 小時）不阻擋。
+7. **高衝擊事件臨近**：非財報事件的窗口 `GATE_EVENT_WINDOW_HOURS = 60.0`（PRE_CALIBRATION，2.5 天；取 60h 而非 48h，使非農 2.2 天前也阻擋）。關鍵事件集合：非農、CPI、FOMC（利率決議；會議紀要與記者會不計）、ISM、PCE、財報（尚未公布者；財報改走下方分級，不用 60h 窗）；小非農（ADP）、JOLTs、失業率、密大**不阻擋**。同一事件名稱只取最近一筆，依剩餘時間升冪輸出，例 `ISM 1.2d／非農 2.2d`；窗口外（如非農 80 小時）不阻擋。
 8. **期權資料降級或關鍵欄位缺失**：GEX 為快取降級（`_is_stale_cache`）、或 IV 來源為 `STORED_IV`／`HV_PROXY`／`UNAVAILABLE`／未知 → `期權快取`；否則檢查缺失欄位並合併成一條 `關鍵欄位缺失（…）`：IVR 缺失（累積期除外）與 Volume PCR 缺失分別列為 `IVR`、`Vol PCR`，兩者皆缺印 `關鍵欄位缺失（IVR／Vol PCR）`。盤前 Volume PCR 視為封盤（呼叫端非盤中一律傳 `volume_pcr=None`），因此盤前 IV 為 STORED_IV 的標的永遠是「期權快取」⏸。
    - **IVR 累積期不阻擋**：`iv_rank is None` 且 `0 < iv_history_count < iv_history_required` 時視為樣本累積中，只在 ℹ️ 折疊列顯示 `IVR (38/60)`，**不**列為阻擋（常數 `IVR_ACCUMULATION_BLOCKS = False`，PRE_CALIBRATION）。10/01 母體重建後每檔僅 37–43／60 筆，若照字面把「IVR 缺失」當阻擋，所有標的會一律 ⏸；只有累積期以外的缺失（抓取失敗）才列 `關鍵欄位缺失（IVR）`。
 
+9. **數據降級 fail-closed**（`data_fail_closed_reasons()` → 原因 `數據降級（…／…）`）：
+   - 一律檢查：Max Pain 降級（`is_stale`／`is_degraded`／`calculation_mode == "Volume"`／抓取回 `error`／回傳非 dict）→ `MP 降級`；擠壓矩陣缺漏或 D／15m 列缺值 → `MTF D 缺失`／`MTF 15m 缺失`。
+   - 盤中：GEX 整包缺失、為快取降級或資料年齡（`_data_ts` 存在時）$> 1800$ 秒 → `GEX 逾時/降級`；UOA 抓取失敗或 `uoa_age_seconds` $> 1800$ → `UOA 逾時/缺失`。年齡為非有限值視為逾時。UOA 以 `strict=True` 抓取，失敗不得當成「沒有異常活動」；`/x` 即時抓取不設 `uoa_age_seconds`，因此年齡規則僅在呼叫端有提供時生效。
+   - 非盤中：只在 GEX 為快取降級時列 `GEX 非最近 RTH 快照`，不看年齡與 UOA。
+   - 面板既有的破位／停損警示列不移除、不改寫。
+10. **宏觀負 Gamma 覆寫**：`services/macro_state_service.get_shared_macro_state()` 以大盤體制輸入快照走推播引擎的 `route_regime()`（A／B 淺負／B 深負／C／未知）。僅體制 C 或 B 深負（緩衝 $< -1.0\%$）阻擋 → `宏觀負 Gamma（B 深負（緩衝 −1.32%））`。快照缺失、逾時（8 秒）或例外一律為「未知」：不覆寫，但也不給 🥇。
+11. **STO 物理封頂**：只有 `CONFIRMED_HARD_CAP`（兩階段驗證通過）且履約價高於現價才阻擋 → `⛔ STO 物理封頂 $X`；`confirmed_cap_strike(..., as_of=紐約當日)` 忽略到期日早於當日的紀錄（到期當日仍計入）；`WEEKLY_PIN_NOISE`、`INTRAWEEK_PRESSURE`、`PROVISIONAL_CAP_WARNING`、`PENDING_NEXT_DAY_OI` 不阻擋。紀錄只在 `PUSH_ENGINE_DRY_RUN_LOG_ENABLED` 啟用時寫入，因此 ℹ️ 折疊列在未啟用時註記 `STO 封頂未追蹤`、讀表失敗時註記 `STO 狀態未知`（不阻擋；沒有紀錄不代表沒有封頂）。
+
+**財報分級**（`earnings_tier()`）：$0 \le h \le 72$ → 阻擋原因 `🚨 財報地雷鎖 (E:{h}h)`；$72 < h \le 240$ → 不阻擋，僅在情緒行「事件警示」附 `⚠️ 財報前夕避險期 (E:{d}d｜防範機構 Put 壓盤)`；其他不顯示分級。
+
+**標籤優先序**：數據降級 `⏸ 觀察名單（數據降級/缺失）` → 宏觀覆寫 `⏸ 觀察名單（宏觀負 Gamma 降級覆寫）` → 現價低於 VWAP `⏸ 觀察名單（現價低於 VWAP）` → 其他阻擋 `⏸ 觀察名單`。
+
+**週選主導降權**：僅盤中，且 GEX 資料帶 `net_gex_dte_le2`／`net_gex_dte_gt2` 時判定；$|{\rm le2}| / (|{\rm le2}| + |{\rm gt2}|) \ge 0.50$ → 取消高 Skew 豁免與 🥇，GEX 欄附 `⚠️ 週選主導 (DTE≤2) 佔比 N%`。缺欄位視為沒有資料。
+
+**RTH 快照標示**：GEX 帶 `_rth_locked`、`_data_ts` 且非快取降級時，標題顯示 `RTH 快照 HH:MM`（美東）。
+
+**共用常數**（`x_guards.py`，全部 PRE_CALIBRATION）：`WEEKLY_DOMINANCE_MIN_SHARE = 0.50`、`KEY_DATA_MAX_AGE_SECONDS = 1800`、`EARNINGS_LOCK_HOURS = 72`、`EARNINGS_LOCK_HOURS_REGULAR = 48`、`EARNINGS_WARN_MAX_HOURS = 240`、`STOP_ATR15_MULT = 1.5`、`STOP_MIN_PCT = 0.025`、`SUPPORT_ATR15_MULT = 0.5`、`STOP_MAX_WIDTH_PCT = 0.085`、`RR_MIN = 2.20`（停損計畫與 `RR_MIN` 供批次雷達使用，/x 閘門的停損過寬仍為上方第 6 項）。
+
 **對賣 Put 行的影響**：閘門阻擋（`verdict.blocked`）且賣 Put 為展開狀態時，主行由 `✅ {n} 口（…）` 改為 `⏸ 上限 {n} 口（全局判定：觀察名單｜…）`，口數與子行不變；收合（⛔）行不受影響（格式見 [`../risk_portfolio/02_vix_battle_ladder_and_kelly.md`](../risk_portfolio/02_vix_battle_ladder_and_kelly.md) §5.8）。現貨擠壓判定為 `ENTRY` 時，主行同樣由 `🟢 可進場 …` 改為 `⏸ 進場訊號 T{n} → 部位上限 x%（全局判定：觀察名單）`（見 [`../strategies/10_multi_timeframe_squeeze_entry.md`](../strategies/10_multi_timeframe_squeeze_entry.md) §5.x）；僅改呈現，引擎判定與推播不變。
 
-**標章歸屬**：三類條件皆不成立時才可能出現標章。呼叫端依當下數據組出「符合優先追蹤」的依據文字（`priority_basis`，例 `Skew 豁免＋大盤 NORMAL＋正 Gamma`，沿用 `priority_tracking_rank(is_skew_exempt, market_regime)` 判定是否符合）傳入閘門：有依據 → `🥇 優先追蹤（{依據}）`，無 → `✅ 追蹤名單`。**/x 不再使用固定字串 `PRIORITY_TRACKING_BADGE`、也不輸出「#1」固定名次**——該名次原本只要 Skew 豁免＋大盤 NORMAL 就回常數 1，從不與其他標的比較；標章也只能從閘門出現，情緒行或其他欄位不得再印。
+**標章歸屬**：所有阻擋條件皆不成立時才可能出現標章。呼叫端依當下數據組出「符合優先追蹤」的依據文字（`priority_basis`，例 `Skew 豁免＋大盤體制 A＋正 Gamma`；條件為高 Skew 豁免成立且 `macro_allows_priority()`，即僅體制 A）傳入閘門：有依據 → `🥇 優先追蹤（{依據}）`，無 → `✅ 追蹤名單`。**/x 不再使用固定字串 `PRIORITY_TRACKING_BADGE`、也不輸出「#1」固定名次**——該名次原本只要 Skew 豁免＋大盤 NORMAL 就回常數 1，從不與其他標的比較；標章也只能從閘門出現，情緒行或其他欄位不得再印。
 
-**範圍與不變項**：此閘門是 /x 的**呈現層**判定。`/market`（`market_embeds.py`）、推播（`intraday_pipeline/*`）、`insight_generator` 與 Kelly 的優先追蹤標章與判定**維持原樣**；`evaluate_squeeze_entry()`、IVR 賣方鎖定與所有進場閘門不動。閘門內的主版面事件過濾（`main_layout_events()`，≤ `MAIN_EVENT_MAX_DAYS = 3.0` 天）只影響「事件警示」顯示，不影響 Kelly 的 Vanna 折價（見 [`../risk_portfolio/02_vix_battle_ladder_and_kelly.md`](../risk_portfolio/02_vix_battle_ladder_and_kelly.md) §5.8）。所有門檻皆為具名常數，模組內不寫死標的、履約價或名次。
+**範圍與不變項**：此閘門是 /x 的**呈現層**判定（「🔐 進場檢核」頁籤沿用同一份判定）。`/market`（`market_embeds.py`）、推播（`intraday_pipeline/*`）、`insight_generator` 與 Kelly 的優先追蹤標章與判定**維持原樣**；`evaluate_squeeze_entry()`、IVR 賣方鎖定與所有進場閘門不動。閘門內的主版面事件過濾（`main_layout_events()`，≤ `MAIN_EVENT_MAX_DAYS = 3.0` 天）只影響「事件警示」顯示，不影響 Kelly 的 Vanna 折價（見 [`../risk_portfolio/02_vix_battle_ladder_and_kelly.md`](../risk_portfolio/02_vix_battle_ladder_and_kelly.md) §5.8）。所有門檻皆為具名常數，模組內不寫死標的、履約價或名次。
 
 ---
 
@@ -282,6 +300,8 @@ elif (
   - `nexus_core/cogs/embed_builders/market_embeds.py`: lines 930–940 (微觀背離), lines 1100–1122 (DTE$\ge$7 機構買盤審計), lines 1263–1274 (三重合流處置)
 - **/x 全局追蹤閘門（🚦）**:
   - `nexus_core/cogs/embed_builders/_x_track_gate.py`: `evaluate_track_gate()`、`TrackGateInput`、`TrackGateVerdict`、`key_events()`、`events_within()`、`main_layout_events()`、`GATE_EVENT_WINDOW_HOURS`、`IVR_ACCUMULATION_BLOCKS`、`STOP_WIDTH_MAX_PCT`、`HEAVY_PUT_BTO_MIN_VOLUME`
+  - `nexus_core/market_analysis/x_guards.py`: 與雷達共用的防護規則與常數
+  - `nexus_core/services/macro_state_service.py`: `get_shared_macro_state()`
 - **Skew 百分位母體與門檻常數**:
   - `nexus_core/market_analysis/sentiment/canonical_history.py`: `resample_daily_close()`、`compute_canonical_stats()`、`snapshot_trading_day()`、`purge_stale_canonical_history()`
   - `nexus_core/market_analysis/sentiment/history_storage.py`: `get_indicator_percentile_detail()`（規範母體優先、高頻池回退）、`purge_stale_sentiment_history()`

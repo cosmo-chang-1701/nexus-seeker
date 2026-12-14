@@ -62,11 +62,25 @@ from cogs.embed_builders._x_momentum import (
     render_momentum_rows,
     short_term_weakness,
 )
+from market_analysis.x_guards import (
+    BADGE_WEEKLY_DOMINATED,
+    UNKNOWN_MACRO,
+    MacroState,
+    confirmed_cap_strike,
+    data_fail_closed_reasons,
+    earnings_tier,
+    is_weekly_dominated,
+    macro_allows_priority,
+    macro_override_active,
+    short_dte_gex_share,
+    sto_tracking_note,
+)
 from cogs.embed_builders._x_track_gate import (
     TrackGateInput,
     evaluate_track_gate,
     events_within,
     format_event_warnings,
+    key_events,
     main_layout_events,
 )
 from market_analysis.gex_pin_structure import (
@@ -100,7 +114,6 @@ from market_analysis.sentiment.skew_taxonomy import (
     SKEW_DIVERGENCE_LOW_PERCENTILE,
     SKEW_HIGH_DEFENSE_PERCENTILE,
     is_long_gamma_sqz_callwall_exempt,
-    priority_tracking_rank,
 )
 
 logger = logging.getLogger(__name__)
@@ -1789,14 +1802,21 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
         m15_momentum=m15_momentum,
         m15_color=m15_color,
     )
-    market_regime = (
-        str(data.get("market_regime"))
-        if data.get("market_regime") is not None
-        else None
+    # 週選主導（edge 有提供 DTE 拆分才判定）：盤中取消 Skew 豁免與優先追蹤
+    weekly_share = short_dte_gex_share(
+        gex_dict.get("net_gex_dte_le2"), gex_dict.get("net_gex_dte_gt2")
     )
+    if intraday and weekly_share is not None and is_weekly_dominated(weekly_share):
+        is_skew_exempt = False
+        if gex_view.rendered:
+            gex_view.lines.append(
+                f"{BADGE_WEEKLY_DOMINATED} 佔比 {weekly_share * 100:.0f}%"
+            )
+    raw_macro = data.get("macro_state")
+    macro_state = raw_macro if isinstance(raw_macro, MacroState) else UNKNOWN_MACRO
     priority_basis: Optional[str] = None
-    if priority_tracking_rank(is_skew_exempt, market_regime) is not None:
-        priority_basis = f"Skew 豁免＋大盤 {market_regime}"
+    if is_skew_exempt and macro_allows_priority(macro_state):
+        priority_basis = "Skew 豁免＋大盤體制 A"
         if net_gex_exempt is not None and net_gex_exempt > 0:
             priority_basis += "＋正 Gamma"
 
@@ -1857,6 +1877,19 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
         else None
     )
 
+    gex_data_ts = _to_float(gex_dict.get("_data_ts"), 0.0)
+    degraded_reasons = data_fail_closed_reasons(
+        intraday=intraday,
+        # 盤中整包缺失同樣視為降級（缺資料不等於新鮮）
+        gex_stale=bool(gex_dict.get("_is_stale_cache", False))
+        or (intraday and gex_view.missing),
+        gex_age_seconds=(now_ny.timestamp() - gex_data_ts if gex_data_ts > 0 else None),
+        uoa_missing=bool(data.get("uoa_fetch_failed")),
+        uoa_age_seconds=_to_float_or_none(data.get("uoa_age_seconds")),
+        mp_degraded=bool(data.get("max_pain_degraded")),
+        matrix=matrix,
+    )
+
     # ------------------------------------------------------------------ 🚦 閘門與標題
     verdict = evaluate_track_gate(
         TrackGateInput(
@@ -1877,6 +1910,12 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
             intraday=intraday,
             uoa=data.get("uoa"),
             squeeze_stop_pct=squeeze_stop_pct,
+            data_degraded_reasons=degraded_reasons,
+            macro_override=macro_override_active(macro_state),
+            macro_label=macro_state.label,
+            sto_hard_cap=confirmed_cap_strike(
+                data.get("sto_cap_records") or (), spot, as_of=today_ny
+            ),
         )
     )
     # 「🔐 進場檢核」頁籤沿用使用者在主面板看到的同一份判定，不另行重算
@@ -1885,12 +1924,14 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
     if phase != "盤中":
         title_parts.append(phase)
     if gex_dict.get("_is_stale_cache"):
-        data_ts = _to_float(gex_dict.get("_data_ts"), 0.0)
-        if data_ts > 0:
-            hours = max(1, round((now_ny.timestamp() - data_ts) / 3600))
+        if gex_data_ts > 0:
+            hours = max(1, round((now_ny.timestamp() - gex_data_ts) / 3600))
             title_parts.append(f"快取降級 {hours}h")
         else:
             title_parts.append("快取降級")
+    elif gex_dict.get("_rth_locked") and gex_data_ts > 0:
+        snap_at = datetime.fromtimestamp(gex_data_ts, _ny_tz)
+        title_parts.append(f"RTH 快照 {snap_at:%H:%M}")
     if is_degraded:
         title_parts.append("數據降級")
     title_suffix = f" [{'｜'.join(title_parts)}]" if title_parts else ""
@@ -2220,9 +2261,13 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
     sentiment_parts = [f"{skew_txt} {skew_pct_txt}", oi_txt]
     if vol_pcr_valid is not None:
         sentiment_parts.append(f"Vol PCR {vol_pcr_valid:.2f}")
-    sentiment_parts.append(
-        f"事件警示: {format_event_warnings(main_layout_events(catalysts)) or '無'}"
-    )
+    event_texts = [format_event_warnings(main_layout_events(catalysts))]
+    for ev in key_events(catalysts):
+        if ev.name == "財報":
+            tier = earnings_tier(ev.tte_hours)
+            if tier is not None and tier.kind == "WARN":
+                event_texts.append(tier.text)
+    sentiment_parts.append(f"事件警示: {'、'.join(filter(None, event_texts)) or '無'}")
     if is_structural_divergence:
         sentiment_parts.append("⚠️ 結構背離")
     elif skew_percentile is None or pcr_for_div is None or pcr_for_div <= 0.0:
@@ -2495,6 +2540,14 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
         fold.append(uoa_fold)
     if ddp_status is None:
         fold.append("DDP估值")
+    # 只有呼叫端提供 STO 追蹤狀態時才加註（缺鍵＝無資料）
+    if "sto_tracking_enabled" in data or "sto_cap_records_ok" in data:
+        sto_note = sto_tracking_note(
+            bool(data.get("sto_tracking_enabled", True)),
+            bool(data.get("sto_cap_records_ok", True)),
+        )
+        if sto_note:
+            fold.append(sto_note)
     fold.extend(fold_levels)
     fold.extend(gex_view.fold_items)
     if fold_iv:

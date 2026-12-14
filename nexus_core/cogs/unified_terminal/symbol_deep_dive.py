@@ -16,7 +16,10 @@ from typing import (
 
 import discord
 
+import config
+from database import push_engine_state
 from services import market_data_service
+from services.macro_state_service import get_shared_macro_state
 from services.market_data_service import _sanitize_ticker
 from market_analysis.sentiment_engine import SentimentEngine
 from market_analysis.sentiment.uoa_detector import last_chain_oi_missing
@@ -349,13 +352,17 @@ class SymbolDeepDiveMixin:
             skew_task = _spawn(SentimentEngine.calculate_skew(symbol, force_live=True))
             pcr_task = _spawn(SentimentEngine.calculate_pcr(symbol, force_live=True))
 
+            # 抓取失敗不得與「沒有異常活動」混為一談（供 /x fail-closed）
+            uoa_failures: list[str] = []
+
             async def _get_uoa_with_physical_caps() -> tuple[list, list]:
                 try:
                     return await SentimentEngine.detect_uoa_with_physical_caps(  # type: ignore[no-any-return]
-                        symbol, force_live=True
+                        symbol, force_live=True, strict=True
                     )
                 except Exception as e:
                     logger.warning(f"[{symbol}] 獲取 UOA/物理封頂 STO 失敗: {e}")
+                    uoa_failures.append(type(e).__name__)
                     return [], []
 
             uoa_task = _spawn(_get_uoa_with_physical_caps())
@@ -474,6 +481,7 @@ class SymbolDeepDiveMixin:
             "skew_data": skew_data,
             "pcr_data": pcr_data,
             "uoa_data": uoa_data,
+            "uoa_fetch_failed": bool(uoa_failures),
             # 期權鏈 OI 未就緒（夜間／盤前）旗標；僅供 /x 空狀態文案區分。
             "uoa_oi_missing": last_chain_oi_missing(symbol),
             "sto_physical_cap_strikes": sto_physical_cap_strikes,
@@ -636,6 +644,7 @@ class SymbolDeepDiveMixin:
         result["pcr"] = pcr_data if pcr_data is not None else {}
         result["uoa"] = uoa_data if uoa_data is not None else []
         result["uoa_oi_missing"] = data.get("uoa_oi_missing")
+        result["uoa_fetch_failed"] = bool(data.get("uoa_fetch_failed"))
         result["sto_physical_cap_strikes"] = (
             sto_physical_cap_strikes if sto_physical_cap_strikes is not None else []
         )
@@ -687,6 +696,13 @@ class SymbolDeepDiveMixin:
         result["max_pain"] = _safe_float(safe_mp.get("max_pain"), 0.0)
         # 頭條 Max Pain 實際鎖定的到期日：結算前 1σ 必須用同一檔的 DTE
         result["max_pain_expiry"] = safe_mp.get("expiry")
+        result["max_pain_degraded"] = bool(
+            not isinstance(max_pain_data, dict)
+            or safe_mp.get("is_stale")
+            or safe_mp.get("is_degraded")
+            or safe_mp.get("calculation_mode") == "Volume"
+            or "error" in safe_mp
+        )
         result["month_max_pains"] = data.get("month_max_pains", [])
         result["option_expiries"] = data.get("option_expiries", [])
         # 與雷達同源注入 20 日平均成交額（淺拷貝，不改共用快取；見 with_adv_dollar_20d）。
@@ -736,6 +752,23 @@ class SymbolDeepDiveMixin:
                 logger.debug(f"[{symbol}] 取得 market_regime 失敗: {e}")
                 market_regime_val = None
         result["market_regime"] = market_regime_val
+        result["macro_state"] = await get_shared_macro_state()
+
+        # STO 封頂只在推播引擎乾跑記錄啟用時寫入：未啟用／讀取失敗都不等於沒有封頂
+        result["sto_tracking_enabled"] = bool(config.PUSH_ENGINE_DRY_RUN_LOG_ENABLED)
+        try:
+            result["sto_cap_records"] = tuple(
+                await asyncio.to_thread(
+                    push_engine_state.get_active_sto_caps,
+                    push_engine_state.MODE_DRY_RUN,
+                    symbol,
+                )
+            )
+            result["sto_cap_records_ok"] = True
+        except Exception as e:
+            logger.warning(f"[{symbol}] 讀取 STO 封頂狀態失敗: {e}")
+            result["sto_cap_records"] = ()
+            result["sto_cap_records_ok"] = False
         result["catalysts"] = catalysts
 
         safe_ddp = ddp_report if isinstance(ddp_report, dict) else {}

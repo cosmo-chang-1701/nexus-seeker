@@ -1152,7 +1152,7 @@ async def test_fetch_single_symbol_data_raw_forces_live_option_data(  # type: ig
         mock_gex.assert_awaited_once_with("NVDA", force_live=True)
         mock_skew.assert_awaited_once_with("NVDA", force_live=True)
         mock_pcr.assert_awaited_once_with("NVDA", force_live=True)
-        mock_uoa.assert_awaited_once_with("NVDA", force_live=True)
+        mock_uoa.assert_awaited_once_with("NVDA", force_live=True, strict=True)
         mock_mp.assert_awaited_once_with("NVDA", _retry=True)
         mock_iv.assert_awaited_once_with("NVDA", force_refresh=True)
         mock_unified_mp.assert_awaited_once_with(
