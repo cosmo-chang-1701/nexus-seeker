@@ -832,3 +832,49 @@ def test_ch4_p0_breakeven_lock_card_preserves_red_line() -> None:
     assert card.red_line == "STOP MARKET 100.20"
     embed = build_push_p0_embed(card)
     assert embed.description is not None and "STOP MARKET 100.20" in embed.description
+
+
+def test_p1_rs_leader_without_stage_omits_stage_and_never_renders_undetermined() -> (
+    None
+):
+    card = _p1(stage=None, channel="RS_LEADER")
+    assert card.items[0] == "BE｜通道 3｜P1｜買入 47 股"
+    assert "階段未定" not in "\n".join(card.items)
+
+
+def test_p1_stage0_without_walls_renders_stop_and_rebound_target() -> None:
+    ev = _eval(
+        channel="STAGE0",
+        stage=0,
+        target_shares=15,
+        entry_price=100.0,
+        stop_price=95.0,
+        risk_per_share=5.0,
+        reward_per_share=10.0,
+        rr=2.0,
+        max_loss_pct_nav=0.15,
+        max_pain_premium_pct=-2.0,
+        breakout_wall=None,
+        new_call_wall=None,
+        session_vwap=99.5,
+    )
+    funding = FundingInstruction(
+        boxx_shares_to_sell=13, boxx_price=118.5, buy_shares=15, limit_price=100.0
+    )
+    card = build_p1_card(
+        ev,
+        generated_at=WINTER,
+        funding=funding,
+        compliance=dataclasses.replace(
+            _comp(), regime_b_total_pct=1.5, ch2_count=1, ch3_count=0
+        ),
+        nav=100_000.0,
+        is_add_on=False,
+    )
+    assert card.items[0] == "BE｜通道 2｜第 0 段｜P1｜買入 15 股"
+    assert "原突破牆" not in card.items[5]
+    assert "新頂牆" not in card.items[5]
+    assert (
+        card.items[5]
+        == "現價 $100.00 / 停損價 $95.00 / 反彈目標 $110.00 / Session VWAP $99.50"
+    )

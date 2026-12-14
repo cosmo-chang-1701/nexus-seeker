@@ -35,8 +35,8 @@ import json
 import logging
 import math
 import numbers
-from collections.abc import Callable
-from dataclasses import replace
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -49,6 +49,7 @@ from database import push_engine_state as push_state
 from database.cache import get_kv_cache_fresh
 from database.connection import get_read_connection
 from database.holdings import get_holding_quantities_strict
+from database.orders import get_all_active_orders
 from database.watchlist import get_all_watchlist
 from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     MINUS1X_ETF_SYMBOLS,
@@ -87,6 +88,14 @@ from market_analysis.push_engine.channel1_right_side import (
     Ch1Inputs,
     evaluate_channel1,
 )
+from market_analysis.push_engine.channel2_stage0 import (
+    Ch2Inputs,
+    evaluate_channel2,
+)
+from market_analysis.push_engine.channel3_rs_leader import (
+    Ch3Inputs,
+    evaluate_channel3,
+)
 from market_analysis.push_engine.channel4_catalyst_rebound import (
     CatalystEvidence,
     Ch4Inputs,
@@ -95,6 +104,7 @@ from market_analysis.push_engine.channel4_catalyst_rebound import (
 from market_analysis.push_engine.clock import (
     CONFIRMATION_WINDOW_ET,
     EXECUTION_ET,
+    TAIL_WINDOW_ET,
     format_utc8,
     is_within,
     post_close_scan_time,
@@ -103,6 +113,7 @@ from market_analysis.push_engine.common import (
     GEX_MAX_AGE_MINUTES,
     DataQuality,
     EntryEvaluation,
+    max_loss_pct_of_nav,
 )
 from market_analysis.mdd_guard import STATE_RED
 from market_analysis.regime_profile import (
@@ -116,7 +127,7 @@ from market_analysis.push_engine.sto_cap import (
     create_intraday_sto_cap,
 )
 from services import mdd_guard_service
-from services.account_snapshot import load_account_snapshot
+from services.account_snapshot import AccountSnapshot, load_account_snapshot
 from services.bounded_cache import BoundedCache
 from services.option_liquidity import load_option_liquidity
 from services.push_engine_ch1_inputs import (
@@ -132,6 +143,8 @@ logger = logging.getLogger(__name__)
 MODE = push_state.MODE_DRY_RUN
 
 EVENT_CH1 = "CH1_ENTRY"
+EVENT_CH2 = "CH2_ENTRY"
+EVENT_CH3 = "CH3_ENTRY"
 EVENT_CH4 = "CH4_ENTRY"
 EVENT_OPEX_ARCHIVE = "OPEX_REEVAL_ARCHIVE"
 EVENT_OPEX_REEVAL = "OPEX_REEVAL"
@@ -140,6 +153,9 @@ NODE_OPEX_ARCHIVE = "OPEX_ARCHIVE"
 
 CH1_EVAL_INTERVAL = timedelta(minutes=30)
 CH1_MAX_SYMBOLS_PER_TICK = 6
+CH2_EVAL_INTERVAL = timedelta(minutes=10)
+CH2_MAX_SYMBOLS_PER_TICK = 12
+_SUPPORT_TOUCH_MAX_DIST_PCT = 1.5
 CH1_SNAPSHOT_TIMEOUT_SECONDS = 30.0
 CH1_ACCOUNT_TIMEOUT_SECONDS = 15.0
 OPEX_REEVAL_MAX_PER_TICK = 6
@@ -323,6 +339,57 @@ def _parse_pos_float(value: Any) -> Optional[float]:
     return num if math.isfinite(num) and num > 0 else None
 
 
+def _parse_nonneg_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return None
+    num = float(value)
+    return num if math.isfinite(num) and num >= 0 else None
+
+
+def _price_near_level(
+    price: Optional[float],
+    level: Optional[float],
+    max_dist_pct: float = _SUPPORT_TOUCH_MAX_DIST_PCT,
+) -> bool:
+    if (
+        price is None
+        or level is None
+        or not (math.isfinite(price) and math.isfinite(level))
+        or price <= 0
+        or level <= 0
+    ):
+        return False
+    return abs(price - level) / level * 100.0 <= max_dist_pct + 1e-9
+
+
+def _extract_sto_put_strikes(raw_uoa: Any) -> list[float]:
+    """自 `uoa_{SYM}` 唯讀萃取 STO Put 牆履約價清單（供通道 2 支撐觸及判斷）。"""
+    strikes: list[float] = []
+    for entry in _extract_sto_candidates(raw_uoa):
+        opt_type = str(entry.get("type") or entry.get("opt_type") or "").strip().upper()
+        if opt_type != "PUT":
+            continue
+        action = str(entry.get("action") or "").upper()
+        if "STO" not in action:
+            continue
+        if (
+            entry.get("structure_leg") is True
+            or entry.get("spread_role") == "SHORT_LEG"
+            or entry.get("structure") == "STRADDLE"
+        ):
+            continue
+        strike = _parse_pos_float(entry.get("strike"))
+        if strike is None:
+            continue
+        sto_vol = _parse_nonneg_int(
+            entry.get("volume") if "volume" in entry else entry.get("sto_volume")
+        )
+        if sto_vol is not None and sto_vol <= 0:
+            continue
+        strikes.append(strike)
+    return strikes
+
+
 def _parse_nonneg_int(value: Any) -> Optional[int]:
     if value is None or isinstance(value, bool) or not isinstance(value, numbers.Real):
         return None
@@ -382,6 +449,51 @@ def _evaluate_with_profile(
     return evaluate_channel1(inputs, regime, now, profile=profile)
 
 
+def _evaluate_ch2_with_profile(
+    inputs: Ch2Inputs,
+    regime: RegimeDecision,
+    now: datetime,
+    profile: RegimeRiskProfile,
+) -> EntryEvaluation:
+    if profile.name == REGIME_PROFILE_CONSERVATIVE.name:
+        return evaluate_channel2(inputs, regime, now)
+    return evaluate_channel2(inputs, regime, now, profile=profile)
+
+
+def _evaluate_ch3_with_profile(
+    inputs: Ch3Inputs,
+    regime: RegimeDecision,
+    now: datetime,
+    profile: RegimeRiskProfile,
+) -> EntryEvaluation:
+    if profile.name == REGIME_PROFILE_CONSERVATIVE.name:
+        return evaluate_channel3(inputs, regime, now)
+    return evaluate_channel3(inputs, regime, now, profile=profile)
+
+
+@dataclass(frozen=True)
+class _RegimeBPortfolioState:
+    active_stage0: tuple[tuple[str, float], ...]
+    stage0_pcts: Optional[tuple[float, ...]]
+    rs_leader_active_ticker: Optional[str]
+    rs_leader_pct: Optional[float]
+    open_stop_loss_pcts: Optional[tuple[Optional[float], ...]]
+
+
+def _position_capital_pct(
+    pos: push_state.EnginePosition, nav: Optional[float]
+) -> Optional[float]:
+    cap = _parse_nonneg_float(pos.capital_pct)
+    if cap is not None:
+        return cap
+    shares = _parse_pos_float(pos.shares)
+    avg_cost = _parse_pos_float(pos.avg_cost)
+    nav_val = _parse_pos_float(nav)
+    if shares is not None and avg_cost is not None and nav_val is not None:
+        return shares * avg_cost / nav_val * 100.0
+    return None
+
+
 def _held_ch1_slots(user_id: int, exclude: str) -> Optional[int]:
     """目前仍持有的 T+1 准入標的數；股數未知回傳 None，讀取失敗拋出例外。"""
     admitted = _t1_p1_symbols(user_id)
@@ -392,14 +504,16 @@ def _held_ch1_slots(user_id: int, exclude: str) -> Optional[int]:
 
 
 class Ch1DryRunPhases:
-    """通道 1 與 OpEx 重估的乾跑階段。"""
+    """通道 1／2／3／4 盤中自選評估與 OpEx 重估的乾跑階段。"""
 
     def __init__(self, host: PushEngineDryRunCog) -> None:
         self.host = host
         self._last_eval: BoundedCache = BoundedCache(max_size=256)
+        self._last_eval_ch2: BoundedCache = BoundedCache(max_size=256)
         self._first_trading_day_cache: BoundedCache = BoundedCache(max_size=16)
         self._last_trading_day_cache: BoundedCache = BoundedCache(max_size=16)
         self._cursor = ""
+        self._cursor_ch2 = ""
         self._reeval_cursor: tuple[str, str] = ("", "")
 
     async def _cached_trading_day_flag(
@@ -416,12 +530,36 @@ class Ch1DryRunPhases:
         cache[key] = result
         return result
 
-    # ── 通道 1 ───────────────────────────────────────────────────────
+    # ── 通道 1／2／3／4 盤中自選掃描 ────────────────────────────────────
     async def phase_ch1(self, tick: _Tick) -> None:
         if not self.host._in_regular_session(tick):
             return
-        if not is_within(tick.now_et, CONFIRMATION_WINDOW_ET):
+        in_confirm = is_within(tick.now_et, CONFIRMATION_WINDOW_ET)
+        in_tail = is_within(tick.now_et, TAIL_WINDOW_ET)
+        if not in_confirm and not in_tail:
             return
+
+        regime = tick.regime_decision
+        if regime is None:
+            inputs = await self.host._regime_inputs(tick)
+            unlock = await self.host._unlock_allowed(tick.now_et)
+            regime = route_regime(
+                inputs.spy_spot if inputs else None,
+                inputs.gamma_flip if inputs else None,
+                inputs.vix if inputs else None,
+                inputs.vts_ratio if inputs else None,
+                None if unlock is None else (not unlock),
+            )
+            tick.regime_decision = regime
+        tick.regime = regime.regime
+
+        if in_tail and not regime.allow_channel2:
+            return
+        if in_confirm and not (
+            regime.allow_channel1 or regime.allow_channel3 or regime.allow_channel4
+        ):
+            return
+
         try:
             rows = await asyncio.to_thread(get_all_watchlist)
             watchers: dict[str, set[int]] = {}
@@ -430,22 +568,30 @@ class Ch1DryRunPhases:
                 if symbol and symbol not in _EXCLUDED:
                     watchers.setdefault(symbol, set()).add(int(uid))
         except Exception as exc:
-            logger.warning(f"[PushEngineDryRun] 讀取自選清單失敗，CH1 本輪中止: {exc}")
+            logger.warning(f"[PushEngineDryRun] 讀取自選清單失敗，本輪中止: {exc}")
             return
+
+        if in_tail:
+            selected_ch2 = self._select_ch2_symbols(sorted(watchers), tick.now_et)
+            if not selected_ch2:
+                return
+            for symbol in selected_ch2:
+                try:
+                    snap = await self._load_snapshot(
+                        tick, symbol, include_ch2_inputs=True
+                    )
+                    if snap is None:
+                        continue
+                    await self._ch2_symbol(
+                        tick, symbol, sorted(watchers[symbol]), regime, snap
+                    )
+                except Exception:
+                    logger.exception(f"[PushEngineDryRun] {symbol} CH2 評估失敗")
+            return
+
         selected = self._select_symbols(sorted(watchers), tick.now_et)
         if not selected:
             return
-
-        inputs = await self.host._regime_inputs(tick)
-        unlock = await self.host._unlock_allowed(tick.now_et)
-        regime = route_regime(
-            inputs.spy_spot if inputs else None,
-            inputs.gamma_flip if inputs else None,
-            inputs.vix if inputs else None,
-            inputs.vts_ratio if inputs else None,
-            None if unlock is None else (not unlock),
-        )
-        tick.regime = regime.regime
         snapshots: dict[str, Ch1MarketSnapshot] = {}
         candidates: list[Ch1ScoreInputs] = []
         for symbol in selected:
@@ -470,20 +616,30 @@ class Ch1DryRunPhases:
                 )
                 snapshots[symbol] = snap
             except Exception:
-                logger.exception(f"[PushEngineDryRun] {symbol} CH1 快照讀取失敗")
+                logger.exception(f"[PushEngineDryRun] {symbol} 確認期快照讀取失敗")
         for score in rank_ch1_candidates(candidates):
             symbol = score.symbol
             try:
-                await self._ch1_symbol(
-                    tick,
-                    symbol,
-                    sorted(watchers[symbol]),
-                    regime,
-                    snapshots[symbol],
-                    score,
-                )
+                if regime.allow_channel1:
+                    await self._ch1_symbol(
+                        tick,
+                        symbol,
+                        sorted(watchers[symbol]),
+                        regime,
+                        snapshots[symbol],
+                        score,
+                    )
+                else:
+                    await self._ch3_symbol(
+                        tick,
+                        symbol,
+                        sorted(watchers[symbol]),
+                        regime,
+                        snapshots[symbol],
+                        score,
+                    )
             except Exception:
-                logger.exception(f"[PushEngineDryRun] {symbol} CH1 評估失敗")
+                logger.exception(f"[PushEngineDryRun] {symbol} 確認期評估失敗")
 
     def _select_symbols(self, symbols: list[str], now_et: datetime) -> list[str]:
         """到期（≥ 30 分鐘）標的中，從上次游標之後輪轉取最多 6 檔。"""
@@ -501,24 +657,52 @@ class Ch1DryRunPhases:
             self._cursor = selected[-1]
         return selected
 
+    def _select_ch2_symbols(self, symbols: list[str], now_et: datetime) -> list[str]:
+        """尾盤 CH2 輪轉：到期（≥ 10 分鐘）標的中取最多 12 檔。"""
+        due: list[str] = []
+        for symbol in symbols:
+            last = self._last_eval_ch2.get(symbol)
+            if last is None or now_et - last >= CH2_EVAL_INTERVAL:
+                due.append(symbol)
+        after = [s for s in due if s > self._cursor_ch2]
+        before = [s for s in due if s <= self._cursor_ch2]
+        selected = (after + before)[:CH2_MAX_SYMBOLS_PER_TICK]
+        for symbol in selected:
+            self._last_eval_ch2[symbol] = now_et
+        if selected:
+            self._cursor_ch2 = selected[-1]
+        return selected
+
     async def _load_snapshot(
-        self, tick: _Tick, symbol: str
+        self, tick: _Tick, symbol: str, *, include_ch2_inputs: bool = False
     ) -> Optional[Ch1MarketSnapshot]:
         try:
+            coro = (
+                load_ch1_market_snapshot(
+                    symbol,
+                    tick.now_et,
+                    include_skew=False,
+                    include_ch2_inputs=True,
+                )
+                if include_ch2_inputs
+                else load_ch1_market_snapshot(symbol, tick.now_et, include_skew=True)
+            )
             return await asyncio.wait_for(
-                load_ch1_market_snapshot(symbol, tick.now_et, include_skew=True),
+                coro,
                 timeout=CH1_SNAPSHOT_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError:
             logger.warning(
                 f"[PushEngineDryRun] {symbol} 市場快照讀取逾時（fail-closed）"
             )
-            await self._info(
+            await self._info_channel(
                 tick,
                 None,
                 symbol,
                 ("市場快照讀取逾時（fail-closed）",),
                 {"data_gaps": ["市場快照讀取逾時"]},
+                event_kind=EVENT_CH2 if include_ch2_inputs else EVENT_CH1,
+                channel="STAGE0" if include_ch2_inputs else "CH1",
             )
             return None
 
@@ -699,15 +883,148 @@ class Ch1DryRunPhases:
         reasons: tuple[str, ...],
         diag: dict[str, Any],
     ) -> bool:
+        return await self._info_channel(
+            tick,
+            user_id,
+            symbol,
+            reasons,
+            diag,
+            event_kind=EVENT_CH1,
+            channel="CH1",
+        )
+
+    async def _info_channel(
+        self,
+        tick: _Tick,
+        user_id: Optional[int],
+        symbol: str,
+        reasons: tuple[str, ...],
+        diag: dict[str, Any],
+        *,
+        event_kind: str,
+        channel: str,
+    ) -> bool:
         return await self.host._record(
             tick,
             user_id=user_id,
-            event_kind=EVENT_CH1,
+            event_kind=event_kind,
             verdict=VERDICT_INFO,
             reasons=reasons,
             symbol=symbol,
-            channel="CH1",
+            channel=channel,
             payload={"diagnostics": diag},
+        )
+
+    async def _regime_b_portfolio_state(
+        self,
+        tick: _Tick,
+        user_id: int,
+        positions: Sequence[push_state.EnginePosition],
+        nav: Optional[float],
+    ) -> _RegimeBPortfolioState:
+        """組裝體制 B 合併風控狀態（既有部位 + 本輪同 tick 保留額度 + STOP 委託虧損）。"""
+        db_stage0 = [
+            p
+            for p in positions
+            if p.channel == push_state.CHANNEL_STAGE0
+            and (p.shares is None or p.shares != 0)
+        ]
+        db_rs = [
+            p
+            for p in positions
+            if p.channel == push_state.CHANNEL_RS_LEADER
+            and (p.shares is None or p.shares != 0)
+        ]
+        res_stage0 = tick.stage0_reserved.get(user_id, [])
+        res_rs = tick.rs_leader_reserved.get(user_id)
+        res_stops = tick.regime_b_stop_loss_reserved.get(user_id, [])
+
+        stage0_list: list[tuple[str, float]] = []
+        stage0_valid = True
+        for pos in db_stage0:
+            pct = _position_capital_pct(pos, nav)
+            if pct is None:
+                stage0_valid = False
+                stage0_list.append((pos.symbol.upper(), float("nan")))
+            else:
+                stage0_list.append((pos.symbol.upper(), pct))
+        for sym, pct in res_stage0:
+            stage0_list.append((sym.upper(), pct))
+        active_stage0 = tuple(stage0_list)
+        stage0_pcts = tuple(p for _, p in active_stage0) if stage0_valid else None
+
+        rs_leader_active_ticker: Optional[str] = None
+        rs_leader_pct: Optional[float] = 0.0
+        if db_rs:
+            rs_pos = sorted(db_rs, key=lambda p: p.symbol)[0]
+            rs_leader_active_ticker = rs_pos.symbol.upper()
+            rs_leader_pct = _position_capital_pct(rs_pos, nav)
+        elif res_rs is not None:
+            rs_leader_active_ticker = res_rs[0].upper()
+            rs_leader_pct = res_rs[1]
+
+        db_regime_b = [*db_stage0, *db_rs]
+        open_stop_loss_pcts: Optional[tuple[Optional[float], ...]]
+        if not db_regime_b:
+            open_stop_loss_pcts = tuple(res_stops)
+        else:
+            try:
+                orders = await asyncio.to_thread(get_all_active_orders)
+            except Exception as exc:
+                logger.warning(
+                    f"[PushEngineDryRun] 讀取使用者 {user_id} 委託單失敗，體制 B 停損總額視為未知（fail-closed）: {exc}"
+                )
+                open_stop_loss_pcts = None
+            else:
+                nav_val = _parse_pos_float(nav)
+                db_stops: list[Optional[float]] = []
+                for pos in db_regime_b:
+                    shares = _parse_pos_float(pos.shares)
+                    avg_cost = _parse_pos_float(pos.avg_cost)
+                    if shares is None or avg_cost is None or nav_val is None:
+                        db_stops.append(None)
+                        continue
+                    sym_u = pos.symbol.upper()
+                    covered_qty = 0.0
+                    stop_prices: list[float] = []
+                    for order in orders:
+                        try:
+                            order_uid = int(order["user_id"])
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                        if order_uid != user_id:
+                            continue
+                        if str(order.get("symbol") or "").upper() != sym_u:
+                            continue
+                        if str(order.get("side") or "").upper() != "SELL":
+                            continue
+                        if str(order.get("order_type") or "").upper() not in (
+                            "STOP",
+                            "STOP_LIMIT",
+                        ):
+                            continue
+                        stop_p = _parse_pos_float(order.get("stop_price"))
+                        qty_p = _parse_pos_float(order.get("quantity"))
+                        if stop_p is None or qty_p is None:
+                            continue
+                        covered_qty += qty_p
+                        stop_prices.append(stop_p)
+                    if not stop_prices or covered_qty + 1e-9 < shares:
+                        db_stops.append(None)
+                        continue
+                    worst_stop = min(stop_prices)
+                    loss_pct = (
+                        max(0.0, avg_cost - worst_stop) * shares / nav_val * 100.0
+                    )
+                    db_stops.append(loss_pct)
+                open_stop_loss_pcts = tuple([*db_stops, *res_stops])
+
+        return _RegimeBPortfolioState(
+            active_stage0=active_stage0,
+            stage0_pcts=stage0_pcts,
+            rs_leader_active_ticker=rs_leader_active_ticker,
+            rs_leader_pct=rs_leader_pct,
+            open_stop_loss_pcts=open_stop_loss_pcts,
         )
 
     async def _ch1_user(
@@ -810,7 +1127,9 @@ class Ch1DryRunPhases:
             "option_liquidity_high": score.option_liquidity_high,
         }
         if evaluation.status == "ENTRY":
-            await self._ch1_entry(tick, user_id, evaluation, snap, diag, profile)
+            await self._ch1_entry(
+                tick, user_id, evaluation, snap, diag, profile, positions
+            )
         else:
             if evaluation.status == "WATCH":
                 await self._ch1_watch(tick, user_id, evaluation, pin, diag, profile)
@@ -901,6 +1220,7 @@ class Ch1DryRunPhases:
         snap: Ch1MarketSnapshot,
         diag: dict[str, Any],
         profile: RegimeRiskProfile,
+        positions: Sequence[push_state.EnginePosition] = (),
     ) -> None:
         symbol = evaluation.symbol
         stage = 1 if evaluation.stage is None else evaluation.stage
@@ -968,6 +1288,17 @@ class Ch1DryRunPhases:
         shown_slots = slots_used
         if stage == 1 and slots_used is not None:
             shown_slots = slots_used + 1
+        stage0_tickers = set(push_state.stage0_active_tickers(positions))
+        stage0_tickers.update(sym for sym, _ in tick.stage0_reserved.get(user_id, ()))
+        stage0_count = len(stage0_tickers)
+        rs_leader_count = (
+            1
+            if (
+                push_state.rs_leader_position(positions) is not None
+                or user_id in tick.rs_leader_reserved
+            )
+            else 0
+        )
         try:
             card = build_p1_card(
                 evaluation,
@@ -979,8 +1310,8 @@ class Ch1DryRunPhases:
                     is_odd_lot=True,
                     active_trades_today=counters.active_trades_today,
                     has_long_stopout_today=counters.has_long_stopout_today,
-                    stage0_count=0,
-                    rs_leader_count=0,
+                    stage0_count=stage0_count,
+                    rs_leader_count=rs_leader_count,
                     mdd_level=mdd_level,
                     ch1_slots_used=shown_slots,
                     ch1_slots_max=None if limits is None else limits.max_slots,
@@ -1067,6 +1398,7 @@ class Ch1DryRunPhases:
         spot: float,
         positions: list[push_state.EnginePosition],
         profile: RegimeRiskProfile,
+        account: Optional[AccountSnapshot] = None,
     ) -> None:
         """通道 1 未准入時，依通道 4 雙週期反轉共振評估自選標的並派發 P1 進場卡。"""
         if not regime.allow_channel4:
@@ -1097,18 +1429,19 @@ class Ch1DryRunPhases:
         if ch4_active_ticker is not None:
             return
 
-        try:
-            account = await asyncio.wait_for(
-                load_account_snapshot(
-                    self.host.bot, user_id, symbols=[symbol], need_nav=True
-                ),
-                timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
-            )
-        except asyncio.TimeoutError:
-            logger.warning(
-                f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} CH4 帳戶快照讀取逾時（fail-closed）"
-            )
-            return
+        if account is None:
+            try:
+                account = await asyncio.wait_for(
+                    load_account_snapshot(
+                        self.host.bot, user_id, symbols=[symbol], need_nav=True
+                    ),
+                    timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} CH4 帳戶快照讀取逾時（fail-closed）"
+                )
+                return
 
         try:
             mdd_view = await mdd_guard_service.get_effective_mdd_view(
@@ -1216,6 +1549,635 @@ class Ch1DryRunPhases:
             embed=build_push_p1_embed(card),
             notif_channel="push_engine_p1_entry",
             dedup_key=f"push_live_ch4_p1_{user_id}_{symbol}_{tick.date_text}",
+        )
+
+    # ── 通道 2（尾盤第 0 段試單）──────────────────────────────────────
+    async def _ch2_symbol(
+        self,
+        tick: _Tick,
+        symbol: str,
+        users: list[int],
+        regime: RegimeDecision,
+        snap: Ch1MarketSnapshot,
+    ) -> None:
+        from services.calendar_service import calendar_service
+
+        spot = float("nan") if snap.spot is None else snap.spot
+        raw_uoa = await _load_uoa_cache(symbol)
+        touched_support = snap.touched_support
+        support_label = snap.support_label
+        for strike in _extract_sto_put_strikes(raw_uoa):
+            if _price_near_level(snap.intraday_low, strike) or _price_near_level(
+                snap.spot, strike
+            ):
+                touched_support = True
+                sto_label = f"STO PUT 牆 ${strike:g}"
+                support_label = (
+                    f"{support_label}／{sto_label}" if support_label else sto_label
+                )
+                break
+        pin = _classify_pin(snap, tick, spot)
+        try:
+            strict = await calendar_service.lookup_next_earnings_date_strict(symbol)
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] {symbol} CH2 財報日查詢失敗: {exc}")
+            await self._info_channel(
+                tick,
+                None,
+                symbol,
+                ("財報日查詢失敗（fail-closed）",),
+                _diagnostics(snap, pin, earnings=None),
+                event_kind=EVENT_CH2,
+                channel="STAGE0",
+            )
+            return
+        earnings = _earnings_date(strict, snap.earnings_date, tick.trade_date)
+        for user_id in users:
+            try:
+                await self._ch2_user(
+                    tick,
+                    user_id,
+                    symbol,
+                    snap,
+                    pin,
+                    earnings,
+                    regime,
+                    spot,
+                    touched_support=touched_support,
+                    support_label=support_label,
+                )
+            except Exception:
+                logger.exception(
+                    f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} CH2 評估失敗"
+                )
+
+    async def _ch2_user(
+        self,
+        tick: _Tick,
+        user_id: int,
+        symbol: str,
+        snap: Ch1MarketSnapshot,
+        pin: PinNoiseResult,
+        earnings: Optional[date],
+        regime: RegimeDecision,
+        spot: float,
+        *,
+        touched_support: bool,
+        support_label: Optional[str],
+    ) -> None:
+        base = _diagnostics(snap, pin, earnings=earnings)
+        try:
+            positions = await asyncio.to_thread(
+                push_state.get_engine_positions, user_id, MODE
+            )
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] 讀取引擎持倉失敗 ({user_id}): {exc}")
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                ("引擎持倉讀取失敗（fail-closed）",),
+                base,
+                event_kind=EVENT_CH2,
+                channel="STAGE0",
+            )
+            return
+        try:
+            account = await asyncio.wait_for(
+                load_account_snapshot(
+                    self.host.bot, user_id, symbols=[symbol], need_nav=True
+                ),
+                timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} CH2 帳戶快照讀取逾時（fail-closed）"
+            )
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                ("帳戶快照讀取逾時（fail-closed）",),
+                base,
+                event_kind=EVENT_CH2,
+                channel="STAGE0",
+            )
+            return
+        held_qty = account.held_qty.get(symbol)
+        if held_qty is None:
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                ("實際持倉未知（fail-closed）",),
+                base,
+                event_kind=EVENT_CH2,
+                channel="STAGE0",
+            )
+            return
+        if held_qty != 0:
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                ("已持有實際部位，通道 2 禁止重複建倉或攤平",),
+                base,
+                event_kind=EVENT_CH2,
+                channel="STAGE0",
+            )
+            return
+
+        reg_b = await self._regime_b_portfolio_state(
+            tick, user_id, positions, account.nav
+        )
+        inputs = Ch2Inputs(
+            symbol=symbol,
+            spot=spot,
+            nav=float("nan") if account.nav is None else account.nav,
+            prev_close=float("nan") if snap.prev_close is None else snap.prev_close,
+            today_open=float("nan") if snap.today_open is None else snap.today_open,
+            intraday_low=(
+                float("nan") if snap.intraday_low is None else snap.intraday_low
+            ),
+            atr_1d=float("nan") if snap.atr_1d is None else snap.atr_1d,
+            touched_support=touched_support,
+            support_label=support_label,
+            upper_target=snap.upper_target,
+            lvn_lower_edge=snap.lvn_lower_edge,
+            session_vwap=snap.session_vwap,
+            tail_reversal_candle=snap.tail_reversal_candle,
+            momentum=snap.momentum,
+            weekly_rsi=snap.weekly_rsi,
+            is_fundamental_blowup=snap.is_fundamental_blowup,
+            max_pain=snap.max_pain,
+            earnings_date=earnings,
+            quality=DataQuality(
+                max_pain_degraded=snap.max_pain_degraded,
+                using_cached_data=snap.gex_is_stale,
+                gex_age_minutes=snap.gex_age_minutes,
+                micro_15m_available=snap.atr_15m is not None,
+            ),
+            active_stage0=reg_b.active_stage0,
+            rs_leader_pct=reg_b.rs_leader_pct,
+            boxx_shares=account.boxx_shares,
+            boxx_price=account.boxx_price,
+            open_stop_loss_pcts=reg_b.open_stop_loss_pcts,
+        )
+        profile = await self.host._entry_profile(tick, user_id, regime)
+        evaluation = _evaluate_ch2_with_profile(inputs, regime, tick.now_et, profile)
+        diag = _diagnostics(snap, pin, earnings=earnings, evaluation=evaluation)
+        if evaluation.status != "ENTRY":
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                evaluation.reasons,
+                diag,
+                event_kind=EVENT_CH2,
+                channel="STAGE0",
+            )
+            return
+
+        counters = await self.host._daily_counters(tick, user_id)
+        boxx_price = float("nan") if account.boxx_price is None else account.boxx_price
+        nav_val = float("nan") if account.nav is None else account.nav
+        cand_pct = (
+            evaluation.target_capital_pct
+            if evaluation.target_capital_pct is not None
+            and math.isfinite(evaluation.target_capital_pct)
+            else (
+                evaluation.target_shares * spot / nav_val * 100.0
+                if math.isfinite(nav_val) and nav_val > 0
+                else 0.0
+            )
+        )
+        existing_total = sum(p for _, p in reg_b.active_stage0) + (
+            reg_b.rs_leader_pct or 0.0
+        )
+        ch2_count = len(reg_b.active_stage0) + 1
+        ch3_count = 1 if reg_b.rs_leader_active_ticker is not None else 0
+        card_eval = (
+            replace(evaluation, session_vwap=snap.session_vwap)
+            if evaluation.session_vwap is None and snap.session_vwap is not None
+            else evaluation
+        )
+        try:
+            card = build_p1_card(
+                card_eval,
+                generated_at=tick.now_et,
+                funding=FundingInstruction(
+                    boxx_shares_to_fund(evaluation.target_shares * spot, boxx_price),
+                    boxx_price,
+                    evaluation.target_shares,
+                    spot,
+                ),
+                compliance=ComplianceSnapshot(
+                    is_odd_lot=True,
+                    active_trades_today=counters.active_trades_today,
+                    has_long_stopout_today=counters.has_long_stopout_today,
+                    stage0_count=len(reg_b.active_stage0),
+                    rs_leader_count=ch3_count,
+                    regime_b_total_pct=existing_total + cand_pct,
+                    ch2_count=ch2_count,
+                    ch3_count=ch3_count,
+                ),
+                nav=nav_val,
+                is_add_on=False,
+                profile=profile,
+            )
+        except CardRefused as exc:
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                (str(exc),),
+                diag,
+                event_kind=EVENT_CH2,
+                channel="STAGE0",
+            )
+            return
+
+        decision = await self.host._gate_and_record(
+            tick,
+            user_id,
+            SignalRequest("P1", "NEW_POSITION", symbol, "STAGE0", 0),
+            event_kind=EVENT_CH2,
+            reasons=evaluation.notes or evaluation.reasons,
+            payload={"card": card.to_dict(), "diagnostics": diag},
+            channel="STAGE0",
+            embed=build_push_p1_embed(card),
+            notif_channel="push_engine_p1_entry",
+            dedup_key=f"push_live_ch2_p1_{user_id}_{symbol}_{tick.date_text}",
+        )
+        if decision.allowed:
+            tick.stage0_reserved.setdefault(user_id, []).append((symbol, cand_pct))
+            loss_pct = evaluation.max_loss_pct_nav
+            if (
+                loss_pct is None
+                and evaluation.entry_price is not None
+                and evaluation.stop_price is not None
+                and math.isfinite(nav_val)
+                and nav_val > 0
+            ):
+                loss_pct = max_loss_pct_of_nav(
+                    evaluation.target_shares,
+                    evaluation.entry_price,
+                    evaluation.stop_price,
+                    nav_val,
+                )
+            if loss_pct is not None and math.isfinite(loss_pct):
+                tick.regime_b_stop_loss_reserved.setdefault(user_id, []).append(
+                    loss_pct
+                )
+
+    # ── 通道 3（RS Leader）＋ 體制 B 下通道 4 接手 ────────────────────
+    async def _ch3_symbol(
+        self,
+        tick: _Tick,
+        symbol: str,
+        users: list[int],
+        regime: RegimeDecision,
+        snap: Ch1MarketSnapshot,
+        score: Ch1Score,
+    ) -> None:
+        from services.calendar_service import calendar_service
+
+        spot = float("nan") if snap.spot is None else snap.spot
+        raw_uoa = await _load_uoa_cache(symbol)
+        has_heavy_put_bto = _has_heavy_put_bto(raw_uoa)
+        updated_caps = await self._persist_intraday_sto_caps(
+            tick, symbol, snap, raw_uoa=raw_uoa
+        )
+        if updated_caps != snap.sto_cap_records:
+            snap = replace(snap, sto_cap_records=updated_caps)
+        pin = _classify_pin(snap, tick, spot)
+        try:
+            strict = await calendar_service.lookup_next_earnings_date_strict(symbol)
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] {symbol} CH3 財報日查詢失敗: {exc}")
+            await self._info_channel(
+                tick,
+                None,
+                symbol,
+                ("財報日查詢失敗（fail-closed）",),
+                _diagnostics(snap, pin, earnings=None),
+                event_kind=EVENT_CH3,
+                channel="RS_LEADER",
+            )
+            return
+        earnings = _earnings_date(strict, snap.earnings_date, tick.trade_date)
+        for user_id in users:
+            try:
+                await self._ch3_user(
+                    tick,
+                    user_id,
+                    symbol,
+                    snap,
+                    pin,
+                    earnings,
+                    regime,
+                    spot,
+                    score,
+                    has_heavy_put_bto=has_heavy_put_bto,
+                )
+            except Exception:
+                logger.exception(
+                    f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} CH3 評估失敗"
+                )
+
+    async def _ch3_user(
+        self,
+        tick: _Tick,
+        user_id: int,
+        symbol: str,
+        snap: Ch1MarketSnapshot,
+        pin: PinNoiseResult,
+        earnings: Optional[date],
+        regime: RegimeDecision,
+        spot: float,
+        score: Ch1Score,
+        *,
+        has_heavy_put_bto: bool = False,
+    ) -> None:
+        base = _diagnostics(snap, pin, earnings=earnings)
+        try:
+            positions = await asyncio.to_thread(
+                push_state.get_engine_positions, user_id, MODE
+            )
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] 讀取引擎持倉失敗 ({user_id}): {exc}")
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                ("引擎持倉讀取失敗（fail-closed）",),
+                base,
+                event_kind=EVENT_CH3,
+                channel="RS_LEADER",
+            )
+            return
+        try:
+            account = await asyncio.wait_for(
+                load_account_snapshot(
+                    self.host.bot, user_id, symbols=[symbol], need_nav=True
+                ),
+                timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} CH3 帳戶快照讀取逾時（fail-closed）"
+            )
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                ("帳戶快照讀取逾時（fail-closed）",),
+                base,
+                event_kind=EVENT_CH3,
+                channel="RS_LEADER",
+            )
+            return
+        held_qty = account.held_qty.get(symbol)
+        if held_qty is None:
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                ("實際持倉未知（fail-closed）",),
+                base,
+                event_kind=EVENT_CH3,
+                channel="RS_LEADER",
+            )
+            return
+        if held_qty != 0:
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                ("已持有實際部位，略過通道 3 評估",),
+                base,
+                event_kind=EVENT_CH3,
+                channel="RS_LEADER",
+            )
+            return
+
+        profile = await self.host._entry_profile(tick, user_id, regime)
+        if regime.allow_channel3:
+            reg_b = await self._regime_b_portfolio_state(
+                tick, user_id, positions, account.nav
+            )
+            has_breakout_wall = (
+                snap.volume_breakout and snap.retest_old_wall is not None
+            )
+            original_call_wall = (
+                snap.retest_old_wall if has_breakout_wall else snap.call_wall
+            )
+            new_call_wall = snap.call_wall if has_breakout_wall else None
+            inputs = Ch3Inputs(
+                symbol=symbol,
+                spot=spot,
+                nav=float("nan") if account.nav is None else account.nav,
+                atr_15m=snap.atr_15m,
+                original_call_wall=original_call_wall,
+                new_call_wall=new_call_wall,
+                volume_breakout=snap.volume_breakout,
+                momentum=snap.momentum,
+                max_pain=snap.max_pain,
+                earnings_date=earnings,
+                quality=DataQuality(
+                    max_pain_degraded=snap.max_pain_degraded,
+                    using_cached_data=snap.gex_is_stale,
+                    gex_age_minutes=snap.gex_age_minutes,
+                    micro_15m_available=snap.atr_15m is not None,
+                ),
+                rs_leader_active_ticker=reg_b.rs_leader_active_ticker,
+                stage0_pcts=reg_b.stage0_pcts,
+                boxx_shares=account.boxx_shares,
+                boxx_price=account.boxx_price,
+                open_stop_loss_pcts=reg_b.open_stop_loss_pcts,
+                sto_cap_records=snap.sto_cap_records,
+                stock_gamma_flip=snap.stock_gamma_flip,
+                session_vwap=snap.session_vwap,
+                has_heavy_put_bto=has_heavy_put_bto,
+            )
+            evaluation = _evaluate_ch3_with_profile(
+                inputs, regime, tick.now_et, profile
+            )
+            diag = _diagnostics(snap, pin, earnings=earnings, evaluation=evaluation)
+            diag["ch1_score"] = {
+                "score": score.score,
+                "base_score": score.base_score,
+                "mid_price_bonus": score.mid_price_bonus,
+                "mid_price": score.mid_price,
+                "option_liquidity_high": score.option_liquidity_high,
+            }
+            if evaluation.status == "ENTRY":
+                await self._ch3_entry(
+                    tick, user_id, evaluation, snap, reg_b, account, diag, profile
+                )
+                return
+            if evaluation.status == "WATCH":
+                await self._ch3_watch(tick, user_id, evaluation, diag, profile)
+            else:
+                await self._info_channel(
+                    tick,
+                    user_id,
+                    symbol,
+                    evaluation.reasons,
+                    diag,
+                    event_kind=EVENT_CH3,
+                    channel="RS_LEADER",
+                )
+
+        if regime.allow_channel4:
+            await self._ch4_entry_eval(
+                tick,
+                user_id,
+                symbol,
+                snap,
+                pin,
+                earnings,
+                regime,
+                spot,
+                positions,
+                profile,
+                account=account,
+            )
+
+    async def _ch3_entry(
+        self,
+        tick: _Tick,
+        user_id: int,
+        evaluation: EntryEvaluation,
+        snap: Ch1MarketSnapshot,
+        reg_b: _RegimeBPortfolioState,
+        account: Any,
+        diag: dict[str, Any],
+        profile: RegimeRiskProfile,
+    ) -> None:
+        symbol = evaluation.symbol
+        counters = await self.host._daily_counters(tick, user_id)
+        spot = float("nan") if snap.spot is None else snap.spot
+        boxx_price = float("nan") if account.boxx_price is None else account.boxx_price
+        nav_val = float("nan") if account.nav is None else account.nav
+        cand_pct = (
+            evaluation.target_capital_pct
+            if evaluation.target_capital_pct is not None
+            and math.isfinite(evaluation.target_capital_pct)
+            else (
+                evaluation.target_shares * spot / nav_val * 100.0
+                if math.isfinite(nav_val) and nav_val > 0
+                else 0.0
+            )
+        )
+        existing_total = sum(p for _, p in reg_b.active_stage0) + (
+            reg_b.rs_leader_pct or 0.0
+        )
+        ch2_count = len(reg_b.active_stage0)
+        try:
+            card = build_p1_card(
+                evaluation,
+                generated_at=tick.now_et,
+                funding=FundingInstruction(
+                    boxx_shares_to_fund(evaluation.target_shares * spot, boxx_price),
+                    boxx_price,
+                    evaluation.target_shares,
+                    spot,
+                ),
+                compliance=ComplianceSnapshot(
+                    is_odd_lot=True,
+                    active_trades_today=counters.active_trades_today,
+                    has_long_stopout_today=counters.has_long_stopout_today,
+                    stage0_count=ch2_count,
+                    rs_leader_count=(
+                        1 if reg_b.rs_leader_active_ticker is not None else 0
+                    ),
+                    regime_b_total_pct=existing_total + cand_pct,
+                    ch2_count=ch2_count,
+                    ch3_count=1,
+                ),
+                nav=nav_val,
+                is_add_on=False,
+                profile=profile,
+            )
+        except CardRefused as exc:
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                (str(exc),),
+                diag,
+                event_kind=EVENT_CH3,
+                channel="RS_LEADER",
+            )
+            return
+
+        decision = await self.host._gate_and_record(
+            tick,
+            user_id,
+            SignalRequest("P1", "NEW_POSITION", symbol, "RS_LEADER", None),
+            event_kind=EVENT_CH3,
+            reasons=evaluation.notes or evaluation.reasons,
+            payload={"card": card.to_dict(), "diagnostics": diag},
+            channel="RS_LEADER",
+            embed=build_push_p1_embed(card),
+            notif_channel="push_engine_p1_entry",
+            dedup_key=f"push_live_ch3_p1_{user_id}_{symbol}_{tick.date_text}",
+        )
+        if decision.allowed:
+            tick.rs_leader_reserved[user_id] = (symbol, cand_pct)
+            loss_pct = evaluation.max_loss_pct_nav
+            if (
+                loss_pct is None
+                and evaluation.entry_price is not None
+                and evaluation.stop_price is not None
+                and math.isfinite(nav_val)
+                and nav_val > 0
+            ):
+                loss_pct = max_loss_pct_of_nav(
+                    evaluation.target_shares,
+                    evaluation.entry_price,
+                    evaluation.stop_price,
+                    nav_val,
+                )
+            if loss_pct is not None and math.isfinite(loss_pct):
+                tick.regime_b_stop_loss_reserved.setdefault(user_id, []).append(
+                    loss_pct
+                )
+
+    async def _ch3_watch(
+        self,
+        tick: _Tick,
+        user_id: int,
+        evaluation: EntryEvaluation,
+        diag: dict[str, Any],
+        profile: RegimeRiskProfile,
+    ) -> None:
+        symbol = evaluation.symbol
+        try:
+            card = build_p2_card(evaluation, tick.now_et, profile=profile)
+        except CardRefused as exc:
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                (str(exc),),
+                diag,
+                event_kind=EVENT_CH3,
+                channel="RS_LEADER",
+            )
+            return
+        await self.host._gate_and_record(
+            tick,
+            user_id,
+            SignalRequest("P2", "NEW_POSITION", symbol, "RS_LEADER", evaluation.stage),
+            event_kind=EVENT_CH3,
+            reasons=evaluation.notes or evaluation.reasons,
+            payload={"card": card.to_dict(), "diagnostics": diag},
+            channel="RS_LEADER",
+            embed=build_push_p2_embed(card),
+            notif_channel="push_engine_p2_watch",
+            dedup_key=f"push_live_ch3_p2_{user_id}_{symbol}_{tick.date_text}",
         )
 
     # ── OpEx 週末歸檔 ────────────────────────────────────────────────
