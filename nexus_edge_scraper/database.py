@@ -108,7 +108,9 @@ def init_db() -> None:
                 put_wall REAL,
                 gex_profile_json TEXT,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                expiry TEXT
+                expiry TEXT,
+                net_gex_dte_le2 REAL,
+                net_gex_dte_gt2 REAL
             );
 
             CREATE TABLE IF NOT EXISTS gex_snapshot_history (
@@ -189,6 +191,10 @@ def init_db() -> None:
         }
         if "expiry" not in gex_cols:
             conn.execute("ALTER TABLE gex_snapshot ADD COLUMN expiry TEXT")
+        # Net GEX 依 DTE 拆分；NULL 代表缺值（舊列或未提供），不得視為 0。
+        for dte_col in ("net_gex_dte_le2", "net_gex_dte_gt2"):
+            if dte_col not in gex_cols:
+                conn.execute(f"ALTER TABLE gex_snapshot ADD COLUMN {dte_col} REAL")
         # 週選釘住雜訊 (pin_noise.py)：由獨立 UPDATE 寫入，save_gex_snapshot 的
         # upsert 不覆寫本欄。
         if "pin_noise_json" not in gex_cols:
@@ -284,13 +290,18 @@ def save_gex_snapshot(
     put_wall: float,
     gex_profile: dict[str, float],
     expiry: Optional[str] = None,
+    net_gex_dte_le2: Optional[float] = None,
+    net_gex_dte_gt2: Optional[float] = None,
+    record_history: bool = True,
 ) -> None:
+    """upsert 最新快照；record_history=False 時不寫歷史表（收盤後抓取用，
+    歷史表只收盤中資料）。"""
     conn = _get_connection()
     try:
         conn.execute(
             """
-            INSERT INTO gex_snapshot (symbol, spot, net_gex, call_wall, put_wall, gex_profile_json, expiry, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            INSERT INTO gex_snapshot (symbol, spot, net_gex, call_wall, put_wall, gex_profile_json, expiry, net_gex_dte_le2, net_gex_dte_gt2, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             ON CONFLICT(symbol) DO UPDATE SET
                 spot = excluded.spot,
                 net_gex = excluded.net_gex,
@@ -298,6 +309,8 @@ def save_gex_snapshot(
                 put_wall = excluded.put_wall,
                 gex_profile_json = excluded.gex_profile_json,
                 expiry = excluded.expiry,
+                net_gex_dte_le2 = excluded.net_gex_dte_le2,
+                net_gex_dte_gt2 = excluded.net_gex_dte_gt2,
                 updated_at = CURRENT_TIMESTAMP
             """,
             (
@@ -308,9 +321,11 @@ def save_gex_snapshot(
                 put_wall,
                 json.dumps(gex_profile),
                 expiry,
+                net_gex_dte_le2,
+                net_gex_dte_gt2,
             ),
         )
-        if GEX_HISTORY_ENABLED:
+        if GEX_HISTORY_ENABLED and record_history:
             # 同一交易內寫入歷史；同一 15 分鐘桶只保留第一筆 (INSERT OR IGNORE)。
             conn.execute(
                 """

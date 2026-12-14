@@ -217,3 +217,12 @@ def test_cache_endpoint_includes_pin_noise_field() -> None:
     database.save_pin_noise("AAPL", {"schema": 1, "complete": False})
     data = client.get("/api/v1/cache/gex/AAPL").json()["data"]
     assert data["pin_noise"] == {"schema": 1, "complete": False}
+
+
+@pytest.mark.parametrize("split", [(2.5, -1.5), (None, None)])
+def test_get_cached_gex_returns_dte_split(
+    split: tuple[float | None, float | None],
+) -> None:
+    database.save_gex_snapshot("AAPL", 100.0, 1.0, 105.0, 95.0, {}, None, *split)
+    data = client.get("/api/v1/cache/gex/AAPL").json()["data"]
+    assert (data["net_gex_dte_le2"], data["net_gex_dte_gt2"]) == split

@@ -767,3 +767,94 @@ async def test_poll_once_priority_not_starved_when_non_priority_fills_budget(
     assert any(sym in priorities for sym in refreshed_pin_noise)
     assert any(sym in non_priorities for sym in refreshed_pin_noise)
     assert len(refreshed_pin_noise) == pin_noise.PIN_NOISE_MAX_SYMBOLS_PER_ROUND
+
+
+@pytest.mark.parametrize(
+    "now_ny, expected",
+    [
+        (datetime(2026, 6, 10, 16, 0), False),
+        (datetime(2026, 6, 10, 16, 1), True),
+        (datetime(2026, 6, 10, 16, 35), True),
+        (datetime(2026, 6, 10, 16, 36), False),
+        (datetime(2026, 6, 13, 16, 10), False),  # 週六
+        (datetime(2026, 6, 14, 16, 10), False),  # 週日
+    ],
+)
+def test_close_capture_window_boundaries(now_ny: datetime, expected: bool) -> None:
+    assert scheduler._is_close_capture_window(now_ny) is expected
+
+
+@pytest.mark.asyncio
+async def test_loop_close_window_polls_without_history_and_keeps_offhours_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    async def _fake_poll_once(record_history: bool = True) -> float:
+        calls.append(f"poll:{record_history}")
+        raise RuntimeError("boom")  # 抓取失敗不得影響離峰工作
+
+    async def _fake_probe() -> int:
+        calls.append("oi_probe")
+        return 0
+
+    def _fake_em_window() -> bool:
+        calls.append("em_window")
+        return True
+
+    async def _fake_em() -> int:
+        calls.append("em_snapshot")
+        return 0
+
+    async def _fake_sleep(delay: float) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(scheduler, "_is_us_market_hours", lambda: False)
+    monkeypatch.setattr(scheduler, "_is_close_capture_window", lambda: True)
+    monkeypatch.setattr(scheduler, "poll_once", _fake_poll_once)
+    monkeypatch.setattr(scheduler, "record_oi_probe_once", _fake_probe)
+    monkeypatch.setattr(scheduler, "_is_em_snapshot_window", _fake_em_window)
+    monkeypatch.setattr(scheduler, "record_em_snapshot_once", _fake_em)
+    monkeypatch.setattr(scheduler.asyncio, "sleep", _fake_sleep)
+
+    with pytest.raises(asyncio.CancelledError):
+        await scheduler._loop()
+
+    assert calls == ["poll:False", "oi_probe", "em_window", "em_snapshot"]
+
+
+@pytest.mark.asyncio
+async def test_poll_once_without_history_writes_snapshot_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database.upsert_tracked_symbols(["AAPL"])
+
+    async def _fake_gex(symbol: str, browser: object) -> dict[str, Any]:
+        return {
+            "spot": 100.0,
+            "net_gex": 5.0,
+            "net_gex_dte_le2": 2.0,
+            "net_gex_dte_gt2": 3.0,
+            "call_wall": 105.0,
+            "put_wall": 95.0,
+            "gex_profile": {"95": -1.0, "100": 2.0, "105": 4.0},
+        }
+
+    async def _fake_chain(symbol: str) -> None:
+        return None
+
+    async def _no_sleep(delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(database, "GEX_HISTORY_ENABLED", True)
+    monkeypatch.setattr(scheduler, "scrape_symbol_gex_core", _fake_gex)
+    monkeypatch.setattr(scheduler, "fetch_nearest_option_chain", _fake_chain)
+    monkeypatch.setattr(scheduler, "async_playwright", _FakeAsyncPlaywrightCtx)
+    monkeypatch.setattr(scheduler.asyncio, "sleep", _no_sleep)
+
+    await scheduler.poll_once(record_history=False)
+
+    row = database.get_gex_snapshot("AAPL")
+    assert row is not None
+    assert (row["net_gex_dte_le2"], row["net_gex_dte_gt2"]) == (2.0, 3.0)
+    assert database.get_gex_history("AAPL") == []
