@@ -1,9 +1,7 @@
-"""−3x 清倉實推排程 Cog（推播引擎 v2.2 第一個翻成 LIVE 的家族；只建議、永不下單）。
+"""−3x 清倉實推排程 Cog（只建議、永不下單）。
 
-啟用條件：`config.minus3x_live_enabled()`（`PUSH_ENGINE_LIVE_ENABLED` 與
-`PUSH_ENGINE_LIVE_MINUS3X_ENABLED` 兩個旗標同時為 true；預設皆關閉）。每個 tick 都重新
-讀取旗標；旗標關閉時本 Cog 完全不動作（緊急關閉＝把任一旗標改為 false 並重新部署，
-或 `docker service update --env-add` 覆寫後重建任務；單純重啟容器不會改變已寫入服務規格的值）。
+啟用條件：於 leader 實例、記憶體安全且為 NYSE 交易日時執行；推播受每位使用者
+`/notif_settings` 的 `push_engine_p0_risk` 頻道開關控制（與其他推播引擎 P0 家族一致）。
 
 流程（時間一律 America/New_York，僅 NYSE 交易日，僅 leader、記憶體安全時）：
 - 尾盤核心（收盤前 30 分起 15 分鐘）與收盤後 15 分（起 15 分鐘）兩個評估視窗：對每位使用者
@@ -18,7 +16,7 @@
   逾期 P0 卡後標 EXECUTED；確定已不持有者標 CANCELLED。逾期時持倉未知不當成未持有，照推。
   執行日早於回看窗的殘留列不再推播：逐筆標 CANCELLED 並記 log，確保每一筆未結案列
   都會走到終態（絕不永久殘留）。
-- 頻道（`defense_margin_call`）關閉：排程標 CANCELLED、不推播；`notify` 回 False（已送過）
+- 頻道（`push_engine_p0_risk`）關閉：排程標 CANCELLED、不推播；`notify` 回 False（已送過）
   狀態仍前進；送出前與更新狀態前皆重新確認 leader。
 
 資料缺失（決策 D16）：持有 −3x 但股數未知／無效，或評估輸入（VTS、SPY、Gamma Flip、
@@ -33,9 +31,7 @@
   股數未知）、且前一交易日尚無明確結果的 −3x 標的補送缺失卡（涵蓋跨午夜停機、週末與連假）。
   只回看到首次啟用日（啟用前的日子不算漏跑）。
 - 補送卡只送給「沒有被實際評估過」的使用者／標的；已評估、已排程清倉者不會收到「評估未完成」。
-- 刻意停用不是漏跑：旗標關閉期間（僅 leader、每日一次）在既有狀態記下 `disabled`，重新啟用後
-  首次啟用日改為當日。只認明確紀錄，絕不以經過時間推測（真實停機仍須補送）。
-- 永久狀態結構損毀（讀得到但無法解析）時重建：保留可解析的首次啟用日（否則取當日）與明確的
+- 永久狀態結構損毀（讀得到但無法解析）時重建：保留可解析的首次啟用日（否則取當日）與相容欄位
   `disabled`，完成紀錄清空後覆寫；讀取失敗（例外）不重建，下一輪重試。
 - 當日已有清倉排程的標的不送資料缺失卡；該列仍 PENDING 且執行日未到時，以原去重鍵補推 P0 卡。
 
@@ -55,7 +51,6 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Final, Literal, Optional
 
-import config
 import market_time
 from cogs.embed_builders.push_engine_embeds import (
     build_push_p0_embed,
@@ -288,10 +283,6 @@ class _State:
         self.disabled = False
         self.dirty = True
 
-    def set_disabled(self) -> None:
-        self.disabled = True
-        self.dirty = True
-
     def prune(self, today: date) -> None:
         cutoff = (today - timedelta(days=STATE_RETENTION_DAYS)).isoformat()
         stale = [k for k in self.days if k < cutoff]
@@ -381,14 +372,7 @@ class Minus3xLiveSchedulerCog(commands.Cog):
 
     # ── 公開入口 ─────────────────────────────────────────────────────
     async def run_tick(self, now: datetime) -> None:
-        """執行一輪；非 leader、記憶體不安全或非交易日時為 no-op。
-
-        旗標未全開時只做一件事：在既有永久狀態記下「刻意停用」。
-        """
-        if not config.minus3x_live_enabled():
-            if self._is_leader():
-                await self._mark_disabled(to_et(now).date())
-            return
+        """執行一輪；非 leader、記憶體不安全或非交易日時為 no-op。"""
         if not self._is_leader():
             return
         if not is_memory_safe():
@@ -449,21 +433,6 @@ class Minus3xLiveSchedulerCog(commands.Cog):
         if not await self._save_state(state, today):
             return
         self._mark_node("SINCE", today)
-        self._clear_node("DISABLED", today)
-
-    async def _mark_disabled(self, today: date) -> None:
-        """旗標關閉時記下「刻意停用」；從未啟用（無狀態或無首次啟用日）不寫入任何東西。"""
-        if self._node_done("DISABLED", today):
-            return
-        state = await self._load_state(None)
-        if state is None:
-            return
-        if state.since is not None and not state.disabled:
-            state.set_disabled()
-            if not await self._save_state(state, today):
-                return
-        self._mark_node("DISABLED", today)
-        self._clear_node("SINCE", today)
 
     # ── 次日提醒／執行／逾期 ─────────────────────────────────────────
     async def _read_actions(self, day: date) -> Optional[list[ScheduledAction]]:
@@ -595,12 +564,12 @@ class Minus3xLiveSchedulerCog(commands.Cog):
             dedup_key = f"push_live_minus3x_overdue_{action.user_id}_{action.id}"
             status = ACTION_STATUS_EXECUTED
 
-        channel_on = await is_channel_enabled(action.user_id, "defense_margin_call")
+        channel_on = await is_channel_enabled(action.user_id, "push_engine_p0_risk")
         if not self._is_leader():
             return
         if not channel_on:
             logger.info(
-                f"[Minus3xLive] 使用者 {action.user_id} 已關閉防禦通知頻道，"
+                f"[Minus3xLive] 使用者 {action.user_id} 已關閉推播引擎 P0 通知頻道，"
                 f"排程 {action.id} 標記取消、不推播"
             )
             await update_action_status(action.id, ACTION_STATUS_CANCELLED)
@@ -610,7 +579,7 @@ class Minus3xLiveSchedulerCog(commands.Cog):
         await notify(
             self.bot,
             action.user_id,
-            "defense_margin_call",
+            "push_engine_p0_risk",
             embed=embed,
             dedup_key=dedup_key,
         )
@@ -687,9 +656,6 @@ class Minus3xLiveSchedulerCog(commands.Cog):
 
     def _mark_node(self, node: str, day: date) -> None:
         self._done[f"{node}:{day.isoformat()}"] = True
-
-    def _clear_node(self, node: str, day: date) -> None:
-        self._done.pop(f"{node}:{day.isoformat()}", None)
 
     async def _run_evaluations(self, today: date, now_et: datetime) -> None:
         try:
@@ -1009,7 +975,7 @@ class Minus3xLiveSchedulerCog(commands.Cog):
         await notify(
             self.bot,
             user_id,
-            "defense_margin_call",
+            "push_engine_p0_risk",
             embed=build_push_p0_embed(card),
             dedup_key=f"push_live_minus3x_p0_{user_id}_{symbol}_{day:%Y%m%d}",
         )
@@ -1099,7 +1065,7 @@ class Minus3xLiveSchedulerCog(commands.Cog):
         await notify(
             self.bot,
             user_id,
-            "defense_margin_call",
+            "push_engine_p0_risk",
             embed=build_push_schedule_embed(card),
             dedup_key=f"push_live_minus3x_gap_{user_id}_{symbol}_{day:%Y%m%d}",
         )

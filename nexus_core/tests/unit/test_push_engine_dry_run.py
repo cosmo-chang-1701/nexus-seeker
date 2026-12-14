@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 import config
 import pytest
+from cogs.embed_builders._core import NexusEmbed
 from cogs.trading import push_engine_dry_run as mod
 from cogs.trading.push_engine_dry_run import PushEngineDryRunCog
 from database import push_engine_state as push_state
@@ -305,25 +306,28 @@ def h() -> Generator[Harness, None, None]:
             f"{M}.load_account_snapshot",
             new=AsyncMock(return_value=SimpleNamespace(nav=None)),
         ),
+        patch(f"{M}.notify", new=AsyncMock(return_value=True)),
     ]
-    started = [p.start() for p in patches]
-    harness.mocks = {
-        "inputs": started[2],
-        "unlock": started[3],
-        "orders": started[4],
-        "holdings": started[5],
-        "quote": started[9],
-        "mark_stopout": started[22],
-        "increment": started[23],
-        "set_cooldown": started[24],
-        "schedule": started[21],
-        "update_status": started[20],
-        "memory": started[1],
-    }
+    started: list[Any] = []
     try:
+        started = [p.start() for p in patches]
+        harness.mocks = {
+            "inputs": started[2],
+            "unlock": started[3],
+            "orders": started[4],
+            "holdings": started[5],
+            "quote": started[9],
+            "mark_stopout": started[22],
+            "increment": started[23],
+            "set_cooldown": started[24],
+            "schedule": started[21],
+            "update_status": started[20],
+            "memory": started[1],
+            "notify": started[-1],
+        }
         yield harness
     finally:
-        for p in reversed(patches):
+        for p in reversed(patches[: len(started)]):
             p.stop()
 
 
@@ -360,27 +364,31 @@ def stock_row(symbol: str, qty: Any, cost: Any = 100.0) -> dict[str, Any]:
 # ════════════════════════════════════════════════════════════════════
 # 守衛與 no-op
 # ════════════════════════════════════════════════════════════════════
-async def test_flag_disabled_is_noop(h: Harness) -> None:
-    h.holdings[1] = [minus3x_row()]
+async def test_runs_unconditionally_when_audit_log_flag_disabled(h: Harness) -> None:
+    """PUSH_ENGINE_DRY_RUN_LOG_ENABLED 僅控制乾跑稽核日誌表，不阻擋 run_tick 與即時推播。"""
+    h.inputs = INPUTS_C
+    h.holdings[1] = [stock_row("NVDA", 10.0)]
     with patch.object(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False):
-        await h.new_cog().run_tick(at(WED, 15, 30))
-    h.mocks["inputs"].assert_not_called()
-    h.mocks["orders"].assert_not_called()
-    h.mocks["holdings"].assert_not_called()
+        await h.new_cog().run_tick(at(WED, 11, 0))
+    h.mocks["inputs"].assert_awaited()
     assert h.db_rows == []
+    h.mocks["notify"].assert_awaited_once()
+    assert h.mocks["notify"].await_args.args[2] == "push_engine_p0_risk"
 
 
-async def test_flag_disabled_when_config_attribute_missing_is_noop(h: Harness) -> None:
-    """旗標不存在（設定缺失）同樣 fail-closed 為 no-op。"""
+async def test_audit_log_flag_missing_still_runs_and_skips_db_log(h: Harness) -> None:
+    """稽核日誌設定屬性缺失時仍執行評估，僅略過寫入 push_engine_dry_run_log。"""
+    h.inputs = INPUTS_C
     with patch.object(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False):
         delattr(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED")
-        await h.new_cog().run_tick(at(WED, 10, 0, 1))
-    h.mocks["inputs"].assert_not_called()
+        await h.new_cog().run_tick(at(WED, 11, 0))
+    h.mocks["inputs"].assert_awaited()
     assert h.db_rows == []
+    h.mocks["notify"].assert_awaited_once()
 
 
 def test_flag_default_is_disabled() -> None:
-    """預設值為關閉：未設定環境變數時不得開啟乾跑。"""
+    """稽核日誌開關預設為關閉（不影響即時推播）。"""
     source = pathlib.Path(config.__file__).read_text(encoding="utf-8")
     assert 'get_env_or_secret("PUSH_ENGINE_DRY_RUN_LOG_ENABLED", "false")' in source
 
@@ -1549,10 +1557,11 @@ def _module_source() -> str:
     return pathlib.Path(mod.__file__).read_text(encoding="utf-8")
 
 
-def test_module_never_references_dm_or_notify() -> None:
+def test_module_never_calls_queue_dm_and_routes_via_notify() -> None:
     tree = ast.parse(_module_source())
-    forbidden = {"queue_dm", "notify", "notify_many", "NotificationKey", "MODE_LIVE"}
+    forbidden = {"queue_dm", "MODE_LIVE"}
     seen: set[str] = set()
+    called: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Name):
             seen.add(node.id)
@@ -1561,10 +1570,14 @@ def test_module_never_references_dm_or_notify() -> None:
         elif isinstance(node, (ast.ImportFrom, ast.Import)):
             for alias in node.names:
                 seen.add(alias.name.split(".")[-1])
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                called.add(node.func.id)
+            elif isinstance(node.func, ast.Attribute):
+                called.add(node.func.attr)
     assert not (forbidden & seen)
-    text = _module_source()
-    for word in ("queue_dm", "notify(", "NotificationKey", "MODE_LIVE"):
-        assert word not in text
+    assert "queue_dm" not in _module_source()
+    assert "notify" in called
 
 
 def test_module_has_no_suppressions() -> None:
@@ -2904,3 +2917,154 @@ async def test_ch4_macro_keep_lazy_load_skipped_when_locked_or_no_event(
     snapshot.assert_not_awaited()
     mdd_helper.assert_not_awaited()
     assert h.log_entries("CH4_MACRO_KEEP") == []
+
+
+# ════════════════════════════════════════════════════════════════════
+# 即時 Discord DM 派發與 −3x 防重複推播
+# ════════════════════════════════════════════════════════════════════
+async def test_live_dispatch_regime_c_and_boxx_sweep(h: Harness) -> None:
+    h.inputs = INPUTS_C
+    h.holdings[1] = [stock_row("NVDA", 10.0)]
+    h.cash[1] = 20000.0
+    h.prices["BOXX"] = 100.0
+    cog = h.new_cog()
+
+    await cog.run_tick(at(WED, 10, 5))
+    calls = h.mocks["notify"].await_args_list
+    assert len(calls) == 2
+
+    reg_call, boxx_call = calls[0], calls[1]
+    assert boxx_call.args[1:] == (1, "push_engine_p2_watch")
+    assert isinstance(boxx_call.kwargs["embed"], NexusEmbed)
+    assert boxx_call.kwargs["dedup_key"] == "push_live_boxx_1_2026-12-02"
+
+    assert reg_call.args[1:] == (1, "push_engine_p0_risk")
+    assert isinstance(reg_call.kwargs["embed"], NexusEmbed)
+    assert reg_call.kwargs["dedup_key"] == "push_live_regime_c_1_2026-12-02"
+
+
+async def test_live_dispatch_ch4_p0_variants_and_scheduled_actions(h: Harness) -> None:
+    await _seed_keep_position(h, stop=96.0, locked=False)
+    cog = h.new_cog()
+
+    # 1. CH4_BREAKEVEN_LOCK (現價 >= +2.5% -> 103.0)
+    h.prices["NVDA"] = 103.0
+    with (
+        patch(
+            "services.mdd_guard_service.get_effective_mdd_view",
+            new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+        ),
+        patch(
+            f"{M}.fetch_symbol_gex_metrics",
+            new=AsyncMock(return_value={"call_wall": 120.0}),
+        ),
+    ):
+        await cog.run_tick(at(WED, 11, 0))
+    call = h.mocks["notify"].await_args
+    assert call.args[1:] == (1, "push_engine_p0_risk")
+    assert isinstance(call.kwargs["embed"], NexusEmbed)
+    assert (
+        call.kwargs["dedup_key"]
+        == "push_live_ch4_p0_1_NVDA_CH4_BREAKEVEN_LOCK_2026-12-02"
+    )
+
+    # 2. LIQUIDATE_CH4 (體制 C)
+    h.mocks["notify"].reset_mock()
+    h.inputs = INPUTS_C
+    with patch(
+        "services.mdd_guard_service.get_effective_mdd_view",
+        new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+    ):
+        await cog.run_tick(at(WED, 11, 5))
+    ch4_liq_calls = [
+        c
+        for c in h.mocks["notify"].await_args_list
+        if "LIQUIDATE_CH4" in c.kwargs["dedup_key"]
+    ]
+    assert len(ch4_liq_calls) == 1
+    assert ch4_liq_calls[0].args[2] == "push_engine_p0_risk"
+
+    # 3. CH4_MACRO_FLATTEN (週五尾盤 Tier-1 未鎖保本)
+    h.mocks["notify"].reset_mock()
+    h.inputs = INPUTS_A
+    await _seed_keep_position(h, stop=96.0, locked=False)
+    p1, p2, p3 = _keep_patches(
+        -0.021, AsyncMock(return_value=SimpleNamespace(nav=100_000.0))
+    )
+    with p1, p2, p3:
+        await h.new_cog().run_tick(at(FRI, 15, 25))
+    call = h.mocks["notify"].await_args
+    assert call.args[1:] == (1, "push_engine_p0_risk")
+    assert (
+        call.kwargs["dedup_key"]
+        == "push_live_ch4_p0_1_NVDA_CH4_MACRO_FLATTEN_2026-12-04"
+    )
+
+    # 4. CH4_TIME_STOP (盤後 T+3 時間停損排程與次日提醒/執行)
+    h.mocks["notify"].reset_mock()
+    h.holding_days = 3
+    with patch(
+        "services.mdd_guard_service.get_effective_mdd_view",
+        new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+    ):
+        await h.new_cog().run_tick(at(WED, 16, 20))
+    call = h.mocks["notify"].await_args
+    assert call.args[1:] == (1, "push_engine_p0_risk")
+    assert call.kwargs["dedup_key"] == "push_live_ch4_timestop_1_NVDA_2026-12-02"
+
+    # 5. 非 −3x 排程動作（ACTION_CH4_TIME_STOP）09:55 提醒與 10:00 執行皆會推播
+    h.mocks["notify"].reset_mock()
+    h.add_action(
+        10,
+        user_id=1,
+        symbol="NVDA",
+        execute=WED,
+        status=push_state.ACTION_STATUS_PENDING,
+        kind=push_state.ACTION_CH4_TIME_STOP,
+    )
+    h.holdings[1] = [stock_row("NVDA", 20.0)]
+    cog2 = h.new_cog()
+    await cog2.run_tick(at(WED, 9, 55))
+    rem_call = h.mocks["notify"].await_args
+    assert rem_call.args[1:] == (1, "push_engine_p0_risk")
+    assert rem_call.kwargs["dedup_key"] == "push_live_action_reminder_1_10_2026-12-02"
+
+    h.mocks["notify"].reset_mock()
+    await cog2.run_tick(at(WED, 10, 0))
+    exec_call = h.mocks["notify"].await_args
+    assert exec_call.args[1:] == (1, "push_engine_p0_risk")
+    assert exec_call.kwargs["dedup_key"] == "push_live_action_execution_1_10_2026-12-02"
+
+
+async def test_live_dispatch_never_double_pushes_minus3x(h: Harness) -> None:
+    """−3x 由 Minus3xLiveSchedulerCog 專責，PushEngineDryRunCog 絕不對 −3x 呼叫 notify。"""
+    h.inputs = _fire_inputs()
+    h.holdings[1] = [minus3x_row("SQQQ", 100.0)]
+    h.add_action(
+        20,
+        user_id=1,
+        symbol="SQQQ",
+        execute=WED,
+        status=push_state.ACTION_STATUS_PENDING,
+        kind=push_state.ACTION_MINUS3X_LIQUIDATE,
+    )
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 9, 55))
+    await cog.run_tick(at(WED, 10, 0))
+    await cog.run_tick(at(WED, 15, 30))
+    h.mocks["notify"].assert_not_awaited()
+
+
+async def test_live_dispatch_respects_notif_settings_disabled(h: Harness) -> None:
+    """使用者於 /notif_settings 關閉頻道時，真實 notify() 不會呼叫 bot.queue_dm。"""
+    from services.notification_dispatcher import notify as real_notify
+
+    h.bot.queue_dm = AsyncMock()
+    h.inputs = INPUTS_C
+    h.holdings[1] = [stock_row("NVDA", 10.0)]
+    with (
+        patch(f"{M}.notify", new=real_notify),
+        patch("database.is_notification_enabled", return_value=False),
+    ):
+        await h.new_cog().run_tick(at(WED, 11, 0))
+    h.bot.queue_dm.assert_not_awaited()

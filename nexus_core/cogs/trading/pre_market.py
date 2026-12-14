@@ -12,7 +12,6 @@ from zoneinfo import ZoneInfo
 
 from discord.ext import tasks, commands
 
-import config
 import database
 import market_time
 from services.llm_service import is_memory_safe
@@ -72,11 +71,7 @@ class PreMarketCog(commands.Cog):
         except Exception as e:
             logger.error(f"投組下行風險序列預熱失敗: {e}")
 
-        if (
-            getattr(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False)
-            and is_memory_safe()
-            and not (time(3, 0) <= now_ny.time() < time(4, 0))
-        ):
+        if is_memory_safe() and not (time(3, 0) <= now_ny.time() < time(4, 0)):
             try:
                 from cogs.trading.push_engine_dry_run import (
                     run_preopen_sto_oi_verification,
