@@ -10,6 +10,16 @@ from dataclasses import dataclass
 import math
 from typing import Any, Mapping, Optional, Sequence
 
+from market_analysis.x_guards import (
+    EARNINGS_LOCK_HOURS,
+    LABEL_BELOW_VWAP,
+    LABEL_DATA_DEGRADED,
+    LABEL_MACRO_OVERRIDE,
+    TEXT_STO_HARD_CAP,
+    earnings_tier,
+    is_below_vwap,
+)
+
 # PRE_CALIBRATION：2.5 天，Golden 要求非農 2.2d 也阻擋
 GATE_EVENT_WINDOW_HOURS: float = 60.0
 # 主版面只顯示 ≤3 天的關鍵事件
@@ -152,6 +162,12 @@ class TrackGateInput:
     intraday: bool = False
     uoa: Optional[Sequence[Any]] = None
     squeeze_stop_pct: Optional[float] = None
+    data_degraded_reasons: tuple[str, ...] = ()
+    macro_override: bool = False
+    macro_label: Optional[str] = None
+    # 呼叫端只傳「現價上方的 CONFIRMED_HARD_CAP」履約價
+    sto_hard_cap: Optional[float] = None
+    earnings_lock_hours: float = EARNINGS_LOCK_HOURS
 
 
 @dataclass(frozen=True)
@@ -231,17 +247,7 @@ def _intraday_m15_reason(inp: TrackGateInput) -> Optional[str]:
 
 
 def _intraday_vwap_reason(inp: TrackGateInput) -> Optional[str]:
-    if not inp.intraday:
-        return None
-    spot = _finite_float(inp.spot)
-    vwap = _finite_float(inp.session_vwap)
-    if (
-        spot is not None
-        and spot > 0.0
-        and vwap is not None
-        and vwap > 0.0
-        and spot < vwap
-    ):
+    if inp.intraday and is_below_vwap(inp.spot, inp.session_vwap):
         return "現價低於 VWAP（待尾盤站回 VWAP 評估）"
     return None
 
@@ -273,10 +279,35 @@ def _wide_stop_reason(inp: TrackGateInput) -> Optional[str]:
 
 
 def _event_reason(inp: TrackGateInput) -> Optional[str]:
-    events = events_within(inp.catalysts, GATE_EVENT_WINDOW_HOURS)
-    if not events:
+    """財報走分級（僅 LOCK 阻擋）；其他事件維持 GATE_EVENT_WINDOW_HOURS 窗。"""
+    parts: list[str] = []
+    for e in key_events(inp.catalysts):
+        if e.name == _NAME_EARNINGS:
+            tier = earnings_tier(e.tte_hours, lock_hours=inp.earnings_lock_hours)
+            if tier is not None and tier.kind == "LOCK":
+                parts.append(tier.text)
+        elif e.tte_hours <= GATE_EVENT_WINDOW_HOURS:
+            parts.append(f"{e.name} {e.days_text}")
+    return "／".join(parts) or None
+
+
+def _degraded_reason(inp: TrackGateInput) -> Optional[str]:
+    if not inp.data_degraded_reasons:
         return None
-    return "／".join(f"{e.name} {e.days_text}" for e in events)
+    return f"數據降級（{'／'.join(inp.data_degraded_reasons)}）"
+
+
+def _macro_reason(inp: TrackGateInput) -> Optional[str]:
+    if not inp.macro_override:
+        return None
+    return f"宏觀負 Gamma（{inp.macro_label or '未知'}）"
+
+
+def _sto_reason(inp: TrackGateInput) -> Optional[str]:
+    cap = _finite_float(inp.sto_hard_cap)
+    if cap is None or cap <= 0.0:
+        return None
+    return f"{TEXT_STO_HARD_CAP} ${cap:g}"
 
 
 def _data_reason(inp: TrackGateInput) -> Optional[str]:
@@ -297,18 +328,28 @@ def _data_reason(inp: TrackGateInput) -> Optional[str]:
 
 def evaluate_track_gate(inp: TrackGateInput) -> TrackGateVerdict:
     momentum = _momentum_reason(inp)
+    vwap_reason = _intraday_vwap_reason(inp)
     candidates = (
+        _degraded_reason(inp),
+        _macro_reason(inp),
         momentum,
         _short_gamma_reason(inp),
         _intraday_m15_reason(inp),
-        _intraday_vwap_reason(inp),
+        vwap_reason,
+        _sto_reason(inp),
         _heavy_put_bto_reason(inp),
         _wide_stop_reason(inp),
         _event_reason(inp),
         _data_reason(inp),
     )
     reasons = tuple(r for r in candidates if r)
-    if reasons:
+    if inp.data_degraded_reasons:
+        label = LABEL_DATA_DEGRADED
+    elif inp.macro_override:
+        label = LABEL_MACRO_OVERRIDE
+    elif vwap_reason:
+        label = LABEL_BELOW_VWAP
+    elif reasons:
         label = _LABEL_WATCH
     elif inp.priority_basis:
         label = f"🥇 優先追蹤（{inp.priority_basis}）"

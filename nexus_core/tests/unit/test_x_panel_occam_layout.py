@@ -16,6 +16,7 @@ import pytest
 import cogs.embed_builders.portfolio_embeds as pe
 from cogs.embed_builders._x_track_gate import key_events
 from cogs.unified_terminal.symbol_deep_dive import nearest_event_tte_hours
+from market_analysis.x_guards import MacroState
 from market_analysis.risk_engine import OptimizationResult
 from market_time import ny_tz
 from tests.unit.test_x_panel_golden_snapshot import (
@@ -126,6 +127,7 @@ def _live_data(**over: Any) -> dict[str, Any]:
     d["pcr"] = {"oi_pcr": 0.82, "volume_pcr": 0.7}
     gex = d["gex_profile_data"]
     gex["_is_stale_cache"] = False
+    gex.pop("_data_ts", None)  # 即時資料不帶快照時間戳
     gex["gex_profile"]["310.0"] = 8.0e7  # 實牆
     d["catalysts"] = []
     d["squeeze_eval"] = _squeeze(
@@ -152,7 +154,12 @@ def _live_data(**over: Any) -> dict[str, Any]:
 
 
 def _exempt(**over: Any) -> dict[str, Any]:
-    return _live_data(call_wall_reanchored_up=True, market_regime="NORMAL", **over)
+    return _live_data(
+        call_wall_reanchored_up=True,
+        market_regime="NORMAL",
+        macro_state=MacroState("A", 0.85),
+        **over,
+    )
 
 
 # 1. 閘門 -------------------------------------------------------------------
@@ -174,7 +181,7 @@ def test_gate_nfp_within_window_blocks_priority_candidate() -> None:
 
 def test_gate_all_clear_shows_data_driven_priority_basis() -> None:
     e = _render(_exempt(), INTRADAY, True)
-    assert "🥇 優先追蹤（Skew 豁免＋大盤 NORMAL＋正 Gamma）" in e.description
+    assert "🥇 優先追蹤（Skew 豁免＋大盤體制 A＋正 Gamma）" in e.description
     assert "#1" not in _all(e)
     assert "優先追蹤" not in _line(_all(e), "情緒結構:")
 
