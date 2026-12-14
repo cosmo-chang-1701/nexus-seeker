@@ -9,6 +9,7 @@ import pytest
 
 from database.core import get_migrations
 from database.migrations import v104_remove_retired_push_channels as mig
+from database.migrations import v106_retire_legacy_watchlist_channels as mig106
 from database.notification_channels import (
     ALL_NOTIFICATION_KEYS,
     CHANNELS_BY_KEY,
@@ -110,5 +111,75 @@ def test_v104_deletes_retired_rows_and_keeps_others(db_conn: Any) -> None:
     cursor.execute(
         "SELECT user_id, notification_key, enabled FROM user_notification_settings "
         "WHERE user_id IN (8401, 8402) ORDER BY user_id, notification_key"
+    )
+    assert cursor.fetchall() == sorted(kept, key=lambda r: (r[0], r[1]))
+
+
+# ---------------------------------------------------------------- v106 退役自選標的頻道
+
+V106_RETIRED_KEYS = (
+    "advisory_entry_signal",
+    "alpha_price_volume_watch",
+    "alpha_wall_break",
+)
+V106_PRESERVED_KEYS = (
+    "defense_gamma_fragility",
+    "alpha_market_signals",
+    "push_engine_p0_risk",
+    "push_engine_p1_entry",
+    "push_engine_p2_watch",
+)
+
+
+@pytest.mark.parametrize("key", V106_RETIRED_KEYS)
+def test_v106_retired_keys_absent_everywhere(key: str) -> None:
+    assert key not in ALL_NOTIFICATION_KEYS
+    assert key not in NOTIFICATION_KEY_VALUES
+    assert key not in CHANNELS_BY_KEY
+    assert key not in DEFAULT_NOTIFICATION_SETTINGS
+    assert key not in LEGACY_KEY_ALIASES
+    assert key not in LEGACY_KEY_ALIASES.values()
+    for name, profile in PRESET_PROFILES.items():
+        assert key not in profile, name
+    for module in TRADING_MODULES.values():
+        assert key not in module["items"]
+
+
+def test_v106_registry_has_25_keys_and_keeps_preserved() -> None:
+    assert len(ALL_NOTIFICATION_KEYS) == 25
+    for key in V106_PRESERVED_KEYS:
+        assert key in ALL_NOTIFICATION_KEYS, key
+
+
+def test_v106_exports_contract_attributes() -> None:
+    assert mig106.version == 106
+    assert isinstance(mig106.description, str) and mig106.description
+    assert "DELETE FROM user_notification_settings" in mig106.sql
+    assert "DROP" not in mig106.sql.upper()
+    assert any(m["version"] == 106 for m in get_migrations())
+    for key in V106_RETIRED_KEYS:
+        assert f"'{key}'" in mig106.sql, key
+
+
+def test_v106_deletes_retired_rows_and_keeps_others(db_conn: Any) -> None:
+    cursor: sqlite3.Cursor = db_conn.cursor()
+    kept = [(8601, key, 0) for key in V106_PRESERVED_KEYS] + [
+        (8602, key, 1) for key in V106_PRESERVED_KEYS
+    ]
+    retired = [(8601, key, 0) for key in V106_RETIRED_KEYS] + [
+        (8602, key, 1) for key in V106_RETIRED_KEYS
+    ]
+    cursor.executemany(
+        "INSERT OR REPLACE INTO user_notification_settings VALUES (?, ?, ?)",
+        kept + retired,
+    )
+    db_conn.commit()
+
+    cursor.executescript(mig106.sql)
+    db_conn.commit()
+
+    cursor.execute(
+        "SELECT user_id, notification_key, enabled FROM user_notification_settings "
+        "WHERE user_id IN (8601, 8602) ORDER BY user_id, notification_key"
     )
     assert cursor.fetchall() == sorted(kept, key=lambda r: (r[0], r[1]))
