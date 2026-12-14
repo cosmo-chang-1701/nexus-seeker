@@ -3,7 +3,7 @@ scheduler.py
 
 nexus_edge_scraper 原本是純請求驅動的服務(見 AGENTS.md 描述)，完全沒有背景
 排程。本模組是第一個常駐背景輪詢器：對 nexus_core 同步過來的自選標的清單
-(`database.tracked_symbols`)，於盤中以固定 5 分鐘節奏（輪次起點對起點，+隨機 1~5
+(`database.tracked_symbols`)，於盤中（及收盤後 16:00–16:35 ET 的收盤抓取窗口，該窗口不寫 GEX 歷史）以固定 5 分鐘節奏（輪次起點對起點，+隨機 1~5
 秒緩衝）輪詢一小批
 標的的 GEX 與最近到期日的 Option Chain，寫入本地 SQLite，讓 local_api.py 的
 快取讀取端點可以毫秒級回應，取代過去 nexus_core 每次查詢都觸發一次即時
@@ -106,6 +106,16 @@ def _is_us_market_hours() -> bool:
         return False
     minutes = now_ny.hour * 60 + now_ny.minute
     return 9 * 60 + 30 <= minutes <= 16 * 60
+
+
+def _is_close_capture_window(now_ny: Optional[datetime] = None) -> bool:
+    """收盤後抓取窗口：平日 16:00 < t <= 16:35 ET（分鐘精度，16:00 仍屬盤中）。
+    不處理國定假日與半日市。"""
+    now = now_ny or _now_ny()
+    if now.weekday() >= 5:
+        return False
+    minutes = now.hour * 60 + now.minute
+    return 16 * 60 < minutes <= 16 * 60 + 35
 
 
 def _now_ny() -> datetime:
@@ -312,6 +322,7 @@ async def _poll_symbol(
     sem: "asyncio.Semaphore",
     *,
     is_priority: bool = False,
+    record_history: bool = True,
 ) -> None:
     async with sem:
         await asyncio.sleep(random.uniform(0.5, 1.5))
@@ -336,6 +347,9 @@ async def _poll_symbol(
                     float(gex_data.get("put_wall", 0.0)),
                     gex_data.get("gex_profile", {}),
                     gex_data.get("expiry"),
+                    _finite_float(gex_data.get("net_gex_dte_le2")),
+                    _finite_float(gex_data.get("net_gex_dte_gt2")),
+                    record_history,
                 )
                 try:
                     pin_noise_checked = True
@@ -487,7 +501,7 @@ def _build_poll_batch(
     )
 
 
-async def poll_once() -> float:
+async def poll_once(record_history: bool = True) -> float:
     """執行一輪 GEX + Option Chain 輪詢：priority 標的（持倉）每輪必抓，
     其餘一般自選標的取出下一小批（分批輪詢，見模組頂端 POLL_ROTATION_CYCLES
     註解）。回傳本輪耗時秒數（無標的時為 0.0）。兩者為互斥分割（見 database.get_priority_symbols /
@@ -526,7 +540,13 @@ async def poll_once() -> float:
         try:
             await asyncio.gather(
                 *(
-                    _poll_symbol(sym, browser, sem, is_priority=(sym in priority_set))
+                    _poll_symbol(
+                        sym,
+                        browser,
+                        sem,
+                        is_priority=(sym in priority_set),
+                        record_history=record_history,
+                    )
                     for sym in batch
                 )
             )
@@ -556,6 +576,12 @@ async def _loop() -> None:
             if _is_us_market_hours():
                 await poll_once()
             else:
+                # 收盤後抓取：保留收盤快照但不寫歷史；失敗不影響下列離峰工作
+                if _is_close_capture_window():
+                    try:
+                        await poll_once(record_history=False)
+                    except Exception as e:
+                        logger.warning(f"收盤後 GEX 抓取失敗: {e}")
                 try:
                     await record_oi_probe_once()
                 except Exception as e:

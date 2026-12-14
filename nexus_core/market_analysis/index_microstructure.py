@@ -4,6 +4,7 @@ import math
 import time
 import config
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, NamedTuple, Optional
 
 # 薄牆門檻定義見 gex_wall_depth.py（stdlib 葉模組，避免循環匯入）；此處重新匯出
@@ -1089,6 +1090,126 @@ async def _scrape_symbol_gex_raw(
     return await _fallback_result(use_edge=True)
 
 
+# RTH 快照的收盤寬限：edge 於收盤後 16:00–16:35 ET 仍會抓一輪收盤快照，故收盤後
+# 40 分鐘內產生的資料仍視為該交易時段的快照。
+_GEX_RTH_SNAPSHOT_CLOSE_GRACE_SECONDS: float = 2400.0
+# 往前查找最近交易時段的日曆天數（足以跨越任何連假）。
+_GEX_RTH_SESSION_LOOKBACK_DAYS: int = 10
+
+
+def _gex_session_is_regular() -> bool:
+    """現在是否為常規交易時段；行事曆查詢失敗視為否（不重算 GEX）。測試掛鉤。"""
+    try:
+        import market_time
+
+        return bool(market_time.is_market_open())
+    except Exception as e:
+        logger.warning(f"判斷交易時段失敗，視為非常規交易時段: {e}")
+        return False
+
+
+def _last_rth_session(now: Optional[datetime] = None) -> Optional[tuple[float, float]]:
+    """最近一個已開盤交易時段的 (開盤, 收盤) 時間戳；查詢失敗或查無時段回 None。
+    now 未帶時區時視為 UTC。"""
+    try:
+        import market_time
+
+        current = now if now is not None else datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        today_et = current.astimezone(market_time.ny_tz).date()
+        bounds = market_time.get_session_bounds_utc(
+            today_et - timedelta(days=_GEX_RTH_SESSION_LOOKBACK_DAYS), today_et
+        )
+        sessions: list[tuple[float, float]] = []
+        for open_str, close_str in bounds.values():
+            open_ts, close_ts = (
+                datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
+                .replace(tzinfo=timezone.utc)
+                .timestamp()
+                for s in (open_str, close_str)
+            )
+            if open_ts <= current.timestamp():
+                sessions.append((open_ts, close_ts))
+        return max(sessions) if sessions else None
+    except Exception as e:
+        logger.warning(f"查詢最近交易時段失敗: {e}")
+        return None
+
+
+def get_last_rth_close_ts(now: Optional[datetime] = None) -> Optional[float]:
+    """最近一個已開盤交易時段的收盤時間戳（盤中即今日預定收盤）；查詢失敗回 None。"""
+    session = _last_rth_session(now)
+    return None if session is None else session[1]
+
+
+def is_last_rth_snapshot_ts(data_ts: float, now: Optional[datetime] = None) -> bool:
+    """資料時間是否落在最近一個交易時段內（含收盤後寬限）。fail-closed：資料時間
+    非有限值或 <= 0、行事曆查詢失敗一律回 False。"""
+    if not math.isfinite(data_ts) or data_ts <= 0:
+        return False
+    session = _last_rth_session(now)
+    if session is None:
+        return False
+    open_ts, close_ts = session
+    return open_ts <= data_ts <= close_ts + _GEX_RTH_SNAPSHOT_CLOSE_GRACE_SECONDS
+
+
+async def _rth_locked_gex(
+    symbol: str, kv_data: Optional[dict], kv_data_ts: float
+) -> dict:
+    """非常規交易時段：只讀既有快照（kv 與 edge 背景快照），絕不即時抓取、
+    不走 SingleFlight、不排背景任務。回傳值一律帶 _rth_locked=True；不是最近
+    交易時段的快照時另帶 _is_stale_cache=True。"""
+    edge_cached: Optional[dict] = None
+    try:
+        from services import edge_cache_client
+
+        edge_cached = await edge_cache_client.get_cached_gex(symbol)
+    except Exception as e:
+        logger.info(f"[{symbol}] 讀取 edge GEX 快照失敗，略過此候選: {e}")
+
+    now = time.time()
+    candidates: list[tuple[Optional[dict], float]] = [(kv_data, kv_data_ts)]
+    edge_cand = _edge_gex_candidate(edge_cached, now)
+    if edge_cand is not None:
+        candidates.append(edge_cand)
+
+    best: Optional[tuple[dict, float]] = None
+    for data, data_ts in candidates:
+        if data is None or not _has_valid_gex_profile(data):
+            continue
+        if not is_last_rth_snapshot_ts(data_ts):
+            continue
+        if best is None or data_ts > best[1]:
+            best = (data, data_ts)
+
+    if best is None:
+        picked = _pick_freshest_gex_fallback(candidates, now)
+        if picked is None:
+            picked = {**_empty_gex_fallback(), "_is_stale_cache": True}
+        return {**picked, "_rth_locked": True}
+
+    snapshot = {
+        k: v
+        for k, v in best[0].items()
+        if k not in ("_is_stale_cache", "_data_ts", "_rth_locked")
+    }
+    # edge 的 RTH 快照比 kv 新時以真實資料時間寫回，供直接讀 kv 的呼叫端使用。
+    if (
+        edge_cand is not None
+        and best[0] is edge_cand[0]
+        and best[1] - kv_data_ts > _GEX_SWR_WRITEBACK_MIN_ADVANCE_SECONDS
+    ):
+        await _write_back_edge_gex(symbol, snapshot, now, best[1])
+    return {
+        **snapshot,
+        "_rth_locked": True,
+        "_data_ts": float(best[1]),
+        "_is_stale_cache": False,
+    }
+
+
 async def fetch_symbol_gex_metrics(symbol: str, force_live: bool = False) -> dict:
     """呼叫邊緣爬蟲獲取個股的 Net GEX, Call Wall, Put Wall 與 GEX Profile。
 
@@ -1096,7 +1217,10 @@ async def fetch_symbol_gex_metrics(symbol: str, force_live: bool = False) -> dic
     scrape（仍透過 SingleFlight 防止併發重複掃描）；即時抓取失敗或回傳空 profile
     時，降級為 kv 舊快取與 edge 背景快照中最新且有效者（上限 96 小時），並標記
     _is_stale_cache=True 與 _data_ts。僅供已透過 Discord defer（不受 3 秒互動
-    逾時限制）的深度分析路徑使用。"""
+    逾時限制）的深度分析路徑使用。
+
+    非常規交易時段（含週末與假日）force_live 失效，一律回傳最近交易時段的快照
+    （見 `_rth_locked_gex`）。"""
     import asyncio
     from database.cache import get_kv_cache
     from services.single_flight import SingleFlightManager
@@ -1105,6 +1229,7 @@ async def fetch_symbol_gex_metrics(symbol: str, force_live: bool = False) -> dic
     cache_key = f"gex_metrics_{symbol.upper()}"
     stale_cached_data: dict | None = None
     stale_data_ts = 0.0
+    is_regular_session = _gex_session_is_regular()
     try:
         cached_obj = await asyncio.to_thread(get_kv_cache, cache_key)
         if cached_obj and isinstance(cached_obj, dict):
@@ -1123,7 +1248,8 @@ async def fetch_symbol_gex_metrics(symbol: str, force_live: bool = False) -> dic
                 # 不走新鮮捷徑，也不與 edge 快照比新舊（未知時間會被 96 小時上限排除）。
                 is_legacy_restamped = bool(data.get("_is_stale_cache"))
                 if (
-                    not force_live
+                    is_regular_session
+                    and not force_live
                     and not is_legacy_restamped
                     and time.time() - cached_data_ts < _EDGE_SNAPSHOT_MAX_AGE_SECONDS
                     and _has_valid_gex_profile(data)
@@ -1134,6 +1260,9 @@ async def fetch_symbol_gex_metrics(symbol: str, force_live: bool = False) -> dic
                 stale_data_ts = 0.0 if is_legacy_restamped else cached_data_ts
     except Exception as e:
         logger.warning(f"讀取 GEX 快取失敗 ({symbol}): {e}")
+
+    if not is_regular_session:
+        return await _rth_locked_gex(symbol, stale_cached_data, stale_data_ts)
 
     edge_cached: Optional[dict] = None
     if not force_live:

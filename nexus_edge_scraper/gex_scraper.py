@@ -411,6 +411,7 @@ async def scrape_symbol_gex_core(
                             "t": t,
                             "is_call": is_call,
                             "exp": exp_iso,
+                            "dte": days_to_exp,
                         }
                     )
                 except Exception:
@@ -452,6 +453,9 @@ async def scrape_symbol_gex_core(
             return fallback
 
         net_gex = 0.0
+        # Net GEX 依到期天數拆分，兩者相加等於 net_gex
+        net_gex_dte_le2 = 0.0
+        net_gex_dte_gt2 = 0.0
         gex_by_strike: dict[float, float] = {}
         call_gex_by_strike: dict[float, float] = {}
         put_gex_by_strike: dict[float, float] = {}
@@ -479,6 +483,10 @@ async def scrape_symbol_gex_core(
                 signed_gex = -raw_gex
 
             net_gex += signed_gex
+            if 0 <= contract["dte"] <= 2:
+                net_gex_dte_le2 += signed_gex
+            else:
+                net_gex_dte_gt2 += signed_gex
             gex_by_strike[strike] = gex_by_strike.get(strike, 0.0) + signed_gex
 
         # 空候選集 sentinel 刻意用 0.0 而非 spot_price：後者與「確實存在一道牆
@@ -534,6 +542,8 @@ async def scrape_symbol_gex_core(
         return {
             "spot": round(spot_price, 2),
             "net_gex": round(net_gex, 2),
+            "net_gex_dte_le2": round(net_gex_dte_le2, 2),
+            "net_gex_dte_gt2": round(net_gex_dte_gt2, 2),
             "call_wall": round(call_wall, 2),
             "put_wall": round(put_wall, 2),
             "gex_profile": {k: round(v, 2) for k, v in gex_by_strike.items()},
