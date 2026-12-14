@@ -89,7 +89,7 @@ async def test_notify_many_checks_once_and_sends_all(db_conn: Any) -> None:
     bot = _bot()
     embeds = [MagicMock(), MagicMock(), MagicMock()]
     with patch("database.is_notification_enabled", return_value=True) as gate:
-        sent = await notify_many(bot, 7005, "alpha_wall_break", embeds)
+        sent = await notify_many(bot, 7005, "alpha_market_signals", embeds)
     assert sent is True
     assert gate.call_count == 1
     assert bot.queue_dm.await_count == 3
@@ -98,7 +98,7 @@ async def test_notify_many_checks_once_and_sends_all(db_conn: Any) -> None:
 @pytest.mark.asyncio
 async def test_notify_many_empty_is_noop(db_conn: Any) -> None:
     bot = _bot()
-    assert await notify_many(bot, 7006, "alpha_wall_break", []) is False
+    assert await notify_many(bot, 7006, "alpha_market_signals", []) is False
     bot.queue_dm.assert_not_awaited()
 
 

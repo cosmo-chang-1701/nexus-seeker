@@ -31,7 +31,7 @@ def test_default_all_enabled(db_conn: Any):  # type: ignore
     user_id = 999111
     settings = get_user_notification_settings(user_id)
     assert len(settings) == len(ALL_NOTIFICATION_KEYS)
-    assert len(ALL_NOTIFICATION_KEYS) == 28
+    assert len(ALL_NOTIFICATION_KEYS) == 25
 
     for key in ALL_NOTIFICATION_KEYS:
         expected = key != "system_lifecycle"
@@ -42,7 +42,7 @@ def test_default_all_enabled(db_conn: Any):  # type: ignore
 def test_toggle_single_setting(db_conn: Any):  # type: ignore
     """測試單一通知項目的切換 (ON/OFF)"""
     user_id = 999111
-    target_key = "alpha_wall_break"
+    target_key = "alpha_market_signals"
 
     # 1. 切換為關閉 (False)
     set_user_notification_setting(user_id, target_key, False)
@@ -183,7 +183,6 @@ async def test_notification_settings_view_preset_buttons(db_conn: Any):  # type:
     assert is_notification_enabled(user_id, "entry_pyramid_add") is True
 
     await view.on_preset_all_on(mock_interaction)
-    assert is_notification_enabled(user_id, "alpha_wall_break") is True
     assert is_notification_enabled(user_id, "alpha_market_signals") is True
 
 
@@ -296,7 +295,7 @@ async def test_toggle_select_callback_interaction(db_conn: Any):  # type: ignore
     await view.on_select_callback(mock_submit)
     assert is_notification_enabled(user_id, "telemetry_orders") is True
     assert is_notification_enabled(user_id, "alpha_market_signals") is False
-    assert is_notification_enabled(user_id, "alpha_wall_break") is False
+    assert is_notification_enabled(user_id, "push_engine_p2_watch") is False
     # 其他模組不受影響
     assert is_notification_enabled(user_id, "defense_margin_call") is True
 
@@ -354,7 +353,6 @@ _LEGACY_PRESETS: dict[str, dict[str, bool]] = {
         "briefing_post_market": True,
         "system_lifecycle": True,
         "telemetry_orders": True,
-        "advisory_entry_signal": True,
         "defense_option_rollover": True,
         "defense_margin_call": True,
         "defense_fundamental_thesis": True,
@@ -362,14 +360,12 @@ _LEGACY_PRESETS: dict[str, dict[str, bool]] = {
         "advisory_core_levels": True,
         "alpha_market_signals": False,
         "alpha_wti_oil": True,
-        "alpha_price_volume_watch": False,
     },
     "mute_intraday": {
         "briefing_pre_market": True,
         "briefing_post_market": True,
         "system_lifecycle": True,
         "telemetry_orders": False,
-        "advisory_entry_signal": False,
         "defense_option_rollover": False,
         "defense_margin_call": True,
         "defense_fundamental_thesis": True,
@@ -377,7 +373,6 @@ _LEGACY_PRESETS: dict[str, dict[str, bool]] = {
         "advisory_core_levels": True,
         "alpha_market_signals": False,
         "alpha_wti_oil": True,
-        "alpha_price_volume_watch": False,
     },
 }
 
@@ -486,7 +481,6 @@ def test_full_preset_assertions_all_keys(db_conn: Any):  # type: ignore
         "risk_withdrawal_runway": True,
         "risk_allocation_drift": True,
         "push_engine_p0_risk": True,
-        "advisory_entry_signal": True,
         "entry_pyramid_add": True,
         "alpha_short_entry": False,
         "push_engine_p1_entry": True,
@@ -496,8 +490,6 @@ def test_full_preset_assertions_all_keys(db_conn: Any):  # type: ignore
         "advisory_core_levels": False,
         "telemetry_orders": False,
         "alpha_market_signals": False,
-        "alpha_price_volume_watch": True,
-        "alpha_wall_break": False,
         "push_engine_p2_watch": False,
         "alpha_wti_oil": True,
         "briefing_pre_market": True,
@@ -575,7 +567,7 @@ def test_notification_ui_modules_match_key_list() -> None:
     ui_keys = [k for m in TRADING_MODULES.values() for k in m["items"]]
     assert len(ui_keys) == len(set(ui_keys)), "同一個 key 不可出現在多個模組"
     assert set(ui_keys) == set(ALL_NOTIFICATION_KEYS)
-    assert "advisory_entry_signal" in TRADING_MODULES["upside_capture"]["items"]
+    assert "push_engine_p1_entry" in TRADING_MODULES["upside_capture"]["items"]
     assert "advisory_core_levels" in TRADING_MODULES["upside_trim"]["items"]
 
 
@@ -1012,17 +1004,6 @@ def test_v087_deletes_only_removed_radar_channels(db_conn: Any) -> None:
     ]
     for key in ("heartbeat_watchlist", "intel_market_scenario"):
         assert key not in ALL_NOTIFICATION_KEYS
-
-
-def test_alpha_wall_break_channel(db_conn: Any) -> None:
-    """GEX 牆突破／跌破推播：列於盤中情報模組、預設開啟、可開關。"""
-    assert "alpha_wall_break" in TRADING_MODULES["intel_intraday"]["items"]
-    assert DEFAULT_NOTIFICATION_SETTINGS["alpha_wall_break"] is True
-    user_id = 999777
-    set_user_notification_setting(user_id, "alpha_wall_break", False)
-    assert is_notification_enabled(user_id, "alpha_wall_break") is False
-    set_user_notification_setting(user_id, "alpha_wall_break", True)
-    assert is_notification_enabled(user_id, "alpha_wall_break") is True
 
 
 @pytest.mark.asyncio
