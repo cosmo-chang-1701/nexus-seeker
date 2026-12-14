@@ -1,76 +1,110 @@
-# 個股 15 分鐘價量突破警報系統
+# 個股 15 分鐘價量突破警報系統（已退役）
 
-## 1. 功能總覽
+> **已退役（v106）**：原「個股 15 分鐘價量突破警報」排程監控、`price_volume_watches` 資料庫寫入端與前端警報指令已整體移除（通知頻道 `alpha_price_volume_watch` 由遷移 `v106` 清除），統一收斂由推播引擎 v2.2 負責自選標的掃描與進出場推播。本文件僅保留為退役紀錄與歷史設計摘要；原分析模組 `nexus_core/market_analysis/price_volume_alert.py` 中的**15 分鐘已收盤 K 棒截斷與同時段量能基準工具**仍保留共用，不再承載警報門檻比對或獨立私訊推播。檔名維持不變，以免外部連結與文件完整性檢查失效。
 
-不同於 WTI 監控（單一固定標的 `CL=F`，見 [`../macro_sentiment/03_wti_crude_oil_monitor.md`](../macro_sentiment/03_wti_crude_oil_monitor.md)），這是一套**每使用者、多標的**的自選警戒清單：每位使用者最多可註冊 15 組獨立的 `(symbol, target_price, direction, volume_multiplier)` 監控。排程器在美股 **23/5 活躍交易時段**（`OVERNIGHT` 20:00–03:00 ET 含週日 20:00、`PRE_MARKET` 04:00–09:30、`REGULAR` 09:30–16:00／半日市 13:00、`AFTER_HOURS` 16:00–20:00／半日市 13:00–17:00，並保留收盤後 15 分鐘窗 `16:02`／半日市 `13:02` 評估最後一根常規收盤棒；排除 `MAINTENANCE` `03:00–04:00 ET` 每日維護空窗與 `CLOSED`）於每小時 `:02／:17／:32／:47（ET）` 評估所有已註冊監控（15m K 棒 `:00／:15／:30／:45` 收盤後留約 2 分鐘讓 Yahoo 定案，並與 `:00` 巡邏、`:05` 持倉監控錯開）。
+---
 
-## 2. K 棒完整性防呆（`market_analysis/price_volume_alert.py::get_confirmed_15m_bar`）
+## 1. 核心哲學與適用市場環境
 
-觸發條件是**15 分鐘實體 K 棒收盤價**相對於目標價，結合放量門檻：
+### 1.1 退役原因與架構收斂
 
-- 透過 `services.market_data_service.get_history_df(symbol, period="5d", interval="15m", force_refresh=True[, prepost=True])` 取得真實 `interval="15m"` OHLCV：常規／收盤後模式（`include_extended=False`）維持預設簽名；23/5 延長／夜盤模式（`include_extended=True`）傳入 `prepost=True` 抓取盤前、盤後與夜盤 K 棒，並與 `prepost=False` 之記憶體快取鍵隔離。
-- **`force_refresh=True` 為必要條件**：`get_history_df` 預設快取結果 6 小時（`_HISTORY_CACHE_TTL`），若不強制刷新，15 分鐘節奏的呼叫方可能拿到過期／不完整的 K 棒。這是刻意與已刪除的舊版右側六重鐵律檢核（原 `opportunity_cost.py`，2026-10 移除）分歧的設計——舊檢核同樣使用 `interval="15m"`，但**不**繞過快取、也**不**檢查 K 棒是否已收盤，新的盤中 K 棒邏輯不應照抄該模式。
-- **已收盤 K 棒偵測**：yfinance 的 15m K 棒索引是該 K 棒的*起始*時間。唯有 `bar_start + 15min <= now (ET)` 時才視為「已收盤」，否則引擎退回倒數第二根 K 棒，避免仍在形成中的 K 棒即時價觸發誤判警報。這與 `market_analysis/gamma_cliff_confirmation.py::is_gamma_cliff_confirmed` 不同——後者儘管命名為「15分鐘」，實際操作的是 1 分鐘 K 棒，並非真正的 15m K 棒。
-- **`trim_to_confirmed_15m_bars(df)` 是唯一的截斷定義來源**，抽取出來讓 `get_confirmed_15m_bar` 與 `dynamic_rollover` 左側進場閘門／盤勢分類器無法互相漂移。它回傳截斷至最後一根已收盤 K 棒的資料框（若剩餘 K 棒數不足以計算 20 根均量基準，或索引非 datetime 型別，則回傳 `None`——寧可失效也不假設「已收盤」）。對於*縮量*類條件（如左側進場閘門的縮量窒息 `volume <= 0.7× avg`）尤其危險：一根才進行 2 分鐘的 K 棒只累積了一小部分成交量，若誤用未收盤 K 棒，該子條件在大多數時間都會被誤判為真。
-- **放量門檻**：比較已收盤 K 棒的成交量與「前幾個交易日同一時段」K 棒的均量（`tod_avg_volume`，由 `volume_base()` 選取）；同時段樣本不足（或串流路徑無此值）時退回前 20 根 K 棒（`_VOLUME_LOOKBACK_BARS`）的均量，20 根回看窗呼應 `opportunity_cost.py` 進場確認邏輯已使用的 20 根回看窗（該路徑使用 1.2 倍門檻，本功能預設使用者可調整的 1.5 倍門檻）。
+1. **職責重複與雜訊分散**：每使用者自訂目標價的 15 分鐘價量警報屬於自訂門檻提醒，與做市商 GEX 結構、體制路由及風控資金守門脫節，導致自選標的通知同時分散於多條獨立管線。
+2. **統一收斂至推播引擎 v2.2**：通道 1／2／3／4 的盤中自選掃描、GEX 牆突破 T+1 確認與持倉風控已整合至統一推播引擎（[`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md)），並以 `push_engine_p0_risk`、`push_engine_p1_entry`、`push_engine_p2_watch` 三個頻道集中控管，故透過遷移 `v106_retire_legacy_watchlist_channels.py` 退役 `alpha_price_volume_watch` 並拆除專屬排程與指令。
 
-### 2.1 資料來源分派（yfinance／Alpaca 串流）
+### 1.2 保留與已移除項目
 
-`get_confirmed_15m_bar(symbol, include_extended=...)` 是唯一的分派點，排程器不需要知道資料來自哪裡。23/5 延長／夜盤時段（`include_extended=True`）因 Alpaca IEX 串流僅涵蓋常規盤，會直接跳過串流並改以 yfinance `prepost=True` 抓取延長時段 K 棒；常規盤與收盤後（`include_extended=False`）且 Alpaca 即時串流（見 [`07_alpaca_realtime_stream.md`](07_alpaca_realtime_stream.md)）啟用時，`get_confirmed_15m_bar_from_stream()` 會以串流的 1 分 K 聚合出同一語意的已收盤 15 分 K（`bar_time` 為 tz-naive 美東時間，與 yfinance 相同）：
+- **保留的共用基礎工具（`nexus_core/market_analysis/price_volume_alert.py`）**：
+  - `Confirmed15mBar` 資料結構；
+  - `trim_to_confirmed_15m_bars()`：15 分鐘已收盤實體 K 棒截斷之單一真實來源（供 `/x`、體制分類器、左側閘門、牆突破與推播引擎共用）；
+  - `get_confirmed_15m_bar()`／`get_confirmed_15m_bar_from_stream()`：yfinance 15m 抓取與 Alpaca IEX 串流 15m 影子比對（`📊 [價量影子比對]`）；
+  - `compute_time_of_day_volume_stats()`、`compute_time_of_day_avg_volume()`、`compute_time_of_day_median_volume()`、`volume_base()`：同時段均量／中位數與 20 根均量基準計算。
+- **已移除項目**（以下僅為純文字紀錄，對應原始碼檔案已自倉庫移除）：
+  - 15 分鐘價量警報排程器 Cog（`PriceVolumeAlertMonitorCog`，原 `:02/:17/:32/:47 ET` 循環）與 `price_volume_alert_` 去重鍵寫入端；
+  - `price_volume_watches` 資料表 CRUD 模組與單人 15 檔監控上限邏輯；
+  - 門檻比對函式 `evaluate_watch_trigger`、價量警報專屬 Embed builder、自選警報互動視圖及專屬斜線指令群組；
+  - 環境設定開關與 Alpaca 價量警報 live 切換旗標。
 
-| `ALPACA_PV_ALERT_LIVE` | 大型股白名單 | 其他標的 |
-|---|---|---|
-| `false`（預設，影子模式） | yfinance 判定；串流有結果時以 `📊 [價量影子比對]` 記錄兩者的收盤價與放量倍數 | 同左 |
-| `true` | 串流結果判定（串流回傳 `None` 時退回 yfinance） | yfinance 判定 |
+---
 
-串流量能只來自 IEX 單一交易所（約佔全市場 2~3%），中小型股多數分鐘沒有 IEX 成交，放量倍數雜訊極大，因此即使開啟 live 模式也只信任大型股白名單（`config.ALPACA_LARGE_CAP_SYMBOLS`）。串流的 20 根均量基準與當根量能同為 IEX 來源，比例語意自洽，但與 yfinance（全市場量）的倍數不可直接互換——翻轉前請以影子比對紀錄確認觸發分佈。
+## 2. 數學模型與量化推導
 
-### 2.2 同時段量能基準與 `/x` 15m 微觀結構呈現
+本節保留之共用計算公式定義於 `nexus_core/market_analysis/price_volume_alert.py`，退役之觸發判定公式僅列為歷史紀錄。
 
-20 根滾動均量跨越日內 U 型量能曲線：開盤 09:30 與收盤 15:45 兩根含競價量，對以午盤為主的前 20 根必然「放量」。2026-10-01 MU 15:45 K 棒實測：20 根均量 1,202,233 股 → 量比 $2.45\times$；前 4 日同時段均量約 1,582,624 股 → 同時段量比 $1.86\times$。
+### 2.1 已收盤 15 分鐘 K 棒時間窗約束（現行共用）
 
-- `Confirmed15mBar` 新增 `tod_avg_volume`／`tod_sample_count`：yfinance 路徑以 `compute_time_of_day_avg_volume()` 計算確認根在前幾個交易日**同一時段**的均量（5d 週期最多 4 個樣本，少於 `_TOD_MIN_SAMPLES` = 3 為 `None`）。串流路徑不提供。**價量警報的觸發判定與推播 embed 的量能行以同時段均量為基準**（`volume_base()`，無同時段基準時退回 20 根均量並標示「20根均量」），避免 09:30／15:45 競價量對前 20 根必然放量而恆觸發。
-- `/x` 的「即時量比」行並列 20 根量比與同時段量比，狀態（「🟢 放量 >= 1.5x」／「❌ 缺乏放量代償」）優先以同時段量比判定（採同時段基準時狀態括號前綴為「同時段:」，無同時段基準時為「狀態:」，讀者不會把狀態誤當成對左側 20 根量比的判定；括號標示實際採用的統計：中位數，缺失時退回平均；樣本 < 3 標「樣本少」；統計由 `compute_time_of_day_volume_stats()` 單一函式產出，排程行為不變）；無同時段基準且確認根為 09:30／15:45 時附註「開盤／收盤競價時段，量比天然偏高」。狀態文案不再寫「放量突破」——量比只代表量能，不代表價位突破。
-- 盤前／休市時最近一根已收盤 K 棒與 Session VWAP（yfinance `period=1d`）都屬於前一交易日，`/x` 分別標註「@MM-DD HH:MM [前一交易日]」與「[前一交易日 MM-DD]」。
-- 15m ATR 由 `pandas_ta.atr()` 預設 `mamode="rma"` 計算，即 Wilder 平滑，標籤為「15m ATR (Wilder 14)」（舊標籤誤寫 EMA14；同一資料 EMA 版本約高 3%）。
+yfinance 15m K 棒索引為該根之**起始時間** $t_{\text{start}}$（tz-naive 美東時間）。唯有滿足收盤條件之 K 棒才納入計算，避免成型中 K 棒之部分成交量誤導放量／縮量判斷：
+$$
+\text{is\_closed}(t_{\text{start}}) \iff t_{\text{start}} + 15\text{ 分鐘} \le t_{\text{now (ET)}}
+$$
+截斷後總根數必須滿足 $N_{\text{confirmed}} \ge \text{\_VOLUME\_LOOKBACK\_BARS} + 1 = 21$，否則回傳 `None`（fail-closed）。
 
-## 3. 門檻比對與純價格警報支援（`evaluate_watch_trigger`）
+### 2.2 同時段（TOD）與 20 根均量基準（現行共用）
 
-刻意與 K 棒抓取邏輯分離，讓多位監控同一標的的使用者共用同一次 yfinance 呼叫：
+為消除美股日內 U 型成交量曲線（開盤 `09:30` 與收盤 `15:45` 競價放量）對 20 根滾動均量的扭曲，定義同時段前日基準與相對量比：
+$$
+\overline{V}_{\text{TOD}} = \frac{1}{n} \sum_{d=1}^{n} V_{d, \text{slot}}, \qquad \overline{V}_{20} = \frac{1}{20} \sum_{i=1}^{20} V_{t-i}
+$$
+當同時段前日樣本數 $n \ge \text{\_TOD\_MIN\_SAMPLES} = 3$ 且 $\overline{V}_{\text{TOD}} > 0$ 時，`volume_base()` 優先採用 $\overline{V}_{\text{TOD}}$，否則退回 $\overline{V}_{20}$：
+$$
+\text{RVOL} = \frac{V_t}{\text{volume\_base}(B_t)}
+$$
 
-- `direction = "above"` → `Close >= target_price`（突破）
-- `direction = "below"` → `Close <= target_price`（跌破）
-- **雙模支援**：
-  - **價量突破模式（`volume_multiplier > 0`，預設 1.5x）**：要求當根 15 分鐘收盤價達標且成交量大於同時段均量（缺失時為前 20 根均量）的倍數，防止假突破／雜訊。
-  - **純價格警報模式（`volume_multiplier = 0`）**：若將 `volume_multiplier` 設為 `0`，量能檢查條件將無條件通過（`volume_condition = True`），轉為單純的實體 K 線價格觸及／破位警報。
+### 2.3 原價量觸發判定式（已退役，不再生效）
 
-## 4. 每使用者監控設定（`database/price_volume_watch.py`，遷移 `v063`）
+退役前系統以同時段（或 20 根）放量門檻 $m_{\text{vol}} \ge 0$ 與方向條件判定警報觸發，現已全面停用：
+$$
+\text{Trigger}_{\text{retired}} \iff \Big((C_t \ge P_{\text{target}}) \text{ 或 } (C_t \le P_{\text{target}})\Big) \land \Big(m_{\text{vol}} = 0 \;\lor\; V_t \ge m_{\text{vol}} \cdot \text{volume\_base}(B_t)\Big)
+$$
 
-使用專用 SQLite 表（`price_volume_watches`，主鍵 `(user_id, symbol)`）而非 `kv_cache`，因為排程器需要跨使用者、跨標的的批次查詢（`get_all_watches()`），單鍵 KV 儲存無法高效支援。`upsert_watch()` 強制 `_MAX_WATCHES_PER_USER = 15` 上限（VPS 記憶體／API 呼叫保護），此上限只套用於*新增*標的——更新既有監控的價格／方向／倍數不計入上限。
+---
 
-## 5. 排程器（`cogs/trading/price_volume_alert_monitor.py`）
+## 3. 決策邏輯與狀態機 / 流程圖
 
-- `@tasks.loop(time=_pv_alert_times)`（每小時 `:02/:17/:32/:47 ET`），依當前時段分派三條閘門路徑（`MAINTENANCE` `03:00–04:00 ET` 與 `CLOSED` 休市一律略過）：
-  - **常規盤（`market_time.is_market_open()`）**：以 `include_extended=False` 評估常規 K 棒與 Alpaca 串流影子比對。
-  - **收盤後 15 分鐘定案窗（`market_time.is_within_post_close_window()`）**：於 `16:02 ET`（半日市 `13:02 ET`）仍以 `include_extended=False` 補評估最後一根 `15:45`（`12:45`）常規收盤棒。
-  - **23/5 延長／夜盤時段（`market_time.is_equity_23x5_open()`，排除上述兩者）**：以 `include_extended=True`（即 `prepost=True`）評估盤前、盤後延長與夜盤 K 棒。
-- 先依標的分組所有已註冊監控，每個唯一標的每輪只抓取一次已收盤 K 棒，即使多位使用者監控同一標的。
-- **K 棒時段有效性與新鮮度守衛（`_is_evaluable_session_bar`）**：
-  - `include_extended=False`：僅允許 `bar_time.date() == now_et.date()` 且 `bar_time < close_et` 的常規盤 K 棒；前一場次的棒（例如隔日 `09:32` 讀到昨日 `15:45` 棒）以及起始時間在今日收盤時刻（含）之後的列（如 `16:00` 列）一律跳過。
-  - `include_extended=True`：要求 K 棒與當前時刻屬於同一 23/5 交易日（`market_time.get_23x5_session_date(bar.bar_time) == market_time.get_23x5_session_date(now_et)`），且通過嚴格新鮮度檢查 $15\text{ 分鐘} \le (\text{now\_et} - \text{bar\_time}) \le 45\text{ 分鐘}$，避免無夜盤成交的冷門股拿數小時前舊棒觸發過期警報。
-- **KV Cache 防重複發送**：`price_volume_alert_{user_id}_{symbol}_{YYYYMMDD}` —— `YYYYMMDD` 取自 `market_time.get_23x5_session_date(bar.bar_time)`（常規盤等同 K 棒日曆日；跨午夜夜盤 `20:00–24:00 ET` 歸屬至隔日交易日，避免跨日被拆成兩個去重鍵）——每位使用者、每個標的、每個 23/5 交易日最多一則警報。去重旗標改由 `notify(dedup_key=...)` 寫入，只在警報實際入列後才寫，頻道關閉或入列失敗不會燒掉旗標。
+原 `PriceVolumeAlertMonitorCog` 排程與 `alpha_price_volume_watch` 通知路徑已退役；現行 `price_volume_alert.py` 僅作為純資料與 15m K 棒基準工具，依 `include_extended` 分派 yfinance 與 Alpaca 串流影子比對，供 `/x`、體制分類器與推播引擎呼叫。
 
-## 6. 互動指令與 `/notif_settings`
+```mermaid
+flowchart TD
+    Caller(["下游呼叫端：/x、體制分類器、牆突破、推播引擎"]) --> ExtCheck{"include_extended?"}
+    ExtCheck -- "True (延長／夜盤)" --> YfPre["yfinance get_history_df(prepost=True)"]
+    ExtCheck -- "False (常規盤)" --> YfReg["yfinance get_history_df(force_refresh=True)"]
+    ExtCheck -- "False (常規盤)" --> StreamBar["Alpaca IEX 串流 15m 聚合"]
+    YfReg --> Trim["trim_to_confirmed_15m_bars()<br/>嚴格排除未收盤 K 棒"]
+    YfPre --> Trim
+    Trim --> Stats["compute_time_of_day_volume_stats()<br/>同時段均量／中位數與 20 根均量"]
+    StreamBar -.->|"雙邊皆有值時記錄差異"| ShadowLog["📊 價量影子比對日誌 (不取代判定)"]
+    Stats --> ReturnBar(["回傳 Confirmed15mBar"])
 
-- `/price_alert_set <symbol> <target_price> <direction> [volume_multiplier=1.5]`：新增／更新監控（採參數化指令而非 Modal，因所有欄位皆為簡單純量；可將 `volume_multiplier: 0` 開啟純價格警報）。
-- `/price_alert_list`：列出呼叫者目前的活躍監控。
-- `/price_alert_remove <symbol>`：移除一組監控。
-- `/notif_settings`：受 **🎯 Alpha 策略與情報** 模組下的正式頻道 `alpha_price_volume_watch` 管控。
+    Legacy(["原 PriceVolumeAlertMonitorCog<br/>:02/:17/:32/:47 ET 推播循環"]) --> Retired(["已退役 (v106)<br/>移除排程、CRUD 與 alpha_price_volume_watch"])
+```
 
-## 7. 核心程式碼檔案路徑關聯
+---
 
-- `nexus_core/market_analysis/price_volume_alert.py`：`get_confirmed_15m_bar()`（資料來源分派）, `get_confirmed_15m_bar_from_stream()`, `trim_to_confirmed_15m_bars()`, `evaluate_watch_trigger()`
-- `nexus_core/database/price_volume_watch.py`：`price_volume_watches` 表 CRUD，`upsert_watch()`, `get_all_watches()`
-- `nexus_core/cogs/trading/price_volume_alert_monitor.py`：排程器（`tasks.loop(time=_pv_alert_times)`，`:02/:17/:32/:47 ET`）、`_is_evaluable_session_bar()`、KV Cache 防重複發送
-- `nexus_core/market_time.py`：`is_equity_23x5_open()`、`is_within_post_close_window()`、`get_23x5_session_date()`
-- `nexus_core/database/migrations/v063_add_price_volume_watches.py`：`price_volume_watches` 表註冊遷移
+## 4. 關鍵具名常數與物理約束
+
+| 常數名稱 | 數值 / 設定 | 狀態與物理／代碼約束 | 程式碼檔案路徑 |
+| :--- | :--- | :--- | :--- |
+| `_VOLUME_LOOKBACK_BARS` | `20` | **現行共用**：放量基準所需回看已收盤 15m K 棒根數（不含確認根） | `nexus_core/market_analysis/price_volume_alert.py` |
+| `_HISTORY_PERIOD` | `"5d"` | **現行共用**：抓取 15m K 線之回看期間（遠低於 Yahoo 60 天保留上限） | `nexus_core/market_analysis/price_volume_alert.py` |
+| `_HISTORY_INTERVAL` | `"15m"` | **現行共用**：15 分鐘 K 線週期識別 | `nexus_core/market_analysis/price_volume_alert.py` |
+| `_TOD_MIN_SAMPLES` | `3` | **現行共用**：計算同時段前日均量／中位數所需最少樣本數（5d 最多 4 筆） | `nexus_core/market_analysis/price_volume_alert.py` |
+| `_MAX_WATCHES_PER_USER` | `15` | **已退役**：原單一使用者價量監控標的數上限 | 已退役（無現行程式碼） |
+| `alpha_price_volume_watch` | 通知頻道 key | **已退役（v106）**：原自訂價量突破通知頻道，已自註冊表移除並清除設定列 | `nexus_core/database/migrations/v106_retire_legacy_watchlist_channels.py` |
+
+---
+
+## 5. 邊界條件、風控熔斷與例外處理
+
+1. **禁止復原舊版獨立推播**：任何新的盤中價格或結構突破提醒需求，應納入推播引擎 v2.2 通道架構（[`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md)），不得重建獨立的 `alpha_price_volume_watch` 輪詢迴圈。
+2. **未收盤 K 棒排除不變式（`trim_to_confirmed_15m_bars`）**：若 `df_15m` 為空、索引不具備 `to_pydatetime`（非時間序列）、或截斷後不足 `21` 根，一律 fail-safe 回傳 `None`，嚴禁將成型中 K 棒當作已收盤使用。
+3. **延長時段略過 IEX 串流**：當 `include_extended=True` 時，`get_confirmed_15m_bar()` 直接跳過僅涵蓋常規盤的 Alpaca IEX 串流，改由 `yfinance` 以 `prepost=True` 取得延長／夜盤 K 棒；常規盤（`include_extended=False`）維持以 `yfinance` 回傳結果為主，串流僅於雙邊皆可用時輸出 `📊 [價量影子比對]` 日誌。
+4. **遷移快照凍結與去重鍵殘留**：歷史遷移 `v063` 與 `v097` 仍保留原資料表結構或歷史 key 字面值作為凍結快照，不得修改；遷移 `v106` 已刪除 `user_notification_settings` 中之 `alpha_price_volume_watch` 列，而 `price_volume_alert_` 前綴亦已自 `database/cache.py` 清理白名單移除。
+
+---
+
+## 6. 核心程式碼檔案路徑關聯
+
+- `nexus_core/market_analysis/price_volume_alert.py`：`Confirmed15mBar`、`trim_to_confirmed_15m_bars()`、`get_confirmed_15m_bar()`、`get_confirmed_15m_bar_from_stream()`、`compute_time_of_day_volume_stats()`、`compute_time_of_day_avg_volume()`、`compute_time_of_day_median_volume()`、`volume_base()`（保留之 15m 已收盤 K 棒與同時段量能共用工具）
+- `nexus_core/market_time.py`：`ny_tz`、23/5 美股時段與交易日判斷工具
+- `nexus_core/services/alpaca_stream_service.py`：`get_confirmed_15m_bar()`（常規盤 IEX 串流 15 分 K 聚合與影子比對來源）
+- `nexus_core/database/migrations/v106_retire_legacy_watchlist_channels.py`：退役 `alpha_price_volume_watch` 等三個舊版自選推播頻道之資料庫清理遷移
+- `nexus_core/tests/unit/test_price_volume_alert.py`、`nexus_core/tests/unit/test_price_volume_alert_tod.py`：保留的 15m 已收盤 K 棒與同時段量能統計單元測試

@@ -160,7 +160,7 @@ migration v088（v1.14.1）清空 `historical_iv` 後，IVR 需累積 `min_histo
 
 `nexus_core/market_analysis/volatility_inspector.py` 的 `inspect_symbol` 一律使用正典 `SentimentEngine.fetch_and_calculate_iv_metrics()`（`IVMetrics`），不再讀 Yahoo `info["impliedVolatility"]`，也不再以最近到期 ATM 期權鏈 fallback，更不再用 HV20 區間自算「IV Rank」（IV Rank 母體嚴禁混入已實現波動率）。
 
-**推播範圍**：手動查詢（`/iv_scan`、`/iv_rank`、`/market` 面板的「高波動掃描」按鈕）仍使用此偵測器（`VolatilityInspector.run_scan`）；15 分鐘巡邏也仍會執行它，但現在只推播其「高 IV 事件風險」警告（`is_high_risk_vol` → 頻道 `defense_gamma_fragility`，去重鍵 `iv_alert_{uid}_{symbol}_{strategy}_{YYYYMMDD}`，每人每標的每策略每日一次）；低 IV 廉價期權機會的推播已移除。
+**推播範圍**：手動查詢（`/iv_scan`、`/iv_rank`、`/market` 面板的「高波動掃描」按鈕）仍使用此偵測器（`VolatilityInspector.run_scan`）；15 分鐘自動巡邏（`cogs/trading/scan.py`）之自選高 IV 事件風險自動推播與低 IV 廉價期權推播均已移除（`defense_gamma_fragility` 僅保留給持倉負 Gamma 斷層與高 IV 崩跌風險通知）。
 
 - **IVR 未知／非 LIVE_IV 即 fail-closed**：`iv_rank is None`、`current_iv` 為 `None` 或 $\le 0$、或 `iv_source != "LIVE_IV"` 時直接回傳 `None`，且在 EMA／GEX／到期日等昂貴呼叫之前返回；母體重建期（見 5.1）偵測器保持沉默而不是猜測。
 - **機會定義**：$\text{IVR} < 25\%$、$\text{IV} < \text{HV}_{20}$（`hv_20`）且具備動能；`iv_rank` 與 `iv_p` 皆為正典 IV Rank，另回報 `iv_source`、`iv_history_count`。

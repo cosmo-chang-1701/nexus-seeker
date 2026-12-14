@@ -68,7 +68,6 @@ Nexus Seeker 把做市商 GEX 結構、總經日曆、SEC 財報、輿情與預�
 - **`/fa` 基本面雷達**：基本面事件、治理閘門與估值概覽。
 - **輿情與預測市場**：Polymarket 成交量加權看多勝率（VWBP，供 `/poly_list`、`/x` 與對沖快照查詢，不再主動推播）、權威新聞。
 - **WTI 原油警報**：絕對價位與 30 分鐘波動雙軌觸發，標註能源關聯持倉。
-- **個股價量突破警報**：自訂目標價與放量倍數，以 15 分鐘 K 棒收盤確認。
 
 ### 💼 持倉、掛單與期權工具
 
@@ -89,7 +88,7 @@ Nexus Seeker 把做市商 GEX 結構、總經日曆、SEC 財報、輿情與預�
 | 🛡️ 左尾防護 | 截斷下行；預設情境不會關閉 |
 | 🚀 上行捕捉 | 進場與順勢加碼 |
 | ✂️ 上行削減 | 停利分批、Covered Call、獲利鎖定、目標區告知 |
-| 📡 盤中情報 | 掛單遙測、DDP、價量突破、GEX 牆突破確認 |
+| 📡 盤中情報 | 掛單遙測、DDP、推播引擎 P2 觀察／排程（含 T+1 突破觀察） |
 | 🌐 全天候情報 | WTI 原油 |
 | 📋 定時報告與系統 | 盤前盤後報告、機器人啟停 |
 
@@ -306,7 +305,6 @@ curl -s -o /dev/null -w "%{http_code}\n" \
 | 分析 | `/x`、`/market`、`/calendar`、`/fa`、`/quote`、`/verify_thesis` |
 | 期權工具 | `/event_impact`、`/cc_recovery`、`/iv_rank`、`/iv_scan`、`/skew_scan`、`/max_pain`、`/ddp_scan` |
 | 看板與掛單 | `/dash`、`/stress_test`、`/order_panel`、`/add_order`、`/edit_order`、`/remove_order`、`/list_orders`、`/telemetry_alert` |
-| 警報 | `/price_alert_set`、`/price_alert_list`、`/price_alert_remove` |
 | 對沖紀錄 | `/hedge_list`、`/settle_hedge`、`/rollover_history` |
 | 輿情 | `/scan_news`、`/poly_list` |
 | 虛擬交易室 | `/vtr_stats`、`/vtr_list` |

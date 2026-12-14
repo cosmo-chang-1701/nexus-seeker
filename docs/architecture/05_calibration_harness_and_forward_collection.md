@@ -288,11 +288,11 @@ FROM regime_evaluation_log WHERE evaluator = 'ENTRY_SHORT' GROUP BY vix_band, de
 
 G.2／G.3 另需處理組 20 日報酬已可得的事件分布於 $\ge 20$ 個不同事件日（`SQUEEZE_MIN_DATES`）才判讀 t 值：事件日過少時日期叢集 bootstrap 退化，信賴區間與 t 值失去意義。不足時報表仍列出超額與 CI 供描述，但 `t_stat`、`g2_passed` 皆為空值，G.2 顯示「樣本不足（交易日數 n／20）」，G.3 顯示「交易日數不足（n／20），不判讀 t 值」，不輸出「達標」或「達統計顯著」。
 
-第 1–3 條由 `forward-report` 的「擠壓乾跑翻轉檢核」段落計算（主結果只用 `source = 'WATCHLIST_ADVISOR'`；`SYMBOL_VIEW` 有選樣偏差，僅列為參考）；第 4 條為人工項目。該段落只供人工審核，不會自動翻轉 `SQUEEZE_ENTRY_DRY_RUN`。
+第 1–3 條由 `forward-report` 的「擠壓乾跑翻轉檢核」段落計算（主結果只用歷史來源 `source = 'WATCHLIST_ADVISOR'`；`SYMBOL_VIEW` 有選樣偏差，僅列為參考）；第 4 條為人工項目。該段落只供離線歷史研究審核，不會自動翻轉 `SQUEEZE_ENTRY_DRY_RUN`。
 
 **G.2 對照組（2026-11-26 使用者決定）**：對照組為主結果同來源（`WATCHLIST_ADVISOR`）、處理組首末事件日之間、`decision = 0` 的 (標的, 日)（每組只取一列）；同一 (標的, 日) 只要在**任何來源**有 `ENTRY_SQUEEZE` 且 `decision = 1` 的列——含 `SYMBOL_VIEW`（`/x` 手動檢核）的進場紀錄、被 10 交易日去重丟棄的列與 T1 窗口切分排除的列——一律不得當對照組，避免已出現進場訊號的標的日混入對照組。本段只載入 `ENTRY_SQUEEZE` 判定列（`forward_log.load_squeeze_rows`），其他 evaluator（如 `ENTRY_LEFT`、`ENTRY_SHORT`）的 `decision = 1` 不影響對照組。價格可得時，報表以 `g2.control_excluded_other_source` 揭露僅因其他來源進場而排除的 (標的, 日) 數；此數在取價與 20 日報酬篩選之前計數，不等於 `n_control` 的減少量。「全部來源（參考）」本來就以全部來源 `ENTRY_SQUEEZE` 的 `decision = 1` 排除，不受影響。
 
-實際送出擠壓推播另須外層總閘門 `WATCHLIST_ADVISOR_DRY_RUN = false`（§5.11）。
+> 註：自選標的背景進場顧問推播（原 `advisory_entry_signal` 與其外層乾跑總閘門）已於遷移 `v106` 退役（§5.11），現行自選進場推播統一改由推播引擎 v2.2（[`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md)）負責；G.1／G.2 僅作為歷史 `WATCHLIST_ADVISOR` 樣本的離線研究口徑。
 
 G.2 另附「分層」參考輸出（`g2.strata`，**不影響 `g2_passed`、超額與 t 值**）：(1) **日期匹配**——每個處理組事件減去同事件日對照組的平均 20 日報酬（無同日對照者略過並計數），以事件日叢集 bootstrap 給出超額與 95% CI；(2) **市況分層**——以基準 `SQUEEZE_BENCHMARK`（VOO）自該日起的 20 日報酬分「下跌（< −2%）／盤整／上漲（> +2%，`SQUEEZE_MARKET_BAND`）」，各狀態內重做處理組對照組比較；基準報酬未滿 20 日者排除並計數，基準無價格時顯示「基準價格不可得」。原因：目前已標註的事件集中在單一週，標的池含高 beta 與槓桿／反向 ETF，混合比較的差值主要反映 beta 與日期組成，而非擠壓進場本身的擇時價值。
 
@@ -332,9 +332,11 @@ G.2 另附「分層」參考輸出（`g2.strata`，**不影響 `g2_passed`、超
 ### 5.10 2025 全年度多資產動態轉倉回測基準（已封存）
 （離線回測引擎 `backtest_engine_2025.py`、回測腳本與報告已於引擎精簡時刪除，下方回測結果僅為歷史紀錄，無法再重現。）結論保留於 [`../strategies/04_dynamic_rollover_state_machine.md`](../strategies/04_dynamic_rollover_state_machine.md) §2.10：所有動態轉倉組合的 Sortino 皆低於單純持有（B&H）。
 
-### 5.11 自選標的進場顧問 (`WATCHLIST_ADVISOR_DRY_RUN`) 上線觀察與判讀準則
+### 5.11 自選標的進場顧問上線觀察與判讀準則（歷史校準脈絡，背景推播已於 `v106` 退役）
 
-本節衡量的是**投遞品質**（觸發頻率是否在可接受範圍），不是引擎的決策品質；
+> **現況說明**：原掛載於 30 分鐘盤中掃描的自選標的進場顧問背景推播（`advisory_entry_signal` 頻道與其外層總乾跑閘門）已於遷移 `v106` 退役（[`../platform/03_notification_center.md`](../platform/03_notification_center.md)）；`/x` 進場檢核頁籤（`symbol_view.py::btn_entry_rules` 呼叫 `entry_advisor.py::_evaluate_squeeze_long()` 與左／做空／Regime 評估器；`evaluate_entry_advice()` 為協調函式）現僅供終端按需檢核（不派發 DM，惟開啟 `ENABLE_REGIME_EVALUATION_LOG` 時仍持續寫入 `source = 'SYMBOL_VIEW'`），自選標的盤中主動推播全面收斂至推播引擎 v2.2（[`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md)）。本節保留為歷史 `source = 'WATCHLIST_ADVISOR'` 前向蒐集資料之解讀脈絡，不再代表現行線上推播開關。
+
+本節原衡量**投遞品質**（觸發頻率是否在可接受範圍），不是引擎的決策品質；
 判讀原則沿用 §5.8 的不對稱性——往保守方向（不放行、收緊門檻）可只憑觀察期
 資料，往激進方向（放行推播）須先確認觸發頻率落在合理區間。
 
@@ -343,29 +345,28 @@ $\Rightarrow$ `get_kv_cache` 永遠回 `None` $\Rightarrow$ 去重不會抑制�
 （與乾跑閘門和去重檢查的先後順序無關）。因此原始紀錄是「進場判定通過次數」而非
 「會送出的 DM 數」。盤中 09:30–16:00 共 13 個 30 分鐘週期，一個成立一整天的
 setup 會留下最多 13 筆紀錄但只會送 1 則 DM——**直接計數會高估 4～13 倍**，必須
-依下方查詢 1 以 (symbol, 日期, evaluator) 離線去重後再判讀；`ENTRY_SQUEEZE` 另以等級（`conditions_mask`）入鍵，即 (symbol, 日期, `conditions_mask`)，與擠壓推播的去重鍵一致（見下方判準口徑）。
+依下方查詢 1 以 (symbol, 日期, evaluator) 離線去重後再判讀；`ENTRY_SQUEEZE` 另以等級（`conditions_mask`）入鍵，即 (symbol, 日期, `conditions_mask`)，與當時擠壓推播的去重鍵一致（見下方判準口徑）。
 
 **陷阱二：不要用 `docker logs` 當主要來源。** `docker-compose.yml` 的
 `max-size: "10m"` / `max-file: "3"`（總計 30MB）會在一週內把日誌輪替掉，撈到的
 可能只剩最後一兩天。**主要來源是 `regime_evaluation_log`**（見 §6），它是結構化
 的且附帶當下實際使用的牆體／ATR／條件遮罩，可直接診斷觸發原因。
 
-**主判準（去重後的實際 DM 總量，非進場判定通過次數）**：
+**歷史主判準（去重後的模擬 DM 總量，非進場判定通過次數）**：
 
-| 去重後 DM／週（全標的加總） | 判定 |
+| 去重後 DM／週（全標的加總） | 歷史判定 |
 | :--- | :--- |
-| $\le 5$ | **放行**（`WATCHLIST_ADVISOR_DRY_RUN` 改為 `false`） |
+| $\le 5$ | **放行**（當時供決定是否解除進場顧問總乾跑門檻；該路徑現已退役） |
 | $5 \sim 15$ | 收緊後再觀察一週。優先收緊條件三的空間門檻，**不要動去重鍵**（僅適用左側／做空鐵律；擠壓路徑見下方口徑） |
 | $> 15$ | **不放行** |
 
-錨定依據：2025 回測三檔標的全年僅觸發右側 3 次、III-B 0 次、左側 4 次，合計 7 次 $\Rightarrow$ 2.33 次/檔/年，外推至 88 檔約 **3.9 則／週**。該回測未實作 UOA 條件、且以 1h K 線代理 15m，會**低估** production 頻率，當時據此認為 5 則/週的放行線已含餘裕。**此錨定不涵蓋擠壓路徑**：回測只含右側、III-B 與左側三條路徑；右側（含 III-B）六重鐵律已於 2026-10-04 移除（§5.8 D 退役說明），多頭建倉改由擠壓路徑（`ENTRY_SQUEEZE`）判定。擠壓路徑另有日線事件研究（[`../strategies/10_multi_timeframe_squeeze_entry.md`](../strategies/10_multi_timeframe_squeeze_entry.md) §3.2），但 5 則/週的放行線並非依該研究訂定，本節也未據以重新錨定；擠壓路徑的實際則數見下方判準口徑（截至 2026-11-25 快照）。放行線數值不因此變更，是否調整由使用者決定。
+錨定依據：2025 回測三檔標的全年僅觸發右側 3 次、III-B 0 次、左側 4 次，合計 7 次 $\Rightarrow$ 2.33 次/檔/年，外推至 88 檔約 **3.9 則／週**。該回測未實作 UOA 條件、且以 1h K 線代理 15m，會**低估** production 頻率，當時據此認為 5 則/週的放行線已含餘裕。**此錨定不涵蓋擠壓路徑**：回測只含右側、III-B 與左側三條路徑；右側（含 III-B）六重鐵律已於 2026-10-04 移除（§5.8 D 退役說明），多頭建倉改由擠壓路徑（`ENTRY_SQUEEZE`）判定。擠壓路徑另有日線事件研究（[`../strategies/10_multi_timeframe_squeeze_entry.md`](../strategies/10_multi_timeframe_squeeze_entry.md) §3.2），但 5 則/週的放行線並非依該研究訂定，本節也未據以重新錨定；擠壓路徑的實際則數見下方判準口徑（截至 2026-11-25 快照）。
 
 **次要指標**：單檔觸發頻率每檔每週 0–2 次（抓「單一標的天天觸發」的異常，
 非主判準，見 [`01_dual_watchlist_pipelines.md`](01_dual_watchlist_pipelines.md)
 §5.4）；訊號後 5 日前向報酬（`source='WATCHLIST_ADVISOR'` → `forward-report`，
-見下方時間軸）；通知關閉率（`advisory_entry_signal` 是否被使用者關掉）；每輪
-管線耗時（派發掛在 `for ticker in watchlist` 內逐檔序列評估，88 檔各自發動進場判定（多頭建倉為擠壓規則的多時間框架 K 線與否決條件，左側／做空為各自的鐵律）的多次網路往返，`_resolve_candidate_radar` 的 `Semaphore(3)` 在序列
-呼叫下拿不到併發效益，應遠低於 1800 秒）。
+見下方時間軸）；通知關閉率（原 `advisory_entry_signal` 頻道開啟狀態）；每輪
+管線耗時。
 
 **evaluator → Regime／策略對照表**（`record_gate_reason()` 不寫 `regime` 欄位，
 但 `evaluator` 是忠實代理）：
@@ -376,19 +377,18 @@ setup 會留下最多 13 筆紀錄但只會送 1 則 DM——**直接計數會�
 | `ENTRY_RIGHT_B` | `REGIME_III_B_TREND_CONTINUATION`（已退役，同上） |
 | `ENTRY_LEFT` | `REGIME_I_LEFT_CATCH` / `LEFT_SIDE` |
 | `ENTRY_SHORT` | `REGIME_V_BREAKDOWN_CHASE` / `SHORT_SIDE` |
-| `ENTRY_SQUEEZE` | `RIGHT_SIDE` 與 `DYNAMIC` 中非左側、非做空的 Regime（多時間框架擠壓，[`../strategies/10_multi_timeframe_squeeze_entry.md`](../strategies/10_multi_timeframe_squeeze_entry.md)）；`conditions_mask` 存等級；只由 `WATCHLIST_ADVISOR` 與 `SYMBOL_VIEW` 寫入（`PORTFOLIO_MONITOR` 不寫） |
+| `ENTRY_SQUEEZE` | `RIGHT_SIDE` 與 `DYNAMIC` 中非左側、非做空的 Regime（多時間框架擠壓，[`../strategies/10_multi_timeframe_squeeze_entry.md`](../strategies/10_multi_timeframe_squeeze_entry.md)）；`conditions_mask` 存等級；現行仍由 `/x` 進場檢核（`SYMBOL_VIEW`）寫入，另有 `WATCHLIST_ADVISOR` 歷史列（`PORTFOLIO_MONITOR` 不寫） |
 | `REGIME_CLASSIFIER` | 僅分類，不代表進場判定通過，查詢須排除 |
 
-> ⚠️ 上表 `ENTRY_RIGHT`／`ENTRY_RIGHT_B` 自 2026-10-04 起已無寫入端，只剩歷史列。其餘 evaluator 除 `WATCHLIST_ADVISOR` 外另有其他來源：
-> `SYMBOL_VIEW`（`/x` 手動檢核）寫入 `ENTRY_LEFT`、`ENTRY_SHORT`、`ENTRY_SQUEEZE` 與 `REGIME_CLASSIFIER`；`PORTFOLIO_MONITOR`（持倉監控）在上表中只寫入 `ENTRY_SHORT` 與 `REGIME_CLASSIFIER`（做空進場情境 `SHORT_ENTRY` 的候選評估），不寫 `ENTRY_LEFT` 與 `ENTRY_SQUEEZE`；它另寫的出場分層 `EXIT_*`（§5.12）不在本表。
-> 下列查詢的 `source = 'WATCHLIST_ADVISOR'` 過濾**不可省**，混在一起算會嚴重高估。
+> ⚠️ 上表 `ENTRY_RIGHT`／`ENTRY_RIGHT_B` 自 2026-10-04 起已無寫入端，`WATCHLIST_ADVISOR` 背景推播亦自 `v106` 退役，只剩歷史列。其餘 evaluator 另有其他來源：
+> `SYMBOL_VIEW`（`/x` 手動檢核）相關紀錄與 `PORTFOLIO_MONITOR`（持倉監控）的 `ENTRY_SHORT` 與 `REGIME_CLASSIFIER`（做空進場情境 `SHORT_ENTRY` 的候選評估；不寫 `ENTRY_LEFT` 與 `ENTRY_SQUEEZE`；另寫的出場分層 `EXIT_*` 見 §5.12）需注意區分。
+> 下列歷史查詢的 `source = 'WATCHLIST_ADVISOR'` 過濾**不可省**，混在一起算會嚴重高估。
 
-> **判準口徑（2026-11-26 使用者決定）**：主判準納入擠壓路徑（`ENTRY_SQUEEZE`）。`ENTRY_RIGHT`／`ENTRY_RIGHT_B` 自 2026-10-04 起已無寫入端，多頭建倉改記 `ENTRY_SQUEEZE`（`nexus_core/market_analysis/intraday_pipeline/entry_advisor.py` 模組說明）；不納入則「$\le 5$ 則／週」只涵蓋左側與做空路徑，失去意義。
-> - **計的是全部路徑開啟時的總量**：派發函式 `_dispatch_entry_advisor_alert()`（`nexus_core/market_analysis/intraday_pipeline/pipeline.py`）先檢查 `WATCHLIST_ADVISOR_DRY_RUN`（全部路徑），再檢查 `SQUEEZE_ENTRY_DRY_RUN`（擠壓）與 `SHORT_ENTRY_DRY_RUN`（做空）。本判準只決定 `WATCHLIST_ADVISOR_DRY_RUN`；只翻轉它時實際只放行左側路徑，擠壓與做空推播仍須分別依 §5.8 G、§5.8 A 翻轉各自的旗標。三條路徑一起計數，確保任何旗標組合下的 DM 總量都不超過放行線；§5.8 G 本身沒有推播頻率條款。
-> - **擠壓路徑依等級去重**：擠壓推播的去重鍵以等級入鍵（`advisory_entry_{uid}_{SYM}_SQZ_T{n}_{日期}`，同日 T1 升級為 T3 會再推播一次），查詢對 `ENTRY_SQUEEZE` 以 (標的, 日期, `conditions_mask`) 去重；其餘路徑沿用 (標的, 日期, evaluator)。
+> **歷史判準口徑（2026-11-26 使用者決定）**：主判準納入擠壓路徑（`ENTRY_SQUEEZE`）。`ENTRY_RIGHT`／`ENTRY_RIGHT_B` 自 2026-10-04 起已無寫入端，多頭建倉改記 `ENTRY_SQUEEZE`；不納入則「$\le 5$ 則／週」只涵蓋左側與做空路徑，失去意義。
+> - **計的是全部路徑開啟時的總量**：當時背景派發函式先檢查進場顧問總乾跑旗標，再檢查 `SQUEEZE_ENTRY_DRY_RUN`（擠壓）與 `SHORT_ENTRY_DRY_RUN`（做空），三條路徑一起計數，確保任何旗標組合下的 DM 總量都不超過放行線；§5.8 G 本身沒有推播頻率條款。
+> - **擠壓路徑依等級去重**：當時擠壓推播的去重鍵以等級入鍵（`advisory_entry_{uid}_{SYM}_SQZ_T{n}_{日期}`），查詢對 `ENTRY_SQUEEZE` 以 (標的, 日期, `conditions_mask`) 去重；其餘路徑沿用 (標的, 日期, evaluator)。
 > - **依週判讀（口徑隨 2026-11-26 計畫核可）**：查詢 1 依週分組，週鍵 `wk` 為該週週一的日期（`date(d, 'weekday 0', '-6 days')`：先推到當週週日再退 6 天，週一起算），判讀取最近一個完整週。不用 `strftime('%Y-%W', …)`：1 月 1 日不是週一的年份，該格式會把跨年週拆成兩組（例：2025-12-29～31 為 `2025-52`、2026-01-01～04 為 `2026-00`）。擠壓 T1 的盤中觸發窗口於 2026-11-14 變更（§5.8 G），該日之前的週會低估擠壓頻率，不納入判讀。
-> - **擠壓路徑超量時的收緊方式（2026-11-27 使用者決定）**：上表「優先收緊條件三的空間門檻、不要動去重鍵」只適用左側／做空鐵律（擠壓規則沒有條件三）。擠壓路徑改在推播層加冷卻：**同一標的、同一擠壓等級，距上一次推播未滿 10 個交易日者不再推播**（不同等級含降級各自計算），與 §5.8 G.1 獨立事件的去重同口徑（`forward_log.SQUEEZE_DEDUP_TRADING_DAYS`）；進場規則、前向紀錄與 §5.8 G 的樣本不受影響。依據（看過資料後選定）：截至 2026-11-25 快照，擠壓的 195 則（標的, 日, 等級）套用冷卻後剩 73 則，2026-11-16 週由 10 則降為 3 則；其他週仍可能超過 5 則。
-> - **尚未實作**：推播冷卻與查詢 1 的對應去重，於擠壓推播接近通過 §5.8 G 時一併實作；在那之前查詢 1 的擠壓則數是**未套冷卻**的口徑。
+> - **擠壓路徑超量時的收緊方式（2026-11-27 使用者決定）**：上表「優先收緊條件三的空間門檻、不要動去重鍵」只適用左側／做空鐵律（擠壓規則沒有條件三）。擠壓路徑原擬於推播層加 10 交易日冷卻（與 §5.8 G.1 獨立事件的去重同口徑 `forward_log.SQUEEZE_DEDUP_TRADING_DAYS`）；後隨背景進場顧問推播於 `v106` 退役，該推播冷卻不再實作，查詢 1 的擠壓則數維持未套冷卻之歷史口徑。
 
 ```sql
 -- 1. 主判準：去重後的實際 DM 則數（依週，wk 為該週週一；含擠壓路徑，擠壓依等級另計）
@@ -417,12 +417,7 @@ WHERE source = 'WATCHLIST_ADVISOR' GROUP BY 1, 2 ORDER BY 1, 2;
 SELECT COUNT(*) FROM kv_cache WHERE key LIKE 'advisory_entry_%';
 ```
 
-**部署前必做（否則整週觀察空手而回）**：在 VPS 確認 `v075` 確實套用
-（`SELECT name FROM sqlite_master WHERE name LIKE 'regime_evaluation%';` 須印出
-`regime_evaluation_log` 與 `regime_evaluation_outcome` 兩張表），
-`ENABLE_REGIME_EVALUATION_LOG` 未被關閉，且 `/notif_settings` 的
-`advisory_entry_signal` 為開啟狀態——關閉時派發在第二道閘門就 `return`，連
-前向紀錄都不會寫。
+**歷史部署檢核註記（已退役）**：當時須確認 `v075`（`regime_evaluation_log` 與 `regime_evaluation_outcome`）已套用且 `ENABLE_REGIME_EVALUATION_LOG` 開啟；原 `advisory_entry_signal` 頻道開關已隨 `v106` 退役，現行不再有背景 `WATCHLIST_ADVISOR` 寫入。
 
 **一週後判讀不了前向報酬**：`regime_outcome_labeler`（03:30 ET）要等已走完
 5 個交易日才回填走勢標註，跑滿一週只有第 1～2 天的訊號會被標註；
@@ -794,7 +789,7 @@ python -m calibration fetch-alpaca-1h --universe VOO,NVDA,META,GOOGL,TSLA,MU,PLT
 
 **目的**：事後檢視 GEX 牆突破／跌破推播（[`../microstructure/07_wall_break_verification.md`](../microstructure/07_wall_break_verification.md)）發出後，價格是否朝推播方向走得比大盤多。本命令唯讀、只產出報告：不寫任何資料庫、不改參數、不改通知。
 
-**資料**：`--snapshot-db` 的 `wall_break_events` 與 `notification_dispatch_log`（只取 `channel = 'alpha_wall_break'`；派送表不存在時略過對帳，事件表不存在則直接失敗）；各事件標的與 `VOO` 的調整後日線收盤（沿用 `macro_forward_report.load_prices`）。單一標的抓取失敗或無資料記為「價格不可得」；`VOO` 不可得則整份報告不產出。交易日曆＝美東今日**之前**的 `VOO` 日期，今日（含）以後的 K 棒不採用。
+**資料**：`--snapshot-db` 的 `wall_break_events` 與 `notification_dispatch_log`（取歷史 `channel = 'alpha_wall_break'` 對帳紀錄；`alpha_wall_break` 已於遷移 `v106` 退役、T+1 突破卡收斂至推播引擎 `push_engine_p1_entry`／`push_engine_p2_watch`；派送表不存在時略過對帳，事件表不存在則直接失敗）；各事件標的與 `VOO` 的調整後日線收盤（沿用 `macro_forward_report.load_prices`）。單一標的抓取失敗或無資料記為「價格不可得」；`VOO` 不可得則整份報告不產出。交易日曆＝美東今日**之前**的 `VOO` 日期，今日（含）以後的 K 棒不採用。
 
 **分組與參考日**：只評估 `CLOSE_BEYOND`（`WICK_REJECT` 只計入涵蓋率）；同一 (標的, 日期, 方向) 重複會記為涵蓋率錯誤。各分組再依方向拆成 `BREAKOUT`／`BREAKDOWN`。
 

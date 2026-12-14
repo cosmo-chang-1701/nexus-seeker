@@ -1,6 +1,6 @@
 # 多時間框架擠壓進場與加碼技術規格書 (Multi-Timeframe Squeeze Entry)
 
-> 狀態：2026-10 上線，**乾跑中**（`SQUEEZE_ENTRY_DRY_RUN = true`）。`/x` 面板立即顯示判定；推播需等前向樣本通過 [`../architecture/05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.8 G 的準則。日線事件研究（§3.2）顯示各等級**沒有統計顯著的擇時優勢**。實際推播另須外層總閘門 `WATCHLIST_ADVISOR_DRY_RUN = false`（[`../architecture/05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.11）。
+> 狀態：2026-10 上線，**`/x` 面板即時顯示判定**；原 30 分鐘背景進場顧問推播（`advisory_entry_signal`）及其總閘門已於遷移 `v106` 退役，自選標的盤中推播統一由推播引擎 v2.2（[`11_push_engine_v22.md`](11_push_engine_v22.md)）承擔。本規則仍供 `/x` 的「🔐 進場檢核」頁籤與持倉 `PYRAMID_ADD` 條件二～四使用；`SQUEEZE_ENTRY_DRY_RUN = true` 與 [`../architecture/05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.8 G 保留為歷史校準脈絡（日線事件研究 §3.2 顯示各等級**沒有統計顯著的擇時優勢**）。
 
 ## 1. 核心哲學與適用市場環境
 
@@ -21,7 +21,7 @@
 
 ### 1.3 適用範圍
 
-- 進場顧問（30 分鐘深度掃描的 `advisory_entry_signal`）與 `/x` 的「進場檢核」頁籤：交易策略為 `RIGHT_SIDE`，或 `DYNAMIC` 且 Regime 不是 I（左側）／V（做空）時。
+- `/x` 的「進場檢核」頁籤（`symbol_view.py::btn_entry_rules` 呼叫 `entry_advisor.py::_evaluate_squeeze_long`，僅按需顯示、永不推播 DM；原 30 分鐘背景推播頻道 `advisory_entry_signal` 已於遷移 `v106` 退役）：交易策略為 `RIGHT_SIDE`，或 `DYNAMIC` 且 Regime 不是 I（左側）／V（做空）時。
 - `PYRAMID_ADD` 條件二～四。
 - 左側（[`03_left_side_mean_reversion_ironclad.md`](03_left_side_mean_reversion_ironclad.md)）與做空（[`07_short_side_breakdown_ironclad.md`](07_short_side_breakdown_ironclad.md)）鐵律不受影響。
 
@@ -126,16 +126,15 @@ flowchart TD
     R -- 是 --> RW[附上壓力區警示：只標註、不擋]
     R -- 否 --> E[建議建倉：等級 + 部位 + 參考停損]
     RW --> E
-    E --> DR{WATCHLIST_ADVISOR_DRY_RUN 或 SQUEEZE_ENTRY_DRY_RUN 為 true?}
-    DR -- true --> FL[只寫前向紀錄 ENTRY_SQUEEZE]
-    DR -- false --> PUSH[推播 advisory_entry_signal]
+    E --> DR{僅 /x 按需檢核（背景推播已退役）}
+    DR -- "/x 進場檢核頁籤" --> FL[顯示於 /x 並以 source=SYMBOL_VIEW 寫入前向紀錄（不推播）]
+    DR -- "歷史背景掃描（v106 前）" --> HIST[regime_evaluation_log WATCHLIST_ADVISOR 歷史列]
 ```
 
-### 3.1 推播與前向紀錄
+### 3.1 前向紀錄與退役說明
 
-- 每次評估都寫 `regime_evaluation_log`（`evaluator = ENTRY_SQUEEZE`，`sub_mode` 存狀態、`conditions_mask` 存等級、矩陣與壓力區存 `features_json`），乾跑期間照常記錄。
-- 去重鍵以等級入鍵（`advisory_entry_{uid}_{SYM}_SQZ_T{n}_{日期}`）：同日 T1 升級為 T3 是新的、更強的訊號，會再推播一次。
-- 評估非 green（防禦訊號）時不推播進場，與左側／做空路徑一致。
+- 前向樣本存於 `regime_evaluation_log`（`evaluator = ENTRY_SQUEEZE`，`sub_mode` 存狀態、`conditions_mask` 存等級、矩陣與壓力區存 `features_json`）。
+- 原背景進場顧問獨立推播（`advisory_entry_signal`）已於遷移 `v106` 退役（`WATCHLIST_ADVISOR` 來源僅留歷史列）；`/x` 進場檢核頁籤（`symbol_view.py::btn_entry_rules` 呼叫 `entry_advisor.py::_evaluate_squeeze_long()`）僅互動顯示且**永不派發 DM**，惟當 `ENABLE_REGIME_EVALUATION_LOG` 開啟時仍會以 `source="SYMBOL_VIEW"` 將前向評估寫入 `regime_evaluation_log`。
 
 ### 3.2 日線事件研究結果（2026-10-04）
 
@@ -206,12 +205,12 @@ flowchart TD
   1. **不套用 VIX 倉位乘數**（建倉與加碼皆然，使用者 2026-10-04 決定）。`get_vix_sizing_multiplier(vix, "DIRECTIONAL_LONG")` 走的是賣方階梯，VIX < 15 時乘數為 0，會讓平靜行情（擠壓最常出現的時候）所有建議變成 0%、加碼股數恆為 0。VIX 階梯只保留作顯示。
   2. **進場顧問不套用 `max_satellite_budget_pct`**：判定以 `(strategy:symbol, 15m bar)` 跨使用者共用快取，與使用者無關；部位上限只在加碼（條件七）套用。
 - **錨點**：W、3D、65m 依 TradingView 文件的 Bar alignment 規則切分；Yahoo 與 TradingView 的資料源若有缺漏日，個別 K 棒仍可能不同。
-- **翻轉 `SQUEEZE_ENTRY_DRY_RUN`**：依 architecture/05 §5.8 G；由人工決定，不得因單一案例翻轉。實際推播另須 `WATCHLIST_ADVISOR_DRY_RUN = false`（§5.11 判準含擠壓路徑的 DM 量）。
-- **推播冷卻（規則已定、尚未實作）**：同一標的同一等級 10 個交易日內只推播一次，見 [`05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.11（2026-11-27 使用者決定）；接近通過 §5.8 G 時實作。
+- **翻轉 `SQUEEZE_ENTRY_DRY_RUN`（歷史規則）**：原依 architecture/05 §5.8 G 人工判定；隨背景進場顧問（`advisory_entry_signal`）於遷移 `v106` 退役，本模組不再執行背景自選推播，僅作為 `/x` 進場檢核頁籤與 `PYRAMID_ADD` 的判定依據（自選標的盤中推播改由 [`11_push_engine_v22.md`](11_push_engine_v22.md) 統一負責）。
+- **推播冷卻（歷史設計）**：原於 [`05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.11 記載「同一標的同一等級 10 個交易日內只推播一次」的頻率收緊方案，因背景進場顧問推播路徑退役而不再套用於主動推播（離線報告 `forward_log.SQUEEZE_DEDUP_TRADING_DAYS` 仍沿用該 10 日去重口徑）。
 
 ### 5.x /x 面板顯示（2026-10-07）
 
-`/x` 的 D 列維持日線即時值（含今日成型中 K 棒，盤中成型時 D 列時間標「（盤中成型中）」），日線 Green Dot 回看窗改用 `GREEN_DOT_LOOKBACK["D"]`（3 根，先前誤用 1 根）。（2026-12 奧卡姆版面：原「日線即時」擠壓強度／方向狀態／轉弱三行、Green Dot 獨立行與資料時間行已刪除，資訊併入下方矩陣與欄名；欄名格式為 `🌊 多時間框架動能 (週線 RSI x｜⚠️ 短線轉弱：…)`，由 `_x_momentum.render_momentum_field_name()` 組成。）矩陣含 W／3D／D／65m／15m／5m（`evaluate_symbol()` 的 `PsqMatrix`，只用已收盤 K 棒；成型中等級與已收盤不同時才附註；缺列顯示原因，共三種：`—（抓取失敗）`（來源 K 線抓取回空）、`—（K 棒不足 n/40）`（已收盤 K 棒少於 40 根）、`—（資料不足）`（原因不明，如 NYSE 交易日序號計算失敗導致 3D 缺席）；六列全缺時不列出矩陣），判定顯示在「🛡️ 執行與風控」欄位（2026-12 起已無 Target Lock 欄位）：非 `ENTRY` 一律單行 `現貨擠壓: {⚪ 無訊號|🟡 觀察|⛔ 否決|— 資料不足}（{原因}）`（狀態為無訊號且全局閘門有動能阻擋原因時用該原因，否則用判定 `reason` 去掉前綴）；只有 `ENTRY` 才展開 `現貨擠壓: 🟢 可進場 T{n} → 建議部位 x%`（T1 1%／T2 1.5%／T3 2.5%）及子行參考停損、日內衝突、觸發條件與壓力警示。**全局判定阻擋時**（`🚦 判定` 為 ⏸ 觀察名單，`verdict.blocked`，見 [`../valuation_pricing/03_skew_pcr_divergence_confluence.md`](../valuation_pricing/03_skew_pcr_divergence_confluence.md) §5.6），`ENTRY` 主行改為 `現貨擠壓: ⏸ 進場訊號 T{n} → 部位上限 x%（全局判定：觀察名單）`（T 缺失時只有「⏸ 進場訊號」，`⚠封頂` 標籤原樣保留於部位之後）；子行與推播獨立邏輯不變（但 `evaluate_squeeze_entry()` 本身對負 Gamma、低於 VWAP 與停損 $> 8.0\%$ 已直接回傳 `STATUS_VETOED`）。「🔐 進場檢核」頁籤與推播卡片（`create_squeeze_entry_embed()`）亦會同步檢核停損寬度：當進場價與停損價皆為正且 `stop_loss < entry_price` 時，若停損距離 $> 8.0\%$（`MAX_STOP_WIDTH_PCT`），即使 `status == "ENTRY"` 亦改為 `discord.Color.dark_magenta()` 與 `⏸ 觀察名單（停損超寬淘汰）`、`建議部位` 改為 `部位上限`，並於參考停損註記尾端附加 `⚠ 停損超寬（-x.xx% > 8.0%）`（仍保留「（D 擠壓區間低點與 20SMA 較低者 − 0.5×ATR₁D）」原句）；若僅由 `gate_note` 阻擋而停損未超寬，則改為 `⏸ 進場訊號（全局判定：觀察名單）`、`建議部位` 改為 `部位上限`，左側／做空鐵律全數通過改為 `⏸ 全數通過（全局判定：觀察名單）`；逐條件的通過標記不變。互動指令**不**呼叫 `evaluation_recorder`，不寫 DB。
+`/x` 的 D 列維持日線即時值（含今日成型中 K 棒，盤中成型時 D 列時間標「（盤中成型中）」），日線 Green Dot 回看窗改用 `GREEN_DOT_LOOKBACK["D"]`（3 根，先前誤用 1 根）。（2026-12 奧卡姆版面：原「日線即時」擠壓強度／方向狀態／轉弱三行、Green Dot 獨立行與資料時間行已刪除，資訊併入下方矩陣與欄名；欄名格式為 `🌊 多時間框架動能 (週線 RSI x｜⚠️ 短線轉弱：…)`，由 `_x_momentum.render_momentum_field_name()` 組成。）矩陣含 W／3D／D／65m／15m／5m（`evaluate_symbol()` 的 `PsqMatrix`，只用已收盤 K 棒；成型中等級與已收盤不同時才附註；缺列顯示原因，共三種：`—（抓取失敗）`（來源 K 線抓取回空）、`—（K 棒不足 n/40）`（已收盤 K 棒少於 40 根）、`—（資料不足）`（原因不明，如 NYSE 交易日序號計算失敗導致 3D 缺席）；六列全缺時不列出矩陣），判定顯示在「🛡️ 執行與風控」欄位（2026-12 起已無 Target Lock 欄位）：非 `ENTRY` 一律單行 `現貨擠壓: {⚪ 無訊號|🟡 觀察|⛔ 否決|— 資料不足}（{原因}）`（狀態為無訊號且全局閘門有動能阻擋原因時用該原因，否則用判定 `reason` 去掉前綴）；只有 `ENTRY` 才展開 `現貨擠壓: 🟢 可進場 T{n} → 建議部位 x%`（T1 1%／T2 1.5%／T3 2.5%）及子行參考停損、日內衝突、觸發條件與壓力警示。**全局判定阻擋時**（`🚦 判定` 為 ⏸ 觀察名單，`verdict.blocked`，見 [`../valuation_pricing/03_skew_pcr_divergence_confluence.md`](../valuation_pricing/03_skew_pcr_divergence_confluence.md) §5.6），`ENTRY` 主行改為 `現貨擠壓: ⏸ 進場訊號 T{n} → 部位上限 x%（全局判定：觀察名單）`（T 缺失時只有「⏸ 進場訊號」，`⚠封頂` 標籤原樣保留於部位之後）；子行與推播獨立邏輯不變（但 `evaluate_squeeze_entry()` 本身對負 Gamma、低於 VWAP 與停損 $> 8.0\%$ 已直接回傳 `STATUS_VETOED`）。「🔐 進場檢核」頁籤與推播卡片（`create_squeeze_entry_embed()`）亦會同步檢核停損寬度：當進場價與停損價皆為正且 `stop_loss < entry_price` 時，若停損距離 $> 8.0\%$（`MAX_STOP_WIDTH_PCT`），即使 `status == "ENTRY"` 亦改為 `discord.Color.dark_magenta()` 與 `⏸ 觀察名單（停損超寬淘汰）`、`建議部位` 改為 `部位上限`，並於參考停損註記尾端附加 `⚠ 停損超寬（-x.xx% > 8.0%）`（仍保留「（D 擠壓區間低點與 20SMA 較低者 − 0.5×ATR₁D）」原句）；若僅由 `gate_note` 阻擋而停損未超寬，則改為 `⏸ 進場訊號（全局判定：觀察名單）`、`建議部位` 改為 `部位上限`，左側／做空鐵律全數通過改為 `⏸ 全數通過（全局判定：觀察名單）`；逐條件的通過標記不變。主面板互動查詢（`symbol_deep_dive.py`）**不**呼叫 `evaluation_recorder`，不寫 DB；唯有「🔐 進場檢核」頁籤（`symbol_view.py::btn_entry_rules`）會於 `ENABLE_REGIME_EVALUATION_LOG` 開啟時以 `source="SYMBOL_VIEW"` 記錄前向評估，且同樣不派發 DM。
 
 ### 5.y 日內交叉檢核與前向紀錄（僅呈現，判定不動）
 
@@ -243,8 +242,8 @@ flowchart TD
 - `nexus_core/market_analysis/squeeze_entry/shadow_vetoes.py`：影子否決旗標計算（僅紀錄，不參與判定）。
 - `nexus_core/market_analysis/squeeze_entry/vetoes.py`：`resolve_long_entry_vetoes()`、`compute_macro_escape_tier()`。
 - `nexus_core/market_analysis/squeeze_entry/evaluator.py`：`evaluate_symbol()`（進場顧問與加碼共用）。
-- `nexus_core/market_analysis/intraday_pipeline/entry_advisor.py`：`_evaluate_squeeze_long()` 與策略路由。
-- `nexus_core/market_analysis/intraday_pipeline/pipeline.py`：`_dispatch_entry_advisor_alert()`（乾跑閘門、去重鍵）。
+- `nexus_core/market_analysis/intraday_pipeline/entry_advisor.py`：`_evaluate_squeeze_long()`（由 `symbol_view.py::btn_entry_rules` 呼叫）與 `evaluate_entry_advice()` 協調函式（`/x` 進場檢核專用）。
+- `nexus_core/database/migrations/v106_retire_legacy_watchlist_channels.py`：退役舊版背景進場顧問頻道 `advisory_entry_signal`。
 - `nexus_core/market_analysis/dynamic_rollover/pyramid_add.py`：加碼條件二～四。
 - `nexus_core/cogs/embed_builders/squeeze_entry_embeds.py`：`create_squeeze_entry_embed()`。
 - `nexus_core/cogs/unified_terminal/symbol_view.py`：`/x` 進場檢核頁籤。
