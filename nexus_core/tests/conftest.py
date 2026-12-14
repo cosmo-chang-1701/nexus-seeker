@@ -112,6 +112,17 @@ def mock_fetch_symbol_gex_metrics() -> Any:
 
 
 @pytest.fixture(autouse=True)
+def mock_gex_regular_session() -> Any:
+    """GEX 抓取在非常規交易時段會走「RTH 鎖定」分支；預設固定為盤中，避免測試
+    結果隨執行時刻改變。需要盤後情境的測試自行覆寫為 False。"""
+    with patch(
+        "market_analysis.index_microstructure._gex_session_is_regular",
+        return_value=True,
+    ) as mock:
+        yield mock
+
+
+@pytest.fixture(autouse=True)
 def mock_vwap_and_confirmed_bar() -> Any:
     """全域 mock TP3-終局平倉 (微觀結構出場決策矩陣) 所需的 VWAP 帶量失守判定
     (`_build_symbol_metrics`)，避免任何測試一旦提供非 None 的 radar 資料

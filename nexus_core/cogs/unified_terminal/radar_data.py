@@ -260,6 +260,58 @@ def _load_symbol_caches(sym: str, today_str: str) -> tuple[_KvSnapshot, Any, Any
     return kv, get_market_cache(sym, near_term=True), get_squeeze_cache(sym)
 
 
+def _to_ny_naive_df(raw_df: Any, tz: Any) -> Any:
+    """將非空的 DatetimeIndex K 線 DataFrame 正規化為 tz-naive 美東時間。"""
+    import pandas as pd
+
+    if raw_df is None or raw_df.empty or not isinstance(raw_df.index, pd.DatetimeIndex):
+        return None
+    if raw_df.index.tz is not None:
+        df_copy = raw_df.copy()
+        df_copy.index = df_copy.index.tz_convert(tz).tz_localize(None)
+        return df_copy
+    return raw_df
+
+
+async def _fetch_rth_session_vwap(sym: str, today_ny: Any) -> Optional[float]:
+    """RTH 抓取當日 Session VWAP；非今日 session 或失敗回傳 None。"""
+    from market_analysis import vwap_utils
+
+    try:
+        stats = await vwap_utils.fetch_session_stats(sym, force_refresh=False)
+    except Exception as e:
+        logger.warning(f"[{sym}] 抓取 RTH Session VWAP 失敗: {e}")
+        return None
+    if (
+        stats is None
+        or stats.session_date != today_ny
+        or not isinstance(stats.vwap, (int, float))
+        or isinstance(stats.vwap, bool)
+        or not math.isfinite(float(stats.vwap))
+        or float(stats.vwap) <= 0.0
+    ):
+        return None
+    return float(stats.vwap)
+
+
+async def _fetch_sto_caps_state(sym: str) -> tuple[bool, tuple[Any, ...], bool]:
+    """讀取 STO 追蹤開關與該標的尚未解除的 STO 封頂紀錄。"""
+    import config
+    from database import push_engine_state
+
+    tracking_enabled = bool(config.PUSH_ENGINE_DRY_RUN_LOG_ENABLED)
+    try:
+        records = await asyncio.to_thread(
+            push_engine_state.get_active_sto_caps,
+            push_engine_state.MODE_DRY_RUN,
+            sym,
+        )
+        return tracking_enabled, tuple(records), True
+    except Exception as e:
+        logger.warning(f"[{sym}] 讀取 STO 封頂狀態失敗: {e}")
+        return tracking_enabled, (), False
+
+
 class RadarDataMixin:
     async def _async_revalidate_market_cache(self, sym: str, price: float) -> Any:
         try:
@@ -325,16 +377,30 @@ class RadarDataMixin:
         from services import market_data_service
         from services.market_data_service import _EDGE_SNAPSHOT_MAX_AGE_SECONDS
         from datetime import datetime
+        from market_analysis import index_microstructure
         from market_time import ny_tz
+
+        is_rth = index_microstructure._gex_session_is_regular()
+        now_ny_dt = datetime.now(ny_tz)
+        today_str = now_ny_dt.strftime("%Y-%m-%d")
+        today_ny = now_ny_dt.date()
 
         quote = await market_data_service.get_quote(sym)
         price = quote.get("c", 0.0) if quote else 0.0
         current_volume = quote.get("volume") if quote else None
 
-        today_str = datetime.now(ny_tz).strftime("%Y-%m-%d")
-        # 所有 SQLite 讀取集中在這一次 to_thread 呼叫內完成，不佔用 event loop。
-        kv, market_cache_row, squeeze_cache = await asyncio.to_thread(
-            _load_symbol_caches, sym, today_str
+        # 所有 SQLite 讀取與（僅 RTH）VWAP 抓取組裝在同輪 await 中完成，不佔用 event loop。
+        async def _no_vwap() -> Optional[float]:
+            return None
+
+        (
+            (kv, market_cache_row, squeeze_cache),
+            (sto_tracking_enabled, sto_cap_records, sto_cap_records_ok),
+            session_vwap,
+        ) = await asyncio.gather(
+            asyncio.to_thread(_load_symbol_caches, sym, today_str),
+            _fetch_sto_caps_state(sym),
+            _fetch_rth_session_vwap(sym, today_ny) if is_rth else _no_vwap(),
         )
         radar_key = f"radar_terminal_{sym.upper()}"
         radar_raw, radar_age_seconds = kv.get_with_age(radar_key)
@@ -400,13 +466,39 @@ class RadarDataMixin:
             if isinstance(gex_cached, dict)
             else 0.0
         )
-        gex_is_stale = (
-            bool(gex_cached)
-            and (time.time() - gex_ts >= _EDGE_SNAPSHOT_MAX_AGE_SECONDS)
-        ) or bool(gex_data.get("_is_stale_cache"))
+        gex_rth_snapshot_ok: Optional[bool] = None
+        if not is_rth:
+            last_close_ts = index_microstructure.get_last_rth_close_ts()
+            if (
+                not gex_cached
+                or bool(gex_data.get("_is_stale_cache"))
+                or (last_close_ts is not None and gex_ts < last_close_ts)
+            ):
+                fetched_gex = await index_microstructure.fetch_symbol_gex_metrics(sym)
+                if isinstance(fetched_gex, dict) and fetched_gex:
+                    gex_data = fetched_gex
+                    fetched_ts = fetched_gex.get("_data_ts")
+                    if (
+                        isinstance(fetched_ts, (int, float))
+                        and not isinstance(fetched_ts, bool)
+                        and float(fetched_ts) > 0.0
+                    ):
+                        gex_ts = float(fetched_ts)
+                    elif fetched_gex.get("_is_stale_cache"):
+                        gex_ts = 0.0
+            gex_rth_snapshot_ok = (
+                not bool(gex_data.get("_is_stale_cache"))
+            ) and index_microstructure.is_last_rth_snapshot_ts(gex_ts)
+            gex_is_stale = not gex_rth_snapshot_ok
+        else:
+            gex_is_stale = (
+                bool(gex_cached)
+                and (time.time() - gex_ts >= _EDGE_SNAPSHOT_MAX_AGE_SECONDS)
+            ) or bool(gex_data.get("_is_stale_cache"))
 
         uoa_data: list[Any] = []
         uoa_from_radar = False
+        uoa_fetch_failed = False
         uoa_cached, uoa_age_seconds = kv.get_with_age(f"uoa_{sym.upper()}")
         if uoa_cached is not None and isinstance(uoa_cached, list):
             uoa_data = list(uoa_cached)
@@ -418,6 +510,7 @@ class RadarDataMixin:
             # 回退值的真實年齡就是快照年齡；None 會被嵌入層視為新鮮。
             uoa_age_seconds = radar_age_seconds
         else:
+            uoa_fetch_failed = True
             # UOA 快取未命中：不阻塞主流程，啟動非同步 SWR 自癒任務寫回快取（去重與節流）
             uoa_key = f"uoa_{sym.upper()}"
             if uoa_key not in _active_swr_tasks:
@@ -734,16 +827,37 @@ class RadarDataMixin:
                 and uoa_age_seconds >= _EDGE_SNAPSHOT_MAX_AGE_SECONDS
             )
 
-        psq_matrix_raw = radar_cache.get("psq_matrix") or kv.get(
-            f"psq_matrix_{sym.upper()}"
-        )
-        psq_matrix_fast: Optional[dict[str, dict[str, Any]]] = (
-            _serialize_psq_matrix(psq_matrix_raw)
-            if isinstance(psq_matrix_raw, dict) and psq_matrix_raw
-            else None
-        )
-        if not psq_matrix_fast:
-            psq_matrix_fast = None
+        kv_matrix = _serialize_psq_matrix(kv.get(f"psq_matrix_{sym.upper()}"))
+        rc_matrix = _serialize_psq_matrix(radar_cache.get("psq_matrix"))
+        if "D" in kv_matrix and "15m" in kv_matrix:
+            psq_matrix_fast: Optional[dict[str, dict[str, Any]]] = kv_matrix
+        elif "D" in rc_matrix and "15m" in rc_matrix:
+            psq_matrix_fast = rc_matrix
+        else:
+            merged_cached = dict(rc_matrix)
+            merged_cached.update(kv_matrix)
+            psq_matrix_fast = merged_cached or None
+
+        if (
+            not psq_matrix_fast
+            or "D" not in psq_matrix_fast
+            or "15m" not in psq_matrix_fast
+        ):
+            try:
+                from market_analysis.squeeze_entry import timeframes as _tf
+
+                async with _SWR_REVALIDATE_SEM:
+                    fetched_matrix, _ = await _tf.fetch_psq_matrix(sym)
+                serialized_backfill = _serialize_psq_matrix(fetched_matrix)
+                if serialized_backfill:
+                    merged_backfill = dict(psq_matrix_fast or {})
+                    merged_backfill.update(serialized_backfill)
+                    psq_matrix_fast = merged_backfill
+                    from database.cache import save_kv_cache
+
+                    await save_kv_cache(f"psq_matrix_{sym.upper()}", psq_matrix_fast)
+            except Exception as mtf_err:
+                logger.debug(f"[{sym}] Fast path 補抓 PSQ matrix 失敗: {mtf_err}")
 
         dte_er_fast, earnings_tte_hours_fast = await asyncio.to_thread(
             _load_cached_earnings_timing, sym
@@ -833,6 +947,13 @@ class RadarDataMixin:
             "earnings_tte_hours": earnings_tte_hours_fast,
             "uoa": uoa_data,
             "uoa_age_seconds": uoa_age_seconds,
+            "uoa_fetch_failed": uoa_fetch_failed,
+            "is_rth": is_rth,
+            "session_vwap": session_vwap,
+            "sto_tracking_enabled": sto_tracking_enabled,
+            "sto_cap_records": sto_cap_records,
+            "sto_cap_records_ok": sto_cap_records_ok,
+            "gex_rth_snapshot_ok": gex_rth_snapshot_ok,
             "atr_14": atr_14,
             "atr_15m": float(radar_cache.get("atr_15m") or 0.0),
             "ma20": float(ma20_val) if ma20_val is not None else None,
@@ -873,6 +994,8 @@ class RadarDataMixin:
                 "overhead_neg_gex_swamp": overhead_neg_swamp,
                 "gamma_flip": gamma_flip,
                 "adv_dollar_20d": adv_dollar_20d,
+                "net_gex_dte_le2": gex_data.get("net_gex_dte_le2"),
+                "net_gex_dte_gt2": gex_data.get("net_gex_dte_gt2"),
                 "_is_stale_cache": gex_is_stale,
             },
             "vp_data": {
@@ -908,15 +1031,19 @@ class RadarDataMixin:
         重新寫回）；GEX 仍走 Edge Snapshot。預設 False 行為與上述完全一致。
         """
         import time
+        import market_time
+        from market_analysis import index_microstructure
         from market_analysis.sentiment_engine import SentimentEngine
         from services import market_data_service
+
+        is_rth = index_microstructure._gex_session_is_regular()
+        today_ny = datetime.now(market_time.ny_tz).date()
 
         # 1. 取得 quote (必須即時，因為是價格)
         quote = await market_data_service.get_quote(sym)
         price = quote.get("c", 0.0) if quote else 0.0
 
         from market_analysis.index_microstructure import (
-            fetch_symbol_gex_metrics,
             calculate_positive_gex_depth_below,
             find_overhead_negative_gex_swamp,
             estimate_symbol_gamma_flip,
@@ -950,9 +1077,17 @@ class RadarDataMixin:
         else:
             iv_task = SentimentEngine.fetch_and_calculate_iv_metrics(sym)
             mp_task = SentimentEngine.get_unified_max_pain(sym)
-        gex_task = fetch_symbol_gex_metrics(sym)
+        gex_task = index_microstructure.fetch_symbol_gex_metrics(sym)
         pcr_task = SentimentEngine.calculate_pcr(sym)
         atr_15m_task = fetch_atr_15m(sym)
+        sto_task = _fetch_sto_caps_state(sym)
+
+        async def _no_vwap_slow() -> Optional[float]:
+            return None
+
+        vwap_task = (
+            _fetch_rth_session_vwap(sym, today_ny) if is_rth else _no_vwap_slow()
+        )
 
         (
             skew_data,
@@ -962,6 +1097,8 @@ class RadarDataMixin:
             gex_data,
             pcr_data,
             atr_15m,
+            (sto_tracking_enabled, sto_cap_records, sto_cap_records_ok),
+            session_vwap,
         ) = await asyncio.gather(
             skew_task,
             uoa_task,
@@ -970,6 +1107,8 @@ class RadarDataMixin:
             gex_task,
             pcr_task,
             atr_15m_task,
+            sto_task,
+            vwap_task,
         )
 
         # calculate_skew() 已在同一個 dict 內回傳 skew_percentile（且與它實際
@@ -1158,32 +1297,21 @@ class RadarDataMixin:
                     )
                     from services.llm_service import is_memory_safe
 
-                    df_daily_naive = df_hist
-                    if df_daily_naive.index.tz is not None:
-                        df_daily_naive = df_daily_naive.copy()
-                        df_daily_naive.index = df_daily_naive.index.tz_convert(
-                            market_time.ny_tz
-                        ).tz_localize(None)
+                    df_daily_naive = _to_ny_naive_df(df_hist, market_time.ny_tz)
                     now_ny = datetime.now(market_time.ny_tz).replace(tzinfo=None)
+                    df_15m_naive: Optional[pd.DataFrame] = None
                     df_5m_naive: Optional[pd.DataFrame] = None
                     if is_memory_safe():
-                        try:
-                            raw_5m = await get_history_df(
-                                sym, period="1mo", interval="5m"
-                            )
-                            if (
-                                raw_5m is not None
-                                and not raw_5m.empty
-                                and isinstance(raw_5m.index, pd.DatetimeIndex)
-                            ):
-                                df_5m_naive = raw_5m
-                                if df_5m_naive.index.tz is not None:
-                                    df_5m_naive = df_5m_naive.copy()
-                                    df_5m_naive.index = df_5m_naive.index.tz_convert(
-                                        market_time.ny_tz
-                                    ).tz_localize(None)
-                        except Exception:
-                            df_5m_naive = None
+                        gather_frames: tuple[Any, Any] = await asyncio.gather(
+                            get_history_df(sym, period="5d", interval="15m"),
+                            get_history_df(sym, period="1mo", interval="5m"),
+                            return_exceptions=True,
+                        )
+                        raw_15m, raw_5m = gather_frames[0], gather_frames[1]
+                        if not isinstance(raw_15m, BaseException):
+                            df_15m_naive = _to_ny_naive_df(raw_15m, market_time.ny_tz)
+                        if not isinstance(raw_5m, BaseException):
+                            df_5m_naive = _to_ny_naive_df(raw_5m, market_time.ny_tz)
                     ordinals = await asyncio.to_thread(
                         _session_ordinals,
                         df_daily_naive.index[0].date(),
@@ -1192,7 +1320,7 @@ class RadarDataMixin:
                     raw_matrix = await asyncio.to_thread(
                         build_matrix,
                         df_daily_naive,
-                        None,
+                        df_15m_naive,
                         df_5m_naive,
                         now_ny,
                         ordinals,
@@ -1248,6 +1376,16 @@ class RadarDataMixin:
             except Exception:
                 pass
 
+        gex_rth_snapshot_ok_slow: Optional[bool] = (
+            (
+                isinstance(gex_data, dict)
+                and bool(gex_data.get("_rth_locked"))
+                and not bool(gex_data.get("_is_stale_cache"))
+            )
+            if not is_rth
+            else None
+        )
+
         result = {
             "symbol": sym,
             "quote": quote,
@@ -1266,6 +1404,13 @@ class RadarDataMixin:
             "max_pain": mp_data,
             "uoa": uoa_data,
             "uoa_age_seconds": 0.0,
+            "uoa_fetch_failed": not uoa_fetched,
+            "is_rth": is_rth,
+            "session_vwap": session_vwap,
+            "sto_tracking_enabled": sto_tracking_enabled,
+            "sto_cap_records": sto_cap_records,
+            "sto_cap_records_ok": sto_cap_records_ok,
+            "gex_rth_snapshot_ok": gex_rth_snapshot_ok_slow,
             "previous_call_wall": prev_call_wall_val,
             "previous_put_wall": prev_put_wall_val,
             "gex_profile_data": {
@@ -1290,6 +1435,12 @@ class RadarDataMixin:
                     if vol_data.get("avg_volume_20", 0.0) > 0 and price > 0
                     else None
                 ),
+                "net_gex_dte_le2": gex_data.get("net_gex_dte_le2")
+                if isinstance(gex_data, dict)
+                else None,
+                "net_gex_dte_gt2": gex_data.get("net_gex_dte_gt2")
+                if isinstance(gex_data, dict)
+                else None,
                 "_is_stale_cache": bool(gex_data.get("_is_stale_cache", False))
                 if isinstance(gex_data, dict)
                 else False,

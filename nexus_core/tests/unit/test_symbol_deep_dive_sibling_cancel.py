@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 
 from cogs.unified_terminal.symbol_deep_dive import SymbolDeepDiveMixin
+from market_analysis.sentiment.uoa_detector import UoaFetchError
 from tests.unit.network_guard import NetworkGuard
 
 _MODULE = "cogs.unified_terminal.symbol_deep_dive"
@@ -371,6 +372,7 @@ async def test_success_path_unchanged() -> None:
         "skew_data",
         "pcr_data",
         "uoa_data",
+        "uoa_fetch_failed",
         "uoa_oi_missing",
         "sto_physical_cap_strikes",
         "max_pain_data",
@@ -428,3 +430,18 @@ async def test_success_path_unchanged() -> None:
             "calculation_mode": "OI",
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_uoa_fetch_error_marks_fetch_failed() -> None:
+    async def _detector(*args: Any, strict: bool = False, **kwargs: Any) -> Any:
+        # 與真實偵測器同契約：非 strict 時吞掉失敗回空清單
+        if strict:
+            raise UoaFetchError("chain unavailable")
+        return [], []
+
+    with _patched(uoa=_detector, squeeze=AsyncMock(return_value=None)):
+        raw = await _fetch(_DD())
+
+    assert raw["uoa_fetch_failed"] is True
+    assert raw["uoa_data"] == []

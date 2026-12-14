@@ -77,9 +77,32 @@ from market_analysis.sentiment.skew_taxonomy import (
     SKEW_DIVERGENCE_HIGH_PERCENTILE,
     SKEW_HIGH_DEFENSE_PERCENTILE,
     SKEW_TRIPLE_CONFLUENCE_PERCENTILE,
-    is_broad_market_positive,
     is_long_gamma_sqz_callwall_exempt,
-    priority_tracking_rank,
+)
+
+from market_analysis.x_guards import (
+    BADGE_WEEKLY_DOMINATED,
+    LABEL_BELOW_VWAP,
+    LABEL_DATA_DEGRADED,
+    LABEL_MACRO_OVERRIDE,
+    RR_MIN,
+    TEXT_STO_UNKNOWN,
+    TEXT_STO_UNTRACKED,
+    TEXT_STOP_TOO_WIDE,
+    UNKNOWN_MACRO,
+    MacroState,
+    compact_stop_plan,
+    confirmed_cap_strike,
+    data_degraded_tactical,
+    data_fail_closed_reasons,
+    is_below_vwap,
+    is_protective_alert,
+    is_weekly_dominated,
+    macro_allows_priority,
+    macro_override_active,
+    nearest_positive_gex_support,
+    short_dte_gex_share,
+    sto_tracking_note,
 )
 
 # 雷達表格不定長欄位的單元格上限：單列不得因上游異常字串撐破 1024 字元的
@@ -87,8 +110,6 @@ from market_analysis.sentiment.skew_taxonomy import (
 _RADAR_STO_CELL_MAX_CHARS = 24
 _RADAR_STO_UOA_CELL_MAX_CHARS = 56
 _RADAR_FREE_TEXT_CELL_MAX_CHARS = 72
-_RADAR_RR_MIN_THRESHOLD = 2.20
-_RADAR_MAX_STOP_WIDTH_PCT = 0.08
 
 
 # 薩姆規則早期預警水位 (低於觸發門檻 SAHM_THRESHOLD 的黃色警戒起點)
@@ -522,6 +543,36 @@ def _is_radar_row_skew_exempt(r: Dict[str, Any]) -> bool:
     )
 
 
+def _row_weekly_share(r: Dict[str, Any]) -> Optional[float]:
+    """萃取雷達列的 DTE≤2 淨 GEX 絕對值佔比；缺鍵時回 None。"""
+    if not isinstance(r, dict):
+        return None
+    gex_prof = r.get("gex_profile_data")
+    gex_met = r.get("gex_metrics")
+    if isinstance(gex_prof, dict) and (
+        "net_gex_dte_le2" in gex_prof or "net_gex_dte_gt2" in gex_prof
+    ):
+        return short_dte_gex_share(
+            gex_prof.get("net_gex_dte_le2"), gex_prof.get("net_gex_dte_gt2")
+        )
+    if isinstance(gex_met, dict) and (
+        "net_gex_dte_le2" in gex_met or "net_gex_dte_gt2" in gex_met
+    ):
+        return short_dte_gex_share(
+            gex_met.get("net_gex_dte_le2"), gex_met.get("net_gex_dte_gt2")
+        )
+    return short_dte_gex_share(r.get("net_gex_dte_le2"), r.get("net_gex_dte_gt2"))
+
+
+def _is_row_weekly_dominated(r: Dict[str, Any]) -> bool:
+    """盤中且週選（DTE≤2）主導時為 True。"""
+    return (
+        isinstance(r, dict)
+        and bool(r.get("is_rth", False))
+        and is_weekly_dominated(_row_weekly_share(r))
+    )
+
+
 def _psq_tf_light(entry: Any) -> str:
     """將單一時間框架擠壓狀態對應為燈號（🟢/🔴/🟡/⚪）。"""
     if entry is None:
@@ -607,66 +658,27 @@ def _format_mtf_resonance_cell(
 def _format_rr_stop_cell(
     price_val: float,
     call_wall: float,
-    put_wall: float,
     atr_15m_res: float,
-    sto_uoa_items: list[dict[str, Any]],
-    sto_strikes_filtered: Any,
-    uoa_barrier_cap: Optional[float],
+    support_strike: Optional[float],
+    confirmed_cap: Optional[float],
 ) -> str:
-    """計算上方目標空間對下方停損風險之 R/R 與停損價（>= 2.20x 標示 ✅）。"""
-    if price_val <= 0:
-        return "--"
-
-    overhead_caps: list[float] = []
-    for source in (
-        sto_uoa_items,
-        sto_strikes_filtered if isinstance(sto_strikes_filtered, list) else [],
-    ):
-        for item in source:
-            if not isinstance(item, dict):
-                continue
-            if not str(item.get("type", "")).upper().startswith("C"):
-                continue
-            if is_weekly_pin_noise_sto(item):
-                continue
-            strike = _safe_float(item.get("strike"), 0.0)
-            if math.isfinite(strike) and strike > price_val:
-                overhead_caps.append(strike)
-    if uoa_barrier_cap is not None and uoa_barrier_cap > price_val:
-        overhead_caps.append(uoa_barrier_cap)
-    hard_cap_sto: Optional[float] = min(overhead_caps) if overhead_caps else None
-
-    target_candidates = [v for v in (call_wall, hard_cap_sto) if v and v > price_val]
-    if not target_candidates:
-        return "--"
-    reward = min(target_candidates) - price_val
-    if reward <= 0:
-        return "--"
-
-    structural_invalidation_line = (
-        put_wall - _MICROSTRUCTURE_SL_STRUCTURAL_ATR_MULT * atr_15m_res
-        if put_wall > 0
-        else None
+    """使用 x_guards.compact_stop_plan 計算 R/R 與精簡停損（>= 2.20x 標示 ✅）。"""
+    plan = compact_stop_plan(
+        price_val,
+        atr_15m_res,
+        support_strike,
+        call_wall if call_wall > 0 else None,
+        confirmed_cap,
     )
-    risk_candidates: list[float] = [2.5 * atr_15m_res, price_val * 0.02]
-    if (
-        structural_invalidation_line is not None
-        and structural_invalidation_line < price_val
-    ):
-        risk_candidates.append(price_val - structural_invalidation_line)
-    risk = max(risk_candidates)
-    if risk <= 0:
+    if plan is None:
         return "--"
-
-    stop_price = round(price_val - risk, 2)
-    rr = round(reward / risk, 2)
-    stop_width_pct = risk / price_val
-    icon = (
-        "✅"
-        if rr >= _RADAR_RR_MIN_THRESHOLD
-        and stop_width_pct <= _RADAR_MAX_STOP_WIDTH_PCT + 1e-9
-        else "⛔"
-    )
+    if plan.too_wide:
+        return TEXT_STOP_TOO_WIDE
+    if plan.rr is None:
+        return "--"
+    stop_price = round(plan.stop_price, 2)
+    rr = round(plan.rr, 2)
+    icon = "✅" if rr >= RR_MIN else "⛔"
     stop_fmt = f"${stop_price:.2f}" if stop_price < 10 else f"${stop_price:.1f}"
     return f"{icon}{rr:.2f}x ({stop_fmt})"
 
@@ -1366,6 +1378,7 @@ def build_radar_scan_embed(
     user_id: int,
     *,
     market_regime: Optional[str] = None,
+    macro_state: Optional[MacroState] = None,
 ) -> List[discord.Embed]:
     """
     建構持倉/掛單/期權標的的批次掃描量化與情緒彙總 Embed 列表。
@@ -1397,25 +1410,19 @@ def build_radar_scan_embed(
     # 使用者設定與投組 Greeks 對所有列相同，整個 Embed 建構只查一次
     ctx_db = database.get_full_user_context(user_id)
 
-    effective_global_regime: Optional[str] = market_regime
-    if effective_global_regime is None:
-        for item in scan_results:
-            if isinstance(item, dict) and item.get("market_regime") is not None:
-                effective_global_regime = str(item["market_regime"])
-                break
+    effective_macro: MacroState = (
+        macro_state if isinstance(macro_state, MacroState) else UNKNOWN_MACRO
+    )
+    today_ny = datetime.now(market_time.ny_tz).date()
 
     ordered_results = list(scan_results)
-    if is_broad_market_positive(effective_global_regime):
+    if macro_allows_priority(effective_macro):
         ordered_results.sort(
             key=lambda row: (
                 0
-                if priority_tracking_rank(
-                    _is_radar_row_skew_exempt(row),
-                    str(row["market_regime"])
-                    if isinstance(row, dict) and row.get("market_regime") is not None
-                    else effective_global_regime,
-                )
-                == 1
+                if isinstance(row, dict)
+                and _is_radar_row_skew_exempt(row)
+                and not _is_row_weekly_dominated(row)
                 else 1
             )
         )
@@ -1452,9 +1459,18 @@ def build_radar_scan_embed(
         page_has_degraded_row = False
         page_has_proxy_put_wall = False
         page_has_macro_backwardation = False
+        page_sto_untracked = False
+        overridden_rows_count = 0
+        override_data_count = 0
+        override_macro_count = 0
+        override_vwap_count = 0
+        override_weekly_count = 0
 
         for r in chunk:
             sym = r["symbol"]
+            intraday = bool(r.get("is_rth", False))
+            weekly_share = _row_weekly_share(r)
+            weekly_dominated = intraday and is_weekly_dominated(weekly_share)
             insights = insights_by_sym.setdefault(sym, [])
             quote = r["quote"] or {}
             iv_metrics: Any = r.get("iv_metrics")
@@ -1729,8 +1745,14 @@ def build_radar_scan_embed(
                 val = iv_metrics.get("term_structure_ratio")
                 term_structure = float(val) if val is not None else 1.0
 
-            # 判斷 has_positive_gamma_support:
-            has_positive_gamma_support = net_gex > 10_000_000
+            # 判斷 has_positive_gamma_support: 盤中週選主導時取消正 Gamma 支撐
+            has_positive_gamma_support = (not weekly_dominated) and (
+                net_gex > 10_000_000
+            )
+            if weekly_dominated and weekly_share is not None:
+                insights.append(
+                    f"• {BADGE_WEEKLY_DOMINATED} 佔比 {weekly_share * 100:.0f}%"
+                )
             sqz_mom_val = _safe_float((r.get("psq_result") or {}).get("momentum", 0.0))
 
             vol_pcr = (
@@ -1869,11 +1891,6 @@ def build_radar_scan_embed(
                 _,
                 reanchored_up_meta,
             ) = _extract_radar_gex_and_callwall_meta(r)
-            row_regime = (
-                str(r["market_regime"])
-                if r.get("market_regime") is not None
-                else effective_global_regime
-            )
             is_skew_exempt = is_long_gamma_sqz_callwall_exempt(
                 net_gex_meta,
                 sqz_mom if not sqz_missing else None,
@@ -1885,7 +1902,9 @@ def build_radar_scan_embed(
                 is_sqz_expanding=is_sqz_expanding,
                 **_skew_exempt_structural_kwargs(struct_ctx),
             )
-            is_priority_one = priority_tracking_rank(is_skew_exempt, row_regime) == 1
+            if weekly_dominated:
+                is_skew_exempt = False
+            is_priority_one = is_skew_exempt and macro_allows_priority(effective_macro)
 
             # 穿透式 UOA 與偏離度聯動判定：當偏離度顯著時 (例如 |dist_pct| > 10%)
             if max_pain_strike > 0 and price_val > 0 and abs(dist_pct) > 10.0:
@@ -1896,13 +1915,24 @@ def build_radar_scan_embed(
                     "put_wall": put_wall,
                     "call_wall": call_wall_meta if call_wall_meta > 0 else None,
                     "previous_call_wall": (
-                        prev_call_wall_meta if prev_call_wall_meta > 0 else None
+                        None
+                        if weekly_dominated
+                        else (prev_call_wall_meta if prev_call_wall_meta > 0 else None)
                     ),
-                    "call_wall_reanchored_up": reanchored_up_meta,
+                    "call_wall_reanchored_up": (
+                        False if weekly_dominated else reanchored_up_meta
+                    ),
                     "net_gex": net_gex_meta,
                     "sqz_momentum": sqz_mom if not sqz_missing else None,
                     "is_sqz_expanding": is_sqz_expanding,
-                    "market_regime": row_regime,
+                    "market_regime": (
+                        "NORMAL"
+                        if (
+                            macro_allows_priority(effective_macro)
+                            and not weekly_dominated
+                        )
+                        else None
+                    ),
                     "gex_status": "NEGATIVE_GAMMA_ZONE"
                     if is_neg_gamma
                     else "POSITIVE_GAMMA",
@@ -2044,20 +2074,21 @@ def build_radar_scan_embed(
             oi_pcr_val = (
                 _safe_float(r.get("oi_pcr")) if r.get("oi_pcr") is not None else None
             )
-            sto_strikes_cache = radar_cache.get("sto_strikes")
-            if isinstance(sto_strikes_cache, list):
-                has_sto_veto = any(
-                    isinstance(s, dict)
-                    and _radar_sto_eligible(s)
-                    and str(s.get("type", "")).upper().startswith("C")
-                    and _safe_float(s.get("strike"), 0.0) > price_val
-                    for s in sto_strikes_cache
+            raw_sto_records = r.get("sto_cap_records")
+            sto_cap_records = tuple(raw_sto_records) if raw_sto_records else ()
+            confirmed_sto_cap = confirmed_cap_strike(
+                sto_cap_records, price_val, as_of=today_ny
+            )
+            rule1_no_sto_veto = confirmed_sto_cap is None
+            if "sto_tracking_enabled" in r or "sto_cap_records_ok" in r:
+                sto_note = sto_tracking_note(
+                    bool(r.get("sto_tracking_enabled", True)),
+                    bool(r.get("sto_cap_records_ok", True)),
                 )
-                rule1_no_sto_veto = not has_sto_veto
-            else:
-                rule1_no_sto_veto = not bool(
-                    radar_cache.get("physical_cap_above_spot", False)
-                )
+                if sto_note == TEXT_STO_UNTRACKED:
+                    page_sto_untracked = True
+                elif sto_note == TEXT_STO_UNKNOWN:
+                    insights.append(f"• ⚠️ {TEXT_STO_UNKNOWN}")
 
             gex_prof_data_dict = r.get("gex_profile_data")
             gex_profile_gate = (
@@ -2548,6 +2579,82 @@ def build_radar_scan_embed(
                     else "🟢 高Skew豁免：正Gamma動能擴張，續抱追蹤"
                 )
 
+            freshness = assess_radar_row(r)
+            raw_freshness_val = r.get("_freshness")
+            raw_freshness_dict: Dict[str, Any] = (
+                raw_freshness_val if isinstance(raw_freshness_val, dict) else {}
+            )
+            raw_gex_metrics_val = r.get("gex_metrics")
+            raw_gex_metrics_dict: Dict[str, Any] = (
+                raw_gex_metrics_val if isinstance(raw_gex_metrics_val, dict) else {}
+            )
+            raw_gex_prof_val = r.get("gex_profile_data")
+            raw_gex_prof_dict: Dict[str, Any] = (
+                raw_gex_prof_val if isinstance(raw_gex_prof_val, dict) else {}
+            )
+            if intraday:
+                gex_stale_for_gate = bool(
+                    raw_gex_metrics_dict.get("_is_stale_cache")
+                    or raw_gex_prof_dict.get("_is_stale_cache")
+                )
+                raw_gex_age = raw_freshness_dict.get("gex_age_seconds")
+            else:
+                gex_stale_for_gate = r.get("gex_rth_snapshot_ok") is False
+                raw_gex_age = None
+            gex_age_for_gate: Optional[float] = (
+                float(raw_gex_age)
+                if isinstance(raw_gex_age, (int, float))
+                and not isinstance(raw_gex_age, bool)
+                else None
+            )
+            raw_uoa_age = r.get("uoa_age_seconds")
+            uoa_age_for_gate: Optional[float] = (
+                float(raw_uoa_age)
+                if isinstance(raw_uoa_age, (int, float))
+                and not isinstance(raw_uoa_age, bool)
+                else None
+            )
+            degraded_reasons = data_fail_closed_reasons(
+                intraday=intraday,
+                gex_stale=gex_stale_for_gate,
+                gex_age_seconds=gex_age_for_gate,
+                uoa_missing=bool(r.get("uoa_fetch_failed") or r.get("uoa_missing")),
+                uoa_age_seconds=uoa_age_for_gate,
+                mp_degraded=freshness.mp_degraded,
+                matrix=psq_matrix,
+            )
+            row_overridden = False
+            if price_missing:
+                # 缺報價時現價為 0.0，避免「0 < put_wall」誤判為跌破底牆警示
+                tactical_adv = LABEL_DATA_DEGRADED
+                override_data_count += 1
+                row_overridden = True
+            elif degraded_reasons:
+                tactical_adv = data_degraded_tactical(tactical_adv)
+                override_data_count += 1
+                row_overridden = True
+            elif macro_override_active(effective_macro) and not is_protective_alert(
+                tactical_adv
+            ):
+                tactical_adv = LABEL_MACRO_OVERRIDE
+                override_macro_count += 1
+                row_overridden = True
+            elif (
+                intraday
+                and is_below_vwap(
+                    price_val if not price_missing else None, r.get("session_vwap")
+                )
+                and not is_protective_alert(tactical_adv)
+            ):
+                tactical_adv = LABEL_BELOW_VWAP
+                override_vwap_count += 1
+                row_overridden = True
+            if weekly_dominated:
+                override_weekly_count += 1
+                row_overridden = True
+            if row_overridden:
+                overridden_rows_count += 1
+
             if price_missing:
                 price_str_md = "--"
             elif dp_raw is None:
@@ -2585,14 +2692,22 @@ def build_radar_scan_embed(
                 sqz_missing,
                 uoa_dir_downgraded,
             )
+            gex_profile_for_stop = (
+                gex_prof_data_dict.get("gex_profile", {})
+                if isinstance(gex_prof_data_dict, dict)
+                else {}
+            )
+            if not isinstance(gex_profile_for_stop, dict):
+                gex_profile_for_stop = {}
+            support_strike_for_stop = nearest_positive_gex_support(
+                gex_profile_for_stop, price_val
+            )
             rr_stop_str = _format_rr_stop_cell(
                 price_val,
                 call_wall,
-                put_wall,
                 atr_15m_res,
-                sto_uoa_items,
-                sto_strikes_filtered,
-                uoa_barrier_cap,
+                support_strike_for_stop,
+                confirmed_sto_cap,
             )
             event_mp_str = _format_event_max_pain_cell(
                 r,
@@ -2618,7 +2733,6 @@ def build_radar_scan_embed(
             # 舊了」和「真正的結構性風險」混為一談，誤導使用者過度反應舊資料。
             # 非交易時段單純的年齡過期屬正常 (🌙)；MP 過期／降級或斷路器觸發才是
             # 真正的資料品質問題，維持較強烈的警語 (判定見 _radar_freshness)。
-            freshness = assess_radar_row(r)
             if freshness.is_benign_premarket:
                 if sym not in premarket_syms:
                     premarket_syms.append(sym)
@@ -2709,11 +2823,27 @@ def build_radar_scan_embed(
                 inline=False,
             )
 
-        embed.description = (
-            "⚠️總經事件防禦期：偵測到標的 IV 期限結構倒掛 (>1.05x)，全域賣方策略降級防禦。"
-            if page_has_macro_backwardation
-            else ""
-        )
+        desc_lines: list[str] = [f"大盤體制：{effective_macro.label}"]
+        if overridden_rows_count > 0:
+            override_parts: list[str] = []
+            if override_data_count:
+                override_parts.append(f"數據 {override_data_count}")
+            if override_macro_count:
+                override_parts.append(f"宏觀 {override_macro_count}")
+            if override_vwap_count:
+                override_parts.append(f"VWAP {override_vwap_count}")
+            if override_weekly_count:
+                override_parts.append(f"週選 {override_weekly_count}")
+            desc_lines.append(
+                f"本頁覆寫 {overridden_rows_count}/{len(chunk)}：{'・'.join(override_parts)}"
+            )
+        if page_sto_untracked:
+            desc_lines.append(f"⚠️ {TEXT_STO_UNTRACKED}")
+        if page_has_macro_backwardation:
+            desc_lines.append(
+                "⚠️總經事件防禦期：偵測到標的 IV 期限結構倒掛 (>1.05x)，全域賣方策略降級防禦。"
+            )
+        embed.description = "\n".join(desc_lines)
 
         # 獨立風控圖例與指標指引欄位 (避免擠佔表格 codeblock 字元數)
         legend_notes = (

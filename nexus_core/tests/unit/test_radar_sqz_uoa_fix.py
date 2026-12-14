@@ -3,9 +3,10 @@ import asyncio
 import pytest
 import pandas as pd
 from unittest.mock import AsyncMock, patch, MagicMock
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from database.squeeze_cache import save_squeeze_cache, get_squeeze_cache
+from market_analysis.push_engine.sto_cap import StoCapRecord, classify_sto_dte_bucket
 from market_analysis.sentiment.uoa_detector import detect_uoa
 from cogs.unified_terminal.cog import UnifiedTerminalCog
 from cogs.embed_builders.market_embeds import build_radar_scan_embed
@@ -235,6 +236,10 @@ def _build_entry_trigger_scan_result(**overrides: Any) -> dict:
             "gex_profile": {"210": -1_000_000.0, "225": 2_000_000.0},
         },
         "psq_result": {"momentum": 8.5, "direction": "🟢", "is_squeezing": False},
+        "psq_matrix": {
+            "D": {"momentum_value": 8.5, "momentum_color": "LightBlue"},
+            "15m": {"momentum_value": 1.0, "momentum_color": "LightBlue"},
+        },
         "uoa": [],
         "skew": 0.0,
         "skew_percentile": 50.0,
@@ -258,7 +263,21 @@ def _build_entry_trigger_scan_result(**overrides: Any) -> dict:
         ),
         (
             "sto_veto",
-            {"radar_cache": {"physical_cap_above_spot": True}},
+            {
+                "sto_cap_records": (
+                    StoCapRecord(
+                        symbol="AAPL",
+                        expiry=(date.today() + timedelta(days=14)).isoformat(),
+                        strike=240.0,
+                        detected_trade_date=date.today().isoformat(),
+                        dte_at_detection=14,
+                        dte_bucket=classify_sto_dte_bucket(14),
+                        status="CONFIRMED_HARD_CAP",
+                        sto_volume=5000,
+                        prev_day_oi=1000,
+                    ),
+                )
+            },
             40.0,
             "⛔ 禁止進場",
             "現貨重砲",

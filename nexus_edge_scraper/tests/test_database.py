@@ -310,3 +310,62 @@ def test_get_gex_snapshot_bad_pin_json_none(raw: str | None) -> None:
     row = database.get_gex_snapshot("AAPL")
     assert row is not None
     assert row["pin_noise"] is None
+
+
+def test_gex_snapshot_dte_split_roundtrip_and_none_overwrites() -> None:
+    database.save_gex_snapshot(
+        "AAPL", 100.0, 5.0, 105.0, 95.0, {}, None, 2.0, 3.0, record_history=False
+    )
+    row = database.get_gex_snapshot("AAPL")
+    assert row is not None
+    assert (row["net_gex_dte_le2"], row["net_gex_dte_gt2"]) == (2.0, 3.0)
+
+    database.save_gex_snapshot("AAPL", 100.0, 5.0, 105.0, 95.0, {})
+    row = database.get_gex_snapshot("AAPL")
+    assert row is not None
+    assert row["net_gex_dte_le2"] is None
+    assert row["net_gex_dte_gt2"] is None
+
+
+def test_gex_snapshot_record_history_false_skips_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(database, "GEX_HISTORY_ENABLED", True)
+    database.save_gex_snapshot(
+        "AAPL", 100.0, 5.0, 105.0, 95.0, {"100": 1.0}, record_history=False
+    )
+    assert database.get_gex_history("AAPL") == []
+    database.save_gex_snapshot("AAPL", 100.0, 5.0, 105.0, 95.0, {"100": 1.0})
+    assert len(database.get_gex_history("AAPL")) == 1
+
+
+def test_gex_snapshot_dte_split_migration_preserves_rows() -> None:
+    conn = database._get_connection()
+    try:
+        conn.executescript(
+            """
+            DROP TABLE gex_snapshot;
+            CREATE TABLE gex_snapshot (
+                symbol TEXT PRIMARY KEY,
+                spot REAL,
+                net_gex REAL,
+                call_wall REAL,
+                put_wall REAL,
+                gex_profile_json TEXT,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                expiry TEXT
+            );
+            INSERT INTO gex_snapshot (symbol, spot, gex_profile_json)
+            VALUES ('AAPL', 100.0, '{}');
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    database.init_db()
+    row = database.get_gex_snapshot("AAPL")
+    assert row is not None
+    assert row["spot"] == 100.0
+    assert row["net_gex_dte_le2"] is None
+    assert row["net_gex_dte_gt2"] is None

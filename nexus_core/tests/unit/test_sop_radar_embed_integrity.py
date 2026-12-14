@@ -10,6 +10,7 @@
 7. HVN/LVN 警示安全提取 vp_data。
 """
 
+from datetime import date, timedelta
 from typing import Any, Optional
 from unittest.mock import patch
 
@@ -19,6 +20,8 @@ from cogs.embed_builders.market_embeds import (
     build_radar_scan_embed,
 )
 from market_analysis.insights_engine import RiskInsightsContext
+from market_analysis.push_engine.sto_cap import StoCapRecord, classify_sto_dte_bucket
+from market_analysis.x_guards import TEXT_STOP_TOO_WIDE
 
 
 def _scan_row(**overrides: Any) -> dict[str, Any]:
@@ -38,6 +41,10 @@ def _scan_row(**overrides: Any) -> dict[str, Any]:
             "net_gex": 5_000_000.0,
         },
         "psq_result": {"momentum": 10.0, "direction": "Long", "is_squeezing": False},
+        "psq_matrix": {
+            "D": {"momentum_value": 10.0, "momentum_color": "LightBlue"},
+            "15m": {"momentum_value": 1.0, "momentum_color": "LightBlue"},
+        },
         "uoa": [],
         "skew": 0.0,
         "skew_percentile": 50.0,
@@ -260,50 +267,60 @@ def test_sto_cell_filters_straddles_and_debit_spreads() -> None:
 
 
 def test_rule1_sto_veto_dynamically_recalculated_by_current_spot() -> None:
-    """Rule 1 否決應依當下現價重算，現價穿越封頂履約價後應解除否決。"""
-    # 封頂清單為 Call $105.0
-    sto_caps = [{"strike": 105.0, "type": "CALL"}]
+    """Rule 1 否決應依當下現價重算，現價穿越 CONFIRMED 封頂履約價後應解除否決。"""
+    future_exp = (date.today() + timedelta(days=14)).isoformat()
+    confirmed_cap = StoCapRecord(
+        symbol="TEST",
+        expiry=future_exp,
+        strike=105.0,
+        detected_trade_date=date.today().isoformat(),
+        dte_at_detection=14,
+        dte_bucket=classify_sto_dte_bucket(14),
+        status="CONFIRMED_HARD_CAP",
+        sto_volume=5000,
+        prev_day_oi=1000,
+    )
+    provisional_cap = StoCapRecord(
+        symbol="TEST",
+        expiry=future_exp,
+        strike=105.0,
+        detected_trade_date=date.today().isoformat(),
+        dte_at_detection=14,
+        dte_bucket=classify_sto_dte_bucket(14),
+        status="PROVISIONAL_CAP_WARNING",
+        sto_volume=5000,
+        prev_day_oi=1000,
+    )
 
-    # 情境 1: 現價 100.0，封頂 105.0 > 100.0 -> Rule 1 否決生效 (禁止進場)
+    # 情境 1: 現價 100.0，CONFIRMED 封頂 105.0 > 100.0 -> Rule 1 否決生效 (禁止進場)
     row_below = _scan_row(
         quote={"c": 100.0, "dp": 0.0},
         gex_metrics={"call_wall": 100.0, "net_gex": 5_000_000.0},
         psq_result={"momentum": 5.0, "direction": "Long", "is_squeezing": False},
-        radar_cache={
-            "sto_strikes": sto_caps,
-            "physical_cap_above_spot": True,  # 快照時在現價之上
-        },
+        sto_cap_records=(confirmed_cap,),
     )
     table_below, _, _ = _build([row_below])
     assert "禁止進場：偵測到 STO 物理封頂" in table_below
 
-    # 情境 2: 現價已漲至 110.0，封頂 105.0 <= 110.0 -> Rule 1 否決解除
-    # 即使快照時的 physical_cap_above_spot 仍為 True，也必須依現價重算解除否決
+    # 情境 2: 現價已漲至 110.0，CONFIRMED 封頂 105.0 <= 110.0 -> Rule 1 否決解除
     row_above = _scan_row(
         quote={"c": 110.0, "dp": 5.0},
         gex_metrics={"call_wall": 110.0, "net_gex": 5_000_000.0},
         psq_result={"momentum": 5.0, "direction": "Long", "is_squeezing": False},
-        radar_cache={
-            "sto_strikes": sto_caps,
-            "physical_cap_above_spot": True,  # 舊快照殘留 True
-        },
+        sto_cap_records=(confirmed_cap,),
     )
     table_above, _, _ = _build([row_above])
     assert "禁止進場：偵測到 STO 物理封頂" not in table_above
 
-    # 情境 3: 封頂清單內為跨式結構腿 (structure_leg=True)，不合資格，不觸發否決
-    sto_straddle = [{"strike": 105.0, "type": "CALL", "structure_leg": True}]
-    row_straddle = _scan_row(
+    # 情境 3: 未確認（PROVISIONAL_CAP_WARNING）不得觸發否決
+    row_provisional = _scan_row(
         quote={"c": 100.0, "dp": 0.0},
         gex_metrics={"call_wall": 100.0, "net_gex": 5_000_000.0},
         psq_result={"momentum": 5.0, "direction": "Long", "is_squeezing": False},
-        radar_cache={
-            "sto_strikes": sto_straddle,
-            "physical_cap_above_spot": True,
-        },
+        sto_cap_records=(provisional_cap,),
     )
-    table_straddle, _, _ = _build([row_straddle])
-    assert "禁止進場：偵測到 STO 物理封頂" not in table_straddle
+    table_provisional, _, _ = _build([row_provisional])
+    assert "禁止進場：偵測到 STO 物理封頂" not in table_provisional
 
 
 def test_no_iv_data_does_not_trigger_weekly_expected_move_lower_alert() -> None:
@@ -468,6 +485,12 @@ def test_spcx_dte0_weekly_pin_noise_does_not_veto_or_cap_rr() -> None:
         symbol="SPCX",
         quote={"c": 129.0, "dp": 1.0},
         gex_metrics={"put_wall": 124.0, "call_wall": 145.0, "net_gex": 5_000_000.0},
+        gex_profile_data={
+            "put_wall": 124.0,
+            "call_wall": 145.0,
+            "net_gex": 5_000_000.0,
+            "gex_profile": {"124.0": 1_000_000.0},
+        },
         psq_result={"momentum": 5.0, "direction": "Long", "is_squeezing": False},
         uoa=[dte0_call_sto],
         radar_cache={
@@ -492,28 +515,19 @@ def test_spcx_dte0_weekly_pin_noise_does_not_veto_or_cap_rr() -> None:
     assert "禁止進場：偵測到 STO 物理封頂" not in table_near_cw
 
     # 直接驗證 _format_rr_stop_cell 忽略 DTE=0 WEEKLY_PIN_NOISE Call STO 封頂
-    # price=129, call_wall=145 -> reward=16; put_wall=124, atr_15m=0.8 -> stop=123.6, risk=5.4 -> rr=2.96x
-    rr_cell = _format_rr_stop_cell(
-        129.0,
-        145.0,
-        124.0,
-        0.8,
-        [dte0_call_sto],
-        [dte0_call_sto],
-        None,
-    )
+    # price=129, call_wall=145 -> reward=16; support=124, atr_15m=0.8 -> stop=123.6, risk=5.4 -> rr=2.96x
+    rr_cell = _format_rr_stop_cell(129.0, 145.0, 0.8, 124.0, None)
     assert rr_cell == "✅2.96x ($123.6)"
     table_main, _, _ = _build([row])
     assert "✅2.96x ($123.6)" in table_main
 
 
 def test_format_rr_stop_cell_enforces_8pct_stop_width_cap() -> None:
-    """即使 R/R >= 2.20x，只要停損寬度 > 8.0%，一律標示 ⛔ 而非 ✅。"""
-    # price=100, call_wall=130 -> reward=30; put_wall=91, atr_15m=1.0 -> stop=90.5, risk=9.5 (9.5% > 8.0%)
-    # rr = 30 / 9.5 = 3.16x >= 2.20，但停損寬度超標 -> 必須為 ⛔
-    wide_cell = _format_rr_stop_cell(100.0, 130.0, 91.0, 1.0, [], [], None)
-    assert wide_cell == "⛔3.16x ($90.5)"
+    """停損寬度 > 8.5% 時顯示「⛔ 停損過寬 (>8.5%)」，8.5% 內依 R/R 判 ✅/⛔。"""
+    # price=100, call_wall=130 -> reward=30; support=91, atr_15m=1.0 -> stop=90.5, risk=9.5 (9.5% > 8.5%)
+    wide_cell = _format_rr_stop_cell(100.0, 130.0, 1.0, 91.0, None)
+    assert wide_cell == TEXT_STOP_TOO_WIDE
 
-    # 邊界內：risk = 8.0 (8.0% <= 8.0%), reward = 20.0 -> rr = 2.50x >= 2.20 -> ✅
-    ok_cell = _format_rr_stop_cell(100.0, 120.0, 92.5, 1.0, [], [], None)
-    assert ok_cell == "✅2.50x ($92.0)"
+    # 邊界內：risk = 8.5 (8.5% <= 8.5%), reward = 20.0 -> rr = 2.35x >= 2.20 -> ✅
+    ok_cell = _format_rr_stop_cell(100.0, 120.0, 1.0, 92.0, None)
+    assert ok_cell == "✅2.35x ($91.5)"

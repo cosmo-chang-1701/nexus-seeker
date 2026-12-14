@@ -11,6 +11,7 @@ from cogs.embed_builders.market_embeds import (
     build_market_macro_overview_embed,
     build_radar_scan_embed,
 )
+from market_analysis.x_guards import MacroState
 
 
 def _scan(price: float, net_gex: float) -> List[Dict[str, Any]]:
@@ -27,6 +28,10 @@ def _scan(price: float, net_gex: float) -> List[Dict[str, Any]]:
             "uoa": [],
             "gex_metrics": {"put_wall": 50.0, "call_wall": 0.0, "net_gex": net_gex},
             "psq_result": {"is_squeezing": False, "momentum": 0.0},
+            "psq_matrix": {
+                "D": {"momentum_value": 0.0, "momentum_color": "Neutral"},
+                "15m": {"momentum_value": 0.0, "momentum_color": "Neutral"},
+            },
         }
     ]
 
@@ -244,6 +249,9 @@ def _calibration_base_row(symbol: str, **overrides: Any) -> Dict[str, Any]:
 def _render_with_regime(
     rows: List[Dict[str, Any]], *, market_regime: str = "NORMAL"
 ) -> str:
+    macro_state = (
+        MacroState("A", 1.0) if market_regime == "NORMAL" else MacroState("C", -2.0)
+    )
     with (
         patch(
             "database.notifications.get_user_notification_settings",
@@ -265,7 +273,9 @@ def _render_with_regime(
             return_value=(None, None, None),
         ),
     ):
-        embeds = build_radar_scan_embed(rows, "ALL", 12345, market_regime=market_regime)
+        embeds = build_radar_scan_embed(
+            rows, "ALL", 12345, market_regime=market_regime, macro_state=macro_state
+        )
     parts: List[str] = []
     for e in embeds:
         parts.append(str(e.description or ""))

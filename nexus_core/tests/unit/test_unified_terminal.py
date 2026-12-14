@@ -26,6 +26,16 @@ _MAX_SWR_DRAIN_ROUNDS = 10
 _SWR_DRAIN_TIMEOUT_SECONDS = 5.0
 
 
+async def _drain_background_tasks(before: set[asyncio.Task[Any]]) -> None:
+    """排空批次掃描衍生的 SWR 背景任務，避免寫入殘留到 teardown / 下一個測試。"""
+    drain_rounds = 0
+    async with asyncio.timeout(_SWR_DRAIN_TIMEOUT_SECONDS):
+        while spawned := asyncio.all_tasks() - before:
+            assert drain_rounds < _MAX_SWR_DRAIN_ROUNDS, f"背景任務未收斂：{spawned}"
+            await asyncio.gather(*spawned)
+            drain_rounds += 1
+
+
 @pytest.fixture
 def mock_bot() -> Any:
     bot = MagicMock()
@@ -636,12 +646,14 @@ async def test_symbol_hub_batch_scan_holdings(mock_interaction: Any, mock_bot: A
         mock_mp.return_value = {"max_pain": 145.0, "distance_pct": 3.4}
         mock_skew_p.return_value = 75.0
 
+        before = asyncio.all_tasks()
         await cog.symbol_hub.callback(  # type: ignore
             cog,  # type: ignore
             mock_interaction,
             symbol=None,
             scan_type=mock_choice,
         )
+        await _drain_background_tasks(before)
 
         assert mock_interaction.followup.send.called
         _, kwargs = mock_interaction.followup.send.call_args
@@ -717,12 +729,14 @@ async def test_symbol_hub_batch_scan_all(mock_interaction: Any, mock_bot: Any): 
         mock_mp.return_value = {"max_pain": 145.0, "distance_pct": 3.4}
         mock_skew_p.return_value = 75.0
 
+        before = asyncio.all_tasks()
         await cog.symbol_hub.callback(  # type: ignore
             cog,  # type: ignore
             mock_interaction,
             symbol=None,
             scan_type=mock_choice,
         )
+        await _drain_background_tasks(before)
 
         assert mock_interaction.followup.send.called
         _, kwargs = mock_interaction.followup.send.call_args
@@ -773,12 +787,14 @@ async def test_symbol_hub_batch_scan_watchlist(mock_interaction: Any, mock_bot: 
         mock_mp.return_value = {"max_pain": 145.0, "distance_pct": 3.4}
         mock_skew_p.return_value = 75.0
 
+        before = asyncio.all_tasks()
         await cog.symbol_hub.callback(  # type: ignore
             cog,  # type: ignore
             mock_interaction,
             symbol=None,
             scan_type=mock_choice,
         )
+        await _drain_background_tasks(before)
 
         assert mock_interaction.followup.send.called
         _, kwargs = mock_interaction.followup.send.call_args
@@ -820,6 +836,25 @@ async def test_symbol_hub_batch_scan_watchlist_many_pages_single_followup(
             "services.market_data_service.get_history_df", new_callable=AsyncMock
         ) as mock_hist_df,
         patch(
+            "services.macro_state_service.get_shared_macro_state",
+            new_callable=AsyncMock,
+        ) as mock_macro_state,
+        patch(
+            "market_analysis.squeeze_entry.timeframes.fetch_psq_matrix",
+            new_callable=AsyncMock,
+        ) as mock_psq_matrix,
+        patch(
+            "market_analysis.vwap_utils.fetch_session_stats",
+            new_callable=AsyncMock,
+        ) as mock_session_stats,
+        patch(
+            # 測試 DB 為 SQLite shared-cache 記憶體模式，背景 _revalidate_uoa 的
+            # 55 筆寫入會與併發 _load_symbol_caches 讀取在 kv_cache 上碰撞鎖表。
+            "database.cache.save_kv_cache",
+            new_callable=AsyncMock,
+            return_value=True,
+        ),
+        patch(
             "market_analysis.sentiment_engine.SentimentEngine.fetch_and_calculate_iv_metrics",
             new_callable=AsyncMock,
         ) as mock_iv,
@@ -839,6 +874,11 @@ async def test_symbol_hub_batch_scan_watchlist_many_pages_single_followup(
         mock_quote.return_value = {"c": 150.0, "dp": 1.2}
         mock_uoa.return_value = []
         mock_hist_df.return_value = None
+        from market_analysis.x_guards import UNKNOWN_MACRO
+
+        mock_macro_state.return_value = UNKNOWN_MACRO
+        mock_psq_matrix.return_value = ({}, None)
+        mock_session_stats.return_value = None
 
         mock_iv_metrics = MagicMock()
         mock_iv_metrics.iv_rank = 30.0
@@ -849,12 +889,14 @@ async def test_symbol_hub_batch_scan_watchlist_many_pages_single_followup(
         mock_mp.return_value = {"max_pain": 145.0, "distance_pct": 3.4}
         mock_skew_p.return_value = 75.0
 
+        before = asyncio.all_tasks()
         await cog.symbol_hub.callback(  # type: ignore
             cog,  # type: ignore
             mock_interaction,
             symbol=None,
             scan_type=mock_choice,
         )
+        await _drain_background_tasks(before)
 
     total_pages = 6
 
@@ -930,14 +972,7 @@ async def test_batch_scan_swr_background_tasks_stay_offline(
         )
         # 背景任務可能再衍生任務，持續排空到沒有新任務為止。
         # 輪數上限擋不住單一卡住的任務，另以整體逾時保護。
-        drain_rounds = 0
-        async with asyncio.timeout(_SWR_DRAIN_TIMEOUT_SECONDS):
-            while spawned := asyncio.all_tasks() - before:
-                assert (
-                    drain_rounds < _MAX_SWR_DRAIN_ROUNDS
-                ), f"背景任務未收斂：{spawned}"
-                await asyncio.gather(*spawned)
-                drain_rounds += 1
+        await _drain_background_tasks(before)
 
     for mock in _offline_swr_revalidation.values():
         mock.assert_awaited()
@@ -1152,7 +1187,7 @@ async def test_fetch_single_symbol_data_raw_forces_live_option_data(  # type: ig
         mock_gex.assert_awaited_once_with("NVDA", force_live=True)
         mock_skew.assert_awaited_once_with("NVDA", force_live=True)
         mock_pcr.assert_awaited_once_with("NVDA", force_live=True)
-        mock_uoa.assert_awaited_once_with("NVDA", force_live=True)
+        mock_uoa.assert_awaited_once_with("NVDA", force_live=True, strict=True)
         mock_mp.assert_awaited_once_with("NVDA", _retry=True)
         mock_iv.assert_awaited_once_with("NVDA", force_refresh=True)
         mock_unified_mp.assert_awaited_once_with(
@@ -1199,6 +1234,34 @@ def _offline_swr_revalidation(
     monkeypatch.setattr(_mds, "get_history_df", mocks["history"])
     monkeypatch.setattr(radar_data, "_active_swr_tasks", set())
     return mocks
+
+
+@pytest.fixture(autouse=True)
+def _offline_batch_scan_externals(monkeypatch: pytest.MonkeyPatch) -> None:
+    """批次掃描（/x scan_type:）在測試沙箱無網路時須隔離的外部資料邊界：
+    宏觀狀態（會觸發 nexus-edge / FRED）、PSQ 多時間框架矩陣回補（會觸發
+    1.5s 空資料重試）與 RTH Session VWAP 統計。測試內自行 patch 的同名目標
+    仍以測試自己的為準。"""
+    from market_analysis import vwap_utils
+    from market_analysis.squeeze_entry import timeframes as _tf
+    from market_analysis.x_guards import UNKNOWN_MACRO
+    from services import macro_state_service
+
+    monkeypatch.setattr(
+        macro_state_service,
+        "get_shared_macro_state",
+        AsyncMock(return_value=UNKNOWN_MACRO),
+    )
+    monkeypatch.setattr(
+        _tf,
+        "fetch_psq_matrix",
+        AsyncMock(return_value=({}, None)),
+    )
+    monkeypatch.setattr(
+        vwap_utils,
+        "fetch_session_stats",
+        AsyncMock(return_value=None),
+    )
 
 
 @pytest.fixture(autouse=True)
