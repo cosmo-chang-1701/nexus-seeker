@@ -10,7 +10,6 @@ from services import market_data_service
 from . import (
     analysis,
     holdings,
-    price_alerts,
     rollover,
     settings,
     system,
@@ -524,59 +523,6 @@ class TerminalCog(commands.Cog):
     )
     async def rollover_history(self, interaction: discord.Interaction) -> Any:
         return await rollover.rollover_history_impl(interaction)
-
-    # ------------------------------------------------------------------
-    # 個股 15 分鐘價量突破警報
-    # ------------------------------------------------------------------
-
-    @app_commands.command(
-        name="price_alert_set",
-        description="📊 設定個股 15 分鐘價量突破警報 (目標價、方向、放量倍數)",
-    )
-    @app_commands.choices(
-        direction=[
-            app_commands.Choice(
-                name="≥ 向上突破 (收盤價達到或超過目標價)", value="above"
-            ),
-            app_commands.Choice(
-                name="≤ 向下跌破 (收盤價達到或低於目標價)", value="below"
-            ),
-        ]
-    )
-    @app_commands.describe(
-        symbol="股票代號 (如 AAPL)",
-        target_price="目標價",
-        direction="觸發方向",
-        volume_multiplier="放量倍數門檻 (相對 20 根 15 分鐘均量，預設 1.5，設為 0 則不限制成交量)",
-    )
-    async def price_alert_set(
-        self,
-        interaction: discord.Interaction,
-        symbol: str,
-        target_price: float,
-        direction: app_commands.Choice[str],
-        volume_multiplier: float = 1.5,
-    ) -> Any:
-        return await price_alerts.price_alert_set_impl(
-            interaction, symbol, target_price, direction, volume_multiplier
-        )
-
-    @app_commands.command(
-        name="price_alert_list",
-        description="📊 列出目前所有個股 15 分鐘價量突破監測設定",
-    )
-    async def price_alert_list(self, interaction: discord.Interaction) -> Any:
-        return await price_alerts.price_alert_list_impl(interaction)
-
-    @app_commands.command(
-        name="price_alert_remove",
-        description="📊 移除一筆個股 15 分鐘價量突破監測",
-    )
-    @app_commands.describe(symbol="要移除的股票代號")
-    async def price_alert_remove(
-        self, interaction: discord.Interaction, symbol: str
-    ) -> Any:
-        return await price_alerts.price_alert_remove_impl(interaction, symbol)
 
 
 async def setup(bot: Any):  # type: ignore

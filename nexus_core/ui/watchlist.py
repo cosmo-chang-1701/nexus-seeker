@@ -159,24 +159,3 @@ class WatchlistPagination(discord.ui.View):
             title="編輯自選標籤", message="請從下方選單選擇一個自選標的來編輯它的標籤。"
         )
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
-
-    @discord.ui.button(
-        label="🔔 設定價格警報",
-        style=discord.ButtonStyle.secondary,
-        custom_id="set_alert",
-        row=2,
-    )
-    async def set_alert_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> Any:
-        from ui.watchlist_alerts import WatchlistAlertSelectView
-
-        view = WatchlistAlertSelectView(interaction.user.id)
-
-        from cogs.embed_builders.settings_embeds import create_info_embed
-
-        embed = create_info_embed(
-            title="設定價格警報",
-            message="請從下方選單選擇一個自選標的，設定 15 分鐘價量突破/跌破警報。",
-        )
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)

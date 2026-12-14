@@ -45,6 +45,10 @@ async def test_watchlist_pagination_ephemeral_edit(mock_asset_manager_class: Any
     pagination_view = WatchlistPagination(
         data=[], original_interaction=mock_original_interaction
     )
+    assert all(
+        getattr(child, "custom_id", None) != "set_alert"
+        for child in pagination_view.children
+    )
 
     # Simulate the user clicking "Edit Tags" button
     with patch("ui.watchlist_tags.WatchlistTagSelectView") as MockSelectView:

@@ -24,9 +24,6 @@ from cogs.embed_builders._embed_helpers import (
 from cogs.embed_builders.alert_embeds.downside_alerts import (
     create_downside_snapshot_embed,
 )
-from cogs.embed_builders.alert_embeds.market_signal_alerts import (
-    create_price_volume_alert_embed,
-)
 from cogs.embed_builders.alert_embeds.sentiment_feeds import (
     create_media_sentiment_embed,
 )
@@ -322,24 +319,6 @@ def test_downside_snapshot_unavailable_title_suffix() -> None:
     )
     assert "[降級模式]" in (embed.title or "")
     assert "降級模式" not in (create_downside_snapshot_embed(None, None).title or "")
-
-
-def test_price_volume_alert_zero_avg_volume_dash() -> None:
-    from datetime import datetime
-
-    from database.price_volume_watch import WatchDirection
-
-    watch = SimpleNamespace(
-        symbol="AAA", direction=WatchDirection.ABOVE, volume_multiplier=1.5,
-        target_price=10.0,
-    )  # fmt: skip
-    bar = SimpleNamespace(
-        volume=1000.0, avg_volume=0.0, close=11.0, bar_time=datetime(2026, 1, 2, 10, 0),
-    )  # fmt: skip
-    embed = create_price_volume_alert_embed(watch, bar)
-    text = _fields_text(embed)
-    assert "放大 \x1b[1;33m--x" in text or "--x" in text
-    assert "0.00x" not in text
 
 
 def test_media_sentiment_discloses_keyword_heuristic() -> None:

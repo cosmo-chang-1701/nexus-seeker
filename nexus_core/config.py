@@ -237,11 +237,6 @@ ALPACA_MAX_STREAM_SYMBOLS: int = int(get_env_or_secret("ALPACA_MAX_STREAM_SYMBOL
 ALPACA_MAX_BUFFER_BARS: int = 200  # 每檔保留的 1 分 K 根數 (約 3.3 小時)
 # get_quote Tier 0：最後一根「真實成交」1 分 K 的收盤時刻距今超過此秒數即不採用
 ALPACA_TIER0_MAX_AGE_SECONDS: int = 90
-# 15 分鐘價量警報改用串流 15 分 K 的開關 (預設 false = 影子模式：照舊以 yfinance
-# 判定，只記錄兩者差異)。開啟後也只有 ALPACA_LARGE_CAP_SYMBOLS 會改走串流。
-ALPACA_PV_ALERT_LIVE = (
-    get_env_or_secret("ALPACA_PV_ALERT_LIVE", "false").lower() == "true"
-)
 
 # 策略目標 Delta 參數
 TARGET_DELTAS = {"STO_PUT": -0.20, "STO_CALL": 0.20, "BTO_PUT": -0.50, "BTO_CALL": 0.50}

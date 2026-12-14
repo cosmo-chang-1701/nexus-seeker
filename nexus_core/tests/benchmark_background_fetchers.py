@@ -632,9 +632,6 @@ class BenchmarkSuite:
             FundamentalFilingMonitorCog,
         )
         from cogs.trading.pre_market import PreMarketCog
-        from cogs.trading.price_volume_alert_monitor import (
-            PriceVolumeAlertMonitorCog,
-        )
         from cogs.trading.wti_monitor import WtiMonitorCog
         from cogs.unified_terminal.cog import UnifiedTerminalCog
 
@@ -666,28 +663,6 @@ class BenchmarkSuite:
             self.record(
                 "Suite 4",
                 "wti_monitor",
-                "FAIL",
-                (time.perf_counter() - t0) * 1000,
-                str(e),
-            )
-
-        # 3. 模擬 15 分鐘價量突破監控
-        pv_cog = PriceVolumeAlertMonitorCog(bot)
-        pv_cog.price_volume_alert_monitor.cancel()
-        t0 = time.perf_counter()
-        try:
-            await pv_cog._evaluate_price_volume_alerts()
-            elapsed = (time.perf_counter() - t0) * 1000
-            self.record(
-                "Suite 4",
-                "price_volume_alert._evaluate_price_volume_alerts()",
-                "PASS",
-                elapsed,
-            )
-        except Exception as e:
-            self.record(
-                "Suite 4",
-                "price_volume_alert",
                 "FAIL",
                 (time.perf_counter() - t0) * 1000,
                 str(e),
