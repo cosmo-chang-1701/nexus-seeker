@@ -1,4 +1,4 @@
-# GEX 牆突破／跌破判讀與 T+1 確認推播技術規格書（自選標的，未校準）
+# GEX 牆突破／跌破判讀與 T+1 推播引擎收斂技術規格書（自選標的，未校準）
 
 ## 1. 核心哲學與適用市場環境
 
@@ -118,18 +118,17 @@ flowchart TD
     Trig --> UOA[抓取 UOA 與 Skew / 局部 GEX]
     UOA --> Gate[關卡: body / rvol / day_volume / flow / skew / local_gex]
     Gate --> Verdict{Kleene 判定}
-    Verdict -- CANDIDATE --> Rec1[寫入 wall_break_events]
+    Verdict -- CANDIDATE --> Rec1[寫入 wall_break_events<br/>盤中候選 DM 已退役]
     Verdict -- FAKE / UNDETERMINED --> Rec2[僅寫入 wall_break_events]
-    Rec1 --> Push[推播 alpha_wall_break 突破候選／跌破候選]
     Settle --> Final{T+1 判定}
-    Final -- CONFIRMED 跌破 --> Push2[推播 確認跌破]
-    Final -- CONFIRMED 突破 --> Card[T+1 進場卡 P1 / P2]
+    Final -- CONFIRMED 跌破 --> Rec4[僅更新事件列<br/>T+1 跌破 DM 已退役]
+    Final -- CONFIRMED 突破 --> Card[T+1 進場卡 P1 / P2<br/>收斂至 push_engine_p1_entry / push_engine_p2_watch]
     Final -- FAKE / UNDETERMINED --> Rec3[僅更新事件列]
 ```
 
-### 3.1 推播政策（使用者決議 2026-10-29）
+### 3.1 推播政策（自 `v106` 起收斂至統一推播引擎）
 
-**只推播真正的突破／跌破**：盤中 CANDIDATE（突破候選／跌破候選），以及 T+1 CONFIRMED（確認突破／確認跌破，含盤中為 UNDETERMINED 者）。FAKE 與 UNDETERMINED 一律只分類與記錄（供日後校準），不推播。T+1 CONFIRMED 的突破改以 §3.3 的進場卡呈現。盤中候選訊息的「📋 操作指引」首行為「（候選，待 T+1 確認；次日未收到確認推播即視為未成立）」。盤中候選與 T+1 確認跌破的 Embed 依 NexusEmbed 規範分為三個 ansi 樹狀欄位：「🎯 觸發事件」、「🧪 判定關卡」（T+1 為「🧪 T+1 定案檢核」）、「📋 操作指引」；盤中的「※ UOA 方向為日累積推斷（非逐筆成交方向）」揭露緊貼於判定關卡欄位之後，頁尾盤中標示「門檻未校準（PRE_CALIBRATION）｜錨點＝<錨點日> 收盤牆」，T+1 標示「門檻未校準（PRE_CALIBRATION）｜事件日 <日期>」。
+**僅推播 T+1 確認突破（`CONFIRMED` `BREAKOUT`）進場／觀察卡**：原獨立通知頻道 `alpha_wall_break` 已於遷移 `v106` 退役，盤中 `CANDIDATE` 突破候選／跌破候選 DM 與 T+1 `CONFIRMED` 跌破（`BREAKDOWN`）DM 一併移除（不再建構盤中候選或跌破通知）。`wall_anchor` 寫入、`wall_break_events` 盤中偵測與 T+1 結算、`FAKE`／`UNDETERMINED` 分類記錄以及 `_check_live_stop_touches` 均完整保留，作為推播引擎通道（`push_engine_ch1.py`／`push_engine_ch1_inputs.py`）與事後校準（`wall_break_report.py`）的資料基礎。T+1 `CONFIRMED` 的突破事件一律改以 §3.3 的進場／觀察卡呈現，並收斂派發至 `push_engine_p1_entry`（P1）與 `push_engine_p2_watch`（P2／FUND）。
 
 ### 3.2 使用者操作規則（來源框架，非系統驗證）
 
@@ -151,9 +150,9 @@ flowchart TD
 
 框架對假突破／假跌破的處置指令（例如反向操作）列於此處僅供使用者參考，系統不推播。
 
-### 3.3 T+1 進場卡（僅 BREAKOUT 的 CONFIRMED 事件）
+### 3.3 T+1 進場卡（僅 BREAKOUT 的 CONFIRMED 事件，收斂至推播引擎）
 
-T+1 定案為 CONFIRMED 的突破事件不再使用 §3.1 的 T+1 定案 Embed，改發「進場卡」：以 5 道風控閘門、T+1 結構再核對與資金試算決定 P1（准入買點）或 P2（觀察名單）。跌破方向的 T+1 確認推播維持原樣。系統不代為下單；所有門檻未經校準。
+T+1 定案為 CONFIRMED 的突破事件統一派發為「進場卡」：以 5 道風控閘門、T+1 結構再核對與資金試算決定 P1（准入買點，經 `push_engine_p1_entry` 推播）或 P2（觀察名單，經 `push_engine_p2_watch` 推播）。跌破方向與盤中候選已不再發送 DM（僅寫入 `wall_break_events` 供資料記錄）。系統不代為下單；所有門檻未經校準。
 
 #### 3.3.1 五道閘門（缺值與非有限值一律 fail-closed）
 
@@ -241,9 +240,9 @@ $$
 - **先認領、後推送**（claim-before-send）：認領後若 `notify()` 拋出例外不釋放認領（寧可漏推，不重複下單指令）；若 `notify()` 明確回傳 `False`（推播未入列）則釋放該次認領（`release_t1_send`）。認領（含 P1 上限的單一 SQL）或已發查詢失敗時不推送；僅卡片組裝時讀取當日計數或同日停損鎖失敗會 fail-closed 降為 P2。
 - 每位使用者每個 ET 日最多 `T1_DAILY_P1_CAP` = 2 張 P1，上限判斷與寫入為同一條 SQL。
 - P1 已發過的事件不再補發觀察卡。
-- 每日去重鍵：P1 為 `wall_break_t1p1_{uid}_{SYM}_{YYYYMMDD}`；`FUND` 觀察卡（升級、撞上限或確認期內全閘門通過結算）為 `wall_break_t1fund_{uid}_{SYM}_{YYYYMMDD}`；其餘結算 P2 沿用 `wall_break_t1_{uid}_{SYM}_BREAKOUT_{YYYYMMDD}`（日期皆為事件日）。
+- 每日去重鍵：P1 為 `push_live_t1_p1_{uid}_{SYM}_{YYYYMMDD}`；`FUND` 觀察卡（升級、撞上限或確認期內全閘門通過結算）為 `push_live_t1_fund_{uid}_{SYM}_{YYYYMMDD}`；其餘結算 P2 為 `push_live_t1_p2_{uid}_{SYM}_{YYYYMMDD}`（日期皆為事件日；統一納管於 `database/cache.py` 之 `push_live_` 每日清理白名單）。
 - `DispatchRecord`：P1 為 `ENTRY`／`TRUE_BREAKOUT_T1_P1`／`WALL_BREAK_T1_P1`（`exposure_ratio` 0.3）；P2 為 `INFO`／`TRUE_BREAKOUT_T1_P2`／`WALL_BREAK_T1_P2`。
-- `WALL_BREAK_ALERT_ENABLED` 關閉時只蒐集資料，不認領、不推播；使用者關閉 `alpha_wall_break` 時同樣不認領。
+- `WALL_BREAK_ALERT_ENABLED` 關閉時只蒐集資料，不認領、不推播；使用者同時關閉 `push_engine_p1_entry` 與 `push_engine_p2_watch` 時同樣不認領（僅開啟其一者，對應等級才推送，另一等級在寫入前擋下且不認領）。
 - **MDD 紅燈鎖定攔截**：`pipeline.py` 在進入認領前檢查 `mdd_guard_service.is_red_lockout_active(user_id)`；處於紅燈鎖定（含讀取失敗 fail-closed）時，T+1 卡片（P1 與 P2）皆不推播且不認領，避免消耗 `wall_break_t1_sent`。
 
 ---
@@ -275,11 +274,11 @@ $$
 | 逾期清掃年限 | 7 個日曆日 | 03:00 ET 維護：事件日早於此仍未結算者標 `EXPIRED` | `nexus_core/cogs/trading/scheduler.py`、`nexus_core/database/wall_break.py` |
 | `wall_anchor` 保留期 | 14 日 | 03:00 ET 維護 `purge_stale_wall_break()` | `nexus_core/database/wall_break.py` |
 | `wall_break_events`／`wall_break_t1_sent` 保留期 | 180 日 | 同上 | `nexus_core/database/wall_break.py` |
-| `WALL_BREAK_ALERT_ENABLED` | 預設 `true` | 環境變數；僅抑制推播 | `nexus_core/config.py` |
+| `WALL_BREAK_ALERT_ENABLED` | 預設 `true` | 環境變數；關閉時僅執行資料蒐集（略過 `_check_live_stop_touches` 與 T+1 卡片推播） | `nexus_core/config.py` |
 | `WALL_BREAK_FAST_PASS_ENABLED` | 預設 `true` | 環境變數；僅關閉 :03/:18/:33/:48 快速偵測，深度掃描偵測不受影響 | `nexus_core/config.py` |
 | `_WALL_BREAK_FAST_SLOT_MINUTES` | `(3, 18, 33, 48)` | 快速偵測時槽（15m K 收盤後約 3 分鐘；偵測延遲由 10–25 分鐘降至約 3 分鐘；收盤後 16:03／半日市 13:03 另補跑一輪以涵蓋收盤棒） | `nexus_core/market_analysis/intraday_pipeline/pipeline.py` |
 | `_FAST_EVAL_MAX_AGE_SECONDS` | `2400` (40 分鐘) | 快速路徑可用的深度評估快取最大年齡 | `nexus_core/market_analysis/intraday_pipeline/pipeline.py` |
-| 去重鍵前綴 | `wall_break_` | 已登記於每日去重清理白名單 | `nexus_core/database/cache.py` |
+| 去重鍵前綴 | `push_live_t1_` | T+1 突破／觀察卡去重前綴（`push_live_t1_p1_`／`push_live_t1_p2_`／`push_live_t1_fund_`），已登記於每日去重清理白名單 `push_live_` | `nexus_core/database/cache.py`、`nexus_core/market_analysis/intraday_pipeline/pipeline.py` |
 
 ---
 
@@ -302,12 +301,11 @@ $$
 ### 5.3 推播、去重與熔斷
 
 - 只有 CLOSE_BEYOND 事件在 T+1 結算；WICK_REJECT 事件直接終局為 FAKE，沒有 T+1 列。盤中為 FAKE 的 CLOSE_BEYOND 事件仍會結算並記錄。
-- 只推播盤中 CANDIDATE 與 T+1 CONFIRMED；FAKE／UNDETERMINED 只記錄。
+- 盤中 `CANDIDATE` 與 T+1 `BREAKDOWN`（跌破）不再推播 DM；唯有 T+1 `CONFIRMED` 突破（`BREAKOUT`）會以進場／觀察卡推播，其餘（`FAKE`／`UNDETERMINED`）僅分類與寫入資料庫。
 - 逾期未結算（事件日後第一個 NYSE 交易日之外才輪到結算）的 CLOSE_BEYOND 事件寫入 `t1_verdict = 'EXPIRED'`，只紀錄、不推播；超過 7 個日曆日仍未被掃描結算者由 03:00 ET 逾期清掃同樣寫成 `EXPIRED`（§2.6）。日後任何校準必須排除 EXPIRED 列；`wall-break-report`（[`../architecture/05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.21）只在 T+1 階段排除 `EXPIRED` 與未結算列（其盤中觀測照常採用）。
-- 去重鍵：`wall_break_{uid}_{SYM}_{direction}_{trigger}_{YYYYMMDD}` 與 `wall_break_t1_{uid}_{SYM}_{direction}_{YYYYMMDD}`；突破方向進場卡的鍵與持久去重見 §3.3.6。
-- 盤中候選與跌破 T+1 的 `DispatchRecord`，signal_kind 為 `INFO`、scenario 為標籤（進場卡的紀錄見 §3.3.6；只有被推播的案例會進 `notify`，故為 `TRUE_BREAKOUT`／`TRUE_BREAKDOWN`，T+1 加後綴 `_T1`）、action 為 `WALL_BREAK_CLOSE_BEYOND`（盤中候選）或 `WALL_BREAK_T1_CLOSE_BEYOND`（T+1 確認）。WICK_REJECT、FAKE、UNDETERMINED 不會派發，因此沒有派發紀錄。
-- 通知頻道 `alpha_wall_break`（📡 盤中情報、`INTEL`、`INTRADAY`、雜訊、預設開啟），標籤「🧱 GEX 牆突破／跌破確認推播 (自選標的，未校準)」，可於 `/notif_settings` 開關。遷移 `v097` 依使用者明確的 `alpha_price_volume_watch` 設定回填，已靜音盤中雜訊者不會被悄悄重新訂閱。
-- 熔斷開關 `WALL_BREAK_ALERT_ENABLED`（預設 true）只抑制推播，錨點、事件與 T+1 仍照常記錄。
+- 突破方向 T+1 進場卡的去重鍵（`push_live_t1_*`）與持久去重表 `wall_break_t1_sent` 見 §3.3.6；`DispatchRecord` 紀錄為 `ENTRY`／`TRUE_BREAKOUT_T1_P1`／`WALL_BREAK_T1_P1` 與 `INFO`／`TRUE_BREAKOUT_T1_P2`／`WALL_BREAK_T1_P2`。
+- 通知頻道收斂至 `push_engine_p1_entry`（P1 進場卡）與 `push_engine_p2_watch`（P2／FUND 觀察卡），由 `/notif_settings` 管控。原獨立頻道 `alpha_wall_break` 已於遷移 `v106_retire_legacy_watchlist_channels.py` 退役（歷史遷移 `v097` 仍維持凍結快照不改動）。
+- 熔斷開關 `WALL_BREAK_ALERT_ENABLED`（預設 `true`）為 `false` 時，僅執行 `active_monitor.process_symbol`（牆錨點、突破／跌破事件偵測與 T+1 結算記錄）；`pipeline.py` 會在之後直接返回，略過 `_check_live_stop_touches` 與所有 T+1 卡片推播（兩者皆受 `WALL_BREAK_ALERT_ENABLED` 閘控）。
 
 ### 5.4 未實作項目（如實揭露）
 
@@ -344,15 +342,15 @@ $$
 - `nexus_core/services/wall_break_service.py`
   - `WallBreakMonitor`: 錨點 upsert、precheck、UOA 抓取、事件落庫、T+1 結算與推播編排（每個標的每輪只評估一次，結果送給所有追蹤者）
 - `nexus_core/market_analysis/intraday_pipeline/pipeline.py`
-  - `IntradayScanPipeline`: 對每個自選標的呼叫 `WallBreakMonitor`，獨立於評估警報等級與進場顧問
+  - `IntradayScanPipeline`: 對每個自選標的呼叫 `WallBreakMonitor` 攝取牆錨點與突破／跌破事件、T+1 結算與 `_check_live_stop_touches`，並將 T+1 確認突破進場／觀察卡收斂派發至 `push_engine_p1_entry`／`push_engine_p2_watch`
 - `nexus_core/database/wall_break.py`
   - `wall_anchor`／`wall_break_events` 存取層與 `purge_stale_wall_break()`
 - `nexus_core/database/migrations/v101_add_t1_metrics_and_opex_reeval.py`
   - `wall_break_events.t1_metrics_json` 欄位與 `wall_break_t1_sent` 表
-- `nexus_core/database/migrations/v097_add_wall_break_tables.py`
-  - 建立 `wall_anchor`（PK symbol + trade_date）與 `wall_break_events`（UNIQUE symbol + trade_date + direction + trigger_kind，含 T+1 欄位），並回填 `alpha_wall_break`
+- `nexus_core/database/migrations/v097_add_wall_break_tables.py`、`nexus_core/database/migrations/v106_retire_legacy_watchlist_channels.py`
+  - `v097` 建立 `wall_anchor` 與 `wall_break_events`（歷史遷移當時回填 `alpha_wall_break`）；`v106` 退役 `alpha_wall_break` 並清理設定列
 - `nexus_core/cogs/embed_builders/wall_break_embeds.py`
-  - 盤中候選與 T+1 定案 Embed（欄位：觸發事件／判定關卡／操作指引；※ UOA 揭露置於判定關卡欄），以及 T+1 進場卡 Embed
+  - T+1 CONFIRMED 突破進場與觀察卡片 Embed（`create_wall_break_t1_entry_embed`）
 - `nexus_edge_scraper/gex_scraper.py`
   - 約每 30 分鐘重算 CallWall／PutWall 的來源
 - `nexus_core/market_analysis/volume_profile.py`
