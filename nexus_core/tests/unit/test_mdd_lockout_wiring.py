@@ -18,7 +18,6 @@ from market_analysis.mdd_lockout_policy import RED_LOCKOUT_EXIT_NOTE
 from tests.unit import test_allocation_drift_service as drift
 from tests.unit import test_wall_break_pipeline as wall
 from tests.unit.test_user_context_load_failed import _ctx
-from tests.unit.test_watchlist_advisor import _advice, _dispatch, _make_pipeline
 
 _RED = "services.mdd_guard_service.is_red_lockout_active"
 
@@ -59,19 +58,6 @@ async def test_t1_p1_exposure_ratio_follows_mdd_shares(_clean_t1: Any) -> None:
     assert kwargs["record"].action == "WALL_BREAK_T1_P1"
     assert ratio != 0.3
     assert f"= {round(ratio * 100)} 股" in wall._embed_text(sent)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("red", [True, False])
-async def test_entry_advisor_blocked_without_dedup_flag(red: bool) -> None:
-    pipeline = _make_pipeline()
-    notify = AsyncMock(return_value=True)
-    with _lockout(red), patch("services.notification_dispatcher.notify", new=notify):
-        kv = await _dispatch(pipeline, _advice())
-    assert notify.await_count == (0 if red else 1)
-    if red:
-        assert kv.saved == set()
-        assert not any("dedup_key" in c.kwargs for c in notify.await_args_list)
 
 
 # ── 持倉監控 ──────────────────────────────────────────────
@@ -256,9 +242,6 @@ async def _run_scan(red: bool) -> tuple[AsyncMock, AsyncMock]:
     )
     record = AsyncMock(return_value=True)
     service.ddp_inspector.record_signal = record  # type: ignore[method-assign]
-    service.run_iv_opportunity_scan = AsyncMock(  # type: ignore[method-assign]
-        return_value=[{"symbol": "AAA", "strategy": "CRUSH", "is_high_risk_vol": True}]
-    )
     notify = AsyncMock(return_value=True)
     with _lockout(red), patch(
         "cogs.trading.scan.database.get_all_watchlist", return_value=[(7, "AAA", 1)]
@@ -267,11 +250,11 @@ async def _run_scan(red: bool) -> tuple[AsyncMock, AsyncMock]:
         return_value=_ctx(False, option_alert_mode=1),
     ), patch(
         "cogs.trading.scan.is_channel_enabled", new=AsyncMock(return_value=True)
-    ), patch("cogs.embed_builder.create_ddp_embed", return_value=MagicMock()), patch(
-        "cogs.embed_builder.create_volatility_embed", return_value=MagicMock()
-    ), patch.object(cog, "_should_send_alert", new=AsyncMock(return_value=True)), patch(
-        "cogs.trading.scan.notify", notify
-    ):
+    ), patch(
+        "cogs.embed_builder.create_ddp_embed", return_value=MagicMock()
+    ), patch.object(
+        cog, "_should_send_alert", new_callable=AsyncMock, return_value=True
+    ), patch("cogs.trading.scan.notify", notify):
         await cog._run_market_scan_logic(is_auto=True)
     return notify, record
 
@@ -283,8 +266,6 @@ async def test_scan_pushes(red: bool) -> None:
     keys = [str(c.kwargs.get("dedup_key", "")) for c in notify.await_args_list]
     assert any(k.startswith("ddp_alert_") for k in keys) is (not red)
     assert record.await_count == (0 if red else 1)
-    # 高 IV 事件風險屬左尾防護，不受 MDD 紅燈限制
-    assert any("CRUSH" in k for k in keys)
 
 
 # ── 配置偏離 ──────────────────────────────────────────────

@@ -5,7 +5,7 @@ import logging
 import math
 import re
 from datetime import datetime, timedelta
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, Literal, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from market_time import ny_tz, is_market_open, is_within_post_close_window
@@ -133,7 +133,7 @@ def _seconds_until_next_slot(
 class IntradayScanPipeline:
     """
     盤中量化掃描與對沖背景處理管道。
-    每 30 分鐘執行一次，刷新 UOA 快取，並派發進場顧問與 GEX 牆突破通知。
+    每 30 分鐘執行一次，刷新 UOA 快取，並執行 GEX 牆突破偵測與 T+1 突破推播。
     """
 
     def __init__(self, bot: Any):
@@ -142,8 +142,6 @@ class IntradayScanPipeline:
         self._task: Optional[asyncio.Task] = None
         # 上一輪掃描開始時間，供 _seconds_until_next_slot 計算最小間隔。
         self._last_scan_started: Optional[datetime] = None
-        # 進場顧問 radar 補抓的併發上限 (比照 portfolio_monitor.py 的 Semaphore(3))。
-        self._radar_fetch_sem = asyncio.Semaphore(3)
         # GEX 牆突破／跌破：同一輪內同一標的只計算一次，多位使用者共用結果。
         from services.wall_break_service import WallBreakMonitor
 
@@ -216,227 +214,6 @@ class IntradayScanPipeline:
             await save_uoa_observations(sym, current_bar_ts(), uoa_list)
         except Exception as hist_err:
             logger.warning(f"[{sym}] UOA 歷史寫入失敗: {hist_err}")
-
-    async def _resolve_candidate_radar(self, symbol: str) -> Optional[Dict[str, Any]]:
-        """取得進場確認所需的 radar dict（quote / gex_profile_data / uoa / psq_result）。
-
-        沿用 cogs/trading/portfolio_monitor.py 的既有取得模式：先看共享快取
-        (`bot._latest_radar_data_cache`，300 秒保鮮窗)，命中就零額外網路；
-        未命中才經 UnifiedTerminalCog 補抓，且必須走 `self._radar_fetch_sem`。
-
-        ⚠️ 共享快取原本由 15 分鐘自選雷達寫入，該雷達推播已移除，
-        目前沒有寫入端——fallback 補抓是常態而非例外，Semaphore 不可省。讀取端
-        保留，日後若有其他迴圈寫入快取可直接受益。
-        取不到 (cog 缺失／抓取失敗) 一律回 None，呼叫端視為本輪略過 (fail-safe)。
-        """
-        import time
-
-        from market_analysis.intraday_pipeline.entry_advisor import (
-            _RADAR_FRESH_WINDOW_SECONDS,
-        )
-
-        sym = symbol.upper()
-        shared_cache = getattr(self.bot, "_latest_radar_data_cache", {}) or {}
-        shared_time = float(getattr(self.bot, "_latest_radar_cache_time", 0.0) or 0.0)
-        if (time.time() - shared_time) < _RADAR_FRESH_WINDOW_SECONDS:
-            cached = shared_cache.get(sym)
-            if isinstance(cached, dict):
-                return cached
-
-        terminal_cog = self.bot.get_cog("UnifiedTerminalCog")
-        if terminal_cog is None:
-            return None
-        async with self._radar_fetch_sem:
-            try:
-                data = await terminal_cog._fetch_sym_radar_data_slow(sym)
-            except Exception as e:
-                logger.warning(f"[{sym}] 進場顧問 radar 補抓失敗: {e}")
-                return None
-        return data if isinstance(data, dict) else None
-
-    async def _dispatch_entry_advisor_alert(
-        self,
-        user_id: int,
-        ticker: str,
-        watchlist_eval: Optional[WatchlistEvaluation],
-        ctx: Any,
-        now_ny: datetime,
-    ) -> None:
-        """自選標的進場顧問：依使用者交易策略做進場確認，成立時獨立推播一則進場
-        DM（含價位建議）。`LEFT_SIDE`／`SHORT_SIDE`（含 `DYNAMIC` 分到
-        Regime I／V 者）走各自的六重鐵律；其餘（`RIGHT_SIDE`、其他策略值，以及
-        `DYNAMIC` 中非左側、非做空的 Regime）走多頭建倉的多時間框架擠壓。
-
-        與 30 分鐘深度掃描的其他步驟**完全獨立**：不新增 `scenario`、不覆寫 `tactical`、
-        不受其他訊號約束，只受 `/notif_settings` 的
-        `advisory_entry_signal` 控制。策略分派與 `/x` 進場鐵律頁籤一致
-        (見 entry_advisor.py)。
-
-        閘門依序（便宜的先擋；**任何一道擋下都不燒去重旗標**）：
-          1. 評估非 green（SHIELD／Backwardation／premium-harvest）→ 不進場。
-             左側收租與右側追價矛盾，防禦訊號也不該被進場訊號蓋過。
-          2. 通知頻道。
-          3. radar → 進場確認（乾跑期間照常記錄前向蒐集）。
-          4. 三個乾跑旗標，依序檢查：`WATCHLIST_ADVISOR_DRY_RUN`（總閘門，全部路徑）
-             先擋；未擋時擠壓路徑再看 `SQUEEZE_ENTRY_DRY_RUN`、做空路徑再看
-             `SHORT_ENTRY_DRY_RUN`（左側路徑只受總閘門控制）。本路徑不經
-             portfolio_monitor 的派發迴圈，該處的乾跑閘門對此完全失效，必須在此
-             自行檢查。乾跑**不寫**去重旗標。
-          5. 每人每標的每訊號每日去重：擠壓路徑以等級入鍵（`SQZ_T{n}`，同日 T1
-             升級為 T3 是新的、更強的訊號），其餘路徑以 Regime（無則策略）入鍵。
-
-        任何一步失敗都只記錄警告，不影響同一輪其他標的的處理。
-        """
-        try:
-            if watchlist_eval is None:
-                return
-            if watchlist_eval.tactical.alert_level != "green":
-                sddm_route = str(
-                    getattr(watchlist_eval.tactical, "sddm_route", "") or ""
-                )
-                is_only_skew_red = (
-                    "機構避險背離" in sddm_route or "結構性情緒背離" in sddm_route
-                )
-                if not (
-                    is_only_skew_red and _is_evaluation_skew_exempt(watchlist_eval)
-                ):
-                    return
-
-            import config
-            import database
-            from market_analysis import evaluation_recorder
-            from market_analysis.dynamic_rollover.models import TradingStrategyMode
-            from market_analysis.intraday_pipeline.entry_advisor import (
-                evaluate_entry_advice,
-            )
-
-            if not await asyncio.to_thread(
-                database.is_notification_enabled, user_id, "advisory_entry_signal"
-            ):
-                return
-            if await mdd_guard_service.is_red_lockout_active(user_id):
-                return
-
-            strategy = (
-                str(getattr(ctx, "trading_strategy", "") or "")
-                or TradingStrategyMode.RIGHT_SIDE.value
-            )
-
-            radar = await self._resolve_candidate_radar(ticker)
-            if not radar:
-                # 擠壓規則只需要 K 線；左側／做空鐵律才依賴雷達的 GEX 資料。
-                if strategy in (
-                    TradingStrategyMode.LEFT_SIDE.value,
-                    TradingStrategyMode.SHORT_SIDE.value,
-                ):
-                    return
-                radar = {}
-            quote = radar.get("quote")
-            spot = 0.0
-            if isinstance(quote, dict):
-                try:
-                    spot = float(quote.get("c", 0.0) or 0.0)
-                except (TypeError, ValueError):
-                    spot = 0.0
-            if spot <= 0:
-                spot = float(watchlist_eval.metrics.current_price)
-
-            # 前向蒐集：乾跑期間也照常記錄，那正是觀察期的資料來源。獨立的 source
-            # 才不會與 PORTFOLIO_MONITOR / SYMBOL_VIEW 的同 bar 紀錄互相覆蓋。
-            token = evaluation_recorder.set_evaluation_source("WATCHLIST_ADVISOR")
-            try:
-                advice = await evaluate_entry_advice(
-                    strategy,
-                    ticker,
-                    radar,
-                    spot,
-                    phase1_price=float(watchlist_eval.metrics.buy_price_phase1),
-                )
-            finally:
-                evaluation_recorder.reset_evaluation_source(token)
-
-            if not advice.passed:
-                return
-
-            is_squeeze = advice.tier is not None
-            dry_run_tag: Optional[str] = None
-            if config.WATCHLIST_ADVISOR_DRY_RUN:
-                dry_run_tag = "WatchlistAdvisor"
-            elif is_squeeze and config.SQUEEZE_ENTRY_DRY_RUN:
-                dry_run_tag = "SqueezeEntry"
-            elif advice.direction == "SHORT" and config.SHORT_ENTRY_DRY_RUN:
-                dry_run_tag = "ShortEntry"
-            if dry_run_tag is not None:
-                logger.info(
-                    f"[{dry_run_tag}][DryRun] 略過進場顧問推播 (僅記錄前向紀錄，"
-                    f"不燒去重旗標): user={user_id} symbol={ticker.upper()} "
-                    f"strategy={advice.strategy} regime={advice.regime}"
-                )
-                return
-
-            # 擠壓路徑以等級入鍵：同日 T1 升級為 T3 是新的、更強的訊號。
-            signal_key = (
-                f"SQZ_T{advice.tier}"
-                if is_squeeze
-                else (advice.regime or advice.strategy)
-            )
-            cache_key = (
-                f"advisory_entry_{user_id}_{ticker.upper()}_"
-                f"{signal_key}_{now_ny.strftime('%Y%m%d')}"
-            )
-            if await asyncio.to_thread(database.get_kv_cache, cache_key):
-                return
-
-            from cogs.embed_builders.portfolio_embeds import create_entry_rules_embed
-            from cogs.embed_builders.squeeze_entry_embeds import (
-                create_squeeze_entry_embed,
-            )
-
-            if advice.squeeze is not None:
-                embed = create_squeeze_entry_embed(
-                    ticker.upper(),
-                    advice.squeeze,
-                    passed=advice.passed,
-                    reason=advice.reason,
-                    entry_price=advice.entry_price,
-                    stop_loss=advice.stop_loss,
-                    trading_strategy=advice.strategy,
-                    dynamic_regime=advice.regime,
-                )
-            else:
-                embed = create_entry_rules_embed(
-                    ticker.upper(),
-                    advice.passed,
-                    advice.reason.split(" | ") if advice.reason else [],
-                    trading_strategy=advice.strategy,
-                    dynamic_regime=advice.regime,
-                    dynamic_regime_reason=advice.regime_reason,
-                    structure_directive=advice.structure_directive,
-                    entry_price=advice.entry_price,
-                    stop_loss=advice.stop_loss,
-                    target=advice.target,
-                    rr_ratio=advice.rr_ratio,
-                )
-            from services.notification_dispatcher import notify
-            from services.notification_dispatch_recorder import DispatchRecord
-
-            await notify(
-                self.bot,
-                user_id,
-                "advisory_entry_signal",
-                embed=embed,
-                dedup_key=cache_key,
-                record=DispatchRecord(
-                    symbol=ticker.upper(),
-                    signal_kind="ENTRY",
-                    scenario=str(advice.regime or advice.strategy or ""),
-                    action="ENTRY_ADVICE",
-                    direction="SHORT" if advice.direction == "SHORT" else "LONG",
-                    price=advice.entry_price,
-                ),
-            )
-        except Exception as e:
-            logger.warning(f"[{ticker}] 進場顧問派發失敗 (uid={user_id}): {e}")
 
     async def _check_live_stop_touches(
         self,
@@ -512,11 +289,11 @@ class IntradayScanPipeline:
         monitor: Optional[Any] = None,
         watcher_user_ids: Optional[Sequence[int]] = None,
     ) -> None:
-        """GEX 牆突破／跌破推播（通道 alpha_wall_break）。
+        """GEX 牆突破／跌破偵測與 T+1 突破推播（通道 push_engine_p1_entry／push_engine_p2_watch）。
 
-        與進場顧問完全獨立。資料蒐集（錨點、事件、T+1 結算）一律執行，
-        即使推播開關關閉——事件表是前向蒐集紀錄。只推真突破：盤中 CANDIDATE 與
-        T+1 CONFIRMED；FAKE／UNDETERMINED 只記錄不推播。任何失敗只記錄警告。
+        資料蒐集（錨點、事件、T+1 結算）一律執行，即使推播開關關閉——事件表是
+        前向蒐集紀錄。盤中 CANDIDATE 與 T+1 跌破／FAKE／UNDETERMINED 僅記錄不推播，
+        僅 T+1 CONFIRMED 突破依閘門結果推播 P1／P2。任何失敗只記錄警告。
         """
         try:
             import config
@@ -535,82 +312,22 @@ class IntradayScanPipeline:
             stopout_check_failed = await self._check_live_stop_touches(
                 user_id, sym, watchlist_eval, now_et.strftime("%Y-%m-%d")
             )
-            if not outcome.intraday and not outcome.t1 and not outcome.t1_upgrades:
+            if not outcome.t1 and not outcome.t1_upgrades:
                 return
 
-            from cogs.embed_builders.wall_break_embeds import (
-                create_wall_break_embed,
-                create_wall_break_t1_embed,
-            )
-            from services.notification_dispatch_recorder import DispatchRecord
-            from services.notification_dispatcher import notify
-
-            for result in outcome.intraday:
-                if result.verdict != "CANDIDATE":
-                    continue
-                try:
-                    trig = result.trigger
-                    await notify(
-                        self.bot,
-                        user_id,
-                        "alpha_wall_break",
-                        embed=create_wall_break_embed(sym, result),
-                        dedup_key=(
-                            f"wall_break_{user_id}_{sym}_{trig.direction}_"
-                            f"{trig.trigger}_{trig.bar_time.strftime('%Y%m%d')}"
-                        ),
-                        record=DispatchRecord(
-                            symbol=sym,
-                            signal_kind="INFO",
-                            scenario=result.label,
-                            action=f"WALL_BREAK_{trig.trigger}",
-                            direction=(
-                                "LONG" if trig.direction == "BREAKOUT" else "SHORT"
-                            ),
-                            price=trig.close,
-                        ),
-                    )
-                except Exception as e:
-                    logger.warning(f"[{sym}] 牆突破盤中推播失敗 (uid={user_id}): {e}")
-
             for row, ev, t1 in outcome.t1:
-                if t1.verdict != "CONFIRMED":
+                if t1.verdict != "CONFIRMED" or ev.direction != "BREAKOUT":
                     continue
                 try:
-                    if ev.direction == "BREAKOUT":
-                        event_id = int(row["id"])
-                        await self._push_wall_break_t1_entry(
-                            user_id,
-                            sym,
-                            row,
-                            outcome.t1_metrics.get(event_id),
-                            outcome.t1_entry_decisions.get(event_id),
-                            upgrade=False,
-                            stopout_check_failed=stopout_check_failed,
-                        )
-                        continue
-                    event_date = str(row["trade_date"])
-                    await notify(
-                        self.bot,
+                    event_id = int(row["id"])
+                    await self._push_wall_break_t1_entry(
                         user_id,
-                        "alpha_wall_break",
-                        embed=create_wall_break_t1_embed(sym, event_date, ev, t1),
-                        dedup_key=(
-                            f"wall_break_t1_{user_id}_{sym}_{ev.direction}_"
-                            f"{event_date.replace('-', '')}"
-                        ),
-                        record=DispatchRecord(
-                            sym,
-                            "INFO",
-                            scenario=f"{t1.label}_T1",
-                            action="WALL_BREAK_T1_CLOSE_BEYOND",
-                            direction="LONG" if ev.direction == "BREAKOUT" else "SHORT",
-                            price=(
-                                watchlist_eval.metrics.current_price
-                                if watchlist_eval is not None
-                                else None
-                            ),
-                        ),
+                        sym,
+                        row,
+                        outcome.t1_metrics.get(event_id),
+                        outcome.t1_entry_decisions.get(event_id),
+                        upgrade=False,
+                        stopout_check_failed=stopout_check_failed,
                     )
                 except Exception as e:
                     logger.warning(f"[{sym}] 牆突破 T+1 推播失敗 (uid={user_id}): {e}")
@@ -683,7 +400,9 @@ class IntradayScanPipeline:
             build_t1_user_card_with_account,
         )
 
-        if not await is_channel_enabled(user_id, "alpha_wall_break"):
+        p1_enabled = await is_channel_enabled(user_id, "push_engine_p1_entry")
+        p2_enabled = await is_channel_enabled(user_id, "push_engine_p2_watch")
+        if not p1_enabled and not p2_enabled:
             return
         if await mdd_guard_service.is_red_lockout_active(user_id):
             logger.info(f"[{sym}] MDD 紅燈鎖定，T+1 卡片不推播 (uid={user_id})")
@@ -726,6 +445,16 @@ class IntradayScanPipeline:
             p1_sent_today,
             has_long_stopout_today=has_long_stopout_today,
         )
+        target_channel: Literal["push_engine_p1_entry", "push_engine_p2_watch"]
+        if card.tier == "P1":
+            if not p1_enabled:
+                return
+            target_channel = "push_engine_p1_entry"
+        else:
+            if not p2_enabled:
+                return
+            target_channel = "push_engine_p2_watch"
+
         in_confirm_window = is_within(now_et, CONFIRMATION_WINDOW_ET)
         p2_tier = (
             "FUND" if (upgrade or (decision.all_passed and in_confirm_window)) else "P2"
@@ -753,6 +482,9 @@ class IntradayScanPipeline:
             )
             if card.tier == "P1":
                 return
+            if not p2_enabled:
+                return
+            target_channel = "push_engine_p2_watch"
             claimed_tier = "FUND"
             claim = await claim_t1_send(
                 event_id, user_id, claimed_tier, today, T1_DAILY_P1_CAP
@@ -762,7 +494,7 @@ class IntradayScanPipeline:
 
         ymd = str(row["trade_date"]).replace("-", "")
         if card.tier == "P1":
-            dedup_key = f"wall_break_t1p1_{user_id}_{sym}_{ymd}"
+            dedup_key = f"push_live_t1_p1_{user_id}_{sym}_{ymd}"
             record = DispatchRecord(
                 sym,
                 "ENTRY",
@@ -774,9 +506,9 @@ class IntradayScanPipeline:
             )
         else:
             dedup_key = (
-                f"wall_break_t1fund_{user_id}_{sym}_{ymd}"
+                f"push_live_t1_fund_{user_id}_{sym}_{ymd}"
                 if claimed_tier == "FUND"
-                else f"wall_break_t1_{user_id}_{sym}_BREAKOUT_{ymd}"
+                else f"push_live_t1_p2_{user_id}_{sym}_{ymd}"
             )
             record = DispatchRecord(
                 sym,
@@ -790,7 +522,7 @@ class IntradayScanPipeline:
             sent = await notify(
                 self.bot,
                 user_id,
-                "alpha_wall_break",
+                target_channel,
                 embed=create_wall_break_t1_entry_embed(card),
                 dedup_key=dedup_key,
                 record=record,
@@ -1066,10 +798,6 @@ class IntradayScanPipeline:
                             ):
                                 uoa_refreshed.add(ticker.upper())
                                 await self._refresh_uoa_cache(ticker)
-                            # 進場顧問每檔標的每輪一律評估一次。
-                            await self._dispatch_entry_advisor_alert(
-                                uid, ticker, watchlist_eval, ctx, now_ny
-                            )
                             await self._dispatch_wall_break_alerts(
                                 uid, ticker, watchlist_eval
                             )
@@ -1080,7 +808,7 @@ class IntradayScanPipeline:
                                 exc_info=True,
                             )
 
-                # 進場顧問的前向蒐集紀錄於整個週期結束後一次批次寫入。
+                # 前向蒐集紀錄於整個週期結束後一次批次寫入。
                 from market_analysis import evaluation_recorder
 
                 await evaluation_recorder.flush_evaluations()

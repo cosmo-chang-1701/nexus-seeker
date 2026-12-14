@@ -1,7 +1,8 @@
 """單元測試：IntradayScanPipeline._dispatch_wall_break_alerts（牆突破推播掛鉤）。
 
-monitor 以 mock 取代，只驗證推播政策：僅盤中 CANDIDATE 與 T+1 CONFIRMED 進 notify，
-FAKE／UNDETERMINED 一律只記錄不推播；開關只關推播、不關資料蒐集；例外不外洩。
+monitor 以 mock 取代，只驗證推播政策：盤中 CANDIDATE 與 T+1 跌破／FAKE／UNDETERMINED
+一律只記錄不推播，僅 T+1 CONFIRMED 突破導向 push_engine_p1_entry / push_engine_p2_watch；
+開關只關推播、不關資料蒐集；例外不外洩。
 """
 
 from __future__ import annotations
@@ -106,31 +107,14 @@ async def _run(pipe: Any, uid: int = 7, enabled: bool = True) -> AsyncMock:
     return sent
 
 
-async def test_candidate_pushed_with_channel_dedup_and_record() -> None:
-    pipe, _ = _pipe(WallBreakOutcome(intraday=[_result("CANDIDATE")]))
-    sent = await _run(pipe)
-    assert sent.await_count == 1
-    args, kwargs = _last(sent)
-    assert args[1] == 7
-    assert args[2] == "alpha_wall_break"
-    assert kwargs["dedup_key"] == "wall_break_7_NVDA_BREAKOUT_CLOSE_BEYOND_20261029"
-    rec = kwargs["record"]
-    assert rec.symbol == "NVDA"
-    assert rec.signal_kind == "INFO"
-    assert rec.scenario == "TRUE_BREAKOUT"
-    assert rec.action == "WALL_BREAK_CLOSE_BEYOND"
-    assert rec.direction == "LONG"
-    assert rec.price == 101.0
-    assert kwargs["embed"] is not None
-
-
-async def test_breakdown_candidate_direction_short() -> None:
-    pipe, _ = _pipe(
-        WallBreakOutcome(intraday=[_result("CANDIDATE", direction="BREAKDOWN")])
+@pytest.mark.parametrize("direction", ["BREAKOUT", "BREAKDOWN"])
+async def test_intraday_candidate_never_pushed(direction: str) -> None:
+    pipe, process = _pipe(
+        WallBreakOutcome(intraday=[_result("CANDIDATE", direction=direction)])
     )
     sent = await _run(pipe)
-    assert _last(sent)[1]["record"].direction == "SHORT"
-    assert "BREAKDOWN" in _last(sent)[1]["dedup_key"]
+    process.assert_awaited_once()
+    sent.assert_not_called()
 
 
 @pytest.mark.parametrize("verdict", ["FAKE", "UNDETERMINED"])
@@ -166,20 +150,6 @@ async def test_monitor_exception_is_swallowed() -> None:
     process.side_effect = RuntimeError("boom")
     sent = await _run(pipe)
     sent.assert_not_called()
-
-
-async def test_notify_exception_is_swallowed_and_next_still_sent() -> None:
-    pipe, _ = _pipe(
-        WallBreakOutcome(
-            intraday=[_result("CANDIDATE"), _result("CANDIDATE", direction="BREAKDOWN")]
-        )
-    )
-    sent = AsyncMock(side_effect=[RuntimeError("dm failed"), True])
-    with patch("services.notification_dispatcher.notify", new=sent), patch(
-        "config.WALL_BREAK_ALERT_ENABLED", True
-    ):
-        await pipe._dispatch_wall_break_alerts(7, "NVDA", _eval())
-    assert sent.await_count == 2
 
 
 async def test_none_evaluation_does_not_raise() -> None:
@@ -259,14 +229,20 @@ async def _push(
     now: datetime,
     account: Optional[AccountSnapshot] = None,
     sent: Optional[AsyncMock] = None,
-    channel: bool = True,
+    channel: bool | dict[str, bool] = True,
 ) -> tuple[AsyncMock, AsyncMock]:
     pipe, _ = _pipe(outcome)
     sent = sent or AsyncMock(return_value=True)
     load = AsyncMock(return_value=account or _account())
+
+    async def _channel_enabled(_uid: int, ch: str) -> bool:
+        if isinstance(channel, dict):
+            return channel.get(ch, False)
+        return bool(channel)
+
     with patch("services.notification_dispatcher.notify", new=sent), patch(
         "services.notification_dispatcher.is_channel_enabled",
-        new=AsyncMock(return_value=channel),
+        side_effect=_channel_enabled,
     ), patch("config.WALL_BREAK_ALERT_ENABLED", True), patch(
         "market_analysis.intraday_pipeline.pipeline.datetime"
     ) as clock, patch(
@@ -298,11 +274,12 @@ def _sent_rows() -> list[tuple[Any, ...]]:
         conn.close()
 
 
-async def test_settle_confirmed_breakout_in_gap_pushes_p2_legacy_key() -> None:
+async def test_settle_confirmed_breakout_in_gap_pushes_p2() -> None:
     sent, _ = await _push(_settle(_at(10, 10)), _at(10, 10))
     assert sent.await_count == 1
-    kwargs = _last(sent)[1]
-    assert kwargs["dedup_key"] == "wall_break_t1_7_NVDA_BREAKOUT_20261130"
+    args, kwargs = _last(sent)
+    assert args[2] == "push_engine_p2_watch"
+    assert kwargs["dedup_key"] == "push_live_t1_p2_7_NVDA_20261130"
     assert kwargs["record"].action == "WALL_BREAK_T1_P2"
     assert kwargs["record"].signal_kind == "INFO"
     text = _embed_text(sent)
@@ -314,8 +291,9 @@ async def test_settle_confirmed_breakout_in_gap_pushes_p2_legacy_key() -> None:
 async def test_settle_inside_confirmation_window_direct_p1() -> None:
     sent, _ = await _push(_settle(_at(11, 40)), _at(11, 40))
     assert sent.await_count == 1
-    kwargs = _last(sent)[1]
-    assert kwargs["dedup_key"] == "wall_break_t1p1_7_NVDA_20261130"
+    args, kwargs = _last(sent)
+    assert args[2] == "push_engine_p1_entry"
+    assert kwargs["dedup_key"] == "push_live_t1_p1_7_NVDA_20261130"
     rec = kwargs["record"]
     assert (rec.signal_kind, rec.exposure_ratio, rec.price) == ("ENTRY", 0.3, 100.0)
     text = _embed_text(sent)
@@ -324,6 +302,7 @@ async def test_settle_inside_confirmation_window_direct_p1() -> None:
 
 async def test_settle_after_window_never_p1() -> None:
     sent, load = await _push(_settle(_at(15, 40)), _at(15, 40))
+    assert _last(sent)[0][2] == "push_engine_p2_watch"
     assert _last(sent)[1]["record"].action == "WALL_BREAK_T1_P2"
     load.assert_not_called()
 
@@ -332,7 +311,8 @@ async def test_upgrade_in_confirmation_window_pushes_p1_once() -> None:
     now = _at(12, 10)
     sent, _ = await _push(_upgrade(now), now)
     assert sent.await_count == 1
-    assert _last(sent)[1]["dedup_key"] == "wall_break_t1p1_7_NVDA_20261130"
+    assert _last(sent)[0][2] == "push_engine_p1_entry"
+    assert _last(sent)[1]["dedup_key"] == "push_live_t1_p1_7_NVDA_20261130"
     again, _ = await _push(_upgrade(_at(12, 40)), _at(12, 40))
     again.assert_not_called()
 
@@ -368,7 +348,8 @@ async def test_upgrade_funding_fail_pushes_single_fund_p2() -> None:
     poor = _account(boxx_shares=1.0)
     sent, _ = await _push(_upgrade(now), now, account=poor)
     assert sent.await_count == 1
-    assert _last(sent)[1]["dedup_key"] == "wall_break_t1fund_7_NVDA_20261130"
+    assert _last(sent)[0][2] == "push_engine_p2_watch"
+    assert _last(sent)[1]["dedup_key"] == "push_live_t1_fund_7_NVDA_20261130"
     assert _last(sent)[1]["record"].action == "WALL_BREAK_T1_P2"
     again, _ = await _push(_upgrade(now), now, account=poor)
     again.assert_not_called()
@@ -397,16 +378,12 @@ async def test_account_loaded_only_when_all_passed() -> None:
     load.assert_awaited_once()
 
 
-async def test_breakdown_confirmed_uses_legacy_embed() -> None:
+async def test_breakdown_confirmed_never_pushed() -> None:
     _, ev, res = _t1("CANDIDATE", 500.0, 400.0)
     down = replace(ev, direction="BREAKDOWN")
     outcome = WallBreakOutcome(t1=[(_row(), down, res)])
     sent, load = await _push(outcome, _at(12, 10))
-    assert sent.await_count == 1
-    kwargs = _last(sent)[1]
-    assert kwargs["dedup_key"] == "wall_break_t1_7_NVDA_BREAKDOWN_20261130"
-    assert kwargs["record"].action == "WALL_BREAK_T1_CLOSE_BEYOND"
-    assert "確認跌破" in kwargs["embed"].title
+    sent.assert_not_called()
     load.assert_not_called()
 
 
@@ -431,6 +408,8 @@ async def test_third_p1_same_day_downgraded() -> None:
     now = _at(12, 10)
     sent, _ = await _push(_upgrade(now), now)
     assert sent.await_count == 1
+    assert _last(sent)[0][2] == "push_engine_p2_watch"
+    assert _last(sent)[1]["dedup_key"] == "push_live_t1_fund_7_NVDA_20261130"
     assert _last(sent)[1]["record"].action == "WALL_BREAK_T1_P2"
     assert "單日熔斷" in _embed_text(sent)
     assert (1, "FUND") in _sent_rows() and (1, "P1") not in _sent_rows()
@@ -442,8 +421,9 @@ async def test_cap_race_rebuilds_as_fund_p2() -> None:
     with patch("database.wall_break.count_t1_p1_sent", return_value=0):
         sent, load = await _push(_settle(_at(11, 40)), _at(11, 40))
     load.assert_awaited_once()
+    assert _last(sent)[0][2] == "push_engine_p2_watch"
     assert _last(sent)[1]["record"].action == "WALL_BREAK_T1_P2"
-    assert _last(sent)[1]["dedup_key"] == "wall_break_t1fund_7_NVDA_20261130"
+    assert _last(sent)[1]["dedup_key"] == "push_live_t1_fund_7_NVDA_20261130"
     assert (1, "FUND") in _sent_rows()
 
 
@@ -458,6 +438,54 @@ async def test_channel_disabled_does_not_claim() -> None:
     sent.assert_not_called()
     load.assert_not_called()
     assert _sent_rows() == []
+
+
+async def test_p1_disabled_skips_p1_without_claim() -> None:
+    sent, _ = await _push(
+        _settle(_at(11, 40)),
+        _at(11, 40),
+        channel={"push_engine_p1_entry": False, "push_engine_p2_watch": True},
+    )
+    sent.assert_not_called()
+    assert _sent_rows() == []
+
+
+async def test_p2_disabled_skips_p2_without_claim() -> None:
+    sent, _ = await _push(
+        _settle(_at(10, 10)),
+        _at(10, 10),
+        channel={"push_engine_p1_entry": True, "push_engine_p2_watch": False},
+    )
+    sent.assert_not_called()
+    assert _sent_rows() == []
+
+
+async def test_p2_disabled_skips_cap_downgrade_to_fund_without_claim() -> None:
+    for event_id in range(100, 100 + T1_DAILY_P1_CAP):
+        await claim_t1_send(event_id, 7, "P1", "2026-12-01", T1_DAILY_P1_CAP)
+    with patch("database.wall_break.count_t1_p1_sent", return_value=0):
+        sent, _ = await _push(
+            _settle(_at(11, 40)),
+            _at(11, 40),
+            channel={"push_engine_p1_entry": True, "push_engine_p2_watch": False},
+        )
+    sent.assert_not_called()
+    assert (1, "FUND") not in _sent_rows()
+
+
+async def test_notify_exception_is_swallowed_and_next_still_sent() -> None:
+    now = _at(12, 10)
+    outcome = WallBreakOutcome(
+        t1_upgrades=[_row(1), _row(2, trade_date="2026-11-27")],
+        t1_entry_decisions={
+            1: _decision(now),
+            2: _decision(now, spot=101.0, max_pain=100.0),
+        },
+    )
+    sent, _ = await _push(
+        outcome, now, sent=AsyncMock(side_effect=[RuntimeError("dm failed"), True])
+    )
+    assert sent.await_count == 2
 
 
 async def test_multiple_events_use_own_decision_and_limit_price() -> None:
@@ -564,7 +592,8 @@ async def test_in_window_settlement_funding_fail_claims_fund_no_duplicate_on_upg
     poor = _account(boxx_shares=1.0)
     sent1, _ = await _push(_settle(_at(11, 40)), _at(11, 40), account=poor)
     assert sent1.await_count == 1
-    assert _last(sent1)[1]["dedup_key"] == "wall_break_t1fund_7_NVDA_20261130"
+    assert _last(sent1)[0][2] == "push_engine_p2_watch"
+    assert _last(sent1)[1]["dedup_key"] == "push_live_t1_fund_7_NVDA_20261130"
     assert _sent_rows() == [(1, "FUND")]
 
     sent2, _ = await _push(_upgrade(_at(12, 10)), _at(12, 10), account=poor)

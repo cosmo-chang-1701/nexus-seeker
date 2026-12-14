@@ -21,7 +21,6 @@ from market_analysis.intraday_pipeline import (
     evaluate_watchlist_symbol,
 )
 from market_analysis.intraday_pipeline.pipeline import (
-    IntradayScanPipeline,
     _is_evaluation_skew_exempt,
     _sort_watchlist_by_priority,
 )
@@ -536,119 +535,6 @@ def test_is_evaluation_skew_exempt_handles_lightweight_simple_namespace() -> Non
     )
     assert _is_evaluation_skew_exempt(empty_stub) is False
     assert _is_evaluation_skew_exempt(partial_stub) is False
-
-
-@pytest.mark.asyncio
-async def test_pipeline_run_loop_dispatches_exempt_first_and_keeps_advisor() -> None:
-    pipe = IntradayScanPipeline(MagicMock())
-    pipe.is_running = True
-
-    ev_plain = WatchlistEvaluation(
-        metrics=_metrics(symbol="AAA", squeeze_momentum=-1.0),
-        tactical=_tactical(),
-        event_context=_event(),
-        symbol_gex={"net_gex": -100.0, "call_wall": 140.0, "previous_call_wall": 145.0},
-    )
-    ev_exempt = WatchlistEvaluation(
-        metrics=_metrics(symbol="BBB", squeeze_momentum=2.0),
-        tactical=_tactical(),
-        event_context=_event(),
-        symbol_gex={
-            "net_gex": 500_000.0,
-            "call_wall": 155.0,
-            "previous_call_wall": 145.0,
-        },
-    )
-
-    dispatched: list[str] = []
-
-    async def _mock_eval(ticker: str) -> WatchlistEvaluation:
-        return ev_exempt if ticker == "BBB" else ev_plain
-
-    async def _mock_advisor(
-        uid: int, ticker: str, watchlist_eval: Any, ctx: Any, now_ny: Any
-    ) -> None:
-        dispatched.append(ticker)
-
-    async def _stop(_secs: Any) -> None:
-        pipe.is_running = False
-
-    now_ny = datetime(2026, 6, 5, 10, 10, 0, tzinfo=ZoneInfo("America/New_York"))
-    with (
-        patch(
-            "market_analysis.intraday_pipeline.pipeline.is_market_open",
-            return_value=True,
-        ),
-        patch("market_analysis.intraday_pipeline.pipeline.datetime") as dt_cls,
-        patch("services.llm_service.is_memory_safe", return_value=True),
-        patch("database.get_all_user_ids", return_value=[1]),
-        patch(
-            "database.get_full_user_context",
-            return_value=SimpleNamespace(user_id=1, load_failed=False),
-        ),
-        patch("database.get_user_holdings", return_value=[]),
-        patch("database.get_all_trade_positions", return_value=[]),
-        patch("database.get_user_watchlist", return_value=[("AAA", 1), ("BBB", 1)]),
-        patch(
-            "market_analysis.index_microstructure.get_market_regime",
-            new_callable=AsyncMock,
-            return_value="NORMAL",
-        ),
-        patch("market_analysis.evaluation_recorder.flush_evaluations", AsyncMock()),
-        patch(
-            "services.notification_dispatch_recorder.flush_dispatch_records",
-            AsyncMock(),
-        ),
-        patch("asyncio.sleep", side_effect=_stop),
-        patch.object(pipe, "evaluate_watchlist_symbol", side_effect=_mock_eval),
-        patch.object(pipe, "_dispatch_entry_advisor_alert", side_effect=_mock_advisor),
-        patch.object(pipe, "_dispatch_wall_break_alerts", new_callable=AsyncMock),
-    ):
-        dt_cls.now.return_value = now_ny
-        await pipe._run_loop()
-
-    assert dispatched == ["BBB", "AAA"]
-
-
-@pytest.mark.asyncio
-async def test_pipeline_advisor_not_suppressed_for_skew_only_red_when_exempt() -> None:
-    pipe = IntradayScanPipeline(MagicMock())
-    ev_skew_red = WatchlistEvaluation(
-        metrics=_metrics(symbol="NVDA", squeeze_momentum=2.0),
-        tactical=_tactical(
-            alert_level="red", sddm_route="WAIT (機構避險背離/尾部風險警戒)"
-        ),
-        event_context=_event(),
-        symbol_gex={
-            "net_gex": 500_000.0,
-            "call_wall": 155.0,
-            "previous_call_wall": 145.0,
-        },
-    )
-    called = False
-
-    async def _fake_resolve(_sym: str) -> dict[str, Any]:
-        nonlocal called
-        called = True
-        return {}
-
-    with (
-        patch.object(pipe, "_resolve_candidate_radar", side_effect=_fake_resolve),
-        patch("database.is_notification_enabled", return_value=True),
-        patch(
-            "market_analysis.intraday_pipeline.entry_advisor.evaluate_entry_advice",
-            new_callable=AsyncMock,
-            return_value=SimpleNamespace(passed=False),
-        ),
-    ):
-        await pipe._dispatch_entry_advisor_alert(
-            1,
-            "NVDA",
-            ev_skew_red,
-            SimpleNamespace(trading_strategy="RIGHT_SIDE"),
-            datetime(2026, 6, 5, 10, 15, 0),
-        )
-    assert called is True
 
 
 # ------------------------------------------------------------------ 5. wall_break

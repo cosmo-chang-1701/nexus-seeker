@@ -429,7 +429,7 @@ class SchedulerCog(commands.Cog):
         # 2. 同步自選與持倉標的清單給 nexus_edge_scraper（僅常規盤）
         await _sync_edge_watchlist()
 
-        # 3. DDP 與高 IV 事件風險警告掃描（僅常規盤）
+        # 3. DDP 掃描（僅常規盤）
         scan_cog = self.bot.get_cog("MarketScanCog")
         if scan_cog:
             await scan_cog._run_market_scan_logic(is_auto=True)

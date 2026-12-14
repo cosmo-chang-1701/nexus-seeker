@@ -62,7 +62,6 @@ async def _run_one_cycle(
     pipeline.is_running = True
     evaluation: Any = SimpleNamespace(tactical=SimpleNamespace(alert_level=alert_level))
     pipeline.evaluate_watchlist_symbol = AsyncMock(return_value=evaluation)  # type: ignore[method-assign]
-    pipeline._dispatch_entry_advisor_alert = AsyncMock()  # type: ignore[method-assign]
     pipeline._dispatch_wall_break_alerts = AsyncMock()  # type: ignore[method-assign]
     detect = AsyncMock(return_value=_UOA)
     notify = AsyncMock()

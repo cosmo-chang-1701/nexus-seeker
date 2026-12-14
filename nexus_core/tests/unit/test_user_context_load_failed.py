@@ -484,31 +484,6 @@ async def test_pipeline_skips_user_with_failed_context() -> None:
     assert await _run(True) == []
 
 
-# ---------------------------------------------------------------- scan_cog
-@pytest.mark.asyncio
-async def test_scan_cog_iv_scan_skipped_when_context_failed() -> None:
-    from cogs.trading.scan import MarketScanCog
-
-    async def _run(failed: bool) -> AsyncMock:
-        cog = MarketScanCog(MagicMock())
-        iv_scan = AsyncMock(return_value=[])
-        cog.trading_service.run_ddp_scan = AsyncMock(return_value=[])  # type: ignore[method-assign]
-        cog.trading_service.run_iv_opportunity_scan = iv_scan  # type: ignore[method-assign]
-        with (
-            patch("database.get_all_watchlist", return_value=[(7, "AAA", 1)]),
-            patch("database.get_full_user_context", return_value=_ctx(failed)),
-            patch(
-                "cogs.trading.scan.is_channel_enabled",
-                new=AsyncMock(return_value=True),
-            ),
-        ):
-            await cog._run_market_scan_logic(is_auto=True)
-        return iv_scan
-
-    (await _run(False)).assert_awaited_once()
-    (await _run(True)).assert_not_awaited()
-
-
 # ---------------------------------------------------------------- event_monitor
 @pytest.mark.asyncio
 async def test_event_monitor_sends_no_alert_when_context_failed() -> None:

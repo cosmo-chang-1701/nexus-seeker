@@ -36,57 +36,6 @@ def _recorder(
 
 
 @pytest.mark.asyncio
-async def test_dispatch_entry_advisor_alert_db_reads_off_loop() -> None:
-    """_dispatch_entry_advisor_alert 的 is_notification_enabled／get_kv_cache 不得在 loop 上執行。"""
-    loop_tid = threading.get_ident()
-    calls: list[tuple[str, int]] = []
-    pipeline = IntradayScanPipeline(MagicMock())
-
-    watchlist_eval: Any = SimpleNamespace(
-        tactical=SimpleNamespace(alert_level="green"),
-        metrics=SimpleNamespace(current_price=100.0, buy_price_phase1=90.0),
-    )
-    ctx = SimpleNamespace(trading_strategy=None)
-    now_ny = datetime(2026, 6, 5, 10, 0, 0, tzinfo=ZoneInfo("America/New_York"))
-    advice = SimpleNamespace(
-        passed=True,
-        tier=None,
-        strategy="RIGHT_SIDE",
-        regime="III",
-        regime_reason="",
-        direction="LONG",
-        entry_price=100.0,
-        stop_loss=90.0,
-        target=None,
-        rr_ratio=None,
-        reason="",
-        squeeze=None,
-        structure_directive=None,
-    )
-
-    with patch.object(
-        pipeline, "_resolve_candidate_radar", AsyncMock(return_value={})
-    ), patch(
-        "market_analysis.intraday_pipeline.entry_advisor.evaluate_entry_advice",
-        AsyncMock(return_value=advice),
-    ), patch("config.WATCHLIST_ADVISOR_DRY_RUN", False), patch(
-        "database.is_notification_enabled",
-        side_effect=_recorder("is_notification_enabled", calls, value=True),
-    ), patch(
-        # 快取命中即提早返回，避免走到 embed 組裝與推播。
-        "database.get_kv_cache",
-        side_effect=_recorder("get_kv_cache", calls, value={"sent": True}),
-    ):
-        await pipeline._dispatch_entry_advisor_alert(
-            42, "AAPL", watchlist_eval, ctx, now_ny
-        )
-
-    names = {name for name, _ in calls}
-    assert {"is_notification_enabled", "get_kv_cache"} <= names
-    assert all(tid != loop_tid for _, tid in calls), calls
-
-
-@pytest.mark.asyncio
 @pytest.mark.slow
 async def test_run_loop_iteration_db_reads_off_loop() -> None:
     """_run_loop 單輪迭代中的所有 SQLite 讀取都必須離開 event loop 執行緒。"""
