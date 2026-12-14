@@ -487,6 +487,10 @@ def build_p1_card(
             f"{symbol}｜{channel_label}｜{priority}｜"
             f"買入 {evaluation.target_shares} 股{bridge_suffix}"
         )
+    elif evaluation.channel == "RS_LEADER" and evaluation.stage is None:
+        item1 = (
+            f"{symbol}｜{channel_label}｜{priority}｜買入 {evaluation.target_shares} 股"
+        )
     else:
         stage_text = _p1_stage_text(
             evaluation.entry_kind,
@@ -579,6 +583,27 @@ def build_p1_card(
             f"Session VWAP {_money(evaluation.session_vwap)}",
             f"上檔壓力牆 {_wall(evaluation.new_call_wall)}",
         ]
+    elif (
+        evaluation.channel == "STAGE0"
+        and evaluation.breakout_wall is None
+        and evaluation.new_call_wall is None
+    ):
+        micro = [
+            f"現價 {_money(entry)}",
+            f"停損價 {_money(stop)}",
+        ]
+        if (
+            evaluation.reward_per_share is not None
+            and math.isfinite(evaluation.reward_per_share)
+            and evaluation.reward_per_share > 0
+        ):
+            micro.append(f"反彈目標 {_money(entry + evaluation.reward_per_share)}")
+        if (
+            evaluation.session_vwap is not None
+            and math.isfinite(evaluation.session_vwap)
+            and evaluation.session_vwap > 0
+        ):
+            micro.append(f"Session VWAP {_money(evaluation.session_vwap)}")
     else:
         micro = [
             f"現價 {_money(entry)}",

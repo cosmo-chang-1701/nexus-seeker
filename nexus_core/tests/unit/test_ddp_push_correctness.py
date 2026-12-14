@@ -297,11 +297,9 @@ async def test_forced_scan_replies_only_to_admin() -> None:
     cog.trading_service.ddp_inspector.record_signal.assert_not_awaited()
     cog.bot.queue_dm.assert_not_called()
     m_notify.assert_not_awaited()
-    # IV 只掃管理員（uid=1）自己的自選
-    iv_calls = cog.trading_service.run_iv_opportunity_scan.await_args_list
-    assert [c.args for c in iv_calls] == [(["AAA"], 1)]
+    cog.trading_service.run_iv_opportunity_scan.assert_not_awaited()
     embeds = [c.kwargs.get("embed") for c in admin.send.await_args_list]
-    assert len([e for e in embeds if e is not None]) == 2  # DDP + IV
+    assert len([e for e in embeds if e is not None]) == 1  # 僅 DDP
 
 
 def test_ddp_embed_labels_fit_and_new_wording() -> None:

@@ -65,7 +65,7 @@ flowchart TB
         U04["異常期權活動 (UOA) 權利金排序與進度正規化<br/>(04_uoa_notional_and_paced_ratio.md)"]
         U05["成交量分佈 (VP) 與 Volume-POC 磁吸模型<br/>(05_volume_profile_and_dp_poc.md)"]
         U06["已退役：Gamma Squeeze 引擎與 SPEAR 進攻訊號<br/>(06_gamma_squeeze_engine_and_spear.md)"]
-        U07["GEX 牆突破／跌破判讀與 T+1 確認推播（未校準）<br/>(07_wall_break_verification.md)"]
+        U07["GEX 牆突破／跌破資料管線與 T+1 推播引擎收斂（未校準）<br/>(07_wall_break_verification.md)"]
     end
 
     subgraph Strategies_Layer["1. 交易策略與進出場體系 (strategies/)"]
@@ -137,7 +137,7 @@ flowchart TB
 | 07b | [`08_regime_momentum_rotation.md`](strategies/08_regime_momentum_rotation.md) | 大盤三態切換 + 12-1 動能輪動（取代動態轉倉引擎的**候選**策略；2007–2025 日線回測**未通過**及格標準） | SPY 50／200 日均線三態＋連續 3 日確認, GOOD：動能前 5 名等權、VOO 0%, WEAK：防禦 ETF 前 2 名＋VOO, BAD：BOXX, 持有期間高點回落 25% 出場、不設停利 | `calibration/regime_momentum_backtest.py` |
 | 07c | [`09_static_allocation_rebalance.md`](strategies/09_static_allocation_rebalance.md) | 固定比例配置 + 定期再平衡（選項 A）：不擇時，股票／BOXX 固定比例，依可承受回撤查表挑比例（2007–2025 日線回測） | $w_{\text{TECH}} = E \cdot T$、$w_{\text{VOO}} = E(1-T)$、$w_{\text{BOXX}} = 1-E$；每年／每季／偏離 ≥5pp 再平衡；目標 MDD 查表；production 僅上線配置偏離提醒（§7，偏離 ≥5pp 推播） | `calibration/static_allocation_backtest.py`、`market_analysis/allocation_drift.py`、`services/allocation_drift_service.py`、`cogs/embed_builders/alert_embeds/allocation_alerts.py` |
 | 07d | [`10_multi_timeframe_squeeze_entry.md`](strategies/10_multi_timeframe_squeeze_entry.md) | 多時間框架擠壓進場與加碼（取代右側六重鐵律的多頭建倉判定與 `PYRAMID_ADD` 條件二～四；乾跑中，日線事件研究無顯著擇時優勢） | W／3D／D／65m／15m／5m PSQ 矩陣、只用已收盤 K 棒；T1 1%／T2 1.5%／T3 2.5%；壓力區 $\pm 0.5\times\text{ATR}_{1D}$ 群聚、衝擊未突破只標註、不擋 | `market_analysis/squeeze_entry/` |
-| 07e | [`11_push_engine_v22.md`](strategies/11_push_engine_v22.md) | 推播引擎 v2.2：第一層靜默防火牆、第二層 Regime A／B／C 體制路由、第三層通道 1／2／3／4 進場評估器與共通否決、第四層出場／避險／CC／BOXX、第五層 P0／P1／P2 卡片與排程／即時派發架構（**LIVE 即時派發中**，經 `/notif_settings` 之 `push_engine_p0_risk`／`push_engine_p1_entry`／`push_engine_p2_watch` 控制、`push_live_*` 去重；`PUSH_ENGINE_DRY_RUN_LOG_ENABLED` 僅作可選診斷稽核日誌；已接線通道 1 與通道 4 雙週期共振執行期掃描，通道 2／3 新倉掃描與 UOA 等輸入來源後續補齊） | 緩衝 $(S-F)/F$；Regime C：緩衝 < −1.0% 且 VIX ≥ 22 且 VTS > 1.00；`unlock_full_cc` 緩衝 > 1.5%；體制 B 深負（`VTS <= 1.00`）開放通道 4 減半零股 `4.0%／0.20% NAV`（`VTS > 1.00` 封鎖新倉）；通道 4 雙週期共振 `R/R >= 1.00x`、保本鎖 `+2.5%`；每日 2 筆熔斷、冷卻 60 分鐘；Tier-1 黑窗 −8h／+30m；通道 1 R/R 1.50（嚴格 2.20）、三段 30／40／30 股；通道 2 總額 12%／單筆 6%／虧損 0.2% NAV；通道 3 單檔 10% NAV、虧損 1% NAV；Max Pain 乖離上限 15%／25%／18%；−3x 清倉緩衝 ≥ −1.0%／持有 10 日；CC 平倉獲利 50%／DTE 14／財報 48 小時；CC 賣出距牆 1.5%；BOXX 保留金 13,000／門檻 \$500；第 0 段時間停損 5 日 | `market_analysis/push_engine/`、`cogs/trading/push_engine_dry_run.py`、`cogs/trading/push_engine_ch1.py`、`cogs/embed_builders/push_engine_embeds.py` |
+| 07e | [`11_push_engine_v22.md`](strategies/11_push_engine_v22.md) | 推播引擎 v2.2：第一層靜默防火牆、第二層 Regime A／B／C 體制路由、第三層通道 1／2／3／4 進場評估器與共通否決、第四層出場／避險／CC／BOXX、第五層 P0／P1／P2 卡片與排程／即時派發架構（**LIVE 即時派發中**，經 `/notif_settings` 之 `push_engine_p0_risk`／`push_engine_p1_entry`／`push_engine_p2_watch` 控制、`push_live_*` 去重、送達後寫入冷卻；`PUSH_ENGINE_DRY_RUN_LOG_ENABLED` 僅作可選診斷稽核日誌；已接線通道 1／2／3／4 執行期自選掃描、追蹤持倉出場規則與 T+1 突破收斂） | 緩衝 $(S-F)/F$；Regime C：緩衝 < −1.0% 且 VIX ≥ 22 且 VTS > 1.00；`unlock_full_cc` 緩衝 > 1.5%；體制 B 深負（`VTS <= 1.00`）開放通道 4 減半零股 `4.0%／0.20% NAV`（`VTS > 1.00` 封鎖新倉）；通道 4 雙週期共振 `R/R >= 1.00x`、保本鎖 `+2.5%`；每日 2 筆熔斷、冷卻 60 分鐘；Tier-1 黑窗 −8h／+30m；通道 1 R/R 1.50（嚴格 2.20）、三段 30／40／30 股；通道 2 總額 12%／單筆 6%／虧損 0.2% NAV；通道 3 單檔 10% NAV、虧損 1% NAV；Max Pain 乖離上限 15%／25%／18%；−3x 清倉緩衝 ≥ −1.0%／持有 10 日；CC 平倉獲利 50%／DTE 14／財報 48 小時；CC 賣出距牆 1.5%；BOXX 保留金 13,000／門檻 \$500；第 0 段時間停損 5 日 | `market_analysis/push_engine/`、`cogs/trading/push_engine_dry_run.py`、`cogs/trading/push_engine_ch1.py`、`cogs/embed_builders/push_engine_embeds.py` |
 
 ---
 
@@ -153,7 +153,7 @@ flowchart TB
 | 09 | [`04_uoa_notional_and_paced_ratio.md`](microstructure/04_uoa_notional_and_paced_ratio.md) | 異常期權活動 (UOA) 權利金排序與時段正規化 | 名目價值排序 (`trade_price * vol * 100`), 時段進度正規化 `paced_ratio`, SWEEP/BLOCK/CROSS | `market_analysis/uoa_detector.py` |
 | 10 | [`05_volume_profile_and_dp_poc.md`](microstructure/05_volume_profile_and_dp_poc.md) | 成交量分佈 (VP) 與 Volume-POC 磁吸模型 | 20 日 50-Bin 等寬分箱演算法, HVN/LVN 識別, 1% 共振磁吸底牆 | `market_analysis/volume_profile.py` |
 | 11 | [`06_gamma_squeeze_engine_and_spear.md`](microstructure/06_gamma_squeeze_engine_and_spear.md) | 已退役（2026-10-17）：Gamma Squeeze 引擎與 SPEAR 進攻訊號體系 | 退役紀錄：四項退役原因、取代方案（擠壓進場規格 10）、已移除檔案清單 | 已退役，無現行程式碼 |
-| 11b | [`07_wall_break_verification.md`](microstructure/07_wall_break_verification.md) | GEX 牆突破／跌破判讀與 T+1 確認推播（自選標的，未校準） | 前一交易日收盤牆為錨、緩衝 $0.5\times\text{ATR}_{15m}$, 六關卡 Kleene 三值判定, T+1 ΔOI／遲滯 $1.10$, 全部門檻 PRE_CALIBRATION | `market_analysis/wall_break.py` |
+| 11b | [`07_wall_break_verification.md`](microstructure/07_wall_break_verification.md) | GEX 牆突破／跌破資料管線與 T+1 推播引擎收斂（自選標的，未校準） | 前一交易日收盤牆為錨、緩衝 $0.5\times\text{ATR}_{15m}$, 六關卡 Kleene 三值判定, T+1 ΔOI／遲滯 $1.10$, 盤中與跌破 DM 已退役、T+1 突破卡收斂至 `push_engine_p1_entry`／`push_engine_p2_watch`, 全部門檻 PRE_CALIBRATION | `market_analysis/wall_break.py` |
 
 ---
 
@@ -210,7 +210,7 @@ flowchart TB
 
 | 序號 | 技術規格書檔案 | 核心主題與量化突破 | 關鍵量化門檻與約束 | 核心對應程式碼 |
 |:---|:---|:---|:---|:---|
-| 26 | [`01_dual_watchlist_pipelines.md`](architecture/01_dual_watchlist_pipelines.md) | 雙自選標的心跳管線架構與排程隔離 | 15m 自選雷達推播已移除（改為 `/x` 手動查詢）；30m 深度掃描（進場顧問、牆突破、UOA 快取更新；個股深度心跳推播已移除）獨立排程並受 85% RAM 閘門約束 | `market_analysis/intraday_pipeline/pipeline.py` |
+| 26 | [`01_dual_watchlist_pipelines.md`](architecture/01_dual_watchlist_pipelines.md) | 雙自選標的心跳管線架構與排程隔離 | 15m 巡邏僅負責任務：總經快取、VIX 警報、edge 同步與 DDP（高 IV 自動推播與雷達 DM 已移除）；30m 管線負責 UOA 快取刷新與牆突破 T+1 推播引擎收斂；統一自選進場／出場已由推播引擎 v2.2（通道 1／2／3／4）承擔 | `market_analysis/intraday_pipeline/pipeline.py` |
 | 27 | [`02_pre_market_cache_aside.md`](architecture/02_pre_market_cache_aside.md) | 盤前 08:45 預熱與 SQLite Cache-Aside 機制 | 08:45 ET 盤前全標的預熱, 30s 冷卻, 2% 價格偏離度重算, SingleFlight 併發摺疊 | `cogs/trading/pre_market.py` |
 | 28 | [`03_dual_service_and_proxy.md`](architecture/03_dual_service_and_proxy.md) | 雙服務架構與三階式降級代理 | 第 1 階 Edge 快照 $\to$ 第 2 階 Playwright 實時 Scrape $\to$ 第 3 階 本地 yfinance 直連 | `services/market_data_service/options.py` |
 | 29 | [`04_engineering_standards.md`](architecture/04_engineering_standards.md) | 量化系統工程規範與 Discord 防爆分頁原則 | 10 標的分頁 (37.7% 安全裕度), `chunk_embeds` 雙約束背包, 單訊息就地換頁 | `cogs/embed_builders/market_embeds.py` |
@@ -330,6 +330,6 @@ graph LR
 | [`platform/03_notification_center.md`](platform/03_notification_center.md) | 互動設定架構、依下行風險影響分組的 6 模組 25 頻道通知中心、由屬性衍生的預設情境（含 B&H 防守） |
 | [`platform/04_calendar_translation_engine.md`](platform/04_calendar_translation_engine.md) | 事件日曆共用閘道、150+ 總經事件中英對照與聯準會官員演講解析引擎 |
 | [`platform/05_embed_architecture_and_dm_queue.md`](platform/05_embed_architecture_and_dm_queue.md) | Embed 輸出集中化規範、`NexusEmbed` 視覺一致性、持久化 DM 佇列投遞層 |
-| [`platform/06_price_volume_alert_system.md`](platform/06_price_volume_alert_system.md) | 個股 15 分鐘價量突破警報系統、K 棒完整性防呆、雙模警報支援 |
-| [`platform/07_alpaca_realtime_stream.md`](platform/07_alpaca_realtime_stream.md) | Alpaca 即時 1 分 K 串流：動態訂閱、Forward Fill、資料完整性不變式、`get_quote` Tier 0 與價量警報影子模式 |
+| [`platform/06_price_volume_alert_system.md`](platform/06_price_volume_alert_system.md) | **已退役（v106）**：原個股 15 分鐘價量突破警報系統退役紀錄，保留 `price_volume_alert.py` 15m 已收盤 K 棒與同時段量能共用工具 |
+| [`platform/07_alpaca_realtime_stream.md`](platform/07_alpaca_realtime_stream.md) | Alpaca 即時 1 分 K 串流：動態訂閱、Forward Fill、資料完整性不變式、`get_quote` Tier 0 與 15m 影子比對 |
 | [`platform/08_scheduled_jobs_and_background_pipelines.md`](platform/08_scheduled_jobs_and_background_pipelines.md) | 背景排程與系統自動化管線：24 小時全景排程時間軸矩陣、15+ 背景任務規格、快取錯開調度與守護行程 |

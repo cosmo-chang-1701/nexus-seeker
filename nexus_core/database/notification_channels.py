@@ -48,7 +48,6 @@ NotificationKey = Literal[
     "risk_allocation_drift",
     "push_engine_p0_risk",
     # 🚀 上行捕捉
-    "advisory_entry_signal",
     "entry_pyramid_add",
     "alpha_short_entry",
     "push_engine_p1_entry",
@@ -60,8 +59,6 @@ NotificationKey = Literal[
     # 📡 盤中情報
     "telemetry_orders",
     "alpha_market_signals",
-    "alpha_price_volume_watch",
-    "alpha_wall_break",
     "push_engine_p2_watch",
     # 🌐 全天候情報
     "alpha_wti_oil",
@@ -149,7 +146,7 @@ MODULES: tuple[NotificationModule, ...] = (
     NotificationModule(
         "intel_intraday",
         "📡 盤中情報",
-        "掛單遙測、DDP、價量突破警報與 GEX 牆突破／跌破確認推播。",
+        "掛單遙測、DDP（戴維斯雙擊）與推播引擎 P2 觀察／排程通知。",
     ),
     NotificationModule(
         "intel_always",
@@ -266,13 +263,6 @@ CHANNELS: tuple[NotificationChannel, ...] = (
     ),
     # ------------------------------------------------------------- 🚀 上行捕捉
     NotificationChannel(
-        "advisory_entry_signal",
-        "upside_capture",
-        "🎯 自選標的進場顧問 (進場條件成立時推播進場價 / 停損 / 目標)",
-        "UPSIDE_CAPTURE",
-        "INTRADAY",
-    ),
-    NotificationChannel(
         "entry_pyramid_add",
         "upside_capture",
         "📈 順勢加碼、停損上推與核心資金部署",
@@ -293,7 +283,7 @@ CHANNELS: tuple[NotificationChannel, ...] = (
     NotificationChannel(
         "push_engine_p1_entry",
         "upside_capture",
-        "🎯 推播引擎 P1 准入買點 (通道 1 右側／通道 4 戰術零股進場)",
+        "🎯 推播引擎 P1 准入買點 (通道 1/2/3/4 與 T+1 突破進場)",
         "UPSIDE_CAPTURE",
         "INTRADAY",
         default=True,
@@ -347,26 +337,9 @@ CHANNELS: tuple[NotificationChannel, ...] = (
         noise=True,
     ),
     NotificationChannel(
-        "alpha_price_volume_watch",
-        "intel_intraday",
-        "📊 個股 15 分鐘價量突破警報 (自訂目標價與放量倍數)",
-        "INTEL",
-        "INTRADAY",
-        noise=True,
-        user_configured=True,
-    ),
-    NotificationChannel(
-        "alpha_wall_break",
-        "intel_intraday",
-        "🧱 GEX 牆突破／跌破確認推播 (自選標的，未校準)",
-        "INTEL",
-        "INTRADAY",
-        noise=True,
-    ),
-    NotificationChannel(
         "push_engine_p2_watch",
         "intel_intraday",
-        "🔭 推播引擎 P2 觀察與排程 (回踩埋伏／釘住觀察／STO 警示／BOXX 歸集)",
+        "🔭 推播引擎 P2 觀察與排程 (回踩／釘住／通道 3 逼近／T+1／BOXX)",
         "INTEL",
         "INTRADAY",
         default=True,

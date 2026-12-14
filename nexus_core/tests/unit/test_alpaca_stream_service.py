@@ -202,15 +202,11 @@ def test_symbol_normalization() -> None:
 
 
 def test_collect_candidate_groups_normalizes_dedups_and_counts_watchers() -> None:
-    w1, w2 = MagicMock(), MagicMock()
-    w1.symbol, w1.user_id = "NVDA", 1
-    w2.symbol, w2.user_id = "NVDA", 2
     with (
         patch(
             "database.portfolio.get_all_portfolio_symbol_pairs",
             return_value={(1, "TSLA"), (2, "TSLA"), (2, "^VIX"), (2, "BRK-B")},
         ),
-        patch("database.price_volume_watch.get_all_watches", return_value=[w1, w2]),
         patch(
             "database.watchlist.get_all_watchlist",
             return_value=[
@@ -218,43 +214,42 @@ def test_collect_candidate_groups_normalizes_dedups_and_counts_watchers() -> Non
                 (1, "CL=F", True),
                 (3, "amd", True),
                 (1, "NVDA", True),
+                (2, "NVDA", True),
             ],
         ),  # fmt: skip
     ):
         g = collect_candidate_groups()
     assert g.holdings == {"TSLA", "BRK.B"}
-    assert g.price_volume == {"NVDA"}
     assert g.watchlist == {"TSLA", "AMD", "NVDA"}
     assert g.watchers == {"NVDA": 2, "TSLA": 1, "AMD": 1}
     assert g.all_symbols() == {"TSLA", "BRK.B", "NVDA", "AMD"}
 
 
-def test_rank_symbols_holdings_then_large_cap_watches_then_activity() -> None:
+def test_rank_symbols_holdings_then_activity() -> None:
     g = CandidateGroups(
         holdings={"MU", "ZZZ"},
-        price_volume={"AAPL", "SOFI"},
         watchlist={"AAPL", "AMD", "ACME", "QUIET", "MU"},
-        watchers={"AMD": 1, "ACME": 3, "QUIET": 1, "SOFI": 1, "AAPL": 2},
+        watchers={"AMD": 1, "ACME": 3, "QUIET": 1, "AAPL": 2},
     )
-    activity = {"MU": 500, "ZZZ": 10, "AAPL": 1, "AMD": 9000, "SOFI": 50, "ACME": 50}
-    ranked = rank_symbols(g, activity, frozenset({"AAPL", "AMD"}), cap=10)
-    # 持倉依活躍度 → 白名單內的價量監測（即使活躍度最低）→ 其餘依活躍度、關注人數
-    assert ranked == ["MU", "ZZZ", "AAPL", "AMD", "ACME", "SOFI", "QUIET"]
-    assert rank_symbols(g, activity, frozenset({"AAPL"}), cap=3) == [
+    activity = {"MU": 500, "ZZZ": 10, "AAPL": 1, "AMD": 9000, "ACME": 50}
+    ranked = rank_symbols(g, activity, cap=10)
+    # 持倉依活躍度 → 其餘依活躍度、關注人數、代號
+    assert ranked == ["MU", "ZZZ", "AMD", "ACME", "AAPL", "QUIET"]
+    assert rank_symbols(g, activity, cap=3) == [
         "MU",
         "ZZZ",
-        "AAPL",
+        "AMD",
     ]
 
 
 def test_rank_symbols_holdings_over_cap_keeps_most_active() -> None:
     g = CandidateGroups(holdings={"A", "B", "C"})
-    assert rank_symbols(g, {"C": 3, "B": 2}, frozenset(), cap=2) == ["C", "B"]
+    assert rank_symbols(g, {"C": 3, "B": 2}, cap=2) == ["C", "B"]
 
 
 def test_rank_symbols_is_not_alphabetical_truncation() -> None:
     g = CandidateGroups(watchlist={f"A{i}" for i in range(5)} | {"ZZ"})
-    ranked = rank_symbols(g, {"ZZ": 100}, frozenset(), cap=2)
+    ranked = rank_symbols(g, {"ZZ": 100}, cap=2)
     assert ranked[0] == "ZZ"
 
 

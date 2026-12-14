@@ -39,7 +39,7 @@ _EXCLUDED_PARTS = {"build", "venv", "__pycache__", "migrations"}
 
 # 已登記於白名單、但寫入點尚未實作的前綴。實作落地後必須從此處移除，
 # test_pending_writers_are_removed_once_implemented 會強制這一點。
-# （advisory_entry_ 由階段 A、advisory_exit_ 由階段 B 落地，目前無待實作項目。）
+# （advisory_entry_ 前綴已隨進場顧問頻道退役，advisory_exit_ 仍保留於 database/cache.py；目前無待實作項目。）
 _PENDING_WRITERS: frozenset[str] = frozenset()
 
 

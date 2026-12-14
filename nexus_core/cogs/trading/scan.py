@@ -2,8 +2,7 @@
 cogs/trading/scan.py
 
 盤中市場掃描邏輯：_run_market_scan_logic、_should_send_alert。
-推播僅有兩類：DDP（戴維斯雙擊，alpha_market_signals）與高 IV 事件風險警告
-（defense_gamma_fragility）。
+推播僅有 DDP（戴維斯雙擊，alpha_market_signals）。
 """
 
 import logging
@@ -23,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 class MarketScanCog(commands.Cog):
-    """盤中市場掃描邏輯（DDP 與高 IV 事件風險警告）。"""
+    """盤中市場掃描邏輯（DDP）。"""
 
     def __init__(self, bot: Any) -> None:
         self.bot = bot
@@ -50,9 +49,8 @@ class MarketScanCog(commands.Cog):
             if not is_auto and triggered_by:
                 await triggered_by.send("🔍 **開始掃描標的...**")
 
-            # 自動掃描每日每標的只推一次：DDP 由季度財報驅動、高 IV 風險在盤中也鮮少
-            # 翻轉，過去條件成立期間每 15 分鐘重發同一則 embed。DDP 另以財季
-            # 去重（ddp_signals）；管理員強制掃描的 DDP／IV 只回覆管理員本人。
+            # 自動掃描每日每標的只推一次（DDP 另以財季去重 ddp_signals）；
+            # 管理員強制掃描的 DDP 只回覆管理員本人。
             today_str = datetime.now(ny_tz).strftime("%Y%m%d")
             replied = False
 
@@ -118,49 +116,6 @@ class MarketScanCog(commands.Cog):
                             embed=embed,
                             dedup_key=f"ddp_alert_{uid}_{sym}_{today_str}",
                         )
-
-            # 🚀 2. 執行 IV 掃描：自動掃描只推高 IV 事件風險警告（IV crush，左尾防護）
-            uids = sorted(list(set(row[0] for row in all_watchlists)))
-            if not is_auto:
-                # 強制掃描只掃管理員自己的自選，結果只回覆管理員本人
-                uids = [triggered_by.id] if triggered_by else []
-            for uid in uids:
-                # 先查開關再掃描：IV 掃描本身要抓期權鏈，頻道關閉者不必付這個成本
-                if is_auto and not await is_channel_enabled(
-                    uid, "defense_gamma_fragility"
-                ):
-                    continue
-                user_context = database.get_full_user_context(uid)
-                if getattr(user_context, "load_failed", False) is True:
-                    logger.error(
-                        f"[Scan] 使用者 {uid} 帳戶資料讀取失敗，略過 IV 掃描警報"
-                    )
-                    continue
-                user_watch = [row[1] for row in all_watchlists if row[0] == uid]
-                vol_results = await self.trading_service.run_iv_opportunity_scan(
-                    user_watch, uid
-                )
-                for report in vol_results:
-                    from cogs.embed_builder import create_volatility_embed
-
-                    if not is_auto:
-                        await triggered_by.send(embed=create_volatility_embed(report))
-                        replied = True
-                        continue
-                    if not report.get("is_high_risk_vol"):
-                        continue
-                    if not await self._should_send_alert(
-                        uid, report["symbol"], user_context.option_alert_mode
-                    ):
-                        continue
-                    strategy = report.get("strategy", "IV")
-                    await notify(
-                        self.bot,
-                        uid,
-                        "defense_gamma_fragility",
-                        embed=create_volatility_embed(report),
-                        dedup_key=f"iv_alert_{uid}_{report['symbol']}_{strategy}_{today_str}",
-                    )
 
             if not is_auto and triggered_by and not replied:
                 await triggered_by.send(

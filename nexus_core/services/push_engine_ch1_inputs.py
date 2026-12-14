@@ -15,12 +15,22 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
+import pandas as pd
+
 import market_time
 from database import push_engine_state as push_state
 from database.cache import get_kv_cache
 from database.calendar_cache import get_cached_earnings
+from database.fundamental_pipeline import get_active_governance_flags
 from database.wall_break import get_latest_wall_anchor_before, get_wall_break_event
-from market_analysis import atr_utils, index_microstructure, vwap_utils
+from market_analysis import (
+    atr_utils,
+    index_microstructure,
+    price_volume_alert,
+    rsi_reentry,
+    volume_profile,
+    vwap_utils,
+)
 from market_analysis.gex_pin_structure import (
     SUPPORT_FAILURE_MAX_DIST_PCT,
     support_failure_line,
@@ -43,6 +53,9 @@ _RETEST_PRIOR_SESSIONS = 2
 _SESSION_LOOKBACK_DAYS = 10
 _WALL_EPSILON = 1e-6
 _FUTURE_TS_TOLERANCE_SECONDS = 60.0
+_SUPPORT_TOUCH_MAX_DIST_PCT = 1.5
+_SMA60_WINDOW = 60
+_LOWER_WICK_BODY_MULT = 1.5
 
 
 @dataclass(frozen=True)
@@ -89,6 +102,17 @@ class Ch1MarketSnapshot:
     session_vwap: Optional[float] = None
     sto_cap_records: tuple[StoCapRecord, ...] = ()
     sto_cap_records_ok: bool = True
+    prev_close: Optional[float] = None
+    today_open: Optional[float] = None
+    intraday_low: Optional[float] = None
+    weekly_rsi: Optional[float] = None
+    lvn_lower_edge: Optional[float] = None
+    sma_60: Optional[float] = None
+    touched_support: bool = False
+    support_label: Optional[str] = None
+    upper_target: Optional[float] = None
+    tail_reversal_candle: bool = False
+    is_fundamental_blowup: bool = False
 
 
 # ── 基本轉換 ──────────────────────────────────────────────────────────
@@ -278,9 +302,66 @@ def _retest_old_wall(symbol: str, today: date, call_wall: float) -> Optional[flo
     return None
 
 
+def _compute_sma(df_daily: Any, window: int = _SMA60_WINDOW) -> Optional[float]:
+    """自日線 DataFrame 計算收盤價簡單移動平均；樣本不足回傳 None。"""
+    if (
+        df_daily is None
+        or getattr(df_daily, "empty", True)
+        or "Close" not in df_daily.columns
+    ):
+        return None
+    closes = pd.to_numeric(df_daily["Close"], errors="coerce").dropna()
+    if len(closes) < window:
+        return None
+    return _positive(float(closes.iloc[-window:].mean()))
+
+
+def _price_near_level(
+    price: Optional[float],
+    level: Optional[float],
+    max_dist_pct: float = _SUPPORT_TOUCH_MAX_DIST_PCT,
+) -> bool:
+    """價格是否落於支撐價位 ±max_dist_pct% 範圍內。"""
+    if (
+        price is None
+        or level is None
+        or not (math.isfinite(price) and math.isfinite(level))
+        or price <= 0
+        or level <= 0
+    ):
+        return False
+    return abs(price - level) / level * 100.0 <= max_dist_pct + 1e-9
+
+
+async def _is_tail_reversal_15m(symbol: str) -> bool:
+    """最新已收盤 15m K 棒是否符合放量陽線或長下影（下影線 >= 1.5×實體）反轉。"""
+    bar = await price_volume_alert.get_confirmed_15m_bar(symbol)
+    if bar is None:
+        return False
+    open_p = _positive(bar.open)
+    low_p = _positive(bar.low)
+    close_p = _positive(bar.close)
+    vol = _finite(bar.volume)
+    if open_p is None or low_p is None or close_p is None or vol is None or vol < 0:
+        return False
+    base_vol, _ = price_volume_alert.volume_base(bar)
+    base_ok = _positive(base_vol)
+    if base_ok is None or vol < base_ok:
+        return False
+    body = abs(close_p - open_p)
+    lower_wick = min(open_p, close_p) - low_p
+    return close_p > open_p or (
+        lower_wick > 0 and lower_wick >= _LOWER_WICK_BODY_MULT * body
+    )
+
+
 # ── 組裝 ──────────────────────────────────────────────────────────────
 async def load_ch1_market_snapshot(
-    symbol: str, now_et: datetime, *, include_skew: bool = False
+    symbol: str,
+    now_et: datetime,
+    *,
+    include_skew: bool = False,
+    include_ch2_inputs: bool = False,
 ) -> Ch1MarketSnapshot:
     symbol = symbol.upper()
     today = to_et(now_et).date()
@@ -291,9 +372,16 @@ async def load_ch1_market_snapshot(
         gaps.append(f"{label}讀取失敗")
 
     spot: Optional[float] = None
+    prev_close: Optional[float] = None
+    today_open: Optional[float] = None
+    intraday_low: Optional[float] = None
     try:
         quote = await market_data_service.get_quote(symbol)
-        spot = _positive(quote.get("c")) if quote else None
+        if quote:
+            spot = _positive(quote.get("c"))
+            prev_close = _positive(quote.get("pc"))
+            today_open = _positive(quote.get("o"))
+            intraday_low = _positive(quote.get("l"))
         if spot is None:
             gaps.append("報價缺失")
     except Exception as e:
@@ -458,12 +546,82 @@ async def load_ch1_market_snapshot(
         sto_cap_records_ok = False
         _failed("STO 封頂狀態", e)
 
+    atr_1d: Optional[float] = None
+    weekly_rsi: Optional[float] = None
+    lvn_lower_edge: Optional[float] = None
+    sma_60: Optional[float] = None
+    touched_support = False
+    support_label: Optional[str] = None
+    upper_target: Optional[float] = None
+    tail_reversal_candle = False
+    is_fundamental_blowup = False
+    if include_ch2_inputs:
+        df_daily: Optional[Any] = None
+        try:
+            df_daily = await market_data_service.get_history_df(
+                symbol, period="1y", interval="1d"
+            )
+        except Exception as e:
+            _failed("日線 K 棒", e)
+
+        if df_daily is not None:
+            try:
+                atr_1d = _positive(atr_utils.compute_atr_14_from_daily_df(df_daily))
+            except Exception as e:
+                _failed("ATR1D", e)
+            try:
+                rsi_status = rsi_reentry.compute_rsi_reentry(df_daily, today)
+                weekly_rsi = _finite(rsi_status.weekly_rsi)
+            except Exception as e:
+                _failed("週線 RSI", e)
+            try:
+                vp = volume_profile.calculate_volume_profile_from_df(df_daily, days=20)
+                lvn_lower_edge = (
+                    _positive(vp.get("lvn")) if isinstance(vp, dict) else None
+                )
+            except Exception as e:
+                _failed("20 日 LVN", e)
+            try:
+                sma_60 = _compute_sma(df_daily, _SMA60_WINDOW)
+            except Exception as e:
+                _failed("季線 SMA60", e)
+
+        upper_candidates = [
+            v for v in (flip, call_wall) if v is not None and math.isfinite(v) and v > 0
+        ]
+        upper_target = min(upper_candidates) if upper_candidates else None
+
+        support_labels: list[str] = []
+        if _price_near_level(intraday_low, lvn_lower_edge) or _price_near_level(
+            spot, lvn_lower_edge
+        ):
+            support_labels.append("20 日 LVN")
+        if _price_near_level(intraday_low, sma_60) or _price_near_level(spot, sma_60):
+            support_labels.append("季線 SMA60")
+        touched_support = bool(support_labels)
+        support_label = "／".join(support_labels) if support_labels else None
+
+        try:
+            tail_reversal_candle = await _is_tail_reversal_15m(symbol)
+        except Exception as e:
+            _failed("15m 尾盤反轉 K", e)
+            tail_reversal_candle = False
+
+        try:
+            flags = await asyncio.to_thread(get_active_governance_flags, symbol)
+            is_fundamental_blowup = any(
+                getattr(flag, "severity", None) == "CRITICAL" for flag in flags
+            )
+        except Exception as e:
+            _failed("治理爆雷旗標", e)
+            is_fundamental_blowup = True
+
     return Ch1MarketSnapshot(
         symbol=symbol,
         now_et=now_et,
         spot=spot,
         atr_15m=atr_15m,
-        atr_1d=None,
+        atr_1d=atr_1d,
         call_wall=call_wall,
         put_wall=put_wall,
         gex_profile=profile,
@@ -488,4 +646,15 @@ async def load_ch1_market_snapshot(
         session_vwap=session_vwap,
         sto_cap_records=sto_cap_records,
         sto_cap_records_ok=sto_cap_records_ok,
+        prev_close=prev_close,
+        today_open=today_open,
+        intraday_low=intraday_low,
+        weekly_rsi=weekly_rsi,
+        lvn_lower_edge=lvn_lower_edge,
+        sma_60=sma_60,
+        touched_support=touched_support,
+        support_label=support_label,
+        upper_target=upper_target,
+        tail_reversal_candle=tail_reversal_candle,
+        is_fundamental_blowup=is_fundamental_blowup,
     )

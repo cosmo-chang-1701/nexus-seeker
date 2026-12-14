@@ -5,7 +5,7 @@
 `nexus_core/services/alpaca_stream_service.py` 連線 Alpaca 股票 WebSocket（`wss://stream.data.alpaca.markets/v2/{iex|sip}`），訂閱使用者實際關心的標的，在記憶體中維護每檔的分鐘 K 緩衝區、當日常規時段統計與 15 分 K 聚合。它有兩個下游：
 
 1. **`get_quote` 的 Tier 0 現價**（`services/market_data_service/quote.py`）：條件完整時直接回傳串流的分鐘級現價，省下一次 Finnhub／yfinance 呼叫。
-2. **15 分鐘價量警報**（`market_analysis/price_volume_alert.py`）：以串流聚合出的已收盤 15 分 K 取代 yfinance，預設為影子模式，見 [`06_price_volume_alert_system.md`](06_price_volume_alert_system.md) §2.1。
+2. **15 分鐘已收盤 K 棒影子比對**（`market_analysis/price_volume_alert.py`）：以串流聚合出的已收盤 15 分 K 與 yfinance 進行影子比對記錄（`📊 [價量影子比對]`）；原獨立價量警報推播子系統已退役，見 [`06_price_volume_alert_system.md`](06_price_volume_alert_system.md)。
 
 這是**分鐘級**、不是毫秒級的資料：服務只訂閱 1 分 K（`bars` + `updatedBars`），現價最多落後約 60–90 秒。加密貨幣串流（CryptoDataStream）目前沒有任何部位或消費端，因此不實作。
 
@@ -13,17 +13,16 @@
 
 ## 2. 訂閱清單與排名（每 15 分鐘刷新）
 
-候選來自持倉（`database.portfolio.get_all_portfolio_symbol_pairs()`，TRADE + HOLDING）、價量監測（`database.price_volume_watch.get_all_watches()`）與自選（`database.watchlist.get_all_watchlist()`），三次讀取合併在同一次 `asyncio.to_thread`（`collect_candidate_groups()`）。指數（`^VIX`）、期貨（`CL=F`）與 `VIX` 會被排除；`BRK-B` 轉成 Alpaca 的 `BRK.B`；同一標的不論出現在幾組、被幾位使用者關注，都只佔一個名額。
+候選來自持倉（`database.portfolio.get_all_portfolio_symbol_pairs()`，TRADE + HOLDING）與自選（`database.watchlist.get_all_watchlist()`），兩次讀取合併在同一次 `asyncio.to_thread`（`collect_candidate_groups()`）。指數（`^VIX`）、期貨（`CL=F`）與 `VIX` 會被排除；`BRK-B` 轉成 Alpaca 的 `BRK.B`；同一標的不論出現在幾組、被幾位使用者關注，都只佔一個名額。
 
 候選超過 `ALPACA_MAX_STREAM_SYMBOLS`（預設 30，對應免費 Basic 方案上限）時，`rank_symbols()` 依串流的**實際效益**排序後截斷：
 
 | 順位 | 候選 | 理由 |
 |---|---|---|
 | 1 | 持倉 | 風控最需要新鮮報價；持倉超過上限時保留最活躍者 |
-| 2 | 大型股白名單內的價量監測 | 價量警報 live 模式唯一會採用串流的標的 |
-| 3 | 其餘所有候選 | 依前一交易日 **IEX 成交筆數**由高到低，同分依關注人數（跨價量監測與自選的不重複使用者數）、再依代號 |
+| 2 | 其餘所有候選（自選清單） | 依前一交易日 **IEX 成交筆數**由高到低，同分依關注人數（自選清單的不重複使用者數）、再依代號 |
 
-第 3 順位不用字母排序，是因為串流的效益集中在 IEX 上活躍的標的：Tier 0 現價要求 90 秒內有真實 IEX 成交，冷門標的多數時間仍會退回 Finnhub，佔用名額卻很少用上。
+第 2 順位不用字母排序，是因為串流的效益集中在 IEX 上活躍的標的：Tier 0 現價要求 90 秒內有真實 IEX 成交，冷門標的多數時間仍會退回 Finnhub，佔用名額卻很少用上。
 
 活躍度以一次批次 REST 請求（`timeframe=1Day&feed=iex`，每批 100 檔）取得各標的最近一個已收盤交易日的成交筆數 `n`，**每個交易日只查一次**；同一天內只補查新出現的候選，查無資料記為 0，查詢失敗則不記錄、下次刷新重試。因此同一天內的排名只會因候選增減而變動，不會在標的之間反覆換檔（每次換檔都要退訂、重訂、回補）。
 
@@ -35,8 +34,8 @@
 
 | 分級 | 判定 | 影響 |
 |---|---|---|
-| `LARGE_CAP_US` | 列於 `config.ALPACA_LARGE_CAP_SYMBOLS` 白名單 | 價量警報 live 模式下可改用串流量能 |
-| `SMALL_MID_CAP_US` | 其餘所有美股 | 價量警報一律維持 yfinance |
+| `LARGE_CAP_US` | 列於 `config.ALPACA_LARGE_CAP_SYMBOLS` 白名單 | 標記為流動性較佳的大型美股分級（供技術指標與診斷分級） |
+| `SMALL_MID_CAP_US` | 其餘所有美股 | 標記為中小型股分級；15m 判定維持 yfinance |
 
 分級**不**決定是否 Forward Fill。IEX 約佔全市場成交量 2~3%，大型股偶爾也會缺分鐘；補齊規則對所有美股一律套用，無缺口時不會產生任何合成 K 棒。
 
@@ -98,7 +97,6 @@
 | `ALPACA_API_KEY`／`ALPACA_API_SECRET` | 空 | 缺任一者即不啟動 |
 | `ALPACA_DATA_FEED` | `iex` | `iex` 或 `sip`（SIP 需付費方案） |
 | `ALPACA_MAX_STREAM_SYMBOLS` | `30` | 訂閱上限 |
-| `ALPACA_PV_ALERT_LIVE` | `false` | 價量警報是否改用串流（僅大型股） |
 | `ALPACA_LARGE_CAP_SYMBOLS` | 15 檔 | 大型股白名單（常數） |
 | `ALPACA_MAX_FFILL_MINUTES` | `30` | Forward Fill 最大缺口（常數） |
 | `ALPACA_MAX_BUFFER_BARS` | `200` | 每檔 1 分 K 緩衝根數（常數） |
