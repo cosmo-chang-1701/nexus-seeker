@@ -1,13 +1,16 @@
-"""推播引擎 v2.2 乾跑背景 Cog（只記錄、永不推播）。
+"""推播引擎 v2.2 排程與即時派發背景 Cog（只建議、永不下單）。
 
 每 5 分鐘輪詢大盤體制路由與 STOP 觸價；在美東排程節點（09:55 提醒、10:00 執行與
 BOXX 歸集、尾盤核心、收盤後 15 分驗證）評估 −3x 清倉、排程動作與體制 C 分派。
-每個決策都經過靜默防火牆，並連同卡片內容寫入 `push_engine_dry_run_log`。
+每個決策都經過靜默防火牆，即時私訊透過 `services.notification_dispatcher.notify()`
+依使用者 `/notif_settings` 頻道開關派發；`PUSH_ENGINE_DRY_RUN_LOG_ENABLED`
+開啟時另將決策連同卡片內容寫入 `push_engine_dry_run_log` 作為診斷稽核日誌。
 
 安全邊界（刻意設計，不可放寬）：
-- 本模組沒有任何對外發送路徑：不碰通知派發、不碰私訊佇列，也沒有啟用推播的旗標。
-- 所有寫入只經 `database.push_engine_state` 的 async writer，且一律為乾跑模式。
-- 開關 `PUSH_ENGINE_DRY_RUN_LOG_ENABLED` 預設關閉；非 leader 或記憶體不安全時整輪略過。
+- 私訊推播一律經 `notify()` 與 `/notif_settings` 頻道開關，不直接呼叫底層私訊佇列。
+- −3x 清倉實推由 `Minus3xLiveSchedulerCog` 專責；本 Cog 對 −3x 只保留狀態與稽核記錄，不重複推播。
+- 所有資料庫狀態寫入只經 `database.push_engine_state` 的 async writer。
+- 非 leader 或記憶體不安全時整輪略過。
 - 缺值／NaN／inf／未知旗標一律走保守路徑，不放行 −3x、不漏 CC 紅字、不把缺值當 0。
 - 時間判斷一律使用 America/New_York；顯示（卡片頁尾）才轉 Asia/Taipei。
 - 同一事件重啟後不重複：排程動作以狀態列去重、−3x 排程以 UNIQUE 去重、
@@ -54,6 +57,11 @@ from typing import Any, Literal, Optional
 
 import config
 import market_time
+from cogs.embed_builders._core import NexusEmbed
+from cogs.embed_builders.push_engine_embeds import (
+    build_push_p0_embed,
+    build_push_schedule_embed,
+)
 from cogs.trading.push_engine_ch1 import (
     CH1_ACCOUNT_TIMEOUT_SECONDS,
     EVENT_OPEX_ARCHIVE,
@@ -65,6 +73,7 @@ from database import push_engine_state as push_state
 from database.cache import get_kv_cache
 from database.calendar_cache import get_macro_month_status, read_macro_events_between
 from database.holdings import get_holding_quantities_strict, get_user_holdings
+from database.notification_channels import NotificationKey
 from database.orders import get_all_active_orders, get_user_active_orders
 from database.portfolio import get_user_portfolio
 from database.user_settings import get_all_user_ids, get_cash_reserve_strict
@@ -80,6 +89,7 @@ from market_analysis.index_microstructure import (
 )
 from market_analysis.push_engine.card_payload import (
     CardRefused,
+    P0CardPayload,
     build_p0_card,
     build_regime_c_card,
     build_schedule_card,
@@ -149,6 +159,7 @@ from services.account_snapshot import load_account_snapshot
 from services.bounded_cache import BoundedCache
 from services.llm_service import is_memory_safe
 from services.market_data_service.quote import get_quote
+from services.notification_dispatcher import notify
 
 logger = logging.getLogger(__name__)
 
@@ -454,7 +465,7 @@ _Ch4EmitStatus = Literal["EMITTED", "ALREADY_EMITTED", "LOG_UNAVAILABLE", "REFUS
 
 
 class PushEngineDryRunCog(commands.Cog):
-    """推播引擎 v2.2 乾跑 Cog：只記錄決策，不發送任何訊息。"""
+    """推播引擎 v2.2 排程與即時派發 Cog（依 /notif_settings 派發，只建議不下單）。"""
 
     def __init__(self, bot: Any) -> None:
         self.bot = bot
@@ -466,7 +477,12 @@ class PushEngineDryRunCog(commands.Cog):
         self._overdue_seen: BoundedCache = BoundedCache(max_size=256)
         self._cc_unlock: Optional[tuple[datetime, Optional[bool]]] = None
         self._ch1 = Ch1DryRunPhases(self)
-        self.push_engine_task.start()
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            self.push_engine_task.start()
 
     async def cog_unload(self) -> None:
         self.push_engine_task.cancel()
@@ -485,13 +501,11 @@ class PushEngineDryRunCog(commands.Cog):
 
     # ── 公開入口 ─────────────────────────────────────────────────────
     async def run_tick(self, now_et: datetime) -> None:
-        """執行一輪乾跑評估；開關關閉、非 leader 或記憶體不安全時為 no-op。"""
-        if not getattr(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False):
-            return
+        """執行一輪評估；非 leader、記憶體不安全或非交易日時為 no-op。"""
         if not getattr(self.bot, "_is_leader_instance", False):
             return
         if not is_memory_safe():
-            logger.warning("[PushEngineDryRun] VPS 記憶體使用率超標，跳過本輪乾跑")
+            logger.warning("[PushEngineDryRun] VPS 記憶體使用率超標，跳過本輪推播引擎")
             return
 
         now_et = to_et(now_et)
@@ -845,6 +859,8 @@ class PushEngineDryRunCog(commands.Cog):
         channel: Optional[str] = None,
         payload: Optional[dict[str, Any]] = None,
     ) -> bool:
+        if not getattr(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False):
+            return True
         return await push_state.log_dry_run(
             push_state.DryRunLogEntry(
                 trade_date=tick.date_text,
@@ -870,6 +886,9 @@ class PushEngineDryRunCog(commands.Cog):
         reasons: tuple[str, ...],
         payload: dict[str, Any],
         channel: Optional[str] = None,
+        embed: Optional[NexusEmbed] = None,
+        notif_channel: Optional[NotificationKey] = None,
+        dedup_key: Optional[str] = None,
     ) -> GateDecision:
         decision = await self._gate(tick, user_id, request)
         verdict = VERDICT_WOULD_PUSH if decision.allowed else VERDICT_SILENCED
@@ -885,6 +904,19 @@ class PushEngineDryRunCog(commands.Cog):
             channel=channel,
             payload=payload,
         )
+        if decision.allowed and embed is not None and notif_channel is not None:
+            try:
+                await notify(
+                    self.bot,
+                    user_id,
+                    notif_channel,
+                    embed=embed,
+                    dedup_key=dedup_key,
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"[PushEngineDryRun] 使用者 {user_id} 即時推播失敗 ({notif_channel}): {exc}"
+                )
         return decision
 
     # ── 第 2 項：STOP 觸價 → mark_long_stopout ──────────────────────────
@@ -1198,6 +1230,9 @@ class PushEngineDryRunCog(commands.Cog):
             reasons=(f"體制 C 轉入，分派分支：{dispatch.branch}",),
             payload=payload,
             channel=CHANNEL_REGIME_C,
+            embed=build_push_p0_embed(card),
+            notif_channel="push_engine_p0_risk",
+            dedup_key=f"push_live_regime_c_{user_id}_{tick.date_text}",
         )
 
     # ── 節點共通 ─────────────────────────────────────────────────────
@@ -1228,7 +1263,8 @@ class PushEngineDryRunCog(commands.Cog):
                 )
                 if updated <= 0:
                     continue
-                card = self._action_card(tick, action, "預執行提醒")
+                card_obj = self._action_card_payload(tick, action, "預執行提醒")
+                is_minus3x = action.action_kind == push_state.ACTION_MINUS3X_LIQUIDATE
                 await self._gate_and_record(
                     tick,
                     action.user_id,
@@ -1239,7 +1275,14 @@ class PushEngineDryRunCog(commands.Cog):
                     ),
                     event_kind=EVENT_REMINDER,
                     reasons=(f"排程動作 {action.action_kind} 預執行提醒",),
-                    payload=card,
+                    payload=card_obj.to_dict(),
+                    embed=None if is_minus3x else build_push_p0_embed(card_obj),
+                    notif_channel=None if is_minus3x else "push_engine_p0_risk",
+                    dedup_key=(
+                        None
+                        if is_minus3x
+                        else f"push_live_action_reminder_{action.user_id}_{action.id}_{tick.date_text}"
+                    ),
                 )
             except Exception:
                 failures += 1
@@ -1248,9 +1291,9 @@ class PushEngineDryRunCog(commands.Cog):
             self._mark_node(NODE_REMINDER, tick)
 
     @staticmethod
-    def _action_card(
+    def _action_card_payload(
         tick: _Tick, action: push_state.ScheduledAction, label: str
-    ) -> dict[str, Any]:
+    ) -> P0CardPayload:
         reasons = [
             f"排程動作 {action.action_kind}（建立於 {action.created_trade_date}）"
         ]
@@ -1264,7 +1307,13 @@ class PushEngineDryRunCog(commands.Cog):
             reasons=tuple(reasons),
             notes=(_REMINDER_DEADLINE_NOTE,),
         )
-        return build_p0_card(decision, tick.now_et).to_dict()
+        return build_p0_card(decision, tick.now_et)
+
+    @classmethod
+    def _action_card(
+        cls, tick: _Tick, action: push_state.ScheduledAction, label: str
+    ) -> dict[str, Any]:
+        return cls._action_card_payload(tick, action, label).to_dict()
 
     # ── 第 4 項：10:00 執行與 BOXX 歸集 ─────────────────────────────────
     async def _phase_execution(self, tick: _Tick) -> None:
@@ -1332,7 +1381,8 @@ class PushEngineDryRunCog(commands.Cog):
         )
         if updated <= 0:
             return
-        card = self._action_card(tick, action, "排程執行")
+        card_obj = self._action_card_payload(tick, action, "排程執行")
+        is_minus3x = action.action_kind == push_state.ACTION_MINUS3X_LIQUIDATE
         await self._gate_and_record(
             tick,
             action.user_id,
@@ -1341,7 +1391,14 @@ class PushEngineDryRunCog(commands.Cog):
             ),
             event_kind=EVENT_EXECUTION,
             reasons=(f"排程動作 {action.action_kind} 執行",),
-            payload=card,
+            payload=card_obj.to_dict(),
+            embed=None if is_minus3x else build_push_p0_embed(card_obj),
+            notif_channel=None if is_minus3x else "push_engine_p0_risk",
+            dedup_key=(
+                None
+                if is_minus3x
+                else f"push_live_action_execution_{action.user_id}_{action.id}_{tick.date_text}"
+            ),
         )
 
     async def _boxx_sweep_all(self, tick: _Tick) -> int:
@@ -1417,6 +1474,9 @@ class PushEngineDryRunCog(commands.Cog):
             event_kind=EVENT_BOXX,
             reasons=("閒置現金超過保留金，建議歸集至 BOXX",),
             payload=payload,
+            embed=build_push_schedule_embed(card),
+            notif_channel="push_engine_p2_watch",
+            dedup_key=f"push_live_boxx_{user_id}_{tick.date_text}",
         )
 
     # ── 第 5 項：尾盤核心與收盤後驗證的 −3x／通道 4／STO 評估 ───────────────
@@ -1469,12 +1529,13 @@ class PushEngineDryRunCog(commands.Cog):
             self._ch4_exit_seen[seen_key] = True
             return "ALREADY_EMITTED"
         try:
-            card = build_p0_card(
+            card_obj = build_p0_card(
                 decision,
                 tick.now_et,
                 profile=profile,
                 guard_profile=guard_profile,
-            ).to_dict()
+            )
+            card = card_obj.to_dict()
         except CardRefused as exc:
             logger.warning(
                 f"[PushEngineDryRun] 通道 4 P0 卡被拒絕 ({symbol}, {decision.action}): {exc}"
@@ -1494,6 +1555,9 @@ class PushEngineDryRunCog(commands.Cog):
             reasons=decision.reasons,
             payload=card,
             channel=push_state.CHANNEL_CH4,
+            embed=build_push_p0_embed(card_obj),
+            notif_channel="push_engine_p0_risk",
+            dedup_key=f"push_live_ch4_p0_{user_id}_{symbol}_{decision.action}_{tick.date_text}",
         )
         self._ch4_exit_seen[seen_key] = True
         return "EMITTED"
@@ -1888,7 +1952,8 @@ class PushEngineDryRunCog(commands.Cog):
         if not decision.should_act:
             return
         try:
-            card = build_p0_card(decision, tick.now_et, profile=profile).to_dict()
+            card_obj = build_p0_card(decision, tick.now_et, profile=profile)
+            card = card_obj.to_dict()
         except CardRefused as exc:
             logger.warning(
                 f"[PushEngineDryRun] 通道 4 T+3 時間停損卡被拒絕 ({symbol}): {exc}"
@@ -1919,6 +1984,9 @@ class PushEngineDryRunCog(commands.Cog):
             reasons=(*decision.reasons, f"排程於 {next_date.isoformat()} 清倉"),
             payload=card,
             channel=push_state.CHANNEL_CH4,
+            embed=build_push_p0_embed(card_obj),
+            notif_channel="push_engine_p0_risk",
+            dedup_key=f"push_live_ch4_timestop_{user_id}_{symbol}_{tick.date_text}",
         )
 
     async def _resolve_post_market_sto_flag(

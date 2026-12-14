@@ -46,6 +46,7 @@ class AccountSnapshot:
     ]  # 只含查詢的標的；讀取成功且無此列 → 0.0；未知 → None
     red_line: float
     unknown_reasons: tuple[str, ...]
+    non_boxx_equity: Optional[float] = None
 
 
 def _finite(value: Any) -> Optional[float]:
@@ -77,7 +78,7 @@ async def _load_nav(
     user_id: int,
     holdings: Optional[dict[str, Optional[float]]],
     reasons: list[str],
-) -> Optional[float]:
+) -> tuple[Optional[float], Optional[float]]:
     try:
         cash = await asyncio.to_thread(get_cash_reserve_strict, user_id)
     except Exception as e:
@@ -85,13 +86,13 @@ async def _load_nav(
         cash = None
     if cash is None:
         reasons.append(_REASON_CASH)
-        return None
+        return None, None
     if holdings is None:
         # 原因已於持倉讀取時記錄
-        return None
+        return None, cash
     if any(quantity is None for quantity in holdings.values()):
         reasons.append(_REASON_NAV_QUANTITY)
-        return None
+        return None, cash
 
     try:
         service = TradingService(bot)
@@ -101,10 +102,10 @@ async def _load_nav(
     except Exception as e:
         logger.warning(f"NAV 計算失敗 (UID: {user_id}): {e}")
         reasons.append(_REASON_NAV_ERROR)
-        return None
+        return None, cash
     if nav is None:
         reasons.append(_REASON_NAV_INCOMPLETE)
-    return nav
+    return nav, cash
 
 
 async def _load_red_line() -> float:
@@ -157,8 +158,29 @@ async def load_account_snapshot(
     if boxx_price is None:
         reasons.append(_REASON_BOXX_QUOTE)
 
-    nav = await _load_nav(bot, user_id, holdings, reasons) if need_nav else None
+    nav: Optional[float] = None
+    cash: Optional[float] = None
+    if need_nav:
+        nav, cash = await _load_nav(bot, user_id, holdings, reasons)
     red_line = await _load_red_line()
+
+    non_boxx_equity: Optional[float] = None
+    nav_val = _positive(nav)
+    cash_val = _finite(cash)
+    boxx_shares_val = _finite(boxx_shares)
+    boxx_price_val = _positive(boxx_price)
+    if (
+        need_nav
+        and nav_val is not None
+        and cash_val is not None
+        and cash_val >= 0.0
+        and boxx_shares_val is not None
+        and boxx_shares_val >= 0.0
+        and boxx_price_val is not None
+    ):
+        non_boxx_equity = max(
+            0.0, nav_val - cash_val - boxx_shares_val * boxx_price_val
+        )
 
     return AccountSnapshot(
         nav=nav,
@@ -167,4 +189,5 @@ async def load_account_snapshot(
         held_qty=held_qty,
         red_line=red_line,
         unknown_reasons=tuple(reasons),
+        non_boxx_equity=non_boxx_equity,
     )

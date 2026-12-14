@@ -260,3 +260,41 @@ async def test_account_nav_none_when_option_trade_missing_quantity() -> None:
 
     assert snap.nav is None
     assert mod._REASON_NAV_INCOMPLETE in snap.unknown_reasons
+
+
+async def test_account_non_boxx_equity_computed_and_clamped(env: _Env) -> None:
+    await _cash(1000.0)
+    await _holding("BOXX", json.dumps({"quantity": 100.0}))
+    snap = await mod.load_account_snapshot(None, UID)
+    # 50000 - 1000 - 100 * 115 = 37500.0
+    assert snap.non_boxx_equity == pytest.approx(37500.0)
+
+    # 現金 + BOXX 超過 NAV 時夾緊至 0.0
+    env.nav.return_value = {"nav": 10000.0, "is_complete": True}
+    snap_clamped = await mod.load_account_snapshot(None, UID)
+    assert snap_clamped.non_boxx_equity == 0.0
+
+
+async def test_account_non_boxx_equity_fail_closed_none(env: _Env) -> None:
+    # need_nav=False -> None
+    await _cash(1000.0)
+    await _holding("BOXX", json.dumps({"quantity": 100.0}))
+    assert (
+        await mod.load_account_snapshot(None, UID, need_nav=False)
+    ).non_boxx_equity is None
+
+    # BOXX 報價缺失 -> None
+    with patch.object(mod.market_data_service, "get_quote", AsyncMock(return_value={})):
+        assert (await mod.load_account_snapshot(None, UID)).non_boxx_equity is None
+
+    # NAV 不完整 -> None
+    env.nav.return_value = {"nav": 50000.0, "is_complete": False}
+    assert (await mod.load_account_snapshot(None, UID)).non_boxx_equity is None
+
+
+async def test_account_non_boxx_equity_none_when_boxx_qty_missing(env: _Env) -> None:
+    await _cash(1000.0)
+    await _holding("BOXX", "{}")
+    snap = await mod.load_account_snapshot(None, UID)
+    assert snap.boxx_shares is None
+    assert snap.non_boxx_equity is None

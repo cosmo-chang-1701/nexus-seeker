@@ -342,6 +342,10 @@ async def test_engine_emits_exit_minus3x_before_new_hedges() -> None:
             "market_analysis.dynamic_rollover.regime_hedge.is_preliminary_window",
             return_value=False,
         ),
+        patch(
+            "market_analysis.dynamic_rollover.regime_hedge.is_notification_enabled",
+            return_value=False,
+        ),
     ):
         out = await eng.evaluate_regime_hedge(1, assets, None)
 
@@ -413,6 +417,10 @@ async def test_engine_shallow_negative_gamma_routes_without_minus3x() -> None:
         ),
         patch(
             "market_analysis.dynamic_rollover.regime_hedge.is_preliminary_window",
+            return_value=False,
+        ),
+        patch(
+            "market_analysis.dynamic_rollover.regime_hedge.is_notification_enabled",
             return_value=False,
         ),
     ):

@@ -129,37 +129,13 @@ REGIME_HEDGE_TIER1_DRY_RUN = (
     get_env_or_secret("REGIME_HEDGE_TIER1_DRY_RUN", "true").lower() == "true"
 )
 
-# 推播引擎 v2.2 乾跑日誌開關 (預設關閉)：開啟後由 cogs/trading/push_engine_dry_run.py
-# 每 5 分鐘輪詢體制路由與 STOP 觸價，並在 09:55／10:00／尾盤／收盤後 15 分等節點
-# 評估 −3x 清倉與排程動作，決策連同卡片內容只寫入 push_engine_dry_run_log。
-# 本旗標只控制「是否記錄」：刻意沒有任何旗標能啟用私訊推播，此 Cog 永遠不發送訊息。
+# 推播引擎 v2.2 診斷用乾跑稽核日誌開關 (預設關閉)：只控制是否寫入
+# `push_engine_dry_run_log` 資料表作為診斷紀錄；不影響 Cog 執行、不影響由
+# `/notif_settings` 控制的即時推播，亦不影響 STO 封頂追蹤。
 # 需讀取真實持倉，請先確認 v100 遷移已套用再開啟。
 PUSH_ENGINE_DRY_RUN_LOG_ENABLED = (
     get_env_or_secret("PUSH_ENGINE_DRY_RUN_LOG_ENABLED", "false").lower() == "true"
 )
-
-# 推播引擎 v2.2 實推雙旗標 (預設皆關閉、fail-closed)：兩者「同時」為 true 才會啟用
-# −3x 清倉的實際推播（cogs/trading/minus3x_live_scheduler.py：尾盤／盤後決策 →
-# 次一交易日 09:55 提醒與 10:00 執行卡），且啟用期間舊版動態轉倉引擎的 EXIT_MINUS3X
-# 卡片不再推送（以推播引擎為準，避免同一個 −3x 出場訊號重複推送）。
-# 其餘推播引擎家族仍只乾跑。
-# 緊急關閉：部署時旗標值會寫進 swarm 服務規格（deploy.yml 的 --env-add／--env），
-# 單純重啟容器不會改變它。正確做法是二擇一（兩個旗標任一關閉即可，無須重建映像）：
-#   1. 把 GitHub Variable（PUSH_ENGINE_LIVE_MINUS3X_ENABLED 或 PUSH_ENGINE_LIVE_ENABLED）
-#      設為 false 後重新部署；
-#   2. 在主機直接執行 docker service update --env-add PUSH_ENGINE_LIVE_MINUS3X_ENABLED=false
-#      <服務名稱>（總閘門同理：--env-add PUSH_ENGINE_LIVE_ENABLED=false），服務會以新值重建任務。
-PUSH_ENGINE_LIVE_ENABLED = (
-    get_env_or_secret("PUSH_ENGINE_LIVE_ENABLED", "false").lower() == "true"
-)
-PUSH_ENGINE_LIVE_MINUS3X_ENABLED = (
-    get_env_or_secret("PUSH_ENGINE_LIVE_MINUS3X_ENABLED", "false").lower() == "true"
-)
-
-
-def minus3x_live_enabled() -> bool:
-    """−3x 清倉實推是否啟用：兩個旗標都必須嚴格為 True（每次呼叫即時讀取）。"""
-    return PUSH_ENGINE_LIVE_ENABLED is True and PUSH_ENGINE_LIVE_MINUS3X_ENABLED is True
 
 
 # GEX 牆突破／跌破推播開關 (預設開啟)：只關閉推播，錨點與事件的資料蒐集照常進行。

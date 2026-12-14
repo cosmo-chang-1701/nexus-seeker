@@ -680,7 +680,6 @@ async def test_fast_path_rth_vwap_sto_and_dte_split(is_rth: bool) -> None:
             "market_analysis.vwap_utils.fetch_session_stats",
             new=AsyncMock(return_value=stats),
         ) as mock_vwap,
-        patch("config.PUSH_ENGINE_DRY_RUN_LOG_ENABLED", True),
         patch(
             "database.push_engine_state.get_active_sto_caps",
             return_value=[sto_rec],
@@ -747,6 +746,7 @@ async def test_fast_path_rejects_stale_session_date_vwap_and_handles_sto_error()
         res = await cog._fetch_sym_radar_data_fast_raw("NVDA")
 
     assert res["session_vwap"] is None
+    assert res["sto_tracking_enabled"] is True
     assert res["sto_cap_records"] == ()
     assert res["sto_cap_records_ok"] is False
 
