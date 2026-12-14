@@ -37,6 +37,8 @@ REGIME_B_WITH_CH4_BOXX_MIN_PCT: float = 75.0
 REGIME_A_MAX_EQUITY_PCT: float = 60.0
 CH4_MAX_NOMINAL_PCT: float = 6.0
 CH4_MAX_LOSS_PCT_NAV: float = 0.30
+CH4_DEEP_B_MAX_NOMINAL_PCT: float = 4.0
+CH4_DEEP_B_MAX_LOSS_PCT_NAV: float = 0.20
 HIGH_PRICE_LEADER_USD: float = 450.0
 MID_PRICE_MIN: float = 150.0
 MID_PRICE_MAX: float = 265.0
@@ -432,10 +434,12 @@ def compute_ch4_shares(
     available_budget: Optional[float],
     *,
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    reduced_sizing: bool = False,
 ) -> Ch4SizingResult:
     """依雙重上限計算通道 4 零股股數：min(名目上限, 可用預算) 與單筆 NAV 風險上限。
 
-    基準組為 6% NAV 名目／0.30% NAV 風險；擴張組為 10%／0.60%。
+    基準組為 6% NAV 名目／0.30% NAV 風險；擴張組為 10%／0.60%；
+    若 reduced_sizing=True（體制 B 深負且 VTS ≤ 1.00），另取 min 上限為 4.0% NAV 名目／0.20% NAV 風險。
     停損寬度上限為 8.5%；寬度較大時由風險項自動縮減股數（不改名目上限）。
     名目上限的綁定分界＝風險上限 ÷ 名目上限：基準組在停損寬度 < 5.0% 時綁定、
     ≥ 5.0% 時不綁定；擴張組的分界是 6.0%。
@@ -473,22 +477,30 @@ def compute_ch4_shares(
         and stop_price is not None
         and available_budget is not None
     )
+    eff_nominal_pct = (
+        min(profile.ch4_max_nominal_pct, CH4_DEEP_B_MAX_NOMINAL_PCT)
+        if reduced_sizing
+        else profile.ch4_max_nominal_pct
+    )
+    eff_loss_pct = (
+        min(profile.ch4_max_loss_pct_nav, CH4_DEEP_B_MAX_LOSS_PCT_NAV)
+        if reduced_sizing
+        else profile.ch4_max_loss_pct_nav
+    )
     risk_per_share = entry_price - stop_price
     if risk_per_share <= CAPITAL_EPS:
         return Ch4SizingResult(
             shares=0,
             abandoned=True,
-            nominal_cap=min(
-                nav * (profile.ch4_max_nominal_pct / 100.0), available_budget
-            ),
+            nominal_cap=min(nav * (eff_nominal_pct / 100.0), available_budget),
             nominal_amount=0.0,
             nominal_pct_nav=0.0,
             risk_pct_nav=0.0,
             reasons=("進場價須高於停損價，無法計算風險股數（fail-closed）",),
         )
 
-    nominal_cap = min(nav * (profile.ch4_max_nominal_pct / 100.0), available_budget)
-    risk_budget = nav * (profile.ch4_max_loss_pct_nav / 100.0)
+    nominal_cap = min(nav * (eff_nominal_pct / 100.0), available_budget)
+    risk_budget = nav * (eff_loss_pct / 100.0)
     max_by_nominal = nominal_cap / entry_price
     max_by_risk = risk_budget / risk_per_share
     shares = int(math.floor(min(max_by_nominal, max_by_risk)))

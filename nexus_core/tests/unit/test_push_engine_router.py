@@ -175,11 +175,24 @@ def test_ch4_regime_routing_shallow_vs_deep_and_mdd() -> None:
     )
     assert a_yellow.allow_channel4 is False
 
-    # 體制 B 淺負區（-1.0% <= buffer < 0%）：允許通道 4 新倉
-    b_shallow = route_regime(_spot(-1.0), FLIP, 30.0, 1.2, False)
+    # 體制 B 淺負區（-1.0% <= buffer < 0%）：VTS <= 1.00 允許通道 4 全額新倉；VTS > 1.00 封鎖
+    b_shallow = route_regime(_spot(-1.0), FLIP, 30.0, 0.95, False)
     assert b_shallow.regime == "B"
     assert b_shallow.regime_b_zone == "SHALLOW"
     assert b_shallow.allow_channel4 is True
+    assert b_shallow.ch4_reduced_sizing is False
+
+    b_shallow_vts_inv = route_regime(_spot(-1.0), FLIP, 30.0, 1.2, False)
+    assert b_shallow_vts_inv.regime == "B"
+    assert b_shallow_vts_inv.regime_b_zone == "SHALLOW"
+    assert b_shallow_vts_inv.allow_channel4 is False
+    assert b_shallow_vts_inv.ch4_reduced_sizing is False
+
+    a_vts_inv = route_regime(_spot(1.0), FLIP, 15.0, 1.01, False)
+    assert a_vts_inv.regime == "A"
+    assert a_vts_inv.allow_channel1 is True
+    assert a_vts_inv.allow_channel4 is False
+    assert a_vts_inv.ch4_reduced_sizing is False
 
     b_shallow_mdd = route_regime(
         _spot(-0.5), FLIP, 18.0, 0.9, False, rolling_30d_mdd=-0.05
@@ -187,21 +200,69 @@ def test_ch4_regime_routing_shallow_vs_deep_and_mdd() -> None:
     assert b_shallow_mdd.regime == "B"
     assert b_shallow_mdd.regime_b_zone == "SHALLOW"
     assert b_shallow_mdd.allow_channel4 is False
+    assert b_shallow_mdd.ch4_reduced_sizing is False
 
-    # 體制 B 深負區（buffer < -1.0% 且未達 C 三鎖）：封鎖通道 4 新倉但仍開放 2／3 與 -1x
-    b_deep = route_regime(_spot(-1.01), FLIP, 21.9, 1.2, False)
-    assert b_deep.regime == "B"
-    assert b_deep.regime_b_zone == "DEEP"
-    assert b_deep.allow_channel4 is False
-    assert b_deep.allow_channel2 and b_deep.allow_channel3 and b_deep.allow_inverse_etf
+    # 體制 B 深負區（buffer < -1.0% 且未達 C 三鎖）：
+    # - VTS <= 1.00 且 MDD 健康 -> 開放減半零股額度（ch4_reduced_sizing=True）
+    # - VTS > 1.00（如 VIX < 22 但 VTS 期限倒掛）-> 封鎖通道 4 新倉
+    b_deep_ok = route_regime(_spot(-1.01), FLIP, 18.0, 1.0, False)
+    assert b_deep_ok.regime == "B"
+    assert b_deep_ok.regime_b_zone == "DEEP"
+    assert b_deep_ok.allow_channel4 is True
+    assert b_deep_ok.ch4_reduced_sizing is True
+    assert (
+        b_deep_ok.allow_channel2
+        and b_deep_ok.allow_channel3
+        and b_deep_ok.allow_inverse_etf
+    )
+
+    b_deep_vts_inv = route_regime(_spot(-1.01), FLIP, 21.9, 1.001, False)
+    assert b_deep_vts_inv.regime == "B"
+    assert b_deep_vts_inv.regime_b_zone == "DEEP"
+    assert b_deep_vts_inv.allow_channel4 is False
+    assert b_deep_vts_inv.ch4_reduced_sizing is False
+    assert (
+        b_deep_vts_inv.allow_channel2
+        and b_deep_vts_inv.allow_channel3
+        and b_deep_vts_inv.allow_inverse_etf
+    )
+
+    b_deep_mdd = route_regime(
+        _spot(-1.01), FLIP, 18.0, 0.96, False, rolling_30d_mdd=-0.05
+    )
+    assert b_deep_mdd.regime == "B"
+    assert b_deep_mdd.regime_b_zone == "DEEP"
+    assert b_deep_mdd.allow_channel4 is False
+    assert b_deep_mdd.ch4_reduced_sizing is False
 
     # 體制 C 與 UNKNOWN：封鎖通道 4
     c_dec = route_regime(_spot(-1.5), FLIP, 22.5, 1.1, False)
     assert c_dec.allow_channel4 is False
+    assert c_dec.ch4_reduced_sizing is False
     assert c_dec.regime_b_zone is None
     u_dec = route_regime(None, FLIP, 20.0, 1.0, False)
     assert u_dec.allow_channel4 is False
+    assert u_dec.ch4_reduced_sizing is False
     assert u_dec.regime_b_zone is None
+
+
+def test_vts_boundary_blocks_ch4() -> None:
+    # VTS == 1.00 不算倒掛；VTS == 1.001（> 1.00）在 A / B SHALLOW / B DEEP 皆封鎖通道 4
+    assert route_regime(_spot(1.0), FLIP, 15.0, 1.0, False).allow_channel4 is True
+    assert route_regime(_spot(1.0), FLIP, 15.0, 1.001, False).allow_channel4 is False
+    assert route_regime(_spot(-0.5), FLIP, 18.0, 1.0, False).allow_channel4 is True
+    assert route_regime(_spot(-0.5), FLIP, 18.0, 1.001, False).allow_channel4 is False
+    deep_ok = route_regime(_spot(-1.5), FLIP, 18.0, 1.0, False)
+    assert deep_ok.allow_channel4 is True and deep_ok.ch4_reduced_sizing is True
+    deep_bad = route_regime(_spot(-1.5), FLIP, 18.0, 1.001, False)
+    assert deep_bad.allow_channel4 is False and deep_bad.ch4_reduced_sizing is False
+    # NaN VTS 在 A／SHALLOW 不阻擋，在 DEEP 則 fail-closed 為 UNKNOWN
+    assert (
+        route_regime(_spot(1.0), FLIP, 15.0, float("nan"), False).allow_channel4 is True
+    )
+    assert (
+        route_regime(_spot(-1.5), FLIP, 18.0, float("nan"), False).regime == "UNKNOWN"
+    )
 
 
 def test_is_channel4_force_liquidate() -> None:

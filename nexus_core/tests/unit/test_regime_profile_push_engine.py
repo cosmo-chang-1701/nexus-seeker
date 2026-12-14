@@ -287,10 +287,10 @@ def test_baseline_channel4_strings() -> None:
 
 def test_baseline_exit_strings() -> None:
     assert ex.evaluate_ch4_breakeven_lock("T", 100.0, 101.0, 95.0, None).reasons == (
-        "通道 4 尚未達保本鎖定條件（浮盈 +1.00% < +3.0%，且未觸及第一 CallWall）",
+        "通道 4 尚未達保本鎖定條件（浮盈 +1.00% < +2.5%，且未觸及第一 CallWall）",
     )
     assert ex.evaluate_ch4_breakeven_lock("T", 100.0, 104.0, 95.0, None).reasons == (
-        "通道 4 帳面浮盈 +4.00% ≥ +3.0%",
+        "通道 4 帳面浮盈 +4.00% ≥ +2.5%",
         "建議將 STOP MARKET 上移至 100.20（+0.2% 保本鎖），或部分獲利了結轉泊 BOXX",
     )
     assert ex.evaluate_ch4_time_stop("T", 2, False, False).reasons == (
@@ -523,10 +523,20 @@ def test_expanded_channel4_entry_and_budget() -> None:
 
 # ---------- 通道 4 出場 ----------
 def test_expanded_breakeven_and_time_stop() -> None:
-    assert not ex.evaluate_ch4_breakeven_lock("T", 100.0, 102.5, 95.0, None).should_act
+    assert not ex.evaluate_ch4_breakeven_lock("T", 100.0, 102.49, 95.0, None).should_act
+    base_hit = ex.evaluate_ch4_breakeven_lock("T", 100.0, 102.5, 95.0, None)
+    assert base_hit.should_act
+    assert base_hit.reasons[0] == "通道 4 帳面浮盈 +2.50% ≥ +2.5%"
     hit = ex.evaluate_ch4_breakeven_lock("T", 100.0, 102.5, 95.0, None, profile=AGG)
     assert hit.should_act
     assert hit.reasons[0] == "通道 4 帳面浮盈 +2.50% ≥ +2.5%"
+    custom = replace(CON, ch4_breakeven_trigger_gain_pct=3.5)
+    assert not ex.evaluate_ch4_breakeven_lock(
+        "T", 100.0, 103.0, 95.0, None, profile=custom
+    ).should_act
+    assert ex.evaluate_ch4_breakeven_lock(
+        "T", 100.0, 103.5, 95.0, None, profile=custom
+    ).should_act
     day3 = ex.evaluate_ch4_time_stop("T", 3, False, False, profile=AGG)
     assert not day3.should_act
     assert day3.reasons == ("通道 4 持有 3 交易日，未達 T+4 時間停損",)

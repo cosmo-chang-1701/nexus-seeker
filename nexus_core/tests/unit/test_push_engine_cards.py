@@ -32,6 +32,7 @@ from market_analysis.push_engine.card_payload import (
     build_schedule_card,
 )
 from market_analysis.push_engine.common import (
+    CH4_ACTION_BREAKEVEN_LOCK,
     CH4_ACTION_LIQUIDATE,
     CH4_ACTION_MACRO_FLATTEN,
     CH4_ACTION_TIME_STOP,
@@ -774,3 +775,60 @@ def test_p2_sto_provisional_cap_card_and_refusals() -> None:
             ),
             WINTER,
         )
+
+
+def test_ch4_p1_dual_resonance_and_reduced_sizing_card() -> None:
+    ev = _eval(
+        channel="CH4",
+        symbol="SPCX",
+        stage=None,
+        target_shares=40,
+        target_capital_pct=4.0,
+        entry_price=100.0,
+        stop_price=95.0,
+        risk_per_share=5.0,
+        reward_per_share=6.0,
+        rr=1.2,
+        max_loss_pct_nav=0.20,
+        max_pain_premium_pct=2.0,
+        breakout_wall=None,
+        new_call_wall=106.0,
+        session_vwap=99.0,
+        entry_kind="CH4_DUAL_RESONANCE",
+        ch4_reduced_sizing=True,
+    )
+    funding = FundingInstruction(
+        boxx_shares_to_sell=35, boxx_price=115.0, buy_shares=40, limit_price=100.0
+    )
+    card = build_p1_card(
+        ev,
+        generated_at=WINTER,
+        funding=funding,
+        compliance=dataclasses.replace(_comp(), is_odd_lot=True, ch4_count=0),
+        nav=100_000.0,
+        is_add_on=False,
+    )
+    assert "通道 4（<= 4.0%／T+3）" in card.items[0]
+    assert "上限 <= 0.20% NAV" in card.items[3]
+    assert "短線雙週期反轉共振" in card.items[4]
+    assert "體制 B 深負減半額度" in card.items[4]
+    text = "\n".join(card.items).lower()
+    assert "nan" not in text
+    assert "inf" not in text
+
+
+def test_ch4_p0_breakeven_lock_card_preserves_red_line() -> None:
+    decision = ExitDecision(
+        symbol="SPCX",
+        action=CH4_ACTION_BREAKEVEN_LOCK,
+        priority="P0",
+        should_act=True,
+        reasons=("通道 4 帳面浮盈 +2.50% ≥ +2.5%",),
+        notes=("STOP MARKET 上移目標：100.20",),
+        red_line="STOP MARKET 100.20",
+    )
+    card = build_p0_card(decision, WINTER)
+    assert card.title == "[P0 緊急風控] SPCX｜通道 4 保本鎖定"
+    assert card.red_line == "STOP MARKET 100.20"
+    embed = build_push_p0_embed(card)
+    assert embed.description is not None and "STOP MARKET 100.20" in embed.description

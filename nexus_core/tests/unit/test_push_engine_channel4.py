@@ -23,6 +23,8 @@ from market_analysis.push_engine.channel4_catalyst_rebound import (
     CH4_ACTION_LIQUIDATE,
     CH4_ACTION_MACRO_FLATTEN,
     CH4_ACTION_TIME_STOP,
+    CH4_BREAKEVEN_TRIGGER_GAIN_PCT,
+    CH4_DUAL_RESONANCE_MIN_RR,
     CH4_HIGH_PRICE_BRIDGE_BONUS,
     CH4_MAX_ACTIVE,
     CatalystEvidence,
@@ -61,6 +63,9 @@ VALID_CATALYST = CatalystEvidence(
 REGIME_A: RegimeDecision = route_regime(FLIP * 1.02, FLIP, 15.0, 0.9, False)
 REGIME_B_SHALLOW: RegimeDecision = route_regime(FLIP * 0.995, FLIP, 18.0, 0.95, False)
 REGIME_B_DEEP: RegimeDecision = route_regime(FLIP * 0.985, FLIP, 18.0, 0.95, False)
+REGIME_B_DEEP_VTS_INV: RegimeDecision = route_regime(
+    FLIP * 0.985, FLIP, 18.0, 1.05, False
+)
 REGIME_C: RegimeDecision = route_regime(FLIP * 0.98, FLIP, 25.0, 1.15, False)
 
 
@@ -110,6 +115,8 @@ def _base_inputs(**overrides: Any) -> Ch4Inputs:
 
 def test_ch4_exported_constants() -> None:
     assert CH4_MAX_ACTIVE == 1
+    assert CH4_BREAKEVEN_TRIGGER_GAIN_PCT == 2.5
+    assert CH4_DUAL_RESONANCE_MIN_RR == 1.0
     assert CH4_ACTION_BREAKEVEN_LOCK == "CH4_BREAKEVEN_LOCK"
     assert CH4_ACTION_TIME_STOP == "CH4_TIME_STOP"
     assert CH4_ACTION_LIQUIDATE == "LIQUIDATE_CH4"
@@ -397,11 +404,39 @@ def test_acceptance_scenario_4_regime_b_compression_and_blocks() -> None:
     assert res_b_shallow.target_shares == 21
     assert res_b_shallow.target_capital_pct == pytest.approx(2.94)
 
-    # 體制 B 深負 -> 封鎖新倉
-    res_b_deep = evaluate_channel4(_base_inputs(), REGIME_B_DEEP, NOW_ET)
-    assert res_b_deep.status == "BLOCKED"
-    assert res_b_deep.allow_covered_call is False
-    assert res_b_deep.allow_inverse_3x is False
+    # 體制 B 深負且 VTS <= 1.00 -> 開放減半零股額度（<= 4.0% NAV 名目、<= 0.20% NAV 風險）
+    res_b_deep_ok = evaluate_channel4(
+        _base_inputs(
+            symbol="SPCX",
+            spot=100.0,
+            nav=100_000.0,
+            atr_15m=2.0,
+            session_vwap=99.0,
+            stock_gamma_flip=95.0,
+            call_wall=110.0,
+            max_pain=98.0,
+            current_non_boxx_equity=0.0,
+        ),
+        REGIME_B_DEEP,
+        NOW_ET,
+    )
+    assert res_b_deep_ok.status == "ENTRY"
+    assert res_b_deep_ok.ch4_reduced_sizing is True
+    assert res_b_deep_ok.target_shares == 40
+    assert res_b_deep_ok.target_capital_pct is not None
+    assert res_b_deep_ok.target_capital_pct <= 4.0 + 1e-9
+    assert res_b_deep_ok.max_loss_pct_nav is not None
+    assert res_b_deep_ok.max_loss_pct_nav <= 0.20 + 1e-9
+    assert any("減半零股額度" in n for n in res_b_deep_ok.notes)
+    assert res_b_deep_ok.allow_covered_call is False
+    assert res_b_deep_ok.allow_inverse_3x is False
+
+    # 體制 B 深負且 VTS > 1.00 -> 封鎖新倉
+    res_b_deep_inv = evaluate_channel4(_base_inputs(), REGIME_B_DEEP_VTS_INV, NOW_ET)
+    assert res_b_deep_inv.status == "BLOCKED"
+    assert res_b_deep_inv.allow_covered_call is False
+    assert res_b_deep_inv.allow_inverse_3x is False
+    assert any("VTS" in r for r in res_b_deep_inv.reasons)
 
     # 體制 C -> 封鎖新倉
     res_c = evaluate_channel4(_base_inputs(), REGIME_C, NOW_ET)
@@ -717,10 +752,28 @@ def test_common_vetoes_and_fail_closed_edges() -> None:
     assert bad_mp.status == "VETOED"
     assert any("18.0%" in r for r in bad_mp.reasons)
 
-    # 缺少催化劑、非正 Gamma、預算不足 1 股、無效數值 -> VETOED
+    # 缺少催化劑且無 65m > 0 雙週期共振、非正 Gamma、預算不足 1 股、無效數值 -> VETOED
     assert (
         evaluate_channel4(
-            _base_inputs(catalyst=CatalystEvidence()), REGIME_A, NOW_ET
+            _base_inputs(
+                catalyst=CatalystEvidence(),
+                momentum=MomentumSnapshot(
+                    d=1.2, d_color="LightBlue", m65=None, m15=0.4
+                ),
+            ),
+            REGIME_A,
+            NOW_ET,
+        ).status
+        == "VETOED"
+    )
+    assert (
+        evaluate_channel4(
+            _base_inputs(
+                catalyst=CatalystEvidence(),
+                momentum=MomentumSnapshot(d=1.2, d_color="LightBlue", m65=0.0, m15=0.4),
+            ),
+            REGIME_A,
+            NOW_ET,
         ).status
         == "VETOED"
     )
@@ -766,3 +819,111 @@ def test_score_ch4_candidate_bad_inputs_and_tiebreak() -> None:
     ranked = rank_ch4_candidates([s_a, s_b])
     assert [s.symbol for s in ranked] == ["AAA", "BBB"]
     assert score_ch4_candidate(s_a).high_price_bridge is False
+
+
+def test_ch4_dual_resonance_path_and_rr_boundaries() -> None:
+    # W < 0、3D < 0、D < 0、無催化劑，但 65m > 0 且 15m > 0、站上 Flip 與 VWAP、R/R >= 1.00x -> ENTRY
+    dual_mom = MomentumSnapshot(w=-2.0, d3=-1.5, d=-0.8, m65=0.35, m15=0.15)
+    ok_res = evaluate_channel4(
+        _base_inputs(
+            symbol="SPCX",
+            spot=100.0,
+            nav=100_000.0,
+            atr_15m=2.0,  # risk = 3.0, stop = 97.0
+            session_vwap=100.0,  # spot == session_vwap 放行
+            stock_gamma_flip=99.9,
+            call_wall=103.0,  # reward = 3.0 -> R/R == 1.00x 邊界
+            max_pain=98.0,
+            momentum=dual_mom,
+            catalyst=CatalystEvidence(),
+        ),
+        REGIME_B_DEEP,
+        NOW_ET,
+    )
+    assert ok_res.status == "ENTRY"
+    assert ok_res.entry_kind == "CH4_DUAL_RESONANCE"
+    assert ok_res.ch4_reduced_sizing is True
+    assert ok_res.rr == pytest.approx(1.0)
+    assert ok_res.allow_covered_call is False
+    assert ok_res.allow_inverse_3x is False
+    assert any("短線雙週期反轉共振" in n for n in ok_res.notes)
+
+    # R/R = 0.99x (< 1.00x) -> VETOED
+    bad_rr = evaluate_channel4(
+        _base_inputs(
+            symbol="SPCX",
+            spot=100.0,
+            nav=100_000.0,
+            atr_15m=2.0,
+            session_vwap=99.0,
+            stock_gamma_flip=95.0,
+            call_wall=102.97,  # reward = 2.97, risk = 3.0 -> R/R = 0.99x
+            max_pain=98.0,
+            momentum=dual_mom,
+            catalyst=CatalystEvidence(),
+        ),
+        REGIME_B_DEEP,
+        NOW_ET,
+    )
+    assert bad_rr.status == "VETOED"
+    assert any("R/R" in r for r in bad_rr.reasons)
+    assert bad_rr.allow_covered_call is False
+    assert bad_rr.allow_inverse_3x is False
+
+    # 65m <= 0 / None / NaN 無催化劑 -> VETOED
+    for bad_m65 in (0.0, -0.1, None, math.nan):
+        r = evaluate_channel4(
+            _base_inputs(
+                spot=100.0,
+                atr_15m=2.0,
+                session_vwap=99.0,
+                stock_gamma_flip=95.0,
+                call_wall=110.0,
+                max_pain=98.0,
+                momentum=MomentumSnapshot(
+                    w=-2.0, d3=-1.5, d=-0.8, m65=bad_m65, m15=0.2
+                ),
+                catalyst=CatalystEvidence(),
+            ),
+            REGIME_A,
+            NOW_ET,
+        )
+        assert r.status == "VETOED"
+        assert r.allow_covered_call is False
+        assert r.allow_inverse_3x is False
+
+    # 65m > 0 且 15m > 0 但低於 Flip 或低於 VWAP -> VETOED
+    assert (
+        evaluate_channel4(
+            _base_inputs(
+                spot=100.0,
+                atr_15m=2.0,
+                session_vwap=99.0,
+                stock_gamma_flip=100.0,
+                call_wall=110.0,
+                max_pain=98.0,
+                momentum=dual_mom,
+                catalyst=CatalystEvidence(),
+            ),
+            REGIME_A,
+            NOW_ET,
+        ).status
+        == "VETOED"
+    )
+    assert (
+        evaluate_channel4(
+            _base_inputs(
+                spot=100.0,
+                atr_15m=2.0,
+                session_vwap=100.1,
+                stock_gamma_flip=95.0,
+                call_wall=110.0,
+                max_pain=98.0,
+                momentum=dual_mom,
+                catalyst=CatalystEvidence(),
+            ),
+            REGIME_A,
+            NOW_ET,
+        ).status
+        == "VETOED"
+    )

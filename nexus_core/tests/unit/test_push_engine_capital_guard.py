@@ -7,6 +7,8 @@ from typing import Any, Optional
 import pytest
 
 from market_analysis.push_engine.capital_guard import (
+    CH4_DEEP_B_MAX_LOSS_PCT_NAV,
+    CH4_DEEP_B_MAX_NOMINAL_PCT,
     CH4_MAX_LOSS_PCT_NAV,
     CH4_MAX_NOMINAL_PCT,
     HIGH_PRICE_LEADER_USD,
@@ -235,6 +237,8 @@ def test_ch4_capital_constants() -> None:
     assert REGIME_A_MAX_EQUITY_PCT == 60.0
     assert CH4_MAX_NOMINAL_PCT == 6.0
     assert CH4_MAX_LOSS_PCT_NAV == 0.30
+    assert CH4_DEEP_B_MAX_NOMINAL_PCT == 4.0
+    assert CH4_DEEP_B_MAX_LOSS_PCT_NAV == 0.20
     assert HIGH_PRICE_LEADER_USD == 450.0
 
 
@@ -362,3 +366,31 @@ def test_compute_ch4_shares_nominal_risk_and_compression() -> None:
         assert compute_ch4_shares(100_000.0, bad, 95.0, 6_000.0).abandoned is True
         assert compute_ch4_shares(100_000.0, 100.0, bad, 6_000.0).abandoned is True
         assert compute_ch4_shares(100_000.0, 100.0, 95.0, bad).abandoned is True
+
+
+def test_compute_ch4_shares_reduced_sizing_caps() -> None:
+    # 名目上限由 6% 減為 4.0%（$4,000 / $100 = 40 股）
+    r_nom = compute_ch4_shares(100_000.0, 100.0, 98.0, 25_000.0, reduced_sizing=True)
+    assert not r_nom.abandoned
+    assert r_nom.shares == 40
+    assert r_nom.nominal_cap == pytest.approx(4_000.0)
+    assert r_nom.nominal_pct_nav == pytest.approx(4.0)
+    assert r_nom.risk_pct_nav == pytest.approx(0.08)
+
+    # 單筆風險上限由 0.30% 減為 0.20%（$200 / $5 = 40 股；$200 / $8 = 25 股）
+    r_risk = compute_ch4_shares(100_000.0, 100.0, 92.0, 25_000.0, reduced_sizing=True)
+    assert not r_risk.abandoned
+    assert r_risk.shares == 25
+    assert r_risk.nominal_pct_nav <= 4.0 + 1e-9
+    assert r_risk.risk_pct_nav == pytest.approx(0.20)
+
+    # 剩餘預算更緊時（如 3% = $3,000）仍受可用預算約束
+    r_budget = compute_ch4_shares(100_000.0, 100.0, 99.0, 3_000.0, reduced_sizing=True)
+    assert not r_budget.abandoned
+    assert r_budget.shares == 30
+    assert r_budget.nominal_pct_nav == pytest.approx(3.0)
+
+    # reduced_sizing=False 維持既有 6.0% / 0.30%
+    r_full = compute_ch4_shares(100_000.0, 100.0, 98.0, 25_000.0, reduced_sizing=False)
+    assert r_full.shares == 60
+    assert r_full.nominal_pct_nav == pytest.approx(6.0)

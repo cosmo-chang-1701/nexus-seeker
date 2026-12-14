@@ -28,6 +28,7 @@ from market_analysis.push_engine.cc_contract_screen import (
     select_cc_contract,
 )
 from market_analysis.push_engine.common import (
+    CH4_ACTION_BREAKEVEN_LOCK,
     CH4_ACTION_LIQUIDATE,
     CH4_ACTION_MACRO_FLATTEN,
     CH4_ACTION_TIME_STOP,
@@ -113,6 +114,10 @@ BASELINE: Specs = {
 }
 
 BASELINE_P0: dict[str, tuple[str, str]] = {
+    CH4_ACTION_BREAKEVEN_LOCK: (
+        "[P0 緊急風控] BE｜通道 4 保本鎖定",
+        "帳面達標，立即將 STOP MARKET 上移至保本鎖定價（+0.2%）",
+    ),
     CH4_ACTION_TIME_STOP: (
         "[P0 緊急風控] BE｜通道 4 T+3 時間停損",
         "通道 4 持有達 T+3 時間停損上限，立即市價全數出清轉泊 BOXX",

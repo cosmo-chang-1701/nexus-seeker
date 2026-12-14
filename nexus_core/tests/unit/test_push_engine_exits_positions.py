@@ -15,6 +15,7 @@ from market_analysis.push_engine.common import (
     ExitDecision,
 )
 from market_analysis.push_engine.exits_positions import (
+    CH4_BREAKEVEN_TRIGGER_GAIN_PCT,
     PRICE_EPS,
     StopOrderView,
     detect_long_stop_touches,
@@ -288,18 +289,20 @@ def test_all_acting_decisions_are_p0() -> None:
     assert all(d.should_act for d in decisions)
 
 
-# ---------- 通道 4 保本鎖定（+3.0% 或第一 CallWall → +0.2%） ----------
+# ---------- 通道 4 保本鎖定（+2.5% 或第一 CallWall → +0.2%） ----------
 def test_ch4_breakeven_lock_triggers_on_gain_or_call_wall() -> None:
-    # 漲幅剛好 +3.0%（100 -> 103）觸發上移 STOP MARKET 至 100.20
-    d_gain = evaluate_ch4_breakeven_lock("MU", 100.0, 103.0, 97.0, 110.0)
+    assert CH4_BREAKEVEN_TRIGGER_GAIN_PCT == 2.5
+
+    # 漲幅剛好 +2.5%（100 -> 102.5）觸發上移 STOP MARKET 至 100.20
+    d_gain = evaluate_ch4_breakeven_lock("MU", 100.0, 102.5, 97.0, 110.0)
     assert d_gain.should_act is True
     assert d_gain.priority == "P0"
     assert d_gain.action == CH4_ACTION_BREAKEVEN_LOCK
     assert d_gain.red_line == "STOP MARKET 100.20"
     assert any("100.20" in r for r in d_gain.reasons)
 
-    # 漲幅 +2.99% 且未觸及 CallWall -> 不動作
-    d_hold = evaluate_ch4_breakeven_lock("MU", 100.0, 102.99, 97.0, 110.0)
+    # 漲幅 +2.49% 且未觸及 CallWall -> 不動作
+    d_hold = evaluate_ch4_breakeven_lock("MU", 100.0, 102.49, 97.0, 110.0)
     assert d_hold.should_act is False
 
     # 漲幅僅 +1.0%，但現價觸及第一 CallWall 101.0 -> 觸發（含 current_stop_price=None）
@@ -377,6 +380,7 @@ def test_ch4_regime_or_mdd_exit_rules() -> None:
     reg_a = route_regime(flip * 1.02, flip, 15.0, 0.9, False)
     reg_b_shallow = route_regime(flip * 0.995, flip, 18.0, 0.95, False)
     reg_b_deep = route_regime(flip * 0.985, flip, 18.0, 0.95, False)
+    reg_b_deep_inv = route_regime(flip * 0.985, flip, 18.0, 1.05, False)
     reg_c = route_regime(flip * 0.98, flip, 25.0, 1.15, False)
     reg_unknown = route_regime(None, flip, 18.0, 0.95, False)
 
@@ -396,12 +400,20 @@ def test_ch4_regime_or_mdd_exit_rules() -> None:
         d_lvl = evaluate_ch4_regime_or_mdd_exit("MU", reg_b_shallow, mdd_level=lvl)
         assert d_lvl.should_act is True and d_lvl.action == CH4_ACTION_LIQUIDATE
 
-    # 體制 B 深負且 MDD 健康 -> 續抱免強平
+    # 體制 B 深負且 MDD 健康（無論 VTS 是否倒掛）-> 續抱免強平
     d_deep_hold = evaluate_ch4_regime_or_mdd_exit(
         "MU", reg_b_deep, rolling_30d_mdd=-0.02, mdd_level="NORMAL"
     )
     assert d_deep_hold.should_act is False
     assert "免強平" in d_deep_hold.reasons[0]
+    assert "封鎖通道 4 新倉" not in d_deep_hold.reasons[0]
+
+    d_deep_inv_hold = evaluate_ch4_regime_or_mdd_exit(
+        "MU", reg_b_deep_inv, rolling_30d_mdd=-0.02, mdd_level="NORMAL"
+    )
+    assert d_deep_inv_hold.should_act is False
+    assert "免強平" in d_deep_inv_hold.reasons[0]
+    assert "封鎖通道 4 新倉" in d_deep_inv_hold.reasons[0]
 
     # 體制未知且 MDD 健康 -> 不強平
     assert not evaluate_ch4_regime_or_mdd_exit("MU", reg_unknown).should_act

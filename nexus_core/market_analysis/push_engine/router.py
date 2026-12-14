@@ -60,6 +60,7 @@ class RegimeDecision:
     reasons: tuple[str, ...]
     allow_channel4: bool = False
     regime_b_zone: Optional[RegimeBZone] = None
+    ch4_reduced_sizing: bool = False
 
 
 def compute_spx_buffer_pct(
@@ -115,6 +116,14 @@ def _mdd_blocks_ch4(
     return False
 
 
+def _vts_blocks_ch4(vts_ratio: Optional[float]) -> bool:
+    """VTS > 1.00（期限結構倒掛）時阻擋通道 4 新倉；深負區已由前方保證 VTS 已知。"""
+    if not _is_known(vts_ratio):
+        return False
+    assert vts_ratio is not None
+    return float(vts_ratio) > REGIME_C_MIN_VTS_EXCLUSIVE + _EPS
+
+
 def route_regime(
     spot: Optional[float],
     gamma_flip: Optional[float],
@@ -128,9 +137,10 @@ def route_regime(
 ) -> RegimeDecision:
     """依 SPX（SPY 代理）相對 Gamma Flip 的緩衝與 VIX／VTS 路由體制。
 
-    cc_open_blocked 為 None（未知）視同被擋；體制 B 另區分淺負（-1.0% ≤ 緩衝 < 0%）與深負（< -1.0%），
-    僅體制 A 與體制 B 淺負允許通道 4 新倉（且受 MDD 黃／紅燈或 30 日 MDD ≤ guard 黃燈線阻擋：
-    基準組 -5.0%、擴張組 -8.5%）。
+    cc_open_blocked 為 None（未知）視同被擋；體制 B 另區分淺負（-1.0% ≤ 緩衝 < 0%）與深負（< -1.0%）。
+    體制 A 與體制 B 淺負在 VTS ≤ 1.00 且 MDD 健康時允許通道 4 全額零股新倉；
+    體制 B 深負在未觸發體制 C、VTS ≤ 1.00 且 MDD 健康時開放減半零股額度（ch4_reduced_sizing=True）；
+    任一區若 VTS > 1.00（期限倒掛）或 30 日 MDD ≤ guard 黃燈線／黃紅燈，皆封鎖通道 4 新倉。
     """
     buffer = compute_spx_buffer_pct(spot, gamma_flip)
     if buffer is None:
@@ -173,6 +183,7 @@ def route_regime(
     mdd_blocked = _mdd_blocks_ch4(
         rolling_30d_mdd, mdd_level, guard_profile=guard_profile
     )
+    vts_blocked = _vts_blocks_ch4(vts_ratio)
 
     if buffer >= REGIME_A_MIN_BUFFER_PCT:
         unlock = buffer > UNLOCK_FULL_CC_MIN_BUFFER_PCT + _EPS and (
@@ -188,6 +199,11 @@ def route_regime(
             f"體制 A：緩衝 {buf_txt} ≥ {REGIME_A_MIN_BUFFER_PCT:.1f}%，"
             f"僅開放通道 1；{cc_txt}"
         ]
+        if vts_blocked:
+            assert vts_ratio is not None
+            reasons_a.append(
+                f"VTS {float(vts_ratio):.3f} > {REGIME_C_MIN_VTS_EXCLUSIVE:.2f}（期限倒掛），封鎖通道 4 新倉"
+            )
         if mdd_blocked:
             reasons_a.append("30 日 MDD 觸及警戒或燈號阻擋，封鎖通道 4 新倉")
         return RegimeDecision(
@@ -201,26 +217,36 @@ def route_regime(
             allow_inverse_etf=False,
             minus1x_band_pct=None,
             reasons=tuple(reasons_a),
-            allow_channel4=not mdd_blocked,
+            allow_channel4=not mdd_blocked and not vts_blocked,
             regime_b_zone=None,
+            ch4_reduced_sizing=False,
         )
 
-    if buffer >= REGIME_C_MAX_BUFFER_PCT - _EPS:
-        zone: RegimeBZone = "SHALLOW"
-        allow_ch4 = not mdd_blocked
-    else:
-        zone = "DEEP"
-        allow_ch4 = False
+    zone: RegimeBZone = (
+        "SHALLOW" if buffer >= REGIME_C_MAX_BUFFER_PCT - _EPS else "DEEP"
+    )
+    allow_ch4 = not mdd_blocked and not vts_blocked
+    reduced_sizing = allow_ch4 if zone == "DEEP" else False
 
     reasons_b: list[str] = [
         f"體制 B：緩衝 {buf_txt} 位於 Flip 下方但未達體制 C；"
         "開放通道 2／3，封鎖通道 1 與 −3x，僅允許 −1x（PSQ／SH）"
     ]
     if zone == "DEEP":
+        if vts_blocked:
+            reasons_b.append(
+                "體制 B 深負區域（< -1.0%）且 VTS 期限倒掛（> 1.00）：封鎖通道 4 新倉（既有通道 4 部位免強平）"
+            )
+        elif allow_ch4:
+            reasons_b.append(
+                "體制 B 深負區域（< -1.0%）但 VTS ≤ 1.00（正價差無恐慌）：開放通道 4 減半零股額度（≤ 4.0% NAV、單筆風險 ≤ 0.20% NAV）"
+            )
+    elif vts_blocked:
+        assert vts_ratio is not None
         reasons_b.append(
-            "體制 B 深負區域（< -1.0%）：封鎖通道 4 新倉（既有通道 4 部位免強平）"
+            f"VTS {float(vts_ratio):.3f} > {REGIME_C_MIN_VTS_EXCLUSIVE:.2f}（期限倒掛），封鎖通道 4 新倉"
         )
-    elif mdd_blocked:
+    if mdd_blocked:
         reasons_b.append("30 日 MDD 觸及警戒或燈號阻擋，封鎖通道 4 新倉")
 
     return RegimeDecision(
@@ -236,6 +262,7 @@ def route_regime(
         reasons=tuple(reasons_b),
         allow_channel4=allow_ch4,
         regime_b_zone=zone,
+        ch4_reduced_sizing=reduced_sizing,
     )
 
 

@@ -17,6 +17,8 @@ from typing import Any, Literal, Optional
 
 from market_analysis.mdd_guard import MDD_LEVEL_LABELS, MDD_YELLOW_DD, STATE_YELLOW
 from market_analysis.push_engine.capital_guard import (
+    CH4_DEEP_B_MAX_LOSS_PCT_NAV,
+    CH4_DEEP_B_MAX_NOMINAL_PCT,
     CH4_MAX_NOMINAL_PCT,
     MID_PRICE_MAX,
     MID_PRICE_MIN,
@@ -26,6 +28,7 @@ from market_analysis.push_engine.ch1_mechanisms import PinNoiseResult, RetestPla
 from market_analysis.push_engine.channel3_rs_leader import RS_MAX_ACTIVE
 from market_analysis.push_engine.clock import format_utc8
 from market_analysis.push_engine.common import (
+    CH4_ACTION_BREAKEVEN_LOCK,
     CH4_ACTION_LIQUIDATE,
     CH4_ACTION_MACRO_FLATTEN,
     CH4_ACTION_TIME_STOP,
@@ -73,6 +76,7 @@ _CHANNEL_LABEL: dict[str, str] = {
 _ENTRY_KIND_TAG: dict[str, str] = {
     "SLOW_BULL_EXEMPT": "慢牛豁免",
     "RETEST": "回踩切入",
+    "CH4_DUAL_RESONANCE": "短線雙週期反轉共振",
 }
 # STO 封頂狀態之繁體中文顯示標籤（明確區分 DTE 雜訊／週內壓力／盤中暫定警示／確認硬封頂）
 _STO_CAP_STATUS_LABEL: dict[str, str] = {
@@ -85,6 +89,10 @@ _STO_CAP_STATUS_LABEL: dict[str, str] = {
 }
 # 通道 4 P0 緊急出場動作之繁體中文標題與預設紅字提示
 _CH4_P0_ACTION_META: dict[str, tuple[str, str]] = {
+    CH4_ACTION_BREAKEVEN_LOCK: (
+        "通道 4 保本鎖定",
+        "帳面達標，立即將 STOP MARKET 上移至保本鎖定價（+0.2%）",
+    ),
     CH4_ACTION_TIME_STOP: (
         "通道 4 T+3 時間停損",
         "通道 4 持有達 T+3 時間停損上限，立即市價全數出清轉泊 BOXX",
@@ -457,7 +465,14 @@ def build_p1_card(
         raise CardRefused("目標股數必須為正，拒絕出卡")
 
     symbol = evaluation.symbol
-    channel_label = _channel_label(evaluation.channel, profile)
+    is_ch4 = evaluation.channel == "CH4"
+    if is_ch4 and evaluation.ch4_reduced_sizing:
+        eff_nominal = min(profile.ch4_max_nominal_pct, CH4_DEEP_B_MAX_NOMINAL_PCT)
+        channel_label = (
+            f"通道 4（<= {eff_nominal:.1f}%／T+{profile.ch4_max_hold_trading_days}）"
+        )
+    else:
+        channel_label = _channel_label(evaluation.channel, profile)
     if evaluation.priority != "P1":
         raise CardRefused(f"P1 卡要求 priority 為 P1，實際為 {evaluation.priority}")
     if funding.buy_shares != evaluation.target_shares:
@@ -466,7 +481,6 @@ def build_p1_card(
             f"{evaluation.target_shares} 不一致，拒絕出卡"
         )
     priority = evaluation.priority
-    is_ch4 = evaluation.channel == "CH4"
     if is_ch4:
         bridge_suffix = "｜[高價龍頭跨通道銜接]" if evaluation.high_price_bridge else ""
         item1 = (
@@ -527,9 +541,14 @@ def build_p1_card(
         gap_notional = evaluation.target_shares * entry
         gap_pct = gap_shock_loss_pct_of_nav(gap_notional, nav)
         gap_text = MISSING_TEXT if gap_pct is None else f"{gap_pct:.2f}%"
+        eff_max_loss = (
+            min(profile.ch4_max_loss_pct_nav, CH4_DEEP_B_MAX_LOSS_PCT_NAV)
+            if evaluation.ch4_reduced_sizing
+            else profile.ch4_max_loss_pct_nav
+        )
         item4 = (
             f"{rr_text} ｜ 單筆最大止損 {_money(loss_usd)} "
-            f"({pct_text}，上限 <= {profile.ch4_max_loss_pct_nav:.2f}% NAV)"
+            f"({pct_text}，上限 <= {eff_max_loss:.2f}% NAV)"
             f" ｜ −{CH4_GAP_SHOCK_PCT:.0f}% 跳空損失 {_money(gap_notional * CH4_GAP_SHOCK_PCT / 100.0)}"
             f"（{gap_text} NAV）"
         )
@@ -546,6 +565,8 @@ def build_p1_card(
     if tag is not None:
         item5 += f" ｜ {tag}"
     if is_ch4:
+        if evaluation.ch4_reduced_sizing:
+            item5 += " ｜ 體制 B 深負減半額度"
         if evaluation.high_price_bridge:
             item5 += " ｜ [高價龍頭跨通道銜接]"
         deadline = (evaluation.macro_close_deadline_utc8 or "").strip()
