@@ -1,0 +1,311 @@
+"""/x 單標的面板與批次雷達共用的進場防護規則。
+
+葉節點純函式模組：不做 I/O、不讀資料庫、不讀時鐘、不匯入 `discord`。
+時間相關輸入（資料年齡、距事件時數）一律由呼叫端傳入。
+缺值（None／非有限值）絕不當成 0，也不得讓 NaN 通過比較。
+所有門檻皆為 PRE_CALIBRATION（尚未經前向樣本校準）。
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date
+from typing import TYPE_CHECKING, Any, Literal, Optional
+
+from market_analysis.push_engine.sto_cap import (
+    StoCapRecord,
+    classify_sto_dte_bucket,
+    effective_confirmed_sto_cap,
+)
+
+if TYPE_CHECKING:
+    from market_analysis.push_engine.router import RegimeDecision
+
+# ── 顯示文字 ──────────────────────────────────────────────────────────
+LABEL_DATA_DEGRADED: str = "⏸ 觀察名單（數據降級/缺失）"
+LABEL_MACRO_OVERRIDE: str = "⏸ 觀察名單（宏觀負 Gamma 降級覆寫）"
+LABEL_BELOW_VWAP: str = "⏸ 觀察名單（現價低於 VWAP）"
+BADGE_WEEKLY_DOMINATED: str = "⚠️ 週選主導 (DTE≤2)"
+TEXT_STOP_TOO_WIDE: str = "⛔ 停損過寬 (>8.5%)"
+TEXT_STO_HARD_CAP: str = "⛔ STO 物理封頂"
+TEXT_STO_UNTRACKED: str = "STO 封頂未追蹤"
+TEXT_STO_UNKNOWN: str = "STO 狀態未知"
+
+# ── 門檻（全部 PRE_CALIBRATION）───────────────────────────────────────
+WEEKLY_DOMINANCE_MIN_SHARE: float = 0.50  # PRE_CALIBRATION
+KEY_DATA_MAX_AGE_SECONDS: float = 1800.0  # PRE_CALIBRATION
+EARNINGS_LOCK_HOURS: float = 72.0  # PRE_CALIBRATION
+EARNINGS_LOCK_HOURS_REGULAR: float = 48.0  # PRE_CALIBRATION
+EARNINGS_WARN_MAX_HOURS: float = 240.0  # PRE_CALIBRATION
+STOP_ATR15_MULT: float = 1.5  # PRE_CALIBRATION
+STOP_MIN_PCT: float = 0.025  # PRE_CALIBRATION（小數：2.5%）
+SUPPORT_ATR15_MULT: float = 0.5  # PRE_CALIBRATION
+STOP_MAX_WIDTH_PCT: float = 0.085  # PRE_CALIBRATION（小數：8.5%）
+RR_MIN: float = 2.20  # PRE_CALIBRATION
+
+_EPS: float = 1e-9
+_PROTECTIVE_PREFIXES: tuple[str, ...] = ("🔴", "🚨", "🛑", "⛔")
+
+
+def _finite(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _positive(value: Any) -> Optional[float]:
+    parsed = _finite(value)
+    return parsed if parsed is not None and parsed > 0.0 else None
+
+
+# ── 宏觀狀態 ──────────────────────────────────────────────────────────
+@dataclass(frozen=True)
+class MacroState:
+    """大盤 Gamma 體制（SPY 代理 SPX）。spx_buffer_pct 為百分比（+0.85 即 +0.85%）。"""
+
+    regime: Literal["A", "B", "C", "UNKNOWN"]
+    spx_buffer_pct: Optional[float]
+    b_zone: Optional[Literal["SHALLOW", "DEEP"]] = None
+
+    @property
+    def label(self) -> str:
+        if self.regime == "UNKNOWN":
+            return "未知"
+        head: str = self.regime
+        if self.regime == "B" and self.b_zone is not None:
+            head += " 淺負" if self.b_zone == "SHALLOW" else " 深負"
+        buffer = _finite(self.spx_buffer_pct)
+        if buffer is None:
+            return head
+        return f"{head}（緩衝 {f'{buffer:+.2f}'.replace('-', '−')}%）"
+
+
+UNKNOWN_MACRO: MacroState = MacroState(regime="UNKNOWN", spx_buffer_pct=None)
+
+
+def macro_state_from_decision(decision: RegimeDecision) -> MacroState:
+    return MacroState(
+        regime=decision.regime,
+        spx_buffer_pct=decision.spx_buffer_pct,
+        b_zone=decision.regime_b_zone,
+    )
+
+
+def macro_override_active(s: MacroState) -> bool:
+    """體制 C 或 B 深負時覆寫為觀察名單；UNKNOWN 不覆寫。"""
+    return s.regime == "C" or (s.regime == "B" and s.b_zone == "DEEP")
+
+
+def macro_allows_priority(s: MacroState) -> bool:
+    """僅體制 A 允許優先追蹤。"""
+    return s.regime == "A"
+
+
+# ── 警示文字 ──────────────────────────────────────────────────────────
+def is_protective_alert(text: str) -> bool:
+    return text.startswith(_PROTECTIVE_PREFIXES)
+
+
+def data_degraded_tactical(text: str) -> str:
+    """數據降級時：防護性警示保留並加註，其餘一律改為降級標籤。"""
+    if is_protective_alert(text):
+        return f"{text}（數據降級）"
+    return LABEL_DATA_DEGRADED
+
+
+# ── 週選主導 ──────────────────────────────────────────────────────────
+def short_dte_gex_share(net_le2: Any, net_gt2: Any) -> Optional[float]:
+    """DTE≤2 淨 GEX 的絕對值佔比：|le2| / (|le2| + |gt2|)。"""
+    le2 = _finite(net_le2)
+    gt2 = _finite(net_gt2)
+    if le2 is None or gt2 is None:
+        return None
+    total = abs(le2) + abs(gt2)
+    if not math.isfinite(total) or total <= 0.0:
+        return None
+    return abs(le2) / total
+
+
+def is_weekly_dominated(share: Optional[float]) -> bool:
+    value = _finite(share)
+    return value is not None and value >= WEEKLY_DOMINANCE_MIN_SHARE
+
+
+# ── VWAP 與支撐 ───────────────────────────────────────────────────────
+def is_below_vwap(spot: Any, vwap: Any) -> bool:
+    s = _positive(spot)
+    v = _positive(vwap)
+    return s is not None and v is not None and s < v
+
+
+def nearest_positive_gex_support(
+    profile: Mapping[Any, Any], spot: Any
+) -> Optional[float]:
+    """現價下方 GEX > 0 的最高履約價。"""
+    price = _positive(spot)
+    if price is None:
+        return None
+    best: Optional[float] = None
+    for raw_strike, raw_gex in profile.items():
+        strike = _positive(raw_strike)
+        gex = _finite(raw_gex)
+        if strike is None or gex is None or gex <= 0.0 or strike >= price:
+            continue
+        if best is None or strike > best:
+            best = strike
+    return best
+
+
+# ── 停損與 R/R ────────────────────────────────────────────────────────
+@dataclass(frozen=True)
+class StopPlan:
+    """width_pct 為小數（0.085 即 8.5%）。"""
+
+    stop_distance: float
+    stop_price: float
+    width_pct: float
+    too_wide: bool
+    target: Optional[float]
+    rr: Optional[float]
+
+
+def compact_stop_plan(
+    price: Any,
+    atr_15m: Any,
+    support_strike: Any,
+    call_wall: Any,
+    confirmed_cap: Any,
+) -> Optional[StopPlan]:
+    px = _positive(price)
+    if px is None:
+        return None
+    atr = _positive(atr_15m) or 0.0
+    distances = [STOP_ATR15_MULT * atr, STOP_MIN_PCT * px]
+    support = _positive(support_strike)
+    if support is not None:
+        invalidation = support - SUPPORT_ATR15_MULT * atr
+        if invalidation < px:
+            distances.append(px - invalidation)
+    distance = max(distances)
+    width = distance / px
+    too_wide = width > STOP_MAX_WIDTH_PCT + _EPS
+    target: Optional[float] = None
+    rr: Optional[float] = None
+    if not too_wide:
+        targets = [
+            t
+            for t in (_positive(call_wall), _positive(confirmed_cap))
+            if t is not None and t > px
+        ]
+        if targets:
+            target = min(targets)
+            rr = (target - px) / distance
+    return StopPlan(
+        stop_distance=distance,
+        stop_price=px - distance,
+        width_pct=width,
+        too_wide=too_wide,
+        target=target,
+        rr=rr,
+    )
+
+
+# ── STO 封頂 ──────────────────────────────────────────────────────────
+def confirmed_cap_strike(
+    records: Sequence[StoCapRecord], spot: Any, *, as_of: Optional[date] = None
+) -> Optional[float]:
+    """現價上方最低的 CONFIRMED_HARD_CAP 履約價。
+
+    有給 as_of 時忽略到期日早於該日的紀錄（到期當日仍計入）。
+    """
+    price = _positive(spot)
+    if price is None:
+        return None
+    if as_of is not None:
+        cutoff = as_of.isoformat()
+        records = [r for r in records if r.expiry >= cutoff]
+    record = effective_confirmed_sto_cap(records, price)
+    return None if record is None else float(record.strike)
+
+
+def sto_status_label(dte: Optional[int], status: Optional[str]) -> str:
+    """顯示用狀態代碼：status 優先；否則依 DTE 分桶；皆無法判定回「STO 狀態未知」。"""
+    if status:
+        return status
+    if dte is None or isinstance(dte, bool) or dte < 0:
+        return TEXT_STO_UNKNOWN
+    bucket = classify_sto_dte_bucket(dte)
+    return "PROVISIONAL_CAP_WARNING" if bucket == "MIDTERM_TWO_STAGE" else bucket
+
+
+def sto_tracking_note(enabled: bool, read_ok: bool) -> Optional[str]:
+    """追蹤未啟用或讀取失敗時的註記：沒有紀錄不代表沒有封頂。"""
+    if not enabled:
+        return TEXT_STO_UNTRACKED
+    if not read_ok:
+        return TEXT_STO_UNKNOWN
+    return None
+
+
+# ── 財報分級 ──────────────────────────────────────────────────────────
+@dataclass(frozen=True)
+class EarningsTier:
+    kind: Literal["LOCK", "WARN"]
+    text: str
+
+
+def earnings_tier(
+    hours: Any, *, lock_hours: float = EARNINGS_LOCK_HOURS
+) -> Optional[EarningsTier]:
+    h = _finite(hours)
+    if h is None or h < 0.0:
+        return None
+    if h <= lock_hours:
+        return EarningsTier("LOCK", f"🚨 財報地雷鎖 (E:{round(h)}h)")
+    if h <= EARNINGS_WARN_MAX_HOURS:
+        return EarningsTier(
+            "WARN", f"⚠️ 財報前夕避險期 (E:{round(h / 24)}d｜防範機構 Put 壓盤)"
+        )
+    return None
+
+
+# ── 數據降級 fail-closed ─────────────────────────────────────────────
+def _expired(age_seconds: Optional[float]) -> bool:
+    """年齡未提供不判定；提供但非有限值視為逾時。"""
+    if age_seconds is None:
+        return False
+    age = _finite(age_seconds)
+    return age is None or age > KEY_DATA_MAX_AGE_SECONDS
+
+
+def data_fail_closed_reasons(
+    *,
+    intraday: bool,
+    gex_stale: bool,
+    gex_age_seconds: Optional[float],
+    uoa_missing: bool,
+    uoa_age_seconds: Optional[float],
+    mp_degraded: bool,
+    matrix: Optional[Mapping[str, Any]],
+) -> tuple[str, ...]:
+    reasons: list[str] = []
+    if mp_degraded:
+        reasons.append("MP 降級")
+    if matrix is None or matrix.get("D") is None:
+        reasons.append("MTF D 缺失")
+    if matrix is None or matrix.get("15m") is None:
+        reasons.append("MTF 15m 缺失")
+    if intraday:
+        if gex_stale or _expired(gex_age_seconds):
+            reasons.append("GEX 逾時/降級")
+        if uoa_missing or _expired(uoa_age_seconds):
+            reasons.append("UOA 逾時/缺失")
+    elif gex_stale:
+        reasons.append("GEX 非最近 RTH 快照")
+    return tuple(reasons)
