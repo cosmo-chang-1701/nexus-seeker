@@ -50,6 +50,8 @@ $$\text{is\_snapshot\_valid} = (\text{edge\_age} < \text{\_EDGE\_SNAPSHOT\_MAX\_
 $$\text{Skip Tier 1} \iff force\_live = \text{True}$$
 此時系統強制略過第 1 階快照，直接發起第 2 階邊緣代理即時抓取；若邊緣不可用，則降級至第 3 階直連，確保深度報告所消費的 Greeks 與報價具備最高即時性。
 
+**例外：個股 GEX 在非常規交易時段 `force_live` 失效。** 16:00–09:30 ET（含週末與假日）`fetch_symbol_gex_metrics` 不論 `force_live` 都不即時抓取、不排背景刷新，只回最近一個交易時段的快照（`_rth_locked=True`，規則見 [`../microstructure/01_gex_topology_and_walls.md`](../microstructure/01_gex_topology_and_walls.md) §5 第 8 點）。期權鏈的 `force_live` 不受影響。
+
 ### 2.3 持倉標的 Priority 優先級同步協議
 為了防止邊緣爬蟲輪詢全體標的時造成持倉標的數據陳舊，系統實施優先級同步機制：
 設自選標的集合為 $S_{\text{watch}}$，全體持倉標的（現貨 HOLDINGS ＋ 期權 TRADES）集合為 $S_{\text{priority}}$。
@@ -60,7 +62,7 @@ $$\Delta t_{\text{delay, priority}} \le 5 \text{ 分鐘} \ll \Delta t_{\text{del
 輪詢採固定 5 分鐘節奏（輪次起點對起點，睡眠 = 300 秒 − 本輪耗時，下限 30 秒，另加 1~5 秒隨機緩衝），非優先標的以 5 輪輪替（`POLL_ROTATION_CYCLES = 5`，約 25 分鐘）輪完一次，落在 nexus_core 1800 秒（30 分鐘）快照新鮮度門檻內並保留約 5 分鐘餘裕，避免快照過期而退回即時 Chromium 抓取。
 
 ### 2.4 GEX 快照歷史 (前向蒐集)
-`gex_snapshot` 是 upsert、只保留每個標的的最新值，使 GEX 相關門檻無法回測。快照同時含 GEX `expiry`（最常見到期日），`GET /api/v1/cache/gex/{symbol}` 會一併回傳；`expiry` 為 NULL 的情況包括：遷移前寫入的舊列（直到下次輪詢才補上）、抓取或解析失敗時寫入的 fallback 結果，以及無法判定到期日的合約。`gex_snapshot_history` 沒有 `expiry` 欄位，因此歷史資料中無法辨識到期日換月（roll-over）。邊緣節點在**同一交易內**另寫入 `gex_snapshot_history`，以 15 分鐘分桶、每桶只留第一筆：
+`gex_snapshot` 是 upsert、只保留每個標的的最新值，使 GEX 相關門檻無法回測。快照同時含 GEX `expiry`（最常見到期日），`GET /api/v1/cache/gex/{symbol}` 會一併回傳；`expiry` 為 NULL 的情況包括：遷移前寫入的舊列（直到下次輪詢才補上）、抓取或解析失敗時寫入的 fallback 結果，以及無法判定到期日的合約。`gex_snapshot_history` 沒有 `expiry` 欄位，因此歷史資料中無法辨識到期日換月（roll-over）。邊緣節點在**同一交易內**另寫入 `gex_snapshot_history`（收盤抓取窗口除外，見下），以 15 分鐘分桶、每桶只留第一筆：
 
 $$\text{bucket\_ts} = \Big\lfloor \frac{t_{\text{UTC}}}{15\text{ 分鐘}} \Big\rfloor \times 15\text{ 分鐘}, \qquad \text{PK} = (\text{symbol}, \text{bucket\_ts}), \quad \text{INSERT OR IGNORE}$$
 
@@ -68,10 +70,14 @@ $$\text{bucket\_ts} = \Big\lfloor \frac{t_{\text{UTC}}}{15\text{ 分鐘}} \Big\r
 
 ⚠️ 邊緣服務是選用元件；離線時 core 即時計算 GEX、不會有歷史累積。因此 core 的 `regime_evaluation_log`（記錄每次評估**實際使用**的 GEX 數值）才是校準的主要資料源，本表只是補充（見 [`05_calibration_harness_and_forward_collection.md`](05_calibration_harness_and_forward_collection.md)）。
 
+**DTE 拆分欄位（需重新部署 edge 才生效）**：edge 即時 GEX 端點與 `GET /api/v1/cache/gex/{symbol}` 的 `data` 另帶 `net_gex_dte_le2`（0 ≤ DTE ≤ 2 合約的 Net GEX）與 `net_gex_dte_gt2`（其餘合約；到期日無法解析者以 DTE 7 計），兩者相加等於 `net_gex`（容許四捨五入誤差）。`gex_snapshot` 以可為 NULL 的同名欄位保存，每次 upsert 覆寫；缺值（舊列、舊版 edge）一律為 `null`／欄位缺失，不得視為 0。`FALLBACK_GEX` 不含此二欄，歷史表結構不變。
+
+**收盤抓取窗口**：平日 `16:00 < t <= 16:35 ET`（`_is_close_capture_window`）排程器照常執行 `poll_once`，但以 `record_history=False` 寫入，只更新 `gex_snapshot`；歷史表只收盤中資料（離線校準依賴這點）。同一窗口的 OI 探測與 EM 快照照常執行。已知限制：edge 不處理國定假日與半日市（半日市 13:00–16:00 仍視為盤中輪詢），這些日子的快照時間可能落在 core 認定的交易時段之外，core 會回 stale 降級結果。
+
 ### 2.5 OI 就緒度紀錄 (option_oi_readiness)
 Yahoo 期權鏈在收盤後至開盤前會重置 `openInterest`（隔夜實測約 99% 的列為 0，盤中則 88–93% 為正），而 core 以「OI>0 列數占比 < 10%」判定 OI 未就緒。為了知道實際的重置與恢復時點，邊緣節點把每次抓到的最近到期日期權鏈統計成一筆 `option_oi_readiness`（列數、OI>0 列數、bid>0 列數、成交量總和）：
 
-- 來源 `poll`：盤中每次輪詢 `_poll_symbol` 抓鏈後順手記錄（獨立 try/except，失敗不影響原本的快取寫入）。
+- 來源 `poll`：盤中（含收盤抓取窗口）每次輪詢 `_poll_symbol` 抓鏈後順手記錄（獨立 try/except，失敗不影響原本的快取寫入）。
 - 來源 `probe`：非盤中的平日，每 15 分鐘最多一次、最多 4 檔（priority 優先），只打期權鏈 HTTP 請求、不啟動瀏覽器。
 - 保留 14 天，隨每日清理一併刪除。
 - 讀取：`GET /api/v1/cache/oi-readiness?days=7`（1–14），回傳 `rows`（含美東時間 `captured_at_et` 與 `oi_share`）與每個 (美東日期, 標的) 的 `summary`（`first_ready_et`、`first_unready_after_close_et`、`min_share`、`max_share`）。
@@ -200,7 +206,7 @@ flowchart TD
 - **429 不走直連**：edge 回報限流時，`_safe_yf_history` 回傳 `None`（記 warning），**不**降級到 nexus_core 資料中心 IP 直連（更容易被封）；只有 edge「連線失敗／非 429 錯誤」才維持第 3 階直連降級。呼叫端依既有 fail-safe 處理空資料，日線另有 stale-on-error（見 `02` §4.1）。
 - **edge `/history`**：路由改同步 `def`（FastAPI 丟 threadpool，不再卡住 edge event loop 與背景期權輪詢），以 `threading.BoundedSemaphore(2)` 限制同時 `ticker.history` 數；支援查詢參數 `prepost: bool = False`（core 延長／夜盤 K 線請求附帶 `?prepost=true`，轉傳至 `ticker.history(..., prepost=prepost)` 主路徑與 `repair=False` 降級路徑；未傳時預設 `False` 維持僅抓常規盤相容性）。捕捉 `YFRateLimitError` 回 HTTP 429，排隊超過 8 秒（`acquire(timeout=8)`，8 秒排隊＋抓取須落在 core 20 秒 httpx 逾時內）回 HTTP 503 `{"status":"busy"}`，core 視為暫時失敗（回 `None`、不設冷卻、**不**走直連；K 線與期權路徑皆然，期權 `_retry_once` 對其不重試）；edge 已設定但請求逾時（`httpx.TimeoutException`）同樣視為 `YahooEdgeBusyError`，只有連線失敗（如 `ConnectError`，edge 不可達）才降級直連；其餘錯誤維持 `{"status": "error"}` 200 回應。edge `/options/*/expiries` 與 `/chain` 限流時同樣回 HTTP 429。
 - **ET 日期一致性（`local_api/macro.py`）**：FRED 回看起始日與 FedWatch「下一次 FOMC 會議」判定統一透過 `_today_et()`／`_fedwatch_today()` 取用 `America/New_York` 美東日期，避免主機位於 UTC 或 UTC+8 跨日後日期超前美股一天。
-- **edge 背景輪詢邊界**：`nexus_edge_scraper/scheduler.py` 之 GEX／期權鏈輪詢僅在美東週一至週五 `09:30–16:00 ET` 執行（RTH-only）；非盤中平日僅進行輕量 OI 就緒度探測，EM 快照限定美東平日 `16:20–20:00`。
+- **edge 背景輪詢邊界**：`nexus_edge_scraper/scheduler.py` 之 GEX／期權鏈輪詢僅在美東週一至週五 `09:30–16:00 ET` 與收盤抓取窗口 `16:00–16:35 ET`（不寫 GEX 歷史，見 §2.4）執行；其餘非盤中時段的平日僅進行輕量 OI 就緒度探測，EM 快照限定美東平日 `16:20–20:00`。
 
 ### 5.3 異步連線池洩漏防護
 - 呼叫邊緣服務時，一律透過 `async with get_edge_client() as client:` 語法管理 `httpx.AsyncClient` 實例，確保在請求逾時或拋出例外時，底層 TCP Socket 連線能被及時釋放，防止 VPS 出現連線洩漏（Socket Leak）。
@@ -241,7 +247,7 @@ flowchart TD
 - `nexus_edge_scraper/pin_noise.py`
   - `maybe_refresh_pin_noise`／`compute_pin_noise`: 週選釘住量測（節流與 payload 契約見 §2.6）
 - `nexus_edge_scraper/local_api/cache_and_sync.py`
-  - `GET /api/v1/cache/gex/{symbol}`（回傳 spot／net_gex／牆位／gex_profile／expiry／pin_noise）
+  - `GET /api/v1/cache/gex/{symbol}`（回傳 spot／net_gex／net_gex_dte_le2／net_gex_dte_gt2／牆位／gex_profile／expiry／pin_noise）
   - `GET /api/v1/cache/gex/history/{symbol}`（`since`／`until`／`limit`，以 `next_since` 分頁）
 - `nexus_edge_scraper/yf_api.py`
   - `scrape_yf_history`: `/api/v1/scrape/yf/history/{symbol}` 代理端點（支援 `prepost` 查詢參數轉傳至 `Ticker.history`）

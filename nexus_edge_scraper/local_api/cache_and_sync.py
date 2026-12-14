@@ -69,6 +69,8 @@ async def get_cached_gex(symbol: str) -> dict[str, Any]:
             "data": {
                 "spot": row.get("spot", 0.0),
                 "net_gex": row.get("net_gex", 0.0),
+                "net_gex_dte_le2": row.get("net_gex_dte_le2"),
+                "net_gex_dte_gt2": row.get("net_gex_dte_gt2"),
                 "call_wall": row.get("call_wall", 0.0),
                 "put_wall": row.get("put_wall", 0.0),
                 "gex_profile": row.get("gex_profile", {}),
