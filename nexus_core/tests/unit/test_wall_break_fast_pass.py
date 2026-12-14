@@ -235,7 +235,6 @@ async def test_deep_loop_records_latest_eval() -> None:
     ev = _gex_eval()
     ev.tactical = SimpleNamespace(alert_level="green")
     pipe.evaluate_watchlist_symbol = AsyncMock(return_value=ev)  # type: ignore[method-assign]
-    pipe._dispatch_entry_advisor_alert = AsyncMock()  # type: ignore[method-assign]
     pipe._dispatch_wall_break_alerts = AsyncMock()  # type: ignore[method-assign]
 
     seen: dict[str, Any] = {}

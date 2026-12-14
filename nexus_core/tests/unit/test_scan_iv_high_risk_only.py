@@ -1,4 +1,4 @@
-"""盤中掃描的 IV 推播：只推高 IV 事件風險警告，廉價期權報告不推。"""
+"""盤中掃描停用自選高 IV 掃描：僅執行 DDP，絕不呼叫 run_iv_opportunity_scan 或推播 iv_alert_。"""
 
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -7,7 +7,6 @@ import pytest
 
 from tests.unit.test_user_context_load_failed import _ctx
 
-_CHEAP: dict[str, Any] = {"symbol": "AAA", "strategy": "CHEAP"}
 _CRUSH: dict[str, Any] = {
     "symbol": "AAA",
     "strategy": "CRUSH",
@@ -16,15 +15,13 @@ _CRUSH: dict[str, Any] = {
 
 
 async def _run(
-    reports: list[dict[str, Any]],
-    channel_on: bool = True,
     admin: Any = None,
 ) -> tuple[AsyncMock, AsyncMock]:
     from cogs.trading.scan import MarketScanCog
 
     cog = MarketScanCog(MagicMock())
     cog.trading_service.run_ddp_scan = AsyncMock(return_value=[])  # type: ignore[method-assign]
-    iv_scan = AsyncMock(return_value=reports)
+    iv_scan = AsyncMock(return_value=[_CRUSH])
     cog.trading_service.run_iv_opportunity_scan = iv_scan  # type: ignore[method-assign]
     notify = AsyncMock(return_value=True)
     with (
@@ -37,9 +34,8 @@ async def _run(
         ),
         patch(
             "cogs.trading.scan.is_channel_enabled",
-            new=AsyncMock(return_value=channel_on),
+            new=AsyncMock(return_value=True),
         ),
-        patch("cogs.embed_builder.create_volatility_embed", return_value=MagicMock()),
         patch("cogs.trading.scan.notify", notify),
     ):
         await cog._run_market_scan_logic(is_auto=admin is None, triggered_by=admin)
@@ -47,34 +43,19 @@ async def _run(
 
 
 @pytest.mark.asyncio
-async def test_opportunity_report_is_not_pushed() -> None:
-    notify, iv_scan = await _run([_CHEAP])
-    iv_scan.assert_awaited_once()
-    notify.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_high_risk_report_pushed_once_with_dedup_key() -> None:
-    notify, _ = await _run([_CHEAP, _CRUSH])
-    notify.assert_awaited_once()
-    call = notify.await_args_list[0]
-    assert call.args[1:3] == (7, "defense_gamma_fragility")
-    assert call.kwargs["dedup_key"].startswith("iv_alert_7_AAA_CRUSH_")
-
-
-@pytest.mark.asyncio
-async def test_channel_off_skips_iv_scan() -> None:
-    notify, iv_scan = await _run([_CRUSH], channel_on=False)
+async def test_auto_scan_never_runs_iv_scan_or_pushes_iv_alert() -> None:
+    notify, iv_scan = await _run()
     iv_scan.assert_not_awaited()
     notify.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_forced_scan_replies_to_admin_without_notify() -> None:
+async def test_forced_scan_never_runs_iv_scan_or_pushes_iv_alert() -> None:
     admin = MagicMock()
     admin.id = 7
     admin.send = AsyncMock()
-    notify, _ = await _run([_CHEAP, _CRUSH], admin=admin)
+    notify, iv_scan = await _run(admin=admin)
+    iv_scan.assert_not_awaited()
     notify.assert_not_awaited()
     replies = [c for c in admin.send.await_args_list if "embed" in c.kwargs]
-    assert len(replies) == 2
+    assert len(replies) == 0

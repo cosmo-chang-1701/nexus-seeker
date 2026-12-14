@@ -699,8 +699,7 @@ async def test_symbol_evaluated_once_for_n_users() -> None:
             await pipe._dispatch_wall_break_alerts(uid, "NVDA", ev)
     assert e.calls["15m"] == 1
     assert e.uoa.await_count <= 1
-    assert sent.await_count == 3
-    assert {c.args[1] for c in sent.await_args_list} == {1, 2, 3}
+    assert sent.await_count == 0
 
 
 # ------------------------------------------------------------------ 收盤後（16:03）

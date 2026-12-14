@@ -20,9 +20,6 @@ async def _run_scan(failed: bool) -> AsyncMock:
     cog.trading_service.ddp_inspector.record_signal = AsyncMock(  # type: ignore[method-assign]
         return_value=True
     )
-    cog.trading_service.run_iv_opportunity_scan = AsyncMock(  # type: ignore[method-assign]
-        return_value=[]
-    )
     m_notify = AsyncMock()
     with (
         patch(
