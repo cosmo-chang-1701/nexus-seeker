@@ -46,10 +46,12 @@ NotificationKey = Literal[
     "risk_portfolio_downside",
     "risk_withdrawal_runway",
     "risk_allocation_drift",
+    "push_engine_p0_risk",
     # 🚀 上行捕捉
     "advisory_entry_signal",
     "entry_pyramid_add",
     "alpha_short_entry",
+    "push_engine_p1_entry",
     # ✂️ 上行削減
     "defense_option_rollover",
     "trim_covered_call",
@@ -60,6 +62,7 @@ NotificationKey = Literal[
     "alpha_market_signals",
     "alpha_price_volume_watch",
     "alpha_wall_break",
+    "push_engine_p2_watch",
     # 🌐 全天候情報
     "alpha_wti_oil",
     # 📋 定時戰報與系統
@@ -252,6 +255,15 @@ CHANNELS: tuple[NotificationChannel, ...] = (
         "DAILY",
         preset_immune=True,
     ),
+    NotificationChannel(
+        "push_engine_p0_risk",
+        "left_tail",
+        "🚨 推播引擎 P0 風控出場 (體制 C／−3x 清倉／通道 4 強平與保本鎖)",
+        "LEFT_TAIL",
+        "INTRADAY",
+        default=True,
+        preset_immune=True,
+    ),
     # ------------------------------------------------------------- 🚀 上行捕捉
     NotificationChannel(
         "advisory_entry_signal",
@@ -277,6 +289,14 @@ CHANNELS: tuple[NotificationChannel, ...] = (
         "INTRADAY",
         noise=True,
         parent_key="alpha_market_signals",
+    ),
+    NotificationChannel(
+        "push_engine_p1_entry",
+        "upside_capture",
+        "🎯 推播引擎 P1 准入買點 (通道 1 右側／通道 4 戰術零股進場)",
+        "UPSIDE_CAPTURE",
+        "INTRADAY",
+        default=True,
     ),
     # ------------------------------------------------------------- ✂️ 上行削減
     NotificationChannel(
@@ -342,6 +362,14 @@ CHANNELS: tuple[NotificationChannel, ...] = (
         "INTEL",
         "INTRADAY",
         noise=True,
+    ),
+    NotificationChannel(
+        "push_engine_p2_watch",
+        "intel_intraday",
+        "🔭 推播引擎 P2 觀察與排程 (回踩埋伏／釘住觀察／STO 警示／BOXX 歸集)",
+        "INTEL",
+        "INTRADAY",
+        default=True,
     ),
     # ------------------------------------------------------------- 🌐 全天候情報
     NotificationChannel(

@@ -27,11 +27,11 @@ def clean_db(db_conn: Any):  # type: ignore
 
 
 def test_default_all_enabled(db_conn: Any):  # type: ignore
-    """測試全新用戶 25 個通知頻道預設值（除機器人啟停通知外預設開啟）"""
+    """測試全新用戶 28 個通知頻道預設值（除機器人啟停通知外預設開啟）"""
     user_id = 999111
     settings = get_user_notification_settings(user_id)
     assert len(settings) == len(ALL_NOTIFICATION_KEYS)
-    assert len(ALL_NOTIFICATION_KEYS) == 25
+    assert len(ALL_NOTIFICATION_KEYS) == 28
 
     for key in ALL_NOTIFICATION_KEYS:
         expected = key != "system_lifecycle"
@@ -413,6 +413,7 @@ def test_preset_immune_channels_are_on_in_every_preset() -> None:
         "risk_portfolio_downside",
         "risk_withdrawal_runway",
         "risk_allocation_drift",
+        "push_engine_p0_risk",
     }
     for name, profile in PRESET_PROFILES.items():
         for key in immune:
@@ -446,6 +447,9 @@ def test_full_preset_assertions_all_keys(db_conn: Any):  # type: ignore
         "risk_portfolio_downside": True,
         "risk_withdrawal_runway": True,
         "risk_allocation_drift": True,
+        "push_engine_p0_risk": True,
+        "push_engine_p1_entry": True,
+        "push_engine_p2_watch": True,
     }.items():
         assert s_focus[key] is expected, key
 
@@ -462,6 +466,9 @@ def test_full_preset_assertions_all_keys(db_conn: Any):  # type: ignore
         "risk_portfolio_downside": True,
         "risk_withdrawal_runway": True,
         "risk_allocation_drift": True,
+        "push_engine_p0_risk": True,
+        "push_engine_p1_entry": False,
+        "push_engine_p2_watch": False,
     }.items():
         assert s_mute[key] is expected, key
 
@@ -478,9 +485,11 @@ def test_full_preset_assertions_all_keys(db_conn: Any):  # type: ignore
         "risk_portfolio_downside": True,
         "risk_withdrawal_runway": True,
         "risk_allocation_drift": True,
+        "push_engine_p0_risk": True,
         "advisory_entry_signal": True,
         "entry_pyramid_add": True,
         "alpha_short_entry": False,
+        "push_engine_p1_entry": True,
         "defense_option_rollover": False,
         "trim_covered_call": False,
         "trim_profit_lock": False,
@@ -489,6 +498,7 @@ def test_full_preset_assertions_all_keys(db_conn: Any):  # type: ignore
         "alpha_market_signals": False,
         "alpha_price_volume_watch": True,
         "alpha_wall_break": False,
+        "push_engine_p2_watch": False,
         "alpha_wti_oil": True,
         "briefing_pre_market": True,
         "briefing_post_market": True,
@@ -1013,3 +1023,48 @@ def test_alpha_wall_break_channel(db_conn: Any) -> None:
     assert is_notification_enabled(user_id, "alpha_wall_break") is False
     set_user_notification_setting(user_id, "alpha_wall_break", True)
     assert is_notification_enabled(user_id, "alpha_wall_break") is True
+
+
+@pytest.mark.asyncio
+async def test_push_engine_channels_configurable_in_notif_settings_view(
+    db_conn: Any,
+) -> None:
+    """三個推播引擎頻道皆在 NotificationSettingsView 可見、可透過多選開關、且不違反 Discord 限制。"""
+    from collections import Counter
+
+    from cogs.settings_ui import NotificationSettingsView
+
+    user_id = 990201
+    view = NotificationSettingsView(user_id)
+
+    targets: tuple[tuple[str, str, bool], ...] = (
+        ("left_tail", "push_engine_p0_risk", False),
+        ("upside_capture", "push_engine_p1_entry", False),
+        ("intel_intraday", "push_engine_p2_watch", True),
+    )
+
+    for mod_key, target_key, needs_advanced in targets:
+        if needs_advanced and not view.show_advanced:
+            await view.on_toggle_advanced(_interaction(user_id))
+        if view.current_module != mod_key:
+            await view.on_category_select(_interaction(user_id, [mod_key]))
+
+        # 檢查 Discord 元件數量與下拉選單選項上限
+        rows = Counter(getattr(c, "row", None) for c in view.children)
+        assert set(rows) <= {0, 1, 2, 3, 4}
+        assert all(n <= 5 for n in rows.values())
+        toggle_select = _child(view, "select_toggles")
+        assert len(toggle_select.options) <= 25
+        option_values = [o.value for o in toggle_select.options]
+        assert target_key in option_values
+
+        # 先取消勾選該頻道（保留本模組其餘項目），確認寫入 False
+        without_target = [k for k in option_values if k != target_key]
+        await view.on_select_callback(_interaction(user_id, without_target))
+        assert is_notification_enabled(user_id, target_key) is False
+        assert get_user_notification_settings(user_id)[target_key] is False
+
+        # 再勾選回來，確認寫入 True
+        await view.on_select_callback(_interaction(user_id, option_values))
+        assert is_notification_enabled(user_id, target_key) is True
+        assert get_user_notification_settings(user_id)[target_key] is True
