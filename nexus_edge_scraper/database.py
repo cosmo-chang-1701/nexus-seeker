@@ -192,9 +192,10 @@ def init_db() -> None:
         if "expiry" not in gex_cols:
             conn.execute("ALTER TABLE gex_snapshot ADD COLUMN expiry TEXT")
         # Net GEX 依 DTE 拆分；NULL 代表缺值（舊列或未提供），不得視為 0。
-        for dte_col in ("net_gex_dte_le2", "net_gex_dte_gt2"):
-            if dte_col not in gex_cols:
-                conn.execute(f"ALTER TABLE gex_snapshot ADD COLUMN {dte_col} REAL")
+        if "net_gex_dte_le2" not in gex_cols:
+            conn.execute("ALTER TABLE gex_snapshot ADD COLUMN net_gex_dte_le2 REAL")
+        if "net_gex_dte_gt2" not in gex_cols:
+            conn.execute("ALTER TABLE gex_snapshot ADD COLUMN net_gex_dte_gt2 REAL")
         # 週選釘住雜訊 (pin_noise.py)：由獨立 UPDATE 寫入，save_gex_snapshot 的
         # upsert 不覆寫本欄。
         if "pin_noise_json" not in gex_cols:
