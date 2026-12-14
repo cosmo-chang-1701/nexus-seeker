@@ -22,7 +22,6 @@ logger = logging.getLogger(__name__)
 _KV_CACHE_DEDUP_KEY_PREFIXES: tuple[str, ...] = (
     "rollover_alert_",
     "cc_unlock_",
-    "price_volume_alert_",
     "wti_alert_",
     "macro_tail_risk_alert_",
     "advisory_entry_",

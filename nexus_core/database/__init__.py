@@ -98,15 +98,6 @@ from .portfolio import (
     is_symbol_in_portfolio,
     update_portfolio_greeks,
 )
-from .price_volume_watch import (
-    PriceVolumeWatch,
-    WatchDirection,
-    WatchLimitExceededError,
-    delete_watch,
-    get_all_watches,
-    get_user_watches,
-    upsert_watch,
-)
 from .rollover_audit import (
     get_rollover_audit_log,
     log_rollover_instruction,
@@ -139,10 +130,7 @@ from .watchlist import (
 )
 
 __all__ = [
-    "PriceVolumeWatch",
     "UserContext",
-    "WatchDirection",
-    "WatchLimitExceededError",
     "add_active_order",
     "add_hedge_history",
     "add_holding",
@@ -156,7 +144,6 @@ __all__ = [
     "delete_active_order",
     "delete_holding",
     "delete_portfolio_record",
-    "delete_watch",
     "delete_watchlist_symbol",
     "get_active_governance_flags",
     "get_all_active_orders",
@@ -167,7 +154,6 @@ __all__ = [
     "get_all_trade_positions",
     "get_all_user_ids",
     "get_all_virtual_trades",
-    "get_all_watches",
     "get_all_watchlist",
     "get_cached_financials",
     "get_channel_check",
@@ -211,7 +197,6 @@ __all__ = [
     "get_user_notification_settings",
     "get_user_portfolio",
     "get_user_portfolio_stats",
-    "get_user_watches",
     "get_user_watchlist",
     "get_user_watchlist_by_symbol",
     "get_virtual_trade_by_id",
@@ -256,5 +241,4 @@ __all__ = [
     "update_virtual_trade_greeks",
     "upsert_sec_filing_cursor",
     "upsert_user_config",
-    "upsert_watch",
 ]

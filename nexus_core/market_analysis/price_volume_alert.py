@@ -1,9 +1,7 @@
-"""個股 15 分鐘價量突破警報 — 分析引擎。
+"""15 分鐘已收盤 K 棒與同時段量能基準工具。
 
 核心職責：取得某標的最近一根「已收盤」的 15 分鐘實體 K 線，並計算其相對
-20 根均量的放量倍數。與使用者的目標價/方向門檻比對邏輯刻意分離
-(`evaluate_watch_trigger`)，因為同一標的可能被多位使用者監測，K 棒資料
-只需抓取一次即可供所有使用者共用比對。
+20 根均量／同時段均量的放量基準。
 
 注意：不可沿用已退役的原右側條件一 (`market_analysis/dynamic_rollover/opportunity_cost.py`，2026-10 刪除) 的作法直接取用 `df_15m.iloc[-1]` —— 在盤中查詢時，
 yfinance 回傳的最後一根 K 棒通常仍在成型中 (尚未收盤)，必須以「起始時間 +
@@ -17,9 +15,7 @@ from typing import Optional
 
 import pandas as pd
 
-import config
 import market_time
-from database.price_volume_watch import WatchDirection
 from services import market_data_service
 
 logger = logging.getLogger(__name__)
@@ -169,37 +165,21 @@ def get_confirmed_15m_bar_from_stream(symbol: str) -> Optional[Confirmed15mBar]:
     )
 
 
-def _is_large_cap_stream_symbol(symbol: str) -> bool:
-    from services.alpaca_stream_service import to_stream_symbol
-
-    return to_stream_symbol(symbol) in config.ALPACA_LARGE_CAP_SYMBOLS
-
-
 async def get_confirmed_15m_bar(
     symbol: str, *, include_extended: bool = False
 ) -> Optional[Confirmed15mBar]:
     """回傳某標的最近一根已收盤的 15 分鐘 K 棒（資料來源分派）。
 
-    IEX 成交量只佔全市場 2~3%，對中小型股的放量倍數雜訊極大，會直接改變警報
-    觸發行為，因此：
+    IEX 成交量只佔全市場 2~3%，對中小型股的放量倍數雜訊極大，因此：
       * `include_extended=True`（23/5 延長／夜盤時段）：Alpaca IEX 串流僅涵蓋
         常規盤，直接跳過串流並改以 yfinance `prepost=True` 抓取延長時段 K 棒。
-      * `ALPACA_PV_ALERT_LIVE=false`（預設，影子模式）：一律以 yfinance 判定；
-        串流也有結果時只記錄兩者差異，供上線前比對。
-      * `ALPACA_PV_ALERT_LIVE=true`：只有大型股白名單改用串流結果，其餘照舊。
-    串流沒有結果時一律退回 yfinance。
+      * 常規時段（影子模式）：一律以 yfinance 判定；串流也有結果時只記錄
+        兩者差異。
     """
     if include_extended:
         return await _get_confirmed_15m_bar_yfinance(symbol, include_extended=True)
 
     stream_bar = get_confirmed_15m_bar_from_stream(symbol)
-    if (
-        stream_bar is not None
-        and config.ALPACA_PV_ALERT_LIVE
-        and _is_large_cap_stream_symbol(symbol)
-    ):
-        return stream_bar
-
     yf_bar = await _get_confirmed_15m_bar_yfinance(symbol)
     if stream_bar is not None and yf_bar is not None:
         _log_stream_shadow_diff(stream_bar, yf_bar)
@@ -309,29 +289,8 @@ def volume_base(bar: Confirmed15mBar) -> tuple[float, str]:
     return bar.avg_volume, "20 根"
 
 
-def evaluate_watch_trigger(
-    bar: Confirmed15mBar,
-    target_price: float,
-    direction: WatchDirection,
-    volume_multiplier: float,
-) -> bool:
-    """判斷已收盤 K 棒是否同時滿足目標價方向條件與放量條件。"""
-    if direction == WatchDirection.ABOVE:
-        price_ok = bar.close >= target_price
-    else:
-        price_ok = bar.close <= target_price
-
-    if volume_multiplier <= 0:
-        volume_ok = True
-    else:
-        base, _label = volume_base(bar)
-        volume_ok = base > 0 and bar.volume >= base * volume_multiplier
-    return price_ok and volume_ok
-
-
 __all__: list[str] = [
     "Confirmed15mBar",
     "get_confirmed_15m_bar",
-    "evaluate_watch_trigger",
     "volume_base",
 ]

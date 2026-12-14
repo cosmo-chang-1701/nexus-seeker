@@ -1,5 +1,4 @@
 from typing import Any
-from datetime import datetime
 import pytest
 import pandas as pd
 from unittest.mock import AsyncMock, patch, MagicMock
@@ -93,63 +92,6 @@ async def test_fetch_symbol_gex_metrics_swr_consistency() -> None:
         res = await fetch_symbol_gex_metrics("AAPL")
         assert res["spot"] == 150.0
         assert res["put_wall"] == 145.0
-
-
-@pytest.mark.asyncio
-async def test_price_volume_alert_monitor_concurrency() -> None:
-    """Verify PriceVolumeAlertMonitorCog evaluates watches concurrently without errors."""
-    from cogs.trading.price_volume_alert_monitor import PriceVolumeAlertMonitorCog
-    from database.price_volume_watch import PriceVolumeWatch, WatchDirection
-    from market_analysis.price_volume_alert import Confirmed15mBar
-
-    bot = MagicMock()
-    cog = PriceVolumeAlertMonitorCog(bot)
-
-    mock_watches = [
-        PriceVolumeWatch(
-            user_id=101,
-            symbol="NVDA",
-            direction=WatchDirection.ABOVE,
-            target_price=100.0,
-            volume_multiplier=1.5,
-        ),
-        PriceVolumeWatch(
-            user_id=102,
-            symbol="TSLA",
-            direction=WatchDirection.BELOW,
-            target_price=200.0,
-            volume_multiplier=1.5,
-        ),
-    ]
-
-    mock_bar_nvda = Confirmed15mBar(
-        symbol="NVDA",
-        bar_time=datetime.now(),
-        close=102.0,
-        volume=100000.0,
-        avg_volume=50000.0,
-    )
-
-    with patch(
-        "cogs.trading.price_volume_alert_monitor.get_all_watches",
-        return_value=mock_watches,
-    ), patch(
-        "cogs.trading.price_volume_alert_monitor.get_confirmed_15m_bar",
-        new_callable=AsyncMock,
-        return_value=mock_bar_nvda,
-    ), patch(
-        "database.is_notification_enabled",
-        return_value=True,
-    ), patch(
-        "database.get_kv_cache",
-        return_value=None,
-    ), patch(
-        "database.save_kv_cache",
-        new_callable=AsyncMock,
-    ):
-        await cog._evaluate_price_volume_alerts()
-        # Should complete concurrently without throwing exceptions
-        assert True
 
 
 @pytest.mark.asyncio

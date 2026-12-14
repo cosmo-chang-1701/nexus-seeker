@@ -19,7 +19,7 @@ Forward Fill 補齊 (``market_analysis/stream_bars.py``) → 每檔的分鐘緩�
 斷線時兩者一律清空、15 分 K 歷史也清空重建——寧可暫時退回 yfinance／Finnhub，
 也不要用中間缺了一段的資料計算均量或當日開盤價。
 
-本模組全程不碰 SQLite 寫入；訂閱清單的三次讀取合併在一次 ``asyncio.to_thread``。
+本模組全程不碰 SQLite 寫入；訂閱清單的兩次讀取合併在一次 ``asyncio.to_thread``。
 """
 
 import asyncio
@@ -145,22 +145,20 @@ class CandidateGroups:
     """訂閱候選：依消費端分組（皆已正規化、已排除不可串流的代號）。"""
 
     holdings: set[str] = field(default_factory=set)
-    price_volume: set[str] = field(default_factory=set)
     watchlist: set[str] = field(default_factory=set)
-    # 關注人數：跨價量監測與自選的不重複使用者數（持倉不計，持倉一律最優先）
+    # 關注人數：自選清單的不重複使用者數（持倉不計，持倉一律最優先）
     watchers: dict[str, int] = field(default_factory=dict)
 
     def all_symbols(self) -> set[str]:
-        return self.holdings | self.price_volume | self.watchlist
+        return self.holdings | self.watchlist
 
 
 def collect_candidate_groups() -> CandidateGroups:
-    """讀出三組訂閱候選。
+    """讀出兩組訂閱候選（持倉與自選清單）。
 
-    同步函式（三次 DB 讀取），呼叫端須包在同一次 ``asyncio.to_thread`` 內。
+    同步函式（兩次 DB 讀取），呼叫端須包在同一次 ``asyncio.to_thread`` 內。
     """
     from database.portfolio import get_all_portfolio_symbol_pairs
-    from database.price_volume_watch import get_all_watches
     from database.watchlist import get_all_watchlist
 
     groups = CandidateGroups()
@@ -176,8 +174,6 @@ def collect_candidate_groups() -> CandidateGroups:
 
     for _, sym in get_all_portfolio_symbol_pairs():
         _add(groups.holdings, sym)
-    for watch in get_all_watches():
-        _add(groups.price_volume, watch.symbol, watch.user_id)
     for row in get_all_watchlist() or []:
         _add(groups.watchlist, row[1], row[0])
     groups.watchers = {sym: len(uids) for sym, uids in watcher_ids.items()}
@@ -187,14 +183,12 @@ def collect_candidate_groups() -> CandidateGroups:
 def rank_symbols(
     groups: CandidateGroups,
     activity: dict[str, int],
-    large_cap_whitelist: frozenset[str] | set[str],
     cap: int,
 ) -> list[str]:
     """依串流的實際效益排出訂閱清單，截斷至 ``cap`` 檔。
 
     1. 持倉：風控最需要新鮮報價，永遠最優先。
-    2. 大型股白名單內的價量監測：價量警報 live 模式唯一會採用串流的標的。
-    3. 其餘候選：依前一交易日 IEX 成交筆數由高到低，同分依關注人數、再依代號。
+    2. 其餘候選（自選清單）：依前一交易日 IEX 成交筆數由高到低，同分依關注人數、再依代號。
        Tier 0 現價要求 90 秒內有真實 IEX 成交，冷門標的多數時間用不上串流，
        不該佔用名額。沒有活躍度資料的標的視為 0（排在最後）。
 
@@ -205,12 +199,8 @@ def rank_symbols(
         return (-activity.get(sym, 0), -groups.watchers.get(sym, 0), sym)
 
     tier1 = sorted(groups.holdings, key=_key)
-    tier2 = sorted(
-        (groups.price_volume & set(large_cap_whitelist)) - groups.holdings, key=_key
-    )
-    placed = set(tier1) | set(tier2)
-    tier3 = sorted(groups.all_symbols() - placed, key=_key)
-    return (tier1 + tier2 + tier3)[: max(cap, 0)]
+    tier2 = sorted(groups.all_symbols() - groups.holdings, key=_key)
+    return (tier1 + tier2)[: max(cap, 0)]
 
 
 @dataclass(slots=True)
@@ -631,9 +621,7 @@ class AlpacaStreamService:
         self._log_tier0_stats_if_new_day()
         groups = await asyncio.to_thread(collect_candidate_groups)
         await self._ensure_activity(groups.all_symbols())
-        self._desired = rank_symbols(
-            groups, self._activity, config.ALPACA_LARGE_CAP_SYMBOLS, self._symbol_cap
-        )
+        self._desired = rank_symbols(groups, self._activity, self._symbol_cap)
         await self._sync_subscriptions()
         now = _utcnow()
         for st in self._states.values():
