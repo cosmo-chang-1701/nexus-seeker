@@ -1,6 +1,7 @@
 """/x 自選雷達線上稽查修正：SQZ 單一來源、雙牆互斥、UOA 封頂方向、
 跌破 PutWall 的護航網判定、STO 鎖死欄格式化／去重與表格長度防線。"""
 
+from datetime import date, timedelta
 from typing import Any
 from unittest.mock import patch
 
@@ -9,6 +10,7 @@ from cogs.embed_builders.market_embeds import (
     _format_sto_cell,
     build_radar_scan_embed,
 )
+from market_analysis.push_engine.sto_cap import StoCapRecord, classify_sto_dte_bucket
 
 
 def _scan_row(**overrides: Any) -> dict[str, Any]:
@@ -19,6 +21,10 @@ def _scan_row(**overrides: Any) -> dict[str, Any]:
         "max_pain": {"max_pain": 100.0},
         "gex_metrics": {"put_wall": 80.0, "call_wall": 120.0, "net_gex": 5_000_000.0},
         "psq_result": {"momentum": 10.0, "direction": "Long", "is_squeezing": False},
+        "psq_matrix": {
+            "D": {"momentum_value": 10.0, "momentum_color": "LightBlue"},
+            "15m": {"momentum_value": 1.0, "momentum_color": "LightBlue"},
+        },
         "uoa": [],
         "skew": 0.0,
         "skew_percentile": 50.0,
@@ -290,12 +296,24 @@ def test_call_wall_insight_follows_entry_gate() -> None:
 
 
 def test_call_wall_insight_sto_veto_matches_tactical() -> None:
+    future_exp = (date.today() + timedelta(days=14)).isoformat()
+    confirmed_cap = StoCapRecord(
+        symbol="AAPL",
+        expiry=future_exp,
+        strike=340.0,
+        detected_trade_date=date.today().isoformat(),
+        dte_at_detection=14,
+        dte_bucket=classify_sto_dte_bucket(14),
+        status="CONFIRMED_HARD_CAP",
+        sto_volume=5000,
+        prev_day_oi=1000,
+    )
     row = _scan_row(
         symbol="AAPL",
         quote={"c": 330.32, "dp": 0.5},
         max_pain={"max_pain": 330.0},
         gex_metrics={"put_wall": 300.0, "call_wall": 330.0, "net_gex": 5_000_000.0},
-        radar_cache={"physical_cap_above_spot": True},
+        sto_cap_records=(confirmed_cap,),
     )
     table, insights = _build([row])
     assert "⛔ 禁止進場" in table

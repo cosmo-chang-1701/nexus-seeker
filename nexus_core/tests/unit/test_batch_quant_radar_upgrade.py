@@ -1,7 +1,6 @@
 """批次量化雷達 10 欄升級、高 Skew 豁免 / #1 優先追蹤、MTF/R-R/事件痛點與 /market 淺負 Gamma 測試。"""
 
 from datetime import date, datetime, timedelta, timezone
-import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -20,6 +19,8 @@ from cogs.unified_terminal.radar_data import (
     _load_cached_earnings_timing,
 )
 from cogs.unified_terminal.utils import get_macro_overview_data
+from market_analysis.push_engine.sto_cap import StoCapRecord, classify_sto_dte_bucket
+from market_analysis.x_guards import MacroState
 
 
 def _table_lines(embed: discord.Embed) -> list[str]:
@@ -70,6 +71,10 @@ def _base_row(sym: str = "NVDA", **over: Any) -> dict[str, Any]:
             "momentum": 12.4,
             "signal_direction": "🟢",
         },
+        "psq_matrix": {
+            "D": {"momentum_value": 12.4, "momentum_color": "LightBlue"},
+            "15m": {"momentum_value": 1.0, "momentum_color": "LightBlue"},
+        },
         "uoa": [],
         "skew": 0.5,
         "skew_percentile": 50.0,
@@ -83,6 +88,11 @@ def _base_row(sym: str = "NVDA", **over: Any) -> dict[str, Any]:
 def _build(
     rows: list[dict[str, Any]], *, market_regime: str | None = None
 ) -> list[discord.Embed]:
+    macro_state = (
+        MacroState("A", 1.0)
+        if market_regime == "NORMAL"
+        else (MacroState("C", -2.0) if market_regime is not None else None)
+    )
     with (
         patch("database.orders.get_user_active_orders", return_value=[]),
         patch(
@@ -97,7 +107,11 @@ def _build(
         ),
     ):
         return build_radar_scan_embed(
-            rows, "WATCHLIST", 12345, market_regime=market_regime
+            rows,
+            "WATCHLIST",
+            12345,
+            market_regime=market_regime,
+            macro_state=macro_state,
         )
 
 
@@ -116,12 +130,14 @@ def test_radar_table_strictly_10_columns_and_renders_new_columns() -> None:
             "put_wall": 96.0,
             "call_wall": 110.0,
             "net_gex": 5_000_000.0,
+            "gex_profile": {"96.0": 1_000_000.0},
         },
         psq_matrix={
             "W": {"momentum_color": "LightBlue", "momentum_value": 5.0},
             "3D": {"momentum_color": "LightBlue", "momentum_value": 4.0},
             "D": {"momentum_color": "LightBlue", "momentum_value": 12.4},
             "65m": {"momentum_color": "DarkBlue", "momentum_value": 1.2},
+            "15m": {"momentum_color": "LightBlue", "momentum_value": 1.0},
         },
         psq_result={"is_squeezing": False, "momentum": 12.4, "signal_direction": "🟢"},
         earnings_tte_hours=36.0,
@@ -161,26 +177,35 @@ def test_radar_table_strictly_10_columns_and_renders_new_columns() -> None:
 
 
 def test_rr_column_hard_cap_sto_and_sub10_formatting_and_threshold() -> None:
-    # Sub-$10 ticker capped by hard_cap_sto ($10.0) closer than call_wall ($12.0)
+    future_exp = (date.today() + timedelta(days=14)).isoformat()
+    confirmed_cap = StoCapRecord(
+        symbol="RCAT",
+        expiry=future_exp,
+        strike=10.0,
+        detected_trade_date=date.today().isoformat(),
+        dte_at_detection=14,
+        dte_bucket=classify_sto_dte_bucket(14),
+        status="CONFIRMED_HARD_CAP",
+        sto_volume=500,
+        prev_day_oi=100,
+    )
+    # Sub-$10 ticker capped by CONFIRMED_HARD_CAP ($10.0) closer than call_wall ($12.0)
     row_low = _base_row(
         "RCAT",
         quote={"c": 8.0, "dp": 0.5},
         gex_metrics={"put_wall": 7.6, "call_wall": 12.0, "net_gex": 500_000.0},
-        gex_profile_data={"put_wall": 7.6, "call_wall": 12.0, "net_gex": 500_000.0},
-        uoa=[
-            {
-                "strike": 10.0,
-                "type": "CALL",
-                "action": "STO",
-                "volume": 500,
-                "oi": 100,
-            }
-        ],
+        gex_profile_data={
+            "put_wall": 7.6,
+            "call_wall": 12.0,
+            "net_gex": 500_000.0,
+            "gex_profile": {"7.6": 200_000.0},
+        },
+        sto_cap_records=(confirmed_cap,),
         atr_14=0.0,
         atr_15m=0.1,
     )
     # reward = 10.0 - 8.0 = 2.0; structural = 7.6 - 0.05 = 7.55 (risk=0.45);
-    # risk = max(0.25, 0.16, 0.45) = 0.45 -> rr = 4.44x, stop = $7.55 (<10 -> .2f)
+    # risk = max(0.15, 0.20, 0.45) = 0.45 -> rr = 4.44x, stop = $7.55 (<10 -> .2f)
     embeds_low = _build([row_low])
     cols_low = [c.strip() for c in _table_lines(embeds_low[0])[2].strip("|").split("|")]
     assert cols_low[5] == "✅4.44x ($7.55)"
@@ -190,7 +215,12 @@ def test_rr_column_hard_cap_sto_and_sub10_formatting_and_threshold() -> None:
         "FAILRR",
         quote={"c": 100.0, "dp": 0.0},
         gex_metrics={"put_wall": 95.0, "call_wall": 105.0, "net_gex": 500_000.0},
-        gex_profile_data={"put_wall": 95.0, "call_wall": 105.0, "net_gex": 500_000.0},
+        gex_profile_data={
+            "put_wall": 95.0,
+            "call_wall": 105.0,
+            "net_gex": 500_000.0,
+            "gex_profile": {"95.0": 500_000.0},
+        },
         atr_15m=0.8,
     )
     # reward=5.0; structural_line = 95.0 - 0.5*0.8 = 94.6 -> risk = 100.0 - 94.6 = 5.4
@@ -442,12 +472,8 @@ async def test_batch_scan_passes_cached_market_regime_safely() -> None:
     with (
         patch("services.asset_manager.AssetManager.get_assets", return_value=[asset]),
         patch(
-            "market_analysis.index_microstructure._market_regime_cache_value",
-            "NORMAL",
-        ),
-        patch(
-            "market_analysis.index_microstructure._market_regime_cache_expiry",
-            time.time() + 60.0,
+            "services.macro_state_service.get_shared_macro_state",
+            new=AsyncMock(return_value=MacroState("A", 1.0)),
         ),
         patch("cogs.unified_terminal.batch_scan.build_radar_scan_embed") as bld,
         patch(
@@ -459,7 +485,7 @@ async def test_batch_scan_passes_cached_market_regime_safely() -> None:
         await cog.execute_unified_scan(
             it, {"scope": "HOLDINGS", "quant_filters": [], "params": {}}, 12345
         )
-    assert bld.call_args.kwargs["market_regime"] == "NORMAL"
+    assert bld.call_args.kwargs["macro_state"] == MacroState("A", 1.0)
 
 
 # ---------------------------------------------------------------------------

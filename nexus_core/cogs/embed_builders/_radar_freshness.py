@@ -33,6 +33,7 @@ class RowFreshness:
     sources: tuple[StaleSource, ...]
     is_premarket: bool
     is_genuine_degradation: bool  # MP 過期／降級或斷路器觸發
+    mp_degraded: bool = False  # MP 過期／降級或採 Volume 推算（非固定收益）
 
     @property
     def is_stale(self) -> bool:
@@ -98,4 +99,5 @@ def assess_radar_row(r: Mapping[str, Any]) -> RowFreshness:
         sources=tuple(sources),
         is_premarket=is_premarket,
         is_genuine_degradation=mp_flagged or circuit_breaker,
+        mp_degraded=mp_flagged,
     )

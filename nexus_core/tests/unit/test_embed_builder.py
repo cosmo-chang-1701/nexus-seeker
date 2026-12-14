@@ -1279,6 +1279,10 @@ def test_build_radar_scan_embed() -> None:
             },
             "skew": 1.1,
             "max_pain": {"max_pain": 492.50},
+            "psq_matrix": {
+                "D": {"momentum_value": -2.0, "momentum_color": "Red"},
+                "15m": {"momentum_value": -1.0, "momentum_color": "Red"},
+            },
         },
         {
             "symbol": "MRVL",
@@ -1289,6 +1293,10 @@ def test_build_radar_scan_embed() -> None:
             },
             "skew": 1.1,
             "max_pain": {"max_pain": 225.00},
+            "psq_matrix": {
+                "D": {"momentum_value": 2.0, "momentum_color": "LightBlue"},
+                "15m": {"momentum_value": 1.0, "momentum_color": "LightBlue"},
+            },
         },
     ]
 
