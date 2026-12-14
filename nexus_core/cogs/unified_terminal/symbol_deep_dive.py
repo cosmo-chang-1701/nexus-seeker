@@ -16,7 +16,6 @@ from typing import (
 
 import discord
 
-import config
 from database import push_engine_state
 from services import market_data_service
 from services.macro_state_service import get_shared_macro_state
@@ -754,8 +753,8 @@ class SymbolDeepDiveMixin:
         result["market_regime"] = market_regime_val
         result["macro_state"] = await get_shared_macro_state()
 
-        # STO 封頂只在推播引擎乾跑記錄啟用時寫入：未啟用／讀取失敗都不等於沒有封頂
-        result["sto_tracking_enabled"] = bool(config.PUSH_ENGINE_DRY_RUN_LOG_ENABLED)
+        # STO 封頂追蹤恆為啟用（讀取失敗仍不等於沒有封頂）
+        result["sto_tracking_enabled"] = True
         try:
             result["sto_cap_records"] = tuple(
                 await asyncio.to_thread(

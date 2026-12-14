@@ -24,11 +24,11 @@
 以 key-value 風格的 `user_notification_settings` 表管理個別開關（複合主鍵 `(user_id, notification_key)`，支援無限 schema-less 擴充）。頻道的 key、模組、標籤與屬性只在 `database/notification_channels.py` 的 `CHANNELS` 註冊表定義，`ALL_NOTIFICATION_KEYS`／`DEFAULT_NOTIFICATION_SETTINGS`／`PRESET_PROFILES`／`TRADING_MODULES` 皆由此衍生。
 
 #### 2.2.1 分類準則：依對 B&H 投組報酬分佈的影響分組
-使用者主策略為 Buy & Hold，評估以**索提諾比率為主**、MDD 與 VaR／CVaR 為輔（見 [`../risk_portfolio/07_downside_risk_sortino_var_cvar.md`](../risk_portfolio/07_downside_risk_sortino_var_cvar.md)）。Sortino 只懲罰低於 MAR 的報酬、不懲罰上行波動，因此頻道依其 `risk_role` 分為 5 種作用、6 個模組（共 25 個頻道）：
+使用者主策略為 Buy & Hold，評估以**索提諾比率為主**、MDD 與 VaR／CVaR 為輔（見 [`../risk_portfolio/07_downside_risk_sortino_var_cvar.md`](../risk_portfolio/07_downside_risk_sortino_var_cvar.md)）。Sortino 只懲罰低於 MAR 的報酬、不懲罰上行波動，因此頻道依其 `risk_role` 分為 5 種作用、6 個模組（共 28 個頻道）：
 
 | 模組 | `risk_role` | 頻道 | 內容 |
 |---|---|---|---|
-| 🛡️ 左尾防護 | `LEFT_TAIL`（`preset_immune`） | `defense_margin_call` | 保證金防禦（`MARGIN_DEFENSE`）＋兩級體制避險（`REGIME_HEDGE`）；**另在 `PUSH_ENGINE_LIVE_ENABLED` 與 `PUSH_ENGINE_LIVE_MINUS3X_ENABLED` 兩旗標同時開啟時**，承載推播引擎 −3x 無條件清倉的 P0 決策／提醒／執行／逾期卡與「資料缺失，無法判定 −3x 出場」說明卡（`Minus3xLiveSchedulerCog`，去重前綴 `push_live_`；此時舊版 `REGIME_HEDGE` 的 `EXIT_MINUS3X` 卡不再推送，見 [`11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §5.5）；旗標預設關閉 |
+| 🛡️ 左尾防護 | `LEFT_TAIL`（`preset_immune`） | `defense_margin_call` | 保證金防禦（`MARGIN_DEFENSE`）＋兩級體制避險（`REGIME_HEDGE`） |
 | | | `defense_fundamental_thesis` | SEC 財報護城河破滅 |
 | | | `defense_macro_tail_risk` | VIX ≥ 30／期限結構倒掛黑天鵝 |
 | | | `defense_event_calendar` | 48 小時內財報／經濟數據事件預警（`services/event_monitor.py`） |
@@ -38,9 +38,11 @@
 | | | `risk_portfolio_downside` | 投組下行風險與 30D 滾動回撤守門：（1）距一年高點回撤跨越 −10%／−15%／−20% 階梯（盤中與收盤檢查），或 1 日 CVaR95 超出 `risk_limit` 推導的預算／尾部體制轉換（收盤檢查），去重前綴 `downside_dd_`／`downside_cvar_`（`services/downside_risk_service.py`）；（2）**30D 滾動回撤守門**：觸及 −5.0% 黃燈 `[P2]` 降檔冷卻或 −6.8% 紅燈 `[P0]` 清倉並將資金轉回 `BOXX`（`BIL`／`SHV`／`SGOV` 等現金等價物保留）（附期權／現股清倉清單，盤中與收盤檢查），去重前綴 `mdd_guard_`（`mdd_guard_yellow_`／`mdd_guard_red_`），未送達狀態保留於 `mdd_guard_state.pending_push` 直到 `notify()` 回傳 `True`（`services/mdd_guard_service.py`、[`../risk_portfolio/07_downside_risk_sortino_var_cvar.md`](../risk_portfolio/07_downside_risk_sortino_var_cvar.md) §2.9） |
 | | | `risk_withdrawal_runway` | 提領跑道（收盤檢查）：壓力跑道跌破 3／2／1 年門檻（回升至門檻 + 0.5 年才重新武裝；NAV 快照過期時不推播），以及提領前置提醒（前一個月 15 日起）與提領月份首個交易日的提領額與賣出清單。去重前綴 `runway_warn_`／`runway_remind_`；狀態鍵 `runway_state_` 不列入去重清理，推播未送達時狀態不前進（`services/withdrawal_runway_service.py`，見 [`../risk_portfolio/05_financial_runway_and_liquidity.md`](../risk_portfolio/05_financial_runway_and_liquidity.md)） |
 | | | `risk_allocation_drift` | 配置偏離提醒（收盤檢查）：股票占比偏離宣告目標 `target_equity_pct` ≥ 5 pp 時，於首次超標當天與仍超標時每月第一次執行推播（固定比例、不擇時，總經狀態僅作註記；有提領設定時扣除下次提領預留，缺當日跑道快照則略過）。**MDD 紅燈鎖定（含讀取失敗）期間抑制「移入股票（`move_amount > 0`）」提醒，且狀態不推進（解除後補送）**；「移出股票」照常推播。去重前綴 `alloc_drift_remind_`；狀態鍵 `alloc_drift_state_` 不列入去重清理，推播未送達時狀態不前進（`services/allocation_drift_service.py`，見 [`../strategies/09_static_allocation_rebalance.md`](../strategies/09_static_allocation_rebalance.md) §7） |
+| | | `push_engine_p0_risk` | 🚨 推播引擎 P0 風控出場（`INTRADAY`、`preset_immune`）：承載體制 C 分派（`push_live_regime_c_`）、通道 4 強制清倉／`+2.5%` 保本鎖／總經前夕尾盤平倉（`push_live_ch4_p0_`）與 T+3 時間停損（`push_live_ch4_timestop_`）、排程預執行提醒／執行卡（`push_live_action_reminder_`、`push_live_action_execution_`），以及 `Minus3xLiveSchedulerCog` −3x 無條件清倉 P0／提醒／執行／逾期／資料缺失說明卡（`push_live_minus3x_*`）；無環境變數開關，由 `/notif_settings` 單一控制（開啟時舊版 `REGIME_HEDGE` 於存在未結案 LIVE 清倉排程時略過體制避險；見 [`11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §5.5） |
 | 🚀 上行捕捉 | `UPSIDE_CAPTURE` | `advisory_entry_signal` | 自選標的進場顧問（依進場路由通過時推播：擠壓進場為進場價／停損／檔位與部位比例、無目標價；左側另含目標） |
 | | | `entry_pyramid_add` | `PYRAMID_ADD`、`TRANSITION_ENGINE`（停損上推）、`CORE_DEPLOYMENT` |
 | | | `alpha_short_entry` | `SHORT_ENTRY` 做空進場（校準中，歸雜訊；另受 `SHORT_ENTRY_DRY_RUN` 控制） |
+| | | `push_engine_p1_entry` | 🎯 推播引擎 P1 准入買點（`INTRADAY`、預設開啟）：承載通道 1 右側建倉（`push_live_ch1_p1_`）與通道 4 戰術零股（含短線雙週期反轉共振 `CH4_DUAL_RESONANCE`，`push_live_ch4_p1_`）之 P1 進場卡 |
 | ✂️ 上行削減 | `UPSIDE_TRIM` | `defense_option_rollover` | TP1–TP3 分批、衛星再平衡、動態保本（`SL_TRAILING_BREAKEVEN`） |
 | | | `trim_covered_call` | Covered Call 解套、CC Overlay、`COVERED_CALL_PROFIT_LOCK`（現僅管理 CSP：權利金衰減 ≥ 50% 局部 BTC、≥ 80% 全額 BTC；短 CALL 的 50% 全額平倉分支已退役，由下列排程單一訊號涵蓋，見 [`../strategies/04_dynamic_rollover_state_machine.md`](../strategies/04_dynamic_rollover_state_machine.md)）、以及 **Covered Call 次交易日平倉排程**（`CcCloseSchedulerCog`：獲利 ≥ 50%／DTE ≤ 14／距財報 ≤ 48 小時任一成立時，推播次交易日 09:55 ET 預告與 10:00–10:15 ET 執行卡，去重前綴 `cc_close_`：`cc_close_remind_`／`cc_close_exec_`） |
 | | | `trim_profit_lock` | DITM 深價內期權獲利鎖定 |
@@ -49,6 +51,7 @@
 | | | `alpha_market_signals` | 僅 DDP（戴維斯雙擊；廉價期權推播與 Gamma Squeeze SPEAR 已退役） |
 | | | `alpha_price_volume_watch` | 個股 15 分鐘價量突破（自訂門檻） |
 | | | `alpha_wall_break` | 🧱 GEX 牆突破／跌破確認推播（自選標的，未校準）：前一交易日收盤牆被突破／跌破的盤中候選與 T+1 確認；FAKE／UNDETERMINED 只記錄不推播。`INTRADAY`、雜訊、預設開啟，環境變數 `WALL_BREAK_ALERT_ENABLED` 可整體關閉推播；T+1 確認突破改發進場卡：P1 含買進指令（賣出 BOXX、限價買入第一段 30 股、硬停損，系統不代下單），P2 為觀察名單；去重前綴 `wall_break_`，進場卡另用 `wall_break_t1p1_`（P1）與 `wall_break_t1fund_`（升級 P2）鍵，並以持久表 `wall_break_t1_sent` 先認領後推送，每人每 ET 日最多 2 張 P1（`services/wall_break_service.py`，見 [`../microstructure/07_wall_break_verification.md`](../microstructure/07_wall_break_verification.md)） |
+| | | `push_engine_p2_watch` | 🔭 推播引擎 P2 觀察與排程（`INTRADAY`、預設開啟）：承載通道 1 回踩埋伏／即期週選釘住觀察 P2 卡（`push_live_ch1_p2_`）與 BOXX 歸集排程卡（`push_live_boxx_`） |
 | 🌐 全天候情報 | `INTEL` | `alpha_wti_oil` | WTI 原油（自訂門檻） |
 | 📋 定時戰報與系統 | `BRIEFING` | `briefing_pre_market`、`briefing_post_market` | 盤前／盤後戰報 |
 | | | `system_lifecycle` | 機器人啟動／關閉廣播（**預設關閉**） |
@@ -58,7 +61,7 @@
 #### 2.2.2 動態轉倉指令的頻道對照
 `database/notification_channels.py::resolve_rollover_channel()` 取代 `portfolio_monitor.py` 過去的 if/elif 鏈，優先序：
 
-1. `MARGIN_DEFENSE`／`REGIME_HEDGE` → `defense_margin_call`（帳戶生存等級，任何分層都不改道）；推播引擎 −3x 清倉實推（雙旗標開啟時）同樣走 `defense_margin_call`，並以 `notify()` 的 `dedup_key`（`push_live_minus3x_{p0|gap|remind|exec|overdue}_…`）去重
+1. `MARGIN_DEFENSE`／`REGIME_HEDGE` → `defense_margin_call`（帳戶生存等級，任何分層都不改道）；推播引擎 −3x 清倉實推（`Minus3xLiveSchedulerCog`，無環境變數開關，由 `/notif_settings` 控制）與體制 C／通道 4 P0 風控卡統一走 `push_engine_p0_risk`，並以 `notify()` 的 `dedup_key`（`push_live_minus3x_{p0|gap|remind|exec|overdue}_…`、`push_live_regime_c_…`、`push_live_ch4_p0_…`、`push_live_ch4_timestop_…`）去重
 2. 結構失效類 exit tier（`STRUCTURE_BREAK_EXIT_TIERS`：`SL_STRUCTURAL`、`SL_REGIME_FLIP`、`SL_WHALE_PUT`、`SL_WHALE_CALL`、`EXTREME_TICK_BREACH`、`IVR_FAST_EXIT`）→ `defense_structure_break`（含顧問模式的結構失效告知）
 3. 顧問模式其餘告知（目標區）→ `advisory_core_levels`
 4. Covered Call Overlay → `trim_covered_call`
@@ -73,7 +76,7 @@
 - `🎯 精準交易`（`focus`）：只關閉 `noise` 頻道。
 - `🔕 盤中靜音`（`mute_intraday`）：關閉 `noise` 與 `cadence == INTRADAY` 的頻道。
 - `🛡️ 戰備全開`（`all_on`）；`all_off` 僅供程式呼叫。
-- **左尾防護 10 個頻道皆 `preset_immune`**：任何預設情境（含 `all_off`）都不會關閉，只能逐項手動關。
+- **左尾防護 11 個頻道皆 `preset_immune`**：任何預設情境（含 `all_off`）都不會關閉，只能逐項手動關。
 - `focus`／`mute_intraday` 對既有頻道的結果與重整前逐 key 相同，唯一差異是 `system_lifecycle`（重整後歸雜訊）；`test_notification_toggles.py::test_presets_preserve_legacy_behaviour` 逐一列明。
 
 #### 2.2.4 遷移 `v081_split_notification_channels`
@@ -117,9 +120,9 @@
 | T+1 確認突破進場卡（`alpha_wall_break`） | **攔截** | `intraday_pipeline/pipeline.py` 檢查 `is_red_lockout_active` 後略過，P1 與 P2 皆不推播且不認領 `wall_break_t1_sent` |
 | 自動掃描開倉情報（`scan.py`） | **攔截** | 自動掃描略過 DDP（`alpha_market_signals`，全員紅燈時不寫財季去重）；手動強制掃描僅回覆管理員 |
 | 配置偏離「移入股票」提醒（`risk_allocation_drift`） | **攔截** | `allocation_drift_service.py` 於 `move_amount > 0`（建議由現金／BOXX 移入股票）且紅燈鎖定時抑制推播、不推進狀態，解除後補送 |
-| 推播引擎 v2.2 靜默防火牆（`silence_gate.py`） | **攔截（含 P0）** | `MDD_RED_LOCKOUT_BLOCKED_KINDS` 封鎖 `NEW_POSITION`、`ADD_POSITION`、`MINUS3X_BUY`、`CC_SELL`、`HEDGE_SWITCH`（連 P0 與白名單亦無法豁免；乾跑記為 `SILENCED`） |
+| 推播引擎 v2.2 靜默防火牆（`silence_gate.py`） | **攔截（含 P0）** | `MDD_RED_LOCKOUT_BLOCKED_KINDS` 封鎖 `NEW_POSITION`、`ADD_POSITION`、`MINUS3X_BUY`、`CC_SELL`、`HEDGE_SWITCH`（連 P0 與白名單亦無法豁免；不派發並於稽核日誌記為 `SILENCED`） |
 | 動態轉倉：出場／減碼／停利／賣方平倉／純減碼避險 | **放行（轉 BOXX）** | 照常推播，但經 `anti_washout.py` 與 `redirect_exit_instruction()`／`_redirect_embed_rotation_text()` **將賣出後目標一律改寫為 `BOXX`**（附「紅燈鎖定：賣出後資金一律轉入 BOXX」警語，清除原目標的 `trigger_condition_text`／`limit_price`）；`CcCloseSchedulerCog`（`trim_covered_call`）與 `MARGIN_DEFENSE` 照常放行 |
-| 推播引擎 −3x 清倉實推（`Minus3xLiveSchedulerCog`，雙旗標開啟時） | **放行** | 清倉屬出場、不經靜默防火牆與紅燈封鎖清單（`MINUS3X_BUY` 才是被封鎖的買進動作）；頻道為 `defense_margin_call` |
+| 推播引擎 −3x 清倉實推（`Minus3xLiveSchedulerCog`） | **放行** | 清倉屬出場、不經靜默防火牆與紅燈封鎖清單（`MINUS3X_BUY` 才是被封鎖的買進動作）；頻道為 `push_engine_p0_risk`（無環境變數開關，由 `/notif_settings` 控制） |
 | 配置偏離「移出股票」提醒（`risk_allocation_drift`） | **放行** | `move_amount < 0`（減碼回現金）不受紅燈抑制 |
 | 左尾風險警示、情報追蹤與定時戰報 | **放行** | `risk_portfolio_downside`（含 MDD 黃／紅燈推播）、`risk_withdrawal_runway`、`defense_margin_call`（純減碼轉現金等價物）、`defense_structure_break`（目標轉 `BOXX`）、`defense_gamma_fragility`（高 IV 事件風險）、`defense_hedge_advice`（僅 VIX 急升的 SPY 對沖建議；NRO 期權掃描的 Re-hedge 卡已隨該推播移除）、`defense_macro_tail_risk`、`defense_event_calendar`、`defense_fundamental_thesis`、`telemetry_orders`、`alpha_wall_break`（盤中候選／T+1 確認跌破）、`briefing_*`；靜默白名單之 `EXIT`、`CC_CLOSE`、`PRE_EXECUTION_REMINDER`、`SCHEDULED_EXECUTION`、`BOXX_SWEEP` 亦照常放行 |
 
@@ -172,7 +175,8 @@ self.update_settings._callback = compat_callback
 - `nexus_core/database/cache.py`：`_KV_CACHE_DEDUP_KEY_PREFIXES` 每日去重旗標清理白名單（含 `mdd_guard_`、`cc_close_`、`push_live_`）
 - `nexus_core/services/mdd_guard_service.py`、`nexus_core/market_analysis/mdd_lockout_policy.py`：30D MDD 守門推播（`risk_portfolio_downside`）與紅燈鎖定攔截／出場轉 `BOXX` 原則
 - `nexus_core/cogs/trading/cc_close_scheduler.py`、`nexus_core/cogs/embed_builders/alert_embeds/cc_close_alerts.py`：Covered Call 次日平倉提醒與執行推播（`trim_covered_call`）
-- `nexus_core/cogs/trading/minus3x_live_scheduler.py`：推播引擎 −3x 清倉實推（`defense_margin_call`；雙旗標預設關閉）
+- `nexus_core/cogs/trading/minus3x_live_scheduler.py`：推播引擎 −3x 清倉實推（`push_engine_p0_risk`；由 `/notif_settings` 控制，無環境變數旗標）
+- `nexus_core/cogs/trading/push_engine_dry_run.py`、`nexus_core/cogs/trading/push_engine_ch1.py`：推播引擎即時派發（`push_engine_p0_risk`、`push_engine_p1_entry`、`push_engine_p2_watch`，去重前綴 `push_live_`）
 - `nexus_core/tests/unit/test_kv_cache_dedup_whitelist.py`：AST 掃描強制新增去重旗標必須登記白名單
 - `nexus_core/tests/unit/test_settings_interactive.py`：互動設定視圖與 Modal 單元測試
 - `nexus_core/tests/unit/test_notification_toggles.py`：通知偏好資料庫開關與視圖單元測試

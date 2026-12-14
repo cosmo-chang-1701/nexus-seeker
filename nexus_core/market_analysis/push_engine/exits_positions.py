@@ -40,8 +40,8 @@ BREAKDOWN_RECENT_ENTRY_TRADING_DAYS: int = 5
 BREAKDOWN_SWING_LOOKBACK_SESSIONS: int = 10
 # 價格比較容差：避免浮點誤差造成邊界誤判
 PRICE_EPS: float = 1e-9
-# 通道 4 保本鎖利門檻（+3.0%）與上移倍率（+0.2%）
-CH4_BREAKEVEN_TRIGGER_GAIN_PCT: float = 3.0
+# 通道 4 保本鎖利門檻（+2.5%）與上移倍率（+0.2%）
+CH4_BREAKEVEN_TRIGGER_GAIN_PCT: float = 2.5
 CH4_BREAKEVEN_LOCK_MULT: float = 1.002
 # 通道 4 最長持有交易日（T+3）
 CH4_MAX_HOLD_TRADING_DAYS: int = 3
@@ -271,7 +271,7 @@ def evaluate_ch4_breakeven_lock(
     *,
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> ExitDecision:
-    """通道 4 保本鎖定判定：浮盈 ≥ +3.0%（擴張組 +2.5%）或觸及第一 CallWall（且現價嚴格高於保本目標）時，建議將 STOP MARKET 上移至 +0.2%。
+    """通道 4 保本鎖定判定：浮盈 ≥ +2.5%（或 profile 設定值）或觸及第一 CallWall（且現價嚴格高於保本目標）時，建議將 STOP MARKET 上移至 +0.2%。
 
     若既有停損價已達標（≥ round(entry_price × 1.002, 2)）則不再重複觸發；輸入無效一律 fail-closed 不動作。
     """
@@ -421,10 +421,16 @@ def evaluate_ch4_regime_or_mdd_exit(
             notes=("立即清倉通道 4 零股並將資金轉泊 BOXX",),
         )
     if regime.regime == "B" and regime.regime_b_zone == "DEEP":
+        if not regime.allow_channel4:
+            return _hold(
+                symbol,
+                action,
+                "體制 B 深負區域（< -1.0%）且 VTS 期限倒掛（> 1.00），但 MDD 健康：僅封鎖通道 4 新倉，既有部位續抱免強平",
+            )
         return _hold(
             symbol,
             action,
-            "體制 B 深負區域（< -1.0%）且 MDD 健康：僅封鎖通道 4 新倉，既有部位續抱免強平",
+            "體制 B 深負區域（< -1.0%）且 VTS ≤ 1.00、MDD 健康：通道 4 既有部位續抱免強平",
         )
     return _hold(
         symbol,

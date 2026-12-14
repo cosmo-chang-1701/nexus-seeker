@@ -19,9 +19,11 @@ from typing import Any, Optional
 from unittest.mock import patch
 
 import pytest
+from cogs.embed_builders._core import NexusEmbed
 from cogs.trading import push_engine_ch1 as ch1
 from cogs.trading import push_engine_dry_run as mod
 from database import push_engine_state as push_state
+from market_analysis.index_microstructure import MarketRegimeInputs
 from market_analysis.push_engine.card_payload import CardRefused
 from market_analysis.push_engine.ch1_mechanisms import (
     PinNoiseResult,
@@ -177,6 +179,8 @@ class Ch1Harness:
         self.positions: Any = []
         self.held: Optional[float] = 0.0
         self.boxx_price: Optional[float] = 115.0
+        self.non_boxx_equity: Optional[float] = None
+        self.nav_calls: int = 0
         self.strict: Any = None
         self.items: list[push_state.OpexReevalItem] = []
         self.added: list[tuple[Any, ...]] = []
@@ -221,6 +225,8 @@ class Ch1Harness:
         symbols: Any = (),
         need_nav: bool = True,
     ) -> AccountSnapshot:
+        if need_nav:
+            self.nav_calls += 1
         return AccountSnapshot(
             nav=100000.0 if need_nav else None,
             boxx_shares=1000.0,
@@ -228,6 +234,7 @@ class Ch1Harness:
             held_qty={s: self.held for s in symbols},
             red_line=13000.0,
             unknown_reasons=(),
+            non_boxx_equity=self.non_boxx_equity if need_nav else None,
         )
 
     async def _strict(self, symbol: str) -> Optional[date]:
@@ -972,8 +979,8 @@ def _new_source() -> str:
     return pathlib.Path(ch1.__file__).read_text(encoding="utf-8")
 
 
-def test_new_module_never_references_dm_or_notify() -> None:
-    forbidden = {"queue_dm", "notify", "notify_many", "NotificationKey", "MODE_LIVE"}
+def test_new_module_never_calls_queue_dm_or_live_mode() -> None:
+    forbidden = {"queue_dm", "MODE_LIVE"}
     seen: set[str] = set()
     for node in ast.walk(ast.parse(_new_source())):
         if isinstance(node, ast.Name):
@@ -984,7 +991,7 @@ def test_new_module_never_references_dm_or_notify() -> None:
             for alias in node.names:
                 seen.add(alias.name.split(".")[-1])
     assert not (forbidden & seen)
-    for word in ("queue_dm", "notify(", "NotificationKey", "MODE_LIVE"):
+    for word in ("queue_dm", "MODE_LIVE"):
         assert word not in _new_source()
     assert ch1.MODE == push_state.MODE_DRY_RUN
 
@@ -1347,3 +1354,86 @@ async def test_ch1_wires_heavy_put_bto_from_uoa_cache(c: Ch1Harness) -> None:
     with patch(f"{N}.get_kv_cache_fresh", side_effect=RuntimeError("db error")):
         await run(c, WED, 12, 55)
     assert c.evaluated[-1].has_heavy_put_bto is False
+
+
+# ── 即時 P1 / P2 推播與通道 4 雙週期反轉共振執行期掃描 ────────────────────
+async def test_ch1_live_dispatch_p1_and_p2(c: Ch1Harness) -> None:
+    c.result = evaluation("ENTRY", entry_kind="SLOW_BULL_EXEMPT", slow_bull_exempt=True)
+    await run(c, WED, 11, 45)
+    p1_call = c.base.mocks["notify"].await_args
+    assert p1_call.args[1:] == (1, "push_engine_p1_entry")
+    assert isinstance(p1_call.kwargs["embed"], NexusEmbed)
+    assert p1_call.kwargs["dedup_key"] == "push_live_ch1_p1_1_NVDA_1_2026-12-02"
+
+    c.base.mocks["notify"].reset_mock()
+    c.watchlist = [(1, "AMD", True)]
+    c.snapshot_fields = noise_snapshot_fields(at(WED, 12, 0))
+    c.result = evaluation("WATCH", watch_kind="PIN_NOISE", pin_noise=noise_result())
+    await run(c, WED, 12, 0)
+    p2_call = c.base.mocks["notify"].await_args
+    assert p2_call.args[1:] == (1, "push_engine_p2_watch")
+    assert isinstance(p2_call.kwargs["embed"], NexusEmbed)
+    assert p2_call.kwargs["dedup_key"] == "push_live_ch1_p2_1_AMD_PIN_NOISE_2026-12-02"
+
+
+async def test_ch4_runtime_dual_resonance_entry_regime_a_and_deep_b(
+    c: Ch1Harness,
+) -> None:
+    """通道 1 未准入時，通道 4 雙週期反轉共振於體制 A 與體制 B DEEP（VTS <= 1.00）皆能出卡。"""
+    c.non_boxx_equity = 0.0
+    c.snapshot_fields = {
+        "spot": 100.0,
+        "atr_15m": 1.0,
+        "call_wall": 108.0,  # 空間 +8%，R/R = 8.0 / 3.0 = 2.67x >= 1.00x
+        "stock_gamma_flip": 95.0,
+        "structure_invalidation": 97.0,
+        "session_vwap": 99.0,
+        "momentum": MomentumSnapshot(w=-1.0, d3=-0.5, d=1.0, m65=0.8, m15=0.3),
+    }
+
+    # 體制 A：W/3D 負值讓真實 CH1 否決，轉由 CH4 雙週期共振進場（全額）
+    with patch(f"{N}.evaluate_channel1", side_effect=real_evaluate_channel1):
+        await run(c, WED, 11, 45)
+    ch4_rows = c.base.log_entries(ch1.EVENT_CH4)
+    assert len(ch4_rows) == 1
+    assert ch4_rows[0]["verdict"] == "WOULD_PUSH"
+    assert ch4_rows[0]["channel"] == "CH4"
+    card_a = ch4_rows[0]["payload"]["card"]
+    assert "短線雙週期反轉共振" in card_a["items"][4]
+    assert "體制 B 深負減半額度" not in card_a["items"][4]
+    call_a = c.base.mocks["notify"].await_args
+    assert call_a.args[1:] == (1, "push_engine_p1_entry")
+    assert isinstance(call_a.kwargs["embed"], NexusEmbed)
+    assert call_a.kwargs["dedup_key"] == "push_live_ch4_p1_1_NVDA_2026-12-02"
+
+    # 體制 B DEEP (buffer = -2%, VTS = 0.95 <= 1.00)：CH1 BLOCKED，CH4 減半零股進場
+    c.base.mocks["notify"].reset_mock()
+    c.base.db_rows.clear()
+    c.watchlist = [(1, "MSFT", True)]
+    c.base.inputs = MarketRegimeInputs("B", 18.0, 0.95, 490.0, 500.0, 0.0)
+    with patch(f"{N}.evaluate_channel1", side_effect=real_evaluate_channel1):
+        await run(c, WED, 12, 20)
+    ch4_rows_b = c.base.log_entries(ch1.EVENT_CH4)
+    assert len(ch4_rows_b) == 1
+    card_b = ch4_rows_b[0]["payload"]["card"]
+    assert "體制 B 深負減半額度" in card_b["items"][4]
+    assert "<= 4.0%" in card_b["items"][0]
+    call_b = c.base.mocks["notify"].await_args
+    assert call_b.args[1:] == (1, "push_engine_p1_entry")
+    assert call_b.kwargs["dedup_key"] == "push_live_ch4_p1_1_MSFT_2026-12-02"
+
+
+async def test_ch4_runtime_scan_skips_nav_when_prechecks_fail(c: Ch1Harness) -> None:
+    """基本共振預檢未通過（例如 m65 <= 0）時，不得額外呼叫 need_nav=True。"""
+    c.non_boxx_equity = 0.0
+    c.snapshot_fields = {
+        "spot": 100.0,
+        "stock_gamma_flip": 95.0,
+        "session_vwap": 99.0,
+        "momentum": MomentumSnapshot(w=-1.0, d3=-0.5, d=1.0, m65=-0.2, m15=0.3),
+    }
+    with patch(f"{N}.evaluate_channel1", side_effect=real_evaluate_channel1):
+        await run(c, WED, 11, 45)
+    assert c.nav_calls == 0
+    assert c.base.log_entries(ch1.EVENT_CH4) == []
+    c.base.mocks["notify"].assert_not_awaited()

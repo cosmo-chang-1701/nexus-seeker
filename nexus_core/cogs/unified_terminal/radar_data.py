@@ -295,11 +295,10 @@ async def _fetch_rth_session_vwap(sym: str, today_ny: Any) -> Optional[float]:
 
 
 async def _fetch_sto_caps_state(sym: str) -> tuple[bool, tuple[Any, ...], bool]:
-    """讀取 STO 追蹤開關與該標的尚未解除的 STO 封頂紀錄。"""
-    import config
+    """讀取該標的尚未解除的 STO 封頂紀錄。"""
     from database import push_engine_state
 
-    tracking_enabled = bool(config.PUSH_ENGINE_DRY_RUN_LOG_ENABLED)
+    tracking_enabled = True
     try:
         records = await asyncio.to_thread(
             push_engine_state.get_active_sto_caps,

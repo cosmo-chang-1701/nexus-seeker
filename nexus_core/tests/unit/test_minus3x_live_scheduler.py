@@ -177,8 +177,6 @@ def env(db_conn: Any) -> Generator[Env, None, None]:
     inputs = AsyncMock()
     psq = AsyncMock()
     with (
-        patch.object(config, "PUSH_ENGINE_LIVE_ENABLED", True),
-        patch.object(config, "PUSH_ENGINE_LIVE_MINUS3X_ENABLED", True),
         patch(f"{M}.notify", notify),
         patch(f"{M}.is_channel_enabled", channel),
         patch(f"{M}.get_market_regime_inputs", inputs),
@@ -193,48 +191,21 @@ def env(db_conn: Any) -> Generator[Env, None, None]:
         yield e
 
 
-# ── 旗標：預設關閉、單一旗標不啟用 ────────────────────────────────────
-def test_flags_default_off_in_config() -> None:
-    assert config.PUSH_ENGINE_LIVE_ENABLED is False
-    assert config.PUSH_ENGINE_LIVE_MINUS3X_ENABLED is False
-    assert config.minus3x_live_enabled() is False
+# ── 無條件執行與環境旗標移除驗證 ──────────────────────────────────────
+def test_rollout_flags_removed_from_config() -> None:
+    assert not hasattr(config, "PUSH_ENGINE_LIVE_ENABLED")
+    assert not hasattr(config, "PUSH_ENGINE_LIVE_MINUS3X_ENABLED")
+    assert not hasattr(config, "minus3x_live_enabled")
 
 
-@pytest.mark.parametrize(
-    ("live", "minus3x", "expected"),
-    [
-        (False, False, False),
-        (True, False, False),
-        (False, True, False),
-        (True, True, True),
-    ],
-)
-def test_helper_requires_both_flags(live: bool, minus3x: bool, expected: bool) -> None:
-    with (
-        patch.object(config, "PUSH_ENGINE_LIVE_ENABLED", live),
-        patch.object(config, "PUSH_ENGINE_LIVE_MINUS3X_ENABLED", minus3x),
-    ):
-        assert config.minus3x_live_enabled() is expected
-
-
-@pytest.mark.parametrize("live", [(False, False), (True, False), (False, True)])
-async def test_flags_not_both_on_does_nothing(
-    env: Env, live: tuple[bool, bool]
+async def test_runs_unconditionally_on_leader_memory_safe_trading_day(
+    env: Env,
 ) -> None:
     env.hold()
-    env.set_inputs(vts=0.9)  # 若評估會跑，必然觸發清倉
-    await env.seed(execute=THU)
-    with (
-        patch.object(config, "PUSH_ENGINE_LIVE_ENABLED", live[0]),
-        patch.object(config, "PUSH_ENGINE_LIVE_MINUS3X_ENABLED", live[1]),
-    ):
-        for when in (TAIL, VERIFY, at(THU, 10, 0), LATE):
-            await env.cog.run_tick(when)
-
-    env.notify.assert_not_awaited()
-    env.inputs.assert_not_awaited()
-    assert env.statuses(FRI) == []
-    assert env.statuses(THU) == ["PENDING"]  # 預先排入的動作原封不動
+    env.set_inputs(vts=0.9)
+    await env.cog.run_tick(TAIL)
+    assert len(env.actions()) == 1
+    assert len(env.keys()) == 1
 
 
 async def test_non_leader_is_noop(env: Env) -> None:
@@ -294,7 +265,7 @@ async def test_tail_trigger_schedules_once_and_notifies_once(env: Env) -> None:
     assert len(env.keys()) == 1
     call = env.notify.await_args
     assert call is not None
-    assert call.args[1:] == (USER, "defense_margin_call")
+    assert call.args[1:] == (USER, "push_engine_p0_risk")
     assert call.kwargs["dedup_key"] == f"push_live_minus3x_p0_{USER}_SQQQ_20261203"
     assert "BOXX" in call.kwargs["embed"].description
 
@@ -605,7 +576,7 @@ async def test_reminder_sent_once_and_status_advances(env: Env) -> None:
     assert len(env.keys()) == 1
     call = env.notify.await_args
     assert call is not None
-    assert call.args[1:] == (USER, "defense_margin_call")
+    assert call.args[1:] == (USER, "push_engine_p0_risk")
     assert call.kwargs["dedup_key"].startswith(f"push_live_minus3x_remind_{USER}_")
     assert "預執行提醒" in call.kwargs["embed"].title
     assert env.active_trades() == 0  # 提醒不計入熔斷
@@ -746,7 +717,7 @@ async def test_channel_off_cancels_without_push(env: Env, when: datetime) -> Non
     assert env.statuses() == ["CANCELLED"]
     env.notify.assert_not_awaited()
     assert env.active_trades() == 0
-    env.channel.assert_awaited_with(USER, "defense_margin_call")
+    env.channel.assert_awaited_with(USER, "push_engine_p0_risk")
 
 
 async def test_notify_false_still_advances_status(env: Env) -> None:
@@ -1118,14 +1089,9 @@ async def test_one_day_outage_without_disable_marker_still_catches_up(
     assert env.keys() == [_gap_key(USER, THU)]
 
 
-async def test_reenable_after_disable_skips_previous_day_gap(env: Env) -> None:
+async def test_legacy_disabled_state_resets_since_on_startup(env: Env) -> None:
     env.hold()
-    env.set_state(since=WED)
-    with patch.object(config, "PUSH_ENGINE_LIVE_MINUS3X_ENABLED", False):
-        await env.cog.run_tick(at(THU, 10, 0))
-    assert env.state()["disabled"] is True
-    assert env.state()["since"] == "2026-12-02"
-    env.notify.assert_not_awaited()
+    _write_raw_state(env, {"since": WED.isoformat(), "days": {}, "disabled": True})
 
     await env.cog.run_tick(at(FRI, 9, 55))
 
@@ -1146,21 +1112,6 @@ async def test_since_reset_write_failure_sends_nothing_and_retries(env: Env) -> 
 
     assert env.keys() == []
     assert env.state()["since"] == "2026-12-04"
-
-
-@pytest.mark.parametrize(
-    "raw", [None, {"since": None, "days": {}}], ids=["no-state", "no-since"]
-)
-async def test_flags_off_never_enabled_writes_nothing(env: Env, raw: Any) -> None:
-    env.hold()
-    if raw is not None:
-        _write_raw_state(env, raw)
-    with patch.object(config, "PUSH_ENGINE_LIVE_ENABLED", False):
-        await env.cog.run_tick(TAIL)
-
-    assert env.state() == raw
-    assert env.actions() == []
-    env.notify.assert_not_awaited()
 
 
 @pytest.mark.parametrize("gap", ["inputs", "quantity"])

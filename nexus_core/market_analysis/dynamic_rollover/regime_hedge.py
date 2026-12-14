@@ -15,7 +15,7 @@ from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-import config
+from database.notifications import is_notification_enabled
 
 from . import logger
 from ._shared import format_cash_impact, sum_gtc_buy_commitment
@@ -186,9 +186,10 @@ async def evaluate_regime_hedge_impl(
         and float(a.get("quantity", 0.0) or 0.0) > 0.0
     ]
 
-    # 推播引擎 −3x 清倉實推啟用時（兩旗標皆開）以推播引擎為準：使用者已有未結案的 LIVE
-    # 清倉排程就不再產生任何避險建議（避免在出場日建議加碼 −3x）；排程讀取失敗 fail-closed。
-    live_minus3x = config.minus3x_live_enabled()
+    # 使用者開啟推播引擎 P0 頻道（/notif_settings: push_engine_p0_risk）時，由
+    # Minus3xLiveSchedulerCog 接管 −3x 清倉：若已有未結案的 LIVE 清倉排程就不再產生
+    # 任何避險建議（避免在出場日建議加碼 −3x）；排程讀取失敗 fail-closed。
+    live_minus3x = is_notification_enabled(user_id, "push_engine_p0_risk")
     if live_minus3x:
         try:
             pending_liquidation = await asyncio.to_thread(
