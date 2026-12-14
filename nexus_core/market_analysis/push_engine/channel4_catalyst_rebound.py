@@ -1,13 +1,15 @@
-"""推播引擎通道 4：催化劑反彈戰術零股（Catalyst Rebound Tactical Odd-Lot）。
+"""推播引擎通道 4：催化劑反彈與短線雙週期反轉共振戰術零股。
 
 純函式模組：不做 I/O、不讀資料庫、不呼叫 `now()`、不匯入 `discord`；時間由呼叫端傳入。
 核心規範：
-- 適用體制：僅體制 A 與體制 B 淺負（-1.0% ≤ 緩衝 < 0%），且受 MDD 門檻（≤ -5.0%／黃紅燈）封鎖；
-  豁免 `W > 0` 與 `3D > 0` 長週期動能條件。
-- 最多同時持有 1 檔通道 4 部位。
-- 四道硬鎖：可驗證催化劑、(+) LONG_GAMMA 與催化動能及 VWAP、有效天花板空間 ≥ 2.0% 與 Max Pain
-  偏離 ≤ 18.0%、嚴禁 Covered Call 與 −3x 反向槓桿。
-- 停損採用 US $0.01 Tick（ROUND_HALF_UP）量化，單筆寬度 > 8.5% 或不足 1 股即放棄訊號，寬度較大時由 0.30% NAV 風險預算自動縮減股數。
+- 適用體制：體制 A 與體制 B 淺負（VTS ≤ 1.00 且 MDD 健康）採全額零股；
+  體制 B 深負（< -1.0%，未達體制 C）在 VTS ≤ 1.00 且 MDD 健康時開放減半零股額度
+  （名目 ≤ 4.0% NAV、單筆風險 ≤ 0.20% NAV）；VTS > 1.00（期限倒掛）或體制 C 一律封鎖。
+- 兩條准入路徑（皆須 (+) LONG_GAMMA、15m > 0、站上當日 VWAP、有效天花板空間 ≥ 2.0%、Max Pain 偏離 ≤ 18.0%）：
+  1. 催化反彈：可驗證催化劑 + 日線催化動能（豁免 W／3D 與擠壓解除）。
+  2. 短線雙週期反轉共振：65m > 0 且 15m > 0，且至第一道目標牆 R/R ≥ 1.00x（豁免 W／3D 負值與鎖 1 催化劑）。
+- 最多同時持有 1 檔通道 4 部位；嚴禁 Covered Call 與 −3x 反向槓桿。
+- 停損採用 US $0.01 Tick（ROUND_HALF_UP）量化，單筆寬度 > 8.5% 或不足 1 股即放棄訊號；浮盈達 +2.5% 觸發保本鎖。
 - 以上數值以基準組為例：倉位與事件參數取自 `profile`，MDD 門檻取自 `guard_profile`。
 """
 
@@ -20,6 +22,8 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Callable, Iterable, Optional
 
 from market_analysis.push_engine.capital_guard import (
+    CH4_DEEP_B_MAX_LOSS_PCT_NAV,
+    CH4_DEEP_B_MAX_NOMINAL_PCT,
     available_equity_budget,
     compute_ch4_shares,
     is_high_price_leader,
@@ -35,6 +39,7 @@ from market_analysis.push_engine.common import (
     CH4_STOP_MAX_PCT,
     DataQuality,
     EntryEvaluation,
+    EntryKind,
     EntryStatus,
     MomentumSnapshot,
     evaluate_common_vetoes,
@@ -67,6 +72,7 @@ __all__ = [
     "CH4_BREAKEVEN_LOCK_MULT",
     "CH4_BREAKEVEN_TRIGGER_GAIN_PCT",
     "CH4_BRIDGE_BTO_MIN_DTE",
+    "CH4_DUAL_RESONANCE_MIN_RR",
     "CH4_HIGH_PRICE_BRIDGE_BONUS",
     "CH4_MAX_ACTIVE",
     "CH4_MAX_HOLD_TRADING_DAYS",
@@ -88,9 +94,10 @@ CH4_STOP_ATR15_MULT: float = 1.5
 CH4_STOP_MIN_PCT: float = 2.5
 CH4_BRIDGE_BTO_MIN_DTE: int = 14
 CH4_HIGH_PRICE_BRIDGE_BONUS: float = 25.0
-CH4_BREAKEVEN_TRIGGER_GAIN_PCT: float = 3.0
+CH4_BREAKEVEN_TRIGGER_GAIN_PCT: float = 2.5
 CH4_BREAKEVEN_LOCK_MULT: float = 1.002
 CH4_MAX_HOLD_TRADING_DAYS: int = 3
+CH4_DUAL_RESONANCE_MIN_RR: float = 1.0
 
 _PRIORITY: str = "P1"
 _EPS: float = 1e-9
@@ -285,6 +292,8 @@ def _result(
     sto_cap_status: Optional[str] = None,
     sto_cap_strike: Optional[float] = None,
     macro_deadline_utc8: Optional[str] = None,
+    entry_kind: Optional[EntryKind] = None,
+    ch4_reduced_sizing: bool = False,
 ) -> EntryEvaluation:
     entry = status == "ENTRY"
     vwap_val = (
@@ -316,6 +325,7 @@ def _result(
             if entry
             else None
         ),
+        entry_kind=entry_kind,
         session_vwap=vwap_val,
         high_price_bridge=high_price_bridge if entry else False,
         allow_covered_call=False,
@@ -323,6 +333,7 @@ def _result(
         sto_cap_status=sto_cap_status,
         sto_cap_strike=sto_cap_strike,
         macro_close_deadline_utc8=macro_deadline_utc8,
+        ch4_reduced_sizing=ch4_reduced_sizing if entry else False,
     )
 
 
@@ -349,16 +360,17 @@ def evaluate_channel4(
     )
     if not regime.allow_channel4:
         if regime.regime == "B" and regime.regime_b_zone == "DEEP":
-            blocked.append("體制 B 深負區域（< -1.0%）：封鎖通道 4 新倉")
+            if not liquidate:
+                blocked.append(
+                    "體制 B 深負區域（< -1.0%）因 VTS 期限倒掛（> 1.00）或風險閘門封鎖通道 4 新倉"
+                )
         elif regime.regime == "A" or (
             regime.regime == "B" and regime.regime_b_zone == "SHALLOW"
         ):
             if not liquidate:
-                blocked.append("體制路由已因 MDD / 風險閘門關閉通道 4 新倉")
+                blocked.append("體制路由已因 VTS 期限倒掛／MDD 風險閘門關閉通道 4 新倉")
         elif regime.regime != "C":
-            blocked.append(
-                f"體制 {regime.regime} 不開放通道 4 新倉（僅體制 A 與體制 B 淺負）"
-            )
+            blocked.append(f"體制 {regime.regime} 不開放通道 4 新倉")
     if liquidate:
         blocked.extend(mdd_reasons)
     if inputs.ch4_active_ticker is not None and inputs.ch4_active_ticker.strip():
@@ -423,13 +435,35 @@ def evaluate_channel4(
     reasons: list[str] = list(veto.reasons)
     notes: list[str] = [*macro_notes, *veto.notes]
 
-    # 鎖 1：可驗證基本面或機構催化劑
-    if not inputs.catalyst.is_valid:
-        reasons.append(
-            "鎖 1 未過：缺少可驗證的基本面或機構催化劑（Tier-1 投行升評／重大商業合約／DDP 雙重命中）"
-        )
+    # 鎖 1 與動能路徑判定：催化反彈路徑 vs. 短線雙週期反轉共振路徑
+    catalyst_path_ok = (
+        inputs.catalyst.is_valid and inputs.momentum.d_catalyst_momentum_ok
+    )
+    m65_positive = _finite(inputs.momentum.m65) and (inputs.momentum.m65 or 0.0) > 0
+    m15_positive = _finite(inputs.momentum.m15) and (inputs.momentum.m15 or 0.0) > 0
+    dual_resonance_ok = m65_positive and m15_positive
 
-    # 鎖 2：(+) LONG_GAMMA、日線催化動能（豁免 W／3D 與擠壓解除）、15m > 0、站上當日 VWAP
+    entry_kind: Optional[EntryKind] = None
+    if catalyst_path_ok:
+        if inputs.momentum.d_squeeze_status in ("⚪ 解除", "Release"):
+            notes.append("日線擠壓狀態為解除（Release），通道 4 催化反彈豁免擠壓限制")
+    elif dual_resonance_ok:
+        entry_kind = "CH4_DUAL_RESONANCE"
+        notes.append(
+            "短線雙週期反轉共振（65m > 0 且 15m > 0，站上 Flip 與 Session VWAP）："
+            "豁免 W／3D 負值與催化劑硬鎖，浮盈 +2.5% 立即上移保本鎖"
+        )
+    else:
+        if not inputs.catalyst.is_valid:
+            reasons.append(
+                "鎖 1 未過：缺少可驗證的基本面或機構催化劑（Tier-1 投行升評／重大商業合約／DDP 雙重命中）"
+            )
+        if not inputs.momentum.d_catalyst_momentum_ok:
+            reasons.append("鎖 2 未過：日線催化動能未達標（須綠點、負軸收斂或為正）")
+        if not m65_positive:
+            reasons.append("且短線雙週期反轉共振（65m > 0 且 15m > 0）未達標")
+
+    # 鎖 2 共通微結構：(＋) LONG_GAMMA、15m > 0、站上當日 VWAP
     if not _positive(inputs.stock_gamma_flip):
         reasons.append("資料否決：個股 Gamma Flip 缺失或無效")
     else:
@@ -439,12 +473,7 @@ def evaluate_channel4(
                 f"鎖 2 未過：現價 {inputs.spot:.2f} 未高於個股 Gamma Flip {inputs.stock_gamma_flip:.2f}（非正 Gamma 環境）"
             )
 
-    if not inputs.momentum.d_catalyst_momentum_ok:
-        reasons.append("鎖 2 未過：日線催化動能未達標（須綠點、負軸收斂或為正）")
-    elif inputs.momentum.d_squeeze_status in ("⚪ 解除", "Release"):
-        notes.append("日線擠壓狀態為解除（Release），通道 4 催化反彈豁免擠壓限制")
-
-    if not _finite(inputs.momentum.m15) or (inputs.momentum.m15 or 0.0) <= 0:
+    if not m15_positive:
         reasons.append("鎖 2 未過：15 分鐘動能（15m）未轉正或缺失")
 
     if not _positive(inputs.session_vwap):
@@ -514,6 +543,17 @@ def evaluate_channel4(
             elif ceiling is not None:
                 reward = ceiling - inputs.spot
                 rr = risk_reward_ratio(reward, effective_risk)
+                if entry_kind == "CH4_DUAL_RESONANCE" and (
+                    rr is None or rr < CH4_DUAL_RESONANCE_MIN_RR - _EPS
+                ):
+                    if rr is None:
+                        reasons.append(
+                            "鎖 3 未過：第一道目標牆 R/R 無法計算或低於 1.00x"
+                        )
+                    else:
+                        reasons.append(
+                            f"鎖 3 未過：短線雙週期反轉共振第一道目標牆 R/R {rr:.2f}x < {CH4_DUAL_RESONANCE_MIN_RR:.2f}x（天花板 {ceiling:.2f}）"
+                        )
 
     if reasons or stop_price is None or effective_risk is None or stop_price <= 0:
         return _result(
@@ -529,6 +569,7 @@ def evaluate_channel4(
             sto_cap_status=sto_status,
             sto_cap_strike=sto_strike,
             macro_deadline_utc8=macro_deadline,
+            entry_kind=entry_kind,
         )
 
     # 跨通道權益預算與零股計算（名目上限 / NAV 風險上限 / 剩餘預算）
@@ -536,7 +577,12 @@ def evaluate_channel4(
         regime.regime, inputs.nav, inputs.current_non_boxx_equity, profile=profile
     )
     sizing = compute_ch4_shares(
-        inputs.nav, inputs.spot, stop_price, budget, profile=profile
+        inputs.nav,
+        inputs.spot,
+        stop_price,
+        budget,
+        profile=profile,
+        reduced_sizing=regime.ch4_reduced_sizing,
     )
     if sizing.abandoned or sizing.shares < 1:
         return _result(
@@ -553,6 +599,7 @@ def evaluate_channel4(
             sto_cap_status=sto_status,
             sto_cap_strike=sto_strike,
             macro_deadline_utc8=macro_deadline,
+            entry_kind=entry_kind,
         )
 
     bridge = is_high_price_leader(inputs.spot, inputs.nav) and _has_bridge_bto_flow(
@@ -562,11 +609,21 @@ def evaluate_channel4(
         notes.append(
             "[高價龍頭跨通道銜接] 屬高價龍頭且具月選 BTO Call（DTE ≥ 14），禁止轉正併入通道 1，維持通道 4 獨立運轉"
         )
+    eff_max_loss_pct = (
+        min(profile.ch4_max_loss_pct_nav, CH4_DEEP_B_MAX_LOSS_PCT_NAV)
+        if regime.ch4_reduced_sizing
+        else profile.ch4_max_loss_pct_nav
+    )
+    if regime.ch4_reduced_sizing:
+        eff_nominal_pct = min(profile.ch4_max_nominal_pct, CH4_DEEP_B_MAX_NOMINAL_PCT)
+        notes.append(
+            f"體制 B 深負且 VTS ≤ 1.00：採用減半零股額度（名目上限 ≤ {eff_nominal_pct:.1f}% NAV、單筆風險 ≤ {eff_max_loss_pct:.2f}% NAV）"
+        )
     nominal_shares = int(math.floor((sizing.nominal_cap or 0.0) / inputs.spot))
     if sizing.shares < nominal_shares:
         width_pct = effective_risk / inputs.spot * 100.0
         notes.append(
-            f"停損寬度 {width_pct:.2f}%：{profile.ch4_max_loss_pct_nav:.2f}% NAV "
+            f"停損寬度 {width_pct:.2f}%：{eff_max_loss_pct:.2f}% NAV "
             f"風險預算限縮股數為 {sizing.shares} 股"
             f"（名目上限可買 {nominal_shares} 股）"
         )
@@ -580,10 +637,16 @@ def evaluate_channel4(
         )
     notes.append("零股催化反彈部位嚴禁開立 Covered Call（CC）或買入 −3x 反向槓桿 ETF")
 
-    entry_reason = (
-        "通道 4 四道鎖全過：具可驗證催化劑、正 Gamma 且站上 VWAP、"
-        f"有效空間充足（停損 ${stop_price:.2f}、{sizing.shares} 股）"
-    )
+    if entry_kind == "CH4_DUAL_RESONANCE":
+        entry_reason = (
+            "通道 4 短線雙週期反轉共振進場：65m > 0 且 15m > 0、正 Gamma 站上 VWAP、"
+            f"有效空間與 R/R 達標（停損 ${stop_price:.2f}、{sizing.shares} 股）"
+        )
+    else:
+        entry_reason = (
+            "通道 4 四道鎖全過：具可驗證催化劑、正 Gamma 且站上 VWAP、"
+            f"有效空間充足（停損 ${stop_price:.2f}、{sizing.shares} 股）"
+        )
     return _result(
         inputs,
         "ENTRY",
@@ -602,6 +665,8 @@ def evaluate_channel4(
         sto_cap_status=sto_status,
         sto_cap_strike=sto_strike,
         macro_deadline_utc8=macro_deadline,
+        entry_kind=entry_kind,
+        ch4_reduced_sizing=regime.ch4_reduced_sizing,
     )
 
 

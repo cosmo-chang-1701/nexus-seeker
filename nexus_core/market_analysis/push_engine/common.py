@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 Channel = Literal["CH1", "STAGE0", "RS_LEADER", "CH4"]
 EntryStatus = Literal["ENTRY", "WATCH", "VETOED", "BLOCKED"]
-EntryKind = Literal["STANDARD", "SLOW_BULL_EXEMPT", "RETEST"]
+EntryKind = Literal["STANDARD", "SLOW_BULL_EXEMPT", "RETEST", "CH4_DUAL_RESONANCE"]
 WatchKind = Literal["RETEST_AMBUSH", "PIN_NOISE", "STO_PROVISIONAL_CAP"]
 
 # 財報隔離天數（美東日曆日 0–2 天 ≈ 48 小時），沿用既有常數不重打
@@ -323,6 +323,7 @@ class EntryEvaluation:
     sto_cap_status: Optional[str] = None
     sto_cap_strike: Optional[float] = None
     macro_close_deadline_utc8: Optional[str] = None
+    ch4_reduced_sizing: bool = False
 
 
 @dataclass(frozen=True)

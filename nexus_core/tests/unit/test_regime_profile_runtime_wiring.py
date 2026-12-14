@@ -306,17 +306,17 @@ async def test_ch4_healthy_drawdown_locked_mode_skips_guard_and_orders(
 
 
 @pytest.mark.parametrize(
-    ("mode", "expected"),
-    [(PROFILE_MODE_AUTO, ["CH4_BREAKEVEN_LOCK"]), (PROFILE_MODE_LOCKED, [])],
+    ("price", "expected"),
+    [(102.5, ["CH4_BREAKEVEN_LOCK"]), (102.49, [])],
 )
 async def test_ch4_breakeven_trigger_follows_effective_profile(
-    h: Harness, no_wall: None, mode: str, expected: list[str]
+    h: Harness, no_wall: None, price: float, expected: list[str]
 ) -> None:
     await _seed_keep_position(h)
     h.inputs = INPUTS_A_WIDE
-    # +2.7%：擴張版 +2.5% 觸發、基準版 +3.0% 不觸發
-    h.prices["NVDA"] = 102.7
-    with selector(mode=mode), _view(-0.01):
+    # 基準版與擴張版皆於 +2.5% 觸發、+2.49% 不觸發
+    h.prices["NVDA"] = price
+    with selector(mode=PROFILE_MODE_LOCKED), _view(-0.01):
         await h.new_cog().run_tick(at(WED, 11, 0))
     assert _ch4_actions(h) == expected
 
