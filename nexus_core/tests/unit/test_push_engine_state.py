@@ -41,6 +41,7 @@ from database.push_engine_state import (
     get_dry_run_log,
     get_latest_action,
     get_engine_positions,
+    has_long_stopout_any_mode,
     get_open_actions_before,
     get_opex_reeval_items,
     has_open_action,
@@ -142,6 +143,18 @@ async def test_daily_state_defaults_and_lazy_reset() -> None:
     # 隔日讀取：惰性重置
     s2 = get_daily_state(1, MODE_DRY_RUN, "2026-12-02")
     assert (s2.active_trades_today, s2.has_long_stopout_today) == (0, False)
+
+
+@pytest.mark.asyncio
+async def test_long_stopout_any_mode_reads_both_namespaces() -> None:
+    assert has_long_stopout_any_mode(1, "2026-12-01") is False
+    await increment_active_trades(1, MODE_DRY_RUN, "2026-12-01")
+    assert has_long_stopout_any_mode(1, "2026-12-01") is False
+    await mark_long_stopout(1, MODE_LIVE, "2026-12-01")
+    assert has_long_stopout_any_mode(1, "2026-12-01") is True
+    # 他人與他日不受影響
+    assert has_long_stopout_any_mode(2, "2026-12-01") is False
+    assert has_long_stopout_any_mode(1, "2026-12-02") is False
 
 
 @pytest.mark.asyncio

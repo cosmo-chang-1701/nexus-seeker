@@ -693,7 +693,7 @@ def build_t1_card(
     funding_reasons: Sequence[str],
     generated_at: datetime,
     p1_sent_today: Optional[int],
-    has_long_stopout_today: Optional[bool] = False,
+    has_long_stopout_today: Optional[bool] = None,
     window_reason: Optional[str] = None,
     stage1_shares: int = T1_STAGE1_SHARES,
 ) -> T1Card:

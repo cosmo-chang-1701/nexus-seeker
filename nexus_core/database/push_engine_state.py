@@ -238,6 +238,26 @@ def get_daily_state(user_id: int, mode: str, session_date: str) -> DailyState:
     return DailyState(session_date, int(row[1]), bool(row[2]))
 
 
+def has_long_stopout_any_mode(user_id: int, session_date: str) -> bool:
+    """當日任一命名空間（DRY_RUN／LIVE）記有多單停損即回傳 True。
+
+    讀取失敗一律拋出，由呼叫端 fail-closed；不得當成「未停損」。
+    """
+    conn = get_read_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT has_long_stopout_today
+            FROM push_engine_daily_state
+            WHERE user_id = ? AND trade_date = ?
+            """,
+            (user_id, session_date),
+        ).fetchall()
+    finally:
+        conn.close()
+    return any(bool(r[0]) for r in rows)
+
+
 def get_engine_positions(user_id: int, mode: str) -> list[EnginePosition]:
     """讀取使用者全部引擎持倉（依標的排序）。"""
     conn = get_read_connection()

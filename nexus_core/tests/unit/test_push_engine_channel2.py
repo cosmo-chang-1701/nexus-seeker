@@ -153,8 +153,8 @@ def test_loss_cap_binds() -> None:
 
 
 def test_lvn_lower_edge_lowers_stop() -> None:
-    r = evaluate_channel2(_inputs(lvn_lower_edge=94.0), _regime(), _now())
-    assert r.stop_price == pytest.approx(94.0 * 0.98)
+    r = evaluate_channel2(_inputs(lvn_lower_edge=95.0), _regime(), _now())
+    assert r.stop_price == pytest.approx(95.0 * 0.98)
 
 
 def test_lock1_requires_w_or_weekly_rsi() -> None:

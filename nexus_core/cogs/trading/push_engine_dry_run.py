@@ -765,9 +765,13 @@ class PushEngineDryRunCog(commands.Cog):
             state = await asyncio.to_thread(
                 push_state.get_daily_state, user_id, MODE, tick.date_text
             )
+            # 停損鎖跨命名空間讀取：LIVE（T+1）記錄的停損同樣鎖住本引擎
+            stopout = await asyncio.to_thread(
+                push_state.has_long_stopout_any_mode, user_id, tick.date_text
+            )
             counters = DailyCounters(
                 state.active_trades_today,
-                state.has_long_stopout_today,
+                stopout,
                 mdd_red_lockout=await mdd_guard_service.is_red_lockout_active(
                     user_id, tick.trade_date
                 ),

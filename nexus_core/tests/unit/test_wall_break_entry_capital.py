@@ -48,7 +48,14 @@ def _card(spot: float = 100.0, stage1: int = 30, **acc: Any) -> T1Card:
     assert decision.all_passed
     funding, reasons = plan_t1_funding(decision, account(**acc))
     return build_t1_card(
-        STRUCTURE, decision, funding, reasons, NOW, 0, stage1_shares=stage1
+        STRUCTURE,
+        decision,
+        funding,
+        reasons,
+        NOW,
+        0,
+        has_long_stopout_today=False,
+        stage1_shares=stage1,
     )
 
 
@@ -175,6 +182,7 @@ async def _service_card() -> T1Card:
         decision,
         NOW,
         0,
+        has_long_stopout_today=False,
         account=snap,
     )
 
