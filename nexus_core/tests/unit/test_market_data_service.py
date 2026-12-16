@@ -2580,3 +2580,68 @@ async def test_interactive_intraday_fetch_failure_ignores_expired_cache(
 ) -> None:
     df = await _fetch_failure_with_cached_intraday(-1)
     assert df.empty
+
+
+_FP_WARNING = "期權鏈 OI/IV 指紋與上次抓取完全相同"
+_FP_CHAIN = {
+    "calls": [{"strike": 150.0, "openInterest": 10, "impliedVolatility": 0.3}],
+    "puts": [],
+}
+
+
+@pytest.mark.asyncio
+async def test_option_chain_fingerprint_skips_warning_on_same_edge_snapshot() -> None:
+    """60 秒後重讀同一份 edge 快照不警告；換成新快照且內容相同才警告。"""
+    from services.market_data_service import options as opt
+
+    opt._option_chain_cache.clear()
+    opt._option_chain_fingerprint_cache.clear()
+    edge = AsyncMock(
+        side_effect=[
+            {"data": _FP_CHAIN, "age_seconds": 600.0},
+            {"data": _FP_CHAIN, "age_seconds": 660.0},
+            {"data": _FP_CHAIN, "age_seconds": 30.0},
+        ]
+    )
+    clock = MagicMock(return_value=1_000_000.0)
+    with (
+        patch("services.edge_cache_client.get_cached_option_chain", edge),
+        patch.object(opt.time, "time", clock),
+        patch.object(opt.logger, "warning") as warn,
+    ):
+        for now in (1_000_000.0, 1_000_061.0):
+            clock.return_value = now
+            assert await opt.get_option_chain("FPA", "2026-06-19", prune_pct=None)
+        assert not any(_FP_WARNING in c.args[0] for c in warn.call_args_list)
+
+        clock.return_value = 1_000_122.0
+        assert await opt.get_option_chain("FPA", "2026-06-19", prune_pct=None)
+        assert any(_FP_WARNING in c.args[0] for c in warn.call_args_list)
+    assert edge.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_option_chain_fingerprint_still_warns_on_live_fetch() -> None:
+    """即時抓取回傳相同 OI/IV 時仍應警告。"""
+    import pandas as pd
+    from services.market_data_service import options as opt
+
+    opt._option_chain_cache.clear()
+    opt._option_chain_fingerprint_cache.clear()
+
+    async def _raw(*_args: object) -> object:
+        return opt.OptionChainData(
+            calls=pd.DataFrame(_FP_CHAIN["calls"]),
+            puts=pd.DataFrame(),
+            underlying={},
+        )
+
+    with (
+        patch.object(opt, "_fetch_option_chain_raw", _raw),
+        patch.object(opt.logger, "warning") as warn,
+    ):
+        for _ in range(2):
+            assert await opt.get_option_chain(
+                "FPB", "2026-06-19", prune_pct=None, force_live=True
+            )
+    assert any(_FP_WARNING in c.args[0] for c in warn.call_args_list)

@@ -34,6 +34,17 @@ logger = logging.getLogger(__name__)
 
 OptionChainData = namedtuple("OptionChainData", ["calls", "puts", "underlying"])
 
+# edge 快照產生時間（抓取當下時間 - age_seconds）需前進超過此秒數才視為新快照；
+# 容差用來吸收 edge 讀取延遲造成的時間抖動
+_EDGE_SNAPSHOT_TS_TOLERANCE_SECONDS: float = 10.0
+
+
+class _EdgeSnapshotChainData(OptionChainData):
+    """來自 edge 背景快照的期權鏈：公開欄位與 OptionChainData 相同，
+    另附快照產生時間供指紋比對判斷是否為重複讀取。"""
+
+    snapshot_ts: float
+
 
 async def _edge_get_counted(client: Any, url: str) -> EdgeYahooResponse:
     """Edge 即時 scrape 請求（會觸發 Yahoo 抓取）：與 K 線路徑共用 `edge_get_yahoo`
@@ -156,6 +167,7 @@ async def _fetch_option_chain_raw(
     calls_full = None
     puts_full = None
     underlying_full: Optional[Any] = None
+    edge_snapshot_ts: Optional[float] = None  # 僅採用 edge 快照時有值
 
     # 優先讀取 edge 背景排程寫入的 Option Chain 快照（毫秒級 SQLite 讀取），
     # 命中且夠新鮮就直接採用，跳過下方的 edge 即時 scrape / yfinance 直連。
@@ -175,6 +187,7 @@ async def _fetch_option_chain_raw(
                     calls_full = edge_calls
                     puts_full = edge_puts
                     underlying_full = {}
+                    edge_snapshot_ts = time.time() - float(edge_age)
 
     if calls_full is None or puts_full is None:
         from config import TUNNEL_URL
@@ -249,6 +262,12 @@ async def _fetch_option_chain_raw(
         and puts_full is not None
         and not (calls_full.empty and puts_full.empty)
     ):
+        if edge_snapshot_ts is not None:
+            chain_data = _EdgeSnapshotChainData(
+                calls=calls_full, puts=puts_full, underlying=underlying_full
+            )
+            chain_data.snapshot_ts = edge_snapshot_ts
+            return chain_data
         return OptionChainData(
             calls=calls_full, puts=puts_full, underlying=underlying_full
         )
@@ -335,13 +354,24 @@ async def get_option_chain(
                 fingerprint = _compute_option_chain_fingerprint(
                     cached_val.calls, cached_val.puts
                 )
-                prev_fingerprint = _option_chain_fingerprint_cache.get(cache_key)
-                if prev_fingerprint is not None and prev_fingerprint == fingerprint:
+                snapshot_ts: Optional[float] = (
+                    cached_val.snapshot_ts
+                    if isinstance(cached_val, _EdgeSnapshotChainData)
+                    else None
+                )
+                previous = _option_chain_fingerprint_cache.get(cache_key)
+                # 重複讀到同一份 edge 快照本來就會相同，不代表上游未刷新
+                is_new_data = snapshot_ts is None or (
+                    previous is not None
+                    and previous[1] is not None
+                    and snapshot_ts - previous[1] > _EDGE_SNAPSHOT_TS_TOLERANCE_SECONDS
+                )
+                if previous is not None and previous[0] == fingerprint and is_new_data:
                     logger.warning(
                         f"[{symbol}] 期權鏈 OI/IV 指紋與上次抓取完全相同，"
                         f"Yahoo 端資料本輪可能尚未真正刷新（本次抓取仍是延遲快照）。"
                     )
-                _option_chain_fingerprint_cache[cache_key] = fingerprint
+                _option_chain_fingerprint_cache[cache_key] = (fingerprint, snapshot_ts)
             except Exception as fp_err:
                 logger.debug(f"[{symbol}] 期權鏈指紋比對失敗（不影響主流程）: {fp_err}")
 

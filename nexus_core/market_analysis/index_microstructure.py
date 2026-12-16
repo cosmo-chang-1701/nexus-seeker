@@ -1025,8 +1025,11 @@ async def _scrape_symbol_gex_raw(
     edge_cached: Optional[dict] = None,
 ) -> dict:
     """即時抓取個股 GEX。只有即時 profile 有效時才寫入 kv；其餘一律從
-    (kv 舊快取, edge 背景快照) 中挑最新且未超過 96 小時者作為降級備援。"""
+    (kv 舊快取, edge 背景快照) 中挑最新且未超過 96 小時者作為降級備援。
+    盤中挑到的快照若未滿 `_EDGE_SNAPSHOT_MAX_AGE_SECONDS`，視為新鮮資料
+    (不標記 _is_stale_cache，僅保留 _data_ts)。"""
     from database.cache import save_kv_cache
+    from services.market_data_service import _EDGE_SNAPSHOT_MAX_AGE_SECONDS
 
     cache_key = f"gex_metrics_{symbol.upper()}"
 
@@ -1048,6 +1051,27 @@ async def _scrape_symbol_gex_raw(
             candidates.append(edge_cand)
         picked = _pick_freshest_gex_fallback(candidates, now_ts)
         if picked is not None:
+            data_ts = float(picked["_data_ts"])
+            # 與 force_live=False 的新鮮捷徑同一標準：盤中未滿 30 分鐘即為新鮮
+            if (
+                _gex_session_is_regular()
+                and now_ts - data_ts < _EDGE_SNAPSHOT_MAX_AGE_SECONDS
+            ):
+                fresh = {k: v for k, v in picked.items() if k != "_is_stale_cache"}
+                # 同時間戳時挑選結果為 kv 舊快取，不需回寫
+                if (
+                    edge_cand is not None
+                    and data_ts == edge_cand[1]
+                    and (stale_cached_data is None or data_ts != stale_data_ts)
+                ):
+                    await _write_back_edge_gex(
+                        symbol,
+                        {k: v for k, v in fresh.items() if k != "_data_ts"},
+                        now_ts,
+                        data_ts,
+                    )
+                logger.info(f"[{symbol}] 即時 GEX 不可用，改用 30 分鐘內的新鮮快照。")
+                return fresh
             logger.warning(
                 f"[{symbol}] 即時 GEX 不可用，使用最新有效快照作為降級備援。"
             )

@@ -412,8 +412,9 @@ async def test_kv_cache_invalidation_on_price_deviation() -> None:
     from market_analysis.sentiment_engine import SentimentEngine
     from database.cache import save_kv_cache
     from datetime import datetime
+    from market_time import ny_tz
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = datetime.now(ny_tz).strftime("%Y-%m-%d")
     cache_key = f"iv_metrics_AMD_{today_str}"
 
     # Save a cached value with ref price = 100.0
