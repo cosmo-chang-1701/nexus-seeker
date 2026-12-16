@@ -252,14 +252,20 @@ async def _evaluate_squeeze_long(
     *,
     radar: Optional[Mapping[str, Any]] = None,
     session_vwap: Optional[float] = None,
+    stop_override: Optional[float] = None,
+    max_stop_width_pct: Optional[float] = None,
 ) -> EntryAdvice:
     """多頭建倉：多時間框架擠壓規則（取代右側六重鐵律，見 docs/strategies/10）。
 
     只需要 K 線，不依賴期權鏈；否決／降級沿用 `squeeze_entry.vetoes`。價位只給
     進場（現價）與參考停損——B&H 建倉不設目標價，盈虧比因此留空。
+
+    `max_stop_width_pct` 非 None（`/x` 已路由到通道）時，停損與寬度否決改用通道的
+    `stop_override`；前向紀錄與影子否決仍記錄原始擠壓策略結果。
     """
     from market_analysis import evaluation_recorder
     from market_analysis.squeeze_entry import evaluate_symbol
+    from market_analysis.squeeze_entry.evaluator import apply_channel_stop
     from market_analysis.squeeze_entry.vetoes import resolve_long_entry_vetoes
 
     eff_vwap = _positive(session_vwap)
@@ -293,6 +299,14 @@ async def _evaluate_squeeze_long(
         shadow_vetoes=shadow,
         rsi_reentry=ev.rsi_reentry,
     )
+    if max_stop_width_pct is not None:
+        ev = apply_channel_stop(
+            ev,
+            stop=stop_override,
+            max_stop_width_pct=max_stop_width_pct,
+            spot=spot,
+        )
+        r = ev.result
     reason = r.reason
     if r.resistance_note:
         reason = f"{reason} | {r.resistance_note}"

@@ -146,6 +146,12 @@ def test_parse_pin_noise_bad_expiry_marks_incomplete() -> None:
     assert pin.complete is False
 
 
+def test_parse_pin_noise_ex_weekly_ready() -> None:
+    for raw, expected in ((True, True), (False, False), ("yes", None), (None, None)):
+        pin = mod.parse_edge_pin_noise({**PIN, "ex_weekly_ready": raw})
+        assert pin is not None and pin.ex_weekly_ready is expected
+
+
 def test_next_monthly_target_dec_2026() -> None:
     assert mod.next_monthly_target(date(2026, 12, 4)) == date(2026, 12, 18)
     assert mod.next_monthly_target(date(2026, 12, 17)) == date(2027, 1, 15)
