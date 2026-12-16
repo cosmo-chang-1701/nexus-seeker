@@ -1334,6 +1334,7 @@ def _build_gex_view(
     spot: float,
     now_ny: datetime,
     cb_triggered: bool,
+    intraday: bool = False,
 ) -> _GexView:
     """🧲 GEX 結構與體制欄位；例外時回空 view（外層狀態一律還原為「未取得」）。"""
     gex_data = data.get("gex_profile_data")
@@ -1350,7 +1351,9 @@ def _build_gex_view(
         )
     view = _GexView()
     try:
-        _fill_gex_view(view, data, gex_data, symbol, spot, now_ny, cb_triggered)
+        _fill_gex_view(
+            view, data, gex_data, symbol, spot, now_ny, cb_triggered, intraday
+        )
     except Exception as e:
         logger.debug(f"GEX Profile rendering skipped: {e}")
         return _GexView()
@@ -1365,6 +1368,7 @@ def _fill_gex_view(
     spot: float,
     now_ny: datetime,
     cb_triggered: bool,
+    intraday: bool = False,
 ) -> None:
     gex_prof = gex_data["gex_profile"]
     prof = _parse_profile(gex_prof)
@@ -1386,8 +1390,11 @@ def _fill_gex_view(
         pass
     if all(abs(prof.get(k, 0.0)) == 0.0 for k in display_strikes) and has_putwall:
         view.name = _GEX_BASE_NAME
+        putwall_text = f"靜態 PutWall ${_to_float(gex_putwall):.2f}"
         view.lines = [
-            f" ⚠️ GEX 鏈盤前未刷新｜靜態 PutWall ${_to_float(gex_putwall):.2f}（快取底牆）"
+            f" ⚠️ GEX 鏈暫無有效曝險｜{putwall_text}（沿用舊底牆）"
+            if intraday
+            else f" ⚠️ GEX 鏈盤前未刷新｜{putwall_text}（快取底牆）"
         ]
         view.rendered = True
         return
@@ -1699,7 +1706,9 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
 
     # 高 Skew 豁免（SSOT）與優先追蹤條件
     cb_triggered = bool(data.get("circuit_breaker_triggered", False))
-    gex_view = _build_gex_view(data, symbol, spot, now_ny, cb_triggered)
+    gex_view = _build_gex_view(
+        data, symbol, spot, now_ny, cb_triggered, intraday=intraday
+    )
     gex_metrics_raw = data.get("gex_metrics")
     gex_for_exempt: Dict[str, Any] = (
         gex_dict
@@ -1880,9 +1889,9 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
     gex_data_ts = _to_float(gex_dict.get("_data_ts"), 0.0)
     degraded_reasons = data_fail_closed_reasons(
         intraday=intraday,
+        gex_stale=bool(gex_dict.get("_is_stale_cache", False)),
         # 盤中整包缺失同樣視為降級（缺資料不等於新鮮）
-        gex_stale=bool(gex_dict.get("_is_stale_cache", False))
-        or (intraday and gex_view.missing),
+        gex_missing=bool(intraday and gex_view.missing),
         gex_age_seconds=(now_ny.timestamp() - gex_data_ts if gex_data_ts > 0 else None),
         uoa_missing=bool(data.get("uoa_fetch_failed")),
         uoa_age_seconds=_to_float_or_none(data.get("uoa_age_seconds")),
@@ -1925,10 +1934,15 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
         title_parts.append(phase)
     if gex_dict.get("_is_stale_cache"):
         if gex_data_ts > 0:
-            hours = max(1, round((now_ny.timestamp() - gex_data_ts) / 3600))
-            title_parts.append(f"快取降級 {hours}h")
+            age_s = max(0.0, now_ny.timestamp() - gex_data_ts)
+            if age_s < 3600:
+                mins = max(1, round(age_s / 60))
+                title_parts.append(f"GEX 舊快照 {mins}m")
+            else:
+                hours = max(1, round(age_s / 3600))
+                title_parts.append(f"GEX 舊快照 {hours}h")
         else:
-            title_parts.append("快取降級")
+            title_parts.append("GEX 舊快照")
     elif gex_dict.get("_rth_locked") and gex_data_ts > 0:
         snap_at = datetime.fromtimestamp(gex_data_ts, _ny_tz)
         title_parts.append(f"RTH 快照 {snap_at:%H:%M}")
