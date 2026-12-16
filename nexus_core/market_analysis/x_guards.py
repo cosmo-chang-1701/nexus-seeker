@@ -14,11 +14,21 @@ from dataclasses import dataclass
 from datetime import date
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
+from market_analysis.push_engine.entry_geometry import (
+    CH4_STOP_ATR15_MULT,
+    CH4_STOP_MAX_PCT,
+    CH4_STOP_MIN_PCT,
+    channel_stop_geometry,
+    effective_ceiling,
+    first_wall_rr,
+    near_support_invalidation,
+)
 from market_analysis.push_engine.sto_cap import (
     StoCapRecord,
     classify_sto_dte_bucket,
     effective_confirmed_sto_cap,
 )
+from market_analysis.room_threshold import _ROOM_STOP_ATR_15M_MULTIPLIER
 
 if TYPE_CHECKING:
     from market_analysis.push_engine.router import RegimeDecision
@@ -41,10 +51,11 @@ KEY_DATA_MAX_AGE_SECONDS: float = 1800.0  # PRE_CALIBRATION
 EARNINGS_LOCK_HOURS: float = 72.0  # PRE_CALIBRATION
 EARNINGS_LOCK_HOURS_REGULAR: float = 48.0  # PRE_CALIBRATION
 EARNINGS_WARN_MAX_HOURS: float = 240.0  # PRE_CALIBRATION
-STOP_ATR15_MULT: float = 1.5  # PRE_CALIBRATION
-STOP_MIN_PCT: float = 0.025  # PRE_CALIBRATION（小數：2.5%）
-SUPPORT_ATR15_MULT: float = 0.5  # PRE_CALIBRATION
-STOP_MAX_WIDTH_PCT: float = 0.085  # PRE_CALIBRATION（小數：8.5%）
+# 停損常數與推播引擎通道 4 同源；葉節點用百分點，此處換回小數。
+STOP_ATR15_MULT: float = CH4_STOP_ATR15_MULT  # PRE_CALIBRATION
+STOP_MIN_PCT: float = CH4_STOP_MIN_PCT / 100  # PRE_CALIBRATION（小數：2.5%）
+SUPPORT_ATR15_MULT: float = _ROOM_STOP_ATR_15M_MULTIPLIER  # PRE_CALIBRATION
+STOP_MAX_WIDTH_PCT: float = CH4_STOP_MAX_PCT / 100  # PRE_CALIBRATION（小數：8.5%）
 RR_MIN: float = 2.20  # PRE_CALIBRATION
 
 _EPS: float = 1e-9
@@ -276,37 +287,37 @@ def compact_stop_plan(
     call_wall: Any,
     confirmed_cap: Any,
 ) -> Optional[StopPlan]:
+    """推播引擎通道 4 的停損與首牆 R/R；現價或 ATR15 缺失回 None（不當成 0）。
+
+    支撐僅在現價下方 2.0% 內才納入；上檔為 min(CallWall, 現價上方已確認封頂)，
+    CallWall 缺失或不高於現價時不給 R/R。超寬（`too_wide`）仍回傳全部數值。
+    """
     px = _positive(price)
-    if px is None:
+    atr = _positive(atr_15m)
+    if px is None or atr is None:
         return None
-    atr = _positive(atr_15m) or 0.0
-    distances = [STOP_ATR15_MULT * atr, STOP_MIN_PCT * px]
     support = _positive(support_strike)
-    if support is not None:
-        invalidation = support - SUPPORT_ATR15_MULT * atr
-        if invalidation < px:
-            distances.append(px - invalidation)
-    distance = max(distances)
-    width = distance / px
-    too_wide = width > STOP_MAX_WIDTH_PCT + _EPS
-    target: Optional[float] = None
-    rr: Optional[float] = None
-    if not too_wide:
-        targets = [
-            t
-            for t in (_positive(call_wall), _positive(confirmed_cap))
-            if t is not None and t > px
-        ]
-        if targets:
-            target = min(targets)
-            rr = (target - px) / distance
+    invalidation = (
+        None if support is None else near_support_invalidation({support: 1.0}, px, atr)
+    )
+    stop = channel_stop_geometry(
+        "CH4", spot=px, atr_15m=atr, invalidation_line=invalidation
+    )
+    if stop is None or not stop.stop_price > 0:
+        return None
+    target = effective_ceiling(_positive(call_wall), (), px)
+    cap = _positive(confirmed_cap)
+    if target is not None and cap is not None and cap > px:
+        target = min(target, cap)
+    if target is not None and not target > px:
+        target = None
     return StopPlan(
-        stop_distance=distance,
-        stop_price=px - distance,
-        width_pct=width,
-        too_wide=too_wide,
+        stop_distance=stop.risk_per_share,
+        stop_price=stop.stop_price,
+        width_pct=stop.width_pct / 100,
+        too_wide=stop.too_wide,
         target=target,
-        rr=rr,
+        rr=first_wall_rr(px, stop.risk_per_share, target),
     )
 
 

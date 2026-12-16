@@ -7,6 +7,8 @@ from typing import Any
 import pytest
 
 from market_analysis import x_guards as g
+from market_analysis.gex_pin_structure import support_failure_line
+from market_analysis.push_engine import entry_geometry as geo
 from market_analysis.push_engine.router import route_regime
 from market_analysis.push_engine.sto_cap import (
     StoCapRecord,
@@ -90,7 +92,8 @@ def test_nearest_positive_gex_support() -> None:
 
 
 def test_stop_width_exactly_8_5_pct_is_not_too_wide() -> None:
-    plan = g.compact_stop_plan(100.0, 0.0, 91.5, 130.0, None)
+    # 1.5 × ATR15 = 8.5
+    plan = g.compact_stop_plan(100.0, 8.5 / 1.5, None, 130.0, None)
     assert plan is not None
     assert plan.stop_distance == pytest.approx(8.5)
     assert plan.too_wide is False
@@ -98,15 +101,17 @@ def test_stop_width_exactly_8_5_pct_is_not_too_wide() -> None:
 
 
 def test_stop_width_8_51_pct_is_too_wide() -> None:
-    plan = g.compact_stop_plan(100.0, 0.0, 91.49, 130.0, 120.0)
+    plan = g.compact_stop_plan(100.0, 8.51 / 1.5, None, 130.0, 120.0)
     assert plan is not None
     assert plan.too_wide is True
-    assert plan.target is None and plan.rr is None
+    assert plan.width_pct == pytest.approx(0.0851)
+    assert plan.target == 120.0
+    assert plan.rr == pytest.approx(20.0 / 8.51)
 
 
 @pytest.mark.parametrize(
     "call_wall, cap, target",
-    [(110.0, 105.0, 105.0), (104.0, 105.0, 104.0), (99.0, 105.0, 105.0)],
+    [(110.0, 105.0, 105.0), (104.0, 105.0, 104.0), (110.0, 99.0, 110.0)],
 )
 def test_stop_target_is_lowest_overhead(
     call_wall: float, cap: float, target: float
@@ -123,11 +128,61 @@ def test_stop_plan_terms_and_invalid_inputs() -> None:
     atr_led = g.compact_stop_plan(100.0, 4.0, None, None, None)
     assert atr_led is not None and atr_led.stop_distance == pytest.approx(6.0)
     assert atr_led.target is None and atr_led.rr is None
-    # 失效線（支撐 − 0.5×ATR）高於現價時不納入
-    above = g.compact_stop_plan(100.0, math.nan, 120.0, None, None)
+    # 支撐在現價上方不納入
+    above = g.compact_stop_plan(100.0, 1.0, 120.0, None, None)
     assert above is not None and above.stop_distance == pytest.approx(2.5)
     for bad in (None, 0.0, -1.0, math.nan):
         assert g.compact_stop_plan(bad, 1.0, 95.0, 110.0, None) is None
+
+
+@pytest.mark.parametrize("atr", [None, 0.0, -1.0, math.nan, math.inf])
+def test_stop_plan_missing_atr_fails_closed(atr: Any) -> None:
+    assert g.compact_stop_plan(100.0, atr, 99.0, 110.0, 105.0) is None
+
+
+def test_stop_plan_support_only_within_2_pct() -> None:
+    far = g.compact_stop_plan(100.0, 1.0, 94.0, 110.0, None)
+    assert far is not None and far.stop_distance == pytest.approx(2.5)
+    near = g.compact_stop_plan(100.0, 4.0 / 3, 98.5, 110.0, None)
+    assert near is not None and near.stop_distance == pytest.approx(2.5)
+    wide_atr = g.compact_stop_plan(100.0, 6.0, 98.5, 110.0, None)
+    assert wide_atr is not None and wide_atr.stop_distance == pytest.approx(9.0)
+
+
+@pytest.mark.parametrize("call_wall", [None, 99.0, 100.0])
+def test_stop_plan_no_rr_without_call_wall_above_spot(call_wall: Any) -> None:
+    plan = g.compact_stop_plan(100.0, 1.0, None, call_wall, 105.0)
+    assert plan is not None
+    assert plan.target is None and plan.rr is None
+
+
+def test_stop_constants_match_push_engine_leaf() -> None:
+    assert g.STOP_ATR15_MULT == geo.CH4_STOP_ATR15_MULT == 1.5
+    assert g.STOP_MIN_PCT == geo.CH4_STOP_MIN_PCT / 100 == 0.025
+    assert g.STOP_MAX_WIDTH_PCT == geo.CH4_STOP_MAX_PCT / 100 == 0.085
+    line = support_failure_line(100.0, 2.0)
+    assert line == pytest.approx(100.0 - g.SUPPORT_ATR15_MULT * 2.0)
+
+
+def test_stop_plan_near_support_sets_the_stop() -> None:
+    # 支撐 98.1（下方 1.9%）→ 失效線 97.3；大於 1.5×1.6=2.4 與 2.5% 下限
+    plan = g.compact_stop_plan(100.0, 1.6, 98.1, 110.0, None)
+    assert plan is not None
+    assert plan.stop_distance == pytest.approx(2.70)
+    assert plan.stop_price == pytest.approx(97.30)
+
+
+def test_stop_plan_support_exactly_2_pct_is_excluded() -> None:
+    plan = g.compact_stop_plan(100.0, 1.6, 98.0, 110.0, None)
+    assert plan is not None
+    assert plan.stop_distance == pytest.approx(2.5)
+
+
+def test_stop_plan_spcx_snapshot() -> None:
+    plan = g.compact_stop_plan(149.02, 0.96, 146.0, 150.0, None)
+    assert plan is not None
+    assert plan.stop_price == pytest.approx(145.29)
+    assert plan.width_pct == pytest.approx(0.025, abs=5e-5)
 
 
 @pytest.mark.parametrize(
