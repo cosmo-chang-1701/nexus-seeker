@@ -7,12 +7,12 @@
 
 行為說明：
 - CH1 只在正規交易時段內的確認期（11:30–15:20 ET）評估自選池；同一標的至少間隔
-  30 分鐘，每輪最多 6 檔，依字母序輪轉。
+  15 分鐘（到期判斷容差 60 秒），每輪最多 12 檔，依字母序輪轉。
 - 讀取失敗一律不當成空值：自選清單失敗中止本輪；引擎持倉、實際持股、財報日查詢
   失敗只寫 INFO、不出卡。
-- 翻多前哨（現價在 Flip 下方不到 1.5% 且日線動能 > 20）的標的進當日記憶體池：不受 30 分鐘
+- 翻多前哨（現價在 Flip 下方不到 1.5% 且日線動能 > 20）的標的進當日記憶體池：不受 15 分鐘
   間隔限制、排在最前（每輪最多 3 檔，最久未評估者先），確認期評估到現價站上 Flip 即移出。
-  Skew 每檔每 30 分鐘至多即時計算一次（每次計算都寫入 `sentiment_history`），快速重估沿用
+  Skew 每檔每 30 分鐘（`SKEW_REFRESH_INTERVAL`，與評估間隔脫鉤）至多即時計算一次（每次計算都寫入 `sentiment_history`），快速重估沿用
   同日上次完整評估的百分位與來源，無值即缺值。
 - 本輪到期標的先全部載入快照，再依動態評分（含中價位加分）由高到低評估。
 - 通道 1 槽位 = 曾對該使用者送出 T+1 P1 准入卡且目前仍持有的標的，另加本輪已放行
@@ -25,9 +25,9 @@
   同一筆紀錄的 `diagnostics.shadow`；不出卡、不過靜默防火牆、不記為會推播、不改變
   實際判定。影子結果為釘住 WATCH 時寫入 OpEx 重估清單，因此歸檔與重估列標示為
   影子樣本。
-- 日誌量：VETOED／BLOCKED 每標的 × 每使用者每次評估一筆（一般輪轉每 30 分鐘一次，前哨池
-  標的最快每個 tick 一次）；單日達
-  `LOG_SCAN_LIMIT`（5000）時體制階段中止、BOXX 歸集記為失敗。
+- 日誌量：VETOED／BLOCKED 每標的 × 每使用者每次評估一筆（一般輪轉每 15 分鐘一次，前哨池
+  標的最快每個 tick 一次）。`LOG_SCAN_LIMIT`（5000）只計控制面事件類別
+  （`_CONTROL_EVENT_KINDS`），這些評估列不在其中，不會讓控制面讀取達到上限。
 - OpEx：當週最後交易日收盤後 15 分歸檔；當週第一個交易日 10:00–15:20 ET 重估。
 - 段位股數、槽位、BOXX 下限與卡片文字依該使用者當下生效的參數組（基準／擴張，
   由宿主 Cog 判定並於單輪內快取）；影子評估使用同一組。
@@ -162,8 +162,13 @@ EVENT_OPEX_REEVAL = "OPEX_REEVAL"
 VERDICT_INFO = "INFO"
 NODE_OPEX_ARCHIVE = "OPEX_ARCHIVE"
 
-CH1_EVAL_INTERVAL = timedelta(minutes=30)
-CH1_MAX_SYMBOLS_PER_TICK = 6
+CH1_EVAL_INTERVAL = timedelta(minutes=15)
+CH1_MAX_SYMBOLS_PER_TICK = 12
+# Skew 即時計算會寫 sentiment_history，和評估間隔脫鉤，維持每檔 30 分最多一次
+SKEW_REFRESH_INTERVAL = timedelta(minutes=30)
+# tick 時間戳的毫秒級抖動或提早喚醒，不得讓到期標的整整延後一個 tick；
+# 值必須遠小於 5 分鐘的 tick 間距
+EVAL_DUE_SLACK = timedelta(seconds=60)
 # 翻多前哨池每輪最多占用的名額（其餘留給一般輪轉）
 PREFLIP_MAX_SYMBOLS_PER_TICK = 3
 CH2_EVAL_INTERVAL = timedelta(minutes=10)
@@ -193,6 +198,11 @@ _SHADOW_LABEL = "（影子樣本：假設 UOA 通過）"
 
 
 # ── 小工具 ───────────────────────────────────────────────────────────
+def _is_due(last: Optional[datetime], now: datetime, interval: timedelta) -> bool:
+    """從未評估，或距上次已達間隔（扣掉 EVAL_DUE_SLACK 容差）。"""
+    return last is None or now - last >= interval - EVAL_DUE_SLACK
+
+
 def _json_safe(value: Optional[float]) -> Optional[float]:
     return value if value is not None and math.isfinite(value) else None
 
@@ -691,7 +701,7 @@ class Ch1DryRunPhases:
             self._preflip_pool.discard(symbol)
 
     def _select_symbols(self, symbols: list[str], now_et: datetime) -> list[str]:
-        """每輪最多 6 檔：前哨池（最多 3 檔、不受 30 分鐘限制）在前，其餘到期標的輪轉。"""
+        """每輪最多 12 檔：前哨池（最多 3 檔、不受 15 分鐘限制）在前，其餘到期標的輪轉。"""
         self._reset_preflip(now_et.date())
         pooled: list[tuple[float, str]] = []
         due: list[str] = []
@@ -699,7 +709,7 @@ class Ch1DryRunPhases:
             last = self._last_eval.get(symbol)
             if symbol in self._preflip_pool:
                 pooled.append((0.0 if last is None else last.timestamp(), symbol))
-            elif last is None or now_et - last >= CH1_EVAL_INTERVAL:
+            elif _is_due(last, now_et, CH1_EVAL_INTERVAL):
                 due.append(symbol)
         priority = [
             symbol
@@ -720,7 +730,7 @@ class Ch1DryRunPhases:
     def _recent_skew(
         self, symbol: str, now_et: datetime
     ) -> Optional[tuple[datetime, Optional[float], Optional[str]]]:
-        """同一 ET 日且未滿 CH1_EVAL_INTERVAL 的 Skew 紀錄；否則 None（應重算）。"""
+        """同一 ET 日且未滿 SKEW_REFRESH_INTERVAL（扣容差）的 Skew 紀錄；否則 None（應重算）。"""
         entry: Optional[tuple[datetime, Optional[float], Optional[str]]] = (
             self._skew_cache.get(symbol)
         )
@@ -729,17 +739,19 @@ class Ch1DryRunPhases:
         computed_at = entry[0]
         if (
             computed_at.date() != now_et.date()
-            or not timedelta(0) <= now_et - computed_at < CH1_EVAL_INTERVAL
+            or not timedelta(0)
+            <= now_et - computed_at
+            < SKEW_REFRESH_INTERVAL - EVAL_DUE_SLACK
         ):
             return None
         return entry
 
     def _select_ch2_symbols(self, symbols: list[str], now_et: datetime) -> list[str]:
-        """尾盤 CH2 輪轉：到期（≥ 10 分鐘）標的中取最多 12 檔。"""
+        """尾盤 CH2 輪轉：到期（≥ 10 分鐘，容差 60 秒）標的中取最多 12 檔。"""
         due: list[str] = []
         for symbol in symbols:
             last = self._last_eval_ch2.get(symbol)
-            if last is None or now_et - last >= CH2_EVAL_INTERVAL:
+            if _is_due(last, now_et, CH2_EVAL_INTERVAL):
                 due.append(symbol)
         after = [s for s in due if s > self._cursor_ch2]
         before = [s for s in due if s <= self._cursor_ch2]
@@ -753,7 +765,7 @@ class Ch1DryRunPhases:
     async def _load_snapshot(
         self, tick: _Tick, symbol: str, *, include_ch2_inputs: bool = False
     ) -> Optional[Ch1MarketSnapshot]:
-        # 每次 Skew 即時計算都會寫入 sentiment_history：每檔每 CH1_EVAL_INTERVAL 至多一次
+        # 每次 Skew 即時計算都會寫入 sentiment_history：每檔每 SKEW_REFRESH_INTERVAL 至多一次
         cached = None if include_ch2_inputs else self._recent_skew(symbol, tick.now_et)
         try:
             if include_ch2_inputs:

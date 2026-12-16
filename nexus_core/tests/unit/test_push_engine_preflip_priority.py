@@ -1,4 +1,4 @@
-"""翻多前哨池：不受 30 分鐘間隔限制、每輪最多 3 檔、站上 Flip 或換日即清除。"""
+"""翻多前哨池：不受 15 分鐘間隔限制、每輪最多 3 檔、站上 Flip 或換日即清除。"""
 
 from __future__ import annotations
 
@@ -52,17 +52,17 @@ def test_pool_symbol_due_within_interval_and_placed_first() -> None:
     assert phases._select_symbols(["AAA", "BBB", "ZZZ"], later) == ["ZZZ", "BBB"]
 
 
-def test_pool_capped_at_three_and_total_at_six() -> None:
+def test_pool_capped_at_three_and_total_at_twelve() -> None:
     phases = _phases()
     pool = [f"P{i}" for i in range(7)]
-    others = [f"N{i}" for i in range(9)]  # 三輪各有 3 檔到期
+    others = [f"N{i:02d}" for i in range(27)]  # 三輪各有 9 檔到期
     for symbol in pool:
         _track(phases, symbol)
     symbols = sorted(pool + others)
     seen: set[str] = set()
     for tick in range(3):
         selected = phases._select_symbols(symbols, NOW + timedelta(minutes=5 * tick))
-        assert len(selected) == 6
+        assert len(selected) == 12
         assert len([s for s in selected if s in pool]) == 3
         seen.update(s for s in selected if s in pool)
     assert seen == set(pool)

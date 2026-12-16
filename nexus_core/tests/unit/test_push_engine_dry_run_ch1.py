@@ -456,8 +456,8 @@ async def test_ch1_watchlist_read_failure_aborts(c: Ch1Harness) -> None:
     assert c.ch1_rows() == []
 
 
-async def test_ch1_symbol_rate_limit_30min_and_6_per_tick(c: Ch1Harness) -> None:
-    symbols = [f"S{i}" for i in range(8)]
+async def test_ch1_symbol_rate_limit_15min_and_12_per_tick(c: Ch1Harness) -> None:
+    symbols = [f"S{i:02d}" for i in range(14)]
     c.watchlist = [(1, s, True) for s in reversed(symbols)]
     cog = c.base.new_cog()
 
@@ -467,10 +467,10 @@ async def test_ch1_symbol_rate_limit_30min_and_6_per_tick(c: Ch1Harness) -> None
         return list(c.loaded)
 
     start = 11 * 60 + 30
-    assert await tick(start) == symbols[:6]
-    assert await tick(start + 5) == symbols[6:]
-    assert await tick(start + 29) == []
-    assert await tick(start + 30) == symbols[:6]
+    assert await tick(start) == symbols[:12]
+    assert await tick(start + 5) == symbols[12:]
+    assert await tick(start + 10) == []
+    assert await tick(start + 15) == symbols[:12]
 
 
 async def test_ch1_excludes_boxx_and_inverse_etfs(c: Ch1Harness) -> None:
