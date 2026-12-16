@@ -1,23 +1,37 @@
 """共用的當前交易時段 Session VWAP 計算 helper。
 
 比照 atr_utils.py 的呼叫慣例，供 symbol_deep_dive.py（/x symbol: 深度分析）使用。
+CH1／CH2 市場快照則以 period="5d" 模式，從 ATR15、PSQ 15m 共用的同一份
+(5d,15m) K 線切出最後一個交易日計算。
 """
 
 import logging
 from datetime import date
-from typing import NamedTuple, Optional
+from typing import Literal, NamedTuple, Optional
+
+import numpy as np
+import pandas as pd
 
 from services import market_data_service
 
 logger = logging.getLogger(__name__)
 
 
-async def fetch_session_vwap(symbol: str, force_refresh: bool = True) -> float:
+async def fetch_session_vwap(
+    symbol: str,
+    force_refresh: bool = True,
+    *,
+    period: Literal["1d", "5d"] = "1d",
+) -> float:
     """計算當前（或最近一個已結束）交易時段的 Session VWAP。
 
-    使用 period="1d" 而非 ATR/確認K棒共用的 period="5d"：VWAP 的定義本身
-    就是單一交易時段內的累積成交量加權均價，period="1d" 讓 yfinance 自然
-    只回傳當前/最近一個 session 的 15 分鐘K棒，不需要額外依交易日過濾。
+    VWAP 的定義本身就是單一交易時段內的累積成交量加權均價。預設
+    period="1d" 讓 yfinance 自然只回傳當前/最近一個 session 的 15 分鐘K棒，
+    不需要額外依交易日過濾。
+
+    period="5d"：改取與 ATR15、PSQ 15m 相同的 (5d,15m) K 線，以共用 bar 對齊
+    快取、少打一次 Yahoo 請求；只保留與最後一根同一個日曆日（tz-naive 美東
+    時間）的 K 棒再套用相同公式，數值語意與 "1d" 模式一致。
 
     force_refresh：背景路徑的 intraday force_refresh 由 get_history_df() 的 bar
     對齊快取承接（到期 = 下一根 15m 收盤 + 60 秒），互動路徑才真的強刷。
@@ -27,10 +41,20 @@ async def fetch_session_vwap(symbol: str, force_refresh: bool = True) -> float:
     """
     try:
         df_1d = await market_data_service.get_history_df(
-            symbol, period="1d", interval="15m", force_refresh=force_refresh
+            symbol, period=period, interval="15m", force_refresh=force_refresh
         )
         if df_1d is None or df_1d.empty:
             return 0.0
+
+        if period == "5d":
+            index = df_1d.index
+            if not isinstance(index, pd.DatetimeIndex):
+                return 0.0
+            df_1d = df_1d[index.normalize() == index[-1].normalize()]
+            # pandas 的 sum() 預設略過 NaN，必須明確檢查，避免以殘缺資料算出假值
+            values = df_1d[["High", "Low", "Close", "Volume"]].to_numpy(dtype=float)
+            if values.size == 0 or not np.isfinite(values).all():
+                return 0.0
 
         total_volume = float(df_1d["Volume"].sum())
         if total_volume <= 0:
@@ -38,6 +62,8 @@ async def fetch_session_vwap(symbol: str, force_refresh: bool = True) -> float:
 
         typical_price = (df_1d["High"] + df_1d["Low"] + df_1d["Close"]) / 3.0
         vwap = float((typical_price * df_1d["Volume"]).sum() / total_volume)
+        if period == "5d" and not np.isfinite(vwap):
+            return 0.0
         return vwap
     except Exception as e:
         logger.warning(f"[{symbol}] Session VWAP 計算失敗: {e}")

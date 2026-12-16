@@ -112,3 +112,81 @@ async def test_fetch_session_vwap_returns_zero_when_history_none(
 
     result = await fetch_session_vwap("AAPL")
     assert result == 0.0
+
+
+def _make_two_day_df() -> pd.DataFrame:
+    """建構兩個交易日的 15m 測試資料（tz-naive 美東時間 index）。"""
+    index = pd.DatetimeIndex(
+        [
+            "2026-12-03 15:30",
+            "2026-12-03 15:45",
+            "2026-12-04 09:30",
+            "2026-12-04 09:45",
+        ]
+    )
+    return pd.DataFrame(
+        {
+            "Open": [50.0, 50.0, 100.0, 101.0],
+            "High": [52.0, 52.0, 102.0, 103.0],
+            "Low": [48.0, 48.0, 98.0, 99.0],
+            "Close": [50.0, 50.0, 100.0, 101.0],
+            "Volume": [9000.0, 9000.0, 1000.0, 3000.0],
+        },
+        index=index,
+    )
+
+
+@pytest.mark.asyncio
+@patch("services.market_data_service.get_history_df", new_callable=AsyncMock)
+async def test_fetch_session_vwap_5d_uses_last_session_only(
+    mock_get_history_df: AsyncMock,
+) -> None:
+    """5d 模式只用最後一個交易日的 K 棒，且取 (5d,15m) 快取。"""
+    mock_get_history_df.return_value = _make_two_day_df()
+
+    result = await fetch_session_vwap("AAPL", force_refresh=False, period="5d")
+
+    mock_get_history_df.assert_awaited_once_with(
+        "AAPL", period="5d", interval="15m", force_refresh=False
+    )
+    assert result == pytest.approx(100.75)
+
+
+@pytest.mark.asyncio
+@patch("services.market_data_service.get_history_df", new_callable=AsyncMock)
+async def test_fetch_session_vwap_5d_non_datetime_index_returns_zero(
+    mock_get_history_df: AsyncMock,
+) -> None:
+    """index 不是 DatetimeIndex 時無法按交易日切分，回傳 0.0。"""
+    mock_get_history_df.return_value = _make_session_df()
+
+    assert await fetch_session_vwap("AAPL", period="5d") == 0.0
+
+
+@pytest.mark.asyncio
+@patch("services.market_data_service.get_history_df", new_callable=AsyncMock)
+async def test_fetch_session_vwap_5d_empty_or_zero_volume_returns_zero(
+    mock_get_history_df: AsyncMock,
+) -> None:
+    """空資料，或最後一個交易日零成交量（前一日有量）時回傳 0.0。"""
+    zero_last_day = _make_two_day_df()
+    zero_last_day.loc[zero_last_day.index[2:], "Volume"] = 0.0
+
+    for df in (None, pd.DataFrame(), zero_last_day):
+        mock_get_history_df.return_value = df
+        assert await fetch_session_vwap("AAPL", period="5d") == 0.0
+
+
+@pytest.mark.asyncio
+@patch("services.market_data_service.get_history_df", new_callable=AsyncMock)
+async def test_fetch_session_vwap_5d_non_finite_returns_zero(
+    mock_get_history_df: AsyncMock,
+) -> None:
+    """最後一個交易日任一欄位含 NaN 或 inf 時回傳 0.0，不得靜默略過。"""
+    for column in ("High", "Low", "Close", "Volume"):
+        for bad in (float("nan"), float("inf")):
+            df = _make_two_day_df()
+            df.loc[df.index[-1], column] = bad
+            mock_get_history_df.return_value = df
+            result = await fetch_session_vwap("AAPL", period="5d")
+            assert result == 0.0, (column, bad)
