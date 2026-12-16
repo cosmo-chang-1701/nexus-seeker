@@ -1,9 +1,10 @@
 """
 pin_noise.py
 
-週選即期合約 (DTE ≤ 2) 對現行 CallWall 的「釘住雜訊」量測：週四／週五盤中抓
+週選即期合約 (DTE ≤ 2) 對現行 CallWall 的「釘住雜訊」量測：週一至週五盤中抓
 「最近到期日至下一個月線 OpEx」的期權鏈，計算即期合約佔該牆履約價 Call OI 與
-Call GEX 的比例，以及剔除即期合約後的真實 CallWall。
+Call GEX 的比例，以及剔除即期合約後的真實 CallWall。沒有即期合約的日子仍產出
+剔除週選後的 CallWall（ex_weekly_ready），占比維持 null、complete=false。
 
 edge 主機 CPU 吃緊，額外抓取嚴格節流（每檔 20 分鐘一次、CallWall 異動時即時
 重抓、每輪最多 4 檔且提前結束未抓鏈時退還額度、到期日最多 6 個、每次 refresh
@@ -39,7 +40,7 @@ PIN_NOISE_MAX_SYMBOLS_PER_ROUND = 4
 PIN_NOISE_MAX_EXPIRIES = 6
 WEEKLY_MAX_DTE = 2
 
-_PIN_NOISE_WEEKDAYS = (3, 4)  # 週四、週五
+_PIN_NOISE_WEEKDAYS = (0, 1, 2, 3, 4)  # 週一至週五
 _STRIKE_TOLERANCE = 1e-6
 
 _last_attempt_ts: dict[str, float] = {}
@@ -133,6 +134,7 @@ def _base_payload(
         "weekly_oi_share": None,
         "weekly_gex_share": None,
         "ex_weekly_call_wall": None,
+        "ex_weekly_ready": False,
     }
 
 
@@ -186,7 +188,10 @@ def compute_pin_noise(
     today: date,
     as_of_utc: str,
 ) -> dict[str, Any]:
-    """依各到期日期權鏈計算 pin_noise payload（純函式）。"""
+    """依各到期日期權鏈計算 pin_noise payload（純函式）。
+
+    ex_weekly_ready 表示範圍內每個到期日都解析成功；complete 另外要求存在即期
+    合約，沒有即期合約時占比與合計一律維持 None。"""
     payload = _base_payload(
         spot=spot,
         call_wall=call_wall,
@@ -201,7 +206,6 @@ def compute_pin_noise(
         or payload["call_wall"] is None
         or payload["call_wall"] <= 0
         or monthly is None
-        or not weekly
         or not expiries_in_range
         or len(expiries_in_range) > PIN_NOISE_MAX_EXPIRIES
     ):
@@ -248,6 +252,14 @@ def compute_pin_noise(
         if strike > spot and not math.isclose(strike, spot, abs_tol=1e-4) and gex > 0
     ]
     payload.update(
+        ex_weekly_ready=True,
+        ex_weekly_call_wall=(
+            max(candidates, key=lambda it: (it[1], -it[0]))[0] if candidates else None
+        ),
+    )
+    if not weekly:
+        return payload  # 沒有即期合約：占比無從量測，complete 維持 False
+    payload.update(
         complete=True,
         weekly_call_oi=weekly_oi,
         total_call_oi=total_oi,
@@ -255,9 +267,6 @@ def compute_pin_noise(
         total_call_gex=total_gex,
         weekly_oi_share=weekly_oi / total_oi if total_oi > 0 else None,
         weekly_gex_share=weekly_gex / total_gex if total_gex > 0 else None,
-        ex_weekly_call_wall=(
-            max(candidates, key=lambda it: (it[1], -it[0]))[0] if candidates else None
-        ),
     )
     return payload
 
@@ -385,9 +394,6 @@ async def maybe_refresh_pin_noise(
         in_range, weekly, monthly = select_expiries(expiries, today)
         if all(date.fromisoformat(e) < today for e in expiries):
             raise ValueError("到期日清單沒有未到期項目")
-        if not weekly:
-            _refund_round_budget(is_priority=is_priority)
-            return None  # 最近到期日 DTE > 2
         chains: dict[str, Optional[Mapping[str, Any]]] = {}
         if len(in_range) <= PIN_NOISE_MAX_EXPIRIES:
             for index, expiry in enumerate(in_range):
@@ -399,7 +405,8 @@ async def maybe_refresh_pin_noise(
                 chains[expiry] = await _fetch_chain(ticker, expiry)
                 if chains[expiry] is None:
                     break  # 結果已不完整，不再多打請求
-        else:
+        # 沒有抓任何多到期日期權鏈（超過上限，或無即期合約且找不到月線）才退額度
+        if len(in_range) > PIN_NOISE_MAX_EXPIRIES or not (in_range or weekly):
             _refund_round_budget(is_priority=is_priority)
         payload = compute_pin_noise(
             spot=spot,
@@ -427,4 +434,5 @@ async def maybe_refresh_pin_noise(
     except Exception as e:
         logger.warning(f"[{symbol}] pin_noise 寫入失敗: {e}")
         payload["complete"] = False
+        payload["ex_weekly_ready"] = False
     return payload
