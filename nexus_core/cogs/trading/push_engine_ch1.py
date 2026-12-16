@@ -10,6 +10,10 @@
   30 分鐘，每輪最多 6 檔，依字母序輪轉。
 - 讀取失敗一律不當成空值：自選清單失敗中止本輪；引擎持倉、實際持股、財報日查詢
   失敗只寫 INFO、不出卡。
+- 翻多前哨（現價在 Flip 下方不到 1.5% 且日線動能 > 20）的標的進當日記憶體池：不受 30 分鐘
+  間隔限制、排在最前（每輪最多 3 檔，最久未評估者先），確認期評估到現價站上 Flip 即移出。
+  Skew 每檔每 30 分鐘至多即時計算一次（每次計算都寫入 `sentiment_history`），快速重估沿用
+  同日上次完整評估的百分位與來源，無值即缺值。
 - 本輪到期標的先全部載入快照，再依動態評分（含中價位加分）由高到低評估。
 - 通道 1 槽位 = 曾對該使用者送出 T+1 P1 准入卡且目前仍持有的標的，另加本輪已放行
   的乾跑進場；任一讀取失敗或股數未知即阻擋。已知限制：T+1 推送紀錄與事件保留
@@ -21,7 +25,8 @@
   同一筆紀錄的 `diagnostics.shadow`；不出卡、不過靜默防火牆、不記為會推播、不改變
   實際判定。影子結果為釘住 WATCH 時寫入 OpEx 重估清單，因此歸檔與重估列標示為
   影子樣本。
-- 日誌量：VETOED／BLOCKED 每標的 × 每使用者 × 每 30 分鐘一筆；單日達
+- 日誌量：VETOED／BLOCKED 每標的 × 每使用者每次評估一筆（一般輪轉每 30 分鐘一次，前哨池
+  標的最快每個 tick 一次）；單日達
   `LOG_SCAN_LIMIT`（5000）時體制階段中止、BOXX 歸集記為失敗。
 - OpEx：當週最後交易日收盤後 15 分歸檔；當週第一個交易日 10:00–15:20 ET 重估。
 - 段位股數、槽位、BOXX 下限與卡片文字依該使用者當下生效的參數組（基準／擴張，
@@ -120,8 +125,14 @@ from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
     RegimeRiskProfile,
 )
+from market_analysis.push_engine.entry_geometry import pre_flip_watch
 from market_analysis.push_engine.router import RegimeDecision, route_regime
-from market_analysis.push_engine.silence_gate import SignalRequest
+from market_analysis.push_engine.silence_gate import (
+    DAILY_CIRCUIT_BREAKER_MAX_TRADES,
+    CashScenario,
+    SignalRequest,
+    classify_cash_scenario,
+)
 from market_analysis.push_engine.sto_cap import (
     StoCapRecord,
     create_intraday_sto_cap,
@@ -153,6 +164,8 @@ NODE_OPEX_ARCHIVE = "OPEX_ARCHIVE"
 
 CH1_EVAL_INTERVAL = timedelta(minutes=30)
 CH1_MAX_SYMBOLS_PER_TICK = 6
+# 翻多前哨池每輪最多占用的名額（其餘留給一般輪轉）
+PREFLIP_MAX_SYMBOLS_PER_TICK = 3
 CH2_EVAL_INTERVAL = timedelta(minutes=10)
 CH2_MAX_SYMBOLS_PER_TICK = 12
 _SUPPORT_TOUCH_MAX_DIST_PCT = 1.5
@@ -494,6 +507,15 @@ def _position_capital_pct(
     return None
 
 
+def _note_cash_scenario(
+    tick: _Tick, user_id: int, account: AccountSnapshot
+) -> CashScenario:
+    """依剛載入的帳戶快照記錄現金情境（供靜默防火牆與額度認領使用）。"""
+    scenario = classify_cash_scenario(account.cash, account.red_line, account.nav)
+    tick.cash_scenarios[user_id] = scenario
+    return scenario
+
+
 def _held_ch1_slots(user_id: int, exclude: str) -> Optional[int]:
     """目前仍持有的 T+1 准入標的數；股數未知回傳 None，讀取失敗拋出例外。"""
     admitted = _t1_p1_symbols(user_id)
@@ -514,6 +536,10 @@ class Ch1DryRunPhases:
         self._last_trading_day_cache: BoundedCache = BoundedCache(max_size=16)
         self._cursor = ""
         self._cursor_ch2 = ""
+        self._preflip_day: Optional[date] = None
+        self._preflip_pool: set[str] = set()
+        # 標的 → (計算時刻, Skew 百分位, 來源)；節流前哨池快速重估的 Skew 計算
+        self._skew_cache: BoundedCache = BoundedCache(max_size=256)
         self._reeval_cursor: tuple[str, str] = ("", "")
 
     async def _cached_trading_day_flag(
@@ -582,6 +608,7 @@ class Ch1DryRunPhases:
                     )
                     if snap is None:
                         continue
+                    self._track_preflip(tick.trade_date, symbol, snap, drop=False)
                     await self._ch2_symbol(
                         tick, symbol, sorted(watchers[symbol]), regime, snap
                     )
@@ -599,6 +626,7 @@ class Ch1DryRunPhases:
                 snap = await self._load_snapshot(tick, symbol)
                 if snap is None:
                     continue
+                self._track_preflip(tick.trade_date, symbol, snap, drop=True)
                 liquidity: Optional[bool] = None
                 if snap.spot is not None and is_mid_price(snap.spot):
                     liquidity = await load_option_liquidity(
@@ -641,21 +669,70 @@ class Ch1DryRunPhases:
             except Exception:
                 logger.exception(f"[PushEngineDryRun] {symbol} 確認期評估失敗")
 
+    def _reset_preflip(self, day: date) -> None:
+        if day != self._preflip_day:
+            self._preflip_day = day
+            self._preflip_pool.clear()
+
+    def _track_preflip(
+        self, day: date, symbol: str, snap: Ch1MarketSnapshot, *, drop: bool
+    ) -> None:
+        """前哨命中即入池；`drop`（本次快照會走確認期評估）時，已站上 Flip 即移出。"""
+        self._reset_preflip(day)
+        spot, flip = snap.spot, snap.stock_gamma_flip
+        if (
+            pre_flip_watch(
+                spot=spot, effective_gamma_flip=flip, d_momentum=snap.momentum.d
+            )
+            is not None
+        ):
+            self._preflip_pool.add(symbol)
+        elif drop and spot is not None and flip is not None and spot > flip:
+            self._preflip_pool.discard(symbol)
+
     def _select_symbols(self, symbols: list[str], now_et: datetime) -> list[str]:
-        """到期（≥ 30 分鐘）標的中，從上次游標之後輪轉取最多 6 檔。"""
+        """每輪最多 6 檔：前哨池（最多 3 檔、不受 30 分鐘限制）在前，其餘到期標的輪轉。"""
+        self._reset_preflip(now_et.date())
+        pooled: list[tuple[float, str]] = []
         due: list[str] = []
         for symbol in symbols:
             last = self._last_eval.get(symbol)
-            if last is None or now_et - last >= CH1_EVAL_INTERVAL:
+            if symbol in self._preflip_pool:
+                pooled.append((0.0 if last is None else last.timestamp(), symbol))
+            elif last is None or now_et - last >= CH1_EVAL_INTERVAL:
                 due.append(symbol)
+        priority = [
+            symbol
+            for _, symbol in sorted(pooled)[
+                : min(PREFLIP_MAX_SYMBOLS_PER_TICK, CH1_MAX_SYMBOLS_PER_TICK)
+            ]
+        ]
         after = [s for s in due if s > self._cursor]
         before = [s for s in due if s <= self._cursor]
-        selected = (after + before)[:CH1_MAX_SYMBOLS_PER_TICK]
+        rotated = (after + before)[: CH1_MAX_SYMBOLS_PER_TICK - len(priority)]
+        selected = priority + rotated
         for symbol in selected:
             self._last_eval[symbol] = now_et
-        if selected:
-            self._cursor = selected[-1]
+        if rotated:
+            self._cursor = rotated[-1]
         return selected
+
+    def _recent_skew(
+        self, symbol: str, now_et: datetime
+    ) -> Optional[tuple[datetime, Optional[float], Optional[str]]]:
+        """同一 ET 日且未滿 CH1_EVAL_INTERVAL 的 Skew 紀錄；否則 None（應重算）。"""
+        entry: Optional[tuple[datetime, Optional[float], Optional[str]]] = (
+            self._skew_cache.get(symbol)
+        )
+        if entry is None:
+            return None
+        computed_at = entry[0]
+        if (
+            computed_at.date() != now_et.date()
+            or not timedelta(0) <= now_et - computed_at < CH1_EVAL_INTERVAL
+        ):
+            return None
+        return entry
 
     def _select_ch2_symbols(self, symbols: list[str], now_et: datetime) -> list[str]:
         """尾盤 CH2 輪轉：到期（≥ 10 分鐘）標的中取最多 12 檔。"""
@@ -676,20 +753,41 @@ class Ch1DryRunPhases:
     async def _load_snapshot(
         self, tick: _Tick, symbol: str, *, include_ch2_inputs: bool = False
     ) -> Optional[Ch1MarketSnapshot]:
+        # 每次 Skew 即時計算都會寫入 sentiment_history：每檔每 CH1_EVAL_INTERVAL 至多一次
+        cached = None if include_ch2_inputs else self._recent_skew(symbol, tick.now_et)
         try:
-            coro = (
-                load_ch1_market_snapshot(
-                    symbol,
-                    tick.now_et,
-                    include_skew=False,
-                    include_ch2_inputs=True,
+            if include_ch2_inputs:
+                coro = load_ch1_market_snapshot(
+                    symbol, tick.now_et, include_skew=False, include_ch2_inputs=True
                 )
-                if include_ch2_inputs
-                else load_ch1_market_snapshot(symbol, tick.now_et, include_skew=True)
-            )
-            return await asyncio.wait_for(
+            elif cached is not None:
+                coro = load_ch1_market_snapshot(symbol, tick.now_et, include_skew=False)
+            else:
+                # 先記錄嘗試時刻：逾時或失敗同樣不在間隔內重算（百分位維持缺值）
+                self._skew_cache[symbol] = (tick.now_et, None, None)
+                coro = load_ch1_market_snapshot(symbol, tick.now_et, include_skew=True)
+            snap = await asyncio.wait_for(
                 coro,
                 timeout=CH1_SNAPSHOT_TIMEOUT_SECONDS,
+            )
+            if include_ch2_inputs:
+                return snap
+            if cached is None:
+                self._skew_cache[symbol] = (
+                    tick.now_et,
+                    snap.skew_percentile,
+                    snap.skew_percentile_source,
+                )
+                return snap
+            _, percentile, source = cached
+            gaps = snap.data_gaps
+            if percentile is None:
+                gaps = (*gaps, "Skew 百分位缺失")
+            return replace(
+                snap,
+                skew_percentile=percentile,
+                skew_percentile_source=source,
+                data_gaps=gaps,
             )
         except asyncio.TimeoutError:
             logger.warning(
@@ -1239,6 +1337,7 @@ class Ch1DryRunPhases:
                 tick, user_id, symbol, ("帳戶快照讀取逾時（fail-closed）",), diag
             )
             return
+        scenario = _note_cash_scenario(tick, user_id, account)
         counters = await self.host._daily_counters(tick, user_id)
         spot = float("nan") if snap.spot is None else snap.spot
         price = float("nan") if account.boxx_price is None else account.boxx_price
@@ -1310,6 +1409,10 @@ class Ch1DryRunPhases:
                     is_odd_lot=True,
                     active_trades_today=counters.active_trades_today,
                     has_long_stopout_today=counters.has_long_stopout_today,
+                    cash_scenario=scenario,
+                    ch4_reserve_available=(
+                        counters.active_trades_today < DAILY_CIRCUIT_BREAKER_MAX_TRADES
+                    ),
                     stage0_count=stage0_count,
                     rs_leader_count=rs_leader_count,
                     mdd_level=mdd_level,
@@ -1400,7 +1503,7 @@ class Ch1DryRunPhases:
         profile: RegimeRiskProfile,
         account: Optional[AccountSnapshot] = None,
     ) -> None:
-        """通道 1 未准入時，依通道 4 雙週期反轉共振評估自選標的並派發 P1 進場卡。"""
+        """通道 1 未准入時，依通道 4 雙週期反轉共振或日線動能（路徑 A）評估自選標的並派發 P1 進場卡。"""
         if not regime.allow_channel4:
             return
         if not (math.isfinite(spot) and spot > 0):
@@ -1408,14 +1511,12 @@ class Ch1DryRunPhases:
         flip = snap.stock_gamma_flip
         if flip is None or not math.isfinite(flip) or spot <= flip:
             return
-        m65 = snap.momentum.m65
-        m15 = snap.momentum.m15
-        if (
-            m65 is None
-            or m15 is None
-            or not (math.isfinite(m65) and m65 > 0)
-            or not (math.isfinite(m15) and m15 > 0)
-        ):
+        m15_ok, m65_ok, d_ok = (
+            v is not None and math.isfinite(v) and v > 0
+            for v in (snap.momentum.m15, snap.momentum.m65, snap.momentum.d)
+        )
+        # 雙週期共振（65m）或日線動能（路徑 A，D）擇一，且 15m 必須為正
+        if not (m15_ok and (m65_ok or d_ok)):
             return
         vwap = snap.session_vwap
         if vwap is None or not math.isfinite(vwap) or vwap <= 0 or spot < vwap - 1e-9:
@@ -1471,7 +1572,10 @@ class Ch1DryRunPhases:
             session_vwap=snap.session_vwap,
             stock_gamma_flip=snap.stock_gamma_flip,
             call_wall=snap.call_wall,
-            near_pos_gex_invalidation_line=snap.structure_invalidation,
+            # 遠端 PutWall 備援僅屬通道 1，通道 4 只認近端正 GEX 失效線
+            near_pos_gex_invalidation_line=(
+                None if snap.invalidation_from_put_wall else snap.structure_invalidation
+            ),
             momentum=snap.momentum,
             max_pain=snap.max_pain,
             earnings_date=earnings,
@@ -1501,6 +1605,7 @@ class Ch1DryRunPhases:
         if ch4_eval.status != "ENTRY":
             return
 
+        scenario = _note_cash_scenario(tick, user_id, account)
         counters = await self.host._daily_counters(tick, user_id)
         boxx_price = float("nan") if account.boxx_price is None else account.boxx_price
         stage0_count = len(push_state.stage0_active_tickers(positions))
@@ -1521,6 +1626,10 @@ class Ch1DryRunPhases:
                     is_odd_lot=True,
                     active_trades_today=counters.active_trades_today,
                     has_long_stopout_today=counters.has_long_stopout_today,
+                    cash_scenario=scenario,
+                    ch4_reserve_available=(
+                        counters.active_trades_today < DAILY_CIRCUIT_BREAKER_MAX_TRADES
+                    ),
                     stage0_count=stage0_count,
                     rs_leader_count=rs_leader_count,
                     mdd_level=mdd_level,
@@ -1738,6 +1847,7 @@ class Ch1DryRunPhases:
             )
             return
 
+        scenario = _note_cash_scenario(tick, user_id, account)
         counters = await self.host._daily_counters(tick, user_id)
         boxx_price = float("nan") if account.boxx_price is None else account.boxx_price
         nav_val = float("nan") if account.nav is None else account.nav
@@ -1775,6 +1885,10 @@ class Ch1DryRunPhases:
                     is_odd_lot=True,
                     active_trades_today=counters.active_trades_today,
                     has_long_stopout_today=counters.has_long_stopout_today,
+                    cash_scenario=scenario,
+                    ch4_reserve_available=(
+                        counters.active_trades_today < DAILY_CIRCUIT_BREAKER_MAX_TRADES
+                    ),
                     stage0_count=len(reg_b.active_stage0),
                     rs_leader_count=ch3_count,
                     regime_b_total_pct=existing_total + cand_pct,
@@ -2056,6 +2170,7 @@ class Ch1DryRunPhases:
         profile: RegimeRiskProfile,
     ) -> None:
         symbol = evaluation.symbol
+        scenario = _note_cash_scenario(tick, user_id, account)
         counters = await self.host._daily_counters(tick, user_id)
         spot = float("nan") if snap.spot is None else snap.spot
         boxx_price = float("nan") if account.boxx_price is None else account.boxx_price
@@ -2088,6 +2203,10 @@ class Ch1DryRunPhases:
                     is_odd_lot=True,
                     active_trades_today=counters.active_trades_today,
                     has_long_stopout_today=counters.has_long_stopout_today,
+                    cash_scenario=scenario,
+                    ch4_reserve_available=(
+                        counters.active_trades_today < DAILY_CIRCUIT_BREAKER_MAX_TRADES
+                    ),
                     stage0_count=ch2_count,
                     rs_leader_count=(
                         1 if reg_b.rs_leader_active_ticker is not None else 0

@@ -1,6 +1,7 @@
 """新倉靜默防火牆（純函式）。
 
-規則：開盤點差期（09:30–10:00）／首輪例行限價執行期（10:00–10:15）／動能斷層期（10:15–11:30）、半日市、總經 Tier-1/Tier-2 黑窗、每日 2 筆熔斷、
+規則：開盤點差期（09:30–10:00）／首輪例行限價執行期（10:00–10:15）／動能斷層期（10:15–11:30）、半日市、總經 Tier-1/Tier-2 黑窗、每日 3 筆熔斷、
+第 3 筆通道 4 保留額度（依現金情境限制非通道 4 的 P1 新倉／加碼）、
 多單 −3x 停損鎖、60 分鐘可被升級覆寫的冷卻，以及 P0／排程白名單。
 不做 I/O、不讀系統時間；`now` 由呼叫端傳入。
 僅通道 4 的總經例外讀取 `profile`；`evaluate_silence_gate` 的規則與參數組無關。
@@ -13,6 +14,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Callable, Literal, Optional, Sequence
 
+from market_analysis.push_engine.channel2_stage0 import STAGE0_MAX_SINGLE_PCT
 from market_analysis.push_engine.clock import (
     ET_TZ,
     FIRST_ROUND_EXECUTION_WINDOW_ET,
@@ -40,6 +42,7 @@ from market_analysis.regime_profile import (
 )
 
 Priority = Literal["P0", "P1", "P2"]
+CashScenario = Literal["A", "B"]
 SignalKind = Literal[
     "NEW_POSITION",
     "ADD_POSITION",
@@ -57,7 +60,17 @@ MACRO_TIER1_PRE_HOURS = 8.0
 MACRO_TIER1_EXTENDED_PRE_HOURS = 48.0
 MACRO_TIER2_PRE_HOURS = 4.0
 MACRO_POST_MINUTES = 30.0
-DAILY_CIRCUIT_BREAKER_MAX_TRADES = 2
+DAILY_CIRCUIT_BREAKER_MAX_TRADES = 3
+CH4_RESERVED_DAILY_SLOTS = 1
+CH4_CHANNEL = "CH4"
+# 現金情境 → 非通道 4 的單日筆數上限（A 的另 1 筆供 BOXX 換現；換現本身不另計數）
+CASH_SCENARIO_NON_CH4_CAP: dict[str, int] = {
+    "A": 1,
+    "B": DAILY_CIRCUIT_BREAKER_MAX_TRADES - CH4_RESERVED_DAILY_SLOTS,
+}
+# 計入單日額度的訊號：僅 P1 進場卡（P2 觀察卡同樣用 NEW_POSITION，不得計入）
+QUOTA_PRIORITY = "P1"
+QUOTA_KINDS: frozenset[str] = frozenset({"NEW_POSITION", "ADD_POSITION"})
 SIGNAL_COOLDOWN_MINUTES = 60.0
 CH4_EXEMPT_MIN_EARNINGS_HOURS = 72.0
 CH4_EXEMPT_MIN_RVOL_15M = 1.2
@@ -91,6 +104,9 @@ MDD_RED_LOCKOUT_BLOCKED_KINDS: frozenset[str] = frozenset(
     {"NEW_POSITION", "ADD_POSITION", "MINUS3X_BUY", "CC_SELL", "HEDGE_SWITCH"}
 )
 
+# 同日多單停損後禁止的類型（−3x 買入另有專屬鎖）
+LONG_STOPOUT_BLOCKED_KINDS: frozenset[str] = frozenset({"NEW_POSITION", "ADD_POSITION"})
+
 _PRIORITY_ORDER: dict[str, int] = {"P2": 1, "P1": 2, "P0": 3}
 _US_COUNTRIES = frozenset({"", "US"})
 
@@ -107,6 +123,7 @@ class DailyCounters:
     active_trades_today: int
     has_long_stopout_today: bool
     mdd_red_lockout: bool = False
+    cash_scenario: Optional[CashScenario] = None  # None 一律按情境 A
 
 
 @dataclass(frozen=True)
@@ -159,6 +176,46 @@ class Ch4MacroGateResult:
     reasons: tuple[str, ...]
     blocking_event: Optional[str] = None
     tail_flatten_deadline_utc8: Optional[str] = None
+
+
+def classify_cash_scenario(
+    cash: Optional[float], red_line: Optional[float], nav: Optional[float]
+) -> CashScenario:
+    """情境 B：紅線以上現金 ≥ NAV 的 6%（通道 2 單檔上限）；其餘與任何缺值一律 A。"""
+    if (
+        cash is None
+        or red_line is None
+        or nav is None
+        or not _finite_float(cash)
+        or not _finite_float(red_line)
+        or not _finite_float(nav)
+        or nav <= 0
+        or red_line < 0
+    ):
+        return "A"
+    return "B" if cash - red_line >= nav * STAGE0_MAX_SINGLE_PCT / 100.0 - _EPS else "A"
+
+
+def non_ch4_cap(scenario: Optional[str]) -> int:
+    """非通道 4 的單日筆數上限；情境未知按 A。"""
+    return CASH_SCENARIO_NON_CH4_CAP.get(
+        scenario or "A", CASH_SCENARIO_NON_CH4_CAP["A"]
+    )
+
+
+def daily_trade_cap(channel: Optional[str], scenario: Optional[str]) -> int:
+    """該通道可認領到的單日筆數上限。"""
+    if channel == CH4_CHANNEL:
+        return DAILY_CIRCUIT_BREAKER_MAX_TRADES
+    return non_ch4_cap(scenario)
+
+
+def ch4_reservation_reason(scenario: Optional[str]) -> str:
+    label = scenario if scenario in CASH_SCENARIO_NON_CH4_CAP else "A"
+    return (
+        f"第 {DAILY_CIRCUIT_BREAKER_MAX_TRADES} 筆額度保留給通道 4"
+        f"（情境 {label}：非通道 4 上限 {non_ch4_cap(label)} 筆）"
+    )
 
 
 def classify_macro_tier(name: str) -> Optional[int]:
@@ -218,9 +275,14 @@ def evaluate_silence_gate(
     reasons: list[str] = []
     whitelisted = request.priority == "P0" or request.kind in WHITELIST_KINDS
 
-    # −3x 鎖與 MDD 紅燈鎖：僅此兩條連 P0 與白名單類型也適用
-    if request.kind == "MINUS3X_BUY" and daily.has_long_stopout_today:
+    # −3x 鎖、同日停損鎖與 MDD 紅燈鎖：僅此三條連 P0 與白名單類型也適用
+    if request.kind == "MINUS3X_BUY" and daily.has_long_stopout_today is not False:
         reasons.append("今日多單已停損，−3x 買入鎖定")
+    if (
+        daily.has_long_stopout_today is not False
+        and request.kind in LONG_STOPOUT_BLOCKED_KINDS
+    ):
+        reasons.append("今日多單已停損：暫停所有新倉與加碼（僅放行出場與停損預警）")
     if (
         daily.mdd_red_lockout is not False
         and request.kind in MDD_RED_LOCKOUT_BLOCKED_KINDS
@@ -251,6 +313,13 @@ def evaluate_silence_gate(
 
         if daily.active_trades_today >= DAILY_CIRCUIT_BREAKER_MAX_TRADES:
             reasons.append(f"每日 {DAILY_CIRCUIT_BREAKER_MAX_TRADES} 筆熔斷")
+        if (
+            request.priority == QUOTA_PRIORITY
+            and request.kind in QUOTA_KINDS
+            and request.channel != CH4_CHANNEL
+            and daily.active_trades_today >= non_ch4_cap(daily.cash_scenario)
+        ):
+            reasons.append(ch4_reservation_reason(daily.cash_scenario))
 
         rank = signal_rank(request.priority, request.stage)
         if cooldown is not None and now < cooldown.until_utc and rank <= cooldown.rank:

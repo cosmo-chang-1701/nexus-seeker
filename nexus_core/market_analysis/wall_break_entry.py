@@ -44,6 +44,8 @@ from market_analysis.push_engine.silence_gate import (
     MacroEvent,
     SessionContext,
     active_macro_blackout,
+    ch4_reservation_reason,
+    non_ch4_cap,
 )
 from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
@@ -627,7 +629,12 @@ def _structure_lines(
 
 
 def _p1_body(
-    symbol: str, decision: T1EntryDecision, funding: T1Funding, p1_sent_today: int
+    symbol: str,
+    decision: T1EntryDecision,
+    funding: T1Funding,
+    p1_sent_today: int,
+    shared_trades_today: int,
+    cash_scenario: Optional[str],
 ) -> tuple[str, ...]:
     profile = funding.profile
     mdd_label = MDD_LEVEL_LABELS.get(funding.mdd_level or "", _MISSING)
@@ -636,6 +643,10 @@ def _p1_body(
     compliance = (
         "5. 合規確認標籤：零股禁開 CC 與 -3x 對沖"
         f"｜當日准入推送 {p1_sent_today}/{T1_DAILY_P1_CAP}（實際成交筆數請自行確認）"
+        f"｜熔斷 {shared_trades_today}/{DAILY_CIRCUIT_BREAKER_MAX_TRADES}"
+        f"｜情境 {cash_scenario or '未知'}"
+        "｜通道 4 保留額度："
+        f"{'可用' if shared_trades_today < DAILY_CIRCUIT_BREAKER_MAX_TRADES else '已用'}"
         "｜同日停損鎖：無｜非總經淨空窗"
         f"｜MDD 等級：{mdd_label}"
         f"｜通道 1 槽位 {funding.slots_used_after}/{funding.slots_max}"
@@ -693,10 +704,16 @@ def build_t1_card(
     funding_reasons: Sequence[str],
     generated_at: datetime,
     p1_sent_today: Optional[int],
-    has_long_stopout_today: Optional[bool] = False,
+    has_long_stopout_today: Optional[bool] = None,
     window_reason: Optional[str] = None,
     stage1_shares: int = T1_STAGE1_SHARES,
+    shared_trades_today: Optional[int] = None,
+    cash_scenario: Optional[str] = None,
 ) -> T1Card:
+    """`shared_trades_today` 為與推播引擎共用的當日換倉計數；None（未知）不發 P1。
+
+    T+1 屬非通道 4：上限依現金情境（`cash_scenario` 缺值按 A）。
+    """
     symbol = structure.symbol
     time_line = _header_time(decision, generated_at)
     footer = f"門檻未校準（PRE_CALIBRATION）｜事件日 {structure.event_date}"
@@ -715,6 +732,8 @@ def build_t1_card(
         and funding is not None
         and p1_sent_today is not None
         and p1_sent_today < T1_DAILY_P1_CAP
+        and shared_trades_today is not None
+        and shared_trades_today < non_ch4_cap(cash_scenario)
         and has_long_stopout_today is False
     ):
         return T1Card(
@@ -730,7 +749,14 @@ def build_t1_card(
             structure_title=structure_title,
             structure_lines=_structure_lines(structure, decision, True),
             body_title="📋 右側第一段建倉指令（固定 6 項執行參數）",
-            body_lines=_p1_body(symbol, decision, funding, p1_sent_today),
+            body_lines=_p1_body(
+                symbol,
+                decision,
+                funding,
+                p1_sent_today,
+                shared_trades_today,
+                cash_scenario,
+            ),
             unlock_title=None,
             unlock_lines=(),
             footer=footer,
@@ -774,6 +800,15 @@ def build_t1_card(
         elif p1_sent_today >= T1_DAILY_P1_CAP:
             blocks.append(f"單日熔斷：系統今日已推送 {T1_DAILY_P1_CAP} 張准入買點")
             unlocks.append("單日熔斷解除")
+        if shared_trades_today is None:
+            blocks.append("當日換倉計數讀取失敗（fail-closed）")
+            unlocks.append("當日換倉計數恢復可讀")
+        elif shared_trades_today >= DAILY_CIRCUIT_BREAKER_MAX_TRADES:
+            blocks.append(f"每日 {DAILY_CIRCUIT_BREAKER_MAX_TRADES} 筆熔斷")
+            unlocks.append("次一交易日額度重置")
+        elif shared_trades_today >= non_ch4_cap(cash_scenario):
+            blocks.append(ch4_reservation_reason(cash_scenario))
+            unlocks.append("次一交易日額度重置")
 
     now_et = to_et(generated_at)
     window = utc8_window_label(CONFIRMATION_WINDOW_ET, now_et.date())

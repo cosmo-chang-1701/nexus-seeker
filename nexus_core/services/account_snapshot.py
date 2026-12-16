@@ -47,6 +47,7 @@ class AccountSnapshot:
     red_line: float
     unknown_reasons: tuple[str, ...]
     non_boxx_equity: Optional[float] = None
+    cash: Optional[float] = None  # 現金儲備；未讀取或讀取失敗為 None
 
 
 def _finite(value: Any) -> Optional[float]:
@@ -190,4 +191,5 @@ async def load_account_snapshot(
         red_line=red_line,
         unknown_reasons=tuple(reasons),
         non_boxx_equity=non_boxx_equity,
+        cash=_finite(cash),
     )

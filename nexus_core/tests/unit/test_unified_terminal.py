@@ -1240,12 +1240,13 @@ def _offline_swr_revalidation(
 def _offline_batch_scan_externals(monkeypatch: pytest.MonkeyPatch) -> None:
     """批次掃描（/x scan_type:）在測試沙箱無網路時須隔離的外部資料邊界：
     宏觀狀態（會觸發 nexus-edge / FRED）、PSQ 多時間框架矩陣回補（會觸發
-    1.5s 空資料重試）與 RTH Session VWAP 統計。測試內自行 patch 的同名目標
+    1.5s 空資料重試）、RTH Session VWAP 統計與 edge GEX 背景快取
+    （深度分析缺 pin_noise 時會讀取）。測試內自行 patch 的同名目標
     仍以測試自己的為準。"""
     from market_analysis import vwap_utils
     from market_analysis.squeeze_entry import timeframes as _tf
     from market_analysis.x_guards import UNKNOWN_MACRO
-    from services import macro_state_service
+    from services import edge_cache_client, macro_state_service
 
     monkeypatch.setattr(
         macro_state_service,
@@ -1260,6 +1261,11 @@ def _offline_batch_scan_externals(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         vwap_utils,
         "fetch_session_stats",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        edge_cache_client,
+        "get_cached_gex",
         AsyncMock(return_value=None),
     )
 

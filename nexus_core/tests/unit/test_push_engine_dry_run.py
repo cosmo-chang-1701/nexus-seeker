@@ -207,6 +207,11 @@ class Harness:
             raise self.stopout
         return push_state.DailyState(day, 0, self.stopout)
 
+    def _get_stopout_any_mode(self, user_id: int, day: str) -> Any:
+        if isinstance(self.stopout, Exception):
+            raise self.stopout
+        return self.stopout
+
     def _holdings(self, user_id: int) -> Any:
         value = self.holdings.get(user_id, [])
         if isinstance(value, Exception):
@@ -293,7 +298,13 @@ def h() -> Generator[Harness, None, None]:
         ),
         patch.object(push_state, "schedule_action", side_effect=harness._schedule),
         patch.object(push_state, "mark_long_stopout", new_callable=AsyncMock),
-        patch.object(push_state, "increment_active_trades", new_callable=AsyncMock),
+        patch.object(
+            push_state,
+            "claim_active_trade",
+            new_callable=AsyncMock,
+            return_value=True,
+        ),
+        patch.object(push_state, "release_active_trade", new_callable=AsyncMock),
         patch.object(push_state, "set_cooldown", new_callable=AsyncMock),
         patch("cogs.trading.push_engine_ch1.get_all_watchlist", return_value=[]),
         patch("services.mdd_guard_service.is_red_lockout_active", return_value=False),
@@ -305,6 +316,11 @@ def h() -> Generator[Harness, None, None]:
         patch(
             f"{M}.load_account_snapshot",
             new=AsyncMock(return_value=SimpleNamespace(nav=None)),
+        ),
+        patch.object(
+            push_state,
+            "has_long_stopout_any_mode",
+            side_effect=harness._get_stopout_any_mode,
         ),
         patch(f"{M}.notify", new=AsyncMock(return_value=True)),
     ]
@@ -318,8 +334,9 @@ def h() -> Generator[Harness, None, None]:
             "holdings": started[5],
             "quote": started[9],
             "mark_stopout": started[22],
-            "increment": started[23],
-            "set_cooldown": started[24],
+            "claim": started[23],
+            "release": started[24],
+            "set_cooldown": started[25],
             "schedule": started[21],
             "update_status": started[20],
             "memory": started[1],
@@ -335,7 +352,7 @@ def assert_only_dry_run_modes(h: Harness) -> None:
     """所有帶 mode 的寫入呼叫都必須是乾跑模式。"""
     for call in h.mocks["mark_stopout"].call_args_list:
         assert call.args[1] == push_state.MODE_DRY_RUN
-    for call in h.mocks["increment"].call_args_list:
+    for call in h.mocks["claim"].call_args_list:
         assert call.args[1] == push_state.MODE_DRY_RUN
     for call in h.mocks["set_cooldown"].call_args_list:
         assert call.args[1] == push_state.MODE_DRY_RUN
@@ -710,11 +727,11 @@ async def test_nodes_fire_once_at_boundary_ticks(h: Harness) -> None:
     assert len(h.log_entries("REMINDER")) == 1
     assert len(h.log_entries("EXECUTION")) == 1
     assert h.actions[1].status == push_state.ACTION_STATUS_EXECUTED
-    h.mocks["increment"].assert_not_awaited()  # 熔斷額度只計新倉
+    h.mocks["claim"].assert_not_awaited()  # 熔斷額度只計新倉
     await cog.run_tick(at(WED, 10, 5, 1))
     assert len(h.log_entries("REMINDER")) == 1
     assert len(h.log_entries("EXECUTION")) == 1
-    h.mocks["increment"].assert_not_awaited()
+    h.mocks["claim"].assert_not_awaited()
     assert_only_dry_run_modes(h)
 
 
@@ -792,7 +809,7 @@ async def test_execution_restart_does_not_repeat_executed(h: Harness) -> None:
     await h.new_cog().run_tick(at(WED, 10, 0, 1))
     await h.new_cog().run_tick(at(WED, 10, 5, 1))  # 重啟後的新實例
     assert len(h.log_entries("EXECUTION")) == 1
-    h.mocks["increment"].assert_not_awaited()
+    h.mocks["claim"].assert_not_awaited()
 
 
 async def test_scheduled_exits_never_consume_circuit_breaker(h: Harness) -> None:
@@ -804,7 +821,7 @@ async def test_scheduled_exits_never_consume_circuit_breaker(h: Harness) -> None
     assert h.actions[1].status == push_state.ACTION_STATUS_EXECUTED
     assert h.actions[2].status == push_state.ACTION_STATUS_EXECUTED
     assert len(h.log_entries("EXECUTION")) == 2
-    h.mocks["increment"].assert_not_awaited()
+    h.mocks["claim"].assert_not_awaited()
 
 
 async def test_execution_cancels_when_position_gone(h: Harness) -> None:
@@ -814,7 +831,7 @@ async def test_execution_cancels_when_position_gone(h: Harness) -> None:
     assert h.actions[1].status == push_state.ACTION_STATUS_CANCELLED
     row = h.log_entries("EXECUTION")[0]
     assert row["verdict"] == "INFO"
-    h.mocks["increment"].assert_not_called()
+    h.mocks["claim"].assert_not_called()
 
 
 async def test_execution_unknown_holding_retries_next_tick(h: Harness) -> None:
@@ -1666,9 +1683,12 @@ def test_module_writes_only_through_push_engine_state_writers() -> None:
         "upsert_sto_cap",
         "unlock_weekly_sto_caps",
         "upsert_ch4_meta",
+        "claim_active_trade",
+        "release_active_trade",
     }
     readers = {
         "get_daily_state",
+        "has_long_stopout_any_mode",
         "get_cooldown",
         "get_actions_for_date",
         "get_dry_run_log",
@@ -1679,7 +1699,7 @@ def test_module_writes_only_through_push_engine_state_writers() -> None:
         "ch4_position",
     }
     assert writers <= called
-    assert "increment_active_trades" not in called
+    assert "increment_active_trades" not in called  # 只走原子認領
     assert called <= writers | readers | {"DryRunLogEntry"}
     assert "execute_write" not in _module_source().replace("execute_write_", "")
 

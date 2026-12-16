@@ -256,9 +256,10 @@ def test_vts_boundary_blocks_ch4() -> None:
     assert deep_ok.allow_channel4 is True and deep_ok.ch4_reduced_sizing is True
     deep_bad = route_regime(_spot(-1.5), FLIP, 18.0, 1.001, False)
     assert deep_bad.allow_channel4 is False and deep_bad.ch4_reduced_sizing is False
-    # NaN VTS 在 A／SHALLOW 不阻擋，在 DEEP 則 fail-closed 為 UNKNOWN
+    # NaN VTS 在 A／SHALLOW 封鎖通道 4（fail-closed），在 DEEP 則為 UNKNOWN
     assert (
-        route_regime(_spot(1.0), FLIP, 15.0, float("nan"), False).allow_channel4 is True
+        route_regime(_spot(1.0), FLIP, 15.0, float("nan"), False).allow_channel4
+        is False
     )
     assert (
         route_regime(_spot(-1.5), FLIP, 18.0, float("nan"), False).regime == "UNKNOWN"

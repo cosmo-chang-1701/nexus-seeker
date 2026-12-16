@@ -117,11 +117,22 @@ def _mdd_blocks_ch4(
 
 
 def _vts_blocks_ch4(vts_ratio: Optional[float]) -> bool:
-    """VTS > 1.00（期限結構倒掛）時阻擋通道 4 新倉；深負區已由前方保證 VTS 已知。"""
+    """VTS > 1.00（期限結構倒掛）或 VTS 未知（fail-closed）時阻擋通道 4 新倉。"""
     if not _is_known(vts_ratio):
-        return False
+        return True
     assert vts_ratio is not None
     return float(vts_ratio) > REGIME_C_MIN_VTS_EXCLUSIVE + _EPS
+
+
+def _vts_block_reason(vts_ratio: Optional[float]) -> str:
+    """通道 4 因 VTS 封鎖時的原因文字（僅在 `_vts_blocks_ch4` 為真時呼叫）。"""
+    if not _is_known(vts_ratio):
+        return "VTS 未知，封鎖通道 4 新倉（fail-closed）"
+    assert vts_ratio is not None
+    return (
+        f"VTS {float(vts_ratio):.3f} > {REGIME_C_MIN_VTS_EXCLUSIVE:.2f}"
+        "（期限倒掛），封鎖通道 4 新倉"
+    )
 
 
 def route_regime(
@@ -138,7 +149,7 @@ def route_regime(
     """依 SPX（SPY 代理）相對 Gamma Flip 的緩衝與 VIX／VTS 路由體制。
 
     cc_open_blocked 為 None（未知）視同被擋；體制 B 另區分淺負（-1.0% ≤ 緩衝 < 0%）與深負（< -1.0%）。
-    體制 A 與體制 B 淺負在 VTS ≤ 1.00 且 MDD 健康時允許通道 4 全額零股新倉；
+    體制 A 與體制 B 淺負在 VTS ≤ 1.00 且 MDD 健康時允許通道 4 全額零股新倉（VTS 未知視同封鎖）；
     體制 B 深負在未觸發體制 C、VTS ≤ 1.00 且 MDD 健康時開放減半零股額度（ch4_reduced_sizing=True）；
     任一區若 VTS > 1.00（期限倒掛）或 30 日 MDD ≤ guard 黃燈線／黃紅燈，皆封鎖通道 4 新倉。
     """
@@ -200,10 +211,7 @@ def route_regime(
             f"僅開放通道 1；{cc_txt}"
         ]
         if vts_blocked:
-            assert vts_ratio is not None
-            reasons_a.append(
-                f"VTS {float(vts_ratio):.3f} > {REGIME_C_MIN_VTS_EXCLUSIVE:.2f}（期限倒掛），封鎖通道 4 新倉"
-            )
+            reasons_a.append(_vts_block_reason(vts_ratio))
         if mdd_blocked:
             reasons_a.append("30 日 MDD 觸及警戒或燈號阻擋，封鎖通道 4 新倉")
         return RegimeDecision(
@@ -242,10 +250,7 @@ def route_regime(
                 "體制 B 深負區域（< -1.0%）但 VTS ≤ 1.00（正價差無恐慌）：開放通道 4 減半零股額度（≤ 4.0% NAV、單筆風險 ≤ 0.20% NAV）"
             )
     elif vts_blocked:
-        assert vts_ratio is not None
-        reasons_b.append(
-            f"VTS {float(vts_ratio):.3f} > {REGIME_C_MIN_VTS_EXCLUSIVE:.2f}（期限倒掛），封鎖通道 4 新倉"
-        )
+        reasons_b.append(_vts_block_reason(vts_ratio))
     if mdd_blocked:
         reasons_b.append("30 日 MDD 觸及警戒或燈號阻擋，封鎖通道 4 新倉")
 

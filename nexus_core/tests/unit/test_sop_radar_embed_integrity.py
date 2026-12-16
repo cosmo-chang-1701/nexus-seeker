@@ -21,7 +21,6 @@ from cogs.embed_builders.market_embeds import (
 )
 from market_analysis.insights_engine import RiskInsightsContext
 from market_analysis.push_engine.sto_cap import StoCapRecord, classify_sto_dte_bucket
-from market_analysis.x_guards import TEXT_STOP_TOO_WIDE
 
 
 def _scan_row(**overrides: Any) -> dict[str, Any]:
@@ -515,19 +514,20 @@ def test_spcx_dte0_weekly_pin_noise_does_not_veto_or_cap_rr() -> None:
     assert "禁止進場：偵測到 STO 物理封頂" not in table_near_cw
 
     # 直接驗證 _format_rr_stop_cell 忽略 DTE=0 WEEKLY_PIN_NOISE Call STO 封頂
-    # price=129, call_wall=145 -> reward=16; support=124, atr_15m=0.8 -> stop=123.6, risk=5.4 -> rr=2.96x
+    # price=129, call_wall=145 -> reward=16; support=124 距現價 >2% 不納入,
+    # risk=max(1.2, 3.225) -> stop=125.77 -> rr=4.95x
     rr_cell = _format_rr_stop_cell(129.0, 145.0, 0.8, 124.0, None)
-    assert rr_cell == "✅2.96x ($123.6)"
+    assert rr_cell == "✅4.95x ($125.8)"
     table_main, _, _ = _build([row])
-    assert "✅2.96x ($123.6)" in table_main
+    assert "✅4.95x ($125.8)" in table_main
 
 
 def test_format_rr_stop_cell_enforces_8pct_stop_width_cap() -> None:
-    """停損寬度 > 8.5% 時顯示「⛔ 停損過寬 (>8.5%)」，8.5% 內依 R/R 判 ✅/⛔。"""
-    # price=100, call_wall=130 -> reward=30; support=91, atr_15m=1.0 -> stop=90.5, risk=9.5 (9.5% > 8.5%)
-    wide_cell = _format_rr_stop_cell(100.0, 130.0, 1.0, 91.0, None)
-    assert wide_cell == TEXT_STOP_TOO_WIDE
+    """停損寬度 > 8.5% 時顯示實際寬度與 R/R，8.5% 內依 R/R 判 ✅/⛔。"""
+    # price=100, call_wall=130 -> reward=30; 1.5×ATR15=9.0 (9.0% > 8.5%)
+    wide_cell = _format_rr_stop_cell(100.0, 130.0, 6.0, None, None)
+    assert wide_cell == "⛔寬9.00% 3.33x"
 
     # 邊界內：risk = 8.5 (8.5% <= 8.5%), reward = 20.0 -> rr = 2.35x >= 2.20 -> ✅
-    ok_cell = _format_rr_stop_cell(100.0, 120.0, 1.0, 92.0, None)
+    ok_cell = _format_rr_stop_cell(100.0, 120.0, 8.5 / 1.5, None, None)
     assert ok_cell == "✅2.35x ($91.5)"

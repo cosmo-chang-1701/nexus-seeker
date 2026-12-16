@@ -31,13 +31,10 @@ from market_analysis import (
     volume_profile,
     vwap_utils,
 )
-from market_analysis.gex_pin_structure import (
-    SUPPORT_FAILURE_MAX_DIST_PCT,
-    support_failure_line,
-)
 from market_analysis.option_expiry_calendar import monthly_opex_date
 from market_analysis.push_engine.clock import to_et
 from market_analysis.push_engine.common import MomentumSnapshot, momentum_from_matrix
+from market_analysis.push_engine.entry_geometry import ch1_structure_invalidation
 from market_analysis.push_engine.sto_cap import StoCapRecord
 from market_analysis.sentiment import max_pain as max_pain_module
 from market_analysis.sentiment_engine import SentimentEngine
@@ -69,6 +66,8 @@ class EdgePinNoise:
     weekly_oi_share: Optional[float]
     weekly_gex_share: Optional[float]
     ex_weekly_call_wall: Optional[float]
+    # 範圍內到期日全數解析成功時 True；僅供 /x 顯示，實盤閘門不讀
+    ex_weekly_ready: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -108,6 +107,8 @@ class Ch1MarketSnapshot:
     weekly_rsi: Optional[float] = None
     lvn_lower_edge: Optional[float] = None
     sma_60: Optional[float] = None
+    # 失效線來自遠端負 GEX PutWall 備援（僅通道 1 使用，通道 4 不得沿用）
+    invalidation_from_put_wall: bool = False
     touched_support: bool = False
     support_label: Optional[str] = None
     upper_target: Optional[float] = None
@@ -163,6 +164,8 @@ def parse_edge_pin_noise(raw: Any) -> Optional[EdgePinNoise]:
 
     complete_raw = raw.get("complete")
     complete = complete_raw if isinstance(complete_raw, bool) else None
+    ready_raw = raw.get("ex_weekly_ready")
+    ex_weekly_ready = ready_raw if isinstance(ready_raw, bool) else None
 
     expiries: tuple[date, ...] = ()
     raw_expiries = raw.get("weekly_expiries")
@@ -187,6 +190,7 @@ def parse_edge_pin_noise(raw: Any) -> Optional[EdgePinNoise]:
         weekly_oi_share=_finite(raw.get("weekly_oi_share")),
         weekly_gex_share=_finite(raw.get("weekly_gex_share")),
         ex_weekly_call_wall=_positive(raw.get("ex_weekly_call_wall")),
+        ex_weekly_ready=ex_weekly_ready,
     )
 
 
@@ -238,16 +242,37 @@ async def _gex_age_minutes(symbol: str, data: dict[str, Any]) -> Optional[float]
 
 
 def _structure_invalidation(
-    profile: dict[float, float], spot: float, atr_15m: Optional[float]
+    profile: dict[float, float],
+    spot: float,
+    atr_15m: Optional[float],
+    put_wall: Optional[float] = None,
+    atr_1d: Optional[float] = None,
 ) -> Optional[float]:
-    supports = [
-        strike
-        for strike, gex in profile.items()
-        if gex > 0
-        and strike < spot
-        and (spot - strike) / spot * 100.0 < SUPPORT_FAILURE_MAX_DIST_PCT
-    ]
-    return support_failure_line(max(supports), atr_15m) if supports else None
+    """通道 1 結構失效線；ATR15 缺失時一律 None（不得退用 PutWall 備援）。"""
+    if _positive(atr_15m) is None:
+        return None
+    return ch1_structure_invalidation(
+        profile,
+        spot=spot,
+        atr_15m=atr_15m,
+        put_wall=put_wall,
+        atr_1d=atr_1d,
+    )
+
+
+async def _put_wall_invalidation(
+    symbol: str,
+    profile: dict[float, float],
+    spot: float,
+    atr_15m: Optional[float],
+    put_wall: Optional[float],
+) -> Optional[float]:
+    """遠端負 GEX PutWall 備援失效線；不符條件或日線 ATR 不可得時為 None。"""
+    # 先以占位 ATR1D 判定 PutWall 是否合格，合格才抓日線
+    if _structure_invalidation(profile, spot, atr_15m, put_wall, 1.0) is None:
+        return None
+    atr_1d = _positive(await atr_utils.fetch_atr_1d(symbol))
+    return _structure_invalidation(profile, spot, atr_15m, put_wall, atr_1d)
 
 
 # ── 牆的歷史 ──────────────────────────────────────────────────────────
@@ -426,6 +451,7 @@ async def load_ch1_market_snapshot(
 
     flip: Optional[float] = None
     invalidation: Optional[float] = None
+    from_put_wall = False
     if spot is not None and profile:
         try:
             flip = _positive(
@@ -435,6 +461,11 @@ async def load_ch1_market_snapshot(
             _failed("Gamma Flip", e)
         try:
             invalidation = _structure_invalidation(profile, spot, atr_15m)
+            if invalidation is None:
+                invalidation = await _put_wall_invalidation(
+                    symbol, profile, spot, atr_15m, put_wall
+                )
+                from_put_wall = invalidation is not None
         except Exception as e:
             _failed("結構失效線", e)
     if flip is None:
@@ -630,6 +661,7 @@ async def load_ch1_market_snapshot(
         gex_is_stale=gex_is_stale,
         stock_gamma_flip=flip,
         structure_invalidation=invalidation,
+        invalidation_from_put_wall=from_put_wall,
         prev_call_wall=prev_wall,
         retest_old_wall=retest_wall,
         volume_breakout=retest_wall is not None,

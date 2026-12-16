@@ -252,7 +252,16 @@ async def test_build_t1_user_card_with_account_reuses_snapshot(
     load = AsyncMock(return_value=snap)
     with patch(f"{_M}.load_account_snapshot", new=load):
         p1_card, loaded = await build_t1_user_card_with_account(
-            None, 7, "ABC", row, metrics, decision, NOW, 0, has_long_stopout_today=False
+            None,
+            7,
+            "ABC",
+            row,
+            metrics,
+            decision,
+            NOW,
+            0,
+            has_long_stopout_today=False,
+            shared_trades_today=0,
         )
         p2_card = await build_t1_user_card(
             None,
@@ -262,9 +271,10 @@ async def test_build_t1_user_card_with_account_reuses_snapshot(
             metrics,
             decision,
             NOW,
-            2,
+            3,
             has_long_stopout_today=False,
             account=loaded,
+            shared_trades_today=0,
         )
     load.assert_awaited_once()
     assert p1_card.tier == "P1" and p2_card.tier == "P2"

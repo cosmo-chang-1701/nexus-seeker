@@ -1,6 +1,7 @@
 """Portfolio and trading position embed builders"""
 
 import discord
+import config
 from cogs.embed_builders._core import (
     NexusEmbed,
     format_cache_age_suffix,
@@ -41,6 +42,10 @@ from market_analysis.gex_wall_depth import (
     thin_wall_threshold,
 )
 from market_analysis.payout_coverage import payout_coverage, short_put_collateral
+from market_analysis.squeeze_entry.evaluator import (
+    SqueezeEvaluation,
+    apply_channel_stop,
+)
 from market_analysis.squeeze_entry.intraday_conflict import (
     assess_intraday_conflict,
 )
@@ -52,6 +57,10 @@ from market_analysis.dynamic_rollover.structural_signals import (
     _scan_resistance_wall_above_spot,
 )
 
+from cogs.embed_builders._x_channel_route import (
+    build_channel_route,
+    mdd_unknown_note,
+)
 from cogs.embed_builders._x_gex_render import (
     render_gex_field_name,
     render_gex_rows,
@@ -1886,6 +1895,48 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
         else None
     )
 
+    # ------------------------------------------------------------------ 通道路由
+    # VWAP 路徑：盤中用當日 VWAP；盤外僅在日期可知時沿用最近常規時段 VWAP
+    route_vwap: Optional[float] = intraday_vwap
+    if not intraday and vwap is not None and vwap > 0.0 and vwap_date is not None:
+        route_vwap = vwap
+    atr_15m_route = _to_float_or_none(data.get("atr_15m"))
+    channel_route = build_channel_route(
+        macro=macro_state,
+        spot=spot,
+        gamma_flip=gamma_flip,
+        net_gex=net_gex_exempt,
+        profile=gex_dict.get("gex_profile"),
+        # 僅真實 15m ATR；不用日線折算備援
+        atr_15m=atr_15m_route,
+        atr_1d=_daily_atr(data),
+        call_wall=_to_float_or_none(gex_dict.get("call_wall")),
+        put_wall=_to_float_or_none(gex_dict.get("put_wall")),
+        sto_records=data.get("sto_cap_records") or (),
+        sto_records_ok=data.get("sto_cap_records_ok", True) is not False,
+        today=today_ny,
+        matrix=matrix,
+        session_vwap=route_vwap,
+        pin_noise=data.get("pin_noise"),
+        # 深度分析缺值時為 0.0，由路由端視為缺失
+        max_pain=_to_float_or_none(data.get("max_pain")),
+        max_pain_degraded=bool(data.get("max_pain_degraded")),
+    )
+    data["x_channel_route"] = channel_route
+    if channel_route is not None:
+        data["x_channel_route_lines"] = list(channel_route.detail_lines)
+        # 有路由時擠壓欄位改用通道停損與寬度上限重算（不沿用日線結構停損）
+        if isinstance(sq_eval, SqueezeEvaluation) and sq_res is not None:
+            sq_res = apply_channel_stop(
+                sq_eval,
+                stop=channel_route.stop_price,
+                max_stop_width_pct=channel_route.stop_cap_pct,
+                spot=spot,
+            ).result
+    else:
+        mdd_note = mdd_unknown_note(macro_state, data.get("macro_mdd_known"))
+        data["x_channel_route_lines"] = [mdd_note] if mdd_note else None
+
     gex_data_ts = _to_float(gex_dict.get("_data_ts"), 0.0)
     degraded_reasons = data_fail_closed_reasons(
         intraday=intraday,
@@ -1925,6 +1976,8 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
             sto_hard_cap=confirmed_cap_strike(
                 data.get("sto_cap_records") or (), spot, as_of=today_ny
             ),
+            channel_route=None if channel_route is None else channel_route.gate,
+            ignore_option_cache=config.X_IGNORE_OPTION_CACHE,
         )
     )
     # 「🔐 進場檢核」頁籤沿用使用者在主面板看到的同一份判定，不另行重算
@@ -2319,7 +2372,9 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
             }.get(status, status)
             reason = (
                 verdict.momentum_reason
-                if status == _sq_rules.STATUS_NONE and verdict.momentum_reason
+                if status == _sq_rules.STATUS_NONE
+                and verdict.momentum_reason
+                and channel_route is None
                 else _strip_reason(str(getattr(sq_res, "reason", "") or ""))
             )
             risk_rows.append(
@@ -2356,7 +2411,12 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
                     else:
                         stop_txt = f" ({fmt_signed_pct(stop_pct)})"
                         stop_dist = -stop_pct
-                        if stop_dist > _BUFFER_MAX_STOP_DISTANCE_PCT * 100:
+                        wide_cap = (
+                            _BUFFER_MAX_STOP_DISTANCE_PCT * 100
+                            if channel_route is None
+                            else channel_route.stop_cap_pct
+                        )
+                        if stop_dist > wide_cap:
                             sz = _to_float_or_none(size)
                             risk = (
                                 f"（{sz:g}%倉≈{sz * stop_dist / 100:.2f}% NAV）"
@@ -2364,7 +2424,12 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
                                 else ""
                             )
                             wide = f" ⚠ 超寬{risk}"
-                subs.append(f"參考停損: ${sq_stop:.2f}{stop_txt}{wide}")
+                stop_label = (
+                    "日線結構參考停損"
+                    if channel_route is None
+                    else f"{channel_route.gate.label} 停損"
+                )
+                subs.append(f"{stop_label}: ${sq_stop:.2f}{stop_txt}{wide}")
             lvn_raw = _to_float_or_none(vp.get("lvn"))
             conflicts = assess_intraday_conflict(
                 matrix,
@@ -2386,6 +2451,9 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
                 else f"🟢 可進場{tier_txt}{cap_tag}"
             )
             risk_rows.append((f"現貨擠壓: {sq_head}", subs))
+
+    if channel_route is not None:
+        risk_rows.append((channel_route.main_line, []))
 
     # 賣 Put (16Δ)
     kelly = data.get("kelly_sizing")

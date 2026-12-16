@@ -87,6 +87,8 @@ def card_for(
     sent: Optional[int] = 0,
     has_long_stopout_today: Optional[bool] = False,
     window_reason: Optional[str] = None,
+    shared: Optional[int] = 0,
+    scenario: Optional[str] = None,
 ) -> T1Card:
     inp = inp or inputs()
     decision = evaluate_t1_entry_gates(inp)
@@ -100,6 +102,8 @@ def card_for(
         sent,
         has_long_stopout_today=has_long_stopout_today,
         window_reason=window_reason,
+        shared_trades_today=shared,
+        cash_scenario=scenario,
     )
 
 
@@ -182,7 +186,8 @@ def test_p1_all_gates_pass_card_layout() -> None:
         "STOP MARKET @ $98.00（寬度 -2.00%",
         "R/R = 3.00",
         "單筆最大止損 $60.00（佔總資金 0.04%）",
-        "當日准入推送 0/2",
+        "當日准入推送 0/3",
+        "熔斷 0/3｜情境 未知｜通道 4 保留額度：可用",
         "同日停損鎖：無",
         "Flip $95.00（+5.26%）",
     ):
@@ -428,9 +433,27 @@ def test_earnings_lookup_failure_card_does_not_claim_pass() -> None:
 
 
 def test_p1_count_cap_p2() -> None:
-    card = card_for(sent=2)
+    card = card_for(sent=3)
     assert card.tier == "P2"
-    assert "單日熔斷：系統今日已推送 2 張准入買點" in card.body_lines[0]
+    assert "單日熔斷：系統今日已推送 3 張准入買點" in card.body_lines[0]
+
+
+def test_shared_count_reserves_ch4_slot_by_scenario() -> None:
+    assert card_for(shared=0).tier == "P1"
+    a = card_for(shared=1)
+    assert a.tier == "P2"
+    assert "情境 A：非通道 4 上限 1 筆" in a.body_lines[0]
+    assert card_for(shared=1, scenario="B").tier == "P1"
+    b = card_for(shared=2, scenario="B")
+    assert b.tier == "P2"
+    assert "情境 B：非通道 4 上限 2 筆" in b.body_lines[0]
+    assert "每日 3 筆熔斷" in card_for(shared=3, scenario="B").body_lines[0]
+
+
+def test_shared_count_unknown_never_p1() -> None:
+    card = card_for(shared=None)
+    assert card.tier == "P2"
+    assert "當日換倉計數讀取失敗" in card.body_lines[0]
 
 
 def test_pin_noise_inline_on_p1() -> None:

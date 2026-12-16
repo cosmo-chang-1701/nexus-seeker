@@ -167,9 +167,9 @@ def test_radar_table_strictly_10_columns_and_renders_new_columns() -> None:
 
     # MTF共振: 🟢🟢🟢🟡 +12.4
     assert row_cols[4] == "🟢🟢🟢🟡 +12.4"
-    # R/R: reward = 110 - 100 = 10; structural_line = 96 - 0.4 = 95.6;
-    # risk = max(2.5*0.8=2.0, 100*0.02=2.0, 100-95.6=4.4) = 4.4 -> rr=2.27 >= 2.20
-    assert row_cols[5] == "✅2.27x ($95.6)"
+    # R/R: reward = 110 - 100 = 10; 支撐 96 距現價 4% > 2% 不納入;
+    # risk = max(1.5*0.8=1.2, 100*0.025=2.5) = 2.5 -> rr=4.00 >= 2.20
+    assert row_cols[5] == "✅4.00x ($97.5)"
     # 事件/痛點: 36h🚨 and MP+25.0%🚨
     assert row_cols[6] == "E:36h🚨 / MP+25.0%🚨"
     # IV / EM-Z
@@ -204,11 +204,11 @@ def test_rr_column_hard_cap_sto_and_sub10_formatting_and_threshold() -> None:
         atr_14=0.0,
         atr_15m=0.1,
     )
-    # reward = 10.0 - 8.0 = 2.0; structural = 7.6 - 0.05 = 7.55 (risk=0.45);
-    # risk = max(0.15, 0.20, 0.45) = 0.45 -> rr = 4.44x, stop = $7.55 (<10 -> .2f)
+    # reward = 10.0 - 8.0 = 2.0; 支撐 7.6 距現價 5% > 2% 不納入;
+    # risk = max(0.15, 0.20) = 0.20 -> rr = 10.00x, stop = $7.80 (<10 -> .2f)
     embeds_low = _build([row_low])
     cols_low = [c.strip() for c in _table_lines(embeds_low[0])[2].strip("|").split("|")]
-    assert cols_low[5] == "✅4.44x ($7.55)"
+    assert cols_low[5] == "✅10.00x ($7.80)"
 
     # Just below 2.20x -> ⛔
     row_fail_rr = _base_row(
@@ -223,13 +223,13 @@ def test_rr_column_hard_cap_sto_and_sub10_formatting_and_threshold() -> None:
         },
         atr_15m=0.8,
     )
-    # reward=5.0; structural_line = 95.0 - 0.5*0.8 = 94.6 -> risk = 100.0 - 94.6 = 5.4
-    # rr = 5.0 / 5.4 = 0.93x < 2.20 -> ⛔0.93x ($94.6)
+    # reward=5.0; 支撐 95 距現價 5% > 2% 不納入 -> risk = 2.5
+    # rr = 5.0 / 2.5 = 2.00x < 2.20 -> ⛔2.00x ($97.5)
     embeds_fail = _build([row_fail_rr])
     cols_fail = [
         c.strip() for c in _table_lines(embeds_fail[0])[2].strip("|").split("|")
     ]
-    assert cols_fail[5] == "⛔0.93x ($94.6)"
+    assert cols_fail[5] == "⛔2.00x ($97.5)"
 
     # No overhead target -> --
     row_no_target = _base_row(
@@ -241,7 +241,7 @@ def test_rr_column_hard_cap_sto_and_sub10_formatting_and_threshold() -> None:
     cols_none = [
         c.strip() for c in _table_lines(embeds_none[0])[2].strip("|").split("|")
     ]
-    assert cols_none[5] == "--"
+    assert cols_none[5] == "--（$97.5）"
 
 
 def test_event_max_pain_tiers_and_far_expiry_handling() -> None:

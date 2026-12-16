@@ -246,6 +246,20 @@ async def test_daily_counters_red_lockout_and_failure_fallback(
     assert push_state.MODE_DRY_RUN == ch1.MODE
 
 
+@pytest.mark.parametrize(("cash", "scenario"), [(None, "A"), (50000.0, "B")])
+async def test_card_shows_cash_scenario_from_account(
+    c: Ch1Harness, w: Wiring, cash: Optional[float], scenario: str
+) -> None:
+    original = c._account
+
+    async def account(*args: Any, **kwargs: Any) -> Any:
+        return replace(await original(*args, **kwargs), cash=cash)
+
+    with patch(f"{N}.load_account_snapshot", side_effect=account):
+        row = await one(c)
+    assert f"情境 {scenario} ｜ 通道 4 保留額度：可用" in item5(row)
+
+
 @pytest.mark.parametrize(("spot", "tagged"), [(150.0, True), (265.01, False)])
 async def test_mid_price_tag(
     c: Ch1Harness, w: Wiring, spot: float, tagged: bool

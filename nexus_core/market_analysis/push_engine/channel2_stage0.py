@@ -43,6 +43,10 @@ STAGE0_STOP_BUFFER_PCT: float = 2.0
 STAGE0_STOP_BUFFER_MIN_PCT: float = 1.5  # 僅記錄規格範圍下界，計算不使用
 STAGE0_MAX_LOSS_PCT_NAV: float = 0.2
 STAGE0_MIN_REBOUND_RR: float = 1.5
+# PRE_CALIBRATION：20 日 LVN 低於盤中低點超過此幅度即視為射程外，停損不採用。
+# 注意：忽略遠端 LVN 會拉高停損價，R/R 與股數因此上升（可能放行原本否決的訊號）；
+# 股數仍受單筆虧損與名目上限限制。
+STAGE0_LVN_MAX_BELOW_LOW_PCT: float = 1.5
 
 _PRIORITY: str = "P1"
 _STAGE: int = 0
@@ -210,7 +214,13 @@ def evaluate_channel2(
     # 停損與風險
     base_low = inputs.intraday_low
     if inputs.lvn_lower_edge is not None and math.isfinite(inputs.lvn_lower_edge):
-        base_low = min(base_low, inputs.lvn_lower_edge)
+        lvn_floor = inputs.intraday_low * (1.0 - STAGE0_LVN_MAX_BELOW_LOW_PCT / 100.0)
+        if inputs.lvn_lower_edge >= lvn_floor - _CMP_EPS:
+            base_low = min(base_low, inputs.lvn_lower_edge)
+        else:
+            notes.append(
+                f"20 日 LVN 低於盤中低點逾 {STAGE0_LVN_MAX_BELOW_LOW_PCT:g}%（射程外），停損不採用"
+            )
     stop = base_low * (1.0 - STAGE0_STOP_BUFFER_PCT / 100.0)
     risk = inputs.spot - stop
     reward: Optional[float] = None

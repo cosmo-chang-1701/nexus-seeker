@@ -40,7 +40,11 @@ from market_analysis.push_engine.router import (
     RegimeDecision,
     route_regime,
 )
-from market_analysis.push_engine.silence_gate import MacroEvent, SessionContext
+from market_analysis.push_engine.silence_gate import (
+    MacroEvent,
+    SessionContext,
+    classify_cash_scenario,
+)
 from market_analysis.regime_profile import (
     PROFILE_MODE_AUTO,
     REGIME_PROFILE_CONSERVATIVE,
@@ -408,8 +412,9 @@ async def build_t1_user_card_with_account(
     decision: T1EntryDecision,
     now_et: datetime,
     p1_sent_today: Optional[int],
-    has_long_stopout_today: Optional[bool] = False,
+    has_long_stopout_today: Optional[bool] = None,
     account: Optional[AccountSnapshot] = None,
+    shared_trades_today: Optional[int] = None,
 ) -> tuple[T1Card, Optional[AccountSnapshot]]:
     funding: Optional[T1Funding] = None
     funding_reasons: tuple[str, ...] = ()
@@ -463,6 +468,14 @@ async def build_t1_user_card_with_account(
         has_long_stopout_today=has_long_stopout_today,
         window_reason=window_reason,
         stage1_shares=stage1_shares,
+        shared_trades_today=shared_trades_today,
+        cash_scenario=(
+            "A"
+            if loaded_account is None
+            else classify_cash_scenario(
+                loaded_account.cash, loaded_account.red_line, loaded_account.nav
+            )
+        ),
     )
     return card, loaded_account
 
@@ -476,8 +489,9 @@ async def build_t1_user_card(
     decision: T1EntryDecision,
     now_et: datetime,
     p1_sent_today: Optional[int],
-    has_long_stopout_today: Optional[bool] = False,
+    has_long_stopout_today: Optional[bool] = None,
     account: Optional[AccountSnapshot] = None,
+    shared_trades_today: Optional[int] = None,
 ) -> T1Card:
     card, _ = await build_t1_user_card_with_account(
         bot,
@@ -490,5 +504,6 @@ async def build_t1_user_card(
         p1_sent_today,
         has_long_stopout_today=has_long_stopout_today,
         account=account,
+        shared_trades_today=shared_trades_today,
     )
     return card

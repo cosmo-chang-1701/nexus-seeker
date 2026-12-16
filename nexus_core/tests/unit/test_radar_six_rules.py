@@ -198,7 +198,7 @@ def test_macro_deep_b_and_c_override_non_protective_but_keep_protective(
         atr_15m=1.0,
     )
     embed = _render([normal_row, protective_row], macro_state=macro)
-    assert f"大盤體制：{macro.label}" in (embed.description or "")
+    assert f"大盤體制：{macro.detail_label}" in (embed.description or "")
     rows = _table_rows(embed)
     assert rows[0][9] == g.LABEL_MACRO_OVERRIDE
     assert rows[1][9].startswith("🔴")
@@ -210,7 +210,7 @@ def test_macro_a_and_shallow_b_and_unknown_do_not_override(
     macro: Optional[MacroState],
 ) -> None:
     embed = _render([_row("OK")], macro_state=macro)
-    expected_label = macro.label if macro is not None else g.UNKNOWN_MACRO.label
+    expected_label = (macro or g.UNKNOWN_MACRO).detail_label
     assert f"大盤體制：{expected_label}" in (embed.description or "")
     rows = _table_rows(embed)
     assert rows[0][9] != g.LABEL_MACRO_OVERRIDE
@@ -354,10 +354,14 @@ def test_weekly_dominated_cancels_positive_gamma_escort_net_in_rth() -> None:
 
 
 def test_rr_8_5_pct_boundary_and_new_formula_and_provisional_ignored() -> None:
-    # 8.50% 正好在邊界內：price=100, support=91.5, atr_15m=0 -> stop=91.5 (8.5%), target=130 -> rr=3.53x
-    assert _format_rr_stop_cell(100.0, 130.0, 0.0, 91.5, None) == "✅3.53x ($91.5)"
-    # 8.51% 超標 -> 顯示 TEXT_STOP_TOO_WIDE
-    assert _format_rr_stop_cell(100.0, 130.0, 0.0, 91.49, None) == g.TEXT_STOP_TOO_WIDE
+    # 8.50% 正好在邊界內：price=100, 1.5×ATR15=8.5 -> stop=91.5, target=130 -> rr=3.53x
+    assert (
+        _format_rr_stop_cell(100.0, 130.0, 8.5 / 1.5, None, None) == "✅3.53x ($91.5)"
+    )
+    # 8.51% 超標 -> 仍顯示實際寬度與 R/R
+    assert (
+        _format_rr_stop_cell(100.0, 130.0, 8.51 / 1.5, None, None) == "⛔寬8.51% 3.53x"
+    )
 
     # 新公式最低停損為 2.5% * price (2.5) 與 1.5 * atr_15m，且 PROVISIONAL 不作 target
     provisional = _cap("PROVISIONAL_CAP_WARNING", strike=105.0)

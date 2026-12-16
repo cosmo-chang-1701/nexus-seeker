@@ -26,6 +26,7 @@ from market_analysis.push_engine.capital_guard import (
 )
 from market_analysis.push_engine.ch1_mechanisms import PinNoiseResult, RetestPlan
 from market_analysis.push_engine.channel3_rs_leader import RS_MAX_ACTIVE
+from market_analysis.push_engine.channel4_catalyst_rebound import Ch4Evaluation
 from market_analysis.push_engine.clock import format_utc8
 from market_analysis.push_engine.common import (
     CH4_ACTION_BREAKEVEN_LOCK,
@@ -78,6 +79,8 @@ _ENTRY_KIND_TAG: dict[str, str] = {
     "RETEST": "回踩切入",
     "CH4_DUAL_RESONANCE": "短線雙週期反轉共振",
 }
+# 通道 4 路徑 A 沿用 CH4_DUAL_RESONANCE 型態，但卡片須標示實際准入路徑
+_CH4_PATH_A_TAG: str = "日線動能（路徑 A）"
 # STO 封頂狀態之繁體中文顯示標籤（明確區分 DTE 雜訊／週內壓力／盤中暫定警示／確認硬封頂）
 _STO_CAP_STATUS_LABEL: dict[str, str] = {
     "WEEKLY_PIN_NOISE": "週選釘住雜訊（DTE 0–2，非中線封頂）",
@@ -206,6 +209,8 @@ class ComplianceSnapshot:
     ch2_count: Optional[int] = None
     ch3_count: Optional[int] = None
     ch4_count: int = 0
+    cash_scenario: Optional[str] = None
+    ch4_reserve_available: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -320,6 +325,10 @@ def _compliance_line(
     parts.append(
         f"熔斷 {compliance.active_trades_today}/{DAILY_CIRCUIT_BREAKER_MAX_TRADES}"
     )
+    parts.append(f"情境 {compliance.cash_scenario or '未知'}")
+    reserve = compliance.ch4_reserve_available
+    reserve_text = "未知" if reserve is None else ("可用" if reserve else "已用")
+    parts.append(f"通道 4 保留額度：{reserve_text}")
     parts.append(f"同日停損鎖：{compliance.has_long_stopout_today}")
     parts.append(f"第 0 段持有 {compliance.stage0_count}/{profile.stage0_max_tickers}")
     parts.append(f"通道 3 持有 {compliance.rs_leader_count}/{RS_MAX_ACTIVE}")
@@ -566,6 +575,8 @@ def build_p1_card(
         profile=profile,
     )
     tag = _ENTRY_KIND_TAG.get(evaluation.entry_kind or "")
+    if isinstance(evaluation, Ch4Evaluation) and evaluation.momentum_path_a:
+        tag = _CH4_PATH_A_TAG
     if tag is not None:
         item5 += f" ｜ {tag}"
     if is_ch4:

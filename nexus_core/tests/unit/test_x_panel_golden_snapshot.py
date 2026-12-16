@@ -298,7 +298,7 @@ def test_golden_title_description_footer() -> None:
     assert e.title == "🌌 標的分析中心: NET [盤前｜GEX 舊快照 9h]"
     assert e.description == (
         "🚦 判定: ⏸ 觀察名單（快取逾時）（阻擋：快取逾時（GEX 非最近 RTH 快照）"
-        "｜W/3D 動能轉弱｜ISM 1.2d／非農 2.2d｜期權快取（上次盤中 IV））"
+        "｜W/3D 動能轉弱｜ISM 1.2d／非農 2.2d｜關鍵欄位缺失（Vol PCR））｜ℹ️ 期權快取"
     )
     assert e.footer.text == "🌌 Nexus Seeker • /settle_hedge • /event_impact"
 

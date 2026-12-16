@@ -4,9 +4,9 @@
 算好再傳入；本模組只負責與 K 線相關的部分，讓進場顧問與加碼共用同一份判定。
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import market_time
 from market_analysis.atr_utils import compute_atr_14_from_daily_df
@@ -32,6 +32,35 @@ class SqueezeEvaluation:
     matrix: PsqMatrix
     resistance: Optional[ResistanceContext]
     rsi_reentry: Optional[RsiReentryStatus] = None
+    # 本次判定的輸入，供 `apply_channel_stop` 以通道停損原樣重算
+    hard_vetoes: Tuple[str, ...] = ()
+    downgrade_reason: Optional[str] = None
+    spot: Optional[float] = None
+    session_vwap: Optional[float] = None
+    is_short_gamma: bool = False
+
+
+def apply_channel_stop(
+    ev: SqueezeEvaluation,
+    *,
+    stop: Optional[float],
+    max_stop_width_pct: float,
+    spot: Optional[float] = None,
+) -> SqueezeEvaluation:
+    """以路由到的通道停損與寬度上限重算進場結果；其餘輸入與原判定相同（純函式）。"""
+    result = evaluate_squeeze_entry(
+        ev.matrix,
+        ev.resistance,
+        list(ev.hard_vetoes),
+        ev.downgrade_reason,
+        spot=spot if spot is not None else ev.spot,
+        max_stop_width_pct=max_stop_width_pct,
+        session_vwap=ev.session_vwap,
+        is_short_gamma=ev.is_short_gamma,
+        stop_override=stop,
+        use_reference_stop=False,
+    )
+    return replace(ev, result=result)
 
 
 async def evaluate_symbol(
@@ -68,4 +97,14 @@ async def evaluate_symbol(
         session_vwap=session_vwap,
         is_short_gamma=is_short_gamma,
     )
-    return SqueezeEvaluation(result, matrix, resistance, rsi_reentry=rsi_reentry)
+    return SqueezeEvaluation(
+        result,
+        matrix,
+        resistance,
+        rsi_reentry=rsi_reentry,
+        hard_vetoes=tuple(hard_vetoes or ()),
+        downgrade_reason=downgrade_reason,
+        spot=spot,
+        session_vwap=session_vwap,
+        is_short_gamma=is_short_gamma,
+    )

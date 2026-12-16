@@ -138,6 +138,12 @@ PUSH_ENGINE_DRY_RUN_LOG_ENABLED = (
 )
 
 
+# /x 盤後／盤前沿用上次盤中 IV（STORED_IV）時是否僅顯示 ℹ️ 期權快取徽章、不列入
+# 阻擋原因 (預設開啟)。盤中抓取失敗仍照常阻擋；推播引擎閘門不受此旗標影響。
+X_IGNORE_OPTION_CACHE = (
+    get_env_or_secret("X_IGNORE_OPTION_CACHE", "true").lower() == "true"
+)
+
 # GEX 牆突破／跌破推播開關 (預設開啟)：只關閉推播，錨點與事件的資料蒐集照常進行。
 WALL_BREAK_ALERT_ENABLED = (
     get_env_or_secret("WALL_BREAK_ALERT_ENABLED", "true").lower() == "true"

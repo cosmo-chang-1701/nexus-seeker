@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import math
 import re
 from typing import (
     TYPE_CHECKING,
@@ -209,6 +210,41 @@ async def _evaluate_squeeze_for_panel(
         return await evaluate_symbol(symbol, spot, vetoes, downgrade)
     except Exception as e:
         logger.warning(f"[{symbol}] /x 擠壓評估失敗: {e}")
+        return None
+
+
+async def _is_mdd_known(user_id: int) -> Optional[bool]:
+    """30 日滾動回撤是否可得（唯讀）；讀取失敗視為未知（False）。"""
+    try:
+        from services import mdd_guard_service
+
+        view = await mdd_guard_service.get_effective_mdd_view(user_id)
+        dd = view.last_dd
+        return (
+            isinstance(dd, (int, float))
+            and not isinstance(dd, bool)
+            and math.isfinite(dd)
+        )
+    except Exception as e:
+        logger.warning(f"/x 讀取 MDD 狀態失敗 (uid={user_id}): {e}")
+        return False
+
+
+async def _load_pin_noise(symbol: str, gex_data: Any) -> Optional[Any]:
+    """edge 的 pin_noise（剔週選 CallWall）。GEX 來源沒有該鍵（即時抓取備援）時
+    讀 edge 背景快取，不觸發爬蟲；任何失敗回 None。"""
+    try:
+        from services.push_engine_ch1_inputs import parse_edge_pin_noise
+
+        source = gex_data if isinstance(gex_data, dict) else {}
+        if "pin_noise" not in source:
+            from services import edge_cache_client
+
+            cached = await edge_cache_client.get_cached_gex(symbol)
+            source = cached["data"] if cached else {}
+        return parse_edge_pin_noise(source.get("pin_noise"))
+    except Exception as e:
+        logger.warning(f"[{symbol}] /x 讀取 pin_noise 失敗: {e}")
         return None
 
 
@@ -751,7 +787,9 @@ class SymbolDeepDiveMixin:
                 logger.debug(f"[{symbol}] 取得 market_regime 失敗: {e}")
                 market_regime_val = None
         result["market_regime"] = market_regime_val
-        result["macro_state"] = await get_shared_macro_state()
+        result["macro_state"] = await get_shared_macro_state(user_id)
+        result["macro_mdd_known"] = await _is_mdd_known(user_id)
+        result["pin_noise"] = await _load_pin_noise(symbol, gex_profile_data)
 
         # STO 封頂追蹤恆為啟用（讀取失敗仍不等於沒有封頂）
         result["sto_tracking_enabled"] = True

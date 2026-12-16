@@ -88,10 +88,12 @@ Yahoo 期權鏈在收盤後至開盤前會重置 `openInterest`（隔夜實測�
 `nexus_edge_scraper/pin_noise.py` 量測即期合約（DTE ≤ 2）在現行 CallWall 上的集中度。edge 只做量測，分類門檻在 core（[`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.20）。
 
 **觸發與節流**：背景輪詢 `_poll_symbol` 寫入有效 GEX 快照後呼叫 `maybe_refresh_pin_noise`。
-- 只在美東週四／週五，且 `_is_us_market_hours()` 成立（週一至週五 9:30–16:00 ET，不處理國定假日）。
+- 美東週一至週五（每個交易日），且 `_is_us_market_hours()` 成立（週一至週五 9:30–16:00 ET，不處理國定假日）。原本僅週四／週五，額外抓取日由每週 2 天增為 5 天；節流常數不變。
 - 同一標的至少間隔 1200 秒（20 分鐘，成敗都計一次嘗試）；若現行 `call_wall` 相較上次嘗試出現異動（`abs(call_wall - prev_wall) > 1e-6`），則繞過間隔節流立即重抓。
-- 每輪最多 4 檔；若因最近到期日 DTE > 2 或超過 6 個到期日而提前結束未抓多到期日期權鏈，會安全退還本輪額度（下限為 0）。`poll_once` 排程將非優先批次置於前面，並依「已使用＋待處理」非優先標的數動態保留 `pin_noise` 名額（保留總上限為每輪上限減 1，即最多 3 檔，確保雙方各至少保留 1 個名額；未用到或失敗時即時釋放），避免任一方因數量或併發搶先而餓死。
-- 最近到期日 DTE > 2 時不寫入。
+- 每輪最多 4 檔；若超過 6 個到期日，或沒有即期合約且找不到月線，而未抓多到期日期權鏈，會安全退還本輪額度（下限為 0）；只要抓了期權鏈（含沒有即期合約的情形）就計入額度，不退還。`poll_once` 排程將非優先批次置於前面，並依「已使用＋待處理」非優先標的數動態保留 `pin_noise` 名額（保留總上限為每輪上限減 1，即最多 3 檔，確保雙方各至少保留 1 個名額；未用到或失敗時即時釋放），避免任一方因數量或併發搶先而餓死。
+- 依最近到期日分兩種情形：
+  - 有即期合約（DTE ≤ 2）：量測占比與剔除週選後的 CallWall；範圍內全部解析成功時 `complete` 與 `ex_weekly_ready` 皆為 `true`。
+  - 沒有即期合約（最近到期日 DTE > 2）：仍抓範圍內期權鏈並寫入，`weekly_expiries` 為空、占比與合計為 `null`、`complete = false`；全部解析成功時 `ex_weekly_ready = true`，`ex_weekly_call_wall` 以範圍內所有到期日計算。
 - 到期日範圍為「今日起至下一個月線 OpEx」（月線指第三個週五，該週五未掛牌時為前一天；且 DTE > 2）。超過 6 個到期日時不抓期權鏈，直接標記不完整。
 - 每次 refresh 只建一個 `yf.Ticker`：先以不帶到期日的 `ticker.option_chain()` 單一 HTTP 請求同時取得到期日清單與最近到期日完整期權鏈（含 calls／puts，`lastTradeDate` 轉為字串），若 `expiries[0]` 落在目標範圍內即直接複用，其餘 N − 1 個到期日才各自打一次請求（總計 N 次請求，N ≤ 6），期權鏈之間隨機延遲 0.5–1.5 秒；某一到期日抓取回傳空值即停止後續請求。捕獲的最近到期日期權鏈亦會透過 `out_nearest_chain` 交還 `_poll_symbol` 直接寫入快取與 OI 就緒度紀錄，省去同一輪重複呼叫 `fetch_nearest_option_chain`。
 - 非優先標的約 25 分鐘輪到一次；20 分鐘間隔門檻嚴格小於 25 分鐘輪轉週期，因此非優先標的每次輪到即可更新（實際約 25 分鐘一次），相較 core 端 60 分鐘過期門檻留有 35 分鐘以上餘裕。
@@ -106,20 +108,21 @@ Yahoo 期權鏈在收盤後至開盤前會重置 `openInterest`（隔夜實測�
 | `weekly_expiries`／`weekly_dte` | DTE 0–2 的到期日與其 DTE |
 | `monthly_expiry` | 範圍終點的月線到期日（找不到為 `null`） |
 | `expiries_used` | 成功解析的到期日 |
-| `complete` | 範圍內每個到期日都解析成功才為 `true` |
+| `complete` | 存在即期合約且範圍內每個到期日都解析成功才為 `true`（占比可用） |
 | `weekly_call_oi`／`total_call_oi` | CallWall 履約價上的 Call OI（即期合約／範圍合計） |
 | `weekly_call_gex`／`total_call_gex` | 同上，Call GEX |
 | `weekly_oi_share`／`weekly_gex_share` | 上兩組的即期占比（0–1；分母為 0 時 `null`） |
-| `ex_weekly_call_wall` | 剔除即期合約後，現價上方正 Call GEX 最大的履約價 |
+| `ex_weekly_call_wall` | 剔除即期合約後，現價上方正 Call GEX 最大的履約價（沒有符合者為 `null`） |
+| `ex_weekly_ready` | 範圍內每個到期日都抓取並解析成功才為 `true`，此時 `ex_weekly_call_wall` 可信；與是否有即期合約無關 |
 
-缺值一律為 `null`，不以 0 代替。任一到期日的鏈抓取或解析失敗，或沒有任何正 OI 的 call，即 `complete = false`。寫入端以 `allow_nan=False` 序列化，讀取端遇非有限值或非物件回 `null`。
+缺值一律為 `null`，不以 0 代替。任一到期日的鏈抓取或解析失敗，或沒有任何正 OI 的 call，即 `complete = false` 且 `ex_weekly_ready = false`。寫入端以 `allow_nan=False` 序列化，讀取端遇非有限值或非物件回 `null`。
 
 **ET 日期**：GEX 抓取的「今日」改用 `today_et()`（America/New_York），不再用主機本地日期。
 
 **相容性與已知限制**：
 - 舊版 edge 的回應沒有 `pin_noise` 鍵；core 視為未提供，週四／週五判 `UNKNOWN`（fail-closed）。edge 須重建映像並重新部署後才會產生資料。
 - 只有快取端點帶 `pin_noise`；core 的即時抓取（`/api/v1/scrape/options/{symbol}/gex`）回應沒有此欄位，採用即時抓取結果時同樣視為未提供。
-- 最近到期日的 DTE > 2 時 edge 不寫入 `pin_noise`。因此只有月選的標的在非月選到期週的週四／週五，真實資料下 core 判 `UNKNOWN`（fail-closed；沒有資料或資料過期），而不是 `NOT_APPLICABLE`。
+- 沒有即期合約時 payload 的 `complete = false`。因此只有月選的標的在非月選到期週的週四／週五，真實資料下 core 判 `UNKNOWN`（fail-closed；分到期資料不完整），而不是 `NOT_APPLICABLE`。週一至週三 core 一律判 `NOT_APPLICABLE`，不受每日產出影響。
 
 ---
 
@@ -245,7 +248,7 @@ flowchart TD
   - `_maybe_prune_gex_history`: 每個美東日期最多一次的保留期清理
   - `_poll_symbol`: 寫入有效 GEX 快照後觸發 `maybe_refresh_pin_noise`
 - `nexus_edge_scraper/pin_noise.py`
-  - `maybe_refresh_pin_noise`／`compute_pin_noise`: 週選釘住量測（節流與 payload 契約見 §2.6）
+  - `maybe_refresh_pin_noise`／`compute_pin_noise`: 週選釘住量測與剔除週選後的 CallWall（節流與 payload 契約見 §2.6）
 - `nexus_edge_scraper/local_api/cache_and_sync.py`
   - `GET /api/v1/cache/gex/{symbol}`（回傳 spot／net_gex／net_gex_dte_le2／net_gex_dte_gt2／牆位／gex_profile／expiry／pin_noise）
   - `GET /api/v1/cache/gex/history/{symbol}`（`since`／`until`／`limit`，以 `next_since` 分頁）

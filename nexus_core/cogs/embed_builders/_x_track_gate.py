@@ -48,6 +48,8 @@ _REASON_IV_FETCH_FAILED: str = "IV 抓取失敗（沿用上次記錄值）"
 _REASON_IV_OFF_HOURS: str = "期權快取（上次盤中 IV）"
 _REASON_GEX_STALE: str = "GEX 沿用舊快照"
 _NAME_EARNINGS: str = "財報"
+_BADGE_OPTION_CACHE: str = "期權快取"
+_STOP_CAP_EPS: float = 1e-9
 
 
 @dataclass(frozen=True)
@@ -148,6 +150,31 @@ def events_within(catalysts: Optional[Sequence[Any]], hours: float) -> list[KeyE
 
 
 @dataclass(frozen=True)
+class ChannelRouteGate:
+    """/x 路由到的通道（CH1／CH4）之閘門輸入。百分比為百分點。"""
+
+    channel: str
+    momentum_exempt: bool
+    path_reason: Optional[str]
+    stop_width_pct: Optional[float]
+    stop_cap_pct: float
+    rr: Optional[float]
+    rr_min: float
+    room_pct: Optional[float]
+    room_min: float
+    # 無法驗證天花板等資料缺口（fail-closed 阻擋）
+    data_gap: Optional[str] = None
+    # 幾何葉節點以量化前原始距離判定（與實盤一致），不得改用量化後寬度比較
+    too_wide: bool = False
+    # 通道 4 Max Pain 否決文字（含缺值／降級）；通過為 None
+    max_pain_reason: Optional[str] = None
+
+    @property
+    def label(self) -> str:
+        return "通道 1" if self.channel == "CH1" else "通道 4"
+
+
+@dataclass(frozen=True)
 class TrackGateInput:
     matrix: Optional[Mapping[str, Any]]
     squeeze_reason: Optional[str]
@@ -173,6 +200,8 @@ class TrackGateInput:
     # 呼叫端只傳「現價上方的 CONFIRMED_HARD_CAP」履約價
     sto_hard_cap: Optional[float] = None
     earnings_lock_hours: float = EARNINGS_LOCK_HOURS
+    channel_route: Optional[ChannelRouteGate] = None
+    ignore_option_cache: bool = False
 
 
 @dataclass(frozen=True)
@@ -181,11 +210,14 @@ class TrackGateVerdict:
     reasons: tuple[str, ...]
     label: str
     momentum_reason: Optional[str]
+    # 僅資訊提示，不影響 blocked／label
+    info_badges: tuple[str, ...] = ()
 
     def line(self) -> str:
+        text = f"🚦 判定: {self.label}"
         if self.blocked:
-            return f"🚦 判定: {self.label}（阻擋：{'｜'.join(self.reasons)}）"
-        return f"🚦 判定: {self.label}"
+            text += f"（阻擋：{'｜'.join(self.reasons)}）"
+        return text + "".join(f"｜ℹ️ {b}" for b in self.info_badges)
 
 
 def _finite_float(value: Any) -> Optional[float]:
@@ -205,6 +237,12 @@ def _entry_field(entry: Any, key: str) -> Any:
 
 
 def _momentum_reason(inp: TrackGateInput) -> Optional[str]:
+    route = inp.channel_route
+    if route is not None and route.channel == "CH4":
+        # 通道 4：動能只看路徑 A／B；W／3D 與多頭前提不再阻擋
+        if route.momentum_exempt:
+            return None
+        return route.path_reason or "通道 4 動能路徑未過"
     weak: list[str] = []
     matrix = inp.matrix or {}
     for tf in _MOMENTUM_TIMEFRAMES:
@@ -277,10 +315,40 @@ def _heavy_put_bto_reason(inp: TrackGateInput) -> Optional[str]:
 
 
 def _wide_stop_reason(inp: TrackGateInput) -> Optional[str]:
+    route = inp.channel_route
+    if route is not None:
+        width = _finite_float(route.stop_width_pct)
+        if route.too_wide:
+            shown = "--" if width is None else f"{width:.2f}%"
+            return f"停損過寬 {shown} > {route.stop_cap_pct:.1f}%"
+        return None
     stop_pct = _finite_float(inp.squeeze_stop_pct)
     if stop_pct is not None and stop_pct > STOP_WIDTH_MAX_PCT:
         return f"停損過寬 {stop_pct:.1f}% > {STOP_WIDTH_MAX_PCT:.1f}%"
     return None
+
+
+def _route_rr_reason(inp: TrackGateInput) -> Optional[str]:
+    """通道首牆 R/R 與上檔空間；缺值一律 fail-closed。"""
+    route = inp.channel_route
+    if route is None:
+        return None
+    parts: list[str] = []
+    rr = _finite_float(route.rr)
+    if rr is None:
+        parts.append("首牆 R/R 無法計算")
+    elif rr < route.rr_min - _STOP_CAP_EPS:
+        parts.append(f"首牆 R/R {rr:.2f}x < {route.rr_min:.2f}x")
+    room = _finite_float(route.room_pct)
+    if room is not None and room < route.room_min - _STOP_CAP_EPS:
+        parts.append(f"空間 {room:.2f}% < {route.room_min:.1f}%")
+    if route.data_gap:
+        parts.append(route.data_gap)
+    return f"{route.label} {'／'.join(parts)}" if parts else None
+
+
+def _route_max_pain_reason(inp: TrackGateInput) -> Optional[str]:
+    return None if inp.channel_route is None else inp.channel_route.max_pain_reason
 
 
 def _event_reason(inp: TrackGateInput) -> Optional[str]:
@@ -326,7 +394,11 @@ def _data_reason(inp: TrackGateInput) -> Optional[str]:
     if inp.iv_source == "HV_PROXY":
         return _REASON_IV_HV_PROXY
     if inp.iv_source == "STORED_IV":
-        return _REASON_IV_FETCH_FAILED if inp.intraday else _REASON_IV_OFF_HOURS
+        # 盤中代表抓取失敗，一律阻擋；盤外忽略快取時續查 GEX／欄位缺失
+        if inp.intraday:
+            return _REASON_IV_FETCH_FAILED
+        if not inp.ignore_option_cache:
+            return _REASON_IV_OFF_HOURS
     # 數據降級原因已列出 GEX 時不重複揭露
     if inp.gex_stale and not any(
         r.startswith("GEX ") for r in inp.data_degraded_reasons
@@ -358,6 +430,8 @@ def evaluate_track_gate(inp: TrackGateInput) -> TrackGateVerdict:
         _sto_reason(inp),
         _heavy_put_bto_reason(inp),
         _wide_stop_reason(inp),
+        _route_rr_reason(inp),
+        _route_max_pain_reason(inp),
         _event_reason(inp),
         _data_reason(inp),
     )
@@ -384,4 +458,11 @@ def evaluate_track_gate(inp: TrackGateInput) -> TrackGateVerdict:
         reasons=reasons,
         label=label,
         momentum_reason=momentum,
+        info_badges=(
+            (_BADGE_OPTION_CACHE,)
+            if inp.ignore_option_cache
+            and inp.iv_source == "STORED_IV"
+            and not inp.intraday
+            else ()
+        ),
     )
