@@ -5,9 +5,11 @@
 - 適用體制：體制 A 與體制 B 淺負（VTS ≤ 1.00 且 MDD 健康）採全額零股；
   體制 B 深負（< -1.0%，未達體制 C）在 VTS ≤ 1.00 且 MDD 健康時開放減半零股額度
   （名目 ≤ 4.0% NAV、單筆風險 ≤ 0.20% NAV）；VTS > 1.00（期限倒掛）或體制 C 一律封鎖。
-- 兩條准入路徑（皆須 (+) LONG_GAMMA、15m > 0、站上當日 VWAP、有效天花板空間 ≥ 2.0%、Max Pain 偏離 ≤ 18.0%）：
+- 三條准入路徑（皆須 (+) LONG_GAMMA、15m > 0、站上當日 VWAP、有效天花板空間 ≥ 2.0%、Max Pain 偏離 ≤ 18.0%）：
   1. 催化反彈：可驗證催化劑 + 日線催化動能（豁免 W／3D 與擠壓解除）。
   2. 短線雙週期反轉共振：65m > 0 且 15m > 0，且至第一道目標牆 R/R ≥ 1.00x（豁免 W／3D 負值與鎖 1 催化劑）。
+  3. 日線動能（路徑 A）：D > 0 且 15m > 0（不要求 65m、不要求催化劑）；沿用 `CH4_DUAL_RESONANCE`
+     進場型態，R/R、空間、停損與保本鎖和路徑 2 相同。
 - 最多同時持有 1 檔通道 4 部位；嚴禁 Covered Call 與 −3x 反向槓桿。
 - 停損採用 US $0.01 Tick（ROUND_HALF_UP）量化，單筆寬度 > 8.5% 或不足 1 股即放棄訊號；浮盈達 +2.5% 觸發保本鎖。
 - 以上數值以基準組為例：倉位與事件參數取自 `profile`，MDD 門檻取自 `guard_profile`。
@@ -46,6 +48,7 @@ from market_analysis.push_engine.common import (
     gap_shock_loss_pct_of_nav,
     risk_reward_ratio,
 )
+from market_analysis.push_engine.entry_geometry import ch4_momentum_paths
 from market_analysis.push_engine.router import (
     RegimeDecision,
     is_channel4_force_liquidate,
@@ -198,6 +201,14 @@ class Ch4Score:
     notes: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class Ch4Evaluation(EntryEvaluation):
+    """通道 4 評估結果；額外攜帶准入路徑供卡片標示（不影響任何准入判定）。"""
+
+    # True 表示由路徑 A（日線動能）放行；entry_kind 仍為 CH4_DUAL_RESONANCE
+    momentum_path_a: bool = False
+
+
 def _finite(value: Optional[float]) -> bool:
     return value is not None and not isinstance(value, bool) and math.isfinite(value)
 
@@ -294,6 +305,7 @@ def _result(
     macro_deadline_utc8: Optional[str] = None,
     entry_kind: Optional[EntryKind] = None,
     ch4_reduced_sizing: bool = False,
+    momentum_path_a: bool = False,
 ) -> EntryEvaluation:
     entry = status == "ENTRY"
     vwap_val = (
@@ -301,7 +313,8 @@ def _result(
         if inputs.session_vwap is not None and _positive(inputs.session_vwap)
         else None
     )
-    return EntryEvaluation(
+    return Ch4Evaluation(
+        momentum_path_a=momentum_path_a,
         channel="CH4",
         symbol=inputs.symbol,
         status=status,
@@ -435,13 +448,26 @@ def evaluate_channel4(
     reasons: list[str] = list(veto.reasons)
     notes: list[str] = [*macro_notes, *veto.notes]
 
-    # 鎖 1 與動能路徑判定：催化反彈路徑 vs. 短線雙週期反轉共振路徑
+    # 鎖 1 與動能路徑判定：催化反彈 → 短線雙週期反轉共振 → 日線動能（路徑 A）
     catalyst_path_ok = (
         inputs.catalyst.is_valid and inputs.momentum.d_catalyst_momentum_ok
     )
     m65_positive = _finite(inputs.momentum.m65) and (inputs.momentum.m65 or 0.0) > 0
     m15_positive = _finite(inputs.momentum.m15) and (inputs.momentum.m15 or 0.0) > 0
     dual_resonance_ok = m65_positive and m15_positive
+
+    # 路徑 A：僅在前兩條路徑都不成立時評估；D、VWAP 缺失或非有限一律不成立
+    daily_momentum_ok = (
+        not catalyst_path_ok
+        and not dual_resonance_ok
+        and ch4_momentum_paths(
+            d=inputs.momentum.d,
+            m65=inputs.momentum.m65,
+            m15=inputs.momentum.m15,
+            spot=inputs.spot,
+            session_vwap=inputs.session_vwap,
+        ).path_a
+    )
 
     entry_kind: Optional[EntryKind] = None
     if catalyst_path_ok:
@@ -452,6 +478,12 @@ def evaluate_channel4(
         notes.append(
             "短線雙週期反轉共振（65m > 0 且 15m > 0，站上 Flip 與 Session VWAP）："
             "豁免 W／3D 負值與催化劑硬鎖，浮盈 +2.5% 立即上移保本鎖"
+        )
+    elif daily_momentum_ok:
+        entry_kind = "CH4_DUAL_RESONANCE"
+        notes.append(
+            "路徑 A（日線動能）准入：D > 0 且 15m > 0，站上 Flip 與 Session VWAP"
+            "（不要求 65m 與催化劑）；浮盈 +2.5% 立即上移保本鎖"
         )
     else:
         if not inputs.catalyst.is_valid:
@@ -551,7 +583,9 @@ def evaluate_channel4(
                         )
                     else:
                         path_label = (
-                            "短線雙週期反轉共振"
+                            "日線動能（路徑 A）"
+                            if daily_momentum_ok
+                            else "短線雙週期反轉共振"
                             if entry_kind == "CH4_DUAL_RESONANCE"
                             else ("催化反彈" if catalyst_path_ok else "")
                         )
@@ -641,7 +675,12 @@ def evaluate_channel4(
         )
     notes.append("零股催化反彈部位嚴禁開立 Covered Call（CC）或買入 −3x 反向槓桿 ETF")
 
-    if entry_kind == "CH4_DUAL_RESONANCE":
+    if daily_momentum_ok:
+        entry_reason = (
+            "通道 4 日線動能（路徑 A）進場：D > 0 且 15m > 0、正 Gamma 站上 VWAP、"
+            f"有效空間與 R/R 達標（停損 ${stop_price:.2f}、{sizing.shares} 股）"
+        )
+    elif entry_kind == "CH4_DUAL_RESONANCE":
         entry_reason = (
             "通道 4 短線雙週期反轉共振進場：65m > 0 且 15m > 0、正 Gamma 站上 VWAP、"
             f"有效空間與 R/R 達標（停損 ${stop_price:.2f}、{sizing.shares} 股）"
@@ -671,6 +710,7 @@ def evaluate_channel4(
         macro_deadline_utc8=macro_deadline,
         entry_kind=entry_kind,
         ch4_reduced_sizing=regime.ch4_reduced_sizing,
+        momentum_path_a=daily_momentum_ok,
     )
 
 

@@ -1503,7 +1503,7 @@ class Ch1DryRunPhases:
         profile: RegimeRiskProfile,
         account: Optional[AccountSnapshot] = None,
     ) -> None:
-        """通道 1 未准入時，依通道 4 雙週期反轉共振評估自選標的並派發 P1 進場卡。"""
+        """通道 1 未准入時，依通道 4 雙週期反轉共振或日線動能（路徑 A）評估自選標的並派發 P1 進場卡。"""
         if not regime.allow_channel4:
             return
         if not (math.isfinite(spot) and spot > 0):
@@ -1511,14 +1511,12 @@ class Ch1DryRunPhases:
         flip = snap.stock_gamma_flip
         if flip is None or not math.isfinite(flip) or spot <= flip:
             return
-        m65 = snap.momentum.m65
-        m15 = snap.momentum.m15
-        if (
-            m65 is None
-            or m15 is None
-            or not (math.isfinite(m65) and m65 > 0)
-            or not (math.isfinite(m15) and m15 > 0)
-        ):
+        m15_ok, m65_ok, d_ok = (
+            v is not None and math.isfinite(v) and v > 0
+            for v in (snap.momentum.m15, snap.momentum.m65, snap.momentum.d)
+        )
+        # 雙週期共振（65m）或日線動能（路徑 A，D）擇一，且 15m 必須為正
+        if not (m15_ok and (m65_ok or d_ok)):
             return
         vwap = snap.session_vwap
         if vwap is None or not math.isfinite(vwap) or vwap <= 0 or spot < vwap - 1e-9:
@@ -1574,7 +1572,10 @@ class Ch1DryRunPhases:
             session_vwap=snap.session_vwap,
             stock_gamma_flip=snap.stock_gamma_flip,
             call_wall=snap.call_wall,
-            near_pos_gex_invalidation_line=snap.structure_invalidation,
+            # 遠端 PutWall 備援僅屬通道 1，通道 4 只認近端正 GEX 失效線
+            near_pos_gex_invalidation_line=(
+                None if snap.invalidation_from_put_wall else snap.structure_invalidation
+            ),
             momentum=snap.momentum,
             max_pain=snap.max_pain,
             earnings_date=earnings,

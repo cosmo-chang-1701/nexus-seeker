@@ -26,6 +26,7 @@ from market_analysis.push_engine.capital_guard import (
 )
 from market_analysis.push_engine.ch1_mechanisms import PinNoiseResult, RetestPlan
 from market_analysis.push_engine.channel3_rs_leader import RS_MAX_ACTIVE
+from market_analysis.push_engine.channel4_catalyst_rebound import Ch4Evaluation
 from market_analysis.push_engine.clock import format_utc8
 from market_analysis.push_engine.common import (
     CH4_ACTION_BREAKEVEN_LOCK,
@@ -78,6 +79,8 @@ _ENTRY_KIND_TAG: dict[str, str] = {
     "RETEST": "回踩切入",
     "CH4_DUAL_RESONANCE": "短線雙週期反轉共振",
 }
+# 通道 4 路徑 A 沿用 CH4_DUAL_RESONANCE 型態，但卡片須標示實際准入路徑
+_CH4_PATH_A_TAG: str = "日線動能（路徑 A）"
 # STO 封頂狀態之繁體中文顯示標籤（明確區分 DTE 雜訊／週內壓力／盤中暫定警示／確認硬封頂）
 _STO_CAP_STATUS_LABEL: dict[str, str] = {
     "WEEKLY_PIN_NOISE": "週選釘住雜訊（DTE 0–2，非中線封頂）",
@@ -572,6 +575,8 @@ def build_p1_card(
         profile=profile,
     )
     tag = _ENTRY_KIND_TAG.get(evaluation.entry_kind or "")
+    if isinstance(evaluation, Ch4Evaluation) and evaluation.momentum_path_a:
+        tag = _CH4_PATH_A_TAG
     if tag is not None:
         item5 += f" ｜ {tag}"
     if is_ch4:

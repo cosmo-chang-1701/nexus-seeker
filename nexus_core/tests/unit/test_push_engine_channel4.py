@@ -752,13 +752,14 @@ def test_common_vetoes_and_fail_closed_edges() -> None:
     assert bad_mp.status == "VETOED"
     assert any("18.0%" in r for r in bad_mp.reasons)
 
-    # 缺少催化劑且無 65m > 0 雙週期共振、非正 Gamma、預算不足 1 股、無效數值 -> VETOED
+    # 缺少催化劑且無 65m > 0 雙週期共振、日線動能（路徑 A）亦不成立、非正 Gamma、
+    # 預算不足 1 股、無效數值 -> VETOED
     assert (
         evaluate_channel4(
             _base_inputs(
                 catalyst=CatalystEvidence(),
                 momentum=MomentumSnapshot(
-                    d=1.2, d_color="LightBlue", m65=None, m15=0.4
+                    d=-1.2, d_color="LightBlue", m65=None, m15=0.4
                 ),
             ),
             REGIME_A,
@@ -770,7 +771,9 @@ def test_common_vetoes_and_fail_closed_edges() -> None:
         evaluate_channel4(
             _base_inputs(
                 catalyst=CatalystEvidence(),
-                momentum=MomentumSnapshot(d=1.2, d_color="LightBlue", m65=0.0, m15=0.4),
+                momentum=MomentumSnapshot(
+                    d=-1.2, d_color="LightBlue", m65=0.0, m15=0.4
+                ),
             ),
             REGIME_A,
             NOW_ET,
