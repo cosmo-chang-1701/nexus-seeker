@@ -69,6 +69,8 @@ class EdgePinNoise:
     weekly_oi_share: Optional[float]
     weekly_gex_share: Optional[float]
     ex_weekly_call_wall: Optional[float]
+    # 範圍內到期日全數解析成功時 True；僅供 /x 顯示，實盤閘門不讀
+    ex_weekly_ready: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -163,6 +165,8 @@ def parse_edge_pin_noise(raw: Any) -> Optional[EdgePinNoise]:
 
     complete_raw = raw.get("complete")
     complete = complete_raw if isinstance(complete_raw, bool) else None
+    ready_raw = raw.get("ex_weekly_ready")
+    ex_weekly_ready = ready_raw if isinstance(ready_raw, bool) else None
 
     expiries: tuple[date, ...] = ()
     raw_expiries = raw.get("weekly_expiries")
@@ -187,6 +191,7 @@ def parse_edge_pin_noise(raw: Any) -> Optional[EdgePinNoise]:
         weekly_oi_share=_finite(raw.get("weekly_oi_share")),
         weekly_gex_share=_finite(raw.get("weekly_gex_share")),
         ex_weekly_call_wall=_positive(raw.get("ex_weekly_call_wall")),
+        ex_weekly_ready=ex_weekly_ready,
     )
 
 

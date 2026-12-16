@@ -95,6 +95,8 @@ $$
 
 刻意不用 15m/5m 的擠壓區間：日內區間對 B&H 部位過窄，會被日內雜訊洗掉。
 
+**`/x` 的通道路由覆寫**：上式日線結構停損只在**沒有通道路由**時適用，`/x` 標示為 `日線結構參考停損`（提醒它不是通道硬停損）。當標的路由到通道 1／4（[`../valuation_pricing/03_skew_pcr_divergence_confluence.md`](../valuation_pricing/03_skew_pcr_divergence_confluence.md) §5.6 第 12 點）時，`/x` 的「現貨擠壓」欄、「🔐 進場檢核」頁籤與 🚦 閘門改用通道停損與通道寬度上限（8.0%／8.5%）：`apply_channel_stop()` 以 `evaluate_squeeze_entry(stop_override=…, use_reference_stop=False)` 重算，日線停損不再顯示也不否決；通道停損無法計算時否決（fail-closed）。等級、觸發、動能條件與部位比例不變；加碼、回測與前向紀錄不傳覆寫值，行為不變。
+
 ### 2.6 加碼條件二～四（`dynamic_rollover/pyramid_add.py`）
 
 2. $\text{Stop} \ge \text{AvgCost}$（§2.5；算不出來 fail-closed）。

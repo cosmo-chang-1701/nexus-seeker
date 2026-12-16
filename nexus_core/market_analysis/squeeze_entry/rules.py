@@ -119,6 +119,8 @@ def evaluate_squeeze_entry(
     max_stop_width_pct: float = MAX_STOP_WIDTH_PCT,
     session_vwap: Optional[float] = None,
     is_short_gamma: bool = False,
+    stop_override: Optional[float] = None,
+    use_reference_stop: bool = True,
 ) -> SqueezeEntryResult:
     """依多時間框架擠壓矩陣判定進場等級。
 
@@ -129,6 +131,10 @@ def evaluate_squeeze_entry(
         max_stop_width_pct: 停損寬度上限（%，預設 ``MAX_STOP_WIDTH_PCT`` = 8.0）。
         session_vwap: 當日 Session VWAP（提供且 > 0 時要求現價站上）。
         is_short_gamma: 個股是否處於負 Gamma（``SHORT_GAMMA`` 時嚴禁右側追多）。
+        stop_override: 以此停損價取代日線參考停損（僅 ``/x`` 通道路由使用）。
+        use_reference_stop: False 時不計算日線參考停損，改用 ``stop_override``；
+            其為 None 代表通道停損無法計算，達等級的訊號一律否決（fail-closed）。
+            兩者皆為預設值時行為不變；等級／觸發／動能條件不受影響。
     """
     if "D" not in matrix:
         return SqueezeEntryResult(
@@ -141,7 +147,10 @@ def evaluate_squeeze_entry(
     d, w = matrix["D"], matrix.get("W")
     w_note = "（上市未滿 40 週，略過週線條件）" if w is None else ""
     atr = resistance.atr_1d if resistance is not None else 0.0
-    stop = _reference_stop(matrix, atr)
+    if stop_override is not None:
+        stop: Optional[float] = stop_override
+    else:
+        stop = _reference_stop(matrix, atr) if use_reference_stop else None
 
     w_red = w is not None and w.momentum_color == "Red"
     if d.momentum_value <= 0 or w_red:
@@ -198,6 +207,8 @@ def evaluate_squeeze_entry(
         effective_vetoes.append(
             f"現價 ${spot:.2f} 低於 Session VWAP ${session_vwap:.2f}，淘汰右側訊號"
         )
+    if not use_reference_stop and stop is None:
+        effective_vetoes.append("通道停損無法計算（fail-closed）")
     if (
         spot_valid
         and spot is not None

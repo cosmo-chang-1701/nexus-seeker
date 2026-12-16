@@ -342,6 +342,23 @@ class SymbolHubView(discord.ui.View):
                     f"退回右側交易預設: {e}"
                 )
 
+            # 主面板已路由到通道時，進場檢核沿用同一通道停損與明細
+            route = self.base_data.get("x_channel_route")
+            route_lines = self.base_data.get("x_channel_route_lines")
+            stop_kwargs: dict[str, Any] = {}
+            embed_kwargs: dict[str, Any] = {}
+            if route is not None:
+                stop_kwargs = {
+                    "stop_override": route.stop_price,
+                    "max_stop_width_pct": route.stop_cap_pct,
+                }
+                embed_kwargs = {
+                    "route_label": route.gate.label,
+                    "max_stop_width_pct": route.stop_cap_pct,
+                }
+            if route_lines:
+                embed_kwargs["route_lines"] = route_lines
+
             dynamic_regime: Any = None
             squeeze_advice: Optional[EntryAdvice] = None
             dynamic_regime_reason = None
@@ -430,10 +447,15 @@ class SymbolHubView(discord.ui.View):
                         dynamic_regime.value,
                         dynamic_regime_reason,
                         radar=self.base_data,
+                        **stop_kwargs,
                     )
             else:
                 squeeze_advice = await _evaluate_squeeze_long(
-                    trading_strategy, self.symbol, target_spot, radar=self.base_data
+                    trading_strategy,
+                    self.symbol,
+                    target_spot,
+                    radar=self.base_data,
+                    **stop_kwargs,
                 )
 
             gate = self.base_data.get("track_gate_verdict")
@@ -454,6 +476,7 @@ class SymbolHubView(discord.ui.View):
                     trading_strategy=trading_strategy,
                     dynamic_regime=squeeze_advice.regime,
                     gate_note=gate_note,
+                    **embed_kwargs,
                 )
                 return
 

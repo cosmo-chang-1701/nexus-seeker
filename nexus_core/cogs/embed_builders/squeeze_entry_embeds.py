@@ -119,11 +119,17 @@ def create_squeeze_entry_embed(
     trading_strategy: Optional[str] = None,
     dynamic_regime: Optional[str] = None,
     gate_note: Optional[str] = None,
+    route_lines: Optional[List[str]] = None,
+    route_label: Optional[str] = None,
+    max_stop_width_pct: float = MAX_STOP_WIDTH_PCT,
 ) -> discord.Embed:
     """`evaluation` 為 `squeeze_entry.SqueezeEvaluation`（duck typing 讀取）。
 
     `gate_note` 僅 `/x` 進場檢核頁籤在全局 `🚦 判定` 阻擋時傳入（主面板同一行文字）：
     加註觀察名單、拿掉進場綠勾。推播不傳，輸出不變。
+
+    `route_label`（如「通道 4」）非 None 代表停損與寬度上限來自通道路由；否則標示
+    為日線結構參考停損。`route_lines` 為通道路由檢核明細。
     """
     result = getattr(evaluation, "result", None)
     matrix = getattr(evaluation, "matrix", None) or {}
@@ -139,7 +145,7 @@ def create_squeeze_entry_embed(
         and 0.0 < stop_loss < entry_price
     ):
         stop_dist_pct = (entry_price - stop_loss) / entry_price * 100.0
-    wide_stop = stop_dist_pct is not None and stop_dist_pct > MAX_STOP_WIDTH_PCT
+    wide_stop = stop_dist_pct is not None and stop_dist_pct > max_stop_width_pct
 
     no_data = getattr(result, "status", None) == "NO_DATA"
     embed = NexusEmbed(
@@ -221,11 +227,15 @@ def create_squeeze_entry_embed(
             if entry_price is not None
             and stop_loss is not None
             and stop_loss >= entry_price
-            else "（D 擠壓區間低點與 20SMA 較低者 − 0.5×ATR₁D）"
+            else (
+                "（D 擠壓區間低點與 20SMA 較低者 − 0.5×ATR₁D）"
+                if route_label is None
+                else "（通道公式，見通道路由檢核）"
+            )
         )
         if wide_stop and stop_dist_pct is not None:
             _stop_note += (
-                f" ⚠ 停損超寬（-{stop_dist_pct:.2f}% > {MAX_STOP_WIDTH_PCT:.1f}%）"
+                f" ⚠ 停損超寬（-{stop_dist_pct:.2f}% > {max_stop_width_pct:.1f}%）"
             )
 
         _add_ansi_field_safely(
@@ -234,9 +244,24 @@ def create_squeeze_entry_embed(
             [
                 "```ansi",
                 f" ├─ 進場價: {_px(entry_price)}",
-                f" ├─ 參考停損: {_px(stop_loss)}{_stop_note}",
+                f" ├─ {'日線結構參考停損' if route_label is None else route_label + ' 停損'}: "
+                f"{_px(stop_loss)}{_stop_note}",
                 f" └─ {'部位上限' if (gate_note or wide_stop) else '建議部位'}: "
                 f"{f'總資產 {size_pct:g}%' if size_pct else 'N/A'}",
+                "```",
+            ],
+        )
+
+    if route_lines:
+        _add_ansi_field_safely(
+            embed,
+            "🧭 通道路由檢核（與推播引擎同一公式）",
+            [
+                "```ansi",
+                *(
+                    f" {'└─' if i == len(route_lines) - 1 else '├─'} {line}"
+                    for i, line in enumerate(route_lines)
+                ),
                 "```",
             ],
         )
