@@ -12,6 +12,11 @@ import pytest
 from cogs.embed_builders._radar_freshness import assess_radar_row
 from cogs.embed_builders.market_embeds import build_radar_scan_embed
 from cogs.unified_terminal.cog import UnifiedTerminalCog
+from market_analysis.x_guards import (
+    LABEL_AWAITING_DATA,
+    LABEL_CACHE_STALE,
+    LABEL_DATA_DEGRADED,
+)
 from tests.unit.test_radar_fast_path_freshness import _rows, _run_fast
 
 # 圖例欄位 value（含 ansi 標記、不含 PutWall 代理註腳）的基準長度，不得放寬。
@@ -79,20 +84,20 @@ def _freshness_lines(row: dict[str, Any]) -> str:
 
 # ── (h) 前綴與標題後綴（期望值於改動前的程式上即成立） ─────────────
 
-_PREFIX_CASES: list[tuple[str, dict[str, Any], str, bool]] = [
-    ("新鮮", _scan_row(), "", False),
-    ("MP stale", _scan_row(mp={"is_stale": True}), "🕓", True),
-    ("MP degraded", _scan_row(mp={"is_degraded": True}), "🕓", True),
-    ("MP Volume", _scan_row(mp={"calculation_mode": "Volume"}), "🕓", True),
-    ("僅 GEX", _scan_row(gex_stale=True), "🕓", True),
-    ("僅 UOA", _scan_row(uoa_age=7200.0), "🕓", True),
-    ("僅斷路器", _scan_row(mp={"circuit_breaker_triggered": True}), "", False),
-    ("盤前僅 GEX", _scan_row(gex_stale=True, premarket=True), "🌙", False),
+_PREFIX_CASES: list[tuple[str, dict[str, Any], str, str]] = [
+    ("新鮮", _scan_row(), "", ""),
+    ("MP stale", _scan_row(mp={"is_stale": True}), "🕓", "[數據降級]"),
+    ("MP degraded", _scan_row(mp={"is_degraded": True}), "🕓", "[數據降級]"),
+    ("MP Volume", _scan_row(mp={"calculation_mode": "Volume"}), "🕓", "[數據降級]"),
+    ("僅 GEX", _scan_row(gex_stale=True), "🕓", "[快取逾時]"),
+    ("僅 UOA", _scan_row(uoa_age=7200.0), "🕓", "[快取逾時]"),
+    ("僅斷路器", _scan_row(mp={"circuit_breaker_triggered": True}), "", ""),
+    ("盤前僅 GEX", _scan_row(gex_stale=True, premarket=True), "🌙", ""),
     (
         "盤前加 MP 降級",
         _scan_row(gex_stale=True, premarket=True, mp={"is_degraded": True}),
         "🕓",
-        True,
+        "[快取/降級]",
     ),
     (
         "固定收益帶 MP 旗標",
@@ -106,24 +111,24 @@ _PREFIX_CASES: list[tuple[str, dict[str, Any], str, bool]] = [
             },
         ),
         "",
-        False,
+        "",
     ),
     (
         "缺鍵",
         {"symbol": "BARE", "quote": {"c": 100.0}, "max_pain": {}},
         "",
-        False,
+        "",
     ),
 ]
 
 
 @pytest.mark.parametrize(
-    ("row", "prefix", "degraded"),
+    ("row", "prefix", "suffix"),
     [case[1:] for case in _PREFIX_CASES],
     ids=[case[0] for case in _PREFIX_CASES],
 )
 def test_h_row_prefix_and_title_suffix(
-    row: dict[str, Any], prefix: str, degraded: bool
+    row: dict[str, Any], prefix: str, suffix: str
 ) -> None:
     embeds = build_radar_scan_embed([row], "WATCHLIST", 12345)
     sym = row["symbol"]
@@ -135,7 +140,11 @@ def test_h_row_prefix_and_title_suffix(
     )
     marks = "".join(m for m in ("🕓", "🌙") if m in cell)
     assert marks == prefix
-    assert ("[快取/降級]" in str(embeds[0].title)) is degraded
+    title = str(embeds[0].title)
+    if suffix:
+        assert title.endswith(suffix)
+    else:
+        assert not title.endswith("]")
 
 
 # ── (a)–(d) 逐來源年齡與判定 ──────────────────────────────────
@@ -375,6 +384,100 @@ def test_g_legend_direction_and_length() -> None:
     assert "上方" in legend
     assert "下方即時" not in legend
     assert "🌙" in legend
-    assert "依來源標示年齡；盤後 GEX 常無新資料" in legend
+    assert "快取逾時(>30m)、缺失或待補抓" in legend
     assert "PutWall 後綴" not in legend
     assert len(legend) <= _LEGEND_VALUE_MAX_LEN
+
+
+def test_title_distinguishes_cache_stale_from_genuine_degraded() -> None:
+    def title(*rows: dict[str, Any]) -> str:
+        return str(build_radar_scan_embed(list(rows), "WATCHLIST", 12345)[0].title)
+
+    stale = _scan_row("AAA", gex_stale=True)
+    degraded = _scan_row("BBB", mp={"is_degraded": True})
+    assert title(stale).endswith("[快取逾時]")
+    assert title(degraded).endswith("[數據降級]")
+    assert title(stale, degraded).endswith("[快取/降級]")
+
+
+def test_split_freshness_bullets_and_missing_unpolled_notes() -> None:
+    def row(symbol: str, **extra: Any) -> dict[str, Any]:
+        return {
+            **_scan_row(symbol),
+            "is_rth": True,
+            "psq_matrix": {"D": {}, "15m": {}},
+            **extra,
+        }
+
+    missing = row("AAA", gex_missing=True)
+    failed = row("BBB", uoa_fetch_failed=True)
+    unpolled = row("CCC", uoa_unpolled=True)
+    assert assess_radar_row(missing).compact_note() == "GEX 缺失"
+    assert assess_radar_row(missing).is_genuine_degradation is True
+    assert assess_radar_row(failed).compact_note() == "UOA 抓取失敗"
+    assert assess_radar_row(unpolled).compact_note() == "UOA 待補抓"
+    assert assess_radar_row(unpolled).has_cache_stale is False
+    assert assess_radar_row(unpolled).has_unpolled is True
+    assert assess_radar_row(unpolled).is_genuine_degradation is False
+
+    embeds = build_radar_scan_embed([missing, failed, unpolled], "WATCHLIST", 12345)
+    lines = _field_values(embeds, "即時聯動警示").splitlines()
+    genuine = next(ln for ln in lines if "數據缺失/降級（請謹慎採信）" in ln)
+    assert "AAA GEX 缺失" in genuine and "BBB UOA 抓取失敗" in genuine
+    assert "CCC" not in genuine
+    awaiting = next(ln for ln in lines if "UOA 尚未抓取" in ln)
+    assert "CCC" in awaiting
+    assert not any(">30m" in ln for ln in lines)
+    assert str(embeds[0].title).endswith("[數據降級]")
+    table = _field_values(embeds, "核心 AI")
+    cells = {
+        ln.split("|")[1].split()[-1]: ln.split("|")[-2].strip()
+        for ln in table.splitlines()
+        if ln.startswith("|") and ("AAA" in ln or "CCC" in ln)
+    }
+    assert cells["AAA"] == LABEL_DATA_DEGRADED
+    # UOA 冷快取仍 fail-closed
+    assert cells["CCC"] == LABEL_AWAITING_DATA
+
+    # 固定收益標的沒有 GEX 曝險屬正常
+    boxx = row("BOXX", gex_missing=True)
+    assert assess_radar_row(boxx).is_stale is False
+    boxx_embeds = build_radar_scan_embed([boxx], "WATCHLIST", 12345)
+    text = "\n".join(str(f.value) for f in boxx_embeds[0].fields)
+    assert "GEX 缺失" not in text
+    assert LABEL_DATA_DEGRADED not in text
+
+
+def test_unpolled_only_page_awaits_backfill_without_expiry_claim() -> None:
+    def row(symbol: str, **extra: Any) -> dict[str, Any]:
+        return {
+            **_scan_row(symbol),
+            "is_rth": True,
+            "psq_matrix": {"D": {}, "15m": {}},
+            "uoa_unpolled": True,
+            **extra,
+        }
+
+    def cell(embed: Any, symbol: str) -> str:
+        table = _field_values([embed], "核心 AI")
+        line = next(ln for ln in table.splitlines() if f" {symbol} |" in ln)
+        return line.split("|")[-2].strip()
+
+    embed = build_radar_scan_embed([row("CCC")], "WATCHLIST", 12345)[0]
+    assert str(embed.title).endswith("[等待補抓]")
+    assert cell(embed, "CCC") == LABEL_AWAITING_DATA
+    insights = _field_values([embed], "即時聯動警示")
+    assert "• 🕓 UOA 尚未抓取（背景補抓中，非抓取失敗）：CCC" in insights
+    assert ">30m" not in insights and "快取逾時" not in insights
+
+    # 同列另有真正逾時的來源：逾時條列只列該來源
+    mixed = row("DDD")
+    mixed["gex_metrics"]["_is_stale_cache"] = True
+    mixed["_freshness"] = {"gex_age_seconds": 2400.0}
+    embed = build_radar_scan_embed([mixed], "WATCHLIST", 12345)[0]
+    assert str(embed.title).endswith("[快取逾時]")
+    assert cell(embed, "DDD") == LABEL_CACHE_STALE
+    lines = _field_values([embed], "即時聯動警示").splitlines()
+    expired = next(ln for ln in lines if ">30m" in ln)
+    assert "DDD GEX 40分鐘前" in expired and "待補抓" not in expired
+    assert any("UOA 尚未抓取" in ln and "DDD" in ln for ln in lines)

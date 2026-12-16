@@ -175,7 +175,7 @@ async def test_fetch_and_calculate_iv_metrics_fallback_option_chain() -> None:
     mock_info: dict[str, Any] = {}  # Empty yfinance info  # type: ignore
 
     # Mock expiries and option chain
-    mock_expiries = ["2026-06-19"]
+    mock_expiries = ["2099-06-19"]
 
     calls_df = pd.DataFrame(
         {
@@ -798,3 +798,117 @@ async def test_kv_hit_backfills_memory_cache_minus_age(
     _metrics, expiry = _iv_cache["KVAGE"]
     _iv_cache.pop("KVAGE", None)
     assert expiry - 5000.0 == pytest.approx(expected_remaining)
+
+
+# ---------------------------------------------------------------------------
+# 盤中降級 IV 不固定快取、到期日過濾與美東日鍵
+# ---------------------------------------------------------------------------
+_IVM = "market_analysis.sentiment.iv_metrics"
+
+
+@contextlib.contextmanager
+def _rth_iv_env(expiries: list[str], chain: Any) -> Any:
+    """盤中環境：固定現價、到期日清單與期權鏈；回傳 (get_option_chain, save_kv)。"""
+    save = AsyncMock()
+    chain_mock = AsyncMock(return_value=chain)
+    with (
+        patch(f"{_IVM}.is_market_open", return_value=True),
+        patch(
+            f"{_IVM}.market_data_service.get_quote",
+            new_callable=AsyncMock,
+            return_value={"c": 100.0},
+        ),
+        patch(
+            f"{_IVM}.market_data_service.get_all_option_expiries",
+            new_callable=AsyncMock,
+            return_value=expiries,
+        ),
+        patch(f"{_IVM}.market_data_service.get_option_chain", chain_mock),
+        patch(
+            f"{_IVM}.market_data_service.get_history_df",
+            new_callable=AsyncMock,
+            return_value=pd.DataFrame(),
+        ),
+        patch(f"{_IVM}.get_last_stored_iv", return_value=0.4),
+        patch(f"{_IVM}.save_historical_iv", new_callable=AsyncMock),
+        patch("database.cache.save_kv_cache", save),
+    ):
+        yield chain_mock, save
+
+
+def _live_chain() -> Any:
+    chain = MagicMock()
+    chain.calls = pd.DataFrame({"strike": [100.0], "impliedVolatility": [0.3]})
+    chain.puts = pd.DataFrame()
+    return chain
+
+
+@pytest.mark.asyncio
+async def test_intraday_degraded_iv_not_pinned_in_kv_cache() -> None:
+    from market_analysis.sentiment.iv_metrics import (
+        _IV_DEGRADED_CACHE_TTL,
+        fetch_and_calculate_iv_metrics,
+    )
+
+    with _rth_iv_env(["2099-06-19"], None) as (_, save), patch(
+        f"{_IVM}.time.time", return_value=5000.0
+    ):
+        result = await fetch_and_calculate_iv_metrics("DEGR")
+    assert result.iv_source == "STORED_IV"
+    save.assert_not_called()
+    assert _iv_cache["DEGR"][1] == pytest.approx(5000.0 + _IV_DEGRADED_CACHE_TTL)
+
+    # kv 中殘留的降級值盤中不得命中
+    _iv_cache.clear()
+    with _rth_iv_env(["2099-06-19"], _live_chain()), patch(
+        "database.cache.get_kv_cache_with_age",
+        return_value=(result.model_dump(), 10.0),
+    ):
+        refreshed = await fetch_and_calculate_iv_metrics("DEGR")
+    assert refreshed.iv_source == "LIVE_IV"
+
+
+@pytest.mark.asyncio
+async def test_live_iv_uses_20pct_prune_and_skips_expired_expiry() -> None:
+    from market_analysis.sentiment.iv_metrics import fetch_and_calculate_iv_metrics
+
+    with _rth_iv_env(["2000-01-07", "2099-06-19", "2099-06-26"], None) as (m, _):
+        m.side_effect = lambda sym, expiry, **kw: (
+            None if expiry == "2099-06-19" else _live_chain()
+        )
+        result = await fetch_and_calculate_iv_metrics("PRUNE")
+    assert result.iv_source == "LIVE_IV"
+    assert result.current_iv_expiry == "2099-06-26"
+    live_calls = [c for c in m.call_args_list if c.kwargs.get("prune_pct") == 0.20]
+    assert [c.args[1] for c in live_calls] == ["2099-06-19", "2099-06-26"]
+    assert all(c.args[1] != "2000-01-07" for c in m.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_kv_cache_key_uses_ny_tz_date() -> None:
+    from datetime import datetime
+    from market_analysis.sentiment.iv_metrics import fetch_and_calculate_iv_metrics
+
+    # 美東 1/1 晚上 = UTC 1/2 凌晨
+    ny_now = datetime(2026, 1, 1, 22, 0, tzinfo=market_time.ny_tz)
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> Any:
+            if tz is None:
+                return datetime(2026, 1, 2, 3, 0)
+            return ny_now.astimezone(tz)
+
+    m_get = MagicMock(return_value=(_kv_iv_payload(), 10.0))
+    with (
+        patch("datetime.datetime", _Clock),
+        patch("database.cache.get_kv_cache_with_age", m_get),
+        patch(f"{_IVM}.is_market_open", return_value=False),
+        patch(
+            f"{_IVM}.market_data_service.get_quote",
+            new_callable=AsyncMock,
+            return_value={"c": 100.0},
+        ),
+    ):
+        await fetch_and_calculate_iv_metrics("KVAGE")
+    m_get.assert_called_once_with("iv_metrics_KVAGE_2026-01-01")

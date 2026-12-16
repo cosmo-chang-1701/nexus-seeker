@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 
 # ── 顯示文字 ──────────────────────────────────────────────────────────
 LABEL_DATA_DEGRADED: str = "⏸ 觀察名單（數據降級/缺失）"
+LABEL_CACHE_STALE: str = "⏸ 觀察名單（快取逾時）"
+LABEL_AWAITING_DATA: str = "⏸ 觀察名單（等待補抓）"
 LABEL_MACRO_OVERRIDE: str = "⏸ 觀察名單（宏觀負 Gamma 降級覆寫）"
 LABEL_BELOW_VWAP: str = "⏸ 觀察名單（現價低於 VWAP）"
 BADGE_WEEKLY_DOMINATED: str = "⚠️ 週選主導 (DTE≤2)"
@@ -47,6 +49,17 @@ RR_MIN: float = 2.20  # PRE_CALIBRATION
 
 _EPS: float = 1e-9
 _PROTECTIVE_PREFIXES: tuple[str, ...] = ("🔴", "🚨", "🛑", "⛔")
+# 尚未輪詢：完全沒有快取紀錄，沒有任何資料過期
+_REASON_UOA_UNPOLLED: str = "UOA 尚無快取"
+# 僅代表快取過期／沿用舊值的降級原因（非資料缺失或抓取失敗）
+_CACHE_STALE_ONLY_REASONS: frozenset[str] = frozenset(
+    {
+        "GEX 快取逾時",
+        "GEX 沿用舊快照",
+        "UOA 快取逾時",
+        "GEX 非最近 RTH 快照",
+    }
+)
 
 
 def _finite(value: Any) -> Optional[float]:
@@ -117,6 +130,32 @@ def data_degraded_tactical(text: str) -> str:
     if is_protective_alert(text):
         return f"{text}（數據降級）"
     return LABEL_DATA_DEGRADED
+
+
+def is_cache_stale_only_reasons(reasons: Sequence[str]) -> bool:
+    """至少一項快取時效類原因，其餘僅可能為尚未輪詢時為 True。"""
+    return any(r in _CACHE_STALE_ONLY_REASONS for r in reasons) and all(
+        r in _CACHE_STALE_ONLY_REASONS or r == _REASON_UOA_UNPOLLED for r in reasons
+    )
+
+
+def is_awaiting_data_only_reasons(reasons: Sequence[str]) -> bool:
+    """降級原因非空且全部為尚未輪詢時為 True。"""
+    return bool(reasons) and all(r == _REASON_UOA_UNPOLLED for r in reasons)
+
+
+def awaiting_data_tactical(tactical: str) -> str:
+    """僅等待補抓時：防護性警示保留並加註，其餘一律改為等待補抓標籤。"""
+    if is_protective_alert(tactical):
+        return f"{tactical}（等待補抓）"
+    return LABEL_AWAITING_DATA
+
+
+def cache_stale_tactical(tactical: str) -> str:
+    """僅快取逾時時：防護性警示保留並加註，其餘一律改為快取逾時標籤。"""
+    if is_protective_alert(tactical):
+        return f"{tactical}（快取逾時）"
+    return LABEL_CACHE_STALE
 
 
 # ── 週選主導 ──────────────────────────────────────────────────────────
@@ -293,6 +332,8 @@ def data_fail_closed_reasons(
     uoa_age_seconds: Optional[float],
     mp_degraded: bool,
     matrix: Optional[Mapping[str, Any]],
+    gex_missing: bool = False,
+    uoa_unpolled: bool = False,
 ) -> tuple[str, ...]:
     reasons: list[str] = []
     if mp_degraded:
@@ -302,10 +343,18 @@ def data_fail_closed_reasons(
     if matrix is None or matrix.get("15m") is None:
         reasons.append("MTF 15m 缺失")
     if intraday:
-        if gex_stale or _expired(gex_age_seconds):
-            reasons.append("GEX 逾時/降級")
-        if uoa_missing or _expired(uoa_age_seconds):
-            reasons.append("UOA 逾時/缺失")
+        if gex_missing:
+            reasons.append("GEX 資料缺失")
+        elif _expired(gex_age_seconds):
+            reasons.append("GEX 快取逾時")
+        elif gex_stale:
+            reasons.append("GEX 沿用舊快照")
+        if uoa_missing:
+            reasons.append("UOA 抓取失敗")
+        elif uoa_unpolled:
+            reasons.append(_REASON_UOA_UNPOLLED)
+        elif _expired(uoa_age_seconds):
+            reasons.append("UOA 快取逾時")
     elif gex_stale:
         reasons.append("GEX 非最近 RTH 快照")
     return tuple(reasons)

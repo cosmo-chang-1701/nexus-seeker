@@ -93,8 +93,12 @@ from market_analysis.x_guards import (
     MacroState,
     compact_stop_plan,
     confirmed_cap_strike,
+    awaiting_data_tactical,
+    cache_stale_tactical,
     data_degraded_tactical,
     data_fail_closed_reasons,
+    is_awaiting_data_only_reasons,
+    is_cache_stale_only_reasons,
     is_below_vwap,
     is_protective_alert,
     is_weekly_dominated,
@@ -1453,10 +1457,14 @@ def build_radar_scan_embed(
         # 依標的分組（保持列順序；同標的多列合併為同一組）
         insights_by_sym: dict[str, list[str]] = {}
         # 資料時效備註改為整頁合併一行（不再逐標的各佔一則警示）
-        stale_notes: list[tuple[str, str]] = []
+        degraded_notes: list[tuple[str, str]] = []
+        cache_stale_notes: list[tuple[str, str]] = []
+        unpolled_syms: list[str] = []
         premarket_syms: list[str] = []
         md_lines = []
-        page_has_degraded_row = False
+        page_has_cache_stale_row = False
+        page_has_genuine_degraded_row = False
+        page_has_unpolled_row = False
         page_has_proxy_put_wall = False
         page_has_macro_backwardation = False
         page_sto_untracked = False
@@ -2622,6 +2630,9 @@ def build_radar_scan_embed(
                 uoa_age_seconds=uoa_age_for_gate,
                 mp_degraded=freshness.mp_degraded,
                 matrix=psq_matrix,
+                # 固定收益標的沒有 GEX 曝險屬正常，不視為缺失
+                gex_missing=bool(r.get("gex_missing")) and not is_fixed_income,
+                uoa_unpolled=bool(r.get("uoa_unpolled")),
             )
             row_overridden = False
             if price_missing:
@@ -2630,7 +2641,12 @@ def build_radar_scan_embed(
                 override_data_count += 1
                 row_overridden = True
             elif degraded_reasons:
-                tactical_adv = data_degraded_tactical(tactical_adv)
+                if is_cache_stale_only_reasons(degraded_reasons):
+                    tactical_adv = cache_stale_tactical(tactical_adv)
+                elif is_awaiting_data_only_reasons(degraded_reasons):
+                    tactical_adv = awaiting_data_tactical(tactical_adv)
+                else:
+                    tactical_adv = data_degraded_tactical(tactical_adv)
                 override_data_count += 1
                 row_overridden = True
             elif macro_override_active(effective_macro) and not is_protective_alert(
@@ -2737,12 +2753,26 @@ def build_radar_scan_embed(
                 if sym not in premarket_syms:
                     premarket_syms.append(sym)
             elif freshness.is_stale:
-                if all(sym != _s for _s, _ in stale_notes):
-                    stale_notes.append((sym, freshness.compact_note()))
+                if freshness.is_genuine_degradation:
+                    if all(sym != _s for _s, _ in degraded_notes):
+                        degraded_notes.append((sym, freshness.compact_note()))
+                else:
+                    # 尚未補抓者沒有任何資料過期，不得列入逾時條列
+                    if freshness.has_cache_stale and all(
+                        sym != _s for _s, _ in cache_stale_notes
+                    ):
+                        cache_stale_notes.append((sym, freshness.expired_note()))
+                    if freshness.has_unpolled and sym not in unpolled_syms:
+                        unpolled_syms.append(sym)
+            if not freshness.is_benign_premarket:
+                page_has_cache_stale_row |= freshness.has_cache_stale
+                page_has_unpolled_row |= freshness.has_unpolled
             if price_missing or (
-                freshness.is_stale and not freshness.is_benign_premarket
+                freshness.is_stale
+                and not freshness.is_benign_premarket
+                and freshness.is_genuine_degradation
             ):
-                page_has_degraded_row = True
+                page_has_genuine_degraded_row = True
             risk_prefix = "⚠️" if is_high_risk_or_anomaly else ""
             freshness_prefix = (
                 "🌙"
@@ -2774,8 +2804,14 @@ def build_radar_scan_embed(
             md_lines.append(md_line)
             # ---- 產生 Markdown 行結束 ----
 
-        if page_has_degraded_row:
+        if page_has_genuine_degraded_row and page_has_cache_stale_row:
             embed.title = f"{embed.title} [快取/降級]"
+        elif page_has_genuine_degraded_row:
+            embed.title = f"{embed.title} [數據降級]"
+        elif page_has_cache_stale_row:
+            embed.title = f"{embed.title} [快取逾時]"
+        elif page_has_unpolled_row:
+            embed.title = f"{embed.title} [等待補抓]"
 
         radar_title = "🧠 核心 AI 暨持倉量化雷達"
         md_table_header = (
@@ -2848,7 +2884,7 @@ def build_radar_scan_embed(
         # 獨立風控圖例與指標指引欄位 (避免擠佔表格 codeblock 字元數)
         legend_notes = (
             "提示: ⚠️ 痛點偏離>10%或籌碼結構異常，需穿透審查。\n"
-            "提示: 🕓 快取/降級，依來源標示年齡；盤後 GEX 常無新資料，詳見上方即時聯動警示。\n"
+            "提示: 🕓 快取逾時(>30m)、缺失或待補抓，詳見上方即時警示（盤後GEX無新值）。\n"
             "提示: 🌙 非交易時段沿用收盤快照，屬正常。\n"
             "備註: EM Z-Score：(現價−前收)/週預期波動，±1 代表觸及預期區間上下緣。\n"
             "指標: SQZ 🟢多頭動能/🔴空頭動能，⏱️ 代表處於擠壓蓄力期，數值為動能。\n"
@@ -2866,10 +2902,20 @@ def build_radar_scan_embed(
         )
         insights_by_sym = {k: v for k, v in insights_by_sym.items() if v}
         freshness_bullets: list[str] = []
-        if stale_notes:
+        if degraded_notes:
             freshness_bullets.append(
-                "• 🕓 非即時（請謹慎採信灰階建議）："
-                + "、".join(f"{_s} {_a}" for _s, _a in stale_notes)
+                "• 🕓 數據缺失/降級（請謹慎採信）："
+                + "、".join(f"{_s} {_a}" for _s, _a in degraded_notes)
+            )
+        if cache_stale_notes:
+            freshness_bullets.append(
+                "• 🕓 快取逾時（>30m，非資料缺失）："
+                + "、".join(f"{_s} {_a}" for _s, _a in cache_stale_notes)
+            )
+        if unpolled_syms:
+            freshness_bullets.append(
+                "• 🕓 UOA 尚未抓取（背景補抓中，非抓取失敗）："
+                + "、".join(unpolled_syms)
             )
         if premarket_syms:
             freshness_bullets.append(

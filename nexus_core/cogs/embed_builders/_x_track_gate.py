@@ -12,12 +12,16 @@ from typing import Any, Mapping, Optional, Sequence
 
 from market_analysis.x_guards import (
     EARNINGS_LOCK_HOURS,
+    LABEL_AWAITING_DATA,
     LABEL_BELOW_VWAP,
+    LABEL_CACHE_STALE,
     LABEL_DATA_DEGRADED,
     LABEL_MACRO_OVERRIDE,
     TEXT_STO_HARD_CAP,
     earnings_tier,
+    is_awaiting_data_only_reasons,
     is_below_vwap,
+    is_cache_stale_only_reasons,
 )
 
 # PRE_CALIBRATION：2.5 天，Golden 要求非農 2.2d 也阻擋
@@ -34,14 +38,15 @@ HEAVY_PUT_BTO_MIN_VOLUME: int = 5000
 _HOURS_PER_DAY: float = 24.0
 _MOMENTUM_TIMEFRAMES: tuple[str, ...] = ("W", "3D")
 _BULL_PREMISE_FAILED_PREFIX: str = "⏸️ 多頭前提不成立"
-_STALE_IV_SOURCES: frozenset[Optional[str]] = frozenset(
-    {"STORED_IV", "HV_PROXY", "UNAVAILABLE", None}
-)
 
 _LABEL_WATCH: str = "⏸ 觀察名單"
 _LABEL_TRACK: str = "✅ 追蹤名單"
 _REASON_BULL_PREMISE: str = "現貨多頭前提不成立"
-_REASON_OPTION_CACHE: str = "期權快取"
+_REASON_IV_MISSING: str = "期權 IV 缺失"
+_REASON_IV_HV_PROXY: str = "IV 退化為 HV 代理"
+_REASON_IV_FETCH_FAILED: str = "IV 抓取失敗（沿用上次記錄值）"
+_REASON_IV_OFF_HOURS: str = "期權快取（上次盤中 IV）"
+_REASON_GEX_STALE: str = "GEX 沿用舊快照"
 _NAME_EARNINGS: str = "財報"
 
 
@@ -294,7 +299,12 @@ def _event_reason(inp: TrackGateInput) -> Optional[str]:
 def _degraded_reason(inp: TrackGateInput) -> Optional[str]:
     if not inp.data_degraded_reasons:
         return None
-    return f"數據降級（{'／'.join(inp.data_degraded_reasons)}）"
+    joined = "／".join(inp.data_degraded_reasons)
+    if is_cache_stale_only_reasons(inp.data_degraded_reasons):
+        return f"快取逾時（{joined}）"
+    if is_awaiting_data_only_reasons(inp.data_degraded_reasons):
+        return f"等待補抓（{joined}）"
+    return f"數據降級（{joined}）"
 
 
 def _macro_reason(inp: TrackGateInput) -> Optional[str]:
@@ -311,8 +321,17 @@ def _sto_reason(inp: TrackGateInput) -> Optional[str]:
 
 
 def _data_reason(inp: TrackGateInput) -> Optional[str]:
-    if inp.gex_stale or inp.iv_source in _STALE_IV_SOURCES:
-        return _REASON_OPTION_CACHE
+    if inp.iv_source in ("UNAVAILABLE", None):
+        return _REASON_IV_MISSING
+    if inp.iv_source == "HV_PROXY":
+        return _REASON_IV_HV_PROXY
+    if inp.iv_source == "STORED_IV":
+        return _REASON_IV_FETCH_FAILED if inp.intraday else _REASON_IV_OFF_HOURS
+    # 數據降級原因已列出 GEX 時不重複揭露
+    if inp.gex_stale and not any(
+        r.startswith("GEX ") for r in inp.data_degraded_reasons
+    ):
+        return _REASON_GEX_STALE
     missing: list[str] = []
     accumulating = (
         inp.iv_rank is None and 0 < inp.iv_history_count < inp.iv_history_required
@@ -344,7 +363,12 @@ def evaluate_track_gate(inp: TrackGateInput) -> TrackGateVerdict:
     )
     reasons = tuple(r for r in candidates if r)
     if inp.data_degraded_reasons:
-        label = LABEL_DATA_DEGRADED
+        if is_cache_stale_only_reasons(inp.data_degraded_reasons):
+            label = LABEL_CACHE_STALE
+        elif is_awaiting_data_only_reasons(inp.data_degraded_reasons):
+            label = LABEL_AWAITING_DATA
+        else:
+            label = LABEL_DATA_DEGRADED
     elif inp.macro_override:
         label = LABEL_MACRO_OVERRIDE
     elif vwap_reason:

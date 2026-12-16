@@ -26,6 +26,9 @@ _TERM_STRUCTURE_MIN_IV = 0.01
 # 財報週的週度 IV 可達 30D IV 的 2~3 倍，屬正常事件溢價；實盤曾見的
 # `ticker.info["impliedVolatility"]` 異常值則落在 4.6~13 倍。
 _IV_STRADDLE_SCALE_MISMATCH = 4.0
+# 盤中降級 IV (STORED_IV / HV_PROXY) 的記憶體退避秒數：僅避免同時大量重抓，
+# 不讓降級值被固定 30 分鐘
+_IV_DEGRADED_CACHE_TTL: float = 60.0
 
 
 class IVContext:
@@ -426,7 +429,7 @@ async def fetch_and_calculate_iv_metrics(
     from database.cache import get_kv_cache_with_age, save_kv_cache
     from datetime import datetime
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = datetime.now(ny_tz).strftime("%Y-%m-%d")
     cache_key = f"iv_metrics_{symbol}_{today_str}"
     cached: Any = None
     kv_age: float | None = None
@@ -444,11 +447,14 @@ async def fetch_and_calculate_iv_metrics(
     if cached is not None:
         try:
             metrics = IVMetrics(**cached)
-            # If cached during pre-market, but now the market is open, bypass kv_cache
-            if getattr(metrics, "is_premarket", False) and is_market_open():
+            # 盤中：盤前資料或降級來源 (非 LIVE_IV) 的 kv 快取一律略過重抓
+            if is_market_open() and (
+                getattr(metrics, "is_premarket", False)
+                or getattr(metrics, "iv_source", "LIVE_IV") != "LIVE_IV"
+            ):
                 logger.info(
-                    f"[{symbol}] Cached IV metrics in SQLite are from pre-market, but market is now open. "
-                    f"Bypassing kv_cache to get fresh live IV."
+                    f"[{symbol}] kv IV 快取為盤前或降級資料 "
+                    f"(來源={metrics.iv_source})，盤中略過快取改抓即時 IV。"
                 )
                 use_cache = False
             else:
@@ -501,42 +507,57 @@ async def fetch_and_calculate_iv_metrics(
         if is_market_active:
             try:
                 expirations = await _option_expiries()
-                if expirations:
+                # 剔除已到期日；清單中完全沒有可解析的 ISO 日期時才沿用原清單
+                iso_expiries: list[str] = []
+                for exp in expirations:
+                    try:
+                        datetime.strptime(exp, "%Y-%m-%d")
+                    except ValueError:
+                        continue
+                    iso_expiries.append(exp)
+                candidates = (
+                    [e for e in iso_expiries if e >= today_str]
+                    if iso_expiries
+                    else expirations
+                )
+                # 第一檔取不到有效合約時，再試下一檔一次
+                for expiry in candidates[:2]:
                     chain = await market_data_service.get_option_chain(
-                        symbol, expirations[0], force_live=force_refresh
+                        symbol, expiry, prune_pct=0.20, force_live=force_refresh
                     )
-                    if chain:
-                        all_options = []
-                        for df in [chain.calls, chain.puts]:
-                            if df is not None and not df.empty:
-                                for _, row in df.iterrows():
-                                    iv_val = float(row.get("impliedVolatility", 0.0))
-                                    strike_val = float(row.get("strike", 0.0))
-                                    oi = float(row.get("openInterest", 0.0))
-                                    vol = float(row.get("volume", 0.0))
-                                    if iv_val > 0.01 and strike_val > 0.0:
-                                        distance_pct = (
-                                            abs(strike_val - spot_price) / spot_price
+                    if not chain:
+                        continue
+                    all_options: list[tuple[float, float]] = []
+                    for df in [chain.calls, chain.puts]:
+                        if df is not None and not df.empty:
+                            for _, row in df.iterrows():
+                                iv_val = float(row.get("impliedVolatility", 0.0))
+                                strike_val = float(row.get("strike", 0.0))
+                                oi = float(row.get("openInterest", 0.0))
+                                vol = float(row.get("volume", 0.0))
+                                if iv_val > 0.01 and strike_val > 0.0:
+                                    distance_pct = (
+                                        abs(strike_val - spot_price) / spot_price
+                                    )
+                                    if distance_pct <= 0.20:
+                                        weight = (oi + vol + 1.0) / (
+                                            distance_pct * 100.0 + 1.0
                                         )
-                                        if distance_pct <= 0.20:
-                                            weight = (oi + vol + 1.0) / (
-                                                distance_pct * 100.0 + 1.0
-                                            )
-                                            all_options.append((iv_val, weight))
-                        if all_options:
-                            total_weight = sum(w for _, w in all_options)
-                            current_iv = (
-                                sum(iv * w for iv, w in all_options) / total_weight
-                            )
-                            iv_source = "LIVE_IV"
-                            current_iv_expiry = expirations[0]
-                            try:
-                                current_iv_dte = (
-                                    datetime.strptime(expirations[0], "%Y-%m-%d").date()
-                                    - datetime.now(ny_tz).date()
-                                ).days
-                            except ValueError:
-                                current_iv_dte = None
+                                        all_options.append((iv_val, weight))
+                    if not all_options:
+                        continue
+                    total_weight = sum(w for _, w in all_options)
+                    current_iv = sum(iv * w for iv, w in all_options) / total_weight
+                    iv_source = "LIVE_IV"
+                    current_iv_expiry = expiry
+                    try:
+                        current_iv_dte = (
+                            datetime.strptime(expiry, "%Y-%m-%d").date()
+                            - datetime.now(ny_tz).date()
+                        ).days
+                    except ValueError:
+                        current_iv_dte = None
+                    break
             except Exception as opt_err:
                 logger.warning(
                     f"[{symbol}] VIX-style weighted IV calculation failed: {opt_err}"
@@ -875,6 +896,10 @@ async def fetch_and_calculate_iv_metrics(
         )
 
         # 12. 寫入快取
+        if is_market_active and iv_source != "LIVE_IV":
+            # 盤中降級值只做短暫記憶體退避，絕不寫入 kv_cache
+            _iv_cache[symbol] = (metrics, current_time + _IV_DEGRADED_CACHE_TTL)
+            return metrics
         _iv_cache[symbol] = (metrics, current_time + _IV_CACHE_TTL)
         try:
             await save_kv_cache(cache_key, metrics.model_dump())

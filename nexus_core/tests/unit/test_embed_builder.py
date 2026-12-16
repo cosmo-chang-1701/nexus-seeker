@@ -1464,7 +1464,7 @@ def test_build_radar_scan_embed_marks_stale_max_pain_with_freshness_prefix() -> 
     assert "🕓" in text
     assert "STALESYM" in text
     assert "資料時效" in text
-    assert "非即時" in text
+    assert "數據缺失/降級（請謹慎採信）" in text
 
 
 def test_build_radar_scan_embed_marks_volume_degraded_max_pain() -> None:
@@ -1561,7 +1561,8 @@ def test_build_radar_scan_embed_marks_premarket_stale_gex_as_benign() -> None:
     assert "🌙" in text
     assert "PMSYM" in text
     assert "非交易時段沿用最近收盤快照" in text
-    assert "請謹慎採信灰階建議" not in text
+    assert "請謹慎採信" not in text
+    assert "快取逾時（>30m" not in text
 
 
 def test_build_radar_scan_embed_premarket_genuine_degradation_keeps_strong_warning() -> (
@@ -1595,7 +1596,7 @@ def test_build_radar_scan_embed_premarket_genuine_degradation_keeps_strong_warni
     text = get_embed_text(embeds[0])
     assert "🕓" in text
     assert "PMBAD" in text
-    assert "請謹慎採信灰階建議" in text
+    assert "數據缺失/降級（請謹慎採信）" in text
 
 
 def test_build_radar_scan_embed_no_freshness_marker_when_data_is_fresh() -> None:
@@ -1629,7 +1630,8 @@ def test_build_radar_scan_embed_no_freshness_marker_when_data_is_fresh() -> None
     text = get_embed_text(embeds[0])
     assert "🕓 FRESHSYM" not in text
     assert "資料時效" not in text
-    assert "非即時" not in text
+    assert "請謹慎採信" not in text
+    assert "快取逾時（>30m，非資料缺失）" not in text
 
 
 def test_build_radar_scan_embed_renders_field_formulas_consistently() -> None:

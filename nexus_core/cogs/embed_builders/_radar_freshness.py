@@ -13,6 +13,9 @@ from services.market_data_service import _EDGE_SNAPSHOT_MAX_AGE_SECONDS
 # UOA kv_cache 新鮮度門檻：15 分鐘心跳週期的 2 倍緩衝，數值沿用 edge 快照最大年齡。
 _UOA_SNAPSHOT_MAX_AGE_SECONDS: float = float(_EDGE_SNAPSHOT_MAX_AGE_SECONDS)
 
+# 尚無任何快取紀錄（尚未輪詢），並非過期
+_REASON_UNPOLLED: str = "待補抓"
+
 # 固定收益標的不讀 Max Pain
 FIXED_INCOME_SYMBOLS: frozenset[str] = frozenset({"BOXX", "BIL", "SHV"})
 
@@ -24,6 +27,7 @@ class StaleSource:
     label: str  # "GEX" | "UOA" | "MP"
     age_seconds: Optional[float]  # None = 年齡不明
     degraded: bool = False  # True → 顯示「降級」而非年齡
+    reason: Optional[str] = None  # 有值時直接顯示原因（缺失／抓取失敗／待補抓）
 
 
 @dataclass(frozen=True)
@@ -32,12 +36,22 @@ class RowFreshness:
 
     sources: tuple[StaleSource, ...]
     is_premarket: bool
-    is_genuine_degradation: bool  # MP 過期／降級或斷路器觸發
+    is_genuine_degradation: bool  # MP 過期／降級、斷路器、GEX 缺失或 UOA 抓取失敗
     mp_degraded: bool = False  # MP 過期／降級或採 Volume 推算（非固定收益）
 
     @property
     def is_stale(self) -> bool:
         return bool(self.sources)
+
+    @property
+    def has_cache_stale(self) -> bool:
+        """任一來源為快取逾時（非降級，亦非尚未補抓）。"""
+        return any(not s.degraded and s.reason is None for s in self.sources)
+
+    @property
+    def has_unpolled(self) -> bool:
+        """任一來源尚未輪詢、等待背景補抓。"""
+        return any(s.reason == _REASON_UNPOLLED for s in self.sources)
 
     @property
     def is_benign_premarket(self) -> bool:
@@ -48,8 +62,16 @@ class RowFreshness:
         """逐來源的精簡註記，例如「GEX 52分鐘前/MP 降級」。"""
         return "/".join(_source_note(s) for s in self.sources)
 
+    def expired_note(self) -> str:
+        """僅列快取逾時的來源，不含尚未補抓者。"""
+        return "/".join(
+            _source_note(s) for s in self.sources if not s.degraded and s.reason is None
+        )
+
 
 def _source_note(source: StaleSource) -> str:
+    if source.reason is not None:
+        return f"{source.label} {source.reason}"
     if source.degraded:
         return f"{source.label} 降級"
     suffix = format_cache_age_suffix(source.age_seconds)
@@ -70,19 +92,32 @@ def assess_radar_row(r: Mapping[str, Any]) -> RowFreshness:
             is_premarket = bool(iv_metrics.get("is_premarket", False))
 
     sources: list[StaleSource] = []
+    is_fixed_income = str(r.get("symbol") or "").upper() in FIXED_INCOME_SYMBOLS
 
     gex_metrics = r.get("gex_metrics")
-    if isinstance(gex_metrics, dict) and gex_metrics.get("_is_stale_cache"):
+    if not isinstance(gex_metrics, dict):
+        gex_metrics = r.get("gex_profile_data")
+    # 固定收益標的沒有 GEX 曝險屬正常，不視為缺失
+    gex_missing = bool(
+        r.get("gex_missing") and not is_premarket and not is_fixed_income
+    )
+    if gex_missing:
+        sources.append(StaleSource("GEX", None, degraded=True, reason="缺失"))
+    elif isinstance(gex_metrics, dict) and gex_metrics.get("_is_stale_cache"):
         gex_age = (r.get("_freshness") or {}).get("gex_age_seconds")
         sources.append(StaleSource("GEX", gex_age))
 
+    uoa_failed = bool(r.get("uoa_fetch_failed") and not is_premarket)
     uoa_age = r.get("uoa_age_seconds")
-    if uoa_age is not None and uoa_age > _UOA_SNAPSHOT_MAX_AGE_SECONDS:
+    if uoa_failed:
+        sources.append(StaleSource("UOA", None, degraded=True, reason="抓取失敗"))
+    elif r.get("uoa_unpolled") and not is_premarket:
+        sources.append(StaleSource("UOA", None, reason=_REASON_UNPOLLED))
+    elif uoa_age is not None and uoa_age > _UOA_SNAPSHOT_MAX_AGE_SECONDS:
         sources.append(StaleSource("UOA", uoa_age))
 
     mp_flagged = False
     circuit_breaker = False
-    is_fixed_income = str(r.get("symbol") or "").upper() in FIXED_INCOME_SYMBOLS
     mp_data = r.get("max_pain")
     if not is_fixed_income and isinstance(mp_data, dict):
         circuit_breaker = bool(mp_data.get("circuit_breaker_triggered", False))
@@ -98,6 +133,8 @@ def assess_radar_row(r: Mapping[str, Any]) -> RowFreshness:
     return RowFreshness(
         sources=tuple(sources),
         is_premarket=is_premarket,
-        is_genuine_degradation=mp_flagged or circuit_breaker,
+        is_genuine_degradation=(
+            mp_flagged or circuit_breaker or gex_missing or uoa_failed
+        ),
         mp_degraded=mp_flagged,
     )

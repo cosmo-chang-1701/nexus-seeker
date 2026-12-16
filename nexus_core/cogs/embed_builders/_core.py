@@ -412,7 +412,7 @@ def format_cache_age_suffix(
     """依快取資料年齡回傳人類可讀時間戳後綴，讓使用者能看到資料實際的日期時間，
     而不只是一個「是否降級」的布林標記。age_seconds 為 None 時回傳空字串
     （無法判斷年齡，避免誤導使用者資料是新鮮的）。若提供 stale_threshold_seconds
-    且已超過門檻，額外附上降級標記。"""
+    且已超過門檻，額外附上快取逾時標記。"""
     if age_seconds is None or age_seconds < 0:
         return ""
     minutes = int(age_seconds // 60)
@@ -426,6 +426,6 @@ def format_cache_age_suffix(
         age_str = f"{hours}小時前"
     else:
         age_str = f"{days}天前"
-    if stale_threshold_seconds is not None and age_seconds >= stale_threshold_seconds:
-        return f" [快取 / API 降級，更新於{age_str}]"
+    if stale_threshold_seconds is not None and age_seconds > stale_threshold_seconds:
+        return f" [快取逾時，更新於{age_str}]"
     return f" (更新於{age_str})"

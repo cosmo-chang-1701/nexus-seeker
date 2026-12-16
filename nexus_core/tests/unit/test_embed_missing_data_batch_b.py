@@ -451,7 +451,7 @@ def test_radar_missing_quote_and_sqz_dash_and_title_suffix() -> None:
     assert cells[2] == "--"  # 現價
     assert cells[5] == "--"  # SQZ
     assert "$0.00" not in _md_row(embed, "ZZZ")
-    assert (embed.title or "").endswith("[快取/降級]")
+    assert (embed.title or "").endswith("[數據降級]")
 
 
 def test_radar_complete_row_no_suffix_and_sqz_shown() -> None:

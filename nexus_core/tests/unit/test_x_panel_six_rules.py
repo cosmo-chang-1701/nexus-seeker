@@ -134,7 +134,7 @@ def test_expired_confirmed_sto_does_not_block() -> None:
 def test_missing_gex_fails_closed_intraday() -> None:
     embed = _intraday(gex_profile_data=None)
     assert _head(embed) == f"🚦 判定: {g.LABEL_DATA_DEGRADED}"
-    assert "GEX 逾時/降級" in embed.description
+    assert "GEX 資料缺失" in embed.description
 
 
 @pytest.mark.parametrize(
@@ -164,12 +164,18 @@ def test_earnings_lock_blocks_and_warn_only_annotates() -> None:
 
 
 @pytest.mark.parametrize(
-    "over", [{"uoa_fetch_failed": True}, {"uoa_age_seconds": 1801.0}]
+    "over, label, reason",
+    [
+        ({"uoa_fetch_failed": True}, g.LABEL_DATA_DEGRADED, "UOA 抓取失敗"),
+        ({"uoa_age_seconds": 1801.0}, g.LABEL_CACHE_STALE, "UOA 快取逾時"),
+    ],
 )
-def test_uoa_failure_or_age_fails_closed_intraday(over: dict[str, Any]) -> None:
+def test_uoa_failure_or_age_fails_closed_intraday(
+    over: dict[str, Any], label: str, reason: str
+) -> None:
     embed = _intraday(**over)
-    assert _head(embed) == f"🚦 判定: {g.LABEL_DATA_DEGRADED}"
-    assert "UOA 逾時/缺失" in embed.description
+    assert _head(embed) == f"🚦 判定: {label}"
+    assert reason in embed.description
 
 
 def test_missing_matrix_fails_closed() -> None:
@@ -184,7 +190,7 @@ def test_rth_locked_title() -> None:
     )
     embed = _render(data, AFTER_CLOSE, False)
     assert "RTH 快照 16:00" in embed.title
-    assert "快取降級" not in embed.title
+    assert "舊快照" not in embed.title
 
 
 def test_all_new_texts_stay_within_budget() -> None:

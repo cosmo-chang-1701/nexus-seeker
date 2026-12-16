@@ -12,6 +12,11 @@ from cogs.embed_builders._x_track_gate import (
     key_events,
     main_layout_events,
 )
+from market_analysis.x_guards import (
+    LABEL_AWAITING_DATA,
+    LABEL_CACHE_STALE,
+    LABEL_DATA_DEGRADED,
+)
 
 
 def _m(w: float, d3: float, d: float = 10.0) -> dict[str, Any]:
@@ -111,7 +116,7 @@ def test_golden_line() -> None:
         )
     )
     assert v.line() == (
-        "🚦 判定: ⏸ 觀察名單（阻擋：W/3D 動能轉弱｜ISM 1.2d／非農 2.2d｜期權快取）"
+        "🚦 判定: ⏸ 觀察名單（阻擋：W/3D 動能轉弱｜ISM 1.2d／非農 2.2d｜GEX 沿用舊快照）"
     )
 
 
@@ -125,8 +130,13 @@ def test_three_fixtures_vary_with_data() -> None:
     f3 = evaluate_track_gate(
         _inp(catalysts=[_ev("CPI", 61.0)], volume_pcr=None, priority_basis="X")
     )
-    assert f1.line() == "🚦 判定: ⏸ 觀察名單（阻擋：W 動能轉弱｜CPI 0.4d｜期權快取）"
-    assert f2.line() == "🚦 判定: ⏸ 觀察名單（阻擋：3D 動能轉弱｜PCE 1.2d｜期權快取）"
+    assert (
+        f1.line() == "🚦 判定: ⏸ 觀察名單（阻擋：W 動能轉弱｜CPI 0.4d｜GEX 沿用舊快照）"
+    )
+    assert (
+        f2.line()
+        == "🚦 判定: ⏸ 觀察名單（阻擋：3D 動能轉弱｜PCE 1.2d｜IV 退化為 HV 代理）"
+    )
     assert f3.line() == "🚦 判定: ⏸ 觀察名單（阻擋：關鍵欄位缺失（Vol PCR））"
 
 
@@ -195,8 +205,13 @@ def test_missing_both_fields() -> None:
 
 
 def test_stale_iv_source_variants() -> None:
-    for src in ("STORED_IV", "HV_PROXY", "UNAVAILABLE", None):
-        assert evaluate_track_gate(_inp(iv_source=src)).reasons == ("期權快取",)
+    for src, expected in (
+        ("STORED_IV", "期權快取（上次盤中 IV）"),
+        ("HV_PROXY", "IV 退化為 HV 代理"),
+        ("UNAVAILABLE", "期權 IV 缺失"),
+        (None, "期權 IV 缺失"),
+    ):
+        assert evaluate_track_gate(_inp(iv_source=src)).reasons == (expected,)
 
 
 def test_format_and_dedupe() -> None:
@@ -326,3 +341,38 @@ def test_crwd_wide_squeeze_stop_blocks() -> None:
     assert v.blocked
     assert v.label == "⏸ 觀察名單"
     assert "停損過寬 27.0% > 8.0%" in v.reasons
+
+
+def test_iv_source_scenario_wording() -> None:
+    def reasons(**kw: Any) -> tuple[str, ...]:
+        return evaluate_track_gate(_inp(**kw)).reasons
+
+    assert reasons(iv_source="STORED_IV", intraday=True) == (
+        "IV 抓取失敗（沿用上次記錄值）",
+    )
+    assert reasons(iv_source="STORED_IV") == ("期權快取（上次盤中 IV）",)
+    assert reasons(iv_source="HV_PROXY", intraday=True) == ("IV 退化為 HV 代理",)
+    assert reasons(iv_source="UNAVAILABLE", intraday=True) == ("期權 IV 缺失",)
+
+
+def test_gex_reason_deduplicated_against_degraded_reasons() -> None:
+    v = evaluate_track_gate(
+        _inp(
+            iv_source="LIVE_IV",
+            gex_stale=True,
+            data_degraded_reasons=("GEX 快取逾時",),
+        )
+    )
+    assert v.reasons == ("快取逾時（GEX 快取逾時）",)
+    assert v.label == LABEL_CACHE_STALE
+    mixed = evaluate_track_gate(
+        _inp(gex_stale=True, data_degraded_reasons=("MP 降級",))
+    )
+    assert mixed.reasons == ("數據降級（MP 降級）", "GEX 沿用舊快照")
+    assert mixed.label == LABEL_DATA_DEGRADED
+
+
+def test_unpolled_only_reason_is_not_labelled_cache_stale() -> None:
+    v = evaluate_track_gate(_inp(data_degraded_reasons=("UOA 尚無快取",)))
+    assert v.reasons == ("等待補抓（UOA 尚無快取）",)
+    assert v.label == LABEL_AWAITING_DATA

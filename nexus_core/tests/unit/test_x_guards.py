@@ -175,11 +175,11 @@ def test_fail_closed_clean() -> None:
 @pytest.mark.parametrize(
     "over, expected",
     [
-        ({"gex_stale": True}, "GEX 逾時/降級"),
-        ({"gex_age_seconds": 1800.1}, "GEX 逾時/降級"),
-        ({"gex_age_seconds": math.nan}, "GEX 逾時/降級"),
-        ({"uoa_missing": True}, "UOA 逾時/缺失"),
-        ({"uoa_age_seconds": 1801.0}, "UOA 逾時/缺失"),
+        ({"gex_stale": True}, "GEX 沿用舊快照"),
+        ({"gex_age_seconds": 1800.1}, "GEX 快取逾時"),
+        ({"gex_age_seconds": math.nan}, "GEX 快取逾時"),
+        ({"uoa_missing": True}, "UOA 抓取失敗"),
+        ({"uoa_age_seconds": 1801.0}, "UOA 快取逾時"),
         ({"mp_degraded": True}, "MP 降級"),
         ({"matrix": {"D": None, "15m": 1}}, "MTF D 缺失"),
         ({"matrix": {"D": 1}}, "MTF 15m 缺失"),
@@ -263,3 +263,30 @@ def test_confirmed_cap_ignores_expired_records() -> None:
     assert cap([record], 100.0, as_of=date(2026, 12, 18)) == 110.0
     assert cap([record], 100.0, as_of=date(2026, 12, 19)) is None
     assert cap([record], 100.0) == 110.0
+
+
+def test_fail_closed_distinguishes_missing_unpolled_and_expired() -> None:
+    assert _reasons(gex_missing=True, gex_stale=True, gex_age_seconds=9999.0) == (
+        "GEX 資料缺失",
+    )
+    assert _reasons(gex_stale=True, gex_age_seconds=9999.0) == ("GEX 快取逾時",)
+    assert _reasons(uoa_missing=True, uoa_unpolled=True) == ("UOA 抓取失敗",)
+    # 冷快取（尚未輪詢）仍須 fail-closed
+    assert _reasons(uoa_unpolled=True) == ("UOA 尚無快取",)
+    assert _reasons(intraday=False, gex_missing=True, uoa_unpolled=True) == ()
+
+    assert g.is_cache_stale_only_reasons(
+        ("GEX 快取逾時", "GEX 沿用舊快照", "UOA 快取逾時")
+    )
+    assert g.is_cache_stale_only_reasons(("GEX 快取逾時", "UOA 尚無快取"))
+    assert not g.is_cache_stale_only_reasons(("UOA 尚無快取",))
+    assert g.is_awaiting_data_only_reasons(("UOA 尚無快取",))
+    assert not g.is_awaiting_data_only_reasons(())
+    assert not g.is_awaiting_data_only_reasons(("GEX 快取逾時", "UOA 尚無快取"))
+    assert g.awaiting_data_tactical("🟢 可進場") == g.LABEL_AWAITING_DATA
+    assert g.awaiting_data_tactical("🔴 撤退") == "🔴 撤退（等待補抓）"
+    assert g.is_cache_stale_only_reasons(("GEX 非最近 RTH 快照",))
+    assert not g.is_cache_stale_only_reasons(())
+    assert not g.is_cache_stale_only_reasons(("UOA 快取逾時", "GEX 資料缺失"))
+    assert g.cache_stale_tactical("🟢 可進場") == g.LABEL_CACHE_STALE
+    assert g.cache_stale_tactical("🔴 撤退") == "🔴 撤退（快取逾時）"
