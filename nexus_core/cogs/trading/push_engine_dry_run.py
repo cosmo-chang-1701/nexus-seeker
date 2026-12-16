@@ -1,6 +1,6 @@
 """推播引擎 v2.2 排程與即時派發背景 Cog（只建議、永不下單）。
 
-每 5 分鐘輪詢大盤體制路由與 STOP 觸價；在美東排程節點（09:55 提醒、10:00 執行與
+每 5 分鐘（對齊每 5 分鐘邊界後 150 秒）輪詢大盤體制路由與 STOP 觸價；在美東排程節點（09:55 提醒、10:00 執行與
 BOXX 歸集、尾盤核心、收盤後 15 分驗證）評估 −3x 清倉、排程動作與體制 C 分派。
 每個決策都經過靜默防火牆，即時私訊透過 `services.notification_dispatcher.notify()`
 依使用者 `/notif_settings` 頻道開關派發；`PUSH_ENGINE_DRY_RUN_LOG_ENABLED`
@@ -228,6 +228,16 @@ _CONTROL_EVENT_KINDS: tuple[str, ...] = (
     EVENT_OPEX_ARCHIVE,
     EVENT_CH4_MACRO_KEEP,
 )
+
+# ── tick 排程（美東 ET）────────────────────────────────────────────────
+# 取每 5 分鐘邊界後 150 秒（:02:30、:07:30…）：15m K 棒收盤後 Yahoo 約需 1–2 分鐘
+# 定案，晚於此時刻抓到的資料才是定案值。單一 `tasks.loop` 不會重疊執行；某一輪超過
+# 5 分鐘時，discord.py 會立刻補跑一次再回到網格。
+PUSH_ENGINE_TICK_TIMES: list[time] = [
+    time(hour=h, minute=m + 2, second=30, tzinfo=ET_TZ)
+    for h in range(24)
+    for m in range(0, 60, 5)
+]
 
 VERDICT_WOULD_PUSH = "WOULD_PUSH"
 VERDICT_SILENCED = "SILENCED"
@@ -530,9 +540,9 @@ class PushEngineDryRunCog(commands.Cog):
     async def cog_unload(self) -> None:
         self.push_engine_task.cancel()
 
-    @tasks.loop(minutes=5)
+    @tasks.loop(time=PUSH_ENGINE_TICK_TIMES)
     async def push_engine_task(self) -> None:
-        """每 5 分鐘輪詢一次（開關、leader、記憶體守衛都在 run_tick 內）。"""
+        """每 5 分鐘邊界後 150 秒輪詢一次（leader、記憶體、交易日守衛都在 run_tick 內）。"""
         try:
             await self.run_tick(datetime.now(ET_TZ))
         except Exception:
@@ -541,6 +551,12 @@ class PushEngineDryRunCog(commands.Cog):
     @push_engine_task.before_loop
     async def before_push_engine_task(self) -> None:
         await self.bot.wait_until_ready()
+        # 明確時刻排程不會在啟動時立刻跑第一輪；補跑一次，避免重啟落在節點視窗末段時
+        # 漏掉該節點。before_loop 拋例外會讓整個迴圈起不來，故在此攔下。
+        try:
+            await self.run_tick(datetime.now(ET_TZ))
+        except Exception:
+            logger.exception("[PushEngineDryRun] 啟動補跑 tick 發生未預期例外")
 
     # ── 公開入口 ─────────────────────────────────────────────────────
     async def run_tick(self, now_et: datetime) -> None:

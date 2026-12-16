@@ -1704,8 +1704,12 @@ def test_module_writes_only_through_push_engine_state_writers() -> None:
     assert "execute_write" not in _module_source().replace("execute_write_", "")
 
 
-def test_tick_loop_is_five_minutes() -> None:
-    assert PushEngineDryRunCog.push_engine_task.minutes == 5
+def test_tick_loop_uses_aligned_times() -> None:
+    loop = PushEngineDryRunCog.push_engine_task
+    times = loop.time
+    assert times is not None
+    assert set(times) == set(mod.PUSH_ENGINE_TICK_TIMES)
+    assert loop.minutes is None
 
 
 async def test_daily_counter_read_failure_fails_closed(h: Harness) -> None:
