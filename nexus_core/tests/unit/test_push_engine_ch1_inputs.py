@@ -16,6 +16,7 @@ from market_analysis.gex_pin_structure import support_failure_line
 from market_analysis.push_engine.clock import ET_TZ
 from market_analysis.push_engine.common import MomentumSnapshot
 from market_analysis.push_engine.sto_cap import create_intraday_sto_cap
+from market_analysis.vwap_utils import fetch_session_vwap as real_fetch_session_vwap
 from services import account_snapshot
 from services import push_engine_ch1_inputs as mod
 
@@ -418,8 +419,37 @@ async def test_snapshot_loads_session_vwap_and_active_sto_caps(env: _Env) -> Non
     assert snap.sto_cap_records == (rec,)
     assert snap.sto_cap_records_ok is True
     assert "Session VWAP 缺失" not in snap.data_gaps
-    mock_vwap.assert_awaited_once_with("NVDA", force_refresh=False)
+    mock_vwap.assert_awaited_once_with("NVDA", force_refresh=False, period="5d")
     mock_sto.assert_called_once_with(push_state.MODE_DRY_RUN, "NVDA")
+
+
+async def test_snapshot_vwap_reuses_5d_15m_frame(env: _Env) -> None:
+    """VWAP 與 ATR15、PSQ 15m 共用 (5d,15m) 快取，不再抓 (1d,15m)。"""
+    df = pd.DataFrame(
+        {
+            "High": [52.0, 102.0, 103.0],
+            "Low": [48.0, 98.0, 99.0],
+            "Close": [50.0, 100.0, 101.0],
+            "Volume": [9000.0, 1000.0, 3000.0],
+        },
+        index=pd.DatetimeIndex(
+            ["2026-12-03 15:45", "2026-12-04 09:30", "2026-12-04 09:45"]
+        ),
+    )
+    history = AsyncMock(return_value=df)
+    with (
+        patch.object(mod.vwap_utils, "fetch_session_vwap", new=real_fetch_session_vwap),
+        patch.object(mod.market_data_service, "get_history_df", new=history),
+    ):
+        snap = await _load()
+
+    assert snap.session_vwap == pytest.approx(100.75)
+    keys = [
+        (c.kwargs.get("period"), c.kwargs.get("interval"))
+        for c in history.await_args_list
+    ]
+    assert ("1d", "15m") not in keys
+    assert (mod.timeframes._INTRADAY_15M_PERIOD, "15m") in keys
 
 
 async def test_snapshot_vwap_and_sto_failures_are_fault_isolated(env: _Env) -> None:

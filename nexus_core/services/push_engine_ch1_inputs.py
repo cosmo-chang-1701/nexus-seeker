@@ -557,8 +557,11 @@ async def load_ch1_market_snapshot(
 
     session_vwap: Optional[float] = None
     try:
+        # 與 ATR15、PSQ 15m 共用 (5d,15m) bar 對齊快取，每次評估少一次 Yahoo 請求
         session_vwap = _positive(
-            await vwap_utils.fetch_session_vwap(symbol, force_refresh=False)
+            await vwap_utils.fetch_session_vwap(
+                symbol, force_refresh=False, period="5d"
+            )
         )
         if session_vwap is None:
             gaps.append("Session VWAP 缺失")
