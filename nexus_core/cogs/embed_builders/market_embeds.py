@@ -80,15 +80,21 @@ from market_analysis.sentiment.skew_taxonomy import (
     is_long_gamma_sqz_callwall_exempt,
 )
 
+from market_analysis.push_engine.entry_geometry import (
+    PRE_FLIP_MAX_DIST_PCT,
+    PRE_FLIP_MIN_D_MOMENTUM,
+    PreFlipHit,
+    pre_flip_watch,
+)
 from market_analysis.x_guards import (
     BADGE_WEEKLY_DOMINATED,
     LABEL_BELOW_VWAP,
     LABEL_DATA_DEGRADED,
     LABEL_MACRO_OVERRIDE,
     RR_MIN,
+    STOP_MAX_WIDTH_PCT,
     TEXT_STO_UNKNOWN,
     TEXT_STO_UNTRACKED,
-    TEXT_STOP_TOO_WIDE,
     UNKNOWN_MACRO,
     MacroState,
     compact_stop_plan,
@@ -659,32 +665,96 @@ def _format_mtf_resonance_cell(
     return f"{prefix}{w_light}{d3_light}{d_light}{m65_light} {mom_text}"
 
 
+def _ceil_2dp(value: float) -> str:
+    """兩位小數無條件進位（容忍浮點殘差）。"""
+    return f"{math.ceil(value * 100 - 1e-9) / 100:.2f}"
+
+
+def _format_over_cap_width(width_pct: float) -> str:
+    """超寬停損的寬度文字；不得顯示成上限值本身。"""
+    cap = STOP_MAX_WIDTH_PCT * 100
+    text = _ceil_2dp(width_pct)
+    # 超寬以原始距離判定、寬度取自進位至分的停損價，低價股可能低於上限
+    return f">{cap:.2f}%" if float(text) <= cap + 1e-9 else f"{text}%"
+
+
+def _format_flip_dist(dist_pct: float) -> str:
+    """盯盤名單的距離；無條件捨去，不得顯示成排除值 1.50 或 0.00。"""
+    # 命中距離必 < 上限；上限夾住浮點容差造成的進位
+    ticks = min(
+        math.floor(dist_pct * 100 + 1e-9), round(PRE_FLIP_MAX_DIST_PCT * 100) - 1
+    )
+    return f"+{ticks / 100:.2f}%" if ticks > 0 else "<0.01%"
+
+
+def _format_d_momentum(d: float) -> str:
+    """盯盤名單的 D 值；貼近門檻時用兩位小數，避免顯示成 +20.0。"""
+    if d < PRE_FLIP_MIN_D_MOMENTUM + 0.05:
+        return f"+{_ceil_2dp(d)}"
+    return f"{d:+.1f}"
+
+
 def _format_rr_stop_cell(
     price_val: float,
     call_wall: float,
-    atr_15m_res: float,
+    atr_15m: Any,
     support_strike: Optional[float],
     confirmed_cap: Optional[float],
 ) -> str:
-    """使用 x_guards.compact_stop_plan 計算 R/R 與精簡停損（>= 2.20x 標示 ✅）。"""
+    """使用 x_guards.compact_stop_plan 計算 R/R 與精簡停損（>= 2.20x 標示 ✅）。
+
+    ATR15 缺失時不給任何數字；停損過寬仍顯示實際寬度與 R/R。
+    """
     plan = compact_stop_plan(
         price_val,
-        atr_15m_res,
+        atr_15m,
         support_strike,
         call_wall if call_wall > 0 else None,
         confirmed_cap,
     )
     if plan is None:
         return "--"
+    rr = None if plan.rr is None else round(plan.rr, 2)
     if plan.too_wide:
-        return TEXT_STOP_TOO_WIDE
-    if plan.rr is None:
-        return "--"
+        rr_text = "--" if rr is None else f"{rr:.2f}x"
+        return f"⛔寬{_format_over_cap_width(plan.width_pct * 100)} {rr_text}"
     stop_price = round(plan.stop_price, 2)
-    rr = round(plan.rr, 2)
-    icon = "✅" if rr >= RR_MIN else "⛔"
     stop_fmt = f"${stop_price:.2f}" if stop_price < 10 else f"${stop_price:.1f}"
+    if rr is None:
+        return f"--（{stop_fmt}）"
+    icon = "✅" if rr >= RR_MIN else "⛔"
     return f"{icon}{rr:.2f}x ({stop_fmt})"
+
+
+_PRE_FLIP_FIELD_NAME = "🎯 逼近 Flip 重點盯盤名單"
+_PRE_FLIP_MAX_ROWS = 10
+_PRE_FLIP_NOTE = "跨過 Flip 後由推播引擎優先執行通道 4 完整檢核；D 動能為價格尺度"
+
+
+def _format_pre_flip_watch(results: List[Dict[str, Any]]) -> Optional[str]:
+    """Flip 下方不到 1.5% 且日線動能 > +20 的標的清單（僅呈現）；無符合者回 None。"""
+    hits: list[tuple[str, PreFlipHit]] = []
+    for r in results:
+        ctx = _extract_radar_structural_context(r)
+        d_mom, _ = _extract_tf_state(ctx.get("psq_matrix"), "D")
+        hit = pre_flip_watch(
+            spot=ctx.get("price_val"),
+            effective_gamma_flip=ctx.get("gamma_flip"),
+            d_momentum=d_mom,
+        )
+        if hit is not None:
+            hits.append((str(r.get("symbol", "")), hit))
+    if not hits:
+        return None
+    hits.sort(key=lambda item: item[1].dist_pct)
+    lines = [
+        f"{sym} 距 Flip {_format_flip_dist(hit.dist_pct)}｜D {_format_d_momentum(hit.d_momentum)}"
+        for sym, hit in hits[:_PRE_FLIP_MAX_ROWS]
+    ]
+    if len(hits) > _PRE_FLIP_MAX_ROWS:
+        lines.append(f"其餘 {len(hits) - _PRE_FLIP_MAX_ROWS} 檔")
+    lines.append(_PRE_FLIP_NOTE)
+    return "\n".join(lines)
 
 
 def _format_event_max_pain_cell(
@@ -1442,6 +1512,7 @@ def build_radar_scan_embed(
 
     embeds: List[discord.Embed] = []
     total_pages = len(chunks)
+    pre_flip_body = _format_pre_flip_watch(ordered_results)
 
     for page_idx, chunk in enumerate(chunks):
         page_num = page_idx + 1
@@ -2721,7 +2792,7 @@ def build_radar_scan_embed(
             rr_stop_str = _format_rr_stop_cell(
                 price_val,
                 call_wall,
-                atr_15m_res,
+                r.get("atr_15m"),
                 support_strike_for_stop,
                 confirmed_sto_cap,
             )
@@ -2857,6 +2928,12 @@ def build_radar_scan_embed(
                 name=field_name,
                 value=f"```ansi\n{ansi_content}\n```",
                 inline=False,
+            )
+
+        # 整份掃描的清單只放第一頁；須在洞察預算計算前加入，長度才會被扣除
+        if page_idx == 0 and pre_flip_body is not None:
+            embed.add_field(
+                name=_PRE_FLIP_FIELD_NAME, value=pre_flip_body, inline=False
             )
 
         desc_lines: list[str] = [f"大盤體制：{effective_macro.detail_label}"]
