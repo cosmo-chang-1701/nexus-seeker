@@ -263,3 +263,38 @@ async def test_legacy_guard_normal_fresh_kv_still_returned() -> None:
     ):
         res = await fetch_symbol_gex_metrics("NVDA")
     assert res == data
+
+
+_REGULAR = "market_analysis.index_microstructure._gex_session_is_regular"
+
+
+@pytest.mark.asyncio
+async def test_force_live_rth_fresh_edge_fallback_not_marked_stale() -> None:
+    """盤中 force_live 降級到 30 分鐘內的 edge 快照：不得標記過期。"""
+    with (
+        _env(_client(body=_EMPTY_LIVE), _edge(168.0, 0.25)),
+        patch("database.cache.get_kv_cache", return_value=None),
+        patch(_REGULAR, return_value=True),
+    ):
+        res = await fetch_symbol_gex_metrics("NVDA", force_live=True)
+    assert res["spot"] == 168.0
+    assert "_is_stale_cache" not in res
+    assert res["_data_ts"] == pytest.approx(time.time() - 0.25 * HOUR, abs=5.0)
+
+
+@pytest.mark.asyncio
+async def test_force_live_rth_fresh_edge_fallback_writes_back_kv() -> None:
+    """新鮮 edge 快照需以真實資料時間寫回 kv，且不帶內部標記。"""
+    with (
+        _env(_client(body=_EMPTY_LIVE), _edge(168.0, 0.25)) as save,
+        patch("database.cache.get_kv_cache", return_value=None),
+        patch(_REGULAR, return_value=True),
+    ):
+        await fetch_symbol_gex_metrics("NVDA", force_live=True)
+    save.assert_called_once()
+    key, envelope = save.call_args.args
+    assert key == "gex_metrics_NVDA"
+    assert envelope["data"] == _snap(168.0)
+    assert envelope["data_timestamp"] == pytest.approx(
+        time.time() - 0.25 * HOUR, abs=5.0
+    )
