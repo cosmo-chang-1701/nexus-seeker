@@ -197,7 +197,8 @@ def test_ch4_never_allows_covered_call(
         profile=profile,
         guard_profile=profile,
     )
-    assert r.status == ("ENTRY" if catalyst else "VETOED"), r.reasons
+    # 無催化劑時由路徑 A（日線動能）准入；兩條路徑皆受零股禁令約束
+    assert r.status == "ENTRY", r.reasons
     assert r.allow_covered_call is False
     assert r.allow_inverse_3x is False
 

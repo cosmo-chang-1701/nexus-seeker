@@ -31,6 +31,7 @@ from market_analysis.push_engine.card_payload import (
     build_regime_c_card,
     build_schedule_card,
 )
+from market_analysis.push_engine.channel4_catalyst_rebound import Ch4Evaluation
 from market_analysis.push_engine.common import (
     CH4_ACTION_BREAKEVEN_LOCK,
     CH4_ACTION_LIQUIDATE,
@@ -815,6 +816,36 @@ def test_ch4_p1_dual_resonance_and_reduced_sizing_card() -> None:
     text = "\n".join(card.items).lower()
     assert "nan" not in text
     assert "inf" not in text
+
+
+@pytest.mark.parametrize(
+    ("path_a", "expected", "absent"),
+    [
+        (True, "日線動能（路徑 A）", "雙週期"),
+        (False, "短線雙週期反轉共振", "路徑 A"),
+    ],
+)
+def test_ch4_p1_tag_follows_admission_path(
+    path_a: bool, expected: str, absent: str
+) -> None:
+    base = _eval(
+        channel="CH4",
+        symbol="SPCX",
+        stage=None,
+        breakout_wall=None,
+        entry_kind="CH4_DUAL_RESONANCE",
+    )
+    values = {f.name: getattr(base, f.name) for f in dataclasses.fields(base)}
+    card = build_p1_card(
+        Ch4Evaluation(**values, momentum_path_a=path_a),
+        generated_at=WINTER,
+        funding=_funding(),
+        compliance=dataclasses.replace(_comp(), ch4_count=0),
+        nav=100_000.0,
+        is_add_on=False,
+    )
+    assert card.items[4].endswith(expected)
+    assert absent not in "\n".join(card.items)
 
 
 def test_ch4_p0_breakeven_lock_card_preserves_red_line() -> None:

@@ -1424,13 +1424,13 @@ async def test_ch4_runtime_dual_resonance_entry_regime_a_and_deep_b(
 
 
 async def test_ch4_runtime_scan_skips_nav_when_prechecks_fail(c: Ch1Harness) -> None:
-    """基本共振預檢未通過（例如 m65 <= 0）時，不得額外呼叫 need_nav=True。"""
+    """動能預檢未通過（m65 <= 0 且 D <= 0）時，不得額外呼叫 need_nav=True。"""
     c.non_boxx_equity = 0.0
     c.snapshot_fields = {
         "spot": 100.0,
         "stock_gamma_flip": 95.0,
         "session_vwap": 99.0,
-        "momentum": MomentumSnapshot(w=-1.0, d3=-0.5, d=1.0, m65=-0.2, m15=0.3),
+        "momentum": MomentumSnapshot(w=-1.0, d3=-0.5, d=-1.0, m65=-0.2, m15=0.3),
     }
     with patch(f"{N}.evaluate_channel1", side_effect=real_evaluate_channel1):
         await run(c, WED, 11, 45)

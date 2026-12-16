@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pandas as pd
 import pytest
 from database import push_engine_state as push_state
+from market_analysis.gex_pin_structure import support_failure_line
 from market_analysis.push_engine.clock import ET_TZ
 from market_analysis.push_engine.common import MomentumSnapshot
 from market_analysis.push_engine.sto_cap import create_intraday_sto_cap
@@ -56,6 +57,7 @@ class _Env:
     def __init__(self) -> None:
         self.quote = AsyncMock(return_value={"c": 101.0})
         self.atr = AsyncMock(return_value=1.0)
+        self.atr_1d = AsyncMock(return_value=2.0)
         self.gex = AsyncMock(return_value=_gex())
         self.kv = MagicMock(return_value={"data_timestamp": time.time() - 600})
         self.anchors: dict[str, Optional[float]] = {"2026-12-03": 105.0}
@@ -92,6 +94,7 @@ def env() -> Iterator[_Env]:
     with (
         patch.object(mod.market_data_service, "get_quote", state.quote),
         patch.object(mod.atr_utils, "fetch_atr_15m", state.atr),
+        patch.object(mod.atr_utils, "fetch_atr_1d", state.atr_1d),
         patch.object(mod.index_microstructure, "fetch_symbol_gex_metrics", state.gex),
         patch.object(mod, "get_kv_cache", state.kv),
         patch.object(mod, "get_latest_wall_anchor_before", state.anchor_before),
@@ -236,7 +239,7 @@ async def test_snapshot_structure_invalidation_nearest_positive_strike_within_2p
     )
     snap = await _load()
     assert snap.structure_invalidation == pytest.approx(
-        mod.support_failure_line(100.0, 1.0)
+        support_failure_line(100.0, 1.0)
     )
 
 
