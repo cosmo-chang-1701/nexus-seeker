@@ -125,7 +125,7 @@ def test_p1_spec_examples_exact() -> None:
     )
     assert items[3] == "R/R = 2.15 : 1 ｜ 單筆最大止損 $775.50 (0.81%)"
     assert items[4] == (
-        "零股禁開 CC / 禁開 -3x ｜ 熔斷 1/2 ｜ 同日停損鎖：False ｜ 第 0 段持有 0/2 ｜ "
+        "零股禁開 CC / 禁開 -3x ｜ 熔斷 1/3 ｜ 情境 未知 ｜ 通道 4 保留額度：未知 ｜ 同日停損鎖：False ｜ 第 0 段持有 0/2 ｜ "
         "通道 3 持有 0/1 ｜ Max Pain 乖離 +19.4% (≤25% PASS)"
     )
     assert (

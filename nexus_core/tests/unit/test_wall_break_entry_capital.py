@@ -56,6 +56,7 @@ def _card(spot: float = 100.0, stage1: int = 30, **acc: Any) -> T1Card:
         0,
         has_long_stopout_today=False,
         stage1_shares=stage1,
+        shared_trades_today=0,
     )
 
 
@@ -184,6 +185,7 @@ async def _service_card() -> T1Card:
         0,
         has_long_stopout_today=False,
         account=snap,
+        shared_trades_today=0,
     )
 
 

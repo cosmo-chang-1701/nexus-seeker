@@ -143,10 +143,10 @@ def test_new_position_blocked_outside_regular_session(hour: int) -> None:
     assert "非正規交易時段" in decision.reasons
 
 
-def test_daily_circuit_breaker_blocks_third_trade() -> None:
-    decision = _gate("NEW_POSITION", NOON, silence_gate.DailyCounters(2, False))
+def test_daily_circuit_breaker_blocks_fourth_trade() -> None:
+    decision = _gate("NEW_POSITION", NOON, silence_gate.DailyCounters(3, False))
     assert not decision.allowed
-    assert "每日 2 筆熔斷" in decision.reasons
+    assert "每日 3 筆熔斷" in decision.reasons
 
 
 def test_long_stopout_blocks_minus3x_buy() -> None:

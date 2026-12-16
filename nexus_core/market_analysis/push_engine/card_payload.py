@@ -206,6 +206,8 @@ class ComplianceSnapshot:
     ch2_count: Optional[int] = None
     ch3_count: Optional[int] = None
     ch4_count: int = 0
+    cash_scenario: Optional[str] = None
+    ch4_reserve_available: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -320,6 +322,10 @@ def _compliance_line(
     parts.append(
         f"熔斷 {compliance.active_trades_today}/{DAILY_CIRCUIT_BREAKER_MAX_TRADES}"
     )
+    parts.append(f"情境 {compliance.cash_scenario or '未知'}")
+    reserve = compliance.ch4_reserve_available
+    reserve_text = "未知" if reserve is None else ("可用" if reserve else "已用")
+    parts.append(f"通道 4 保留額度：{reserve_text}")
     parts.append(f"同日停損鎖：{compliance.has_long_stopout_today}")
     parts.append(f"第 0 段持有 {compliance.stage0_count}/{profile.stage0_max_tickers}")
     parts.append(f"通道 3 持有 {compliance.rs_leader_count}/{RS_MAX_ACTIVE}")

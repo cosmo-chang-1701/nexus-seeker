@@ -217,7 +217,7 @@ $$
   2. 資金調度指令：賣出 BOXX 股數 → 限價買入 30／15 股（佔總資金比例、剩餘 BOXX 覆蓋紅線）。
   3. 硬停損單規格：成交後 30 秒內掛設單一張 STOP MARKET @ Stop。
   4. 實算盈虧比與最大虧損：R/R、目標頂牆、空間、單筆最大止損與佔總資金比例。
-  5. 合規確認標籤：零股禁開 CC 與 -3x 對沖｜當日准入推送計數（實際成交筆數請自行確認）｜「同日停損鎖：無」｜非總經淨空窗｜**MDD 等級**（`正常`／`黃燈降檔 首段 15 股・單槽`／…）｜**通道 1 槽位**（`used/max`）｜**BOXX 佔比**（`xx.x%（下限 ≥ 40%）`）；若限價落於 `$150–$265` 加註「**中價位效率標的（$150–$265）**」；無財報日加註「財報日未知（請自行確認）」。
+  5. 合規確認標籤：零股禁開 CC 與 -3x 對沖｜當日准入推送計數（實際成交筆數請自行確認）｜`熔斷 X/3`｜現金情境｜通道 4 保留額度｜「同日停損鎖：無」｜非總經淨空窗｜**MDD 等級**（`正常`／`黃燈降檔 首段 15 股・單槽`／…）｜**通道 1 槽位**（`used/max`）｜**BOXX 佔比**（`xx.x%（下限 ≥ 40%）`）；若限價落於 `$150–$265` 加註「**中價位效率標的（$150–$265）**」；無財報日加註「財報日未知（請自行確認）」。
   6. 微觀結構與委託單：現價、Gamma Flip 與緩衝、Pin Magnet、新頂牆。
 - **P2（金色）**：標題「🟡 [P2 結構確認・暫列觀察名單] SYM（T+1 確認突破・不追價）」。判定為維持 100% BOXX、今日零下單。欄位為「🧪 T+1 結構定案（事實確認）」、「⛔ 阻擋進場硬鎖（命中 N 項否決條件）」與「📌 後續追蹤解鎖條件」（解鎖字樣依 MDD 等級顯示啟動右側 30%（30 股）或 15%（15 股）建倉）。
 
@@ -238,7 +238,8 @@ $$
 
 - 持久去重表 `wall_break_t1_sent`（主鍵 `event_id, user_id, tier`；`tier` 為 `P1`／`P2`／`FUND`）。`P2` 為確認期外或閘門未過時結算的觀察卡，`FUND` 為升級時、認領 P1 撞上限時，或確認期（11:30–15:20 ET）內結算且全閘門通過但仍降為 P2 時的觀察卡，各最多一次。
 - **先認領、後推送**（claim-before-send）：認領後若 `notify()` 拋出例外不釋放認領（寧可漏推，不重複下單指令）；若 `notify()` 明確回傳 `False`（推播未入列）則釋放該次認領（`release_t1_send`）。認領（含 P1 上限的單一 SQL）或已發查詢失敗時不推送；僅卡片組裝時讀取當日計數或同日停損鎖失敗會 fail-closed 降為 P2。
-- 每位使用者每個 ET 日最多 `T1_DAILY_P1_CAP` = 2 張 P1，上限判斷與寫入為同一條 SQL。
+- 每位使用者每個 ET 日最多 `T1_DAILY_P1_CAP` = 3 張 P1，上限判斷與寫入為同一條 SQL（T+1 自身的第二道防線）。
+- **與推播引擎共用換倉額度**：T+1 屬非通道 4。P1 須同時滿足共用計數（`push_engine_daily_state` 之 `DRY_RUN` 列）小於現金情境上限（A = 1、B = 2，缺值按 A；見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §5.2），否則降為 P2；共用計數讀取失敗同樣不發 P1。送出前以 `claim_active_trade` 原子認領，認領失敗或寫入例外即不推播；`notify()` 回傳 `False` 才以 `release_active_trade` 退回，`notify()` 拋例外時 DM 可能已入列，保留認領（寧可多算）。P1 卡第 5 項顯示 `熔斷 X/3`、情境與通道 4 保留額度。
 - P1 已發過的事件不再補發觀察卡。
 - 每日去重鍵：P1 為 `push_live_t1_p1_{uid}_{SYM}_{YYYYMMDD}`；`FUND` 觀察卡（升級、撞上限或確認期內全閘門通過結算）為 `push_live_t1_fund_{uid}_{SYM}_{YYYYMMDD}`；其餘結算 P2 為 `push_live_t1_p2_{uid}_{SYM}_{YYYYMMDD}`（日期皆為事件日；統一納管於 `database/cache.py` 之 `push_live_` 每日清理白名單）。
 - `DispatchRecord`：P1 為 `ENTRY`／`TRUE_BREAKOUT_T1_P1`／`WALL_BREAK_T1_P1`（`exposure_ratio` 0.3）；P2 為 `INFO`／`TRUE_BREAKOUT_T1_P2`／`WALL_BREAK_T1_P2`。
@@ -265,7 +266,7 @@ $$
 | `MAX_REGIME_A_SLOTS`／`YELLOW_REGIME_A_SLOTS` | `2`／`1` | 通道 1 並行槽位上限（正常 2 檔／MDD 黃燈降檔 1 檔） | `nexus_core/market_analysis/push_engine/capital_guard.py` |
 | `FULL_LOT_MAX_NAV_PCT`／`BOXX_MIN_NAV_PCT` | `45.0`／`40.0` | 單檔百股佔 NAV 上限（45%）與買後 BOXX 佔 NAV 下限（40%） | `nexus_core/market_analysis/push_engine/capital_guard.py` |
 | `MID_PRICE_MIN`／`MID_PRICE_MAX` | `150.0`／`265.0` | P1 合規標籤「中價位效率標的（$150–$265）」判定區間 | `nexus_core/market_analysis/push_engine/capital_guard.py` |
-| `T1_DAILY_P1_CAP` | `2` | 每位使用者每 ET 日 P1 上限（沿用 `DAILY_CIRCUIT_BREAKER_MAX_TRADES`） | `nexus_core/market_analysis/wall_break_entry.py` |
+| `T1_DAILY_P1_CAP` | `3` | 每位使用者每 ET 日 P1 上限（沿用 `DAILY_CIRCUIT_BREAKER_MAX_TRADES`） | `nexus_core/market_analysis/wall_break_entry.py` |
 | `CH1_MIN_RR`／`CH1_WALL_MIN_ROOM_PCT` | `1.50`／`1.5%` | 閘門④門檻 | `nexus_core/market_analysis/push_engine/channel1_right_side.py` |
 | `CH1_RISK_ATR15_MULT`／`CH1_RISK_MIN_PCT`／`CH1_RISK_MAX_PCT` | `2.5`／`2.0%`／`8.0%` | 每股風險與停損寬度 | `nexus_core/market_analysis/push_engine/channel1_right_side.py` |
 | `CONFIRMATION_WINDOW_ET` | `11:30–15:20 ET` | 資金試算與升級的確認期 | `nexus_core/market_analysis/push_engine/clock.py` |
