@@ -386,7 +386,17 @@ class IntradayScanPipeline:
         from cogs.embed_builders.wall_break_embeds import (
             create_wall_break_t1_entry_embed,
         )
-        from database.push_engine_state import has_long_stopout_any_mode
+        from database.push_engine_state import (
+            MODE_DRY_RUN,
+            claim_active_trade,
+            get_daily_state,
+            has_long_stopout_any_mode,
+            release_active_trade,
+        )
+        from market_analysis.push_engine.silence_gate import (
+            classify_cash_scenario,
+            non_ch4_cap,
+        )
         from database.wall_break import (
             claim_t1_send,
             count_t1_p1_sent,
@@ -421,6 +431,15 @@ class IntradayScanPipeline:
             logger.warning(f"[{sym}] 當日准入推送計數讀取失敗 (uid={user_id}): {e}")
             p1_sent_today = None
 
+        # 與推播引擎共用的當日換倉計數；讀取失敗不發 P1
+        try:
+            shared_trades_today: Optional[int] = (
+                await asyncio.to_thread(get_daily_state, user_id, MODE_DRY_RUN, today)
+            ).active_trades_today
+        except Exception as e:
+            logger.warning(f"[{sym}] 當日換倉計數讀取失敗 (uid={user_id}): {e}")
+            shared_trades_today = None
+
         has_long_stopout_today: Optional[bool]
         if stopout_check_failed:
             has_long_stopout_today = None
@@ -444,6 +463,7 @@ class IntradayScanPipeline:
             now_et,
             p1_sent_today,
             has_long_stopout_today=has_long_stopout_today,
+            shared_trades_today=shared_trades_today,
         )
         target_channel: Literal["push_engine_p1_entry", "push_engine_p2_watch"]
         if card.tier == "P1":
@@ -479,6 +499,7 @@ class IntradayScanPipeline:
                 T1_DAILY_P1_CAP,
                 has_long_stopout_today=has_long_stopout_today,
                 account=account,
+                shared_trades_today=shared_trades_today,
             )
             if card.tier == "P1":
                 return
@@ -518,12 +539,35 @@ class IntradayScanPipeline:
                 direction="LONG",
                 price=decision.spot,
             )
+        embed = create_wall_break_t1_entry_embed(card)
+
+        quota_claimed = False
+        if card.tier == "P1":
+            # T+1 屬非通道 4：上限依現金情境（缺值按 A）
+            cap = non_ch4_cap(
+                None
+                if account is None
+                else classify_cash_scenario(account.cash, account.red_line, account.nav)
+            )
+            try:
+                quota_claimed = await claim_active_trade(
+                    user_id, MODE_DRY_RUN, today, cap
+                )
+            except Exception as e:
+                logger.warning(f"[{sym}] 換倉額度認領失敗 (uid={user_id}): {e}")
+            if not quota_claimed:
+                logger.warning(
+                    f"[{sym}] 換倉額度未認領到，T+1 准入卡不推播 (uid={user_id})"
+                )
+                await release_t1_send(event_id, user_id, claimed_tier)
+                return
+
         try:
             sent = await notify(
                 self.bot,
                 user_id,
                 target_channel,
-                embed=create_wall_break_t1_entry_embed(card),
+                embed=embed,
                 dedup_key=dedup_key,
                 record=record,
             )
@@ -540,6 +584,7 @@ class IntradayScanPipeline:
                 },
                 exc_info=True,
             )
+            # DM 可能已入列：兩種認領都保留（換倉計數寧可多算）
             raise
         if not sent:
             logger.warning(
@@ -554,6 +599,8 @@ class IntradayScanPipeline:
                 },
             )
             await release_t1_send(event_id, user_id, claimed_tier)
+            if quota_claimed:
+                await release_active_trade(user_id, MODE_DRY_RUN, today)
 
     async def _run_wall_break_fast_pass(self) -> None:
         """單輪快速偵測：用深度掃描快取的評估，僅重跑牆突破偵測（不新增期權鏈抓取）。

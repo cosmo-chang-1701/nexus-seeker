@@ -695,6 +695,51 @@ async def increment_active_trades(user_id: int, mode: str, session_date: str) ->
     )
 
 
+async def claim_active_trade(
+    user_id: int, mode: str, session_date: str, cap: int
+) -> bool:
+    """原子認領一筆當日額度：計數 < cap（或跨日）才 +1；回傳 False 代表已滿。
+
+    寫入失敗一律拋出，呼叫端須 fail-closed（不推播）。跨日語意同 increment。
+    """
+    if cap < 1:
+        return False
+    rowcount = await execute_write_rowcount_async(
+        """
+        INSERT INTO push_engine_daily_state
+            (user_id, mode, trade_date, active_trades_today,
+             has_long_stopout_today, updated_at)
+        VALUES (?, ?, ?, 1, 0, CURRENT_TIMESTAMP)
+        ON CONFLICT(user_id, mode) DO UPDATE SET
+            active_trades_today = CASE
+                WHEN trade_date = excluded.trade_date
+                THEN active_trades_today + 1 ELSE 1 END,
+            has_long_stopout_today = CASE
+                WHEN trade_date = excluded.trade_date
+                THEN has_long_stopout_today ELSE 0 END,
+            trade_date = excluded.trade_date,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE trade_date <> excluded.trade_date OR active_trades_today < ?
+        """,
+        (user_id, mode, session_date, cap),
+    )
+    return rowcount == 1
+
+
+async def release_active_trade(user_id: int, mode: str, session_date: str) -> None:
+    """退回一筆認領（卡片未送出）；計數不低於 0，跨日不動。"""
+    await execute_write_async(
+        """
+        UPDATE push_engine_daily_state
+        SET active_trades_today = active_trades_today - 1,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = ? AND mode = ? AND trade_date = ?
+            AND active_trades_today > 0
+        """,
+        (user_id, mode, session_date),
+    )
+
+
 async def mark_long_stopout(user_id: int, mode: str, session_date: str) -> None:
     """標記當日已有多方停損；跨日時重置計數為 0。"""
     await execute_write_async(

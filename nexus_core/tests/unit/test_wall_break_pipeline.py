@@ -497,7 +497,8 @@ async def test_multiple_events_use_own_decision_and_limit_price() -> None:
             2: _decision(now, spot=101.0, max_pain=100.0),
         },
     )
-    sent, _ = await _push(outcome, now)
+    # 情境 B（紅線以上現金 ≥ NAV 6%）：非通道 4 上限 2 筆，兩張皆可准入
+    sent, _ = await _push(outcome, now, account=_account(cash=50000.0))
     assert sent.await_count == 2
     for call, price, ymd in zip(
         sent.await_args_list, (100.0, 101.0), ("20261130", "20261127")

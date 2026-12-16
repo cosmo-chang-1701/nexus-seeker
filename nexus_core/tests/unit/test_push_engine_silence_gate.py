@@ -202,8 +202,8 @@ def test_half_day_blocks_all_session() -> None:
 
 
 def test_circuit_breaker() -> None:
-    assert _gate(_req(), _et(12, 0), daily=DailyCounters(1, False)).allowed
-    assert not _gate(_req(), _et(12, 0), daily=DailyCounters(2, False)).allowed
+    assert _gate(_req(), _et(12, 0), daily=DailyCounters(0, False)).allowed
+    assert not _gate(_req(), _et(12, 0), daily=DailyCounters(3, False)).allowed
 
 
 def test_calendar_unknown_blocks() -> None:
@@ -233,7 +233,7 @@ def test_new_cooldown_issued() -> None:
 def test_p0_exit_blackout_whitelisted() -> None:
     now = _et(9, 45)
     ev = (MacroEvent("CPI", _utc(_et(10, 0)), "US"),)
-    breaker = DailyCounters(2, False)
+    breaker = DailyCounters(3, False)
     assert active_macro_blackout(ev, _utc(now), True) is not None
     d = _gate(_req("P0", "EXIT"), now, events=ev, known=True, daily=breaker)
     assert d.allowed and d.whitelisted
@@ -275,7 +275,7 @@ def test_minus3x_stopout_blocks_even_p0() -> None:
 
 
 def test_reasons_collected_without_short_circuit() -> None:
-    d = _gate(_req(), _et(9, 40), daily=DailyCounters(2, False), known=False)
+    d = _gate(_req(), _et(9, 40), daily=DailyCounters(3, False), known=False)
     assert len(d.reasons) >= 3
 
 

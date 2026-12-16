@@ -22,7 +22,11 @@ BOXX 歸集、尾盤核心、收盤後 15 分驗證）評估 −3x 清倉、排�
   C → UNKNOWN → C 不算再次轉入；C → UNKNOWN → A → C 才算第二次轉入。
 - 使用者清單讀取失敗（`get_all_user_ids` 吞例外回空清單）視為失敗而非「沒有使用者」：
   不寫 REGIME 列、不標記節點完成，下一個 tick 重試。
-- 熔斷額度只計新倉：排程執行（−3x 清倉、通道 4 時間停損）屬出場，不呼叫 `increment_active_trades`、不占每日熔斷額度。規格也把「停損」算進熔斷，但 `mark_long_stopout` 不增加 `active_trades_today`；目前也沒有任何新倉路徑遞增計數，此缺口留待翻轉實推前決定。
+- 熔斷額度只計實際送出的 P1 進場卡（NEW_POSITION／ADD_POSITION，含 T+1，共用 DRY_RUN
+  計數）：送出前以 `claim_active_trade` 原子認領（上限依通道與現金情境），認領失敗或寫入
+  例外即不推播；`notify()` 回傳 False（頻道關閉、去重）即退回；`notify()` 拋例外時 DM 可能
+  已入列，保留認領（寧可多算）。P2 觀察卡與出場（−3x 清倉、通道 4
+  時間停損）不占額度；`mark_long_stopout` 亦不增加計數。
 - 總經日曆以嚴格讀取取得；讀取失敗一律「空事件＋日曆未知」交給防火牆，非白名單
   訊號（通道 1）因此 fail-closed。
 - 通道 1 評估與 OpEx 歸檔／重估見 `cogs/trading/push_engine_ch1.py`。
@@ -145,7 +149,11 @@ from market_analysis.regime_profile import (
 from market_analysis.push_engine.silence_gate import (
     DAILY_CIRCUIT_BREAKER_MAX_TRADES,
     CooldownRecord,
+    QUOTA_KINDS,
+    QUOTA_PRIORITY,
+    CashScenario,
     DailyCounters,
+    daily_trade_cap,
     GateDecision,
     MacroEvent,
     SessionContext,
@@ -475,6 +483,8 @@ class _Tick:
     momentum: dict[str, Optional[float]] = field(default_factory=dict)
     quotes: dict[str, Optional[float]] = field(default_factory=dict)
     daily: dict[int, DailyCounters] = field(default_factory=dict)
+    # 現金情境（A／B）：通道掃描載入帳戶後寫入；缺值一律按 A
+    cash_scenarios: dict[int, CashScenario] = field(default_factory=dict)
     # 本輪已放行的通道 1 第 1 段乾跑進場數（佔槽位）
     ch1_slots_reserved: dict[int, int] = field(default_factory=dict)
     # 本輪已放行的體制 B 乾跑進場保留額度（第 0 段、RS Leader 與預估停損佔 NAV %）
@@ -852,7 +862,11 @@ class PushEngineDryRunCog(commands.Cog):
     ) -> GateDecision:
         """讀冷卻 → 評估靜默防火牆 →（若 commit_cooldown）WOULD_PUSH 後寫回冷卻。"""
         events, known = await self._macro_context(tick)
-        counters = await self._daily_counters(tick, user_id)
+        # 情境於評估時套用（不寫進快取）：較早的出場／P2 評估不得把情境凍結為 None
+        counters = replace(
+            await self._daily_counters(tick, user_id),
+            cash_scenario=tick.cash_scenarios.get(user_id),
+        )
         key = cooldown_key(request.symbol, request.channel)
         cooldown: Optional[CooldownRecord] = None
         if key is not None:
@@ -919,6 +933,33 @@ class PushEngineDryRunCog(commands.Cog):
             )
         )
 
+    async def _claim_trade(
+        self, tick: _Tick, user_id: int, channel: Optional[str]
+    ) -> bool:
+        cap = daily_trade_cap(channel, tick.cash_scenarios.get(user_id))
+        try:
+            return await push_state.claim_active_trade(
+                user_id, MODE, tick.date_text, cap
+            )
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} 認領換倉額度失敗: {exc}"
+            )
+            return False
+        finally:
+            tick.daily.pop(user_id, None)
+
+    async def _release_trade(self, tick: _Tick, user_id: int) -> None:
+        try:
+            await push_state.release_active_trade(user_id, MODE, tick.date_text)
+        except Exception as exc:
+            # 退回失敗時計數偏高（保守方向）
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} 退回換倉額度失敗: {exc}"
+            )
+        finally:
+            tick.daily.pop(user_id, None)
+
     async def _gate_and_record(
         self,
         tick: _Tick,
@@ -937,22 +978,50 @@ class PushEngineDryRunCog(commands.Cog):
         decision = await self._gate(
             tick, user_id, request, commit_cooldown=not has_live_dm
         )
+        claimed = False
+        if (
+            decision.allowed
+            and has_live_dm
+            and request.priority == QUOTA_PRIORITY
+            and request.kind in QUOTA_KINDS
+        ):
+            claimed = await self._claim_trade(tick, user_id, request.channel)
+            if not claimed:
+                logger.warning(
+                    f"[PushEngineDryRun] 使用者 {user_id} 未認領到換倉額度，{request.symbol} 不推播"
+                )
+                decision = replace(
+                    decision,
+                    allowed=False,
+                    reasons=(
+                        *decision.reasons,
+                        "換倉額度認領失敗（額度已滿或寫入失敗），不推播（fail-closed）",
+                    ),
+                    new_cooldown=None,
+                )
         verdict = VERDICT_WOULD_PUSH if decision.allowed else VERDICT_SILENCED
         all_reasons = (*reasons, *decision.reasons)
-        await self._record(
-            tick,
-            user_id=user_id,
-            event_kind=event_kind,
-            verdict=verdict,
-            reasons=all_reasons,
-            symbol=request.symbol,
-            priority=request.priority,
-            channel=channel,
-            payload=payload,
-        )
+        try:
+            await self._record(
+                tick,
+                user_id=user_id,
+                event_kind=event_kind,
+                verdict=verdict,
+                reasons=all_reasons,
+                symbol=request.symbol,
+                priority=request.priority,
+                channel=channel,
+                payload=payload,
+            )
+        except BaseException:
+            # 尚未交給 notify：可安全退回認領
+            if claimed:
+                await self._release_trade(tick, user_id)
+            raise
         if decision.allowed and has_live_dm:
             assert embed is not None and notif_channel is not None
             sent = False
+            maybe_queued = False
             try:
                 sent = bool(
                     await notify(
@@ -964,9 +1033,13 @@ class PushEngineDryRunCog(commands.Cog):
                     )
                 )
             except Exception as exc:
+                # notify 可能在 DM 已入列後才拋例外：保留認領（寧可多算）
+                maybe_queued = True
                 logger.warning(
                     f"[PushEngineDryRun] 使用者 {user_id} 即時推播失敗 ({notif_channel}): {exc}"
                 )
+            if claimed and not sent and not maybe_queued:
+                await self._release_trade(tick, user_id)
             if sent and decision.new_cooldown is not None and decision.cooldown_key:
                 try:
                     await push_state.set_cooldown(
@@ -1273,10 +1346,10 @@ class PushEngineDryRunCog(commands.Cog):
     async def _dispatch_regime_c_user(self, tick: _Tick, user_id: int) -> None:
         views = await self._holding_views(user_id)
         try:
-            state = await asyncio.to_thread(
-                push_state.get_daily_state, user_id, MODE, tick.date_text
+            # 跨命名空間讀取：LIVE（T+1）記錄的停損同樣生效
+            stopout: object = await asyncio.to_thread(
+                push_state.has_long_stopout_any_mode, user_id, tick.date_text
             )
-            stopout: object = state.has_long_stopout_today
         except Exception as exc:
             logger.warning(
                 f"[PushEngineDryRun] 讀取使用者 {user_id} 停損旗標失敗: {exc}"

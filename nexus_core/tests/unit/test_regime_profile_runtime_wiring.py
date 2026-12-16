@@ -114,7 +114,16 @@ async def _t1_card(
     with sources(**overrides):
         decision = await _decide(now=NOW)
         return await build_t1_user_card(
-            None, 7, "ABC", row, metrics, decision, NOW, 0, has_long_stopout_today=False
+            None,
+            7,
+            "ABC",
+            row,
+            metrics,
+            decision,
+            NOW,
+            0,
+            has_long_stopout_today=False,
+            shared_trades_today=0,
         )
 
 
@@ -124,7 +133,8 @@ def _compliance(card: T1Card) -> str:
 
 _BASELINE_LINE = (
     "5. 合規確認標籤：零股禁開 CC 與 -3x 對沖"
-    "｜當日准入推送 0/2（實際成交筆數請自行確認）"
+    "｜當日准入推送 0/3（實際成交筆數請自行確認）"
+    "｜熔斷 0/3｜情境 A｜通道 4 保留額度：可用"
     "｜同日停損鎖：無｜非總經淨空窗"
     "｜MDD 等級：正常"
     "｜通道 1 槽位 1/2"
