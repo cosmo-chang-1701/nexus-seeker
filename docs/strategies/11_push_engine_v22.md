@@ -879,7 +879,7 @@ flowchart TD
     SZ4 -- "≥ 1 股" --> EN4["ENTRY P1（零股禁 CC / 禁 -3x；共振標註 CH4_DUAL_RESONANCE）"]
 ```
 
-**翻多前哨排程優先（僅排程，不新增推播）**：任一自選標的快照命中 `pre_flip_watch`（現價在有效 Gamma Flip 下方不到 1.5% 且日線動能 > 20）即記入當日記憶體池。池內標的不受 30 分鐘評估間隔限制、排在每輪最前（最多 `PREFLIP_MAX_SYMBOLS_PER_TICK` = 3 檔，最久未評估者先），一般輪轉保留至少一半名額；快速重估不重算 Skew（每檔每 30 分鐘至多一次，沿用同日上次完整評估的百分位與來源，無值即缺值、fail-closed），避免灌入 `sentiment_history`；確認期評估到現價站上 Flip 後移出，換日清空。通道 4 仍只經既有評估路徑與閘門，沒有新的准入規則。
+**翻多前哨排程優先（僅排程，不新增推播）**：任一自選標的快照命中 `pre_flip_watch`（現價在有效 Gamma Flip 下方不到 1.5% 且日線動能 > 20）即記入當日記憶體池。池內標的不受 15 分鐘評估間隔限制、排在每輪最前（最多 `PREFLIP_MAX_SYMBOLS_PER_TICK` = 3 檔，最久未評估者先），一般輪轉保留至少一半名額；快速重估不重算 Skew（與評估間隔脫鉤，每檔每 `SKEW_REFRESH_INTERVAL` = 30 分鐘至多一次，沿用同日上次完整評估的百分位與來源，無值即缺值、fail-closed），避免灌入 `sentiment_history`；確認期評估到現價站上 Flip 後移出，換日清空。通道 4 仍只經既有評估路徑與閘門，沒有新的准入規則。
 
 ### 3.6 第四層：出場、避險、CC 與 BOXX
 
@@ -960,7 +960,7 @@ flowchart TD
 `push_engine_ch1.py`（`Ch1DryRunPhases.phase_ch1`）於正規交易時段依市場時窗與體制路由器旗標分派四個通道的自選池評估：
 
 - **尾盤期 `TAIL_WINDOW_ET`（15:20–15:40 ET）— 通道 2（`STAGE0`）**：當 `regime.allow_channel2` 為真（Regime B）時，以 `_select_ch2_symbols` 輪轉（每檔至少間隔 `CH2_EVAL_INTERVAL` = 10 分鐘、每輪最多 `CH2_MAX_SYMBOLS_PER_TICK` = 12 檔）載入含通道 2 欄位的快照（`load_ch1_market_snapshot(..., include_skew=False, include_ch2_inputs=True)`），讀取 `uoa_{SYM}` 補充 STO PUT 牆觸及狀態並計入同輪 `tick.stage0_reserved`／`tick.regime_b_stop_loss_reserved` 體制 B 雙軌預約額度（避免單輪併發超限）。`ENTRY` 建構 P1 第 0 段試單卡並經靜默防火牆派發至 `push_engine_p1_entry`（去重鍵 `push_live_ch2_p1_{user_id}_{symbol}_{date}`）。
-- **確認期 `CONFIRMATION_WINDOW_ET`（11:30–15:20 ET）— 通道 1／通道 3／通道 4**：每檔至少間隔 30 分鐘（`CH1_EVAL_INTERVAL`）、每輪最多 6 檔（`CH1_MAX_SYMBOLS_PER_TICK`）。本輪到期標的先全部載入快照（並透過 `_persist_intraday_sto_caps` 將 `uoa_{SYM}` 中單腳 Call STO 候選寫入 `push_engine_sto_caps` 狀態機；通道讀取 `uoa_{SYM}` 僅採用 1800 秒內的快取）並對中價位標的（$150–$265）呼叫 `load_option_liquidity`，再以 `rank_ch1_candidates` 依動態評分由高到低評估（評分寫入 `diag["ch1_score"]`）：
+- **確認期 `CONFIRMATION_WINDOW_ET`（11:30–15:20 ET）— 通道 1／通道 3／通道 4**：每檔至少間隔 15 分鐘（`CH1_EVAL_INTERVAL`）、每輪最多 12 檔（`CH1_MAX_SYMBOLS_PER_TICK`）。tick 對齊每 5 分鐘邊界後 150 秒（:02:30、:07:30…，`PUSH_ENGINE_TICK_TIMES`），到期判斷容差 60 秒（`EVAL_DUE_SLACK`）；重啟後先補跑一輪。評估頻率提高後，盤中瞬間成立的訊號更容易被抓到，P1／P2 推播可能增加、每日 3 筆額度可能更早用完（額度、去重鍵、閘門不變）。本輪到期標的先全部載入快照（並透過 `_persist_intraday_sto_caps` 將 `uoa_{SYM}` 中單腳 Call STO 候選寫入 `push_engine_sto_caps` 狀態機；通道讀取 `uoa_{SYM}` 僅採用 1800 秒內的快取）並對中價位標的（$150–$265）呼叫 `load_option_liquidity`，再以 `rank_ch1_candidates` 依動態評分由高到低評估（評分寫入 `diag["ch1_score"]`）：
   - **通道 1（`regime.allow_channel1`，體制 A）**：逐使用者 fail-closed（引擎持倉讀取失敗、實際持倉未知、已持有實際部位都只記 `INFO`；財報日嚴格查詢失敗則該標的本輪略過）。`ENTRY` 經 `evaluate_regime_a_capital` 檢核後建構 P1 卡，透過 `notify()` 派發至 `push_engine_p1_entry`（去重鍵 `push_live_ch1_p1_{user_id}_{symbol}_{stage}_{date}`）；`WATCH` 經 `build_p2_card` 派發至 `push_engine_p2_watch`（去重鍵 `push_live_ch1_p2_{user_id}_{symbol}_{watch_kind}_{date}`）。
   - **通道 3（`regime.allow_channel3`，體制 B）**：當 `allow_channel1` 為假且 `allow_channel3` 為真時，由 `_ch3_symbol`／`_ch3_user` 以 `Ch3Inputs`（含體制 B 雙軌狀態 `_regime_b_portfolio_state` 與同輪預約額度 `tick.rs_leader_reserved`／`tick.stage0_reserved`）呼叫 `_evaluate_ch3_with_profile`；`ENTRY` 建構 P1 卡派發至 `push_engine_p1_entry`（去重鍵 `push_live_ch3_p1_{user_id}_{symbol}_{date}`），`WATCH` 建構 P2 逼近觀察卡派發至 `push_engine_p2_watch`（去重鍵 `push_live_ch3_p2_{user_id}_{symbol}_{date}`）。
   - **通道 4 短線雙週期反轉共振（`_ch4_entry_eval`）**：作為當輪既未發出通道 1 `ENTRY`（體制 A）亦未發出通道 3 `ENTRY`（體制 B，`_ch3_user` 中若通道 3 回傳 `ENTRY` 會直接 `return` 不進通道 4）時之同一 tick 回退評估；凡 `regime.allow_channel4` 為真（體制 A、淺負 B、或深負 B 且 `VTS <= 1.00`）、`spot > stock_gamma_flip`、`m15 > 0` 且（`m65 > 0` 或日線 `D > 0`）、`spot >= session_vwap - eps`、且使用者目前未持有通道 4 部位（`ch4_active_ticker is None`），則組裝 `Ch4Inputs` 呼叫 `evaluate_channel4()` 進行短線雙週期反轉共振或日線動能（路徑 A）評估（`CH4_DUAL_RESONANCE`；通道 1 的遠端 PutWall 備援失效線不傳入通道 4）；通過（`ENTRY`）者建構 P1 卡，經靜默防火牆後透過 `notify()` 派發至 `push_engine_p1_entry`（去重鍵 `push_live_ch4_p1_{user_id}_{symbol}_{date}`）。
@@ -977,7 +977,7 @@ flowchart TD
 
 **診斷 payload**（`payload.diagnostics`）：`status`、`stage`、`entry_kind`、`watch_kind`、`slow_bull_exempt`、`rr`、`data_gaps`、`retest`（`floor`、`failure_line`、`mid`、`rr`、`threshold`、`in_zone`、`live_rr`）、`skew_percentile`、`skew_percentile_source`、`sto_cap_status`、`sto_cap_strike`、`pin`（`status`、`weekly_oi_share`、`weekly_gex_share`、`ex_weekly_call_wall`、`monthly_expiry`、`reasons`）、`earnings_date`。未進入評估器的列，評估相關欄位為 `null`。實際判定為 `VETOED` 的列另有 `shadow`（`assumption`、`status`、`stage`、`entry_kind`、`watch_kind`、`slow_bull_exempt`、`rr`、`reasons`、`retest`（格式同上）；非有限值為 `null`；評估失敗時只有 `assumption` 與 `error`），其他列沒有此鍵。OpEx 歸檔 payload 為 `week_key`、`symbols`、`label`、`shadow_assumption`；重估 payload 亦帶 `shadow_assumption`。
 
-日誌量限制：`VETOED`／`BLOCKED` 每標的 × 每使用者 × 每 30 分鐘寫一筆；控制面輪詢（`_log_rows`）查詢 `get_dry_run_log` 時以 `event_kinds=_CONTROL_EVENT_KINDS` 過濾（僅掃描 `REGIME`、`EXIT`、`BOXX_SWEEP`、`STATE`、`EXIT_DATA_INVALID`、`OVERDUE_ACTION`、`OPEX_REEVAL_ARCHIVE`），避免高頻 `CH1_ENTRY`／`OPEX_REEVAL` 列填滿 `LOG_SCAN_LIMIT`（5000）而誤觸不完整讀取失敗。影子評估不增加列數。
+日誌量限制：`VETOED`／`BLOCKED` 每標的 × 每使用者 × 每 15 分鐘寫一筆（前哨池標的最快每個 tick 一筆）；控制面輪詢（`_log_rows`）查詢 `get_dry_run_log` 時以 `event_kinds=_CONTROL_EVENT_KINDS` 過濾（僅掃描 `REGIME`、`EXIT`、`BOXX_SWEEP`、`STATE`、`EXIT_DATA_INVALID`、`OVERDUE_ACTION`、`OPEX_REEVAL_ARCHIVE`、`CH4_MACRO_KEEP`），`CH1_ENTRY`／`OPEX_REEVAL` 列已被排除在外，不會填滿 `LOG_SCAN_LIMIT`（5000）而誤觸不完整讀取失敗。影子評估不增加列數。
 
 ## 4. 關鍵具名常數與物理約束
 
@@ -1001,7 +1001,7 @@ flowchart TD
 | `DAILY_CIRCUIT_BREAKER_MAX_TRADES` | 3 | 每日筆數達此值即熔斷（只計實際送出的 P1 進場卡，含 T+1；出場與排程執行不計入） | `nexus_core/market_analysis/push_engine/silence_gate.py` |
 | `CH4_RESERVED_DAILY_SLOTS` | 1 | 第 3 筆額度保留給通道 4 | `nexus_core/market_analysis/push_engine/silence_gate.py` |
 | `CASH_SCENARIO_NON_CH4_CAP` | A = 1、B = 2 | 非通道 4 的 P1 新倉／加碼單日上限（情境未知按 A） | `nexus_core/market_analysis/push_engine/silence_gate.py` |
-| `PREFLIP_MAX_SYMBOLS_PER_TICK` | 3 | 翻多前哨池每輪最多占用的通道 1 掃描名額（總上限 6） | `nexus_core/cogs/trading/push_engine_ch1.py` |
+| `PREFLIP_MAX_SYMBOLS_PER_TICK` | 3 | 翻多前哨池每輪最多占用的通道 1 掃描名額（總上限 12） | `nexus_core/cogs/trading/push_engine_ch1.py` |
 | `SIGNAL_COOLDOWN_MINUTES` | 60.0 | 冷卻時間（分鐘） | `nexus_core/market_analysis/push_engine/silence_gate.py` |
 | `WHITELIST_KINDS` | PRE_EXECUTION_REMINDER、SCHEDULED_EXECUTION、BOXX_SWEEP、EXIT、CC_CLOSE | 靜默白名單訊息種類 | `nexus_core/market_analysis/push_engine/silence_gate.py` |
 | `MDD_RED_LOCKOUT_BLOCKED_KINDS` | NEW_POSITION、ADD_POSITION、MINUS3X_BUY、CC_SELL、HEDGE_SWITCH | MDD 紅燈鎖定時封鎖之訊息種類（連 P0 亦阻擋） | `nexus_core/market_analysis/push_engine/silence_gate.py` |
@@ -1048,7 +1048,10 @@ flowchart TD
 | `WEEKLY_PIN_NOISE_THRESHOLD` | 0.50 | 即期占比達此值判 NOISE | `nexus_core/market_analysis/push_engine/ch1_mechanisms.py` |
 | `WEEKLY_PIN_MAX_DTE` | 2 | 即期週選 DTE 上限 | `nexus_core/market_analysis/push_engine/ch1_mechanisms.py` |
 | `PIN_NOISE_MAX_AGE_MINUTES` | 60.0 | pin 資料年齡上限（分鐘） | `nexus_core/market_analysis/push_engine/ch1_mechanisms.py` |
-| `CH1_EVAL_INTERVAL／CH1_MAX_SYMBOLS_PER_TICK` | 30 分／6 | 通道 1／3／4 確認期自選掃描節流（30 分／每輪最多 6 檔） | `nexus_core/cogs/trading/push_engine_ch1.py` |
+| `CH1_EVAL_INTERVAL／CH1_MAX_SYMBOLS_PER_TICK` | 15 分／12 | 通道 1／3／4 確認期自選掃描節流（15 分／每輪最多 12 檔） | `nexus_core/cogs/trading/push_engine_ch1.py` |
+| `SKEW_REFRESH_INTERVAL` | 30 分 | Skew 即時計算節流（會寫 `sentiment_history`，與評估間隔脫鉤） | `nexus_core/cogs/trading/push_engine_ch1.py` |
+| `EVAL_DUE_SLACK` | 60 秒 | 自選掃描與 Skew 到期判斷的 tick 抖動容差 | `nexus_core/cogs/trading/push_engine_ch1.py` |
+| `PUSH_ENGINE_TICK_TIMES` | 每 5 分鐘邊界後 150 秒 | tick 排程時刻（:02:30、:07:30…，ET） | `nexus_core/cogs/trading/push_engine_dry_run.py` |
 | `CH2_EVAL_INTERVAL／CH2_MAX_SYMBOLS_PER_TICK` | 10 分／12 | 通道 2 尾盤期（15:20–15:40 ET）自選掃描節流（10 分／每輪最多 12 檔） | `nexus_core/cogs/trading/push_engine_ch1.py` |
 | `_SUPPORT_TOUCH_MAX_DIST_PCT` | `1.5` | 通道 2 支撐觸及判斷距離容差（%） | `nexus_core/cogs/trading/push_engine_ch1.py`、`nexus_core/services/push_engine_ch1_inputs.py` |
 | `OPEX_REEVAL_MAX_PER_TICK／OPEX_EXPIRE_DAYS` | 6／14 | 重估每輪上限與過期天數 | `nexus_core/cogs/trading/push_engine_ch1.py` |
