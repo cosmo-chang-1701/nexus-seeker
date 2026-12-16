@@ -14,7 +14,7 @@ def _no_edge_token(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _no_pin_noise(monkeypatch: pytest.MonkeyPatch) -> None:
-    """pin_noise 在週四／週五盤中會打 Yahoo；經 scheduler 的呼叫一律停用。"""
+    """pin_noise 在週一至週五盤中會打 Yahoo；經 scheduler 的呼叫一律停用。"""
 
     async def _disabled(
         symbol: str, spot: float, call_wall: float, **_kwargs: Any
