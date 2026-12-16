@@ -170,6 +170,8 @@ flowchart TD
 
 **IV 快取**：記憶體 `_IV_CACHE_TTL` 由 900 秒改 1800 秒（edge 期權快照約 30 分鐘才換一次）；盤中 SQLite kv `iv_metrics_*` 年齡超過 `_EDGE_SNAPSHOT_MAX_AGE_SECONDS`（1800 秒）視為 miss 並重算，盤外日鍵整日有效。kv 讀取經 `asyncio.to_thread`，不在 event loop 同步讀 SQLite。
 
+**IV 降級與寫入規則（2026-12）**：盤中從 kv 讀回的 IV 若為盤前資料或非 `LIVE_IV` 來源（`STORED_IV`／`HV_PROXY`），一律略過並重抓。盤中產生的降級 IV（`STORED_IV`／`HV_PROXY`）**不寫入 `kv_cache`**，只以 `_IV_DEGRADED_CACHE_TTL`（60 秒）作記憶體退避，避免降級值被固定 30 分鐘；盤外降級值仍依一般路徑寫入當日 kv 鍵。只有 `LIVE_IV` 寫入 `historical_iv`。kv 日鍵 `iv_metrics_{symbol}_{日期}` 的日期一律取美東日期（`ny_tz`）。`LIVE_IV` 向期權鏈取 `prune_pct=0.20`（現價 ±20% 內合約），候選到期日先剔除已到期者（與美東今日比較，清單中完全無有效日期時才沿用原清單），最多試前兩檔。
+
 > **已知限制（IV 重算）**：重算時未扣除 edge 快照年齡，盤中 IV 最舊約 60 分鐘（期權報價本身亦延遲約 15 分）。
 
 | 常數名稱 | 數值 | 意涵 | 程式碼檔案路徑 |
@@ -182,6 +184,7 @@ flowchart TD
 | `_PRE_OPEN_REFRESH_OFFSET_MINUTES` | `60` 分 | 次交易日開盤前 60 分（08:30 ET）刷新 | `nexus_core/services/market_data_service/caches.py` |
 | `_QUOTE_CACHE_TTL`／`_FINNHUB_QUOTE_STALE_THRESHOLD_SECONDS` | `15`／`300` 秒 | 即時報價快取 TTL 與 Finnhub 陳舊時間戳判定門檻（`include_extended=True` 時於 23/5 延長時段同樣生效） | `nexus_core/services/market_data_service/caches.py` |
 | `_IV_CACHE_TTL` | `1800` 秒 | IV 記憶體快取，對齊 edge 快照週期 | `nexus_core/market_analysis/sentiment/cache.py` |
+| `_IV_DEGRADED_CACHE_TTL` | `60` 秒 | 盤中降級 IV（`STORED_IV`／`HV_PROXY`）之記憶體退避，不寫入 `kv_cache` | `nexus_core/market_analysis/sentiment/iv_metrics.py` |
 
 ---
 
