@@ -85,6 +85,39 @@ class MacroState:
     regime: Literal["A", "B", "C", "UNKNOWN"]
     spx_buffer_pct: Optional[float]
     b_zone: Optional[Literal["SHALLOW", "DEEP"]] = None
+    vix: Optional[float] = None
+    vts_ratio: Optional[float] = None
+    allow_channel1: bool = False
+    allow_channel4: bool = False
+    ch4_reduced_sizing: bool = False
+    risk_mode: Optional[Literal["CONSERVATIVE", "AGGRESSIVE"]] = None
+    # MDD 設計目標，百分比正值（7.5 即 MDD ≤ 7.5%）
+    mdd_design_target_pct: Optional[float] = None
+    # 沿用舊快照時的年齡（秒）；None 代表本次即時取得
+    stale_age_seconds: Optional[float] = None
+
+    @property
+    def detail_label(self) -> str:
+        """`label` 加上 VTS、風險模式與快照年齡；僅供字數寬裕的版面使用。"""
+        if self.regime == "UNKNOWN":
+            return "未知"
+        vts = _finite(self.vts_ratio)
+        vts_text = "VTS 未知" if vts is None else f"VTS {vts:.2f}"
+        head = self.label
+        text = (
+            f"{head[:-1]}｜{vts_text}）"
+            if head.endswith("）")
+            else f"{head}（{vts_text}）"
+        )
+        target = _finite(self.mdd_design_target_pct)
+        if self.risk_mode is not None and target is not None:
+            mode = "積極" if self.risk_mode == "AGGRESSIVE" else "保守"
+            text += f"｜{mode} MDD ≤ {target:.1f}%"
+        if self.stale_age_seconds is not None:
+            age = _finite(self.stale_age_seconds)
+            minutes = "?" if age is None else str(max(1, math.ceil(age / 60.0)))
+            text += f"（{minutes} 分鐘前快照）"
+        return text
 
     @property
     def label(self) -> str:
@@ -102,11 +135,33 @@ class MacroState:
 UNKNOWN_MACRO: MacroState = MacroState(regime="UNKNOWN", spx_buffer_pct=None)
 
 
-def macro_state_from_decision(decision: RegimeDecision) -> MacroState:
+def macro_state_from_decision(
+    decision: RegimeDecision,
+    *,
+    vix: Optional[float] = None,
+    vts_ratio: Optional[float] = None,
+    risk_mode: Optional[Literal["CONSERVATIVE", "AGGRESSIVE"]] = None,
+    mdd_design_target_pct: Optional[float] = None,
+    mdd_known: bool = False,
+    stale_age_seconds: Optional[float] = None,
+) -> MacroState:
+    """路由結果轉為顯示狀態；MDD 未知時通道 1／4 一律不放行，VTS 未知時通道 4 不放行。"""
     return MacroState(
         regime=decision.regime,
         spx_buffer_pct=decision.spx_buffer_pct,
         b_zone=decision.regime_b_zone,
+        vix=_finite(vix),
+        vts_ratio=_finite(vts_ratio),
+        allow_channel1=mdd_known and decision.allow_channel1,
+        allow_channel4=(
+            mdd_known and _finite(vts_ratio) is not None and decision.allow_channel4
+        ),
+        ch4_reduced_sizing=(
+            mdd_known and _finite(vts_ratio) is not None and decision.ch4_reduced_sizing
+        ),
+        risk_mode=risk_mode,
+        mdd_design_target_pct=mdd_design_target_pct,
+        stale_age_seconds=stale_age_seconds,
     )
 
 
@@ -116,8 +171,8 @@ def macro_override_active(s: MacroState) -> bool:
 
 
 def macro_allows_priority(s: MacroState) -> bool:
-    """僅體制 A 允許優先追蹤。"""
-    return s.regime == "A"
+    """僅即時取得的體制 A 允許優先追蹤（沿用舊快照不給）。"""
+    return s.regime == "A" and s.stale_age_seconds is None
 
 
 # ── 警示文字 ──────────────────────────────────────────────────────────

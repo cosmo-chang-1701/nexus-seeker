@@ -198,7 +198,7 @@ def test_macro_deep_b_and_c_override_non_protective_but_keep_protective(
         atr_15m=1.0,
     )
     embed = _render([normal_row, protective_row], macro_state=macro)
-    assert f"大盤體制：{macro.label}" in (embed.description or "")
+    assert f"大盤體制：{macro.detail_label}" in (embed.description or "")
     rows = _table_rows(embed)
     assert rows[0][9] == g.LABEL_MACRO_OVERRIDE
     assert rows[1][9].startswith("🔴")
@@ -210,7 +210,7 @@ def test_macro_a_and_shallow_b_and_unknown_do_not_override(
     macro: Optional[MacroState],
 ) -> None:
     embed = _render([_row("OK")], macro_state=macro)
-    expected_label = macro.label if macro is not None else g.UNKNOWN_MACRO.label
+    expected_label = (macro or g.UNKNOWN_MACRO).detail_label
     assert f"大盤體制：{expected_label}" in (embed.description or "")
     rows = _table_rows(embed)
     assert rows[0][9] != g.LABEL_MACRO_OVERRIDE
