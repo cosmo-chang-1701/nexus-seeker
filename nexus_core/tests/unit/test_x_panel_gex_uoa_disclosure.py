@@ -7,6 +7,7 @@ import time
 from typing import Any
 from unittest.mock import patch
 
+from cogs.embed_builders._core import format_cache_age_suffix
 from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
 from tests.unit.test_x_panel_daily_stop_ref import _base
 
@@ -41,13 +42,13 @@ def _stale(d: dict[str, Any], snap_spot: float, age_s: float | None) -> dict[str
 
 def test_stale_with_data_ts_shows_age_in_field_name() -> None:
     e = create_tactical_symbol_embed(_stale(_base(), 154.0, 10 * 3600))
-    assert "快取降級 10h" in (e.title or "")
+    assert "GEX 舊快照 10h" in (e.title or "")
 
 
 def test_stale_without_data_ts_keeps_legacy_suffix() -> None:
     e = create_tactical_symbol_embed(_stale(_base(), 154.0, None))
-    assert "｜快取降級｜" in (e.title or "")
-    assert "快取降級 " not in (e.title or "")
+    assert "｜GEX 舊快照｜" in (e.title or "")
+    assert "GEX 舊快照 " not in (e.title or "")
 
 
 def test_large_drift_adds_line_with_reference_only_note() -> None:
@@ -144,7 +145,7 @@ def test_worst_case_stale_empty_uoa_stays_within_budget() -> None:
     assert _total_chars(stale) <= 5800, _total_chars(stale)
     assert len(stale.to_dict()["fields"]) == len(stale.fields), "欄位被靜默 pop"
     assert not any("異常活動" in (f.name or "") for f in stale.fields)
-    assert "快取降級 10h" in stale.title
+    assert "GEX 舊快照 10h" in stale.title
     assert "快照現價" in _gex_field(stale).value
 
 
@@ -152,3 +153,32 @@ def _assert_uoa_folded(e: Any) -> None:
     assert not any("異常活動" in (f.name or "") for f in e.fields)
     fold = next(f for f in e.fields if "欄位已折疊" in (f.name or ""))
     assert "UOA" in (fold.value or "")
+
+
+def test_subhour_stale_gex_shows_minutes_in_title() -> None:
+    e = create_tactical_symbol_embed(_stale(_base(), 154.0, 40 * 60))
+    assert "GEX 舊快照 40m" in (e.title or "")
+    assert "GEX 舊快照 1h" not in (e.title or "")
+
+
+def test_format_cache_age_suffix_threshold_and_wording() -> None:
+    assert format_cache_age_suffix(1800.0, 1800.0) == " (更新於30分鐘前)"
+    assert format_cache_age_suffix(1800.1, 1800.0) == (" [快取逾時，更新於30分鐘前]")
+
+
+@pytest.mark.parametrize(
+    "phase, expected",
+    [
+        ("盤中", "GEX 鏈暫無有效曝險｜靜態 PutWall $150.00（沿用舊底牆）"),
+        ("盤後", "GEX 鏈盤前未刷新｜靜態 PutWall $150.00（快取底牆）"),
+    ],
+)
+def test_intraday_zero_exposure_gex_wording(phase: str, expected: str) -> None:
+    d = _base()
+    profile = d["gex_profile_data"]["gex_profile"]
+    d["gex_profile_data"]["gex_profile"] = {k: 0.0 for k in profile}
+    with patch(
+        "cogs.embed_builders.portfolio_embeds._session_phase", return_value=phase
+    ):
+        value = _gex_field(create_tactical_symbol_embed(d)).value
+    assert expected in value

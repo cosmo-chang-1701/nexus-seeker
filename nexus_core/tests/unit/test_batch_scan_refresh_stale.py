@@ -13,7 +13,9 @@ from cogs.unified_terminal.batch_scan_view import (
     BatchScanPaginatedView,
     BatchScanRefreshButton,
     BatchScanWarningButton,
+    _has_refreshable_note,
     _is_stale_result,
+    _needs_live_gex,
 )
 from cogs.unified_terminal.cog import UnifiedTerminalCog
 from cogs.unified_terminal.radar_view import UnifiedRadarView
@@ -464,3 +466,22 @@ async def test_embed_build_runs_off_main_thread() -> None:
     ):
         await cog.execute_unified_scan(it, _state(), 12345)
     assert on_main == [False]
+
+
+@pytest.mark.asyncio
+async def test_gex_missing_row_triggers_live_gex_refresh(_mock_live_gex: Any) -> None:
+    missing = _res("A", 10, gex_missing=True)
+    premarket = _res("B", 10, gex_missing=True, iv_metrics={"is_premarket": True})
+    assert _needs_live_gex(missing, 0.0) is True
+    assert _needs_live_gex(premarket, 0.0) is False
+    assert _has_refreshable_note(premarket) is False
+
+    slow = AsyncMock()
+    cog = _refresh_cog(slow)
+    view = _pager([missing, premarket], cog)
+    assert view.stale_symbols() == ["A"]
+
+    await _click(view, _interaction())
+
+    _mock_live_gex.assert_awaited_once_with("A", force_live=True)
+    slow.assert_awaited_once_with("A", force_refresh=True)

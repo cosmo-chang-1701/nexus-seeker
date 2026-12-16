@@ -523,7 +523,13 @@ def test_fail_closed_reasons_override_tactical(
     row = _row("FAIL", **overrides)
     embed = _render([row], macro_state=_MACRO_A)
     tactical = _table_rows(embed)[0][9]
-    assert tactical == g.LABEL_DATA_DEGRADED, f"[{case_name}] got {tactical}"
+    cache_only = case_name in {
+        "rth_gex_age_gt_30m",
+        "rth_uoa_age_gt_30m",
+        "off_hours_non_rth_gex",
+    }
+    expected = g.LABEL_CACHE_STALE if cache_only else g.LABEL_DATA_DEGRADED
+    assert tactical == expected, f"[{case_name}] got {tactical}"
     assert "本頁覆寫 1/1：數據 1" in (embed.description or "")
 
 

@@ -295,10 +295,10 @@ def _lines(field: Any) -> list[str]:
 
 def test_golden_title_description_footer() -> None:
     e = render(net_data())
-    assert e.title == "🌌 標的分析中心: NET [盤前｜快取降級 9h]"
+    assert e.title == "🌌 標的分析中心: NET [盤前｜GEX 舊快照 9h]"
     assert e.description == (
-        "🚦 判定: ⏸ 觀察名單（數據降級/缺失）（阻擋：數據降級（GEX 非最近 RTH 快照）"
-        "｜W/3D 動能轉弱｜ISM 1.2d／非農 2.2d｜期權快取）"
+        "🚦 判定: ⏸ 觀察名單（快取逾時）（阻擋：快取逾時（GEX 非最近 RTH 快照）"
+        "｜W/3D 動能轉弱｜ISM 1.2d／非農 2.2d｜期權快取（上次盤中 IV））"
     )
     assert e.footer.text == "🌌 Nexus Seeker • /settle_hedge • /event_impact"
 
