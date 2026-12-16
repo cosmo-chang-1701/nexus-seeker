@@ -2859,7 +2859,7 @@ def build_radar_scan_embed(
                 inline=False,
             )
 
-        desc_lines: list[str] = [f"大盤體制：{effective_macro.label}"]
+        desc_lines: list[str] = [f"大盤體制：{effective_macro.detail_label}"]
         if overridden_rows_count > 0:
             override_parts: list[str] = []
             if override_data_count:

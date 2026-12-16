@@ -8,9 +8,14 @@ import pytest
 
 from market_analysis.index_microstructure import MarketRegimeInputs
 from market_analysis.x_guards import UNKNOWN_MACRO
-from services.macro_state_service import get_shared_macro_state
+from services.macro_state_service import get_shared_macro_state, reset_last_good
 
 _TARGET = "market_analysis.index_microstructure.get_market_regime_inputs"
+
+
+@pytest.fixture(autouse=True)
+def _reset_cache() -> None:
+    reset_last_good()
 
 
 def _inputs(spot: Optional[float], vix: float, vts: float) -> MarketRegimeInputs:

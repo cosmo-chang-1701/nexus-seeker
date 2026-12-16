@@ -751,7 +751,7 @@ class SymbolDeepDiveMixin:
                 logger.debug(f"[{symbol}] 取得 market_regime 失敗: {e}")
                 market_regime_val = None
         result["market_regime"] = market_regime_val
-        result["macro_state"] = await get_shared_macro_state()
+        result["macro_state"] = await get_shared_macro_state(user_id)
 
         # STO 封頂追蹤恆為啟用（讀取失敗仍不等於沒有封頂）
         result["sto_tracking_enabled"] = True

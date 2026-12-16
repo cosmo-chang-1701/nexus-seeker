@@ -7,10 +7,12 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import discord
 
+from market_analysis.x_guards import MacroState
 from services import macro_state_service, market_data_service
 
 from cogs.embed_builder import create_error_embed, build_radar_scan_embed
 from .batch_scan_view import BatchScanPaginatedView
+from .symbol_deep_dive import _cancel_and_reap
 
 logger = logging.getLogger(__name__)
 
@@ -84,8 +86,6 @@ class BatchScanMixin:
         """
         scan_value = state.get("scope", "WATCHLIST")
         tag = state.get("selected_tag")
-        quant_filters = set(state.get("quant_filters", []))
-        params = state.get("params", {})
 
         target_symbols = set()
 
@@ -147,6 +147,30 @@ class BatchScanMixin:
                     title="無標的資料",
                 )
             )
+
+        # 大盤體制與標的掃描同時起跑，冷快取運算不必排在掃描之後
+        macro_task = asyncio.create_task(
+            macro_state_service.get_shared_macro_state(user_id)
+        )
+        try:
+            return await self._scan_and_build(
+                state, user_id, unique_symbols, macro_task
+            )
+        finally:
+            # 無結果提前返回、例外或取消時一併收尾
+            await _cancel_and_reap([macro_task])
+
+    async def _scan_and_build(
+        self,
+        state: dict,
+        user_id: int,
+        unique_symbols: list[str],
+        macro_task: "asyncio.Task[MacroState]",
+    ) -> ScanOutcome:
+        """`_run_unified_scan` 的抓取、過濾與 Embed 建構階段。"""
+        scan_value = state.get("scope", "WATCHLIST")
+        quant_filters = set(state.get("quant_filters", []))
+        params = state.get("params", {})
 
         # 並行獲取所有標的的雷達數據 (Cache-Aside)
         # 使用 _RADAR_SCAN_SEM 限制併發數，避免大清單 (ALL) 造成請求洪峰。
@@ -338,7 +362,10 @@ class BatchScanMixin:
                 ),
             )
 
-        macro = await macro_state_service.get_shared_macro_state()
+        macro = await macro_task
+        # 起跑時的逾時早於掃描結束：非即時結果再取一次（共享運算多半已完成）
+        if macro.regime == "UNKNOWN" or macro.stale_age_seconds is not None:
+            macro = await macro_state_service.get_shared_macro_state(user_id)
 
         # 內含同步 SQLite 讀取（掛單、KV 快取、使用者情境），移至背景執行緒以免阻塞事件迴圈
         embeds = await asyncio.to_thread(

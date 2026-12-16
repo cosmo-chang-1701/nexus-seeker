@@ -269,7 +269,11 @@ elif (
    - 盤中（同一來源依序判定，只取一個原因）：GEX 整包缺失 → `GEX 資料缺失`；資料年齡（`_data_ts` 存在時）為非有限值或 $> 1800$ 秒 → `GEX 快取逾時`；其餘 `_is_stale_cache` → `GEX 沿用舊快照`。UOA 抓取失敗 → `UOA 抓取失敗`；`uoa_unpolled`（尚無快取）→ `UOA 尚無快取`；`uoa_age_seconds` 為非有限值或 $> 1800$ 秒 → `UOA 快取逾時`。UOA 以 `strict=True` 抓取，失敗不得當成「沒有異常活動」；`/x` 即時抓取不設 `uoa_age_seconds`，因此年齡規則僅在呼叫端有提供時生效。`uoa_unpolled` 只由雷達快速路徑傳入（見 [`../platform/01_analyst_agent_reporting.md`](../platform/01_analyst_agent_reporting.md)），`/x` 的 fail-closed 呼叫不傳此參數，因此 `/x` 不會產生 `UOA 尚無快取`。
    - 非盤中：只在 `_is_stale_cache` 時列 `GEX 非最近 RTH 快照`，不看年齡與 UOA。
    - 面板既有的破位／停損警示列不移除、不改寫。
-10. **宏觀負 Gamma 覆寫**：`services/macro_state_service.get_shared_macro_state()` 以大盤體制輸入快照走推播引擎的 `route_regime()`（A／B 淺負／B 深負／C／未知）。僅體制 C 或 B 深負（緩衝 $< -1.0\%$）阻擋 → `宏觀負 Gamma（B 深負（緩衝 −1.32%））`。快照缺失、逾時（8 秒）或例外一律為「未知」：不覆寫，但也不給 🥇。
+10. **宏觀負 Gamma 覆寫**：`services/macro_state_service.get_shared_macro_state()` 以大盤體制輸入快照走推播引擎的 `route_regime()`（A／B 淺負／B 深負／C／未知）。僅體制 C 或 B 深負（緩衝 $< -1.0\%$）阻擋 → `宏觀負 Gamma（B 深負（緩衝 −1.32%））`。快照缺失、逾時（8 秒）或例外時先沿用最近一次可路由出體制的快照（年齡 $\le 600$ 秒，`MACRO_STATE_LAST_GOOD_MAX_AGE_SECONDS`，PRE_CALIBRATION）；沒有或已超齡才為「未知」：不覆寫，但也不給 🥇。沿用舊快照時覆寫規則照常、但不給 🥇（`macro_allows_priority()` 要求即時的體制 A）。
+    - **`MacroState` 附帶欄位**：`vix`、`vts_ratio`、`allow_channel1`、`allow_channel4`、`ch4_reduced_sizing`、`risk_mode`（`CONSERVATIVE`／`AGGRESSIVE`）、`mdd_design_target_pct`（7.5／12.0）、`stale_age_seconds`。
+    - **MDD／參數組路由**：帶 `user_id` 時以 `mdd_guard_service.get_effective_mdd_view()`（燈號、30 日滾動回撤）與 `regime_profile_service.get_guard_profile()` 路由，輸入與實盤通道 4 相同。fail-closed：未帶 `user_id`、MDD 讀取失敗或回撤缺值時通道 1／4 一律不放行；VTS 未知時通道 4 不放行；參數組讀取失敗時以基準版路由、不顯示風險模式。
+    - **顯示**：`label` 只含體制與緩衝（/x 閘門原因使用，字數預算緊）；`detail_label` 另加 VTS、風險模式與快照年齡，例 `B 淺負（緩衝 −0.61%｜VTS 0.94）｜保守 MDD ≤ 7.5%`，VTS 缺值顯示 `VTS 未知`，沿用舊快照時附 `（{n} 分鐘前快照）`。
+    - 批次雷達在掃描起跑時即抓取體制；掃描結束時若結果為未知或沿用舊快照，再取一次。
 11. **STO 物理封頂**：只有 `CONFIRMED_HARD_CAP`（兩階段驗證通過）且履約價高於現價才阻擋 → `⛔ STO 物理封頂 $X`；`confirmed_cap_strike(..., as_of=紐約當日)` 忽略到期日早於當日的紀錄（到期當日仍計入）；`WEEKLY_PIN_NOISE`、`INTRAWEEK_PRESSURE`、`PROVISIONAL_CAP_WARNING`、`PENDING_NEXT_DAY_OI` 不阻擋。紀錄只在 `PUSH_ENGINE_DRY_RUN_LOG_ENABLED` 啟用時寫入，因此 ℹ️ 折疊列在未啟用時註記 `STO 封頂未追蹤`、讀表失敗時註記 `STO 狀態未知`（不阻擋；沒有紀錄不代表沒有封頂）。
 
 **財報分級**（`earnings_tier()`）：$0 \le h \le 72$ → 阻擋原因 `🚨 財報地雷鎖 (E:{h}h)`；$72 < h \le 240$ → 不阻擋，僅在情緒行「事件警示」附 `⚠️ 財報前夕避險期 (E:{d}d｜防範機構 Put 壓盤)`；其他不顯示分級。
@@ -301,7 +305,7 @@ elif (
 - **/x 全局追蹤閘門（🚦）**:
   - `nexus_core/cogs/embed_builders/_x_track_gate.py`: `evaluate_track_gate()`、`TrackGateInput`、`TrackGateVerdict`、`key_events()`、`events_within()`、`main_layout_events()`、`GATE_EVENT_WINDOW_HOURS`、`IVR_ACCUMULATION_BLOCKS`、`STOP_WIDTH_MAX_PCT`、`HEAVY_PUT_BTO_MIN_VOLUME`
   - `nexus_core/market_analysis/x_guards.py`: 與雷達共用的防護規則與常數
-  - `nexus_core/services/macro_state_service.py`: `get_shared_macro_state()`
+  - `nexus_core/services/macro_state_service.py`: `get_shared_macro_state()`、`MACRO_STATE_LAST_GOOD_MAX_AGE_SECONDS`
 - **Skew 百分位母體與門檻常數**:
   - `nexus_core/market_analysis/sentiment/canonical_history.py`: `resample_daily_close()`、`compute_canonical_stats()`、`snapshot_trading_day()`、`purge_stale_canonical_history()`
   - `nexus_core/market_analysis/sentiment/history_storage.py`: `get_indicator_percentile_detail()`（規範母體優先、高頻池回退）、`purge_stale_sentiment_history()`
