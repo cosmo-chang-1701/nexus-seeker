@@ -386,7 +386,7 @@ class IntradayScanPipeline:
         from cogs.embed_builders.wall_break_embeds import (
             create_wall_break_t1_entry_embed,
         )
-        from database.push_engine_state import MODE_LIVE, get_daily_state
+        from database.push_engine_state import has_long_stopout_any_mode
         from database.wall_break import (
             claim_t1_send,
             count_t1_p1_sent,
@@ -426,10 +426,10 @@ class IntradayScanPipeline:
             has_long_stopout_today = None
         else:
             try:
-                daily_state = await asyncio.to_thread(
-                    get_daily_state, user_id, MODE_LIVE, today
+                # 任一命名空間（推播引擎 DRY_RUN／本管線 LIVE）記錄的停損皆鎖定
+                has_long_stopout_today = await asyncio.to_thread(
+                    has_long_stopout_any_mode, user_id, today
                 )
-                has_long_stopout_today = daily_state.has_long_stopout_today
             except Exception as e:
                 logger.warning(f"[{sym}] 同日停損鎖狀態讀取失敗 (uid={user_id}): {e}")
                 has_long_stopout_today = None

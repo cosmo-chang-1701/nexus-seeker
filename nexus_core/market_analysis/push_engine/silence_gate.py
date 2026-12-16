@@ -91,6 +91,9 @@ MDD_RED_LOCKOUT_BLOCKED_KINDS: frozenset[str] = frozenset(
     {"NEW_POSITION", "ADD_POSITION", "MINUS3X_BUY", "CC_SELL", "HEDGE_SWITCH"}
 )
 
+# 同日多單停損後禁止的類型（−3x 買入另有專屬鎖）
+LONG_STOPOUT_BLOCKED_KINDS: frozenset[str] = frozenset({"NEW_POSITION", "ADD_POSITION"})
+
 _PRIORITY_ORDER: dict[str, int] = {"P2": 1, "P1": 2, "P0": 3}
 _US_COUNTRIES = frozenset({"", "US"})
 
@@ -218,9 +221,14 @@ def evaluate_silence_gate(
     reasons: list[str] = []
     whitelisted = request.priority == "P0" or request.kind in WHITELIST_KINDS
 
-    # −3x 鎖與 MDD 紅燈鎖：僅此兩條連 P0 與白名單類型也適用
+    # −3x 鎖、同日停損鎖與 MDD 紅燈鎖：僅此三條連 P0 與白名單類型也適用
     if request.kind == "MINUS3X_BUY" and daily.has_long_stopout_today:
         reasons.append("今日多單已停損，−3x 買入鎖定")
+    if (
+        daily.has_long_stopout_today is not False
+        and request.kind in LONG_STOPOUT_BLOCKED_KINDS
+    ):
+        reasons.append("今日多單已停損：暫停所有新倉與加碼（僅放行出場與停損預警）")
     if (
         daily.mdd_red_lockout is not False
         and request.kind in MDD_RED_LOCKOUT_BLOCKED_KINDS

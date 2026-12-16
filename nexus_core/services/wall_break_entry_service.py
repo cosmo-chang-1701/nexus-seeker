@@ -408,7 +408,7 @@ async def build_t1_user_card_with_account(
     decision: T1EntryDecision,
     now_et: datetime,
     p1_sent_today: Optional[int],
-    has_long_stopout_today: Optional[bool] = False,
+    has_long_stopout_today: Optional[bool] = None,
     account: Optional[AccountSnapshot] = None,
 ) -> tuple[T1Card, Optional[AccountSnapshot]]:
     funding: Optional[T1Funding] = None
@@ -476,7 +476,7 @@ async def build_t1_user_card(
     decision: T1EntryDecision,
     now_et: datetime,
     p1_sent_today: Optional[int],
-    has_long_stopout_today: Optional[bool] = False,
+    has_long_stopout_today: Optional[bool] = None,
     account: Optional[AccountSnapshot] = None,
 ) -> T1Card:
     card, _ = await build_t1_user_card_with_account(

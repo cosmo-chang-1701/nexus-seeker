@@ -207,6 +207,11 @@ class Harness:
             raise self.stopout
         return push_state.DailyState(day, 0, self.stopout)
 
+    def _get_stopout_any_mode(self, user_id: int, day: str) -> Any:
+        if isinstance(self.stopout, Exception):
+            raise self.stopout
+        return self.stopout
+
     def _holdings(self, user_id: int) -> Any:
         value = self.holdings.get(user_id, [])
         if isinstance(value, Exception):
@@ -305,6 +310,11 @@ def h() -> Generator[Harness, None, None]:
         patch(
             f"{M}.load_account_snapshot",
             new=AsyncMock(return_value=SimpleNamespace(nav=None)),
+        ),
+        patch.object(
+            push_state,
+            "has_long_stopout_any_mode",
+            side_effect=harness._get_stopout_any_mode,
         ),
         patch(f"{M}.notify", new=AsyncMock(return_value=True)),
     ]
@@ -1669,6 +1679,7 @@ def test_module_writes_only_through_push_engine_state_writers() -> None:
     }
     readers = {
         "get_daily_state",
+        "has_long_stopout_any_mode",
         "get_cooldown",
         "get_actions_for_date",
         "get_dry_run_log",

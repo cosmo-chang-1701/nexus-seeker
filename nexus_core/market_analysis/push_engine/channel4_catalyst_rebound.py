@@ -543,16 +543,20 @@ def evaluate_channel4(
             elif ceiling is not None:
                 reward = ceiling - inputs.spot
                 rr = risk_reward_ratio(reward, effective_risk)
-                if entry_kind == "CH4_DUAL_RESONANCE" and (
-                    rr is None or rr < CH4_DUAL_RESONANCE_MIN_RR - _EPS
-                ):
+                # 兩條路徑（催化反彈／雙週期反轉共振）皆須通過第一道目標牆 R/R
+                if rr is None or rr < CH4_DUAL_RESONANCE_MIN_RR - _EPS:
                     if rr is None:
                         reasons.append(
                             "鎖 3 未過：第一道目標牆 R/R 無法計算或低於 1.00x"
                         )
                     else:
+                        path_label = (
+                            "短線雙週期反轉共振"
+                            if entry_kind == "CH4_DUAL_RESONANCE"
+                            else ("催化反彈" if catalyst_path_ok else "")
+                        )
                         reasons.append(
-                            f"鎖 3 未過：短線雙週期反轉共振第一道目標牆 R/R {rr:.2f}x < {CH4_DUAL_RESONANCE_MIN_RR:.2f}x（天花板 {ceiling:.2f}）"
+                            f"鎖 3 未過：{path_label}第一道目標牆 R/R {rr:.2f}x < {CH4_DUAL_RESONANCE_MIN_RR:.2f}x（天花板 {ceiling:.2f}）"
                         )
 
     if reasons or stop_price is None or effective_risk is None or stop_price <= 0:

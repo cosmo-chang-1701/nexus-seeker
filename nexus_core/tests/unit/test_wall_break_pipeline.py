@@ -537,7 +537,7 @@ async def test_live_stop_buy_order_ignored_and_p1_allowed() -> None:
 async def test_live_stopout_state_read_failure_fail_closed_p2() -> None:
     now = _at(11, 40)
     with patch(
-        "database.push_engine_state.get_daily_state",
+        "database.push_engine_state.has_long_stopout_any_mode",
         side_effect=RuntimeError("db down"),
     ):
         sent, _ = await _push(_settle(now), now)
