@@ -12,11 +12,15 @@ from market_analysis.sentiment.skew_taxonomy import (
     is_long_gamma_sqz_callwall_exempt,
 )
 from services.background_tasks import spawn_background
+from services.bounded_cache import BoundedCache
 
 logger = logging.getLogger(__name__)
 
 _SWR_REVALIDATE_SEM = asyncio.Semaphore(3)
 _active_swr_tasks: set[str] = set()
+# 各標的上次發動 GEX 背景自癒的時間（monotonic）；無期權的標的每次開雷達都會缺值，
+# 需冷卻以免反覆即時抓取。
+_gex_revalidate_last_attempt: BoundedCache = BoundedCache(max_size=300)
 
 
 def _compute_rvol(current_volume: Any, avg_vol_20d: Any) -> Optional[float]:
@@ -197,6 +201,17 @@ def _positive_number(value: Any) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value) if value > 0 else None
+
+
+def _is_gex_missing(
+    put_wall: Any, call_wall: Any, net_gex: Any, gex_profile: Any
+) -> bool:
+    """四類 GEX 結構欄位全數缺席才視為缺值（僅有單邊牆位仍算有資料）。
+
+    抓取失敗時 `_empty_gex_fallback()` 回傳的是全零值而非空 dict，雷達快照也會
+    原樣保存，故 net_gex 為 0.0 與牆位為 0.0 一樣視為缺席。
+    """
+    return not (put_wall or call_wall or net_gex or gex_profile)
 
 
 def _updated_at_age_seconds(updated_at: str) -> float:
@@ -492,12 +507,14 @@ class RadarDataMixin:
         else:
             gex_is_stale = (
                 bool(gex_cached)
-                and (time.time() - gex_ts >= _EDGE_SNAPSHOT_MAX_AGE_SECONDS)
+                and (time.time() - gex_ts > _EDGE_SNAPSHOT_MAX_AGE_SECONDS)
             ) or bool(gex_data.get("_is_stale_cache"))
 
         uoa_data: list[Any] = []
         uoa_from_radar = False
+        # 快速路徑不發動抓取，冷快取屬「尚未輪詢」而非抓取失敗。
         uoa_fetch_failed = False
+        uoa_unpolled = False
         uoa_cached, uoa_age_seconds = kv.get_with_age(f"uoa_{sym.upper()}")
         if uoa_cached is not None and isinstance(uoa_cached, list):
             uoa_data = list(uoa_cached)
@@ -509,7 +526,7 @@ class RadarDataMixin:
             # 回退值的真實年齡就是快照年齡；None 會被嵌入層視為新鮮。
             uoa_age_seconds = radar_age_seconds
         else:
-            uoa_fetch_failed = True
+            uoa_unpolled = True
             # UOA 快取未命中：不阻塞主流程，啟動非同步 SWR 自癒任務寫回快取（去重與節流）
             uoa_key = f"uoa_{sym.upper()}"
             if uoa_key not in _active_swr_tasks:
@@ -720,6 +737,33 @@ class RadarDataMixin:
         if gex_from_radar and radar_is_stale:
             gex_is_stale = True
 
+        gex_missing = _is_gex_missing(
+            put_wall, call_wall, net_gex, gex_data.get("gex_profile")
+        )
+
+        # 盤中 GEX 過期或缺值時不阻塞主流程，啟動非同步 SWR 自癒（去重與節流）
+        if is_rth and (gex_is_stale or gex_missing):
+            gex_key = f"gex_{sym.upper()}"
+            last_attempt = _gex_revalidate_last_attempt.get(gex_key)
+            cooling_down = last_attempt is not None and (
+                time.monotonic() - last_attempt
+                < index_microstructure._GEX_SWR_REFRESH_BACKOFF_SECONDS
+            )
+            if gex_key not in _active_swr_tasks and not cooling_down:
+                _active_swr_tasks.add(gex_key)
+                _gex_revalidate_last_attempt[gex_key] = time.monotonic()
+
+                async def _revalidate_gex(s: str, k: str) -> None:
+                    try:
+                        async with _SWR_REVALIDATE_SEM:
+                            await index_microstructure.fetch_symbol_gex_metrics(s)
+                    except Exception as ex:
+                        logger.warning(f"[{s}] Async SWR GEX 快取自癒失敗: {ex}")
+                    finally:
+                        _active_swr_tasks.discard(k)
+
+                spawn_background(_revalidate_gex(sym, gex_key))
+
         atr_14 = float(radar_cache.get("atr_14", 0.0) or 0.0)
 
         # SQZ 動能與方向
@@ -809,8 +853,21 @@ class RadarDataMixin:
         if gex_data and gex_ts > 0:
             gex_age_seconds = time.time() - gex_ts
         if gex_data.get("_is_stale_cache"):
-            # 舊版降級殘留的信封時間被重新蓋章過，年齡不可信
-            gex_age_seconds = None
+            # 降級資料只信任真實資料時間 `_data_ts`；缺該欄的舊版殘留其信封時間
+            # 被重新蓋章過，年齡不可信。
+            data_ts = _positive_number(gex_data.get("_data_ts"))
+            gex_age_seconds = (
+                max(0.0, time.time() - data_ts)
+                if data_ts is not None and math.isfinite(data_ts)
+                else None
+            )
+            if gex_age_seconds is not None and gex_from_radar:
+                # 部分欄位來自快照時同樣取兩者較舊者；快照年齡不明則整體不明
+                gex_age_seconds = (
+                    None
+                    if radar_age_seconds is None
+                    else max(radar_age_seconds, gex_age_seconds)
+                )
         elif gex_from_radar:
             # 部分欄位來自快照時取兩者較舊者；快照年齡不明則整體不明
             gex_age_seconds = (
@@ -823,7 +880,7 @@ class RadarDataMixin:
         else:
             uoa_is_stale = uoa_cached is None or (
                 uoa_age_seconds is not None
-                and uoa_age_seconds >= _EDGE_SNAPSHOT_MAX_AGE_SECONDS
+                and uoa_age_seconds > _EDGE_SNAPSHOT_MAX_AGE_SECONDS
             )
 
         kv_matrix = _serialize_psq_matrix(kv.get(f"psq_matrix_{sym.upper()}"))
@@ -947,6 +1004,8 @@ class RadarDataMixin:
             "uoa": uoa_data,
             "uoa_age_seconds": uoa_age_seconds,
             "uoa_fetch_failed": uoa_fetch_failed,
+            "uoa_unpolled": uoa_unpolled,
+            "gex_missing": gex_missing,
             "is_rth": is_rth,
             "session_vwap": session_vwap,
             "sto_tracking_enabled": sto_tracking_enabled,
@@ -1385,6 +1444,14 @@ class RadarDataMixin:
             else None
         )
 
+        # 與快速路徑同一定義。
+        gex_missing_slow = not isinstance(gex_data, dict) or _is_gex_missing(
+            gex_data.get("put_wall"),
+            gex_data.get("call_wall"),
+            gex_data.get("net_gex"),
+            gex_data.get("gex_profile"),
+        )
+
         result = {
             "symbol": sym,
             "quote": quote,
@@ -1404,6 +1471,8 @@ class RadarDataMixin:
             "uoa": uoa_data,
             "uoa_age_seconds": 0.0,
             "uoa_fetch_failed": not uoa_fetched,
+            "uoa_unpolled": False,
+            "gex_missing": gex_missing_slow,
             "is_rth": is_rth,
             "session_vwap": session_vwap,
             "sto_tracking_enabled": sto_tracking_enabled,

@@ -2,7 +2,9 @@
 
 import asyncio
 import threading
-from contextlib import ExitStack
+import time
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -10,8 +12,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pandas as pd
 import pytest
 
+from cogs.unified_terminal import radar_data
 from cogs.unified_terminal.cog import UnifiedTerminalCog
 from cogs.unified_terminal.radar_data import _KvSnapshot
+from market_analysis.index_microstructure import (
+    _GEX_SWR_REFRESH_BACKOFF_SECONDS,
+    _empty_gex_fallback,
+)
 
 _SQZ = {"momentum": 1.0, "direction": "🟢", "is_squeezing": False}
 
@@ -21,6 +28,10 @@ def _isolated_swr_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
     # 快速與慢速路徑都會寫入模組全域去重集合；任務若在啟動前被取消，鍵會殘留到
     # 同一 worker 的後續測試，故每個測試換成新集合。
     monkeypatch.setattr("cogs.unified_terminal.radar_data._active_swr_tasks", set())
+    # GEX 自癒冷卻同為模組全域狀態，逐測試重置。
+    monkeypatch.setattr(
+        "cogs.unified_terminal.radar_data._gex_revalidate_last_attempt", {}
+    )
 
 
 def _rows(
@@ -360,6 +371,8 @@ async def _run_slow(
     mp_data: dict[str, Any],
     force_refresh: bool = False,
     squeeze_row: Optional[dict[str, Any]] = None,
+    gex: Optional[dict[str, Any]] = None,
+    uoa_error: Optional[Exception] = None,
 ) -> dict[str, Any]:
     cog = UnifiedTerminalCog(MagicMock())
     cog._async_revalidate_market_cache = AsyncMock()  # type: ignore[method-assign]
@@ -406,14 +419,20 @@ async def _run_slow(
         st.enter_context(
             patch(
                 "market_analysis.index_microstructure.fetch_symbol_gex_metrics",
-                return_value={"put_wall": 90.0, "call_wall": 110.0},
+                return_value={"put_wall": 90.0, "call_wall": 110.0}
+                if gex is None
+                else gex,
             )
         )
         st.enter_context(
             patch("market_analysis.atr_utils.fetch_atr_15m", return_value=None)
         )
         st.enter_context(
-            patch(se + "detect_uoa_with_physical_caps", return_value=([], []))
+            patch(
+                se + "detect_uoa_with_physical_caps",
+                return_value=([], []),
+                side_effect=uoa_error,
+            )
         )
         st.enter_context(patch(se + "calculate_pcr", return_value={}))
         st.enter_context(patch(se + "calculate_skew", return_value={"skew": None}))
@@ -437,8 +456,11 @@ async def _run_slow(
         st.enter_context(
             patch("database.cache.get_kv_cache_session_fresh", return_value=None)
         )
-        await cog._fetch_sym_radar_data_slow_raw("NVDA", force_refresh=force_refresh)
+        result = await cog._fetch_sym_radar_data_slow_raw(
+            "NVDA", force_refresh=force_refresh
+        )
     return {
+        "result": result,
         "saved": saved,
         "revalidate": cog._async_revalidate_market_cache,
         **mocks,
@@ -560,3 +582,173 @@ async def test_slow_path_stale_revalidation_uses_semaphore(
     await _drain_loop()
     r["revalidate"].assert_awaited_once()
     assert len(acquired) == 1
+
+
+# ── 盤中 GEX／UOA 新鮮度管線 ─────────────────────────────────────
+
+
+@contextmanager
+def _rth_patches(gex_fetch: AsyncMock) -> Iterator[None]:
+    """固定為盤中時段，並隔離背景任務與 VWAP／PSQ matrix 的對外呼叫。"""
+    mi = "market_analysis.index_microstructure."
+    with (
+        patch(mi + "_gex_session_is_regular", return_value=True),
+        patch(mi + "fetch_symbol_gex_metrics", new=gex_fetch),
+        patch(
+            "cogs.unified_terminal.radar_data._fetch_rth_session_vwap",
+            new=AsyncMock(return_value=None),
+        ),
+        patch(
+            "market_analysis.squeeze_entry.timeframes.fetch_psq_matrix",
+            new=AsyncMock(return_value=({}, None)),
+        ),
+    ):
+        yield
+
+
+def _gex_row(data: dict[str, Any], ts: float) -> dict[str, Any]:
+    return {"gex_metrics_NVDA": {"data": data, "data_timestamp": ts}}
+
+
+@pytest.mark.asyncio
+async def test_rth_missing_gex_sets_flag_and_triggers_swr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    active: set[str] = set()
+    monkeypatch.setattr("cogs.unified_terminal.radar_data._active_swr_tasks", active)
+    fetch = AsyncMock(side_effect=RuntimeError("edge 離線"))
+    with _rth_patches(fetch):
+        data = await _run_fast(_rows(None), {})
+        await _drain_loop()
+        assert data["gex_missing"] is True
+        fetch.assert_awaited_once_with("NVDA")
+        # 失敗後仍須釋放去重鍵
+        assert "gex_NVDA" not in active
+
+        # 已在途者不重複發動（先清掉冷卻，單獨驗證在途去重）
+        radar_data._gex_revalidate_last_attempt.clear()
+        active.add("gex_NVDA")
+        await _run_fast(_rows(None), {})
+        await _drain_loop()
+        fetch.assert_awaited_once()
+
+        partial = await _run_fast(_rows({"put_wall_strike": 95.0}), {})
+        assert partial["gex_missing"] is False
+
+
+@pytest.mark.asyncio
+async def test_rth_zeroed_radar_snapshot_is_missing_and_respects_cooldown() -> None:
+    """慢速路徑在 GEX 失敗時把全零值寫入雷達快照，快照雖新鮮仍屬缺值。"""
+    zeroed = {"put_wall_strike": 0.0, "call_wall_strike": 0.0, "net_gex": 0.0}
+    fetch = AsyncMock(return_value=_empty_gex_fallback())
+    with _rth_patches(fetch):
+        data = await _run_fast(_rows(zeroed), {})
+        await _drain_loop()
+        assert data["gex_missing"] is True
+        fetch.assert_awaited_once_with("NVDA")
+
+        # 冷卻期內不重抓
+        again = await _run_fast(_rows(zeroed), {})
+        await _drain_loop()
+        assert again["gex_missing"] is True
+        fetch.assert_awaited_once()
+
+        # 冷卻期滿後重新發動
+        radar_data._gex_revalidate_last_attempt["gex_NVDA"] -= (
+            _GEX_SWR_REFRESH_BACKOFF_SECONDS + 1.0
+        )
+        await _run_fast(_rows(zeroed), {})
+        await _drain_loop()
+        assert fetch.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_rth_uoa_cold_cache_sets_uoa_unpolled_not_fetch_failed() -> None:
+    rows = _rows(None)
+    del rows["uoa_NVDA"]
+    detect = AsyncMock(return_value=[])
+    with (
+        _rth_patches(AsyncMock(return_value={})),
+        patch(
+            "market_analysis.sentiment_engine.SentimentEngine.detect_uoa", new=detect
+        ),
+        patch("database.cache.save_kv_cache", new=AsyncMock()),
+    ):
+        data = await _run_fast(rows, {})
+        await _drain_loop()
+    assert data["uoa_unpolled"] is True
+    assert data["uoa_fetch_failed"] is False
+    detect.assert_awaited_once_with("NVDA", strict=True)
+
+
+@pytest.mark.asyncio
+async def test_stale_gex_with_data_ts_preserves_age() -> None:
+    now = time.time()
+    stale = {
+        "put_wall": 140.0,
+        "_is_stale_cache": True,
+        "_data_ts": now - 4000.0,
+    }
+    with _rth_patches(AsyncMock(return_value={})):
+        data = await _run_fast(_rows(None, extra=_gex_row(stale, now)), {})
+        await _drain_loop()
+    assert data["_freshness"]["gex_age_seconds"] == pytest.approx(4000.0, abs=5)
+    assert data["gex_metrics"]["_is_stale_cache"] is True
+
+    # 部分欄位取自快照時取兩者較舊者；快照年齡不明則整體不明
+    radar = {"call_wall_strike": 160.0}
+    for radar_age, expected in ((9000.0, 9000.0), (60.0, 4000.0), (None, None)):
+        with _rth_patches(AsyncMock(return_value={})):
+            mixed = await _run_fast(
+                _rows(radar, radar_age_s=radar_age, extra=_gex_row(stale, now)), {}
+            )
+            await _drain_loop()
+        age = mixed["_freshness"]["gex_age_seconds"]
+        if expected is None:
+            assert age is None
+        else:
+            assert age == pytest.approx(expected, abs=5)
+
+
+@pytest.mark.asyncio
+async def test_slow_path_sets_gex_missing_and_uoa_unpolled_false() -> None:
+    present = (await _run_slow({"max_pain": 100.0}))["result"]
+    assert present["gex_missing"] is False
+    assert present["uoa_unpolled"] is False
+    assert present["uoa_fetch_failed"] is False
+
+    missing = (
+        await _run_slow(
+            {"max_pain": 100.0},
+            gex=_empty_gex_fallback(),
+            uoa_error=RuntimeError("失敗"),
+        )
+    )["result"]
+    assert missing["gex_missing"] is True
+    assert missing["uoa_unpolled"] is False
+    assert missing["uoa_fetch_failed"] is True
+
+    partial = (await _run_slow({"max_pain": 100.0}, gex={"put_wall": 95.0}))["result"]
+    assert partial["gex_missing"] is False
+
+
+@pytest.mark.asyncio
+async def test_exact_1800_age_not_marked_stale() -> None:
+    now = time.time()
+    fetch = AsyncMock(return_value={})
+    with (
+        _rth_patches(fetch),
+        patch("time.time", return_value=now),
+        patch.object(
+            _KvSnapshot,
+            "get_with_age",
+            lambda self, key: (self.get(key), 1800.0 if self.get(key) else None),
+        ),
+    ):
+        data = await _run_fast(
+            _rows(None, extra=_gex_row({"put_wall": 140.0}, now - 1800.0)), {}
+        )
+        await _drain_loop()
+    assert data["gex_metrics"]["_is_stale_cache"] is False
+    assert data["_freshness"]["is_any_stale"] is False
+    fetch.assert_not_awaited()
