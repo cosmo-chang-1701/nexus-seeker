@@ -28,6 +28,7 @@ from market_analysis.push_engine.ch1_mechanisms import PinNoiseResult, RetestPla
 from market_analysis.push_engine.channel3_rs_leader import RS_MAX_ACTIVE
 from market_analysis.push_engine.channel4_catalyst_rebound import Ch4Evaluation
 from market_analysis.push_engine.clock import format_utc8
+from market_analysis.push_engine.entry_geometry import PreFlipHit
 from market_analysis.push_engine.common import (
     CH4_ACTION_BREAKEVEN_LOCK,
     CH4_ACTION_LIQUIDATE,
@@ -910,6 +911,36 @@ def build_p2_card(
         source = evaluation.notes or evaluation.reasons
         lines = tuple(_clean(t) for t in source) or ("無補充說明",)
     return P2CardPayload(title=title, lines=lines, footer=format_utc8(generated_at))
+
+
+def build_preflip_watch_card(
+    symbol: str,
+    hit: PreFlipHit,
+    spot: float,
+    flip: float,
+    generated_at: datetime,
+) -> P2CardPayload:
+    """組裝「蓄力強勢股觀察」P2 卡（Gamma Flip 前哨，僅觀察排序、不下單）。
+
+    Raises:
+        CardRefused: 現價或有效 Gamma Flip 缺失或非有限值。
+    """
+    if not (math.isfinite(spot) and math.isfinite(flip)):
+        raise CardRefused("現價或有效 Gamma Flip 缺失，拒絕出卡")
+    if not (math.isfinite(hit.dist_pct) and math.isfinite(hit.d_momentum)):
+        raise CardRefused("前哨距離或日線動能缺失，拒絕出卡")
+    return P2CardPayload(
+        title=f"[P2 蓄力強勢股觀察] {symbol.upper()}",
+        lines=(
+            f"現價 {_money(spot)} 位於有效 Gamma Flip {_money(flip)} "
+            f"下方 {hit.dist_pct:.2f}%（< 1.5%）",
+            f"日線動能 D = {hit.d_momentum:+.1f}（> +20）",
+            "供通道 4 路徑 B 追蹤：站上 Flip 且 65m > 0、15m > 0、"
+            "現價 ≥ Session VWAP 後，依通道 4 既有閘門評估",
+            "僅觀察排序，不放寬任何進場或停損門檻，不下單",
+        ),
+        footer=format_utc8(generated_at),
+    )
 
 
 def build_schedule_card(
