@@ -78,6 +78,7 @@ _ENTRY_KIND_TAG: dict[str, str] = {
     "SLOW_BULL_EXEMPT": "慢牛豁免",
     "RETEST": "回踩切入",
     "CH4_DUAL_RESONANCE": "短線雙週期反轉共振",
+    "CH4_PEAD": "財報後 PEAD 零股（路徑 C）",
 }
 # 通道 4 路徑 A 沿用 CH4_DUAL_RESONANCE 型態，但卡片須標示實際准入路徑
 _CH4_PATH_A_TAG: str = "日線動能（路徑 A）"

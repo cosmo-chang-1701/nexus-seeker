@@ -105,7 +105,10 @@ from market_analysis.push_engine.channel4_catalyst_rebound import (
     CatalystEvidence,
     Ch4Evaluation,
     Ch4Inputs,
+    Ch4PathCInputs,
+    CH4_PATH_C_MIN_PRICE,
     evaluate_channel4,
+    evaluate_channel4_path_c,
 )
 from market_analysis.push_engine.clock import (
     CONFIRMATION_WINDOW_ET,
@@ -149,6 +152,7 @@ from services.push_engine_ch1_inputs import (
     Ch1MarketSnapshot,
     load_ch1_market_snapshot,
 )
+from services.push_engine_ch4_pathc_inputs import load_path_c_market_data
 
 if TYPE_CHECKING:
     from cogs.trading.push_engine_dry_run import PushEngineDryRunCog, _Tick
@@ -1569,6 +1573,86 @@ class Ch1DryRunPhases:
             dedup_key=f"push_live_ch1_p2_{user_id}_{symbol}_{watch_kind}_{tick.date_text}",
         )
 
+    async def _ch4_path_c_eval(
+        self,
+        tick: _Tick,
+        symbol: str,
+        snap: Ch1MarketSnapshot,
+        spot: float,
+        regime: RegimeDecision,
+        account: AccountSnapshot,
+        ch4_active_ticker: Optional[str],
+        rolling_30d_mdd: Optional[float],
+        mdd_level: Optional[str],
+        macro_events: Sequence[Any],
+        calendar_known: bool,
+        profile: RegimeRiskProfile,
+        guard_profile: RegimeRiskProfile,
+    ) -> Optional[Ch4Evaluation]:
+        """評估通道 4 路徑 C；僅 ENTRY 時回傳評估結果，其餘（含載入失敗）回傳 None 讓 A/B 繼續。"""
+        try:
+            raw_uoa = await _load_uoa_cache(symbol)
+            data = await load_path_c_market_data(symbol, snap, tick.now_et, raw_uoa)
+            result = evaluate_channel4_path_c(
+                Ch4PathCInputs(
+                    symbol=symbol,
+                    spot=spot,
+                    nav=float("nan") if account.nav is None else account.nav,
+                    atr_15m=snap.atr_15m,
+                    session_vwap=snap.session_vwap,
+                    stock_gamma_flip=snap.stock_gamma_flip,
+                    near_pos_gex_invalidation_line=(
+                        None
+                        if snap.invalidation_from_put_wall
+                        else snap.structure_invalidation
+                    ),
+                    momentum=snap.momentum,
+                    max_pain=snap.max_pain,
+                    quality=DataQuality(
+                        max_pain_degraded=snap.max_pain_degraded,
+                        using_cached_data=snap.gex_is_stale,
+                        gex_age_minutes=snap.gex_age_minutes,
+                        micro_15m_available=snap.atr_15m is not None,
+                    ),
+                    ex_weekly_call_wall=data.ex_weekly_call_wall,
+                    days_since_t0=data.days_since_t0,
+                    t0_gap_pct=data.t0_gap_pct,
+                    double_beat=data.double_beat,
+                    guidance_raised=data.guidance_raised,
+                    iv_crush_pct=data.iv_crush_pct,
+                    ivr=data.ivr,
+                    orb60_high=data.orb60_high,
+                    t0_body_mid=data.t0_body_mid,
+                    rvol_15m=data.rvol_15m,
+                    has_new_uoa=data.has_new_uoa,
+                    new_uoa_min_dte=data.new_uoa_min_dte,
+                    sto_cap_records=snap.sto_cap_records,
+                    ch4_active_ticker=ch4_active_ticker,
+                    current_non_boxx_equity=account.non_boxx_equity,
+                    rolling_30d_mdd=rolling_30d_mdd,
+                    mdd_level=mdd_level,
+                    macro_events=tuple(macro_events),
+                    calendar_known=calendar_known,
+                    is_trading_day=market_time.is_nyse_trading_day,
+                ),
+                regime,
+                tick.now_et,
+                profile=profile,
+                guard_profile=guard_profile,
+            )
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] {symbol} CH4 路徑 C 評估失敗，改評估路徑 A/B: {exc}"
+            )
+            return None
+        if result.status == "ENTRY":
+            return result
+        logger.info(
+            f"[PushEngineDryRun] {symbol} CH4 路徑 C 未准入（{result.status}）: "
+            f"{'；'.join(result.reasons)}｜資料缺口: {'、'.join(data.data_gaps) or '無'}"
+        )
+        return None
+
     async def _ch4_entry_eval(
         self,
         tick: _Tick,
@@ -1583,7 +1667,10 @@ class Ch1DryRunPhases:
         profile: RegimeRiskProfile,
         account: Optional[AccountSnapshot] = None,
     ) -> None:
-        """通道 1 未准入時，依通道 4 雙週期反轉共振或日線動能（路徑 A）評估自選標的並派發 P1 進場卡。"""
+        """通道 1 未准入時，依通道 4 雙週期反轉共振或日線動能（路徑 A）評估自選標的並派發 P1 進場卡。
+
+        現價高於 $450 時先評估路徑 C（財報後 PEAD 零股）；其 ENTRY 取代 A/B，否則照舊評估 A/B。
+        """
         if not regime.allow_channel4:
             return
         if not (math.isfinite(spot) and spot > 0):
@@ -1650,6 +1737,23 @@ class Ch1DryRunPhases:
         )
         macro_events, calendar_known = await self.host._macro_context(tick)
 
+        ch4_eval: Optional[EntryEvaluation] = None
+        if spot > CH4_PATH_C_MIN_PRICE:
+            ch4_eval = await self._ch4_path_c_eval(
+                tick,
+                symbol,
+                snap,
+                spot,
+                regime,
+                account,
+                ch4_active_ticker,
+                rolling_30d_mdd,
+                mdd_level,
+                macro_events,
+                calendar_known,
+                profile,
+                guard_profile,
+            )
         ch4_inputs = Ch4Inputs(
             symbol=symbol,
             spot=spot,
@@ -1681,13 +1785,14 @@ class Ch1DryRunPhases:
             calendar_known=calendar_known,
             is_trading_day=market_time.is_nyse_trading_day,
         )
-        ch4_eval = evaluate_channel4(
-            ch4_inputs,
-            regime,
-            tick.now_et,
-            profile=profile,
-            guard_profile=guard_profile,
-        )
+        if ch4_eval is None:
+            ch4_eval = evaluate_channel4(
+                ch4_inputs,
+                regime,
+                tick.now_et,
+                profile=profile,
+                guard_profile=guard_profile,
+            )
         if ch4_eval.status != "ENTRY":
             return
 
