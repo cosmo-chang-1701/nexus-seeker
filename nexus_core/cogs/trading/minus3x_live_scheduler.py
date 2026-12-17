@@ -53,6 +53,7 @@ from typing import Any, Final, Literal, Optional
 
 import market_time
 from cogs.embed_builders.push_engine_embeds import (
+    apply_mode_label,
     build_push_p0_embed,
     build_push_schedule_embed,
 )
@@ -100,11 +101,26 @@ from market_analysis.push_engine.exits_hedge_cc import (
     evaluate_minus3x_liquidation,
 )
 from market_analysis.squeeze_entry.timeframes import fetch_psq_matrix
+from market_analysis.regime_profile import profile_mode_label
+from services import regime_profile_service
 from services.bounded_cache import BoundedCache
 from services.llm_service import is_memory_safe
 from services.notification_dispatcher import is_channel_enabled, notify
 
 logger = logging.getLogger(__name__)
+
+
+async def _mode_label(user_id: int) -> str:
+    """P0／排程卡的模式前綴（守門參數組）；讀取失敗或查無一律保守標籤。"""
+    try:
+        profile = await regime_profile_service.get_guard_profile(user_id)
+    except Exception as e:
+        logger.warning(
+            f"[Minus3xLive] 模式標籤讀取失敗，改用保守標籤 (uid={user_id}): {e}"
+        )
+        profile = None
+    return profile_mode_label(profile)
+
 
 # 評估視窗長度與 10:00 執行的補跑寬限（半開區間 [start, start + 長度)）
 EVAL_WINDOW: Final = timedelta(minutes=15)
@@ -123,9 +139,7 @@ Node = Literal["TAIL", "VERIFY", "MISSED", "PREV"]
 Phase = Literal["REMINDER", "EXECUTION", "OVERDUE"]
 Held = Literal["HELD", "NOT_HELD", "UNKNOWN"]
 
-_LIQUIDATE_RED_LINE: Final = (
-    "−3x 持倉須於次一交易日 10:00 ET 開盤穩定後全數清倉轉回 BOXX（本系統不自動下單）"
-)
+_LIQUIDATE_RED_LINE: Final = "−3x 持倉須於次一交易日 10:00 ET（冬令 23:00／夏令 22:00 UTC+8）開盤穩定後全數清倉轉回 BOXX（本系統不自動下單）"
 _NO_ADVICE_NOTE: Final = (
     "本卡只說明資料缺失，不構成清倉或續抱建議；"
     "請自行對照 −3x 出場紀律（VTS < 1.00、收復 Gamma Flip、持有滿 10 個交易日）"
@@ -575,6 +589,7 @@ class Minus3xLiveSchedulerCog(commands.Cog):
             await update_action_status(action.id, ACTION_STATUS_CANCELLED)
             return
 
+        apply_mode_label(embed, await _mode_label(action.user_id))
         # notify 回 False 可能是重啟前已送過（去重鍵已存在），狀態仍須前進
         await notify(
             self.bot,
@@ -603,7 +618,9 @@ class Minus3xLiveSchedulerCog(commands.Cog):
                 f"{action.created_trade_date} 決策：{action.symbol} 須無條件清倉",
                 self._reason_line(action),
             ),
-            notes=("今日 10:00 ET 開盤穩定後執行；若已出清可忽略本提醒",),
+            notes=(
+                "今日 10:00 ET（冬令 23:00／夏令 22:00 UTC+8）開盤穩定後執行；若已出清可忽略本提醒",
+            ),
             red_line=_LIQUIDATE_RED_LINE,
         )
         return build_p0_card(decision, now_et)
@@ -618,7 +635,7 @@ class Minus3xLiveSchedulerCog(commands.Cog):
             priority="P0",
             should_act=True,
             reasons=(
-                f"10:00 ET 已到：請{qty_text}清倉 {action.symbol} 轉回 BOXX",
+                f"10:00 ET（冬令 23:00／夏令 22:00 UTC+8）已到：請{qty_text}清倉 {action.symbol} 轉回 BOXX",
                 self._reason_line(action),
             ),
             notes=("本系統不自動下單，請自行於券商執行",),
@@ -972,11 +989,12 @@ class Minus3xLiveSchedulerCog(commands.Cog):
         self, day: date, user_id: int, symbol: str, card: P0CardPayload
     ) -> None:
         """推 −3x 清倉 P0 卡；同一使用者、標的、決策日共用去重鍵（重推冪等）。"""
+        embed = apply_mode_label(build_push_p0_embed(card), await _mode_label(user_id))
         await notify(
             self.bot,
             user_id,
             "push_engine_p0_risk",
-            embed=build_push_p0_embed(card),
+            embed=embed,
             dedup_key=f"push_live_minus3x_p0_{user_id}_{symbol}_{day:%Y%m%d}",
         )
 
@@ -1062,11 +1080,14 @@ class Minus3xLiveSchedulerCog(commands.Cog):
             (*reasons, _NO_ADVICE_NOTE),
             now_et,
         )
+        embed = apply_mode_label(
+            build_push_schedule_embed(card), await _mode_label(user_id)
+        )
         await notify(
             self.bot,
             user_id,
             "push_engine_p0_risk",
-            embed=build_push_schedule_embed(card),
+            embed=embed,
             dedup_key=f"push_live_minus3x_gap_{user_id}_{symbol}_{day:%Y%m%d}",
         )
         return True

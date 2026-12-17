@@ -33,6 +33,7 @@ from cogs.embed_builders.alert_embeds.cc_close_alerts import (
     create_cc_close_execution_embed,
     create_cc_close_reminder_embed,
 )
+from cogs.embed_builders.push_engine_embeds import apply_mode_label
 from database.portfolio import get_trade_positions_strict
 from database.push_engine_state import (
     ACTION_CC_CLOSE,
@@ -63,9 +64,22 @@ from market_analysis.push_engine.cc_close_schedule import (
     should_schedule_cc_close,
 )
 from market_analysis.push_engine.clock import ET_TZ, post_close_scan_time, to_et
+from market_analysis.regime_profile import profile_mode_label
+from services import regime_profile_service
 from services.notification_dispatcher import is_channel_enabled, notify
 
 logger = logging.getLogger(__name__)
+
+
+async def _mode_label(user_id: int) -> str:
+    """P0 平倉卡的模式前綴（守門參數組）；讀取失敗或查無一律保守標籤。"""
+    try:
+        profile = await regime_profile_service.get_guard_profile(user_id)
+    except Exception as e:
+        logger.warning(f"[CcClose] 模式標籤讀取失敗，改用保守標籤 (uid={user_id}): {e}")
+        profile = None
+    return profile_mode_label(profile)
+
 
 _SCAN_DEADLINE_ET = time(20, 0)
 _PRESCAN_LEAD = timedelta(minutes=10)
@@ -652,6 +666,7 @@ class CcCloseSchedulerCog(commands.Cog):
             await update_action_status(action.id, ACTION_STATUS_CANCELLED)
             return
 
+        apply_mode_label(embed, await _mode_label(action.user_id))
         # notify 回 False 可能是重啟前已送過（去重鍵已存在），狀態仍須前進
         await notify(
             self.bot,
