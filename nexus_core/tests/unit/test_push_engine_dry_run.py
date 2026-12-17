@@ -32,6 +32,11 @@ from market_analysis.push_engine.silence_gate import (
     SignalRequest,
 )
 
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_AGGRESSIVE,
+    REGIME_PROFILE_CONSERVATIVE,
+)
+
 ET = ZoneInfo("America/New_York")
 WED = date(2026, 12, 2)  # 一般交易日（冬令）
 M = "cogs.trading.push_engine_dry_run"
@@ -2349,6 +2354,54 @@ async def test_ch4_breakeven_card_emitted_once_without_locking_meta(
     assert meta.breakeven_locked is False
     assert meta.stop_price == 96.0
     assert meta.catalyst_summary == "大型商用合約"
+
+
+async def _run_path_breakeven(
+    h: Harness, path: Optional[str], profile: Any, price: float
+) -> list[dict[str, Any]]:
+    await _seed_breakeven_position()
+    pos = push_state.get_engine_positions(1, push_state.MODE_DRY_RUN)[0]
+    await push_state.upsert_engine_position(
+        1, push_state.MODE_DRY_RUN, replace(pos, ch4_path=path)
+    )
+    h.prices["NVDA"] = price
+    cog = h.new_cog()
+    with (
+        patch(
+            "services.mdd_guard_service.get_effective_mdd_view",
+            new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+        ),
+        patch.object(cog, "_entry_profile", new=AsyncMock(return_value=profile)),
+    ):
+        await cog.run_tick(at(WED, 11, 0))
+    return [r for r in h.log_entries("EXIT") if r.get("channel") == "CH4"]
+
+
+@pytest.mark.parametrize(
+    ("path", "profile", "price", "emitted"),
+    [
+        ("A", REGIME_PROFILE_CONSERVATIVE, 102.8, False),
+        ("B", REGIME_PROFILE_CONSERVATIVE, 102.8, True),
+        (None, REGIME_PROFILE_CONSERVATIVE, 102.8, True),
+        ("A", REGIME_PROFILE_AGGRESSIVE, 102.6, True),
+    ],
+)
+async def test_ch4_breakeven_trigger_follows_path(
+    h: Harness,
+    path: Optional[str],
+    profile: Any,
+    price: float,
+    emitted: bool,
+) -> None:
+    exits = await _run_path_breakeven(h, path, profile, price)
+    after = push_state.get_engine_positions(1, push_state.MODE_DRY_RUN)[0]
+    if emitted:
+        assert len(exits) == 1
+        assert exits[0]["payload"]["action"] == "CH4_BREAKEVEN_LOCK"
+        assert after.breakeven_notified_date == WED.isoformat()
+    else:
+        assert exits == []
+        assert after.breakeven_notified_date is None
 
 
 async def test_ch4_breakeven_retries_mark_after_exit_emitted(h: Harness) -> None:

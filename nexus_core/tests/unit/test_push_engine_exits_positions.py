@@ -195,7 +195,7 @@ def test_breakdown_triggers_and_schedules() -> None:
     assert d.should_act and d.priority == "P0" and d.schedule_next_day
     assert d.action == "BREAKDOWN_EXECUTE"
     assert d.notes == (
-        "次日 09:55 ET（冬令 22:55／夏令 21:55 UTC+8）重推提醒，10:00 ET 開盤穩定後無條件砍倉",
+        "次日 09:55 ET（冬令 22:55／夏令 21:55 UTC+8）重推提醒，10:00 ET（冬令 23:00／夏令 22:00 UTC+8）開盤穩定後無條件砍倉",
     )
 
 

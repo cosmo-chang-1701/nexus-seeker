@@ -47,7 +47,7 @@ CH4_BREAKEVEN_LOCK_MULT: float = 1.002
 CH4_MAX_HOLD_TRADING_DAYS: int = 3
 
 _NO_ACT_PRIORITY = "NONE"
-_BREAKDOWN_NOTE = "次日 09:55 ET（冬令 22:55／夏令 21:55 UTC+8）重推提醒，10:00 ET 開盤穩定後無條件砍倉"
+_BREAKDOWN_NOTE = "次日 09:55 ET（冬令 22:55／夏令 21:55 UTC+8）重推提醒，10:00 ET（冬令 23:00／夏令 22:00 UTC+8）開盤穩定後無條件砍倉"
 _CH4_TIME_STOP_NOTE = (
     "次日 09:55 ET（冬令 22:55／夏令 21:55 UTC+8）推播預備提醒，"
     "10:00–10:15 ET（冬令 23:00–23:15／夏令 22:00–22:15 UTC+8）開盤穩定後執行清倉轉泊 BOXX"
@@ -270,6 +270,7 @@ def evaluate_ch4_breakeven_lock(
     first_call_wall: Optional[float],
     *,
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    trigger_gain_pct: Optional[float] = None,
 ) -> ExitDecision:
     """通道 4 保本鎖定判定：浮盈 ≥ +2.5%（或 profile 設定值）或觸及第一 CallWall（且現價嚴格高於保本目標）時，建議將 STOP MARKET 上移至 +0.2%。
 
@@ -304,6 +305,13 @@ def evaluate_ch4_breakeven_lock(
 
     gain_pct = (current_price - entry_price) / entry_price * 100.0
     trigger_pct = profile.ch4_breakeven_trigger_gain_pct
+    if (
+        trigger_gain_pct is not None
+        and not isinstance(trigger_gain_pct, bool)
+        and math.isfinite(trigger_gain_pct)
+        and trigger_gain_pct > 0
+    ):
+        trigger_pct = trigger_gain_pct
     hit_gain = gain_pct >= trigger_pct - PRICE_EPS
     wall_touched = (
         first_call_wall is not None
