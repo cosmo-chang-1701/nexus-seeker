@@ -130,7 +130,6 @@ from market_analysis.push_engine.exits_hedge_cc import (
 from market_analysis.push_engine.exits_positions import (
     BREAKDOWN_RECENT_ENTRY_TRADING_DAYS,
     BREAKDOWN_SWING_LOOKBACK_SESSIONS,
-    CH4_BREAKEVEN_LOCK_MULT,
     PRICE_EPS,
     StopOrderView,
     detect_long_stop_touches,
@@ -179,6 +178,7 @@ from market_analysis.trading_orchestration import (
 )
 from market_analysis.uoa_telemetry import UOATradeInput, classify_uoa_trade
 from services import market_data_service, mdd_guard_service, regime_profile_service
+from services import push_engine_position_sync as position_sync
 from services.account_snapshot import load_account_snapshot
 from services.bounded_cache import BoundedCache
 from services.llm_service import is_memory_safe
@@ -407,13 +407,14 @@ def _gtc90_still_live(created_at: object, now_utc: datetime) -> bool:
     return now_utc - created.replace(tzinfo=timezone.utc) <= _GTC_90_LIFETIME
 
 
-def _has_stop_market_protection(
+def _protective_stop_price(
     orders: list[dict[str, Any]], symbol: str, shares: float, *, now_utc: datetime
-) -> bool:
-    """是否有一張涵蓋全部持股、可保護隔夜部位的 STOP MARKET 賣單。
+) -> Optional[float]:
+    """涵蓋全部持股、可保護隔夜部位的 STOP MARKET 賣單之最高停損價；沒有則回 None。
 
     僅未逾 90 天效期的 GTC_90 能保護隔夜持倉；任一欄位缺值或無效的列不算。
     """
+    best: Optional[float] = None
     for order in orders:
         stop = _finite(order.get("stop_price"))
         qty = _finite(order.get("quantity"))
@@ -427,9 +428,17 @@ def _has_stop_market_protection(
             and stop > 0
             and qty is not None
             and qty >= shares
+            and (best is None or stop > best)
         ):
-            return True
-    return False
+            best = stop
+    return best
+
+
+def _has_stop_market_protection(
+    orders: list[dict[str, Any]], symbol: str, shares: float, *, now_utc: datetime
+) -> bool:
+    """是否有一張涵蓋全部持股、可保護隔夜部位的 STOP MARKET 賣單。"""
+    return _protective_stop_price(orders, symbol, shares, now_utc=now_utc) is not None
 
 
 def _is_minus3x_held(row: dict[str, Any]) -> bool:
@@ -536,6 +545,7 @@ class PushEngineDryRunCog(commands.Cog):
         self._pos_exit_seen: BoundedCache = BoundedCache(max_size=256)
         self._regime_state: Optional[_RegimeMemory] = None
         self._overdue_seen: BoundedCache = BoundedCache(max_size=256)
+        self._unattributed_seen: BoundedCache = BoundedCache(max_size=512)
         self._cc_unlock: Optional[tuple[datetime, Optional[bool]]] = None
         self._ch1 = Ch1DryRunPhases(self)
         try:
@@ -588,6 +598,7 @@ class PushEngineDryRunCog(commands.Cog):
         ):
             tick.regime = self._regime_state.logged[0]
         phases = (
+            self._phase_position_sync,
             self._phase_overdue,
             self._phase_stop_touches,
             self._phase_regime,
@@ -605,6 +616,111 @@ class PushEngineDryRunCog(commands.Cog):
                 await phase(tick)
             except Exception:
                 logger.exception(f"[PushEngineDryRun] 階段 {phase.__name__} 發生例外")
+
+    # ── 持倉同步（每輪第一階段）──────────────────────────────────────
+    async def _phase_position_sync(self, tick: _Tick) -> None:
+        """對齊登記持股與引擎持倉：建立（限可歸因的 P1 進場卡）、更新、移除與 CC 旗標。
+
+        只追蹤多頭持倉（quantity < 0 視為非多頭引擎持倉；== 0 為已平倉）。
+        使用者登記 STOP 委託之前，T+3／T+4 時間停損與總經前清倉規則仍然適用。
+        任一讀取失敗即略過該使用者（不寫入，下一輪重試）；本階段不發送任何通知。
+        """
+        users = await self._all_user_ids()
+        if users is None:
+            return
+        for user_id in users:
+            try:
+                await self._position_sync_user(tick, user_id)
+            except Exception:
+                logger.exception(f"[PushEngineDryRun] 使用者 {user_id} 持倉同步失敗")
+
+    async def _position_sync_user(self, tick: _Tick, user_id: int) -> None:
+        since = (tick.trade_date - timedelta(days=10)).isoformat()
+        rows = await asyncio.to_thread(_read_holdings_strict, user_id)
+        positions = await asyncio.to_thread(
+            push_state.get_engine_positions, user_id, MODE
+        )
+        orders = await asyncio.to_thread(get_user_active_orders, user_id)
+        sends = await asyncio.to_thread(push_state.get_t1_p1_sends, user_id, since)
+        await position_sync.mirror_t1_sends(user_id, MODE, sends)
+        cards = await asyncio.to_thread(
+            push_state.get_unconsumed_entry_cards, user_id, MODE, since
+        )
+        known_cards = await asyncio.to_thread(
+            position_sync.read_known_entry_cards,
+            user_id,
+            MODE,
+            [p.entry_card_id for p in positions if p.entry_card_id is not None],
+        )
+        ch4 = push_state.CHANNEL_CH4
+        ch4_symbols = {p.symbol.upper() for p in positions if p.channel == ch4}
+        ch4_symbols.update(c.symbol.upper() for c in cards if c.channel == ch4)
+        meta_by_symbol: dict[str, push_state.Ch4Meta] = {}
+        for symbol in sorted(ch4_symbols):
+            meta = await asyncio.to_thread(
+                push_state.get_ch4_meta, user_id, MODE, symbol
+            )
+            if meta is not None:
+                meta_by_symbol[symbol] = meta
+
+        now_utc = tick.now_et.astimezone(timezone.utc)
+        holdings: list[position_sync.HoldingSnapshot] = []
+        protective: dict[str, float] = {}
+        for row in rows:
+            symbol = str(row.get("symbol") or "").upper()
+            if not symbol:
+                continue
+            qty = _finite(row.get("quantity"))
+            avg = _finite(row.get("avg_cost"))
+            acquired = row.get("acquired_at")
+            holdings.append(
+                position_sync.HoldingSnapshot(
+                    symbol=symbol,
+                    quantity=qty,
+                    avg_cost=avg if avg is not None and avg > 0 else None,
+                    acquired_at=acquired if isinstance(acquired, str) else None,
+                )
+            )
+            if qty is not None and qty > 0:
+                stop = _protective_stop_price(orders, symbol, qty, now_utc=now_utc)
+                if stop is not None:
+                    protective[symbol] = stop
+
+        plan = position_sync.plan_position_sync(
+            holdings,
+            positions,
+            cards,
+            existing_ch4_meta=frozenset(meta_by_symbol),
+            excluded_symbols=_NON_CORE_SYMBOLS,
+            now_et=tick.now_et,
+            is_trading_day=market_time.is_nyse_trading_day,
+            protective_stops=protective,
+            known_cards=known_cards,
+            ch4_meta_by_symbol=meta_by_symbol,
+        )
+        await position_sync.apply_position_sync(user_id, MODE, plan)
+        for symbol in plan.unattributed:
+            key = f"{tick.date_text}:{user_id}:{symbol}"
+            if key not in self._unattributed_seen:
+                self._unattributed_seen[key] = True
+                logger.info(
+                    f"[PushEngineDryRun] 使用者 {user_id} 持股 {symbol} "
+                    "無可歸因的 P1 進場卡，不納入引擎持倉"
+                )
+
+        try:
+            portfolio = await asyncio.to_thread(get_user_portfolio, user_id)
+            flags, parse_error = _cc_flags_from_portfolio(portfolio)
+            if parse_error:
+                return
+            await position_sync.mirror_cc_flags(
+                user_id,
+                MODE,
+                flags,
+                position_sync.tracked_symbols_after(positions, plan),
+            )
+        except Exception:
+            logger.exception(f"[PushEngineDryRun] 使用者 {user_id} CC 旗標鏡像失敗")
 
     # ── 通道 1 與 OpEx（實作在 push_engine_ch1）──────────────────────
     async def _phase_ch1(self, tick: _Tick) -> None:
@@ -1914,7 +2030,11 @@ class PushEngineDryRunCog(commands.Cog):
             return
 
         meta = await asyncio.to_thread(push_state.get_ch4_meta, user_id, MODE, symbol)
-        if meta is None or meta.breakeven_locked:
+        if (
+            meta is None
+            or meta.breakeven_locked
+            or ch4_pos.breakeven_notified_date is not None
+        ):
             return
         entry_price = _finite(ch4_pos.avg_cost)
         spot = await self._last_price(tick, symbol)
@@ -1936,11 +2056,9 @@ class PushEngineDryRunCog(commands.Cog):
             tick, user_id, symbol, be_decision, profile=profile
         )
         if outcome in ("EMITTED", "ALREADY_EMITTED"):
-            new_stop = round(entry_price * CH4_BREAKEVEN_LOCK_MULT, 2)
-            await push_state.upsert_ch4_meta(
-                user_id,
-                MODE,
-                replace(meta, breakeven_locked=True, stop_price=new_stop),
+            # 保本卡每個持倉只送一張；鎖定狀態改由持倉同步依已登記的 STOP 委託決定
+            await position_sync.mark_breakeven_notified(
+                user_id, MODE, ch4_pos, tick.date_text
             )
 
     async def _phase_tail(self, tick: _Tick) -> None:
