@@ -40,7 +40,7 @@ import json
 import logging
 import math
 import numbers
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Optional
@@ -103,6 +103,7 @@ from market_analysis.push_engine.channel3_rs_leader import (
 )
 from market_analysis.push_engine.channel4_catalyst_rebound import (
     CatalystEvidence,
+    Ch4Evaluation,
     Ch4Inputs,
     evaluate_channel4,
 )
@@ -125,7 +126,10 @@ from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
     RegimeRiskProfile,
 )
-from market_analysis.push_engine.entry_geometry import pre_flip_watch
+from market_analysis.push_engine.entry_geometry import (
+    ch4_momentum_paths,
+    pre_flip_watch,
+)
 from market_analysis.push_engine.router import RegimeDecision, route_regime
 from market_analysis.push_engine.silence_gate import (
     DAILY_CIRCUIT_BREAKER_MAX_TRADES,
@@ -1322,6 +1326,61 @@ class Ch1DryRunPhases:
             _iso(pin.monthly_expiry),
         )
 
+    async def _record_entry_card(
+        self, tick: _Tick, user_id: int, card: push_state.EntryCard
+    ) -> None:
+        """把已送出的 P1 進場卡寫入帳本；失敗只記警告，絕不拋出（推播已送達）。"""
+        try:
+            await push_state.record_entry_card(user_id, MODE, card)
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} 的 {card.symbol} 進場卡帳本寫入失敗: {exc}"
+            )
+
+    def _entry_card_recorder(
+        self,
+        tick: _Tick,
+        user_id: int,
+        evaluation: EntryEvaluation,
+        snap: Ch1MarketSnapshot,
+        *,
+        channel: str,
+        stage: int,
+        breakout_wall: Optional[float],
+        ch4_path: Optional[str] = None,
+    ) -> Callable[[], Awaitable[None]]:
+        """建立 `_gate_and_record(on_sent=...)` 用的回呼：僅在 DM 實際交付後寫帳本。"""
+
+        def _pos(value: Optional[float]) -> Optional[float]:
+            if value is None or isinstance(value, bool) or not math.isfinite(value):
+                return None
+            return float(value)
+
+        entry = _pos(evaluation.entry_price)
+        if entry is None or entry <= 0:
+            spot = _pos(snap.spot)
+            entry = spot if spot is not None and spot > 0 else None
+        card = push_state.EntryCard(
+            symbol=evaluation.symbol,
+            channel=channel,
+            stage=stage,
+            sent_trade_date=tick.date_text,
+            source=push_state.SOURCE_ENGINE_P1,
+            ch4_path=ch4_path,
+            entry_price=entry,
+            stop_price=_pos(evaluation.stop_price),
+            target_shares=evaluation.target_shares,
+            call_wall_at_entry=_pos(snap.call_wall),
+            put_wall_at_entry=_pos(snap.put_wall),
+            breakout_wall=_pos(breakout_wall),
+            entry_low=_pos(snap.intraday_low),
+        )
+
+        async def _on_sent() -> None:
+            await self._record_entry_card(tick, user_id, card)
+
+        return _on_sent
+
     async def _ch1_entry(
         self,
         tick: _Tick,
@@ -1457,6 +1516,15 @@ class Ch1DryRunPhases:
             embed=build_push_p1_embed(card),
             notif_channel="push_engine_p1_entry",
             dedup_key=f"push_live_ch1_p1_{user_id}_{symbol}_{stage}_{tick.date_text}",
+            on_sent=self._entry_card_recorder(
+                tick,
+                user_id,
+                evaluation,
+                snap,
+                channel="CH1",
+                stage=stage,
+                breakout_wall=evaluation.breakout_wall,
+            ),
         )
         if decision.allowed and stage == 1:
             tick.ch1_slots_reserved[user_id] = (
@@ -1523,12 +1591,18 @@ class Ch1DryRunPhases:
         flip = snap.stock_gamma_flip
         if flip is None or not math.isfinite(flip) or spot <= flip:
             return
-        m15_ok, m65_ok, d_ok = (
-            v is not None and math.isfinite(v) and v > 0
-            for v in (snap.momentum.m15, snap.momentum.m65, snap.momentum.d)
+        # 路徑 B（65m 共振）或擴大後的路徑 A（日線動能，含 D<0 Golden／收斂）擇一
+        paths = ch4_momentum_paths(
+            d=snap.momentum.d,
+            m65=snap.momentum.m65,
+            m15=snap.momentum.m15,
+            spot=spot,
+            session_vwap=snap.session_vwap,
+            d_color=snap.momentum.d_color,
+            d_prev=snap.momentum.d_prev,
+            d_green_dot=snap.momentum.d_green_dot,
         )
-        # 雙週期共振（65m）或日線動能（路徑 A，D）擇一，且 15m 必須為正
-        if not (m15_ok and (m65_ok or d_ok)):
+        if not (paths.path_a or paths.path_b):
             return
         vwap = snap.session_vwap
         if vwap is None or not math.isfinite(vwap) or vwap <= 0 or spot < vwap - 1e-9:
@@ -1659,6 +1733,9 @@ class Ch1DryRunPhases:
             return
 
         diag = _diagnostics(snap, pin, earnings=earnings, evaluation=ch4_eval)
+        ch4_path: str = "B"
+        if isinstance(ch4_eval, Ch4Evaluation):
+            ch4_path = ch4_eval.ch4_path or ("A" if ch4_eval.momentum_path_a else "B")
         await self.host._gate_and_record(
             tick,
             user_id,
@@ -1670,6 +1747,16 @@ class Ch1DryRunPhases:
             embed=build_push_p1_embed(card),
             notif_channel="push_engine_p1_entry",
             dedup_key=f"push_live_ch4_p1_{user_id}_{symbol}_{tick.date_text}",
+            on_sent=self._entry_card_recorder(
+                tick,
+                user_id,
+                ch4_eval,
+                snap,
+                channel="CH4",
+                stage=0,
+                breakout_wall=ch4_eval.new_call_wall,
+                ch4_path=ch4_path,
+            ),
         )
 
     # ── 通道 2（尾盤第 0 段試單）──────────────────────────────────────
@@ -1934,6 +2021,15 @@ class Ch1DryRunPhases:
             embed=build_push_p1_embed(card),
             notif_channel="push_engine_p1_entry",
             dedup_key=f"push_live_ch2_p1_{user_id}_{symbol}_{tick.date_text}",
+            on_sent=self._entry_card_recorder(
+                tick,
+                user_id,
+                evaluation,
+                snap,
+                channel="STAGE0",
+                stage=0,
+                breakout_wall=None,
+            ),
         )
         if decision.allowed:
             tick.stage0_reserved.setdefault(user_id, []).append((symbol, cand_pct))
@@ -2254,6 +2350,15 @@ class Ch1DryRunPhases:
             embed=build_push_p1_embed(card),
             notif_channel="push_engine_p1_entry",
             dedup_key=f"push_live_ch3_p1_{user_id}_{symbol}_{tick.date_text}",
+            on_sent=self._entry_card_recorder(
+                tick,
+                user_id,
+                evaluation,
+                snap,
+                channel="RS_LEADER",
+                stage=0,
+                breakout_wall=evaluation.breakout_wall,
+            ),
         )
         if decision.allowed:
             tick.rs_leader_reserved[user_id] = (symbol, cand_pct)
@@ -2447,7 +2552,9 @@ class Ch1DryRunPhases:
         room_text = _MISSING if room is None else f"{room:+.2f}%"
         rr_text = _MISSING if rr is None else f"{rr:.2f}"
         verdict_text = (
-            "達標，可於 11:30 ET 後依通道 1 正常評估" if meets else "仍未達標"
+            "達標，可於 11:30 ET（冬令 00:30／夏令 23:30 UTC+8）後依通道 1 正常評估"
+            if meets
+            else "仍未達標"
         )
         label = (
             f"OpEx 後重估{_SHADOW_LABEL}：CallWall ${wall:.2f}（空間 {room_text}）"
