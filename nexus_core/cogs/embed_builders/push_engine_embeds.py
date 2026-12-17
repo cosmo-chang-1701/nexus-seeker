@@ -56,6 +56,20 @@ def _finish(embed: NexusEmbed, footer: str) -> NexusEmbed:
     return embed
 
 
+def apply_mode_label(embed: NexusEmbed, label: str) -> NexusEmbed:
+    """在標題前加上模式前綴（原地修改並回傳同一物件）；重複套用不疊加。"""
+    old = embed.title or ""
+    if old.startswith(label):
+        return embed
+    if not old:
+        embed.title = label
+        return embed
+    embed.title = (
+        f"{label} {truncate_with_boundary(old, _TITLE_LIMIT - len(label) - 1)}"
+    )
+    return embed
+
+
 def build_push_p0_embed(payload: P0CardPayload) -> NexusEmbed:
     """P0 緊急風控卡（紅）：紅字為描述首行。"""
     parts: list[str] = []
