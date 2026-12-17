@@ -13,6 +13,7 @@ from datetime import date
 from typing import TYPE_CHECKING, Literal, Optional
 
 from market_analysis.dynamic_rollover.regime_hedge_sizing import EARNINGS_ISOLATION_DAYS
+from market_analysis.regime_profile import RegimeRiskProfile
 
 if TYPE_CHECKING:
     from market_analysis.push_engine.ch1_mechanisms import PinNoiseResult, RetestPlan
@@ -20,11 +21,16 @@ if TYPE_CHECKING:
 
 Channel = Literal["CH1", "STAGE0", "RS_LEADER", "CH4"]
 EntryStatus = Literal["ENTRY", "WATCH", "VETOED", "BLOCKED"]
-EntryKind = Literal["STANDARD", "SLOW_BULL_EXEMPT", "RETEST", "CH4_DUAL_RESONANCE"]
+EntryKind = Literal[
+    "STANDARD", "SLOW_BULL_EXEMPT", "RETEST", "CH4_DUAL_RESONANCE", "CH4_PEAD"
+]
+Ch4Path = Literal["A", "B", "C"]
 WatchKind = Literal["RETEST_AMBUSH", "PIN_NOISE", "STO_PROVISIONAL_CAP"]
 
 # 財報隔離天數（美東日曆日 0–2 天 ≈ 48 小時），沿用既有常數不重打
 EARNINGS_LOCK_DAYS: int = EARNINGS_ISOLATION_DAYS
+# 通道 4 財報隔離天數（美東日曆日 0–3 天 ≈ 72 小時）
+CH4_EARNINGS_LOCK_DAYS: int = 3
 # GEX 資料年齡上限（分鐘）
 GEX_MAX_AGE_MINUTES: float = 30.0
 # 乖離比較容差：避免浮點誤差把剛好等於上限的價位誤否決
@@ -48,6 +54,9 @@ CH4_ACTION_MACRO_KEEP: str = "CH4_MACRO_KEEP"
 CH4_STOP_MAX_PCT: float = 8.5
 # 通道 4 跳空壓力情境（%）：停損失效、隔夜直接跳空的假設跌幅
 CH4_GAP_SHOCK_PCT: float = 15.0
+# 通道 4 各路徑的保本鎖觸發浮盈（%）；其餘情況取參數組的 ch4_breakeven_trigger_gain_pct
+CH4_PATH_A_CONSERVATIVE_BREAKEVEN_PCT: float = 3.0
+CH4_PATH_C_BREAKEVEN_PCT: float = 2.5
 
 _CHANNEL_LABEL: dict[str, str] = {
     "CH1": "通道 1",
@@ -174,6 +183,15 @@ def max_pain_deviation_from_price_pct(
     return (spot - max_pain) / spot * 100.0
 
 
+def ch4_breakeven_trigger_pct(path: Optional[str], profile: RegimeRiskProfile) -> float:
+    """通道 4 保本鎖觸發浮盈（%）：基準組路徑 A 為 3.0、路徑 C 為 2.5，其餘取參數組值。"""
+    if path == "A" and profile.name == "CONSERVATIVE":
+        return CH4_PATH_A_CONSERVATIVE_BREAKEVEN_PCT
+    if path == "C":
+        return CH4_PATH_C_BREAKEVEN_PCT
+    return profile.ch4_breakeven_trigger_gain_pct
+
+
 def evaluate_common_vetoes(
     channel: Channel,
     *,
@@ -186,17 +204,23 @@ def evaluate_common_vetoes(
     """套用財報、資料新鮮度與 Max Pain 三組共通否決，回傳所有失敗原因。
 
     財報日未知時放行，並在 notes 附「財報日未知」備註（不列入否決原因）；差距為 0–EARNINGS_LOCK_DAYS 個美東
-    日曆日者否決，已過去的財報日不影響。
+    日曆日（通道 4 為 0–CH4_EARNINGS_LOCK_DAYS）者否決，已過去的財報日不影響。
     """
     reasons: list[str] = []
     notes: list[str] = []
 
     if earnings_date is not None:
         days = (earnings_date - today_et).days
-        if 0 <= days <= EARNINGS_LOCK_DAYS:
-            reasons.append(
-                f"財報隔離：距財報 {days} 天（≤ {EARNINGS_LOCK_DAYS} 天 ≈ 48 小時內）"
-            )
+        lock_days = CH4_EARNINGS_LOCK_DAYS if channel == "CH4" else EARNINGS_LOCK_DAYS
+        if 0 <= days <= lock_days:
+            if channel == "CH4":
+                reasons.append(
+                    f"財報隔離：距財報 {days} 天（≤ {CH4_EARNINGS_LOCK_DAYS} 天，通道 4 ≈ 72 小時內）"
+                )
+            else:
+                reasons.append(
+                    f"財報隔離：距財報 {days} 天（≤ {EARNINGS_LOCK_DAYS} 天 ≈ 48 小時內）"
+                )
 
     elif earnings_date is None:
         notes.append("財報日未知，放行（請自行確認）")

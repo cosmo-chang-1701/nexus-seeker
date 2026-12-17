@@ -5,13 +5,14 @@
 - 適用體制：體制 A 與體制 B 淺負（VTS ≤ 1.00 且 MDD 健康）採全額零股；
   體制 B 深負（< -1.0%，未達體制 C）在 VTS ≤ 1.00 且 MDD 健康時開放減半零股額度
   （名目 ≤ 4.0% NAV、單筆風險 ≤ 0.20% NAV）；VTS > 1.00（期限倒掛）或體制 C 一律封鎖。
-- 三條准入路徑（皆須 (+) LONG_GAMMA、15m > 0、站上當日 VWAP、有效天花板空間 ≥ 2.0%、Max Pain 偏離 ≤ 18.0%）：
-  1. 催化反彈：可驗證催化劑 + 日線催化動能（豁免 W／3D 與擠壓解除）。
-  2. 短線雙週期反轉共振：65m > 0 且 15m > 0，且至第一道目標牆 R/R ≥ 1.00x（豁免 W／3D 負值與鎖 1 催化劑）。
-  3. 日線動能（路徑 A）：D > 0 且 15m > 0（不要求 65m、不要求催化劑）；沿用 `CH4_DUAL_RESONANCE`
-     進場型態，R/R、空間、停損與保本鎖和路徑 2 相同。
+- 兩條准入路徑（皆須 (+) LONG_GAMMA、15m > 0、站上當日 VWAP、有效天花板空間 ≥ 2.0%、
+  至第一道目標牆 R/R ≥ 1.00x、Max Pain 偏離 ≤ 18.0%；兩者皆成立時取 B）：
+  - B 短線雙週期反轉共振：65m > 0 且 15m > 0（豁免 W／3D 負值）。
+  - A 日線動能：D > 0、綠點或由負收斂轉強，且 15m > 0（不要求 65m）。
+  進場型態皆為 `CH4_DUAL_RESONANCE`。可驗證催化劑僅作標註，不作准入條件。
+- 財報隔離：距財報 0–3 個美東日曆日（≈ 72 小時）否決。
 - 最多同時持有 1 檔通道 4 部位；嚴禁 Covered Call 與 −3x 反向槓桿。
-- 停損採用 US $0.01 Tick（ROUND_HALF_UP）量化，單筆寬度 > 8.5% 或不足 1 股即放棄訊號；浮盈達 +2.5% 觸發保本鎖。
+- 停損採用 US $0.01 Tick（ROUND_HALF_UP）量化，單筆寬度 > 8.5% 或不足 1 股即放棄訊號；保本鎖觸發浮盈依路徑與參數組（基準組路徑 A 3.0%、其餘 2.5%）。
 - 以上數值以基準組為例：倉位與事件參數取自 `profile`，MDD 門檻取自 `guard_profile`。
 """
 
@@ -39,11 +40,13 @@ from market_analysis.push_engine.common import (
     CH4_GAP_SHOCK_PCT,
     CH4_MAX_ACTIVE,
     CH4_STOP_MAX_PCT,
+    Ch4Path,
     DataQuality,
     EntryEvaluation,
     EntryKind,
     EntryStatus,
     MomentumSnapshot,
+    ch4_breakeven_trigger_pct,
     evaluate_common_vetoes,
     gap_shock_loss_pct_of_nav,
     risk_reward_ratio,
@@ -207,6 +210,8 @@ class Ch4Evaluation(EntryEvaluation):
 
     # True 表示由路徑 A（日線動能）放行；entry_kind 仍為 CH4_DUAL_RESONANCE
     momentum_path_a: bool = False
+    # 准入路徑；BLOCKED 或兩條路徑皆不成立時為 None
+    ch4_path: Optional[Ch4Path] = None
 
 
 def _finite(value: Optional[float]) -> bool:
@@ -306,6 +311,7 @@ def _result(
     entry_kind: Optional[EntryKind] = None,
     ch4_reduced_sizing: bool = False,
     momentum_path_a: bool = False,
+    ch4_path: Optional[Ch4Path] = None,
 ) -> EntryEvaluation:
     entry = status == "ENTRY"
     vwap_val = (
@@ -315,6 +321,7 @@ def _result(
     )
     return Ch4Evaluation(
         momentum_path_a=momentum_path_a,
+        ch4_path=ch4_path,
         channel="CH4",
         symbol=inputs.symbol,
         status=status,
@@ -448,52 +455,59 @@ def evaluate_channel4(
     reasons: list[str] = list(veto.reasons)
     notes: list[str] = [*macro_notes, *veto.notes]
 
-    # 鎖 1 與動能路徑判定：催化反彈 → 短線雙週期反轉共振 → 日線動能（路徑 A）
-    catalyst_path_ok = (
-        inputs.catalyst.is_valid and inputs.momentum.d_catalyst_momentum_ok
-    )
-    m65_positive = _finite(inputs.momentum.m65) and (inputs.momentum.m65 or 0.0) > 0
-    m15_positive = _finite(inputs.momentum.m15) and (inputs.momentum.m15 or 0.0) > 0
-    dual_resonance_ok = m65_positive and m15_positive
+    # 動能路徑判定：短線雙週期反轉共振（B）優先於日線動能（A）；催化劑僅作標註
+    m = inputs.momentum
+    m65_positive = _finite(m.m65) and (m.m65 or 0.0) > 0
+    m15_positive = _finite(m.m15) and (m.m15 or 0.0) > 0
 
-    # 路徑 A：僅在前兩條路徑都不成立時評估；D、VWAP 缺失或非有限一律不成立
-    daily_momentum_ok = (
-        not catalyst_path_ok
-        and not dual_resonance_ok
-        and ch4_momentum_paths(
-            d=inputs.momentum.d,
-            m65=inputs.momentum.m65,
-            m15=inputs.momentum.m15,
-            spot=inputs.spot,
-            session_vwap=inputs.session_vwap,
-        ).path_a
-    )
+    ch4_path: Optional[Ch4Path] = None
+    if m65_positive and m15_positive:
+        ch4_path = "B"
+    elif ch4_momentum_paths(
+        d=m.d,
+        m65=m.m65,
+        m15=m.m15,
+        spot=inputs.spot,
+        session_vwap=inputs.session_vwap,
+        d_color=m.d_color,
+        d_prev=m.d_prev,
+        d_green_dot=m.d_green_dot,
+    ).path_a:
+        ch4_path = "A"
+    daily_momentum_ok = ch4_path == "A"
+    breakeven_pct = ch4_breakeven_trigger_pct(ch4_path, profile)
 
     entry_kind: Optional[EntryKind] = None
-    if catalyst_path_ok:
-        if inputs.momentum.d_squeeze_status in ("⚪ 解除", "Release"):
-            notes.append("日線擠壓狀態為解除（Release），通道 4 催化反彈豁免擠壓限制")
-    elif dual_resonance_ok:
+    if ch4_path == "B":
         entry_kind = "CH4_DUAL_RESONANCE"
         notes.append(
             "短線雙週期反轉共振（65m > 0 且 15m > 0，站上 Flip 與 Session VWAP）："
-            "豁免 W／3D 負值與催化劑硬鎖，浮盈 +2.5% 立即上移保本鎖"
+            f"豁免 W／3D 負值與催化劑硬鎖，浮盈 +{breakeven_pct:.1f}% 立即上移保本鎖"
         )
-    elif daily_momentum_ok:
+    elif ch4_path == "A":
         entry_kind = "CH4_DUAL_RESONANCE"
+        if m.d_squeeze_status in ("⚪ 解除", "Release"):
+            notes.append("日線擠壓狀態為解除（Release），通道 4 催化反彈豁免擠壓限制")
         notes.append(
-            "路徑 A（日線動能）准入：D > 0 且 15m > 0，站上 Flip 與 Session VWAP"
-            "（不要求 65m 與催化劑）；浮盈 +2.5% 立即上移保本鎖"
+            "路徑 A（日線動能）准入：D > 0、綠點或由負收斂轉強，且 15m > 0，"
+            "站上 Flip 與 Session VWAP（不要求 65m 與催化劑）；"
+            f"浮盈 +{breakeven_pct:.1f}% 立即上移保本鎖"
         )
     else:
-        if not inputs.catalyst.is_valid:
-            reasons.append(
-                "鎖 1 未過：缺少可驗證的基本面或機構催化劑（Tier-1 投行升評／重大商業合約／DDP 雙重命中）"
+        reasons.append(
+            "鎖 1 未過：路徑 A（日線 D > 0、綠點或由負收斂轉強）與路徑 B（65m > 0 且 15m > 0）皆未成立"
+        )
+    if inputs.catalyst.is_valid:
+        hits = "、".join(
+            label
+            for flag, label in (
+                (inputs.catalyst.tier1_bank_upgrade, "Tier-1 投行升評"),
+                (inputs.catalyst.major_commercial_deal, "重大商業合約"),
+                (inputs.catalyst.ddp_double_hit, "DDP 雙重命中"),
             )
-        if not inputs.momentum.d_catalyst_momentum_ok:
-            reasons.append("鎖 2 未過：日線催化動能未達標（須綠點、負軸收斂或為正）")
-        if not m65_positive:
-            reasons.append("且短線雙週期反轉共振（65m > 0 且 15m > 0）未達標")
+            if flag is True
+        )
+        notes.append(f"催化劑標註：{hits}（僅標註，不作准入條件）")
 
     # 鎖 2 共通微結構：(＋) LONG_GAMMA、15m > 0、站上當日 VWAP
     if not _positive(inputs.stock_gamma_flip):
@@ -575,7 +589,7 @@ def evaluate_channel4(
             elif ceiling is not None:
                 reward = ceiling - inputs.spot
                 rr = risk_reward_ratio(reward, effective_risk)
-                # 兩條路徑（催化反彈／雙週期反轉共振）皆須通過第一道目標牆 R/R
+                # 兩條路徑（A／B）皆須通過第一道目標牆 R/R
                 if rr is None or rr < CH4_DUAL_RESONANCE_MIN_RR - _EPS:
                     if rr is None:
                         reasons.append(
@@ -586,8 +600,8 @@ def evaluate_channel4(
                             "日線動能（路徑 A）"
                             if daily_momentum_ok
                             else "短線雙週期反轉共振"
-                            if entry_kind == "CH4_DUAL_RESONANCE"
-                            else ("催化反彈" if catalyst_path_ok else "")
+                            if ch4_path == "B"
+                            else ""
                         )
                         reasons.append(
                             f"鎖 3 未過：{path_label}第一道目標牆 R/R {rr:.2f}x < {CH4_DUAL_RESONANCE_MIN_RR:.2f}x（天花板 {ceiling:.2f}）"
@@ -608,6 +622,7 @@ def evaluate_channel4(
             sto_cap_strike=sto_strike,
             macro_deadline_utc8=macro_deadline,
             entry_kind=entry_kind,
+            ch4_path=ch4_path,
         )
 
     # 跨通道權益預算與零股計算（名目上限 / NAV 風險上限 / 剩餘預算）
@@ -638,6 +653,7 @@ def evaluate_channel4(
             sto_cap_strike=sto_strike,
             macro_deadline_utc8=macro_deadline,
             entry_kind=entry_kind,
+            ch4_path=ch4_path,
         )
 
     bridge = is_high_price_leader(inputs.spot, inputs.nav) and _has_bridge_bto_flow(
@@ -677,18 +693,13 @@ def evaluate_channel4(
 
     if daily_momentum_ok:
         entry_reason = (
-            "通道 4 日線動能（路徑 A）進場：D > 0 且 15m > 0、正 Gamma 站上 VWAP、"
-            f"有效空間與 R/R 達標（停損 ${stop_price:.2f}、{sizing.shares} 股）"
-        )
-    elif entry_kind == "CH4_DUAL_RESONANCE":
-        entry_reason = (
-            "通道 4 短線雙週期反轉共振進場：65m > 0 且 15m > 0、正 Gamma 站上 VWAP、"
+            "通道 4 日線動能（路徑 A）進場：D > 0、綠點或由負收斂轉強，且 15m > 0、正 Gamma 站上 VWAP、"
             f"有效空間與 R/R 達標（停損 ${stop_price:.2f}、{sizing.shares} 股）"
         )
     else:
         entry_reason = (
-            "通道 4 四道鎖全過：具可驗證催化劑、正 Gamma 且站上 VWAP、"
-            f"有效空間充足（停損 ${stop_price:.2f}、{sizing.shares} 股）"
+            "通道 4 短線雙週期反轉共振進場：65m > 0 且 15m > 0、正 Gamma 站上 VWAP、"
+            f"有效空間與 R/R 達標（停損 ${stop_price:.2f}、{sizing.shares} 股）"
         )
     return _result(
         inputs,
@@ -711,6 +722,7 @@ def evaluate_channel4(
         entry_kind=entry_kind,
         ch4_reduced_sizing=regime.ch4_reduced_sizing,
         momentum_path_a=daily_momentum_ok,
+        ch4_path=ch4_path,
     )
 
 

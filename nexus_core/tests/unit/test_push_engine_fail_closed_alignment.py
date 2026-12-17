@@ -1,6 +1,6 @@
 """推播引擎 v2.2 四項 fail-closed 收緊的回歸測試（每條規則獨立一個測試）。
 
-(1) VTS 未知封鎖通道 4 新倉；(2) 催化反彈路徑亦須第一道目標牆 R/R ≥ 1.00x；
+(1) VTS 未知封鎖通道 4 新倉；(2) 附催化劑的進場亦須第一道目標牆 R/R ≥ 1.00x；
 (3) 通道 2 忽略射程外的 20 日 LVN（本項可能放寬，見專屬測試）；
 (4) 任一命名空間記錄的同日多單停損，鎖住所有通道的新倉與加碼。
 """
@@ -57,7 +57,7 @@ def test_known_vts_still_opens_channel4(spot: float) -> None:
     assert route_regime(spot, FLIP, 15.0, 0.9, False).allow_channel4 is True
 
 
-# ── (2) 催化反彈路徑 R/R ─────────────────────────────────────────────
+# ── (2) 附催化劑進場（現走路徑 B）的 R/R ─────────────────────────────────────────────
 def _catalyst_eval(call_wall: float) -> EntryEvaluation:
     # spot 100、ATR15 2.0 → 風險 3.0；天花板 102.7 → 空間 2.7% ≥ 2%、R/R 0.90
     inputs = c4._base_inputs(
@@ -76,16 +76,16 @@ def _catalyst_eval(call_wall: float) -> EntryEvaluation:
 def test_catalyst_path_rr_below_one_is_vetoed() -> None:
     res = _catalyst_eval(102.7)
     assert res.status == "VETOED"
-    assert res.entry_kind is None
+    assert res.entry_kind == "CH4_DUAL_RESONANCE"
     assert res.rr == pytest.approx(0.9)
     assert len(res.reasons) == 1
-    assert "催化反彈第一道目標牆 R/R 0.90x < 1.00x" in res.reasons[0]
+    assert "短線雙週期反轉共振第一道目標牆 R/R 0.90x < 1.00x" in res.reasons[0]
 
 
 def test_catalyst_path_rr_at_one_still_enters() -> None:
     res = _catalyst_eval(103.0)
     assert res.status == "ENTRY", res.reasons
-    assert res.entry_kind is None
+    assert res.entry_kind == "CH4_DUAL_RESONANCE"
 
 
 # ── (3) 通道 2 LVN 射程 ──────────────────────────────────────────────
