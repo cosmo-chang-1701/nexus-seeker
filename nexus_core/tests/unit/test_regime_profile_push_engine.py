@@ -415,11 +415,12 @@ def test_any_profile_sequence_never_exceeds_one_lot() -> None:
 
 # ---------- 通道 2 ----------
 def test_expanded_stage0_loss_cap() -> None:
-    wide = _ch2(intraday_low=76.0, upper_target=140.0)
+    # 停損寬度 7.88%（≤ 8% 上限）；NAV 2 萬使各組虧損上限綁定
+    wide = _ch2(intraday_low=94.0, upper_target=140.0, nav=20_000.0, boxx_shares=200.0)
     base = c2.evaluate_channel2(wide, REGIME_B, TAIL)
     expanded = c2.evaluate_channel2(wide, REGIME_B, TAIL, profile=AGG)
-    assert base.target_shares == 7
-    assert expanded.target_shares == 13
+    assert base.target_shares == 5
+    assert expanded.target_shares == 8
     assert expanded.max_loss_pct_nav is not None
     assert 0.20 < expanded.max_loss_pct_nav <= 0.35
     small = _ch2(nav=1_000.0, boxx_shares=10.0)
