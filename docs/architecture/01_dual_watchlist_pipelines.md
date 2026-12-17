@@ -24,7 +24,7 @@
 | **主動推送過濾門檻** | 自選雷達面板與高 IV 自動掃描不推播 | 個股深度心跳、進場顧問與盤中牆突破 DM 皆已移除；非 green 只用來決定是否刷新 UOA 快取；僅 T+1 確認突破進場／觀察卡收斂送出 |
 | **通知控制頻道** | `defense_macro_tail_risk`（VIX 黑天鵝警報）、`alpha_market_signals`（DDP）；雷達與情境事件頻道已移除 | T+1 確認突破卡收斂至推播引擎 `push_engine_p1_entry`／`push_engine_p2_watch`；個股深度心跳（`v104`）、`advisory_entry_signal`（`v106`）、`alpha_wall_break`（`v106`）已退役（key 清單見 [`../platform/03_notification_center.md`](../platform/03_notification_center.md)） |
 | **進階進攻模組** | 無 | 無（Gamma Squeeze 進階進攻引擎已於 2026-10-17 退役） |
-| **統一推播引擎接手** | 無 | 進場顧問推播（`advisory_entry_signal`）已由 `v106` 退役（`/x` 進場檢核頁籤 `symbol_view.py::btn_entry_rules` 仍保留呼叫 `entry_advisor.py::_evaluate_squeeze_long` 與左／做空／Regime 評估器，`evaluate_entry_advice` 為對應協調函式）；自選標的盤中進場／出場推播統一由 `push_engine_ch1.py`／`push_engine_dry_run.py` 執行通道 1／2／3／4 掃描並經 `push_engine_p0_risk`／`push_engine_p1_entry`／`push_engine_p2_watch` 派發 |
+| **統一推播引擎接手** | 無 | 進場顧問推播（`advisory_entry_signal`）已由 `v106` 退役（`/x` 進場檢核頁籤 `symbol_view.py::btn_entry_rules` 仍保留呼叫 `entry_advisor.py::_evaluate_squeeze_long` 與左／做空／Regime 評估器，`evaluate_entry_advice` 為對應協調函式）；自選標的盤中進場／出場推播統一由 `push_engine_ch1.py`／`push_engine_dry_run.py` 執行通道 1／2／3／4 掃描並經 `push_engine_p0_risk`／`push_engine_p1_entry`／`push_engine_p2_watch` 派發（卡片含多頭停損觸價 P0、CC 賣出 P1、通道 4 路徑 C 財報後 PEAD P1、STO 暫定封頂與翻多前哨 P2；每輪先做持倉同步，見 [`11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §3.8.1） |
 
 ---
 
