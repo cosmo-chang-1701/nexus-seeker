@@ -67,6 +67,7 @@ from market_analysis.push_engine.card_payload import (
     boxx_shares_to_fund,
     build_p1_card,
     build_p2_card,
+    build_preflip_watch_card,
 )
 from market_analysis.push_engine.capital_guard import (
     ch1_limits,
@@ -556,6 +557,8 @@ class Ch1DryRunPhases:
         self._cursor_ch2 = ""
         self._preflip_day: Optional[date] = None
         self._preflip_pool: set[str] = set()
+        # 前哨 P2 卡當日已送出鍵（`日期:使用者:標的`）；僅在 DM 放行後寫入
+        self._preflip_card_sent: BoundedCache = BoundedCache(max_size=1024)
         # 標的 → (計算時刻, Skew 百分位, 來源)；節流前哨池快速重估的 Skew 計算
         self._skew_cache: BoundedCache = BoundedCache(max_size=256)
         self._reeval_cursor: tuple[str, str] = ("", "")
@@ -665,6 +668,12 @@ class Ch1DryRunPhases:
                 logger.exception(f"[PushEngineDryRun] {symbol} 確認期快照讀取失敗")
         for score in rank_ch1_candidates(candidates):
             symbol = score.symbol
+            try:
+                await self._emit_preflip_cards(
+                    tick, symbol, sorted(watchers[symbol]), regime, snapshots[symbol]
+                )
+            except Exception:
+                logger.exception(f"[PushEngineDryRun] {symbol} 前哨觀察卡發送失敗")
             try:
                 if regime.allow_channel1:
                     await self._ch1_symbol(
@@ -844,6 +853,7 @@ class Ch1DryRunPhases:
         )
         if updated_caps != snap.sto_cap_records:
             snap = replace(snap, sto_cap_records=updated_caps)
+        await self._emit_sto_cap_cards(tick, symbol, users, regime, snap)
         pin = _classify_pin(snap, tick, spot)
         try:
             strict = await calendar_service.lookup_next_earnings_date_strict(symbol)
@@ -876,6 +886,120 @@ class Ch1DryRunPhases:
                 logger.exception(
                     f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} CH1 評估失敗"
                 )
+
+    async def _emit_sto_cap_cards(
+        self,
+        tick: _Tick,
+        symbol: str,
+        users: list[int],
+        regime: RegimeDecision,
+        snap: Ch1MarketSnapshot,
+    ) -> None:
+        """今日偵測的 DTE≥5 STO 暫定封頂警示 → P2 觀察卡（不計額度、不改狀態）。"""
+        recs = [
+            r
+            for r in snap.sto_cap_records
+            if r.status == "PROVISIONAL_CAP_WARNING"
+            and r.detected_trade_date == tick.date_text
+        ]
+        for rec in recs:
+            evaluation = EntryEvaluation(
+                channel="CH1",
+                symbol=symbol,
+                status="WATCH",
+                priority="P2",
+                stage=None,
+                target_shares=0,
+                target_capital_pct=None,
+                entry_price=None,
+                stop_price=None,
+                risk_per_share=None,
+                reward_per_share=None,
+                rr=None,
+                max_loss_pct_nav=None,
+                max_pain_premium_pct=None,
+                breakout_wall=None,
+                new_call_wall=None,
+                reasons=(),
+                notes=(rec.reason, "確認為硬封頂後將納入通道 1／3／4 上檔空間"),
+                watch_kind="STO_PROVISIONAL_CAP",
+                sto_cap_status="PROVISIONAL_CAP_WARNING",
+                sto_cap_strike=rec.strike,
+            )
+            for user_id in users:
+                try:
+                    profile = await self.host._entry_profile(tick, user_id, regime)
+                    card = build_p2_card(evaluation, tick.now_et, profile=profile)
+                    await self.host._gate_and_record(
+                        tick,
+                        user_id,
+                        SignalRequest("P2", "NEW_POSITION", symbol, "STO_CAP"),
+                        event_kind=EVENT_CH1,
+                        reasons=evaluation.notes,
+                        payload={"card": card.to_dict()},
+                        channel="STO_CAP",
+                        embed=build_push_p2_embed(card),
+                        notif_channel="push_engine_p2_watch",
+                        dedup_key=(
+                            f"push_live_sto_p2_{user_id}_{symbol}_"
+                            f"{rec.expiry}_{rec.strike:g}_{tick.date_text}"
+                        ),
+                    )
+                except CardRefused as exc:
+                    logger.warning(
+                        f"[PushEngineDryRun] {symbol} STO 警示卡拒絕出卡: {exc}"
+                    )
+                except Exception:
+                    logger.exception(
+                        f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} STO 警示卡發送失敗"
+                    )
+
+    async def _emit_preflip_cards(
+        self,
+        tick: _Tick,
+        symbol: str,
+        users: list[int],
+        regime: RegimeDecision,
+        snap: Ch1MarketSnapshot,
+    ) -> None:
+        """前哨命中且通道 4 可用時，每人每標的每日一張 P2 觀察卡（不計額度）。"""
+        spot, flip = snap.spot, snap.stock_gamma_flip
+        if regime.allow_channel4 is not True or spot is None or flip is None:
+            return
+        hit = pre_flip_watch(
+            spot=spot, effective_gamma_flip=flip, d_momentum=snap.momentum.d
+        )
+        if hit is None:
+            return
+        try:
+            card = build_preflip_watch_card(symbol, hit, spot, flip, tick.now_et)
+        except CardRefused as exc:
+            logger.warning(f"[PushEngineDryRun] {symbol} 前哨觀察卡拒絕出卡: {exc}")
+            return
+        for user_id in users:
+            key = f"{tick.date_text}:{user_id}:{symbol}"
+            if key in self._preflip_card_sent:
+                continue
+            try:
+                decision = await self.host._gate_and_record(
+                    tick,
+                    user_id,
+                    SignalRequest("P2", "NEW_POSITION", symbol, "PRE_FLIP"),
+                    event_kind=EVENT_CH1,
+                    reasons=card.lines,
+                    payload={"card": card.to_dict()},
+                    channel="PRE_FLIP",
+                    embed=build_push_p2_embed(card),
+                    notif_channel="push_engine_p2_watch",
+                    dedup_key=f"push_live_preflip_p2_{user_id}_{symbol}_{tick.date_text}",
+                )
+            except Exception:
+                logger.exception(
+                    f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} 前哨觀察卡發送失敗"
+                )
+                continue
+            if decision.allowed:
+                self._preflip_card_sent[key] = True
 
     async def _persist_intraday_sto_caps(
         self,
