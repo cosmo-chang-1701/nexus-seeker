@@ -40,7 +40,7 @@ import json
 import logging
 import math
 import numbers
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Optional
@@ -67,6 +67,7 @@ from market_analysis.push_engine.card_payload import (
     boxx_shares_to_fund,
     build_p1_card,
     build_p2_card,
+    build_preflip_watch_card,
 )
 from market_analysis.push_engine.capital_guard import (
     ch1_limits,
@@ -103,8 +104,12 @@ from market_analysis.push_engine.channel3_rs_leader import (
 )
 from market_analysis.push_engine.channel4_catalyst_rebound import (
     CatalystEvidence,
+    Ch4Evaluation,
     Ch4Inputs,
+    Ch4PathCInputs,
+    CH4_PATH_C_MIN_PRICE,
     evaluate_channel4,
+    evaluate_channel4_path_c,
 )
 from market_analysis.push_engine.clock import (
     CONFIRMATION_WINDOW_ET,
@@ -125,7 +130,10 @@ from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
     RegimeRiskProfile,
 )
-from market_analysis.push_engine.entry_geometry import pre_flip_watch
+from market_analysis.push_engine.entry_geometry import (
+    ch4_momentum_paths,
+    pre_flip_watch,
+)
 from market_analysis.push_engine.router import RegimeDecision, route_regime
 from market_analysis.push_engine.silence_gate import (
     DAILY_CIRCUIT_BREAKER_MAX_TRADES,
@@ -145,6 +153,7 @@ from services.push_engine_ch1_inputs import (
     Ch1MarketSnapshot,
     load_ch1_market_snapshot,
 )
+from services.push_engine_ch4_pathc_inputs import load_path_c_market_data
 
 if TYPE_CHECKING:
     from cogs.trading.push_engine_dry_run import PushEngineDryRunCog, _Tick
@@ -548,6 +557,8 @@ class Ch1DryRunPhases:
         self._cursor_ch2 = ""
         self._preflip_day: Optional[date] = None
         self._preflip_pool: set[str] = set()
+        # 前哨 P2 卡當日已送出鍵（`日期:使用者:標的`）；僅在 DM 放行後寫入
+        self._preflip_card_sent: BoundedCache = BoundedCache(max_size=1024)
         # 標的 → (計算時刻, Skew 百分位, 來源)；節流前哨池快速重估的 Skew 計算
         self._skew_cache: BoundedCache = BoundedCache(max_size=256)
         self._reeval_cursor: tuple[str, str] = ("", "")
@@ -657,6 +668,12 @@ class Ch1DryRunPhases:
                 logger.exception(f"[PushEngineDryRun] {symbol} 確認期快照讀取失敗")
         for score in rank_ch1_candidates(candidates):
             symbol = score.symbol
+            try:
+                await self._emit_preflip_cards(
+                    tick, symbol, sorted(watchers[symbol]), regime, snapshots[symbol]
+                )
+            except Exception:
+                logger.exception(f"[PushEngineDryRun] {symbol} 前哨觀察卡發送失敗")
             try:
                 if regime.allow_channel1:
                     await self._ch1_symbol(
@@ -836,6 +853,7 @@ class Ch1DryRunPhases:
         )
         if updated_caps != snap.sto_cap_records:
             snap = replace(snap, sto_cap_records=updated_caps)
+        await self._emit_sto_cap_cards(tick, symbol, users, regime, snap)
         pin = _classify_pin(snap, tick, spot)
         try:
             strict = await calendar_service.lookup_next_earnings_date_strict(symbol)
@@ -868,6 +886,120 @@ class Ch1DryRunPhases:
                 logger.exception(
                     f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} CH1 評估失敗"
                 )
+
+    async def _emit_sto_cap_cards(
+        self,
+        tick: _Tick,
+        symbol: str,
+        users: list[int],
+        regime: RegimeDecision,
+        snap: Ch1MarketSnapshot,
+    ) -> None:
+        """今日偵測的 DTE≥5 STO 暫定封頂警示 → P2 觀察卡（不計額度、不改狀態）。"""
+        recs = [
+            r
+            for r in snap.sto_cap_records
+            if r.status == "PROVISIONAL_CAP_WARNING"
+            and r.detected_trade_date == tick.date_text
+        ]
+        for rec in recs:
+            evaluation = EntryEvaluation(
+                channel="CH1",
+                symbol=symbol,
+                status="WATCH",
+                priority="P2",
+                stage=None,
+                target_shares=0,
+                target_capital_pct=None,
+                entry_price=None,
+                stop_price=None,
+                risk_per_share=None,
+                reward_per_share=None,
+                rr=None,
+                max_loss_pct_nav=None,
+                max_pain_premium_pct=None,
+                breakout_wall=None,
+                new_call_wall=None,
+                reasons=(),
+                notes=(rec.reason, "確認為硬封頂後將納入通道 1／3／4 上檔空間"),
+                watch_kind="STO_PROVISIONAL_CAP",
+                sto_cap_status="PROVISIONAL_CAP_WARNING",
+                sto_cap_strike=rec.strike,
+            )
+            for user_id in users:
+                try:
+                    profile = await self.host._entry_profile(tick, user_id, regime)
+                    card = build_p2_card(evaluation, tick.now_et, profile=profile)
+                    await self.host._gate_and_record(
+                        tick,
+                        user_id,
+                        SignalRequest("P2", "NEW_POSITION", symbol, "STO_CAP"),
+                        event_kind=EVENT_CH1,
+                        reasons=evaluation.notes,
+                        payload={"card": card.to_dict()},
+                        channel="STO_CAP",
+                        embed=build_push_p2_embed(card),
+                        notif_channel="push_engine_p2_watch",
+                        dedup_key=(
+                            f"push_live_sto_p2_{user_id}_{symbol}_"
+                            f"{rec.expiry}_{rec.strike:g}_{tick.date_text}"
+                        ),
+                    )
+                except CardRefused as exc:
+                    logger.warning(
+                        f"[PushEngineDryRun] {symbol} STO 警示卡拒絕出卡: {exc}"
+                    )
+                except Exception:
+                    logger.exception(
+                        f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} STO 警示卡發送失敗"
+                    )
+
+    async def _emit_preflip_cards(
+        self,
+        tick: _Tick,
+        symbol: str,
+        users: list[int],
+        regime: RegimeDecision,
+        snap: Ch1MarketSnapshot,
+    ) -> None:
+        """前哨命中且通道 4 可用時，每人每標的每日一張 P2 觀察卡（不計額度）。"""
+        spot, flip = snap.spot, snap.stock_gamma_flip
+        if regime.allow_channel4 is not True or spot is None or flip is None:
+            return
+        hit = pre_flip_watch(
+            spot=spot, effective_gamma_flip=flip, d_momentum=snap.momentum.d
+        )
+        if hit is None:
+            return
+        try:
+            card = build_preflip_watch_card(symbol, hit, spot, flip, tick.now_et)
+        except CardRefused as exc:
+            logger.warning(f"[PushEngineDryRun] {symbol} 前哨觀察卡拒絕出卡: {exc}")
+            return
+        for user_id in users:
+            key = f"{tick.date_text}:{user_id}:{symbol}"
+            if key in self._preflip_card_sent:
+                continue
+            try:
+                decision = await self.host._gate_and_record(
+                    tick,
+                    user_id,
+                    SignalRequest("P2", "NEW_POSITION", symbol, "PRE_FLIP"),
+                    event_kind=EVENT_CH1,
+                    reasons=card.lines,
+                    payload={"card": card.to_dict()},
+                    channel="PRE_FLIP",
+                    embed=build_push_p2_embed(card),
+                    notif_channel="push_engine_p2_watch",
+                    dedup_key=f"push_live_preflip_p2_{user_id}_{symbol}_{tick.date_text}",
+                )
+            except Exception:
+                logger.exception(
+                    f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} 前哨觀察卡發送失敗"
+                )
+                continue
+            if decision.allowed:
+                self._preflip_card_sent[key] = True
 
     async def _persist_intraday_sto_caps(
         self,
@@ -1322,6 +1454,61 @@ class Ch1DryRunPhases:
             _iso(pin.monthly_expiry),
         )
 
+    async def _record_entry_card(
+        self, tick: _Tick, user_id: int, card: push_state.EntryCard
+    ) -> None:
+        """把已送出的 P1 進場卡寫入帳本；失敗只記警告，絕不拋出（推播已送達）。"""
+        try:
+            await push_state.record_entry_card(user_id, MODE, card)
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} 的 {card.symbol} 進場卡帳本寫入失敗: {exc}"
+            )
+
+    def _entry_card_recorder(
+        self,
+        tick: _Tick,
+        user_id: int,
+        evaluation: EntryEvaluation,
+        snap: Ch1MarketSnapshot,
+        *,
+        channel: str,
+        stage: int,
+        breakout_wall: Optional[float],
+        ch4_path: Optional[str] = None,
+    ) -> Callable[[], Awaitable[None]]:
+        """建立 `_gate_and_record(on_sent=...)` 用的回呼：僅在 DM 實際交付後寫帳本。"""
+
+        def _pos(value: Optional[float]) -> Optional[float]:
+            if value is None or isinstance(value, bool) or not math.isfinite(value):
+                return None
+            return float(value)
+
+        entry = _pos(evaluation.entry_price)
+        if entry is None or entry <= 0:
+            spot = _pos(snap.spot)
+            entry = spot if spot is not None and spot > 0 else None
+        card = push_state.EntryCard(
+            symbol=evaluation.symbol,
+            channel=channel,
+            stage=stage,
+            sent_trade_date=tick.date_text,
+            source=push_state.SOURCE_ENGINE_P1,
+            ch4_path=ch4_path,
+            entry_price=entry,
+            stop_price=_pos(evaluation.stop_price),
+            target_shares=evaluation.target_shares,
+            call_wall_at_entry=_pos(snap.call_wall),
+            put_wall_at_entry=_pos(snap.put_wall),
+            breakout_wall=_pos(breakout_wall),
+            entry_low=_pos(snap.intraday_low),
+        )
+
+        async def _on_sent() -> None:
+            await self._record_entry_card(tick, user_id, card)
+
+        return _on_sent
+
     async def _ch1_entry(
         self,
         tick: _Tick,
@@ -1457,6 +1644,15 @@ class Ch1DryRunPhases:
             embed=build_push_p1_embed(card),
             notif_channel="push_engine_p1_entry",
             dedup_key=f"push_live_ch1_p1_{user_id}_{symbol}_{stage}_{tick.date_text}",
+            on_sent=self._entry_card_recorder(
+                tick,
+                user_id,
+                evaluation,
+                snap,
+                channel="CH1",
+                stage=stage,
+                breakout_wall=evaluation.breakout_wall,
+            ),
         )
         if decision.allowed and stage == 1:
             tick.ch1_slots_reserved[user_id] = (
@@ -1501,6 +1697,86 @@ class Ch1DryRunPhases:
             dedup_key=f"push_live_ch1_p2_{user_id}_{symbol}_{watch_kind}_{tick.date_text}",
         )
 
+    async def _ch4_path_c_eval(
+        self,
+        tick: _Tick,
+        symbol: str,
+        snap: Ch1MarketSnapshot,
+        spot: float,
+        regime: RegimeDecision,
+        account: AccountSnapshot,
+        ch4_active_ticker: Optional[str],
+        rolling_30d_mdd: Optional[float],
+        mdd_level: Optional[str],
+        macro_events: Sequence[Any],
+        calendar_known: bool,
+        profile: RegimeRiskProfile,
+        guard_profile: RegimeRiskProfile,
+    ) -> Optional[Ch4Evaluation]:
+        """評估通道 4 路徑 C；僅 ENTRY 時回傳評估結果，其餘（含載入失敗）回傳 None 讓 A/B 繼續。"""
+        try:
+            raw_uoa = await _load_uoa_cache(symbol)
+            data = await load_path_c_market_data(symbol, snap, tick.now_et, raw_uoa)
+            result = evaluate_channel4_path_c(
+                Ch4PathCInputs(
+                    symbol=symbol,
+                    spot=spot,
+                    nav=float("nan") if account.nav is None else account.nav,
+                    atr_15m=snap.atr_15m,
+                    session_vwap=snap.session_vwap,
+                    stock_gamma_flip=snap.stock_gamma_flip,
+                    near_pos_gex_invalidation_line=(
+                        None
+                        if snap.invalidation_from_put_wall
+                        else snap.structure_invalidation
+                    ),
+                    momentum=snap.momentum,
+                    max_pain=snap.max_pain,
+                    quality=DataQuality(
+                        max_pain_degraded=snap.max_pain_degraded,
+                        using_cached_data=snap.gex_is_stale,
+                        gex_age_minutes=snap.gex_age_minutes,
+                        micro_15m_available=snap.atr_15m is not None,
+                    ),
+                    ex_weekly_call_wall=data.ex_weekly_call_wall,
+                    days_since_t0=data.days_since_t0,
+                    t0_gap_pct=data.t0_gap_pct,
+                    double_beat=data.double_beat,
+                    guidance_raised=data.guidance_raised,
+                    iv_crush_pct=data.iv_crush_pct,
+                    ivr=data.ivr,
+                    orb60_high=data.orb60_high,
+                    t0_body_mid=data.t0_body_mid,
+                    rvol_15m=data.rvol_15m,
+                    has_new_uoa=data.has_new_uoa,
+                    new_uoa_min_dte=data.new_uoa_min_dte,
+                    sto_cap_records=snap.sto_cap_records,
+                    ch4_active_ticker=ch4_active_ticker,
+                    current_non_boxx_equity=account.non_boxx_equity,
+                    rolling_30d_mdd=rolling_30d_mdd,
+                    mdd_level=mdd_level,
+                    macro_events=tuple(macro_events),
+                    calendar_known=calendar_known,
+                    is_trading_day=market_time.is_nyse_trading_day,
+                ),
+                regime,
+                tick.now_et,
+                profile=profile,
+                guard_profile=guard_profile,
+            )
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] {symbol} CH4 路徑 C 評估失敗，改評估路徑 A/B: {exc}"
+            )
+            return None
+        if result.status == "ENTRY":
+            return result
+        logger.info(
+            f"[PushEngineDryRun] {symbol} CH4 路徑 C 未准入（{result.status}）: "
+            f"{'；'.join(result.reasons)}｜資料缺口: {'、'.join(data.data_gaps) or '無'}"
+        )
+        return None
+
     async def _ch4_entry_eval(
         self,
         tick: _Tick,
@@ -1515,7 +1791,10 @@ class Ch1DryRunPhases:
         profile: RegimeRiskProfile,
         account: Optional[AccountSnapshot] = None,
     ) -> None:
-        """通道 1 未准入時，依通道 4 雙週期反轉共振或日線動能（路徑 A）評估自選標的並派發 P1 進場卡。"""
+        """通道 1 未准入時，依通道 4 雙週期反轉共振或日線動能（路徑 A）評估自選標的並派發 P1 進場卡。
+
+        現價高於 $450 時先評估路徑 C（財報後 PEAD 零股）；其 ENTRY 取代 A/B，否則照舊評估 A/B。
+        """
         if not regime.allow_channel4:
             return
         if not (math.isfinite(spot) and spot > 0):
@@ -1523,12 +1802,18 @@ class Ch1DryRunPhases:
         flip = snap.stock_gamma_flip
         if flip is None or not math.isfinite(flip) or spot <= flip:
             return
-        m15_ok, m65_ok, d_ok = (
-            v is not None and math.isfinite(v) and v > 0
-            for v in (snap.momentum.m15, snap.momentum.m65, snap.momentum.d)
+        # 路徑 B（65m 共振）或擴大後的路徑 A（日線動能，含 D<0 Golden／收斂）擇一
+        paths = ch4_momentum_paths(
+            d=snap.momentum.d,
+            m65=snap.momentum.m65,
+            m15=snap.momentum.m15,
+            spot=spot,
+            session_vwap=snap.session_vwap,
+            d_color=snap.momentum.d_color,
+            d_prev=snap.momentum.d_prev,
+            d_green_dot=snap.momentum.d_green_dot,
         )
-        # 雙週期共振（65m）或日線動能（路徑 A，D）擇一，且 15m 必須為正
-        if not (m15_ok and (m65_ok or d_ok)):
+        if not (paths.path_a or paths.path_b):
             return
         vwap = snap.session_vwap
         if vwap is None or not math.isfinite(vwap) or vwap <= 0 or spot < vwap - 1e-9:
@@ -1576,6 +1861,23 @@ class Ch1DryRunPhases:
         )
         macro_events, calendar_known = await self.host._macro_context(tick)
 
+        ch4_eval: Optional[EntryEvaluation] = None
+        if spot > CH4_PATH_C_MIN_PRICE:
+            ch4_eval = await self._ch4_path_c_eval(
+                tick,
+                symbol,
+                snap,
+                spot,
+                regime,
+                account,
+                ch4_active_ticker,
+                rolling_30d_mdd,
+                mdd_level,
+                macro_events,
+                calendar_known,
+                profile,
+                guard_profile,
+            )
         ch4_inputs = Ch4Inputs(
             symbol=symbol,
             spot=spot,
@@ -1607,13 +1909,14 @@ class Ch1DryRunPhases:
             calendar_known=calendar_known,
             is_trading_day=market_time.is_nyse_trading_day,
         )
-        ch4_eval = evaluate_channel4(
-            ch4_inputs,
-            regime,
-            tick.now_et,
-            profile=profile,
-            guard_profile=guard_profile,
-        )
+        if ch4_eval is None:
+            ch4_eval = evaluate_channel4(
+                ch4_inputs,
+                regime,
+                tick.now_et,
+                profile=profile,
+                guard_profile=guard_profile,
+            )
         if ch4_eval.status != "ENTRY":
             return
 
@@ -1659,6 +1962,9 @@ class Ch1DryRunPhases:
             return
 
         diag = _diagnostics(snap, pin, earnings=earnings, evaluation=ch4_eval)
+        ch4_path: str = "B"
+        if isinstance(ch4_eval, Ch4Evaluation):
+            ch4_path = ch4_eval.ch4_path or ("A" if ch4_eval.momentum_path_a else "B")
         await self.host._gate_and_record(
             tick,
             user_id,
@@ -1670,6 +1976,16 @@ class Ch1DryRunPhases:
             embed=build_push_p1_embed(card),
             notif_channel="push_engine_p1_entry",
             dedup_key=f"push_live_ch4_p1_{user_id}_{symbol}_{tick.date_text}",
+            on_sent=self._entry_card_recorder(
+                tick,
+                user_id,
+                ch4_eval,
+                snap,
+                channel="CH4",
+                stage=0,
+                breakout_wall=ch4_eval.new_call_wall,
+                ch4_path=ch4_path,
+            ),
         )
 
     # ── 通道 2（尾盤第 0 段試單）──────────────────────────────────────
@@ -1934,6 +2250,15 @@ class Ch1DryRunPhases:
             embed=build_push_p1_embed(card),
             notif_channel="push_engine_p1_entry",
             dedup_key=f"push_live_ch2_p1_{user_id}_{symbol}_{tick.date_text}",
+            on_sent=self._entry_card_recorder(
+                tick,
+                user_id,
+                evaluation,
+                snap,
+                channel="STAGE0",
+                stage=0,
+                breakout_wall=None,
+            ),
         )
         if decision.allowed:
             tick.stage0_reserved.setdefault(user_id, []).append((symbol, cand_pct))
@@ -2254,6 +2579,15 @@ class Ch1DryRunPhases:
             embed=build_push_p1_embed(card),
             notif_channel="push_engine_p1_entry",
             dedup_key=f"push_live_ch3_p1_{user_id}_{symbol}_{tick.date_text}",
+            on_sent=self._entry_card_recorder(
+                tick,
+                user_id,
+                evaluation,
+                snap,
+                channel="RS_LEADER",
+                stage=0,
+                breakout_wall=evaluation.breakout_wall,
+            ),
         )
         if decision.allowed:
             tick.rs_leader_reserved[user_id] = (symbol, cand_pct)
@@ -2447,7 +2781,9 @@ class Ch1DryRunPhases:
         room_text = _MISSING if room is None else f"{room:+.2f}%"
         rr_text = _MISSING if rr is None else f"{rr:.2f}"
         verdict_text = (
-            "達標，可於 11:30 ET 後依通道 1 正常評估" if meets else "仍未達標"
+            "達標，可於 11:30 ET（冬令 00:30／夏令 23:30 UTC+8）後依通道 1 正常評估"
+            if meets
+            else "仍未達標"
         )
         label = (
             f"OpEx 後重估{_SHADOW_LABEL}：CallWall ${wall:.2f}（空間 {room_text}）"

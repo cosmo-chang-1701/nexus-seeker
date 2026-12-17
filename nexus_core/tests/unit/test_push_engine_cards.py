@@ -848,6 +848,27 @@ def test_ch4_p1_tag_follows_admission_path(
     assert absent not in "\n".join(card.items)
 
 
+def test_ch4_p1_path_c_pead_tag() -> None:
+    base = _eval(
+        channel="CH4",
+        symbol="SPCX",
+        stage=None,
+        breakout_wall=None,
+        entry_kind="CH4_PEAD",
+    )
+    values = {f.name: getattr(base, f.name) for f in dataclasses.fields(base)}
+    card = build_p1_card(
+        Ch4Evaluation(**values, momentum_path_a=False, ch4_path="C"),
+        generated_at=WINTER,
+        funding=_funding(),
+        compliance=dataclasses.replace(_comp(), ch4_count=0),
+        nav=100_000.0,
+        is_add_on=False,
+    )
+    assert card.items[4].endswith("財報後 PEAD 零股（路徑 C）")
+    assert "雙週期" not in "\n".join(card.items)
+
+
 def test_ch4_p0_breakeven_lock_card_preserves_red_line() -> None:
     decision = ExitDecision(
         symbol="SPCX",

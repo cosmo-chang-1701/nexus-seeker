@@ -46,7 +46,8 @@ CC_SELL_WALL_PROXIMITY_PCT: float = 1.5
 BOXX_SWEEP_MIN_EXCESS: float = 500.0
 
 _MINUS3X_NEXT_DAY_NOTE: str = (
-    "次日 09:55 ET 重推提醒，10:00 ET 開盤穩定後無條件全數清倉轉回 BOXX"
+    "次日 09:55 ET（冬令 22:55／夏令 21:55 UTC+8）重推提醒，"
+    "10:00 ET（冬令 23:00／夏令 22:00 UTC+8）開盤穩定後無條件全數清倉轉回 BOXX"
 )
 _CC_CLOSE_NOTE: str = "嚴禁 Roll Down 凹單"
 CC_STOP_RESTORE_WARNING: str = (

@@ -382,3 +382,11 @@ def explain_effective(
     if state.reason_code == REASON_MODE_LOCKED:
         return name, _TEXT_NOT_EVALUATED
     return name, reason_text(state)
+
+
+def profile_mode_label(profile: Optional[RegimeRiskProfile]) -> str:
+    """推播卡片標題的模式前綴；缺值一律視為保守模式。"""
+    if profile is not None and profile.name == "AGGRESSIVE":
+        return f"[積極模式 {abs(profile.mdd_design_target_dd) * 100:.1f}%]"
+    target = REGIME_PROFILE_CONSERVATIVE.mdd_design_target_dd
+    return f"[保守模式 {abs(target) * 100:.1f}%]"

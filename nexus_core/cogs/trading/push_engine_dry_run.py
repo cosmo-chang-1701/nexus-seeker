@@ -57,7 +57,7 @@ import math
 import numbers
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Literal, Optional, cast
+from typing import Any, Awaitable, Callable, Literal, Optional, cast
 
 import pandas as pd
 
@@ -65,6 +65,7 @@ import config
 import market_time
 from cogs.embed_builders._core import NexusEmbed
 from cogs.embed_builders.push_engine_embeds import (
+    apply_mode_label,
     build_push_p0_embed,
     build_push_schedule_embed,
 )
@@ -75,6 +76,7 @@ from cogs.trading.push_engine_ch1 import (
     _extract_sto_candidates,
     _is_last_trading_day_of_week,
 )
+from cogs.trading.push_engine_cc_sell import CcSellPhase
 from database import push_engine_state as push_state
 from database.cache import get_kv_cache
 from database.calendar_cache import get_macro_month_status, read_macro_events_between
@@ -98,6 +100,8 @@ from market_analysis.index_microstructure import (
 from market_analysis.push_engine.card_payload import (
     CardRefused,
     P0CardPayload,
+    build_long_stopout_card,
+    build_long_stopout_lock_card,
     build_p0_card,
     build_regime_c_card,
     build_schedule_card,
@@ -115,6 +119,7 @@ from market_analysis.push_engine.common import (
     CH4_ACTION_MACRO_KEEP,
     Channel,
     ExitDecision,
+    ch4_breakeven_trigger_pct,
     gap_shock_loss_pct_of_nav,
 )
 from market_analysis.push_engine.exits_hedge_cc import (
@@ -127,7 +132,6 @@ from market_analysis.push_engine.exits_hedge_cc import (
 from market_analysis.push_engine.exits_positions import (
     BREAKDOWN_RECENT_ENTRY_TRADING_DAYS,
     BREAKDOWN_SWING_LOOKBACK_SESSIONS,
-    CH4_BREAKEVEN_LOCK_MULT,
     PRICE_EPS,
     StopOrderView,
     detect_long_stop_touches,
@@ -145,6 +149,7 @@ from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
     RegimeRiskProfile,
     effective_entry_profile,
+    profile_mode_label,
 )
 from market_analysis.push_engine.silence_gate import (
     DAILY_CIRCUIT_BREAKER_MAX_TRADES,
@@ -175,6 +180,7 @@ from market_analysis.trading_orchestration import (
 )
 from market_analysis.uoa_telemetry import UOATradeInput, classify_uoa_trade
 from services import market_data_service, mdd_guard_service, regime_profile_service
+from services import push_engine_position_sync as position_sync
 from services.account_snapshot import load_account_snapshot
 from services.bounded_cache import BoundedCache
 from services.llm_service import is_memory_safe
@@ -245,6 +251,8 @@ VERDICT_INFO = "INFO"
 
 # 體制 C 分派列的 channel 標記（重啟後以此回推當日是否已派發）
 CHANNEL_REGIME_C = "REGIME_C"
+# 多頭停損鎖 P0 卡的 channel 標記
+CHANNEL_LONG_STOPOUT = "LONG_STOPOUT"
 
 CC_UNLOCK_CACHE_MINUTES = 30
 LOG_SCAN_LIMIT = 5000
@@ -256,7 +264,7 @@ _NON_CORE_SYMBOLS: frozenset[str] = (
 )
 REGIME_C_REASON_TAGS: tuple[str, ...] = ("無基差背離資料來源",)
 
-_REMINDER_DEADLINE_NOTE = "今日 10:00 ET 開盤穩定後執行"
+_REMINDER_DEADLINE_NOTE = "今日 10:00 ET（冬令 23:00／夏令 22:00 UTC+8）開盤穩定後執行"
 
 
 # ── 小工具 ───────────────────────────────────────────────────────────
@@ -401,13 +409,14 @@ def _gtc90_still_live(created_at: object, now_utc: datetime) -> bool:
     return now_utc - created.replace(tzinfo=timezone.utc) <= _GTC_90_LIFETIME
 
 
-def _has_stop_market_protection(
+def _protective_stop_price(
     orders: list[dict[str, Any]], symbol: str, shares: float, *, now_utc: datetime
-) -> bool:
-    """是否有一張涵蓋全部持股、可保護隔夜部位的 STOP MARKET 賣單。
+) -> Optional[float]:
+    """涵蓋全部持股、可保護隔夜部位的 STOP MARKET 賣單之最高停損價；沒有則回 None。
 
     僅未逾 90 天效期的 GTC_90 能保護隔夜持倉；任一欄位缺值或無效的列不算。
     """
+    best: Optional[float] = None
     for order in orders:
         stop = _finite(order.get("stop_price"))
         qty = _finite(order.get("quantity"))
@@ -421,9 +430,17 @@ def _has_stop_market_protection(
             and stop > 0
             and qty is not None
             and qty >= shares
+            and (best is None or stop > best)
         ):
-            return True
-    return False
+            best = stop
+    return best
+
+
+def _has_stop_market_protection(
+    orders: list[dict[str, Any]], symbol: str, shares: float, *, now_utc: datetime
+) -> bool:
+    """是否有一張涵蓋全部持股、可保護隔夜部位的 STOP MARKET 賣單。"""
+    return _protective_stop_price(orders, symbol, shares, now_utc=now_utc) is not None
 
 
 def _is_minus3x_held(row: dict[str, Any]) -> bool:
@@ -524,12 +541,16 @@ class PushEngineDryRunCog(commands.Cog):
         self._done: BoundedCache = BoundedCache(max_size=128)
         self._session_cache: BoundedCache = BoundedCache(max_size=16)
         self._stopout_seen: BoundedCache = BoundedCache(max_size=512)
+        # 停損 P0 卡已送出記號：(日期, 使用者, 標的) 與 (日期, 使用者)
+        self._stopout_card_seen: BoundedCache = BoundedCache(max_size=1024)
         self._ch4_exit_seen: BoundedCache = BoundedCache(max_size=256)
         self._pos_exit_seen: BoundedCache = BoundedCache(max_size=256)
         self._regime_state: Optional[_RegimeMemory] = None
         self._overdue_seen: BoundedCache = BoundedCache(max_size=256)
+        self._unattributed_seen: BoundedCache = BoundedCache(max_size=512)
         self._cc_unlock: Optional[tuple[datetime, Optional[bool]]] = None
         self._ch1 = Ch1DryRunPhases(self)
+        self._cc_sell = CcSellPhase(self)
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -580,6 +601,7 @@ class PushEngineDryRunCog(commands.Cog):
         ):
             tick.regime = self._regime_state.logged[0]
         phases = (
+            self._phase_position_sync,
             self._phase_overdue,
             self._phase_stop_touches,
             self._phase_regime,
@@ -589,6 +611,7 @@ class PushEngineDryRunCog(commands.Cog):
             self._phase_tail,
             self._phase_verify,
             self._phase_ch1,
+            self._phase_cc_sell,
             self._phase_opex_archive,
             self._phase_opex_reeval,
         )
@@ -598,9 +621,117 @@ class PushEngineDryRunCog(commands.Cog):
             except Exception:
                 logger.exception(f"[PushEngineDryRun] 階段 {phase.__name__} 發生例外")
 
+    # ── 持倉同步（每輪第一階段）──────────────────────────────────────
+    async def _phase_position_sync(self, tick: _Tick) -> None:
+        """對齊登記持股與引擎持倉：建立（限可歸因的 P1 進場卡）、更新、移除與 CC 旗標。
+
+        只追蹤多頭持倉（quantity < 0 視為非多頭引擎持倉；== 0 為已平倉）。
+        使用者登記 STOP 委託之前，T+3／T+4 時間停損與總經前清倉規則仍然適用。
+        任一讀取失敗即略過該使用者（不寫入，下一輪重試）；本階段不發送任何通知。
+        """
+        users = await self._all_user_ids()
+        if users is None:
+            return
+        for user_id in users:
+            try:
+                await self._position_sync_user(tick, user_id)
+            except Exception:
+                logger.exception(f"[PushEngineDryRun] 使用者 {user_id} 持倉同步失敗")
+
+    async def _position_sync_user(self, tick: _Tick, user_id: int) -> None:
+        since = (tick.trade_date - timedelta(days=10)).isoformat()
+        rows = await asyncio.to_thread(_read_holdings_strict, user_id)
+        positions = await asyncio.to_thread(
+            push_state.get_engine_positions, user_id, MODE
+        )
+        orders = await asyncio.to_thread(get_user_active_orders, user_id)
+        sends = await asyncio.to_thread(push_state.get_t1_p1_sends, user_id, since)
+        await position_sync.mirror_t1_sends(user_id, MODE, sends)
+        cards = await asyncio.to_thread(
+            push_state.get_unconsumed_entry_cards, user_id, MODE, since
+        )
+        known_cards = await asyncio.to_thread(
+            position_sync.read_known_entry_cards,
+            user_id,
+            MODE,
+            [p.entry_card_id for p in positions if p.entry_card_id is not None],
+        )
+        ch4 = push_state.CHANNEL_CH4
+        ch4_symbols = {p.symbol.upper() for p in positions if p.channel == ch4}
+        ch4_symbols.update(c.symbol.upper() for c in cards if c.channel == ch4)
+        meta_by_symbol: dict[str, push_state.Ch4Meta] = {}
+        for symbol in sorted(ch4_symbols):
+            meta = await asyncio.to_thread(
+                push_state.get_ch4_meta, user_id, MODE, symbol
+            )
+            if meta is not None:
+                meta_by_symbol[symbol] = meta
+
+        now_utc = tick.now_et.astimezone(timezone.utc)
+        holdings: list[position_sync.HoldingSnapshot] = []
+        protective: dict[str, float] = {}
+        for row in rows:
+            symbol = str(row.get("symbol") or "").upper()
+            if not symbol:
+                continue
+            qty = _finite(row.get("quantity"))
+            avg = _finite(row.get("avg_cost"))
+            acquired = row.get("acquired_at")
+            holdings.append(
+                position_sync.HoldingSnapshot(
+                    symbol=symbol,
+                    quantity=qty,
+                    avg_cost=avg if avg is not None and avg > 0 else None,
+                    acquired_at=acquired if isinstance(acquired, str) else None,
+                )
+            )
+            if qty is not None and qty > 0:
+                stop = _protective_stop_price(orders, symbol, qty, now_utc=now_utc)
+                if stop is not None:
+                    protective[symbol] = stop
+
+        plan = position_sync.plan_position_sync(
+            holdings,
+            positions,
+            cards,
+            existing_ch4_meta=frozenset(meta_by_symbol),
+            excluded_symbols=_NON_CORE_SYMBOLS,
+            now_et=tick.now_et,
+            is_trading_day=market_time.is_nyse_trading_day,
+            protective_stops=protective,
+            known_cards=known_cards,
+            ch4_meta_by_symbol=meta_by_symbol,
+        )
+        await position_sync.apply_position_sync(user_id, MODE, plan)
+        for symbol in plan.unattributed:
+            key = f"{tick.date_text}:{user_id}:{symbol}"
+            if key not in self._unattributed_seen:
+                self._unattributed_seen[key] = True
+                logger.info(
+                    f"[PushEngineDryRun] 使用者 {user_id} 持股 {symbol} "
+                    "無可歸因的 P1 進場卡，不納入引擎持倉"
+                )
+
+        try:
+            portfolio = await asyncio.to_thread(get_user_portfolio, user_id)
+            flags, parse_error = _cc_flags_from_portfolio(portfolio)
+            if parse_error:
+                return
+            await position_sync.mirror_cc_flags(
+                user_id,
+                MODE,
+                flags,
+                position_sync.tracked_symbols_after(positions, plan),
+            )
+        except Exception:
+            logger.exception(f"[PushEngineDryRun] 使用者 {user_id} CC 旗標鏡像失敗")
+
     # ── 通道 1 與 OpEx（實作在 push_engine_ch1）──────────────────────
     async def _phase_ch1(self, tick: _Tick) -> None:
         await self._ch1.phase_ch1(tick)
+
+    async def _phase_cc_sell(self, tick: _Tick) -> None:
+        await self._cc_sell.run(tick)
 
     async def _phase_opex_archive(self, tick: _Tick) -> None:
         await self._ch1.phase_opex_archive(tick)
@@ -989,6 +1120,7 @@ class PushEngineDryRunCog(commands.Cog):
         embed: Optional[NexusEmbed] = None,
         notif_channel: Optional[NotificationKey] = None,
         dedup_key: Optional[str] = None,
+        on_sent: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> GateDecision:
         has_live_dm = embed is not None and notif_channel is not None
         decision = await self._gate(
@@ -1036,6 +1168,9 @@ class PushEngineDryRunCog(commands.Cog):
             raise
         if decision.allowed and has_live_dm:
             assert embed is not None and notif_channel is not None
+            apply_mode_label(
+                embed, await self._mode_label(tick, user_id, request.priority)
+            )
             sent = False
             maybe_queued = False
             try:
@@ -1069,10 +1204,37 @@ class PushEngineDryRunCog(commands.Cog):
                     logger.warning(
                         f"[PushEngineDryRun] 寫入冷卻失敗 ({decision.cooldown_key}): {exc}"
                     )
+            # notify 拋例外時 DM 可能已入列，同樣視為已交付
+            if on_sent is not None and (sent or maybe_queued):
+                try:
+                    await on_sent()
+                except Exception as exc:
+                    logger.warning(
+                        f"[PushEngineDryRun] 使用者 {user_id} 推播後回呼失敗: {exc}"
+                    )
         return decision
+
+    async def _mode_label(self, tick: _Tick, user_id: int, priority: str) -> str:
+        """卡片標題的模式前綴；P0 用守門參數組，其餘用進場參數組。"""
+        try:
+            if priority == "P0":
+                return profile_mode_label(await self._guard_profile(tick, user_id))
+            return profile_mode_label(await self._entry_profile(tick, user_id))
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} 解析模式標籤失敗，以保守模式標示: {exc}"
+            )
+            return profile_mode_label(None)
 
     # ── 第 2 項：STOP 觸價 → mark_long_stopout ──────────────────────────
     async def _phase_stop_touches(self, tick: _Tick) -> None:
+        """STOP 觸價 → 同日停損鎖，並推播 P0 停損卡。
+
+        重置語意：停損鎖以美東曆日（`tick.date_text`）為鍵，寫入端（本階段與
+        T+1 pipeline）與讀取端都只在正規交易時段（pipeline 另含收盤後 15 分鐘）
+        運作，因此實際上於次一交易日 09:30 ET 重置；不使用
+        23/5 交易日換日規則，不會在 21:00 ET 換日。
+        """
         if not self._in_regular_session(tick):
             return
         orders = await asyncio.to_thread(get_all_active_orders)
@@ -1103,8 +1265,6 @@ class PushEngineDryRunCog(commands.Cog):
             logger.info(
                 f"[PushEngineDryRun] 略過 {skipped_buy} 張 BUY 方向的 STOP 委託（不視為多單停損）"
             )
-        if not views:
-            return
 
         prices: dict[str, float] = {}
         for symbol in sorted({v.symbol for v in views}):
@@ -1119,6 +1279,16 @@ class PushEngineDryRunCog(commands.Cog):
             try:
                 await push_state.mark_long_stopout(user_id, MODE, tick.date_text)
                 tick.daily.pop(user_id, None)
+                if not self._stopout_card_seen.get(seen_key):
+                    await self._emit_stopout_card(
+                        tick,
+                        user_id,
+                        symbol,
+                        prices.get(symbol),
+                        stop_by_key.get((user_id, symbol)),
+                    )
+                    self._stopout_card_seen[seen_key] = True
+                    self._stopout_card_seen[f"{tick.date_text}:{user_id}"] = True
                 state_rows = await self._log_rows(tick)
                 if state_rows is None:
                     continue  # 日誌未知：寧可少寫，不標記已處理，下一輪重試
@@ -1147,6 +1317,85 @@ class PushEngineDryRunCog(commands.Cog):
             except Exception:
                 logger.exception(
                     f"[PushEngineDryRun] 處理使用者 {user_id} {symbol} 停損觸價失敗"
+                )
+
+        await self._emit_stopout_lock_cards(tick)
+
+    async def _emit_stopout_card(
+        self,
+        tick: _Tick,
+        user_id: int,
+        symbol: str,
+        last_price: Optional[float],
+        stop_price: Optional[float],
+    ) -> None:
+        holding_gone = False
+        try:
+            quantities = await asyncio.to_thread(get_holding_quantities_strict, user_id)
+            if symbol not in quantities:
+                holding_gone = True
+            else:
+                qty = _finite(quantities[symbol])
+                holding_gone = qty is not None and qty <= 0
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取使用者 {user_id} 持股失敗，停損卡不加註: {exc}"
+            )
+        card = build_long_stopout_card(
+            symbol, last_price, stop_price, tick.now_et, holding_gone=holding_gone
+        )
+        await self._gate_and_record(
+            tick,
+            user_id,
+            SignalRequest(
+                priority="P0",
+                kind="EXIT",
+                symbol=symbol,
+                channel=CHANNEL_LONG_STOPOUT,
+            ),
+            event_kind=EVENT_EXIT,
+            reasons=("多單停損單觸價：今日新倉、加碼與 −3x 買入鎖定",),
+            payload=card.to_dict(),
+            channel=CHANNEL_LONG_STOPOUT,
+            embed=build_push_p0_embed(card),
+            notif_channel="push_engine_p0_risk",
+            dedup_key=f"push_live_stopout_{user_id}_{symbol}_{tick.date_text}",
+        )
+
+    async def _emit_stopout_lock_cards(self, tick: _Tick) -> None:
+        """停損鎖由其他路徑（T+1 LIVE）寫入時，每位使用者每日補送一張通用 P0 卡。"""
+        users = await self._all_user_ids()
+        if users is None:
+            return
+        for user_id in users:
+            seen_key = f"{tick.date_text}:{user_id}"
+            if self._stopout_card_seen.get(seen_key):
+                continue
+            try:
+                locked = await asyncio.to_thread(
+                    push_state.has_long_stopout_any_mode, user_id, tick.date_text
+                )
+                if locked is not True:
+                    continue
+                card = build_long_stopout_lock_card(tick.now_et)
+                await self._gate_and_record(
+                    tick,
+                    user_id,
+                    SignalRequest(
+                        priority="P0", kind="EXIT", channel=CHANNEL_LONG_STOPOUT
+                    ),
+                    event_kind=EVENT_EXIT,
+                    reasons=("多單停損鎖已啟用：今日新倉、加碼與 −3x 買入鎖定",),
+                    payload=card.to_dict(),
+                    channel=CHANNEL_LONG_STOPOUT,
+                    embed=build_push_p0_embed(card),
+                    notif_channel="push_engine_p0_risk",
+                    dedup_key=f"push_live_stopout_any_{user_id}_{tick.date_text}",
+                )
+                self._stopout_card_seen[seen_key] = True
+            except Exception as exc:
+                logger.warning(
+                    f"[PushEngineDryRun] 使用者 {user_id} 停損鎖通知失敗，下一輪重試: {exc}"
                 )
 
     # ── 第 1 項：體制輪詢與轉入 C 分派 ──────────────────────────────────
@@ -1788,7 +2037,11 @@ class PushEngineDryRunCog(commands.Cog):
             return
 
         meta = await asyncio.to_thread(push_state.get_ch4_meta, user_id, MODE, symbol)
-        if meta is None or meta.breakeven_locked:
+        if (
+            meta is None
+            or meta.breakeven_locked
+            or ch4_pos.breakeven_notified_date is not None
+        ):
             return
         entry_price = _finite(ch4_pos.avg_cost)
         spot = await self._last_price(tick, symbol)
@@ -1803,6 +2056,7 @@ class PushEngineDryRunCog(commands.Cog):
             meta.stop_price,
             first_call_wall,
             profile=profile,
+            trigger_gain_pct=ch4_breakeven_trigger_pct(ch4_pos.ch4_path, profile),
         )
         if not be_decision.should_act or entry_price is None:
             return
@@ -1810,11 +2064,9 @@ class PushEngineDryRunCog(commands.Cog):
             tick, user_id, symbol, be_decision, profile=profile
         )
         if outcome in ("EMITTED", "ALREADY_EMITTED"):
-            new_stop = round(entry_price * CH4_BREAKEVEN_LOCK_MULT, 2)
-            await push_state.upsert_ch4_meta(
-                user_id,
-                MODE,
-                replace(meta, breakeven_locked=True, stop_price=new_stop),
+            # 保本卡每個持倉只送一張；鎖定狀態改由持倉同步依已登記的 STOP 委託決定
+            await position_sync.mark_breakeven_notified(
+                user_id, MODE, ch4_pos, tick.date_text
             )
 
     async def _phase_tail(self, tick: _Tick) -> None:

@@ -12,6 +12,7 @@ import logging
 import math
 import pathlib
 from collections.abc import Generator, Sequence
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -29,6 +30,11 @@ from market_analysis.push_engine.card_payload import CardRefused
 from market_analysis.push_engine.silence_gate import (
     CooldownRecord,
     SignalRequest,
+)
+
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_AGGRESSIVE,
+    REGIME_PROFILE_CONSERVATIVE,
 )
 
 ET = ZoneInfo("America/New_York")
@@ -267,6 +273,13 @@ class Harness:
         return self.holding_days
 
 
+_REAL_POSITION_SYNC = PushEngineDryRunCog._phase_position_sync
+
+
+async def _noop_position_sync(self: Any, tick: Any) -> None:
+    return None
+
+
 @pytest.fixture
 def h() -> Generator[Harness, None, None]:
     harness = Harness()
@@ -322,6 +335,8 @@ def h() -> Generator[Harness, None, None]:
             "has_long_stopout_any_mode",
             side_effect=harness._get_stopout_any_mode,
         ),
+        # 持倉同步另有專屬測試；此處不讓它依登記持股清掉直接植入的引擎持倉
+        patch.object(PushEngineDryRunCog, "_phase_position_sync", _noop_position_sync),
         patch(f"{M}.notify", new=AsyncMock(return_value=True)),
     ]
     started: list[Any] = []
@@ -358,6 +373,11 @@ def assert_only_dry_run_modes(h: Harness) -> None:
         assert call.args[1] == push_state.MODE_DRY_RUN
     for call in h.mocks["schedule"].call_args_list:
         assert call.args[1] == push_state.MODE_DRY_RUN
+
+
+def regime_c_rows(h: Harness) -> list[dict[str, Any]]:
+    """體制 C 分派的 EXIT 列（排除停損鎖 P0 卡的 EXIT 列）。"""
+    return [r for r in h.log_entries("EXIT") if r["channel"] == mod.CHANNEL_REGIME_C]
 
 
 def minus3x_row(symbol: str = "SQQQ", qty: Any = 100.0) -> dict[str, Any]:
@@ -518,7 +538,7 @@ async def test_regime_c_dispatch_red_line_per_branch(
     h.stopout = stopout
     h.inputs = INPUTS_C
     await h.new_cog().run_tick(at(WED, 11, 0))
-    row = h.log_entries("EXIT")[0]
+    row = regime_c_rows(h)[0]
     assert branch in " ".join(row["reasons"])
     assert (row["payload"]["red_line"] is not None) is has_red_line
 
@@ -1317,7 +1337,7 @@ async def test_stopout_before_regime_c_dispatch_blocks_minus3x(h: Harness) -> No
 
     h.mocks["mark_stopout"].side_effect = mark
     await h.new_cog().run_tick(at(WED, 11, 0))
-    assert "BLOCKED_STOPOUT" in " ".join(h.log_entries("EXIT")[0]["reasons"])
+    assert "BLOCKED_STOPOUT" in " ".join(regime_c_rows(h)[0]["reasons"])
 
 
 async def test_stopout_flag_blocks_minus3x_buy_in_gate(h: Harness) -> None:
@@ -1682,7 +1702,6 @@ def test_module_writes_only_through_push_engine_state_writers() -> None:
         "update_action_status",
         "upsert_sto_cap",
         "unlock_weekly_sto_caps",
-        "upsert_ch4_meta",
         "claim_active_trade",
         "release_active_trade",
     }
@@ -1697,6 +1716,8 @@ def test_module_writes_only_through_push_engine_state_writers() -> None:
         "get_pending_oi_sto_caps",
         "get_ch4_meta",
         "ch4_position",
+        "get_t1_p1_sends",
+        "get_unconsumed_entry_cards",
     }
     assert writers <= called
     assert "increment_active_trades" not in called  # 只走原子認領
@@ -2279,7 +2300,7 @@ async def test_ch4_regime_c_and_mdd_liquidate_vs_regime_b_deep_hold(
     assert thu_ch4_exits[0]["payload"]["action"] == "LIQUIDATE_CH4"
 
 
-async def test_ch4_breakeven_lock_updates_meta_and_emits_once(h: Harness) -> None:
+async def _seed_breakeven_position() -> None:
     await push_state.upsert_engine_position(
         1,
         push_state.MODE_DRY_RUN,
@@ -2305,61 +2326,94 @@ async def test_ch4_breakeven_lock_updates_meta_and_emits_once(h: Harness) -> Non
             catalyst_summary="大型商用合約",
         ),
     )
+
+
+async def test_ch4_breakeven_card_emitted_once_without_locking_meta(
+    h: Harness,
+) -> None:
+    await _seed_breakeven_position()
     h.prices["NVDA"] = 103.5  # +3.5% >= +3.0%
     cog = h.new_cog()
+    thu = date(2026, 12, 3)
     with patch(
         "services.mdd_guard_service.get_effective_mdd_view",
         new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
     ):
         await cog.run_tick(at(WED, 11, 0))
         await cog.run_tick(at(WED, 11, 5))
+        await cog.run_tick(at(thu, 11, 0))
 
     exits = [r for r in h.log_entries("EXIT") if r.get("channel") == "CH4"]
     assert len(exits) == 1
     assert exits[0]["payload"]["action"] == "CH4_BREAKEVEN_LOCK"
-    updated = push_state.get_ch4_meta(1, push_state.MODE_DRY_RUN, "NVDA")
-    assert updated is not None
-    assert updated.breakeven_locked is True
-    assert updated.stop_price == 100.2
-    assert updated.catalyst_summary == "大型商用合約"
+    positions = push_state.get_engine_positions(1, push_state.MODE_DRY_RUN)
+    assert positions[0].breakeven_notified_date == WED.isoformat()
+    # 鎖定與停損價只由持倉同步依已登記的 STOP 委託決定，發卡不再改 meta
+    meta = push_state.get_ch4_meta(1, push_state.MODE_DRY_RUN, "NVDA")
+    assert meta is not None
+    assert meta.breakeven_locked is False
+    assert meta.stop_price == 96.0
+    assert meta.catalyst_summary == "大型商用合約"
 
 
-async def test_ch4_breakeven_lock_retries_meta_upsert_after_exit_emitted(
-    h: Harness,
-) -> None:
+async def _run_path_breakeven(
+    h: Harness, path: Optional[str], profile: Any, price: float
+) -> list[dict[str, Any]]:
+    await _seed_breakeven_position()
+    pos = push_state.get_engine_positions(1, push_state.MODE_DRY_RUN)[0]
     await push_state.upsert_engine_position(
-        1,
-        push_state.MODE_DRY_RUN,
-        push_state.EnginePosition(
-            symbol="NVDA",
-            channel=push_state.CHANNEL_CH4,
-            stage=None,
-            shares=20.0,
-            avg_cost=100.0,
-            capital_pct=2.0,
-            breakout_wall=120.0,
-            opened_trade_date=WED.isoformat(),
-        ),
+        1, push_state.MODE_DRY_RUN, replace(pos, ch4_path=path)
     )
-    await push_state.upsert_ch4_meta(
-        1,
-        push_state.MODE_DRY_RUN,
-        push_state.Ch4Meta(
-            symbol="NVDA",
-            stop_price=96.0,
-            breakeven_locked=False,
-            high_price_bridge=None,
-            catalyst_summary="大型商用合約",
+    h.prices["NVDA"] = price
+    cog = h.new_cog()
+    with (
+        patch(
+            "services.mdd_guard_service.get_effective_mdd_view",
+            new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
         ),
-    )
+        patch.object(cog, "_entry_profile", new=AsyncMock(return_value=profile)),
+    ):
+        await cog.run_tick(at(WED, 11, 0))
+    return [r for r in h.log_entries("EXIT") if r.get("channel") == "CH4"]
+
+
+@pytest.mark.parametrize(
+    ("path", "profile", "price", "emitted"),
+    [
+        ("A", REGIME_PROFILE_CONSERVATIVE, 102.8, False),
+        ("B", REGIME_PROFILE_CONSERVATIVE, 102.8, True),
+        (None, REGIME_PROFILE_CONSERVATIVE, 102.8, True),
+        ("A", REGIME_PROFILE_AGGRESSIVE, 102.6, True),
+    ],
+)
+async def test_ch4_breakeven_trigger_follows_path(
+    h: Harness,
+    path: Optional[str],
+    profile: Any,
+    price: float,
+    emitted: bool,
+) -> None:
+    exits = await _run_path_breakeven(h, path, profile, price)
+    after = push_state.get_engine_positions(1, push_state.MODE_DRY_RUN)[0]
+    if emitted:
+        assert len(exits) == 1
+        assert exits[0]["payload"]["action"] == "CH4_BREAKEVEN_LOCK"
+        assert after.breakeven_notified_date == WED.isoformat()
+    else:
+        assert exits == []
+        assert after.breakeven_notified_date is None
+
+
+async def test_ch4_breakeven_retries_mark_after_exit_emitted(h: Harness) -> None:
+    await _seed_breakeven_position()
     h.prices["NVDA"] = 103.5
-    orig_upsert = push_state.upsert_ch4_meta
+    orig_upsert = push_state.upsert_engine_position
     fail_state = {"fail": True}
 
     async def flaky_upsert(*args: Any, **kwargs: Any) -> Any:
         if fail_state["fail"]:
             fail_state["fail"] = False
-            raise RuntimeError("transient ch4_meta write error")
+            raise RuntimeError("transient position write error")
         return await orig_upsert(*args, **kwargs)
 
     cog = h.new_cog()
@@ -2368,46 +2422,25 @@ async def test_ch4_breakeven_lock_retries_meta_upsert_after_exit_emitted(
             "services.mdd_guard_service.get_effective_mdd_view",
             new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
         ),
-        patch.object(push_state, "upsert_ch4_meta", side_effect=flaky_upsert),
+        patch.object(push_state, "upsert_engine_position", side_effect=flaky_upsert),
     ):
-        # Tick 1：發出 P0 保本鎖卡片後 upsert_ch4_meta 失敗
+        # Tick 1：卡片送出後標記寫入失敗
         await cog.run_tick(at(WED, 11, 0))
-        exits_after_t1 = [r for r in h.log_entries("EXIT") if r.get("channel") == "CH4"]
-        assert len(exits_after_t1) == 1
-        meta_t1 = push_state.get_ch4_meta(1, push_state.MODE_DRY_RUN, "NVDA")
-        assert meta_t1 is not None and meta_t1.breakeven_locked is False
-
-        # Tick 2（同實例）：P0 卡去重不重發，但重試 upsert_ch4_meta 並成功寫入
+        positions = push_state.get_engine_positions(1, push_state.MODE_DRY_RUN)
+        assert positions[0].breakeven_notified_date is None
+        # Tick 2：卡片由日誌去重不重發，標記補寫成功
         await cog.run_tick(at(WED, 11, 5))
-        exits_after_t2 = [r for r in h.log_entries("EXIT") if r.get("channel") == "CH4"]
-        assert len(exits_after_t2) == 1
-        meta_t2 = push_state.get_ch4_meta(1, push_state.MODE_DRY_RUN, "NVDA")
-        assert meta_t2 is not None
-        assert meta_t2.breakeven_locked is True
-        assert meta_t2.stop_price == 100.2
+    positions = push_state.get_engine_positions(1, push_state.MODE_DRY_RUN)
+    assert positions[0].breakeven_notified_date == WED.isoformat()
+    assert len([r for r in h.log_entries("EXIT") if r.get("channel") == "CH4"]) == 1
 
-    # 模擬進程重啟（全新 Cog 實例）時若 meta 仍未更新，應由日誌去重並補寫 ch4_meta
-    await orig_upsert(
-        1,
-        push_state.MODE_DRY_RUN,
-        push_state.Ch4Meta(
-            symbol="NVDA",
-            stop_price=96.0,
-            breakeven_locked=False,
-            high_price_bridge=None,
-            catalyst_summary="大型商用合約",
-        ),
-    )
+    # 全新 Cog 實例（模擬重啟）：已標記，不再評估保本卡
     with patch(
         "services.mdd_guard_service.get_effective_mdd_view",
         new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
     ):
         await h.new_cog().run_tick(at(WED, 11, 10))
     assert len([r for r in h.log_entries("EXIT") if r.get("channel") == "CH4"]) == 1
-    meta_restart = push_state.get_ch4_meta(1, push_state.MODE_DRY_RUN, "NVDA")
-    assert meta_restart is not None
-    assert meta_restart.breakeven_locked is True
-    assert meta_restart.stop_price == 100.2
 
 
 async def test_ch4_friday_tail_macro_flatten_and_closed_hours_noop(
@@ -3152,3 +3185,282 @@ async def test_live_dispatch_respects_notif_settings_disabled(h: Harness) -> Non
     ):
         await h.new_cog().run_tick(at(WED, 11, 0))
     h.bot.queue_dm.assert_not_awaited()
+
+
+# ── 持倉同步整合（真實 push_state、無規劃器 mock）──────────────────────
+
+
+def _stop_order(**overrides: Any) -> dict[str, Any]:
+    order: dict[str, Any] = {
+        "symbol": "AAPL",
+        "side": "SELL",
+        "order_type": "STOP",
+        "validity": "GTC_90",
+        "stop_price": 95.0,
+        "quantity": 10,
+        "created_at": "2026-12-01 12:00:00",
+    }
+    order.update(overrides)
+    return order
+
+
+def test_protective_stop_price_takes_highest_and_ignores_unqualified() -> None:
+    now = datetime(2026, 12, 2, 16, 0, tzinfo=timezone.utc)
+    orders = [
+        _stop_order(stop_price=90.0),
+        _stop_order(stop_price=95.0),
+        _stop_order(stop_price=99.0, order_type="STOP_LIMIT"),
+        _stop_order(stop_price=99.0, validity="DAY"),
+        _stop_order(stop_price=99.0, created_at="2026-01-01 12:00:00"),
+        _stop_order(stop_price=99.0, side="BUY"),
+        _stop_order(stop_price=99.0, quantity=5),
+        _stop_order(stop_price=float("nan")),
+        _stop_order(stop_price=99.0, symbol="MSFT"),
+    ]
+    assert mod._protective_stop_price(orders, "AAPL", 10.0, now_utc=now) == 95.0
+    assert mod._protective_stop_price(orders[2:], "AAPL", 10.0, now_utc=now) is None
+    assert mod._has_stop_market_protection(orders, "AAPL", 10.0, now_utc=now) is True
+    assert (
+        mod._has_stop_market_protection(orders[2:], "AAPL", 10.0, now_utc=now) is False
+    )
+
+
+async def _seed_ch1_card(sent: date = WED, stop: float = 92.0) -> None:
+    await push_state.record_entry_card(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.EntryCard(
+            symbol="AAPL",
+            channel=push_state.CHANNEL_CH1,
+            stage=1,
+            sent_trade_date=sent.isoformat(),
+            stop_price=stop,
+            entry_price=100.0,
+            breakout_wall=105.0,
+        ),
+    )
+
+
+async def test_position_sync_integration_entry_p0_exit_then_removal(
+    h: Harness,
+) -> None:
+    h.holdings[1] = [
+        {
+            "symbol": "AAPL",
+            "quantity": 10.0,
+            "avg_cost": 100.0,
+            "acquired_at": WED.isoformat(),
+        }
+    ]
+    await _seed_ch1_card()
+    gex = {"put_wall": 100.0, "gex_profile": {100.0: -5.0}}
+    h.prices["AAPL"] = 95.0
+    with (
+        patch.object(PushEngineDryRunCog, "_phase_position_sync", _REAL_POSITION_SYNC),
+        patch(f"{M}.get_user_active_orders", return_value=[]),
+        patch(f"{M}.fetch_symbol_gex_metrics", new=AsyncMock(return_value=gex)),
+    ):
+        cog = h.new_cog()
+        await cog.run_tick(at(WED, 11, 0))
+        positions = push_state.get_engine_positions(1, push_state.MODE_DRY_RUN)
+        assert [p.symbol for p in positions] == ["AAPL"]
+        assert positions[0].channel == push_state.CHANNEL_CH1
+        assert positions[0].stop_price == 92.0
+        assert positions[0].entry_card_id is not None
+        assert (
+            push_state.get_unconsumed_entry_cards(
+                1, push_state.MODE_DRY_RUN, "2026-12-01"
+            )
+            == []
+        )
+
+        await cog.run_tick(at(WED, 15, 30))
+        exits = [
+            r
+            for r in h.log_entries("EXIT")
+            if r.get("channel") == push_state.CHANNEL_CH1
+        ]
+        assert len(exits) == 1
+        assert exits[0]["payload"]["action"] == "ROTATE_TO_BOXX"
+        call = h.mocks["notify"].await_args
+        assert call is not None
+        assert call.args[1:] == (1, "push_engine_p0_risk")
+        assert call.kwargs["dedup_key"] == "push_live_pos_exit_1_AAPL_TAIL_2026-12-02"
+
+        # 使用者賣出全部持股：隔日同步移除，尾盤不再發任何出場卡
+        h.holdings[1] = []
+        thu = date(2026, 12, 3)
+        await cog.run_tick(at(thu, 15, 30))
+    assert push_state.get_engine_positions(1, push_state.MODE_DRY_RUN) == []
+    after = [r for r in h.log_entries("EXIT") if r.get("trade_date") == thu.isoformat()]
+    assert after == []
+
+
+async def test_position_sync_share_change_keeps_unrelated_columns(h: Harness) -> None:
+    h.holdings[1] = [
+        {
+            "symbol": "AAPL",
+            "quantity": 10.0,
+            "avg_cost": 100.0,
+            "acquired_at": WED.isoformat(),
+        }
+    ]
+    await _seed_ch1_card()
+    with (
+        patch.object(PushEngineDryRunCog, "_phase_position_sync", _REAL_POSITION_SYNC),
+        patch(f"{M}.get_user_active_orders", return_value=[]),
+    ):
+        cog = h.new_cog()
+        await cog.run_tick(at(WED, 11, 0))
+        seeded = push_state.get_engine_positions(1, push_state.MODE_DRY_RUN)[0]
+        await push_state.upsert_engine_position(
+            1,
+            push_state.MODE_DRY_RUN,
+            replace(seeded, breakeven_notified_date="2026-12-02"),
+        )
+        h.holdings[1][0]["quantity"] = 6.0
+        await cog.run_tick(at(WED, 11, 5))
+    after = push_state.get_engine_positions(1, push_state.MODE_DRY_RUN)[0]
+    assert after.shares == 6.0
+    assert after.entry_card_id == seeded.entry_card_id
+    assert after.stop_price == seeded.stop_price == 92.0
+    assert after.breakeven_notified_date == "2026-12-02"
+
+
+async def test_position_sync_protective_stop_lifecycle_for_ch4(h: Harness) -> None:
+    await push_state.record_entry_card(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.EntryCard(
+            symbol="NVDA",
+            channel=push_state.CHANNEL_CH4,
+            stage=0,
+            sent_trade_date=WED.isoformat(),
+            ch4_path="A",
+            stop_price=96.0,
+        ),
+    )
+    h.holdings[1] = [
+        {
+            "symbol": "NVDA",
+            "quantity": 20.0,
+            "avg_cost": 100.0,
+            "acquired_at": WED.isoformat(),
+        }
+    ]
+    orders: list[dict[str, Any]] = []
+    with (
+        patch.object(PushEngineDryRunCog, "_phase_position_sync", _REAL_POSITION_SYNC),
+        patch(f"{M}.get_user_active_orders", side_effect=lambda uid: orders),
+    ):
+        cog = h.new_cog()
+        await cog.run_tick(at(WED, 11, 0))
+        meta = push_state.get_ch4_meta(1, push_state.MODE_DRY_RUN, "NVDA")
+        assert meta is not None
+        assert (meta.stop_price, meta.breakeven_locked) == (96.0, False)
+
+        orders.append(
+            _stop_order(
+                symbol="NVDA",
+                stop_price=100.2,
+                quantity=20,
+                created_at="2026-12-02 14:00:00",
+            )
+        )
+        await cog.run_tick(at(WED, 11, 5))
+        meta = push_state.get_ch4_meta(1, push_state.MODE_DRY_RUN, "NVDA")
+        pos = push_state.get_engine_positions(1, push_state.MODE_DRY_RUN)[0]
+        assert meta is not None
+        assert (meta.stop_price, meta.breakeven_locked) == (100.2, True)
+        assert pos.stop_price == 100.2
+
+        orders.clear()
+        await cog.run_tick(at(WED, 11, 10))
+        meta = push_state.get_ch4_meta(1, push_state.MODE_DRY_RUN, "NVDA")
+        pos = push_state.get_engine_positions(1, push_state.MODE_DRY_RUN)[0]
+        assert meta is not None
+        assert (meta.stop_price, meta.breakeven_locked) == (96.0, False)
+        assert pos.stop_price == 96.0
+
+
+async def test_position_sync_removal_window_unconsumes_card_for_readd(
+    h: Harness,
+) -> None:
+    await _seed_ch1_card()
+    row = {
+        "symbol": "AAPL",
+        "quantity": 10.0,
+        "avg_cost": 100.0,
+        "acquired_at": WED.isoformat(),
+    }
+    h.holdings[1] = [row]
+    with (
+        patch.object(PushEngineDryRunCog, "_phase_position_sync", _REAL_POSITION_SYNC),
+        patch(f"{M}.get_user_active_orders", return_value=[]),
+    ):
+        cog = h.new_cog()
+        await cog.run_tick(at(WED, 11, 0))
+        h.holdings[1] = []
+        await cog.run_tick(at(WED, 11, 5))
+        assert push_state.get_engine_positions(1, push_state.MODE_DRY_RUN) == []
+        h.holdings[1] = [dict(row)]
+        await cog.run_tick(at(WED, 11, 10))
+        assert len(push_state.get_engine_positions(1, push_state.MODE_DRY_RUN)) == 1
+
+        # 視窗外（卡片已超過下一交易日）移除，不撤銷消化
+        h.holdings[1] = []
+        await cog.run_tick(at(date(2026, 12, 7), 11, 0))
+    assert push_state.get_engine_positions(1, push_state.MODE_DRY_RUN) == []
+    assert (
+        push_state.get_unconsumed_entry_cards(1, push_state.MODE_DRY_RUN, "2026-12-01")
+        == []
+    )
+
+
+async def test_real_sync_keeps_breakeven_mark_and_card_emitted_once(
+    h: Harness,
+) -> None:
+    await push_state.record_entry_card(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.EntryCard(
+            symbol="NVDA",
+            channel=push_state.CHANNEL_CH4,
+            stage=0,
+            sent_trade_date=WED.isoformat(),
+            ch4_path="A",
+            stop_price=96.0,
+            breakout_wall=120.0,
+        ),
+    )
+    h.holdings[1] = [
+        {
+            "symbol": "NVDA",
+            "quantity": 20.0,
+            "avg_cost": 100.0,
+            "acquired_at": WED.isoformat(),
+        }
+    ]
+    h.prices["NVDA"] = 103.5
+    thu = date(2026, 12, 3)
+    with (
+        patch.object(PushEngineDryRunCog, "_phase_position_sync", _REAL_POSITION_SYNC),
+        patch(f"{M}.get_user_active_orders", return_value=[]),
+        patch(
+            "services.mdd_guard_service.get_effective_mdd_view",
+            new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+        ),
+    ):
+        cog = h.new_cog()
+        await cog.run_tick(at(WED, 11, 0))
+        await cog.run_tick(at(WED, 11, 5))
+        await cog.run_tick(at(thu, 11, 0))
+    exits = [r for r in h.log_entries("EXIT") if r.get("channel") == "CH4"]
+    assert len(exits) == 1
+    assert exits[0]["payload"]["action"] == "CH4_BREAKEVEN_LOCK"
+    pos = push_state.get_engine_positions(1, push_state.MODE_DRY_RUN)[0]
+    assert pos.breakeven_notified_date == WED.isoformat()
+    meta = push_state.get_ch4_meta(1, push_state.MODE_DRY_RUN, "NVDA")
+    assert meta is not None
+    assert meta.breakeven_locked is False
+    assert meta.stop_price == 96.0

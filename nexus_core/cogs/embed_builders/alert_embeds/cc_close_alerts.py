@@ -19,7 +19,7 @@ def _profit_text(profit_pct: Optional[float]) -> str:
     return "缺值" if profit_pct is None else f"{profit_pct:.1f}%"
 
 
-def _build(title: str, color: discord.Color, lines: list[str]) -> discord.Embed:
+def _build(title: str, color: discord.Color, lines: list[str]) -> NexusEmbed:
     return NexusEmbed(
         title=title,
         description="\n".join(
@@ -45,7 +45,7 @@ def create_cc_close_reminder_embed(
     reasons: Sequence[str],
     reminder_label: str,
     execution_label: str,
-) -> discord.Embed:
+) -> NexusEmbed:
     """09:55 ET 平倉預告卡。"""
     trigger = "、".join(reasons)
     return _build(
@@ -69,7 +69,7 @@ def create_cc_close_execution_embed(
     profit_pct: Optional[float],
     reasons: Sequence[str],
     execution_label: str,
-) -> discord.Embed:
+) -> NexusEmbed:
     """10:00–10:15 ET 平倉執行卡。"""
     trigger = "、".join(reasons)
     return _build(

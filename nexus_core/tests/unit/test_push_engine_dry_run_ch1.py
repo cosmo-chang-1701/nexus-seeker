@@ -16,7 +16,7 @@ from dataclasses import replace
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from typing import Any, Optional
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from cogs.embed_builders._core import NexusEmbed
@@ -48,6 +48,7 @@ from market_analysis.push_engine.sto_cap import (
 )
 from services.account_snapshot import AccountSnapshot
 from services.push_engine_ch1_inputs import Ch1MarketSnapshot, EdgePinNoise
+from services.push_engine_ch4_pathc_inputs import PathCMarketData
 from tests.unit.test_push_engine_dry_run import Harness, M, at, h
 
 __all__ = ["h"]
@@ -187,6 +188,7 @@ class Ch1Harness:
         self.add_error: Optional[Exception] = None
         self.archive_error: Optional[Exception] = None
         self.expired: list[str] = []
+        self.record_entry_card: AsyncMock = AsyncMock(return_value=1)
         self.archived_weeks: list[str] = []
 
     def _watchlist(self) -> Any:
@@ -304,6 +306,26 @@ class Ch1Harness:
         return self.base.log_entries(ch1.EVENT_CH1)
 
 
+async def _blank_path_c(
+    symbol: str, snap: Ch1MarketSnapshot, now_et: datetime, raw_uoa: Any
+) -> PathCMarketData:
+    return PathCMarketData(
+        days_since_t0=None,
+        t0_gap_pct=None,
+        double_beat=None,
+        guidance_raised=None,
+        iv_crush_pct=None,
+        ivr=None,
+        orb60_high=None,
+        t0_body_mid=None,
+        rvol_15m=None,
+        has_new_uoa=None,
+        new_uoa_min_dte=None,
+        ex_weekly_call_wall=None,
+        data_gaps=("測試無資料",),
+    )
+
+
 @pytest.fixture
 def c(h: Harness) -> Generator[Ch1Harness, None, None]:
     env = Ch1Harness(h)
@@ -325,6 +347,7 @@ def c(h: Harness) -> Generator[Ch1Harness, None, None]:
             push_state, "complete_opex_reeval_item", side_effect=env._complete
         ),
         patch.object(push_state, "expire_opex_reeval_items", side_effect=env._expire),
+        patch.object(push_state, "record_entry_card", new=env.record_entry_card),
         patch(
             "services.mdd_guard_service.get_effective_mdd_view",
             return_value=SimpleNamespace(state="NORMAL"),
@@ -332,6 +355,8 @@ def c(h: Harness) -> Generator[Ch1Harness, None, None]:
         patch(f"{N}._t1_p1_symbols", return_value=set()),
         patch(f"{N}.get_holding_quantities_strict", return_value={}),
         patch(f"{N}.load_option_liquidity", return_value=None),
+        # 路徑 C 載入器預設不碰 DB／網路：全缺值，使路徑 C 否決並回到 A/B
+        patch(f"{N}.load_path_c_market_data", side_effect=_blank_path_c),
     ]
     for p in patches:
         p.start()
@@ -920,7 +945,7 @@ async def test_opex_reeval_label_meets_normal(c: Ch1Harness) -> None:
     assert payload["meets_normal"] is True
     assert payload["label"] == (
         "OpEx 後重估（影子樣本：假設 UOA 通過）：CallWall $110.00（空間 +10.00%）R/R 3.33（常態門檻 1.50）"
-        "→ 達標，可於 11:30 ET 後依通道 1 正常評估"
+        "→ 達標，可於 11:30 ET（冬令 00:30／夏令 23:30 UTC+8）後依通道 1 正常評估"
     )
 
 

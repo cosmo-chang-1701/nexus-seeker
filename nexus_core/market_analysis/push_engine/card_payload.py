@@ -28,6 +28,7 @@ from market_analysis.push_engine.ch1_mechanisms import PinNoiseResult, RetestPla
 from market_analysis.push_engine.channel3_rs_leader import RS_MAX_ACTIVE
 from market_analysis.push_engine.channel4_catalyst_rebound import Ch4Evaluation
 from market_analysis.push_engine.clock import format_utc8
+from market_analysis.push_engine.entry_geometry import PreFlipHit
 from market_analysis.push_engine.common import (
     CH4_ACTION_BREAKEVEN_LOCK,
     CH4_ACTION_LIQUIDATE,
@@ -78,6 +79,7 @@ _ENTRY_KIND_TAG: dict[str, str] = {
     "SLOW_BULL_EXEMPT": "慢牛豁免",
     "RETEST": "回踩切入",
     "CH4_DUAL_RESONANCE": "短線雙週期反轉共振",
+    "CH4_PEAD": "財報後 PEAD 零股（路徑 C）",
 }
 # 通道 4 路徑 A 沿用 CH4_DUAL_RESONANCE 型態，但卡片須標示實際准入路徑
 _CH4_PATH_A_TAG: str = "日線動能（路徑 A）"
@@ -715,6 +717,62 @@ def build_p0_card(
     )
 
 
+_STOPOUT_RED_LINE: str = (
+    "今日已暫停所有新倉、加碼與 −3x 反向 ETF 買進"
+    "（次一交易日 09:30 ET（冬令 22:30／夏令 21:30 UTC+8）開盤重置）"
+)
+_STOPOUT_LOCK_LINE: str = (
+    "同日停損鎖已啟用：通道 1／2／3／4 新倉與加碼推播暫停，−3x 反向 ETF 買進鎖定"
+)
+_STOPOUT_EXIT_LINE: str = "出場、停損預警與排程執行卡照常推送"
+_STOPOUT_HOLDING_GONE_LINE: str = (
+    "帳上已無此持股：若為已成交的舊委託，請以 /remove_order 刪除，"
+    "否則每個交易日都會再次鎖定新倉"
+)
+
+
+def build_long_stopout_card(
+    symbol: str,
+    last_price: Optional[float],
+    stop_price: Optional[float],
+    generated_at: datetime,
+    *,
+    holding_gone: bool = False,
+) -> P0CardPayload:
+    """多頭停損觸價的 P0 卡；缺價格仍出卡（以「缺值」呈現）。
+
+    Raises:
+        CardRefused: symbol 為空。
+    """
+    sym = symbol.strip().upper()
+    if not sym:
+        raise CardRefused("停損卡要求標的代號")
+    lines = [
+        f"現價 {_money(last_price)} 已觸及停損 {_money(stop_price)}（STOP 委託）",
+        "請至券商確認停損成交，並以 /edit_holding 或 /remove_holding 更新持倉",
+        _STOPOUT_LOCK_LINE,
+        _STOPOUT_EXIT_LINE,
+    ]
+    if holding_gone:
+        lines.append(_STOPOUT_HOLDING_GONE_LINE)
+    return P0CardPayload(
+        title=f"[P0 緊急風控] {sym}｜多頭停損觸價（防雙巴鎖）",
+        red_line=_STOPOUT_RED_LINE,
+        lines=tuple(lines),
+        footer=format_utc8(generated_at),
+    )
+
+
+def build_long_stopout_lock_card(generated_at: datetime) -> P0CardPayload:
+    """停損鎖已啟用的通用 P0 卡（不含標的與價格）。"""
+    return P0CardPayload(
+        title="[P0 緊急風控] 多頭停損鎖已啟用（防雙巴鎖）",
+        red_line=_STOPOUT_RED_LINE,
+        lines=("今日已偵測到多單停損觸價", _STOPOUT_LOCK_LINE, _STOPOUT_EXIT_LINE),
+        footer=format_utc8(generated_at),
+    )
+
+
 def build_regime_c_card(
     branch: str,
     lines: Sequence[str],
@@ -801,7 +859,7 @@ def _sto_provisional_cap_lines(
     lines: list[str] = [
         f"{evaluation.symbol}｜{channel_label}｜PROVISIONAL_CAP_WARNING（盤中 STO 暫定封頂警示）",
         strike_line,
-        "不直接阻擋當下進場：待盤後（16:15 ET）方向確認及次日開盤前 OI 增量兩階段驗證",
+        "不直接阻擋當下進場：待盤後（16:15 ET，冬令 05:15／夏令 04:15 UTC+8）方向確認及次日開盤前 OI 增量兩階段驗證",
     ]
     extra = evaluation.notes or evaluation.reasons
     lines.extend(_clean(t) for t in extra)
@@ -853,6 +911,36 @@ def build_p2_card(
         source = evaluation.notes or evaluation.reasons
         lines = tuple(_clean(t) for t in source) or ("無補充說明",)
     return P2CardPayload(title=title, lines=lines, footer=format_utc8(generated_at))
+
+
+def build_preflip_watch_card(
+    symbol: str,
+    hit: PreFlipHit,
+    spot: float,
+    flip: float,
+    generated_at: datetime,
+) -> P2CardPayload:
+    """組裝「蓄力強勢股觀察」P2 卡（Gamma Flip 前哨，僅觀察排序、不下單）。
+
+    Raises:
+        CardRefused: 現價或有效 Gamma Flip 缺失或非有限值。
+    """
+    if not (math.isfinite(spot) and math.isfinite(flip)):
+        raise CardRefused("現價或有效 Gamma Flip 缺失，拒絕出卡")
+    if not (math.isfinite(hit.dist_pct) and math.isfinite(hit.d_momentum)):
+        raise CardRefused("前哨距離或日線動能缺失，拒絕出卡")
+    return P2CardPayload(
+        title=f"[P2 蓄力強勢股觀察] {symbol.upper()}",
+        lines=(
+            f"現價 {_money(spot)} 位於有效 Gamma Flip {_money(flip)} "
+            f"下方 {hit.dist_pct:.2f}%（< 1.5%）",
+            f"日線動能 D = {hit.d_momentum:+.1f}（> +20）",
+            "供通道 4 路徑 B 追蹤：站上 Flip 且 65m > 0、15m > 0、"
+            "現價 ≥ Session VWAP 後，依通道 4 既有閘門評估",
+            "僅觀察排序，不放寬任何進場或停損門檻，不下單",
+        ),
+        footer=format_utc8(generated_at),
+    )
 
 
 def build_schedule_card(
