@@ -358,13 +358,27 @@ def ch4_momentum_paths(
     m15: Optional[float],
     spot: Optional[float],
     session_vwap: Optional[float],
+    d_color: Optional[str] = None,
+    d_prev: Optional[float] = None,
+    d_green_dot: bool = False,
 ) -> Ch4MomentumPaths:
-    """通道 4 動能路徑（僅動能部分，催化劑條件由呼叫端把關）。不檢查 W／3D。
+    """通道 4 動能路徑。不檢查 W／3D。
 
-    路徑 A：D > 0、15m > 0、現價 ≥ VWAP；路徑 B：65m > 0、15m > 0、現價 ≥ VWAP。
+    路徑 A：日線動能合格、15m > 0、現價 ≥ VWAP；路徑 B：65m > 0、15m > 0、現價 ≥ VWAP。
+    日線動能合格：D 有限且（D > 0，或 D < 0 且顏色 Golden／較前值收斂上升）。
+    綠點僅在 D > 0 時有效（已含於 D > 0）；D 為 0、缺失或非有限一律不合格。
     """
     reasons: list[str] = []
-    d_ok = _positive(d) is not None
+    d_converging = (
+        d is not None
+        and math.isfinite(d)
+        and d < 0
+        and (
+            d_color == "Golden"
+            or (d_prev is not None and math.isfinite(d_prev) and d > d_prev)
+        )
+    )
+    d_ok = _positive(d) is not None or d_converging
     m65_ok = _positive(m65) is not None
     m15_ok = _positive(m15) is not None
     s = _positive(spot)
@@ -379,7 +393,7 @@ def ch4_momentum_paths(
     elif s is not None and not above_vwap:
         reasons.append("現價低於當日 VWAP")
     if not d_ok:
-        reasons.append("路徑 A：日線 D 未大於 0 或缺失")
+        reasons.append("路徑 A：日線 D 未大於 0、未由負收斂轉強或缺失")
     if not m65_ok:
         reasons.append("路徑 B：65 分鐘動能（65m）未轉正或缺失")
     common_ok = m15_ok and above_vwap

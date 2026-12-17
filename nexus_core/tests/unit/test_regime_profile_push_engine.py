@@ -275,13 +275,16 @@ def test_baseline_channel4_strings() -> None:
     result = c4.evaluate_channel4(_ch4(), REGIME_A, NOON)
     assert (result.status, result.target_shares) == ("ENTRY", 25)
     assert result.notes == (
+        "路徑 A（日線動能）准入：D > 0、綠點或由負收斂轉強，且 15m > 0，"
+        "站上 Flip 與 Session VWAP（不要求 65m 與催化劑）；浮盈 +3.0% 立即上移保本鎖",
+        "催化劑標註：Tier-1 投行升評（僅標註，不作准入條件）",
         "停損寬度 6.00%：0.30% NAV 風險預算限縮股數為 25 股（名目上限可買 30 股）",
         "−15% 跳空壓力：25 股 × $200.00 × 15% = $750.00（0.75% NAV）",
         "零股催化反彈部位嚴禁開立 Covered Call（CC）或買入 −3x 反向槓桿 ETF",
     )
     assert result.reasons == (
-        "通道 4 四道鎖全過：具可驗證催化劑、正 Gamma 且站上 VWAP、"
-        "有效空間充足（停損 $188.00、25 股）",
+        "通道 4 日線動能（路徑 A）進場：D > 0、綠點或由負收斂轉強，且 15m > 0、"
+        "正 Gamma 站上 VWAP、有效空間與 R/R 達標（停損 $188.00、25 股）",
     )
 
 
@@ -512,7 +515,7 @@ def test_ch4_nominal_binding_boundary(
 def test_expanded_channel4_entry_and_budget() -> None:
     r = c4.evaluate_channel4(_ch4(atr_15m=10.0), REGIME_A, NOON, profile=AGG)
     assert (r.status, r.target_shares) == ("ENTRY", 40)
-    assert r.notes[0] == (
+    assert r.notes[2] == (
         "停損寬度 7.50%：0.60% NAV 風險預算限縮股數為 40 股（名目上限可買 50 股）"
     )
     held = _ch4(current_non_boxx_equity=30_000.0)

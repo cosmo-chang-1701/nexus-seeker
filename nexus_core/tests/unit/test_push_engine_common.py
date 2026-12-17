@@ -12,6 +12,7 @@ from market_analysis.push_engine.common import (
     CH4_ACTION_MACRO_FLATTEN,
     CH4_ACTION_MACRO_KEEP,
     CH4_ACTION_TIME_STOP,
+    CH4_EARNINGS_LOCK_DAYS,
     CH4_MAX_ACTIVE,
     CH4_GAP_SHOCK_PCT,
     CH4_MAX_PAIN_MAX_DEVIATION_PCT,
@@ -25,6 +26,7 @@ from market_analysis.push_engine.common import (
     ExitDecision,
     MomentumSnapshot,
     WatchKind,
+    ch4_breakeven_trigger_pct,
     evaluate_common_vetoes,
     gap_shock_loss_pct_of_nav,
     max_loss_pct_of_nav,
@@ -35,6 +37,11 @@ from market_analysis.push_engine.common import (
     shares_for_capital_pct,
 )
 from market_analysis.dynamic_rollover.regime_hedge_sizing import EARNINGS_ISOLATION_DAYS
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_AGGRESSIVE,
+    REGIME_PROFILE_CONSERVATIVE,
+    RegimeRiskProfile,
+)
 from market_analysis.squeeze_entry.timeframes import TimeframeState
 
 TODAY = date(2026, 12, 2)
@@ -428,3 +435,44 @@ def test_momentum_snapshot_ch4_fields_and_release_invariant() -> None:
     # WatchKind 包含 STO_PROVISIONAL_CAP
     wk: WatchKind = "STO_PROVISIONAL_CAP"
     assert wk == "STO_PROVISIONAL_CAP"
+
+
+@pytest.mark.parametrize("offset", [0, 1, 2, 3])
+def test_ch4_earnings_lock_covers_72h(offset: int) -> None:
+    passed, reasons = _veto("CH4", earnings=TODAY + timedelta(days=offset))
+    assert CH4_EARNINGS_LOCK_DAYS == 3
+    assert passed is False
+    assert reasons == (f"財報隔離：距財報 {offset} 天（≤ 3 天，通道 4 ≈ 72 小時內）",)
+
+
+@pytest.mark.parametrize("offset", [4, -1])
+def test_ch4_earnings_outside_lock_passes(offset: int) -> None:
+    assert _veto("CH4", earnings=TODAY + timedelta(days=offset)) == (True, ())
+
+
+@pytest.mark.parametrize("channel", ["CH1", "STAGE0", "RS_LEADER"])
+def test_other_channels_keep_48h_lock(channel: Channel) -> None:
+    assert _veto(channel, earnings=TODAY + timedelta(days=2)) == (
+        False,
+        ("財報隔離：距財報 2 天（≤ 2 天 ≈ 48 小時內）",),
+    )
+    assert _veto(channel, earnings=TODAY + timedelta(days=3)) == (True, ())
+
+
+@pytest.mark.parametrize(
+    ("path", "profile", "expected"),
+    [
+        ("A", REGIME_PROFILE_CONSERVATIVE, 3.0),
+        ("B", REGIME_PROFILE_CONSERVATIVE, 2.5),
+        ("C", REGIME_PROFILE_CONSERVATIVE, 2.5),
+        (None, REGIME_PROFILE_CONSERVATIVE, 2.5),
+        ("A", REGIME_PROFILE_AGGRESSIVE, 2.5),
+        ("B", REGIME_PROFILE_AGGRESSIVE, 2.5),
+        ("C", REGIME_PROFILE_AGGRESSIVE, 2.5),
+        (None, REGIME_PROFILE_AGGRESSIVE, 2.5),
+    ],
+)
+def test_ch4_breakeven_trigger_pct(
+    path: Optional[str], profile: RegimeRiskProfile, expected: float
+) -> None:
+    assert ch4_breakeven_trigger_pct(path, profile) == expected

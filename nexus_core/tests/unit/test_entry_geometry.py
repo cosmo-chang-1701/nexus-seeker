@@ -337,3 +337,43 @@ def test_pre_flip_watch_bad_spot(spot: Optional[float]) -> None:
         eg.pre_flip_watch(spot=spot, effective_gamma_flip=101.0, d_momentum=25.0)
         is None
     )
+
+
+@pytest.mark.parametrize(
+    ("d", "d_color", "d_prev", "green_dot", "expected"),
+    [
+        (1.0, None, None, False, True),
+        (-5.0, "Golden", None, False, True),
+        (-5.0, None, -8.0, False, True),
+        (-5.0, None, math.nan, False, False),
+        (-5.0, None, -2.0, False, False),
+        (-5.0, None, None, True, False),
+        (math.nan, "Golden", -8.0, True, False),
+        (None, "Golden", -8.0, True, False),
+        (math.inf, None, None, True, False),
+        (0.0, "Golden", -8.0, True, False),
+        (2.0, None, None, True, True),
+    ],
+)
+def test_ch4_path_a_daily_momentum(
+    d: Optional[float],
+    d_color: Optional[str],
+    d_prev: Optional[float],
+    green_dot: bool,
+    expected: bool,
+) -> None:
+    paths = eg.ch4_momentum_paths(
+        d=d,
+        m65=1.0,
+        m15=1.0,
+        spot=101.0,
+        session_vwap=100.0,
+        d_color=d_color,
+        d_prev=d_prev,
+        d_green_dot=green_dot,
+    )
+    assert paths.path_a is expected
+    assert paths.path_b is True
+    assert ("路徑 A：日線 D 未大於 0、未由負收斂轉強或缺失" in paths.reasons) is (
+        not expected
+    )
