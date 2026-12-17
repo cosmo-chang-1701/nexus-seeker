@@ -715,6 +715,62 @@ def build_p0_card(
     )
 
 
+_STOPOUT_RED_LINE: str = (
+    "今日已暫停所有新倉、加碼與 −3x 反向 ETF 買進"
+    "（次一交易日 09:30 ET（冬令 22:30／夏令 21:30 UTC+8）開盤重置）"
+)
+_STOPOUT_LOCK_LINE: str = (
+    "同日停損鎖已啟用：通道 1／2／3／4 新倉與加碼推播暫停，−3x 反向 ETF 買進鎖定"
+)
+_STOPOUT_EXIT_LINE: str = "出場、停損預警與排程執行卡照常推送"
+_STOPOUT_HOLDING_GONE_LINE: str = (
+    "帳上已無此持股：若為已成交的舊委託，請以 /remove_order 刪除，"
+    "否則每個交易日都會再次鎖定新倉"
+)
+
+
+def build_long_stopout_card(
+    symbol: str,
+    last_price: Optional[float],
+    stop_price: Optional[float],
+    generated_at: datetime,
+    *,
+    holding_gone: bool = False,
+) -> P0CardPayload:
+    """多頭停損觸價的 P0 卡；缺價格仍出卡（以「缺值」呈現）。
+
+    Raises:
+        CardRefused: symbol 為空。
+    """
+    sym = symbol.strip().upper()
+    if not sym:
+        raise CardRefused("停損卡要求標的代號")
+    lines = [
+        f"現價 {_money(last_price)} 已觸及停損 {_money(stop_price)}（STOP 委託）",
+        "請至券商確認停損成交，並以 /edit_holding 或 /remove_holding 更新持倉",
+        _STOPOUT_LOCK_LINE,
+        _STOPOUT_EXIT_LINE,
+    ]
+    if holding_gone:
+        lines.append(_STOPOUT_HOLDING_GONE_LINE)
+    return P0CardPayload(
+        title=f"[P0 緊急風控] {sym}｜多頭停損觸價（防雙巴鎖）",
+        red_line=_STOPOUT_RED_LINE,
+        lines=tuple(lines),
+        footer=format_utc8(generated_at),
+    )
+
+
+def build_long_stopout_lock_card(generated_at: datetime) -> P0CardPayload:
+    """停損鎖已啟用的通用 P0 卡（不含標的與價格）。"""
+    return P0CardPayload(
+        title="[P0 緊急風控] 多頭停損鎖已啟用（防雙巴鎖）",
+        red_line=_STOPOUT_RED_LINE,
+        lines=("今日已偵測到多單停損觸價", _STOPOUT_LOCK_LINE, _STOPOUT_EXIT_LINE),
+        footer=format_utc8(generated_at),
+    )
+
+
 def build_regime_c_card(
     branch: str,
     lines: Sequence[str],
@@ -801,7 +857,7 @@ def _sto_provisional_cap_lines(
     lines: list[str] = [
         f"{evaluation.symbol}｜{channel_label}｜PROVISIONAL_CAP_WARNING（盤中 STO 暫定封頂警示）",
         strike_line,
-        "不直接阻擋當下進場：待盤後（16:15 ET）方向確認及次日開盤前 OI 增量兩階段驗證",
+        "不直接阻擋當下進場：待盤後（16:15 ET，冬令 05:15／夏令 04:15 UTC+8）方向確認及次日開盤前 OI 增量兩階段驗證",
     ]
     extra = evaluation.notes or evaluation.reasons
     lines.extend(_clean(t) for t in extra)

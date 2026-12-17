@@ -62,7 +62,11 @@ def test_buffer_boundary_exact_triggers() -> None:
     assert d.should_act and d.priority == "P0" and d.action == "LIQUIDATE_MINUS3X"
     assert d.schedule_next_day
     assert len(d.reasons) == 1 and "緩衝" in d.reasons[0]
-    assert any("09:55 ET" in n and "10:00 ET" in n for n in d.notes)
+    assert any(
+        "09:55 ET（冬令 22:55／夏令 21:55 UTC+8）" in n
+        and "10:00 ET（冬令 23:00／夏令 22:00 UTC+8）" in n
+        for n in d.notes
+    )
 
 
 def test_buffer_just_above_and_below() -> None:

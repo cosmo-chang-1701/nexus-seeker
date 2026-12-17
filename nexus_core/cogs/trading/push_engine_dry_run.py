@@ -57,7 +57,7 @@ import math
 import numbers
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Literal, Optional, cast
+from typing import Any, Awaitable, Callable, Literal, Optional, cast
 
 import pandas as pd
 
@@ -65,6 +65,7 @@ import config
 import market_time
 from cogs.embed_builders._core import NexusEmbed
 from cogs.embed_builders.push_engine_embeds import (
+    apply_mode_label,
     build_push_p0_embed,
     build_push_schedule_embed,
 )
@@ -98,6 +99,8 @@ from market_analysis.index_microstructure import (
 from market_analysis.push_engine.card_payload import (
     CardRefused,
     P0CardPayload,
+    build_long_stopout_card,
+    build_long_stopout_lock_card,
     build_p0_card,
     build_regime_c_card,
     build_schedule_card,
@@ -145,6 +148,7 @@ from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
     RegimeRiskProfile,
     effective_entry_profile,
+    profile_mode_label,
 )
 from market_analysis.push_engine.silence_gate import (
     DAILY_CIRCUIT_BREAKER_MAX_TRADES,
@@ -245,6 +249,8 @@ VERDICT_INFO = "INFO"
 
 # 體制 C 分派列的 channel 標記（重啟後以此回推當日是否已派發）
 CHANNEL_REGIME_C = "REGIME_C"
+# 多頭停損鎖 P0 卡的 channel 標記
+CHANNEL_LONG_STOPOUT = "LONG_STOPOUT"
 
 CC_UNLOCK_CACHE_MINUTES = 30
 LOG_SCAN_LIMIT = 5000
@@ -256,7 +262,7 @@ _NON_CORE_SYMBOLS: frozenset[str] = (
 )
 REGIME_C_REASON_TAGS: tuple[str, ...] = ("無基差背離資料來源",)
 
-_REMINDER_DEADLINE_NOTE = "今日 10:00 ET 開盤穩定後執行"
+_REMINDER_DEADLINE_NOTE = "今日 10:00 ET（冬令 23:00／夏令 22:00 UTC+8）開盤穩定後執行"
 
 
 # ── 小工具 ───────────────────────────────────────────────────────────
@@ -524,6 +530,8 @@ class PushEngineDryRunCog(commands.Cog):
         self._done: BoundedCache = BoundedCache(max_size=128)
         self._session_cache: BoundedCache = BoundedCache(max_size=16)
         self._stopout_seen: BoundedCache = BoundedCache(max_size=512)
+        # 停損 P0 卡已送出記號：(日期, 使用者, 標的) 與 (日期, 使用者)
+        self._stopout_card_seen: BoundedCache = BoundedCache(max_size=1024)
         self._ch4_exit_seen: BoundedCache = BoundedCache(max_size=256)
         self._pos_exit_seen: BoundedCache = BoundedCache(max_size=256)
         self._regime_state: Optional[_RegimeMemory] = None
@@ -989,6 +997,7 @@ class PushEngineDryRunCog(commands.Cog):
         embed: Optional[NexusEmbed] = None,
         notif_channel: Optional[NotificationKey] = None,
         dedup_key: Optional[str] = None,
+        on_sent: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> GateDecision:
         has_live_dm = embed is not None and notif_channel is not None
         decision = await self._gate(
@@ -1036,6 +1045,9 @@ class PushEngineDryRunCog(commands.Cog):
             raise
         if decision.allowed and has_live_dm:
             assert embed is not None and notif_channel is not None
+            apply_mode_label(
+                embed, await self._mode_label(tick, user_id, request.priority)
+            )
             sent = False
             maybe_queued = False
             try:
@@ -1069,10 +1081,37 @@ class PushEngineDryRunCog(commands.Cog):
                     logger.warning(
                         f"[PushEngineDryRun] 寫入冷卻失敗 ({decision.cooldown_key}): {exc}"
                     )
+            # notify 拋例外時 DM 可能已入列，同樣視為已交付
+            if on_sent is not None and (sent or maybe_queued):
+                try:
+                    await on_sent()
+                except Exception as exc:
+                    logger.warning(
+                        f"[PushEngineDryRun] 使用者 {user_id} 推播後回呼失敗: {exc}"
+                    )
         return decision
+
+    async def _mode_label(self, tick: _Tick, user_id: int, priority: str) -> str:
+        """卡片標題的模式前綴；P0 用守門參數組，其餘用進場參數組。"""
+        try:
+            if priority == "P0":
+                return profile_mode_label(await self._guard_profile(tick, user_id))
+            return profile_mode_label(await self._entry_profile(tick, user_id))
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} 解析模式標籤失敗，以保守模式標示: {exc}"
+            )
+            return profile_mode_label(None)
 
     # ── 第 2 項：STOP 觸價 → mark_long_stopout ──────────────────────────
     async def _phase_stop_touches(self, tick: _Tick) -> None:
+        """STOP 觸價 → 同日停損鎖，並推播 P0 停損卡。
+
+        重置語意：停損鎖以美東曆日（`tick.date_text`）為鍵，寫入端（本階段與
+        T+1 pipeline）與讀取端都只在正規交易時段（pipeline 另含收盤後 15 分鐘）
+        運作，因此實際上於次一交易日 09:30 ET 重置；不使用
+        23/5 交易日換日規則，不會在 21:00 ET 換日。
+        """
         if not self._in_regular_session(tick):
             return
         orders = await asyncio.to_thread(get_all_active_orders)
@@ -1103,8 +1142,6 @@ class PushEngineDryRunCog(commands.Cog):
             logger.info(
                 f"[PushEngineDryRun] 略過 {skipped_buy} 張 BUY 方向的 STOP 委託（不視為多單停損）"
             )
-        if not views:
-            return
 
         prices: dict[str, float] = {}
         for symbol in sorted({v.symbol for v in views}):
@@ -1119,6 +1156,16 @@ class PushEngineDryRunCog(commands.Cog):
             try:
                 await push_state.mark_long_stopout(user_id, MODE, tick.date_text)
                 tick.daily.pop(user_id, None)
+                if not self._stopout_card_seen.get(seen_key):
+                    await self._emit_stopout_card(
+                        tick,
+                        user_id,
+                        symbol,
+                        prices.get(symbol),
+                        stop_by_key.get((user_id, symbol)),
+                    )
+                    self._stopout_card_seen[seen_key] = True
+                    self._stopout_card_seen[f"{tick.date_text}:{user_id}"] = True
                 state_rows = await self._log_rows(tick)
                 if state_rows is None:
                     continue  # 日誌未知：寧可少寫，不標記已處理，下一輪重試
@@ -1147,6 +1194,85 @@ class PushEngineDryRunCog(commands.Cog):
             except Exception:
                 logger.exception(
                     f"[PushEngineDryRun] 處理使用者 {user_id} {symbol} 停損觸價失敗"
+                )
+
+        await self._emit_stopout_lock_cards(tick)
+
+    async def _emit_stopout_card(
+        self,
+        tick: _Tick,
+        user_id: int,
+        symbol: str,
+        last_price: Optional[float],
+        stop_price: Optional[float],
+    ) -> None:
+        holding_gone = False
+        try:
+            quantities = await asyncio.to_thread(get_holding_quantities_strict, user_id)
+            if symbol not in quantities:
+                holding_gone = True
+            else:
+                qty = _finite(quantities[symbol])
+                holding_gone = qty is not None and qty <= 0
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取使用者 {user_id} 持股失敗，停損卡不加註: {exc}"
+            )
+        card = build_long_stopout_card(
+            symbol, last_price, stop_price, tick.now_et, holding_gone=holding_gone
+        )
+        await self._gate_and_record(
+            tick,
+            user_id,
+            SignalRequest(
+                priority="P0",
+                kind="EXIT",
+                symbol=symbol,
+                channel=CHANNEL_LONG_STOPOUT,
+            ),
+            event_kind=EVENT_EXIT,
+            reasons=("多單停損單觸價：今日新倉、加碼與 −3x 買入鎖定",),
+            payload=card.to_dict(),
+            channel=CHANNEL_LONG_STOPOUT,
+            embed=build_push_p0_embed(card),
+            notif_channel="push_engine_p0_risk",
+            dedup_key=f"push_live_stopout_{user_id}_{symbol}_{tick.date_text}",
+        )
+
+    async def _emit_stopout_lock_cards(self, tick: _Tick) -> None:
+        """停損鎖由其他路徑（T+1 LIVE）寫入時，每位使用者每日補送一張通用 P0 卡。"""
+        users = await self._all_user_ids()
+        if users is None:
+            return
+        for user_id in users:
+            seen_key = f"{tick.date_text}:{user_id}"
+            if self._stopout_card_seen.get(seen_key):
+                continue
+            try:
+                locked = await asyncio.to_thread(
+                    push_state.has_long_stopout_any_mode, user_id, tick.date_text
+                )
+                if locked is not True:
+                    continue
+                card = build_long_stopout_lock_card(tick.now_et)
+                await self._gate_and_record(
+                    tick,
+                    user_id,
+                    SignalRequest(
+                        priority="P0", kind="EXIT", channel=CHANNEL_LONG_STOPOUT
+                    ),
+                    event_kind=EVENT_EXIT,
+                    reasons=("多單停損鎖已啟用：今日新倉、加碼與 −3x 買入鎖定",),
+                    payload=card.to_dict(),
+                    channel=CHANNEL_LONG_STOPOUT,
+                    embed=build_push_p0_embed(card),
+                    notif_channel="push_engine_p0_risk",
+                    dedup_key=f"push_live_stopout_any_{user_id}_{tick.date_text}",
+                )
+                self._stopout_card_seen[seen_key] = True
+            except Exception as exc:
+                logger.warning(
+                    f"[PushEngineDryRun] 使用者 {user_id} 停損鎖通知失敗，下一輪重試: {exc}"
                 )
 
     # ── 第 1 項：體制輪詢與轉入 C 分派 ──────────────────────────────────

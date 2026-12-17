@@ -360,6 +360,11 @@ def assert_only_dry_run_modes(h: Harness) -> None:
         assert call.args[1] == push_state.MODE_DRY_RUN
 
 
+def regime_c_rows(h: Harness) -> list[dict[str, Any]]:
+    """體制 C 分派的 EXIT 列（排除停損鎖 P0 卡的 EXIT 列）。"""
+    return [r for r in h.log_entries("EXIT") if r["channel"] == mod.CHANNEL_REGIME_C]
+
+
 def minus3x_row(symbol: str = "SQQQ", qty: Any = 100.0) -> dict[str, Any]:
     return {
         "symbol": symbol,
@@ -518,7 +523,7 @@ async def test_regime_c_dispatch_red_line_per_branch(
     h.stopout = stopout
     h.inputs = INPUTS_C
     await h.new_cog().run_tick(at(WED, 11, 0))
-    row = h.log_entries("EXIT")[0]
+    row = regime_c_rows(h)[0]
     assert branch in " ".join(row["reasons"])
     assert (row["payload"]["red_line"] is not None) is has_red_line
 
@@ -1317,7 +1322,7 @@ async def test_stopout_before_regime_c_dispatch_blocks_minus3x(h: Harness) -> No
 
     h.mocks["mark_stopout"].side_effect = mark
     await h.new_cog().run_tick(at(WED, 11, 0))
-    assert "BLOCKED_STOPOUT" in " ".join(h.log_entries("EXIT")[0]["reasons"])
+    assert "BLOCKED_STOPOUT" in " ".join(regime_c_rows(h)[0]["reasons"])
 
 
 async def test_stopout_flag_blocks_minus3x_buy_in_gate(h: Harness) -> None:
