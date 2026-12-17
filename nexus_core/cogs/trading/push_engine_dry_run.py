@@ -118,6 +118,7 @@ from market_analysis.push_engine.common import (
     CH4_ACTION_MACRO_KEEP,
     Channel,
     ExitDecision,
+    ch4_breakeven_trigger_pct,
     gap_shock_loss_pct_of_nav,
 )
 from market_analysis.push_engine.exits_hedge_cc import (
@@ -2049,6 +2050,7 @@ class PushEngineDryRunCog(commands.Cog):
             meta.stop_price,
             first_call_wall,
             profile=profile,
+            trigger_gain_pct=ch4_breakeven_trigger_pct(ch4_pos.ch4_path, profile),
         )
         if not be_decision.should_act or entry_price is None:
             return
