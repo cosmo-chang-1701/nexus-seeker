@@ -2,7 +2,8 @@
 
 涵蓋每日計數（active_trades_today / has_long_stopout_today）、持倉通道
 （CH1 / STAGE0 / RS_LEADER / CH4）、備兌買權旗標、冷卻、排程動作佇列、
-乾跑決策日誌、STO 物理封頂兩階段驗證狀態與通道 4 持倉中繼資料。
+乾跑決策日誌、STO 物理封頂兩階段驗證狀態、通道 4 持倉中繼資料與 P1 進場卡帳本
+（含持倉同步用的 T+1 P1 實推紀錄讀取）。
 
 - 所有表皆帶 `mode`（`DRY_RUN` | `LIVE`），本輪僅寫入 `DRY_RUN`。
 - 每日計數惰性重置：呼叫端傳入 ET `session_date`；已存列的 `trade_date` 不同時，
@@ -18,7 +19,7 @@ import logging
 import math
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Mapping, Optional, Sequence, cast
 
 from database.connection import (
@@ -41,6 +42,13 @@ CHANNEL_CH1 = "CH1"
 CHANNEL_STAGE0 = "STAGE0"
 CHANNEL_RS_LEADER = "RS_LEADER"
 CHANNEL_CH4 = "CH4"
+
+SOURCE_ENGINE_P1 = "ENGINE_P1"
+SOURCE_T1_P1 = "T1_P1"
+CH4_PATHS = ("A", "B", "C")
+
+_ENTRY_CHANNELS = (CHANNEL_CH1, CHANNEL_STAGE0, CHANNEL_RS_LEADER, CHANNEL_CH4)
+_ENTRY_SOURCES = (SOURCE_ENGINE_P1, SOURCE_T1_P1)
 
 ACTION_MINUS3X_LIQUIDATE = "MINUS3X_LIQUIDATE"
 ACTION_BREAKDOWN_EXECUTE = "BREAKDOWN_EXECUTE"
@@ -90,6 +98,14 @@ class EnginePosition:
     capital_pct: Optional[float]
     breakout_wall: Optional[float]
     opened_trade_date: Optional[str]
+    ch4_path: Optional[str] = None
+    stop_price: Optional[float] = None
+    call_wall_at_entry: Optional[float] = None
+    put_wall_at_entry: Optional[float] = None
+    entry_low: Optional[float] = None
+    source: Optional[str] = None
+    entry_card_id: Optional[int] = None
+    breakeven_notified_date: Optional[str] = None  # 保本卡送出的 ET 交易日
 
 
 @dataclass(frozen=True)
@@ -157,6 +173,37 @@ class Ch4Meta:
     catalyst_summary: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class EntryCard:
+    """已送出的 P1 進場卡（帳本列）。"""
+
+    symbol: str
+    channel: str
+    stage: int
+    sent_trade_date: str
+    source: str = SOURCE_ENGINE_P1
+    ch4_path: Optional[str] = None
+    entry_price: Optional[float] = None
+    stop_price: Optional[float] = None
+    target_shares: Optional[int] = None
+    call_wall_at_entry: Optional[float] = None
+    put_wall_at_entry: Optional[float] = None
+    breakout_wall: Optional[float] = None
+    entry_low: Optional[float] = None
+    id: Optional[int] = None
+    consumed_at: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class T1P1Send:
+    """一筆 T+1 P1 准入卡實推紀錄。"""
+
+    symbol: str
+    sent_trade_date: str
+    old_wall: Optional[float]
+    event_close: Optional[float]
+
+
 def _validate_mode(mode: str) -> None:
     """驗證執行模式，避免未定義模式污染狀態表。"""
     if mode not in (MODE_DRY_RUN, MODE_LIVE):
@@ -168,6 +215,59 @@ def _finite_or_none(value: Optional[float]) -> Optional[float]:
     if value is None or not math.isfinite(value):
         return None
     return float(value)
+
+
+def _validate_ch4_path(ch4_path: Optional[str]) -> None:
+    """通道 4 路徑僅接受缺值或 A／B／C。"""
+    if ch4_path is not None and ch4_path not in CH4_PATHS:
+        raise ValueError(f"未知的 ch4_path: {ch4_path}")
+
+
+def _entry_card_params(user_id: int, mode: str, card: EntryCard) -> tuple[Any, ...]:
+    """驗證進場卡並轉為寫入參數；任一規則不符即拋 ValueError。"""
+    _validate_mode(mode)
+    symbol = card.symbol.strip().upper()
+    if not symbol:
+        raise ValueError("標的不可為空")
+    if card.channel not in _ENTRY_CHANNELS:
+        raise ValueError(f"未知的 channel: {card.channel}")
+    stage = card.stage
+    if not isinstance(stage, int) or isinstance(stage, bool):
+        raise ValueError(f"stage 必須為整數: {stage!r}")
+    if card.channel == CHANNEL_CH1:
+        if not 1 <= stage <= 3:
+            raise ValueError(f"CH1 的 stage 必須為 1–3: {stage}")
+    elif stage != 0:
+        raise ValueError(f"{card.channel} 的 stage 必須為 0: {stage}")
+    if card.ch4_path is not None and card.channel != CHANNEL_CH4:
+        raise ValueError("僅 CH4 可帶 ch4_path")
+    _validate_ch4_path(card.ch4_path)
+    if card.source not in _ENTRY_SOURCES:
+        raise ValueError(f"未知的 source: {card.source}")
+    # 正規化為 YYYY-MM-DD，確保字串比較與排序正確
+    sent_trade_date = date.fromisoformat(card.sent_trade_date).isoformat()
+    shares = card.target_shares
+    if shares is not None and (
+        not isinstance(shares, int) or isinstance(shares, bool) or shares < 0
+    ):
+        raise ValueError(f"target_shares 必須為非負整數: {shares!r}")
+    return (
+        user_id,
+        mode,
+        symbol,
+        card.channel,
+        stage,
+        card.ch4_path,
+        card.source,
+        _finite_or_none(card.entry_price),
+        _finite_or_none(card.stop_price),
+        shares,
+        _finite_or_none(card.call_wall_at_entry),
+        _finite_or_none(card.put_wall_at_entry),
+        _finite_or_none(card.breakout_wall),
+        _finite_or_none(card.entry_low),
+        sent_trade_date,
+    )
 
 
 def _format_utc(dt: datetime) -> str:
@@ -265,7 +365,9 @@ def get_engine_positions(user_id: int, mode: str) -> list[EnginePosition]:
         rows = conn.execute(
             """
             SELECT symbol, channel, stage, shares, avg_cost, capital_pct,
-                   breakout_wall, opened_trade_date
+                   breakout_wall, opened_trade_date, ch4_path, stop_price,
+                   call_wall_at_entry, put_wall_at_entry, entry_low, source,
+                   entry_card_id, breakeven_notified_date
             FROM push_engine_positions
             WHERE user_id = ? AND mode = ?
             ORDER BY symbol
@@ -284,6 +386,14 @@ def get_engine_positions(user_id: int, mode: str) -> list[EnginePosition]:
             capital_pct=r[5],
             breakout_wall=r[6],
             opened_trade_date=r[7],
+            ch4_path=r[8],
+            stop_price=r[9],
+            call_wall_at_entry=r[10],
+            put_wall_at_entry=r[11],
+            entry_low=r[12],
+            source=r[13],
+            entry_card_id=r[14],
+            breakeven_notified_date=r[15],
         )
         for r in rows
     ]
@@ -763,13 +873,17 @@ async def mark_long_stopout(user_id: int, mode: str, session_date: str) -> None:
 async def upsert_engine_position(
     user_id: int, mode: str, position: EnginePosition
 ) -> None:
-    """新增或更新引擎持倉；更新時保留原 opened_at。"""
+    """新增或更新引擎持倉；更新時保留原 opened_at。非有限值一律存 NULL。"""
+    _validate_ch4_path(position.ch4_path)
     await execute_write_async(
         """
         INSERT INTO push_engine_positions
             (user_id, mode, symbol, channel, stage, shares, avg_cost, capital_pct,
-             breakout_wall, opened_trade_date, opened_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+             breakout_wall, opened_trade_date, ch4_path, stop_price,
+             call_wall_at_entry, put_wall_at_entry, entry_low, source,
+             entry_card_id, breakeven_notified_date, opened_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
         ON CONFLICT(user_id, mode, symbol) DO UPDATE SET
             channel = excluded.channel,
             stage = excluded.stage,
@@ -778,6 +892,14 @@ async def upsert_engine_position(
             capital_pct = excluded.capital_pct,
             breakout_wall = excluded.breakout_wall,
             opened_trade_date = excluded.opened_trade_date,
+            ch4_path = excluded.ch4_path,
+            stop_price = excluded.stop_price,
+            call_wall_at_entry = excluded.call_wall_at_entry,
+            put_wall_at_entry = excluded.put_wall_at_entry,
+            entry_low = excluded.entry_low,
+            source = excluded.source,
+            entry_card_id = excluded.entry_card_id,
+            breakeven_notified_date = excluded.breakeven_notified_date,
             updated_at = CURRENT_TIMESTAMP
         """,
         (
@@ -786,11 +908,19 @@ async def upsert_engine_position(
             position.symbol.upper(),
             position.channel,
             position.stage,
-            position.shares,
-            position.avg_cost,
-            position.capital_pct,
-            position.breakout_wall,
+            _finite_or_none(position.shares),
+            _finite_or_none(position.avg_cost),
+            _finite_or_none(position.capital_pct),
+            _finite_or_none(position.breakout_wall),
             position.opened_trade_date,
+            position.ch4_path,
+            _finite_or_none(position.stop_price),
+            _finite_or_none(position.call_wall_at_entry),
+            _finite_or_none(position.put_wall_at_entry),
+            _finite_or_none(position.entry_low),
+            position.source,
+            position.entry_card_id,
+            position.breakeven_notified_date,
         ),
     )
 
@@ -1120,4 +1250,138 @@ async def remove_ch4_meta(user_id: int, mode: str, symbol: str) -> int:
         "DELETE FROM push_engine_ch4_meta "
         "WHERE user_id = ? AND mode = ? AND symbol = ?",
         (user_id, mode, symbol.strip().upper()),
+    )
+
+
+# ---------------------------------------------------------------------------
+# P1 進場卡帳本與持倉同步
+# ---------------------------------------------------------------------------
+
+_INSERT_ENTRY_CARD_COLUMNS = """
+    (user_id, mode, symbol, channel, stage, ch4_path, source, entry_price,
+     stop_price, target_shares, call_wall_at_entry, put_wall_at_entry,
+     breakout_wall, entry_low, sent_trade_date)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+
+async def record_entry_card(user_id: int, mode: str, card: EntryCard) -> None:
+    """寫入進場卡；同一唯一鍵則更新內容，保留 consumed_at。"""
+    params = _entry_card_params(user_id, mode, card)
+    await execute_write_async(
+        "INSERT INTO push_engine_entry_cards"
+        + _INSERT_ENTRY_CARD_COLUMNS
+        + """
+        ON CONFLICT(user_id, mode, symbol, channel, stage, sent_trade_date)
+        DO UPDATE SET
+            ch4_path = excluded.ch4_path,
+            source = excluded.source,
+            entry_price = excluded.entry_price,
+            stop_price = excluded.stop_price,
+            target_shares = excluded.target_shares,
+            call_wall_at_entry = excluded.call_wall_at_entry,
+            put_wall_at_entry = excluded.put_wall_at_entry,
+            breakout_wall = excluded.breakout_wall,
+            entry_low = excluded.entry_low,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        params,
+    )
+
+
+async def insert_entry_card_if_absent(user_id: int, mode: str, card: EntryCard) -> bool:
+    """僅在唯一鍵不存在時寫入進場卡；有寫入才回 True。"""
+    params = _entry_card_params(user_id, mode, card)
+    rowcount = await execute_write_rowcount_async(
+        "INSERT OR IGNORE INTO push_engine_entry_cards" + _INSERT_ENTRY_CARD_COLUMNS,
+        params,
+    )
+    return rowcount == 1
+
+
+def get_unconsumed_entry_cards(
+    user_id: int, mode: str, since_trade_date: str
+) -> list[EntryCard]:
+    """讀取自 since_trade_date 起尚未消化的進場卡（新到舊）；讀取失敗一律拋出。"""
+    conn = get_read_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT symbol, channel, stage, sent_trade_date, source, ch4_path,
+                   entry_price, stop_price, target_shares, call_wall_at_entry,
+                   put_wall_at_entry, breakout_wall, entry_low, id, consumed_at
+            FROM push_engine_entry_cards
+            WHERE user_id = ? AND mode = ? AND consumed_at IS NULL
+                AND sent_trade_date >= ?
+            ORDER BY sent_trade_date DESC, id DESC
+            """,
+            (user_id, mode, since_trade_date),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [EntryCard(*row) for row in rows]
+
+
+async def mark_entry_card_consumed(card_id: int) -> int:
+    """標記進場卡已消化；回傳影響筆數（已消化或不存在為 0）。"""
+    return await execute_write_rowcount_async(
+        """
+        UPDATE push_engine_entry_cards
+        SET consumed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND consumed_at IS NULL
+        """,
+        (card_id,),
+    )
+
+
+async def unconsume_entry_card(card_id: int) -> int:
+    """撤銷消化標記；回傳影響筆數（未消化或不存在為 0）。"""
+    return await execute_write_rowcount_async(
+        """
+        UPDATE push_engine_entry_cards
+        SET consumed_at = NULL, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND consumed_at IS NOT NULL
+        """,
+        (card_id,),
+    )
+
+
+def get_t1_p1_sends(user_id: int, since_trade_date: str) -> list[T1P1Send]:
+    """讀取自 since_trade_date 起的 T+1 P1 實推紀錄（唯讀，新到舊）。
+
+    讀取失敗拋出例外；紀錄對不到事件（標的未知）同樣拋出，不得當成沒有紀錄。
+    """
+    conn = get_read_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT e.symbol, s.sent_et_date, e.old_wall, e.close
+            FROM wall_break_t1_sent AS s
+            LEFT JOIN wall_break_events AS e ON e.id = s.event_id
+            WHERE s.user_id = ? AND s.tier = 'P1' AND s.sent_et_date >= ?
+            ORDER BY s.sent_et_date DESC
+            """,
+            (user_id, since_trade_date),
+        ).fetchall()
+    finally:
+        conn.close()
+    if any(not row[0] for row in rows):
+        raise ValueError("T+1 推送紀錄對不到事件標的")
+    return [
+        T1P1Send(
+            symbol=str(row[0]).upper(),
+            sent_trade_date=str(row[1]),
+            old_wall=_finite_or_none(row[2]),
+            event_close=_finite_or_none(row[3]),
+        )
+        for row in rows
+    ]
+
+
+async def remove_cc_flag(user_id: int, mode: str, symbol: str) -> int:
+    """刪除標的的備兌買權旗標，回傳刪除筆數。"""
+    return await execute_write_rowcount_async(
+        "DELETE FROM push_engine_cc_flags "
+        "WHERE user_id = ? AND mode = ? AND symbol = ?",
+        (user_id, mode, symbol.upper()),
     )
