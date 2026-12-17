@@ -16,7 +16,7 @@ from dataclasses import replace
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from typing import Any, Optional
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from cogs.embed_builders._core import NexusEmbed
@@ -187,6 +187,7 @@ class Ch1Harness:
         self.add_error: Optional[Exception] = None
         self.archive_error: Optional[Exception] = None
         self.expired: list[str] = []
+        self.record_entry_card: AsyncMock = AsyncMock(return_value=1)
         self.archived_weeks: list[str] = []
 
     def _watchlist(self) -> Any:
@@ -325,6 +326,7 @@ def c(h: Harness) -> Generator[Ch1Harness, None, None]:
             push_state, "complete_opex_reeval_item", side_effect=env._complete
         ),
         patch.object(push_state, "expire_opex_reeval_items", side_effect=env._expire),
+        patch.object(push_state, "record_entry_card", new=env.record_entry_card),
         patch(
             "services.mdd_guard_service.get_effective_mdd_view",
             return_value=SimpleNamespace(state="NORMAL"),
@@ -920,7 +922,7 @@ async def test_opex_reeval_label_meets_normal(c: Ch1Harness) -> None:
     assert payload["meets_normal"] is True
     assert payload["label"] == (
         "OpEx 後重估（影子樣本：假設 UOA 通過）：CallWall $110.00（空間 +10.00%）R/R 3.33（常態門檻 1.50）"
-        "→ 達標，可於 11:30 ET 後依通道 1 正常評估"
+        "→ 達標，可於 11:30 ET（冬令 00:30／夏令 23:30 UTC+8）後依通道 1 正常評估"
     )
 
 
