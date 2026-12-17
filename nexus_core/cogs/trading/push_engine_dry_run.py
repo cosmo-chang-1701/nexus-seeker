@@ -76,6 +76,7 @@ from cogs.trading.push_engine_ch1 import (
     _extract_sto_candidates,
     _is_last_trading_day_of_week,
 )
+from cogs.trading.push_engine_cc_sell import CcSellPhase
 from database import push_engine_state as push_state
 from database.cache import get_kv_cache
 from database.calendar_cache import get_macro_month_status, read_macro_events_between
@@ -549,6 +550,7 @@ class PushEngineDryRunCog(commands.Cog):
         self._unattributed_seen: BoundedCache = BoundedCache(max_size=512)
         self._cc_unlock: Optional[tuple[datetime, Optional[bool]]] = None
         self._ch1 = Ch1DryRunPhases(self)
+        self._cc_sell = CcSellPhase(self)
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -609,6 +611,7 @@ class PushEngineDryRunCog(commands.Cog):
             self._phase_tail,
             self._phase_verify,
             self._phase_ch1,
+            self._phase_cc_sell,
             self._phase_opex_archive,
             self._phase_opex_reeval,
         )
@@ -726,6 +729,9 @@ class PushEngineDryRunCog(commands.Cog):
     # ── 通道 1 與 OpEx（實作在 push_engine_ch1）──────────────────────
     async def _phase_ch1(self, tick: _Tick) -> None:
         await self._ch1.phase_ch1(tick)
+
+    async def _phase_cc_sell(self, tick: _Tick) -> None:
+        await self._cc_sell.run(tick)
 
     async def _phase_opex_archive(self, tick: _Tick) -> None:
         await self._ch1.phase_opex_archive(tick)
