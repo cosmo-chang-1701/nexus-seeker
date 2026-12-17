@@ -3,6 +3,9 @@
 純函式模組：不做 I/O、不讀資料庫、不呼叫 `now()`，時間由呼叫端傳入。
 與 `dynamic_rollover/left_side_entry.py` 的左側閘門為不同規則集，互不影響。
 部位上限取自 `profile`（省略時為基準組）。
+
+校準規則：盤中殺幅須 ≥ 1.2×ATR1D 且觸及支撐；停損寬度（現價到停損價）
+不得超過 8.0%，超過即否決。
 """
 
 from __future__ import annotations
@@ -38,7 +41,8 @@ STAGE0_MAX_TOTAL_PCT: float = 12.0
 STAGE0_MAX_SINGLE_PCT: float = 6.0
 STAGE0_TARGET_SHARES_MIN: int = 10
 STAGE0_TARGET_SHARES_MAX: int = 15
-STAGE0_PIN_ATR1D_MULT: float = 1.5
+STAGE0_PIN_ATR1D_MULT: float = 1.2
+STAGE0_STOP_MAX_PCT: float = 8.0
 STAGE0_STOP_BUFFER_PCT: float = 2.0
 STAGE0_STOP_BUFFER_MIN_PCT: float = 1.5  # 僅記錄規格範圍下界，計算不使用
 STAGE0_MAX_LOSS_PCT_NAV: float = 0.2
@@ -190,7 +194,7 @@ def evaluate_channel2(
     if inputs.is_fundamental_blowup:
         reasons.append("鎖 1：財報／基本面爆雷，不接刀")
 
-    # 鎖 2：殺幅 ≥ 1.5×ATR、觸及支撐、反彈空間足夠
+    # 鎖 2：殺幅 ≥ 1.2×ATR、觸及支撐、反彈空間足夠
     drop = max(inputs.prev_close, inputs.today_open) - inputs.intraday_low
     need = STAGE0_PIN_ATR1D_MULT * inputs.atr_1d
     if drop < need - _CMP_EPS:
@@ -235,6 +239,12 @@ def evaluate_channel2(
         )
     if risk <= 0:
         reasons.append("停損價不低於現價，無法計算風險")
+    else:
+        width_pct = risk / inputs.spot * 100.0
+        if width_pct > STAGE0_STOP_MAX_PCT + _CMP_EPS:
+            reasons.append(
+                f"停損寬度 {width_pct:.2f}% 超過上限 {STAGE0_STOP_MAX_PCT:.1f}%，放棄本筆訊號"
+            )
 
     # 部位大小
     shares = 0

@@ -256,7 +256,7 @@ def test_invalid_active_pct_vetoed(bad: float) -> None:
 
 
 def test_exact_thresholds_pass() -> None:
-    # drop = 102 - 96 = 6 = 1.5 × 4
+    # drop = 102 - 96 = 6 = 1.2 × 5
     assert (
         evaluate_channel2(
             _inputs(prev_close=102.0, today_open=101.0), _regime(), _now()
@@ -342,3 +342,95 @@ def test_regime_b_inputs_default_to_unknown() -> None:
     fields = Ch2Inputs.__dataclass_fields__
     for name in ("rs_leader_pct", "boxx_shares", "boxx_price", "open_stop_loss_pcts"):
         assert fields[name].default is None
+
+
+# ---------- 1.2×ATR1D 與停損寬度上限 ----------
+def _atr5(**kw: Any) -> Ch2Inputs:
+    # ATR 5.0；drop = 106 - low；low 預設 100.0 → drop 6.0（= 1.2×5）
+    kw.setdefault("atr_1d", 5.0)
+    kw.setdefault("intraday_low", 100.0)
+    kw.setdefault("spot", 103.0)
+    kw.setdefault("session_vwap", 99.0)
+    return _inputs(**kw)
+
+
+def test_stage0_atr_1_2_exact_entry() -> None:
+    r = evaluate_channel2(_atr5(), _regime(), _now())
+    assert r.status == "ENTRY", r.reasons
+
+
+def test_stage0_atr_1_2_just_below_vetoed() -> None:
+    r = evaluate_channel2(_atr5(intraday_low=100.01), _regime(), _now())
+    assert r.status == "VETOED"
+    assert len(r.reasons) == 1
+    assert "1.2×ATR1D" in r.reasons[0]
+
+
+def test_stage0_atr_1_2_between_old_and_new_entry() -> None:
+    # drop 6.5：介於 1.2× 與舊 1.5×（7.5）之間，原本否決
+    r = evaluate_channel2(_atr5(intraday_low=99.5), _regime(), _now())
+    assert r.status == "ENTRY", r.reasons
+
+
+def test_stage0_atr_1_2_requires_support() -> None:
+    r = evaluate_channel2(
+        _atr5(intraday_low=99.0, touched_support=False), _regime(), _now()
+    )
+    assert r.status == "VETOED"
+    assert len(r.reasons) == 1
+    assert "未觸及支撐" in r.reasons[0]
+
+
+@pytest.mark.parametrize(
+    "kw", [{"atr_1d": float("nan")}, {"intraday_low": float("nan")}]
+)
+def test_stage0_atr_1_2_nan_vetoed(kw: dict[str, Any]) -> None:
+    r = evaluate_channel2(_atr5(**kw), _regime(), _now())
+    assert r.status == "VETOED"
+    assert any("資料否決" in x for x in r.reasons)
+
+
+def test_stage0_stop_width_exactly_8_entry() -> None:
+    # base_low 93.877551... × 0.98 = 92.0 → 寬度 8.0%
+    low = 92.0 / 0.98
+    r = evaluate_channel2(
+        _inputs(
+            spot=100.0,
+            intraday_low=low,
+            prev_close=110.0,
+            today_open=110.0,
+            upper_target=130.0,
+        ),
+        _regime(),
+        _now(),
+    )
+    assert r.status == "ENTRY", r.reasons
+    assert r.stop_price == pytest.approx(92.0)
+
+
+def test_stage0_stop_width_over_cap_vetoed_only_width_reason() -> None:
+    low = 91.5 / 0.98  # 寬度 8.5%
+    r = evaluate_channel2(
+        _inputs(
+            spot=100.0,
+            intraday_low=low,
+            prev_close=110.0,
+            today_open=110.0,
+            upper_target=130.0,
+        ),
+        _regime(),
+        _now(),
+    )
+    assert r.status == "VETOED"
+    assert len(r.reasons) == 1
+    assert "停損寬度" in r.reasons[0] and "8.0%" in r.reasons[0]
+
+
+def test_stage0_stop_width_aggressive_sizing_unchanged() -> None:
+    from market_analysis.regime_profile import REGIME_PROFILE_AGGRESSIVE
+
+    r = evaluate_channel2(
+        _inputs(), _regime(), _now(), profile=REGIME_PROFILE_AGGRESSIVE
+    )
+    assert r.status == "ENTRY", r.reasons
+    assert r.target_shares == 15
