@@ -581,7 +581,7 @@ def evaluate_channel4(
         notes.append(
             "路徑 A（日線動能）准入：D > 0、綠點或由負收斂轉強，且 15m > 0，"
             "站上 Flip 與 Session VWAP（不要求 65m 與催化劑）；"
-            f"浮盈 +{breakeven_pct:.1f}% 立即上移保本鎖"
+            f"浮盈 +{breakeven_pct:.1f}% 立即上移保本鎖（保本門檻依出場檢查當下的模式判定）"
         )
     else:
         reasons.append(
@@ -1149,7 +1149,9 @@ def evaluate_channel4_path_c(
                 f"停損寬度 {float(width_dec):.2f}% 超過上限 {CH4_STOP_MAX_PCT:.1f}%，放棄本筆訊號"
             )
             if day == 0:
-                notes.append("T+0 停損超標：列入 T+1 回踩追蹤")
+                notes.append(
+                    "T+0 停損超標：本日放棄，T+1 起依當時價位重新評估（無專屬追蹤）"
+                )
         else:
             stop_price = round(float(stop_dec), 2)
             effective_risk = float(spot_dec - Decimal(str(stop_price)))

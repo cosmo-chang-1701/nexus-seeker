@@ -13,7 +13,6 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 from datetime import date, datetime, timezone
-from typing import Any
 
 import pytest
 
@@ -42,6 +41,7 @@ from market_analysis.push_engine.silence_gate import (
     MacroEvent,
     evaluate_ch4_macro_overnight_flatten,
 )
+from tests.unit.push_engine_ch4_fixtures import base_ch4_inputs
 from market_analysis.push_engine.sto_cap import (
     create_intraday_sto_cap,
     review_sto_cap_post_market,
@@ -73,44 +73,7 @@ def _weekday(d: date) -> bool:
     return d.weekday() < 5
 
 
-def _base_inputs(**overrides: Any) -> Ch4Inputs:
-    defaults: dict[str, Any] = {
-        "symbol": "TEST",
-        "spot": 200.0,
-        "nav": 100_000.0,
-        "atr_15m": 2.0,
-        "session_vwap": 198.0,
-        "stock_gamma_flip": 190.0,
-        "call_wall": 220.0,
-        "near_pos_gex_invalidation_line": None,
-        "momentum": MomentumSnapshot(
-            w=-5.0,
-            d3=-3.0,
-            d=1.2,
-            m65=0.5,
-            d_color="LightBlue",
-            m15=0.4,
-            d_green_dot=True,
-            d_squeeze_status="⚪ 解除",
-        ),
-        "max_pain": 195.0,
-        "earnings_date": date(2027, 1, 20),
-        "quality": GOOD_QUALITY,
-        "catalyst": VALID_CATALYST,
-        "sto_cap_records": (),
-        "ch4_active_ticker": None,
-        "current_non_boxx_equity": 0.0,
-        "rolling_30d_mdd": -0.01,
-        "mdd_level": "NORMAL",
-        "has_monthly_bto_call_dte14": False,
-        "monthly_bto_call_dte": None,
-        "macro_exemption": None,
-        "macro_events": (),
-        "calendar_known": True,
-        "is_trading_day": _weekday,
-    }
-    defaults.update(overrides)
-    return Ch4Inputs(**defaults)
+_base_inputs = base_ch4_inputs
 
 
 def test_ch4_exported_constants() -> None:
@@ -930,3 +893,30 @@ def test_ch4_dual_resonance_path_and_rr_boundaries() -> None:
         ).status
         == "VETOED"
     )
+
+
+def test_score_green_dot_with_missing_d_gets_no_momentum_points() -> None:
+    base = Ch4ScoreInputs(
+        symbol="AAA",
+        spot=None,
+        nav=100_000.0,
+        call_wall=None,
+        momentum=MomentumSnapshot(d=None),
+    )
+    green = replace(base, momentum=MomentumSnapshot(d=None, d_green_dot=True))
+    # 只有綠點加成 5.0，不得再加日線動能合格的 15.0
+    assert score_ch4_candidate(green).base_score == pytest.approx(
+        score_ch4_candidate(base).base_score + 5.0
+    )
+
+
+def test_path_a_breakeven_note_mentions_current_mode() -> None:
+    res = evaluate_channel4(
+        _base_inputs(
+            momentum=MomentumSnapshot(d=1.2, m65=-0.5, m15=0.4, d_green_dot=True)
+        ),
+        REGIME_A,
+        NOW_ET,
+    )
+    note = next(n for n in res.notes if "路徑 A" in n)
+    assert "立即上移保本鎖（保本門檻依出場檢查當下的模式判定）" in note

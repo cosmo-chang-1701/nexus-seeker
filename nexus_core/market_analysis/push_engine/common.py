@@ -124,13 +124,12 @@ class MomentumSnapshot:
 
     @property
     def d_catalyst_momentum_ok(self) -> bool:
-        """日線催化動能合格（正值、負軸收斂，或非負軸鈍化下之綠點）；不受「⚪ 解除」／「Release」影響。"""
+        """日線催化動能合格：D 有限且 > 0，或 D < 0 且為 Golden／較前值收斂上升。
+
+        綠點僅在 D > 0 時有效（已含於 D > 0）；D 為 0、缺失或非有限一律不合格。不受「⚪ 解除」／「Release」影響。
+        """
         d_positive = self.d is not None and math.isfinite(self.d) and self.d > 0
-        d_non_positive_known = (
-            self.d is not None and math.isfinite(self.d) and self.d <= 0
-        )
-        green_dot_ok = self.d_green_dot and not d_non_positive_known
-        return d_positive or self.d_converging_from_negative or green_dot_ok
+        return d_positive or self.d_converging_from_negative
 
 
 def momentum_from_matrix(matrix: Mapping[str, TimeframeState]) -> MomentumSnapshot:
