@@ -406,13 +406,8 @@ class IntradayScanPipeline:
         from services.notification_dispatch_recorder import DispatchRecord
         from services.notification_dispatcher import is_channel_enabled, notify
         from cogs.embed_builders.push_engine_embeds import apply_mode_label
-        from market_analysis.regime_profile import (
-            REGIME_PROFILE_CONSERVATIVE,
-            profile_mode_label,
-        )
+        from market_analysis.regime_profile import profile_mode_label
         from services.wall_break_entry_service import (
-            _load_entry_profile,
-            build_t1_user_card,
             build_t1_user_card_with_account,
         )
 
@@ -459,7 +454,7 @@ class IntradayScanPipeline:
                 logger.warning(f"[{sym}] 同日停損鎖狀態讀取失敗 (uid={user_id}): {e}")
                 has_long_stopout_today = None
 
-        card, account = await build_t1_user_card_with_account(
+        card, account, card_profile = await build_t1_user_card_with_account(
             self.bot,
             user_id,
             sym,
@@ -494,7 +489,7 @@ class IntradayScanPipeline:
             T1_DAILY_P1_CAP,
         )
         if claim == "CAP":
-            card = await build_t1_user_card(
+            card, _, card_profile = await build_t1_user_card_with_account(
                 self.bot,
                 user_id,
                 sym,
@@ -546,15 +541,8 @@ class IntradayScanPipeline:
                 price=decision.spot,
             )
         embed = create_wall_break_t1_entry_embed(card)
-        # 模式標籤：與准入卡試算同一份進場參數組；任何失敗一律保守標籤，卡片不丟
-        try:
-            label_profile = await _load_entry_profile(user_id, decision.regime)
-        except Exception as e:
-            logger.warning(
-                f"[{sym}] T+1 模式標籤讀取失敗，改用保守標籤 (uid={user_id}): {e}"
-            )
-            label_profile = REGIME_PROFILE_CONSERVATIVE
-        apply_mode_label(embed, profile_mode_label(label_profile))
+        # 模式標籤：直接取該卡試算所用的進場參數組，不再二次讀取
+        apply_mode_label(embed, profile_mode_label(card_profile))
 
         quota_claimed = False
         if card.tier == "P1":
