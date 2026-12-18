@@ -57,7 +57,7 @@ import math
 import numbers
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Awaitable, Callable, Literal, Optional, cast
+from typing import Any, Awaitable, Callable, Literal, Optional, Sequence, cast
 
 import pandas as pd
 
@@ -78,7 +78,7 @@ from cogs.trading.push_engine_ch1 import (
 )
 from cogs.trading.push_engine_cc_sell import CcSellPhase
 from database import push_engine_state as push_state
-from database.cache import get_kv_cache
+from database.cache import get_kv_cache, save_kv_cache
 from database.calendar_cache import get_macro_month_status, read_macro_events_between
 from database.holdings import get_holding_quantities_strict, get_user_holdings
 from database.notification_channels import NotificationKey
@@ -531,6 +531,21 @@ class _Tick:
 
 
 _Ch4EmitStatus = Literal["EMITTED", "ALREADY_EMITTED", "LOG_UNAVAILABLE", "REFUSED"]
+
+
+def _live_ch4_positions(
+    positions: Sequence[push_state.EnginePosition],
+) -> list[push_state.EnginePosition]:
+    """所有仍持有的通道 4 持倉（依代號排序）；出場守衛需逐檔評估。"""
+    return sorted(
+        (
+            p
+            for p in positions
+            if p.channel == push_state.CHANNEL_CH4
+            and not (p.shares is not None and p.shares <= 0)
+        ),
+        key=lambda p: p.symbol,
+    )
 
 
 class PushEngineDryRunCog(commands.Cog):
@@ -1280,15 +1295,34 @@ class PushEngineDryRunCog(commands.Cog):
                 await push_state.mark_long_stopout(user_id, MODE, tick.date_text)
                 tick.daily.pop(user_id, None)
                 if not self._stopout_card_seen.get(seen_key):
-                    await self._emit_stopout_card(
-                        tick,
-                        user_id,
-                        symbol,
-                        prices.get(symbol),
-                        stop_by_key.get((user_id, symbol)),
-                    )
-                    self._stopout_card_seen[seen_key] = True
-                    self._stopout_card_seen[f"{tick.date_text}:{user_id}"] = True
+                    user_key = f"{tick.date_text}:{user_id}"
+                    if await self._stopout_card_already_sent(
+                        user_id, symbol, tick.date_text
+                    ):
+                        # 重啟後記憶體旗標歸零：以持久去重鍵判定已送過，不再重寫 EXIT 日誌
+                        self._stopout_card_seen[seen_key] = True
+                        self._stopout_card_seen[user_key] = True
+                    else:
+                        try:
+                            await self._emit_stopout_card(
+                                tick,
+                                user_id,
+                                symbol,
+                                prices.get(symbol),
+                                stop_by_key.get((user_id, symbol)),
+                            )
+                        except Exception:
+                            # 已知限制：單檔卡片失敗時，同一輪由通用鎖卡擔任唯一一張
+                            # P0 通知，單檔卡不在程序內重試；若重啟後價格仍在停損價
+                            # 以下，單檔卡因去重鍵從未寫入，可能再補送一次。
+                            logger.exception(
+                                f"[PushEngineDryRun] 使用者 {user_id} {symbol} 停損卡發送失敗，"
+                                "改由通用鎖卡通知"
+                            )
+                            self._stopout_card_seen[seen_key] = True
+                        else:
+                            self._stopout_card_seen[seen_key] = True
+                            self._stopout_card_seen[user_key] = True
                 state_rows = await self._log_rows(tick)
                 if state_rows is None:
                     continue  # 日誌未知：寧可少寫，不標記已處理，下一輪重試
@@ -1321,6 +1355,19 @@ class PushEngineDryRunCog(commands.Cog):
 
         await self._emit_stopout_lock_cards(tick)
 
+    async def _stopout_card_already_sent(
+        self, user_id: int, symbol: str, date_text: str
+    ) -> bool:
+        """讀持久去重鍵判斷單檔停損卡今日是否已送過；讀取失敗視為未送（notify 仍會去重）。"""
+        key = f"push_live_stopout_{user_id}_{symbol}_{date_text}"
+        try:
+            return bool(await asyncio.to_thread(get_kv_cache, key))
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取停損卡去重鍵 {key} 失敗，沿用原流程: {exc}"
+            )
+            return False
+
     async def _emit_stopout_card(
         self,
         tick: _Tick,
@@ -1344,6 +1391,15 @@ class PushEngineDryRunCog(commands.Cog):
         card = build_long_stopout_card(
             symbol, last_price, stop_price, tick.now_et, holding_gone=holding_gone
         )
+        generic_key = f"push_live_stopout_any_{user_id}_{tick.date_text}"
+
+        async def _mark_generic() -> None:
+            # 單檔卡已送出：同日通用鎖卡改由持久去重鍵擋下（重啟後亦然）
+            try:
+                await save_kv_cache(generic_key, True)
+            except Exception as exc:
+                logger.warning(f"[PushEngineDryRun] 寫入通用停損鎖卡去重鍵失敗: {exc}")
+
         await self._gate_and_record(
             tick,
             user_id,
@@ -1360,6 +1416,7 @@ class PushEngineDryRunCog(commands.Cog):
             embed=build_push_p0_embed(card),
             notif_channel="push_engine_p0_risk",
             dedup_key=f"push_live_stopout_{user_id}_{symbol}_{tick.date_text}",
+            on_sent=_mark_generic,
         )
 
     async def _emit_stopout_lock_cards(self, tick: _Tick) -> None:
@@ -1371,6 +1428,16 @@ class PushEngineDryRunCog(commands.Cog):
             seen_key = f"{tick.date_text}:{user_id}"
             if self._stopout_card_seen.get(seen_key):
                 continue
+            generic_key = f"push_live_stopout_any_{user_id}_{tick.date_text}"
+            try:
+                if await asyncio.to_thread(get_kv_cache, generic_key):
+                    # 單檔卡（或通用卡）已送過：不再補送，也不重寫 EXIT 日誌
+                    self._stopout_card_seen[seen_key] = True
+                    continue
+            except Exception as exc:
+                logger.warning(
+                    f"[PushEngineDryRun] 讀取通用停損鎖卡去重鍵失敗，沿用原流程: {exc}"
+                )
             try:
                 locked = await asyncio.to_thread(
                     push_state.has_long_stopout_any_mode, user_id, tick.date_text
@@ -1390,7 +1457,7 @@ class PushEngineDryRunCog(commands.Cog):
                     channel=CHANNEL_LONG_STOPOUT,
                     embed=build_push_p0_embed(card),
                     notif_channel="push_engine_p0_risk",
-                    dedup_key=f"push_live_stopout_any_{user_id}_{tick.date_text}",
+                    dedup_key=generic_key,
                 )
                 self._stopout_card_seen[seen_key] = True
             except Exception as exc:
@@ -1992,9 +2059,23 @@ class PushEngineDryRunCog(commands.Cog):
         positions = await asyncio.to_thread(
             push_state.get_engine_positions, user_id, MODE
         )
-        ch4_pos = push_state.ch4_position(positions)
-        if ch4_pos is None or (ch4_pos.shares is not None and ch4_pos.shares <= 0):
-            return
+        for ch4_pos in _live_ch4_positions(positions):
+            try:
+                await self._ch4_position_intraday(
+                    tick, user_id, regime_decision, ch4_pos
+                )
+            except Exception:
+                logger.exception(
+                    f"[PushEngineDryRun] 使用者 {user_id} {ch4_pos.symbol} 通道 4 盤中守護失敗"
+                )
+
+    async def _ch4_position_intraday(
+        self,
+        tick: _Tick,
+        user_id: int,
+        regime_decision: RegimeDecision,
+        ch4_pos: push_state.EnginePosition,
+    ) -> None:
         symbol = ch4_pos.symbol.upper()
         mdd_level: Optional[str] = None
         rolling_30d_mdd: Optional[float] = None
@@ -2205,88 +2286,91 @@ class PushEngineDryRunCog(commands.Cog):
                 positions = await asyncio.to_thread(
                     push_state.get_engine_positions, user_id, MODE
                 )
-                ch4_pos = push_state.ch4_position(positions)
-                if ch4_pos is None or (
-                    ch4_pos.shares is not None and ch4_pos.shares <= 0
-                ):
-                    continue
-                symbol = ch4_pos.symbol.upper()
-                if (user_id, symbol) in tick.ch4_force_liquidated:
-                    continue
-                entry_price = _finite(ch4_pos.avg_cost)
-                if entry_price is None or entry_price <= 0:
-                    continue
-                meta = await asyncio.to_thread(
-                    push_state.get_ch4_meta, user_id, MODE, symbol
-                )
-                stop_price = meta.stop_price if meta is not None else None
-                decision = await asyncio.to_thread(
-                    evaluate_ch4_macro_overnight_flatten,
-                    symbol,
-                    now_utc=now_utc,
-                    entry_price=entry_price,
-                    stop_price=stop_price,
-                    events=events,
-                    calendar_known=known,
-                    is_trading_day=market_time.is_nyse_trading_day,
-                    session_close_et=tick.session.session_close_et,
-                )
-                mdd_val: Optional[float] = None
-                nav_val: Optional[float] = None
-                notional: Optional[float] = None
-                profile = REGIME_PROFILE_CONSERVATIVE
-                if decision.should_act:
-                    # 惰性載入：僅在首次判定為 P0 時才讀 MDD／NAV／現價，
-                    # 以評估低風險保留例外
-                    mdd_val = await self._ch4_rolling_mdd(tick, user_id)
-                    nav_val = await self._ch4_account_nav(user_id)
-                    shares_val = _finite(ch4_pos.shares)
-                    last: Optional[float] = None
-                    if shares_val is not None and shares_val > 0:
-                        last = await self._last_price(tick, symbol)
-                        if last is not None and last > 0:
-                            notional = shares_val * last
-                    profile = await self._entry_profile(tick, user_id)
-                    protected = False
-                    if profile.ch4_macro_keep_min_gain_pct is not None:
-                        protected = await self._ch4_stop_protected(
-                            user_id, symbol, ch4_pos.shares, now_utc=now_utc
+                for ch4_pos in _live_ch4_positions(positions):
+                    try:
+                        symbol = ch4_pos.symbol.upper()
+                        if (user_id, symbol) in tick.ch4_force_liquidated:
+                            continue
+                        entry_price = _finite(ch4_pos.avg_cost)
+                        if entry_price is None or entry_price <= 0:
+                            continue
+                        meta = await asyncio.to_thread(
+                            push_state.get_ch4_meta, user_id, MODE, symbol
                         )
-                    decision = await asyncio.to_thread(
-                        evaluate_ch4_macro_overnight_flatten,
-                        symbol,
-                        now_utc=now_utc,
-                        entry_price=entry_price,
-                        stop_price=stop_price,
-                        events=events,
-                        calendar_known=known,
-                        is_trading_day=market_time.is_nyse_trading_day,
-                        session_close_et=tick.session.session_close_et,
-                        rolling_30d_mdd=mdd_val,
-                        position_notional=notional,
-                        account_nav=nav_val,
-                        current_price=last,
-                        stop_market_protected=protected,
-                        profile=profile,
-                    )
-                if decision.action == CH4_ACTION_MACRO_KEEP:
-                    if not await self._record_ch4_macro_keep(
-                        tick,
-                        user_id,
-                        symbol,
-                        decision,
-                        mdd_val,
-                        nav_val,
-                        notional,
-                        stop_price,
-                    ):
-                        retry_needed = True
-                elif decision.should_act:
-                    outcome = await self._emit_ch4_p0_once(
-                        tick, user_id, symbol, decision, profile=profile
-                    )
-                    if outcome == "LOG_UNAVAILABLE":
-                        retry_needed = True
+                        stop_price = meta.stop_price if meta is not None else None
+                        decision = await asyncio.to_thread(
+                            evaluate_ch4_macro_overnight_flatten,
+                            symbol,
+                            now_utc=now_utc,
+                            entry_price=entry_price,
+                            stop_price=stop_price,
+                            events=events,
+                            calendar_known=known,
+                            is_trading_day=market_time.is_nyse_trading_day,
+                            session_close_et=tick.session.session_close_et,
+                        )
+                        mdd_val: Optional[float] = None
+                        nav_val: Optional[float] = None
+                        notional: Optional[float] = None
+                        profile = REGIME_PROFILE_CONSERVATIVE
+                        if decision.should_act:
+                            # 惰性載入：僅在首次判定為 P0 時才讀 MDD／NAV／現價，
+                            # 以評估低風險保留例外
+                            mdd_val = await self._ch4_rolling_mdd(tick, user_id)
+                            nav_val = await self._ch4_account_nav(user_id)
+                            shares_val = _finite(ch4_pos.shares)
+                            last: Optional[float] = None
+                            if shares_val is not None and shares_val > 0:
+                                last = await self._last_price(tick, symbol)
+                                if last is not None and last > 0:
+                                    notional = shares_val * last
+                            profile = await self._entry_profile(tick, user_id)
+                            protected = False
+                            if profile.ch4_macro_keep_min_gain_pct is not None:
+                                protected = await self._ch4_stop_protected(
+                                    user_id, symbol, ch4_pos.shares, now_utc=now_utc
+                                )
+                            decision = await asyncio.to_thread(
+                                evaluate_ch4_macro_overnight_flatten,
+                                symbol,
+                                now_utc=now_utc,
+                                entry_price=entry_price,
+                                stop_price=stop_price,
+                                events=events,
+                                calendar_known=known,
+                                is_trading_day=market_time.is_nyse_trading_day,
+                                session_close_et=tick.session.session_close_et,
+                                rolling_30d_mdd=mdd_val,
+                                position_notional=notional,
+                                account_nav=nav_val,
+                                current_price=last,
+                                stop_market_protected=protected,
+                                profile=profile,
+                            )
+                        if decision.action == CH4_ACTION_MACRO_KEEP:
+                            if not await self._record_ch4_macro_keep(
+                                tick,
+                                user_id,
+                                symbol,
+                                decision,
+                                mdd_val,
+                                nav_val,
+                                notional,
+                                stop_price,
+                            ):
+                                retry_needed = True
+                        elif decision.should_act:
+                            outcome = await self._emit_ch4_p0_once(
+                                tick, user_id, symbol, decision, profile=profile
+                            )
+                            if outcome == "LOG_UNAVAILABLE":
+                                retry_needed = True
+                    except Exception:
+                        failures += 1
+                        logger.exception(
+                            f"[PushEngineDryRun] 使用者 {user_id} {ch4_pos.symbol} "
+                            "通道 4 總經尾盤平倉檢查失敗"
+                        )
             except Exception:
                 failures += 1
                 logger.exception(
@@ -2787,9 +2871,26 @@ class PushEngineDryRunCog(commands.Cog):
         positions = await asyncio.to_thread(
             push_state.get_engine_positions, user_id, MODE
         )
-        ch4_pos = push_state.ch4_position(positions)
-        if ch4_pos is None or (ch4_pos.shares is not None and ch4_pos.shares <= 0):
-            return
+        failed: list[str] = []
+        for ch4_pos in _live_ch4_positions(positions):
+            try:
+                await self._ch4_verify_position(tick, user_id, next_date, ch4_pos)
+            except Exception:
+                failed.append(ch4_pos.symbol)
+                logger.exception(
+                    f"[PushEngineDryRun] 使用者 {user_id} {ch4_pos.symbol} 通道 4 T+3 檢核失敗"
+                )
+        if failed:
+            # 全部持倉都評估過後再拋出，讓節點不被標記完成而於視窗內重試
+            raise RuntimeError(f"通道 4 T+3 檢核失敗: {', '.join(failed)}")
+
+    async def _ch4_verify_position(
+        self,
+        tick: _Tick,
+        user_id: int,
+        next_date: date,
+        ch4_pos: push_state.EnginePosition,
+    ) -> None:
         symbol = ch4_pos.symbol.upper()
         opened_raw: Any = ch4_pos.opened_trade_date
         if opened_raw is None:

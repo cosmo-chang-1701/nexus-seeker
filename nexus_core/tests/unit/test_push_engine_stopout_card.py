@@ -224,3 +224,68 @@ async def test_on_sent_exception_does_not_propagate(h: Harness) -> None:
     on_sent = AsyncMock(side_effect=RuntimeError("boom"))
     await _send(h, on_sent)
     on_sent.assert_awaited_once()
+
+
+def _kv_patches(store: dict[str, Any]) -> Any:
+    """以記憶體字典取代 kv_cache 讀寫，並可跨 Cog 實例（模擬重啟）共用。"""
+
+    async def _save(key: str, value: Any) -> bool:
+        store[key] = value
+        return True
+
+    return (
+        patch(f"{M}.get_kv_cache", side_effect=lambda key: store.get(key)),
+        patch(f"{M}.save_kv_cache", side_effect=_save),
+    )
+
+
+async def test_restart_after_symbol_card_skips_generic_card(h: Harness) -> None:
+    h.orders = [stop_order()]
+    h.prices["AAPL"] = 99.5
+    h.stopout = True
+    store: dict[str, Any] = {}
+    get_p, save_p = _kv_patches(store)
+    with get_p, save_p:
+        await h.new_cog().run_tick(at(WED, 10, 0))
+        assert store == {f"push_live_stopout_any_1_{WED.isoformat()}": True}
+        # 重啟後價格已回到停損價之上：不再偵測觸價，通用鎖卡也不得補送
+        h.prices["AAPL"] = 101.0
+        await h.new_cog().run_tick(at(WED, 10, 5))
+    assert [c.kwargs["dedup_key"] for c in _stop_calls(h)] == [
+        f"push_live_stopout_1_AAPL_{WED.isoformat()}"
+    ]
+    assert len(h.log_entries(EVENT_EXIT)) == 1
+
+
+async def test_symbol_card_failure_sends_single_generic_card(h: Harness) -> None:
+    h.orders = [stop_order()]
+    h.prices["AAPL"] = 99.5
+    h.stopout = True
+    store: dict[str, Any] = {}
+    get_p, save_p = _kv_patches(store)
+    cog = h.new_cog()
+    with get_p, save_p, patch.object(
+        cog, "_emit_stopout_card", side_effect=RuntimeError("card boom")
+    ) as emit:
+        await cog.run_tick(at(WED, 10, 0))
+        await cog.run_tick(at(WED, 10, 5))
+    emit.assert_awaited_once()
+    assert [c.kwargs["dedup_key"] for c in _stop_calls(h)] == [
+        f"push_live_stopout_any_1_{WED.isoformat()}"
+    ]
+
+
+async def test_restart_does_not_rewrite_stopout_exit_log(h: Harness) -> None:
+    h.orders = [stop_order()]
+    h.prices["AAPL"] = 99.5
+    store: dict[str, Any] = {}
+    get_p, save_p = _kv_patches(store)
+    with get_p, save_p:
+        await h.new_cog().run_tick(at(WED, 10, 0))
+        assert len(h.log_entries(EVENT_EXIT)) == 1
+        # notify 已被 mock：手動寫入它在真實環境會寫下的單檔卡去重鍵
+        store[f"push_live_stopout_1_AAPL_{WED.isoformat()}"] = True
+        # 重啟後停損仍觸價：持久去重鍵已存在，不得再寫 EXIT 日誌或再推播
+        await h.new_cog().run_tick(at(WED, 10, 5))
+    assert len(h.log_entries(EVENT_EXIT)) == 1
+    assert len(_stop_calls(h)) == 1
