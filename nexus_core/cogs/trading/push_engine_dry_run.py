@@ -660,7 +660,9 @@ class PushEngineDryRunCog(commands.Cog):
             push_state.get_engine_positions, user_id, MODE
         )
         orders = await asyncio.to_thread(get_user_active_orders, user_id)
-        sends = await asyncio.to_thread(push_state.get_t1_p1_sends, user_id, since)
+        sends = await asyncio.to_thread(
+            push_state.get_t1_p1_sends, user_id, since, skip_unknown=True
+        )
         await position_sync.mirror_t1_sends(user_id, MODE, sends)
         cards = await asyncio.to_thread(
             push_state.get_unconsumed_entry_cards, user_id, MODE, since
@@ -1029,7 +1031,7 @@ class PushEngineDryRunCog(commands.Cog):
             await self._daily_counters(tick, user_id),
             cash_scenario=tick.cash_scenarios.get(user_id),
         )
-        key = cooldown_key(request.symbol, request.channel)
+        key = cooldown_key(request.symbol, request.channel, request.scope)
         cooldown: Optional[CooldownRecord] = None
         if key is not None:
             try:

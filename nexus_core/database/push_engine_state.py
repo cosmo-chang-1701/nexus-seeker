@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, Iterable, Mapping, Optional, Sequence, cast
 
+from services.bounded_cache import BoundedCache
 from database.connection import (
     execute_write_async,
     execute_write_rowcount_async,
@@ -1396,10 +1397,17 @@ async def unconsume_entry_card(card_id: int) -> int:
     )
 
 
-def get_t1_p1_sends(user_id: int, since_trade_date: str) -> list[T1P1Send]:
+_T1_MALFORMED_WARNED: BoundedCache = BoundedCache(max_size=256)
+
+
+def get_t1_p1_sends(
+    user_id: int, since_trade_date: str, *, skip_unknown: bool = False
+) -> list[T1P1Send]:
     """讀取自 since_trade_date 起的 T+1 P1 實推紀錄（唯讀，新到舊）。
 
-    讀取失敗拋出例外；紀錄對不到事件（標的未知）同樣拋出，不得當成沒有紀錄。
+    讀取失敗拋出例外；紀錄對不到事件（標的未知）預設同樣拋出，不得當成沒有紀錄。
+    skip_unknown=True（僅持倉同步使用）：略過對不到標的的畸形列，
+    每個（使用者, 起算日）每個程序只記一則 WARNING。
     """
     conn = get_read_connection()
     try:
@@ -1415,8 +1423,18 @@ def get_t1_p1_sends(user_id: int, since_trade_date: str) -> list[T1P1Send]:
         ).fetchall()
     finally:
         conn.close()
-    if any(not row[0] for row in rows):
-        raise ValueError("T+1 推送紀錄對不到事件標的")
+    bad = sum(1 for row in rows if not row[0])
+    if bad:
+        if not skip_unknown:
+            raise ValueError("T+1 推送紀錄對不到事件標的")
+        warn_key = (user_id, since_trade_date)
+        if warn_key not in _T1_MALFORMED_WARNED:
+            _T1_MALFORMED_WARNED[warn_key] = True
+            logger.warning(
+                f"[PushEngineState] 使用者 {user_id} 有 {bad} 筆 T+1 推送紀錄"
+                f"對不到事件標的，已略過（起算日 {since_trade_date}）"
+            )
+        rows = [row for row in rows if row[0]]
     return [
         T1P1Send(
             symbol=str(row[0]).upper(),

@@ -497,7 +497,7 @@ $$
 $$
 
 - `WEEKLY_PIN_NOISE`（0–2 DTE）與 `INTRAWEEK_PRESSURE`（3–4 DTE）不構成中線硬封頂、永不直接阻擋進場，並於當週最後交易日（週五）收盤後透過 `unlock_if_friday_close`／`unlock_weekly_sto_caps` 自動解鎖為 `CLEARED`。
-- `MIDTERM_TWO_STAGE`（$\text{DTE} \ge 5$）於盤中初檢 `create_intraday_sto_cap` 一律先列為 `PROVISIONAL_CAP_WARNING`（盤中暫定封頂警示，不阻擋進場，僅可作為 P2 警示或 P1 註記）。**盤中 P2 警示卡現已實際推播**：確認期自選掃描偵測到當日新建立的 `PROVISIONAL_CAP_WARNING`（DTE $\ge 5$）時，經 `_emit_sto_cap_cards` 對觀察該標的的使用者推播 `[P2 盤中 STO 暫時壓制警示]`（頻道 `push_engine_p2_watch`、去重鍵 `push_live_sto_p2_{user_id}_{symbol}_{expiry}_{strike}_{date}`；不計額度、不改狀態、經靜默防火牆）；此卡只有通道 1 路徑（`channel = STO_CAP`）發出，其他通道不另發。**每日閘門次數**：每個（使用者、標的、到期日、履約價）在同一程序內每日最多過閘一次；一旦送出，即使 60 分鐘冷卻到期也不再重新評估（冷卻鍵仍為 `SYM|STO_CAP`，未改為逐履約價，待使用者決定）。`_emit_sto_cap_cards` 發送失敗只記錄、不再跳過該標的的通道 1 評估。
+- `MIDTERM_TWO_STAGE`（$\text{DTE} \ge 5$）於盤中初檢 `create_intraday_sto_cap` 一律先列為 `PROVISIONAL_CAP_WARNING`（盤中暫定封頂警示，不阻擋進場，僅可作為 P2 警示或 P1 註記）。**盤中 P2 警示卡現已實際推播**：確認期自選掃描偵測到當日新建立的 `PROVISIONAL_CAP_WARNING`（DTE $\ge 5$）時，經 `_emit_sto_cap_cards` 對觀察該標的的使用者推播 `[P2 盤中 STO 暫時壓制警示]`（頻道 `push_engine_p2_watch`、去重鍵 `push_live_sto_p2_{user_id}_{symbol}_{expiry}_{strike}_{date}`；不計額度、不改狀態、經靜默防火牆）；此卡只有通道 1 路徑（`channel = STO_CAP`）發出，其他通道不另發。**每日閘門次數**：每個（使用者、標的、到期日、履約價）在同一程序內每日最多過閘一次；一旦送出，即使 60 分鐘冷卻到期也不再重新評估。**冷卻鍵逐履約價**：P2 STO 卡的冷卻鍵為 `SYM|STO_CAP|<到期日>|<履約價>`（`SignalRequest.scope`；冷卻長度不變），故同標的的第二個履約價不會被第一個的冷卻吞掉，同一天同標的可能各發出一張 P2 STO 卡；其他請求的冷卻鍵仍為 `SYM|CHANNEL`，舊的 `SYM|STO_CAP` 列最多 60 分鐘後自然過期。`_emit_sto_cap_cards` 發送失敗只記錄、不再跳過該標的的通道 1 評估。
 
 2. **兩階段驗證狀態機（`DTE >= 5`）**：
    - **階段 2a（盤後 16:15 ET，`review_sto_cap_post_market`）**：檢驗當日收盤後該合約方向是否仍為 STO（`post_market_is_sto`）：`False`（反轉為 BTO）→ `CLEARED`；`True`（維持 STO）→ `PENDING_NEXT_DAY_OI`；`None`（資料缺失）→ 維持 `PROVISIONAL_CAP_WARNING`（不升級阻擋）。
@@ -1042,7 +1042,7 @@ flowchart TD
 - **CC 旗標鏡像**：把投資組合的 short call 旗標鏡像到追蹤中的標的；旗標未知（`None`）不寫入；選擇權登記有無法解析的列則整批略過（不當成「沒有 CC」）。**先讀後寫**：先以 `get_cc_flags` 讀出已存旗標，只有缺少或與已存值不同時才寫入；預讀失敗則不寫入任何旗標。T+1 鏡像（上述 `T1_P1`）同屬本階段，同樣先以 `get_entry_card_keys` 讀出帳本既有鍵、只寫入缺少的列，預讀失敗則不寫入。
 - **帳本依 id 讀取**：已知進場卡（含已消化者）由 `database/push_engine_state.py::get_entry_cards_by_id` 讀取；`services/push_engine_position_sync.py::read_known_entry_cards` 保留為轉呼叫它的委派。
 - **多檔通道 4 持倉的出場守衛**：若同時追蹤多檔通道 4 持倉，盤中守衛（`_phase_ch4`：體制 C／MDD 強平與保本卡）、總經前夕尾盤平倉與 T+3 時間停損皆**逐檔評估每一檔**，單檔失敗不影響其餘持倉（盤中守衛下一輪再評估）；尾盤總經平倉與 T+3 時間停損節點在任一檔失敗時不標記完成、於視窗內重試。進場側的上限 `CH4_MAX_ACTIVE = 1` 不變。
-- **fail-closed**：任一讀取失敗（持股嚴格讀取、委託、T+1 紀錄、帳本等）即**略過該使用者**、下一輪重試，不當成「沒有持股」。**例外**：T+1 鏡像（`mirror_t1_sends`）在帳本、已知進場卡與通道 4 中繼資料的讀取之前就已寫入，這些後續讀取失敗時鏡像仍已落地（冪等）；CC 旗標鏡像失敗只記錄、不影響其餘同步結果。**已知限制**：T+1 推送紀錄若有對不到事件標的的畸形列，`get_t1_p1_sends` 會拋出，該使用者的同步會被整個擋下，直到該列被修復（尚待使用者決定處置）。
+- **fail-closed**：任一讀取失敗（持股嚴格讀取、委託、T+1 紀錄、帳本等）即**略過該使用者**、下一輪重試，不當成「沒有持股」。**例外**：T+1 鏡像（`mirror_t1_sends`）在帳本、已知進場卡與通道 4 中繼資料的讀取之前就已寫入，這些後續讀取失敗時鏡像仍已落地（冪等）；CC 旗標鏡像失敗只記錄、不影響其餘同步結果。**畸形 T+1 紀錄**：持倉同步以 `get_t1_p1_sends(..., skip_unknown=True)` 讀取，對不到事件標的的畸形列只被略過（不擋住該使用者的移除與停損更新），並對每個（使用者、起算日）每個程序只記一則 WARNING；讀取失敗（連線錯誤等）仍照常拋出並略過該使用者。預設（`skip_unknown=False`）仍會拋出；通道 1 進場閘門所用的另一個 T+1 讀取（曾推過 T+1 P1 卡的標的）維持嚴格 fail-closed，不受影響。
 
 **上線效應**：持倉同步啟用後，過去因「沒有持倉」而不會出卡的出場規則（尾盤確認、破底、第 0 段與通道 4 時間停損、通道 4 保本卡、體制 C／MDD 強平、總經前夕尾盤平倉）開始對可歸因的追蹤持倉**實際產生 P0 推播**（P0 出場變為實際 LIVE DM）。同時，體制 B 的停損合計上限（§2.12.1）以使用者已登記的 STOP 委託計算：追蹤中的通道 2／3 持倉若缺少涵蓋全部股數的已登記 STOP 委託，其停損風險視為未知而 fail-closed，使體制 B 新倉被擋下，因此**體制 B 要求持倉已登記停損**。
 
@@ -1290,7 +1290,7 @@ flowchart TD
 2. **UNKNOWN 一律 fail-closed**：輸入不足、深層破位但 VIX／VTS 未知、總經日曆未知，皆視為不放行。
 3. **Tier-1／Tier-2 關鍵字與僅限美國**：總經事件需 `country` 為空字串或 `US` 才會列入；名稱以關鍵字（不分大小寫、子字串比對）分級。Tier-1 優先於 Tier-2。
 4. **半日市定義**：`session_close_et < 16:00 ET`。收盤時間未知視為非半日市。
-5. **冷卻鍵與階級**：鍵為 `<SYMBOL 大寫>|<CHANNEL>`（通道缺值時為空字串），缺 symbol 則無鍵、不產生冷卻；階級見 §2.7。
+5. **冷卻鍵與階級**：`SignalRequest.scope` 非空時鍵為 `<SYMBOL 大寫>|<CHANNEL>|<scope>`，目前只有 STO P2 卡使用，scope 為 `<到期日>|<履約價>`；其餘請求維持 `<SYMBOL 大寫>|<CHANNEL>`（通道缺值時為空字串）；缺 symbol 則無鍵、不產生冷卻；階級見 §2.7。
 6. **P2 與 P1 同樣受阻擋**：非白名單請求（含 P1、P2）受時段、黑窗、熔斷與冷卻規則；只有 P0 與白名單種類例外。
 7. **DRY_RUN／LIVE 命名空間**：§3.3 狀態表中八張帶 `mode` 的表以 `mode` 區隔，`push_engine_dry_run.py` 之排程狀態寫入維持 `DRY_RUN`（並以 `push_live_*` 去重鍵派發即時私訊），`LIVE` 供 T+1 停損旗標寫入、CC 平倉排程（`CcCloseSchedulerCog`）與 −3x 清倉排程（`Minus3xLiveSchedulerCog`）使用；停損鎖的讀取跨兩個命名空間（`has_long_stopout_any_mode`）；`push_engine_dry_run_log` 沒有 `mode` 欄，每一列皆為診斷稽核紀錄。
 8. **惰性每日重置**：以 ET `session_date` 比對，無定時重置工作（見 §3.3）。
