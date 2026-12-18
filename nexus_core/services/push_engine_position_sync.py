@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import numbers
@@ -24,7 +25,6 @@ from datetime import date, datetime
 from typing import Callable, Iterable, Mapping, Optional, Sequence
 
 from database import push_engine_state as push_state
-from database.connection import get_read_connection
 from database.push_engine_state import (
     CHANNEL_CH1,
     CHANNEL_CH4,
@@ -394,49 +394,50 @@ def read_known_entry_cards(
     user_id: int, mode: str, card_ids: Iterable[int]
 ) -> dict[int, EntryCard]:
     """依 id 讀取帳本卡（含已消化）；同步呼叫，讀取失敗向上拋出。"""
-    ids = sorted({int(i) for i in card_ids})
-    result: dict[int, EntryCard] = {}
-    if not ids:
-        return result
-    conn = get_read_connection()
-    try:
-        for card_id in ids:
-            row = conn.execute(
-                """
-                SELECT symbol, channel, stage, sent_trade_date, source, ch4_path,
-                       entry_price, stop_price, target_shares, call_wall_at_entry,
-                       put_wall_at_entry, breakout_wall, entry_low, id, consumed_at
-                FROM push_engine_entry_cards
-                WHERE user_id = ? AND mode = ? AND id = ?
-                """,
-                (user_id, mode, card_id),
-            ).fetchone()
-            if row is not None:
-                result[card_id] = EntryCard(*row)
-    finally:
-        conn.close()
-    return result
+    return push_state.get_entry_cards_by_id(user_id, mode, card_ids)
 
 
 async def apply_position_sync(user_id: int, mode: str, plan: SyncPlan) -> None:
-    """套用計畫；任一寫入拋例外即中止並向上拋出（下一輪重試，皆為冪等）。"""
+    """套用計畫；任一寫入拋例外即中止並向上拋出（下一輪重試，皆為冪等）。
+
+    順序：新增／更新持倉 → 新 CH4 meta → 標記消化 → 撤銷消化 → 逐標的移除
+    （先 CH4 meta、再 CC 旗標、最後才刪持倉列）。持倉列最後刪除，因此移除途中
+    任何一步失敗，持倉列仍在，下一輪會重新規劃同一筆移除並補完殘留清理。
+    """
     for position in plan.upserts:
         await push_state.upsert_engine_position(user_id, mode, position)
     for meta in plan.new_ch4_meta:
         await push_state.upsert_ch4_meta(user_id, mode, meta)
     for card_id in plan.consumed_card_ids:
         await push_state.mark_entry_card_consumed(card_id)
-    for symbol in plan.removals:
-        await push_state.remove_engine_position(user_id, mode, symbol)
-        await push_state.remove_ch4_meta(user_id, mode, symbol)
-        await push_state.remove_cc_flag(user_id, mode, symbol)
     for card_id in plan.unconsume_card_ids:
         await push_state.unconsume_entry_card(card_id)
+    for symbol in plan.removals:
+        await push_state.remove_ch4_meta(user_id, mode, symbol)
+        await push_state.remove_cc_flag(user_id, mode, symbol)
+        await push_state.remove_engine_position(user_id, mode, symbol)
 
 
 async def mirror_t1_sends(user_id: int, mode: str, sends: Sequence[T1P1Send]) -> None:
-    """把 T+1 P1 實推紀錄鏡像為帳本進場卡（已存在則略過）。"""
+    """把 T+1 P1 實推紀錄鏡像為帳本進場卡；先讀帳本，只寫入缺少的鍵。
+
+    預讀失敗即向上拋出且不寫入。
+    """
+    if not sends:
+        return
+    since = min(send.sent_trade_date for send in sends)
+    existing = await asyncio.to_thread(
+        push_state.get_entry_card_keys, user_id, mode, since
+    )
     for send in sends:
+        key = (
+            send.symbol.strip().upper(),
+            CHANNEL_CH1,
+            1,
+            date.fromisoformat(send.sent_trade_date).isoformat(),
+        )
+        if key in existing:
+            continue
         await push_state.insert_entry_card_if_absent(
             user_id,
             mode,
@@ -450,6 +451,7 @@ async def mirror_t1_sends(user_id: int, mode: str, sends: Sequence[T1P1Send]) ->
                 entry_price=send.event_close,
             ),
         )
+        existing.add(key)
 
 
 async def mirror_cc_flags(
@@ -458,10 +460,17 @@ async def mirror_cc_flags(
     flags: Mapping[str, Optional[bool]],
     tracked: Iterable[str],
 ) -> None:
-    """把投資組合的備兌買權旗標鏡像到追蹤標的；None（未知）不寫入。"""
+    """把投資組合的備兌買權旗標鏡像到追蹤標的；None（未知）不寫入。
+
+    先讀已存旗標，只在缺少或不同時才寫入；預讀失敗即向上拋出且不寫入。
+    """
+    stored = await asyncio.to_thread(push_state.get_cc_flags, user_id, mode)
+    stored_upper = {k.upper(): v for k, v in stored.items()}
     for symbol in tracked:
         flag = flags.get(symbol.upper())
         if flag is None:
+            continue
+        if stored_upper.get(symbol.upper()) == bool(flag):
             continue
         await push_state.set_cc_flag(user_id, mode, symbol, bool(flag))
 
