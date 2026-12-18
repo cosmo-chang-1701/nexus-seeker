@@ -157,7 +157,12 @@ LLM 用戶端另設 `AsyncOpenAI(timeout=120.0, max_retries=0)`：逾時由 SDK 
 - **關閉的 loop**：`trip()` 通知時略過已關閉的 loop，`call_soon_threadsafe` 的 `RuntimeError` 被吞下。
 - **互動熔斷訊息相容**：`RateGateCooldownError` 的訊息固定為 `<Name> rate limited, fast-circuit to fallback`，`fundamentals.py` 等以字串判斷限流的呼叫端不需改動；`is_finnhub_rate_limit_error()` 另外以 `isinstance(exc, RateGateError)` 判斷 finnhub 來源的閘門例外。
 - **行為變更（上線後須用每小時 `📈 [API 配額]` 摘要確認）**：Finnhub 背景吞吐由 12 次/分提高到最多 35 次/分（總量仍 $\le 50$ 次/分）；背景排隊超過上限改拋例外（原本無限等待），呼叫端已有 except 路徑退回快取或回空；Finnhub 互動排隊超過 15 秒改用 yfinance，Yahoo 互動排隊超過 20 秒回傳 `None`；`/x` 深度分析的 volume profile 開始受 Yahoo 預算節流。目標：各來源 429 為 0、背景排隊 p95 小於 30 秒、逾時與滿載次數接近 0。
-- **`/x` 多標的深度分析**：`/x symbol:NVDA,TSLA` 最多 10 檔，以 `asyncio.Semaphore(2)` 限制同時分析的標的數（CPU／記憶體併發上限，不是對外限流，對外限流仍全由本閘門負責），整批沿用 `@interactive` 走互動通道；某檔因互動排隊逾時（`RateGateTimeoutError`）時，僅該檔個別欄位降級，不影響其他標的。整批期限 540 秒，未完成者轉為逾時錯誤頁；不設單檔逾時，併發名額持有到該檔抓取真正結束，背景抓取數因此不超過 2。
+- **`/x` 多標的深度分析**：`/x symbol:NVDA,TSLA` 最多 10 檔，以 `asyncio.Semaphore(2)` 限制同時分析的標的數（CPU／記憶體併發上限，不是對外限流，對外限流仍全由本閘門負責），整批沿用 `@interactive` 走互動通道；某檔因互動排隊逾時（`RateGateTimeoutError`）時，僅該檔個別欄位降級，不影響其他標的。整批期限 540 秒，未完成者轉為逾時錯誤頁；不設單檔逾時，併發名額持有到該檔抓取真正結束，背景抓取數因此不超過 2。多標的批次分析時，若 yahoo 互動佇列深度超過 `max_depth` 的 60%，下一檔暫不啟動（併發由 2 降為 1），每 1 秒重檢；併發與降載皆只限制本地並行度，不取代閘門限流。
+- **`/x` 缺欄標示與補抓、分段啟動**（`symbol_deep_dive._fetch_single_symbol_data_raw`）：整個抓取包在 `x_scope_chain_sharing()` 與 `record_gate_failures()` 內，範圍於函式內進入（SingleFlight flight task 與「🔄 即時整理」各自取得新範圍）。
+  - **分段啟動**：第一批（到期日、SPY、總經、報價、擠壓、日線、GEX、ATR15m、VWAP、15m K、催化劑、Polymarket、DDP）先跑；待關鍵任務（報價、到期日、日線，皆受 Yahoo 閘門管轄；GEX 為 Playwright 抓取不經閘門，不列入）完成，或等滿 `_X_STAGE2_MAX_DELAY_S`（6.0 秒，僅關鍵任務過慢時才多等）後，才啟動第二批（Skew、PCR、UOA、Max Pain、IV、月內 Max Pain、Volume Profile）。等待迴圈結束前，第一批任一任務失敗（含非關鍵者）立刻收尾並拋出原例外，第二批不啟動；若非關鍵任務（如 Polymarket、DDP）在關鍵任務完成或逾時之後才失敗，第二批已啟動，原例外仍經 gather 外拋且兄弟任務會收尾。到期日例外沿用既有語意被吞掉。
+  - **缺欄標示**：子任務內部多半把閘門例外吞成空值，因此以逐欄失敗記錄器歸因。可歸因欄位只限 Yahoo 相依欄位（IV、UOA、MP、月內MP、Skew、PCR、VP、日線、ATR15m、VWAP、15m K、到期日）；欄位為空時取自身記錄器 `primary_kind("yahoo")`，無則在 Yahoo 冷卻中標 `cooldown`，再無則取整次 /x 的記錄器（涵蓋 SingleFlight 共乘者，失敗只記在發起者的 context）。UOA 只有抓取失敗才算缺欄，空清單代表沒有異常活動。結果寫入 `fetch_gaps`（欄位代號 → `cooldown`／`timeout`／`queue_full`／`busy`），僅供面板呈現，不進 `data_degraded_reasons` 或任何閘門。
+  - **自動補抓一次**：gather 完成後，缺欄中失敗類型屬 `timeout`／`queue_full`／`busy` 者，在 yahoo 互動佇列深度為 0 時（以 `_GAP_RETRY_POLL_S = 0.5` 輪詢，最多 `_GAP_RETRY_DRAIN_MAX_WAIT_S = 10.0` 秒）並行重跑一次；冷卻中不補，沒排空就不補並保留原標示，補抓例外不外拋（記 warning、視為仍缺）。沒有缺欄時不呼叫 `get_gate`、不 sleep。
+  - **已知取捨**：「佇列排空」只看目前 event loop 的 yahoo 互動佇列深度，不含滑動窗口用盡；多標的批次時另一檔的請求可能使佇列一直不空而不補抓。
 - **測試輔助**：`rate_gate.reset_for_tests()` 清空所有閘門、冷卻與統計；`tests/conftest.py` 以 autouse fixture 於每個測試前後呼叫。測試以 `rate_gate._clock` 假時鐘搭配手動 `pump()` 驅動時間相關案例。
 
 ---
