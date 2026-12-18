@@ -259,7 +259,7 @@ def compute_orb60_high(df_15m: pd.DataFrame, today: date) -> Optional[float]:
 def parse_new_uoa(raw_uoa: Any, today: date) -> tuple[Optional[bool], Optional[int]]:
     """由 `uoa_{SYM}` 快取萃取新 CALL BTO 異常流：(是否存在, 最小 DTE)；無法解析為 (None, None)。
 
-    鍵集合與 runner 的 `_extract_sto_candidates` 一致（含單筆 dict 的 `strike` 後備）；僅此處另要求 CALL＋BTO＋可解析且未過期的 expiry。
+    鍵集合與 runner 的 `_extract_sto_candidates` 同構：僅計入已辨識清單內的 dict 項目；無 dict 項目且頂層有 `strike` 時以整份 dict 為單筆候選；僅此處另要求 CALL＋BTO＋可解析且未過期的 expiry。
     """
     items: Optional[list[Any]] = None
     if isinstance(raw_uoa, list):
@@ -277,8 +277,8 @@ def parse_new_uoa(raw_uoa: Any, today: date) -> tuple[Optional[bool], Optional[i
             val = raw_uoa.get(key)
             if isinstance(val, list):
                 recognized = True
-                collected.extend(val)
-        if recognized and collected:
+                collected.extend(item for item in val if isinstance(item, dict))
+        if collected:
             items = collected
         elif "strike" in raw_uoa:
             items = [raw_uoa]

@@ -476,3 +476,9 @@ def test_ch4_breakeven_trigger_pct(
     path: Optional[str], profile: RegimeRiskProfile, expected: float
 ) -> None:
     assert ch4_breakeven_trigger_pct(path, profile) == expected
+
+
+@pytest.mark.parametrize("d", [None, float("nan"), 0.0, -1.0])
+def test_catalyst_momentum_green_dot_requires_positive_d(d: Optional[float]) -> None:
+    assert MomentumSnapshot(d=d, d_green_dot=True).d_catalyst_momentum_ok is False
+    assert MomentumSnapshot(d=1.0, d_green_dot=True).d_catalyst_momentum_ok is True

@@ -82,6 +82,15 @@ def _momentum(matrix: Optional[Mapping[str, Any]], timeframe: str) -> Optional[f
     return _finite(getattr(state, "momentum_value", None))
 
 
+def _d_state_field(matrix: Optional[Mapping[str, Any]], field: str) -> Any:
+    state = (matrix or {}).get("D")
+    if state is None:
+        return None
+    if isinstance(state, Mapping):
+        return state.get(field)
+    return getattr(state, field, None)
+
+
 def _clean_profile(raw: Any) -> dict[float, float]:
     if not isinstance(raw, Mapping):
         return {}
@@ -340,8 +349,15 @@ def build_channel_route(
             sto_records=sto_records,
             as_of=today,
         )
+        d_color_raw = _d_state_field(matrix, "momentum_color")
         paths = ch4_momentum_paths(
-            d=m_d, m65=m65, m15=m15, spot=s, session_vwap=session_vwap
+            d=m_d,
+            m65=m65,
+            m15=m15,
+            spot=s,
+            session_vwap=session_vwap,
+            d_color=d_color_raw if isinstance(d_color_raw, str) else None,
+            d_green_dot=_d_state_field(matrix, "green_dot") is True,
         )
 
     stop, first = preview.stop, preview.first_wall

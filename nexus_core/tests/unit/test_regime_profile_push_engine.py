@@ -276,7 +276,7 @@ def test_baseline_channel4_strings() -> None:
     assert (result.status, result.target_shares) == ("ENTRY", 25)
     assert result.notes == (
         "路徑 A（日線動能）准入：D > 0、綠點或由負收斂轉強，且 15m > 0，"
-        "站上 Flip 與 Session VWAP（不要求 65m 與催化劑）；浮盈 +3.0% 立即上移保本鎖",
+        "站上 Flip 與 Session VWAP（不要求 65m 與催化劑）；浮盈 +3.0% 立即上移保本鎖（保本門檻依出場檢查當下的模式判定）",
         "催化劑標註：Tier-1 投行升評（僅標註，不作准入條件）",
         "停損寬度 6.00%：0.30% NAV 風險預算限縮股數為 25 股（名目上限可買 30 股）",
         "−15% 跳空壓力：25 股 × $200.00 × 15% = $750.00（0.75% NAV）",
