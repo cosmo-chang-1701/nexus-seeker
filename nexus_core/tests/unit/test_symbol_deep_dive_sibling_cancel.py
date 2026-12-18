@@ -229,7 +229,8 @@ async def test_multiple_failures_no_unretrieved_exception() -> None:
 
 @pytest.mark.asyncio
 async def test_outer_cancel_cancels_all_siblings() -> None:
-    names = ("expiries", "spy", "quote", "catalysts", "gex", "uoa", "iv")
+    # 分段啟動：uoa、iv 屬第二批，關鍵任務被阻塞時不會開始，因此情境一只阻塞第一批。
+    names = ("expiries", "spy", "quote", "catalysts", "gex")
     blockers = {name: _Blocker() for name in names}
 
     before = asyncio.all_tasks()
@@ -246,6 +247,21 @@ async def test_outer_cancel_cancels_all_siblings() -> None:
             assert outer in done and outer.cancelled()
             not_cancelled = [n for n, b in blockers.items() if not b.cancelled]
             assert not not_cancelled, f"未被取消的任務: {not_cancelled}"
+            assert not _leftover(before), f"仍有殘留任務: {_leftover(before)}"
+
+        # 情境一之二：第一批關鍵任務完成後，第二批（uoa、iv）被阻塞時取消外層。
+        second_batch = {name: _Blocker() for name in ("uoa", "iv")}
+        with _patched(**second_batch, squeeze=AsyncMock(return_value=None)):
+            outer = asyncio.create_task(_DD()._fetch_single_symbol_data_raw("NVDA"))
+            async with asyncio.timeout(_CALL_TIMEOUT_S):
+                for blocker in second_batch.values():
+                    await blocker.started.wait()
+            outer.cancel()
+            done, _ = await asyncio.wait({outer}, timeout=_CALL_TIMEOUT_S)
+
+            assert outer in done and outer.cancelled()
+            not_cancelled = [n for n, b in second_batch.items() if not b.cancelled]
+            assert not not_cancelled, f"未被取消的第二批任務: {not_cancelled}"
             assert not _leftover(before), f"仍有殘留任務: {_leftover(before)}"
 
         # 情境二：子任務都還沒開始執行就取消。此時沒有任何任務在等待到期日任務，
@@ -392,7 +408,9 @@ async def test_success_path_unchanged() -> None:
         "session_stats",
         "bar_15m",
         "catalysts",
+        "fetch_gaps",
     }
+    assert raw["fetch_gaps"] == {}
     # fake 回傳的物件原樣傳遞（以身分比對）
     for key, name in (
         ("df_spy", "spy"),

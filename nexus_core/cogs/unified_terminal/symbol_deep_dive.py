@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 import re
+import time
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -21,6 +22,7 @@ from database import push_engine_state
 from services import market_data_service
 from services.macro_state_service import get_shared_macro_state
 from services.market_data_service import _sanitize_ticker
+from services.market_data_service.options import x_scope_chain_sharing
 from market_analysis.sentiment_engine import SentimentEngine
 from market_analysis.sentiment.uoa_detector import last_chain_oi_missing
 from market_analysis.psq_engine import analyze_psq
@@ -32,6 +34,8 @@ from market_analysis.atr_utils import (
 from market_analysis.vwap_utils import fetch_session_stats
 from market_analysis.gex_wall_depth import with_adv_dollar_20d
 from market_analysis.price_volume_alert import get_confirmed_15m_bar
+from market_analysis.option_expiry_calendar import _EXPIRY_SETTLE_HOUR_ET
+from services.rate_gate import GateFailureRecorder, get_gate, record_gate_failures
 import market_math
 
 from cogs.embed_builder import create_error_embed, create_tactical_symbol_embed
@@ -40,6 +44,83 @@ from .symbol_view import SymbolBatchHubView, SymbolHubPage, SymbolHubView
 logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
+
+# 第二批（期權鏈類）最多等待第一批關鍵任務（報價、到期日、日線）的秒數；
+# 逾時即照常啟動第二批，避免單一關鍵任務過慢拖住整個面板。
+_X_STAGE2_MAX_DELAY_S = 6.0
+# 缺欄補抓：輪詢 yahoo 互動佇列是否排空的間隔與最長等待（秒）；沒排空就不補。
+_GAP_RETRY_POLL_S = 0.5
+_GAP_RETRY_DRAIN_MAX_WAIT_S = 10.0
+# 只有這些失敗類型值得補抓；冷卻中絕不補。
+_GAP_RETRYABLE_KINDS = frozenset({"timeout", "queue_full", "busy"})
+# 可歸因／可補抓的欄位：只限 Yahoo 相依欄位（GEX、報價、SPY、擠壓、催化劑、
+# Polymarket、DDP、總經不歸因）。
+_YAHOO_GAP_FIELDS: tuple[str, ...] = (
+    "IV",
+    "UOA",
+    "MP",
+    "月內MP",
+    "Skew",
+    "PCR",
+    "VP",
+    "日線",
+    "ATR15m",
+    "VWAP",
+    "15m K",
+    "到期日",
+)
+# 遠月快照列年齡不足此秒數視同即時，省略 snapshot_age_s 鍵。
+_SNAPSHOT_AGE_MIN_SHOWN_S = 60.0
+
+
+def _now_ny() -> Any:
+    """目前美東時間（獨立成函式供測試固定時間）。"""
+    from datetime import datetime
+
+    from market_time import ny_tz
+
+    return datetime.now(ny_tz)
+
+
+def _snapshot_age_s(data_as_of: Any) -> Optional[float]:
+    """快照資料年齡（秒）；data_as_of 缺失或非有限數值回 None（年齡未知）。"""
+    if isinstance(data_as_of, bool) or not isinstance(data_as_of, (int, float)):
+        return None
+    if not math.isfinite(data_as_of):
+        return None
+    return max(0.0, time.time() - float(data_as_of))
+
+
+def _is_gap_value(value: Any, token: str = "") -> bool:
+    """欄位是否為「空值」（對應各 fetch 函式真實的失敗回傳值）。
+
+    - 通則：None、空容器／DataFrame、含 error 的 dict（Skew／PCR／Max Pain 失敗且
+      無歷史快取時回含 error 的 dict；日線抓不到為 None 或空 DataFrame）。
+    - IV：失敗時回 `IVMetrics(current_iv=None, iv_source="UNAVAILABLE")`，不是 None。
+    - ATR15m：資料不足或例外一律回 0.0，故非有限值或 ≤ 0 視為缺失。
+    - MP（頭條）：dict 的 max_pain 為 None 視為缺失。
+    """
+    if value is None:
+        return True
+    if token == "IV":
+        return (
+            getattr(value, "iv_source", None) == "UNAVAILABLE"
+            or getattr(value, "current_iv", None) is None
+        )
+    if token == "ATR15m":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return True
+        return not math.isfinite(value) or value <= 0
+    if isinstance(value, dict):
+        if not value or "error" in value:
+            return True
+        return token == "MP" and value.get("max_pain") is None
+    empty = getattr(value, "empty", None)
+    if isinstance(empty, bool):  # DataFrame／Series
+        return empty
+    if isinstance(value, (list, tuple, set)):
+        return not value
+    return False
 
 
 def _safe_float(value: Any, default: float = 0.0) -> float:
@@ -342,11 +423,41 @@ class SymbolDeepDiveMixin:
         走 6 小時 `_history_cache` 會讓盤中一直停在盤前預熱寫入的前一日收盤。
         現價/SPY 歷史/總經/Polymarket/基本面論點等其餘數據維持既有
         快取策略不變。
+
+        流程重點：
+        1. 範圍共用：整個抓取包在 `x_scope_chain_sharing()` 內（於本函式內進入，
+           因此 SingleFlight 的 flight task 與互動指令直呼都各自取得新範圍），
+           同一次 /x 內各期權鏈消費者共用 90 秒內即時抓到的鏈。
+        2. 分段啟動：第一批（到期日、SPY、總經、報價、擠壓、日線、GEX、ATR15m、
+           VWAP、15m K、催化劑、Polymarket、DDP）先跑；待關鍵任務（報價、到期日、
+           日線，皆受 Yahoo 閘門管轄）完成，或等滿 `_X_STAGE2_MAX_DELAY_S` 後，
+           才啟動第二批（Skew、PCR、UOA、Max Pain、IV、月內 Max Pain、Volume
+           Profile），避免期權鏈類請求一開始就把互動佇列塞滿。僅在關鍵任務過慢時
+           才會多等最多 `_X_STAGE2_MAX_DELAY_S`（6 秒）。等待迴圈結束前，第一批
+           任一任務失敗（含非關鍵者；到期日例外沿用既有語意被吞掉）即立刻收尾並
+           拋出原例外，第二批不會啟動。若非關鍵任務（如 Polymarket、DDP）在關鍵
+           任務完成或逾時之後才失敗，第二批已啟動，原例外仍經 gather 外拋，兄弟
+           任務照常收尾。
+        3. 遠月快照：30 天內到期日中，除最近一個未結算者以外，Max Pain 改走 edge
+           快照（年齡上限 `_EDGE_SNAPSHOT_MAX_AGE_SECONDS`），並於列上帶
+           `snapshot_age_s`。
+        4. 缺欄標示：Yahoo 相依欄位因閘門逾時、佇列已滿、冷卻或 edge 忙碌而缺失時，
+           以 `fetch_gaps`（欄位代號 → 失敗類型）記錄，僅供面板呈現。
+        5. 自動補抓：佇列排空後對可補抓的缺欄（逾時／佇列已滿／忙碌）補抓一次；
+           冷卻中不補；沒有缺欄時零額外等待。
         """
+        with x_scope_chain_sharing(), record_gate_failures() as symbol_rec:
+            return await self._fetch_symbol_raw_in_scope(symbol, symbol_rec)
+
+    async def _fetch_symbol_raw_in_scope(
+        self, symbol: str, symbol_rec: GateFailureRecorder
+    ) -> dict:
+        """`_fetch_single_symbol_data_raw` 的實作主體（已在 /x 範圍與失敗記錄器內）。"""
         from market_analysis.ddp_inspector import DDPInspector
         from market_time import ny_tz
         from datetime import datetime
         from market_analysis.index_microstructure import fetch_symbol_gex_metrics
+        from services.calendar_service import calendar_service
 
         ddp_inspector = DDPInspector(self.bot)
         poly_service = getattr(self.bot, "polymarket_service", None)
@@ -357,34 +468,149 @@ class SymbolDeepDiveMixin:
             return []
 
         owned: list[asyncio.Task[Any]] = []
+        # 依完成順序記錄失敗的任務（到期日例外沿用既有語意，不算失敗）。
+        failed_order: list[asyncio.Task[Any]] = []
+        expiries_holder: list["asyncio.Task[Any]"] = []
+
+        def _on_child_done(task: "asyncio.Task[Any]") -> None:
+            if task.cancelled():
+                return
+            exc = task.exception()  # 順便取回例外
+            if exc is not None and not (expiries_holder and task is expiries_holder[0]):
+                failed_order.append(task)
 
         def _spawn(coro: Coroutine[Any, Any, _T]) -> "asyncio.Task[_T]":
             """建立子任務並登記，供失敗或取消時統一收尾。"""
             task = asyncio.create_task(coro)
             owned.append(task)
+            task.add_done_callback(_on_child_done)
             return task
+
+        # 逐欄失敗記錄器：欄位代號 → 該欄子任務內的 GateFailureRecorder。
+        field_recs: dict[str, GateFailureRecorder] = {}
+
+        async def _tracked(token: str, factory: Callable[[], Awaitable[_T]]) -> _T:
+            """在子任務內開啟逐欄記錄器；例外照原樣往外拋，不吞。"""
+            with record_gate_failures() as rec:
+                try:
+                    return await factory()
+                finally:
+                    field_recs[token] = rec
+
+        def _spawn_tracked(
+            token: str, coro: Coroutine[Any, Any, _T]
+        ) -> "asyncio.Task[_T]":
+            """首次抓取：與舊版相同在建立任務當下就建立協程（建立失敗即時外拋）。
+            任務若在開始前被取消，協程由完成回呼關閉，避免 never awaited 警告。"""
+            task = _spawn(_tracked(token, lambda: coro))
+            task.add_done_callback(lambda _t: coro.close())
+            return task
+
+        # 抓取失敗不得與「沒有異常活動」混為一談（供 /x fail-closed）
+        uoa_failures: list[str] = []
+
+        async def _get_uoa_with_physical_caps() -> tuple[list, list]:
+            try:
+                return await SentimentEngine.detect_uoa_with_physical_caps(  # type: ignore[no-any-return]
+                    symbol, force_live=True, strict=True
+                )
+            except Exception as e:
+                logger.warning(f"[{symbol}] 獲取 UOA/物理封頂 STO 失敗: {e}")
+                uoa_failures.append(type(e).__name__)
+                return [], []
+
+        async def _get_daily_history() -> tuple[Any, datetime]:
+            # 抓取時間在日線回來當下記錄，而非等整個 gather（Polymarket 等慢任務）結束
+            df = await market_data_service.get_history_df(
+                symbol, period="1y", interval="1d", force_refresh=True
+            )
+            return df, datetime.now(ny_tz)
+
+        async def _fetch_month_max_pains(
+            get_expiries: Callable[[], Awaitable[Any]],
+        ) -> list[dict[str, Any]]:
+            try:
+                expiries = await get_expiries()
+            except Exception as e:
+                logger.warning(f"[{symbol}] Failed to fetch expiries: {e}")
+                return []
+
+            if not expiries:
+                return []
+
+            now_ny = _now_ny()
+            today = now_ny.date()
+            valid_expiries: list[str] = []
+            for exp in expiries:
+                try:
+                    exp_dt = datetime.strptime(exp, "%Y-%m-%d").date()
+                    if 0 <= (exp_dt - today).days <= 30:
+                        valid_expiries.append(exp)
+                except ValueError:
+                    continue
+
+            if not valid_expiries:
+                return []
+            valid_expiries.sort()
+
+            # 「最近一個未結算」到期日走即時；其餘走 edge 快照（≤ 上限年齡）。
+            # 結算判定同 option_expiry_calendar.nearest_weekly_and_monthly。
+            live_exp: Optional[str] = None
+            for exp in valid_expiries:
+                dte = (datetime.strptime(exp, "%Y-%m-%d").date() - today).days
+                if dte == 0 and now_ny.hour >= _EXPIRY_SETTLE_HOUR_ET:
+                    continue
+                live_exp = exp
+                break
+
+            def _call(exp: str) -> Awaitable[Any]:
+                if exp == live_exp:
+                    return SentimentEngine.get_unified_max_pain(
+                        symbol, expiry=exp, force_refresh=True
+                    )
+                return SentimentEngine.get_unified_max_pain(
+                    symbol,
+                    expiry=exp,
+                    force_refresh=False,
+                    max_cache_age_s=market_data_service._EDGE_SNAPSHOT_MAX_AGE_SECONDS,
+                )
+
+            mp_results = await asyncio.gather(
+                *[_call(exp) for exp in valid_expiries], return_exceptions=True
+            )
+
+            month_max_pains: list[dict[str, Any]] = []
+            for exp, res in zip(valid_expiries, mp_results):
+                if isinstance(res, dict) and "error" not in res:
+                    row: dict[str, Any] = {
+                        "expiry": exp,
+                        "max_pain": res.get("max_pain"),
+                        "distance_pct": res.get("distance_pct", 0.0),
+                        "is_degraded": bool(res.get("is_degraded", 0)),
+                        "calculation_mode": res.get("calculation_mode", "OI"),
+                    }
+                    if exp != live_exp:
+                        age = _snapshot_age_s(res.get("data_as_of"))
+                        # 年齡未知＝None（面板顯示「(快照)」）；< 60 秒視同即時，省略該鍵。
+                        if age is None or age >= _SNAPSHOT_AGE_MIN_SHOWN_S:
+                            row["snapshot_age_s"] = age
+                    month_max_pains.append(row)
+            return month_max_pains
 
         # 任一子任務失敗（含建立中途失敗）或本函式被取消時，取消並收回其餘子任務，
         # 原例外原樣往上拋；gather 本身不會取消失敗者的兄弟任務。
         try:
-            # 1. 啟動基礎行情與總經數據任務 (t=0 並行)
-            expiries_task = _spawn(market_data_service.get_all_option_expiries(symbol))
+            # 1. 第一批（t=0 並行）：基礎行情、總經與不經期權鏈的任務
+            expiries_task = _spawn_tracked(
+                "到期日", market_data_service.get_all_option_expiries(symbol)
+            )
+            expiries_holder.append(expiries_task)
             spy_task = _spawn(market_data_service.get_spy_history_df("1y"))
             macro_task = _spawn(market_data_service.get_macro_environment())
             quote_task = _spawn(market_data_service.get_quote(symbol))
             squeeze_task = _spawn(_evaluate_squeeze_for_panel(symbol, quote_task))
-
-            async def _get_daily_history() -> tuple[Any, datetime]:
-                # 抓取時間在日線回來當下記錄，而非等整個 gather（Polymarket 等慢任務）結束
-                df = await market_data_service.get_history_df(
-                    symbol, period="1y", interval="1d", force_refresh=True
-                )
-                return df, datetime.now(ny_tz)
-
-            df_hist_task = _spawn(_get_daily_history())
+            df_hist_task = _spawn_tracked("日線", _get_daily_history())
             gex_profile_task = _spawn(fetch_symbol_gex_metrics(symbol, force_live=True))
-
-            vp_task = _spawn(_throttled_volume_profile(symbol))
             # 刻意不在此並行 fetch_atr_1d：它內部走的是 get_history_df(symbol, "1y",
             # "1d")——與上方 df_hist_task 同一個 cache key，而 get_history_df 沒有
             # single-flight 去重（快取寫入在 await 之後），兩者同時於 t=0 查快取會在
@@ -392,98 +618,79 @@ class SymbolDeepDiveMixin:
             # _process_symbol_hub_data 以 compute_atr_14_from_daily_df 純記憶體計算，
             # 真的算不出來時才在那裡惰性 await（此時快取已被 df_hist_task 寫暖）。
             # atr_15m_task 走 force_refresh=True + 5d/15m 不同 key，不是冗餘，保留。
-            atr_15m_task = _spawn(fetch_atr_15m(symbol))
+            atr_15m_task = _spawn_tracked("ATR15m", fetch_atr_15m(symbol))
             # VWAP 與當日區間極值出自同一份 K 線（見 intraday_consistency.py）
-            vwap_task = _spawn(fetch_session_stats(symbol))
-            bar_15m_task = _spawn(get_confirmed_15m_bar(symbol))
-            from services.calendar_service import calendar_service
-
+            vwap_task = _spawn_tracked("VWAP", fetch_session_stats(symbol))
+            bar_15m_task = _spawn_tracked("15m K", get_confirmed_15m_bar(symbol))
             catalysts_task = _spawn(
                 calendar_service.get_symbol_catalysts(symbol, days=14)
             )
             poly_task = _spawn(_safe_get_poly_markets())
             ddp_task = _spawn(ddp_inspector.inspect_symbol(symbol))
 
-            # 2. 啟動期權結構分析任務 (SingleFlight 自動合併相同到期日)
+            batch1 = list(owned)
+            critical = (quote_task, expiries_task, df_hist_task)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + _X_STAGE2_MAX_DELAY_S
+
+            def _first_failure() -> Optional[BaseException]:
+                for t in failed_order:
+                    return t.exception()
+                for t in batch1:  # 後備：回呼尚未執行的已完成任務（如 eager 工廠）
+                    if (
+                        t.done()
+                        and not t.cancelled()
+                        and t is not expiries_task
+                        and t.exception() is not None
+                    ):
+                        return t.exception()
+                return None
+
+            # 等關鍵任務完成；期間第一批任一任務失敗即立刻拋原例外（第二批不啟動）。
+            while True:
+                failure = _first_failure()
+                if failure is not None:
+                    raise failure
+                if all(t.done() for t in critical):
+                    break
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                await asyncio.wait(
+                    [t for t in batch1 if not t.done()],
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+
+            # 2. 第二批：期權結構分析任務 (SingleFlight 自動合併相同到期日)
             # 深度分析路徑：一律 force_live/force_refresh=True，保證即時性。
-            skew_task = _spawn(SentimentEngine.calculate_skew(symbol, force_live=True))
-            pcr_task = _spawn(SentimentEngine.calculate_pcr(symbol, force_live=True))
-
-            # 抓取失敗不得與「沒有異常活動」混為一談（供 /x fail-closed）
-            uoa_failures: list[str] = []
-
-            async def _get_uoa_with_physical_caps() -> tuple[list, list]:
-                try:
-                    return await SentimentEngine.detect_uoa_with_physical_caps(  # type: ignore[no-any-return]
-                        symbol, force_live=True, strict=True
-                    )
-                except Exception as e:
-                    logger.warning(f"[{symbol}] 獲取 UOA/物理封頂 STO 失敗: {e}")
-                    uoa_failures.append(type(e).__name__)
-                    return [], []
-
-            uoa_task = _spawn(_get_uoa_with_physical_caps())
-            mp_task = _spawn(SentimentEngine.calculate_max_pain(symbol, _retry=True))
-            iv_task = _spawn(
+            skew_task = _spawn_tracked(
+                "Skew", SentimentEngine.calculate_skew(symbol, force_live=True)
+            )
+            pcr_task = _spawn_tracked(
+                "PCR", SentimentEngine.calculate_pcr(symbol, force_live=True)
+            )
+            uoa_task = _spawn_tracked("UOA", _get_uoa_with_physical_caps())
+            mp_task = _spawn_tracked(
+                "MP", SentimentEngine.calculate_max_pain(symbol, _retry=True)
+            )
+            iv_task = _spawn_tracked(
+                "IV",
                 SentimentEngine.fetch_and_calculate_iv_metrics(
                     symbol, force_refresh=True
-                )
+                ),
             )
+            month_mp_task = _spawn_tracked(
+                "月內MP", _fetch_month_max_pains(lambda: expiries_task)
+            )
+            vp_task = _spawn_tracked("VP", _throttled_volume_profile(symbol))
 
-            # 3. 取得 30 天內到期日之 Max Pain
-            async def _fetch_month_max_pains() -> list[dict[str, Any]]:
-                try:
-                    expiries = await expiries_task
-                except Exception as e:
-                    logger.warning(f"[{symbol}] Failed to fetch expiries: {e}")
-                    return []
-
-                if not expiries:
-                    return []
-
-                today = datetime.now(ny_tz).date()
-                valid_expiries: list[str] = []
-                for exp in expiries:
-                    try:
-                        exp_dt = datetime.strptime(exp, "%Y-%m-%d").date()
-                        if 0 <= (exp_dt - today).days <= 30:
-                            valid_expiries.append(exp)
-                    except ValueError:
-                        continue
-
-                if not valid_expiries:
-                    return []
-
-                mp_tasks = [
-                    SentimentEngine.get_unified_max_pain(
-                        symbol, expiry=exp, force_refresh=True
-                    )
-                    for exp in valid_expiries
-                ]
-                mp_results = await asyncio.gather(*mp_tasks, return_exceptions=True)
-
-                month_max_pains: list[dict[str, Any]] = []
-                for exp, res in zip(valid_expiries, mp_results):
-                    if isinstance(res, dict) and "error" not in res:
-                        month_max_pains.append(
-                            {
-                                "expiry": exp,
-                                "max_pain": res.get("max_pain"),
-                                "distance_pct": res.get("distance_pct", 0.0),
-                                "is_degraded": bool(res.get("is_degraded", 0)),
-                                "calculation_mode": res.get("calculation_mode", "OI"),
-                            }
-                        )
-                return month_max_pains
-
-            month_mp_task = _spawn(_fetch_month_max_pains())
-
-            # 4. 全量 Gather
+            # 3. 全量 Gather
             (
                 df_spy,
                 macro_raw,
                 quote,
-                (df_hist_1d, df_hist_fetched_at),
+                df_hist_pair,
                 gex_profile_data,
                 vp_data,
                 atr_15m_data,
@@ -494,7 +701,7 @@ class SymbolDeepDiveMixin:
                 ddp_report,
                 skew_data,
                 pcr_data,
-                (uoa_data, sto_physical_cap_strikes),
+                uoa_pair,
                 max_pain_data,
                 iv_metrics,
                 month_max_pains,
@@ -520,47 +727,169 @@ class SymbolDeepDiveMixin:
                 month_mp_task,
                 squeeze_task,
             )
+
+            # 完整期權到期日清單（任務已完成，僅取結果）：供 /x 推定 GEX 涵蓋的到期日，
+            # 不可用 month_max_pains——它會漏掉 Max Pain 計算失敗的到期日。
+            try:
+                expiries_val: Any = await expiries_task
+            except Exception:
+                expiries_val = None
+
+            values: dict[str, Any] = {
+                "到期日": expiries_val,
+                "日線": df_hist_pair,
+                "ATR15m": atr_15m_data,
+                "VWAP": session_stats_data,
+                "15m K": bar_15m_data,
+                "Skew": skew_data,
+                "PCR": pcr_data,
+                "UOA": uoa_pair,
+                "MP": max_pain_data,
+                "IV": iv_metrics,
+                "月內MP": month_max_pains,
+                "VP": vp_data,
+            }
+
+            def _empty(token: str) -> bool:
+                if token == "UOA":
+                    # 空 list 代表「沒有異常活動」；只有抓取失敗才算缺欄。
+                    return bool(uoa_failures)
+                value = values[token]
+                if token == "日線":
+                    value = value[0]
+                return _is_gap_value(value, token)
+
+            def _kind_for(token: str) -> Optional[str]:
+                rec = field_recs.get(token)
+                own = rec.primary_kind("yahoo") if rec is not None else None
+                if own is not None:
+                    return own
+                if market_data_service.is_yahoo_rate_limited():
+                    return "cooldown"  # 冷卻快速路徑不經記錄點
+                return symbol_rec.primary_kind("yahoo")  # 涵蓋 SingleFlight 共乘者
+
+            fetch_gaps: dict[str, str] = {}
+            for token in _YAHOO_GAP_FIELDS:
+                if _empty(token):
+                    kind = _kind_for(token)
+                    if kind is not None:
+                        fetch_gaps[token] = kind
+
+            # 4. 佇列排空後自動補抓一次（冷卻中不補；沒有缺欄時零額外等待）
+            retry_tokens = [
+                t for t, k in fetch_gaps.items() if k in _GAP_RETRYABLE_KINDS
+            ]
+            if retry_tokens and not market_data_service.is_yahoo_rate_limited():
+                gate = get_gate("yahoo")
+                drain_deadline = loop.time() + _GAP_RETRY_DRAIN_MAX_WAIT_S
+                while gate.queue_depth("interactive") != 0:
+                    if loop.time() >= drain_deadline:
+                        retry_tokens = []
+                        break
+                    await asyncio.sleep(_GAP_RETRY_POLL_S)
+                if market_data_service.is_yahoo_rate_limited():
+                    retry_tokens = []
+
+            if retry_tokens:
+
+                async def _retry_uoa() -> tuple[list, list]:
+                    uoa_failures.clear()
+                    return await _get_uoa_with_physical_caps()
+
+                factories: dict[str, Callable[[], Awaitable[Any]]] = {
+                    "到期日": lambda: market_data_service.get_all_option_expiries(
+                        symbol
+                    ),
+                    "日線": _get_daily_history,
+                    "ATR15m": lambda: fetch_atr_15m(symbol),
+                    "VWAP": lambda: fetch_session_stats(symbol),
+                    "15m K": lambda: get_confirmed_15m_bar(symbol),
+                    "Skew": lambda: SentimentEngine.calculate_skew(
+                        symbol, force_live=True
+                    ),
+                    "PCR": lambda: SentimentEngine.calculate_pcr(
+                        symbol, force_live=True
+                    ),
+                    "UOA": _retry_uoa,
+                    "MP": lambda: SentimentEngine.calculate_max_pain(
+                        symbol, _retry=True
+                    ),
+                    "IV": lambda: SentimentEngine.fetch_and_calculate_iv_metrics(
+                        symbol, force_refresh=True
+                    ),
+                    # 不依賴已完成的到期日任務：重新取得到期日。
+                    "月內MP": lambda: _fetch_month_max_pains(
+                        lambda: market_data_service.get_all_option_expiries(symbol)
+                    ),
+                    "VP": lambda: _throttled_volume_profile(symbol),
+                }
+                retry_tasks = [
+                    _spawn(_tracked(token, factories[token])) for token in retry_tokens
+                ]
+                retry_results = await asyncio.gather(
+                    *retry_tasks, return_exceptions=True
+                )
+                for token, res in zip(retry_tokens, retry_results):
+                    if isinstance(res, BaseException):
+                        logger.warning(
+                            f"[{symbol}] /x 缺欄補抓失敗（{token}）: {res!r}"
+                        )
+                        if token == "UOA" and not uoa_failures:
+                            uoa_failures.append(type(res).__name__)
+                        new_kind = _kind_for(token)
+                        if new_kind is not None:
+                            fetch_gaps[token] = new_kind
+                        continue
+                    values[token] = res
+                    if _empty(token):
+                        new_kind = _kind_for(token)
+                        if new_kind is not None:
+                            fetch_gaps[token] = new_kind
+                        else:
+                            fetch_gaps.pop(token, None)
+                    else:
+                        fetch_gaps.pop(token, None)
         except BaseException:
             await _cancel_and_reap(owned)
             raise
 
-        # 完整期權到期日清單（任務已完成，僅取結果）：供 /x 推定 GEX 涵蓋的到期日，
-        # 不可用 month_max_pains——它會漏掉 Max Pain 計算失敗的到期日。
-        try:
-            option_expiries = [str(e) for e in (await expiries_task or [])]
-        except Exception:
-            option_expiries = []
+        df_hist_1d, df_hist_fetched_at = values["日線"]
+        uoa_data, sto_physical_cap_strikes = values["UOA"]
+        expiries_final = values["到期日"]
+        option_expiries = [str(e) for e in (expiries_final or [])]
+        session_stats_data = values["VWAP"]
 
         return {
             "df_spy": df_spy,
             "macro_raw": macro_raw,
             "quote": quote,
-            "skew_data": skew_data,
-            "pcr_data": pcr_data,
+            "skew_data": values["Skew"],
+            "pcr_data": values["PCR"],
             "uoa_data": uoa_data,
             "uoa_fetch_failed": bool(uoa_failures),
             # 期權鏈 OI 未就緒（夜間／盤前）旗標；僅供 /x 空狀態文案區分。
             "uoa_oi_missing": last_chain_oi_missing(symbol),
             "sto_physical_cap_strikes": sto_physical_cap_strikes,
-            "max_pain_data": max_pain_data,
-            "iv_metrics": iv_metrics,
+            "max_pain_data": values["MP"],
+            "iv_metrics": values["IV"],
             "poly_markets": poly_markets,
             "ddp_report": ddp_report,
             "ddp_reason": ddp_inspector.last_fail_reason.get(symbol),
             "squeeze_eval": squeeze_eval,
             "df_hist_1d": df_hist_1d,
             "df_hist_fetched_at": df_hist_fetched_at,
-            "month_max_pains": month_max_pains,
+            "month_max_pains": values["月內MP"],
             "option_expiries": option_expiries,
             "gex_profile_data": gex_profile_data,
-            "volume_profile": vp_data,
-            "atr_15m": atr_15m_data,
+            "volume_profile": values["VP"],
+            "atr_15m": values["ATR15m"],
             "session_vwap": (
                 session_stats_data.vwap if session_stats_data is not None else 0.0
             ),
             "session_stats": session_stats_data,
-            "bar_15m": bar_15m_data,
+            "bar_15m": values["15m K"],
             "catalysts": catalysts,
+            "fetch_gaps": fetch_gaps,
         }
 
     async def _process_symbol_hub_data(
@@ -702,6 +1031,7 @@ class SymbolDeepDiveMixin:
         result["uoa"] = uoa_data if uoa_data is not None else []
         result["uoa_oi_missing"] = data.get("uoa_oi_missing")
         result["uoa_fetch_failed"] = bool(data.get("uoa_fetch_failed"))
+        result["fetch_gaps"] = dict(data.get("fetch_gaps") or {})
         result["sto_physical_cap_strikes"] = (
             sto_physical_cap_strikes if sto_physical_cap_strikes is not None else []
         )
