@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 from dataclasses import replace
-from typing import Any
+from typing import Any, Awaitable, Callable, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -162,6 +162,102 @@ async def test_ledger_failure_never_escapes_after_notify(
     c.result = evaluation("ENTRY", entry_kind="SLOW_BULL_EXEMPT", slow_bull_exempt=True)
     c.record_entry_card.side_effect = RuntimeError("db down")
     await run(c, WED, 11, 45)
+    c.base.mocks["notify"].assert_awaited_once()
+    c.record_entry_card.assert_awaited_once()
+    assert any("進場卡帳本寫入失敗" in r.getMessage() for r in caplog.records)
+
+
+async def test_recorder_build_error_does_not_block_dm(c: Ch1Harness) -> None:
+    c.result = evaluation("ENTRY", entry_kind="SLOW_BULL_EXEMPT", slow_bull_exempt=True)
+    with patch.object(push_state, "EntryCard", side_effect=TypeError("bad")):
+        await run(c, WED, 11, 45)
+    c.base.mocks["notify"].assert_awaited_once()
+    c.record_entry_card.assert_not_awaited()
+
+
+@pytest.mark.parametrize("bad_stop", [0.0, -1.5, "oops"])
+async def test_non_positive_stop_recorded_as_none(
+    c: Ch1Harness, bad_stop: object
+) -> None:
+    c.result = evaluation(
+        "ENTRY",
+        entry_kind="SLOW_BULL_EXEMPT",
+        slow_bull_exempt=True,
+        entry_price=100.0,
+        stop_price=98.0,
+    )
+
+    real_replace = replace
+
+    # 卡片建構只看乾淨評估；帳本回呼拿到的是帶壞停損的評估
+    original = ch1.Ch1DryRunPhases._entry_card_recorder
+
+    def _recorder(
+        self: Any,
+        tick: Any,
+        user_id: int,
+        evaluation_: EntryEvaluation,
+        *a: Any,
+        **k: Any,
+    ) -> Callable[[], Awaitable[None]]:
+        bad = real_replace(evaluation_, stop_price=cast(float, bad_stop))
+        return original(self, tick, user_id, bad, *a, **k)
+
+    with patch.object(ch1.Ch1DryRunPhases, "_entry_card_recorder", _recorder):
+        await run(c, WED, 11, 45)
+    assert _ledger_card(c).stop_price is None
+
+
+async def _drive(c: Ch1Harness, channel: str) -> None:
+    """依通道驅動一次會送出 P1 進場卡的評估。"""
+    if channel == "CH1":
+        c.result = evaluation(
+            "ENTRY", entry_kind="SLOW_BULL_EXEMPT", slow_bull_exempt=True
+        )
+        await run(c, WED, 11, 45)
+    elif channel == "STAGE0":
+        c.base.inputs = INPUTS_B
+
+        async def _load(sym: str, now: Any, **kw: Any) -> Any:
+            return _ch2_snapshot(sym, now)
+
+        with patch(f"{N}.load_ch1_market_snapshot", new=AsyncMock(side_effect=_load)):
+            await c.base.new_cog().run_tick(at(WED, 15, 25))
+    else:
+        c.non_boxx_equity = 0.0
+        c.snapshot_fields = _ch4_snapshot_fields()
+        with patch(f"{N}.evaluate_channel1", side_effect=real_evaluate_channel1):
+            await run(c, WED, 11, 45)
+
+
+CHANNELS = ["CH1", "STAGE0", "CH4"]
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+@pytest.mark.parametrize("mode", ["silenced", "notify_false"])
+async def test_ledger_not_recorded_when_not_delivered(
+    c: Ch1Harness, channel: str, mode: str
+) -> None:
+    if mode == "silenced":
+        silenced = GateDecision(False, False, ("測試靜默",), None, None)
+        with patch.object(
+            mod.PushEngineDryRunCog, "_gate", new=AsyncMock(return_value=silenced)
+        ):
+            await _drive(c, channel)
+        c.base.mocks["notify"].assert_not_awaited()
+    else:
+        c.base.mocks["notify"].return_value = False
+        await _drive(c, channel)
+        c.base.mocks["notify"].assert_awaited()
+    c.record_entry_card.assert_not_awaited()
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+async def test_ledger_failure_never_escapes_for_each_channel(
+    c: Ch1Harness, channel: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    c.record_entry_card.side_effect = RuntimeError("db down")
+    await _drive(c, channel)
     c.base.mocks["notify"].assert_awaited_once()
     c.record_entry_card.assert_awaited_once()
     assert any("進場卡帳本寫入失敗" in r.getMessage() for r in caplog.records)

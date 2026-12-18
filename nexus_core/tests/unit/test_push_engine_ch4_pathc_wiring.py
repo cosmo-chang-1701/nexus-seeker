@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 from cogs.trading import push_engine_ch1 as ch1
 from market_analysis.push_engine.channel1_right_side import (
@@ -15,7 +18,7 @@ from market_analysis.push_engine.channel4_catalyst_rebound import (
     evaluate_channel4 as real_evaluate_channel4,
 )
 from market_analysis.push_engine.common import MomentumSnapshot
-from tests.unit.test_push_engine_dry_run import h
+from tests.unit.test_push_engine_dry_run import at, h
 from tests.unit.test_push_engine_dry_run_ch1 import (
     N,
     WED,
@@ -147,11 +150,62 @@ async def test_ab_prefilter_failure_skips_path_c_entirely(c: Ch1Harness) -> None
     _setup(c, 500.0)
     c.snapshot_fields["momentum"] = MomentumSnapshot(w=-1.0, d3=-0.5, d=-1.0, m65=-0.8)
     loader = AsyncMock()
+    path_c = MagicMock()
     with (
         patch(f"{N}.evaluate_channel1", side_effect=real_evaluate_channel1),
         patch(f"{N}.load_path_c_market_data", loader),
+        patch(f"{N}.evaluate_channel4_path_c", path_c),
     ):
         await run(c, WED, 11, 45)
     loader.assert_not_called()
+    path_c.assert_not_called()
     assert c.base.log_entries(ch1.EVENT_CH4) == []
     assert c.base.mocks["notify"].await_count == 0
+
+
+async def test_path_c_veto_info_logged_once_per_reason_set(
+    c: Ch1Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    _setup(c, 500.0)
+    veto = replace(
+        _path_c_entry("NVDA", 500.0),
+        status="VETOED",
+        priority=None,
+        reasons=("原因甲",),
+    )
+
+    def _data(gaps: tuple[str, ...]) -> Any:
+        return MagicMock(data_gaps=gaps)
+
+    def _infos() -> list[str]:
+        return [
+            r.getMessage()
+            for r in caplog.records
+            if r.levelno == logging.INFO and "路徑 C 未准入" in r.getMessage()
+        ]
+
+    cog = c.base.new_cog()
+    minutes = iter([(11, 45), (12, 0), (12, 15), (12, 30)])
+
+    async def _go(result: Any, gaps: tuple[str, ...]) -> None:
+        with (
+            patch(f"{N}.evaluate_channel1", side_effect=real_evaluate_channel1),
+            patch(f"{N}.load_path_c_market_data", AsyncMock(return_value=_data(gaps))),
+            patch(f"{N}.evaluate_channel4_path_c", return_value=result),
+            caplog.at_level(logging.DEBUG),
+        ):
+            hour, minute = next(minutes)
+            await cog.run_tick(at(WED, hour, minute))
+
+    await _go(veto, ())
+    assert len(_infos()) == 1
+    await _go(veto, ())  # 同鍵重複 → 降為 DEBUG
+    assert len(_infos()) == 1
+    assert any(
+        r.levelno == logging.DEBUG and "路徑 C 未准入" in r.getMessage()
+        for r in caplog.records
+    )
+    await _go(replace(veto, reasons=("原因乙",)), ())  # 理由不同 → 新 INFO
+    assert len(_infos()) == 2
+    await _go(replace(veto, reasons=("原因乙",)), ("新 UOA 快取缺失",))  # 僅缺口不同
+    assert len(_infos()) == 3
