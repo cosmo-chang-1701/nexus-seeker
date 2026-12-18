@@ -104,15 +104,30 @@ def test_unique_key_rejects_duplicate() -> None:
         conn.close()
 
 
-def test_precreated_columns_still_create_ledger() -> None:
+def test_partially_precreated_columns_complete_migration() -> None:
+    # 模擬先前中斷的執行：只有前三個進場欄位已存在
     conn = sqlite3.connect(":memory:")
     try:
         conn.executescript(mig_v100.sql)
-        mig.migrate_data(conn)
+        conn.execute("ALTER TABLE push_engine_positions ADD COLUMN ch4_path TEXT")
+        conn.execute("ALTER TABLE push_engine_positions ADD COLUMN stop_price REAL")
+        conn.execute(
+            "ALTER TABLE push_engine_positions ADD COLUMN call_wall_at_entry REAL"
+        )
         before = _columns(conn)
+        assert "entry_low" not in before
         conn.executescript(mig.sql)
         mig.migrate_data(conn)
-        assert _columns(conn) == before
+        after = _columns(conn)
+        # migrate_data 補上其餘欄位，且不重複新增既有欄位
+        assert set(before) < set(after)
+        assert set(_NEW_COLUMNS) <= set(after)
+        assert len(after) == len(set(after))
+        full = _migrated()
+        try:
+            assert sorted(after) == sorted(_columns(full))
+        finally:
+            full.close()
         assert conn.execute(
             "SELECT name FROM sqlite_master "
             "WHERE type = 'table' AND name = 'push_engine_entry_cards'"
