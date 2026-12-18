@@ -131,6 +131,16 @@ class CcSellPhase:
         # `日期:使用者:標的` → 上次評估時刻／當日已送出旗標
         self._last_eval: BoundedCache = BoundedCache(max_size=512)
         self._sent: BoundedCache = BoundedCache(max_size=512)
+        # `日期:使用者[:標的]` → 當日已記錄完整 traceback（之後只寫單行警告）
+        self._error_logged: BoundedCache = BoundedCache(max_size=512)
+
+    def _log_failure(self, key: str, prefix: str, exc: Exception) -> None:
+        """同一 key 當日第一次寫完整 traceback，之後只寫單行警告（需在 except 內呼叫）。"""
+        if key in self._error_logged:
+            logger.warning(f"{prefix} {type(exc).__name__}: {exc}")
+            return
+        self._error_logged[key] = True
+        logger.exception(prefix)
 
     async def run(self, tick: _Tick) -> None:
         host = self.host
@@ -149,8 +159,12 @@ class CcSellPhase:
         for user_id in user_ids:
             try:
                 await self._run_user(tick, user_id, vix)
-            except Exception:
-                logger.exception(f"[PushEngineCcSell] 使用者 {user_id} 評估發生例外")
+            except Exception as exc:
+                self._log_failure(
+                    f"{tick.date_text}:{user_id}",
+                    f"[PushEngineCcSell] 使用者 {user_id} 評估發生例外",
+                    exc,
+                )
 
     async def _run_user(self, tick: _Tick, user_id: int, vix: Optional[float]) -> None:
         # 延遲匯入：宿主模組在載入時會匯入本模組
@@ -193,9 +207,11 @@ class CcSellPhase:
                 await self._run_symbol(
                     tick, user_id, pos, qty, vix, stage0_count, rs_leader_count
                 )
-            except Exception:
-                logger.exception(
-                    f"[PushEngineCcSell] 使用者 {user_id} {sym} 評估發生例外"
+            except Exception as exc:
+                self._log_failure(
+                    f"{tick.date_text}:{user_id}:{sym}",
+                    f"[PushEngineCcSell] 使用者 {user_id} {sym} 評估發生例外",
+                    exc,
                 )
 
     async def _load_candidates(
