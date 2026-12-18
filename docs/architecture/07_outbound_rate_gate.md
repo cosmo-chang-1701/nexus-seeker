@@ -101,6 +101,8 @@ flowchart TD
 | `RateGateTimeoutError` | 外拋，呼叫端降級或回空 | 轉為 `YahooEdgeBusyError`（暫時性失敗，不冷卻、不直連） |
 | `RateGateQueueFullError` | 外拋，呼叫端降級或回空 | 轉為 `YahooEdgeBusyError` |
 
+**失敗記錄器（純觀測）**：`RateGate.acquire` 攔下上表三種例外時，先呼叫 `note_gate_failure(<閘門名>, kind)`（`cooldown`／`timeout`／`queue_full`）再原樣外拋；`edge_get_yahoo` 另在冷卻快速路徑、HTTP 429、`status=rate_limited` 記 `cooldown`，在 httpx 逾時、HTTP 503、`status=busy` 記 `busy`。呼叫端以 `with record_gate_failures() as rec:` 主動開啟範圍後才會收集，範圍外為 no-op；記錄器存不重複的 `(來源, 類型)`，可用 `rec.kinds(source)`／`rec.primary_kind(source)`（優先序 cooldown > queue_full > timeout > busy）查詢缺失原因。範圍以 ContextVar 傳遞（巢狀兩層都收到、子 task 繼承父範圍、兄弟 task 互不污染），不影響任何例外、時序、排隊、核發、冷卻或統計。
+
 Finnhub 429：`trip(retry_after)`；互動請求直接外拋，背景請求**離開 slot 後重新排隊**（最多重試 3 次，每次重新受 max_wait 限制）；連線錯誤（兩個通道皆然）於 slot 外睡 $2^{k} + \text{jitter}$ 秒後重試，睡眠期間不佔併發名額。
 
 ---
@@ -126,6 +128,7 @@ Finnhub 429：`trip(retry_after)`；互動請求直接外拋，背景請求**離
 
 | 具名常數 | 數值 / 類型 | 物理意義與約束說明 |
 |---|---|---|
+| `GateFailureKind` | `Literal["cooldown", "timeout", "queue_full", "busy"]` | 閘門失敗記錄器的失敗類型；`record_gate_failures()` 開範圍、`note_gate_failure(source, kind)` 寫入、`GateFailureRecorder.kinds()`／`primary_kind()` 查詢；純觀測、範圍外 no-op、不改變限流行為 |
 | `Lane` | `Literal["interactive", "background"]` | 通道由 ContextVar `_is_interactive_request` 決定；`mark_interactive_request()`／`@interactive` 標記 `/x` 指令入口 |
 | `_WAIT_SAMPLES_MAX` | `2048` (int) | 排隊等待樣本上限（有上限的 deque），用於計算每小時摘要的 p95 |
 | `api_budget._WINDOW_SECONDS` | `3600` (int) | 每小時配額摘要窗口；摘要同時輸出各來源的排隊 p95／最大值、逾時、滿載與冷卻次數 |
