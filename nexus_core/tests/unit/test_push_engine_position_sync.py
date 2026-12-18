@@ -7,6 +7,7 @@ import pathlib
 from dataclasses import replace
 from datetime import date, datetime
 from typing import Any, Optional
+from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -18,6 +19,7 @@ from database.push_engine_state import (
     Ch4Meta,
     EnginePosition,
     EntryCard,
+    T1P1Send,
 )
 from services import push_engine_position_sync as sync
 from services.push_engine_position_sync import (
@@ -517,3 +519,157 @@ def test_new_ch4_position_recomputes_stale_existing_meta_on_creation() -> None:
             catalyst_summary="舊催化劑",
         ),
     )
+
+
+_PS = "services.push_engine_position_sync.push_state"
+
+
+def _manager(**mocks: AsyncMock) -> MagicMock:
+    manager = MagicMock()
+    for name, mock in mocks.items():
+        manager.attach_mock(mock, name)
+    return manager
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failing", ["unconsume_entry_card", "remove_ch4_meta", "remove_cc_flag"]
+)
+async def test_apply_removal_failure_keeps_position_for_retry(failing: str) -> None:
+    mocks = {
+        name: AsyncMock(return_value=1)
+        for name in (
+            "unconsume_entry_card",
+            "remove_ch4_meta",
+            "remove_cc_flag",
+            "remove_engine_position",
+        )
+    }
+    mocks[failing] = AsyncMock(side_effect=RuntimeError("db"))
+    manager = _manager(**mocks)
+    plan_ = SyncPlan(removals=("NVDA",), unconsume_card_ids=(7,))
+    with patch.multiple(_PS, **mocks):
+        with pytest.raises(RuntimeError):
+            await sync.apply_position_sync(1, "DRY_RUN", plan_)
+    mocks["remove_engine_position"].assert_not_awaited()
+    order = ["unconsume_entry_card", "remove_ch4_meta", "remove_cc_flag"]
+    called = [c[0] for c in manager.mock_calls]
+    assert called == order[: order.index(failing) + 1]
+
+
+@pytest.mark.asyncio
+async def test_apply_removal_success_order() -> None:
+    mocks = {
+        name: AsyncMock(return_value=1)
+        for name in (
+            "upsert_engine_position",
+            "upsert_ch4_meta",
+            "mark_entry_card_consumed",
+            "unconsume_entry_card",
+            "remove_ch4_meta",
+            "remove_cc_flag",
+            "remove_engine_position",
+        )
+    }
+    manager = _manager(**mocks)
+    plan_ = SyncPlan(
+        upserts=(
+            EnginePosition(
+                symbol="AAPL",
+                channel=CHANNEL_CH4,
+                stage=None,
+                shares=1.0,
+                avg_cost=1.0,
+                capital_pct=None,
+                breakout_wall=None,
+                opened_trade_date="2026-12-03",
+            ),
+        ),
+        new_ch4_meta=(Ch4Meta(symbol="AAPL", stop_price=1.0, breakeven_locked=False),),
+        consumed_card_ids=(1,),
+        unconsume_card_ids=(2,),
+        removals=("NVDA",),
+    )
+    with patch.multiple(_PS, **mocks):
+        await sync.apply_position_sync(1, "DRY_RUN", plan_)
+    assert [c[0] for c in manager.mock_calls] == [
+        "upsert_engine_position",
+        "upsert_ch4_meta",
+        "mark_entry_card_consumed",
+        "unconsume_entry_card",
+        "remove_ch4_meta",
+        "remove_cc_flag",
+        "remove_engine_position",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_mirror_cc_flags_skips_unchanged_flags() -> None:
+    set_cc = AsyncMock()
+    with patch.multiple(
+        _PS,
+        get_cc_flags=MagicMock(return_value={"NVDA": True, "AMD": False}),
+        set_cc_flag=set_cc,
+    ):
+        await sync.mirror_cc_flags(
+            1,
+            "DRY_RUN",
+            {"NVDA": True, "AMD": False, "TSM": True, "AAPL": False, "X": None},
+            ["NVDA", "AMD", "TSM", "AAPL", "X"],
+        )
+    assert [(c.args[2], c.args[3]) for c in set_cc.await_args_list] == [
+        ("TSM", True),
+        ("AAPL", False),
+    ]
+    set_cc.reset_mock()
+    with patch.multiple(
+        _PS,
+        get_cc_flags=MagicMock(return_value={"NVDA": True}),
+        set_cc_flag=set_cc,
+    ):
+        await sync.mirror_cc_flags(1, "DRY_RUN", {"NVDA": False}, ["NVDA"])
+    set_cc.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_mirror_cc_flags_read_failure_writes_nothing() -> None:
+    set_cc = AsyncMock()
+    with patch.multiple(
+        _PS,
+        get_cc_flags=MagicMock(side_effect=RuntimeError("db")),
+        set_cc_flag=set_cc,
+    ):
+        with pytest.raises(RuntimeError):
+            await sync.mirror_cc_flags(1, "DRY_RUN", {"NVDA": True}, ["NVDA"])
+    set_cc.assert_not_awaited()
+
+
+def _send(symbol: str, sent: str) -> T1P1Send:
+    return T1P1Send(symbol, sent, 10.0, 11.0)
+
+
+@pytest.mark.asyncio
+async def test_mirror_t1_sends_skips_existing_ledger_keys() -> None:
+    insert = AsyncMock(return_value=True)
+    get_keys = MagicMock(return_value={("NVDA", "CH1", 1, "2026-12-03")})
+    with patch.multiple(
+        _PS, get_entry_card_keys=get_keys, insert_entry_card_if_absent=insert
+    ):
+        await sync.mirror_t1_sends(
+            1, "DRY_RUN", [_send("nvda", "2026-12-03"), _send("AMD", "2026-12-02")]
+        )
+    get_keys.assert_called_once_with(1, "DRY_RUN", "2026-12-02")
+    assert [c.args[2].symbol for c in insert.await_args_list] == ["AMD"]
+
+
+@pytest.mark.asyncio
+async def test_mirror_t1_sends_read_failure_writes_nothing() -> None:
+    insert = AsyncMock(return_value=True)
+    with patch.multiple(
+        _PS,
+        get_entry_card_keys=MagicMock(side_effect=RuntimeError("db")),
+        insert_entry_card_if_absent=insert,
+    ):
+        with pytest.raises(RuntimeError):
+            await sync.mirror_t1_sends(1, "DRY_RUN", [_send("NVDA", "2026-12-03")])
+    insert.assert_not_awaited()
