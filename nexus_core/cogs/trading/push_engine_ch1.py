@@ -559,6 +559,10 @@ class Ch1DryRunPhases:
         self._preflip_pool: set[str] = set()
         # 前哨 P2 卡當日已送出鍵（`日期:使用者:標的`）；僅在 DM 放行後寫入
         self._preflip_card_sent: BoundedCache = BoundedCache(max_size=1024)
+        # STO 暫定封頂 P2 卡當日已閘門過鍵（日期:使用者:標的:到期:履約價）；僅在放行後寫入
+        self._sto_cap_card_sent: BoundedCache = BoundedCache(max_size=1024)
+        # CH4 路徑 C 未准入 INFO 日誌節流鍵；重複者降為 DEBUG
+        self._path_c_veto_logged: BoundedCache = BoundedCache(max_size=1024)
         # 標的 → (計算時刻, Skew 百分位, 來源)；節流前哨池快速重估的 Skew 計算
         self._skew_cache: BoundedCache = BoundedCache(max_size=256)
         self._reeval_cursor: tuple[str, str] = ("", "")
@@ -853,7 +857,10 @@ class Ch1DryRunPhases:
         )
         if updated_caps != snap.sto_cap_records:
             snap = replace(snap, sto_cap_records=updated_caps)
-        await self._emit_sto_cap_cards(tick, symbol, users, regime, snap)
+        try:
+            await self._emit_sto_cap_cards(tick, symbol, users, regime, snap)
+        except Exception:
+            logger.exception(f"[PushEngineDryRun] {symbol} STO 警示卡整體發送失敗")
         pin = _classify_pin(snap, tick, spot)
         try:
             strict = await calendar_service.lookup_next_earnings_date_strict(symbol)
@@ -927,10 +934,13 @@ class Ch1DryRunPhases:
                 sto_cap_strike=rec.strike,
             )
             for user_id in users:
+                key = f"{tick.date_text}:{user_id}:{symbol}:{rec.expiry}:{rec.strike:g}"
+                if key in self._sto_cap_card_sent:
+                    continue
                 try:
                     profile = await self.host._entry_profile(tick, user_id, regime)
                     card = build_p2_card(evaluation, tick.now_et, profile=profile)
-                    await self.host._gate_and_record(
+                    decision = await self.host._gate_and_record(
                         tick,
                         user_id,
                         SignalRequest("P2", "NEW_POSITION", symbol, "STO_CAP"),
@@ -949,10 +959,14 @@ class Ch1DryRunPhases:
                     logger.warning(
                         f"[PushEngineDryRun] {symbol} STO 警示卡拒絕出卡: {exc}"
                     )
+                    continue
                 except Exception:
                     logger.exception(
                         f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} STO 警示卡發送失敗"
                     )
+                    continue
+                if decision.allowed:
+                    self._sto_cap_card_sent[key] = True
 
     async def _emit_preflip_cards(
         self,
@@ -1479,32 +1493,37 @@ class Ch1DryRunPhases:
     ) -> Callable[[], Awaitable[None]]:
         """建立 `_gate_and_record(on_sent=...)` 用的回呼：僅在 DM 實際交付後寫帳本。"""
 
-        def _pos(value: Optional[float]) -> Optional[float]:
-            if value is None or isinstance(value, bool) or not math.isfinite(value):
+        def _pos(value: object) -> Optional[float]:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, numbers.Real)
+                or not math.isfinite(value)
+            ):
                 return None
             return float(value)
 
-        entry = _pos(evaluation.entry_price)
-        if entry is None or entry <= 0:
-            spot = _pos(snap.spot)
-            entry = spot if spot is not None and spot > 0 else None
-        card = push_state.EntryCard(
-            symbol=evaluation.symbol,
-            channel=channel,
-            stage=stage,
-            sent_trade_date=tick.date_text,
-            source=push_state.SOURCE_ENGINE_P1,
-            ch4_path=ch4_path,
-            entry_price=entry,
-            stop_price=_pos(evaluation.stop_price),
-            target_shares=evaluation.target_shares,
-            call_wall_at_entry=_pos(snap.call_wall),
-            put_wall_at_entry=_pos(snap.put_wall),
-            breakout_wall=_pos(breakout_wall),
-            entry_low=_pos(snap.intraday_low),
-        )
-
         async def _on_sent() -> None:
+            # 帳本紀錄於 DM 交付後才建構；建構失敗由 `_gate_and_record` 記錄，不影響 DM
+            entry = _pos(evaluation.entry_price)
+            if entry is None or entry <= 0:
+                spot = _pos(snap.spot)
+                entry = spot if spot is not None and spot > 0 else None
+            stop = _pos(evaluation.stop_price)
+            card = push_state.EntryCard(
+                symbol=evaluation.symbol,
+                channel=channel,
+                stage=stage,
+                sent_trade_date=tick.date_text,
+                source=push_state.SOURCE_ENGINE_P1,
+                ch4_path=ch4_path,
+                entry_price=entry,
+                stop_price=stop if stop is not None and stop > 0 else None,
+                target_shares=evaluation.target_shares,
+                call_wall_at_entry=_pos(snap.call_wall),
+                put_wall_at_entry=_pos(snap.put_wall),
+                breakout_wall=_pos(breakout_wall),
+                entry_low=_pos(snap.intraday_low),
+            )
             await self._record_entry_card(tick, user_id, card)
 
         return _on_sent
@@ -1771,7 +1790,16 @@ class Ch1DryRunPhases:
             return None
         if result.status == "ENTRY":
             return result
-        logger.info(
+        veto_key = (
+            tick.date_text,
+            symbol,
+            result.status,
+            "；".join(result.reasons),
+            "、".join(data.data_gaps),
+        )
+        veto_log = logger.debug if veto_key in self._path_c_veto_logged else logger.info
+        self._path_c_veto_logged[veto_key] = True
+        veto_log(
             f"[PushEngineDryRun] {symbol} CH4 路徑 C 未准入（{result.status}）: "
             f"{'；'.join(result.reasons)}｜資料缺口: {'、'.join(data.data_gaps) or '無'}"
         )

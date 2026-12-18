@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -24,7 +25,7 @@ from market_analysis.push_engine.sto_cap import (
 )
 from services.push_engine_ch1_inputs import Ch1MarketSnapshot
 from tests.unit.test_push_engine_dry_run import Harness, at, h
-from tests.unit.test_push_engine_dry_run_ch1 import WED, Ch1Harness, c, snapshot
+from tests.unit.test_push_engine_dry_run_ch1 import N, WED, Ch1Harness, c, snapshot
 
 __all__ = ["Harness", "c", "h"]
 
@@ -147,6 +148,58 @@ async def test_sto_weekly_pin_noise_emits_nothing(c: Ch1Harness) -> None:
     c.base.mocks["notify"].assert_not_awaited()
 
 
+@pytest.mark.parametrize("dte", [3, 4])
+async def test_sto_intraweek_pressure_emits_nothing(c: Ch1Harness, dte: int) -> None:
+    rec = _cap(dte=dte)
+    assert rec.status == "INTRAWEEK_PRESSURE"
+    await _emit_sto(c, rec)
+    c.base.mocks["notify"].assert_not_awaited()
+
+
+async def test_sto_card_not_regated_after_cooldown_same_day(c: Ch1Harness) -> None:
+    rec = _cap()
+    first = await _tick(c, at(WED, 11, 45))
+    cog, tick = first
+    snap = _snap(at(WED, 11, 45), sto_cap_records=(rec,))
+    await cog._ch1._emit_sto_cap_cards(tick, "NVDA", [1], _regime(), snap)
+    assert len(_notify_keys(c)) == 1
+    rows_before = len(c.ch1_rows())
+    later = at(WED, 13, 5)  # 逾 60 分鐘冷卻
+    _, tick2 = await _tick(c, later)
+    await cog._ch1._emit_sto_cap_cards(
+        tick2, "NVDA", [1], _regime(), _snap(later, sto_cap_records=(rec,))
+    )
+    assert len(_notify_keys(c)) == 1
+    assert len(c.ch1_rows()) == rows_before
+
+
+async def test_sto_emit_failure_does_not_skip_ch1_evaluation(c: Ch1Harness) -> None:
+    now = at(WED, 11, 45)
+    cog, tick = await _tick(c, now)
+    snap = _snap(now, sto_cap_records=(_cap(),))
+    ch1_user = AsyncMock()
+    with (
+        patch.object(
+            cog._ch1, "_emit_sto_cap_cards", AsyncMock(side_effect=RuntimeError("x"))
+        ),
+        patch.object(cog._ch1, "_ch1_user", ch1_user),
+        patch.object(
+            cog._ch1,
+            "_persist_intraday_sto_caps",
+            AsyncMock(return_value=snap.sto_cap_records),
+        ),
+        patch(f"{N}._load_uoa_cache", AsyncMock(return_value=None)),
+        patch(
+            "services.calendar_service.calendar_service.lookup_next_earnings_date_strict",
+            AsyncMock(return_value=None),
+        ),
+    ):
+        await cog._ch1._ch1_symbol(
+            tick, "NVDA", [1], _regime(), snap, cast(Any, MagicMock())
+        )
+    ch1_user.assert_awaited_once()
+
+
 # ── 前哨 ─────────────────────────────────────────────────────────────
 async def _emit_flip(
     c: Ch1Harness,
@@ -190,6 +243,27 @@ async def test_preflip_momentum_exactly_20_emits_nothing(c: Ch1Harness) -> None:
 
 async def test_preflip_requires_allow_channel4(c: Ch1Harness) -> None:
     await _emit_flip(c, at(WED, 11, 45), allow_ch4=False)
+    c.base.mocks["notify"].assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("spot", "flip", "d"),
+    [
+        (math.nan, 101.0, 25.0),
+        (None, 101.0, 25.0),
+        (100.0, math.nan, 25.0),
+        (100.0, None, 25.0),
+        (100.0, 101.0, None),
+        (100.0, 101.0, math.nan),
+    ],
+)
+async def test_preflip_non_finite_or_missing_inputs_emit_nothing(
+    c: Ch1Harness, spot: float | None, flip: float | None, d: float | None
+) -> None:
+    now = at(WED, 11, 45)
+    cog, tick = await _tick(c, now)
+    snap = _snap(now, spot=spot, stock_gamma_flip=flip, momentum=MomentumSnapshot(d=d))
+    await cog._ch1._emit_preflip_cards(tick, "NVDA", [1], _regime(), snap)
     c.base.mocks["notify"].assert_not_awaited()
 
 
