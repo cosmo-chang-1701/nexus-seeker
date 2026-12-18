@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import pytest
 
@@ -37,8 +37,8 @@ def test_trigger_none_keeps_profile_default() -> None:
     assert not _lock(102.4, None).should_act
 
 
-@pytest.mark.parametrize("bad", [float("nan"), float("inf"), 0.0, -1.0])
-def test_invalid_trigger_falls_back_to_profile(bad: float) -> None:
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), 0.0, -1.0, True])
+def test_invalid_trigger_falls_back_to_profile(bad: Any) -> None:
     assert _lock(102.5, bad).should_act
     assert not _lock(102.4, bad).should_act
 
