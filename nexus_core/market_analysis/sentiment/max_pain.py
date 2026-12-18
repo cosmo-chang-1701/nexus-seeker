@@ -5,7 +5,9 @@ import logging
 import pandas as pd
 import sqlite3  # noqa: F401
 import asyncio
-from datetime import datetime, timedelta, date
+import math
+import time
+from datetime import datetime, timedelta, date, timezone
 from typing import Dict, Iterable, Optional, Tuple
 from services import market_data_service
 from market_time import ny_tz
@@ -248,17 +250,43 @@ def _calculate_max_pain_with_weights(  # type: ignore
     return candidate_strikes[len(candidate_strikes) // 2]
 
 
+def _utc_str_to_epoch(value: Any) -> Optional[float]:
+    """market_cache 的 updated_at（UTC 字串）轉 epoch；無法解析回傳 None。"""
+    if not value:
+        return None
+    try:
+        return (
+            datetime.strptime(str(value), "%Y-%m-%d %H:%M:%S")
+            .replace(tzinfo=timezone.utc)
+            .timestamp()
+        )
+    except Exception:
+        return None
+
+
 async def get_unified_max_pain(
-    symbol: str, expiry: Optional[str] = None, force_refresh: bool = False
+    symbol: str,
+    expiry: Optional[str] = None,
+    force_refresh: bool = False,
+    *,
+    max_cache_age_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     獲取統一的最大痛點 (Max Pain)，封裝快取讀取、過期與偏離度校驗、降級與自癒機制。
+
+    max_cache_age_s 不為 None 時：完全略過 SQLite market_cache 命中路徑（其 updated_at
+    是寫入當下時間，會低估快照衍生資料的真實年齡），改以 kv 內記錄的 data_as_of 判斷
+    年齡，超過上限即重算。回傳 dict 一律帶 data_as_of（資料真實時間 epoch，未知為 None）。
     """
     from database import get_market_cache, save_market_cache
     from services.single_flight import SingleFlightManager
-    from datetime import datetime, timezone
 
     symbol = symbol.upper()
+    if max_cache_age_s is not None and not math.isfinite(max_cache_age_s):
+        logger.warning(
+            f"[{symbol}] max_cache_age_s={max_cache_age_s!r} 非有限值，視同未設定年齡上限"
+        )
+        max_cache_age_s = None
     # 1. 取得最新現價
     quote: Optional[dict] = None
     try:
@@ -272,7 +300,11 @@ async def get_unified_max_pain(
     import sys
 
     # 未指定到期日時取預設到期日的快取列，不得取「最新寫入列」（可能是遠月）。
-    if expiry:
+    # 指定年齡上限時完全不讀 market_cache（其 updated_at 是寫入當下時間，不代表資料真實時間）。
+    cache_data: Optional[Dict[str, Any]]
+    if max_cache_age_s is not None:
+        cache_data = None
+    elif expiry:
         cache_data = await asyncio.to_thread(get_market_cache, symbol, expiry)
     else:
         cache_data = await asyncio.to_thread(get_market_cache, symbol, near_term=True)
@@ -289,6 +321,7 @@ async def get_unified_max_pain(
     if (
         cache_data
         and not force_refresh
+        and max_cache_age_s is None
         and (not is_mock if "pytest" in sys.modules else True)
     ):
         ref_price = cache_data.get("reference_spot_price")
@@ -354,6 +387,7 @@ async def get_unified_max_pain(
             "circuit_breaker_triggered": cb_triggered,
             "fallback_source": None,
             "updated_at": cache_data.get("updated_at"),
+            "data_as_of": _utc_str_to_epoch(cache_data.get("updated_at")),
         }
 
     # 3. 快取不存在或已失效，執行即時 API 抓取與計算。以 SingleFlight 依 symbol+expiry
@@ -375,7 +409,11 @@ async def get_unified_max_pain(
         mp_res = None
         try:
             mp_res = await _calculate_max_pain_raw(
-                symbol, expiry, _retry=force_refresh, force_live=force_refresh
+                symbol,
+                expiry,
+                _retry=force_refresh,
+                force_live=force_refresh,
+                max_cache_age_s=max_cache_age_s,
             )
         except Exception as mp_err:
             logger.error(f"[{symbol}] _calculate_max_pain_raw 失敗: {mp_err}")
@@ -387,8 +425,10 @@ async def get_unified_max_pain(
         circuit_breaker_triggered = 0
         is_stale = 0
         fallback_source = None
+        data_as_of: Optional[float] = None
 
         if mp_res and isinstance(mp_res, dict) and "error" not in mp_res:
+            data_as_of = mp_res.get("data_as_of")
             max_pain = mp_res.get("max_pain")
             calculation_mode = mp_res.get("calculation_mode", "OI")
             is_degraded = int(mp_res.get("is_degraded", 0))
@@ -409,6 +449,7 @@ async def get_unified_max_pain(
                 )
                 is_stale = 1
                 fallback_source = "SQLite"
+                data_as_of = _utc_str_to_epoch(cache_data.get("updated_at"))
                 if cache_data.get("expiry"):
                     expiry = cache_data.get("expiry")
                 logger.info(
@@ -481,10 +522,21 @@ async def get_unified_max_pain(
             "updated_at": cache_data.get("updated_at")
             if fallback_source == "SQLite" and cache_data
             else None,
+            "data_as_of": data_as_of,
         }
 
+    # 範圍／年齡上限會改變抓取語意，併入 key，避免 /x 範圍內與範圍外（或不同年齡上限）
+    # 的呼叫共用同一個 task；兩者皆無時 key 與舊版逐字相同。
+    from services.market_data_service.options import current_x_scope_id
+
+    flight_key = f"max_pain_calc_{symbol}_{expiry or 'nearest'}"
+    scope_id = current_x_scope_id()
+    if scope_id is not None:
+        flight_key += f"|xs{scope_id}"
+    if max_cache_age_s is not None:
+        flight_key += f"|age{int(max_cache_age_s)}"
     return await SingleFlightManager.run(  # type: ignore
-        f"max_pain_calc_{symbol}_{expiry or 'nearest'}",
+        flight_key,
         _compute_and_persist,
     )
 
@@ -503,6 +555,7 @@ async def _calculate_max_pain_raw(
     expiry: Optional[str] = None,
     _retry: bool = False,
     force_live: bool = False,
+    max_cache_age_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     計算最大痛點 (Max Pain) 原生邏輯。
@@ -511,6 +564,10 @@ async def _calculate_max_pain_raw(
     force_live=True 時完全略過本函式自身的同日 kv_cache 讀取分層，並要求下游
     期權鏈抓取略過 Edge Snapshot 分層，保證即時性；與 `_retry`（僅控制 30%
     偏離度斷路器是否略過）是各自獨立的旗標。
+
+    max_cache_age_s 不為 None 時，kv 命中還需 data_as_of 為有限數值且年齡未超過上限
+    （缺少 data_as_of 的舊 kv 視為未命中）。成功結果帶 data_as_of（鏈的快照時間，
+    即時鏈為抓取當下）。
     """
     from database.cache import get_kv_cache, save_kv_cache
     from datetime import datetime
@@ -529,6 +586,15 @@ async def _calculate_max_pain_raw(
     today_str = today.strftime("%Y-%m-%d")
     cache_key = f"max_pain_{symbol.upper()}_{expiry or 'first'}_{today_str}"
     cached = None if force_live else get_kv_cache(cache_key)
+    if cached is not None and max_cache_age_s is not None:
+        cached_as_of = cached.get("data_as_of")
+        if (
+            not isinstance(cached_as_of, (int, float))
+            or isinstance(cached_as_of, bool)
+            or not math.isfinite(cached_as_of)
+            or time.time() - cached_as_of > max_cache_age_s
+        ):
+            cached = None
     if cached is not None:
         cached_price = cached.get("current_price", 0.0)
         if cached_price > 0 and spot_price > 0:
@@ -600,6 +666,13 @@ async def _calculate_max_pain_raw(
                 "data_status": "Data_Missing",
                 "error": "No chain data",
             }
+
+        snap_ts = getattr(chain, "snapshot_ts", None)
+        data_as_of = (
+            float(snap_ts)
+            if isinstance(snap_ts, (int, float)) and snap_ts > 0
+            else time.time()
+        )
 
         calls = chain.calls.copy()
         puts = chain.puts.copy()
@@ -837,6 +910,7 @@ async def _calculate_max_pain_raw(
             "calculation_mode": calculation_mode,
             "is_degraded": is_degraded,
             "circuit_breaker_triggered": 0,
+            "data_as_of": data_as_of,
         }
         await save_kv_cache(cache_key, result)
         return result
