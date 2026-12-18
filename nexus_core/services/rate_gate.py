@@ -31,8 +31,8 @@ import threading
 import time
 import weakref
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
-from typing import Any, AsyncIterator, Iterator, Literal
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator, Iterator, Literal, Optional
 
 import config
 
@@ -62,6 +62,73 @@ def mark_interactive_request() -> Iterator[None]:
         yield
     finally:
         _is_interactive_request.reset(token)
+
+
+# ---------------------------------------------------------------------------
+# 閘門失敗記錄器（Context-local，純觀測）
+# ---------------------------------------------------------------------------
+# 呼叫端（如 /x）主動開啟 `record_gate_failures()` 範圍後，範圍內（含 create_task
+# 子協程）發生的閘門失敗會被記下來，供事後得知欄位缺失原因。範圍外為 no-op；
+# 記錄不改變任何例外、時序、排隊、核發、冷卻或統計行為。
+GateFailureKind = Literal["cooldown", "timeout", "queue_full", "busy"]
+
+# 優先序：冷卻 > 佇列已滿 > 排隊逾時 > edge 忙碌
+_GATE_FAILURE_PRIORITY: tuple[GateFailureKind, ...] = (
+    "cooldown",
+    "queue_full",
+    "timeout",
+    "busy",
+)
+
+
+@dataclass
+class GateFailureRecorder:
+    """收集範圍內不重複的 (來源, 失敗類型)，依首次出現順序保存，不丟事件。"""
+
+    events: dict[tuple[str, GateFailureKind], None] = field(default_factory=dict)
+
+    def add(self, source: str, kind: GateFailureKind) -> None:
+        self.events.setdefault((source, kind), None)
+
+    def kinds(self, source: Optional[str] = None) -> set[GateFailureKind]:
+        """回傳（可指定來源的）失敗類型集合。"""
+        return {k for s, k in self.events if source is None or s == source}
+
+    def primary_kind(self, source: Optional[str] = None) -> Optional[GateFailureKind]:
+        """依優先序（cooldown > queue_full > timeout > busy）回傳主要失敗類型。"""
+        found = self.kinds(source)
+        for kind in _GATE_FAILURE_PRIORITY:
+            if kind in found:
+                return kind
+        return None
+
+    def __bool__(self) -> bool:
+        return bool(self.events)
+
+
+_gate_failure_recorders: contextvars.ContextVar[tuple[GateFailureRecorder, ...]] = (
+    contextvars.ContextVar("gate_failure_recorders", default=())
+)
+
+
+@contextmanager
+def record_gate_failures() -> Iterator[GateFailureRecorder]:
+    """開啟失敗記錄範圍；純觀測，僅在呼叫端主動開啟時才記錄。
+
+    巢狀時外層與內層記錄器都會收到事件；子 task 繼承父 context，
+    在子 task 內開啟的範圍不影響兄弟 task。"""
+    rec = GateFailureRecorder()
+    token = _gate_failure_recorders.set(_gate_failure_recorders.get() + (rec,))
+    try:
+        yield rec
+    finally:
+        _gate_failure_recorders.reset(token)
+
+
+def note_gate_failure(source: str, kind: GateFailureKind) -> None:
+    """把失敗寫進目前 context 所有作用中的記錄器；沒有記錄器時為 no-op。"""
+    for rec in _gate_failure_recorders.get():
+        rec.add(source, kind)
 
 
 def current_lane() -> Lane:
@@ -616,7 +683,17 @@ class RateGate:
 
     async def acquire(self) -> Ticket:
         """排隊取得一個名額；失敗拋 `RateGateError` 子類。成功後須呼叫 `release()`。"""
-        return await self._state().acquire(self._current_lane())
+        try:
+            return await self._state().acquire(self._current_lane())
+        except RateGateCooldownError:
+            note_gate_failure(self.policy.name, "cooldown")
+            raise
+        except RateGateTimeoutError:
+            note_gate_failure(self.policy.name, "timeout")
+            raise
+        except RateGateQueueFullError:
+            note_gate_failure(self.policy.name, "queue_full")
+            raise
 
     def release(self, ticket: Ticket) -> None:
         ticket.state.release(ticket)

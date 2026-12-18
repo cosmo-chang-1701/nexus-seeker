@@ -1,10 +1,13 @@
 """market_data_service：期權到期日與期權鏈 (Option Chain)。"""
 
-from typing import Any, List, Optional
+from typing import Any, Iterator, List, Optional
 import asyncio
+import itertools
 import logging
 import time
 from collections import namedtuple
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import pandas as pd
 import yfinance as yf
@@ -24,6 +27,8 @@ from services.market_data_service.caches import (
     _EDGE_SNAPSHOT_MAX_AGE_SECONDS,
     _option_chain_cache,
     _OPTION_CHAIN_CACHE_TTL,
+    _X_SCOPE_CHAIN_REUSE_SECONDS,
+    _x_scope_chain_cache,
     _option_chain_fingerprint_cache,
     _option_expiries_cache,
     _OPTION_EXPIRIES_CACHE_TTL,
@@ -44,6 +49,31 @@ class _EdgeSnapshotChainData(OptionChainData):
     另附快照產生時間供指紋比對判斷是否為重複讀取。"""
 
     snapshot_ts: float
+
+
+# /x 範圍標記：同一次 /x 內的 force_live 期權鏈共用（見 x_scope_chain_sharing）。
+# asyncio.create_task／gather 會自動繼承 context，SingleFlight 的共享 task 亦同。
+_x_scope_id: ContextVar[Optional[int]] = ContextVar("x_scope_id", default=None)
+_x_scope_counter = itertools.count(1)
+
+
+@contextmanager
+def x_scope_chain_sharing() -> Iterator[None]:
+    """進入一次 /x 範圍：範圍內 force_live 的期權鏈 90 秒內同（標的, 到期日）只抓一次。
+    已在範圍內時沿用外層 id；離開時還原。"""
+    if _x_scope_id.get() is not None:
+        yield
+        return
+    token = _x_scope_id.set(next(_x_scope_counter))
+    try:
+        yield
+    finally:
+        _x_scope_id.reset(token)
+
+
+def current_x_scope_id() -> Optional[int]:
+    """目前 /x 範圍 id；不在範圍內為 None。"""
+    return _x_scope_id.get()
 
 
 async def _edge_get_counted(client: Any, url: str) -> EdgeYahooResponse:
@@ -288,7 +318,12 @@ async def get_option_chain(
     _fetch_option_chain_raw() 略過 Edge Snapshot 分層，保證回傳即時抓取的
     資料。僅供已透過 Discord defer（不受 3 秒互動逾時限制）的深度分析路徑
     使用；仍會把結果寫回 60 秒去重快取，讓同一視窗內的其他一般呼叫端受益於
-    更新鮮的資料。"""
+    更新鮮的資料。
+
+    /x 範圍共用：在 x_scope_chain_sharing() 範圍內，force_live 的結果會以
+    (scope_id, 標的, 到期日) 暫存 90 秒，同一次 /x 內其他 force_live 呼叫直接共用，
+    不再重抓；範圍外的呼叫行為完全不變。來源為 edge 快照時，回傳物件會帶
+    snapshot_ts（_EdgeSnapshotChainData）。"""
     symbol = _sanitize_ticker(symbol)
     cache_key = (symbol, expiry)
     now = time.time()
@@ -330,6 +365,13 @@ async def get_option_chain(
         if now < expiry_time:
             cached_val = val
 
+    scope_id = current_x_scope_id() if force_live else None
+    scope_key = (scope_id, symbol, expiry)
+    if scope_id is not None and cached_val is None:
+        scoped = _x_scope_chain_cache.get(scope_key)
+        if scoped is not None and now - scoped[1] <= _X_SCOPE_CHAIN_REUSE_SECONDS:
+            cached_val = scoped[0]
+
     if cached_val is None:
         from services.single_flight import SingleFlightManager
 
@@ -345,6 +387,12 @@ async def get_option_chain(
             expiry,
             force_live,
         )
+        if (
+            cached_val is not None
+            and scope_id is not None
+            and not isinstance(cached_val, _EdgeSnapshotChainData)
+        ):
+            _x_scope_chain_cache[scope_key] = (cached_val, time.time())
         if cached_val is not None:
             _option_chain_cache[cache_key] = (
                 cached_val,
@@ -387,6 +435,12 @@ async def get_option_chain(
             if hasattr(cached_val.underlying, "copy")
             else cached_val.underlying
         )
+        if isinstance(cached_val, _EdgeSnapshotChainData):
+            snap = _EdgeSnapshotChainData(
+                calls=calls_copy, puts=puts_copy, underlying=underlying_copy
+            )
+            snap.snapshot_ts = cached_val.snapshot_ts
+            return snap
         return OptionChainData(
             calls=calls_copy, puts=puts_copy, underlying=underlying_copy
         )

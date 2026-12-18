@@ -29,6 +29,7 @@ from services.rate_gate import (  # noqa: F401 (re-exported)
     get_gate,
     interactive,
     mark_interactive_request,
+    note_gate_failure,
     parse_retry_after,
 )
 
@@ -209,6 +210,7 @@ async def edge_get_yahoo(client: Any, url: str, endpoint: str) -> EdgeYahooRespo
     import httpx
 
     if is_yahoo_rate_limited():
+        note_gate_failure("yahoo", "cooldown")
         raise YahooRateLimitedError("Yahoo 限流冷卻中")
     async with yahoo_slot():
         started_at = clock()
@@ -216,6 +218,7 @@ async def edge_get_yahoo(client: Any, url: str, endpoint: str) -> EdgeYahooRespo
             resp = await client.get(url)
         except httpx.TimeoutException as e:
             # edge 已設定但逾時：多半是 edge 端排隊／Yahoo 慢，改走資料中心直連只會更糟
+            note_gate_failure("yahoo", "busy")
             raise YahooEdgeBusyError("edge 請求逾時") from e
     # 只有拿到 edge 的 HTTP 回應才計入 Yahoo 呼叫；連線錯誤／逾時（請求未到 Yahoo）
     # 會在上面直接外拋而不計數，避免與之後的直連降級重複計算
@@ -224,8 +227,10 @@ async def edge_get_yahoo(client: Any, url: str, endpoint: str) -> EdgeYahooRespo
         note_yahoo_rate_limited(
             endpoint, parse_retry_after(getattr(resp, "headers", None))
         )
+        note_gate_failure("yahoo", "cooldown")
         raise YahooRateLimitedError("edge 回報 Yahoo 429")
     if resp.status_code == 503:
+        note_gate_failure("yahoo", "busy")
         raise YahooEdgeBusyError("edge 忙碌（503）")
     data: Any = None
     if resp.status_code == 200:
@@ -236,8 +241,10 @@ async def edge_get_yahoo(client: Any, url: str, endpoint: str) -> EdgeYahooRespo
         status = data.get("status") if isinstance(data, dict) else None
         if status == "rate_limited":
             note_yahoo_rate_limited(endpoint)
+            note_gate_failure("yahoo", "cooldown")
             raise YahooRateLimitedError("edge 回報 Yahoo rate_limited")
         if status == "busy":
+            note_gate_failure("yahoo", "busy")
             raise YahooEdgeBusyError("edge 忙碌（status=busy）")
         if status == "success":
             mark_yahoo_ok(started_at)

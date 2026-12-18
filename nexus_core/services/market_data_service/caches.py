@@ -296,6 +296,14 @@ _option_chain_cache: Any = BoundedCache(max_size=_OPTION_CHAIN_CACHE_SIZE)
 # 內重複呼叫 get_option_chain() 的情況，避免重複打 edge 快照讀取請求。
 _OPTION_CHAIN_CACHE_TTL = 60  # 60 秒（僅請求去重，非新鮮度保證）
 
+# 90 秒：只供「同一次 /x 範圍內」的 force_live 期權鏈共用（UOA、月內 Max Pain、IV、
+# Max Pain 會先後對同一（標的, 到期日）要求即時鏈，各自重抓會塞滿 yahoo 互動佇列）。
+# key 含 scope_id，不同 /x 之間、以及非 /x 呼叫端完全不共用，不影響上方 60 秒快取語意。
+_X_SCOPE_CHAIN_REUSE_SECONDS: float = 90.0
+_X_SCOPE_CHAIN_CACHE_SIZE = 32
+# key: (scope_id, symbol, expiry)；value: (原始期權鏈, 抓取時間 epoch)
+_x_scope_chain_cache: Any = BoundedCache(max_size=_X_SCOPE_CHAIN_CACHE_SIZE)
+
 # 30 分鐘：_fetch_option_chain_raw() 用來判斷 edge 快照是否還「夠新鮮」可直接採用
 # 的門檻，對齊 nexus_edge_scraper/scheduler.py 背景輪詢設計目標的整份清單輪替
 # 週期（~25-30 分鐘，持倉標的因不受批次輪替影響則遠低於此）。舊值 3600 秒（1 小時）
@@ -360,6 +368,7 @@ def clear_history_cache() -> None:
 def clear_options_cache() -> None:
     _option_expiries_cache.clear()
     _option_chain_cache.clear()
+    _x_scope_chain_cache.clear()
     logger.info("Clarified options cache")
 
 

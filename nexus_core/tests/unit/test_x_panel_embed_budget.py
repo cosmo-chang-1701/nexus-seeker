@@ -255,3 +255,39 @@ def test_mrvl_with_rsi_reentry_within_budget() -> None:
     )
     assert " 📊 週線 RSI(14): 28.40 (🟢超賣)" in sqz_field
     assert "日線重返: 🟢觸發重返" in sqz_field
+
+
+_WORST_GAPS = {
+    "IV": "timeout", "UOA": "timeout", "MP": "cooldown",
+    "VP": "queue_full", "月內MP": "busy",
+}  # fmt: skip
+
+
+def test_fetch_gap_labels_worst_case_within_budget() -> None:
+    """缺欄標示＋快照後綴最壞情境：折疊列（最後欄位）不得被靜默丟掉。"""
+    data = _mrvl_data()
+    data["fetch_gaps"] = dict(_WORST_GAPS)
+    data["month_max_pains"][0]["snapshot_age_s"] = 300.0
+    data["month_max_pains"][1]["snapshot_age_s"] = 754.0
+    embed = _render_at_night(data)
+    assert len(embed.to_dict()["fields"]) == len(embed.fields), "欄位被靜默 pop"
+    fold = str(embed.fields[-1].value)
+    assert "排隊逾時：IV·UOA" in fold
+    total = _total_chars(embed)
+    print(f"fetch_gap worst-case total={total}")
+    assert total <= 4000, f"總字數 {total}"
+    assert total - _MRVL_BASELINE_CHARS <= 120, f"淨增 {total - _MRVL_BASELINE_CHARS}"
+
+
+def test_fetch_gap_labels_with_missing_fields_within_budget() -> None:
+    """真實缺欄：刪掉 uoa／iv_data 並標示原因，不得丟欄、總字數 ≤ 4000。"""
+    data = _mrvl_data()
+    del data["uoa"]
+    del data["iv_data"]
+    data["fetch_gaps"] = {"UOA": "timeout", "IV": "timeout", "MP": "cooldown"}
+    embed = _render_at_night(data)
+    assert len(embed.to_dict()["fields"]) == len(embed.fields), "欄位被靜默 pop"
+    assert "排隊逾時：UOA·IV" in str(embed.fields[-1].value)
+    total = _total_chars(embed)
+    print(f"fetch_gap missing-fields total={total}")
+    assert total <= 4000, f"總字數 {total}"

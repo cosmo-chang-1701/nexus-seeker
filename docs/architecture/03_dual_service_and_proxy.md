@@ -52,6 +52,10 @@ $$\text{Skip Tier 1} \iff force\_live = \text{True}$$
 
 **例外：個股 GEX 在非常規交易時段 `force_live` 失效。** 16:00–09:30 ET（含週末與假日）`fetch_symbol_gex_metrics` 不論 `force_live` 都不即時抓取、不排背景刷新，只回最近一個交易時段的快照（`_rth_locked=True`，規則見 [`../microstructure/01_gex_topology_and_walls.md`](../microstructure/01_gex_topology_and_walls.md) §5 第 8 點）。期權鏈的 `force_live` 不受影響。
 
+**/x 範圍內的共用（僅限同一次 /x）：** `get_option_chain` 在 `x_scope_chain_sharing()` 範圍內，對同一（標的, 到期日）的 `force_live` 結果以 `(scope_id, 標的, 到期日)` 暫存 90 秒，UOA、月內 Max Pain、IV、Max Pain 先後要求即時鏈時只實際抓取一次，避免塞滿 yahoo 互動佇列。範圍外的呼叫（雷達、推播等）不受影響，仍維持原本逐次即時抓取與 60 秒去重快取語意。
+
+**例外：/x 遠月 Max Pain 改走快照。** 30 天內到期日中，除最近一個未結算者（到期日當天美東 16 時後視為已結算）仍以 `force_refresh=True` 即時計算外，其餘到期日以 `get_unified_max_pain(..., force_refresh=False, max_cache_age_s=_EDGE_SNAPSHOT_MAX_AGE_SECONDS)` 走 edge 快照（年齡上限 1800 秒），回傳列帶 `snapshot_age_s`（資料年齡未知為 `None`，小於 60 秒省略該鍵），以減少互動佇列壓力。
+
 ### 2.3 持倉標的 Priority 優先級同步協議
 為了防止邊緣爬蟲輪詢全體標的時造成持倉標的數據陳舊，系統實施優先級同步機制：
 設自選標的集合為 $S_{\text{watch}}$，全體持倉標的（現貨 HOLDINGS ＋ 期權 TRADES）集合為 $S_{\text{priority}}$。

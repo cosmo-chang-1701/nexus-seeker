@@ -1319,6 +1319,38 @@ def _snapshot_drift_line(
     return line
 
 
+_GAP_KIND_TEXT: tuple[tuple[str, str], ...] = (
+    ("cooldown", "限流冷卻"),
+    ("queue_full", "佇列已滿"),
+    ("timeout", "排隊逾時"),
+    ("busy", "節點忙碌"),
+)
+
+
+def _fetch_gap_fold_items(gaps: Any) -> List[str]:
+    """抓取缺口 → 折疊列項目：「{原因}：{代號·代號}」，依固定原因順序；僅呈現。"""
+    if not isinstance(gaps, dict) or not gaps:
+        return []
+    out: List[str] = []
+    for kind, text in _GAP_KIND_TEXT:
+        names = [str(k) for k, v in gaps.items() if v == kind]
+        if names:
+            out.append(f"{text}：{'·'.join(names)}")
+    return out
+
+
+def _snapshot_age_suffix(item: Mapping[str, Any]) -> str:
+    """痛點列來自快照時的年齡後綴；沒有 snapshot_age_s 鍵（即時列）回空字串。"""
+    if "snapshot_age_s" not in item:
+        return ""
+    age = _to_float_or_none(item.get("snapshot_age_s"))
+    if age is None:
+        return "(快照)"
+    if age < 3600:
+        return f"(快照{max(1, round(age / 60))}m)"
+    return f"(快照{max(1, round(age / 3600))}h)"
+
+
 def _pain_items(data: Dict[str, Any], now_ny: datetime) -> List[tuple[str, float]]:
     """(標籤, 痛點價)：最近一檔週選＋最近一檔月線；清單缺席時退回頭條 Max Pain。"""
     mps = data.get("month_max_pains")
@@ -1333,7 +1365,8 @@ def _pain_items(data: Dict[str, Any], now_ny: datetime) -> List[tuple[str, float
     out: List[tuple[str, float]] = []
     for item in (weekly, monthly):
         if item is not None:
-            out.append((pain_label(item), float(item.get("max_pain") or 0.0)))
+            label = pain_label(item) + _snapshot_age_suffix(item)
+            out.append((label, float(item.get("max_pain") or 0.0)))
     return out
 
 
@@ -2609,7 +2642,7 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
         uoa_fold = "UOA"
 
     # ------------------------------------------------------------------ ℹ️ 折疊列
-    fold: List[str] = []
+    fold: List[str] = _fetch_gap_fold_items(data.get("fetch_gaps"))
     if not rvol_shown:
         fold.append("15m 量比")
     if ivr_fold:
