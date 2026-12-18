@@ -123,10 +123,32 @@ _BATCH_CONCURRENCY = 2  # 同時分析的標的數；CPU／記憶體併發上限
 # 原 token，故 540 + 300 < 900。不設單檔逾時：SingleFlight 以 shield 包住抓取，
 # 取消等待端並不會停止抓取，單檔逾時後釋放併發名額只會讓背景抓取越疊越多。
 _BATCH_DEADLINE_S = 540.0
+# 互動佇列深度超過上限的此比例時，暫停啟動第二檔（併發 2 降為 1）；壓力解除後恢復。
+# 這只是批次併發的降載，不是對外限流（對外限流仍只走 rate_gate）。
+_BATCH_BACKOFF_QUEUE_RATIO = 0.6
+_BATCH_BACKOFF_POLL_S = 1.0  # 壓力偏高時重新檢查的間隔
 _PROGRESS_EDIT_TIMEOUT_S = 5.0  # 進度訊息編輯的等待上限（撞 webhook 限流時不拖慢整批）
 
 # 合法代號不含這些分隔字元（見 quote.py `_TICKER_PATTERN`）
 _SYMBOL_SPLIT_RE = re.compile(r"[,，、;；\s]+")
+
+
+def _yahoo_interactive_pressure_high() -> bool:
+    """yahoo 互動佇列深度是否超過上限的 `_BATCH_BACKOFF_QUEUE_RATIO`。
+
+    任何例外（取得閘門失敗等）一律視為無壓力，不影響批次分析。
+    """
+    try:
+        from services.rate_gate import get_gate
+
+        gate = get_gate("yahoo")
+        return bool(
+            gate.queue_depth("interactive")
+            > _BATCH_BACKOFF_QUEUE_RATIO * gate.policy.max_depth("interactive")
+        )
+    except Exception as e:
+        logger.debug(f"讀取 yahoo 互動佇列壓力失敗（視為無壓力）: {e}")
+        return False
 
 
 def _oi_pcr_degraded_reason(pcr_data: Any) -> Optional[str]:
@@ -1212,6 +1234,9 @@ class SymbolDeepDiveMixin:
         # CPU／記憶體併發上限，不是對外 API 限流（對外限流仍由 rate_gate 負責）。
         # 名額持有到該檔抓取真正結束（不設單檔逾時），背景抓取數因此不超過此值。
         sem = asyncio.Semaphore(_BATCH_CONCURRENCY)
+        # 目前正在抓取的標的數；互動佇列壓力高時，已有一檔在跑就不啟動下一檔。
+        active = [0]
+        backoff_logged = [False]
 
         def _error_page(sym: str, message: str, title: str) -> SymbolHubPage:
             return SymbolHubPage(sym, None, create_error_embed(message, title=title))
@@ -1222,7 +1247,20 @@ class SymbolDeepDiveMixin:
                     return _error_page(
                         sym, f"記憶體水位過高，已略過 `{sym}`。", "資源不足"
                     )
-                return await self._build_symbol_hub_page(sym, user_id)
+                while active[0] > 0 and _yahoo_interactive_pressure_high():
+                    if not backoff_logged[0]:
+                        backoff_logged[0] = True
+                        logger.info(
+                            "/x 多標的：yahoo 互動佇列壓力偏高，暫停啟動下一檔，"
+                            "待壓力解除後再繼續"
+                        )
+                    await asyncio.sleep(_BATCH_BACKOFF_POLL_S)
+                # 最後一次檢查與計數之間不得 await，確保原子性
+                active[0] += 1
+                try:
+                    return await self._build_symbol_hub_page(sym, user_id)
+                finally:
+                    active[0] -= 1
 
         tasks = [asyncio.create_task(_analyze(sym)) for sym in symbols]
 
