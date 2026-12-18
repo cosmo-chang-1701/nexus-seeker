@@ -127,3 +127,31 @@ async def test_silenced_decision_does_not_resolve_label(h: Harness) -> None:
     entry.assert_not_awaited()
     guard.assert_not_awaited()
     h.mocks["notify"].assert_not_called()
+
+
+def test_reminder_deadline_note_text_pinned() -> None:
+    from datetime import datetime
+    from unittest.mock import MagicMock
+    from zoneinfo import ZoneInfo
+
+    from cogs.trading import push_engine_dry_run as dry_mod
+    from database import push_engine_state as push_state
+
+    expected = "今日 10:00 ET（冬令 23:00／夏令 22:00 UTC+8）開盤穩定後執行"
+    assert dry_mod._REMINDER_DEADLINE_NOTE == expected
+
+    action = push_state.ScheduledAction(
+        id=1,
+        user_id=7,
+        symbol="SQQQ",
+        action_kind=push_state.ACTION_MINUS3X_LIQUIDATE,
+        reason="r",
+        created_trade_date="2026-12-03",
+        execute_trade_date="2026-12-04",
+        status="PENDING",
+    )
+    now_et = datetime(2026, 12, 4, 9, 55, tzinfo=ZoneInfo("America/New_York"))
+    tick = MagicMock()
+    tick.now_et = now_et
+    card = PushEngineDryRunCog._action_card_payload(tick, action, "預執行提醒")
+    assert any(expected in line for line in card.lines)

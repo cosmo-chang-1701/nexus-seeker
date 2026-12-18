@@ -68,11 +68,6 @@ class M3Env:
         )
         self.db.commit()
 
-    def title(self) -> str:
-        call = self.notify.await_args
-        assert call is not None
-        return str(call.kwargs["embed"].title)
-
 
 @pytest.fixture
 def m3(db_conn: Any) -> Generator[M3Env, None, None]:
@@ -112,9 +107,9 @@ def _guard(profile: Optional[RegimeRiskProfile]) -> Any:
 
 
 _M3_PHASES = [
-    (at(FRI, 9, 55), "預執行提醒", False),
-    (at(FRI, 10, 0), "執行", False),
-    (at(FRI, 10, 20), "逾期", True),
+    (at(FRI, 9, 55), "預執行提醒"),
+    (at(FRI, 10, 0), "執行"),
+    (at(FRI, 10, 20), "逾期"),
 ]
 
 
@@ -123,40 +118,39 @@ _M3_PHASES = [
     [(None, CONS), (REGIME_PROFILE_AGGRESSIVE, AGGR)],
     ids=["guard-none", "aggressive"],
 )
-@pytest.mark.parametrize("now,keyword,_overdue", _M3_PHASES)
+@pytest.mark.parametrize("now,keyword", _M3_PHASES)
 async def test_minus3x_cards_carry_mode_label(
     m3: M3Env,
     profile: Optional[RegimeRiskProfile],
     prefix: str,
     now: datetime,
     keyword: str,
-    _overdue: bool,
 ) -> None:
     await m3.seed_and_hold()
     with _guard(profile):
         await m3.cog.run_tick(now)
 
-    assert m3.title().startswith(prefix)
-    assert keyword in m3.title()
-    assert len(m3.title()) <= 256
+    assert _embed_title(m3.notify).startswith(prefix)
+    assert keyword in _embed_title(m3.notify)
+    assert len(_embed_title(m3.notify)) <= 256
 
 
-@pytest.mark.parametrize("now,keyword,_overdue", _M3_PHASES)
+@pytest.mark.parametrize("now,keyword", _M3_PHASES)
 async def test_minus3x_guard_failure_is_conservative_and_card_still_sent(
-    m3: M3Env, now: datetime, keyword: str, _overdue: bool
+    m3: M3Env, now: datetime, keyword: str
 ) -> None:
     await m3.seed_and_hold()
     with patch(GUARD, new=AsyncMock(side_effect=RuntimeError("db down"))):
         await m3.cog.run_tick(now)
 
     m3.notify.assert_awaited_once()
-    assert m3.title().startswith(CONS)
+    assert _embed_title(m3.notify).startswith(CONS)
 
 
 async def test_minus3x_liquidation_p0_and_gap_cards_carry_label(m3: M3Env) -> None:
     with _guard(REGIME_PROFILE_AGGRESSIVE):
         await m3.cog._send_gap(THU, at(THU, 16, 15), USER, "SQQQ", ("原因",))
-        assert m3.title().startswith(AGGR)
+        assert _embed_title(m3.notify).startswith(AGGR)
         m3.notify.reset_mock()
         p0 = build_p0_card(
             ExitDecision(
@@ -171,8 +165,8 @@ async def test_minus3x_liquidation_p0_and_gap_cards_carry_label(m3: M3Env) -> No
             at(THU, 16, 15),
         )
         await m3.cog._notify_p0(THU, USER, "SQQQ", p0)
-        assert m3.title().startswith(AGGR)
-        assert "[P0 緊急風控]" in m3.title()
+        assert _embed_title(m3.notify).startswith(AGGR)
+        assert "[P0 緊急風控]" in _embed_title(m3.notify)
 
 
 def test_minus3x_et_notes_annotated_with_utc8() -> None:
@@ -292,13 +286,77 @@ async def test_t1_p2_uses_entry_profile_label_conservative() -> None:
     assert _embed_title(sent).startswith(CONS)
 
 
-async def test_t1_label_failure_is_conservative_and_card_still_sent() -> None:
+async def test_t1_label_reuses_sizing_profile() -> None:
     now = _at(12, 10)
-    # 第一次呼叫屬卡片試算（成功），第二次屬標籤讀取（失敗）
-    flaky = AsyncMock(side_effect=[REGIME_PROFILE_AGGRESSIVE, RuntimeError("boom")])
-    with patch(ENTRY, new=flaky):
+    entry = AsyncMock(return_value=REGIME_PROFILE_AGGRESSIVE)
+    with patch(ENTRY, new=entry):
         sent, _ = await _push(_upgrade(now), now)
 
-    assert flaky.await_count == 2
+    entry.assert_awaited_once()
     sent.assert_awaited_once()
-    assert _embed_title(sent).startswith(CONS)
+    assert _embed_title(sent).startswith(AGGR)
+
+
+# ── 標籤須在最後一次 leader 檢查之前算好 ──────────────────────────────
+def _lose_leadership_on_label(bot: Any) -> AsyncMock:
+    async def _resolve(user_id: int) -> str:
+        bot._is_leader_instance = False
+        return CONS
+
+    return AsyncMock(side_effect=_resolve)
+
+
+@pytest.mark.parametrize(
+    "now",
+    [at(FRI, 9, 55), at(FRI, 10, 0), at(FRI, 10, 20), None],
+    ids=["reminder", "execution", "overdue", "gap"],
+)
+async def test_minus3x_label_computed_before_final_leader_check(
+    m3: M3Env, now: Optional[datetime]
+) -> None:
+    resolver = _lose_leadership_on_label(m3.cog.bot)
+    with patch.object(m3_mod, "_mode_label", resolver):
+        if now is None:
+            await m3.cog._send_gap(THU, at(THU, 16, 15), USER, "SQQQ", ("原因",))
+        else:
+            await m3.seed_and_hold()
+            await m3.cog.run_tick(now)
+
+    resolver.assert_awaited()
+    m3.notify.assert_not_awaited()
+
+
+async def test_minus3x_settle_and_p0_label_resolved_by_caller() -> None:
+    cog = Minus3xLiveSchedulerCog(MagicMock())
+    cog.bot._is_leader_instance = True
+    resolver = _lose_leadership_on_label(cog.bot)
+    notify_p0 = AsyncMock()
+    row = push_state.ScheduledAction(
+        id=1,
+        user_id=USER,
+        symbol="SQQQ",
+        action_kind=push_state.ACTION_MINUS3X_LIQUIDATE,
+        reason="r",
+        created_trade_date=THU.isoformat(),
+        execute_trade_date=FRI.isoformat(),
+        status="PENDING",
+    )
+    with (
+        patch.object(m3_mod, "_mode_label", resolver),
+        patch.object(cog, "_notify_p0", notify_p0),
+    ):
+        done = await cog._settle_scheduled(THU, at(THU, 16, 15), USER, "SQQQ", row)
+
+    assert done is False
+    resolver.assert_awaited()
+    notify_p0.assert_not_awaited()
+
+
+async def test_cc_close_label_computed_before_final_leader_check(cc: CcEnv) -> None:
+    resolver = _lose_leadership_on_label(cc.cog.bot)
+    with patch.object(cc_mod, "_mode_label", resolver):
+        await cc.cog.run_tick(at(THU, 16, 15))
+        await cc.cog.run_tick(at(FRI, 9, 55))
+
+    resolver.assert_awaited()
+    cc.notify.assert_not_awaited()

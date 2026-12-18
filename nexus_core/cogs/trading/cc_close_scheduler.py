@@ -656,6 +656,8 @@ class CcCloseSchedulerCog(commands.Cog):
             status = ACTION_STATUS_EXECUTED
 
         channel_on = await is_channel_enabled(action.user_id, "trim_covered_call")
+        # 標籤須在最後一次 leader 檢查之前算好：檢查與 notify 之間不得有 await
+        label = await _mode_label(action.user_id)
         if not self._is_leader():
             return
         if not channel_on:
@@ -666,7 +668,7 @@ class CcCloseSchedulerCog(commands.Cog):
             await update_action_status(action.id, ACTION_STATUS_CANCELLED)
             return
 
-        apply_mode_label(embed, await _mode_label(action.user_id))
+        apply_mode_label(embed, label)
         # notify 回 False 可能是重啟前已送過（去重鍵已存在），狀態仍須前進
         await notify(
             self.bot,

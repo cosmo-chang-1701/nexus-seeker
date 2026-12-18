@@ -251,7 +251,7 @@ async def test_build_t1_user_card_with_account_reuses_snapshot(
     snap = AccountSnapshot(150000.0, 1000.0, 115.0, {"ABC": 0.0}, 13000.0, ())
     load = AsyncMock(return_value=snap)
     with patch(f"{_M}.load_account_snapshot", new=load):
-        p1_card, loaded = await build_t1_user_card_with_account(
+        p1_card, loaded, _profile = await build_t1_user_card_with_account(
             None,
             7,
             "ABC",
