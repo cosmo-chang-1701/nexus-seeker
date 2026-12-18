@@ -415,7 +415,7 @@ async def build_t1_user_card_with_account(
     has_long_stopout_today: Optional[bool] = None,
     account: Optional[AccountSnapshot] = None,
     shared_trades_today: Optional[int] = None,
-) -> tuple[T1Card, Optional[AccountSnapshot]]:
+) -> tuple[T1Card, Optional[AccountSnapshot], RegimeRiskProfile]:
     funding: Optional[T1Funding] = None
     funding_reasons: tuple[str, ...] = ()
     window_reason: Optional[str] = None
@@ -477,7 +477,7 @@ async def build_t1_user_card_with_account(
             )
         ),
     )
-    return card, loaded_account
+    return card, loaded_account, profile
 
 
 async def build_t1_user_card(
@@ -493,7 +493,7 @@ async def build_t1_user_card(
     account: Optional[AccountSnapshot] = None,
     shared_trades_today: Optional[int] = None,
 ) -> T1Card:
-    card, _ = await build_t1_user_card_with_account(
+    card, _, _ = await build_t1_user_card_with_account(
         bot,
         user_id,
         sym,

@@ -392,3 +392,13 @@ def test_uoa_dict_parity_keys() -> None:
     entry = {"type": "CALL", "action": "BTO", "expiry": "2026-12-18"}
     assert mod.parse_new_uoa({"sto_physical_cap_strikes": [entry]}, WED) == (True, 16)
     assert mod.parse_new_uoa({"strike": 1, **entry}, WED) == (True, 16)
+
+
+def test_parse_new_uoa_ignores_non_dict_entries_like_runner() -> None:
+    entry = {"type": "CALL", "action": "BTO", "expiry": "2026-12-18"}
+    # 已辨識清單僅含非 dict 且有頂層 strike：與 runner 一致改以整份 dict 為單筆候選
+    assert mod.parse_new_uoa({"uoa": ["x"], "strike": 1, **entry}, WED) == (True, 16)
+    # 無 strike：維持 (False, None)
+    assert mod.parse_new_uoa({"uoa": ["x"]}, WED) == (False, None)
+    # 非 dict 項目不干擾 dict 項目
+    assert mod.parse_new_uoa({"uoa": ["x", entry]}, WED) == (True, 16)

@@ -18,6 +18,7 @@ from market_analysis.push_engine.channel4_catalyst_rebound import (
 from market_analysis.push_engine.clock import ET_TZ
 from market_analysis.push_engine.common import DataQuality, MomentumSnapshot
 from market_analysis.push_engine.router import RegimeDecision, route_regime
+from tests.unit.push_engine_ch4_fixtures import base_ch4_inputs
 from market_analysis.push_engine.sto_cap import (
     create_intraday_sto_cap,
     review_sto_cap_post_market,
@@ -75,10 +76,13 @@ def _eval(
     return evaluate_channel4_path_c(_inputs(**overrides), regime, now)
 
 
-def _vetoed(ev: Ch4Evaluation, fragment: str) -> None:
+def _vetoed(ev: Ch4Evaluation, fragment: str, *, only: bool = False) -> None:
+    """斷言被否決且原因含 fragment；only=True 時要求它是唯一原因。"""
     assert ev.status == "VETOED"
     assert ev.ch4_path == "C"
     assert any(fragment in r for r in ev.reasons), ev.reasons
+    if only:
+        assert len(ev.reasons) == 1, ev.reasons
 
 
 def test_all_passing_fixture_entry() -> None:
@@ -203,7 +207,7 @@ def test_uoa_dte_14_passes() -> None:
 
 
 def test_uoa_unknown_vetoed() -> None:
-    _vetoed(_eval(has_new_uoa=None), "新 UOA 狀態未知")
+    _vetoed(_eval(has_new_uoa=None), "新 UOA 狀態未知", only=True)
 
 
 def test_uoa_true_dte_missing_vetoed() -> None:
@@ -244,7 +248,7 @@ def test_m65_missing_vetoed() -> None:
 
 
 def test_rvol_bounds() -> None:
-    _vetoed(_eval(rvol_15m=1.29), "相對量能")
+    _vetoed(_eval(rvol_15m=1.29), "相對量能", only=True)
     assert _eval(rvol_15m=1.3).status == "ENTRY"
     _vetoed(_eval(rvol_15m=None), "相對量能")
     _vetoed(_eval(rvol_15m=math.nan), "相對量能")
@@ -338,13 +342,22 @@ def test_stop_half_up_rounding() -> None:
     assert ev.stop_price == 497.01
 
 
+_T0_NOTE = "T+0 停損超標：本日放棄，T+1 起依當時價位重新評估（無專屬追蹤）"
+
+
+def test_t0_stop_too_wide_note_does_not_promise_tracking() -> None:
+    ev = _eval(session_vwap=440.0, atr_15m=40.0, orb60_high=440.0)
+    assert _T0_NOTE in ev.notes
+    assert all("回踩追蹤" not in n for n in ev.notes)
+
+
 def test_stop_width_over_limit_vetoed_with_t1_note() -> None:
     # ATR15 = 40 → normal 距離 60（12%）；tight = 498 − 20 = 478 → 停損 = max(440, 478) = 478（4.4%）
     # 要超標需 VWAP 低且 ATR 大：VWAP 440、ATR 40 → tight 420、normal 440 → 12%
     ev = _eval(session_vwap=440.0, atr_15m=40.0, orb60_high=440.0)
     _vetoed(ev, "停損寬度")
     assert any("超過上限 8.5%" in r for r in ev.reasons)
-    assert "T+0 停損超標：列入 T+1 回踩追蹤" in ev.notes
+    assert _T0_NOTE in ev.notes
 
 
 def test_stop_width_over_limit_d1_no_t1_note() -> None:
@@ -356,7 +369,7 @@ def test_stop_width_over_limit_d1_no_t1_note() -> None:
         t0_body_mid=440.0,
     )
     _vetoed(ev, "停損寬度")
-    assert "T+0 停損超標：列入 T+1 回踩追蹤" not in ev.notes
+    assert _T0_NOTE not in ev.notes
 
 
 def test_atr_missing_vetoed() -> None:
@@ -386,8 +399,7 @@ def test_rr_099_vetoed() -> None:
 
 def test_sizing_zero_shares_vetoed() -> None:
     ev = _eval(nav=1_000.0)
-    assert ev.status == "VETOED"
-    assert ev.ch4_path == "C"
+    _vetoed(ev, "名目上限或風險預算不足以買進 1 股", only=True)
     assert ev.target_shares == 0
 
 
@@ -401,9 +413,7 @@ def test_time_gate_10_44_blocked_10_45_not() -> None:
 
 
 def test_regime_c_blocked_same_messages_as_evaluate_channel4() -> None:
-    from tests.unit.test_push_engine_channel4 import _base_inputs
-
-    ref = evaluate_channel4(_base_inputs(), REGIME_C, NOW_ET)
+    ref = evaluate_channel4(base_ch4_inputs(), REGIME_C, NOW_ET)
     ev = _eval(regime=REGIME_C)
     assert ev.status == "BLOCKED"
     assert ev.ch4_path is None
@@ -411,10 +421,8 @@ def test_regime_c_blocked_same_messages_as_evaluate_channel4() -> None:
 
 
 def test_force_liquidate_blocked_same_messages() -> None:
-    from tests.unit.test_push_engine_channel4 import _base_inputs
-
     kw: dict[str, Any] = {"rolling_30d_mdd": -0.20, "mdd_level": "RED"}
-    ref = evaluate_channel4(_base_inputs(**kw), REGIME_A, NOW_ET)
+    ref = evaluate_channel4(base_ch4_inputs(**kw), REGIME_A, NOW_ET)
     ev = _eval(**kw)
     assert ref.status == "BLOCKED"
     assert ev.status == "BLOCKED"

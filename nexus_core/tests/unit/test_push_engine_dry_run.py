@@ -2402,6 +2402,10 @@ async def test_ch4_breakeven_trigger_follows_path(
     else:
         assert exits == []
         assert after.breakeven_notified_date is None
+        meta = push_state.get_ch4_meta(1, push_state.MODE_DRY_RUN, "NVDA")
+        assert meta is not None
+        assert meta.breakeven_locked is False
+        assert meta.stop_price == 96.0
 
 
 async def test_ch4_breakeven_retries_mark_after_exit_emitted(h: Harness) -> None:

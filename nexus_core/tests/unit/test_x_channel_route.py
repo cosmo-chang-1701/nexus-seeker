@@ -337,6 +337,15 @@ def test_only_path_a_passes() -> None:
     assert any("A 通過" in line for line in data["x_channel_route_lines"])
 
 
+def test_ch4_path_a_golden_negative_d_passes_on_x() -> None:
+    matrix = _matrix(m65=-1.0)
+    matrix["D"] = _state("D", -3.0, "Golden")
+    data = _data(matrix=matrix)
+    desc = _render(data).description or ""
+    assert "路徑" not in desc and "3D 動能轉弱" not in desc
+    assert any("A 通過" in line for line in data["x_channel_route_lines"])
+
+
 def test_both_paths_unmet_without_vwap() -> None:
     route = _build(session_vwap=None)
     assert route is not None and not route.gate.momentum_exempt

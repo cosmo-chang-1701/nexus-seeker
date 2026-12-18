@@ -20,7 +20,7 @@ import math
 import sqlite3
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from typing import Any, Mapping, Optional, Sequence, cast
+from typing import Any, Iterable, Mapping, Optional, Sequence, cast
 
 from database.connection import (
     execute_write_async,
@@ -1320,6 +1320,56 @@ def get_unconsumed_entry_cards(
     finally:
         conn.close()
     return [EntryCard(*row) for row in rows]
+
+
+def get_entry_cards_by_id(
+    user_id: int, mode: str, card_ids: Iterable[int]
+) -> dict[int, EntryCard]:
+    """依 id 讀取帳本卡（含已消化）；讀取失敗一律拋出。"""
+    ids = sorted({int(i) for i in card_ids})
+    result: dict[int, EntryCard] = {}
+    if not ids:
+        return result
+    conn = get_read_connection()
+    try:
+        for card_id in ids:
+            row = conn.execute(
+                """
+                SELECT symbol, channel, stage, sent_trade_date, source, ch4_path,
+                       entry_price, stop_price, target_shares, call_wall_at_entry,
+                       put_wall_at_entry, breakout_wall, entry_low, id, consumed_at
+                FROM push_engine_entry_cards
+                WHERE user_id = ? AND mode = ? AND id = ?
+                """,
+                (user_id, mode, card_id),
+            ).fetchone()
+            if row is not None:
+                result[card_id] = EntryCard(*row)
+    finally:
+        conn.close()
+    return result
+
+
+def get_entry_card_keys(
+    user_id: int, mode: str, since_trade_date: str
+) -> set[tuple[str, str, int, str]]:
+    """讀取自 since_trade_date 起帳本的唯一鍵（含已消化）；讀取失敗一律拋出。
+
+    鍵為 (symbol 大寫, channel, stage, sent_trade_date)。
+    """
+    conn = get_read_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT symbol, channel, stage, sent_trade_date
+            FROM push_engine_entry_cards
+            WHERE user_id = ? AND mode = ? AND sent_trade_date >= ?
+            """,
+            (user_id, mode, since_trade_date),
+        ).fetchall()
+    finally:
+        conn.close()
+    return {(str(r[0]).upper(), str(r[1]), int(r[2]), str(r[3])) for r in rows}
 
 
 async def mark_entry_card_consumed(card_id: int) -> int:

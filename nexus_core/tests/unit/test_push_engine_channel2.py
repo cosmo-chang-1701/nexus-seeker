@@ -137,7 +137,7 @@ def test_single_cap() -> None:
     # NAV 2000：6% = 120 → 1 股；虧損上限 4 美元 < risk 5.92 → 0 股 → VETOED
     r = evaluate_channel2(_inputs(nav=2000.0), _regime(), _now())
     assert r.status == "VETOED"
-    r2 = evaluate_channel2(_inputs(nav=10_000.0, spot=100.0), _regime(), _now())
+    r2 = evaluate_channel2(_inputs(nav=10_000.0), _regime(), _now())
     # 6% = 600 → 6 股；0.2% = 20 → 3 股
     assert r2.status == "ENTRY" and r2.target_shares == 3
 
@@ -256,10 +256,13 @@ def test_invalid_active_pct_vetoed(bad: float) -> None:
 
 
 def test_exact_thresholds_pass() -> None:
-    # drop = 102 - 96 = 6 = 1.2 × 5
+    # drop = max(102, 101) - 96 = 6 = 1.2 × 5（atr_1d 明示為 5.0）
+    # today_open 必須 ≤ 102：預設 105 會把殺幅抬高到 9，偏離邊界
     assert (
         evaluate_channel2(
-            _inputs(prev_close=102.0, today_open=101.0), _regime(), _now()
+            _inputs(atr_1d=5.0, prev_close=102.0, today_open=101.0),
+            _regime(),
+            _now(),
         ).status
         == "ENTRY"
     )
@@ -434,3 +437,24 @@ def test_stage0_stop_width_aggressive_sizing_unchanged() -> None:
     )
     assert r.status == "ENTRY", r.reasons
     assert r.target_shares == 15
+
+
+def test_stage0_stop_width_aggressive_takes_min_of_three_limits() -> None:
+    from market_analysis.regime_profile import REGIME_PROFILE_AGGRESSIVE
+
+    # 停損 94.08、風險 5.92；aggressive：單筆 6%、總 15%、虧損 0.35% NAV
+    # NAV 20000：虧損上限 floor(70 / 5.92) = 11 綁定（單筆 12、總 30、封頂 15 皆較大）
+    r = evaluate_channel2(
+        _inputs(nav=20_000.0), _regime(), _now(), profile=REGIME_PROFILE_AGGRESSIVE
+    )
+    assert r.status == "ENTRY", r.reasons
+    assert r.target_shares == 11
+    # 已用 14%：總上限 floor(1% × 100000 / 100) = 10 綁定（單筆 60、虧損 59、封頂 15 皆較大）
+    r = evaluate_channel2(
+        _inputs(active_stage0=(("BBB", 14.0),)),
+        _regime(),
+        _now(),
+        profile=REGIME_PROFILE_AGGRESSIVE,
+    )
+    assert r.status == "ENTRY", r.reasons
+    assert r.target_shares == 10

@@ -17,6 +17,8 @@ from database.push_engine_state import (
     EntryCard,
     T1P1Send,
     get_cc_flags,
+    get_entry_card_keys,
+    get_entry_cards_by_id,
     get_engine_positions,
     get_t1_p1_sends,
     get_unconsumed_entry_cards,
@@ -418,3 +420,51 @@ async def test_remove_cc_flag() -> None:
     assert await remove_cc_flag(1, MODE_DRY_RUN, "nvda") == 1
     assert get_cc_flags(1, MODE_DRY_RUN) == {"AMD": True}
     assert await remove_cc_flag(1, MODE_DRY_RUN, "nvda") == 0
+
+
+@pytest.mark.asyncio
+async def test_get_entry_cards_by_id_includes_consumed() -> None:
+    await record_entry_card(1, MODE_DRY_RUN, _card())
+    await record_entry_card(1, MODE_DRY_RUN, _card(symbol="AMD"))
+    await record_entry_card(2, MODE_DRY_RUN, _card(symbol="TSM"))
+    cards = {c.symbol: c for c in _cards()}
+    (tsm,) = get_unconsumed_entry_cards(2, MODE_DRY_RUN, _SINCE)
+    assert tsm.id is not None
+    assert get_entry_cards_by_id(1, MODE_DRY_RUN, [tsm.id]) == {}
+    nvda_id, amd_id = cards["NVDA"].id, cards["AMD"].id
+    assert nvda_id is not None and amd_id is not None
+    await mark_entry_card_consumed(nvda_id)
+    found = get_entry_cards_by_id(1, MODE_DRY_RUN, [nvda_id, amd_id, 99999])
+    assert set(found) == {nvda_id, amd_id}
+    assert found[nvda_id].consumed_at is not None
+    assert found[amd_id].consumed_at is None
+    assert get_entry_cards_by_id(1, MODE_LIVE, [nvda_id]) == {}
+    assert get_entry_cards_by_id(1, MODE_DRY_RUN, []) == {}
+
+
+@pytest.mark.asyncio
+async def test_get_entry_card_keys_includes_consumed() -> None:
+    await record_entry_card(1, MODE_DRY_RUN, _card())
+    await record_entry_card(
+        1,
+        MODE_DRY_RUN,
+        _card(
+            symbol="amd",
+            channel=CHANNEL_CH1,
+            stage=1,
+            ch4_path=None,
+            sent_trade_date="2026-12-03",
+        ),
+    )
+    await record_entry_card(
+        1, MODE_DRY_RUN, _card(symbol="OLD", sent_trade_date="2026-11-30")
+    )
+    await record_entry_card(2, MODE_DRY_RUN, _card(symbol="TSM"))
+    (nvda,) = [c for c in _cards() if c.symbol == "NVDA"]
+    assert nvda.id is not None
+    await mark_entry_card_consumed(nvda.id)
+    assert get_entry_card_keys(1, MODE_DRY_RUN, _SINCE) == {
+        ("NVDA", CHANNEL_CH4, 0, "2026-12-02"),
+        ("AMD", CHANNEL_CH1, 1, "2026-12-03"),
+    }
+    assert get_entry_card_keys(1, MODE_LIVE, _SINCE) == set()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import ExitStack
+from dataclasses import replace
 from datetime import date, datetime
 from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -69,6 +70,7 @@ class Env:
         self.set_cc = AsyncMock()
         self.notify = AsyncMock(return_value=True)
         self.known_cards: Any = {}
+        self.metas: dict[str, push_state.Ch4Meta] = {}
         self.stack = ExitStack()
 
     def _pick(self, table: dict[int, Any], uid: int) -> Any:
@@ -76,6 +78,9 @@ class Env:
         if isinstance(value, Exception):
             raise value
         return value
+
+    def _meta(self, uid: int, mode: str, symbol: str) -> Optional[push_state.Ch4Meta]:
+        return self.metas.get(symbol.upper())
 
     def _known(self) -> Any:
         if isinstance(self.known_cards, Exception):
@@ -125,7 +130,15 @@ class Env:
                 side_effect=lambda uid, mode, since: self._pick(self.cards, uid),
             )
         )
-        s.enter_context(patch.object(ps, "get_ch4_meta", return_value=None))
+        s.enter_context(patch.object(ps, "get_ch4_meta", side_effect=self._meta))
+        s.enter_context(
+            patch.object(ps, "get_cc_flags", side_effect=lambda uid, mode: {})
+        )
+        s.enter_context(
+            patch.object(
+                ps, "get_entry_card_keys", side_effect=lambda uid, mode, since: set()
+            )
+        )
         s.enter_context(
             patch(
                 "services.push_engine_position_sync.read_known_entry_cards",
@@ -223,11 +236,33 @@ async def test_holdings_read_failure_skips_only_that_user(env: Env) -> None:
 
 
 async def test_active_orders_read_failure_makes_no_writes(env: Env) -> None:
-    env.positions = {1: [_tracked_ch4()]}
+    """已登記停損 52 的穩態：讀取成功零寫入、讀取失敗零寫入；吞錯（回 []）會產生寫入。"""
+    env.positions = {1: [replace(_tracked_ch4(), stop_price=52.0)]}
     env.cards = {1: []}
+    env.metas = {
+        "NVDA": push_state.Ch4Meta(
+            symbol="NVDA", stop_price=52.0, breakeven_locked=True
+        )
+    }
+    stop_order = {
+        "symbol": "NVDA",
+        "order_type": "STOP",
+        "side": "SELL",
+        "quantity": 30.0,
+        "stop_price": 52.0,
+        "validity": "GTC_90",
+        "created_at": "2026-12-03 10:00:00",
+    }
+    with patch(f"{M}.get_user_active_orders", return_value=[stop_order]):
+        await env.cog()._phase_position_sync(_tick())
+    assert env.no_writes()
     with patch(f"{M}.get_user_active_orders", side_effect=RuntimeError("db")):
         await env.cog()._phase_position_sync(_tick())
     assert env.no_writes()
+    # 對照組：吞錯等同回傳 []，meta 會翻成未鎖定並被寫入。
+    with patch(f"{M}.get_user_active_orders", return_value=[]):
+        await env.cog()._phase_position_sync(_tick())
+    assert not env.no_writes()
 
 
 async def test_known_cards_read_failure_makes_no_writes(env: Env) -> None:
@@ -370,3 +405,21 @@ async def test_phase_never_notifies(env: Env) -> None:
     await cog._phase_position_sync(_tick())
     env.notify.assert_not_awaited()
     cog.bot.queue_dm.assert_not_called()
+
+
+async def test_removal_failure_replanned_next_tick(env: Env) -> None:
+    """第一輪移除中途失敗不刪持倉列；第二輪重新規劃並完成刪除。"""
+    env.holdings = {1: []}
+    env.positions = {1: [_tracked_ch4()]}
+    env.cards = {1: []}
+    env.known_cards = {}
+    env.remove_cc.side_effect = RuntimeError("db")
+    cog = env.cog()
+    await cog._phase_position_sync(_tick())
+    env.remove.assert_not_awaited()
+    env.remove_meta.assert_awaited_once()
+    env.remove_cc.side_effect = None
+    await cog._phase_position_sync(_tick())
+    env.remove.assert_awaited_once()
+    assert env.remove_meta.await_count == 2
+    assert env.remove_cc.await_count == 2
