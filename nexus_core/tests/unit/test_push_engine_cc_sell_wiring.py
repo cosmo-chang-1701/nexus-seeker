@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
@@ -346,6 +347,109 @@ async def test_no_second_card_same_day(cc: CcEnv) -> None:
     await run_at(cc, cog, 13, 30)
     assert len(cc.notify_calls()) == 1
     assert len(cc.expiry_calls) == 1
+
+
+# ── 讀取失敗、節流邊界與 VIX 缺值 ─────────────────────────────────────
+def _second_user(env: CcEnv) -> None:
+    """使用者 2 為健康使用者（同一 tick 不得受使用者 1 失敗影響）。"""
+    env.base.user_ids = [1, 2]
+    env.base.holdings[2] = [stock_row(SYMBOL, 200.0)]
+    env.base.portfolio[2] = []
+
+
+async def test_engine_positions_read_failure_sends_no_card(cc: CcEnv) -> None:
+    _second_user(cc)
+
+    def get_positions(user_id: int, mode: str) -> list[Any]:
+        if user_id == 1:
+            raise RuntimeError("positions")
+        return [position()]
+
+    with patch.object(push_state, "get_engine_positions", side_effect=get_positions):
+        await run_at(cc, cc.base.new_cog())
+    assert len(cc.notify_calls()) == 1
+    assert cc.base.log_entries("CC_SELL")[0]["user_id"] == 2
+
+
+async def test_holdings_read_failure_sends_no_card(cc: CcEnv) -> None:
+    _second_user(cc)
+    cc.base.holdings[1] = RuntimeError("holdings")
+    await run_at(cc, cc.base.new_cog())
+    assert len(cc.notify_calls()) == 1
+    assert cc.base.log_entries("CC_SELL")[0]["user_id"] == 2
+
+
+async def test_portfolio_read_failure_sends_no_card(cc: CcEnv) -> None:
+    _second_user(cc)
+    cc.base.portfolio[1] = RuntimeError("portfolio")
+    await run_at(cc, cc.base.new_cog())
+    assert len(cc.notify_calls()) == 1
+    assert cc.base.log_entries("CC_SELL")[0]["user_id"] == 2
+
+
+async def test_repeated_user_failure_logs_traceback_once_per_day(
+    cc: CcEnv, caplog: pytest.LogCaptureFixture
+) -> None:
+    def boom(user_id: int, mode: str) -> list[Any]:
+        raise RuntimeError("positions")
+
+    cog = cc.base.new_cog()
+    with (
+        patch.object(push_state, "get_engine_positions", side_effect=boom),
+        caplog.at_level(logging.WARNING, logger=cc_mod.logger.name),
+    ):
+        await run_at(cc, cog, 12, 0)
+        await run_at(cc, cog, 12, 5)
+    records = [r for r in caplog.records if "評估發生例外" in r.getMessage()]
+    assert len(records) == 2
+    assert records[0].exc_info is not None
+    assert records[0].levelno == logging.ERROR
+    assert records[1].exc_info is None
+    assert records[1].levelno == logging.WARNING
+    assert "RuntimeError: positions" in records[1].getMessage()
+    assert cc.notify_calls() == []
+
+
+async def test_repeated_symbol_failure_logs_traceback_once_per_day(
+    cc: CcEnv, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def boom(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("profile")
+
+    cog = cc.base.new_cog()
+    with (
+        patch.object(PushEngineDryRunCog, "_entry_profile", boom),
+        caplog.at_level(logging.WARNING, logger=cc_mod.logger.name),
+    ):
+        await run_at(cc, cog, 12, 0)
+        await run_at(cc, cog, 12, 30)
+    records = [r for r in caplog.records if f"{SYMBOL} 評估發生例外" in r.getMessage()]
+    assert len(records) == 2
+    assert records[0].exc_info is not None
+    assert records[1].exc_info is None
+    assert records[1].levelno == logging.WARNING
+    assert "RuntimeError: profile" in records[1].getMessage()
+    assert cc.notify_calls() == []
+
+
+async def test_reevaluation_throttle_boundary(cc: CcEnv) -> None:
+    """5 分鐘對齊的 tick：+25 分不重評（不抓期權鏈）、+30 分重評。"""
+    _no_contract(cc)
+    cog = cc.base.new_cog()
+    await run_at(cc, cog, 12, 0)
+    assert len(cc.expiry_calls) == 1
+    await run_at(cc, cog, 12, 25)
+    assert len(cc.expiry_calls) == 1
+    await run_at(cc, cog, 12, 30)
+    assert len(cc.expiry_calls) == 2
+
+
+@pytest.mark.parametrize(("iv", "sent"), [(0.449, False), (0.45, True)])
+async def test_vix_none_uses_45_pct_iv_floor(cc: CcEnv, iv: float, sent: bool) -> None:
+    cc.base.inputs = regime_inputs(510.0, 500.0, vix=None, vts=0.9)
+    cc.chain_value = chain(iv=iv)
+    await run_at(cc, cc.base.new_cog())
+    assert len(cc.notify_calls()) == (1 if sent else 0)
 
 
 # ── 階段順序 ─────────────────────────────────────────────────────────
