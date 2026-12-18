@@ -139,6 +139,8 @@ class SignalRequest:
     symbol: Optional[str] = None
     channel: Optional[str] = None
     stage: Optional[int] = None
+    # 冷卻鍵附加範圍（如 STO 的「到期日|履約價」）；None 維持 SYM|CHANNEL
+    scope: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -254,11 +256,14 @@ def signal_rank(priority: Priority, stage: Optional[int]) -> int:
     return _PRIORITY_ORDER[priority] * 10 + (stage or 0)
 
 
-def cooldown_key(symbol: Optional[str], channel: Optional[str]) -> Optional[str]:
-    """冷卻鍵 '<SYMBOL>|<CHANNEL>'；缺 symbol 時回傳 None。"""
+def cooldown_key(
+    symbol: Optional[str], channel: Optional[str], scope: Optional[str] = None
+) -> Optional[str]:
+    """冷卻鍵 '<SYMBOL>|<CHANNEL>'（有 scope 時加 '|<scope>'）；缺 symbol 時回傳 None。"""
     if not symbol:
         return None
-    return f"{symbol.upper()}|{channel or ''}"
+    base = f"{symbol.upper()}|{channel or ''}"
+    return f"{base}|{scope}" if scope else base
 
 
 def evaluate_silence_gate(
@@ -325,7 +330,7 @@ def evaluate_silence_gate(
         if cooldown is not None and now < cooldown.until_utc and rank <= cooldown.rank:
             reasons.append("冷卻期內（同級或較低階級）")
 
-    key = cooldown_key(request.symbol, request.channel)
+    key = cooldown_key(request.symbol, request.channel, request.scope)
     allowed = not reasons
     new_cd: Optional[CooldownRecord] = None
     if allowed and key is not None:

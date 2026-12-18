@@ -943,7 +943,13 @@ class Ch1DryRunPhases:
                     decision = await self.host._gate_and_record(
                         tick,
                         user_id,
-                        SignalRequest("P2", "NEW_POSITION", symbol, "STO_CAP"),
+                        SignalRequest(
+                            "P2",
+                            "NEW_POSITION",
+                            symbol,
+                            "STO_CAP",
+                            scope=f"{rec.expiry}|{rec.strike:g}",
+                        ),
                         event_kind=EVENT_CH1,
                         reasons=evaluation.notes,
                         payload={"card": card.to_dict()},

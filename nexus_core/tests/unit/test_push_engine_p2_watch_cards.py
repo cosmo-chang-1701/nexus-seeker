@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from cogs.trading import push_engine_dry_run as mod
+from database.push_engine_state import CooldownEntry
 from market_analysis.push_engine.card_payload import (
     CardRefused,
     build_preflip_watch_card,
@@ -171,6 +172,27 @@ async def test_sto_card_not_regated_after_cooldown_same_day(c: Ch1Harness) -> No
     )
     assert len(_notify_keys(c)) == 1
     assert len(c.ch1_rows()) == rows_before
+
+
+async def test_sto_cap_cooldown_is_per_strike(c: Ch1Harness) -> None:
+    rec_a = _cap()
+    rec_b = create_intraday_sto_cap("NVDA", "2026-12-18", 115.0, 16, 900, 800, TODAY)
+    now = at(WED, 11, 45)
+    cog, tick = await _tick(c, now)
+    snap = _snap(now, sto_cap_records=(rec_a, rec_b))
+    await cog._ch1._emit_sto_cap_cards(tick, "NVDA", [1], _regime(), snap)
+    # 同標的不同履約價各自出一張 P2 卡（冷卻鍵含到期日與履約價）
+    assert len(_notify_keys(c)) == 2
+    keys = [x.args[2] for x in c.base.mocks["set_cooldown"].await_args_list]
+    assert keys == ["NVDA|STO_CAP|2026-12-18|112", "NVDA|STO_CAP|2026-12-18|115"]
+    # 同一履約價仍被自己的冷卻擋下；另一履約價不受影響
+    c.base.cooldowns[keys[0]] = CooldownEntry(
+        keys[0], 10, now.astimezone(timezone.utc) + timedelta(minutes=30)
+    )
+    cog._ch1._sto_cap_card_sent.clear()
+    await cog._ch1._emit_sto_cap_cards(tick, "NVDA", [1], _regime(), snap)
+    assert len(_notify_keys(c)) == 3
+    assert _notify_keys(c)[-1].endswith("_115_" + TODAY)
 
 
 async def test_sto_emit_failure_does_not_skip_ch1_evaluation(c: Ch1Harness) -> None:

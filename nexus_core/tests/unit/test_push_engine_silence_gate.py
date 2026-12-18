@@ -132,6 +132,17 @@ def test_rank_and_key() -> None:
     assert cooldown_key(None, "x") is None
 
 
+def test_cooldown_key_with_scope() -> None:
+    assert cooldown_key("nvda", "STO_CAP") == "NVDA|STO_CAP"
+    assert cooldown_key("nvda", "STO_CAP", None) == "NVDA|STO_CAP"
+    assert cooldown_key("nvda", "STO_CAP", "") == "NVDA|STO_CAP"
+    assert cooldown_key("nvda", "STO_CAP", "2026-12-18|112") == (
+        "NVDA|STO_CAP|2026-12-18|112"
+    )
+    assert cooldown_key(None, "STO_CAP", "2026-12-18|112") is None
+    assert SignalRequest("P2", "NEW_POSITION").scope is None
+
+
 def test_open_window_edges() -> None:
     assert not _gate(_req(), _et(9, 59)).allowed
     assert not _gate(_req(), _et(10, 0)).allowed

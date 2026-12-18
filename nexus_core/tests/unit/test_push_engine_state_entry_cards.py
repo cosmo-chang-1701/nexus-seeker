@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
+from database import push_engine_state
 from database.push_engine_state import (
     CHANNEL_CH1,
     CHANNEL_CH4,
@@ -393,6 +394,43 @@ def test_t1_p1_sends_missing_event_raises(db_conn: Any) -> None:
     _add_sent(db_conn, 99, "P1", "2026-12-02")
     with pytest.raises(ValueError, match="對不到事件"):
         get_t1_p1_sends(1, _SINCE)
+
+
+def test_t1_p1_sends_skip_unknown_drops_unresolvable_rows(db_conn: Any) -> None:
+    _add_event(db_conn, 1, "nvda")
+    _add_sent(db_conn, 1, "P1", "2026-12-02")
+    _add_sent(db_conn, 99, "P1", "2026-12-03")
+    assert get_t1_p1_sends(1, _SINCE, skip_unknown=True) == [
+        T1P1Send("NVDA", "2026-12-02", 100.0, 101.0),
+    ]
+    with pytest.raises(ValueError, match="對不到事件"):
+        get_t1_p1_sends(1, _SINCE)
+
+
+def test_t1_p1_sends_skip_unknown_warns_once_per_user_day(
+    db_conn: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    push_engine_state._T1_MALFORMED_WARNED.clear()
+    _add_sent(db_conn, 99, "P1", "2026-12-03")
+    with caplog.at_level("WARNING", logger="database.push_engine_state"):
+        for _ in range(3):
+            assert get_t1_p1_sends(1, "2026-11-20", skip_unknown=True) == []
+    first = [r for r in caplog.records if "對不到事件標的" in r.getMessage()]
+    assert len(first) == 1
+    # 另一個起算日視為新的（使用者, 日）而再記一次
+    get_t1_p1_sends(1, "2026-11-21", skip_unknown=True)
+    again = [r for r in caplog.records if "對不到事件標的" in r.getMessage()]
+    assert len(again) == 2
+    assert again[0].exc_info is None
+
+
+def test_t1_p1_sends_skip_unknown_still_raises_on_read_failure() -> None:
+    with patch(
+        "database.push_engine_state.get_read_connection",
+        side_effect=RuntimeError("讀取失敗"),
+    ):
+        with pytest.raises(RuntimeError, match="讀取失敗"):
+            get_t1_p1_sends(1, _SINCE, skip_unknown=True)
 
 
 def test_unconsumed_cards_read_failure_propagates() -> None:

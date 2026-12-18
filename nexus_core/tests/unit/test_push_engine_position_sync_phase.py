@@ -14,6 +14,7 @@ import pytest
 from cogs.trading import push_engine_dry_run as mod
 from cogs.trading.push_engine_dry_run import PushEngineDryRunCog
 from database import push_engine_state as push_state
+from database.push_engine_state import get_t1_p1_sends as real_get_t1_p1_sends
 
 M = "cogs.trading.push_engine_dry_run"
 ET = ZoneInfo("America/New_York")
@@ -120,7 +121,7 @@ class Env:
             patch.object(
                 ps,
                 "get_t1_p1_sends",
-                side_effect=lambda uid, since: self._pick(self.sends, uid),
+                side_effect=lambda uid, since, **kw: self._pick(self.sends, uid),
             )
         )
         s.enter_context(
@@ -423,3 +424,32 @@ async def test_removal_failure_replanned_next_tick(env: Env) -> None:
     env.remove.assert_awaited_once()
     assert env.remove_meta.await_count == 2
     assert env.remove_cc.await_count == 2
+
+
+class _FakeReadConn:
+    """只供 get_t1_p1_sends 使用：回傳一列畸形（無標的）與一列正常紀錄。"""
+
+    def execute(self, *args: Any, **kwargs: Any) -> Any:
+        cur = MagicMock()
+        cur.fetchall.return_value = [
+            (None, THU.isoformat(), None, None),
+            ("NVDA", THU.isoformat(), 55.0, 56.0),
+        ]
+        return cur
+
+    def close(self) -> None:
+        return None
+
+
+async def test_malformed_t1_row_does_not_stop_user_sync(env: Env) -> None:
+    send_mock = push_state.get_t1_p1_sends
+    assert isinstance(send_mock, MagicMock)
+    send_mock.side_effect = lambda uid, since, **kw: real_get_t1_p1_sends(
+        uid, since, **kw
+    )
+    with patch.object(push_state, "get_read_connection", lambda: _FakeReadConn()):
+        await env.cog()._phase_position_sync(_tick())
+    assert send_mock.call_args.kwargs.get("skip_unknown") is True
+    # 畸形列被略過，其餘 T+1 紀錄仍鏡射、持倉同步照常進行
+    env.insert_card.assert_awaited_once()
+    env.upsert.assert_awaited_once()
