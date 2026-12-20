@@ -1,7 +1,7 @@
 import sys
 import os
 import pytest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 # Ensure we can import from nexus_core
 sys.path.append(os.path.join(os.getcwd(), "nexus_core"))
@@ -18,6 +18,8 @@ def test_bot_initialization() -> None:
     # Mock discord.py internals to avoid connecting to API
     with patch("discord.Intents.default"), patch(
         "discord.ext.commands.Bot.__init__", return_value=None
+    ), patch.object(
+        NexusBot, "tree", new_callable=PropertyMock, return_value=MagicMock()
     ):
         bot_inst = NexusBot()
         assert bot_inst is not None

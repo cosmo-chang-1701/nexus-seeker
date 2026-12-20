@@ -301,6 +301,17 @@ sequenceDiagram
 
 兩層皆放行 loopback 與 AF_UNIX；`localhost` 名稱比對不分大小寫並容許單一尾點（`LOCALHOST`、`localhost.`），`localhost.evil.com` 等其他名稱仍會阻擋。嚴格守衛晚於全域守衛安裝、包在最外層，嘗試記錄在該檔的守衛實例上；安裝檢查以包裝函式的 `_nexus_network_guard_owner` 屬性分辨最外層是哪一層。
 
+### 5.8 互動逾時（10062／40060）全域處理與事件迴圈延遲監看
+`NexusBot.__init__` 以 `tree.error` 註冊 `cogs/app_command_errors.py::make_app_command_error_handler`。slash command 拋出 `discord.NotFound`（code 10062，互動已過期）或 `discord.HTTPException`（code 40060，互動已回應）時，只記一筆繁中 WARNING（含指令名稱、錯誤碼、互動建立距今秒數、gateway 延遲 ms；非有限值寫「未知」）後放棄，不對失效互動呼叫 `followup`／`response`／`edit_original_response`。其餘例外維持 ERROR＋`exc_info`，不發訊息給使用者。根因（事件迴圈阻塞、gateway 延遲或冷啟動）尚未驗證，此處僅為防禦與觀測。
+
+`services/loop_lag_monitor.py::run_loop_lag_monitor` 於 `setup_hook` 啟動（不受 leader 限制），以週期 sleep 的實際耗時偏差量測事件迴圈延遲；`LagTracker` 只累積超過門檻者，並限制 WARNING 頻率（非有限值忽略）。
+
+| 常數 | 值 | 說明 |
+|---|---|---|
+| `LOOP_LAG_SAMPLE_SECONDS` | 1.0 | 取樣週期（PRE_CALIBRATION） |
+| `LOOP_LAG_WARN_SECONDS` | 1.5 | 延遲警示門檻（PRE_CALIBRATION） |
+| `LOOP_LAG_LOG_INTERVAL_SECONDS` | 60.0 | 兩次 WARNING 最小間隔（PRE_CALIBRATION） |
+
 ---
 
 ## 6. 核心程式碼檔案路徑關聯
