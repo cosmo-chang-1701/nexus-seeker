@@ -909,7 +909,9 @@ class SymbolDeepDiveMixin:
         import database
 
         manager = AssetManager()
-        assets = manager.get_assets(user_id, ContextType.HOLDING)
+        assets = await asyncio.to_thread(
+            manager.get_assets, user_id, ContextType.HOLDING
+        )
         stock_cost_raw = next(
             (a.metadata.get("avg_cost", 0.0) for a in assets if a.symbol == symbol),
             0.0,
@@ -1360,7 +1362,7 @@ class SymbolDeepDiveMixin:
                     )
                     if is_sqz:
                         result["tdpq_activated"] = True
-        ctx = database.get_full_user_context(user_id)
+        ctx = await asyncio.to_thread(database.get_full_user_context, user_id)
 
         try:
             user_capital = _safe_float(getattr(ctx, "capital", 100000.0), 100000.0)
