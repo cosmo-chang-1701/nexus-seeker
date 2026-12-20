@@ -390,6 +390,17 @@ def test_credit_spread_field_length_worst_case() -> None:
     assert len(embed) <= 6000
 
 
+def test_credit_spread_diff_row_present() -> None:
+    text = _render(
+        credit_spreads={
+            "hy": _spread(380, 50, "2026-10-14"),
+            "ig": _spread(99, 9, "2026-10-14"),
+        }
+    )
+    diff_line = _credit_line(text, "HY−IG 利差差值")
+    assert diff_line == " ├─ HY−IG 利差差值: 281 bps (1M +41)"
+
+
 def _vts_line(**over: Any) -> str:
     embed = build_market_macro_overview_embed(_macro(**over))
     return next(
