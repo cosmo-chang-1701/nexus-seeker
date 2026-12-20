@@ -60,12 +60,12 @@ async def test_setup_hook_does_not_call_tree_sync() -> None:
         with patch.object(bot, "load_extension", new_callable=AsyncMock), patch.object(
             bot, "_message_worker", new_callable=MagicMock
         ), patch.object(bot, "_health_worker", new_callable=MagicMock), patch(
-            "services.memory_manager.MemoryManager"
-        ), patch("services.hedge_monitor_service.HedgeMonitorService"), patch(
-            "services.polymarket_service.PolymarketService"
-        ), patch("services.alpaca_stream_service.AlpacaStreamService"), patch(
-            "services.alpaca_stream_service.set_stream_service"
-        ):
+            "bot.run_loop_lag_monitor", new_callable=MagicMock
+        ), patch("services.memory_manager.MemoryManager"), patch(
+            "services.hedge_monitor_service.HedgeMonitorService"
+        ), patch("services.polymarket_service.PolymarketService"), patch(
+            "services.alpaca_stream_service.AlpacaStreamService"
+        ), patch("services.alpaca_stream_service.set_stream_service"):
             await bot.setup_hook()
 
         # Crucial check: tree.sync() must NOT be called in setup_hook
@@ -81,6 +81,8 @@ async def test_on_ready_schedules_background_sync() -> None:
         "discord.ext.commands.Bot.__init__", return_value=None
     ), patch.object(
         NexusBot, "user", new_callable=PropertyMock, return_value="NexusBot#0001"
+    ), patch.object(
+        NexusBot, "tree", new_callable=PropertyMock, return_value=MagicMock()
     ):
         bot = NexusBot()
         bot.loop = MagicMock()
@@ -121,6 +123,8 @@ async def test_on_ready_reconnect_skips_reschedule() -> None:
     """Verify that bot reconnection in on_ready() skips rescheduling background sync."""
     with patch("discord.Intents.default"), patch(
         "discord.ext.commands.Bot.__init__", return_value=None
+    ), patch.object(
+        NexusBot, "tree", new_callable=PropertyMock, return_value=MagicMock()
     ):
         bot = NexusBot()
         bot._has_notified_ready = True

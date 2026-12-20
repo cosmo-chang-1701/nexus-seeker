@@ -8,6 +8,8 @@ import json
 import uuid
 from typing import Optional, Dict, cast
 import database
+from cogs.app_command_errors import make_app_command_error_handler
+from services.loop_lag_monitor import run_loop_lag_monitor
 from database.leader_lock import (
     LOCK_NAME_DISCORD_BOT,
     try_acquire_leader_lock,
@@ -110,6 +112,9 @@ class NexusBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
         NexusBot._instance = self
 
+        # 互動逾時（10062／40060）全域安靜處理；其餘例外維持 ERROR＋exc_info
+        self.tree.error(make_app_command_error_handler(lambda: self.latency))
+
         from database.connection import DatabaseWriteQueue
 
         self.db_write_queue = DatabaseWriteQueue
@@ -211,6 +216,7 @@ class NexusBot(commands.Bot):
         # 啟動背景任務與服務
         self.loop.create_task(self._message_worker())
         self.loop.create_task(self._health_worker())
+        self.loop.create_task(run_loop_lag_monitor(self.is_closed))
 
         # 建立 leader-only 服務，但延後到 leader acquisition 才 start (blue/green 安全)
         try:
