@@ -1,4 +1,5 @@
 from typing import Any
+import asyncio
 import discord
 import logging
 import math
@@ -332,9 +333,10 @@ class SymbolHubView(discord.ui.View):
             target_spot = _safe_float(_c_raw, 0.0)
 
             try:
-                trading_strategy = database.get_full_user_context(
-                    self.user_id
-                ).trading_strategy
+                user_ctx = await asyncio.to_thread(
+                    database.get_full_user_context, self.user_id
+                )
+                trading_strategy = user_ctx.trading_strategy
             except Exception as e:
                 trading_strategy = TradingStrategyMode.RIGHT_SIDE.value
                 logger.warning(

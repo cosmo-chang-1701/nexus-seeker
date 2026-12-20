@@ -15,7 +15,7 @@
 import discord
 import math
 
-from datetime import datetime, time as dt_time, timezone
+from datetime import date, datetime, time as dt_time, timezone
 from typing import Any, Dict, List, Optional
 import market_time
 
@@ -832,6 +832,9 @@ def _format_event_max_pain_cell(
     if mp_val is not None and mp_val > 0 and price_val > 0:
         mp_dev = (price_val - mp_val) / mp_val * 100.0
         mp_part = f"MP+{mp_dev:.1f}%🚨" if mp_dev > 15.0 else f"MP{mp_dev:+.1f}%"
+    elif cb_triggered and not is_fixed_income and price_val > 0:
+        # 30% 斷路器：痛點不納入判定，但要與「缺值」區分（雷達無偏離值，只給通用短字）
+        mp_part = "MP:過熱"
     else:
         mp_part = "MP:--"
 
@@ -845,9 +848,9 @@ def create_max_pain_embed(symbol: str, data: Dict[str, Any]) -> discord.Embed:
         color=discord.Color.blue(),
         timestamp=datetime.now(timezone.utc),
     )
-    cb_triggered = (
-        data.get("circuit_breaker_triggered", False) or data.get("max_pain") is None
-    )
+    # 只看斷路旗標；單純缺值（無旗標）不得顯示成斷路
+    cb_triggered = bool(data.get("circuit_breaker_triggered", False))
+    mp_missing = not cb_triggered and data.get("max_pain") is None
 
     mp_val = data.get("max_pain")
     mp_display = fmt_or_dash(mp_val, prefix="$", placeholder="N/A")
@@ -856,8 +859,17 @@ def create_max_pain_embed(symbol: str, data: Dict[str, Any]) -> discord.Embed:
     spot_display = fmt_or_dash(spot_val, prefix="$", placeholder="N/A")
 
     if cb_triggered:
-        distance_text = "N/A (偏離度過大，已觸發自動斷路)"
+        _bk_pct = _to_float_or_none(data.get("breaker_deviation_pct"))
+        if _bk_pct is None:
+            distance_text = "痛點嚴重過熱：超出 ±30%（已觸發自動斷路）"
+        else:
+            distance_text = (
+                f"痛點嚴重過熱：現價偏離痛點 {_bk_pct:+.1f}%"
+                "（超出 ±30%，已觸發自動斷路）"
+            )
         # Suppress converging and execution recommendation
+    elif mp_missing:
+        distance_text = f"{_ANSI_W}--%{_ANSI_0}（缺少痛點）"
     else:
         distance_pct = _to_float_or_none(data.get("distance_pct"))
         if distance_pct is None:
@@ -882,7 +894,7 @@ def create_max_pain_embed(symbol: str, data: Dict[str, Any]) -> discord.Embed:
         ),
     )
 
-    if not cb_triggered:
+    if not cb_triggered and not mp_missing:
         if data.get("is_converging"):
             embed.description = "🎯 **價格正向最大痛點收斂中** (預期結算日波動縮小)"
 
@@ -3255,6 +3267,53 @@ def _format_credit_spread(
     )
 
 
+def _parse_spread_int(raw: Any) -> Optional[int]:
+    """解析信用利差整數 bps／變動；排除 bool、str、None 與非有限 float。"""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    if not math.isfinite(raw):
+        return None
+    return int(round(raw))
+
+
+def _parse_spread_diff_side(
+    side: Any,
+) -> Optional[tuple[int, Optional[int], date]]:
+    """解析單側信用利差（bps、1M 變動、觀測日）；任一關鍵欄無效回 None。"""
+    if not isinstance(side, dict):
+        return None
+    bps = _parse_spread_int(side.get("bps"))
+    raw_obs = side.get("obs_date")
+    if bps is None or not isinstance(raw_obs, str):
+        return None
+    try:
+        obs = datetime.strptime(raw_obs, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+    change = _parse_spread_int(side.get("change_1m_bps"))
+    return bps, change, obs
+
+
+def _format_credit_spread_diff(hy: Any, ig: Any) -> str:
+    """HY−IG 利差差值單行；不著色、不加逾期標示。僅呈現。"""
+    prefix = " ├─ HY−IG 利差差值: "
+    hy_parsed = _parse_spread_diff_side(hy)
+    ig_parsed = _parse_spread_diff_side(ig)
+    if hy_parsed is None or ig_parsed is None:
+        return f"{prefix}--（需 HY 與 IG 同日資料）"
+    hy_bps, hy_chg, hy_obs = hy_parsed
+    ig_bps, ig_chg, ig_obs = ig_parsed
+    if hy_obs != ig_obs:
+        return f"{prefix}--（HY／IG 觀測日不同）"
+    diff_bps = hy_bps - ig_bps
+    change_str = (
+        f" (1M {hy_chg - ig_chg:+d})"
+        if hy_chg is not None and ig_chg is not None
+        else ""
+    )
+    return f"{prefix}{diff_bps} bps{change_str}"
+
+
 def _format_ted_spread(macro_data: Dict[str, Any]) -> str:
     """CP−T-Bill 利差（TED 代理）單行；過期或備援快取一律附標示。僅呈現。
 
@@ -3697,6 +3756,10 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
             _IG_OAS_YELLOW_BPS,
             _IG_OAS_RED_BPS,
             _now_et().date(),
+        ),
+        _format_credit_spread_diff(
+            credit_spreads.get("hy"),
+            credit_spreads.get("ig"),
         ),
         _format_ted_spread(macro_data),
         f" ├─ FOMC 利率定價 (FedWatch): {fedwatch_desc}",

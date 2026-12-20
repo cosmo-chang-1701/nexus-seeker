@@ -128,7 +128,11 @@ def mdd_unknown_note(macro: MacroState, mdd_known: Optional[bool]) -> Optional[s
 
 
 def _ch4_max_pain(
-    spot: float, max_pain: Any, degraded: bool
+    spot: float,
+    max_pain: Any,
+    degraded: bool,
+    breaker: bool = False,
+    breaker_pct: Optional[float] = None,
 ) -> tuple[Optional[str], str]:
     """通道 4 Max Pain 否決（與實盤共同否決同一公式）：(阻擋原因, 🔐 明細行)。"""
     limit = CH4_MAX_PAIN_MAX_DEVIATION_PCT
@@ -137,6 +141,14 @@ def _ch4_max_pain(
     reason: Optional[str] = None
     if degraded:
         reason = "資料否決：Max Pain 資料降級"
+    elif breaker:
+        # 斷路器：痛點維持缺值（不參與決策），但理由呈現為「痛點嚴重過熱」而非資料缺失
+        pct = _finite(breaker_pct)
+        reason = (
+            "觀察：痛點嚴重過熱（Max Pain 偏離現價"
+            + ("" if pct is None else f" {pct:+.1f}%")
+            + "，超出 ±30% 斷路器）"
+        )
     elif premium is None:
         reason = "資料否決：Max Pain 缺失"
     elif premium > limit + MAX_PAIN_PREMIUM_EPS:
@@ -280,6 +292,8 @@ def build_channel_route(
     pin_noise: Any,
     max_pain: Optional[float],
     max_pain_degraded: bool,
+    max_pain_breaker: bool = False,
+    max_pain_breaker_pct: Optional[float] = None,
 ) -> Optional[XChannelRoute]:
     """回傳路由結果；負 Gamma、未站上 Flip 或體制不放行時回 None。
 
@@ -364,7 +378,9 @@ def build_channel_route(
     mp_reason: Optional[str] = None
     mp_line: Optional[str] = None
     if channel == "CH4":
-        mp_reason, mp_line = _ch4_max_pain(s, max_pain, max_pain_degraded)
+        mp_reason, mp_line = _ch4_max_pain(
+            s, max_pain, max_pain_degraded, max_pain_breaker, max_pain_breaker_pct
+        )
     exempt = paths is not None and (paths.path_a or paths.path_b)
     gate = ChannelRouteGate(
         channel=channel,

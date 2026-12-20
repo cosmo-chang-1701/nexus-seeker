@@ -509,7 +509,10 @@ async def load_ch1_market_snapshot(
             result.get("is_stale")
         )
         if max_pain is None:
-            gaps.append("Max Pain 缺失")
+            if result.get("circuit_breaker_triggered"):
+                gaps.append("痛點嚴重過熱（偏離超出 30% 斷路器）")
+            else:
+                gaps.append("Max Pain 缺失")
     except Exception as e:
         max_pain, max_pain_degraded = None, True
         _failed("Max Pain ", e)

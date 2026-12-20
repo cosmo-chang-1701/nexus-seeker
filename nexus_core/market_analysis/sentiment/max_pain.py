@@ -130,6 +130,16 @@ def _recent_split_factor(
     return factor
 
 
+def _raw_deviation_pct(spot: Any, strike: Any) -> Optional[float]:
+    """(現價 - 痛點) / 現價 * 100；任一值非 >0 有限數值（含 bool、0.0 佔位）→ None。"""
+    for v in (spot, strike):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        if not math.isfinite(v) or v <= 0:
+            return None
+    return round((float(spot) - float(strike)) / float(spot) * 100, 1)
+
+
 def _calculate_max_pain_with_weights(  # type: ignore
     option_chain: Any, weight_key: str = "openInterest", spot_price: Any = None
 ):
@@ -385,6 +395,8 @@ async def get_unified_max_pain(
             "calculation_mode": cache_data.get("calculation_mode", "OI"),
             "is_degraded": bool(cache_data.get("is_degraded", 0)),
             "circuit_breaker_triggered": cb_triggered,
+            # 快取命中沒有原始痛點，無從得知偏離值
+            "breaker_deviation_pct": None,
             "fallback_source": None,
             "updated_at": cache_data.get("updated_at"),
             "data_as_of": _utc_str_to_epoch(cache_data.get("updated_at")),
@@ -457,12 +469,24 @@ async def get_unified_max_pain(
                 )
 
         # 5. 偏離度異常防禦 (30% Circuit Breaker 自癒)
+        breaker_deviation_pct: Optional[float] = None
         if max_pain is not None and spot_price > 0:
             dev = abs(max_pain - spot_price) / spot_price
             if dev > 0.30:
                 logger.warning(
                     f"[{symbol}] Max Pain 偏離度過高 ({dev:.2%} > 30%)，觸發斷路器自癒機制。設定為 None 並非同步清理快取。"
                 )
+                # 偏離值（帶號、以現價為分母）：優先用原始履約價的偏離；
+                # 痛點 <=0（含 0.0 佔位值）不產生偏離值，避免把 100% 當真。
+                raw_dev = (mp_res or {}).get("raw_deviation_pct")
+                if (
+                    isinstance(raw_dev, (int, float))
+                    and not isinstance(raw_dev, bool)
+                    and math.isfinite(raw_dev)
+                ):
+                    breaker_deviation_pct = float(raw_dev)
+                else:
+                    breaker_deviation_pct = _raw_deviation_pct(spot_price, max_pain)
                 max_pain = None
                 circuit_breaker_triggered = 1
                 if not force_refresh:
@@ -516,6 +540,10 @@ async def get_unified_max_pain(
             "calculation_mode": calculation_mode,
             "is_degraded": bool(is_degraded),
             "circuit_breaker_triggered": bool(circuit_breaker_triggered),
+            # 斷路時的帶號偏離（(現價-痛點)/現價*100）；非斷路或無可靠痛點時為 None
+            "breaker_deviation_pct": (
+                breaker_deviation_pct if circuit_breaker_triggered else None
+            ),
             "fallback_source": fallback_source,
             # 僅在真正降級回退至舊 SQLite 快取時附上其 updated_at；即時新算成功
             # 的一般路徑本身就是新鮮資料，不需要（也沒有）一個舊時間戳記。
@@ -585,7 +613,7 @@ async def _calculate_max_pain_raw(
     today = datetime.now(ny_tz).date()
     today_str = today.strftime("%Y-%m-%d")
     cache_key = f"max_pain_{symbol.upper()}_{expiry or 'first'}_{today_str}"
-    cached = None if force_live else get_kv_cache(cache_key)
+    cached = None if force_live else await asyncio.to_thread(get_kv_cache, cache_key)
     if cached is not None and max_cache_age_s is not None:
         cached_as_of = cached.get("data_as_of")
         if (
@@ -848,7 +876,7 @@ async def _calculate_max_pain_raw(
             # SWR: Try to read old cache from DB and return it directly, marked as is_stale = True
             from database import get_market_cache
 
-            old_cache = get_market_cache(symbol, expiry)
+            old_cache = await asyncio.to_thread(get_market_cache, symbol, expiry)
             if old_cache:
                 logger.info(
                     f"[{symbol}] SWR: Returning old cached Max Pain data to avoid cache avalanche."
@@ -873,6 +901,9 @@ async def _calculate_max_pain_raw(
                     "circuit_breaker_triggered": int(
                         old_cache.get("circuit_breaker_triggered", 0)
                     ),
+                    "raw_deviation_pct": _raw_deviation_pct(
+                        spot_price, max_pain_strike
+                    ),
                 }
             else:
                 # If no old cache exists, we return the calculated strike but mark it as stale
@@ -892,6 +923,9 @@ async def _calculate_max_pain_raw(
                     "calculation_mode": calculation_mode,
                     "is_degraded": is_degraded,
                     "circuit_breaker_triggered": 0,
+                    "raw_deviation_pct": _raw_deviation_pct(
+                        spot_price, max_pain_strike
+                    ),
                 }
 
         dist_pct = (

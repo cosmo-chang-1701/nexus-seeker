@@ -149,6 +149,11 @@ if spot_price > 0 and abs(max_pain - spot_price) / spot_price > 0.30:
 ```
 一旦觸發，系統將 `max_pain` 設為 `None`，向資料庫寫入 `circuit_breaker_triggered = 1`，並發起非同步背景任務清除受污染的本地快取，防止錯誤數據持久化。`market_cache` 的 stale 標記只作用於**發生異常的到期日列**（`check_and_reconcile_max_pain_anomaly()` 與 `_trigger_background_cache_clear()` 帶入已解析的到期日），遠月異常不會讓近月列失效；到期日無法解析時才標記該標的所有列。記憶體、期權鏈與 `kv_cache` 的清除仍以標的為單位。
 
+#### 5.1.1 斷路時的偏離值與「痛點嚴重過熱」呈現（2026-12，僅呈現）
+- 新欄位 `breaker_deviation_pct`：斷路觸發時為帶號偏離 `(現價 − 痛點) / 現價 × 100`（取 1 位小數，分母一律是現價，與斷路定義一致）；非斷路、快取命中路徑、或痛點 ≤ 0（含 `market_cache` 的 0.0 佔位值）一律為 `None`——0.0 佔位值回到第 5 步會被算成 100% 偏離，**不得**當偏離值顯示。優先採用 `_calculate_max_pain_raw` 30% 分支帶出的 `raw_deviation_pct`（原始履約價的偏離）。
+- `max_pain` **仍為 `None`**、`save_market_cache` 仍寫 `0.0`、不參與任何判定：資料可能被污染（快照樣本含明顯錯誤如 −270%）、寫入原始值會讓只讀該欄不看旗標的 watchlist 讀者 fail-open、推播引擎 `common.py` 只檢查溢價上限而負偏離會放行。
+- 呈現層（UI 不再顯示成「缺失」）：`/x` 通道 4 理由 `觀察：痛點嚴重過熱（Max Pain 偏離現價 {pct:+.1f}%，超出 ±30% 斷路器）`（verdict 仍為觀察，降級優先序：資料降級 ＞ 斷路 ＞ 缺失 ＞ 超限）；雷達 MP 欄 `MP:過熱`（雷達無偏離值）；`/max_pain` `痛點嚴重過熱：現價偏離痛點 {pct:+.1f}%（超出 ±30%，已觸發自動斷路）`，且只看旗標（單純缺值顯示「缺少痛點」）；`/skew_scan` `🔥 痛點嚴重過熱（偏離 {pct:+.1f}%）`；乾跑 `data_gaps` `痛點嚴重過熱（偏離超出 30% 斷路器）`。負偏離（痛點遠高於現價，實例多為資料錯誤）仍依使用者指示顯示為「過熱」。推播引擎否決理由字串本輪不改。
+
 ### 5.1a 不指定到期日時的快取列選擇
 `market_cache` 以 `(symbol, expiry)` 為鍵，同一標的可能同時存在多個到期日列（例如深度分析寫入 30 天內各到期日）。Max Pain 讀取端——`get_unified_max_pain()`（未指定到期日）、雷達快速路徑與觀察清單價格摘要——以 `get_market_cache(symbol, near_term=True)` 讀取，不採用「`updated_at` 最新列」：
 1. 只考慮到期日可解析且未過期（美東今日起）的列；`WEEKLY`（牆位追蹤列）等非日期列永不選中。

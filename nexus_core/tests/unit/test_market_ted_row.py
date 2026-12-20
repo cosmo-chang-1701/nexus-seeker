@@ -85,7 +85,8 @@ def test_ted_fallback_not_expired_is_tagged() -> None:
 def test_ted_row_follows_credit_spreads_in_tree() -> None:
     lines = _field(ted_spread=0.21).splitlines()
     idx = next(i for i, ln in enumerate(lines) if _LABEL in ln)
-    assert "IG OAS" in lines[idx - 1]
+    assert "IG OAS" in lines[idx - 2]
+    assert "HY−IG 利差差值" in lines[idx - 1]
     assert "FedWatch" in lines[idx + 1]
 
 

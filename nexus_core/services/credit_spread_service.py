@@ -13,6 +13,7 @@ from datetime import date, timedelta
 from typing import Any, Optional
 
 from database.cache import get_kv_cache_with_age, save_kv_cache
+from database.macro_signal_log import load_observations
 from market_analysis.macro_signals import Observation
 from services.macro_signal_service import fetch_fred_series
 from services.single_flight import SingleFlightManager
@@ -66,14 +67,15 @@ async def _refresh(today: date) -> dict[str, Any]:
     )
     sides: list[Optional[dict[str, Any]]] = []
     errors: list[BaseException] = []
-    for r in results:
+    for series_id, r in zip((HY_OAS_SERIES, IG_OAS_SERIES), results):
         if isinstance(r, BaseException):
             errors.append(r)
             sides.append(None)
+            logger.warning(
+                f"[CreditSpread] FRED 序列 {series_id} 抓取失敗: {_describe_error(r)}"
+            )
         else:
             sides.append(r)
-    if errors:
-        logger.warning(f"[CreditSpread] FRED 單側抓取失敗: {errors[0]!r}")
     if sides[0] is None and sides[1] is None:
         raise RuntimeError(
             f"HY／IG 皆無資料: {errors[0]!r}" if errors else "HY／IG 皆無資料"
@@ -81,9 +83,109 @@ async def _refresh(today: date) -> dict[str, Any]:
     return {"hy": sides[0], "ig": sides[1]}
 
 
+def _describe_error(e: BaseException) -> str:
+    """例外型別名＋訊息（訊息為空時省略），避免 TimeoutError() 這類空訊息無從判讀。"""
+    msg = str(e).strip()
+    return f"{type(e).__name__}: {msg}" if msg else type(e).__name__
+
+
+def _parse_obs_date(side: Any) -> Optional[date]:
+    """解析單側 obs_date；非 dict、缺欄或格式錯誤回 None（視為無效）。"""
+    if not isinstance(side, dict):
+        return None
+    raw = side.get("obs_date")
+    if not isinstance(raw, str):
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _merge_one(
+    old: Optional[dict[str, Any]],
+    new: Optional[dict[str, Any]],
+    strict_newer: bool,
+) -> Optional[dict[str, Any]]:
+    if not isinstance(new, dict):
+        return old if isinstance(old, dict) else None
+    if not isinstance(old, dict):
+        return new
+    new_d = _parse_obs_date(new)
+    old_d = _parse_obs_date(old)
+    if new_d is None:
+        # 新側日期無效不得勝出；舊側也無效時才沿用新側（維持原行為）
+        return old if old_d is not None else new
+    if old_d is None:
+        return new
+    if strict_newer:
+        return new if new_d > old_d else old
+    return new if new_d >= old_d else old
+
+
+def _merge_sides(
+    old: Optional[dict[str, Any]],
+    fresh: Optional[dict[str, Any]],
+    *,
+    strict_newer: bool = False,
+) -> dict[str, Any]:
+    """逐側合併：新側為 None 保留舊側；兩側皆有取 obs_date 較新者（日期無效不得勝出）。
+
+    strict_newer=True 時須嚴格較新才取代（供 DB 退回使用，同日保留舊值）。
+    """
+    o = old if isinstance(old, dict) else {}
+    f = fresh if isinstance(fresh, dict) else {}
+    return {
+        "hy": _merge_one(o.get("hy"), f.get("hy"), strict_newer),
+        "ig": _merge_one(o.get("ig"), f.get("ig"), strict_newer),
+    }
+
+
+async def _db_fallback(old: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """網路刷新失敗：讀 macro_series_observation 既有觀測，僅在觀測日較新時取代舊值。
+
+    不寫 kv（避免重設快取 TTL）；讀取失敗回 old。永不拋例外。
+    """
+    base: dict[str, Any] = {
+        "hy": old.get("hy") if isinstance(old, dict) else None,
+        "ig": old.get("ig") if isinstance(old, dict) else None,
+    }
+    try:
+        today = date.today()
+        sides: dict[str, Optional[dict[str, Any]]] = {}
+        for key, series_id in (("hy", HY_OAS_SERIES), ("ig", IG_OAS_SERIES)):
+            try:
+                stored = await asyncio.to_thread(load_observations, series_id)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"[CreditSpread] 讀取資料庫序列 {series_id} 失敗，沿用舊值: "
+                    f"{_describe_error(e)}"
+                )
+                sides[key] = None
+                continue
+            sides[key] = summarize_oas([o for o in stored if o.available_date <= today])
+        return _merge_sides(base, sides, strict_newer=True)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[CreditSpread] 資料庫退回失敗，沿用舊值: {_describe_error(e)}")
+        return base
+
+
+async def _refresh_and_store(
+    today: date, old: Optional[dict[str, Any]]
+) -> dict[str, Any]:
+    """抓取＋與舊值逐側合併＋寫入 kv。作為共享任務執行，外層逾時後仍會完成寫入。"""
+    global _last_failure_at
+    fresh = await _refresh(today)
+    merged = _merge_sides(old, fresh)
+    await save_kv_cache(CREDIT_SPREAD_KV_KEY, merged)
+    _last_failure_at = None
+    return merged
+
+
 async def get_credit_spreads() -> dict[str, Any]:
     """回傳 {"hy": {...}|None, "ig": {...}|None}；永不拋例外。"""
     global _last_failure_at
+    started = time.monotonic()
     old: Optional[dict[str, Any]] = None
     try:
         value, age = await asyncio.to_thread(
@@ -97,15 +199,25 @@ async def get_credit_spreads() -> dict[str, Any]:
             _last_failure_at is not None
             and time.monotonic() - _last_failure_at < _FAILURE_BACKOFF_SECONDS
         ):
-            return old if old is not None else {"hy": None, "ig": None}
-        fresh = await asyncio.wait_for(
-            SingleFlightManager.run("credit_spread_refresh", _refresh, date.today()),
+            return await _db_fallback(old)
+        merged = await asyncio.wait_for(
+            SingleFlightManager.run(
+                "credit_spread_refresh", _refresh_and_store, date.today(), old
+            ),
             timeout=_FETCH_TIMEOUT_SECONDS,
         )
-        await save_kv_cache(CREDIT_SPREAD_KV_KEY, fresh)
-        _last_failure_at = None
-        return dict(fresh)
+        return dict(merged)
     except Exception as e:
         _last_failure_at = time.monotonic()
-        logger.warning(f"[CreditSpread] 信用利差刷新失敗，沿用舊值: {e!r}")
-        return old if old is not None else {"hy": None, "ig": None}
+        elapsed = time.monotonic() - started
+        tail = (
+            "；背景刷新仍持續，完成後寫入快取"
+            if isinstance(e, asyncio.TimeoutError)
+            else ""
+        )
+        logger.warning(
+            f"[CreditSpread] 信用利差刷新失敗，改用資料庫觀測或舊值: "
+            f"{_describe_error(e)}（耗時 {elapsed:.1f} 秒，上限 "
+            f"{_FETCH_TIMEOUT_SECONDS:.1f} 秒）{tail}"
+        )
+        return await _db_fallback(old)

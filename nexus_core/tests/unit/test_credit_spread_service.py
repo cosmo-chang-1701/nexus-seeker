@@ -2,7 +2,7 @@
 
 import asyncio
 from datetime import date
-from typing import Any
+from typing import Any, Iterator
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -16,8 +16,11 @@ def _obs(d: date, v: float) -> Observation:
 
 
 @pytest.fixture(autouse=True)
-def _reset_backoff() -> None:
+def _reset_backoff() -> Iterator[None]:
     svc._last_failure_at = None
+    # 失敗路徑會退回 DB 觀測；測試一律隔離真實資料庫
+    with patch.object(svc, "load_observations", return_value=[]):
+        yield
 
 
 def test_summarize_empty_returns_none() -> None:
