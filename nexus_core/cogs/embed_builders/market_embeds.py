@@ -15,7 +15,7 @@
 import discord
 import math
 
-from datetime import datetime, time as dt_time, timezone
+from datetime import date, datetime, time as dt_time, timezone
 from typing import Any, Dict, List, Optional
 import market_time
 
@@ -3267,6 +3267,53 @@ def _format_credit_spread(
     )
 
 
+def _parse_spread_int(raw: Any) -> Optional[int]:
+    """解析信用利差整數 bps／變動；排除 bool、str、None 與非有限 float。"""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    if not math.isfinite(raw):
+        return None
+    return int(round(raw))
+
+
+def _parse_spread_diff_side(
+    side: Any,
+) -> Optional[tuple[int, Optional[int], date]]:
+    """解析單側信用利差（bps、1M 變動、觀測日）；任一關鍵欄無效回 None。"""
+    if not isinstance(side, dict):
+        return None
+    bps = _parse_spread_int(side.get("bps"))
+    raw_obs = side.get("obs_date")
+    if bps is None or not isinstance(raw_obs, str):
+        return None
+    try:
+        obs = datetime.strptime(raw_obs, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+    change = _parse_spread_int(side.get("change_1m_bps"))
+    return bps, change, obs
+
+
+def _format_credit_spread_diff(hy: Any, ig: Any) -> str:
+    """HY−IG 利差差值單行；不著色、不加逾期標示。僅呈現。"""
+    prefix = " ├─ HY−IG 利差差值: "
+    hy_parsed = _parse_spread_diff_side(hy)
+    ig_parsed = _parse_spread_diff_side(ig)
+    if hy_parsed is None or ig_parsed is None:
+        return f"{prefix}--（需 HY 與 IG 同日資料）"
+    hy_bps, hy_chg, hy_obs = hy_parsed
+    ig_bps, ig_chg, ig_obs = ig_parsed
+    if hy_obs != ig_obs:
+        return f"{prefix}--（HY／IG 觀測日不同）"
+    diff_bps = hy_bps - ig_bps
+    change_str = (
+        f" (1M {hy_chg - ig_chg:+d})"
+        if hy_chg is not None and ig_chg is not None
+        else ""
+    )
+    return f"{prefix}{diff_bps} bps{change_str}"
+
+
 def _format_ted_spread(macro_data: Dict[str, Any]) -> str:
     """CP−T-Bill 利差（TED 代理）單行；過期或備援快取一律附標示。僅呈現。
 
@@ -3709,6 +3756,10 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
             _IG_OAS_YELLOW_BPS,
             _IG_OAS_RED_BPS,
             _now_et().date(),
+        ),
+        _format_credit_spread_diff(
+            credit_spreads.get("hy"),
+            credit_spreads.get("ig"),
         ),
         _format_ted_spread(macro_data),
         f" ├─ FOMC 利率定價 (FedWatch): {fedwatch_desc}",
