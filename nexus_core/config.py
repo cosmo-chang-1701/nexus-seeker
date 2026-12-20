@@ -66,6 +66,7 @@ EDGE_API_TOKEN = get_env_or_secret("EDGE_API_TOKEN", "")
 CF_ACCESS_CLIENT_ID = get_env_or_secret("CF_ACCESS_CLIENT_ID", "")
 CF_ACCESS_CLIENT_SECRET = get_env_or_secret("CF_ACCESS_CLIENT_SECRET", "")
 FINNHUB_API_KEY = get_env_or_secret("FINNHUB_API_KEY", "")
+FRED_API_KEY = get_env_or_secret("FRED_API_KEY", "")
 
 # 記憶體與 Swap 緊急警報門檻 (百分比)
 try:

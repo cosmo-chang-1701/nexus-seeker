@@ -1,8 +1,12 @@
 """總經訊號乾跑：FRED 解析、修正時保留首次所見值、冪等寫入、確認狀態串接、失敗隔離。"""
 
-from datetime import date, timedelta
+import json
+from datetime import date, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
+
+import httpx
 
 import pytest
 
@@ -241,3 +245,115 @@ async def test_cpi_fetches_full_history_for_old_anchor_months(db_conn: Any) -> N
     starts = [c.args[1] for c in download.call_args_list]
     assert starts[0] == date(1947, 1, 1)
     assert starts[1] == date(2026, 9, 30) - timedelta(days=svc.FRED_LOOKBACK_DAYS)
+
+
+def test_parse_fred_series_json_handles_nulls_dst_and_min_date() -> None:
+    chi = ZoneInfo("America/Chicago")
+
+    def _ms(d: date) -> int:
+        return int(datetime(d.year, d.month, d.day, tzinfo=chi).timestamp() * 1000)
+
+    payload = {
+        "status": "true",
+        "observations": [
+            [
+                [_ms(date(2023, 1, 1)), 4.50],  # 早於 min_date → 略過
+                [_ms(date(2026, 7, 1)), 3.25],  # CDT (UTC-5)
+                [_ms(date(2026, 7, 2)), None],  # 假日缺值 → 略過
+                [_ms(date(2026, 7, 3)), True],  # bool → 略過
+                [_ms(date(2026, 7, 4)), float("nan")],  # 非有限 → 略過
+                [_ms(date(2026, 12, 17)), 3.71],  # CST (UTC-6)
+            ]
+        ],
+    }
+    parsed = svc.parse_fred_series_json(
+        json.dumps(payload, allow_nan=True), min_date=date(2024, 1, 1)
+    )
+    assert parsed == [(date(2026, 7, 1), 3.25), (date(2026, 12, 17), 3.71)]
+
+    with pytest.raises(ValueError, match="observations"):
+        svc.parse_fred_series_json('{"status": "true"}')
+
+
+@pytest.mark.asyncio
+async def test_fetch_fred_series_uses_series_api_json(db_conn: Any) -> None:
+    chi = ZoneInfo("America/Chicago")
+    ts_old = int(datetime(2020, 1, 2, tzinfo=chi).timestamp() * 1000)
+    ts_new = int(datetime(2026, 12, 17, tzinfo=chi).timestamp() * 1000)
+    body = json.dumps(
+        {"status": "true", "observations": [[[ts_old, 3.0], [ts_new, 3.71]]]}
+    )
+
+    async def fake_get(
+        self: httpx.AsyncClient,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        assert url == svc.FRED_SERIES_API_URL
+        assert params == {"id": "BAMLH0A0HYM2", "obs": "true"}
+        return httpx.Response(
+            200, text=body, request=httpx.Request("GET", url, params=params)
+        )
+
+    with patch("httpx.AsyncClient.get", new=fake_get):
+        obs = await svc.fetch_fred_series("BAMLH0A0HYM2", date(2026, 12, 20))
+    assert obs == [Observation(date(2026, 12, 17), 3.71, date(2026, 12, 18))]
+
+
+@pytest.mark.asyncio
+async def test_fetch_fred_series_uses_official_api_with_key_and_redacts_secret(
+    db_conn: Any,
+) -> None:
+    secret = "fred-secret-xyz-123"
+    body = json.dumps(
+        {
+            "observations": [
+                {"date": "2026-12-16", "value": "."},
+                {"date": "2026-12-17", "value": "3.71"},
+            ]
+        }
+    )
+    captured: dict[str, Any] = {}
+
+    async def fake_get(
+        self: httpx.AsyncClient,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        captured["url"] = url
+        captured["params"] = params
+        return httpx.Response(
+            200, text=body, request=httpx.Request("GET", url, params=params)
+        )
+
+    with (
+        patch("config.FRED_API_KEY", secret),
+        patch("httpx.AsyncClient.get", new=fake_get),
+    ):
+        obs = await svc.fetch_fred_series("BAMLH0A0HYM2", date(2026, 12, 20))
+    assert captured["url"] == svc.FRED_API_URL
+    assert captured["params"] is not None
+    assert captured["params"]["series_id"] == "BAMLH0A0HYM2"
+    assert captured["params"]["api_key"] == secret
+    assert captured["params"]["file_type"] == "json"
+    assert obs == [Observation(date(2026, 12, 17), 3.71, date(2026, 12, 18))]
+
+    # 發生 HTTP 錯誤時，錯誤訊息不得洩漏 api_key
+    async def fake_fail(
+        self: httpx.AsyncClient,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        return httpx.Response(500, request=httpx.Request("GET", url, params=params))
+
+    with (
+        patch("config.FRED_API_KEY", secret),
+        patch("httpx.AsyncClient.get", new=fake_fail),
+    ):
+        with pytest.raises(RuntimeError) as exc_info:
+            await svc.fetch_fred_series("BAMLC0A0CM", date(2026, 12, 20))
+    assert secret not in str(exc_info.value)
+    assert "***" in str(exc_info.value)

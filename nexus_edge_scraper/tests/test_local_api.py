@@ -1,5 +1,6 @@
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
+import json
 import logging
 from typing import Any
 from unittest.mock import patch, MagicMock, AsyncMock
@@ -208,17 +209,37 @@ def test_find_gamma_flip_multiple_crossings_picks_closest_to_spot() -> None:
 
 
 @pytest.mark.asyncio
-async def test_fetch_fred_series_parses_newest_first_with_cosd_and_default_ua() -> None:
-    from local_api.macro import _fetch_fred_series, _today_et
+async def test_fetch_fred_series_parses_newest_first_from_series_api_with_default_ua() -> (
+    None
+):
+    from local_api.macro import _FRED_OBSERVATION_TZ, _fetch_fred_series, _today_et
 
     captured: dict[str, Any] = {}
-    csv_text = (
-        "observation_date,RRPONTSYD\n"
-        "2026-09-29,100.5\n"
-        "2026-09-30,.\n"
-        "2026-10-01,NaN\n"
-        "2026-10-02,200.25\n"
-    )
+    today_et = _today_et()
+    d_old = today_et - timedelta(days=400)
+    d_1 = today_et - timedelta(days=10)
+    d_2 = today_et - timedelta(days=9)
+    d_3 = today_et - timedelta(days=8)
+    d_4 = today_et - timedelta(days=7)
+
+    def _ms(d: date) -> int:
+        return int(
+            datetime(d.year, d.month, d.day, tzinfo=_FRED_OBSERVATION_TZ).timestamp()
+            * 1000
+        )
+
+    payload = {
+        "status": "true",
+        "observations": [
+            [
+                [_ms(d_old), 50.0],
+                [_ms(d_1), 100.5],
+                [_ms(d_2), None],
+                [_ms(d_3), float("nan")],
+                [_ms(d_4), 200.25],
+            ]
+        ],
+    }
 
     async def fake_get(
         self: httpx.AsyncClient,
@@ -232,25 +253,26 @@ async def test_fetch_fred_series_parses_newest_first_with_cosd_and_default_ua() 
         captured["explicit_headers"] = headers
         captured["client_ua"] = self.headers.get("User-Agent", "")
         req = httpx.Request("GET", url, params=params)
-        return httpx.Response(200, text=csv_text, request=req)
+        return httpx.Response(
+            200, text=json.dumps(payload, allow_nan=True), request=req
+        )
 
     with patch("httpx.AsyncClient.get", new=fake_get):
         result = await _fetch_fred_series("RRPONTSYD")
 
-    expected_cosd = (_today_et() - timedelta(days=365)).isoformat()
-    assert captured["url"] == "https://fred.stlouisfed.org/graph/fredgraph.csv"
-    assert captured["params"] == {"id": "RRPONTSYD", "cosd": expected_cosd}
+    assert captured["url"] == "https://fred.stlouisfed.org/graph/api/series/"
+    assert captured["params"] == {"id": "RRPONTSYD", "obs": "true"}
     assert captured["explicit_headers"] is None
     assert "Chrome" not in captured["client_ua"]
     assert "Mozilla" not in captured["client_ua"]
     assert captured["client_ua"].startswith("python-httpx")
-    assert result == [("2026-10-02", 200.25), ("2026-09-29", 100.5)]
+    assert result == [(d_4.isoformat(), 200.25), (d_1.isoformat(), 100.5)]
 
 
 @pytest.mark.asyncio
 async def test_fetch_fred_series_uses_et_date_across_utc_midnight() -> None:
     """UTC 已跨日後（例如 2026-10-12 01:30 UTC），FRED 起始日仍須以美東日期 2026-10-11 推算。"""
-    from local_api.macro import _fetch_fred_series
+    from local_api.macro import _FRED_OBSERVATION_TZ, _fetch_fred_series
 
     utc_moment = datetime(2026, 10, 12, 1, 30, tzinfo=timezone.utc)
     captured: dict[str, Any] = {}
@@ -261,6 +283,23 @@ async def test_fetch_fred_series_uses_et_date_across_utc_midnight() -> None:
             assert tz is not None and tz.key == "America/New_York"
             return utc_moment.astimezone(tz)
 
+    def _ms(y: int, m: int, d: int) -> int:
+        return int(datetime(y, m, d, tzinfo=_FRED_OBSERVATION_TZ).timestamp() * 1000)
+
+    payload = {
+        "status": "true",
+        "observations": [
+            [
+                [_ms(2026, 9, 30), 140.0],
+                [
+                    _ms(2026, 10, 1),
+                    150.0,
+                ],  # 僅 ET 基準 (2026-10-11 - 10d = 10-01) 會保留
+                [_ms(2026, 10, 9), 160.0],
+            ]
+        ],
+    }
+
     async def fake_get(
         self: httpx.AsyncClient,
         url: str,
@@ -270,7 +309,7 @@ async def test_fetch_fred_series_uses_et_date_across_utc_midnight() -> None:
         captured["params"] = params
         return httpx.Response(
             200,
-            text="observation_date,RRPONTSYD\n2026-10-09,150.0\n",
+            text=json.dumps(payload),
             request=httpx.Request("GET", url, params=params),
         )
 
@@ -280,8 +319,8 @@ async def test_fetch_fred_series_uses_et_date_across_utc_midnight() -> None:
     ):
         result = await _fetch_fred_series("RRPONTSYD", lookback_days=10)
 
-    assert captured["params"] == {"id": "RRPONTSYD", "cosd": "2026-10-01"}
-    assert result == [("2026-10-09", 150.0)]
+    assert captured["params"] == {"id": "RRPONTSYD", "obs": "true"}
+    assert result == [("2026-10-09", 160.0), ("2026-10-01", 150.0)]
 
 
 @pytest.mark.asyncio
@@ -995,3 +1034,135 @@ def test_sync_watchlist_symbols_defaults_priority_symbols_to_empty() -> None:
                 os.remove(path)
             except OSError:
                 pass
+
+
+@pytest.mark.asyncio
+async def test_fetch_fred_series_uses_official_api_and_redacts_secret_on_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from local_api.macro import _fetch_fred_series
+
+    secret = "edge-fred-secret-456"
+    monkeypatch.setenv("FRED_API_KEY", secret)
+    captured: dict[str, Any] = {}
+    payload = {
+        "observations": [
+            {"date": "2026-12-16", "value": "."},
+            {"date": "2026-12-17", "value": "3.71"},
+        ]
+    }
+
+    async def fake_get(
+        self: httpx.AsyncClient,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        captured["url"] = url
+        captured["params"] = params
+        return httpx.Response(
+            200,
+            text=json.dumps(payload),
+            request=httpx.Request("GET", url, params=params),
+        )
+
+    with patch("httpx.AsyncClient.get", new=fake_get):
+        res = await _fetch_fred_series("BAMLH0A0HYM2")
+
+    assert captured["url"] == "https://api.stlouisfed.org/fred/series/observations"
+    assert captured["params"]["api_key"] == secret
+    assert res == [("2026-12-17", 3.71)]
+
+    async def fake_exc(
+        self: httpx.AsyncClient,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        raise RuntimeError(f"failed url={url}?api_key={secret}")
+
+    caplog.clear()
+    with (
+        caplog.at_level(logging.WARNING),
+        patch("httpx.AsyncClient.get", new=fake_exc),
+    ):
+        res_err = await _fetch_fred_series("BAMLH0A0HYM2")
+
+    assert res_err == []
+    assert any(secret not in r.message and "***" in r.message for r in caplog.records)
+
+
+def _mock_playwright_html(html: str) -> MagicMock:
+    mock_page = AsyncMock()
+    mock_page.goto = AsyncMock()
+    mock_page.wait_for_selector = AsyncMock()
+    mock_page.wait_for_timeout = AsyncMock()
+    mock_page.content = AsyncMock(return_value=html)
+    mock_page.close = AsyncMock()
+
+    mock_ctx = AsyncMock()
+    mock_ctx.route = AsyncMock()
+    mock_ctx.unroute_all = AsyncMock()
+    mock_ctx.new_page = AsyncMock(return_value=mock_page)
+
+    mock_browser = AsyncMock()
+    mock_browser.new_context = AsyncMock(return_value=mock_ctx)
+    mock_browser.close = AsyncMock()
+
+    mock_p = MagicMock()
+    mock_p.chromium.launch = AsyncMock(return_value=mock_browser)
+
+    cm = MagicMock()
+    cm.__aenter__ = AsyncMock(return_value=mock_p)
+    cm.__aexit__ = AsyncMock(return_value=False)
+    return cm
+
+
+def _options_table_html(spot: float, rows: list[tuple[str, float, int, str]]) -> str:
+    tr_html = "".join(
+        f"<tr><td>{name}</td><td>0</td><td>{strike}</td><td>0</td><td>0</td>"
+        f"<td>0</td><td>0</td><td>0</td><td>0</td><td>{oi}</td><td>{iv}</td></tr>"
+        for name, strike, oi, iv in rows
+    )
+    return (
+        f'<html><body><span data-testid="qsp-price">{spot}</span>'
+        f"<table><tr><th>C</th></tr>{tr_html}</table>"
+        f"<table><tr><th>P</th></tr></table></body></html>"
+    )
+
+
+def test_scrape_gex_sparse_premarket_oi_returns_fallback() -> None:
+    """盤前 Yahoo OI 稀疏（現價±25%內不足 3 檔有效履約價）時，應回傳 is_fallback=True。"""
+    html = _options_table_html(
+        600.0,
+        [("SPY261220C00600000", 600.0, 500, "20.0%")],
+    )
+    with patch(
+        "local_api.macro.async_playwright", return_value=_mock_playwright_html(html)
+    ):
+        resp = client.get("/api/v1/scrape/macro/gex")
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["is_fallback"] is True
+    assert data["spy_spot"] == 510.0
+
+
+def test_scrape_gex_valid_profile_without_crossing_marks_is_fallback() -> None:
+    """剖面有效但 0DTE 區間無零交叉（gamma_flip=0）時，必須帶上 is_fallback=True。"""
+    html = _options_table_html(
+        600.0,
+        [
+            ("SPY261220C00590000", 590.0, 5000, "20.0%"),
+            ("SPY261220C00600000", 600.0, 8000, "20.0%"),
+            ("SPY261220C00610000", 610.0, 5000, "20.0%"),
+        ],
+    )
+    with patch(
+        "local_api.macro.async_playwright", return_value=_mock_playwright_html(html)
+    ):
+        resp = client.get("/api/v1/scrape/macro/gex")
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["spy_spot"] == 600.0
+    assert data["gamma_flip"] == 0.0
+    assert data["is_fallback"] is True

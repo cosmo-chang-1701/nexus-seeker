@@ -243,3 +243,22 @@ async def test_single_side_failure_log_names_series(
     msgs = [r.getMessage() for r in caplog.records]
     assert any(svc.IG_OAS_SERIES in m and "ig down" in m for m in msgs)
     assert not any(svc.HY_OAS_SERIES in m for m in msgs)
+
+
+async def test_fresh_partial_none_cache_does_not_skip_refresh() -> None:
+    """快取未過期但缺任一側（例如 hy=None）時，不得鎖死 4 小時，應重新抓取補齊。"""
+    partial: dict[str, Any] = {"hy": None, "ig": OLD["ig"]}
+    save = AsyncMock(return_value=True)
+
+    async def _fetch(sid: str, today: date, kind: str = "daily") -> list[Observation]:
+        return [_obs(date(2026, 12, 17), 3.71 if sid == svc.HY_OAS_SERIES else 0.99)]
+
+    with (
+        _kv(partial, 60.0),
+        patch.object(svc, "fetch_fred_series", new=_fetch),
+        patch.object(svc, "save_kv_cache", new=save),
+    ):
+        out = await svc.get_credit_spreads()
+    assert out["hy"]["bps"] == 371
+    assert out["ig"]["bps"] == 99
+    save.assert_awaited_once()

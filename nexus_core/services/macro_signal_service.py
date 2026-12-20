@@ -16,9 +16,12 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import json
 import logging
-from datetime import date, timedelta
+import math
+from datetime import date, datetime, timedelta
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 import config
 from database.macro_signal_log import (
@@ -59,6 +62,9 @@ from services.single_flight import SingleFlightManager
 logger = logging.getLogger(__name__)
 
 FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+FRED_SERIES_API_URL = "https://fred.stlouisfed.org/graph/api/series/"
+FRED_API_URL = "https://api.stlouisfed.org/fred/series/observations"
+_FRED_OBSERVATION_TZ = ZoneInfo("America/Chicago")
 # 每次只抓最近 3 年：足以涵蓋 126 個交易日變化、52 週低點與 Sahm；已存的觀測不會被覆寫
 FRED_LOOKBACK_DAYS = 3 * 365
 # 例外：提領跑道的通膨基準月可早於 3 年（docs/risk_portfolio/05），CPI 抓全史
@@ -91,20 +97,143 @@ def parse_fred_csv(text: str) -> list[tuple[date, float]]:
     return out
 
 
+def _redact_fred_secret(text: str, api_key: str) -> str:
+    """移除錯誤訊息中的 FRED api_key，避免連帶 URL 查詢字串寫入 log。"""
+    if not api_key:
+        return text
+    from urllib.parse import quote
+
+    redacted = text.replace(api_key, "***")
+    encoded = quote(api_key, safe="")
+    if encoded and encoded != api_key:
+        redacted = redacted.replace(encoded, "***")
+    return redacted
+
+
+def parse_fred_series_json(
+    text: str, *, min_date: Optional[date] = None
+) -> list[tuple[date, float]]:
+    """解析 FRED JSON（官方 `/fred/series/observations` 或圖表 `/graph/api/series/`）。
+
+    缺值（"."、null、非有限）略過。
+    """
+    payload = json.loads(text)
+    if not isinstance(payload, dict):
+        raise ValueError("FRED series JSON 必須為物件")
+    obs_groups = payload.get("observations")
+    if not isinstance(obs_groups, list):
+        raise ValueError("FRED series JSON 缺少 observations")
+    if not obs_groups:
+        return []
+
+    out: list[tuple[date, float]] = []
+    # 官方 FRED API 格式: [{"date": "YYYY-MM-DD", "value": "3.71"}, ...]
+    if isinstance(obs_groups[0], dict):
+        for item in obs_groups:
+            if not isinstance(item, dict):
+                continue
+            raw_date = item.get("date")
+            raw_val = item.get("value")
+            if (
+                not isinstance(raw_date, str)
+                or raw_val is None
+                or isinstance(raw_val, bool)
+            ):
+                continue
+            raw_str = str(raw_val).strip()
+            if not raw_str or raw_str == ".":
+                continue
+            try:
+                obs_date = date.fromisoformat(raw_date.strip())
+                val = float(raw_str)
+            except ValueError:
+                continue
+            if not math.isfinite(val):
+                continue
+            if min_date is not None and obs_date < min_date:
+                continue
+            out.append((obs_date, val))
+        return out
+
+    # 圖表 JSON 格式: [[[ts_ms, val], ...]]
+    if not isinstance(obs_groups[0], list):
+        raise ValueError("FRED series JSON observations 格式錯誤")
+
+    for entry in obs_groups[0]:
+        if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+            continue
+        raw_ts, raw_val = entry[0], entry[1]
+        if (
+            raw_ts is None
+            or isinstance(raw_ts, bool)
+            or raw_val is None
+            or isinstance(raw_val, bool)
+        ):
+            continue
+        try:
+            ts_ms = float(raw_ts)
+            val = float(raw_val)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(ts_ms) and math.isfinite(val)):
+            continue
+        try:
+            obs_date = datetime.fromtimestamp(
+                ts_ms / 1000.0, tz=_FRED_OBSERVATION_TZ
+            ).date()
+        except (OverflowError, OSError, ValueError):
+            continue
+        if min_date is not None and obs_date < min_date:
+            continue
+        out.append((obs_date, val))
+    return out
+
+
+def parse_fred_payload(
+    text: str, *, min_date: Optional[date] = None
+) -> list[tuple[date, float]]:
+    """依內容自動分派 FRED 圖表 JSON 或傳統 CSV 解析。"""
+    if text.lstrip().startswith("{"):
+        return parse_fred_series_json(text, min_date=min_date)
+    return parse_fred_csv(text)
+
+
 async def _download_fred(series_id: str, start: date) -> str:
     import httpx
+    from services.rate_gate import RateGateError
+
+    api_key = str(getattr(config, "FRED_API_KEY", "") or "").strip()
+    if api_key:
+        url = FRED_API_URL
+        params = {
+            "series_id": series_id,
+            "api_key": api_key,
+            "file_type": "json",
+            "observation_start": start.isoformat(),
+        }
+    else:
+        url = FRED_SERIES_API_URL
+        params = {"id": series_id, "obs": "true"}
 
     async with httpx.AsyncClient(timeout=FRED_TIMEOUT_SECONDS) as client:
-        resp = await gated_request(
-            "fred",
-            client,
-            "GET",
-            FRED_CSV_URL,
-            endpoint="fredgraph",
-            params={"id": series_id, "cosd": start.isoformat()},
-        )
-        resp.raise_for_status()
-        return str(resp.text)
+        try:
+            resp = await gated_request(
+                "fred",
+                client,
+                "GET",
+                url,
+                endpoint="fredgraph",
+                params=params,
+            )
+            resp.raise_for_status()
+            return str(resp.text)
+        except RateGateError:
+            raise
+        except Exception as e:
+            if api_key:
+                safe_msg = _redact_fred_secret(str(e), api_key)
+                raise RuntimeError(f"{type(e).__name__}: {safe_msg}") from None
+            raise
 
 
 async def fetch_fred_series(
@@ -127,11 +256,11 @@ async def fetch_fred_series(
         series_id, today - timedelta(days=FRED_LOOKBACK_DAYS)
     )
     text = await SingleFlightManager.run(
-        f"fred_csv:{series_id}:{start.isoformat()}", _download_fred, series_id, start
+        f"fred_series:{series_id}:{start.isoformat()}", _download_fred, series_id, start
     )
     return [
         Observation(d, v, available_date_for(eff_kind, d))
-        for d, v in parse_fred_csv(str(text))
+        for d, v in parse_fred_payload(str(text), min_date=start)
     ]
 
 

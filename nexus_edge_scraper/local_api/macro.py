@@ -1,11 +1,14 @@
 """local_api：總經 GEX/流動性/FedWatch Playwright 抓取，以及個股 GEX 端點。"""
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, datetime as _real_datetime, timedelta
+from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 import asyncio
+import json
 import logging
 import math
+import os
 
 import httpx
 from bs4 import BeautifulSoup
@@ -21,6 +24,8 @@ from gex_scraper import (
     RISK_FREE_RATE,
     _calculate_gamma,
     _filter_noise_contracts,
+    _near_strike_count,
+    is_valid_gex_profile,
     scrape_symbol_gex_core,
 )
 
@@ -30,11 +35,126 @@ router = APIRouter()
 
 
 _FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+_FRED_SERIES_API_URL = "https://fred.stlouisfed.org/graph/api/series/"
+_FRED_API_URL = "https://api.stlouisfed.org/fred/series/observations"
+_FRED_OBSERVATION_TZ = ZoneInfo("America/Chicago")
+
+
+def _get_fred_api_key() -> str:
+    val = os.environ.get("FRED_API_KEY", "").strip()
+    if val:
+        return val
+    secret_path = Path("/run/secrets/FRED_API_KEY")
+    if secret_path.is_file():
+        return secret_path.read_text(encoding="utf-8").strip()
+    return ""
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    if not secret:
+        return text
+    from urllib.parse import quote
+
+    out = text.replace(secret, "***")
+    encoded = quote(secret, safe="")
+    if encoded and encoded != secret:
+        out = out.replace(encoded, "***")
+    return out
 
 
 def _today_et() -> date:
     """回傳美東（America/New_York）今日日期，避免主機為 UTC／UTC+8 時跨日後美股日期超前一天。"""
     return datetime.now(ZoneInfo("America/New_York")).date()
+
+
+def _parse_fred_response(text: str, start_date: date) -> list[tuple[str, float]]:
+    """解析 FRED JSON（官方 API 或圖表端點）或 CSV，回傳 (日期, 值) 清單（新到舊排序）。"""
+    if text.lstrip().startswith("{"):
+        payload = json.loads(text)
+        obs_groups = payload.get("observations") if isinstance(payload, dict) else None
+        if not isinstance(obs_groups, list) or not obs_groups:
+            return []
+        parsed_json: list[tuple[str, float]] = []
+        if isinstance(obs_groups[0], dict):
+            for item in reversed(obs_groups):
+                if not isinstance(item, dict):
+                    continue
+                d_raw = item.get("date")
+                v_raw = item.get("value")
+                if (
+                    not isinstance(d_raw, str)
+                    or v_raw is None
+                    or isinstance(v_raw, bool)
+                ):
+                    continue
+                v_str = str(v_raw).strip()
+                if not v_str or v_str == ".":
+                    continue
+                try:
+                    obs_date = date.fromisoformat(d_raw.strip())
+                    val = float(v_str)
+                except ValueError:
+                    continue
+                if not math.isfinite(val) or obs_date < start_date:
+                    continue
+                parsed_json.append((obs_date.isoformat(), val))
+            return parsed_json
+
+        if not isinstance(obs_groups[0], list):
+            return []
+        for entry in reversed(obs_groups[0]):
+            if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+                continue
+            raw_ts, raw_val = entry[0], entry[1]
+            if (
+                raw_ts is None
+                or isinstance(raw_ts, bool)
+                or raw_val is None
+                or isinstance(raw_val, bool)
+            ):
+                continue
+            try:
+                ts_ms = float(raw_ts)
+                val = float(raw_val)
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(ts_ms) and math.isfinite(val)):
+                continue
+            try:
+                obs_date = _real_datetime.fromtimestamp(
+                    ts_ms / 1000.0, tz=_FRED_OBSERVATION_TZ
+                ).date()
+            except (OverflowError, OSError, ValueError):
+                continue
+            if obs_date < start_date:
+                continue
+            parsed_json.append((obs_date.isoformat(), val))
+        return parsed_json
+
+    start_iso = start_date.isoformat()
+    parsed: list[tuple[str, float]] = []
+    for line in reversed(text.splitlines()):
+        parts = line.strip().split(",")
+        if len(parts) < 2:
+            continue
+        obs_date_str = parts[0].strip()
+        raw_val = parts[1].strip()
+        if (
+            not obs_date_str
+            or obs_date_str.lower() in ("date", "observation_date")
+            or not raw_val
+            or raw_val == "."
+        ):
+            continue
+        try:
+            date.fromisoformat(obs_date_str)
+            val = float(raw_val)
+        except ValueError:
+            continue
+        if not math.isfinite(val) or obs_date_str < start_iso:
+            continue
+        parsed.append((obs_date_str, val))
+    return parsed
 
 
 async def _fetch_fred_series(
@@ -43,39 +163,29 @@ async def _fetch_fred_series(
     *,
     lookback_days: int = 365,
 ) -> list[tuple[str, float]]:
-    """透過 httpx 下載 FRED CSV，回傳 (日期, 值) 清單，新到舊排序；缺值列 ("." 等) 略過。"""
+    """透過 httpx 下載 FRED 序列（有 FRED_API_KEY 時走官方 API，否則走圖表 JSON 端點），
+    回傳 (日期, 值) 清單（新到舊排序）；缺值略過。"""
     start_date = _today_et() - timedelta(days=lookback_days)
-    params = {"id": series_id, "cosd": start_date.isoformat()}
+    api_key = _get_fred_api_key()
+    if api_key:
+        url = _FRED_API_URL
+        params = {
+            "series_id": series_id,
+            "api_key": api_key,
+            "file_type": "json",
+            "observation_start": start_date.isoformat(),
+        }
+    else:
+        url = _FRED_SERIES_API_URL
+        params = {"id": series_id, "obs": "true"}
     data: list[tuple[str, float]] = []
 
     async def _download(active_client: httpx.AsyncClient) -> list[tuple[str, float]]:
-        resp = await active_client.get(_FRED_CSV_URL, params=params)
+        resp = await active_client.get(url, params=params)
         if resp.status_code != 200:
             logger.warning(f"FRED 序列 {series_id} 下載失敗：HTTP {resp.status_code}")
             return []
-
-        parsed: list[tuple[str, float]] = []
-        for line in reversed(resp.text.splitlines()):
-            parts = line.strip().split(",")
-            if len(parts) < 2:
-                continue
-            obs_date = parts[0].strip()
-            raw_val = parts[1].strip()
-            if (
-                not obs_date
-                or obs_date.lower() in ("date", "observation_date")
-                or not raw_val
-                or raw_val == "."
-            ):
-                continue
-            try:
-                val = float(raw_val)
-            except ValueError:
-                continue
-            if not math.isfinite(val):
-                continue
-            parsed.append((obs_date, val))
-        return parsed
+        return _parse_fred_response(resp.text, start_date)
 
     try:
         if client is not None:
@@ -84,7 +194,9 @@ async def _fetch_fred_series(
             async with httpx.AsyncClient(timeout=15.0) as owned_client:
                 data = await _download(owned_client)
     except Exception as e:
-        logger.warning(f"FRED 序列 {series_id} 抓取失敗：{e}")
+        logger.warning(
+            f"FRED 序列 {series_id} 抓取失敗：{_redact_secret(str(e), api_key)}"
+        )
         return []
     return data
 
@@ -378,7 +490,7 @@ async def scrape_gex() -> dict[str, Any]:
                     for c in option_chain
                     if c["iv"] is not None and c["iv"] > 0.01
                 ]
-                adaptive_iv = float(statistics.median(valid_ivs)) if valid_ivs else 0.20
+                adaptive_iv = float(statistics.median(valid_ivs)) if valid_ivs else 0.30
                 for c in option_chain:
                     if c["iv"] is None or c["iv"] <= 0.01:
                         c["iv"] = adaptive_iv
@@ -390,6 +502,33 @@ async def scrape_gex() -> dict[str, Any]:
                 if not option_chain:
                     logger.warning(
                         "All option chain contracts filtered as noise, using fallbacks."
+                    )
+                    return {"status": "success", "data": fallback}
+
+                # 盤前 Yahoo OI 尚未就緒時僅剩極少數履約價，不足以構成有效剖面
+                gex_by_strike: dict[float, float] = {}
+                for c in option_chain:
+                    gamma = _calculate_gamma(
+                        spot_price,
+                        c["strike"],
+                        c["t"],
+                        RISK_FREE_RATE,
+                        c["iv"],
+                        q=0.013,
+                    )
+                    signed_gex = (
+                        c["oi"] * 100.0 * gamma * spot_price * spot_price
+                        if c["is_call"]
+                        else -c["oi"] * 100.0 * gamma * spot_price * spot_price
+                    )
+                    gex_by_strike[c["strike"]] = (
+                        gex_by_strike.get(c["strike"], 0.0) + signed_gex
+                    )
+                if not is_valid_gex_profile(gex_by_strike, spot_price):
+                    logger.warning(
+                        f"SPY 大盤 GEX 剖面稀疏（現價±25%內僅 "
+                        f"{_near_strike_count(gex_by_strike, spot_price)} 個有效履約價，"
+                        "OI 尚未就緒），改用 fallback。"
                     )
                     return {"status": "success", "data": fallback}
 
@@ -409,14 +548,14 @@ async def scrape_gex() -> dict[str, Any]:
                     spot_price, option_chain, r=RISK_FREE_RATE, q=0.013
                 )
 
-                return {
-                    "status": "success",
-                    "data": {
-                        "spy_spot": round(spot_price, 2),
-                        "gamma_flip": round(gamma_flip, 2),
-                        "put_wall": round(put_wall, 2),
-                    },
+                payload: dict[str, Any] = {
+                    "spy_spot": round(spot_price, 2),
+                    "gamma_flip": round(gamma_flip, 2),
+                    "put_wall": round(put_wall, 2),
                 }
+                if gamma_flip <= 0.0:
+                    payload["is_fallback"] = True
+                return {"status": "success", "data": payload}
             except Exception as e:
                 logger.warning(
                     f"GEX scrape failed with exception: {e}, using fallbacks."

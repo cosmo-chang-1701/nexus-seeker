@@ -3397,3 +3397,42 @@ def _no_credit_spread_network(monkeypatch: pytest.MonkeyPatch) -> None:
         "get_credit_spreads",
         AsyncMock(return_value={"hy": None, "ig": None}),
     )
+
+
+@pytest.mark.asyncio
+async def test_get_market_regime_falls_back_to_spy_chain_when_macro_gex_empty() -> None:
+    """大盤 GEX 端點與快取皆無有效 Flip 時，get_market_regime() 應退回 SPY 個股鏈估算。"""
+    from market_analysis import index_microstructure as im
+
+    im.invalidate_market_regime_cache()
+    spy_chain = {
+        "spot": 600.0,
+        "gex_profile": {"590": -4_000_000.0, "605": 3_000_000.0},
+    }
+    with (
+        patch.object(im, "fetch_gex_metrics", new=AsyncMock(return_value={})),
+        patch.object(
+            im, "fetch_symbol_gex_metrics", new=AsyncMock(return_value=spy_chain)
+        ),
+        patch.object(
+            im,
+            "fetch_liquidity_metrics",
+            new=AsyncMock(return_value={"ted_spread": 0.1}),
+        ),
+        patch(
+            "services.market_data_service.get_vix_spot_strict",
+            new=AsyncMock(return_value=24.0),
+        ),
+        patch(
+            "services.market_data_service.get_vix_term_structure",
+            new=AsyncMock(return_value={"is_valid": True, "vts_ratio": 1.05}),
+        ),
+        patch(
+            "services.market_data_service.get_quote",
+            new=AsyncMock(return_value={"c": 600.0}),
+        ),
+        patch("config.TUNNEL_URL", "http://mock-tunnel"),
+    ):
+        regime = await im.get_market_regime()
+    assert regime == "SHORT_GAMMA_CRITICAL"
+    im.invalidate_market_regime_cache()

@@ -84,7 +84,7 @@ Flip 或 Spot 缺值、非數值、$\le 0$ 時回傳 `False`——「缺值」�
 **套用點（單一判定函式）**：
 1. `fetch_gex_metrics()` 寫入端：edge 回傳離群、`gamma_flip` 缺值或 $\le 0$、帶 `is_fallback` 或舊版 510/515 常數時，一律不寫入 `macro_spy_gamma_flip`／`macro_gamma_flip_line`／`macro_gex_metrics_cache`，並標記 `macro_gex_is_fallback = 1`。
 2. `fetch_gex_metrics()` 的 last-known-good 讀取端：快取內的離群值不再回傳。
-3. `get_market_regime()`：以即時 SPY 報價重新判定，離群時 Flip 視為未知（三值邏輯，見 [`../macro_sentiment/01_macro_escape_top_matrix.md`](../macro_sentiment/01_macro_escape_top_matrix.md) §2.3）。
+3. `get_market_regime()`：以即時 SPY 報價重新判定，離群時 Flip 視為未知（三值邏輯，見 [`../macro_sentiment/01_macro_escape_top_matrix.md`](../macro_sentiment/01_macro_escape_top_matrix.md) §2.3）；當大盤端點與時效內快取皆無有效 Flip 時，亦比照 `/market` 與 `/force_macro_update` 退回 `fetch_symbol_gex_metrics("SPY")` + `estimate_macro_spy_gamma_flip()` 備援估算並受本閘門把關。
 4. `/market` 面板（`get_macro_overview_data`）：KV 讀到離群值即丟棄並走自癒（重抓大盤端點 → SPY 個股備援估算）；自癒結果與 SPX 尺度換算後的翻轉線再過一次閘門，仍離群才降為 `None`。
 5. `/force_macro_update`（`services/macro_refresh_service.py`）：離群時改走 SPY 即時估算，失敗則如實回報。
 
@@ -195,7 +195,7 @@ $$
 
 不滿足者剔除並以 `logger.info` 記錄（交叉價與比值）。常數為 `_GAMMA_FLIP_MIN_FAR_SIDE_GEX_RATIO = 0.01`（見 §4）。其餘不變：多個有效候選取距現價最近者。
 
-**全部剔除時**：回傳 `0.0`，由 core 既有缺值路徑接手——`fetch_gex_metrics()` 不寫 KV，改走 last-known-good 與 SPY 鏈備援。
+**全部剔除或盤前剖面稀疏時**：edge `scrape_gex()` 會先以 `is_valid_gex_profile()` 檢查現價 $\pm 25\%$ 內是否至少有 3 檔有效非零履約價（盤前 Yahoo OI 尚未就緒時直接回傳靜態 `fallback` 並帶 `is_fallback: True`）；若剖面有效但搜尋區間無交叉（`find_gamma_flip()` 回傳 `0.0`），亦附帶 `is_fallback: True`。由 core 既有缺值路徑接手——`fetch_gex_metrics()` 不寫 KV，改走 last-known-good 與 SPY 鏈備援（`get_market_regime()`、`/market` 與 `/force_macro_update` 皆具備此備援）。
 
 **與其他機制的關係**：本規則與 §5.6 的逐檔重要性門檻（`estimate_symbol_gamma_flip()`）無關；core 閘門與 `MACRO_GEX_FLIP_MAX_*` 皆不變。
 

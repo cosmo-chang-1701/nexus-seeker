@@ -9,8 +9,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 from database.cache import get_kv_cache_with_age, save_kv_cache
 from database.macro_signal_log import load_observations
@@ -27,9 +28,15 @@ _REFRESH_SECONDS = 4 * 3600
 _FETCH_TIMEOUT_SECONDS = 8.0
 _FAILURE_BACKOFF_SECONDS = 900.0
 _CHANGE_LOOKBACK_DAYS = 30
+_ET_ZONE = ZoneInfo("America/New_York")
 
 # 最近一次刷新失敗的 time.monotonic()；None 表示未失敗過
 _last_failure_at: Optional[float] = None
+
+
+def _today_et() -> date:
+    """以美東市場日作為 FRED 觀測可用日基準。"""
+    return datetime.now(_ET_ZONE).date()
 
 
 def summarize_oas(obs: list[Observation]) -> Optional[dict[str, Any]]:
@@ -151,7 +158,7 @@ async def _db_fallback(old: Optional[dict[str, Any]]) -> dict[str, Any]:
         "ig": old.get("ig") if isinstance(old, dict) else None,
     }
     try:
-        today = date.today()
+        today = _today_et()
         sides: dict[str, Optional[dict[str, Any]]] = {}
         for key, series_id in (("hy", HY_OAS_SERIES), ("ig", IG_OAS_SERIES)):
             try:
@@ -193,7 +200,12 @@ async def get_credit_spreads() -> dict[str, Any]:
         )
         if isinstance(value, dict):
             old = value
-            if age is not None and age < _REFRESH_SECONDS:
+            if (
+                age is not None
+                and age < _REFRESH_SECONDS
+                and isinstance(value.get("hy"), dict)
+                and isinstance(value.get("ig"), dict)
+            ):
                 return value
         if (
             _last_failure_at is not None
@@ -202,7 +214,7 @@ async def get_credit_spreads() -> dict[str, Any]:
             return await _db_fallback(old)
         merged = await asyncio.wait_for(
             SingleFlightManager.run(
-                "credit_spread_refresh", _refresh_and_store, date.today(), old
+                "credit_spread_refresh", _refresh_and_store, _today_et(), old
             ),
             timeout=_FETCH_TIMEOUT_SECONDS,
         )

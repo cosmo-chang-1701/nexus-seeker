@@ -9,6 +9,7 @@ from tests.unit.network_guard import NetworkGuard
 # Ensure API keys are set for tests to avoid collection errors
 os.environ["OPENAI_API_KEY"] = "sk-dummy-key-for-tests"
 os.environ["FINNHUB_API_KEY"] = "dummy-finnhub-key-for-tests"
+os.environ["FRED_API_KEY"] = ""
 
 # Use a shared in-memory database for testing
 TEST_DB_NAME = "file:testdb?mode=memory&cache=shared"

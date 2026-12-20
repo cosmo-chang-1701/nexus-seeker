@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pandas as pd
 
@@ -361,3 +363,54 @@ def test_targets_and_tech_share_are_mutually_exclusive() -> None:
             tech_share_by_day=pd.Series(1.0, index=CAL),
             targets_by_day=_targets(["GOOD"] * len(CAL)),
         )
+
+
+def test_fetch_fred_supports_official_api_and_series_json(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import json
+    import urllib.request
+    from calibration.macro_regime import fetch_fred, load_fred
+
+    secret = "cal-secret-999"
+    seen_urls: list[str] = []
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+    def _fake_urlopen(url: str, timeout: float = 60.0) -> _FakeResp:
+        seen_urls.append(url)
+        if "api.stlouisfed.org" in url:
+            payload = {
+                "observations": [
+                    {"date": "2026-12-16", "value": "3.89"},
+                    {"date": "2026-12-17", "value": "3.71"},
+                ]
+            }
+            return _FakeResp(json.dumps(payload).encode("utf-8"))
+        raise AssertionError(f"unexpected url: {url}")
+
+    monkeypatch.setenv("FRED_API_KEY", secret)
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    count = fetch_fred("BAMLH0A0HYM2", tmp_path)
+    assert count == 2
+    assert "api.stlouisfed.org" in seen_urls[0]
+    s = load_fred("BAMLH0A0HYM2", tmp_path)
+    assert float(s.iloc[-1]) == pytest.approx(3.71)
+
+    # 失敗時錯誤訊息不得外洩 api_key
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda url, timeout=60.0: (_ for _ in ()).throw(
+            RuntimeError(f"HTTP error for {url}")
+        ),
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        fetch_fred("BAMLH0A0HYM2", tmp_path)
+    assert secret not in str(exc_info.value)

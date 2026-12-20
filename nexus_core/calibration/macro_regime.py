@@ -36,9 +36,14 @@
 from __future__ import annotations
 
 import io
+import json
+import math
+import os
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Literal, Optional
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -47,6 +52,11 @@ from calibration.data_store import DataStore
 from calibration.regime_momentum_backtest import confirm_regime
 
 FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={series}"
+FRED_SERIES_API_URL = (
+    "https://fred.stlouisfed.org/graph/api/series/?id={series}&obs=true"
+)
+FRED_API_URL = "https://api.stlouisfed.org/fred/series/observations"
+_FRED_OBSERVATION_TZ = ZoneInfo("America/Chicago")
 SPREAD_SERIES = "BAA10Y"
 SPREAD_SERIES_PREFERRED = "BAMLH0A0HYM2"  # 歷史不足（FRED 僅近 3 年），見模組說明
 SAHM_SERIES = "SAHMREALTIME"
@@ -124,17 +134,88 @@ def parse_fred_csv(text: str) -> pd.Series:
     return s.dropna().sort_index()
 
 
+def _calibration_fred_api_key() -> str:
+    val = os.environ.get("FRED_API_KEY", "").strip()
+    if val:
+        return val
+    secret_path = Path("/run/secrets/FRED_API_KEY")
+    if secret_path.is_file():
+        return secret_path.read_text(encoding="utf-8").strip()
+    return ""
+
+
+def _observations_to_csv(series: str, payload_text: str) -> str:
+    """將 FRED JSON（官方 API 或圖表端點）轉成標準 CSV 供 DataStore 快取。"""
+    payload = json.loads(payload_text)
+    obs_groups = payload.get("observations") if isinstance(payload, dict) else None
+    if not isinstance(obs_groups, list):
+        raise ValueError(f"FRED {series} JSON 缺少 observations")
+    lines = [f"observation_date,{series}"]
+    if obs_groups and isinstance(obs_groups[0], dict):
+        for item in obs_groups:
+            if not isinstance(item, dict):
+                continue
+            d_raw = item.get("date")
+            v_raw = item.get("value")
+            if isinstance(d_raw, str) and v_raw is not None:
+                lines.append(f"{d_raw.strip()},{str(v_raw).strip()}")
+    elif obs_groups and isinstance(obs_groups[0], list):
+        for entry in obs_groups[0]:
+            if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+                continue
+            raw_ts, raw_val = entry[0], entry[1]
+            if (
+                raw_ts is None
+                or isinstance(raw_ts, bool)
+                or raw_val is None
+                or isinstance(raw_val, bool)
+            ):
+                continue
+            try:
+                ts_ms = float(raw_ts)
+                val = float(raw_val)
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(ts_ms) and math.isfinite(val)):
+                continue
+            obs_date = datetime.fromtimestamp(
+                ts_ms / 1000.0, tz=_FRED_OBSERVATION_TZ
+            ).date()
+            lines.append(f"{obs_date.isoformat()},{val}")
+    return "\n".join(lines) + "\n"
+
+
 def fetch_fred(series: str, cache_dir: Path, timeout: float = 60.0) -> int:
     """下載 FRED 序列到 `.calibration_cache/fred/<series>.csv`，回傳有效觀測筆數。
 
     寫檔一律經 `DataStore`（calibration 套件只允許 data_store.py／report.py 寫檔）。
+    有 FRED_API_KEY 時走官方 FRED API，未設定時走圖表 JSON 端點並轉為 CSV。
     """
+    import urllib.parse
     import urllib.request
 
-    url = FRED_CSV_URL.format(series=series)
-    # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
-    with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310
-        text = resp.read().decode("utf-8")
+    api_key = _calibration_fred_api_key()
+    if api_key:
+        query = urllib.parse.urlencode(
+            {"series_id": series, "api_key": api_key, "file_type": "json"}
+        )
+        url = f"{FRED_API_URL}?{query}"
+    else:
+        url = FRED_SERIES_API_URL.format(series=series)
+    try:
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
+        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310
+            raw_text = resp.read().decode("utf-8")
+    except Exception as e:
+        if api_key:
+            safe_msg = str(e).replace(api_key, "***")
+            raise RuntimeError(f"FRED 抓取失敗 ({series}): {safe_msg}") from None
+        raise
+    text = (
+        _observations_to_csv(series, raw_text)
+        if raw_text.lstrip().startswith("{")
+        else raw_text
+    )
     parsed = parse_fred_csv(text)
     DataStore(cache_dir).save_fred_csv(series, text)
     return len(parsed)

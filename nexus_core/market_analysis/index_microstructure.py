@@ -480,6 +480,23 @@ async def _compute_market_regime_uncached() -> str:
         except (TypeError, ValueError):
             spy_spot = None
 
+    # 4a. 大盤 GEX 端點與有效快取皆無法取得有效 Flip 時，比照 /market 與 /force_macro_update
+    # 改以 SPY 個股期權鏈備援估算（仍須通過下方 4b 合理性閘門）。
+    if gamma_flip is None:
+        try:
+            spy_gex = await fetch_symbol_gex_metrics("SPY", force_live=False)
+            spot_calc = float(spy_gex.get("spot", 0.0) or 0.0)
+            if spot_calc > 0:
+                calc_flip = estimate_macro_spy_gamma_flip(
+                    spy_gex.get("gex_profile", {}), spot_calc
+                )
+                if calc_flip > 0:
+                    gamma_flip = calc_flip
+                    if spy_spot is None:
+                        spy_spot = spot_calc
+        except Exception as e:
+            logger.warning(f"SPY 個股期權鏈備援估算 Gamma Flip 失敗: {e}")
+
     # 4b. 合理性閘門：Flip 相對現價離群（例如修正前寫入的快取雜訊）視為未知，
     # 與 fetch_gex_metrics() 寫入端、/market 面板共用 is_macro_gamma_flip_outlier()。
     if is_macro_gamma_flip_outlier(gamma_flip, spy_spot):
