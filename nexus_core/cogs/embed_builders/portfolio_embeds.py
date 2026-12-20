@@ -1954,6 +1954,8 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
         # 深度分析缺值時為 0.0，由路由端視為缺失
         max_pain=_to_float_or_none(data.get("max_pain")),
         max_pain_degraded=bool(data.get("max_pain_degraded")),
+        max_pain_breaker=bool(data.get("max_pain_breaker")),
+        max_pain_breaker_pct=_to_float_or_none(data.get("max_pain_breaker_pct")),
     )
     data["x_channel_route"] = channel_route
     if channel_route is not None:

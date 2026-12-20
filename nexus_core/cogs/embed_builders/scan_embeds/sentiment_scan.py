@@ -1,5 +1,7 @@
 """期權情緒掃描報告 Embed 建構函式（Sentiment Scan）。"""
 
+import math
+
 import discord
 
 from datetime import datetime, timezone
@@ -344,22 +346,32 @@ def create_sentiment_scan_embed(
 
     mp_strike = max_pain_data.get("max_pain", "N/A") if max_pain_data else "N/A"
 
-    if mp_strike == "N/A" or (isinstance(mp_strike, (int, float)) and mp_strike <= 0.0):
+    if max_pain_data and max_pain_data.get("circuit_breaker_triggered"):
+        # 斷路優先於缺值判斷：max_pain 為 None 是刻意 fail-closed，不是數據源缺失
+        _bk_raw = max_pain_data.get("breaker_deviation_pct")
+        mp_strike_str = "N/A（痛點嚴重過熱）"
+        if (
+            isinstance(_bk_raw, (int, float))
+            and not isinstance(_bk_raw, bool)
+            and math.isfinite(_bk_raw)
+        ):
+            is_conv = f"🔥 痛點嚴重過熱（偏離 {_bk_raw:+.1f}%）"
+        else:
+            is_conv = "🔥 痛點嚴重過熱（偏離超出 30%）"
+    elif (
+        mp_strike is None
+        or mp_strike == "N/A"
+        or (isinstance(mp_strike, (int, float)) and mp_strike <= 0.0)
+    ):
         mp_strike_str = "N/A"
         is_conv = "⚠️ 數據源缺失"
     else:
-        if max_pain_data.get("is_circuit_breaker_triggered", False):
-            mp_strike_str = "N/A (已觸發斷路器)"
-            is_conv = "⚠️ 偏離度過高 (>30%)"
-        else:
-            mp_strike_str = (
-                f"${mp_strike:.2f}"
-                if isinstance(mp_strike, (int, float))
-                else f"${mp_strike}"
-            )
-            is_conv = (
-                "🎯 趨於收斂" if max_pain_data.get("is_converging") else "⏳ 尚有距離"
-            )
+        mp_strike_str = (
+            f"${mp_strike:.2f}"
+            if isinstance(mp_strike, (int, float))
+            else f"${mp_strike}"
+        )
+        is_conv = "🎯 趨於收斂" if max_pain_data.get("is_converging") else "⏳ 尚有距離"
 
     skew_val_str = fmt_or_dash(skew_val, ".2f", suffix="%", placeholder="--%")
     metrics_lines = [

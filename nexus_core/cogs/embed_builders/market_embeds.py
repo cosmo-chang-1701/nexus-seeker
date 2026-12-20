@@ -832,6 +832,9 @@ def _format_event_max_pain_cell(
     if mp_val is not None and mp_val > 0 and price_val > 0:
         mp_dev = (price_val - mp_val) / mp_val * 100.0
         mp_part = f"MP+{mp_dev:.1f}%🚨" if mp_dev > 15.0 else f"MP{mp_dev:+.1f}%"
+    elif cb_triggered and not is_fixed_income and price_val > 0:
+        # 30% 斷路器：痛點不納入判定，但要與「缺值」區分（雷達無偏離值，只給通用短字）
+        mp_part = "MP:過熱"
     else:
         mp_part = "MP:--"
 
@@ -845,9 +848,9 @@ def create_max_pain_embed(symbol: str, data: Dict[str, Any]) -> discord.Embed:
         color=discord.Color.blue(),
         timestamp=datetime.now(timezone.utc),
     )
-    cb_triggered = (
-        data.get("circuit_breaker_triggered", False) or data.get("max_pain") is None
-    )
+    # 只看斷路旗標；單純缺值（無旗標）不得顯示成斷路
+    cb_triggered = bool(data.get("circuit_breaker_triggered", False))
+    mp_missing = not cb_triggered and data.get("max_pain") is None
 
     mp_val = data.get("max_pain")
     mp_display = fmt_or_dash(mp_val, prefix="$", placeholder="N/A")
@@ -856,8 +859,17 @@ def create_max_pain_embed(symbol: str, data: Dict[str, Any]) -> discord.Embed:
     spot_display = fmt_or_dash(spot_val, prefix="$", placeholder="N/A")
 
     if cb_triggered:
-        distance_text = "N/A (偏離度過大，已觸發自動斷路)"
+        _bk_pct = _to_float_or_none(data.get("breaker_deviation_pct"))
+        if _bk_pct is None:
+            distance_text = "痛點嚴重過熱：超出 ±30%（已觸發自動斷路）"
+        else:
+            distance_text = (
+                f"痛點嚴重過熱：現價偏離痛點 {_bk_pct:+.1f}%"
+                "（超出 ±30%，已觸發自動斷路）"
+            )
         # Suppress converging and execution recommendation
+    elif mp_missing:
+        distance_text = f"{_ANSI_W}--%{_ANSI_0}（缺少痛點）"
     else:
         distance_pct = _to_float_or_none(data.get("distance_pct"))
         if distance_pct is None:
@@ -882,7 +894,7 @@ def create_max_pain_embed(symbol: str, data: Dict[str, Any]) -> discord.Embed:
         ),
     )
 
-    if not cb_triggered:
+    if not cb_triggered and not mp_missing:
         if data.get("is_converging"):
             embed.description = "🎯 **價格正向最大痛點收斂中** (預期結算日波動縮小)"
 

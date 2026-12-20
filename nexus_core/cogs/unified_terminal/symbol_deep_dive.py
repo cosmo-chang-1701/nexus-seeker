@@ -1081,6 +1081,16 @@ class SymbolDeepDiveMixin:
 
         safe_mp = max_pain_data if isinstance(max_pain_data, dict) else {}
         result["max_pain"] = _safe_float(safe_mp.get("max_pain"), 0.0)
+        # 30% 斷路器：max_pain 仍維持 0.0（fail-closed），另帶旗標與帶號偏離值供呈現
+        result["max_pain_breaker"] = bool(safe_mp.get("circuit_breaker_triggered"))
+        _bk_pct = safe_mp.get("breaker_deviation_pct")
+        result["max_pain_breaker_pct"] = (
+            float(_bk_pct)
+            if isinstance(_bk_pct, (int, float))
+            and not isinstance(_bk_pct, bool)
+            and math.isfinite(_bk_pct)
+            else None
+        )
         # 頭條 Max Pain 實際鎖定的到期日：結算前 1σ 必須用同一檔的 DTE
         result["max_pain_expiry"] = safe_mp.get("expiry")
         result["max_pain_degraded"] = bool(
@@ -1234,8 +1244,6 @@ class SymbolDeepDiveMixin:
                 if isinstance(bar_15m, dict):
                     return bar_15m.get(k)
                 return None
-
-            import math
 
             def _clean_float(v: Any) -> Optional[float]:
                 if v is None:
