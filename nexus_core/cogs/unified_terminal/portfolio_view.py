@@ -113,7 +113,7 @@ class PortfolioHubView(discord.ui.View):
 
             trading_service = TradingService(self.bot)
             pnl_data = await trading_service.get_portfolio_pnl(self.user_id)
-            ctx = database.get_full_user_context(self.user_id)
+            ctx = await asyncio.to_thread(database.get_full_user_context, self.user_id)
             embed = create_trades_embed(pnl_data, ctx.capital)
         except Exception as e:
             await interaction.followup.send(
@@ -134,11 +134,13 @@ class PortfolioHubView(discord.ui.View):
             from models.asset import ContextType
 
             manager = AssetManager()
-            assets = manager.get_assets(self.user_id, ContextType.HOLDING)
+            assets = await asyncio.to_thread(
+                manager.get_assets, self.user_id, ContextType.HOLDING
+            )
             from cogs.terminal.holdings import build_holdings_display_rows
 
             holdings = await build_holdings_display_rows(assets)
-            ctx = database.get_full_user_context(self.user_id)
+            ctx = await asyncio.to_thread(database.get_full_user_context, self.user_id)
             embed = create_holdings_embed(holdings, ctx.capital)
         except Exception as e:
             await interaction.followup.send(
