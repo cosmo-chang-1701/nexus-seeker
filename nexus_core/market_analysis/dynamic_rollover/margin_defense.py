@@ -1,6 +1,15 @@
 import math
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
 
+from market_analysis.hy_oas_throttle import (
+    INITIAL_HY_OAS_STATE,
+    HyOasState,
+    format_hy_oas_action_flags,
+    format_hy_oas_status_line,
+    resolve_throttle_caps,
+)
+from services.hy_oas_service import get_hy_oas_state
+
 from . import logger
 from ._shared import (
     format_cash_impact,
@@ -130,23 +139,115 @@ class _MarginDefenseMixin:
         return is_no_edge, is_structural_breakdown, is_whale_sto_block
 
 
+async def _resolve_hy_oas_state(hy_oas_state: Optional[HyOasState]) -> HyOasState:
+    """解析 HY OAS 節流閥狀態；未傳入時經服務層非同步讀取並 fail-safe 退回常態。"""
+    if hy_oas_state is not None:
+        return hy_oas_state
+    try:
+        return await get_hy_oas_state()
+    except Exception as exc:
+        logger.warning(f"[MARGIN_DEFENSE] 讀取 HY OAS 狀態失敗，退回常態: {exc}")
+        return INITIAL_HY_OAS_STATE
+
+
+def _parse_asset_quantity(asset: Mapping[str, Any]) -> float:
+    raw_qty = asset.get("quantity", 0.0)
+    if raw_qty is None or isinstance(raw_qty, bool):
+        return 0.0
+    try:
+        qty = float(raw_qty)
+    except (TypeError, ValueError):
+        return 0.0
+    return qty if math.isfinite(qty) else 0.0
+
+
+def _resolve_asset_class_and_type(asset: Mapping[str, Any]) -> Tuple[str, str]:
+    instrument_type = str(
+        asset.get("instrument_type", asset.get("asset_type", "SPOT"))
+    ).upper()
+    asset_class = (
+        "OPTIONS"
+        if ("OPT" in instrument_type or "CONTRACT" in instrument_type)
+        else "SPOT"
+    )
+    return instrument_type, asset_class
+
+
+def _build_plus2x_exit_instruction(
+    asset: Mapping[str, Any],
+    symbol: str,
+    quantity: float,
+    instrument_type: str,
+    asset_class: str,
+    status_line: str,
+    action_flags: tuple[str, ...],
+    suspected_regime_c: bool,
+) -> RolloverInstruction:
+    """建構 HY OAS CAUTION+ 觸發的 +2x ETF 強制退出並鎖定純 1.0x Beta 指令。"""
+    is_short_option = (
+        "OPT" in instrument_type or "CONTRACT" in instrument_type
+    ) and quantity < 0
+    sell_action = "BTC" if is_short_option else "STC"
+
+    current_value = resolve_current_value(
+        float(asset.get("current_value", 0.0) or 0.0),
+        abs(quantity),
+        float(asset.get("spot_price", 0.0) or 0.0),
+    )
+    cash_impact = format_cash_impact(current_value)
+
+    reason_lines = [
+        "🚨 **HY OAS 節流閥強制退出 +2x 槓桿 ETF**",
+        f"HY OAS 狀態：{status_line}",
+    ]
+    if action_flags:
+        reason_lines.append(f"動作旗標：{'／'.join(action_flags)}")
+    reason_lines.append(
+        f"觸發退出 +2x ETF（QLD／SSO）並鎖定純 1.0x Beta，請全數清倉 {symbol} 轉入 BOXX。"
+    )
+    if suspected_regime_c:
+        reason_lines.append("禁止任何多頭加碼與新倉（高度疑似體制 C 風險）")
+
+    return {
+        "symbol": symbol,
+        "action": "LIQUIDATE",
+        "sell_ratio": 1.0,
+        "target_core": "BOXX",
+        "reason": "\n".join(reason_lines),
+        "suggested_strategy": (
+            f"{sell_action} 100% {symbol} 退出 +2x ETF → 轉入 BOXX（鎖定純 1.0x Beta）"
+        ),
+        "sell_action": sell_action,
+        "buy_action_label": "轉入 BOXX（鎖定純 1.0x Beta）",
+        "is_manual_override_required": True,
+        "scenario": RolloverScenario.MARGIN_DEFENSE.value,
+        "cash_impact": cash_impact,
+        "limit_price": None,
+        "instrument_type": asset_class,
+    }
+
+
 async def evaluate_margin_defense_impl(
     engine: Any,
     get_full_user_context: Any,
     user_id: int,
     portfolio_assets: List[Dict[str, Any]],
     already_flagged_symbols: Optional[set] = None,
+    hy_oas_state: Optional[HyOasState] = None,
 ) -> List[RolloverInstruction]:
     """
     邏輯 (4): 槓桿與保證金防禦 (Leverage & Margin Defense)
     觸發條件: 大盤 Regime 進入 SHORT_GAMMA_CRITICAL / SYSTEMIC_LIQUIDITY_CRISIS
-    (大盤宏觀風控紅線亮起：GEX Flip 實質跌破、做市商轉為負 Gamma 踩踏泥淖)，
+    （或 HY OAS 節流閥進入 SYSTEMIC，視為高度疑似體制 C 風險），
     且「GTC 買單現金赤字 > 現金儲備＋現金等價物」(重用 /stress_test 的 GTC 現金赤字
     算法；現金等價物＝BOXX/BIL/SHV/SGOV 等 0 Delta 標的，隨時可賣出補足買單資金)。
 
+    另於 HY OAS 進入 CAUTION／REDUCE／SYSTEMIC 時，對持有之 +2x ETF（QLD／SSO）
+    強制發出退出指令轉入 BOXX 並鎖定純 1.0x Beta，不以 GTC 現金赤字為前提。
+
     此系統為現貨/純現金帳戶模型，沒有券商槓桿或維持保證金，低現金是 100% 持股的
-    常態而非壓力訊號；無 GTC 現金赤字時一律回傳 []（不再以「SATELLITE 總市值 >
-    現金儲備」代理誤報），無赤字下的大盤風險由兩級體制避險處理。
+    常態而非壓力訊號；無 GTC 現金赤字時不觸發非 +2x 衛星強制清倉（不再以
+    「SATELLITE 總市值 > 現金儲備」代理誤報），無赤字下的大盤風險由兩級體制避險處理。
 
     動作: 有真實赤字時，逐一檢查每檔 SATELLITE 持倉是否「結構性無勝率」(結構性破位
     或主力空頭封殺)，無勝率者強制 100% 清倉轉 CASH 補足現金缺口；現金等價物本身
@@ -158,13 +259,55 @@ async def evaluate_margin_defense_impl(
     """
     from market_analysis.index_microstructure import get_market_regime
 
+    resolved_hy_oas = await _resolve_hy_oas_state(hy_oas_state)
+    caps = resolve_throttle_caps(resolved_hy_oas)
+    hy_oas_throttled = caps.effective_tier != "NORMAL" or caps.hysteresis_locked
+    status_line = format_hy_oas_status_line(resolved_hy_oas)
+    action_flags = format_hy_oas_action_flags(resolved_hy_oas)
+
+    regime = "UNKNOWN"
     try:
         regime = await get_market_regime()
     except Exception as e:
         logger.error(f"取得市場 Regime 失敗: {e}")
-        return []
-    if regime not in ("SHORT_GAMMA_CRITICAL", "SYSTEMIC_LIQUIDITY_CRISIS"):
-        return []
+        if not caps.flag_exit_plus2x and not caps.suspected_regime_c:
+            return []
+
+    instructions: List[RolloverInstruction] = []
+    flagged = set(already_flagged_symbols or ())
+
+    # HY OAS CAUTION／REDUCE／SYSTEMIC：無論是否存在 GTC 現金赤字，強制退出 +2x ETF
+    if caps.flag_exit_plus2x:
+        for asset in portfolio_assets:
+            symbol = str(asset.get("symbol", "")).upper()
+            if symbol not in PLUS2X_ETF_SYMBOLS:
+                continue
+            quantity = _parse_asset_quantity(asset)
+            if quantity == 0:
+                continue
+            instrument_type, asset_class = _resolve_asset_class_and_type(asset)
+            if (symbol, asset_class) in flagged:
+                continue
+            instructions.append(
+                _build_plus2x_exit_instruction(
+                    asset=asset,
+                    symbol=symbol,
+                    quantity=quantity,
+                    instrument_type=instrument_type,
+                    asset_class=asset_class,
+                    status_line=status_line,
+                    action_flags=action_flags,
+                    suspected_regime_c=caps.suspected_regime_c,
+                )
+            )
+            flagged.add((symbol, asset_class))
+
+    regime_triggered = (
+        regime in ("SHORT_GAMMA_CRITICAL", "SYSTEMIC_LIQUIDITY_CRISIS")
+        or caps.suspected_regime_c
+    )
+    if not regime_triggered:
+        return instructions
 
     # --- 保證金壓力判定 (重用 /stress_test 邏輯) ---
     from database.orders import get_user_active_orders
@@ -181,10 +324,10 @@ async def evaluate_margin_defense_impl(
         logger.warning(
             f"[MARGIN_DEFENSE] 使用者 {user_id} 帳戶資料讀取失敗，略過保證金防禦"
         )
-        return []
+        return instructions
     # 現金帳戶沒有保證金：無 GTC 買單現金赤字 -> 無保證金壓力。
     if total_deficit <= 0.0:
-        return []
+        return instructions
 
     # 緩衝＝手填現金儲備＋現金等價物（BOXX 等 0 Delta，可隨時賣出）市值。
     cash_reserve = float(user_ctx.cash_reserve) if user_ctx else 0.0
@@ -196,28 +339,18 @@ async def evaluate_margin_defense_impl(
     )
     buffer = cash_reserve + cash_equiv_value
     if total_deficit <= buffer:
-        return []
+        return instructions
     deficit_desc = (
         f"GTC 買單現金赤字 ${total_deficit:,.0f} vs 現金儲備＋現金等價物 "
         f"${buffer:,.0f}（現金 ${cash_reserve:,.0f}＋BOXX 等 ${cash_equiv_value:,.0f}）"
     )
 
     # --- 逐一檢查所有 SATELLITE 持倉是否結構性無勝率 ---
-    instructions: List[RolloverInstruction] = []
-
-    flagged = already_flagged_symbols or set()
     for asset in portfolio_assets:
         symbol = str(asset.get("symbol", "")).upper()
-        quantity = float(asset.get("quantity", 0.0))
+        quantity = _parse_asset_quantity(asset)
 
-        instrument_type = str(
-            asset.get("instrument_type", asset.get("asset_type", "SPOT"))
-        ).upper()
-        asset_class = (
-            "OPTIONS"
-            if ("OPT" in instrument_type or "CONTRACT" in instrument_type)
-            else "SPOT"
-        )
+        instrument_type, asset_class = _resolve_asset_class_and_type(asset)
 
         effective_asset_class = (
             "SATELLITE" if symbol in PLUS2X_ETF_SYMBOLS else asset.get("asset_class")
@@ -280,9 +413,15 @@ async def evaluate_margin_defense_impl(
             "強制平倉釋放資金保留為現金儲備，立即補足保證金缺口以消除追繳風險。"
         )
 
+        regime_display = (
+            f"{regime}（HY OAS 高度疑似體制 C 風險）"
+            if caps.suspected_regime_c
+            and regime not in ("SHORT_GAMMA_CRITICAL", "SYSTEMIC_LIQUIDITY_CRISIS")
+            else regime
+        )
         reason_text = (
             f"🚨 **槓桿與保證金防禦 (Leverage & Margin Defense)**\n"
-            f"大盤 Regime: `{regime}`\n"
+            f"大盤 Regime: `{regime_display}`\n"
             f"保證金壓力判定: {deficit_desc}\n"
             f"{symbol} 個股結構無勝率 (結構性破位 或 主力空頭封殺)。\n"
             f"{dest_reason}"
@@ -291,6 +430,12 @@ async def evaluate_margin_defense_impl(
             reason_text += (
                 "\n通道 4 零股嚴禁開啟 −3x 反向 ETF 對沖，僅保留現金／轉泊 BOXX"
             )
+        if hy_oas_throttled:
+            reason_text += f"\nHY OAS 狀態：{status_line}"
+            if action_flags:
+                reason_text += f"\n動作旗標：{'／'.join(action_flags)}"
+            if caps.suspected_regime_c:
+                reason_text += "\n禁止任何多頭加碼與新倉（高度疑似體制 C 風險）"
 
         # --- 強制清倉前檢查既有委託單，避免矛盾指令或重複疊加下單 ---
         has_gtc_buy_conflict = any(
