@@ -60,6 +60,11 @@ from market_analysis.trading_orchestration import (
     RRP_MATERIAL_BALANCE_BILLIONS,
     evaluate_recession_warning,
 )
+from market_analysis.uoa_telemetry import (
+    UOA_DIRECTION_FLIP_TAG,
+    UOA_INTRADAY_REF_HINT,
+    is_uoa_direction_flipped,
+)
 
 # `import database`（模組物件 + 呼叫時屬性存取）可以留在頂層：
 # `patch("database.get_full_user_context")` 改寫的是模組屬性，仍能攔截到。
@@ -1551,6 +1556,7 @@ def build_radar_scan_embed(
         page_has_proxy_put_wall = False
         page_has_macro_backwardation = False
         page_sto_untracked = False
+        page_has_uoa = False
         overridden_rows_count = 0
         override_data_count = 0
         override_macro_count = 0
@@ -2475,6 +2481,8 @@ def build_radar_scan_embed(
             for uoa_item in uoa_list:
                 if not isinstance(uoa_item, dict):
                     continue
+                if is_uoa_direction_flipped(uoa_item):
+                    continue
                 action_str = str(uoa_item.get("action", ""))
                 opt_type = str(uoa_item.get("type", "")).upper()
                 exp_str = uoa_item.get("expiry")
@@ -2496,6 +2504,7 @@ def build_radar_scan_embed(
                 u
                 for u in uoa_list
                 if isinstance(u, dict)
+                and not is_uoa_direction_flipped(u)
                 and "STO" in str(u.get("action", "")).upper()
                 and _radar_sto_eligible(u)
             ]
@@ -2504,7 +2513,9 @@ def build_radar_scan_embed(
                 [
                     s
                     for s in sto_strikes_raw
-                    if isinstance(s, dict) and _radar_sto_eligible(s)
+                    if isinstance(s, dict)
+                    and not is_uoa_direction_flipped(s)
+                    and _radar_sto_eligible(s)
                 ]
                 if isinstance(sto_strikes_raw, list)
                 else sto_strikes_raw
@@ -2543,6 +2554,8 @@ def build_radar_scan_embed(
 
             # 5. Top UOA
             top_uoa_str = "N/A"
+            if uoa_list or sto_cell:
+                page_has_uoa = True
             if uoa_list:
                 top_u = uoa_list[0]
                 u_type = (
@@ -2567,7 +2580,13 @@ def build_radar_scan_embed(
                     else expiry_raw
                 )
                 vol_k = f"{u_vol / 1000.0:.0f}k" if u_vol >= 1000 else f"{u_vol:.0f}"
-                top_uoa_str = f"{icon} {expiry_short} ${u_strike:.1f}{u_type} ({u_action} {vol_k})"
+                if is_uoa_direction_flipped(top_u):
+                    top_uoa_str = (
+                        f"⚠️ {expiry_short} ${u_strike:.1f}{u_type} "
+                        f"({UOA_DIRECTION_FLIP_TAG})"
+                    )
+                else:
+                    top_uoa_str = f"{icon} {expiry_short} ${u_strike:.1f}{u_type} ({u_action} {vol_k})"
 
             # 6. 防洗盤絕對防守位 (Anti-Washout Stop Loss)
             atr_1d = _safe_float(r.get("atr_14"), 0.0)
@@ -2968,6 +2987,8 @@ def build_radar_scan_embed(
             desc_lines.append(
                 "⚠️總經事件防禦期：偵測到標的 IV 期限結構倒掛 (>1.05x)，全域賣方策略降級防禦。"
             )
+        if page_has_uoa:
+            desc_lines.append(f"ℹ️ UOA：{UOA_INTRADAY_REF_HINT}")
         embed.description = "\n".join(desc_lines)
 
         # 獨立風控圖例與指標指引欄位 (避免擠佔表格 codeblock 字元數)

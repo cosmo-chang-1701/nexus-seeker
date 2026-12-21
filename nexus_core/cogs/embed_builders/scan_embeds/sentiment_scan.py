@@ -7,7 +7,12 @@ import discord
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from market_analysis.uoa_telemetry import UOATradeResult, generate_uoa_ascii_table
+from market_analysis.uoa_telemetry import (
+    UOA_DIRECTION_FLIP_TAG,
+    UOATradeResult,
+    generate_uoa_ascii_table,
+    is_uoa_direction_flipped,
+)
 
 from cogs.embed_builders._ansi_utils import (
     _render_aligned_table,
@@ -17,6 +22,7 @@ from cogs.embed_builders._ansi_utils import (
 from cogs.embed_builders._core import NexusEmbed
 from cogs.embed_builders._embed_helpers import (
     UOA_HEURISTIC_DISCLOSURE,
+    UOA_INTRADAY_REF_NOTE,
     UOA_OI_PREV_DAY_NOTE,
 )
 
@@ -26,6 +32,18 @@ def _format_uoa_field(uoa_data: list) -> str:
     trades = []
     for item in uoa_data:
         if "action" in item and "intent" in item:
+            action_str = str(item.get("action", ""))
+            intent_str = str(item.get("intent", ""))
+            if (
+                is_uoa_direction_flipped(item)
+                and UOA_DIRECTION_FLIP_TAG not in action_str
+                and UOA_DIRECTION_FLIP_TAG not in intent_str
+            ):
+                intent_str = (
+                    f"{intent_str}｜⚠️ {UOA_DIRECTION_FLIP_TAG}"
+                    if intent_str
+                    else f"⚠️ {UOA_DIRECTION_FLIP_TAG}"
+                )
             trade = UOATradeResult(
                 expiry=str(item.get("expiry", "")),
                 strike_price=float(item.get("strike", 0.0)),
@@ -37,8 +55,8 @@ def _format_uoa_field(uoa_data: list) -> str:
                 open_interest=int(item.get("oi", 0)),
                 ratio=float(item.get("ratio", 0.0)),
                 ratio_str=str(item.get("ratio_str", f"{item.get('ratio', 0.0)}x")),
-                action=str(item.get("action", "")),
-                intent=str(item.get("intent", "")),
+                action=action_str,
+                intent=intent_str,
                 symbol=item.get("symbol"),
             )
         else:
@@ -81,6 +99,8 @@ def _format_uoa_field(uoa_data: list) -> str:
                         f"🛡️ {symbol_tag}機構在 {strike_tag} 開倉賣出 {vol_tag} 口"
                         f" PUT (OI={oi_tag})，舊版快取缺少價內外資訊，無法判定是否構成地板"
                     )
+            if is_uoa_direction_flipped(item) and UOA_DIRECTION_FLIP_TAG not in intent:
+                intent = f"{intent}｜⚠️ {UOA_DIRECTION_FLIP_TAG}"
             trade = UOATradeResult(
                 expiry=expiry,
                 strike_price=strike,
@@ -397,7 +417,11 @@ def create_sentiment_scan_embed(
     # UOA 渲染
     if uoa_data:
         table_str = _format_uoa_field(uoa_data)
-        uoa_notes = f"\n{UOA_HEURISTIC_DISCLOSURE}\n{UOA_OI_PREV_DAY_NOTE}"
+        uoa_notes = (
+            f"\n{UOA_HEURISTIC_DISCLOSURE}"
+            f"\n{UOA_OI_PREV_DAY_NOTE}"
+            f"\n{UOA_INTRADAY_REF_NOTE}"
+        )
         uoa_value = f"```ansi\n{table_str}\n```"
         if len(uoa_value) + len(uoa_notes) <= 1024:
             uoa_value += uoa_notes
