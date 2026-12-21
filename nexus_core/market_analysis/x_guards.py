@@ -14,6 +14,13 @@ from dataclasses import dataclass
 from datetime import date
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
+from market_analysis.hy_oas_throttle import (
+    RECOVERY_REQUIRED_DAYS,
+    TIER_SYSTEMIC,
+    HyOasState,
+    effective_throttle_tier,
+    tier_badge,
+)
 from market_analysis.push_engine.entry_geometry import (
     CH4_STOP_ATR15_MULT,
     CH4_STOP_MAX_PCT,
@@ -110,6 +117,7 @@ class MacroState:
     unlock_full_cc: Optional[bool] = None
     # 沿用舊快照時的年齡（秒）；None 代表本次即時取得
     stale_age_seconds: Optional[float] = None
+    hy_oas_state: Optional[HyOasState] = None
 
     @property
     def unlock_status_label(self) -> str:
@@ -122,23 +130,40 @@ class MacroState:
     def detail_label(self) -> str:
         """`label` 加上 VTS、風險模式與快照年齡；僅供字數寬裕的版面使用。"""
         if self.regime == "UNKNOWN":
-            return "未知"
-        vts = _finite(self.vts_ratio)
-        vts_text = "VTS 未知" if vts is None else f"VTS {vts:.2f}"
-        head = self.label
-        text = (
-            f"{head[:-1]}｜{vts_text}）"
-            if head.endswith("）")
-            else f"{head}（{vts_text}）"
-        )
-        target = _finite(self.mdd_design_target_pct)
-        if self.risk_mode is not None and target is not None:
-            mode = "積極" if self.risk_mode == "AGGRESSIVE" else "保守"
-            text += f"｜{mode} MDD ≤ {target:.1f}%"
-        if self.stale_age_seconds is not None:
-            age = _finite(self.stale_age_seconds)
-            minutes = "?" if age is None else str(max(1, math.ceil(age / 60.0)))
-            text += f"（{minutes} 分鐘前快照）"
+            text = "未知"
+        else:
+            vts = _finite(self.vts_ratio)
+            vts_text = "VTS 未知" if vts is None else f"VTS {vts:.2f}"
+            head = self.label
+            text = (
+                f"{head[:-1]}｜{vts_text}）"
+                if head.endswith("）")
+                else f"{head}（{vts_text}）"
+            )
+            target = _finite(self.mdd_design_target_pct)
+            if self.risk_mode is not None and target is not None:
+                mode = "積極" if self.risk_mode == "AGGRESSIVE" else "保守"
+                text += f"｜{mode} MDD ≤ {target:.1f}%"
+            if self.stale_age_seconds is not None:
+                age = _finite(self.stale_age_seconds)
+                minutes = "?" if age is None else str(max(1, math.ceil(age / 60.0)))
+                text += f"（{minutes} 分鐘前快照）"
+        if self.hy_oas_state is not None:
+            eff_tier = effective_throttle_tier(
+                self.hy_oas_state.effective_tier,
+                self.hy_oas_state.hysteresis_locked,
+            )
+            text += f"｜HY OAS {tier_badge(eff_tier)}"
+            if (
+                self.hy_oas_state.pending_tier is not None
+                and self.hy_oas_state.consecutive_breach_days == 1
+            ):
+                text += "（連 1 日預警）"
+            elif self.hy_oas_state.hysteresis_locked:
+                text += (
+                    f"（恢復 {self.hy_oas_state.recovery_streak_days}"
+                    f"/{RECOVERY_REQUIRED_DAYS} 日）"
+                )
         return text
 
     @property
@@ -167,32 +192,50 @@ def macro_state_from_decision(
     mdd_known: bool = False,
     cc_open_blocked_known: bool = True,
     stale_age_seconds: Optional[float] = None,
+    hy_oas_state: Optional[HyOasState] = None,
 ) -> MacroState:
     """路由結果轉為顯示狀態；MDD 未知時通道 1／4 一律不放行，VTS 未知時通道 4 不放行。"""
+    hy_systemic = (
+        hy_oas_state is not None and hy_oas_state.effective_tier == TIER_SYSTEMIC
+    )
     return MacroState(
         regime=decision.regime,
         spx_buffer_pct=decision.spx_buffer_pct,
         b_zone=decision.regime_b_zone,
         vix=_finite(vix),
         vts_ratio=_finite(vts_ratio),
-        allow_channel1=mdd_known and decision.allow_channel1,
+        allow_channel1=mdd_known and decision.allow_channel1 and not hy_systemic,
         allow_channel4=(
-            mdd_known and _finite(vts_ratio) is not None and decision.allow_channel4
+            mdd_known
+            and _finite(vts_ratio) is not None
+            and decision.allow_channel4
+            and not hy_systemic
         ),
         ch4_reduced_sizing=(
-            mdd_known and _finite(vts_ratio) is not None and decision.ch4_reduced_sizing
+            mdd_known
+            and _finite(vts_ratio) is not None
+            and decision.ch4_reduced_sizing
+            and not hy_systemic
         ),
         risk_mode=risk_mode,
         mdd_design_target_pct=mdd_design_target_pct,
         unlock_aggressive_equity=decision.unlock_aggressive_equity,
         unlock_full_cc=decision.unlock_full_cc if cc_open_blocked_known else None,
         stale_age_seconds=stale_age_seconds,
+        hy_oas_state=hy_oas_state,
     )
 
 
 def macro_override_active(s: MacroState) -> bool:
-    """體制 C 或 B 深負時覆寫為觀察名單；UNKNOWN 不覆寫。"""
-    return s.regime == "C" or (s.regime == "B" and s.b_zone == "DEEP")
+    """體制 C、B 深負或 HY OAS 系統性壓力時覆寫為觀察名單；UNKNOWN 不覆寫。"""
+    return (
+        s.regime == "C"
+        or (s.regime == "B" and s.b_zone == "DEEP")
+        or (
+            s.hy_oas_state is not None
+            and s.hy_oas_state.effective_tier == TIER_SYSTEMIC
+        )
+    )
 
 
 def macro_allows_priority(s: MacroState) -> bool:

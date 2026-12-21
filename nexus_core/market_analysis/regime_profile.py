@@ -19,6 +19,7 @@ from datetime import date, timedelta
 from typing import Callable, Literal, Optional, TypeGuard
 
 ProfileName = Literal["CONSERVATIVE", "AGGRESSIVE"]
+HyOasTier = Literal["NORMAL", "CAUTION", "REDUCE", "SYSTEMIC"]
 
 PROFILE_MODE_LOCKED = "LOCKED_CONSERVATIVE"
 PROFILE_MODE_AUTO = "AUTO_SWITCH"
@@ -39,6 +40,9 @@ REASON_MDD_NOT_RECOVERED = "MDD_NOT_RECOVERED"
 REASON_DEBOUNCING = "DEBOUNCING"
 REASON_ACTIVE = "ACTIVE"
 REASON_GUARD_HOLD = "GUARD_HOLD"
+REASON_HY_OAS_LOCKED = "HY_OAS_LOCKED"
+
+_HY_OAS_LOCKED_TIERS: frozenset[str] = frozenset({"REDUCE", "SYSTEMIC"})
 
 # 燈號字串與 mdd_guard 的 STATE_* 相同（葉模組不得匯入它）
 _MDD_NORMAL = "NORMAL"
@@ -194,6 +198,8 @@ class ProfileObservation:
     mdd_state: Optional[str]
     last_dd: Optional[float]
     unlock_full_cc: Optional[bool] = None
+    hy_oas_tier: Optional[HyOasTier] = None
+    hy_oas_hysteresis_locked: bool = False
 
 
 @dataclass(frozen=True)
@@ -229,8 +235,17 @@ def _dd_above(last_dd: Optional[float], threshold: float) -> bool:
     return _is_finite_number(last_dd) and last_dd > threshold + _DD_EPS
 
 
+def _is_hy_oas_locked(
+    hy_oas_tier: Optional[str], hy_oas_hysteresis_locked: bool
+) -> bool:
+    """HY OAS 實質減碼／系統性壓力或遲滯鎖定時，強制鎖定基準模式。"""
+    return hy_oas_hysteresis_locked is True or hy_oas_tier in _HY_OAS_LOCKED_TIERS
+
+
 def _entry_blocker(obs: ProfileObservation) -> Optional[str]:
     """回傳第一個不成立的維持／升檔條件；全部成立回 None。"""
+    if _is_hy_oas_locked(obs.hy_oas_tier, obs.hy_oas_hysteresis_locked):
+        return REASON_HY_OAS_LOCKED
     if obs.regime != "A":
         return REASON_REGIME_NOT_A
     buffer_pct = obs.spx_buffer_pct
@@ -307,8 +322,9 @@ def select_regime_profile(
             else:
                 reason = REASON_DEBOUNCING
 
+    hy_locked = _is_hy_oas_locked(obs.hy_oas_tier, obs.hy_oas_hysteresis_locked)
     guard: ProfileName = entry
-    if entry != "AGGRESSIVE" and prev.guard_profile == "AGGRESSIVE":
+    if not hy_locked and entry != "AGGRESSIVE" and prev.guard_profile == "AGGRESSIVE":
         recovered = _dd_above(obs.last_dd, REGIME_PROFILE_CONSERVATIVE.mdd_yellow_dd)
         if not (recovered and obs.mdd_state != _MDD_RED):
             guard = "AGGRESSIVE"
@@ -334,8 +350,12 @@ def effective_entry_profile(
     live_regime: Optional[str],
     live_unlock_aggressive_equity: Optional[bool] = None,
     live_unlock_full_cc: Optional[bool] = None,
+    hy_oas_tier: Optional[HyOasTier] = None,
+    hy_oas_hysteresis_locked: bool = False,
 ) -> RegimeRiskProfile:
     """新進場實際使用的參數組：收盤狀態與即時條件都成立才回擴張版。"""
+    if _is_hy_oas_locked(hy_oas_tier, hy_oas_hysteresis_locked):
+        return REGIME_PROFILE_CONSERVATIVE
     # 僅在呼叫端尚未遷移（未傳 live_unlock_aggressive_equity）時退回舊參數
     effective_unlock = (
         live_unlock_full_cc
@@ -379,6 +399,7 @@ def reason_text(state: ProfileSelectorState) -> str:
         REASON_UNLOCK_FALSE: "積極權益解鎖未成立（VTS > 1.00 或未知）",
         REASON_MDD_RED_OR_UNKNOWN: "MDD 紅燈或狀態未知",
         REASON_MDD_NOT_RECOVERED: "MDD 非正常燈號或回撤未回到黃燈線以上",
+        REASON_HY_OAS_LOCKED: "HY OAS 節流鎖定基準模式（實質減碼／系統性壓力或遲滯鎖定）",
         REASON_ACTIVE: "條件成立",
     }.get(code, _TEXT_NOT_EVALUATED)
 
