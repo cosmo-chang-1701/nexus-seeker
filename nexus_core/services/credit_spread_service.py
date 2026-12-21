@@ -1,7 +1,8 @@
-"""信用利差（ICE BofA OAS）：FRED 抓取＋kv_cache 快取，供 /market 面板呈現與擠壓影子否決前向紀錄讀取。
+"""信用利差（ICE BofA OAS）：FRED 抓取＋kv_cache 快取。
 
-影子否決讀取端見 market_analysis/squeeze_entry/shadow_vetoes.py（僅紀錄、不參與判定）。
-不接任何閘門／決策；任何失敗皆吞下並回舊值，`get_credit_spreads()` 永不拋例外。
+供 /market 面板呈現、擠壓影子否決前向紀錄讀取（market_analysis/squeeze_entry/shadow_vetoes.py），
+以及 HY OAS 三段式曝險節流閥（services/hy_oas_service.py）使用；
+任何抓取失敗皆吞下並回舊值，`get_credit_spreads()` 永不拋例外。
 """
 
 from __future__ import annotations
@@ -9,12 +10,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from database.cache import get_kv_cache_with_age, save_kv_cache
 from database.macro_signal_log import load_observations
+from market_analysis.hy_oas_throttle import HyOasObservation
 from market_analysis.macro_signals import Observation
 from services.macro_signal_service import fetch_fred_series
 from services.single_flight import SingleFlightManager
@@ -57,6 +60,44 @@ def summarize_oas(obs: list[Observation]) -> Optional[dict[str, Any]]:
         "bps": round(last.value * 100),
         "change_1m_bps": change,
         "obs_date": last.obs_date.isoformat(),
+    }
+
+
+def _finite_float(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    converted = float(value)
+    return (
+        converted if converted == converted and abs(converted) != float("inf") else None
+    )
+
+
+def extract_credit_spread_summary(
+    credit_spreads: Optional[Mapping[str, Any]],
+) -> dict[str, Optional[float]]:
+    """從 get_credit_spreads() 結果萃取出 HY、IG 與 HY−IG 利差摘要（bps）。"""
+    hy_side = credit_spreads.get("hy") if isinstance(credit_spreads, Mapping) else None
+    ig_side = credit_spreads.get("ig") if isinstance(credit_spreads, Mapping) else None
+    hy_map = hy_side if isinstance(hy_side, Mapping) else {}
+    ig_map = ig_side if isinstance(ig_side, Mapping) else {}
+    hy_oas = _finite_float(hy_map.get("bps"))
+    hy_oas_1m = _finite_float(hy_map.get("change_1m_bps"))
+    ig_oas = _finite_float(ig_map.get("bps"))
+    ig_oas_1m = _finite_float(ig_map.get("change_1m_bps"))
+    obs = HyOasObservation(
+        hy_oas=hy_oas,
+        hy_oas_1m=hy_oas_1m,
+        ig_oas=ig_oas,
+        ig_oas_1m=ig_oas_1m,
+        as_of_date=None,
+    )
+    return {
+        "hy_oas": hy_oas,
+        "hy_oas_1m": hy_oas_1m,
+        "ig_oas": ig_oas,
+        "ig_oas_1m": ig_oas_1m,
+        "hy_ig_spread": obs.hy_ig_spread,
+        "hy_ig_spread_1m": obs.hy_ig_spread_1m,
     }
 
 
