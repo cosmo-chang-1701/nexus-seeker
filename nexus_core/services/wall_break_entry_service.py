@@ -19,6 +19,7 @@ from database.calendar_cache import get_macro_month_status, read_macro_events_be
 from database.connection import get_read_connection
 from database.holdings import get_holding_quantities_strict
 from market_analysis import index_microstructure
+from market_analysis.hy_oas_throttle import INITIAL_HY_OAS_STATE, HyOasState
 from market_analysis.gex_pin_structure import find_pin_magnet
 from market_analysis.push_engine.capital_guard import (
     ch1_limits,
@@ -66,6 +67,7 @@ from models.schemas import WatchlistEvaluation
 from services import mdd_guard_service, regime_profile_service
 from services.account_snapshot import AccountSnapshot, load_account_snapshot
 from services.calendar_service import calendar_service
+from services.hy_oas_service import get_hy_oas_state
 from services.push_engine_ch1_inputs import load_ch1_market_snapshot
 
 logger = logging.getLogger(__name__)
@@ -95,7 +97,16 @@ def _positive(value: Any) -> Optional[float]:
     return number if math.isfinite(number) and number > 0 else None
 
 
+async def _load_hy_oas_safe(sym: str) -> HyOasState:
+    try:
+        return await get_hy_oas_state()
+    except Exception as e:
+        logger.warning(f"[{sym}] T+1 HY OAS 節流狀態讀取失敗: {e}")
+        return INITIAL_HY_OAS_STATE
+
+
 async def _load_regime(sym: str) -> RegimeDecision:
+    hy_state = await _load_hy_oas_safe(sym)
     try:
         inputs = await index_microstructure.get_market_regime_inputs()
         if inputs is not None:
@@ -105,10 +116,20 @@ async def _load_regime(sym: str) -> RegimeDecision:
                 inputs.vix,
                 inputs.vts_ratio,
                 None,
+                hy_oas_tier=hy_state.effective_tier,
+                hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
             )
     except Exception as e:
         logger.warning(f"[{sym}] T+1 體制輸入讀取失敗: {e}")
-    return route_regime(None, None, None, None, None)
+    return route_regime(
+        None,
+        None,
+        None,
+        None,
+        None,
+        hy_oas_tier=hy_state.effective_tier,
+        hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
+    )
 
 
 async def _load_momentum(sym: str) -> tuple[Optional[float], Optional[float]]:
