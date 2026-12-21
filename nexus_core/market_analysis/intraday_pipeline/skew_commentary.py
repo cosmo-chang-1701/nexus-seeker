@@ -15,6 +15,7 @@ from market_analysis.sentiment.skew_taxonomy import (
     priority_tracking_rank,
 )
 from market_analysis.intraday_pipeline.events import is_earnings_lockout
+from market_analysis.uoa_telemetry import is_uoa_direction_flipped
 from models.schemas import (
     EnhancedWatchlistMetrics,
     ScanParams,
@@ -425,7 +426,8 @@ def evaluate_advanced_filters(
             if item.get("trade_type", "").upper() == "SWEEP"
             else -safe_float(item.get("delta", 0))
             for item in uoa_data
-            if "Whale_Hedge" not in str(item.get("intent", ""))
+            if not is_uoa_direction_flipped(item)
+            and "Whale_Hedge" not in str(item.get("intent", ""))
             and ("dte" not in item or int(item.get("dte", 0) or 0) >= 7)
         )
         if net_uoa_delta < params.min_net_uoa_delta:

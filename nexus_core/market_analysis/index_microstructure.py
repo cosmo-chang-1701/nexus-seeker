@@ -15,6 +15,7 @@ from market_analysis.gex_wall_depth import (  # noqa: F401
     thin_wall_threshold,
 )
 from market_analysis.push_engine.sto_cap import is_weekly_pin_noise_sto
+from market_analysis.uoa_telemetry import is_uoa_direction_flipped
 
 from services.background_tasks import spawn_background
 from services.bounded_cache import BoundedCache
@@ -1505,7 +1506,7 @@ def detect_uoa_sto_call_physical_cap(
     """
     position_ref = wall_reference if wall_reference and wall_reference > 0 else spot
     for entry in uoa_list:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or is_uoa_direction_flipped(entry):
             continue
         if str(entry.get("type", "")).upper() != "CALL":
             continue

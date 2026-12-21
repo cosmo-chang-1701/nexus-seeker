@@ -15,8 +15,11 @@ from datetime import date, datetime, timedelta, timezone
 from typing import List, Dict, Any, Literal, Mapping, Optional
 
 from market_analysis.uoa_telemetry import (
+    UOA_DIRECTION_FLIP_TAG,
+    UOA_INTRADAY_REF_HINT,
     UOATradeResult,
     generate_uoa_ascii_table,
+    is_uoa_direction_flipped,
     reconcile_breached_levels,
 )
 from market_analysis.index_microstructure import (
@@ -446,8 +449,15 @@ def _format_uoa_field(uoa_data: list) -> str:
     for item in uoa_data:
         if "action" in item and "intent" in item:
             action_str = str(item.get("action", ""))
+            intent_str = str(item.get("intent", ""))
             trade_type_str = str(item.get("trade_type", "SWEEP")).upper()
-            if action_str.startswith("⚖️ MIDPOINT"):
+            has_flip_tag = (
+                UOA_DIRECTION_FLIP_TAG in action_str
+                or UOA_DIRECTION_FLIP_TAG in intent_str
+            )
+            if is_uoa_direction_flipped(item) and not has_flip_tag:
+                flow_tag = f"⚠️ {UOA_DIRECTION_FLIP_TAG}"
+            elif action_str.startswith("⚖️ MIDPOINT"):
                 flow_tag = "❔ 未定" if item.get("direction_note") else "⚖️ CROSS"
             elif item.get("trade_type_inferred"):
                 flow_tag = "📊 日累積"
@@ -472,7 +482,7 @@ def _format_uoa_field(uoa_data: list) -> str:
                 ratio=_ratio_f,
                 ratio_str=_ratio_str,
                 action=f"{flow_tag} {action_str}",
-                intent=str(item.get("intent", "")),
+                intent=intent_str,
                 symbol=item.get("symbol"),
             )
         else:
@@ -515,6 +525,8 @@ def _format_uoa_field(uoa_data: list) -> str:
                         f"🛡️ {symbol_tag}機構在 {strike_tag} 開倉賣出 {vol_tag} 口"
                         f" PUT (OI={oi_tag})，舊版快取缺少價內外資訊，無法判定是否構成地板"
                     )
+            if is_uoa_direction_flipped(item) and UOA_DIRECTION_FLIP_TAG not in intent:
+                intent = f"{intent}｜⚠️ {UOA_DIRECTION_FLIP_TAG}"
             trade = UOATradeResult(
                 expiry=expiry,
                 strike_price=strike,
@@ -2625,7 +2637,7 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
             table_lines = _format_uoa_field(uoa_data).split("\n")
             table_lines.append("")
             table_lines.append(
-                "⚠️ 方向／SWEEP 為 Bid-Ask 啟發式；OI 為前日；📊日累積 ❔未定"
+                f"⚠️ 方向／SWEEP 為 Bid-Ask 啟發式；OI 為前日；📊日累積 ❔未定｜{UOA_INTRADAY_REF_HINT}"
             )
             _add_ansi_field_safely(embed, uoa_field_name, table_lines)
         except Exception as _uoa_err:

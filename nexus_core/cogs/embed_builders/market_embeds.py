@@ -60,6 +60,11 @@ from market_analysis.trading_orchestration import (
     RRP_MATERIAL_BALANCE_BILLIONS,
     evaluate_recession_warning,
 )
+from market_analysis.uoa_telemetry import (
+    UOA_DIRECTION_FLIP_TAG,
+    UOA_INTRADAY_REF_HINT,
+    is_uoa_direction_flipped,
+)
 
 # `import database`（模組物件 + 呼叫時屬性存取）可以留在頂層：
 # `patch("database.get_full_user_context")` 改寫的是模組屬性，仍能攔截到。
@@ -1551,6 +1556,7 @@ def build_radar_scan_embed(
         page_has_proxy_put_wall = False
         page_has_macro_backwardation = False
         page_sto_untracked = False
+        page_has_uoa = False
         overridden_rows_count = 0
         override_data_count = 0
         override_macro_count = 0
@@ -2475,6 +2481,8 @@ def build_radar_scan_embed(
             for uoa_item in uoa_list:
                 if not isinstance(uoa_item, dict):
                     continue
+                if is_uoa_direction_flipped(uoa_item):
+                    continue
                 action_str = str(uoa_item.get("action", ""))
                 opt_type = str(uoa_item.get("type", "")).upper()
                 exp_str = uoa_item.get("expiry")
@@ -2496,6 +2504,7 @@ def build_radar_scan_embed(
                 u
                 for u in uoa_list
                 if isinstance(u, dict)
+                and not is_uoa_direction_flipped(u)
                 and "STO" in str(u.get("action", "")).upper()
                 and _radar_sto_eligible(u)
             ]
@@ -2504,7 +2513,9 @@ def build_radar_scan_embed(
                 [
                     s
                     for s in sto_strikes_raw
-                    if isinstance(s, dict) and _radar_sto_eligible(s)
+                    if isinstance(s, dict)
+                    and not is_uoa_direction_flipped(s)
+                    and _radar_sto_eligible(s)
                 ]
                 if isinstance(sto_strikes_raw, list)
                 else sto_strikes_raw
@@ -2543,6 +2554,8 @@ def build_radar_scan_embed(
 
             # 5. Top UOA
             top_uoa_str = "N/A"
+            if uoa_list or sto_cell:
+                page_has_uoa = True
             if uoa_list:
                 top_u = uoa_list[0]
                 u_type = (
@@ -2567,7 +2580,13 @@ def build_radar_scan_embed(
                     else expiry_raw
                 )
                 vol_k = f"{u_vol / 1000.0:.0f}k" if u_vol >= 1000 else f"{u_vol:.0f}"
-                top_uoa_str = f"{icon} {expiry_short} ${u_strike:.1f}{u_type} ({u_action} {vol_k})"
+                if is_uoa_direction_flipped(top_u):
+                    top_uoa_str = (
+                        f"⚠️ {expiry_short} ${u_strike:.1f}{u_type} "
+                        f"({UOA_DIRECTION_FLIP_TAG})"
+                    )
+                else:
+                    top_uoa_str = f"{icon} {expiry_short} ${u_strike:.1f}{u_type} ({u_action} {vol_k})"
 
             # 6. 防洗盤絕對防守位 (Anti-Washout Stop Loss)
             atr_1d = _safe_float(r.get("atr_14"), 0.0)
@@ -2968,6 +2987,8 @@ def build_radar_scan_embed(
             desc_lines.append(
                 "⚠️總經事件防禦期：偵測到標的 IV 期限結構倒掛 (>1.05x)，全域賣方策略降級防禦。"
             )
+        if page_has_uoa:
+            desc_lines.append(f"ℹ️ UOA：{UOA_INTRADAY_REF_HINT}")
         embed.description = "\n".join(desc_lines)
 
         # 獨立風控圖例與指標指引欄位 (避免擠佔表格 codeblock 字元數)
@@ -3234,33 +3255,58 @@ _HY_OAS_RED_BPS = 500  # 高收益債利差：紅色下限
 _IG_OAS_YELLOW_BPS = 150  # 投資級債利差：黃色下限
 _IG_OAS_RED_BPS = 200  # 投資級債利差：紅色下限
 _CREDIT_SPREAD_STALE_DAYS = 5  # 觀測日距今超過此日曆天數即標示逾期
+_CREDIT_SPREAD_SEVERE_STALE_DAYS = 7  # 觀測日距今超過此日曆天數即強制警示並待人工複核
 
 
-def _format_credit_spread(
-    label: str, side: Any, yellow_bps: int, red_bps: int, today: Any
-) -> str:
-    """單行信用利差；缺值（含格式異常）顯示獲取數據失敗。僅呈現。"""
-    fail = f" ├─ {label}: \u001b[1;31m獲取數據失敗\u001b[0m"
+def _parse_credit_spread_obs(side: Any) -> Optional[tuple[int, date]]:
+    """安全解析信用利差 bps 與觀測日；缺值或格式異常回傳 None。"""
     if not isinstance(side, dict):
-        return fail
+        return None
     try:
         bps = int(side["bps"])
         obs = datetime.strptime(str(side["obs_date"]), "%Y-%m-%d").date()
     except (KeyError, TypeError, ValueError):
+        return None
+    return bps, obs
+
+
+def _credit_spread_age_days(side: Any, today: date) -> Optional[int]:
+    """安全計算信用利差觀測日距 today 之日曆天數；缺值或格式異常回傳 None。"""
+    parsed = _parse_credit_spread_obs(side)
+    if parsed is None:
+        return None
+    _, obs = parsed
+    return (today - obs).days
+
+
+def _format_credit_spread(
+    label: str, side: Any, yellow_bps: int, red_bps: int, today: date
+) -> str:
+    """單行信用利差；缺值（含格式異常）顯示獲取數據失敗。僅呈現。"""
+    fail = f" ├─ {label}: \u001b[1;31m獲取數據失敗\u001b[0m"
+    parsed = _parse_credit_spread_obs(side)
+    if parsed is None:
         return fail
+    bps, obs = parsed
+    age_days = (today - obs).days
     if bps >= red_bps:
         color = "\u001b[1;31m"
     elif bps >= yellow_bps:
         color = "\u001b[1;33m"
     else:
         color = "\u001b[1;32m"
+
+    if age_days > _CREDIT_SPREAD_SEVERE_STALE_DAYS:
+        if bps < yellow_bps:
+            color = "\u001b[1;33m"
+        stale_str = f" \u001b[1;33m[數據滯後 {age_days} 天｜待人工複核]\u001b[0m"
+    elif age_days > _CREDIT_SPREAD_STALE_DAYS:
+        stale_str = f" \u001b[1;33m[逾 {age_days} 天]\u001b[0m"
+    else:
+        stale_str = ""
+
     change = side.get("change_1m_bps")
     change_str = f" (1M {int(change):+d})" if isinstance(change, (int, float)) else ""
-    stale_str = (
-        f" \u001b[1;33m[逾 {(today - obs).days} 天]\u001b[0m"
-        if (today - obs).days > _CREDIT_SPREAD_STALE_DAYS
-        else ""
-    )
     return (
         f" ├─ {label}: {color}{bps} bps\u001b[0m{change_str} "
         f"{obs.strftime('%m/%d')}{stale_str}"
@@ -3738,6 +3784,16 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
 
     raw_credit = macro_data.get("credit_spreads")
     credit_spreads: dict[str, Any] = raw_credit if isinstance(raw_credit, dict) else {}
+    today_et = _now_et().date()
+    hy_spread = credit_spreads.get("hy")
+    ig_spread = credit_spreads.get("ig")
+    hy_age_days = _credit_spread_age_days(hy_spread, today_et)
+    ig_age_days = _credit_spread_age_days(ig_spread, today_et)
+    severe_stale_sides = [
+        side_name
+        for side_name, age_days in (("HY", hy_age_days), ("IG", ig_age_days))
+        if age_days is not None and age_days > _CREDIT_SPREAD_SEVERE_STALE_DAYS
+    ]
 
     macro_lines = [
         f" ├─ WTI 原油價格: {wti_val_str}",
@@ -3745,21 +3801,21 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
         f" ├─ 聯準會資產負債表: {fed_bal_str}",
         _format_credit_spread(
             "高收益債利差 (HY OAS)",
-            credit_spreads.get("hy"),
+            hy_spread,
             _HY_OAS_YELLOW_BPS,
             _HY_OAS_RED_BPS,
-            _now_et().date(),
+            today_et,
         ),
         _format_credit_spread(
             "投資級債利差 (IG OAS)",
-            credit_spreads.get("ig"),
+            ig_spread,
             _IG_OAS_YELLOW_BPS,
             _IG_OAS_RED_BPS,
-            _now_et().date(),
+            today_et,
         ),
         _format_credit_spread_diff(
-            credit_spreads.get("hy"),
-            credit_spreads.get("ig"),
+            hy_spread,
+            ig_spread,
         ),
         _format_ted_spread(macro_data),
         f" ├─ FOMC 利率定價 (FedWatch): {fedwatch_desc}",
@@ -3768,13 +3824,23 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
         f" └─ 美國失業率 (UER): {uer_val_str}",
         "",
     ]
+    has_warning_note = False
     if macro_data.get("core_is_expired", False):
         core_age_text = _format_cache_age(macro_data.get("core_cache_age_seconds"))
-        macro_lines += [
+        macro_lines.append(
             f" \u001b[1;33m⚠️ RRP / 資產負債表 / 恐懼與貪婪 / 失業率為 {core_age_text}"
-            "快取（即時抓取失敗）\u001b[0m",
-            "",
-        ]
+            "快取（即時抓取失敗）\u001b[0m"
+        )
+        has_warning_note = True
+    if severe_stale_sides:
+        stale_sides_label = f"{'/'.join(severe_stale_sides)} OAS"
+        macro_lines.append(
+            f" \u001b[1;33m⚠️ 信用利差（{stale_sides_label}）數據滯後逾 "
+            f"{_CREDIT_SPREAD_SEVERE_STALE_DAYS} 天｜待人工複核\u001b[0m"
+        )
+        has_warning_note = True
+    if has_warning_note:
+        macro_lines.append("")
     source_note = fedwatch_source_note(fedwatch_details.get("source"))
     if source_note:
         macro_lines.append(" " + source_note)

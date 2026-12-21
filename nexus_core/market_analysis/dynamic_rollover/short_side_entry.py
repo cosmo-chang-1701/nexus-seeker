@@ -39,6 +39,7 @@ from market_analysis.room_threshold import (
     evaluate_next_strike_space,
     evaluate_wall_buffer,
 )
+from market_analysis.uoa_telemetry import is_uoa_direction_flipped
 
 from . import logger
 from ._shared import resolve_room_threshold_inputs
@@ -337,7 +338,7 @@ def _confirm_short_entry_condition3_downside_room(
 
     has_catch_bid = False
     for entry in uoa_list:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or is_uoa_direction_flipped(entry):
             continue
         if str(entry.get("type", "")).upper() != "PUT":
             continue
@@ -427,7 +428,7 @@ def _confirm_short_entry_condition4_smart_money_pressure(
     """
     now = datetime.now().date()
     for entry in uoa_list:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or is_uoa_direction_flipped(entry):
             continue
         opt_type = str(entry.get("type", "")).upper()
         action = str(entry.get("action", "")).upper()

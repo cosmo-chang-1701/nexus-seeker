@@ -23,6 +23,7 @@ from market_analysis import price_volume_alert
 from market_analysis.push_engine.channel4_catalyst_rebound import (
     CH4_PATH_C_MAX_DAYS_SINCE_T0,
 )
+from market_analysis.uoa_telemetry import is_uoa_direction_flipped
 from services import market_data_service
 from services.push_engine_ch1_inputs import Ch1MarketSnapshot
 
@@ -288,7 +289,7 @@ def parse_new_uoa(raw_uoa: Any, today: date) -> tuple[Optional[bool], Optional[i
         return None, None
     dtes: list[int] = []
     for entry in items:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or is_uoa_direction_flipped(entry):
             continue
         opt_type = str(entry.get("type") or entry.get("opt_type") or "").strip().upper()
         action = str(entry.get("action") or "").upper()

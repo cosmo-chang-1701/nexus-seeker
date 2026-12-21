@@ -2,6 +2,8 @@ import math
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from market_analysis.uoa_telemetry import is_uoa_direction_flipped
+
 from . import logger
 from .constants import (
     _HOLDING_DTE_FORCED_SETTLEMENT_THRESHOLD,
@@ -231,7 +233,7 @@ def _detect_whale_call_bto_block(
     if not uoa_list or spot <= 0:
         return False
     for entry in uoa_list:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or is_uoa_direction_flipped(entry):
             continue
         if str(entry.get("type", "")).upper() != "CALL":
             continue
@@ -272,7 +274,7 @@ def _detect_whale_put_bto_block(
     if not uoa_list or spot <= 0:
         return False
     for entry in uoa_list:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or is_uoa_direction_flipped(entry):
             continue
         if str(entry.get("type", "")).upper() != "PUT":
             continue
@@ -347,6 +349,7 @@ async def compute_structural_breakdown_signals_impl(
                 round(float(e.get("notional_value", 0.0) or 0.0)),
                 round(float(e.get("ratio", 0.0) or 0.0), 2),
                 e.get("strike"),
+                is_uoa_direction_flipped(e),
             )
             for e in (uoa_list or [])
             if isinstance(e, dict)

@@ -20,8 +20,10 @@ from cogs.embed_builders._core import NexusEmbed
 import logging
 import re
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import List, Dict, Optional, Tuple
+
+from market_analysis.option_expiry_calendar import get_special_settlement_info
 
 from cogs.embed_builders._ansi_utils import (
     _clean_ansi,
@@ -58,12 +60,19 @@ def create_portfolio_report_embed(  # type: ignore
     hedge_analysis: Any = None,
     runway: Any = None,
     runway_stale: bool = False,
+    report_date: Optional[date | str] = None,
 ):
     """將盤後持倉結算資料渲染為欄位化、ANSI 友善的結算報告。"""
+    special_info = get_special_settlement_info(report_date)
     if not report_lines:
+        empty_desc = (
+            "```ansi\n 📅 系統狀態: 無持倉資料\n └─ 目前無持倉部位，亦無風險數據。\n```"
+        )
+        if special_info is not None:
+            empty_desc = f"{empty_desc}\n🏷️ {special_info.formatted_label}"
         embed = NexusEmbed(
             title="📊 Nexus Seeker 盤後風險結算報告",
-            description="```ansi\n 📅 系統狀態: 無持倉資料\n └─ 目前無持倉部位，亦無風險數據。\n```",
+            description=empty_desc,
             color=discord.Color.blue(),
             timestamp=datetime.now(timezone.utc),
         )
@@ -133,9 +142,12 @@ def create_portfolio_report_embed(  # type: ignore
             pnl_val_str = _clean_ansi(pnl_match.group(1).strip())
 
     embed_color = _report_embed_color(macro_text)
+    description = "由 Nexus Seeker 風險引擎生成之每日持倉結算與風險控管摘要。"
+    if special_info is not None:
+        description = f"{description}\n🏷️ {special_info.formatted_label}"
     embed = NexusEmbed(
         title="📊 Nexus Seeker 盤後風險結算報告",
-        description="由 Nexus Seeker 風險引擎生成之每日持倉結算與風險控管摘要。",
+        description=description,
         color=embed_color,
         timestamp=datetime.now(timezone.utc),
     )

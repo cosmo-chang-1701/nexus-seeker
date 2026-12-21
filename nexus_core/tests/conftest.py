@@ -288,10 +288,15 @@ def mock_llm() -> Any:
 
 @pytest.fixture(autouse=True)
 def reset_uoa_spot_anchor() -> Any:
-    """UOA 首次偵測現價錨點是模組層級快取；每個測試前後清空，避免前一個測試
-    的錨點（同標的／同合約、不同現價）改寫下一個測試的價內外判定。"""
-    from market_analysis.sentiment.uoa_detector import _uoa_spot_anchor
+    """UOA 首次偵測現價錨點與方向翻轉追蹤是模組層級快取；每個測試前後清空，避免
+    前一個測試（同標的／同合約、不同現價或方向）改寫下一個測試的判定。"""
+    from market_analysis.sentiment.uoa_detector import (
+        _uoa_spot_anchor,
+        clear_uoa_direction_history,
+    )
 
     _uoa_spot_anchor.clear()
+    clear_uoa_direction_history()
     yield
     _uoa_spot_anchor.clear()
+    clear_uoa_direction_history()
