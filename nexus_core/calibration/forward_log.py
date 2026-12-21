@@ -27,6 +27,11 @@ from calibration.stats import (
     clustered_bootstrap_mean,
     summarize,
 )
+from market_analysis.option_expiry_calendar import (
+    SPECIAL_SETTLEMENT_TAG,
+    SpecialSettlementInfo,
+    get_special_settlement_info,
+)
 from market_analysis.outcome_labeling import directional_touch
 
 FORWARD_MIN_ROWS = 100
@@ -84,25 +89,14 @@ def _since_mask(entries: pd.DataFrame, since: Optional[str]) -> pd.Series:
     return entries["date"].astype(str) >= since
 
 
-def build_forward_report(
-    rows: pd.DataFrame,
-    cfg: CalibrationConfig,
-    *,
-    gamma_flip_since: Optional[str] = None,
-) -> dict[str, Any]:
-    """`gamma_flip_since`（ISO 日期，含當日）：edge GEX 衍生研究（牆距分佈、牆體
-    深度比、Gamma Flip 重要性）只用該日起的樣本（docs/microstructure/03 §5.w）；
-    其餘段落用全部樣本。
-    """
-    report: dict[str, Any] = {"total_labeled": int(len(rows)), "sections": []}
-    if rows.empty:
-        report["status"] = "資料累積中 (尚無已標註紀錄)"
-        report["regime_breakdown"] = []
-        return report
-    df = _prepare(rows, "first_touch_k15")
-    report["status"] = "OK"
-
-    for (evaluator, decision), grp in df.groupby(["evaluator", "decision"]):
+def _build_sections(
+    frame: pd.DataFrame, cfg: CalibrationConfig
+) -> list[dict[str, Any]]:
+    """依 evaluator 與 decision 分組彙整勝率與近失誤分析。"""
+    if frame.empty:
+        return []
+    sections: list[dict[str, Any]] = []
+    for (evaluator, decision), grp in frame.groupby(["evaluator", "decision"]):
         section: dict[str, Any] = {
             "evaluator": evaluator,
             "decision": int(decision),
@@ -110,7 +104,7 @@ def build_forward_report(
         }
         if len(grp) < FORWARD_MIN_ROWS:
             section["status"] = f"資料累積中 ({len(grp)}/{FORWARD_MIN_ROWS})"
-            report["sections"].append(section)
+            sections.append(section)
             continue
         st = summarize(grp, cfg.n_boot, cfg.seed, cfg.oos_split)
         section.update(
@@ -123,7 +117,7 @@ def build_forward_report(
             }
         )
         # 逐條件的條件勝率與「只差這一條」近失誤分析
-        per_condition = []
+        per_condition: list[dict[str, Any]] = []
         masks = grp.dropna(subset=["conditions_mask", "conditions_evaluated_mask"])
         for i, digit in enumerate(_CONDITION_NAMES):
             bit = 1 << i
@@ -158,7 +152,62 @@ def build_forward_report(
                 }
             )
         section["conditions"] = per_condition
-        report["sections"].append(section)
+        sections.append(section)
+    return sections
+
+
+def build_forward_report(
+    rows: pd.DataFrame,
+    cfg: CalibrationConfig,
+    *,
+    gamma_flip_since: Optional[str] = None,
+    separate_special_settlement: bool = True,
+) -> dict[str, Any]:
+    """`gamma_flip_since`（ISO 日期，含當日）：edge GEX 衍生研究（牆距分佈、牆體
+    深度比、Gamma Flip 重要性）只用該日起的樣本（docs/microstructure/03 §5.w）；
+    其餘段落用全部樣本。
+    `separate_special_settlement`：預設將特殊結算／指數調整日自日常 `sections` 分離，
+    另記於 `special_settlement_summary`，避免尾盤結構扭曲日常覆盤統計。
+    """
+    report: dict[str, Any] = {"total_labeled": int(len(rows)), "sections": []}
+    if rows.empty:
+        report["status"] = "資料累積中 (尚無已標註紀錄)"
+        report["regime_breakdown"] = []
+        return report
+    df = _prepare(rows, "first_touch_k15")
+    report["status"] = "OK"
+
+    unique_dates = {str(d) for d in df["date"].dropna().unique() if str(d)}
+    special_by_date: dict[str, SpecialSettlementInfo] = {}
+    for day_str in sorted(unique_dates):
+        info = get_special_settlement_info(day_str)
+        if info is not None:
+            special_by_date[day_str] = info
+    is_special = df["date"].astype(str).isin(special_by_date)
+    special_df = df[is_special]
+    normal_df = df[~is_special]
+    sorted_dates_dict: dict[str, str] = {
+        day: info.description for day, info in sorted(special_by_date.items())
+    }
+
+    if separate_special_settlement:
+        report["sections"] = _build_sections(normal_df, cfg)
+        report["special_settlement_summary"] = {
+            "tag": SPECIAL_SETTLEMENT_TAG,
+            "n_rows": int(len(special_df)),
+            "dates": sorted_dates_dict,
+            "sections": _build_sections(special_df, cfg)
+            if not special_df.empty
+            else [],
+        }
+    else:
+        report["sections"] = _build_sections(df, cfg)
+        report["special_settlement_summary"] = {
+            "tag": SPECIAL_SETTLEMENT_TAG,
+            "n_rows": int(len(special_df)),
+            "dates": sorted_dates_dict,
+            "sections": [],
+        }
 
     # GEX 相關量值分佈 vs 結果 (四分位)。只看進場／分類評估：EXIT_* 的 win
     # 是「離場訊號正確」，與進場勝率語意相反，混入會讓四分位結果失真。
