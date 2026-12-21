@@ -60,6 +60,7 @@ from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     MINUS1X_ETF_SYMBOLS,
     MINUS3X_ETF_SYMBOLS,
 )
+from market_analysis.uoa_telemetry import is_uoa_direction_flipped
 from market_analysis.push_engine.card_payload import (
     CardRefused,
     ComplianceSnapshot,
@@ -398,6 +399,8 @@ def _extract_sto_put_strikes(raw_uoa: Any) -> list[float]:
     """自 `uoa_{SYM}` 唯讀萃取 STO Put 牆履約價清單（供通道 2 支撐觸及判斷）。"""
     strikes: list[float] = []
     for entry in _extract_sto_candidates(raw_uoa):
+        if is_uoa_direction_flipped(entry):
+            continue
         opt_type = str(entry.get("type") or entry.get("opt_type") or "").strip().upper()
         if opt_type != "PUT":
             continue
@@ -447,6 +450,8 @@ async def _load_uoa_cache(symbol: str) -> Any:
 def _has_heavy_put_bto(raw_uoa: Any) -> bool:
     """檢查 `uoa_{SYM}` 快取是否含未突破、非避險之重倉（>= 5000 口）PUT BTO。"""
     for entry in _extract_sto_candidates(raw_uoa):
+        if is_uoa_direction_flipped(entry):
+            continue
         opt_type = str(entry.get("type") or entry.get("opt_type") or "").strip().upper()
         if opt_type != "PUT":
             continue
@@ -1051,6 +1056,8 @@ class Ch1DryRunPhases:
         }
         persisted: dict[tuple[str, float, str], StoCapRecord] = {}
         for entry in candidates:
+            if is_uoa_direction_flipped(entry):
+                continue
             opt_type = (
                 str(entry.get("type") or entry.get("opt_type") or "").strip().upper()
             )

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import math
 from typing import Any, Mapping, Optional, Sequence
 
+from market_analysis.uoa_telemetry import is_uoa_direction_flipped
 from market_analysis.x_guards import (
     EARNINGS_LOCK_HOURS,
     LABEL_AWAITING_DATA,
@@ -297,6 +298,8 @@ def _intraday_vwap_reason(inp: TrackGateInput) -> Optional[str]:
 
 def _heavy_put_bto_reason(inp: TrackGateInput) -> Optional[str]:
     for entry in inp.uoa or ():
+        if is_uoa_direction_flipped(entry):
+            continue
         opt_type = str(_entry_field(entry, "type") or "").upper()
         action = str(_entry_field(entry, "action") or "").upper()
         breached = bool(_entry_field(entry, "level_breached"))

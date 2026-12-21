@@ -9,11 +9,13 @@ from market_analysis.intraday_consistency import sanitize_option_trade_price
 import market_time
 from services import market_data_service
 from market_analysis.uoa_telemetry import (
+    UOA_DIRECTION_FLIP_TAG,
     UOATradeInput,
     annotate_spread_structures,
     annotate_straddle_structures,
     apply_breached_level,
     classify_uoa_trade,
+    extract_uoa_direction_side,
 )
 from services.bounded_cache import BoundedCache
 from market_analysis.greeks import calculate_greeks
@@ -35,6 +37,46 @@ class UoaFetchError(RuntimeError):
 # 只在正規交易時段建錨：盤前現價是前收、期權鏈 volume 仍是前一交易日的量，
 # 若此時建錨，當日盤中所有成交都會被以前收判定價內外。
 _uoa_spot_anchor: BoundedCache = BoundedCache(max_size=2000)
+
+# 同合約（symbol, expiry, strike, type, 美東日期）盤中觀測到的開倉方向集合：
+# {"BTO"} / {"STO"} / {"BTO", "STO"}。當同一美東交易日內同時出現 BTO 與 STO，
+# 代表全日累積量存在高雜訊流向翻轉，下游方向性策略應視為無效訊號。
+_uoa_direction_history: BoundedCache = BoundedCache(max_size=2000)
+
+
+def clear_uoa_direction_history() -> None:
+    """清空盤中 UOA 同合約方向翻轉追蹤快取（供測試隔離使用）。"""
+    _uoa_direction_history.clear()
+
+
+def _record_uoa_direction_flip(
+    symbol: str,
+    expiry: str,
+    strike: float,
+    opt_type: str,
+    action: Any,
+    *,
+    trade_date: Optional[date] = None,
+) -> bool:
+    """記錄同合約當日盤中開倉方向；同美東交易日內同時出現 BTO 與 STO 時回傳 True。"""
+    side = extract_uoa_direction_side(action)
+    ny_date = (
+        trade_date if trade_date is not None else datetime.now(market_time.ny_tz).date()
+    )
+    key = (
+        str(symbol).upper(),
+        str(expiry),
+        round(float(strike), 4),
+        str(opt_type).upper(),
+        ny_date,
+    )
+    observed = _uoa_direction_history.get(key)
+    sides: set[str] = set(observed) if isinstance(observed, set) else set()
+    if side is not None and side not in sides:
+        sides.add(side)
+        _uoa_direction_history[key] = sides
+    return "BTO" in sides and "STO" in sides
+
 
 # 夜間／盤前的 Yahoo 期權鏈 OI 與 bid/ask 常為 0，UOA 候選篩選（OI > 0）會得到空清單，
 # 與「真的沒有異常活動」無法區分。以「OI > 0 的列數占比」判定 OI 未就緒
@@ -221,6 +263,7 @@ def _process_uoa_candidate_rows(
     max_non_index_nominal: float,
     trading_day_elapsed_fraction: float = 1.0,
     anchor_enabled: bool = True,
+    trade_date_ny: Optional[date] = None,
 ) -> List[Dict[str, Any]]:
     """對已篩選出的候選列執行風控驗證、Greeks 計算與意圖分類，回傳結果 dict 列表。
 
@@ -238,6 +281,11 @@ def _process_uoa_candidate_rows(
     傳 False（既有錨點仍會沿用）。
     """
     results: List[Dict[str, Any]] = []
+    ny_date = (
+        trade_date_ny
+        if trade_date_ny is not None
+        else datetime.now(market_time.ny_tz).date()
+    )
 
     try:
         exp_dt = datetime.strptime(exp, "%Y-%m-%d").date()
@@ -394,6 +442,20 @@ def _process_uoa_candidate_rows(
             result.strike_price,
             spot_price,
         )
+        is_flipped = _record_uoa_direction_flip(
+            symbol,
+            exp,
+            strike,
+            opt_type,
+            result.action,
+            trade_date=ny_date,
+        )
+        if is_flipped and UOA_DIRECTION_FLIP_TAG not in intent_text:
+            intent_text += f"｜⚠️ {UOA_DIRECTION_FLIP_TAG}"
+        direction_note = result.direction_note or (
+            UOA_DIRECTION_FLIP_TAG if is_flipped else ""
+        )
+
         basis_note = ""
         if spot_price > 0 and abs(anchor_spot - spot_price) / spot_price > 0.001:
             basis_note = (
@@ -435,7 +497,10 @@ def _process_uoa_candidate_rows(
                 # 呈現層據此標「日累積」：資料源無逐筆 tape，trade_type 是量體推斷值
                 "trade_type_inferred": trade_type_inferred,
                 "oi_change_is_proxy": oi_change_is_proxy,
-                "direction_note": result.direction_note,
+                "direction_note": direction_note,
+                "direction_flipped": is_flipped,
+                "direction_noise_tag": UOA_DIRECTION_FLIP_TAG if is_flipped else "",
+                "direction_unverified": bool(oi_change_is_proxy),
                 "oi_change_net": oi_change_net,
                 "delta": result.delta,
                 "dte": result.dte,
@@ -473,6 +538,7 @@ async def detect_uoa(
 
         uoa_list: List[Dict[str, Any]] = []
         today_dt = datetime.now().date()
+        today_ny = datetime.now(market_time.ny_tz).date()
         # 同一次偵測呼叫內所有候選列共用同一個交易時段進度快照，避免逐列
         # 重複查詢 NYSE 行事曆 (供 paced_ratio 正規化使用)。
         elapsed_fraction = market_time.get_trading_day_elapsed_fraction()
@@ -496,6 +562,7 @@ async def detect_uoa(
                     max_non_index_nominal,
                     trading_day_elapsed_fraction=elapsed_fraction,
                     anchor_enabled=in_session,
+                    trade_date_ny=today_ny,
                 )
             )
 
@@ -554,6 +621,7 @@ async def detect_uoa_with_physical_caps(
         uoa_list: List[Dict[str, Any]] = []
         physical_cap_strikes: List[Dict[str, Any]] = []
         today_dt = datetime.now().date()
+        today_ny = datetime.now(market_time.ny_tz).date()
         elapsed_fraction = market_time.get_trading_day_elapsed_fraction()
         in_session = _is_regular_session()
 
@@ -573,6 +641,7 @@ async def detect_uoa_with_physical_caps(
                         max_non_index_nominal,
                         trading_day_elapsed_fraction=elapsed_fraction,
                         anchor_enabled=in_session,
+                        trade_date_ny=today_ny,
                     )
                 )
 
@@ -632,7 +701,18 @@ async def detect_uoa_with_physical_caps(
                 cap_result = classify_uoa_trade(
                     cap_trade_input, current_price=spot_price
                 )
-                if cap_result.action == "🔴 賣出開倉 (STO - Bid)":
+                is_cap_flipped = _record_uoa_direction_flip(
+                    symbol,
+                    exp,
+                    strike,
+                    opt_type,
+                    cap_result.action,
+                    trade_date=today_ny,
+                )
+                if (
+                    cap_result.action == "🔴 賣出開倉 (STO - Bid)"
+                    and not is_cap_flipped
+                ):
                     cap_dte = max(0, int(cap_result.dte))
                     physical_cap_strikes.append(
                         {

@@ -1,12 +1,49 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, date
 from zoneinfo import ZoneInfo
-from typing import Optional, List, Union
+from typing import Any, Optional, List, Union
 
 from market_analysis.push_engine.sto_cap import STO_WEEKLY_PIN_MAX_DTE
 
 # Define NYSE timezone for options calculations
 ny_tz = ZoneInfo("America/New_York")
+
+UOA_DIRECTION_FLIP_TAG: str = "流向翻轉/高雜訊"
+UOA_INTRADAY_REF_HINT: str = "盤中方向僅供參考｜待隔日 OI 確認"
+
+
+def extract_uoa_direction_side(action: Any) -> Optional[str]:
+    """從 UOA action 字串萃取開倉方向（'BTO' / 'STO'）；MIDPOINT 或未知回傳 None。"""
+    if action is None:
+        return None
+    upper = str(action).upper()
+    has_bto = "BTO" in upper
+    has_sto = "STO" in upper
+    if has_bto and not has_sto:
+        return "BTO"
+    if has_sto and not has_bto:
+        return "STO"
+    return None
+
+
+def _uoa_entry_field(entry: Any, key: str) -> Any:
+    if isinstance(entry, Mapping):
+        return entry.get(key)
+    return getattr(entry, key, None)
+
+
+def is_uoa_direction_flipped(entry: Any) -> bool:
+    """判定單筆 UOA 項目是否已標記為盤中同合約流向翻轉／高雜訊。"""
+    if entry is None:
+        return False
+    if bool(_uoa_entry_field(entry, "direction_flipped")):
+        return True
+    for field in ("direction_noise_tag", "direction_note", "intent"):
+        val = _uoa_entry_field(entry, field)
+        if val is not None and UOA_DIRECTION_FLIP_TAG in str(val):
+            return True
+    return False
 
 
 @dataclass
