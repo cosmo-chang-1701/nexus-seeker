@@ -14,6 +14,14 @@ from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Optional, TypeGuard
 
+from market_analysis.hy_oas_throttle import (
+    TIER_CAUTION,
+    TIER_REDUCE,
+    TIER_SYSTEMIC,
+    HyOasTier,
+    resolve_throttle_caps,
+    tier_badge,
+)
 from market_analysis.push_engine.common import (
     CH4_ACTION_BREAKEVEN_LOCK,
     CH4_ACTION_LIQUIDATE,
@@ -422,8 +430,10 @@ def evaluate_ch4_time_stop(
     current_price: Optional[float] = None,
     current_stop_price: Optional[float] = None,
     ch4_path: Optional[str] = None,
+    hy_oas_tier: Optional[HyOasTier] = None,
+    hy_oas_hysteresis_locked: bool = False,
 ) -> ExitDecision:
-    """通道 4 T+3（擴張組 T+4）時間停損判定：未鎖保本且未突破阻力則排程次日清倉；已保本則取消時間停損並轉入移動止盈。"""
+    """通道 4 T+3（擴張組 T+4；HY OAS 節流時一律收斂至 T+3）時間停損判定：未鎖保本且未突破阻力則排程次日清倉；已保本則取消時間停損並轉入移動止盈。"""
     action = CH4_ACTION_TIME_STOP
     if (
         holding_trading_days is None
@@ -431,7 +441,12 @@ def evaluate_ch4_time_stop(
         or holding_trading_days < 0
     ):
         return _hold(symbol, action, "持有交易日數缺失或無效，不動作")
+    caps = resolve_throttle_caps(
+        tier=hy_oas_tier, hysteresis_locked=hy_oas_hysteresis_locked
+    )
     max_days = profile.ch4_max_hold_trading_days
+    if caps.ch4_max_hold_trading_days is not None:
+        max_days = min(max_days, caps.ch4_max_hold_trading_days)
     if holding_trading_days < max_days:
         return _hold(
             symbol,
@@ -449,6 +464,12 @@ def evaluate_ch4_time_stop(
         or ch4_path is not None
     )
     if breakeven_locked is True and not has_trailing_context:
+        if caps.ch4_max_hold_trading_days is not None:
+            return _hold(
+                symbol,
+                action,
+                f"通道 4 已鎖定保本停損（+0.2%），取消 T+{max_days} 時間停損，轉入 Session VWAP／10MA 移動止盈追蹤",
+            )
         # 保留基準回歸測試釘住的原始文案
         return _hold(
             symbol,
@@ -468,6 +489,14 @@ def evaluate_ch4_time_stop(
             action,
             f"通道 4{path_tag}已鎖定保本停損（+0.2%），取消 T+{max_days} 時間停損，轉入 Session VWAP／10MA 移動止盈追蹤",
         )
+    notes: tuple[str, ...] = (
+        (
+            f"HY OAS {tier_badge(caps.effective_tier)}：未保本部位時間停損收斂至 T+{max_days}",
+            _CH4_TIME_STOP_NOTE,
+        )
+        if caps.ch4_max_hold_trading_days is not None
+        else (_CH4_TIME_STOP_NOTE,)
+    )
     return ExitDecision(
         symbol=symbol,
         action=action,
@@ -477,7 +506,7 @@ def evaluate_ch4_time_stop(
             f"通道 4 持有達 T+{holding_trading_days} 交易日（≥ T+{max_days}），"
             "未突破阻力且未鎖定保本停損，觸發時間停損清倉轉泊 BOXX",
         ),
-        notes=(_CH4_TIME_STOP_NOTE,),
+        notes=notes,
         schedule_next_day=True,
     )
 
@@ -669,8 +698,14 @@ def evaluate_ch4_regime_or_mdd_exit(
     rolling_30d_mdd: Optional[float] = None,
     mdd_level: Optional[str] = None,
     guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    hy_oas_tier: Optional[HyOasTier] = None,
+    hy_oas_hysteresis_locked: bool = False,
+    breakeven_locked: bool = False,
+    entry_price: Optional[float] = None,
+    current_price: Optional[float] = None,
+    current_stop_price: Optional[float] = None,
 ) -> ExitDecision:
-    """通道 4 體制 C 與 MDD（≤ guard 黃燈線／黃紅燈）強制清倉判定；體制 B 深負且 MDD 健康時免強平。"""
+    """通道 4 體制 C 與 MDD（≤ guard 黃燈線／黃紅燈）強制清倉判定；體制 B 深負與 HY OAS 警戒／實質減碼且未觸發體制 C／MDD 時免市價強平。"""
     action = CH4_ACTION_LIQUIDATE
     liquidate, reasons = is_channel4_force_liquidate(
         regime,
@@ -686,6 +721,39 @@ def evaluate_ch4_regime_or_mdd_exit(
             should_act=True,
             reasons=reasons,
             notes=("立即清倉通道 4 零股並將資金轉泊 BOXX",),
+        )
+    caps = resolve_throttle_caps(
+        tier=hy_oas_tier, hysteresis_locked=hy_oas_hysteresis_locked
+    )
+    if caps.effective_tier in (TIER_CAUTION, TIER_REDUCE):
+        protected = is_ch4_profit_protected(
+            breakeven_locked,
+            entry_price=entry_price,
+            current_price=current_price,
+            current_stop_price=current_stop_price,
+            profile=guard_profile,
+        )
+        if protected:
+            return _hold(
+                symbol,
+                action,
+                f"HY OAS {tier_badge(caps.effective_tier)}（未觸發體制 C 與 MDD 強平）："
+                "不對通道 4 發動市價清倉，已鎖保本贏家（浮盈 ≥ +2.5%、停損 ≥ 進場價 × 1.002）"
+                "維持 Session VWAP／10MA 移動止盈追蹤",
+            )
+        return _hold(
+            symbol,
+            action,
+            f"HY OAS {tier_badge(caps.effective_tier)}（未觸發體制 C 與 MDD 強平）："
+            "不對通道 4 發動市價清倉（已鎖保本贏家〔浮盈 ≥ +2.5%、停損 ≥ 進場價 × 1.002〕"
+            "維持 Session VWAP／10MA 移動止盈追蹤；未保本部位依 T+3 時間停損收斂）",
+        )
+    if caps.effective_tier == TIER_SYSTEMIC:
+        return _hold(
+            symbol,
+            action,
+            f"HY OAS {tier_badge(caps.effective_tier)}（高度疑似體制 C 風險，惟未觸發體制 C 三鎖且 MDD 健康）："
+            "不觸發體制 C 市價強制清倉，由既有停損、T+3 收斂或 Session VWAP／10MA 移動止盈控管",
         )
     if regime.regime == "B" and regime.regime_b_zone == "DEEP":
         if not regime.allow_channel4:

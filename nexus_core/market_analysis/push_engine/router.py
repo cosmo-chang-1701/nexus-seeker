@@ -9,12 +9,19 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Optional
 
 from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     TIER1_PSQ_MAX_PCT,
     TIER1_PSQ_MIN_PCT,
+)
+from market_analysis.hy_oas_throttle import (
+    TIER_REDUCE,
+    TIER_SYSTEMIC,
+    HyOasTier,
+    effective_throttle_tier,
+    tier_badge,
 )
 from market_analysis.index_microstructure import (
     DEEP_BREAKDOWN_MIN_VIX,
@@ -63,6 +70,8 @@ class RegimeDecision:
     regime_b_zone: Optional[RegimeBZone] = None
     ch4_reduced_sizing: bool = False
     unlock_aggressive_equity: bool = False
+    hy_oas_tier: Optional[HyOasTier] = None
+    suspected_regime_c: bool = False
 
 
 def compute_spx_buffer_pct(
@@ -137,6 +146,62 @@ def _vts_block_reason(vts_ratio: Optional[float]) -> str:
     )
 
 
+def _apply_hy_oas_overlay(
+    decision: RegimeDecision,
+    *,
+    vts_ratio: Optional[float],
+    hy_oas_tier: Optional[HyOasTier],
+    hy_oas_hysteresis_locked: bool,
+) -> RegimeDecision:
+    """疊加 HY OAS 節流閥（只收緊不放寬，絕不削弱既有體制 C／UNKNOWN／VTS／MDD）。"""
+    if hy_oas_tier is None and not hy_oas_hysteresis_locked:
+        return decision
+    eff_tier = effective_throttle_tier(hy_oas_tier, hy_oas_hysteresis_locked)
+    reasons = list(decision.reasons)
+    allow_ch1 = decision.allow_channel1
+    allow_ch2 = decision.allow_channel2
+    allow_ch3 = decision.allow_channel3
+    allow_ch4 = decision.allow_channel4
+    ch4_reduced = decision.ch4_reduced_sizing
+    unlock_eq = decision.unlock_aggressive_equity
+    suspected_c = decision.suspected_regime_c
+
+    if eff_tier == TIER_REDUCE:
+        unlock_eq = False
+        if _vts_blocks_ch4(vts_ratio):
+            allow_ch4 = False
+            ch4_reduced = False
+        lock_note = "（遲滯鎖定）" if hy_oas_hysteresis_locked else ""
+        reasons.append(
+            f"HY OAS {tier_badge(eff_tier)}{lock_note}：鎖定積極權益解鎖"
+            "（VTS > 1.00 或未知時封鎖通道 4 新倉）"
+        )
+    elif eff_tier == TIER_SYSTEMIC:
+        allow_ch1 = False
+        allow_ch2 = False
+        allow_ch3 = False
+        allow_ch4 = False
+        ch4_reduced = False
+        unlock_eq = False
+        suspected_c = True
+        reasons.append(
+            f"HY OAS {tier_badge(eff_tier)}：全面封鎖通道 1／2／3／4 新倉並進入全域防禦（高度疑似體制 C 風險）"
+        )
+
+    return replace(
+        decision,
+        allow_channel1=allow_ch1,
+        allow_channel2=allow_ch2,
+        allow_channel3=allow_ch3,
+        allow_channel4=allow_ch4,
+        ch4_reduced_sizing=ch4_reduced,
+        unlock_aggressive_equity=unlock_eq,
+        reasons=tuple(reasons),
+        hy_oas_tier=eff_tier,
+        suspected_regime_c=suspected_c,
+    )
+
+
 def route_regime(
     spot: Optional[float],
     gamma_flip: Optional[float],
@@ -147,6 +212,8 @@ def route_regime(
     rolling_30d_mdd: Optional[float] = None,
     mdd_level: Optional[str] = None,
     guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    hy_oas_tier: Optional[HyOasTier] = None,
+    hy_oas_hysteresis_locked: bool = False,
 ) -> RegimeDecision:
     """依 SPX（SPY 代理）相對 Gamma Flip 的緩衝與 VIX／VTS 路由體制。
 
@@ -157,40 +224,55 @@ def route_regime(
     """
     buffer = compute_spx_buffer_pct(spot, gamma_flip)
     if buffer is None:
-        return _unknown(
-            None, "SPX 緩衝無法計算（現貨或 Gamma Flip 缺失／無效），體制未知"
+        return _apply_hy_oas_overlay(
+            _unknown(
+                None, "SPX 緩衝無法計算（現貨或 Gamma Flip 缺失／無效），體制未知"
+            ),
+            vts_ratio=vts_ratio,
+            hy_oas_tier=hy_oas_tier,
+            hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
         )
 
     buf_txt = f"{buffer:+.2f}%"
 
     if is_deep_breakdown_triple_lock(vix, vts_ratio, spot, gamma_flip):
-        return RegimeDecision(
-            regime="C",
-            spx_buffer_pct=buffer,
-            unlock_full_cc=False,
-            allow_channel1=False,
-            allow_channel2=False,
-            allow_channel3=False,
-            allow_minus3x=True,
-            allow_inverse_etf=True,
-            minus1x_band_pct=None,
-            reasons=(
-                f"體制 C：緩衝 {buf_txt} 低於 {REGIME_C_MAX_BUFFER_PCT:+.1f}%，"
-                f"VIX {float(vix or 0.0):.2f} ≥ {REGIME_C_MIN_VIX:.1f}，"
-                f"VTS {float(vts_ratio or 0.0):.3f} > {REGIME_C_MIN_VTS_EXCLUSIVE:.2f}；"
-                "封鎖通道 1／2／3／4，開放 P0 避險路徑",
+        return _apply_hy_oas_overlay(
+            RegimeDecision(
+                regime="C",
+                spx_buffer_pct=buffer,
+                unlock_full_cc=False,
+                allow_channel1=False,
+                allow_channel2=False,
+                allow_channel3=False,
+                allow_minus3x=True,
+                allow_inverse_etf=True,
+                minus1x_band_pct=None,
+                reasons=(
+                    f"體制 C：緩衝 {buf_txt} 低於 {REGIME_C_MAX_BUFFER_PCT:+.1f}%，"
+                    f"VIX {float(vix or 0.0):.2f} ≥ {REGIME_C_MIN_VIX:.1f}，"
+                    f"VTS {float(vts_ratio or 0.0):.3f} > {REGIME_C_MIN_VTS_EXCLUSIVE:.2f}；"
+                    "封鎖通道 1／2／3／4，開放 P0 避險路徑",
+                ),
+                allow_channel4=False,
+                regime_b_zone=None,
             ),
-            allow_channel4=False,
-            regime_b_zone=None,
+            vts_ratio=vts_ratio,
+            hy_oas_tier=hy_oas_tier,
+            hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
         )
 
     # 深層破位但 VIX／VTS 未知：無法排除 C，不能誤判為 B。
     if buffer < REGIME_C_MAX_BUFFER_PCT - _EPS and not (
         _is_known(vix) and _is_known(vts_ratio)
     ):
-        return _unknown(
-            buffer,
-            f"緩衝 {buf_txt} 已深層破位，但 VIX 或 VTS 未知，無法判定是否為體制 C",
+        return _apply_hy_oas_overlay(
+            _unknown(
+                buffer,
+                f"緩衝 {buf_txt} 已深層破位，但 VIX 或 VTS 未知，無法判定是否為體制 C",
+            ),
+            vts_ratio=vts_ratio,
+            hy_oas_tier=hy_oas_tier,
+            hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
         )
 
     mdd_blocked = _mdd_blocks_ch4(
@@ -225,21 +307,26 @@ def route_regime(
             reasons_a.append(_vts_block_reason(vts_ratio))
         if mdd_blocked:
             reasons_a.append("30 日 MDD 觸及警戒或燈號阻擋，封鎖通道 4 新倉")
-        return RegimeDecision(
-            regime="A",
-            spx_buffer_pct=buffer,
-            unlock_full_cc=unlock,
-            allow_channel1=True,
-            allow_channel2=False,
-            allow_channel3=False,
-            allow_minus3x=False,
-            allow_inverse_etf=False,
-            minus1x_band_pct=None,
-            reasons=tuple(reasons_a),
-            allow_channel4=not mdd_blocked and not vts_blocked,
-            regime_b_zone=None,
-            ch4_reduced_sizing=False,
-            unlock_aggressive_equity=unlock_equity,
+        return _apply_hy_oas_overlay(
+            RegimeDecision(
+                regime="A",
+                spx_buffer_pct=buffer,
+                unlock_full_cc=unlock,
+                allow_channel1=True,
+                allow_channel2=False,
+                allow_channel3=False,
+                allow_minus3x=False,
+                allow_inverse_etf=False,
+                minus1x_band_pct=None,
+                reasons=tuple(reasons_a),
+                allow_channel4=not mdd_blocked and not vts_blocked,
+                regime_b_zone=None,
+                ch4_reduced_sizing=False,
+                unlock_aggressive_equity=unlock_equity,
+            ),
+            vts_ratio=vts_ratio,
+            hy_oas_tier=hy_oas_tier,
+            hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
         )
 
     zone: RegimeBZone = (
@@ -266,20 +353,25 @@ def route_regime(
     if mdd_blocked:
         reasons_b.append("30 日 MDD 觸及警戒或燈號阻擋，封鎖通道 4 新倉")
 
-    return RegimeDecision(
-        regime="B",
-        spx_buffer_pct=buffer,
-        unlock_full_cc=False,
-        allow_channel1=False,
-        allow_channel2=True,
-        allow_channel3=True,
-        allow_minus3x=False,
-        allow_inverse_etf=True,
-        minus1x_band_pct=(TIER1_PSQ_MIN_PCT, TIER1_PSQ_MAX_PCT),
-        reasons=tuple(reasons_b),
-        allow_channel4=allow_ch4,
-        regime_b_zone=zone,
-        ch4_reduced_sizing=reduced_sizing,
+    return _apply_hy_oas_overlay(
+        RegimeDecision(
+            regime="B",
+            spx_buffer_pct=buffer,
+            unlock_full_cc=False,
+            allow_channel1=False,
+            allow_channel2=True,
+            allow_channel3=True,
+            allow_minus3x=False,
+            allow_inverse_etf=True,
+            minus1x_band_pct=(TIER1_PSQ_MIN_PCT, TIER1_PSQ_MAX_PCT),
+            reasons=tuple(reasons_b),
+            allow_channel4=allow_ch4,
+            regime_b_zone=zone,
+            ch4_reduced_sizing=reduced_sizing,
+        ),
+        vts_ratio=vts_ratio,
+        hy_oas_tier=hy_oas_tier,
+        hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
     )
 
 
