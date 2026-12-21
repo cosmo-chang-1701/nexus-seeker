@@ -202,6 +202,7 @@ async def _entry_text_profile(
 class _RegimeObservation:
     regime: Optional[str] = None
     spx_buffer_pct: Optional[float] = None
+    unlock_aggressive_equity: Optional[bool] = None
     unlock_full_cc: Optional[bool] = None
 
 
@@ -228,7 +229,10 @@ async def _fetch_regime_observation() -> _RegimeObservation:
         None if unlock is None else (not unlock),
     )
     return _RegimeObservation(
-        decision.regime, decision.spx_buffer_pct, decision.unlock_full_cc
+        decision.regime,
+        decision.spx_buffer_pct,
+        decision.unlock_aggressive_equity,
+        decision.unlock_full_cc,
     )
 
 
@@ -258,9 +262,10 @@ async def _update_selector(
             trade_date=trade_date,
             regime=observation.regime,
             spx_buffer_pct=observation.spx_buffer_pct,
-            unlock_full_cc=observation.unlock_full_cc,
+            unlock_aggressive_equity=observation.unlock_aggressive_equity,
             mdd_state=mdd_state,
             last_dd=None if reading is None else reading.dd,
+            unlock_full_cc=observation.unlock_full_cc,
         )
         new_sel = await asyncio.to_thread(
             select_regime_profile,

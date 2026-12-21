@@ -255,28 +255,32 @@ async def test_intraday_uses_aggressive_guard_without_updating_selector(
 @pytest.mark.asyncio
 async def test_aggressive_yellow_text(db_conn: Any, env: Env) -> None:
     await _seed("AGGRESSIVE", "AGGRESSIVE")
-    _navs(db_conn, {D0: 0.0, D1: -0.09})
+    _navs(db_conn, {D0: 0.0, D1: -0.102})
     await svc.run_mdd_eod_job(_bot(), D1)
     assert _mdd().state == g.STATE_YELLOW
     text = env.embed().description or ""
-    assert "已觸及 -8.5% 黃燈門檻" in text
-    assert "由 40 股降為 20 股" in text and "槽位由 3 降為 1" in text
+    assert "已觸及 -10.0% 黃燈門檻" in text
+    assert (
+        "核心底倉（SPY／QQQ）減半轉泊 BOXX，通道 4 既有部位立即清倉轉泊 BOXX。" in text
+    )
+    assert "由 40 股降為 20 股" in text and "槽位由 3 降為 2" in text
     field = str(env.embed().fields[0].value)
-    assert "距 -8.5% 黃燈" in field and "距 -11.0% 紅燈" in field
-    assert "黃燈降檔 首段 20 股・單槽" in field
+    assert "距 -10.0% 黃燈" in field and "距 -14.0% 紅燈" in field
+    assert "黃燈降檔 首段 20 股・2 槽" in field
     _, report, _ = await svc.build_mdd_report_field(UID, D1)
-    assert "距 -8.5% 黃燈" in report and "距 -11.0% 紅燈" in report
+    assert "距 -10.0% 黃燈" in report and "距 -14.0% 紅燈" in report
 
 
 @pytest.mark.asyncio
 async def test_aggressive_red_text(db_conn: Any, env: Env) -> None:
     await _seed("AGGRESSIVE", "AGGRESSIVE")
-    _navs(db_conn, {D0: 0.0, D1: -0.11})
+    _navs(db_conn, {D0: 0.0, D1: -0.141})
     await svc.run_mdd_eod_job(_bot(), D1)
     assert _mdd().state == g.STATE_RED
     text = env.embed().description or ""
-    assert "已觸及 -11.0% 紅燈門檻" in text
-    assert "回升至 -11.0% 以上才重新武裝" in text
+    assert "已觸及 -14.0% 紅燈門檻" in text
+    assert "積極模式強制退回保守模式並轉泊 100% BOXX，靜默鎖定 3 個交易日。" in text
+    assert "回升至 -14.0% 以上才重新武裝" in text
     assert _profile().guard_profile == "AGGRESSIVE"
 
 
@@ -285,13 +289,13 @@ async def test_text_follows_entry_profile_when_guard_diverges(
     db_conn: Any, env: Env
 ) -> None:
     await _seed("CONSERVATIVE", "AGGRESSIVE")
-    _navs(db_conn, {D0: 0.0, D1: -0.09})
+    _navs(db_conn, {D0: 0.0, D1: -0.102})
     await svc.run_mdd_eod_job(_bot(), D1)
     text = env.embed().description or ""
-    assert "已觸及 -8.5% 黃燈門檻" in text
+    assert "已觸及 -10.0% 黃燈門檻" in text
     assert "由 30 股降為 15 股" in text and "槽位由 2 降為 1" in text
     field = str(env.embed().fields[0].value)
-    assert "距 -11.0% 紅燈" in field and "黃燈降檔 首段 15 股・單槽" in field
+    assert "距 -14.0% 紅燈" in field and "黃燈降檔 首段 15 股・單槽" in field
 
 
 # ---------------------------------------------------------------------------
@@ -424,7 +428,7 @@ async def test_mode_read_failure_locks_baseline_but_still_judges(
     db_conn: Any, env: Env
 ) -> None:
     await _seed("AGGRESSIVE", "AGGRESSIVE")
-    _navs(db_conn, {D0: 0.0, D1: -0.09})
+    _navs(db_conn, {D0: 0.0, D1: -0.102})
     with patch.object(
         svc, "get_regime_profile_mode_strict", side_effect=RuntimeError("boom")
     ):
@@ -492,21 +496,63 @@ async def test_non_trading_day_does_not_update_selector(db_conn: Any, env: Env) 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["false", "unlock_raises", "inputs_raise"])
+@pytest.mark.parametrize(
+    "failure", ["vts_inverted", "vts_missing", "buffer_low", "inputs_raise"]
+)
 async def test_blocked_or_unknown_observation_resets_streak(
     db_conn: Any, env: Env, failure: str
 ) -> None:
     await _seed("CONSERVATIVE", "CONSERVATIVE", streak=2, last=D0)
-    if failure == "false":
-        env.unlock.return_value = False
-    elif failure == "unlock_raises":
-        env.unlock.side_effect = RuntimeError("boom")
+    if failure == "vts_inverted":
+        env.inputs.return_value = MarketRegimeInputs(
+            regime="N",
+            vix=15.0,
+            vts_ratio=1.05,
+            spy_spot=612.0,
+            gamma_flip=600.0,
+            computed_at=0.0,
+        )
+    elif failure == "vts_missing":
+        env.inputs.return_value = MarketRegimeInputs(
+            regime="N",
+            vix=15.0,
+            vts_ratio=None,
+            spy_spot=612.0,
+            gamma_flip=600.0,
+            computed_at=0.0,
+        )
+    elif failure == "buffer_low":
+        env.inputs.return_value = _regime_inputs(606.0)  # +1.0% 未超過門檻
     else:
         env.inputs.side_effect = RuntimeError("boom")
     _navs(db_conn, {D0: 0.0, D1: 0.0})
     await svc.run_mdd_eod_job(_bot(), D1)
     state = _profile()
     assert (state.entry_profile, state.upgrade_streak) == ("CONSERVATIVE", 0)
+
+
+@pytest.mark.asyncio
+async def test_cc_block_does_not_block_aggressive_upgrade(
+    db_conn: Any, env: Env
+) -> None:
+    await _seed("CONSERVATIVE", "CONSERVATIVE", streak=2, last=D0)
+    env.inputs.return_value = MarketRegimeInputs(
+        regime="N",
+        vix=21.0,
+        vts_ratio=0.95,
+        spy_spot=607.2,  # +1.2% > +1.0%
+        gamma_flip=600.0,
+        computed_at=0.0,
+    )
+    env.unlock.return_value = False  # 衰退警告擋住 CC，不擋積極權益升檔
+    _navs(db_conn, {D0: 0.0, D1: 0.0})
+    await svc.run_mdd_eod_job(_bot(), D1)
+    state = _profile()
+    assert (state.entry_profile, state.guard_profile, state.upgrade_streak) == (
+        "AGGRESSIVE",
+        "AGGRESSIVE",
+        3,
+    )
 
 
 @pytest.mark.asyncio

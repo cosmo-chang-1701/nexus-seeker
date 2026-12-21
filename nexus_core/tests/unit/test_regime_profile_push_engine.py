@@ -331,7 +331,7 @@ def test_baseline_silence_gate_strings() -> None:
 # ---------- 體制 A：槽位、BOXX 下限、段位 ----------
 def test_expanded_ch1_limits() -> None:
     assert cg.ch1_limits("NORMAL", profile=AGG) == cg.Ch1Limits(40, 3)
-    assert cg.ch1_limits("YELLOW_COOLDOWN", profile=AGG) == cg.Ch1Limits(20, 1)
+    assert cg.ch1_limits("YELLOW_COOLDOWN", profile=AGG) == cg.Ch1Limits(20, 2)
     assert cg.ch1_limits("RED_LOCKOUT", profile=AGG) == cg.Ch1Limits(0, 0)
     assert cg.ch1_limits(None, profile=AGG) is None
 
@@ -555,14 +555,14 @@ def test_force_liquidate_follows_guard_profile() -> None:
         ).should_act
 
     assert exit_for(-0.06, CON) is True
-    assert exit_for(-0.06, AGG) is False
-    assert exit_for(-0.085, AGG) is True
+    assert exit_for(-0.09, AGG) is False
+    assert exit_for(-0.10, AGG) is True
     liquidate, reasons = rt.is_channel4_force_liquidate(
-        REGIME_A, rolling_30d_mdd=-0.09, guard_profile=AGG
+        REGIME_A, rolling_30d_mdd=-0.102, guard_profile=AGG
     )
     assert liquidate
     assert reasons == (
-        "30 日滾動 MDD -9.00% ≤ -8.5%：通道 4 既有部位立即 P0 清倉轉泊 BOXX",
+        "30 日滾動 MDD -10.20% ≤ -10.0%：通道 4 既有部位立即 P0 清倉轉泊 BOXX",
     )
 
 

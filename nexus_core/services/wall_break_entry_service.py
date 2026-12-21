@@ -36,7 +36,6 @@ from market_analysis.push_engine.clock import (
 )
 from market_analysis.push_engine.common import momentum_from_matrix
 from market_analysis.push_engine.router import (
-    UNLOCK_FULL_CC_MIN_BUFFER_PCT,
     RegimeDecision,
     route_regime,
 )
@@ -51,7 +50,6 @@ from market_analysis.regime_profile import (
     RegimeRiskProfile,
 )
 from market_analysis.squeeze_entry import timeframes
-from market_analysis.trading_orchestration import is_covered_call_unlock_allowed
 from market_analysis.wall_break import T1StructureMetrics
 from market_analysis.wall_break_entry import (
     T1AccountInputs,
@@ -375,7 +373,8 @@ async def _load_entry_profile(
 ) -> RegimeRiskProfile:
     """本次准入卡使用的參數組；任一條件不明一律基準版。
 
-    只有在體制 A、持久化狀態為擴張且模式為自動時，才查詢即時 CC 解鎖狀態。
+    積極權益解鎖已與 CC 開倉（衰退警告）脫鉤，直接依 `regime.unlock_aggressive_equity`
+    判定（SPX 緩衝 > +1.0% 且 VTS ≤ 1.00）。
     """
     if regime is None or regime.regime != "A":
         return REGIME_PROFILE_CONSERVATIVE
@@ -387,19 +386,10 @@ async def _load_entry_profile(
         or mode != PROFILE_MODE_AUTO
     ):
         return REGIME_PROFILE_CONSERVATIVE
-    allowed: Optional[bool] = None
-    try:
-        allowed = await is_covered_call_unlock_allowed()
-    except Exception as e:
-        logger.warning(f"T+1 CC 解鎖狀態查詢失敗 (UID: {user_id}): {e}")
-    buffer_pct = regime.spx_buffer_pct
-    live_unlock = (
-        allowed is True
-        and buffer_pct is not None
-        and buffer_pct > UNLOCK_FULL_CC_MIN_BUFFER_PCT + 1e-9
-    )
     return await regime_profile_service.get_entry_profile(
-        user_id, live_regime=regime.regime, live_unlock_full_cc=live_unlock
+        user_id,
+        live_regime=regime.regime,
+        live_unlock_aggressive_equity=regime.unlock_aggressive_equity,
     )
 
 

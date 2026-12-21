@@ -25,8 +25,9 @@ PROFILE_MODE_AUTO = "AUTO_SWITCH"
 PROFILE_MODES: tuple[str, ...] = (PROFILE_MODE_LOCKED, PROFILE_MODE_AUTO)
 
 UPGRADE_DEBOUNCE_EOD_COUNT = 3
-# 與 push_engine.router.UNLOCK_FULL_CC_MIN_BUFFER_PCT 相等（由測試釘住）
-UNLOCK_MIN_BUFFER_PCT = 1.5
+# 與 push_engine.router.UNLOCK_AGGRESSIVE_EQUITY_MIN_BUFFER_PCT 相等（由測試釘住）
+UNLOCK_MIN_BUFFER_PCT = 1.0
+UNLOCK_MAX_VTS_RATIO = 1.0
 
 REASON_MODE_LOCKED = "MODE_LOCKED"
 REASON_REGIME_NOT_A = "REGIME_NOT_A"
@@ -132,15 +133,15 @@ REGIME_PROFILE_CONSERVATIVE = RegimeRiskProfile(
 
 REGIME_PROFILE_AGGRESSIVE = RegimeRiskProfile(
     name="AGGRESSIVE",
-    mdd_yellow_dd=-0.085,
-    mdd_red_dd=-0.110,
-    mdd_design_target_dd=-0.120,
+    mdd_yellow_dd=-0.100,
+    mdd_red_dd=-0.140,
+    mdd_design_target_dd=-0.160,
     ch4_exempt_min_rolling_30d_mdd=-0.045,
     ch4_macro_keep_min_rolling_30d_mdd=-0.035,
     ch4_macro_keep_max_gap_loss_pct_nav=0.75,
     ch4_macro_keep_min_gain_pct=1.5,
     ch1_max_slots=3,
-    ch1_yellow_slots=1,
+    ch1_yellow_slots=2,
     ch1_boxx_min_nav_pct=20.0,
     ch1_stage_shares=(40, 35, 25),
     ch1_yellow_stage1_shares=20,
@@ -174,7 +175,12 @@ def profile_by_name(name: object) -> RegimeRiskProfile:
 
 def yellow_level_label(profile: RegimeRiskProfile) -> str:
     """黃燈燈號的顯示文字。"""
-    return f"黃燈降檔 首段 {profile.ch1_yellow_stage1_shares} 股・單槽"
+    if profile.ch1_yellow_slots == 1:
+        return f"黃燈降檔 首段 {profile.ch1_yellow_stage1_shares} 股・單槽"
+    return (
+        f"黃燈降檔 首段 {profile.ch1_yellow_stage1_shares} 股・"
+        f"{profile.ch1_yellow_slots} 槽"
+    )
 
 
 @dataclass(frozen=True)
@@ -184,9 +190,10 @@ class ProfileObservation:
     trade_date: date
     regime: Optional[str]
     spx_buffer_pct: Optional[float]
-    unlock_full_cc: Optional[bool]
+    unlock_aggressive_equity: Optional[bool]
     mdd_state: Optional[str]
     last_dd: Optional[float]
+    unlock_full_cc: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -232,7 +239,7 @@ def _entry_blocker(obs: ProfileObservation) -> Optional[str]:
         and buffer_pct > UNLOCK_MIN_BUFFER_PCT + _BUFFER_EPS
     ):
         return REASON_BUFFER_LOW
-    if obs.unlock_full_cc is not True:
+    if obs.unlock_aggressive_equity is not True:
         return REASON_UNLOCK_FALSE
     if obs.mdd_state not in _ENTRY_OK_MDD_STATES:
         return REASON_MDD_RED_OR_UNKNOWN
@@ -325,14 +332,21 @@ def effective_entry_profile(
     *,
     mode: object,
     live_regime: Optional[str],
-    live_unlock_full_cc: Optional[bool],
+    live_unlock_aggressive_equity: Optional[bool] = None,
+    live_unlock_full_cc: Optional[bool] = None,
 ) -> RegimeRiskProfile:
     """新進場實際使用的參數組：收盤狀態與即時條件都成立才回擴張版。"""
+    # 僅在呼叫端尚未遷移（未傳 live_unlock_aggressive_equity）時退回舊參數
+    effective_unlock = (
+        live_unlock_full_cc
+        if live_unlock_aggressive_equity is None
+        else live_unlock_aggressive_equity
+    )
     if (
         state.entry_profile == "AGGRESSIVE"
         and mode == PROFILE_MODE_AUTO
         and live_regime == "A"
-        and live_unlock_full_cc is True
+        and effective_unlock is True
     ):
         return REGIME_PROFILE_AGGRESSIVE
     return REGIME_PROFILE_CONSERVATIVE
@@ -362,7 +376,7 @@ def reason_text(state: ProfileSelectorState) -> str:
     return {
         REASON_MODE_LOCKED: _TEXT_MODE_LOCKED,
         REASON_BUFFER_LOW: f"SPX 緩衝未超過 +{UNLOCK_MIN_BUFFER_PCT}%",
-        REASON_UNLOCK_FALSE: "經濟衰退警告或 CC 解鎖未成立",
+        REASON_UNLOCK_FALSE: "積極權益解鎖未成立（VTS > 1.00 或未知）",
         REASON_MDD_RED_OR_UNKNOWN: "MDD 紅燈或狀態未知",
         REASON_MDD_NOT_RECOVERED: "MDD 非正常燈號或回撤未回到黃燈線以上",
         REASON_ACTIVE: "條件成立",
@@ -390,3 +404,23 @@ def profile_mode_label(profile: Optional[RegimeRiskProfile]) -> str:
         return f"[積極模式 {abs(profile.mdd_design_target_dd) * 100:.1f}%]"
     target = REGIME_PROFILE_CONSERVATIVE.mdd_design_target_dd
     return f"[保守模式 {abs(target) * 100:.1f}%]"
+
+
+def _switch_status_text(flag: Optional[bool], *, unlocked: str, locked: str) -> str:
+    if flag is True:
+        return unlocked
+    if flag is False:
+        return locked
+    return "未評估"
+
+
+def format_unlock_switches(
+    unlock_aggressive_equity: Optional[bool],
+    unlock_full_cc: Optional[bool],
+) -> str:
+    """回傳積極權益解鎖與 CC 開倉兩組獨立開關的繁體中文狀態文字。"""
+    eq_txt = _switch_status_text(
+        unlock_aggressive_equity, unlocked="已解鎖", locked="未解鎖"
+    )
+    cc_txt = _switch_status_text(unlock_full_cc, unlocked="已解鎖", locked="封鎖")
+    return f"積極權益：{eq_txt}／CC 開倉：{cc_txt}"

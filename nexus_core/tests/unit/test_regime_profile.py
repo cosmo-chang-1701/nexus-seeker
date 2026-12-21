@@ -72,15 +72,15 @@ CONSERVATIVE_VALUES: dict[str, object] = {
 
 AGGRESSIVE_VALUES: dict[str, object] = {
     "name": "AGGRESSIVE",
-    "mdd_yellow_dd": -0.085,
-    "mdd_red_dd": -0.110,
-    "mdd_design_target_dd": -0.120,
+    "mdd_yellow_dd": -0.100,
+    "mdd_red_dd": -0.140,
+    "mdd_design_target_dd": -0.160,
     "ch4_exempt_min_rolling_30d_mdd": -0.045,
     "ch4_macro_keep_min_rolling_30d_mdd": -0.035,
     "ch4_macro_keep_max_gap_loss_pct_nav": 0.75,
     "ch4_macro_keep_min_gain_pct": 1.5,
     "ch1_max_slots": 3,
-    "ch1_yellow_slots": 1,
+    "ch1_yellow_slots": 2,
     "ch1_boxx_min_nav_pct": 20.0,
     "ch1_stage_shares": (40, 35, 25),
     "ch1_yellow_stage1_shares": 20,
@@ -113,12 +113,19 @@ def _obs(
     trade_date: date = MON,
     regime: Optional[str] = "A",
     spx_buffer_pct: Optional[float] = 2.0,
-    unlock_full_cc: Optional[bool] = True,
+    unlock_aggressive_equity: Optional[bool] = True,
     mdd_state: Optional[str] = "NORMAL",
     last_dd: Optional[float] = -0.01,
+    unlock_full_cc: Optional[bool] = True,
 ) -> rp.ProfileObservation:
     return rp.ProfileObservation(
-        trade_date, regime, spx_buffer_pct, unlock_full_cc, mdd_state, last_dd
+        trade_date=trade_date,
+        regime=regime,
+        spx_buffer_pct=spx_buffer_pct,
+        unlock_aggressive_equity=unlock_aggressive_equity,
+        mdd_state=mdd_state,
+        last_dd=last_dd,
+        unlock_full_cc=unlock_full_cc,
     )
 
 
@@ -217,7 +224,10 @@ def test_conservative_matches_consumer_constants() -> None:
         (p.ch4_max_hold_trading_days, exits_positions.CH4_MAX_HOLD_TRADING_DAYS),
         (p.cc_open_delta_min, cc_contract_screen.CC_OPEN_DELTA_MIN),
         (p.cc_open_delta_max, cc_contract_screen.CC_OPEN_DELTA_MAX),
-        (rp.UNLOCK_MIN_BUFFER_PCT, router.UNLOCK_FULL_CC_MIN_BUFFER_PCT),
+        (
+            rp.UNLOCK_MIN_BUFFER_PCT,
+            router.UNLOCK_AGGRESSIVE_EQUITY_MIN_BUFFER_PCT,
+        ),
     ]
     for index, (actual, expected) in enumerate(pairs):
         assert actual == expected, f"pair #{index}"
@@ -258,8 +268,15 @@ def test_profile_by_name_and_yellow_label() -> None:
         == (mdd_guard.MDD_LEVEL_LABELS[mdd_guard.STATE_YELLOW])
     )
     assert rp.yellow_level_label(rp.REGIME_PROFILE_AGGRESSIVE) == (
-        "黃燈降檔 首段 20 股・單槽"
+        "黃燈降檔 首段 20 股・2 槽"
     )
+
+
+def test_format_unlock_switches() -> None:
+    assert rp.format_unlock_switches(True, False) == "積極權益：已解鎖／CC 開倉：封鎖"
+    assert rp.format_unlock_switches(False, True) == "積極權益：未解鎖／CC 開倉：已解鎖"
+    assert rp.format_unlock_switches(True, None) == "積極權益：已解鎖／CC 開倉：未評估"
+    assert rp.format_unlock_switches(None, None) == "積極權益：未評估／CC 開倉：未評估"
 
 
 # ── 選擇器 ────────────────────────────────────────────────────────────────
@@ -287,18 +304,23 @@ def test_non_auto_mode_is_always_conservative(mode: object) -> None:
         (_obs(THU, spx_buffer_pct=None), rp.REASON_BUFFER_LOW),
         (_obs(THU, spx_buffer_pct=math.nan), rp.REASON_BUFFER_LOW),
         (_obs(THU, spx_buffer_pct=math.inf), rp.REASON_BUFFER_LOW),
-        (_obs(THU, spx_buffer_pct=1.5), rp.REASON_BUFFER_LOW),
-        (_obs(THU, unlock_full_cc=None), rp.REASON_UNLOCK_FALSE),
-        (_obs(THU, unlock_full_cc=False), rp.REASON_UNLOCK_FALSE),
+        (_obs(THU, spx_buffer_pct=1.0), rp.REASON_BUFFER_LOW),
+        (_obs(THU, unlock_aggressive_equity=None), rp.REASON_UNLOCK_FALSE),
+        (_obs(THU, unlock_aggressive_equity=False), rp.REASON_UNLOCK_FALSE),
         (_obs(THU, mdd_state=None), rp.REASON_MDD_RED_OR_UNKNOWN),
         (_obs(THU, mdd_state="UNKNOWN"), rp.REASON_MDD_RED_OR_UNKNOWN),
         (_obs(THU, mdd_state="RED_LOCKOUT"), rp.REASON_MDD_RED_OR_UNKNOWN),
         (
-            _obs(THU, regime="B", spx_buffer_pct=None, unlock_full_cc=False),
+            _obs(
+                THU,
+                regime="B",
+                spx_buffer_pct=None,
+                unlock_aggressive_equity=False,
+            ),
             rp.REASON_REGIME_NOT_A,
         ),
         (
-            _obs(THU, spx_buffer_pct=0.0, unlock_full_cc=False),
+            _obs(THU, spx_buffer_pct=0.0, unlock_aggressive_equity=False),
             rp.REASON_BUFFER_LOW,
         ),
     ],
@@ -367,7 +389,23 @@ def test_cannot_upgrade_without_recovered_mdd(
 
 
 def test_aggressive_holds_through_yellow() -> None:
-    state = _step(_aggressive(), _obs(THU, mdd_state="YELLOW_COOLDOWN", last_dd=-0.09))
+    state = _step(_aggressive(), _obs(THU, mdd_state="YELLOW_COOLDOWN", last_dd=-0.11))
+    assert (state.entry_profile, state.guard_profile) == ("AGGRESSIVE", "AGGRESSIVE")
+    assert state.reason_code == rp.REASON_ACTIVE
+
+
+def test_cc_block_does_not_block_aggressive_upgrade_or_hold() -> None:
+    state = rp.INITIAL_SELECTOR_STATE
+    for day in (MON, TUE, WED):
+        state = _step(
+            state,
+            _obs(
+                day,
+                spx_buffer_pct=1.2,
+                unlock_aggressive_equity=True,
+                unlock_full_cc=False,
+            ),
+        )
     assert (state.entry_profile, state.guard_profile) == ("AGGRESSIVE", "AGGRESSIVE")
     assert state.reason_code == rp.REASON_ACTIVE
 
@@ -410,8 +448,8 @@ def test_is_finite_number_rejects_oversized_int() -> None:
 
 
 def test_upgrade_threshold_follows_current_guard_profile() -> None:
-    # guard 仍為擴張時，升檔回撤線是擴張版的 -8.5%
-    state = _step(_held(), _obs(FRI, last_dd=-0.07))
+    # guard 仍為擴張時，升檔回撤線是擴張版的 -10.0%
+    state = _step(_held(), _obs(FRI, last_dd=-0.09))
     assert (state.upgrade_streak, state.guard_profile) == (1, "AGGRESSIVE")
 
 
@@ -429,24 +467,35 @@ def test_effective_entry_profile() -> None:
         state: rp.ProfileSelectorState,
         mode: object = rp.PROFILE_MODE_AUTO,
         live_regime: Optional[str] = "A",
-        live_unlock: Optional[bool] = True,
+        live_unlock_equity: Optional[bool] = True,
+        live_unlock_cc: Optional[bool] = None,
     ) -> str:
         return rp.effective_entry_profile(
             state,
             mode=mode,
             live_regime=live_regime,
-            live_unlock_full_cc=live_unlock,
+            live_unlock_aggressive_equity=live_unlock_equity,
+            live_unlock_full_cc=live_unlock_cc,
         ).name
 
     state = _aggressive()
     assert effective(state) == "AGGRESSIVE"
+    assert effective(state, live_unlock_equity=True, live_unlock_cc=False) == (
+        "AGGRESSIVE"
+    )
+    assert effective(state, live_unlock_equity=False, live_unlock_cc=True) == (
+        "CONSERVATIVE"
+    )
+    assert effective(state, live_unlock_equity=None, live_unlock_cc=True) == (
+        "AGGRESSIVE"
+    )
     assert effective(rp.INITIAL_SELECTOR_STATE) == "CONSERVATIVE"
     assert effective(state, mode=rp.PROFILE_MODE_LOCKED) == "CONSERVATIVE"
     assert effective(state, mode=None) == "CONSERVATIVE"
     assert effective(state, live_regime="B") == "CONSERVATIVE"
     assert effective(state, live_regime=None) == "CONSERVATIVE"
-    assert effective(state, live_unlock=False) == "CONSERVATIVE"
-    assert effective(state, live_unlock=None) == "CONSERVATIVE"
+    assert effective(state, live_unlock_equity=False) == "CONSERVATIVE"
+    assert effective(state, live_unlock_equity=None) == "CONSERVATIVE"
 
 
 def test_explain_effective() -> None:
@@ -477,8 +526,11 @@ def test_explain_effective() -> None:
     [
         (_obs(regime="B"), "體制 B"),
         (_obs(regime=None), "體制未知"),
-        (_obs(spx_buffer_pct=1.0), "SPX 緩衝未超過 +1.5%"),
-        (_obs(unlock_full_cc=False), "經濟衰退警告或 CC 解鎖未成立"),
+        (_obs(spx_buffer_pct=0.8), "SPX 緩衝未超過 +1.0%"),
+        (
+            _obs(unlock_aggressive_equity=False),
+            "積極權益解鎖未成立（VTS > 1.00 或未知）",
+        ),
         (_obs(mdd_state=None), "MDD 紅燈或狀態未知"),
         (_obs(mdd_state="YELLOW_COOLDOWN"), "MDD 非正常燈號或回撤未回到黃燈線以上"),
     ],

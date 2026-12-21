@@ -68,6 +68,29 @@ def test_buffer_zero_is_a() -> None:
 def test_unlock_boundaries() -> None:
     assert route_regime(_spot(1.5), FLIP, 15.0, 0.9, False).unlock_full_cc is False
     assert route_regime(_spot(1.51), FLIP, 15.0, 0.9, False).unlock_full_cc is True
+    # 積極權益解鎖：SPX 緩衝 > +1.0% 且 VTS <= 1.00，與 CC 開倉阻塞無關
+    assert (
+        route_regime(_spot(1.0), FLIP, 15.0, 0.95, False).unlock_aggressive_equity
+        is False
+    )
+    assert (
+        route_regime(_spot(1.01), FLIP, 15.0, 1.00, True).unlock_aggressive_equity
+        is True
+    )
+    assert (
+        route_regime(_spot(1.2), FLIP, 15.0, 1.001, False).unlock_aggressive_equity
+        is False
+    )
+    assert (
+        route_regime(_spot(1.2), FLIP, 15.0, None, False).unlock_aggressive_equity
+        is False
+    )
+    assert (
+        route_regime(
+            _spot(1.2), FLIP, 15.0, float("nan"), False
+        ).unlock_aggressive_equity
+        is False
+    )
 
 
 @pytest.mark.parametrize("blocked", [True, None])
@@ -75,6 +98,16 @@ def test_unlock_false_when_cc_blocked_or_unknown(blocked: Optional[bool]) -> Non
     d = route_regime(_spot(3.0), FLIP, 15.0, 0.9, blocked)
     assert d.regime == "A"
     assert d.unlock_full_cc is False
+    assert d.unlock_aggressive_equity is True
+
+
+def test_regime_b_c_unknown_always_clear_both_unlocks() -> None:
+    b = route_regime(_spot(-0.5), FLIP, 15.0, 0.9, False)
+    c = route_regime(_spot(-1.5), FLIP, 25.0, 1.1, False)
+    u = route_regime(None, FLIP, 15.0, 0.9, False)
+    for d in (b, c, u):
+        assert d.unlock_full_cc is False
+        assert d.unlock_aggressive_equity is False
 
 
 def test_permission_flags_a() -> None:

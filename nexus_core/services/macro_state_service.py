@@ -138,6 +138,7 @@ async def get_shared_macro_state(
             risk_mode=risk_mode,
             mdd_design_target_pct=target_pct,
             mdd_known=rolling_mdd is not None,
+            cc_open_blocked_known=False,
             stale_age_seconds=stale_age,
         )
     except Exception as e:

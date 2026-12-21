@@ -89,17 +89,17 @@ def selector(
 # T+1 准入卡
 # ════════════════════════════════════════════════════════════════════
 async def _t1_card(
-    unlock: AsyncMock,
     *,
     spot: float = 600.0,
+    vts: Optional[float] = 0.9,
     mdd_state: str = "NORMAL",
     nav: float = 150000.0,
     boxx_shares: float = 1000.0,
 ) -> T1Card:
-    """flip 590：spot 600 為體制 A（緩衝 +1.69%），585 為體制 B。"""
+    """flip 590：spot 600 為體制 A（緩衝 +1.69%），596.5 為 +1.10%，585 為體制 B。"""
     regime_inputs = AsyncMock(
         return_value=SimpleNamespace(
-            spy_spot=spot, gamma_flip=590.0, vix=15.0, vts_ratio=0.9
+            spy_spot=spot, gamma_flip=590.0, vix=15.0, vts_ratio=vts
         )
     )
     snap = AccountSnapshot(nav, boxx_shares, 115.0, {"ABC": 0.0}, 13000.0, ())
@@ -108,7 +108,6 @@ async def _t1_card(
     overrides: dict[str, Any] = {
         f"{_S}.index_microstructure.get_market_regime_inputs": regime_inputs,
         _MDD: AsyncMock(return_value=SimpleNamespace(state=mdd_state)),
-        f"{_S}.is_covered_call_unlock_allowed": unlock,
         f"{_S}.load_account_snapshot": AsyncMock(return_value=snap),
     }
     with sources(**overrides):
@@ -143,28 +142,23 @@ _BASELINE_LINE = (
 
 
 async def test_t1_locked_mode_does_not_query_unlock_and_baseline_card() -> None:
-    unlock = AsyncMock(return_value=True)
     with selector(mode=PROFILE_MODE_LOCKED):
-        card = await _t1_card(unlock)
-    unlock.assert_not_awaited()
+        card = await _t1_card()
     assert card.tier == "P1"
     assert "30 股" in card.body_lines[0]
     assert _compliance(card) == _BASELINE_LINE
 
 
 async def test_t1_baseline_state_does_not_query_unlock() -> None:
-    unlock = AsyncMock(return_value=True)
     with selector(INITIAL_SELECTOR_STATE):
-        card = await _t1_card(unlock)
-    unlock.assert_not_awaited()
+        card = await _t1_card()
     assert _compliance(card) == _BASELINE_LINE
 
 
 async def test_t1_aggressive_state_regime_a_unlocked() -> None:
-    unlock = AsyncMock(return_value=True)
+    # spot=597.1 -> 緩衝 +1.20% (> +1.0%, 仍 <= +1.5%) 且 VTS=0.95 → 積極權益仍解鎖
     with selector():
-        card = await _t1_card(unlock)
-    unlock.assert_awaited_once()
+        card = await _t1_card(spot=597.1, vts=0.95)
     assert card.tier == "P1"
     assert "目標百股 40% = 40 股" in card.body_lines[0]
     line = _compliance(card)
@@ -173,32 +167,31 @@ async def test_t1_aggressive_state_regime_a_unlocked() -> None:
 
 
 async def test_t1_aggressive_boxx_floor_and_yellow_label() -> None:
-    unlock = AsyncMock(return_value=True)
     # 買後 BOXX 約 30%：低於基準 40%、高於擴張 20%
     with selector():
         card = await _t1_card(
-            unlock, nav=100000.0, boxx_shares=300.0, mdd_state="YELLOW_COOLDOWN"
+            nav=100000.0, boxx_shares=300.0, mdd_state="YELLOW_COOLDOWN"
         )
     assert card.tier == "P1"
     assert "20 股" in card.body_lines[0]
-    assert "MDD 等級：黃燈降檔 首段 20 股・單槽" in _compliance(card)
+    assert "MDD 等級：黃燈降檔 首段 20 股・2 槽" in _compliance(card)
 
 
-@pytest.mark.parametrize("answer", [False, RuntimeError("boom")])
-async def test_t1_unlock_blocked_or_error_stays_baseline(answer: object) -> None:
-    unlock = (
-        AsyncMock(side_effect=answer)
-        if isinstance(answer, Exception)
-        else AsyncMock(return_value=answer)
-    )
+@pytest.mark.parametrize(
+    ("spot", "vts"),
+    [(595.0, 0.9), (600.0, 1.05), (600.0, None)],
+)
+async def test_t1_unlock_blocked_or_error_stays_baseline(
+    spot: float, vts: Optional[float]
+) -> None:
     with selector():
-        card = await _t1_card(unlock)
+        card = await _t1_card(spot=spot, vts=vts)
     assert _compliance(card) == _BASELINE_LINE
 
 
 async def test_t1_aggressive_state_regime_b_is_baseline() -> None:
     with selector():
-        card = await _t1_card(AsyncMock(return_value=True), spot=585.0)
+        card = await _t1_card(spot=585.0)
     assert card.tier == "P2"
     assert "30% 第一段（30 股）" in card.unlock_lines[0]
 
@@ -272,8 +265,8 @@ def no_wall() -> Generator[None, None, None]:
 @pytest.mark.parametrize(
     ("state", "dd", "expected"),
     [
-        (_AGGRESSIVE, -0.06, []),
-        (_AGGRESSIVE, -0.09, ["LIQUIDATE_CH4"]),
+        (_AGGRESSIVE, -0.09, []),
+        (_AGGRESSIVE, -0.105, ["LIQUIDATE_CH4"]),
         (INITIAL_SELECTOR_STATE, -0.06, ["LIQUIDATE_CH4"]),
     ],
 )
