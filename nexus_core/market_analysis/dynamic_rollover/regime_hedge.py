@@ -16,6 +16,15 @@ from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from database.notifications import is_notification_enabled
+from market_analysis.hy_oas_throttle import (
+    INITIAL_HY_OAS_STATE,
+    TIER_NORMAL,
+    HyOasState,
+    format_hy_oas_action_flags,
+    format_hy_oas_status_line,
+    resolve_throttle_caps,
+)
+from services.hy_oas_service import get_hy_oas_state
 
 from . import logger
 from ._shared import format_cash_impact, sum_gtc_buy_commitment
@@ -157,18 +166,54 @@ def _describe_legs(plan: HedgePlan) -> str:
     return "、".join(f"{leg.symbol} ${leg.target_value:,.0f}" for leg in plan.legs)
 
 
+async def _resolve_hy_oas_state(hy_oas_state: Optional[HyOasState]) -> HyOasState:
+    """解析 HY OAS 節流閥狀態；未傳入時經服務層非同步讀取並 fail-safe 退回常態。"""
+    if hy_oas_state is not None:
+        return hy_oas_state
+    try:
+        return await get_hy_oas_state()
+    except Exception as exc:
+        logger.warning(f"[REGIME_HEDGE] 讀取 HY OAS 狀態失敗，退回常態: {exc}")
+        return INITIAL_HY_OAS_STATE
+
+
+def _apply_hy_oas_overlay(
+    plan: HedgePlan, reason: str, state: HyOasState
+) -> tuple[HedgePlan, str]:
+    """HY OAS 節流時將狀態摘要與動作旗標附加至計畫註記與指令理由。"""
+    caps = resolve_throttle_caps(state)
+    if caps.effective_tier == TIER_NORMAL and not caps.hysteresis_locked:
+        return plan, reason
+
+    status_line = format_hy_oas_status_line(state)
+    flags = format_hy_oas_action_flags(state)
+    extra_notes: list[str] = [f"HY OAS 節流閥：{status_line}"]
+    extra_reason_lines: list[str] = [f"HY OAS 節流閥：{status_line}"]
+    if flags:
+        joined_flags = "／".join(flags)
+        extra_notes.append(f"HY OAS 動作旗標：{joined_flags}")
+        extra_reason_lines.append(f"HY OAS 動作旗標：{joined_flags}")
+
+    updated_plan = replace(plan, notes=plan.notes + tuple(extra_notes))
+    updated_reason = reason + "\n" + "\n".join(extra_reason_lines)
+    return updated_plan, updated_reason
+
+
 async def evaluate_regime_hedge_impl(
     engine: Any,
     get_full_user_context: Any,
     user_id: int,
     portfolio_assets: List[Dict[str, Any]],
     already_flagged_symbols: Optional[set] = None,
+    hy_oas_state: Optional[HyOasState] = None,
 ) -> List[RolloverInstruction]:
     """兩級體制避險：依大盤 regime 產生至多一筆投資組合層級指令。"""
     from market_analysis.index_microstructure import (
         get_market_regime,
         get_market_regime_inputs,
     )
+
+    resolved_hy_oas = await _resolve_hy_oas_state(hy_oas_state)
 
     try:
         regime = await get_market_regime()
@@ -345,6 +390,9 @@ async def evaluate_regime_hedge_impl(
             exit_reason = (
                 f"🛑 **−3x 波段出場紀律（次日無條件平倉）**\n"
                 f"大盤 Regime: `{regime}`；平倉標的：{'、'.join(exit_syms)}。"
+            )
+            exit_plan, exit_reason = _apply_hy_oas_overlay(
+                exit_plan, exit_reason, resolved_hy_oas
             )
             exit_instruction: RolloverInstruction = {
                 "symbol": "PORTFOLIO",
@@ -553,6 +601,7 @@ async def evaluate_regime_hedge_impl(
         f"🛡️ **兩級體制避險（第{tier}級）**\n"
         f"大盤 Regime: `{regime}`；{trigger_text}；模式: {plan.mode}。"
     )
+    plan, reason = _apply_hy_oas_overlay(plan, reason, resolved_hy_oas)
     instruction: RolloverInstruction = {
         "symbol": "PORTFOLIO",
         "action": "HEDGE_TIER1" if tier == 1 else "HEDGE_TIER2",

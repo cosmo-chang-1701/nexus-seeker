@@ -23,8 +23,15 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, NamedTuple, Optional
 
 from config import get_vix_tier
+from market_analysis.hy_oas_throttle import (
+    INITIAL_HY_OAS_STATE,
+    HyOasState,
+    format_hy_oas_status_line,
+    resolve_throttle_caps,
+)
 from market_analysis.kelly_priors import KELLY_PRIOR_ODDS, get_win_rate_prior
 from market_analysis.risk_engine import kelly_position_fraction
+from services.hy_oas_service import get_hy_oas_state
 
 from .constants import (
     _PYRAMID_ACCOUNT_RISK_PCT,
@@ -145,6 +152,30 @@ def build_pyramid_add_plan(
     }
 
 
+def format_pyramid_add_hy_oas_check(hy_oas_state: Optional[HyOasState]) -> str:
+    """格式化條件八（非逃頂警戒與 HY OAS 降速檢核）之狀態摘要列。"""
+    state = hy_oas_state if hy_oas_state is not None else INITIAL_HY_OAS_STATE
+    caps = resolve_throttle_caps(state)
+    gate_label = (
+        "通過（允許順勢加碼）"
+        if caps.allow_any_new_long
+        else "封鎖（禁止任何多頭加碼與新倉）"
+    )
+    return (
+        f"條件八（非逃頂警戒與 HY OAS 降速檢核）：{gate_label}｜"
+        f"{format_hy_oas_status_line(state)}"
+    )
+
+
+async def _resolve_hy_oas_state(hy_oas_state: Optional[HyOasState]) -> HyOasState:
+    if hy_oas_state is not None:
+        return hy_oas_state
+    try:
+        return await get_hy_oas_state()
+    except Exception:
+        return INITIAL_HY_OAS_STATE
+
+
 async def evaluate_pyramid_add_impl(
     engine: Any,
     user_id: int,
@@ -155,6 +186,7 @@ async def evaluate_pyramid_add_impl(
     risk_limit_pct: Optional[float],
     vix_spot: Optional[float],
     resolve_macro_tier: Callable[[], Awaitable[str]],
+    hy_oas_state: Optional[HyOasState] = None,
 ) -> List[RolloverInstruction]:
     """情境十：順勢金字塔加碼。八項條件全部為 AND：
 
@@ -171,10 +203,10 @@ async def evaluate_pyramid_add_impl(
        15m bar = 2 小時)；從未加碼過視為冷卻已滿足
     7. 加碼後總曝險未超過 profile.max_satellite_budget_pct：超過時降量而非
        直接拒絕（沿用既有股數計算，只是以曝險上限反推可加碼股數上限）
-    8. 非逃頂警戒：`await resolve_macro_tier()` == "NORMAL"（呼叫端每位使用者
-       提供一個記憶化的 async callable；本函式在條件一～六皆通過後才呼叫——
-       條件四只標註、不擋——避免對明顯不合格的部位觸發宏觀逃頂評分的多次
-       資料抓取）
+    8. 非逃頂警戒與 HY OAS 降速檢核：`await resolve_macro_tier()` == "NORMAL"
+       且 HY OAS 節流閥 `allow_any_new_long` 為 True（非 SYSTEMIC）；呼叫端每位
+       使用者提供記憶化的 async callable 與狀態，本函式在條件一～六皆通過後
+       才檢核，避免對明顯不合格的部位觸發宏觀評分的多次資料抓取。
 
     編號是規格順序，不是評估順序。實際評估順序：條件一、五、六（不需抓取）→
     條件二～四（`squeeze_entry.evaluate_symbol()`，多時間框架 K 線）→ 條件八 →
@@ -258,9 +290,13 @@ async def evaluate_pyramid_add_impl(
             f"${resistance.overhead.top:.2f}，尚未突破（只提示，是否等突破由你決定）。"
         )
 
-    # 條件八：非逃頂警戒。刻意放在條件一～六之後、倉位計算與條件七之前才呼叫
-    # （宏觀評分呼叫端有自己的快取，但仍涉及 VTS/Fear&Greed/FedWatch 三次資料
-    # 抓取），前面已先行過濾掉明顯不合格的部位，避免無謂觸發。
+    # 條件八：非逃頂警戒與 HY OAS 降速檢核。刻意放在條件一～六之後、倉位計算
+    # 與條件七之前才呼叫（宏觀評分呼叫端有自己的快取，但仍涉及 VTS/Fear&Greed/
+    # FedWatch 三次資料抓取），前面已先行過濾掉明顯不合格的部位，避免無謂觸發。
+    resolved_hy_oas_state = await _resolve_hy_oas_state(hy_oas_state)
+    if not resolve_throttle_caps(resolved_hy_oas_state).allow_any_new_long:
+        return []
+
     macro_tier = await resolve_macro_tier()
     if macro_tier != "NORMAL":
         return []
@@ -296,13 +332,15 @@ async def evaluate_pyramid_add_impl(
         "last_pyramid_at": now_iso,
     }
     plan = build_pyramid_add_plan(sizing, spot, ref_stop, pyramid_count + 1)
+    hy_oas_check_line = format_pyramid_add_hy_oas_check(resolved_hy_oas_state)
 
     reason = (
         "📈 **順勢金字塔加碼 (PYRAMID_ADD)**\n"
         f"{symbol} 部位獲利 {profit_pct:+.1%}（擠壓參考停損 ${ref_stop:.2f} 位於成本 "
         f"${avg_cost:.2f} 之上），D 動能仍為正，趨勢延續訊號："
         f"{'、'.join(continuation)}。"
-        f"本次為第 {pyramid_count + 1}/{_PYRAMID_MAX_ADDS} 次加碼。"
+        f"本次為第 {pyramid_count + 1}/{_PYRAMID_MAX_ADDS} 次加碼。\n"
+        f"{hy_oas_check_line}"
         f"{resistance_warning}"
     )
 
