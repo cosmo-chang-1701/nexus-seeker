@@ -10,7 +10,7 @@ import subprocess
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 from calibration.config import CalibrationConfig
 from calibration.forward_log import EXIT_BREAKDOWN_EXCLUDED_SYMBOLS
@@ -294,6 +294,19 @@ def _render_squeeze_flip_check(check: Optional[dict[str, Any]]) -> list[str]:
     return lines
 
 
+def _format_forward_section_line(section: Mapping[str, Any]) -> str:
+    line = (
+        f"- `{section['evaluator']}` decision={section['decision']}："
+        f"n={section['n']}，{section.get('status')}"
+    )
+    if section.get("status") == "OK":
+        line += (
+            f"，勝率 {_fmt(section.get('win_rate'))}"
+            f"，期望值 {_fmt(section.get('expectancy'))}R"
+        )
+    return line
+
+
 def render_markdown(results: dict[str, Any]) -> str:
     lines = [
         "# 回測校準報告",
@@ -343,14 +356,23 @@ def render_markdown(results: dict[str, Any]) -> str:
             f"- 已標註：{forward.get('total_labeled')}",
         ]
         for s in forward.get("sections", []):
-            lines.append(
-                f"- `{s['evaluator']}` decision={s['decision']}：n={s['n']}，{s.get('status')}"
-                + (
-                    f"，勝率 {_fmt(s.get('win_rate'))}，期望值 {_fmt(s.get('expectancy'))}R"
-                    if s.get("status") == "OK"
-                    else ""
-                )
-            )
+            lines.append(_format_forward_section_line(s))
+        special_summary = forward.get("special_settlement_summary") or {}
+        if special_summary.get("n_rows", 0) > 0:
+            date_items = [
+                f"{day}（{desc}）"
+                for day, desc in sorted((special_summary.get("dates") or {}).items())
+            ]
+            lines += [
+                "",
+                "### 特殊結算／指數調整日獨立統計",
+                "",
+                f"- 標記：{special_summary.get('tag', '')}",
+                f"- 筆數：{special_summary.get('n_rows', 0)}",
+                f"- 日期：{'、'.join(date_items) if date_items else '無'}",
+            ]
+            for s in special_summary.get("sections", []):
+                lines.append(_format_forward_section_line(s))
         exit_tiers = forward.get("exit_tiers") or []
         if exit_tiers:
             lines += [

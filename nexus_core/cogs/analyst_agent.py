@@ -30,10 +30,12 @@ from market_analysis.analyst_runners import (
 # Re-export SECTORS so existing tests and callers can still do
 # ``from cogs.analyst_agent import SECTORS``
 from market_analysis.analyst_runners.sector_runner import SECTORS  # noqa: F401
+from market_analysis.option_expiry_calendar import get_special_settlement_info
 from market_time import (
     get_last_completed_trading_date,
     get_next_market_target_time,
     get_sleep_seconds,
+    ny_tz,
 )
 from services.llm_service import generate_analyst_report, is_memory_safe
 from services.notification_dispatcher import notify, notify_many
@@ -292,6 +294,8 @@ class AnalystAgent(commands.Cog):
             gather_failed = True
 
         user_ids = database.get_all_user_ids()
+        today_ny = datetime.now(ny_tz).date()
+        special_info = get_special_settlement_info(today_ny)
         from cogs.embed_builder import build_post_market_intelligence_embed
 
         for uid in user_ids:
@@ -338,15 +342,20 @@ class AnalystAgent(commands.Cog):
                         report_status = "no_positions"
                     else:
                         report_status = "ok"
+                    macro_snapshot: dict[str, Any] = {
+                        "vix": sector_rotation_data["vix"],
+                        "vix_tier": sector_rotation_data["vix_tier_name"],
+                        "spy_price": (
+                            spy_px if spy_px is not None and spy_px > 0 else None
+                        ),
+                    }
+                    if special_info is not None:
+                        macro_snapshot["special_settlement_day"] = (
+                            special_info.to_dict()
+                        )
                     raw_data = {
                         "report_status": report_status,
-                        "macro_snapshot": {
-                            "vix": sector_rotation_data["vix"],
-                            "vix_tier": sector_rotation_data["vix_tier_name"],
-                            "spy_price": (
-                                spy_px if spy_px is not None and spy_px > 0 else None
-                            ),
-                        },
+                        "macro_snapshot": macro_snapshot,
                         "pnl_attribution_since_entry": {
                             "scope": hedge.get("scope"),
                             "total_net_pnl": _hedge_val("net_pnl"),
@@ -380,6 +389,8 @@ class AnalystAgent(commands.Cog):
                     }
                     time_str = datetime.now().strftime("%Y-%m-%d")
                     report_type = f"{time_str} 盤後綜合風險與 AI 策略報告"
+                    if special_info is not None:
+                        report_type = f"{report_type} {special_info.formatted_label}"
                     try:
                         ai_commentary = await generate_analyst_report(
                             report_type, raw_data
@@ -426,6 +437,7 @@ class AnalystAgent(commands.Cog):
                 ai_commentary=ai_commentary,
                 downside_fields=downside_fields,
                 report_failed=report_failed,
+                report_date=today_ny,
             )
             await notify_many(self.bot, uid, "briefing_post_market", embeds)
 

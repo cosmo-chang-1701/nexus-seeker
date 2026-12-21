@@ -15,6 +15,7 @@ from discord.ext import tasks, commands
 
 import database
 import market_time
+from market_analysis.option_expiry_calendar import get_special_settlement_info
 from services.notification_dispatcher import notify
 from services.trading_service import TradingService
 from cogs.embed_builder import create_portfolio_report_embed
@@ -133,6 +134,9 @@ class AfterMarketCog(commands.Cog):
                     "users_failed": 0,
                     "errors": [],
                 }
+        today_ny = datetime.now(ny_tz).date()
+        special_info = get_special_settlement_info(today_ny)
+
         mode = "DRY-RUN" if dry_run else "SEND"
         stats: dict[str, Any] = {
             "users_total": 0,
@@ -141,6 +145,12 @@ class AfterMarketCog(commands.Cog):
             "users_failed": 0,
             "errors": [],
         }
+        if special_info is not None:
+            stats["special_settlement_tag"] = special_info.formatted_label
+            logger.info(
+                f"[AfterMarketReport] Special settlement date={today_ny.isoformat()} "
+                f"tag={special_info.formatted_label}"
+            )
 
         logger.info(f"[AfterMarketReport] Start pipeline mode={mode}")
 
@@ -169,7 +179,11 @@ class AfterMarketCog(commands.Cog):
 
             try:
                 embed = create_portfolio_report_embed(
-                    report_lines, hedge_analysis, runway, runway_stale
+                    report_lines,
+                    hedge_analysis,
+                    runway,
+                    runway_stale,
+                    report_date=today_ny,
                 )
             except Exception:
                 stats["users_failed"] += 1

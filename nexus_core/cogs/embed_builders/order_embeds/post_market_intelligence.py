@@ -1,12 +1,13 @@
 """盤後綜合風險與 AI 策略報告 Embed 建構函式。"""
 
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import discord
 
 from cogs.embed_builders._core import NexusEmbed
+from market_analysis.option_expiry_calendar import get_special_settlement_info
 from cogs.embed_builders._ansi_utils import (
     _clean_ansi,
     _safe_float,
@@ -133,6 +134,7 @@ def build_post_market_intelligence_embed(
     ai_commentary: Optional[str] = None,
     downside_fields: Optional[List[Tuple[str, str, bool]]] = None,
     report_failed: bool = False,
+    report_date: Optional[date | str] = None,
 ) -> List[discord.Embed]:
     """建立盤後綜合風險與 AI 策略報告 Embed (📋 盤後綜合風險與 AI 策略報告)
 
@@ -195,9 +197,14 @@ def build_post_market_intelligence_embed(
     else:
         embed_color = discord.Color.blue()
 
+    special_info = get_special_settlement_info(report_date)
+    description = "由 Nexus Seeker 風險引擎生成之每日風險控制結算報告。"
+    if special_info is not None:
+        description = f"{description}\n🏷️ {special_info.formatted_label}"
+
     embed = NexusEmbed(
         title="📋 報告：盤後綜合風險與 AI 策略",
-        description="由 Nexus Seeker 風險引擎生成之每日風險控制結算報告。",
+        description=description,
         color=embed_color,
         timestamp=datetime.now(timezone.utc),
     )
