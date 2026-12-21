@@ -13,6 +13,8 @@ from .option_quote import resolve_option_mid
 import market_time
 
 from models.quant import MacroRiskMetrics
+from services.hy_oas_service import get_hy_oas_state
+from .hy_oas_throttle import HyOasState
 from .dynamic_rollover.regime_hedge_sizing import (
     CASH_EQUIVALENT_SYMBOLS,
     LEVERAGED_LONG_ETF_LEVERAGE,
@@ -451,8 +453,15 @@ class PortfolioStatusOrchestrator:
                 total_vanna=self.total_vanna,
             )
             self.metrics = metrics
+            hy_oas_state: Optional[HyOasState] = None
+            try:
+                hy_oas_state = await get_hy_oas_state()
+            except Exception as exc:
+                logger.warning(f"讀取 HY OAS 節流閥狀態失敗，略過報告頂部顯示: {exc}")
             self.report_lines.extend(
-                format_macro_risk_report_core(metrics, self.spy_price)
+                format_macro_risk_report_core(
+                    metrics, self.spy_price, hy_oas_state=hy_oas_state
+                )
             )
 
         quality_notes: List[str] = []

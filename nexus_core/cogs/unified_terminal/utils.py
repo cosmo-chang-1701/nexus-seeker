@@ -11,6 +11,7 @@ from market_analysis.sentiment.skew_taxonomy import (
     POLYMARKET_MIN_POOL_USD,
 )
 from services.credit_spread_service import get_credit_spreads
+from services.hy_oas_service import refresh_and_evaluate_hy_oas
 from services.llm_service import is_memory_safe
 from services.market_data_service import BoundedCache
 
@@ -639,6 +640,15 @@ async def get_macro_overview_data(user_id: int) -> dict[str, Any]:
         logger.warning(f"信用利差取得失敗，面板顯示失敗標記: {e!r}")
         credit_spreads = {"hy": None, "ig": None}
 
+    # HY OAS 三段式曝險降速器狀態推進；任何失敗皆降級為 None，不影響 /market
+    hy_oas_state = None
+    try:
+        hy_oas_state = await refresh_and_evaluate_hy_oas(
+            credit_spreads=credit_spreads, vts_ratio=vts_val
+        )
+    except Exception as e:
+        logger.warning(f"HY OAS 節流閥評估失敗，降級為 None: {e!r}")
+
     result_data: dict[str, Any] = {
         "spx": spx,
         "spy_spot": spy_spot,
@@ -651,6 +661,7 @@ async def get_macro_overview_data(user_id: int) -> dict[str, Any]:
         "rrp": rrp,
         "fed_balance": fed_balance,
         "credit_spreads": credit_spreads,
+        "hy_oas_state": hy_oas_state,
         "ted_spread": ted_spread,
         "ted_cache_age_seconds": ted_cache_age,
         "ted_is_expired": ted_is_expired,

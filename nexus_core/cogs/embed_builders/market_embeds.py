@@ -15,6 +15,7 @@
 import discord
 import math
 
+from collections.abc import Mapping
 from datetime import date, datetime, time as dt_time, timezone
 from typing import Any, Dict, List, Optional
 import market_time
@@ -42,6 +43,19 @@ from cogs.embed_builders._core import (
 )
 from cogs.embed_builders._radar_freshness import FIXED_INCOME_SYMBOLS, assess_radar_row
 from market_analysis.macro_signals import SAHM_THRESHOLD
+from market_analysis.hy_oas_throttle import (
+    HY_OAS_TIERS,
+    RECOVERY_REQUIRED_DAYS,
+    TIER_CAUTION,
+    TIER_NORMAL,
+    TIER_REDUCE,
+    TIER_SYSTEMIC,
+    HyOasState,
+    HyOasTier,
+    classify_raw_tier,
+    format_hy_oas_action_flags,
+    tier_badge,
+)
 from market_analysis.macro_calendar_translator import translate_macro_event
 from market_analysis.index_microstructure import (
     classify_gamma_flip_zone,
@@ -3382,6 +3396,159 @@ def _format_ted_spread(macro_data: Dict[str, Any]) -> str:
     return f"{label}: {text}"
 
 
+def _coerce_hy_oas_state(raw: Any) -> Optional[HyOasState]:
+    """將 macro_data['hy_oas_state'] 安全正規化為 HyOasState；缺值或無效回 None。"""
+    if isinstance(raw, HyOasState):
+        return raw
+    if not isinstance(raw, Mapping):
+        return None
+    eff_raw = raw.get("effective_tier")
+    if eff_raw not in HY_OAS_TIERS:
+        return None
+    eff_tier: HyOasTier = eff_raw
+    raw_tier_val = raw.get("raw_tier")
+    raw_tier: HyOasTier = raw_tier_val if raw_tier_val in HY_OAS_TIERS else eff_tier
+    pend_val = raw.get("pending_tier")
+    pending_tier: Optional[HyOasTier] = pend_val if pend_val in HY_OAS_TIERS else None
+
+    raw_date = raw.get("last_fred_date")
+    last_fred_date: Optional[date] = None
+    if isinstance(raw_date, date) and not isinstance(raw_date, datetime):
+        last_fred_date = raw_date
+    elif isinstance(raw_date, str):
+        try:
+            last_fred_date = date.fromisoformat(raw_date.strip())
+        except ValueError:
+            last_fred_date = None
+
+    raw_breach = raw.get("consecutive_breach_days", 0)
+    breach_days = (
+        int(raw_breach)
+        if isinstance(raw_breach, (int, float)) and not isinstance(raw_breach, bool)
+        else 0
+    )
+    raw_streak = raw.get("recovery_streak_days", 0)
+    streak_days = (
+        int(raw_streak)
+        if isinstance(raw_streak, (int, float)) and not isinstance(raw_streak, bool)
+        else 0
+    )
+
+    return HyOasState(
+        effective_tier=eff_tier,
+        raw_tier=raw_tier,
+        pending_tier=pending_tier,
+        consecutive_breach_days=breach_days,
+        hysteresis_locked=bool(raw.get("hysteresis_locked", False)),
+        recovery_streak_days=streak_days,
+        last_fred_date=last_fred_date,
+        hy_oas=_to_float_or_none(raw.get("hy_oas")),
+        hy_oas_1m=_to_float_or_none(raw.get("hy_oas_1m")),
+        ig_oas=_to_float_or_none(raw.get("ig_oas")),
+        ig_oas_1m=_to_float_or_none(raw.get("ig_oas_1m")),
+        hy_ig_spread=_to_float_or_none(raw.get("hy_ig_spread")),
+        hy_ig_spread_1m=_to_float_or_none(raw.get("hy_ig_spread_1m")),
+        vts_ratio=_to_float_or_none(raw.get("vts_ratio")),
+        reason=str(raw.get("reason") or ""),
+    )
+
+
+def _hy_oas_tier_ansi_color(tier: HyOasTier) -> str:
+    if tier == TIER_SYSTEMIC:
+        return "\u001b[1;31m"
+    if tier in (TIER_CAUTION, TIER_REDUCE):
+        return "\u001b[1;33m"
+    return "\u001b[1;32m"
+
+
+def _fmt_hy_oas_bps_compact(value: Optional[float]) -> str:
+    if value is None or not math.isfinite(value):
+        return "--"
+    if abs(value - round(value)) < 1e-6:
+        return str(round(value))
+    return f"{value:.1f}"
+
+
+def _fmt_hy_oas_chg_compact(value: Optional[float]) -> str:
+    if value is None or not math.isfinite(value):
+        return "--"
+    if abs(value - round(value)) < 1e-6:
+        return f"{round(value):+d}"
+    return f"{value:+.1f}"
+
+
+def _format_hy_oas_risk_lines(
+    hy_state: Optional[HyOasState],
+    credit_spreads: Dict[str, Any],
+) -> List[str]:
+    """格式化聯動風控引擎欄位中的 HY OAS 三段式曝險降速器狀態列。"""
+    if hy_state is not None:
+        eff_tier = hy_state.effective_tier
+        ansi = _hy_oas_tier_ansi_color(eff_tier)
+        parts: List[str] = [f"{ansi}{tier_badge(eff_tier)}\u001b[0m"]
+        if hy_state.pending_tier is not None and hy_state.consecutive_breach_days == 1:
+            parts.append("\u001b[1;33m連 1 日達標預警（待次日確認或交叉確認）\u001b[0m")
+        if hy_state.hysteresis_locked:
+            parts.append(
+                f"\u001b[1;33m非對稱恢復倒數 {hy_state.recovery_streak_days}/{RECOVERY_REQUIRED_DAYS} 日\u001b[0m"
+            )
+        flags = format_hy_oas_action_flags(hy_state)
+        if flags:
+            parts.append("／".join(flags))
+
+        fred_str = (
+            hy_state.last_fred_date.isoformat()
+            if isinstance(hy_state.last_fred_date, date)
+            else "--"
+        )
+        metrics_line = (
+            f" │  ├─ HY OAS {_fmt_hy_oas_bps_compact(hy_state.hy_oas)} bps "
+            f"(1M {_fmt_hy_oas_chg_compact(hy_state.hy_oas_1m)})"
+            f"｜IG OAS {_fmt_hy_oas_bps_compact(hy_state.ig_oas)} bps "
+            f"(1M {_fmt_hy_oas_chg_compact(hy_state.ig_oas_1m)})"
+            f"｜HY−IG {_fmt_hy_oas_bps_compact(hy_state.hy_ig_spread)} bps"
+            f"｜{fred_str}"
+        )
+        return [f" ├─ 曝險降速器: {'｜'.join(parts)}", metrics_line]
+
+    # hy_oas_state 缺席時，僅依 credit_spreads 做純呈現回退（不動 VTS 等其他欄位）
+    hy_parsed = _parse_spread_diff_side(credit_spreads.get("hy"))
+    ig_parsed = _parse_spread_diff_side(credit_spreads.get("ig"))
+    hy_bps = float(hy_parsed[0]) if hy_parsed is not None else None
+    hy_1m = (
+        float(hy_parsed[1])
+        if hy_parsed is not None and hy_parsed[1] is not None
+        else None
+    )
+    fallback_tier = classify_raw_tier(hy_bps, hy_1m) or TIER_NORMAL
+    ansi = _hy_oas_tier_ansi_color(fallback_tier)
+    badge = tier_badge(fallback_tier)
+    if hy_parsed is not None:
+        ig_bps = float(ig_parsed[0]) if ig_parsed is not None else None
+        ig_1m = (
+            float(ig_parsed[1])
+            if ig_parsed is not None and ig_parsed[1] is not None
+            else None
+        )
+        diff = (
+            (hy_bps - ig_bps)
+            if (
+                hy_bps is not None
+                and ig_bps is not None
+                and ig_parsed is not None
+                and hy_parsed[2] == ig_parsed[2]
+            )
+            else None
+        )
+        return [
+            f" ├─ 曝險降速器: {ansi}{badge}\u001b[0m"
+            f"（HY {_fmt_hy_oas_bps_compact(hy_bps)} (1M {_fmt_hy_oas_chg_compact(hy_1m)})"
+            f"｜IG {_fmt_hy_oas_bps_compact(ig_bps)} (1M {_fmt_hy_oas_chg_compact(ig_1m)})"
+            f"｜HY−IG {_fmt_hy_oas_bps_compact(diff)}｜{hy_parsed[2].isoformat()}）"
+        ]
+    return [f" ├─ 曝險降速器: {ansi}{badge}\u001b[0m"]
+
+
 def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
     """
     建立美股總體經濟與大盤風險防禦指標 (Macro & Risk Dashboard) Embed。
@@ -3417,6 +3584,8 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
         or bool(macro_data.get("deep_breakdown_triple_lock", False))
     )
 
+    _hy_oas_state_obj = _coerce_hy_oas_state(macro_data.get("hy_oas_state"))
+
     # 決定顏色
     color = discord.Color.green()
     if (
@@ -3434,6 +3603,14 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
         or (_pre_buf is not None and _pre_buf < _FLIP_KNIFE_EDGE_PCT)
     ):
         color = discord.Color.gold()
+    if _hy_oas_state_obj is not None:
+        if _hy_oas_state_obj.effective_tier == TIER_SYSTEMIC:
+            color = discord.Color.red()
+        elif color == discord.Color.green():
+            if _hy_oas_state_obj.effective_tier == TIER_REDUCE:
+                color = discord.Color.orange()
+            elif _hy_oas_state_obj.effective_tier == TIER_CAUTION:
+                color = discord.Color.gold()
 
     embed = NexusEmbed(
         title="🌌 全局宏觀風控情報中心 (Macro Risk Control Hub)"
@@ -3741,17 +3918,24 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
     ]
     core_panel = "```ansi\n" + "\n".join(core_lines) + "\n```"
 
+    raw_credit = macro_data.get("credit_spreads")
+    credit_spreads: dict[str, Any] = raw_credit if isinstance(raw_credit, dict) else {}
+
     risk_lines = [
         f" ├─ 零 Gamma 踩踏: {short_gamma_status}",
         f" ├─ 經濟衰退警告: {recession_status}",
         f" ├─ 流動性狀態: {escape_win_display}",
+        *_format_hy_oas_risk_lines(_hy_oas_state_obj, credit_spreads),
         f" └─ 安全提領紅線: \u001b[1;31m${payout_threshold:,.0f}\u001b[0m",
     ]
     complacency_note = _complacency_note(macro_data, vix, us10y, wti)
     if complacency_note:
         risk_lines[-1] = risk_lines[-1].replace(" └─ ", " ├─ ", 1)
         risk_lines.append(complacency_note)
-    risk_panel = "```ansi\n" + "\n".join(risk_lines) + "\n```"
+    risk_inner = "\n".join(risk_lines)
+    if len(risk_inner) > 1024 - len("```ansi\n\n```"):
+        risk_inner = _truncate_with_boundary(risk_inner, 1024 - len("```ansi\n\n```"))
+    risk_panel = "```ansi\n" + risk_inner + "\n```"
 
     wti_val_str = (
         f"\u001b[1;33m${float(wti):.2f}\u001b[0m"
@@ -3782,8 +3966,6 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
         else "\u001b[1;31m獲取數據失敗\u001b[0m"
     )
 
-    raw_credit = macro_data.get("credit_spreads")
-    credit_spreads: dict[str, Any] = raw_credit if isinstance(raw_credit, dict) else {}
     today_et = _now_et().date()
     hy_spread = credit_spreads.get("hy")
     ig_spread = credit_spreads.get("ig")

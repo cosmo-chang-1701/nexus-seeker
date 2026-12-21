@@ -15,6 +15,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Optional, TypeGuard
 
+from market_analysis.hy_oas_throttle import (
+    RECOVERY_REQUIRED_DAYS,
+    HyOasState,
+    format_hy_oas_metrics_summary,
+    tier_badge,
+)
 from market_analysis.mdd_guard import MDD_LEVEL_LABELS, MDD_YELLOW_DD, STATE_YELLOW
 from market_analysis.push_engine.capital_guard import (
     CH4_DEEP_B_MAX_LOSS_PCT_NAV,
@@ -227,6 +233,7 @@ class ComplianceSnapshot:
     ch4_count: int = 0
     cash_scenario: Optional[str] = None
     ch4_reserve_available: Optional[bool] = None
+    hy_oas_state: Optional[HyOasState] = None
 
 
 @dataclass(frozen=True)
@@ -396,6 +403,17 @@ def _compliance_line(
                 f"（通道2: {ch2}/{profile.stage0_max_tickers}"
                 f"・通道3: {ch3}/{RS_MAX_ACTIVE}）"
             )
+    if compliance.hy_oas_state is not None:
+        hy_state = compliance.hy_oas_state
+        hy_items: list[str] = [f"HY OAS {tier_badge(hy_state.effective_tier)}"]
+        if hy_state.pending_tier is not None and hy_state.consecutive_breach_days == 1:
+            hy_items.append("連 1 日達標預警")
+        if hy_state.hysteresis_locked:
+            hy_items.append(
+                f"恢復倒數 {hy_state.recovery_streak_days}/{RECOVERY_REQUIRED_DAYS} 日"
+            )
+        hy_items.append(format_hy_oas_metrics_summary(hy_state))
+        parts.append(" / ".join(hy_items))
     return " ｜ ".join(parts)
 
 
