@@ -298,3 +298,66 @@ async def test_account_non_boxx_equity_none_when_boxx_qty_missing(env: _Env) -> 
     snap = await mod.load_account_snapshot(None, UID)
     assert snap.boxx_shares is None
     assert snap.non_boxx_equity is None
+
+
+async def test_account_core_index_equity_zero_calls_when_not_held(env: _Env) -> None:
+    await _cash(15_000.0)
+    await _holding("BOXX", json.dumps({"quantity": 200.0}))
+    with patch.object(
+        mod.market_data_service,
+        "get_quote",
+        AsyncMock(return_value={"c": 115.0}),
+    ) as mock_quote:
+        snap = await mod.load_account_snapshot(None, UID)
+    assert snap.core_index_equity == 0.0
+    assert snap.red_line >= 13_000.0
+    assert mock_quote.await_count == 1
+    mock_quote.assert_awaited_once_with("BOXX")
+
+
+async def test_account_core_index_equity_computed_for_spy_qqq_and_fail_closed(
+    env: _Env,
+) -> None:
+    await _cash(15_000.0)
+    await _holding("BOXX", json.dumps({"quantity": 100.0}))
+    await _holding("SPY", json.dumps({"quantity": 40.0}))
+    await _holding("QQQ", json.dumps({"quantity": 20.0}))
+
+    async def _quote(sym: str) -> dict[str, float]:
+        return {"BOXX": {"c": 115.0}, "SPY": {"c": 500.0}, "QQQ": {"c": 450.0}}[sym]
+
+    with patch.object(mod.market_data_service, "get_quote", side_effect=_quote):
+        snap = await mod.load_account_snapshot(None, UID)
+    assert snap.core_index_equity == pytest.approx(40.0 * 500.0 + 20.0 * 450.0)
+    assert snap.red_line >= 13_000.0
+
+    # SPY 報價缺失 → fail-closed None
+    async def _missing_spy(sym: str) -> dict[str, float]:
+        return {"BOXX": {"c": 115.0}, "QQQ": {"c": 450.0}}.get(sym, {})
+
+    with patch.object(mod.market_data_service, "get_quote", side_effect=_missing_spy):
+        snap_missing = await mod.load_account_snapshot(None, UID)
+    assert snap_missing.core_index_equity is None
+    assert "SPY 報價缺失" in snap_missing.unknown_reasons
+
+    # need_nav=False → core_index_equity 為 None
+    snap_no_nav = await mod.load_account_snapshot(None, UID, need_nav=False)
+    assert snap_no_nav.core_index_equity is None
+
+
+async def test_account_core_index_equity_skips_quotes_when_any_core_qty_none(
+    env: _Env,
+) -> None:
+    await _cash(15_000.0)
+    await _holding("BOXX", json.dumps({"quantity": 100.0}))
+    await _holding("QQQ", json.dumps({"quantity": 20.0}))
+    await _holding("SPY", "{}")
+    with patch.object(
+        mod.market_data_service,
+        "get_quote",
+        AsyncMock(return_value={"c": 115.0}),
+    ) as mock_quote:
+        snap = await mod.load_account_snapshot(None, UID)
+    assert snap.core_index_equity is None
+    assert "SPY 持股數量缺失" in snap.unknown_reasons
+    mock_quote.assert_awaited_once_with("BOXX")

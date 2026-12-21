@@ -755,6 +755,15 @@ def test_common_vetoes_and_fail_closed_edges() -> None:
         ).status
         == "VETOED"
     )
+    # 體制 A 持有核心指數 SPY/QQQ（$60k 中佔 $50k）不得排擠通道 4 衛星進場
+    assert (
+        evaluate_channel4(
+            _base_inputs(current_non_boxx_equity=60_000.0, core_index_equity=50_000.0),
+            REGIME_A,
+            NOW_ET,
+        ).status
+        == "ENTRY"
+    )
     assert (
         evaluate_channel4(
             _base_inputs(current_non_boxx_equity=None), REGIME_A, NOW_ET

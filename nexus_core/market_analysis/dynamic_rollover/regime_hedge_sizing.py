@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Iterable, Mapping, Optional, Sequence
 
+from market_analysis.regime_profile import RegimeRiskProfile
+
 # 現金等價物（淨 Delta 乘數 0，可動用資金）
 CASH_EQUIVALENT_SYMBOLS: frozenset[str] = frozenset({"BOXX", "BIL", "SHV", "SGOV"})
 # 反向 ETF 槓桿乘數
@@ -32,6 +34,14 @@ INVERSE_ETF_LEVERAGE: dict[str, float] = {
 }
 MINUS1X_ETF_SYMBOLS: frozenset[str] = frozenset({"PSQ", "SH"})
 MINUS3X_ETF_SYMBOLS: frozenset[str] = frozenset({"SQQQ", "SPXU", "SOXS"})
+# +2x 順勢槓桿加速 ETF（僅限擴張模式＋確認體制 A 突破）
+PLUS2X_ETF_SYMBOLS: frozenset[str] = frozenset({"QLD", "SSO"})
+LEVERAGED_LONG_ETF_LEVERAGE: dict[str, float] = {"QLD": 2.0, "SSO": 2.0}
+PLUS2X_MAX_NAV_PCT: float = 30.0
+PLUS2X_MIN_SPX_BUFFER_PCT: float = 1.0
+PLUS2X_MIN_SWING_TRADING_DAYS: int = 1
+PLUS2X_MAX_SWING_TRADING_DAYS: int = 10
+PLUS2X_STOP_MARKET_PCT: float = 5.0
 # 標普 500 寬基標的（−3x 對沖路由至 SPXU；其餘非半導體路由至 SQQQ）
 BROAD_SP500_SYMBOLS: frozenset[str] = frozenset({"SPY", "VOO", "SPX", "IVV", "SPLG"})
 # 半導體標的（對沖改用 SOXS；其餘依寬基／科技分別用 SPXU／SQQQ）
@@ -58,7 +68,7 @@ SEMICONDUCTOR_SYMBOLS: frozenset[str] = frozenset(
 
 # 等效淨 Delta 守門員（佔 NAV %）
 NET_DELTA_FLOOR_PCT: float = -120.0
-NET_DELTA_CEILING_PCT: float = 145.0
+NET_DELTA_CEILING_PCT: float = 160.0
 # 對沖模式目標淨 Delta（0%～-20% 區間中點）
 HEDGE_MODE_TARGET_NET_DELTA_PCT: float = -10.0
 HEDGE_MODE_NET_DELTA_RANGE_PCT: tuple[float, float] = (-20.0, 0.0)
@@ -267,13 +277,267 @@ def evaluate_minus3x_exit(
 
 
 def leverage_multiplier(symbol: str) -> float:
-    """現金等價物 0.0；反向 ETF 取其槓桿；其餘 +1.0。"""
+    """現金等價物 0.0；反向 ETF 與 +2x 槓桿 ETF 取其槓桿；其餘 +1.0。"""
     sym = symbol.upper()
     if sym in CASH_EQUIVALENT_SYMBOLS:
         return 0.0
     if sym in INVERSE_ETF_LEVERAGE:
         return INVERSE_ETF_LEVERAGE[sym]
+    if sym in LEVERAGED_LONG_ETF_LEVERAGE:
+        return LEVERAGED_LONG_ETF_LEVERAGE[sym]
     return 1.0
+
+
+@dataclass(frozen=True)
+class Plus2xBoostDecision:
+    """+2x 槓桿 ETF（QLD／SSO）順勢加速進場檢核結果。"""
+
+    symbol: str
+    allowed: bool
+    approved_value: float
+    max_allowed_value: float
+    post_trade_plus2x_pct: float
+    post_trade_net_delta_pct: float
+    stop_market_pct: float
+    max_hold_trading_days: int
+    margin_used_pct: float
+    reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Plus2xExitDecision:
+    """+2x 槓桿 ETF（QLD／SSO）1–10 交易日波段出場檢核結果。"""
+
+    symbol: str
+    should_exit: bool
+    reasons: tuple[str, ...]
+    stop_market_note: str
+
+
+def _is_finite_num(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def evaluate_plus2x_boost(
+    symbol: str,
+    nav: Optional[float],
+    target_value: Optional[float],
+    current_plus2x_value: Optional[float],
+    positions: Sequence[HedgePosition],
+    *,
+    profile: Optional[RegimeRiskProfile],
+    regime: str,
+    spx_buffer_pct: Optional[float],
+    vts_ratio: Optional[float],
+    has_stop_market: bool = True,
+) -> Plus2xBoostDecision:
+    """評估 +2x 槓桿 ETF（QLD／SSO）順勢加速進場資格與上限。
+
+    僅允許於擴張模式（AGGRESSIVE）且確認體制 A 突破（`spx_buffer_pct > +1.0%`
+    且 `vts_ratio ≤ 1.00`）時啟動；總 +2x 配置上限 30% NAV、買後等效淨 Delta
+    上限 +160% NAV，且強制掛載 STOP MARKET（0.0% 融資）。
+    """
+    sym = symbol.upper()
+    reasons: list[str] = []
+
+    if sym not in PLUS2X_ETF_SYMBOLS:
+        reasons.append(f"{sym} 非核准 +2x 槓桿 ETF（僅限 QLD／SSO）")
+    if profile is None or getattr(profile, "name", None) != "AGGRESSIVE":
+        reasons.append("僅擴張模式（AGGRESSIVE）可啟動 +2x 槓桿加速（基準模式禁止）")
+    if regime != "A":
+        reasons.append(f"目前體制為 {regime}（須為確認體制 A），禁止部署 +2x ETF")
+    if not has_stop_market:
+        reasons.append(
+            "未設定 STOP MARKET 市價停損（強制要求，0.0% 融資），禁止部署 +2x ETF"
+        )
+
+    nav_ok = _is_finite_num(nav) and nav is not None and nav > 0.0
+    target_ok = (
+        _is_finite_num(target_value) and target_value is not None and target_value > 0.0
+    )
+    current_ok = (
+        _is_finite_num(current_plus2x_value)
+        and current_plus2x_value is not None
+        and current_plus2x_value >= 0.0
+    )
+    buf_ok = _is_finite_num(spx_buffer_pct) and spx_buffer_pct is not None
+    vts_ok = _is_finite_num(vts_ratio) and vts_ratio is not None and vts_ratio >= 0.0
+    positions_ok = all(_is_finite_num(p.market_value) for p in positions)
+
+    if not nav_ok:
+        reasons.append("總資產（NAV）無效（fail-closed）")
+    if not target_ok:
+        reasons.append("目標買進金額無效（fail-closed）")
+    if not current_ok:
+        reasons.append("現有 +2x 持倉市值無效（fail-closed）")
+    if not positions_ok:
+        reasons.append("既有持倉市值包含無效數值（fail-closed）")
+    if not buf_ok:
+        reasons.append("SPX 緩衝距離無效（fail-closed）")
+    elif (
+        spx_buffer_pct is not None
+        and spx_buffer_pct <= PLUS2X_MIN_SPX_BUFFER_PCT + _GUARD_EPS
+    ):
+        reasons.append(
+            f"SPX 緩衝 {spx_buffer_pct:.2f}% 未突破 +{PLUS2X_MIN_SPX_BUFFER_PCT:.1f}% 門檻"
+        )
+    if not vts_ok:
+        reasons.append("VTS 比率無效（fail-closed）")
+    elif vts_ratio is not None and vts_ratio > 1.0 + _GUARD_EPS:
+        reasons.append(f"VTS={vts_ratio:.2f} > 1.00（逆價差未解除），禁止部署 +2x ETF")
+
+    if not (nav_ok and target_ok and current_ok and positions_ok):
+        return Plus2xBoostDecision(
+            symbol=sym,
+            allowed=False,
+            approved_value=0.0,
+            max_allowed_value=0.0,
+            post_trade_plus2x_pct=0.0,
+            post_trade_net_delta_pct=0.0,
+            stop_market_pct=PLUS2X_STOP_MARKET_PCT,
+            max_hold_trading_days=PLUS2X_MAX_SWING_TRADING_DAYS,
+            margin_used_pct=0.0,
+            reasons=tuple(reasons),
+        )
+
+    assert (
+        nav is not None
+        and target_value is not None
+        and current_plus2x_value is not None
+    )
+    before_net_delta_pct = equivalent_net_delta_pct(positions, nav)
+    post_trade_net_delta_pct = equivalent_net_delta_pct(
+        [*positions, HedgePosition(symbol=sym, market_value=float(target_value))], nav
+    )
+    if not (
+        _is_finite_num(before_net_delta_pct)
+        and _is_finite_num(post_trade_net_delta_pct)
+    ):
+        reasons.append("等效淨 Delta 計算結果非有限值（fail-closed）")
+        return Plus2xBoostDecision(
+            symbol=sym,
+            allowed=False,
+            approved_value=0.0,
+            max_allowed_value=0.0,
+            post_trade_plus2x_pct=0.0,
+            post_trade_net_delta_pct=0.0,
+            stop_market_pct=PLUS2X_STOP_MARKET_PCT,
+            max_hold_trading_days=PLUS2X_MAX_SWING_TRADING_DAYS,
+            margin_used_pct=0.0,
+            reasons=tuple(reasons),
+        )
+
+    post_trade_plus2x_pct = (
+        (float(current_plus2x_value) + float(target_value)) / float(nav) * 100.0
+    )
+
+    max_by_cap = max(
+        0.0, PLUS2X_MAX_NAV_PCT / 100.0 * float(nav) - float(current_plus2x_value)
+    )
+    before_delta_dollars = before_net_delta_pct / 100.0 * float(nav)
+    max_by_delta = max(
+        0.0,
+        (NET_DELTA_CEILING_PCT / 100.0 * float(nav) - before_delta_dollars) / 2.0,
+    )
+    max_allowed_value = min(max_by_cap, max_by_delta)
+
+    if post_trade_plus2x_pct > PLUS2X_MAX_NAV_PCT + _GUARD_EPS:
+        reasons.append(
+            f"+2x 總配置 {post_trade_plus2x_pct:.2f}% 超過 {PLUS2X_MAX_NAV_PCT:.0f}% NAV 上限"
+        )
+    if post_trade_net_delta_pct > NET_DELTA_CEILING_PCT + _GUARD_EPS:
+        reasons.append(
+            f"買進後等效淨 Delta {post_trade_net_delta_pct:.2f}% 超過 +{NET_DELTA_CEILING_PCT:.0f}% 天花板"
+        )
+
+    eligible_for_plus2x = (
+        sym in PLUS2X_ETF_SYMBOLS
+        and profile is not None
+        and getattr(profile, "name", None) == "AGGRESSIVE"
+        and regime == "A"
+        and buf_ok
+        and spx_buffer_pct is not None
+        and spx_buffer_pct > PLUS2X_MIN_SPX_BUFFER_PCT + _GUARD_EPS
+        and vts_ok
+        and vts_ratio is not None
+        and vts_ratio <= 1.0 + _GUARD_EPS
+        and has_stop_market is True
+    )
+    allowed = not reasons
+    return Plus2xBoostDecision(
+        symbol=sym,
+        allowed=allowed,
+        approved_value=float(target_value) if allowed else 0.0,
+        max_allowed_value=max_allowed_value if eligible_for_plus2x else 0.0,
+        post_trade_plus2x_pct=post_trade_plus2x_pct,
+        post_trade_net_delta_pct=post_trade_net_delta_pct,
+        stop_market_pct=PLUS2X_STOP_MARKET_PCT,
+        max_hold_trading_days=PLUS2X_MAX_SWING_TRADING_DAYS,
+        margin_used_pct=0.0,
+        reasons=tuple(reasons),
+    )
+
+
+def evaluate_plus2x_exit(
+    symbol: str,
+    holding_trading_days: Optional[int],
+    *,
+    regime: str,
+    spx_buffer_pct: Optional[float],
+    vts_ratio: Optional[float],
+) -> Plus2xExitDecision:
+    """檢查已持有的 +2x 槓桿 ETF（QLD／SSO）是否達 1–10 日波段上限或體制／VTS 轉弱出場。"""
+    sym = symbol.upper()
+    if sym not in PLUS2X_ETF_SYMBOLS:
+        return Plus2xExitDecision(
+            symbol=sym, should_exit=False, reasons=(), stop_market_note=""
+        )
+
+    reasons: list[str] = []
+    if (
+        holding_trading_days is not None
+        and not isinstance(holding_trading_days, bool)
+        and holding_trading_days >= PLUS2X_MAX_SWING_TRADING_DAYS
+    ):
+        reasons.append(
+            f"已持有 {holding_trading_days} 個交易日 ≥ 上限 {PLUS2X_MAX_SWING_TRADING_DAYS} 日"
+            f"（+2x 僅限 {PLUS2X_MIN_SWING_TRADING_DAYS}–{PLUS2X_MAX_SWING_TRADING_DAYS} 交易日波段，須於次日平倉）"
+        )
+    if regime != "A":
+        reasons.append(f"體制轉為 {regime}（非體制 A），觸發 +2x 槓桿 ETF 平倉轉回防禦")
+    if (
+        vts_ratio is not None
+        and not isinstance(vts_ratio, bool)
+        and math.isfinite(vts_ratio)
+        and vts_ratio > 1.0 + _GUARD_EPS
+    ):
+        reasons.append(
+            f"VTS={vts_ratio:.2f} > 1.00（波動率期限結構轉逆價差），觸發 +2x 槓桿 ETF 平倉"
+        )
+    if (
+        spx_buffer_pct is not None
+        and not isinstance(spx_buffer_pct, bool)
+        and math.isfinite(spx_buffer_pct)
+        and spx_buffer_pct < -_GUARD_EPS
+    ):
+        reasons.append(
+            f"SPX 緩衝 {spx_buffer_pct:.2f}% < 0.00%（跌破關鍵支撐），觸發 +2x 槓桿 ETF 平倉"
+        )
+
+    stop_market_note = (
+        f"全程須掛 STOP MARKET 市價停損（−{PLUS2X_STOP_MARKET_PCT:.1f}%，現金帳戶 0.0% 融資），"
+        "禁用窄價差 STOP_LIMIT"
+    )
+    return Plus2xExitDecision(
+        symbol=sym,
+        should_exit=bool(reasons),
+        reasons=tuple(reasons),
+        stop_market_note=stop_market_note,
+    )
 
 
 def equivalent_net_delta_pct(positions: Sequence[HedgePosition], nav: float) -> float:

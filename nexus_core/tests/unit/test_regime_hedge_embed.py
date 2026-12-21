@@ -85,6 +85,7 @@ def test_tier1_final_has_psq_stop_market_and_no_minus3x() -> None:
     assert "PSQ" in orders and "STOP MARKET" in orders and "−3.5%" in orders
     assert "禁用" in orders and "STOP_LIMIT" in orders
     assert "SQQQ" not in orders and "SOXS" not in orders
+    assert "守門區間 −120%～+160%" in _field(embed, "等效淨 Delta")
     assert "顧問建議" in str(embed.footer.text)
 
 

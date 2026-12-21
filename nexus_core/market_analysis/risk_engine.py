@@ -846,6 +846,9 @@ def get_macro_risk_metrics(
     # 🚀 NRO Telemetry Enhancement (Task 1)
     # 提供計算細節以便稽核對沖指令
     vix_scale_multiplier = vix_tier.get("sizing_multiplier", 1.0) if vix_tier else 1.0
+    portfolio_beta = (
+        round(net_exposure_dollars / user_capital, 2) if user_capital > 0 else 0.0
+    )
 
     return MacroRiskMetrics(
         net_exposure_dollars=round(net_exposure_dollars, 2),
@@ -862,6 +865,7 @@ def get_macro_risk_metrics(
         total_margin_used=round(total_margin_used, 2),
         total_vega=round(total_vega, 2),
         total_vanna=round(total_vanna, 2),
+        portfolio_beta=portfolio_beta,
         vix_tier_name=vix_tier_name,
         vix_scale_multiplier=vix_scale_multiplier,
     )
