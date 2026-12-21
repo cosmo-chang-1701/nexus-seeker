@@ -75,6 +75,11 @@ def create_mdd_yellow_embed(
         f"收盤時已無 {KEPT_CASH_EQUIVALENTS_TEXT} 以外的任何部位，也視為回到峰值。",
         _ADVISORY_ONLY,
     ]
+    if profile.name == "AGGRESSIVE":
+        description.insert(
+            1,
+            "核心底倉（SPY／QQQ）減半轉泊 BOXX，通道 4 既有部位立即清倉轉泊 BOXX。",
+        )
     embed = NexusEmbed(
         title="🟡 [P2] 30D 滾動回撤黃燈：降檔冷卻",
         description="\n".join(description),
@@ -106,6 +111,11 @@ def create_mdd_red_embed(
         f"紅燈須待 30D 回撤回升至 {red_dd * 100:.1f}% 以上才重新武裝。",
         _ADVISORY_ONLY,
     ]
+    if profile.name == "AGGRESSIVE":
+        description.insert(
+            1,
+            "積極模式強制退回保守模式並轉泊 100% BOXX，靜默鎖定 3 個交易日。",
+        )
     embed = NexusEmbed(
         title="🔴 [P0] 30D 滾動回撤紅燈：立即清倉，資金轉回 BOXX",
         description="\n".join(description),

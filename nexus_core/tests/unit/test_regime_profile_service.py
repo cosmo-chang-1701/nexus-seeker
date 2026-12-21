@@ -23,6 +23,7 @@ from services.regime_profile_service import (
     get_entry_profile,
     get_guard_profile,
     load_effective_inputs,
+    mode_target_label,
 )
 
 _UID = 105002
@@ -55,7 +56,34 @@ async def _setup(mode: str, state: ProfileSelectorState | None) -> None:
 
 
 async def _entry(regime: str | None = "A", unlock: bool | None = True) -> object:
-    return await get_entry_profile(_UID, live_regime=regime, live_unlock_full_cc=unlock)
+    return await get_entry_profile(
+        _UID, live_regime=regime, live_unlock_aggressive_equity=unlock
+    )
+
+
+@pytest.mark.asyncio
+async def test_entry_decoupled_from_cc_unlock() -> None:
+    await _setup(PROFILE_MODE_AUTO, _state())
+    assert (
+        await get_entry_profile(
+            _UID,
+            live_regime="A",
+            live_unlock_aggressive_equity=True,
+            live_unlock_full_cc=False,
+        )
+        == REGIME_PROFILE_AGGRESSIVE
+    )
+    assert (
+        await get_entry_profile(
+            _UID,
+            live_regime="A",
+            live_unlock_aggressive_equity=False,
+            live_unlock_full_cc=True,
+        )
+        == REGIME_PROFILE_CONSERVATIVE
+    )
+    assert mode_target_label(REGIME_PROFILE_CONSERVATIVE) == "保守 MDD ≤ 7.5%"
+    assert mode_target_label(REGIME_PROFILE_AGGRESSIVE) == "積極 MDD ≤ 16.0%"
 
 
 @pytest.mark.asyncio

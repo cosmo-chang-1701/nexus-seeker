@@ -25,7 +25,7 @@ __all__ = ["h"]
 @pytest.mark.parametrize(
     "profile,label",
     [
-        (REGIME_PROFILE_AGGRESSIVE, "[積極模式 12.0%]"),
+        (REGIME_PROFILE_AGGRESSIVE, "[積極模式 16.0%]"),
         (REGIME_PROFILE_CONSERVATIVE, "[保守模式 7.5%]"),
         (None, "[保守模式 7.5%]"),
     ],
@@ -45,10 +45,10 @@ def test_apply_mode_label_prefixes_once() -> None:
 def test_apply_mode_label_respects_title_limit() -> None:
     embed = NexusEmbed(title="x")
     embed.title = "長" * 300
-    apply_mode_label(embed, "[積極模式 12.0%]")
+    apply_mode_label(embed, "[積極模式 16.0%]")
     assert embed.title is not None
     assert len(embed.title) <= 256
-    assert embed.title.startswith("[積極模式 12.0%] ")
+    assert embed.title.startswith("[積極模式 16.0%] ")
 
 
 def test_apply_mode_label_empty_title() -> None:
@@ -81,7 +81,7 @@ async def test_p1_uses_entry_profile(h: Harness) -> None:
     ):
         await _emit(h.new_cog(), 12, _P1)
     title = h.mocks["notify"].await_args.kwargs["embed"].title
-    assert title == "[積極模式 12.0%] 卡片"
+    assert title == "[積極模式 16.0%] 卡片"
 
 
 async def test_p0_uses_guard_profile(h: Harness) -> None:

@@ -11,6 +11,7 @@ import pytest
 
 import database
 from cogs.settings_ui import (
+    REGIME_PROFILE_MODE_DESCRIPTIONS,
     SETTINGS_LABELS,
     AccountSettingsView,
     RegimeProfileModeSelect,
@@ -160,3 +161,10 @@ def test_embed_shows_effective_profile_before_first_evaluation() -> None:
         "🧭 **體制風控模式**: 設定：自動擴張／目前生效：基準（原因：尚未評估）"
         in _embed_core_field()
     )
+
+
+def test_mode_descriptions_distinguish_targets_and_decoupled_switches() -> None:
+    locked = REGIME_PROFILE_MODE_DESCRIPTIONS["LOCKED_CONSERVATIVE"]
+    auto = REGIME_PROFILE_MODE_DESCRIPTIONS["AUTO_SWITCH"]
+    assert "7.5%" in locked and len(locked) <= 100
+    assert "16.0%" in auto and "1.0%" in auto and "CC" in auto and len(auto) <= 100

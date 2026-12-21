@@ -15,6 +15,7 @@ from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     CASH_EQUIVALENT_SYMBOLS,
 )
 from market_analysis.mdd_guard import DrawdownReading
+from market_analysis.regime_profile import REGIME_PROFILE_AGGRESSIVE
 
 FIELD = ("🛡️ 30D 滾動回撤守門", "值", False)
 
@@ -72,3 +73,30 @@ def test_long_liquidation_list_keeps_whole_lines() -> None:
 
 def test_kept_cash_equivalents_text_matches_liquidation_filter() -> None:
     assert set(KEPT_CASH_EQUIVALENTS_TEXT.split("／")) == CASH_EQUIVALENT_SYMBOLS
+
+
+def test_aggressive_yellow_and_red_embeds_include_dual_mode_guidance() -> None:
+    yellow = create_mdd_yellow_embed(
+        _reading(-0.102),
+        FIELD,
+        profile=REGIME_PROFILE_AGGRESSIVE,
+        entry_profile=REGIME_PROFILE_AGGRESSIVE,
+    )
+    y_text = yellow.description or ""
+    assert "-10.0% 黃燈門檻" in y_text
+    assert (
+        "核心底倉（SPY／QQQ）減半轉泊 BOXX，通道 4 既有部位立即清倉轉泊 BOXX。"
+        in y_text
+    )
+    assert "由 40 股降為 20 股" in y_text and "槽位由 3 降為 2" in y_text
+
+    red = create_mdd_red_embed(
+        _reading(-0.141),
+        date(2026, 12, 4),
+        ["AAA：賣出 1 股"],
+        FIELD,
+        profile=REGIME_PROFILE_AGGRESSIVE,
+    )
+    r_text = red.description or ""
+    assert "-14.0% 紅燈門檻" in r_text
+    assert "積極模式強制退回保守模式並轉泊 100% BOXX，靜默鎖定 3 個交易日。" in r_text

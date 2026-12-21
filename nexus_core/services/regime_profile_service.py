@@ -21,6 +21,7 @@ from market_analysis.regime_profile import (
     REASON_DEBOUNCING,
     REASON_GUARD_HOLD,
     REASON_REGIME_NOT_A,
+    REGIME_PROFILE_AGGRESSIVE,
     REGIME_PROFILE_CONSERVATIVE,
     ProfileSelectorState,
     RegimeRiskProfile,
@@ -76,7 +77,8 @@ async def get_entry_profile(
     user_id: int,
     *,
     live_regime: Optional[str],
-    live_unlock_full_cc: Optional[bool],
+    live_unlock_aggressive_equity: Optional[bool] = None,
+    live_unlock_full_cc: Optional[bool] = None,
 ) -> RegimeRiskProfile:
     """新進場使用的參數組；固定基準、無狀態或讀取失敗一律基準版。"""
     mode, state, read_ok = await load_effective_inputs(user_id)
@@ -86,8 +88,20 @@ async def get_entry_profile(
         state,
         mode=mode,
         live_regime=live_regime,
+        live_unlock_aggressive_equity=live_unlock_aggressive_equity,
         live_unlock_full_cc=live_unlock_full_cc,
     )
+
+
+def mode_target_label(profile: Optional[RegimeRiskProfile]) -> str:
+    """回傳目前參數組的 MDD 設計目標文字（7.5%／16.0%）。"""
+    resolved = (
+        REGIME_PROFILE_AGGRESSIVE
+        if profile is not None and profile.name == "AGGRESSIVE"
+        else REGIME_PROFILE_CONSERVATIVE
+    )
+    mode = "積極" if resolved.name == "AGGRESSIVE" else "保守"
+    return f"{mode} MDD ≤ {abs(resolved.mdd_design_target_dd) * 100:.1f}%"
 
 
 def _held_entry_reason(state: ProfileSelectorState) -> str:

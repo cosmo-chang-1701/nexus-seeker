@@ -18,6 +18,7 @@ from market_analysis.push_engine.clock import ET_TZ
 from market_analysis.push_engine.router import route_regime
 from market_analysis.regime_profile import (
     PROFILE_MODE_AUTO,
+    REGIME_PROFILE_AGGRESSIVE,
     REGIME_PROFILE_CONSERVATIVE,
     ProfileSelectorState,
 )
@@ -303,14 +304,14 @@ async def test_entry_profile_outside_regime_a_never_queries_unlock() -> None:
     state = ProfileSelectorState(
         "AGGRESSIVE", "AGGRESSIVE", 3, date(2026, 11, 30), "ACTIVE", "A"
     )
-    unlock = AsyncMock(return_value=True)
     inputs = AsyncMock(return_value=(PROFILE_MODE_AUTO, state, True))
-    with (
-        patch(f"{_M}.regime_profile_service.load_effective_inputs", new=inputs),
-        patch(f"{_M}.is_covered_call_unlock_allowed", new=unlock),
-    ):
-        regime = route_regime(598.0, 600.0, 15.0, 0.9, False)
-        assert regime.regime == "B"
-        profile = await _load_entry_profile(1, regime)
-    assert profile == REGIME_PROFILE_CONSERVATIVE
-    unlock.assert_not_awaited()
+    with patch(f"{_M}.regime_profile_service.load_effective_inputs", new=inputs):
+        regime_b = route_regime(598.0, 600.0, 15.0, 0.9, False)
+        assert regime_b.regime == "B"
+        assert await _load_entry_profile(1, regime_b) == REGIME_PROFILE_CONSERVATIVE
+
+        # 體制 A、緩衝 +1.2%、VTS 0.95、CC 封鎖 → 積極權益仍解鎖（不依賴 CC 開關）
+        regime_a = route_regime(607.2, 600.0, 21.0, 0.95, True)
+        assert regime_a.unlock_aggressive_equity is True
+        assert regime_a.unlock_full_cc is False
+        assert await _load_entry_profile(1, regime_a) == REGIME_PROFILE_AGGRESSIVE

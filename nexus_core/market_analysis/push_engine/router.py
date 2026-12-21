@@ -34,6 +34,7 @@ REGIME_C_MAX_BUFFER_PCT: float = -GAMMA_FLIP_DEEP_BREACH_PCT
 REGIME_C_MIN_VIX: float = DEEP_BREAKDOWN_MIN_VIX
 REGIME_C_MIN_VTS_EXCLUSIVE: float = DEEP_BREAKDOWN_MIN_VTS
 REGIME_A_MIN_BUFFER_PCT: float = 0.0
+UNLOCK_AGGRESSIVE_EQUITY_MIN_BUFFER_PCT: float = 1.0
 UNLOCK_FULL_CC_MIN_BUFFER_PCT: float = 1.5
 CH4_MDD_CLOSE_THRESHOLD: float = MDD_YELLOW_DD
 CH4_MDD_RED_THRESHOLD: float = MDD_RED_DD
@@ -61,6 +62,7 @@ class RegimeDecision:
     allow_channel4: bool = False
     regime_b_zone: Optional[RegimeBZone] = None
     ch4_reduced_sizing: bool = False
+    unlock_aggressive_equity: bool = False
 
 
 def compute_spx_buffer_pct(
@@ -200,15 +202,24 @@ def route_regime(
         unlock = buffer > UNLOCK_FULL_CC_MIN_BUFFER_PCT + _EPS and (
             cc_open_blocked is False
         )
+        unlock_equity = (
+            buffer > UNLOCK_AGGRESSIVE_EQUITY_MIN_BUFFER_PCT + _EPS and not vts_blocked
+        )
         if unlock:
             cc_txt = "已解鎖完整 CC"
         elif cc_open_blocked is False:
             cc_txt = "緩衝未超過解鎖門檻，不解鎖完整 CC"
         else:
             cc_txt = "CC 開倉被擋或未知，不解鎖完整 CC"
+        if unlock_equity:
+            eq_txt = "已解鎖積極權益"
+        elif vts_blocked:
+            eq_txt = "VTS > 1.00 或未知，未解鎖積極權益"
+        else:
+            eq_txt = "緩衝未超過積極權益門檻，未解鎖積極權益"
         reasons_a: list[str] = [
             f"體制 A：緩衝 {buf_txt} ≥ {REGIME_A_MIN_BUFFER_PCT:.1f}%，"
-            f"僅開放通道 1；{cc_txt}"
+            f"僅開放通道 1；{cc_txt}；{eq_txt}"
         ]
         if vts_blocked:
             reasons_a.append(_vts_block_reason(vts_ratio))
@@ -228,6 +239,7 @@ def route_regime(
             allow_channel4=not mdd_blocked and not vts_blocked,
             regime_b_zone=None,
             ch4_reduced_sizing=False,
+            unlock_aggressive_equity=unlock_equity,
         )
 
     zone: RegimeBZone = (
