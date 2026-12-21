@@ -9,6 +9,12 @@ import time
 from typing import Literal, Optional
 
 from market_analysis import index_microstructure
+from market_analysis.hy_oas_throttle import (
+    INITIAL_HY_OAS_STATE,
+    HyOasState,
+    HyOasTier,
+    resolve_throttle_caps,
+)
 from market_analysis.index_microstructure import MarketRegimeInputs
 from market_analysis.push_engine.router import RegimeDecision, route_regime
 from market_analysis.regime_profile import (
@@ -21,6 +27,7 @@ from market_analysis.x_guards import (
     macro_state_from_decision,
 )
 from services import mdd_guard_service, regime_profile_service
+from services.hy_oas_service import get_hy_oas_state
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +63,8 @@ def _route(
     rolling_30d_mdd: Optional[float] = None,
     mdd_level: Optional[str] = None,
     guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    hy_oas_tier: Optional[HyOasTier] = None,
+    hy_oas_hysteresis_locked: bool = False,
 ) -> RegimeDecision:
     return route_regime(
         inputs.spy_spot,
@@ -66,7 +75,17 @@ def _route(
         rolling_30d_mdd=rolling_30d_mdd,
         mdd_level=mdd_level,
         guard_profile=guard_profile,
+        hy_oas_tier=hy_oas_tier,
+        hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
     )
+
+
+async def _load_hy_oas() -> HyOasState:
+    try:
+        return await get_hy_oas_state()
+    except Exception as e:
+        logger.warning(f"讀取 HY OAS 節流閥狀態失敗: {e}")
+        return INITIAL_HY_OAS_STATE
 
 
 async def _load_guard_profile(user_id: int) -> Optional[RegimeRiskProfile]:
@@ -113,11 +132,17 @@ async def get_shared_macro_state(
                 return UNKNOWN_MACRO
             inputs = _last_good[0]
 
+        hy_state = await _load_hy_oas()
         profile: Optional[RegimeRiskProfile] = None
         mdd_level: Optional[str] = None
         rolling_mdd: Optional[float] = None
         if user_id is not None:
             profile = await _load_guard_profile(user_id)
+            if (
+                profile is not None
+                and resolve_throttle_caps(hy_state).allow_aggressive_mode is False
+            ):
+                profile = REGIME_PROFILE_CONSERVATIVE
             mdd_level, rolling_mdd = await _load_mdd(user_id)
 
         decision = _route(
@@ -125,6 +150,8 @@ async def get_shared_macro_state(
             rolling_30d_mdd=rolling_mdd,
             mdd_level=mdd_level,
             guard_profile=(REGIME_PROFILE_CONSERVATIVE if profile is None else profile),
+            hy_oas_tier=hy_state.effective_tier,
+            hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
         )
         risk_mode: Optional[Literal["CONSERVATIVE", "AGGRESSIVE"]] = None
         target_pct: Optional[float] = None
@@ -140,6 +167,7 @@ async def get_shared_macro_state(
             mdd_known=rolling_mdd is not None,
             cc_open_blocked_known=False,
             stale_age_seconds=stale_age,
+            hy_oas_state=(None if hy_state == INITIAL_HY_OAS_STATE else hy_state),
         )
     except Exception as e:
         logger.warning(f"取得大盤體制狀態失敗: {str(e) or type(e).__name__}")

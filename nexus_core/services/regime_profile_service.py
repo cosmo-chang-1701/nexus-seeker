@@ -13,8 +13,17 @@ import logging
 from dataclasses import replace
 from typing import Optional
 
+from database.hy_oas_state import load_hy_oas_state
 from database.regime_profile_state import load_profile_state
 from database.user_settings import get_regime_profile_mode_strict
+from market_analysis.hy_oas_throttle import (
+    RECOVERY_REQUIRED_DAYS,
+    TIER_REDUCE,
+    TIER_SYSTEMIC,
+    effective_throttle_tier,
+    resolve_throttle_caps,
+    tier_badge,
+)
 from market_analysis.regime_profile import (
     PROFILE_MODE_AUTO,
     PROFILE_MODE_LOCKED,
@@ -30,6 +39,8 @@ from market_analysis.regime_profile import (
     guard_profile_of,
     reason_text,
 )
+
+from services.hy_oas_service import get_hy_oas_state_strict
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +81,9 @@ async def get_guard_profile(user_id: int) -> Optional[RegimeRiskProfile]:
         return None
     if state is None:
         return REGIME_PROFILE_CONSERVATIVE
+    hy_state, hy_ok = await get_hy_oas_state_strict()
+    if not hy_ok or not resolve_throttle_caps(hy_state).allow_aggressive_mode:
+        return REGIME_PROFILE_CONSERVATIVE
     return guard_profile_of(state)
 
 
@@ -81,6 +95,9 @@ async def get_entry_profile(
     live_unlock_full_cc: Optional[bool] = None,
 ) -> RegimeRiskProfile:
     """新進場使用的參數組；固定基準、無狀態或讀取失敗一律基準版。"""
+    hy_state, hy_ok = await get_hy_oas_state_strict()
+    if not hy_ok:
+        return REGIME_PROFILE_CONSERVATIVE
     mode, state, read_ok = await load_effective_inputs(user_id)
     if not read_ok or state is None:
         return REGIME_PROFILE_CONSERVATIVE
@@ -90,6 +107,8 @@ async def get_entry_profile(
         live_regime=live_regime,
         live_unlock_aggressive_equity=live_unlock_aggressive_equity,
         live_unlock_full_cc=live_unlock_full_cc,
+        hy_oas_tier=hy_state.effective_tier,
+        hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
     )
 
 
@@ -113,6 +132,28 @@ def _held_entry_reason(state: ProfileSelectorState) -> str:
     return "進場條件未成立"
 
 
+def _hy_oas_settings_note(user_id: int) -> str:
+    """同步讀取 HY OAS 狀態，僅於實質減碼／系統性壓力／遲滯鎖定或讀取失敗時附加說明。"""
+    try:
+        hy_state = load_hy_oas_state()
+    except Exception as e:
+        logger.warning(f"讀取 HY OAS 節流狀態失敗 (uid={user_id}): {e}")
+        return "｜HY OAS 節流狀態讀取失敗（安全降級基準）"
+    if hy_state is None:
+        return ""
+    eff_tier = effective_throttle_tier(
+        hy_state.effective_tier, hy_state.hysteresis_locked
+    )
+    if eff_tier not in (TIER_REDUCE, TIER_SYSTEMIC):
+        return ""
+    countdown = (
+        f"（非對稱恢復倒數 {hy_state.recovery_streak_days}/{RECOVERY_REQUIRED_DAYS} 日）"
+        if hy_state.hysteresis_locked
+        else ""
+    )
+    return f"｜HY OAS 節流：{tier_badge(eff_tier)}{countdown}"
+
+
 def describe_for_settings(user_id: int) -> str:
     """/settings 顯示用的一行說明（同步讀取）。"""
     mode, state, read_ok = _read_inputs(user_id)
@@ -122,6 +163,7 @@ def describe_for_settings(user_id: int) -> str:
     name, reason = explain_effective(mode, state)
     setting = PROFILE_MODE_DISPLAY.get(mode, PROFILE_MODE_DISPLAY[PROFILE_MODE_LOCKED])
     suffix = "（依最近一次收盤評估）"
+    hy_note = _hy_oas_settings_note(user_id)
 
     if name == "基準" and state is not None and state.guard_profile == "AGGRESSIVE":
         if reason == reason_text(replace(state, reason_code=REASON_GUARD_HOLD)):
@@ -129,6 +171,6 @@ def describe_for_settings(user_id: int) -> str:
         line = f"{abs(REGIME_PROFILE_CONSERVATIVE.mdd_yellow_dd) * 100:.1f}"
         return (
             f"設定：{setting}／進場：{name}（原因：{reason}）／"
-            f"MDD 門檻：擴張（降檔遲滯，回撤回到 −{line}% 以上才換回）{suffix}"
+            f"MDD 門檻：擴張（降檔遲滯，回撤回到 −{line}% 以上才換回）{suffix}{hy_note}"
         )
-    return f"設定：{setting}／目前生效：{name}（原因：{reason}）{suffix}"
+    return f"設定：{setting}／目前生效：{name}（原因：{reason}）{suffix}{hy_note}"

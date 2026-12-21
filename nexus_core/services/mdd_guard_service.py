@@ -42,6 +42,11 @@ from database.user_settings import get_regime_profile_mode_strict
 from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     CASH_EQUIVALENT_SYMBOLS,
 )
+from market_analysis.hy_oas_throttle import (
+    INITIAL_HY_OAS_STATE,
+    HyOasState,
+    HyOasTier,
+)
 from market_analysis.mdd_guard import (
     EVENT_RED_RELEASED,
     EVENT_YELLOW_RELEASED,
@@ -77,6 +82,7 @@ from market_analysis.regime_profile import (
     select_regime_profile,
     yellow_level_label,
 )
+from services.hy_oas_service import get_hy_oas_state, refresh_and_evaluate_hy_oas
 from services.notification_dispatcher import is_channel_enabled, notify
 from services.regime_profile_service import get_guard_profile
 
@@ -86,8 +92,7 @@ _MARKET_CLOSE_HOUR_ET = 16
 # 體制觀測的等待上限；逾時視為未知，避免卡住燈號推播
 _REGIME_OBSERVATION_TIMEOUT_SECONDS = 60.0
 _GUARD_READ_FAILED_NOTE = (
-    "守門參數讀取失敗：本欄暫以基準門檻（較嚴）顯示；"
-    "參數列毀損時燈號判定亦改用基準門檻"
+    "守門參數讀取失敗：本欄暫以基準門檻（較嚴）顯示；參數列毀損時燈號判定亦改用基準門檻"
 )
 
 
@@ -206,7 +211,24 @@ class _RegimeObservation:
     unlock_full_cc: Optional[bool] = None
 
 
-async def _fetch_regime_observation() -> _RegimeObservation:
+async def _refresh_hy_oas_safe() -> HyOasState:
+    """更新並讀取 HY OAS 節流閥狀態；任何例外不中斷 MDD 判定。"""
+    try:
+        return await refresh_and_evaluate_hy_oas()
+    except Exception as e:
+        logger.warning(f"[MddGuard] HY OAS 節流閥更新失敗，改讀既有狀態: {e}")
+        try:
+            return await get_hy_oas_state()
+        except Exception as inner:
+            logger.warning(f"[MddGuard] 讀取 HY OAS 既有狀態失敗: {inner}")
+            return INITIAL_HY_OAS_STATE
+
+
+async def _fetch_regime_observation(
+    *,
+    hy_oas_tier: Optional[HyOasTier] = None,
+    hy_oas_hysteresis_locked: bool = False,
+) -> _RegimeObservation:
     from market_analysis import index_microstructure, trading_orchestration
 
     try:
@@ -227,6 +249,8 @@ async def _fetch_regime_observation() -> _RegimeObservation:
         inputs.vix if inputs else None,
         inputs.vts_ratio if inputs else None,
         None if unlock is None else (not unlock),
+        hy_oas_tier=hy_oas_tier,
+        hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
     )
     return _RegimeObservation(
         decision.regime,
@@ -236,11 +260,19 @@ async def _fetch_regime_observation() -> _RegimeObservation:
     )
 
 
-async def _observe_regime() -> _RegimeObservation:
+async def _observe_regime(
+    *,
+    hy_oas_tier: Optional[HyOasTier] = None,
+    hy_oas_hysteresis_locked: bool = False,
+) -> _RegimeObservation:
     """收盤體制觀測；任何失敗回未知。僅在有使用者選自動模式時呼叫。"""
     try:
         return await asyncio.wait_for(
-            _fetch_regime_observation(), _REGIME_OBSERVATION_TIMEOUT_SECONDS
+            _fetch_regime_observation(
+                hy_oas_tier=hy_oas_tier,
+                hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
+            ),
+            _REGIME_OBSERVATION_TIMEOUT_SECONDS,
         )
     except Exception as e:
         logger.warning(f"[MddGuard] 體制觀測失敗，視為未知: {e!r}")
@@ -255,6 +287,9 @@ async def _update_selector(
     trade_date: date,
     mdd_state: str,
     reading: Optional[DrawdownReading],
+    *,
+    hy_oas_tier: Optional[HyOasTier] = None,
+    hy_oas_hysteresis_locked: bool = False,
 ) -> None:
     """依本次收盤觀測更新並持久化選擇器；失敗只記錄，不影響 MDD 判定與推播。"""
     try:
@@ -266,6 +301,8 @@ async def _update_selector(
             mdd_state=mdd_state,
             last_dd=None if reading is None else reading.dd,
             unlock_full_cc=observation.unlock_full_cc,
+            hy_oas_tier=hy_oas_tier,
+            hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
         )
         new_sel = await asyncio.to_thread(
             select_regime_profile,
@@ -531,6 +568,8 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
     except Exception as e:
         logger.error(f"[MddGuard] 交易日判定失敗，本次不更新體制參數組: {e}")
         selector_day = False
+    # 先刷新今日最新 FRED HY OAS 節流閥狀態，再推進收盤選擇器（不影響當次 MDD 既有門檻）
+    hy_state = await _refresh_hy_oas_safe()
     observation: Optional[_RegimeObservation] = None  # 每輪只觀測一次
     for uid in sorted(set(holders) | set(tracked)):
         try:
@@ -576,7 +615,10 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
                 user_observation = _RegimeObservation()
                 if mode == PROFILE_MODE_AUTO:
                     if observation is None:
-                        observation = await _observe_regime()
+                        observation = await _observe_regime(
+                            hy_oas_tier=hy_state.effective_tier,
+                            hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
+                        )
                     user_observation = observation
                 await _update_selector(
                     uid,
@@ -586,6 +628,8 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
                     trading_date,
                     transition.state.state,
                     reading,
+                    hy_oas_tier=hy_state.effective_tier,
+                    hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
                 )
             await _dispatch_events(
                 bot, uid, transition, reading, trading_date, guard, entry
