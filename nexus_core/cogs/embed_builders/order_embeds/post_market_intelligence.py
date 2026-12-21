@@ -1,6 +1,7 @@
 """盤後綜合風險與 AI 策略報告 Embed 建構函式。"""
 
 import re
+from collections.abc import Sequence
 from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -23,6 +24,7 @@ from cogs.embed_builders._embed_helpers import (
     _add_ansi_field_safely,
     _ansi_tree_lines,
     _parse_and_format_positions_table,
+    _safe_embed_field_value,
     format_runway_lines,
     no_title_suffix,
     split_embed_by_fields,
@@ -135,6 +137,7 @@ def build_post_market_intelligence_embed(
     downside_fields: Optional[List[Tuple[str, str, bool]]] = None,
     report_failed: bool = False,
     report_date: Optional[date | str] = None,
+    regime_status_fields: Sequence[tuple[str, str, bool]] | None = None,
 ) -> List[discord.Embed]:
     """建立盤後綜合風險與 AI 策略報告 Embed (📋 盤後綜合風險與 AI 策略報告)
 
@@ -592,6 +595,13 @@ def build_post_market_intelligence_embed(
     # ── 📉 投組下行風險（Sortino 為主、MDD / VaR / CVaR 為輔）──
     for name, value, inline in downside_fields or []:
         embed.add_field(name=name, value=value, inline=inline)
+
+    for name, value, inline in regime_status_fields or ():
+        embed.add_field(
+            name=name,
+            value=_safe_embed_field_value(value, "無體制狀態資料"),
+            inline=inline,
+        )
 
     embed.set_footer(text="盤後綜合策略簡報")
     all_embeds = split_embed_by_fields(embed, title_suffix=no_title_suffix)
