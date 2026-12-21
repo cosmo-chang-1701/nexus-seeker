@@ -1785,6 +1785,11 @@ class Ch1DryRunPhases:
                     sto_cap_records=snap.sto_cap_records,
                     ch4_active_ticker=ch4_active_ticker,
                     current_non_boxx_equity=account.non_boxx_equity,
+                    core_index_equity=(
+                        account.core_index_equity
+                        if account.core_index_equity is not None
+                        else 0.0
+                    ),
                     rolling_30d_mdd=rolling_30d_mdd,
                     mdd_level=mdd_level,
                     macro_events=tuple(macro_events),
@@ -1944,6 +1949,11 @@ class Ch1DryRunPhases:
             sto_cap_records=snap.sto_cap_records,
             ch4_active_ticker=ch4_active_ticker,
             current_non_boxx_equity=account.non_boxx_equity,
+            core_index_equity=(
+                account.core_index_equity
+                if account.core_index_equity is not None
+                else 0.0
+            ),
             rolling_30d_mdd=rolling_30d_mdd,
             mdd_level=mdd_level,
             macro_events=tuple(macro_events),
