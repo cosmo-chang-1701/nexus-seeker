@@ -16,6 +16,7 @@ from cogs.embed_builders._core import NexusEmbed
 
 from typing import Callable, List, Dict, Optional
 
+from market_analysis.uoa_telemetry import UOA_INTRADAY_REF_HINT
 from ui import panel_renderer
 from cogs.embed_builders._ansi_utils import (
     _clean_ansi,
@@ -34,6 +35,7 @@ UOA_HEURISTIC_DISCLOSURE = (
     "⚠️ SWEEP/BLOCK 為成交量整數手數啟發式代理判定，非真實 order-type 逐筆 tape 數據。"
 )
 UOA_OI_PREV_DAY_NOTE = "⚠️ OI 為前一交易日收盤未平倉量，非盤中即時數據；比例欄位為當日累積量對此固定值的比值。"
+UOA_INTRADAY_REF_NOTE: str = f"⚠️ {UOA_INTRADAY_REF_HINT}"
 
 
 def get_sqz_status_display(

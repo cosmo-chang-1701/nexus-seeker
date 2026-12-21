@@ -60,6 +60,11 @@ from market_analysis.trading_orchestration import (
     RRP_MATERIAL_BALANCE_BILLIONS,
     evaluate_recession_warning,
 )
+from market_analysis.uoa_telemetry import (
+    UOA_DIRECTION_FLIP_TAG,
+    UOA_INTRADAY_REF_HINT,
+    is_uoa_direction_flipped,
+)
 
 # `import database`（模組物件 + 呼叫時屬性存取）可以留在頂層：
 # `patch("database.get_full_user_context")` 改寫的是模組屬性，仍能攔截到。
@@ -2475,6 +2480,8 @@ def build_radar_scan_embed(
             for uoa_item in uoa_list:
                 if not isinstance(uoa_item, dict):
                     continue
+                if is_uoa_direction_flipped(uoa_item):
+                    continue
                 action_str = str(uoa_item.get("action", ""))
                 opt_type = str(uoa_item.get("type", "")).upper()
                 exp_str = uoa_item.get("expiry")
@@ -2496,6 +2503,7 @@ def build_radar_scan_embed(
                 u
                 for u in uoa_list
                 if isinstance(u, dict)
+                and not is_uoa_direction_flipped(u)
                 and "STO" in str(u.get("action", "")).upper()
                 and _radar_sto_eligible(u)
             ]
@@ -2504,7 +2512,9 @@ def build_radar_scan_embed(
                 [
                     s
                     for s in sto_strikes_raw
-                    if isinstance(s, dict) and _radar_sto_eligible(s)
+                    if isinstance(s, dict)
+                    and not is_uoa_direction_flipped(s)
+                    and _radar_sto_eligible(s)
                 ]
                 if isinstance(sto_strikes_raw, list)
                 else sto_strikes_raw
@@ -2567,7 +2577,13 @@ def build_radar_scan_embed(
                     else expiry_raw
                 )
                 vol_k = f"{u_vol / 1000.0:.0f}k" if u_vol >= 1000 else f"{u_vol:.0f}"
-                top_uoa_str = f"{icon} {expiry_short} ${u_strike:.1f}{u_type} ({u_action} {vol_k})"
+                if is_uoa_direction_flipped(top_u):
+                    top_uoa_str = (
+                        f"⚠️ {expiry_short} ${u_strike:.1f}{u_type} "
+                        f"({UOA_DIRECTION_FLIP_TAG})"
+                    )
+                else:
+                    top_uoa_str = f"{icon} {expiry_short} ${u_strike:.1f}{u_type} ({u_action} {vol_k})"
 
             # 6. 防洗盤絕對防守位 (Anti-Washout Stop Loss)
             atr_1d = _safe_float(r.get("atr_14"), 0.0)
@@ -2978,7 +2994,8 @@ def build_radar_scan_embed(
             "備註: EM Z-Score：(現價−前收)/週預期波動，±1 代表觸及預期區間上下緣。\n"
             "指標: SQZ 🟢多頭動能/🔴空頭動能，⏱️ 代表處於擠壓蓄力期，數值為動能。\n"
             "風控: 🛑 離場判定鐵律：嚴守 15 分鐘實體 K 線收盤撤退線 (過濾下影線流動性獵殺)。\n"
-            f"時效: {OPTION_DATA_TIMING_NOTE}。"
+            f"時效: {OPTION_DATA_TIMING_NOTE}。\n"
+            f"UOA: {UOA_INTRADAY_REF_HINT}。"
         )
         if page_has_proxy_put_wall:
             legend_notes += (
