@@ -899,6 +899,8 @@ async def test_execution_silence_gate_applies_and_cooldown_written(h: Harness) -
 # ════════════════════════════════════════════════════════════════════
 async def test_boxx_sweep_threshold_exactly_equal_and_just_short(h: Harness) -> None:
     """超額現金 = 現金儲備 − 13000：恰好 500 歸集、499.99 不歸集（皆由超額門檻決定）。"""
+    # 體制 A 會改為核心基地泊車；此處測 BOXX 歸集門檻故設體制 B
+    h.inputs = INPUTS_B
     h.prices["BOXX"] = 100.0
     h.user_ids = [1, 2]
     h.cash = {1: 13500.0, 2: 13499.99}
@@ -912,6 +914,7 @@ async def test_boxx_sweep_threshold_exactly_equal_and_just_short(h: Harness) -> 
 
 async def test_boxx_sweep_dynamic_threshold_is_note_only(h: Harness) -> None:
     """動態保留金（例如 20000）不得改變門檻：仍以固定 13000 計算。"""
+    h.inputs = INPUTS_B
     h.prices["BOXX"] = 100.0
     h.cash = {1: 14000.0}
     with patch(f"{M}.get_safety_payout_threshold", return_value=20000.0):
@@ -922,6 +925,7 @@ async def test_boxx_sweep_dynamic_threshold_is_note_only(h: Harness) -> None:
 
 
 async def test_boxx_sweep_missing_inputs_fail_closed(h: Harness) -> None:
+    h.inputs = INPUTS_B
     h.user_ids = [1, 2, 3]
     h.cash = {1: float("nan"), 2: None, 3: 50000.0}
     h.prices["BOXX"] = 0.0  # 無有效 BOXX 報價
