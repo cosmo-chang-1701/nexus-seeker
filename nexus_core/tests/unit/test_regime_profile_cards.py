@@ -276,7 +276,7 @@ def test_expanded_card_text() -> None:
     assert cards["ch4"][0] == "BE｜通道 4（<= 10.0%／T+4）｜P1｜買入 20 股"
     assert "上限 <= 0.60% NAV" in cards["ch4"][3]
     assert "右側第一段慢牛豁免建倉（20 股）｜P1｜買入 20 股" in cards["ch1_yellow"][0]
-    assert "MDD 等級：黃燈降檔 首段 20 股・單槽" in cards["ch1_yellow"][4]
+    assert "MDD 等級：黃燈降檔 首段 20 股・2 槽" in cards["ch1_yellow"][4]
     assert "下限 ≥ 20%" in cards["ch1_yellow"][4]
     assert "慢牛豁免建倉（40 股）" in cards["ch1_normal"][0]
     assert "MDD 等級：正常" in cards["ch1_normal"][4]
@@ -296,7 +296,7 @@ def test_expanded_p0_text() -> None:
         _p0_decision(CH4_ACTION_LIQUIDATE), NOW, profile=WIDE, guard_profile=WIDE
     )
     assert liquidate.red_line == (
-        "體制 C 或 30 日 MDD 觸及 −8.5% 強制清倉，立即市價全數出清轉泊 BOXX"
+        "體制 C 或 30 日 MDD 觸及 −10.0% 強制清倉，立即市價全數出清轉泊 BOXX"
     )
 
 
@@ -305,7 +305,7 @@ def test_p0_threshold_follows_guard_profile_not_entry_profile() -> None:
     liquidate = build_p0_card(
         _p0_decision(CH4_ACTION_LIQUIDATE), NOW, profile=BASE, guard_profile=WIDE
     )
-    assert "−8.5%" in (liquidate.red_line or "")
+    assert "−10.0%" in (liquidate.red_line or "")
     liquidate = build_p0_card(
         _p0_decision(CH4_ACTION_LIQUIDATE), NOW, profile=WIDE, guard_profile=BASE
     )

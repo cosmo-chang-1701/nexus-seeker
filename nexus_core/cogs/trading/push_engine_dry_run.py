@@ -87,6 +87,7 @@ from database.portfolio import get_user_portfolio
 from database.user_settings import get_all_user_ids, get_cash_reserve_strict
 from database.wall_break import get_wall_break_event
 from discord.ext import commands, tasks
+from market_analysis import vwap_utils
 from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     MINUS1X_ETF_SYMBOLS,
     MINUS3X_ETF_SYMBOLS,
@@ -97,9 +98,14 @@ from market_analysis.index_microstructure import (
     fetch_symbol_gex_metrics,
     get_market_regime_inputs,
 )
+from market_analysis.push_engine.capital_guard import (
+    compute_core_parking_plan,
+    evaluate_core_rotation,
+)
 from market_analysis.push_engine.card_payload import (
     CardRefused,
     P0CardPayload,
+    build_ch4_trailing_stop_card,
     build_long_stopout_card,
     build_long_stopout_lock_card,
     build_p0_card,
@@ -132,16 +138,20 @@ from market_analysis.push_engine.exits_hedge_cc import (
 from market_analysis.push_engine.exits_positions import (
     BREAKDOWN_RECENT_ENTRY_TRADING_DAYS,
     BREAKDOWN_SWING_LOOKBACK_SESSIONS,
+    CH4_ACTION_TRAILING_STOP,
     PRICE_EPS,
     StopOrderView,
+    compute_sma_10,
     detect_long_stop_touches,
     evaluate_ch4_breakeven_lock,
     evaluate_ch4_regime_or_mdd_exit,
     evaluate_ch4_time_stop,
+    evaluate_ch4_trailing_stop,
     evaluate_post_close_breakdown,
     evaluate_rs_leader_regime_exit,
     evaluate_stage0_time_stop,
     evaluate_tail_confirmation,
+    is_ch4_profit_protected,
 )
 from market_analysis.push_engine.router import RegimeDecision, route_regime
 from market_analysis.regime_profile import (
@@ -149,6 +159,7 @@ from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
     RegimeRiskProfile,
     effective_entry_profile,
+    format_unlock_switches,
     profile_mode_label,
 )
 from market_analysis.push_engine.silence_gate import (
@@ -223,6 +234,8 @@ EVENT_BOXX = "BOXX_SWEEP"
 EVENT_OVERDUE = "OVERDUE_ACTION"
 EVENT_DATA_GAP = "EXIT_DATA_INVALID"
 EVENT_CH4_MACRO_KEEP = "CH4_MACRO_KEEP"
+EVENT_CORE_ROTATION = "CORE_ROTATION"
+EVENT_CH4_TRAILING = "CH4_TRAILING_STOP"
 # 僅掃描控制面與日結去重所需的事件類別，避免高頻 CH1 / OPEX_REEVAL 列填滿 LOG_SCAN_LIMIT
 _CONTROL_EVENT_KINDS: tuple[str, ...] = (
     EVENT_REGIME,
@@ -233,6 +246,8 @@ _CONTROL_EVENT_KINDS: tuple[str, ...] = (
     EVENT_OVERDUE,
     EVENT_OPEX_ARCHIVE,
     EVENT_CH4_MACRO_KEEP,
+    EVENT_CORE_ROTATION,
+    EVENT_CH4_TRAILING,
 )
 
 # ── tick 排程（美東 ET）────────────────────────────────────────────────
@@ -491,8 +506,8 @@ class _RegimeMemory:
     """當日體制記憶：logged 為最近一筆 REGIME 列，known 為最近一個非 UNKNOWN 的體制。"""
 
     date_text: str
-    logged: tuple[str, bool]
-    known: Optional[tuple[str, bool]]
+    logged: tuple[str, bool, bool]
+    known: Optional[tuple[str, bool, bool]]
 
 
 # ── 單輪 tick 的暫存狀態（所有外部讀取都在此惰性、單輪一次）──────────────
@@ -560,6 +575,8 @@ class PushEngineDryRunCog(commands.Cog):
         self._stopout_card_seen: BoundedCache = BoundedCache(max_size=1024)
         self._ch4_exit_seen: BoundedCache = BoundedCache(max_size=256)
         self._pos_exit_seen: BoundedCache = BoundedCache(max_size=256)
+        self._core_rotation_seen: BoundedCache = BoundedCache(max_size=256)
+        self._ch4_trailing_seen: BoundedCache = BoundedCache(max_size=256)
         self._regime_state: Optional[_RegimeMemory] = None
         self._overdue_seen: BoundedCache = BoundedCache(max_size=256)
         self._unattributed_seen: BoundedCache = BoundedCache(max_size=512)
@@ -847,7 +864,7 @@ class PushEngineDryRunCog(commands.Cog):
             state,
             mode=mode,
             live_regime=decision.regime,
-            live_unlock_full_cc=decision.unlock_full_cc,
+            live_unlock_aggressive_equity=decision.unlock_aggressive_equity,
         )
         tick.entry_profiles[user_id] = profile
         return profile
@@ -1185,9 +1202,23 @@ class PushEngineDryRunCog(commands.Cog):
             raise
         if decision.allowed and has_live_dm:
             assert embed is not None and notif_channel is not None
-            apply_mode_label(
-                embed, await self._mode_label(tick, user_id, request.priority)
-            )
+            mode_label = await self._mode_label(tick, user_id, request.priority)
+            apply_mode_label(embed, mode_label)
+            if (
+                request.priority in ("P1", "P2")
+                and tick.regime_decision is not None
+                and tick.regime_decision.regime == "A"
+            ):
+                switch_line = format_unlock_switches(
+                    tick.regime_decision.unlock_aggressive_equity,
+                    tick.regime_decision.unlock_full_cc,
+                )
+                header_line = f"{mode_label} {switch_line}"
+                existing = embed.description or ""
+                if switch_line not in existing:
+                    embed.description = (
+                        f"{existing}\n{header_line}" if existing else header_line
+                    )
             sent = False
             maybe_queued = False
             try:
@@ -1473,8 +1504,8 @@ class PushEngineDryRunCog(commands.Cog):
         mem = self._regime_state
         if mem is not None and mem.date_text == tick.date_text:
             return mem
-        logged: Optional[tuple[str, bool]] = None
-        known: Optional[tuple[str, bool]] = None
+        logged: Optional[tuple[str, bool, bool]] = None
+        known: Optional[tuple[str, bool, bool]] = None
         for row in await self._require_log_rows(tick):  # 新到舊
             if row.get("event_kind") != EVENT_REGIME:
                 continue
@@ -1483,7 +1514,11 @@ class PushEngineDryRunCog(commands.Cog):
                 isinstance(payload, dict) and isinstance(payload.get("regime"), str)
             ):
                 continue
-            state = (str(payload["regime"]), payload.get("unlock_full_cc") is True)
+            state = (
+                str(payload["regime"]),
+                payload.get("unlock_aggressive_equity") is True,
+                payload.get("unlock_full_cc") is True,
+            )
             if logged is None:
                 logged = state
             if state[0] != "UNKNOWN":
@@ -1508,7 +1543,11 @@ class PushEngineDryRunCog(commands.Cog):
         )
         tick.regime = decision.regime
         tick.regime_decision = decision
-        current = (decision.regime, decision.unlock_full_cc)
+        current = (
+            decision.regime,
+            decision.unlock_aggressive_equity,
+            decision.unlock_full_cc,
+        )
         try:
             mem = await self._regime_memory(tick)
         except _LogUnavailable:
@@ -1548,8 +1587,156 @@ class PushEngineDryRunCog(commands.Cog):
             payload=self._regime_payload(decision, inputs),
         )
         self._regime_state = _RegimeMemory(tick.date_text, current, known_now)
+        if previous_known is not None and previous_known[0] != decision.regime:
+            try:
+                await self._dispatch_core_rotation_all(
+                    tick, previous_known[0], decision, inputs
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"[PushEngineDryRun] 核心基地輪動評估失敗（不阻擋體制階段）: {exc}"
+                )
         if decision.regime == "C":
             await self._evaluate_rs_leader_regime_c_positions(tick, decision)
+
+    async def _dispatch_core_rotation_all(
+        self,
+        tick: _Tick,
+        prev_regime: str,
+        decision: RegimeDecision,
+        inputs: Optional[MarketRegimeInputs],
+    ) -> None:
+        vts_ratio = inputs.vts_ratio if inputs is not None else None
+        if prev_regime in ("B", "C") and decision.regime == "A":
+            if (
+                decision.spx_buffer_pct is None
+                or decision.spx_buffer_pct < -1e-9
+                or vts_ratio is None
+                or vts_ratio > 1.00 + 1e-9
+            ):
+                return
+        elif not (prev_regime == "A" and decision.regime in ("B", "C")):
+            return
+
+        users = await self._all_user_ids()
+        if not users:
+            return
+        rows = await self._log_rows(tick)
+        for user_id in users:
+            seen_key = f"{tick.date_text}:{user_id}:{prev_regime}:{decision.regime}"
+            if self._core_rotation_seen.get(seen_key):
+                continue
+            if rows is not None and any(
+                row.get("event_kind") == EVENT_CORE_ROTATION
+                and row.get("user_id") == user_id
+                and isinstance(row.get("payload"), dict)
+                and row["payload"].get("prev_regime") == prev_regime
+                and row["payload"].get("new_regime") == decision.regime
+                for row in rows
+            ):
+                self._core_rotation_seen[seen_key] = True
+                continue
+            try:
+                await self._dispatch_core_rotation_user(
+                    tick, user_id, prev_regime, decision, vts_ratio, seen_key
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"[PushEngineDryRun] 使用者 {user_id} 核心基地輪動建議失敗（不阻擋體制階段）: {exc}"
+                )
+
+    async def _dispatch_core_rotation_user(
+        self,
+        tick: _Tick,
+        user_id: int,
+        prev_regime: str,
+        decision: RegimeDecision,
+        vts_ratio: Optional[float],
+        seen_key: str,
+    ) -> None:
+        snap = await asyncio.wait_for(
+            load_account_snapshot(self.bot, user_id, need_nav=True),
+            timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
+        )
+        boxx_shares = _finite(getattr(snap, "boxx_shares", None))
+        boxx_price = _finite(getattr(snap, "boxx_price", None))
+        boxx_value: Optional[float]
+        if boxx_shares is not None and boxx_shares == 0.0:
+            boxx_value = 0.0
+        elif (
+            boxx_shares is not None
+            and boxx_shares > 0.0
+            and boxx_price is not None
+            and boxx_price > 0.0
+        ):
+            boxx_value = boxx_shares * boxx_price
+        else:
+            boxx_value = None
+        cash = _finite(getattr(snap, "cash", None))
+        core_index_equity = _finite(getattr(snap, "core_index_equity", None))
+
+        advice = evaluate_core_rotation(
+            prev_regime,
+            decision.regime,
+            decision.spx_buffer_pct,
+            vts_ratio,
+            boxx_value,
+            cash,
+            core_index_equity,
+            red_line=SAFETY_PAYOUT_BASE,
+        )
+        if advice.direction == "NONE" or advice.amount <= 0.0:
+            return
+
+        if advice.direction == "BOXX_TO_CORE":
+            target_label = "／".join(advice.target_symbols)
+            title = f"[排程] 核心基地輪動｜BOXX → {target_label}"
+            action_line = (
+                f"體制 {prev_regime} → {decision.regime} 確認："
+                f"建議自 BOXX／超額現金輪動 ${advice.amount:,.0f} 至 {target_label}（Beta = 1.0）"
+            )
+            req_symbol = advice.target_symbols[0] if advice.target_symbols else "SPY"
+        else:
+            title = "[排程] 核心基地輪動｜SPY／QQQ → BOXX"
+            action_line = (
+                f"體制 {prev_regime} → {decision.regime}："
+                f"建議將核心指數 SPY／QQQ ${advice.amount:,.0f} 撤回 BOXX 重建防禦水位"
+            )
+            req_symbol = BOXX_SYMBOL
+
+        card = build_schedule_card(
+            title,
+            (
+                action_line,
+                f"嚴守安全提領紅線 ${advice.protected_red_line:,.0f} 不得動用",
+                *advice.reasons,
+            ),
+            tick.now_et,
+        )
+        payload = card.to_dict()
+        payload.update(
+            {
+                "action": advice.direction,
+                "direction": advice.direction,
+                "amount": _json_safe(advice.amount),
+                "protected_red_line": _json_safe(advice.protected_red_line),
+                "target_symbols": list(advice.target_symbols),
+                "prev_regime": prev_regime,
+                "new_regime": decision.regime,
+            }
+        )
+        await self._gate_and_record(
+            tick,
+            user_id,
+            SignalRequest(priority="P2", kind="SCHEDULED_EXECUTION", symbol=req_symbol),
+            event_kind=EVENT_CORE_ROTATION,
+            reasons=advice.reasons,
+            payload=payload,
+            embed=build_push_schedule_embed(card),
+            notif_channel="push_engine_p2_watch",
+            dedup_key=f"push_live_core_rotation_{user_id}_{prev_regime}_to_{decision.regime}_{tick.date_text}",
+        )
+        self._core_rotation_seen[seen_key] = True
 
     @staticmethod
     def _regime_payload(
@@ -1557,6 +1744,7 @@ class PushEngineDryRunCog(commands.Cog):
     ) -> dict[str, Any]:
         return {
             "regime": decision.regime,
+            "unlock_aggressive_equity": decision.unlock_aggressive_equity,
             "unlock_full_cc": decision.unlock_full_cc,
             "spx_buffer_pct": _json_safe(decision.spx_buffer_pct),
             "spot": _json_safe(inputs.spy_spot) if inputs else None,
@@ -1927,6 +2115,57 @@ class PushEngineDryRunCog(commands.Cog):
         cash = _finite(await asyncio.to_thread(get_cash_reserve_strict, user_id))
         if cash is None:
             return
+        regime_decision = tick.regime_decision
+        if regime_decision is not None and regime_decision.regime == "A":
+            vts_ratio = tick.inputs.vts_ratio if tick.inputs is not None else None
+            parking = compute_core_parking_plan(
+                regime_decision.regime,
+                regime_decision.spx_buffer_pct,
+                vts_ratio,
+                0.0,
+                cash,
+                red_line=SAFETY_PAYOUT_BASE,
+            )
+            if parking.allowed and parking.parkable_amount > 0.0:
+                target_label = "／".join(parking.target_symbols)
+                card = build_schedule_card(
+                    "[排程] 體制 A 核心基地泊車",
+                    (
+                        f"超額現金 ${parking.parkable_amount:,.2f}"
+                        f"（現金儲備扣除保留金 ${SAFETY_PAYOUT_BASE:,.0f}）",
+                        f"體制 A 已確認，建議將超額現金泊入 {target_label} 核心基地（Beta = 1.0），替代 BOXX",
+                        *parking.reasons,
+                    ),
+                    tick.now_et,
+                )
+                payload = card.to_dict()
+                if dynamic_note:
+                    payload["note"] = dynamic_note
+                payload["parking_plan"] = {
+                    "allowed": parking.allowed,
+                    "parkable_amount": _json_safe(parking.parkable_amount),
+                    "protected_red_line": _json_safe(parking.protected_red_line),
+                    "target_symbols": list(parking.target_symbols),
+                    "assumed_beta": _json_safe(parking.assumed_beta),
+                }
+                await self._gate_and_record(
+                    tick,
+                    user_id,
+                    SignalRequest(
+                        priority="P2",
+                        kind="BOXX_SWEEP",
+                        symbol=parking.target_symbols[0]
+                        if parking.target_symbols
+                        else "SPY",
+                    ),
+                    event_kind=EVENT_BOXX,
+                    reasons=parking.reasons,
+                    payload=payload,
+                    embed=build_push_schedule_embed(card),
+                    notif_channel="push_engine_p2_watch",
+                    dedup_key=f"push_live_boxx_{user_id}_{tick.date_text}",
+                )
+                return
         sweep = compute_boxx_sweep(cash, SAFETY_PAYOUT_BASE, boxx_price)
         if sweep is None:
             return
@@ -2906,6 +3145,7 @@ class PushEngineDryRunCog(commands.Cog):
         )
         meta = await asyncio.to_thread(push_state.get_ch4_meta, user_id, MODE, symbol)
         breakeven_locked = bool(meta.breakeven_locked) if meta is not None else False
+        current_stop_price = meta.stop_price if meta is not None else None
         broke_resistance = False
         wall = _finite(ch4_pos.breakout_wall)
         if wall is not None and wall > 0:
@@ -2914,8 +3154,30 @@ class PushEngineDryRunCog(commands.Cog):
                 broke_resistance = True
         profile = await self._entry_profile(tick, user_id)
         decision = evaluate_ch4_time_stop(
-            symbol, days, broke_resistance, breakeven_locked, profile=profile
+            symbol,
+            days,
+            broke_resistance,
+            breakeven_locked,
+            profile=profile,
+            entry_price=ch4_pos.avg_cost,
+            current_stop_price=current_stop_price,
+            ch4_path=ch4_pos.ch4_path,
         )
+        if is_ch4_profit_protected(
+            breakeven_locked,
+            entry_price=ch4_pos.avg_cost,
+            current_stop_price=current_stop_price,
+            profile=profile,
+        ):
+            await self._evaluate_ch4_trailing_stop_post_close(
+                tick,
+                user_id,
+                ch4_pos,
+                breakeven_locked=breakeven_locked,
+                current_stop_price=current_stop_price,
+                profile=profile,
+            )
+            return
         if not decision.should_act:
             return
         try:
@@ -2955,6 +3217,113 @@ class PushEngineDryRunCog(commands.Cog):
             notif_channel="push_engine_p0_risk",
             dedup_key=f"push_live_ch4_timestop_{user_id}_{symbol}_{tick.date_text}",
         )
+
+    async def _evaluate_ch4_trailing_stop_post_close(
+        self,
+        tick: _Tick,
+        user_id: int,
+        ch4_pos: push_state.EnginePosition,
+        *,
+        breakeven_locked: bool,
+        current_stop_price: Optional[float],
+        profile: RegimeRiskProfile,
+    ) -> None:
+        symbol = ch4_pos.symbol.upper()
+        seen_key = f"{tick.date_text}:{user_id}:{symbol}"
+        if self._ch4_trailing_seen.get(seen_key):
+            return
+        rows = await self._log_rows(tick)
+        if rows is None:
+            return
+        if any(
+            row.get("event_kind") == EVENT_CH4_TRAILING
+            and row.get("user_id") == user_id
+            and row.get("symbol") == symbol
+            for row in rows
+        ):
+            self._ch4_trailing_seen[seen_key] = True
+            return
+
+        sma_10: Optional[float] = None
+        try:
+            df_daily = await market_data_service.get_history_df(symbol, "1mo")
+            if (
+                df_daily is not None
+                and not getattr(df_daily, "empty", True)
+                and "Close" in df_daily.columns
+            ):
+                if hasattr(df_daily.index, "date"):
+                    df_daily = df_daily[df_daily.index.date <= tick.trade_date]
+                closes_series = pd.to_numeric(
+                    df_daily["Close"], errors="coerce"
+                ).dropna()
+                sma_10 = compute_sma_10([float(v) for v in closes_series.tolist()])
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] 取得 {symbol} 10MA 日線失敗: {exc}")
+
+        spot = await self._last_price(tick, symbol)
+        session_vwap: Optional[float] = None
+        try:
+            raw_vwap = _finite(
+                await vwap_utils.fetch_session_vwap(
+                    symbol, force_refresh=False, period="5d"
+                )
+            )
+            if raw_vwap is not None and raw_vwap > 0:
+                session_vwap = raw_vwap
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 取得 {symbol} Session VWAP 失敗（略過）: {exc}"
+            )
+
+        result = evaluate_ch4_trailing_stop(
+            symbol,
+            entry_price=ch4_pos.avg_cost,
+            current_price=spot,
+            current_stop_price=current_stop_price,
+            breakeven_locked=breakeven_locked,
+            sma_10=sma_10,
+            session_vwap=session_vwap,
+            ch4_path=ch4_pos.ch4_path,
+            profile=profile,
+        )
+        if not result.decision.should_act:
+            return
+        try:
+            card_obj = build_ch4_trailing_stop_card(
+                result,
+                tick.now_et,
+                current_stop_price=current_stop_price,
+                profile=profile,
+            )
+            card = card_obj.to_dict()
+        except CardRefused as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 通道 4 移動止盈更新卡被拒絕 ({symbol}): {exc}"
+            )
+            return
+        card["action"] = CH4_ACTION_TRAILING_STOP
+        card["suggested_stop_price"] = _json_safe(result.suggested_stop_price)
+        card["sma_10"] = _json_safe(result.sma_10)
+        card["session_vwap"] = _json_safe(result.session_vwap)
+        await self._gate_and_record(
+            tick,
+            user_id,
+            SignalRequest(
+                priority="P2",
+                kind="SCHEDULED_EXECUTION",
+                symbol=symbol,
+                channel=push_state.CHANNEL_CH4,
+            ),
+            event_kind=EVENT_CH4_TRAILING,
+            reasons=result.decision.reasons,
+            payload=card,
+            channel=push_state.CHANNEL_CH4,
+            embed=build_push_schedule_embed(card_obj),
+            notif_channel="push_engine_p2_watch",
+            dedup_key=f"push_live_ch4_trailing_{user_id}_{symbol}_{tick.date_text}",
+        )
+        self._ch4_trailing_seen[seen_key] = True
 
     async def _resolve_post_market_sto_flag(
         self,

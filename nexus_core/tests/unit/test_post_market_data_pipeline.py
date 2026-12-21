@@ -37,6 +37,8 @@ RISK_KEYS = {
     "net_delta_exposure_pct",
     "margin_heat_pct",
     "total_margin_used",
+    "portfolio_beta",
+    "portfolio_beta_target_band",
     "withdrawal_runway",
 }
 
@@ -55,6 +57,7 @@ def _metrics() -> MacroRiskMetrics:
         total_gamma=0.1,
         total_theta=4.0,
         total_margin_used=5000.0,
+        portfolio_beta=1.10,
     )
 
 
@@ -333,6 +336,8 @@ async def test_dispatch_ok_contract() -> None:
     assert raw["macro_snapshot"]["spy_price"] is None
     assert raw["aggregate_risk_metrics"]["margin_heat_pct"] == 12.0
     assert raw["aggregate_risk_metrics"]["net_delta_exposure_pct"] == 2.5
+    assert raw["aggregate_risk_metrics"]["portfolio_beta"] == 1.10
+    assert raw["aggregate_risk_metrics"]["portfolio_beta_target_band"] == "1.05x-1.15x"
     assert raw["pnl_attribution_since_entry"]["hedge_pnl"] == 3.0
     assert raw["pnl_attribution_since_entry"]["uncosted_count"] == 2
     assert len(raw["positions"]) == 20

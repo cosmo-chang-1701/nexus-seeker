@@ -35,7 +35,7 @@ USER = 7
 THU = date(2026, 12, 3)
 FRI = date(2026, 12, 4)
 CONS = "[保守模式 7.5%] "
-AGGR = "[積極模式 12.0%] "
+AGGR = "[積極模式 16.0%] "
 GUARD = "services.regime_profile_service.get_guard_profile"
 ENTRY = "services.wall_break_entry_service._load_entry_profile"
 

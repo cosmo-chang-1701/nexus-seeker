@@ -13,6 +13,10 @@ from .option_quote import resolve_option_mid
 import market_time
 
 from models.quant import MacroRiskMetrics
+from .dynamic_rollover.regime_hedge_sizing import (
+    CASH_EQUIVALENT_SYMBOLS,
+    LEVERAGED_LONG_ETF_LEVERAGE,
+)
 from .risk_engine import (
     evaluate_defense_status as evaluate_defense_status_core,
     BETA_HISTORY_PERIOD,
@@ -416,13 +420,14 @@ class PortfolioStatusOrchestrator:
         else:
             dividend_yield = dividend_val
 
-        if symbol.upper() == "BOXX":
+        sym_upper = symbol.upper()
+        if sym_upper in CASH_EQUIVALENT_SYMBOLS:
             beta_val = 0.0
         else:
             beta_strict = calculate_beta_strict(stock_hist, self.spy_hist)
             if beta_strict is None:
                 self.beta_estimated_symbols.append(symbol)
-                beta_val = 1.0
+                beta_val = LEVERAGED_LONG_ETF_LEVERAGE.get(sym_upper, 1.0)
             else:
                 beta_val = beta_strict
 
@@ -562,14 +567,17 @@ async def refresh_portfolio_greeks(
             price = float(quote.get("c") or 0.0) if quote else 0.0
             if price <= 0 and not df.empty:
                 price = float(df["Close"].iloc[-1])
+            sym_upper = sym.upper()
             beta_val: Optional[float]
-            if sym.upper() == "BOXX":
+            if sym_upper in CASH_EQUIVALENT_SYMBOLS:
                 beta_val = 0.0
             else:
                 beta_val = calculate_beta_strict(df, spy_df)
             return sym, {
                 "price": price,
-                "beta": 1.0 if beta_val is None else beta_val,
+                "beta": LEVERAGED_LONG_ETF_LEVERAGE.get(sym_upper, 1.0)
+                if beta_val is None
+                else beta_val,
                 "beta_estimated": beta_val is None,
                 "div_yield": 0.0 if div_val is None else div_val,
             }

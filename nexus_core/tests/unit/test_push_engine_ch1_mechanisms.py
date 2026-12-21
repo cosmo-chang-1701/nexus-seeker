@@ -63,6 +63,7 @@ def _regime() -> RegimeDecision:
         allow_inverse_etf=False,
         minus1x_band_pct=None,
         reasons=(),
+        unlock_aggressive_equity=True,
     )
 
 

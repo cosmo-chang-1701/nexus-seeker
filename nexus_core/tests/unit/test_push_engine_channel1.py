@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Optional
 
 import pytest
 
@@ -26,12 +26,17 @@ from market_analysis.push_engine.sto_cap import (
 NOW = datetime(2026, 12, 2, 12, 0, tzinfo=ET_TZ)
 
 
-def _regime(regime: Regime = "A", *, unlock: bool = True) -> RegimeDecision:
+def _regime(
+    regime: Regime = "A",
+    *,
+    unlock: bool = True,
+    unlock_cc: Optional[bool] = None,
+) -> RegimeDecision:
     a = regime == "A"
     return RegimeDecision(
         regime=regime,
         spx_buffer_pct=2.0,
-        unlock_full_cc=unlock,
+        unlock_full_cc=unlock if unlock_cc is None else unlock_cc,
         allow_channel1=a,
         allow_channel2=False,
         allow_channel3=False,
@@ -39,6 +44,7 @@ def _regime(regime: Regime = "A", *, unlock: bool = True) -> RegimeDecision:
         allow_inverse_etf=False,
         minus1x_band_pct=None,
         reasons=(),
+        unlock_aggressive_equity=unlock,
     )
 
 
@@ -540,6 +546,16 @@ def test_stage3_merged_stop_width_cap_8pct() -> None:
     )
     assert r.status == "VETOED"
     assert any("第三段風險" in x and "8.0%" in x for x in r.reasons)
+
+
+def test_stage3_decoupled_from_cc_unlock() -> None:
+    # CC 封鎖（unlock_full_cc=False）但積極多頭解鎖（unlock_aggressive_equity=True）→ 第三段放行
+    r_ok = evaluate_channel1(_stage3(), _regime(unlock=True, unlock_cc=False), NOW)
+    assert r_ok.status == "ENTRY", r_ok.reasons
+    # 積極多頭未解鎖（unlock_aggressive_equity=False）即使 CC 解鎖 → 第三段仍擋下
+    r_blocked = evaluate_channel1(_stage3(), _regime(unlock=False, unlock_cc=True), NOW)
+    assert r_blocked.status == "VETOED"
+    assert any("unlock_aggressive_equity" in x for x in r_blocked.reasons)
 
 
 def test_ch1_optional_vwap_m15_and_heavy_put_bto_guards() -> None:

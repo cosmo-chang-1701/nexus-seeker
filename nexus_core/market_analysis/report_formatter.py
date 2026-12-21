@@ -1,5 +1,9 @@
 from typing import List, Dict, Any, Optional, Union
-from models.quant import MacroRiskMetrics
+from models.quant import (
+    PORTFOLIO_BETA_TARGET_MAX,
+    PORTFOLIO_BETA_TARGET_MIN,
+    MacroRiskMetrics,
+)
 
 # Discord/Telegram 排版優化常數
 ZWS = "\u200b"  # 零寬空格
@@ -27,6 +31,7 @@ def format_macro_risk_report(
         total_margin_used = metrics.total_margin_used
         total_vega = metrics.total_vega
         total_vanna = metrics.total_vanna
+        portfolio_beta = metrics.portfolio_beta
     else:
         exposure_pct = metrics["exposure_pct"]
         net_exposure_dollars = metrics["net_exposure_dollars"]
@@ -39,6 +44,7 @@ def format_macro_risk_report(
         total_margin_used = metrics["total_margin_used"]
         total_vega = metrics.get("total_vega", 0.0)
         total_vanna = metrics.get("total_vanna", 0.0)
+        portfolio_beta = metrics.get("portfolio_beta", 0.0)
 
     DELTA_THRESHOLD_PCT = 15.0
 
@@ -61,6 +67,10 @@ def format_macro_risk_report(
         f"🔹 **淨 SPY Delta 曝險:** `${net_exposure_dollars:,.0f}` (等效 `{total_beta_delta:+.1f}` 股)\n"
     )
     lines.append(f" └─ {delta_status}\n{advice}\n")
+    lines.append(
+        f"🔹 **整體投組 Beta:** `{portfolio_beta:.2f}x`（目標區間 "
+        f"{PORTFOLIO_BETA_TARGET_MIN:.2f}x–{PORTFOLIO_BETA_TARGET_MAX:.2f}x）\n"
+    )
     lines.append(EMPTY_LINE)
 
     # Gamma

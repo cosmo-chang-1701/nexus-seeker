@@ -525,8 +525,10 @@ def evaluate_channel1(
         geometry.extend(g)
     else:
         reasons.extend(_check_stage3(i))
-        if not regime.unlock_full_cc:
-            reasons.append("第三段：尚未解鎖完整 CC（unlock_full_cc 為否）")
+        if not regime.unlock_aggressive_equity:
+            reasons.append(
+                "第三段：尚未解鎖積極多頭額度（unlock_aggressive_equity 為否）"
+            )
         if i.merged_stop_price is not None and math.isfinite(i.merged_stop_price):
             stop = i.merged_stop_price
             # 第三段停損取合併停損，風險與停損保持一致。

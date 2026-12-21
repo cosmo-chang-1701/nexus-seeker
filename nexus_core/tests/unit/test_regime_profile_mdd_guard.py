@@ -87,26 +87,26 @@ def ev(
 def test_thresholds_per_profile() -> None:
     assert g.thresholds_for(REGIME_PROFILE_CONSERVATIVE) == g.CONSERVATIVE_THRESHOLDS
     assert g.CONSERVATIVE_THRESHOLDS == g.MddThresholds(-0.05, -0.068)
-    assert AGGRESSIVE == g.MddThresholds(-0.085, -0.11)
+    assert AGGRESSIVE == g.MddThresholds(-0.10, -0.14)
 
 
 def test_aggressive_state_machine_boundaries() -> None:
     start = g.INITIAL_MDD_STATE
-    calm = ev(start, -0.07, AGGRESSIVE)
+    calm = ev(start, -0.09, AGGRESSIVE)
     assert calm.state.state == g.STATE_NORMAL and calm.events == ()
     assert calm.state.pending_push is None
-    assert ev(start, -0.085, AGGRESSIVE).state.state == g.STATE_YELLOW
-    assert ev(start, -0.1099, AGGRESSIVE).state.state == g.STATE_YELLOW
-    assert ev(start, -0.11, AGGRESSIVE).state.state == g.STATE_RED
+    assert ev(start, -0.10, AGGRESSIVE).state.state == g.STATE_YELLOW
+    assert ev(start, -0.1399, AGGRESSIVE).state.state == g.STATE_YELLOW
+    assert ev(start, -0.14, AGGRESSIVE).state.state == g.STATE_RED
 
 
 def test_rearm_line_follows_red_threshold() -> None:
-    red = ev(g.INITIAL_MDD_STATE, -0.12, AGGRESSIVE).state
-    released = ev(red, -0.12, AGGRESSIVE, date(2026, 12, 7)).state
+    red = ev(g.INITIAL_MDD_STATE, -0.141, AGGRESSIVE).state
+    released = ev(red, -0.141, AGGRESSIVE, date(2026, 12, 7)).state
     assert released.state == g.STATE_YELLOW and released.red_armed is False
     day = date(2026, 12, 8)
-    assert ev(released, -0.111, AGGRESSIVE, day).state.red_armed is False
-    assert ev(released, -0.109, AGGRESSIVE, day).state.red_armed is True
+    assert ev(released, -0.141, AGGRESSIVE, day).state.red_armed is False
+    assert ev(released, -0.139, AGGRESSIVE, day).state.red_armed is True
 
 
 def test_baseline_report_field_is_unchanged() -> None:
@@ -150,49 +150,53 @@ def test_baseline_embeds_are_unchanged() -> None:
 def test_aggressive_report_field_and_embeds() -> None:
     field = g.format_mdd_report_field(
         view(g.STATE_YELLOW),
-        reading(-0.09),
+        reading(-0.102),
         thresholds=AGGRESSIVE,
         yellow_label=yellow_level_label(REGIME_PROFILE_AGGRESSIVE),
     )
-    assert "距 -8.5% 黃燈安全空間：-0.50%" in field[1]
-    assert "距 -11.0% 紅燈安全空間：+2.00%" in field[1]
-    assert "目前 MDD 等級：黃燈降檔 首段 20 股・單槽" in field[1]
+    assert "距 -10.0% 黃燈安全空間：-0.20%" in field[1]
+    assert "距 -14.0% 紅燈安全空間：+3.80%" in field[1]
+    assert "目前 MDD 等級：黃燈降檔 首段 20 股・2 槽" in field[1]
 
     yellow = create_mdd_yellow_embed(
-        reading(-0.09),
+        reading(-0.102),
         field,
         profile=REGIME_PROFILE_AGGRESSIVE,
         entry_profile=REGIME_PROFILE_AGGRESSIVE,
     )
     text = yellow.description or ""
-    assert "已觸及 -8.5% 黃燈門檻" in text
+    assert "已觸及 -10.0% 黃燈門檻" in text
+    assert (
+        "核心底倉（SPY／QQQ）減半轉泊 BOXX，通道 4 既有部位立即清倉轉泊 BOXX。" in text
+    )
     assert "由 40 股降為 20 股（慢牛豁免同為 20 股；三段合計一手 100 股）" in text
-    assert "槽位由 3 降為 1" in text
+    assert "槽位由 3 降為 2" in text
 
     red = create_mdd_red_embed(
-        reading(-0.112), UNTIL, [], field, profile=REGIME_PROFILE_AGGRESSIVE
+        reading(-0.141), UNTIL, [], field, profile=REGIME_PROFILE_AGGRESSIVE
     )
     text = red.description or ""
-    assert "已觸及 -11.0% 紅燈門檻" in text
-    assert "回升至 -11.0% 以上才重新武裝" in text
+    assert "已觸及 -14.0% 紅燈門檻" in text
+    assert "積極模式強制退回保守模式並轉泊 100% BOXX，靜默鎖定 3 個交易日。" in text
+    assert "回升至 -14.0% 以上才重新武裝" in text
     assert "-6.8%" not in text
 
 
 def test_guard_and_entry_profiles_can_diverge() -> None:
     embed = create_mdd_yellow_embed(
-        reading(-0.09),
+        reading(-0.102),
         (g.MDD_FIELD_NAME, "值", False),
         profile=REGIME_PROFILE_AGGRESSIVE,
         entry_profile=REGIME_PROFILE_CONSERVATIVE,
     )
     text = embed.description or ""
-    assert "已觸及 -8.5% 黃燈門檻" in text
+    assert "已觸及 -10.0% 黃燈門檻" in text
     assert "由 30 股降為 15 股（慢牛豁免同為 15 股；三段合計一手 100 股）" in text
     assert "槽位由 2 降為 1" in text
 
 
 def test_yellow_label_only_affects_yellow() -> None:
-    label = "黃燈降檔 首段 20 股・單槽"
+    label = "黃燈降檔 首段 20 股・2 槽"
     assert g.mdd_level_label(view(g.STATE_NORMAL), yellow_label=label) == "正常"
     assert g.mdd_level_label(view(g.STATE_YELLOW), yellow_label=label) == label
     assert (

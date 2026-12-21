@@ -201,6 +201,7 @@ class Ch4Inputs:
     sto_cap_records: tuple[StoCapRecord, ...] = ()
     ch4_active_ticker: Optional[str] = None
     current_non_boxx_equity: Optional[float] = None
+    core_index_equity: float = 0.0
     rolling_30d_mdd: Optional[float] = None
     mdd_level: Optional[str] = None
     has_monthly_bto_call_dte14: bool = False
@@ -240,6 +241,7 @@ class Ch4PathCInputs:
     sto_cap_records: tuple[StoCapRecord, ...] = ()
     ch4_active_ticker: Optional[str] = None
     current_non_boxx_equity: Optional[float] = None
+    core_index_equity: float = 0.0
     rolling_30d_mdd: Optional[float] = None
     mdd_level: Optional[str] = None
     macro_events: tuple[MacroEvent, ...] = ()
@@ -717,7 +719,11 @@ def evaluate_channel4(
 
     # 跨通道權益預算與零股計算（名目上限 / NAV 風險上限 / 剩餘預算）
     budget = available_equity_budget(
-        regime.regime, inputs.nav, inputs.current_non_boxx_equity, profile=profile
+        regime.regime,
+        inputs.nav,
+        inputs.current_non_boxx_equity,
+        profile=profile,
+        core_index_equity=inputs.core_index_equity,
     )
     sizing = compute_ch4_shares(
         inputs.nav,
@@ -1182,7 +1188,11 @@ def evaluate_channel4_path_c(
 
     # 17 零股計算
     budget = available_equity_budget(
-        regime.regime, inputs.nav, inputs.current_non_boxx_equity, profile=profile
+        regime.regime,
+        inputs.nav,
+        inputs.current_non_boxx_equity,
+        profile=profile,
+        core_index_equity=inputs.core_index_equity,
     )
     sizing = compute_ch4_shares(
         inputs.nav,

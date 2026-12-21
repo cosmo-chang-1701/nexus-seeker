@@ -41,6 +41,22 @@ def test_macro_state(
     assert g.macro_allows_priority(state) is priority
 
 
+def test_macro_state_unlock_switches_and_cc_unknown() -> None:
+    dec = route_regime(101.2, 100.0, 21.0, 0.95, True)
+    known_cc = g.macro_state_from_decision(dec, vix=21.0, vts_ratio=0.95)
+    assert known_cc.unlock_aggressive_equity is True
+    assert known_cc.unlock_full_cc is False
+    assert known_cc.unlock_status_label == "積極權益：已解鎖／CC 開倉：封鎖"
+
+    unknown_cc = g.macro_state_from_decision(
+        dec, vix=21.0, vts_ratio=0.95, cc_open_blocked_known=False
+    )
+    assert unknown_cc.unlock_aggressive_equity is True
+    assert unknown_cc.unlock_full_cc is None
+    assert unknown_cc.unlock_status_label == "積極權益：已解鎖／CC 開倉：未評估"
+    assert g.UNKNOWN_MACRO.unlock_status_label == "積極權益：未評估／CC 開倉：未評估"
+
+
 @pytest.mark.parametrize("prefix", ["🔴", "🚨", "🛑", "⛔"])
 def test_protective_alert_kept_when_degraded(prefix: str) -> None:
     text = f"{prefix} 跌破停損"

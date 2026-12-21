@@ -28,6 +28,7 @@ from market_analysis.push_engine.sto_cap import (
     classify_sto_dte_bucket,
     effective_confirmed_sto_cap,
 )
+from market_analysis.regime_profile import format_unlock_switches
 from market_analysis.room_threshold import _ROOM_STOP_ATR_15M_MULTIPLIER
 
 if TYPE_CHECKING:
@@ -104,8 +105,18 @@ class MacroState:
     risk_mode: Optional[Literal["CONSERVATIVE", "AGGRESSIVE"]] = None
     # MDD 設計目標，百分比正值（7.5 即 MDD ≤ 7.5%）
     mdd_design_target_pct: Optional[float] = None
+    # 兩組獨立開關：積極權益解鎖（SPX > +1.0% 且 VTS ≤ 1.00）與 CC 開倉解鎖（含衰退警告）
+    unlock_aggressive_equity: Optional[bool] = None
+    unlock_full_cc: Optional[bool] = None
     # 沿用舊快照時的年齡（秒）；None 代表本次即時取得
     stale_age_seconds: Optional[float] = None
+
+    @property
+    def unlock_status_label(self) -> str:
+        """積極權益與 CC 開倉開關狀態文字。"""
+        return format_unlock_switches(
+            self.unlock_aggressive_equity, self.unlock_full_cc
+        )
 
     @property
     def detail_label(self) -> str:
@@ -154,6 +165,7 @@ def macro_state_from_decision(
     risk_mode: Optional[Literal["CONSERVATIVE", "AGGRESSIVE"]] = None,
     mdd_design_target_pct: Optional[float] = None,
     mdd_known: bool = False,
+    cc_open_blocked_known: bool = True,
     stale_age_seconds: Optional[float] = None,
 ) -> MacroState:
     """路由結果轉為顯示狀態；MDD 未知時通道 1／4 一律不放行，VTS 未知時通道 4 不放行。"""
@@ -172,6 +184,8 @@ def macro_state_from_decision(
         ),
         risk_mode=risk_mode,
         mdd_design_target_pct=mdd_design_target_pct,
+        unlock_aggressive_equity=decision.unlock_aggressive_equity,
+        unlock_full_cc=decision.unlock_full_cc if cc_open_blocked_known else None,
         stale_age_seconds=stale_age_seconds,
     )
 

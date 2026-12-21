@@ -178,6 +178,183 @@ class AnalystAgent(commands.Cog):
     # Pre-market briefing
     # ──────────────────────────────────────────────────────────────────────────
 
+    async def _build_regime_status_field(
+        self, uid: int
+    ) -> tuple[str, str, bool] | None:
+        """組裝 Beat-the-Market 雙模態、解鎖開關與核心基地輪動欄位（永不拋例外）。"""
+        field_name = "🧭 雙模態體制與核心輪動"
+        try:
+            from market_analysis import index_microstructure, trading_orchestration
+            from market_analysis.push_engine.capital_guard import (
+                SAFETY_RED_LINE_USD,
+                compute_core_parking_plan,
+                evaluate_core_rotation,
+            )
+            from market_analysis.push_engine.router import route_regime
+            from market_analysis.regime_profile import (
+                REGIME_PROFILE_CONSERVATIVE,
+                format_unlock_switches,
+                profile_mode_label,
+            )
+            from services import account_snapshot, regime_profile_service
+
+            inputs: Any = None
+            try:
+                inputs = await index_microstructure.get_market_regime_inputs()
+            except Exception as e:
+                logger.warning(f"[AnalystAgent] uid={uid} 取得體制輸入失敗: {e}")
+
+            cc_unlock: bool | None = None
+            try:
+                cc_unlock = bool(
+                    await trading_orchestration.is_covered_call_unlock_allowed()
+                )
+            except Exception as e:
+                logger.warning(f"[AnalystAgent] uid={uid} 取得 CC 解鎖狀態失敗: {e}")
+
+            guard_profile = REGIME_PROFILE_CONSERVATIVE
+            prev_regime: str | None = None
+            try:
+                (
+                    _,
+                    selector_state,
+                    read_ok,
+                ) = await regime_profile_service.load_effective_inputs(uid)
+                if read_ok and selector_state is not None:
+                    prev_regime = selector_state.last_regime
+                loaded_guard = await regime_profile_service.get_guard_profile(uid)
+                if loaded_guard is not None:
+                    guard_profile = loaded_guard
+            except Exception as e:
+                logger.warning(f"[AnalystAgent] uid={uid} 讀取體制設定失敗: {e}")
+
+            decision = route_regime(
+                inputs.spy_spot if inputs else None,
+                inputs.gamma_flip if inputs else None,
+                inputs.vix if inputs else None,
+                inputs.vts_ratio if inputs else None,
+                None if cc_unlock is None else (not cc_unlock),
+                guard_profile=guard_profile,
+            )
+
+            entry_profile = REGIME_PROFILE_CONSERVATIVE
+            try:
+                entry_profile = await regime_profile_service.get_entry_profile(
+                    uid,
+                    live_regime=decision.regime,
+                    live_unlock_aggressive_equity=decision.unlock_aggressive_equity,
+                    live_unlock_full_cc=decision.unlock_full_cc,
+                )
+            except Exception as e:
+                logger.warning(f"[AnalystAgent] uid={uid} 讀取進場參數組失敗: {e}")
+
+            mode_tag = profile_mode_label(entry_profile)
+            mode_zh = "積極模式" if entry_profile.name == "AGGRESSIVE" else "保守模式"
+            target_pct = abs(entry_profile.mdd_design_target_dd) * 100.0
+            mode_line = f"風控分級：{mode_zh} MDD ≤ {target_pct:.1f}% {mode_tag}"
+            if guard_profile.name != entry_profile.name:
+                guard_pct = abs(guard_profile.mdd_design_target_dd) * 100.0
+                mode_line += f"（守門遲滯維持 {guard_pct:.1f}%）"
+
+            if decision.regime == "UNKNOWN":
+                regime_line = "大盤體制：未知（市場快照缺失，採保守防禦）"
+                switches_line = f"解鎖開關：{format_unlock_switches(None, None)}"
+            else:
+                buf_str = (
+                    f"{decision.spx_buffer_pct:+.2f}%"
+                    if decision.spx_buffer_pct is not None
+                    else "--"
+                )
+                zone_note = ""
+                if decision.regime == "B" and decision.regime_b_zone is not None:
+                    zone_note = (
+                        "（淺負）"
+                        if decision.regime_b_zone == "SHALLOW"
+                        else "（深負）"
+                    )
+                regime_line = (
+                    f"大盤體制：體制 {decision.regime}{zone_note}（SPX 緩衝 {buf_str}）"
+                )
+                switches_line = "解鎖開關：" + format_unlock_switches(
+                    decision.unlock_aggressive_equity,
+                    decision.unlock_full_cc,
+                )
+
+            snap: account_snapshot.AccountSnapshot | None = None
+            try:
+                snap = await account_snapshot.load_account_snapshot(
+                    self.bot, uid, need_nav=True
+                )
+            except Exception as e:
+                logger.warning(f"[AnalystAgent] uid={uid} 讀取帳戶快照失敗: {e}")
+
+            red_line = (
+                max(SAFETY_RED_LINE_USD, float(snap.red_line))
+                if snap is not None and snap.red_line is not None
+                else SAFETY_RED_LINE_USD
+            )
+            red_line_note = (
+                f"安全提領紅線：保留 ${red_line:,.0f}（基準 $13,000 底線不動用）"
+                if red_line > SAFETY_RED_LINE_USD + 1e-9
+                else f"安全提領紅線：保留 ${SAFETY_RED_LINE_USD:,.0f}（不動用）"
+            )
+
+            boxx_value: float | None = None
+            if (
+                snap is not None
+                and snap.boxx_shares is not None
+                and snap.boxx_price is not None
+            ):
+                boxx_value = float(snap.boxx_shares) * float(snap.boxx_price)
+
+            cash_value = snap.cash if snap is not None else None
+            core_index_value = snap.core_index_equity if snap is not None else None
+            vts_ratio = inputs.vts_ratio if inputs is not None else None
+
+            if (
+                decision.regime == "UNKNOWN"
+                or snap is None
+                or boxx_value is None
+                or cash_value is None
+            ):
+                rotation_line = (
+                    "核心輪動（BOXX <-> SPY/QQQ）：市場或帳戶快照缺失，"
+                    "暫維持高水位 BOXX 與現金緩衝"
+                )
+            elif prev_regime in ("A", "B", "C") and prev_regime != decision.regime:
+                rotation = evaluate_core_rotation(
+                    prev_regime,
+                    decision.regime,
+                    decision.spx_buffer_pct,
+                    vts_ratio,
+                    boxx_value,
+                    cash_value,
+                    core_index_value,
+                    red_line=red_line,
+                )
+                rotation_line = f"核心輪動（BOXX <-> SPY/QQQ）：{rotation.reasons[0]}"
+            else:
+                parking = compute_core_parking_plan(
+                    decision.regime,
+                    decision.spx_buffer_pct,
+                    vts_ratio,
+                    boxx_value,
+                    cash_value,
+                    red_line=red_line,
+                    core_index_value=(
+                        0.0 if core_index_value is None else core_index_value
+                    ),
+                )
+                rotation_line = f"核心輪動（BOXX <-> SPY/QQQ）：{parking.reasons[0]}"
+
+            value = "\n".join(
+                [mode_line, regime_line, switches_line, rotation_line, red_line_note]
+            )
+            return field_name, value, False
+        except Exception as e:
+            logger.warning(f"[AnalystAgent] uid={uid} 組裝體制狀態欄位失敗: {e}")
+            return None
+
     async def dispatch_pre_market_briefing(self) -> None:
         # 0. 盤前更新 FedWatch 數據
         try:
@@ -243,6 +420,7 @@ class AnalystAgent(commands.Cog):
             from services.mdd_guard_service import build_mdd_report_field
 
             mdd_field = await build_mdd_report_field(uid)
+            status_field = await self._build_regime_status_field(uid)
 
             embed = build_pre_market_briefing_embed(
                 macro_data=macro_data,
@@ -253,6 +431,9 @@ class AnalystAgent(commands.Cog):
                 fundamental_candidates=fundamental_candidates,
                 fundamental_expected_date=fundamental_expected_date,
                 mdd_fields=[mdd_field],
+                regime_status_fields=(
+                    [status_field] if status_field is not None else None
+                ),
             )
             await notify(self.bot, uid, "briefing_pre_market", embed=embed)
 
@@ -328,6 +509,11 @@ class AnalystAgent(commands.Cog):
                         "為確保系統穩定，盤後 AI 深度分析與歸因點評已暫停。"
                     )
                 else:
+                    from models.quant import (
+                        PORTFOLIO_BETA_TARGET_MAX,
+                        PORTFOLIO_BETA_TARGET_MIN,
+                    )
+
                     spy_px = sector_rotation_data["spy_price"]
                     risk_metrics = u_report.get("risk_metrics") or {}
                     hedge = hedge_analysis or {}
@@ -370,6 +556,11 @@ class AnalystAgent(commands.Cog):
                             "net_delta_exposure_pct": risk_metrics.get("exposure_pct"),
                             "margin_heat_pct": risk_metrics.get("portfolio_heat"),
                             "total_margin_used": risk_metrics.get("total_margin_used"),
+                            "portfolio_beta": risk_metrics.get("portfolio_beta"),
+                            "portfolio_beta_target_band": (
+                                f"{PORTFOLIO_BETA_TARGET_MIN:.2f}x-"
+                                f"{PORTFOLIO_BETA_TARGET_MAX:.2f}x"
+                            ),
                             "withdrawal_runway": (
                                 {
                                     "stress_years": round(runway.stress_years, 1),
@@ -428,6 +619,7 @@ class AnalystAgent(commands.Cog):
                     await build_mdd_report_field(uid),
                 ]
 
+            status_field = await self._build_regime_status_field(uid)
             embeds = build_post_market_intelligence_embed(
                 report_lines=report_lines,
                 hedge_analysis=hedge_analysis,
@@ -438,6 +630,9 @@ class AnalystAgent(commands.Cog):
                 downside_fields=downside_fields,
                 report_failed=report_failed,
                 report_date=today_ny,
+                regime_status_fields=(
+                    [status_field] if status_field is not None else None
+                ),
             )
             await notify_many(self.bot, uid, "briefing_post_market", embeds)
 

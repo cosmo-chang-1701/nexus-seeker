@@ -137,7 +137,7 @@ async def test_b_shallow_conservative_detail_label() -> None:
 
 @pytest.mark.asyncio
 async def test_aggressive_profile_routes_with_its_yellow_line() -> None:
-    view = _view(last_dd=-0.06)
+    view = _view(last_dd=-0.09)
     with _user_reads(view):
         conservative = await _state(_inputs())
     with _user_reads(view, REGIME_PROFILE_AGGRESSIVE):
@@ -145,7 +145,20 @@ async def test_aggressive_profile_routes_with_its_yellow_line() -> None:
     assert not conservative.allow_channel4
     assert aggressive.allow_channel4
     assert aggressive.risk_mode == "AGGRESSIVE"
-    assert aggressive.detail_label.endswith("｜積極 MDD ≤ 12.0%")
+    assert aggressive.detail_label.endswith("｜積極 MDD ≤ 16.0%")
+
+
+@pytest.mark.asyncio
+async def test_macro_state_unlock_switches_flow_independently() -> None:
+    with _user_reads():
+        state_a = await _state(_inputs(spot=101.2, vts=0.95))
+        state_bad_vts = await _state(_inputs(spot=101.2, vts=1.05))
+    assert state_a.unlock_aggressive_equity is True
+    assert state_a.unlock_full_cc is None
+    assert state_a.unlock_status_label == "積極權益：已解鎖／CC 開倉：未評估"
+    assert state_bad_vts.unlock_aggressive_equity is False
+    assert state_bad_vts.unlock_full_cc is None
+    assert state_bad_vts.unlock_status_label == "積極權益：未解鎖／CC 開倉：未評估"
 
 
 @pytest.mark.asyncio

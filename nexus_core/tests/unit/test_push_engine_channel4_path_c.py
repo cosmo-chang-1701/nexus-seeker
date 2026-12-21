@@ -106,6 +106,13 @@ def test_all_passing_fixture_entry() -> None:
     assert "催化分級：實質雙 beat＋上修指引" in ev.notes
 
 
+def test_path_c_core_index_equity_not_crowded_out_in_regime_a() -> None:
+    # 總非 BOXX 權益達 $600k (60% NAV)，其中 $500k 為核心 SPY/QQQ，通道 4 仍不被排擠
+    ev = _eval(current_non_boxx_equity=600_000.0, core_index_equity=500_000.0)
+    assert ev.status == "ENTRY"
+    assert ev.target_shares >= 1
+
+
 def test_price_exactly_450_vetoed_and_above_passes() -> None:
     _vetoed(
         _eval(
