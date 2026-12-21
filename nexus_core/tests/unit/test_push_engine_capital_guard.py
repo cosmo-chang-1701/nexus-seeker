@@ -152,10 +152,18 @@ def test_mid_price_edges() -> None:
 
 
 def test_count_slots() -> None:
-    holdings = {"AAPL": 100, "MSFT": -50, "BOXX": 900, "SQQQ": 10, "PSQ": 5}
+    holdings = {
+        "AAPL": 100,
+        "MSFT": -50,
+        "BOXX": 900,
+        "SQQQ": 10,
+        "PSQ": 5,
+        "SPY": 100,
+        "QQQ": 50,
+    }
     assert count_regime_a_slots(holdings) == 2
     assert count_regime_a_slots(holdings, exclude=("msft",)) == 1
-    assert count_regime_a_slots({"AAPL": 0.0}) == 0
+    assert count_regime_a_slots({"AAPL": 0.0, "SPY": 100.0, "QQQ": 50.0}) == 0
     for bad in (None, NAN, INF, True):
         assert count_regime_a_slots({"AAPL": bad}) is None
 
@@ -314,7 +322,18 @@ def test_available_equity_budget_and_regime_b_compression() -> None:
     for bad in (None, NAN, INF, True, -1.0):
         assert available_equity_budget("A", 100_000.0, bad) is None
         assert available_equity_budget("A", bad, 0.0) is None
+        assert (
+            available_equity_budget("A", 100_000.0, 0.0, core_index_equity=bad) is None
+        )
     assert available_equity_budget("A", 0.0, 0.0) is None
+
+    # 體制 A 核心指數 SPY/QQQ 不排擠衛星可用預算；體制 B 仍要求高水位 BOXX 不予扣除
+    assert available_equity_budget(
+        "A", 100_000.0, 60_000.0, core_index_equity=45_000.0
+    ) == pytest.approx(45_000.0)
+    assert available_equity_budget(
+        "B", 100_000.0, 22_000.0, core_index_equity=20_000.0
+    ) == pytest.approx(3_000.0)
 
 
 def test_ch4_width_7_5_risk_term_shrinks_shares() -> None:

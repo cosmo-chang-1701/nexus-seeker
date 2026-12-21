@@ -55,6 +55,10 @@ class OptimizationResult(BaseModel):
     degraded_haircut: Optional[float] = None
 
 
+PORTFOLIO_BETA_TARGET_MIN: float = 1.05
+PORTFOLIO_BETA_TARGET_MAX: float = 1.15
+
+
 class MacroRiskMetrics(BaseModel):
     """Aggregated macro risk metrics for the entire portfolio."""
 
@@ -72,6 +76,7 @@ class MacroRiskMetrics(BaseModel):
     total_margin_used: float
     total_vega: float = 0.0
     total_vanna: float = 0.0
+    portfolio_beta: float = 0.0
     vix_tier_name: str = "N/A"
     vix_scale_multiplier: float = 1.0
 

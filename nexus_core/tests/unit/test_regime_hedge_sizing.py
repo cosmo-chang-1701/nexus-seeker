@@ -49,6 +49,8 @@ def test_leverage_multiplier_boxx_zero_psq_minus1_sqqq_minus3() -> None:
     assert leverage_multiplier("PSQ") == -1.0
     assert leverage_multiplier("SQQQ") == -3.0
     assert leverage_multiplier("SOXS") == -3.0
+    assert leverage_multiplier("QLD") == 2.0
+    assert leverage_multiplier("SSO") == 2.0
     assert leverage_multiplier("NVDA") == 1.0
 
 
@@ -58,7 +60,8 @@ def test_equivalent_net_delta_and_nav_guard() -> None:
     assert equivalent_net_delta_pct(pos, 0) == 0.0
     assert rhs.is_within_net_delta_guard(-120.0)
     assert not rhs.is_within_net_delta_guard(-121.0)
-    assert not rhs.is_within_net_delta_guard(146.0)
+    assert rhs.is_within_net_delta_guard(160.0)
+    assert not rhs.is_within_net_delta_guard(161.0)
 
 
 def test_classify_and_split() -> None:

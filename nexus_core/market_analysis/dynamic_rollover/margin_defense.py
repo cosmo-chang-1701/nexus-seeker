@@ -14,7 +14,14 @@ from .regime_hedge_sizing import (
     CASH_EQUIVALENT_SYMBOLS,
     CORE_HEDGE_MIN_SHARES,
     MINUS3X_ETF_SYMBOLS,
+    PLUS2X_ETF_SYMBOLS,
 )
+
+
+def is_core_defense_protected_symbol(symbol: str) -> bool:
+    """SPY／QQQ 等核心防禦 ETF 受免除保護；QLD／SSO（+2x）屬衛星槓桿標的，不列入豁免。"""
+    sym = symbol.upper()
+    return sym in CORE_DEFENSE_ETF_SYMBOLS and sym not in PLUS2X_ETF_SYMBOLS
 
 
 def is_inverse_3x_hedge_allowed_for_asset(asset: Mapping[str, Any]) -> bool:
@@ -212,10 +219,13 @@ async def evaluate_margin_defense_impl(
             else "SPOT"
         )
 
+        effective_asset_class = (
+            "SATELLITE" if symbol in PLUS2X_ETF_SYMBOLS else asset.get("asset_class")
+        )
         if (
-            asset.get("asset_class") != "SATELLITE"
+            effective_asset_class != "SATELLITE"
             or symbol in CASH_EQUIVALENT_SYMBOLS
-            or symbol in CORE_DEFENSE_ETF_SYMBOLS
+            or is_core_defense_protected_symbol(symbol)
             or (symbol, asset_class) in flagged
             or quantity == 0
         ):

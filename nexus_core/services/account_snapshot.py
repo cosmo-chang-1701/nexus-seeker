@@ -15,6 +15,7 @@ from typing import Any, Optional, Sequence
 from database.cache import get_kv_cache
 from database.holdings import get_holding_quantities_strict
 from database.user_settings import get_cash_reserve_strict
+from market_analysis.push_engine.capital_guard import CORE_BASE_INDEX_SYMBOLS
 from market_analysis.trading_orchestration import (
     SAFETY_PAYOUT_BASE,
     SAFETY_PAYOUT_LIQUIDITY_STRESS,
@@ -48,6 +49,9 @@ class AccountSnapshot:
     unknown_reasons: tuple[str, ...]
     non_boxx_equity: Optional[float] = None
     cash: Optional[float] = None  # 現金儲備；未讀取或讀取失敗為 None
+    core_index_equity: Optional[float] = (
+        None  # 核心指數基地（SPY／QQQ）市值；未讀取或失敗為 None
+    )
 
 
 def _finite(value: Any) -> Optional[float]:
@@ -72,6 +76,43 @@ async def _load_boxx_price() -> Optional[float]:
     except Exception as e:
         logger.warning(f"BOXX 報價讀取失敗: {e}")
         return None
+
+
+async def _load_core_index_equity(
+    holdings: Optional[dict[str, Optional[float]]],
+    wanted: tuple[str, ...],
+    reasons: list[str],
+) -> Optional[float]:
+    """僅針對實際持有（qty > 0）的核心指數 SPY／QQQ 查詢報價並加總市值；未持有時零額外 API 呼叫。"""
+    if holdings is None:
+        return None
+    core_symbols = sorted(CORE_BASE_INDEX_SYMBOLS)
+    missing_qty = False
+    for symbol in core_symbols:
+        if holdings.get(symbol, 0.0) is None:
+            if symbol not in wanted:
+                reasons.append(f"{symbol} 持股數量缺失")
+            missing_qty = True
+    if missing_qty:
+        return None
+
+    total = 0.0
+    for symbol in core_symbols:
+        qty = holdings.get(symbol, 0.0)
+        assert qty is not None
+        if qty <= 0.0:
+            continue
+        try:
+            quote = await market_data_service.get_quote(symbol)
+            price = _positive(quote.get("c")) if quote else None
+        except Exception as e:
+            logger.warning(f"{symbol} 報價讀取失敗: {e}")
+            price = None
+        if price is None:
+            reasons.append(f"{symbol} 報價缺失")
+            return None
+        total += qty * price
+    return total
 
 
 async def _load_nav(
@@ -161,8 +202,10 @@ async def load_account_snapshot(
 
     nav: Optional[float] = None
     cash: Optional[float] = None
+    core_index_equity: Optional[float] = None
     if need_nav:
         nav, cash = await _load_nav(bot, user_id, holdings, reasons)
+        core_index_equity = await _load_core_index_equity(holdings, wanted, reasons)
     red_line = await _load_red_line()
 
     non_boxx_equity: Optional[float] = None
@@ -192,4 +235,5 @@ async def load_account_snapshot(
         unknown_reasons=tuple(reasons),
         non_boxx_equity=non_boxx_equity,
         cash=_finite(cash),
+        core_index_equity=core_index_equity,
     )
