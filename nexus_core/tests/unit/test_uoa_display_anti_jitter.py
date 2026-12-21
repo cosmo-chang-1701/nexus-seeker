@@ -77,7 +77,7 @@ def _radar_row(**overrides: Any) -> dict[str, Any]:
     return base
 
 
-def _build_radar(rows: list[dict[str, Any]]) -> tuple[str, str]:
+def _build_radar(rows: list[dict[str, Any]]) -> tuple[str, str, str]:
     with patch(
         "market_analysis.insights_engine.InsightsEngine.generate_cro_insight",
         return_value=(None, None, None),
@@ -90,7 +90,8 @@ def _build_radar(rows: list[dict[str, Any]]) -> tuple[str, str]:
     legend = "\n".join(
         str(f.value) for f in embeds[0].fields if "雷達圖例" in (f.name or "")
     )
-    return table, legend
+    description = str(embeds[0].description or "")
+    return table, legend, description
 
 
 @pytest.fixture()
@@ -225,9 +226,14 @@ def test_radar_top_uoa_and_legend_display_anti_jitter_hints() -> None:
             }
         ]
     )
-    table, legend = _build_radar([row])
+    table, legend, description = _build_radar([row])
     assert UOA_DIRECTION_FLIP_TAG in table
-    assert UOA_INTRADAY_REF_HINT in legend
+    assert f"ℹ️ UOA：{UOA_INTRADAY_REF_HINT}" in description
+    assert len(legend) <= 310
+
+    _, empty_legend, empty_description = _build_radar([_radar_row(uoa=[])])
+    assert UOA_INTRADAY_REF_HINT not in empty_description
+    assert len(empty_legend) <= 310
 
 
 def test_radar_ignores_flipped_uoa_for_escort_support_and_sto_cell() -> None:
@@ -270,13 +276,13 @@ def test_radar_ignores_flipped_uoa_for_escort_support_and_sto_cell() -> None:
         "direction_flipped": True,
     }
 
-    table_flipped, _ = _build_radar(
+    table_flipped, _, _ = _build_radar(
         [_radar_row(**base_kwargs, uoa=[flipped_sto_put, flipped_bto_call])]
     )
     assert "護航網支撐" not in table_flipped
     assert "P$95.0" not in table_flipped
 
     valid_sto_put = {**flipped_sto_put, "direction_flipped": False}
-    table_valid, _ = _build_radar([_radar_row(**base_kwargs, uoa=[valid_sto_put])])
+    table_valid, _, _ = _build_radar([_radar_row(**base_kwargs, uoa=[valid_sto_put])])
     assert "護航網支撐" in table_valid
     assert "P$95.0" in table_valid

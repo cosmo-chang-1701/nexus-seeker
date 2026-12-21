@@ -1556,6 +1556,7 @@ def build_radar_scan_embed(
         page_has_proxy_put_wall = False
         page_has_macro_backwardation = False
         page_sto_untracked = False
+        page_has_uoa = False
         overridden_rows_count = 0
         override_data_count = 0
         override_macro_count = 0
@@ -2553,6 +2554,8 @@ def build_radar_scan_embed(
 
             # 5. Top UOA
             top_uoa_str = "N/A"
+            if uoa_list or sto_cell:
+                page_has_uoa = True
             if uoa_list:
                 top_u = uoa_list[0]
                 u_type = (
@@ -2984,6 +2987,8 @@ def build_radar_scan_embed(
             desc_lines.append(
                 "⚠️總經事件防禦期：偵測到標的 IV 期限結構倒掛 (>1.05x)，全域賣方策略降級防禦。"
             )
+        if page_has_uoa:
+            desc_lines.append(f"ℹ️ UOA：{UOA_INTRADAY_REF_HINT}")
         embed.description = "\n".join(desc_lines)
 
         # 獨立風控圖例與指標指引欄位 (避免擠佔表格 codeblock 字元數)
@@ -2994,8 +2999,7 @@ def build_radar_scan_embed(
             "備註: EM Z-Score：(現價−前收)/週預期波動，±1 代表觸及預期區間上下緣。\n"
             "指標: SQZ 🟢多頭動能/🔴空頭動能，⏱️ 代表處於擠壓蓄力期，數值為動能。\n"
             "風控: 🛑 離場判定鐵律：嚴守 15 分鐘實體 K 線收盤撤退線 (過濾下影線流動性獵殺)。\n"
-            f"時效: {OPTION_DATA_TIMING_NOTE}。\n"
-            f"UOA: {UOA_INTRADAY_REF_HINT}。"
+            f"時效: {OPTION_DATA_TIMING_NOTE}。"
         )
         if page_has_proxy_put_wall:
             legend_notes += (
