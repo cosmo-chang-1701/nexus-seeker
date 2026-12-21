@@ -11,7 +11,8 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Optional
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Optional, TypeGuard
 
 from market_analysis.push_engine.common import (
     CH4_ACTION_BREAKEVEN_LOCK,
@@ -45,6 +46,11 @@ CH4_BREAKEVEN_TRIGGER_GAIN_PCT: float = 2.5
 CH4_BREAKEVEN_LOCK_MULT: float = 1.002
 # 通道 4 最長持有交易日（T+3）
 CH4_MAX_HOLD_TRADING_DAYS: int = 3
+# 通道 4 保本後移動止盈動作代碼與均線視窗
+CH4_ACTION_TRAILING_STOP: str = "CH4_TRAILING_STOP"
+CH4_TRAILING_SMA_WINDOW: int = 10
+
+_TICK_CENT: Decimal = Decimal("0.01")
 
 _NO_ACT_PRIORITY = "NONE"
 _BREAKDOWN_NOTE = "次日 09:55 ET（冬令 22:55／夏令 21:55 UTC+8）重推提醒，10:00 ET（冬令 23:00／夏令 22:00 UTC+8）開盤穩定後無條件砍倉"
@@ -54,9 +60,20 @@ _CH4_TIME_STOP_NOTE = (
 )
 
 
-def _valid_price(value: Optional[float]) -> bool:
-    """有限且為正的價格才有效。"""
-    return value is not None and math.isfinite(value) and value > 0
+def _valid_price(value: Optional[float]) -> TypeGuard[float]:
+    """有限且為正的非布林價格才有效。"""
+    return (
+        value is not None
+        and not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+        and value > 0
+    )
+
+
+def _quantize_cent(value: float) -> float:
+    """依 US $0.01 Tick（ROUND_HALF_UP）量化價格。"""
+    return float(Decimal(str(value)).quantize(_TICK_CENT, rounding=ROUND_HALF_UP))
 
 
 def _hold(symbol: str, action: str, *reasons: str) -> ExitDecision:
@@ -356,6 +373,44 @@ def evaluate_ch4_breakeven_lock(
     )
 
 
+def compute_sma_10(closes: Sequence[float]) -> Optional[float]:
+    """計算最近 10 個有效正收盤價的簡單移動平均（$0.01 ROUND_HALF_UP）；缺值或無效一律回傳 None。"""
+    if isinstance(closes, (str, bytes)) or len(closes) < CH4_TRAILING_SMA_WINDOW:
+        return None
+    window = closes[-CH4_TRAILING_SMA_WINDOW:]
+    if not all(_valid_price(c) for c in window):
+        return None
+    total = sum(Decimal(str(c)) for c in window)
+    mean = (total / Decimal(CH4_TRAILING_SMA_WINDOW)).quantize(
+        _TICK_CENT, rounding=ROUND_HALF_UP
+    )
+    return float(mean)
+
+
+def is_ch4_profit_protected(
+    breakeven_locked: bool,
+    *,
+    entry_price: Optional[float] = None,
+    current_price: Optional[float] = None,
+    current_stop_price: Optional[float] = None,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+) -> bool:
+    """判定通道 4 部位是否已進入保本鎖利保護狀態；未明確達標或輸入無效一律 fail-closed 回傳 False。"""
+    if breakeven_locked is True:
+        return True
+    if not _valid_price(entry_price) or not _valid_price(current_stop_price):
+        return False
+    if current_price is not None and not _valid_price(current_price):
+        return False
+    breakeven_stop = round(entry_price * CH4_BREAKEVEN_LOCK_MULT, 2)
+    stop_locked = current_stop_price >= breakeven_stop - PRICE_EPS
+    if not stop_locked:
+        return False
+    # 停損已鎖在 +0.2% 保本價以上即屬受保護狀態；profile 保留供後續門檻對齊
+    _ = profile.ch4_breakeven_trigger_gain_pct
+    return True
+
+
 def evaluate_ch4_time_stop(
     symbol: str,
     holding_trading_days: Optional[int],
@@ -363,8 +418,12 @@ def evaluate_ch4_time_stop(
     breakeven_locked: bool,
     *,
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    entry_price: Optional[float] = None,
+    current_price: Optional[float] = None,
+    current_stop_price: Optional[float] = None,
+    ch4_path: Optional[str] = None,
 ) -> ExitDecision:
-    """通道 4 T+3（擴張組 T+4）時間停損判定：持有滿期、未突破阻力且未鎖保本，排程次日開盤清倉轉泊 BOXX。"""
+    """通道 4 T+3（擴張組 T+4）時間停損判定：未鎖保本且未突破阻力則排程次日清倉；已保本則取消時間停損並轉入移動止盈。"""
     action = CH4_ACTION_TIME_STOP
     if (
         holding_trading_days is None
@@ -383,11 +442,31 @@ def evaluate_ch4_time_stop(
         return _hold(
             symbol, action, f"通道 4 已突破上方阻力，免除 T+{max_days} 時間停損"
         )
-    if breakeven_locked is True:
+    has_trailing_context = (
+        entry_price is not None
+        or current_price is not None
+        or current_stop_price is not None
+        or ch4_path is not None
+    )
+    if breakeven_locked is True and not has_trailing_context:
+        # 保留基準回歸測試釘住的原始文案
         return _hold(
             symbol,
             action,
             f"通道 4 已鎖定保本停損（+0.2%），免除 T+{max_days} 時間停損",
+        )
+    if is_ch4_profit_protected(
+        breakeven_locked,
+        entry_price=entry_price,
+        current_price=current_price,
+        current_stop_price=current_stop_price,
+        profile=profile,
+    ):
+        path_tag = "（路徑 C PEAD）" if ch4_path == "C" else ""
+        return _hold(
+            symbol,
+            action,
+            f"通道 4{path_tag}已鎖定保本停損（+0.2%），取消 T+{max_days} 時間停損，轉入 Session VWAP／10MA 移動止盈追蹤",
         )
     return ExitDecision(
         symbol=symbol,
@@ -400,6 +479,186 @@ def evaluate_ch4_time_stop(
         ),
         notes=(_CH4_TIME_STOP_NOTE,),
         schedule_next_day=True,
+    )
+
+
+@dataclass(frozen=True)
+class Ch4TrailingStopResult:
+    """通道 4 保本後移動止盈評估結果。"""
+
+    decision: ExitDecision
+    suggested_stop_price: Optional[float]
+    raised: bool
+    sma_10: Optional[float]
+    session_vwap: Optional[float]
+    near_support: Optional[float]
+
+
+def evaluate_ch4_trailing_stop(
+    symbol: str,
+    entry_price: Optional[float],
+    current_price: Optional[float],
+    current_stop_price: Optional[float],
+    breakeven_locked: bool,
+    sma_10: Optional[float],
+    *,
+    session_vwap: Optional[float] = None,
+    near_support: Optional[float] = None,
+    ch4_path: Optional[str] = None,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+) -> Ch4TrailingStopResult:
+    """通道 4 保本後移動止盈上移判定：以保本價、10MA 與近端支撐之最高值為候選，只升不降。"""
+    action = CH4_ACTION_TRAILING_STOP
+    clean_sma = sma_10 if _valid_price(sma_10) else None
+    clean_vwap = session_vwap if _valid_price(session_vwap) else None
+    clean_support = near_support if _valid_price(near_support) else None
+
+    if not _valid_price(entry_price) or not _valid_price(current_price):
+        return Ch4TrailingStopResult(
+            decision=_hold(symbol, action, "進場價或現價缺失／無效，不動作"),
+            suggested_stop_price=None,
+            raised=False,
+            sma_10=clean_sma,
+            session_vwap=clean_vwap,
+            near_support=clean_support,
+        )
+    if current_stop_price is not None and not _valid_price(current_stop_price):
+        return Ch4TrailingStopResult(
+            decision=_hold(symbol, action, "目前停損價無效，不動作"),
+            suggested_stop_price=None,
+            raised=False,
+            sma_10=clean_sma,
+            session_vwap=clean_vwap,
+            near_support=clean_support,
+        )
+    if not is_ch4_profit_protected(
+        breakeven_locked,
+        entry_price=entry_price,
+        current_price=current_price,
+        current_stop_price=current_stop_price,
+        profile=profile,
+    ):
+        return Ch4TrailingStopResult(
+            decision=_hold(
+                symbol,
+                action,
+                "通道 4 尚未鎖定保本停損（+0.2%），暫不啟動移動止盈追蹤",
+            ),
+            suggested_stop_price=None,
+            raised=False,
+            sma_10=clean_sma,
+            session_vwap=clean_vwap,
+            near_support=clean_support,
+        )
+
+    max_days = profile.ch4_max_hold_trading_days
+    breakeven_stop = round(entry_price * CH4_BREAKEVEN_LOCK_MULT, 2)
+    # 只採納量化後仍嚴格低於現價的支撐候選價位，避免建議立即可成交的停損價
+    candidates: list[tuple[float, str]] = []
+    q_breakeven = _quantize_cent(breakeven_stop)
+    if q_breakeven < current_price - PRICE_EPS:
+        candidates.append((q_breakeven, f"保本鎖定線 {q_breakeven:.2f}"))
+    if clean_sma is not None:
+        q_sma = _quantize_cent(clean_sma)
+        if q_sma < current_price - PRICE_EPS:
+            candidates.append((q_sma, f"10MA {q_sma:.2f}"))
+    if clean_support is not None:
+        q_support = _quantize_cent(clean_support)
+        if q_support < current_price - PRICE_EPS:
+            candidates.append((q_support, f"近端支撐 {q_support:.2f}"))
+
+    if not candidates:
+        if current_stop_price is not None:
+            return Ch4TrailingStopResult(
+                decision=_hold(
+                    symbol,
+                    action,
+                    f"現價 {current_price:.2f} 未高於可用移動止盈候選價位，維持原停損 {current_stop_price:.2f}（已取消 T+{max_days} 時間停損）",
+                ),
+                suggested_stop_price=current_stop_price,
+                raised=False,
+                sma_10=clean_sma,
+                session_vwap=clean_vwap,
+                near_support=clean_support,
+            )
+        return Ch4TrailingStopResult(
+            decision=_hold(
+                symbol,
+                action,
+                "現價未高於保本或移動止盈候選價位，暫不上移停損",
+            ),
+            suggested_stop_price=None,
+            raised=False,
+            sma_10=clean_sma,
+            session_vwap=clean_vwap,
+            near_support=clean_support,
+        )
+
+    best_raw, best_label = max(candidates, key=lambda item: item[0])
+    candidate = _quantize_cent(best_raw)
+    effective_stop = (
+        max(candidate, current_stop_price)
+        if current_stop_price is not None
+        else candidate
+    )
+    raised = (
+        current_stop_price is None or effective_stop > current_stop_price + PRICE_EPS
+    )
+
+    notes_list: list[str] = [
+        f"10MA：{clean_sma:.2f}" if clean_sma is not None else "10MA：缺值",
+        (
+            f"短線參考 Session VWAP：{clean_vwap:.2f}"
+            if clean_vwap is not None
+            else "短線參考 Session VWAP：缺值"
+        ),
+    ]
+    if clean_support is not None:
+        notes_list.append(f"近端支撐：{clean_support:.2f}")
+    notes_list.append(f"已取消 T+{max_days} 時間停損到期強制平倉")
+    notes = tuple(notes_list)
+
+    if not raised:
+        assert (
+            current_stop_price is not None
+        )  # current_stop_price 為 None 時 raised 必為 True
+        return Ch4TrailingStopResult(
+            decision=ExitDecision(
+                symbol=symbol,
+                action=action,
+                priority=_NO_ACT_PRIORITY,
+                should_act=False,
+                reasons=(
+                    f"通道 4 目前停損 {current_stop_price:.2f} 已高於或等於候選移動止盈價 {candidate:.2f}，維持原單不上移（已取消 T+{max_days} 時間停損）",
+                ),
+                notes=notes,
+            ),
+            suggested_stop_price=effective_stop,
+            raised=False,
+            sma_10=clean_sma,
+            session_vwap=clean_vwap,
+            near_support=clean_support,
+        )
+
+    path_tag = "（路徑 C PEAD）" if ch4_path == "C" else ""
+    return Ch4TrailingStopResult(
+        decision=ExitDecision(
+            symbol=symbol,
+            action=action,
+            priority="P2",
+            should_act=True,
+            reasons=(
+                f"通道 4{path_tag}已鎖定保本停損（+0.2%），已取消 T+{max_days} 時間停損",
+                f"建議將 STOP MARKET 上移至 {effective_stop:.2f}（依據：{best_label}）",
+            ),
+            notes=notes,
+            red_line=f"STOP MARKET {effective_stop:.2f}",
+        ),
+        suggested_stop_price=effective_stop,
+        raised=True,
+        sma_10=clean_sma,
+        session_vwap=clean_vwap,
+        near_support=clean_support,
     )
 
 

@@ -15,17 +15,22 @@ from market_analysis.push_engine.common import (
     ExitDecision,
 )
 from market_analysis.push_engine.exits_positions import (
+    CH4_ACTION_TRAILING_STOP,
     CH4_BREAKEVEN_TRIGGER_GAIN_PCT,
+    CH4_TRAILING_SMA_WINDOW,
     PRICE_EPS,
     StopOrderView,
+    compute_sma_10,
     detect_long_stop_touches,
     evaluate_ch4_breakeven_lock,
     evaluate_ch4_regime_or_mdd_exit,
     evaluate_ch4_time_stop,
+    evaluate_ch4_trailing_stop,
     evaluate_post_close_breakdown,
     evaluate_rs_leader_regime_exit,
     evaluate_stage0_time_stop,
     evaluate_tail_confirmation,
+    is_ch4_profit_protected,
 )
 from market_analysis.push_engine.router import Regime, route_regime
 
@@ -417,3 +422,139 @@ def test_ch4_regime_or_mdd_exit_rules() -> None:
 
     # 體制未知且 MDD 健康 -> 不強平
     assert not evaluate_ch4_regime_or_mdd_exit("MU", reg_unknown).should_act
+
+
+# ---------- 通道 4 10MA 計算與保本保護狀態 ----------
+def test_compute_sma_10_and_fail_closed_cases() -> None:
+    assert CH4_TRAILING_SMA_WINDOW == 10
+    # 超過 10 筆時只取最後 10 筆，且採 ROUND_HALF_UP 至 $0.01
+    closes_12 = [50.0, 50.0] + [10.0] * 9 + [10.05]
+    # sum = 90 + 10.05 = 100.05 -> / 10 = 10.005 -> 10.01
+    assert compute_sma_10(closes_12) == 10.01
+
+    # 少於 10 筆 -> None
+    assert compute_sma_10([100.0] * 9) is None
+    assert compute_sma_10([]) is None
+
+    # 最近 10 筆含 NaN / inf / 0 / 負值 / bool -> None
+    for bad in (math.nan, math.inf, -math.inf, 0.0, -5.0, True):
+        series: list[float] = [100.0] * 9 + [bad]
+        assert compute_sma_10(series) is None
+
+
+def test_is_ch4_profit_protected_rules() -> None:
+    assert is_ch4_profit_protected(True) is True
+    assert (
+        is_ch4_profit_protected(
+            False, entry_price=100.0, current_stop_price=100.20, current_price=105.0
+        )
+        is True
+    )
+    # 即使現價回落低於 +2.5% 觸發線，但停損已鎖在 +0.2% 以上仍受保護
+    assert (
+        is_ch4_profit_protected(
+            False, entry_price=100.0, current_stop_price=100.20, current_price=101.0
+        )
+        is True
+    )
+    # 浮盈達 +5% 但停損仍低於保本線（97.0 < 100.20）-> 尚未受保護
+    assert (
+        is_ch4_profit_protected(
+            False, entry_price=100.0, current_stop_price=97.0, current_price=105.0
+        )
+        is False
+    )
+    # 缺值或無效數值 -> fail-closed False
+    assert is_ch4_profit_protected(False) is False
+    assert (
+        is_ch4_profit_protected(
+            False, entry_price=100.0, current_stop_price=100.20, current_price=math.nan
+        )
+        is False
+    )
+    assert (
+        is_ch4_profit_protected(False, entry_price=math.nan, current_stop_price=100.20)
+        is False
+    )
+
+
+def test_ch4_time_stop_cancels_when_stop_locked_via_price_kwargs() -> None:
+    d = evaluate_ch4_time_stop(
+        "MU",
+        3,
+        broke_resistance=False,
+        breakeven_locked=False,
+        entry_price=100.0,
+        current_price=104.0,
+        current_stop_price=100.20,
+    )
+    assert d.should_act is False
+    assert d.schedule_next_day is False
+    assert "取消 T+3 時間停損" in d.reasons[0]
+    assert "Session VWAP" in d.reasons[0] and "10MA" in d.reasons[0]
+
+    # 基準無額外參數呼叫 breakeven_locked=True 時，保持原基準文案
+    baseline = evaluate_ch4_time_stop("MU", 3, False, True)
+    assert baseline.reasons == ("通道 4 已鎖定保本停損（+0.2%），免除 T+3 時間停損",)
+
+
+def test_ch4_trailing_stop_floor_candidates_and_monotonic_guard() -> None:
+    # 候選：保本 100.20、10MA 104.50、近端支撐 105.25 -> 取 105.25
+    res = evaluate_ch4_trailing_stop(
+        "MU",
+        entry_price=100.0,
+        current_price=108.0,
+        current_stop_price=100.20,
+        breakeven_locked=False,
+        sma_10=104.50,
+        session_vwap=106.80,
+        near_support=105.25,
+    )
+    assert res.raised is True
+    assert res.suggested_stop_price == 105.25
+    assert res.decision.should_act is True
+    assert res.decision.priority == "P2"
+    assert res.decision.action == CH4_ACTION_TRAILING_STOP
+    assert res.decision.red_line == "STOP MARKET 105.25"
+
+    # 若現有停損 106.00 已高於候選（105.25），不可下調
+    hold = evaluate_ch4_trailing_stop(
+        "MU",
+        entry_price=100.0,
+        current_price=108.0,
+        current_stop_price=106.00,
+        breakeven_locked=True,
+        sma_10=104.50,
+        session_vwap=106.80,
+        near_support=105.25,
+    )
+    assert hold.raised is False
+    assert hold.suggested_stop_price == 106.00
+    assert hold.decision.should_act is False
+    assert hold.decision.red_line is None
+
+    # 10MA >= 現價時不得採納為停損候選
+    above = evaluate_ch4_trailing_stop(
+        "MU",
+        entry_price=100.0,
+        current_price=104.0,
+        current_stop_price=100.20,
+        breakeven_locked=True,
+        sma_10=105.00,
+        session_vwap=103.50,
+    )
+    assert above.raised is False
+    assert above.suggested_stop_price == 100.20
+
+    # 未鎖保本且現停損低於 +0.2% -> 不啟動移動止盈
+    unprotected = evaluate_ch4_trailing_stop(
+        "MU",
+        entry_price=100.0,
+        current_price=108.0,
+        current_stop_price=97.0,
+        breakeven_locked=False,
+        sma_10=104.50,
+    )
+    assert unprotected.raised is False
+    assert unprotected.suggested_stop_price is None
+    assert unprotected.decision.should_act is False

@@ -13,7 +13,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, TypeGuard
 
 from market_analysis.mdd_guard import MDD_LEVEL_LABELS, MDD_YELLOW_DD, STATE_YELLOW
 from market_analysis.push_engine.capital_guard import (
@@ -29,6 +29,10 @@ from market_analysis.push_engine.channel3_rs_leader import RS_MAX_ACTIVE
 from market_analysis.push_engine.channel4_catalyst_rebound import Ch4Evaluation
 from market_analysis.push_engine.clock import format_utc8
 from market_analysis.push_engine.entry_geometry import PreFlipHit
+from market_analysis.push_engine.exits_positions import (
+    CH4_ACTION_TRAILING_STOP,
+    Ch4TrailingStopResult,
+)
 from market_analysis.push_engine.common import (
     CH4_ACTION_BREAKEVEN_LOCK,
     CH4_ACTION_LIQUIDATE,
@@ -160,6 +164,16 @@ CardKind = Literal["P0", "P1_ENTRY", "P1_CC", "P2", "SCHEDULE"]
 
 def _finite(value: Optional[float]) -> bool:
     return value is not None and math.isfinite(value)
+
+
+def _valid_positive_price(value: Optional[float]) -> TypeGuard[float]:
+    return (
+        value is not None
+        and not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+        and value > 0
+    )
 
 
 def _clean(text: str) -> str:
@@ -956,4 +970,68 @@ def build_schedule_card(
         title=_clean(title),
         lines=tuple(_clean(t) for t in lines),
         footer=format_utc8(generated_at),
+    )
+
+
+def build_ch4_trailing_stop_card(
+    result: Ch4TrailingStopResult,
+    now_et: datetime,
+    *,
+    current_stop_price: Optional[float] = None,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+) -> ScheduleCardPayload:
+    """組裝盤後「移動止盈線更新」排程卡（通道 4 已鎖保本後上移至 10MA／近端支撐）。
+
+    Raises:
+        ValueError: `now_et` 為 naive datetime（沿用卡片共通規範）。
+        CardRefused: 標的為空、未觸發上移、或價格／指標欄位含 NaN／inf／非正值。
+    """
+    footer = format_utc8(now_et)
+    sym = result.decision.symbol.strip().upper()
+    if not sym:
+        raise CardRefused("移動止盈更新卡要求標的代號")
+    if (
+        not result.decision.should_act
+        or not result.raised
+        or result.decision.action != CH4_ACTION_TRAILING_STOP
+    ):
+        raise CardRefused("通道 4 移動止盈未觸發上移，拒絕出卡")
+    if not _valid_positive_price(result.suggested_stop_price):
+        raise CardRefused("建議移動止盈價缺失或無效，拒絕出卡")
+
+    for label, val in (
+        ("10MA", result.sma_10),
+        ("Session VWAP", result.session_vwap),
+        ("近端支撐", result.near_support),
+        ("目前停損價", current_stop_price),
+    ):
+        if val is not None and not _valid_positive_price(val):
+            raise CardRefused(f"{label} 數值無效，拒絕出卡")
+
+    if (
+        current_stop_price is not None
+        and result.suggested_stop_price <= current_stop_price + _EPS
+    ):
+        raise CardRefused("移動止盈目標價未高於目前停損價，拒絕出卡")
+
+    max_days = profile.ch4_max_hold_trading_days
+    current_stop_text = (
+        _money(current_stop_price) if current_stop_price is not None else "未設定"
+    )
+    suggested_price = result.suggested_stop_price
+    lines: list[str] = [
+        f"STOP MARKET 移動止盈線：{current_stop_text} → {_money(suggested_price)}（建議掛單：STOP MARKET {suggested_price:.2f}）",
+        f"最新 10MA：{_money(result.sma_10)}｜短線參考 Session VWAP：{_money(result.session_vwap)}",
+    ]
+    if result.near_support is not None:
+        lines.append(f"近端支撐參考：{_money(result.near_support)}")
+    lines.append(f"保本鎖已成立，已取消 T+{max_days} 時間停損到期強制平倉")
+    if result.decision.reasons:
+        lines.append(f"依據：{'；'.join(_clean(r) for r in result.decision.reasons)}")
+    lines.append("請於券商撤除舊停損單並重掛最新 STOP MARKET 停損單")
+
+    return ScheduleCardPayload(
+        title=f"📈 [盤後掃描] 移動止盈線更新｜通道 4 {sym}",
+        lines=tuple(lines),
+        footer=footer,
     )
