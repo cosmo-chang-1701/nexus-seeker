@@ -13,6 +13,7 @@ from typing import Any, Literal, Mapping, Optional, Sequence
 
 from market_analysis.push_engine.sto_cap import is_weekly_pin_noise_sto
 from market_analysis.sentiment.skew_taxonomy import is_long_gamma_sqz_callwall_exempt
+from market_analysis.uoa_telemetry import is_uoa_direction_flipped
 
 Direction = Literal["BREAKOUT", "BREAKDOWN"]
 TriggerKind = Literal["CLOSE_BEYOND", "WICK_REJECT"]
@@ -312,6 +313,8 @@ def _eligible_uoa(
         if u.get("structure") == "STRADDLE":
             continue
         if u.get("spread_role") == "SHORT_LEG" and not u.get("spread_credit"):
+            continue
+        if is_uoa_direction_flipped(u):
             continue
         out.append(u)
     return out

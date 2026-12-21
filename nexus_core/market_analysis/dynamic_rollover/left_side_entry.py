@@ -10,6 +10,7 @@ from market_analysis.room_threshold import (
     compute_dynamic_room_threshold,
     evaluate_wall_buffer,
 )
+from market_analysis.uoa_telemetry import is_uoa_direction_flipped
 
 from . import logger
 from ._shared import resolve_room_threshold_inputs
@@ -355,7 +356,7 @@ def _confirm_left_entry_condition3_no_panic_cliff(
 
     has_chase_selloff = False
     for entry in uoa_list:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or is_uoa_direction_flipped(entry):
             continue
         if str(entry.get("type", "")).upper() != "PUT":
             continue
@@ -434,7 +435,7 @@ def _confirm_left_entry_condition4_smart_money_absorption(
     加上時間窗過濾。
     """
     for entry in uoa_list:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or is_uoa_direction_flipped(entry):
             continue
         opt_type = str(entry.get("type", "")).upper()
         action = str(entry.get("action", ""))
