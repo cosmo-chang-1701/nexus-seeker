@@ -309,6 +309,7 @@ class CcSellPhase:
             decision, notes=(*decision.notes, *pick.reasons, contract_line)
         )
         counters = await host._daily_counters(tick, user_id)
+        hy = await host._hy_oas_state(tick)
         compliance = ComplianceSnapshot(
             is_odd_lot=False,
             active_trades_today=counters.active_trades_today,
@@ -316,6 +317,7 @@ class CcSellPhase:
             stage0_count=stage0_count,
             rs_leader_count=rs_leader_count,
             mdd_level=None,
+            hy_oas_state=hy,
         )
         guard = await host._guard_profile(tick, user_id) or REGIME_PROFILE_CONSERVATIVE
         try:
