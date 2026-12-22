@@ -461,7 +461,7 @@ class AnalystAgent(commands.Cog):
             from services.mdd_guard_service import build_mdd_report_field
 
             mdd_field = await build_mdd_report_field(uid)
-            status_field = await self._build_regime_status_field(uid)
+            status_field = await self._build_regime_status_field(uid, hy_state=hy_state)
 
             embed = build_pre_market_briefing_embed(
                 macro_data=macro_data,
@@ -662,7 +662,7 @@ class AnalystAgent(commands.Cog):
                     await build_mdd_report_field(uid),
                 ]
 
-            status_field = await self._build_regime_status_field(uid)
+            status_field = await self._build_regime_status_field(uid, hy_state=hy_state)
             embeds = build_post_market_intelligence_embed(
                 report_lines=report_lines,
                 hedge_analysis=hedge_analysis,

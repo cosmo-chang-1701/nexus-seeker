@@ -35,7 +35,6 @@ from market_analysis.hy_oas_throttle import (
     HyOasState,
     HyOasTier,
 )
-from market_analysis.push_engine.card_payload import P1CardPayload
 from market_analysis.push_engine.channel1_right_side import (
     evaluate_channel1 as real_evaluate_channel1,
 )
@@ -381,7 +380,7 @@ async def test_boxx_sweep_caution_caps_core_at_60pct_nav_and_sweeps_excess_to_bo
     h: Harness,
 ) -> None:
     h.inputs = INPUTS_A
-    h.cash[1] = 30_000.0  # 扣除保留金 13,000 后超額現金 17,000
+    h.cash[1] = 30_000.0  # 扣除保留金 13,000 後超額現金 17,000
     h.prices["BOXX"] = 100.0
     cog = h.new_cog()
     tick = _tick_at(10, 5)
@@ -830,4 +829,115 @@ async def test_cc_sell_p1_card_renders_hy_oas_status(cc: CcEnv) -> None:
     rows = cc.base.log_entries("CC_SELL")
     assert len(rows) == 1
     _assert_hy_oas_in_compliance_item(rows[0]["payload"])
-    assert P1CardPayload is not None
+
+
+def test_throttled_ch4_card_profile_caps_limits_only_when_throttled() -> None:
+    normal = _hy_state(TIER_NORMAL)
+    assert (
+        ch1.throttled_ch4_card_profile(REGIME_PROFILE_AGGRESSIVE, normal)
+        is REGIME_PROFILE_AGGRESSIVE
+    )
+    assert (
+        ch1.throttled_ch4_card_profile(REGIME_PROFILE_CONSERVATIVE, normal)
+        is REGIME_PROFILE_CONSERVATIVE
+    )
+
+    for hy in (
+        _hy_state(TIER_CAUTION, hy_oas=430.0, hy_oas_1m=65.0),
+        _hy_state(TIER_REDUCE, hy_oas=465.0, hy_oas_1m=80.0),
+        _hy_state(TIER_NORMAL, locked=True, recovery_days=2),
+    ):
+        throttled = ch1.throttled_ch4_card_profile(REGIME_PROFILE_AGGRESSIVE, hy)
+        assert throttled is not REGIME_PROFILE_AGGRESSIVE
+        assert throttled.ch4_max_nominal_pct == pytest.approx(6.0)
+        assert throttled.ch4_max_loss_pct_nav == pytest.approx(0.30)
+        assert throttled.ch4_max_hold_trading_days == 3
+
+        stricter = replace(
+            REGIME_PROFILE_CONSERVATIVE,
+            ch4_max_nominal_pct=4.0,
+            ch4_max_loss_pct_nav=0.20,
+            ch4_max_hold_trading_days=2,
+        )
+        throttled_stricter = ch1.throttled_ch4_card_profile(stricter, hy)
+        assert throttled_stricter.ch4_max_nominal_pct == pytest.approx(4.0)
+        assert throttled_stricter.ch4_max_loss_pct_nav == pytest.approx(0.20)
+        assert throttled_stricter.ch4_max_hold_trading_days == 2
+
+
+@pytest.mark.parametrize(
+    ("tier", "expected_channel_label", "expected_loss_cap", "expect_same_obj"),
+    [
+        (TIER_NORMAL, "通道 4（<= 10.0%／T+4）", "上限 <= 0.60% NAV", True),
+        (TIER_CAUTION, "通道 4（<= 6.0%／T+3）", "上限 <= 0.30% NAV", False),
+        (TIER_REDUCE, "通道 4（<= 6.0%／T+3）", "上限 <= 0.30% NAV", False),
+    ],
+)
+async def test_ch4_p1_card_shows_throttled_limits_for_aggressive_profile(
+    c: Ch1Harness,
+    tier: HyOasTier,
+    expected_channel_label: str,
+    expected_loss_cap: str,
+    expect_same_obj: bool,
+) -> None:
+    hy = _hy_state(tier, hy_oas=435.0 if tier != TIER_NORMAL else 350.0)
+    c.snapshot_fields = {
+        "spot": 200.0,
+        "atr_15m": 1.0,
+        "call_wall": 230.0,
+        "stock_gamma_flip": 180.0,
+        "max_pain": 200.0,
+        "structure_invalidation": 194.0,
+        "session_vwap": 198.0,
+        "momentum": MomentumSnapshot(w=-1.0, d3=-0.5, d=1.0, m65=0.8, m15=0.5),
+    }
+    c.non_boxx_equity = 0.0
+    regime_a = route_regime(
+        INPUTS_A_WIDE.spy_spot,
+        INPUTS_A_WIDE.gamma_flip,
+        INPUTS_A_WIDE.vix,
+        INPUTS_A_WIDE.vts_ratio,
+        True,
+        hy_oas_tier=tier,
+    )
+    cog = c.base.new_cog()
+    tick = _tick_at(11, 50)
+    snap = await c._load("NVDA", tick.now_et)
+    pin = ch1._classify_pin(snap, tick, 200.0)
+
+    with (
+        patch(f"{M}.get_hy_oas_state", AsyncMock(return_value=hy)),
+        patch(
+            "services.mdd_guard_service.get_effective_mdd_view",
+            AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+        ),
+        patch(
+            "services.regime_profile_service.get_guard_profile",
+            AsyncMock(return_value=REGIME_PROFILE_AGGRESSIVE),
+        ),
+        patch(f"{N}.evaluate_channel4", side_effect=real_evaluate_channel4),
+        patch(f"{N}.build_p1_card", side_effect=ch1.build_p1_card) as spy_build,
+    ):
+        await cog._ch1._ch4_entry_eval(
+            tick,
+            1,
+            "NVDA",
+            snap,
+            pin,
+            None,
+            regime_a,
+            200.0,
+            [],
+            REGIME_PROFILE_AGGRESSIVE,
+        )
+
+    rows = c.base.log_entries(ch1.EVENT_CH4)
+    assert len(rows) == 1
+    card = rows[0]["payload"]["card"]
+    assert expected_channel_label in card["items"][0]
+    assert expected_loss_cap in card["items"][3]
+    passed_profile = spy_build.call_args.kwargs["profile"]
+    if expect_same_obj:
+        assert passed_profile is REGIME_PROFILE_AGGRESSIVE
+    else:
+        assert passed_profile is not REGIME_PROFILE_AGGRESSIVE
