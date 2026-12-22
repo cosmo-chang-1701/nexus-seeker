@@ -663,6 +663,7 @@ async def run_mdd_intraday_checks(
     if not await asyncio.to_thread(market_time.is_market_open):
         return
     from services.downside_risk_service import get_users_with_positions
+    from services.intraday_scanner_gate import filter_scanner_users
 
     if now_et is None:
         today = _today_et()
@@ -673,6 +674,9 @@ async def run_mdd_intraday_checks(
         uids = await asyncio.to_thread(get_users_with_positions)
     except Exception as e:
         logger.error(f"[MddGuard] 使用者清單讀取失敗: {e}")
+        return
+    uids = await filter_scanner_users(uids, "portfolio_risk_monitor")
+    if not uids:
         return
     for uid in uids:
         try:

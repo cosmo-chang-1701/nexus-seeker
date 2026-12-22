@@ -21,6 +21,10 @@ from database.rollover_audit import (
     DELIVERY_QUEUED,
 )
 from services import mdd_guard_service
+from services.intraday_scanner_gate import (
+    filter_scanner_users,
+    should_skip_scanner_cycle,
+)
 from services.notification_dispatcher import is_channel_enabled, notify
 from services.notification_dispatch_recorder import (
     DispatchRecord,
@@ -523,6 +527,9 @@ class PortfolioMonitorCog(commands.Cog):
             logger.warning("🛡️ [NRO] 記憶體水位過高 (RAM+Swap > 85%)，跳過本輪審計。")
             return
 
+        if await should_skip_scanner_cycle("portfolio_risk_monitor"):
+            return
+
         if not is_rth:
             await self._run_extended_hours_downside_monitor()
             return
@@ -537,6 +544,22 @@ class PortfolioMonitorCog(commands.Cog):
         )
         try:
             risk_events = await self.trading_service.audit_real_portfolio_risk()
+            if risk_events:
+                enabled_risk_uids = set(
+                    await filter_scanner_users(
+                        [
+                            int(e["uid"])
+                            for e in risk_events
+                            if e.get("uid") is not None
+                        ],
+                        "portfolio_risk_monitor",
+                    )
+                )
+                risk_events = [
+                    e
+                    for e in risk_events
+                    if e.get("uid") is not None and int(e["uid"]) in enabled_risk_uids
+                ]
 
             # 三類事件在條件成立期間每 15 分鐘都會重新產生，過去沒有任何去重，
             # 同一則警報一天可重發數十次。改為每日一次（PROFIT_LOCK 以標的 + DTE
@@ -609,6 +632,47 @@ class PortfolioMonitorCog(commands.Cog):
                         f"[OptionsRollover] 略過 {skipped_short_count} 筆非多頭/"
                         "非空頭期權部位 (不在動態轉倉引擎評估範圍內)"
                     )
+
+            # 在抓取雷達數據、GEX 與期權報價前，先依使用者盤中掃描開關過濾持倉／部位
+            candidate_uids = (
+                [
+                    int(h["user_id"])
+                    for h in all_holdings
+                    if h.get("user_id") is not None
+                ]
+                + [
+                    int(t["user_id"])
+                    for t in long_option_trades
+                    if t.get("user_id") is not None
+                ]
+                + [
+                    int(t["user_id"])
+                    for t in short_option_trades
+                    if t.get("user_id") is not None
+                ]
+            )
+            if candidate_uids:
+                enabled_uids = set(
+                    await filter_scanner_users(candidate_uids, "portfolio_risk_monitor")
+                )
+                all_holdings = [
+                    h
+                    for h in all_holdings
+                    if h.get("user_id") is not None
+                    and int(h["user_id"]) in enabled_uids
+                ]
+                long_option_trades = [
+                    t
+                    for t in long_option_trades
+                    if t.get("user_id") is not None
+                    and int(t["user_id"]) in enabled_uids
+                ]
+                short_option_trades = [
+                    t
+                    for t in short_option_trades
+                    if t.get("user_id") is not None
+                    and int(t["user_id"]) in enabled_uids
+                ]
 
             # --- 提前抓取雷達數據，供後續模組共用 ---
             terminal_cog = getattr(self, "bot", None) and self.bot.get_cog(
@@ -1058,24 +1122,29 @@ class PortfolioMonitorCog(commands.Cog):
                 # 原本永遠不會被評估) 與 VIX 即時值。VIX 刻意走嚴格抓取：
                 # get_macro_environment() 失敗時回傳的 18.0 與真實值無從區分，
                 # 做空倉位需要知道「VIX 未知」才能退回保守乘數。
+                raw_short_strategy_user_ids = await asyncio.to_thread(
+                    database.get_user_ids_by_trading_strategy,
+                    (
+                        TradingStrategyMode.SHORT_SIDE.value,
+                        TradingStrategyMode.DYNAMIC.value,
+                    ),
+                )
                 short_strategy_user_ids: set[int] = set(
-                    await asyncio.to_thread(
-                        database.get_user_ids_by_trading_strategy,
-                        (
-                            TradingStrategyMode.SHORT_SIDE.value,
-                            TradingStrategyMode.DYNAMIC.value,
-                        ),
+                    await filter_scanner_users(
+                        list(raw_short_strategy_user_ids), "portfolio_risk_monitor"
                     )
                 )
-                # 現在一律抓取（不再限定 short_strategy_user_ids）：PYRAMID_ADD
-                # 的倉位計算 (pyramid_add.py) 同樣需要 VIX 即時值，且適用對象是
-                # 全體持有 SATELLITE 部位的使用者，不限於 SHORT_SIDE/DYNAMIC。
-                # get_history_df 內建快取，同一輪次重複呼叫不構成額外網路成本。
-                from services import market_data_service as _mds
-
-                vix_spot_for_short = await _mds.get_vix_spot_strict()
-                evaluation_recorder.set_cycle_context(vix_spot=vix_spot_for_short)
                 all_user_ids |= short_strategy_user_ids
+                vix_spot_for_short: Optional[float] = None
+                if all_user_ids:
+                    # 現在一律抓取（不再限定 short_strategy_user_ids）：PYRAMID_ADD
+                    # 的倉位計算 (pyramid_add.py) 同樣需要 VIX 即時值，且適用對象是
+                    # 全體持有 SATELLITE 部位的使用者，不限於 SHORT_SIDE/DYNAMIC。
+                    # get_history_df 內建快取，同一輪次重複呼叫不構成額外網路成本。
+                    from services import market_data_service as _mds
+
+                    vix_spot_for_short = await _mds.get_vix_spot_strict()
+                    evaluation_recorder.set_cycle_context(vix_spot=vix_spot_for_short)
                 for u_id in all_user_ids:
                     portfolio_assets = user_assets.get(u_id, [])
                     # 取絕對值：帳戶規模是資本佔用的量值。帶號加總會讓多空
@@ -1655,13 +1724,22 @@ class PortfolioMonitorCog(commands.Cog):
         """延長時段 (23/5) 輕量現貨下行監控：僅以快取報酬序列與延長時段報價計算回撤，不觸及期權／GEX／轉倉引擎。"""
         import asyncio
 
-        from services import market_data_service
+        from services import downside_risk_service, market_data_service
         from services.downside_risk_service import (
             get_cached_series_symbols,
             run_intraday_downside_checks,
         )
 
-        symbols = get_cached_series_symbols()
+        cached_uids = list(downside_risk_service._series_cache.keys())
+        if cached_uids:
+            enabled_uids = await filter_scanner_users(
+                cached_uids, "portfolio_risk_monitor"
+            )
+            if not enabled_uids:
+                return
+            symbols = get_cached_series_symbols(user_ids=enabled_uids)
+        else:
+            symbols = get_cached_series_symbols()
         if not symbols:
             return
 
@@ -1703,6 +1781,8 @@ class PortfolioMonitorCog(commands.Cog):
         if not getattr(self.bot, "_is_leader_instance", True):
             return
         if not market_time.is_market_open():
+            return
+        if await should_skip_scanner_cycle("vtr_monitor"):
             return
 
         logger.info("👻 [GhostTrader] 開始掃描 VTR 持倉與風險檢查...")

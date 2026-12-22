@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any, Mapping, Optional
@@ -46,6 +47,7 @@ from market_analysis.downside_monitor import (
     realized_returns_from_snapshots,
 )
 from market_analysis.mdd_guard import MddSnapshot
+from services.intraday_scanner_gate import filter_scanner_users
 from services.notification_dispatcher import notify
 
 logger = logging.getLogger(__name__)
@@ -132,10 +134,15 @@ def get_cached_series(user_id: int) -> Optional[PortfolioReturnSeries]:
     return _series_cache.get(user_id)
 
 
-def get_cached_series_symbols() -> list[str]:
-    """回傳目前快取中所有投組報酬序列涵蓋的不重複標的清單（已排序）。"""
+def get_cached_series_symbols(
+    user_ids: Optional[Sequence[int]] = None,
+) -> list[str]:
+    """回傳目前快取中所有（或指定使用者）投組報酬序列涵蓋的不重複標的清單（已排序）。"""
+    allowed = None if user_ids is None else set(user_ids)
     symbols: set[str] = set()
-    for series in _series_cache.values():
+    for uid, series in _series_cache.items():
+        if allowed is not None and uid not in allowed:
+            continue
         symbols.update(str(sym).upper() for sym in series.weights)
         if isinstance(getattr(series, "exposure", None), PortfolioExposure):
             symbols.update(str(sym).upper() for sym in series.exposure.symbols)
@@ -697,8 +704,16 @@ async def run_intraday_downside_checks(
     """盤中回撤檢查：只使用已快取的報酬序列 + 即時報價，不抓任何歷史資料。"""
     if not _job_allowed(bot):
         return
+    enabled_uids = await filter_scanner_users(
+        list(_series_cache.keys()), "portfolio_risk_monitor"
+    )
+    if not enabled_uids:
+        return
     today_str = market_time.get_23x5_session_date().strftime("%Y%m%d")
-    for uid, series in list(_series_cache.items()):
+    for uid in enabled_uids:
+        series = _series_cache.get(uid)
+        if series is None:
+            continue
         try:
             r_today = intraday_return(series, live_prices)
             if r_today is None:
