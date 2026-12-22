@@ -7,8 +7,9 @@
 之後才觀測體制並更新選擇器，因此切換參數組不會影響當次判定。
 
 參數組狀態讀取失敗分兩種：
-- 狀態列毀損（`ValueError`，重試不會恢復）：本次以較嚴的基準版門檻判定與重送通知，
-  且不覆寫該列；否則該使用者會永久略過 MDD 守門。
+- 狀態列毀損（`ValueError` 或 UTF-8 解碼失敗的 `sqlite3.OperationalError`，重試不會恢復）：
+  本次以較嚴的基準版門檻判定與重送通知，否則該使用者會永久略過 MDD 守門。盤中不覆寫該列；
+  收盤任務（交易日）以保守初始狀態覆寫修復。
 - 暫時性錯誤（I/O、資料庫鎖定等）：略過該使用者本輪、下一輪重試，不得以基準版門檻
   代替（擴張版持倉會被較緊的紅燈線誤判清倉，且紅燈鎖定無法撤銷）。
 """
@@ -19,6 +20,7 @@ import asyncio
 import json
 import logging
 import math
+import sqlite3
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Any, Mapping, Optional
@@ -162,18 +164,35 @@ async def _load_selector_state(user_id: int) -> ProfileSelectorState:
     )
 
 
+def _is_utf8_decode_error(error: sqlite3.OperationalError) -> bool:
+    """SQLite 讀到非 UTF-8 文字時拋 `OperationalError`，屬資料毀損而非暫時性錯誤。"""
+    message = str(error).lower()
+    return "utf-8" in message or "decode" in message
+
+
 async def _load_judgement_selector(user_id: int) -> Optional[ProfileSelectorState]:
-    """燈號判定用的選擇器狀態；僅狀態列毀損回 None（呼叫端改用基準版且不得覆寫）。
+    """燈號判定用的選擇器狀態；僅狀態列毀損回 None（呼叫端改用基準版）。
 
     其他讀取例外直接拋出：呼叫端略過該使用者本輪。
     """
     try:
         return await _load_selector_state(user_id)
-    except ValueError as e:
+    except (ValueError, sqlite3.OperationalError) as e:
+        if isinstance(e, sqlite3.OperationalError) and not _is_utf8_decode_error(e):
+            raise
         logger.error(
             f"[MddGuard] uid={user_id} 體制參數組狀態列毀損，以基準門檻判定: {e}"
         )
         return None
+
+
+async def _repair_selector_state(user_id: int) -> None:
+    """以保守初始狀態覆寫毀損列；失敗只記錄，不影響 MDD 判定與推播。"""
+    try:
+        await save_profile_state(user_id, INITIAL_SELECTOR_STATE)
+        logger.warning(f"[MddGuard] uid={user_id} 體制參數組狀態列已重置為基準版")
+    except Exception as e:
+        logger.error(f"[MddGuard] uid={user_id} 體制參數組狀態列修復失敗: {e}")
 
 
 async def _read_profile_mode(user_id: int) -> str:
@@ -609,8 +628,10 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
                 if prev_sel is None
                 else await _entry_text_profile(uid, prev_sel)
             )
-            # 讀不出的狀態列絕不覆寫
-            if selector_day and prev_sel is not None:
+            # 毀損列僅以保守初始狀態覆寫修復，不得由它推進出擴張版
+            if selector_day and prev_sel is None:
+                await _repair_selector_state(uid)
+            elif selector_day and prev_sel is not None:
                 mode = await _read_profile_mode(uid)
                 user_observation = _RegimeObservation()
                 if mode == PROFILE_MODE_AUTO:

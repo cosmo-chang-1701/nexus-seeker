@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import pathlib
 import sqlite3
 from typing import Any, get_args
@@ -293,15 +294,19 @@ def test_db_read_error_falls_back_without_caching(db_conn: Any) -> None:
     assert is_intraday_scanner_enabled(uid, "wti_oil_monitor") is False
 
 
-def test_clean_db_resets_cache_step1(db_conn: Any) -> None:
-    """搭配 step2 驗證 conftest.clean_db 會在每個測試前清除模組快取。"""
+def test_clean_db_resets_cache(db_conn: Any) -> None:
+    """conftest.clean_db 清理資料表時須一併清除模組層級的掃描設定快取。"""
+    from tests.conftest import clean_db
+
     set_user_intraday_scanner_setting(77701, "cc_close_scheduler", False)
     assert is_intraday_scanner_enabled(77701, "cc_close_scheduler") is False
 
-
-def test_clean_db_resets_cache_step2(db_conn: Any) -> None:
-    """新測試開始時不應殘留前一個測試快取的 False 設定。"""
-    assert is_intraday_scanner_enabled(77701, "cc_close_scheduler") is True
+    cleanup = inspect.unwrap(clean_db)(db_conn)
+    next(cleanup)
+    try:
+        assert is_intraday_scanner_enabled(77701, "cc_close_scheduler") is True
+    finally:
+        cleanup.close()
 
 
 # ---------------------------------------------------------------------------
