@@ -558,3 +558,19 @@ def test_ch4_trailing_stop_floor_candidates_and_monotonic_guard() -> None:
     assert unprotected.raised is False
     assert unprotected.suggested_stop_price is None
     assert unprotected.decision.should_act is False
+
+
+def test_sub_cent_candidate_is_excluded() -> None:
+    # 保本價、10MA、近端支撐皆為正值但量化後為 0.00，不得成為停損候選
+    res = evaluate_ch4_trailing_stop(
+        "MU",
+        entry_price=0.001,
+        current_price=1.0,
+        current_stop_price=None,
+        breakeven_locked=True,
+        sma_10=0.004,
+        near_support=0.004,
+    )
+    assert res.suggested_stop_price is None
+    assert res.raised is False
+    assert res.decision.should_act is False

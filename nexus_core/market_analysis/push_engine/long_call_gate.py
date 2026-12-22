@@ -5,7 +5,7 @@
 無效，缺值永遠不當 0、未知永遠不放行。
 
 狀態：尚未接線（不推播、不改任何既有行為）。單日主動換倉額度（現金情境 A／B、
-非通道 4 已用筆數）與 `has_long_stopout_today` 皆在市況閘門內判定；額度檔位由
+總筆數（含通道 4））與 `has_long_stopout_today` 皆在市況閘門內判定；額度檔位由
 guard_profile 決定（擴張版＝跑贏大盤積極模式、基準版＝保守模式）。
 
 所有常數皆為 PRE_CALIBRATION，並對應使用者決策 D-S6-x 的建議預設（使用者可能在
@@ -123,10 +123,7 @@ class LongCallCaps:
 
 def _is_aggressive(profile: object) -> bool:
     """僅擴張版（AGGRESSIVE）為真；保守／未知／非法一律為假。"""
-    return (
-        isinstance(profile, RegimeRiskProfile)
-        and profile.name == REGIME_PROFILE_AGGRESSIVE.name
-    )
+    return profile == REGIME_PROFILE_AGGRESSIVE
 
 
 def caps_for_tier(

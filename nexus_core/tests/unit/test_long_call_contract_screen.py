@@ -180,7 +180,7 @@ def test_deep_otm_just_over_nav_cap_rejected() -> None:
     assert r.best is None and "破例不成立" in r.rejected_reasons[0]
 
 
-@pytest.mark.parametrize("nav", [None, float("nan"), 0.0, -1.0, True])
+@pytest.mark.parametrize("nav", [None, float("nan"), float("inf"), 0.0, -1.0, True])
 def test_deep_otm_bad_nav_rejected(nav: Any) -> None:
     r = _run(DEEP, nav=nav, allow_deep_otm_exception=True)
     assert r.best is None and "NAV 缺值或無效" in r.rejected_reasons[0]
@@ -188,6 +188,15 @@ def test_deep_otm_bad_nav_rejected(nav: Any) -> None:
 
 def test_deep_otm_exception_flag_required() -> None:
     assert _run(DEEP, nav=1e9, allow_deep_otm_exception=False).best is None
+    # 非布林的真值不得開啟破例
+    assert _run(DEEP, nav=1e9, allow_deep_otm_exception=1).best is None
+
+
+def test_premium_total_rounded_to_cents() -> None:
+    # 1.1 × 100 × 3 在二進位浮點下會產生尾數
+    r = _run(_c(bid=1.0, ask=1.1), cap=400.0)
+    assert r.best is not None and r.best.contracts == 3
+    assert r.best.premium_total_usd == 330.0
 
 
 def test_deep_otm_still_bound_by_cap() -> None:

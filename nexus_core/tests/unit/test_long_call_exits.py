@@ -204,6 +204,33 @@ def test_call_wall_none_unknown() -> None:
     assert _run(replace(BASE, call_wall=None)).action == "UNKNOWN"
 
 
+@pytest.mark.parametrize("bad", [0.0, -1.0])
+def test_nonpositive_spot_unknown_on_both_wall_and_max_pain(bad: float) -> None:
+    d = _run(replace(BASE, spot=bad))
+    assert d.action == "UNKNOWN"
+    assert any("CallWall" in r and "無法判定" in r for r in d.reasons)
+    assert any("Max Pain" in r and "無法判定" in r for r in d.reasons)
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0])
+def test_nonpositive_call_wall_unknown(bad: float) -> None:
+    d = _run(replace(BASE, call_wall=bad))
+    assert d.action == "UNKNOWN"
+    assert any("CallWall" in r and "無法判定" in r for r in d.reasons)
+
+
+@pytest.mark.parametrize("bad", [None, 0, -1, True])
+def test_close_all_without_contracts_explains_zero(bad: Optional[int]) -> None:
+    d = _run(replace(BASE, contracts=bad, dte=21))
+    assert d.action == "CLOSE_ALL" and d.contracts_to_close == 0
+    assert any("建議平倉口數為 0 口" in r for r in d.reasons)
+
+
+def test_close_all_with_contracts_has_no_zero_note() -> None:
+    d = _run(replace(BASE, dte=21))
+    assert not any("建議平倉口數為 0 口" in r for r in d.reasons)
+
+
 # ---- 最嚴與缺值不壓制 ----
 def test_most_severe_wins_all_reasons_listed() -> None:
     d = _run(replace(BASE, mark_premium=_mark(60), rth_close=80.0))
