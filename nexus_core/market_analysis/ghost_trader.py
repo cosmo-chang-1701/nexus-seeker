@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Optional
 import logging
 import datetime
 import pandas as pd
@@ -6,8 +6,10 @@ import asyncio
 import json
 from py_vollib.black_scholes_merton.greeks.analytical import delta
 
+import database
 from config import RISK_FREE_RATE
 from services import market_data_service
+from services.intraday_scanner_gate import is_scanner_enabled
 from database.virtual_trading import (
     add_virtual_trade,
     get_all_open_virtual_trades,
@@ -111,10 +113,35 @@ class GhostTrader:
         )
         return trade_id
 
+    async def _is_trade_user_enabled(
+        self, trade: Any, cache: Optional[dict[int, bool]] = None
+    ) -> bool:
+        """檢查該筆虛擬交易的使用者是否同時開啟 `vtr_monitor` 掃描與 `enable_vtr`。"""
+        raw_uid = trade.get("user_id")
+        if raw_uid is None:
+            return True
+        uid = int(raw_uid)
+        if cache is not None and uid in cache:
+            return cache[uid]
+
+        enabled = await is_scanner_enabled(uid, "vtr_monitor")
+        if enabled:
+            ctx = await asyncio.to_thread(database.get_full_user_context, uid)
+            enabled = (not getattr(ctx, "load_failed", False)) and bool(
+                getattr(ctx, "enable_vtr", False)
+            )
+
+        if cache is not None:
+            cache[uid] = enabled
+        return enabled
+
     async def manage_virtual_positions(self) -> None:
         """自動平倉邏輯 (Async)"""
         open_trades = await asyncio.to_thread(get_all_open_virtual_trades)
+        user_enabled_cache: dict[int, bool] = {}
         for trade in open_trades:
+            if not await self._is_trade_user_enabled(trade, user_enabled_cache):
+                continue
             await self._check_and_exit_trade(trade)
 
     async def _check_and_exit_trade(self, trade: Any):  # type: ignore
@@ -280,8 +307,11 @@ class GhostTrader:
     async def execute_virtual_roll(self) -> None:
         """自動轉倉邏輯 (Async)"""
         open_trades = await asyncio.to_thread(get_all_open_virtual_trades)
+        user_enabled_cache: dict[int, bool] = {}
         for trade in open_trades:
             if trade["quantity"] >= 0:
+                continue
+            if not await self._is_trade_user_enabled(trade, user_enabled_cache):
                 continue
             symbol, opt_type, strike, expiry = (
                 trade["symbol"],
