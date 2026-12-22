@@ -229,15 +229,16 @@ class AnalystAgent(commands.Cog):
 
             guard_profile = REGIME_PROFILE_CONSERVATIVE
             prev_regime: str | None = None
+            # 體制設定只讀一次，守門與進場參數組共用
+            profile_inputs: Any = None
             try:
-                (
-                    _,
-                    selector_state,
-                    read_ok,
-                ) = await regime_profile_service.load_effective_inputs(uid)
+                profile_inputs = await regime_profile_service.load_effective_inputs(uid)
+                _, selector_state, read_ok = profile_inputs
                 if read_ok and selector_state is not None:
                     prev_regime = selector_state.last_regime
-                loaded_guard = await regime_profile_service.get_guard_profile(uid)
+                loaded_guard = await regime_profile_service.get_guard_profile(
+                    uid, inputs=profile_inputs
+                )
                 if loaded_guard is not None:
                     guard_profile = loaded_guard
             except Exception as e:
@@ -264,6 +265,7 @@ class AnalystAgent(commands.Cog):
                     live_regime=decision.regime,
                     live_unlock_aggressive_equity=decision.unlock_aggressive_equity,
                     live_unlock_full_cc=decision.unlock_full_cc,
+                    inputs=profile_inputs,
                 )
             except Exception as e:
                 logger.warning(f"[AnalystAgent] uid={uid} 讀取進場參數組失敗: {e}")
@@ -272,7 +274,10 @@ class AnalystAgent(commands.Cog):
             mode_zh = "積極模式" if entry_profile.name == "AGGRESSIVE" else "保守模式"
             target_pct = abs(entry_profile.mdd_design_target_dd) * 100.0
             mode_line = f"風控分級：{mode_zh} MDD ≤ {target_pct:.1f}% {mode_tag}"
-            if guard_profile.name != entry_profile.name:
+            if (
+                guard_profile.name == "AGGRESSIVE"
+                and entry_profile.name != "AGGRESSIVE"
+            ):
                 guard_pct = abs(guard_profile.mdd_design_target_dd) * 100.0
                 mode_line += f"（守門遲滯維持 {guard_pct:.1f}%）"
 

@@ -389,3 +389,35 @@ def test_forward_report_separates_special_settlement_by_default() -> None:
     assert combined["sections"][0]["n"] == 110
     assert combined["sections"][0]["win_rate"] < 1.0
     assert combined["special_settlement_summary"]["sections"] == []
+    combined_md = render_markdown(
+        {
+            "generated_at": "x",
+            "config": {},
+            "parameters": [],
+            "event_tables": [],
+            "forward_collection": combined,
+        }
+    )
+    assert "特殊結算／指數調整日獨立統計" not in combined_md
+
+
+@pytest.mark.asyncio
+async def test_after_market_live_analyst_path_returns_tag() -> None:
+    bot = MagicMock()
+    analyst = MagicMock()
+    analyst.dispatch_post_market_intelligence = AsyncMock()
+    bot.get_cog.return_value = analyst
+    with patch("discord.ext.tasks.Loop.start"):
+        cog = AfterMarketCog(bot)
+
+    target = datetime(2026, 12, 18, 16, 20, tzinfo=NY_TZ)
+    with (
+        patch("cogs.trading.after_market.datetime", _fake_datetime_cls(target)),
+        patch("cogs.trading.after_market.database") as db,
+    ):
+        db.get_all_user_ids.return_value = [1, 2]
+        stats = await cog._run_after_market_report_pipeline(dry_run=False)
+
+    analyst.dispatch_post_market_intelligence.assert_awaited_once()
+    assert stats["users_total"] == 2 and stats["users_queued"] == 2
+    assert SPECIAL_SETTLEMENT_TAG in stats["special_settlement_tag"]

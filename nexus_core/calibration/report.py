@@ -358,7 +358,9 @@ def render_markdown(results: dict[str, Any]) -> str:
         for s in forward.get("sections", []):
             lines.append(_format_forward_section_line(s))
         special_summary = forward.get("special_settlement_summary") or {}
-        if special_summary.get("n_rows", 0) > 0:
+        if special_summary.get("n_rows", 0) > 0 and bool(
+            special_summary.get("sections")
+        ):
             date_items = [
                 f"{day}（{desc}）"
                 for day, desc in sorted((special_summary.get("dates") or {}).items())

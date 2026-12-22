@@ -97,6 +97,10 @@ def make_app_command_error_handler(
                 _fmt_latency_ms(latency),
             )
             return
+        # 與 discord.py CommandTree.on_error 一致：指令自帶錯誤處理器時不重複記錄
+        has_handlers = getattr(command, "_has_any_error_handlers", None)
+        if callable(has_handlers) and has_handlers() is True:
+            return
         logger.error("❌ 指令 /%s 執行失敗：%s", name, error, exc_info=error)
 
     return on_app_command_error

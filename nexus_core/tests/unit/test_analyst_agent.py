@@ -1195,3 +1195,60 @@ async def test_pre_market_dispatch_passes_mdd_fields() -> None:
         await agent.dispatch_pre_market_briefing()
 
     assert mock_build.call_args.kwargs["mdd_fields"] == [mdd_field]
+
+
+@pytest.mark.parametrize(
+    "guard_name,entry_name,expected",
+    [
+        ("AGGRESSIVE", "CONSERVATIVE", True),
+        ("CONSERVATIVE", "AGGRESSIVE", False),
+        ("AGGRESSIVE", "AGGRESSIVE", False),
+        ("CONSERVATIVE", "CONSERVATIVE", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_guard_hold_note_only_for_aggressive_guard(
+    guard_name: str, entry_name: str, expected: bool
+) -> None:
+    from market_analysis.regime_profile import (
+        REGIME_PROFILE_AGGRESSIVE,
+        REGIME_PROFILE_CONSERVATIVE,
+    )
+
+    profiles = {
+        "AGGRESSIVE": REGIME_PROFILE_AGGRESSIVE,
+        "CONSERVATIVE": REGIME_PROFILE_CONSERVATIVE,
+    }
+    inputs = ("auto", None, True)
+    load = AsyncMock(return_value=inputs)
+    guard = AsyncMock(return_value=profiles[guard_name])
+    entry = AsyncMock(return_value=profiles[entry_name])
+    with patch("discord.ext.tasks.Loop.start"):
+        agent = AnalystAgent(MagicMock())
+    with (
+        patch(
+            "market_analysis.index_microstructure.get_market_regime_inputs",
+            AsyncMock(return_value=None),
+        ),
+        patch(
+            "market_analysis.trading_orchestration.is_covered_call_unlock_allowed",
+            AsyncMock(return_value=False),
+        ),
+        patch("services.regime_profile_service.load_effective_inputs", load),
+        patch("services.regime_profile_service.get_guard_profile", guard),
+        patch("services.regime_profile_service.get_entry_profile", entry),
+        patch(
+            "services.account_snapshot.load_account_snapshot",
+            AsyncMock(return_value=None),
+        ),
+        patch.object(agent, "_load_hy_oas_safe", AsyncMock()) as hy,
+    ):
+        hy.return_value = MagicMock(effective_tier="NORMAL", hysteresis_locked=False)
+        field = await agent._build_regime_status_field(1)
+
+    assert field is not None
+    assert ("守門遲滯維持" in field[1]) is expected
+    load.assert_awaited_once_with(1)
+    assert guard.await_args is not None and entry.await_args is not None
+    assert guard.await_args.kwargs["inputs"] is inputs
+    assert entry.await_args.kwargs["inputs"] is inputs
