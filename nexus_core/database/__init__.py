@@ -62,6 +62,24 @@ from .holdings import (
     get_user_holdings,
     update_holding_greeks,
 )
+from .intraday_scanner_registry import (
+    ALL_INTRADAY_SCANNER_KEYS,
+    DEFAULT_INTRADAY_SCANNER_SETTINGS,
+    EDGE_DEPENDENT_SCANNER_KEYS,
+    INTRADAY_SCANNERS,
+    INTRADAY_SCANNERS_BY_KEY,
+    IntradayScannerKey,
+    IntradayScannerMeta,
+)
+from .intraday_scanners import (
+    clear_intraday_scanner_settings_cache,
+    get_intraday_scanner_settings_many,
+    get_user_intraday_scanner_settings,
+    is_intraday_scanner_enabled,
+    set_all_user_intraday_scanner_settings,
+    set_user_intraday_scanner_setting,
+    set_user_intraday_scanner_settings_bulk,
+)
 from .market_cache import (
     get_market_cache,
     mark_market_cache_stale,
@@ -130,6 +148,13 @@ from .watchlist import (
 )
 
 __all__ = [
+    "ALL_INTRADAY_SCANNER_KEYS",
+    "DEFAULT_INTRADAY_SCANNER_SETTINGS",
+    "EDGE_DEPENDENT_SCANNER_KEYS",
+    "INTRADAY_SCANNERS",
+    "INTRADAY_SCANNERS_BY_KEY",
+    "IntradayScannerKey",
+    "IntradayScannerMeta",
     "UserContext",
     "add_active_order",
     "add_hedge_history",
@@ -139,6 +164,7 @@ __all__ = [
     "add_watchlist_symbol",
     "any_user_local_tunnel_enabled",
     "apply_preset_settings",
+    "clear_intraday_scanner_settings_cache",
     "clear_notification_settings_cache",
     "close_virtual_trade",
     "delete_active_order",
@@ -166,6 +192,7 @@ __all__ = [
     "get_guidance_extraction",
     "get_hedge_history",
     "get_insider_transactions",
+    "get_intraday_scanner_settings_many",
     "get_kv_cache",
     "get_kv_cache_fresh",
     "get_kv_cache_or_raise",
@@ -194,6 +221,7 @@ __all__ = [
     "get_user_active_orders",
     "get_user_holdings",
     "get_user_ids_by_trading_strategy",
+    "get_user_intraday_scanner_settings",
     "get_user_notification_settings",
     "get_user_portfolio",
     "get_user_portfolio_stats",
@@ -203,6 +231,7 @@ __all__ = [
     "get_virtual_trades",
     "get_watch_candidates",
     "init_db",
+    "is_intraday_scanner_enabled",
     "is_notification_enabled",
     "is_symbol_in_portfolio",
     "log_rollover_instruction",
@@ -231,7 +260,10 @@ __all__ = [
     "save_sec_filing_events",
     "save_wall_levels",
     "save_watch_candidates",
+    "set_all_user_intraday_scanner_settings",
     "set_all_user_notification_settings",
+    "set_user_intraday_scanner_setting",
+    "set_user_intraday_scanner_settings_bulk",
     "set_user_notification_setting",
     "set_user_notification_settings_bulk",
     "set_user_watchlist",

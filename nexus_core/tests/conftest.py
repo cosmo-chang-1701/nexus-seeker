@@ -214,6 +214,13 @@ def clean_db(db_conn: Any):  # type: ignore
     except Exception:
         pass
 
+    try:
+        from database.intraday_scanners import clear_intraday_scanner_settings_cache
+
+        clear_intraday_scanner_settings_cache()
+    except Exception:
+        pass
+
     # 通知送達記錄器同為模組層級緩衝區
     try:
         from services.notification_dispatch_recorder import (
