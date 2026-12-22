@@ -904,6 +904,8 @@ async def _calculate_max_pain_raw(
                     "raw_deviation_pct": _raw_deviation_pct(
                         spot_price, max_pain_strike
                     ),
+                    # market_cache 未記錄鏈快照時間
+                    "data_as_of": None,
                 }
             else:
                 # If no old cache exists, we return the calculated strike but mark it as stale
@@ -926,6 +928,7 @@ async def _calculate_max_pain_raw(
                     "raw_deviation_pct": _raw_deviation_pct(
                         spot_price, max_pain_strike
                     ),
+                    "data_as_of": data_as_of,
                 }
 
         dist_pct = (

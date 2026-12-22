@@ -17,6 +17,7 @@ from market_analysis.dynamic_rollover import DynamicRolloverEngine
 from market_analysis.dynamic_rollover.constants import resolve_risk_profile
 from market_analysis.dynamic_rollover.margin_defense import evaluate_margin_defense_impl
 from market_analysis.dynamic_rollover.pyramid_add import (
+    _resolve_hy_oas_state,
     evaluate_pyramid_add_impl,
     format_pyramid_add_hy_oas_check,
 )
@@ -718,3 +719,65 @@ async def test_regime_hedge_throttled_appends_hy_oas_notes_and_preserves_redline
     for sub in expected_substrings:
         assert sub in notes_blob
         assert sub in ins["reason"]
+
+
+@pytest.mark.asyncio
+async def test_systemic_block_message_appears_once() -> None:
+    """SYSTEMIC 時動作旗標已含禁止新倉文案，原因內不得重複。"""
+    phrase = "禁止任何多頭加碼與新倉（高度疑似體制 C 風險）"
+    engine = DynamicRolloverEngine()
+    engine._evaluate_structural_no_edge = AsyncMock(return_value=(True, True, False))  # type: ignore[method-assign]
+    engine._resolve_active_order_defense = MagicMock(return_value=(0.0, None))  # type: ignore[method-assign]
+    engine._net_against_existing_order = MagicMock(return_value=(1.0, ""))  # type: ignore[method-assign]
+    portfolio = [
+        {
+            "symbol": symbol,
+            "asset_class": "SATELLITE",
+            "quantity": 100.0,
+            "spot_price": 100.0,
+            "current_value": 10_000.0,
+        }
+        for symbol in ("QLD", "NVDA")
+    ]
+    orders = [
+        {
+            "symbol": "MSFT",
+            "side": "BUY",
+            "validity": "GTC",
+            "limit_price": 500.0,
+            "quantity": 20.0,
+        }
+    ]
+    with (
+        patch(
+            "market_analysis.index_microstructure.get_market_regime",
+            new=AsyncMock(return_value="NORMAL"),
+        ),
+        patch("database.orders.get_user_active_orders", return_value=orders),
+    ):
+        res = await evaluate_margin_defense_impl(
+            engine,
+            lambda _uid: MagicMock(cash_reserve=1_000.0, load_failed=False),
+            1,
+            portfolio,
+            hy_oas_state=_state(TIER_SYSTEMIC, locked=True, hy=580.0, hy_1m=140.0),
+        )
+    assert {ins["symbol"] for ins in res} == {"QLD", "NVDA"}
+    for ins in res:
+        assert ins["reason"].count(phrase) == 1
+
+
+@pytest.mark.asyncio
+async def test_hy_oas_state_failure_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with patch(
+        "market_analysis.dynamic_rollover.pyramid_add.get_hy_oas_state",
+        new=AsyncMock(side_effect=RuntimeError("sqlite locked")),
+    ):
+        state = await _resolve_hy_oas_state(None)
+    assert state == INITIAL_HY_OAS_STATE
+    assert any(
+        r.levelname == "WARNING" and "sqlite locked" in r.getMessage()
+        for r in caplog.records
+    )

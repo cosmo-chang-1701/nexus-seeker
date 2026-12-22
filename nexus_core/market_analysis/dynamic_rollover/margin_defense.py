@@ -26,6 +26,9 @@ from .regime_hedge_sizing import (
     PLUS2X_ETF_SYMBOLS,
 )
 
+# 與 hy_oas_throttle 的 SYSTEMIC 動作旗標同文案，避免重複輸出
+_BLOCK_NEW_LONGS_TEXT = "禁止任何多頭加碼與新倉（高度疑似體制 C 風險）"
+
 
 def is_core_defense_protected_symbol(symbol: str) -> bool:
     """SPY／QQQ 等核心防禦 ETF 受免除保護；QLD／SSO（+2x）屬衛星槓桿標的，不列入豁免。"""
@@ -205,8 +208,8 @@ def _build_plus2x_exit_instruction(
     reason_lines.append(
         f"觸發退出 +2x ETF（QLD／SSO）並鎖定純 1.0x Beta，請全數清倉 {symbol} 轉入 BOXX。"
     )
-    if suspected_regime_c:
-        reason_lines.append("禁止任何多頭加碼與新倉（高度疑似體制 C 風險）")
+    if suspected_regime_c and _BLOCK_NEW_LONGS_TEXT not in action_flags:
+        reason_lines.append(_BLOCK_NEW_LONGS_TEXT)
 
     return {
         "symbol": symbol,
@@ -434,8 +437,8 @@ async def evaluate_margin_defense_impl(
             reason_text += f"\nHY OAS 狀態：{status_line}"
             if action_flags:
                 reason_text += f"\n動作旗標：{'／'.join(action_flags)}"
-            if caps.suspected_regime_c:
-                reason_text += "\n禁止任何多頭加碼與新倉（高度疑似體制 C 風險）"
+            if caps.suspected_regime_c and _BLOCK_NEW_LONGS_TEXT not in action_flags:
+                reason_text += f"\n{_BLOCK_NEW_LONGS_TEXT}"
 
         # --- 強制清倉前檢查既有委託單，避免矛盾指令或重複疊加下單 ---
         has_gtc_buy_conflict = any(

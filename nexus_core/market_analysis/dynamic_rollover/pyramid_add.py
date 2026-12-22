@@ -33,6 +33,7 @@ from market_analysis.kelly_priors import KELLY_PRIOR_ODDS, get_win_rate_prior
 from market_analysis.risk_engine import kelly_position_fraction
 from services.hy_oas_service import get_hy_oas_state
 
+from . import logger
 from .constants import (
     _PYRAMID_ACCOUNT_RISK_PCT,
     _PYRAMID_COOLDOWN_BARS,
@@ -172,7 +173,8 @@ async def _resolve_hy_oas_state(hy_oas_state: Optional[HyOasState]) -> HyOasStat
         return hy_oas_state
     try:
         return await get_hy_oas_state()
-    except Exception:
+    except Exception as e:
+        logger.warning(f"讀取 HY OAS 節流閥狀態失敗，退回常態預設值: {e}")
         return INITIAL_HY_OAS_STATE
 
 

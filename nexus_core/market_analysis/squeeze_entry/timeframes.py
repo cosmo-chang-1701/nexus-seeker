@@ -10,6 +10,7 @@
 """
 
 import logging
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
@@ -17,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 
 from market_analysis.psq_engine import PSQResult, analyze_psq
+from services.bounded_cache import BoundedCache
 from services.market_data_service.caches import _BAR_SETTLE_GRACE_SECONDS
 
 logger = logging.getLogger(__name__)
@@ -51,6 +53,9 @@ _INTRADAY_5M_PERIOD = "1mo"  # 65m 需 ≥ 40 根 ≈ 7 個交易日的 5m
 MISSING_FETCH_FAILED = "抓取失敗"
 _MIN_CONFIRMED_BARS = 40  # 與 `analyze_psq` 的 length × 2 對齊
 _EMPTY_FRAME_RETRY_DELAY_SECONDS = 1.5
+_EMPTY_FRAME_THROTTLE_SECONDS = 1800.0
+# (symbol, 缺漏來源) → 節流到期的 monotonic 時間；期間內不重試、不重複 WARNING
+_empty_frame_throttle = BoundedCache(max_size=1000)
 
 
 @dataclass(frozen=True)
@@ -278,6 +283,24 @@ def _is_empty(df: Optional[pd.DataFrame]) -> bool:
     return df is None or df.empty
 
 
+def _is_empty_frame_throttled(symbol: str, missing: List[str]) -> bool:
+    key = (symbol, tuple(missing))
+    if key not in _empty_frame_throttle:
+        return False
+    if time.monotonic() < _empty_frame_throttle[key]:
+        return True
+    del _empty_frame_throttle[key]
+    return False
+
+
+def _clear_stale_empty_throttle(symbol: str, missing: List[str]) -> None:
+    """資料恢復（缺漏組合改變）時移除舊節流紀錄。"""
+    current = (symbol, tuple(missing))
+    for key in list(_empty_frame_throttle):
+        if key[0] == symbol and key != current:
+            del _empty_frame_throttle[key]
+
+
 def _build_matrix_detail(
     df_daily: Optional[pd.DataFrame],
     df_15m: Optional[pd.DataFrame],
@@ -370,6 +393,7 @@ async def fetch_psq_matrix(
 
     記憶體超過 85% 時回傳空矩陣（呼叫端視為資料不足、fail-closed）。
     抓到空資料的來源在 Yahoo 未冷卻時重抓一次；矩陣為 `AnnotatedPsqMatrix`。
+    重抓後仍空的組合會節流 30 分鐘（不再重抓、不重複 WARNING）。
     """
     import asyncio
 
@@ -408,17 +432,23 @@ async def fetch_psq_matrix(
 
     frames = await _fetch(list(requests))
     missing = [n for n in requests if _is_empty(frames[n])]
-    if missing:
+    if missing and not _is_empty_frame_throttled(symbol, missing):
         cooling = is_yahoo_rate_limited()
         if not cooling:
             await asyncio.sleep(_EMPTY_FRAME_RETRY_DELAY_SECONDS)
             frames.update(await _fetch(missing))
             missing = [n for n in missing if _is_empty(frames[n])]
-        if missing:
+        if missing and not _is_empty_frame_throttled(symbol, missing):
             note = "Yahoo 限流冷卻中，略過重試" if cooling else "重試一次後仍為空"
             logger.warning(
                 f"[{symbol}] 多時間框架 K 線抓取失敗（{'、'.join(missing)}）：{note}"
             )
+            # 冷卻期間沒有實際重試，不能據此判定為持續缺資料
+            if not cooling:
+                _empty_frame_throttle[(symbol, tuple(missing))] = (
+                    time.monotonic() + _EMPTY_FRAME_THROTTLE_SECONDS
+                )
+    _clear_stale_empty_throttle(symbol, missing)
     df_daily, df_15m, df_5m = frames["1d"], frames["15m"], frames["5m"]
 
     ordinals: Dict[date, int] = {}

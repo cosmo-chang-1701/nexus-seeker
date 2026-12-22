@@ -197,6 +197,18 @@ def test_sentiment_scan_uoa_shows_flip_tag_and_preserves_notes() -> None:
             "direction_flipped": True,
             "symbol": "AAA",
         },
+        {
+            "expiry": "2099-01-15",
+            "strike": 90.0,
+            "type": "PUT",
+            "volume": 1500,
+            "oi": 300,
+            "ratio": 5.0,
+            "action": "🟢 買入開倉 (BTO - Ask)",
+            "intent": f"🔥 主動買入｜⚠️ {UOA_DIRECTION_FLIP_TAG}",
+            "direction_flipped": True,
+            "symbol": "AAA",
+        },
     ]
     embed = create_sentiment_scan_embed("AAA", {"skew": 1.0}, {}, uoa, {})
     full_text = "\n".join(f"{f.name}\n{f.value}" for f in embed.fields)
@@ -206,7 +218,7 @@ def test_sentiment_scan_uoa_shows_flip_tag_and_preserves_notes() -> None:
 
     table_str = _scan_format_uoa_field(uoa)
     data_rows = [line for line in table_str.splitlines() if "2099-01-15" in line]
-    assert len(data_rows) == 2
+    assert len(data_rows) == 3
     for row in data_rows:
         assert row.count(UOA_DIRECTION_FLIP_TAG) == 1
 

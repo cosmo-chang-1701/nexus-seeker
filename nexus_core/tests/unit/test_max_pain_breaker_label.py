@@ -398,3 +398,32 @@ async def test_ch1_inputs_plain_missing_keeps_original(env: _Env) -> None:  # no
     }
     snap = await _load()
     assert "Max Pain 缺失" in snap.data_gaps
+
+
+def test_max_pain_embed_breaker_nan_pct() -> None:
+    text = _embed_text(
+        create_max_pain_embed(
+            "AAA",
+            {
+                "circuit_breaker_triggered": True,
+                "max_pain": None,
+                "breaker_deviation_pct": float("nan"),
+                "expiry": EXPIRY,
+            },
+        )
+    )
+    assert HOT in text and "超出 ±30%" in text
+    assert "nan" not in text.lower()
+
+
+def test_skew_scan_breaker_nan_pct() -> None:
+    text = _scan_text(
+        {
+            "max_pain": None,
+            "circuit_breaker_triggered": True,
+            "breaker_deviation_pct": float("nan"),
+            "is_converging": False,
+        }
+    )
+    assert HOT in text
+    assert "nan%" not in text.lower() and "$None" not in text

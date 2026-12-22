@@ -243,7 +243,7 @@ async def test_slow_path_fetch_error_skips_uoa_caches() -> None:
     assert "uoa" not in saved["radar_terminal_NVDA"]
 
 
-@pytest.mark.parametrize("age", [600.0, 4000.0])
+@pytest.mark.parametrize("age", [600.0, 1800.0, 1800.1, 4000.0])
 async def test_slow_path_fetch_error_falls_back_to_cached_uoa(age: float) -> None:
     snapshot = [{"strike": 130.0, "notional_value": 1.0}]
     result, saved = await _run_slow_path(

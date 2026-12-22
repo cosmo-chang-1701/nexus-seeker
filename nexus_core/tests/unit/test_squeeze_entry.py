@@ -932,3 +932,52 @@ def test_build_matrix_detail_reports_insufficient_bars() -> None:
     plain = build_matrix(df, None, None, now, {})
     assert not hasattr(plain, "missing_reasons") and isinstance(plain, dict)
     assert plain.keys() == matrix.keys()
+
+
+@pytest.mark.asyncio
+async def test_persistently_empty_intraday_is_throttled(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from market_analysis.squeeze_entry import timeframes as tfm
+
+    def _responses(intraday_15m: list) -> Dict[str, list]:
+        return {
+            "1d": [_daily(pd.bdate_range("2026-06-01", "2026-10-01"))],
+            "15m": intraday_15m,
+            "5m": [_intraday("5min", 60)],
+        }
+
+    def _empty() -> Dict[str, list]:
+        return _responses([pd.DataFrame(), pd.DataFrame()])
+
+    def _warnings() -> int:
+        return sum("K 線抓取失敗" in r.getMessage() for r in caplog.records)
+
+    tfm._empty_frame_throttle.clear()
+    try:
+        _, calls, m_sleep = await _run_fetch(_empty(), cooling=False)
+        assert calls.count("15m") == 2
+        m_sleep.assert_awaited_once()
+        assert _warnings() == 1
+
+        matrix, calls, m_sleep = await _run_fetch(_empty(), cooling=False)
+        assert calls.count("15m") == 1
+        m_sleep.assert_not_awaited()
+        assert _warnings() == 1
+        assert matrix.missing_reasons["15m"] == "抓取失敗"
+
+        # TTL 到期後恢復重試與告警
+        for key in list(tfm._empty_frame_throttle):
+            tfm._empty_frame_throttle[key] = 0.0
+        _, calls, m_sleep = await _run_fetch(_empty(), cooling=False)
+        assert calls.count("15m") == 2
+        assert _warnings() == 2
+
+        # 資料恢復即清除節流紀錄
+        matrix, _, _ = await _run_fetch(
+            _responses([_intraday("15min", 60)]), cooling=False
+        )
+        assert "15m" in matrix
+        assert len(tfm._empty_frame_throttle) == 0
+    finally:
+        tfm._empty_frame_throttle.clear()
