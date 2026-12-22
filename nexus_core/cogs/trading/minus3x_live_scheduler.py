@@ -104,6 +104,7 @@ from market_analysis.squeeze_entry.timeframes import fetch_psq_matrix
 from market_analysis.regime_profile import profile_mode_label
 from services import regime_profile_service
 from services.bounded_cache import BoundedCache
+from services.intraday_scanner_gate import filter_scanner_users, is_scanner_enabled
 from services.llm_service import is_memory_safe
 from services.notification_dispatcher import is_channel_enabled, notify
 
@@ -543,6 +544,8 @@ class Minus3xLiveSchedulerCog(commands.Cog):
     ) -> None:
         if not self._is_leader():
             return
+        if not await is_scanner_enabled(action.user_id, "minus3x_live_scheduler"):
+            return
         quantity: Optional[float] = None
         if phase in ("EXECUTION", "OVERDUE"):
             held, qty = await self._held_state(action.user_id, action.symbol)
@@ -752,7 +755,11 @@ class Minus3xLiveSchedulerCog(commands.Cog):
             self._mark_node(node, today)
 
     async def _all_user_ids(self) -> Optional[list[int]]:
-        """使用者清單；讀取失敗或為空回 None（fail-closed，視為失敗並重試）。"""
+        """使用者清單；讀取失敗或為空回 None（fail-closed，視為失敗並重試）。
+
+        若存在註冊使用者且全體皆已關閉 `minus3x_live_scheduler` 掃描開關，
+        則回傳空清單 `[]`。
+        """
         try:
             users = await asyncio.to_thread(get_all_user_ids)
             ids = sorted({int(u) for u in users})
@@ -762,12 +769,15 @@ class Minus3xLiveSchedulerCog(commands.Cog):
         if not ids:
             logger.warning("[Minus3xLive] 使用者清單為空，視為讀取失敗，下一輪重試")
             return None
-        return ids
+        return await filter_scanner_users(ids, "minus3x_live_scheduler")
 
     async def _evaluate_pass(
         self, day: date, now_et: datetime, node: Node, state: Optional[_State]
     ) -> bool:
         """對所有使用者評估一輪；全部完成回 True，任何讀取失敗或待重試回 False。"""
+        users = await self._all_user_ids()
+        if not users:
+            return False
         next_date: Optional[date] = None
         if node in ("TAIL", "VERIFY"):
             try:
@@ -780,9 +790,6 @@ class Minus3xLiveSchedulerCog(commands.Cog):
             except ValueError:
                 logger.warning("[Minus3xLive] 找不到下一個交易日，略過本輪評估")
                 return False
-        users = await self._all_user_ids()
-        if users is None:
-            return False
         data = _PassData()
         complete = True
         for user_id in users:
