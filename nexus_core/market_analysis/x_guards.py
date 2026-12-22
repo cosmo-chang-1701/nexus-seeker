@@ -19,6 +19,7 @@ from market_analysis.hy_oas_throttle import (
     TIER_SYSTEMIC,
     HyOasState,
     effective_throttle_tier,
+    resolve_throttle_caps,
     tier_badge,
 )
 from market_analysis.push_engine.entry_geometry import (
@@ -198,6 +199,12 @@ def macro_state_from_decision(
     hy_systemic = (
         hy_oas_state is not None and hy_oas_state.effective_tier == TIER_SYSTEMIC
     )
+    # HY OAS 降速器不允許積極模式（CAUTION／REDUCE／SYSTEMIC／持久鎖）時，
+    # 不得沿用體制路由的積極股票解鎖；無降速器狀態時維持原行為。
+    aggressive_mode_allowed = (
+        hy_oas_state is None
+        or resolve_throttle_caps(hy_oas_state).allow_aggressive_mode
+    )
     return MacroState(
         regime=decision.regime,
         spx_buffer_pct=decision.spx_buffer_pct,
@@ -219,28 +226,34 @@ def macro_state_from_decision(
         ),
         risk_mode=risk_mode,
         mdd_design_target_pct=mdd_design_target_pct,
-        unlock_aggressive_equity=decision.unlock_aggressive_equity,
+        unlock_aggressive_equity=(
+            decision.unlock_aggressive_equity and aggressive_mode_allowed
+        ),
         unlock_full_cc=decision.unlock_full_cc if cc_open_blocked_known else None,
         stale_age_seconds=stale_age_seconds,
         hy_oas_state=hy_oas_state,
     )
 
 
+def _hy_systemic(s: MacroState) -> bool:
+    """HY OAS 曝險降速器有效層級是否為 SYSTEMIC（系統性壓力）。"""
+    return s.hy_oas_state is not None and s.hy_oas_state.effective_tier == TIER_SYSTEMIC
+
+
 def macro_override_active(s: MacroState) -> bool:
     """體制 C、B 深負或 HY OAS 系統性壓力時覆寫為觀察名單；UNKNOWN 不覆寫。"""
     return (
-        s.regime == "C"
-        or (s.regime == "B" and s.b_zone == "DEEP")
-        or (
-            s.hy_oas_state is not None
-            and s.hy_oas_state.effective_tier == TIER_SYSTEMIC
-        )
+        s.regime == "C" or (s.regime == "B" and s.b_zone == "DEEP") or _hy_systemic(s)
     )
 
 
 def macro_allows_priority(s: MacroState) -> bool:
-    """僅即時取得的體制 A 允許優先追蹤（沿用舊快照不給）。"""
-    return s.regime == "A" and s.stale_age_seconds is None
+    """僅即時取得的體制 A 允許優先追蹤（沿用舊快照不給）。
+
+    HY OAS 系統性壓力（SYSTEMIC）時一律不給優先追蹤，與 macro_override_active 一致；
+    NORMAL／CAUTION／REDUCE 與 hy_oas_state 缺席時維持原行為。
+    """
+    return s.regime == "A" and s.stale_age_seconds is None and not _hy_systemic(s)
 
 
 # ── 警示文字 ──────────────────────────────────────────────────────────

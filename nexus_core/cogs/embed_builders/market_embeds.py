@@ -3396,6 +3396,28 @@ def _format_ted_spread(macro_data: Dict[str, Any]) -> str:
     return f"{label}: {text}"
 
 
+def _coerce_finite_float(raw: Any) -> Optional[float]:
+    """將原始欄位轉為有限 float；bool、NaN／inf、溢位與無法轉換一律退回 None。"""
+    if isinstance(raw, bool):
+        return None
+    try:
+        return _to_float_or_none(raw)
+    except OverflowError:
+        return None
+
+
+def _coerce_non_negative_int(raw: Any) -> int:
+    """將原始計數欄位轉為非負 int；bool、非數值、NaN／inf、溢位與負值一律退回 0。"""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return 0
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return 0
+    try:
+        return max(int(raw), 0)
+    except (ValueError, OverflowError):
+        return 0
+
+
 def _coerce_hy_oas_state(raw: Any) -> Optional[HyOasState]:
     """將 macro_data['hy_oas_state'] 安全正規化為 HyOasState；缺值或無效回 None。"""
     if isinstance(raw, HyOasState):
@@ -3421,18 +3443,8 @@ def _coerce_hy_oas_state(raw: Any) -> Optional[HyOasState]:
         except ValueError:
             last_fred_date = None
 
-    raw_breach = raw.get("consecutive_breach_days", 0)
-    breach_days = (
-        int(raw_breach)
-        if isinstance(raw_breach, (int, float)) and not isinstance(raw_breach, bool)
-        else 0
-    )
-    raw_streak = raw.get("recovery_streak_days", 0)
-    streak_days = (
-        int(raw_streak)
-        if isinstance(raw_streak, (int, float)) and not isinstance(raw_streak, bool)
-        else 0
-    )
+    breach_days = _coerce_non_negative_int(raw.get("consecutive_breach_days"))
+    streak_days = _coerce_non_negative_int(raw.get("recovery_streak_days"))
 
     return HyOasState(
         effective_tier=eff_tier,
@@ -3442,13 +3454,13 @@ def _coerce_hy_oas_state(raw: Any) -> Optional[HyOasState]:
         hysteresis_locked=bool(raw.get("hysteresis_locked", False)),
         recovery_streak_days=streak_days,
         last_fred_date=last_fred_date,
-        hy_oas=_to_float_or_none(raw.get("hy_oas")),
-        hy_oas_1m=_to_float_or_none(raw.get("hy_oas_1m")),
-        ig_oas=_to_float_or_none(raw.get("ig_oas")),
-        ig_oas_1m=_to_float_or_none(raw.get("ig_oas_1m")),
-        hy_ig_spread=_to_float_or_none(raw.get("hy_ig_spread")),
-        hy_ig_spread_1m=_to_float_or_none(raw.get("hy_ig_spread_1m")),
-        vts_ratio=_to_float_or_none(raw.get("vts_ratio")),
+        hy_oas=_coerce_finite_float(raw.get("hy_oas")),
+        hy_oas_1m=_coerce_finite_float(raw.get("hy_oas_1m")),
+        ig_oas=_coerce_finite_float(raw.get("ig_oas")),
+        ig_oas_1m=_coerce_finite_float(raw.get("ig_oas_1m")),
+        hy_ig_spread=_coerce_finite_float(raw.get("hy_ig_spread")),
+        hy_ig_spread_1m=_coerce_finite_float(raw.get("hy_ig_spread_1m")),
+        vts_ratio=_coerce_finite_float(raw.get("vts_ratio")),
         reason=str(raw.get("reason") or ""),
     )
 
@@ -3506,7 +3518,8 @@ def _format_hy_oas_risk_lines(
             f"(1M {_fmt_hy_oas_chg_compact(hy_state.hy_oas_1m)})"
             f"｜IG OAS {_fmt_hy_oas_bps_compact(hy_state.ig_oas)} bps "
             f"(1M {_fmt_hy_oas_chg_compact(hy_state.ig_oas_1m)})"
-            f"｜HY−IG {_fmt_hy_oas_bps_compact(hy_state.hy_ig_spread)} bps"
+            f"｜HY−IG {_fmt_hy_oas_bps_compact(hy_state.hy_ig_spread)} bps "
+            f"(1M {_fmt_hy_oas_chg_compact(hy_state.hy_ig_spread_1m)})"
             f"｜{fred_str}"
         )
         return [f" ├─ 曝險降速器: {'｜'.join(parts)}", metrics_line]
@@ -3540,11 +3553,18 @@ def _format_hy_oas_risk_lines(
             )
             else None
         )
+        # 1M 差值僅在 diff 可得（同觀測日）且兩側 1M 皆有值時才推導，否則顯示缺值占位
+        diff_1m = (
+            (hy_1m - ig_1m)
+            if diff is not None and hy_1m is not None and ig_1m is not None
+            else None
+        )
         return [
             f" ├─ 曝險降速器: {ansi}{badge}\u001b[0m"
             f"（HY {_fmt_hy_oas_bps_compact(hy_bps)} (1M {_fmt_hy_oas_chg_compact(hy_1m)})"
             f"｜IG {_fmt_hy_oas_bps_compact(ig_bps)} (1M {_fmt_hy_oas_chg_compact(ig_1m)})"
-            f"｜HY−IG {_fmt_hy_oas_bps_compact(diff)}｜{hy_parsed[2].isoformat()}）"
+            f"｜HY−IG {_fmt_hy_oas_bps_compact(diff)} (1M {_fmt_hy_oas_chg_compact(diff_1m)})"
+            f"｜{hy_parsed[2].isoformat()}）"
         ]
     return [f" ├─ 曝險降速器: {ansi}{badge}\u001b[0m"]
 
