@@ -856,6 +856,7 @@ class IntradayScanPipeline:
                             evaluated.append((ticker, watchlist_eval))
                         except Exception as ticker_err:
                             cycle_evals[sym_key] = None
+                            evaluated.append((ticker, None))
                             logger.error(
                                 f"❌ IntradayScanPipeline 處理標的 {ticker} 時發生錯誤: {ticker_err}",
                                 exc_info=True,

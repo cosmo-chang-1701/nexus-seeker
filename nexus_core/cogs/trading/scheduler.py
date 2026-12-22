@@ -72,14 +72,20 @@ async def _sync_edge_watchlist() -> None:
             {
                 row[1]
                 for row in all_watchlists
-                if row[0] is not None and int(row[0]) in enabled_edge_uids and row[1]
+                if row
+                and row[0] is not None
+                and int(row[0]) in enabled_edge_uids
+                and row[1]
             }
         )
         priority_symbols = sorted(
             {
                 row[2].upper()
                 for row in all_portfolio_rows
-                if row[0] is not None and int(row[0]) in enabled_edge_uids and row[2]
+                if row
+                and row[0] is not None
+                and int(row[0]) in enabled_edge_uids
+                and row[2]
             }
         )
         if not all_symbols and not priority_symbols:

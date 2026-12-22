@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from datetime import date, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -18,6 +19,14 @@ from market_analysis.ghost_trader import GhostTrader
 from services import downside_risk_service as dsvc
 from services import mdd_guard_service as mdd_svc
 from services.trading_service import TradingService
+
+
+@pytest.fixture(autouse=True)
+def _clear_downside_series_cache() -> Iterator[None]:
+    """下行風險序列快取是模組層級狀態；每個測試前後清空。"""
+    dsvc.clear_series_cache()
+    yield
+    dsvc.clear_series_cache()
 
 
 def _closes(values: list[float], start: str = "2025-01-02") -> pd.Series:
