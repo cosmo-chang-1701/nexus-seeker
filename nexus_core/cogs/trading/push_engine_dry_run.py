@@ -75,6 +75,7 @@ from cogs.trading.push_engine_ch1 import (
     Ch1DryRunPhases,
     _extract_sto_candidates,
     _is_last_trading_day_of_week,
+    throttled_ch4_card_profile,
 )
 from cogs.trading.push_engine_cc_sell import CcSellPhase
 from database import push_engine_state as push_state
@@ -96,7 +97,6 @@ from market_analysis.dynamic_rollover.regime_hedge_sizing import (
 )
 from market_analysis.hy_oas_throttle import (
     INITIAL_HY_OAS_STATE,
-    THROTTLED_CH4_MAX_HOLD_DAYS,
     TIER_CAUTION,
     TIER_NORMAL,
     TIER_REDUCE,
@@ -3434,17 +3434,7 @@ class PushEngineDryRunCog(commands.Cog):
                 broke_resistance = True
         profile = await self._entry_profile(tick, user_id)
         hy = await self._hy_oas_state(tick)
-        eff_tier = effective_throttle_tier(hy.effective_tier, hy.hysteresis_locked)
-        card_profile = (
-            replace(
-                profile,
-                ch4_max_hold_trading_days=min(
-                    profile.ch4_max_hold_trading_days, THROTTLED_CH4_MAX_HOLD_DAYS
-                ),
-            )
-            if eff_tier != TIER_NORMAL
-            else profile
-        )
+        card_profile = throttled_ch4_card_profile(profile, hy)
         decision = evaluate_ch4_time_stop(
             symbol,
             days,

@@ -723,6 +723,109 @@ async def test_analyst_dispatches_pass_hy_oas_state_and_fail_safe() -> None:
     assert mock_post.call_args.kwargs["hy_oas_state"] == INITIAL_HY_OAS_STATE
 
 
+@pytest.mark.asyncio
+async def test_analyst_dispatches_reuse_loaded_hy_oas_state_across_users() -> None:
+    agent = _make_agent()
+    uids = [_UID, _UID + 1]
+    hy_pre = _hy_state(TIER_CAUTION, hy_oas=430.0, hy_oas_1m=65.0)
+    hy_post = _hy_state(TIER_REDUCE, locked=True, recovery_days=2, hy_oas=465.0)
+
+    agent._fetch_macro_data = AsyncMock(return_value={})  # type: ignore[method-assign]
+    agent.run_fomc_escape_window_analysis = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    agent._build_regime_status_field = AsyncMock(  # type: ignore[method-assign]
+        return_value=("🧭 雙模態體制與核心輪動", "status", False)
+    )
+    agent.gather_sector_rotation_data = AsyncMock(  # type: ignore[method-assign]
+        return_value={
+            "vix": 18.0,
+            "vix_tier_name": "Normal",
+            "spy_price": 600.0,
+            "sectors": [],
+            "poly_events": [],
+            "spy_max_pain": {},
+        }
+    )
+
+    load_pre = AsyncMock(return_value=hy_pre)
+    agent._load_hy_oas_safe = load_pre  # type: ignore[method-assign]
+    with (
+        patch(
+            "services.calendar_service.calendar_service.update_fedwatch_probability",
+            AsyncMock(),
+        ),
+        patch("cogs.analyst_agent.macro_runner.build_macro_alerts", return_value=[]),
+        patch(
+            "services.trading_service.TradingService.get_pre_market_alerts_data",
+            AsyncMock(return_value={}),
+        ),
+        patch("database.get_latest_watch_candidates", return_value=[]),
+        patch(
+            "cogs.analyst_agent.get_last_completed_trading_date",
+            return_value="2026-12-10",
+        ),
+        patch("database.get_all_user_ids", return_value=uids),
+        patch("database.is_notification_enabled", return_value=True),
+        patch(
+            "services.mdd_guard_service.build_mdd_report_field",
+            AsyncMock(return_value=("🛡️ 30D 滾動回撤守門", "正常", False)),
+        ),
+        patch("cogs.embed_builder.build_pre_market_briefing_embed") as mock_pre,
+        patch("cogs.analyst_agent.notify", AsyncMock()),
+    ):
+        await agent.dispatch_pre_market_briefing()
+
+    assert load_pre.await_count == 1
+    assert agent._build_regime_status_field.await_count == 2
+    for call, uid in zip(agent._build_regime_status_field.await_args_list, uids):
+        assert call.args == (uid,)
+        assert call.kwargs["hy_state"] is hy_pre
+    assert mock_pre.call_count == 2
+    for call in mock_pre.call_args_list:
+        assert call.kwargs["hy_oas_state"] is hy_pre
+
+    agent._build_regime_status_field.reset_mock()
+    load_post = AsyncMock(return_value=hy_post)
+    agent._load_hy_oas_safe = load_post  # type: ignore[method-assign]
+    ctx = SimpleNamespace(enable_analyst_agent=False)
+    with (
+        patch("database.purge_old_cache", return_value=0),
+        patch(
+            "services.trading_service.TradingService.get_after_market_report_data",
+            AsyncMock(return_value={}),
+        ),
+        patch("database.get_all_user_ids", return_value=uids),
+        patch("database.is_notification_enabled", return_value=True),
+        patch("database.get_full_user_context", return_value=ctx),
+        patch(
+            "services.withdrawal_runway_service.get_runway_display",
+            AsyncMock(return_value=(None, False)),
+        ),
+        patch(
+            "services.downside_risk_service.get_downside_snapshots",
+            AsyncMock(return_value=([], [])),
+        ),
+        patch(
+            "services.mdd_guard_service.build_mdd_report_field",
+            AsyncMock(return_value=("🛡️ 30D 滾動回撤守門", "正常", False)),
+        ),
+        patch(
+            "cogs.embed_builder.build_post_market_intelligence_embed",
+            return_value=[],
+        ) as mock_post,
+        patch("cogs.analyst_agent.notify_many", AsyncMock()),
+    ):
+        await agent.dispatch_post_market_intelligence()
+
+    assert load_post.await_count == 1
+    assert agent._build_regime_status_field.await_count == 2
+    for call, uid in zip(agent._build_regime_status_field.await_args_list, uids):
+        assert call.args == (uid,)
+        assert call.kwargs["hy_state"] is hy_post
+    assert mock_post.call_count == 2
+    for call in mock_post.call_args_list:
+        assert call.kwargs["hy_oas_state"] is hy_post
+
+
 # ---------------------------------------------------------------------------
 # 6. after_market.py
 # ---------------------------------------------------------------------------

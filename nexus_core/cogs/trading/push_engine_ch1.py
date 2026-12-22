@@ -126,7 +126,11 @@ from market_analysis.push_engine.common import (
     EntryEvaluation,
     max_loss_pct_of_nav,
 )
-from market_analysis.hy_oas_throttle import TIER_NORMAL, HyOasState
+from market_analysis.hy_oas_throttle import (
+    TIER_NORMAL,
+    HyOasState,
+    resolve_throttle_caps,
+)
 from market_analysis.mdd_guard import STATE_RED
 from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
@@ -507,6 +511,42 @@ def _evaluate_ch3_with_profile(
     if profile.name == REGIME_PROFILE_CONSERVATIVE.name:
         return evaluate_channel3(inputs, regime, now)
     return evaluate_channel3(inputs, regime, now, profile=profile)
+
+
+def throttled_ch4_card_profile(
+    profile: RegimeRiskProfile, hy: HyOasState
+) -> RegimeRiskProfile:
+    """回傳供通道 4 卡片顯示用的節流後設定檔。
+
+    為何需要：`evaluate_channel4` 內部已套用節流上限，但卡片標籤直接讀取設定檔，
+    若不收斂會顯示未節流的激進上限（10.0%／0.60%／較長持有天數）。
+    僅在實際生效層級非 NORMAL 時，以 `min(...)` 於副本上收斂，絕不調高；
+    NORMAL 直接回傳原物件。
+    """
+    caps = resolve_throttle_caps(hy)
+    if caps.effective_tier == TIER_NORMAL:
+        return profile
+    nominal_cap = caps.ch4_max_nominal_pct
+    loss_cap = caps.ch4_max_loss_pct_nav
+    hold_cap = caps.ch4_max_hold_trading_days
+    return replace(
+        profile,
+        ch4_max_nominal_pct=(
+            profile.ch4_max_nominal_pct
+            if nominal_cap is None
+            else min(profile.ch4_max_nominal_pct, nominal_cap)
+        ),
+        ch4_max_loss_pct_nav=(
+            profile.ch4_max_loss_pct_nav
+            if loss_cap is None
+            else min(profile.ch4_max_loss_pct_nav, loss_cap)
+        ),
+        ch4_max_hold_trading_days=(
+            profile.ch4_max_hold_trading_days
+            if hold_cap is None
+            else min(profile.ch4_max_hold_trading_days, hold_cap)
+        ),
+    )
 
 
 def _evaluate_ch4_with_hy_oas(
@@ -2064,7 +2104,7 @@ class Ch1DryRunPhases:
                 ),
                 nav=float("nan") if account.nav is None else account.nav,
                 is_add_on=False,
-                profile=profile,
+                profile=throttled_ch4_card_profile(profile, hy),
                 guard_profile=guard_profile,
             )
         except CardRefused as exc:
