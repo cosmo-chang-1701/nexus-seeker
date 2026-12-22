@@ -382,6 +382,42 @@ def _job_allowed(bot: Any) -> bool:
     return True
 
 
+async def _sync_hy_oas_eod(
+    observations: dict[str, list[Observation]],
+    readings: list[IndicatorReading],
+    trading_date: date,
+) -> None:
+    """於 16:15 ET 收盤排程同步更新 HY OAS 節流閥狀態（失敗不影響總經乾跑）。"""
+    try:
+        # 延遲匯入避免與 credit_spread_service 頂層匯入產生循環依賴
+        from services.credit_spread_service import summarize_oas
+        from services.hy_oas_service import refresh_and_evaluate_hy_oas
+
+        hy_obs = [
+            o
+            for o in observations.get("BAMLH0A0HYM2", [])
+            if o.available_date <= trading_date
+        ]
+        ig_obs = [
+            o
+            for o in observations.get("BAMLC0A0CM", [])
+            if o.available_date <= trading_date
+        ]
+        credit_spreads: dict[str, Optional[dict[str, Any]]] = {
+            "hy": summarize_oas(hy_obs),
+            "ig": summarize_oas(ig_obs),
+        }
+        vts_ratio = next(
+            (r.value for r in readings if r.indicator == Indicator.VIX_TERM_INVERSION),
+            None,
+        )
+        await refresh_and_evaluate_hy_oas(
+            credit_spreads=credit_spreads, vts_ratio=vts_ratio
+        )
+    except Exception as e:
+        logger.warning(f"[MacroSignal] HY OAS 節流閥 EOD 同步失敗: {e}")
+
+
 async def run_macro_signal_job(bot: Any, trading_date: date) -> Optional[MacroState]:
     """16:15 ET 每日任務：抓取、計算並寫入。回傳確認後狀態（供 log）；失敗回 None。"""
     if not _job_allowed(bot):
@@ -395,6 +431,7 @@ async def run_macro_signal_job(bot: Any, trading_date: date) -> Optional[MacroSt
         readings.extend(await _market_readings(trading_date))
         raw, confirmed = await asyncio.to_thread(resolve_states, readings, trading_date)
         await write_daily_log(trading_date, readings, raw, confirmed)
+        await _sync_hy_oas_eod(observations, readings, trading_date)
         lit = sorted(r.indicator.value for r in readings if r.flag)
         logger.info(
             f"[MacroSignal] {trading_date} raw={raw} confirmed={confirmed} "

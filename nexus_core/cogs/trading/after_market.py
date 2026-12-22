@@ -15,7 +15,9 @@ from discord.ext import tasks, commands
 
 import database
 import market_time
+from market_analysis.hy_oas_throttle import INITIAL_HY_OAS_STATE, HyOasState
 from market_analysis.option_expiry_calendar import get_special_settlement_info
+from services.hy_oas_service import get_hy_oas_state
 from services.notification_dispatcher import notify
 from services.trading_service import TradingService
 from cogs.embed_builder import create_portfolio_report_embed
@@ -165,6 +167,12 @@ class AfterMarketCog(commands.Cog):
             f"[AfterMarketReport] mode={mode}, users_total={stats['users_total']}"
         )
 
+        hy_state: HyOasState = INITIAL_HY_OAS_STATE
+        try:
+            hy_state = await get_hy_oas_state()
+        except Exception as e:
+            logger.warning(f"[AfterMarketReport] 讀取 HY OAS 節流狀態失敗: {e}")
+
         for uid, data in user_reports.items():
             if data.get("report_failed"):
                 # 結算失敗不可渲染成「無持倉資料」(fail-open)
@@ -184,6 +192,7 @@ class AfterMarketCog(commands.Cog):
                     runway,
                     runway_stale,
                     report_date=today_ny,
+                    hy_oas_state=hy_state,
                 )
             except Exception:
                 stats["users_failed"] += 1

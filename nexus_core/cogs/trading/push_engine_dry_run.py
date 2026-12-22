@@ -75,6 +75,7 @@ from cogs.trading.push_engine_ch1 import (
     Ch1DryRunPhases,
     _extract_sto_candidates,
     _is_last_trading_day_of_week,
+    throttled_ch4_card_profile,
 )
 from cogs.trading.push_engine_cc_sell import CcSellPhase
 from database import push_engine_state as push_state
@@ -91,6 +92,19 @@ from market_analysis import vwap_utils
 from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     MINUS1X_ETF_SYMBOLS,
     MINUS3X_ETF_SYMBOLS,
+    PLUS2X_ETF_SYMBOLS,
+    evaluate_plus2x_exit,
+)
+from market_analysis.hy_oas_throttle import (
+    INITIAL_HY_OAS_STATE,
+    TIER_CAUTION,
+    TIER_NORMAL,
+    TIER_REDUCE,
+    TIER_SYSTEMIC,
+    HyOasState,
+    effective_throttle_tier,
+    format_hy_oas_summary_lines,
+    tier_badge,
 )
 from market_analysis.index_microstructure import (
     MarketRegimeInputs,
@@ -190,10 +204,15 @@ from market_analysis.trading_orchestration import (
     is_covered_call_unlock_allowed,
 )
 from market_analysis.uoa_telemetry import UOATradeInput, classify_uoa_trade
-from services import market_data_service, mdd_guard_service, regime_profile_service
+from services import (
+    market_data_service,
+    mdd_guard_service,
+    regime_profile_service,
+)
 from services import push_engine_position_sync as position_sync
 from services.account_snapshot import load_account_snapshot
 from services.bounded_cache import BoundedCache
+from services.hy_oas_service import get_hy_oas_state
 from services.llm_service import is_memory_safe
 from services.market_data_service.quote import get_quote
 from services.notification_dispatcher import notify
@@ -268,6 +287,8 @@ VERDICT_INFO = "INFO"
 CHANNEL_REGIME_C = "REGIME_C"
 # 多頭停損鎖 P0 卡的 channel 標記
 CHANNEL_LONG_STOPOUT = "LONG_STOPOUT"
+# HY OAS 觸發退出 +2x ETF（QLD／SSO）的 channel 標記
+CHANNEL_PLUS2X_HY_OAS = "PLUS2X_HY_OAS"
 
 CC_UNLOCK_CACHE_MINUTES = 30
 LOG_SCAN_LIMIT = 5000
@@ -539,6 +560,9 @@ class _Tick:
     # 體制參數組：每位使用者每輪最多讀一次；守門值 None 代表讀取失敗
     entry_profiles: dict[int, RegimeRiskProfile] = field(default_factory=dict)
     guard_profiles: dict[int, Optional[RegimeRiskProfile]] = field(default_factory=dict)
+    # HY OAS 三段式曝險節流閥狀態：單輪最多讀取一次，失敗改採常態預設
+    hy_oas_state: Optional[HyOasState] = None
+    hy_oas_loaded: bool = False
 
     @property
     def date_text(self) -> str:
@@ -577,6 +601,7 @@ class PushEngineDryRunCog(commands.Cog):
         self._pos_exit_seen: BoundedCache = BoundedCache(max_size=256)
         self._core_rotation_seen: BoundedCache = BoundedCache(max_size=256)
         self._ch4_trailing_seen: BoundedCache = BoundedCache(max_size=256)
+        self._plus2x_exit_seen: BoundedCache = BoundedCache(max_size=256)
         self._regime_state: Optional[_RegimeMemory] = None
         self._overdue_seen: BoundedCache = BoundedCache(max_size=256)
         self._unattributed_seen: BoundedCache = BoundedCache(max_size=512)
@@ -830,15 +855,32 @@ class PushEngineDryRunCog(commands.Cog):
         self._cc_unlock = (now_et, allowed)
         return allowed
 
+    async def _hy_oas_state(self, tick: _Tick) -> HyOasState:
+        """取得單輪快取之 HY OAS 節流閥狀態；異常或缺失一律安全退回常態預設。"""
+        if not tick.hy_oas_loaded:
+            tick.hy_oas_loaded = True
+            try:
+                state = await get_hy_oas_state()
+                tick.hy_oas_state = state if state is not None else INITIAL_HY_OAS_STATE
+            except Exception as exc:
+                logger.warning(
+                    f"[PushEngineDryRun] 讀取 HY OAS 狀態失敗，改採常態預設: {exc}"
+                )
+                tick.hy_oas_state = INITIAL_HY_OAS_STATE
+        return tick.hy_oas_state or INITIAL_HY_OAS_STATE
+
     async def _live_regime(self, tick: _Tick) -> RegimeDecision:
         inputs = await self._regime_inputs(tick)
         unlock = await self._unlock_allowed(tick.now_et)
+        hy = await self._hy_oas_state(tick)
         return route_regime(
             inputs.spy_spot if inputs else None,
             inputs.gamma_flip if inputs else None,
             inputs.vix if inputs else None,
             inputs.vts_ratio if inputs else None,
             None if unlock is None else (not unlock),
+            hy_oas_tier=hy.effective_tier,
+            hy_oas_hysteresis_locked=hy.hysteresis_locked,
         )
 
     async def _entry_profile(
@@ -860,11 +902,14 @@ class PushEngineDryRunCog(commands.Cog):
             tick.entry_profiles[user_id] = REGIME_PROFILE_CONSERVATIVE
             return REGIME_PROFILE_CONSERVATIVE
         decision = regime or tick.regime_decision or await self._live_regime(tick)
+        hy = await self._hy_oas_state(tick)
         profile = effective_entry_profile(
             state,
             mode=mode,
             live_regime=decision.regime,
             live_unlock_aggressive_equity=decision.unlock_aggressive_equity,
+            hy_oas_tier=hy.effective_tier,
+            hy_oas_hysteresis_locked=hy.hysteresis_locked,
         )
         tick.entry_profiles[user_id] = profile
         return profile
@@ -1534,12 +1579,15 @@ class PushEngineDryRunCog(commands.Cog):
         inputs = await self._regime_inputs(tick)
         unlock = await self._unlock_allowed(tick.now_et)
         cc_open_blocked: Optional[bool] = None if unlock is None else (not unlock)
+        hy = await self._hy_oas_state(tick)
         decision = route_regime(
             inputs.spy_spot if inputs else None,
             inputs.gamma_flip if inputs else None,
             inputs.vix if inputs else None,
             inputs.vts_ratio if inputs else None,
             cc_open_blocked,
+            hy_oas_tier=hy.effective_tier,
+            hy_oas_hysteresis_locked=hy.hysteresis_locked,
         )
         tick.regime = decision.regime
         tick.regime_decision = decision
@@ -1558,10 +1606,16 @@ class PushEngineDryRunCog(commands.Cog):
         previous_logged = mem.logged if mem is not None else None
         previous_known = mem.known if mem is not None else None
         known_now = current if decision.regime != "UNKNOWN" else previous_known
+        prev_regime_for_hy = (
+            previous_known[0] if previous_known is not None else decision.regime
+        )
         if previous_logged == current:
             self._regime_state = _RegimeMemory(tick.date_text, current, known_now)
             if decision.regime == "C":
                 await self._evaluate_rs_leader_regime_c_positions(tick, decision)
+            await self._dispatch_hy_oas_overlays(
+                tick, prev_regime_for_hy, decision, inputs
+            )
             return
 
         # 先分派、最後才寫 REGIME 列：中途崩潰時，重啟後仍會偵測到「尚未記錄的轉入」，
@@ -1584,7 +1638,7 @@ class PushEngineDryRunCog(commands.Cog):
             verdict=VERDICT_INFO,
             reasons=decision.reasons,
             priority=None,
-            payload=self._regime_payload(decision, inputs),
+            payload=self._regime_payload(decision, inputs, hy),
         )
         self._regime_state = _RegimeMemory(tick.date_text, current, known_now)
         if previous_known is not None and previous_known[0] != decision.regime:
@@ -1596,8 +1650,135 @@ class PushEngineDryRunCog(commands.Cog):
                 logger.warning(
                     f"[PushEngineDryRun] 核心基地輪動評估失敗（不阻擋體制階段）: {exc}"
                 )
+        await self._dispatch_hy_oas_overlays(tick, prev_regime_for_hy, decision, inputs)
         if decision.regime == "C":
             await self._evaluate_rs_leader_regime_c_positions(tick, decision)
+
+    async def _dispatch_hy_oas_overlays(
+        self,
+        tick: _Tick,
+        prev_regime: str,
+        decision: RegimeDecision,
+        inputs: Optional[MarketRegimeInputs],
+    ) -> None:
+        """獨立於大盤體制切換，派發 HY OAS 核心基地撤回（REDUCE／SYSTEMIC）與 +2x ETF 退出警報（CAUTION+）。"""
+        hy = await self._hy_oas_state(tick)
+        eff_tier = effective_throttle_tier(hy.effective_tier, hy.hysteresis_locked)
+        if eff_tier in (TIER_REDUCE, TIER_SYSTEMIC):
+            try:
+                await self._dispatch_core_rotation_all(
+                    tick, prev_regime, decision, inputs
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"[PushEngineDryRun] HY OAS 核心基地撤回評估失敗（不阻擋體制階段）: {exc}"
+                )
+        if eff_tier != TIER_NORMAL:
+            try:
+                await self._dispatch_plus2x_exit_all(tick, decision, inputs, hy)
+            except Exception as exc:
+                logger.warning(
+                    f"[PushEngineDryRun] HY OAS +2x ETF 退出警報評估失敗（不阻擋體制階段）: {exc}"
+                )
+
+    async def _dispatch_plus2x_exit_all(
+        self,
+        tick: _Tick,
+        decision: RegimeDecision,
+        inputs: Optional[MarketRegimeInputs],
+        hy: HyOasState,
+    ) -> None:
+        """HY OAS 警戒降速以上且持有 +2x ETF（QLD／SSO）時，對每位使用者每日派發一次 P0 退出警報。"""
+        eff_tier = effective_throttle_tier(hy.effective_tier, hy.hysteresis_locked)
+        if eff_tier == TIER_NORMAL:
+            return
+        users = await self._all_user_ids()
+        if not users:
+            return
+        rows = await self._log_rows(tick)
+        if rows is None:
+            return
+        vts_ratio = inputs.vts_ratio if inputs is not None else None
+        for user_id in users:
+            try:
+                quantities = await asyncio.to_thread(
+                    get_holding_quantities_strict, user_id
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"[PushEngineDryRun] 讀取使用者 {user_id} +2x ETF 持倉失敗: {exc}"
+                )
+                continue
+            for sym in sorted(PLUS2X_ETF_SYMBOLS):
+                qty = _finite(quantities.get(sym))
+                if qty is None or qty <= 0.0:
+                    continue
+                seen_key = f"{tick.date_text}:{user_id}:{sym}"
+                if self._plus2x_exit_seen.get(seen_key):
+                    continue
+                if any(
+                    row.get("event_kind") == EVENT_EXIT
+                    and row.get("user_id") == user_id
+                    and row.get("symbol") == sym
+                    and row.get("channel") == CHANNEL_PLUS2X_HY_OAS
+                    for row in rows
+                ):
+                    self._plus2x_exit_seen[seen_key] = True
+                    continue
+                plus2x_dec = evaluate_plus2x_exit(
+                    sym,
+                    None,
+                    regime=decision.regime,
+                    spx_buffer_pct=decision.spx_buffer_pct,
+                    vts_ratio=vts_ratio,
+                    hy_oas_tier=hy.effective_tier,
+                    hy_oas_hysteresis_locked=hy.hysteresis_locked,
+                )
+                if not plus2x_dec.should_exit:
+                    continue
+                exit_dec = ExitDecision(
+                    symbol=sym,
+                    action="退出 +2x ETF（QLD／SSO）",
+                    priority="P0",
+                    should_act=True,
+                    reasons=plus2x_dec.reasons,
+                    notes=(
+                        plus2x_dec.stop_market_note,
+                        *format_hy_oas_summary_lines(hy),
+                    ),
+                    red_line=(
+                        f"HY OAS {tier_badge(eff_tier)}：立即退出 +2x ETF（QLD／SSO），"
+                        f"全數清倉 {sym} 轉入 BOXX（鎖定純 1.0x Beta）"
+                    ),
+                )
+                try:
+                    card = build_p0_card(exit_dec, tick.now_et)
+                except CardRefused as exc:
+                    logger.warning(
+                        f"[PushEngineDryRun] +2x ETF 退出警報卡被拒絕 ({sym}): {exc}"
+                    )
+                    continue
+                payload = card.to_dict()
+                payload.update(
+                    {
+                        "action": "PLUS2X_HY_OAS_EXIT",
+                        "hy_oas_tier": eff_tier,
+                        "hy_oas_hysteresis_locked": hy.hysteresis_locked,
+                    }
+                )
+                await self._gate_and_record(
+                    tick,
+                    user_id,
+                    SignalRequest(priority="P0", kind="EXIT", symbol=sym),
+                    event_kind=EVENT_EXIT,
+                    reasons=exit_dec.reasons,
+                    payload=payload,
+                    channel=CHANNEL_PLUS2X_HY_OAS,
+                    embed=build_push_p0_embed(card),
+                    notif_channel="push_engine_p0_risk",
+                    dedup_key=f"push_live_plus2x_exit_{user_id}_{sym}_{tick.date_text}",
+                )
+                self._plus2x_exit_seen[seen_key] = True
 
     async def _dispatch_core_rotation_all(
         self,
@@ -1607,38 +1788,62 @@ class PushEngineDryRunCog(commands.Cog):
         inputs: Optional[MarketRegimeInputs],
     ) -> None:
         vts_ratio = inputs.vts_ratio if inputs is not None else None
-        if prev_regime in ("B", "C") and decision.regime == "A":
-            if (
-                decision.spx_buffer_pct is None
-                or decision.spx_buffer_pct < -1e-9
-                or vts_ratio is None
-                or vts_ratio > 1.00 + 1e-9
-            ):
+        hy = await self._hy_oas_state(tick)
+        eff_tier = effective_throttle_tier(hy.effective_tier, hy.hysteresis_locked)
+        hy_withdraw = eff_tier in (TIER_REDUCE, TIER_SYSTEMIC)
+        if not hy_withdraw:
+            if prev_regime in ("B", "C") and decision.regime == "A":
+                if (
+                    decision.spx_buffer_pct is None
+                    or decision.spx_buffer_pct < -1e-9
+                    or vts_ratio is None
+                    or vts_ratio > 1.00 + 1e-9
+                ):
+                    return
+            elif not (prev_regime == "A" and decision.regime in ("B", "C")):
                 return
-        elif not (prev_regime == "A" and decision.regime in ("B", "C")):
-            return
 
         users = await self._all_user_ids()
         if not users:
             return
         rows = await self._log_rows(tick)
         for user_id in users:
-            seen_key = f"{tick.date_text}:{user_id}:{prev_regime}:{decision.regime}"
+            if hy_withdraw:
+                seen_key = f"{tick.date_text}:{user_id}:HY_CORE_TO_BOXX"
+                already_logged = rows is not None and any(
+                    row.get("event_kind") == EVENT_CORE_ROTATION
+                    and row.get("user_id") == user_id
+                    and isinstance(row.get("payload"), dict)
+                    and row["payload"].get("direction") == "CORE_TO_BOXX"
+                    and row["payload"].get("hy_oas_triggered") is True
+                    for row in rows
+                )
+            else:
+                seen_key = f"{tick.date_text}:{user_id}:{prev_regime}:{decision.regime}"
+                already_logged = rows is not None and any(
+                    row.get("event_kind") == EVENT_CORE_ROTATION
+                    and row.get("user_id") == user_id
+                    and isinstance(row.get("payload"), dict)
+                    and row["payload"].get("prev_regime") == prev_regime
+                    and row["payload"].get("new_regime") == decision.regime
+                    and not row["payload"].get("hy_oas_triggered")
+                    for row in rows
+                )
             if self._core_rotation_seen.get(seen_key):
                 continue
-            if rows is not None and any(
-                row.get("event_kind") == EVENT_CORE_ROTATION
-                and row.get("user_id") == user_id
-                and isinstance(row.get("payload"), dict)
-                and row["payload"].get("prev_regime") == prev_regime
-                and row["payload"].get("new_regime") == decision.regime
-                for row in rows
-            ):
+            if already_logged:
                 self._core_rotation_seen[seen_key] = True
                 continue
             try:
                 await self._dispatch_core_rotation_user(
-                    tick, user_id, prev_regime, decision, vts_ratio, seen_key
+                    tick,
+                    user_id,
+                    prev_regime,
+                    decision,
+                    vts_ratio,
+                    seen_key,
+                    hy=hy,
+                    hy_withdraw=hy_withdraw,
                 )
             except Exception as exc:
                 logger.warning(
@@ -1653,7 +1858,14 @@ class PushEngineDryRunCog(commands.Cog):
         decision: RegimeDecision,
         vts_ratio: Optional[float],
         seen_key: str,
+        *,
+        hy: Optional[HyOasState] = None,
+        hy_withdraw: bool = False,
     ) -> None:
+        hy_state = hy or await self._hy_oas_state(tick)
+        eff_tier = effective_throttle_tier(
+            hy_state.effective_tier, hy_state.hysteresis_locked
+        )
         snap = await asyncio.wait_for(
             load_account_snapshot(self.bot, user_id, need_nav=True),
             timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
@@ -1674,6 +1886,7 @@ class PushEngineDryRunCog(commands.Cog):
             boxx_value = None
         cash = _finite(getattr(snap, "cash", None))
         core_index_equity = _finite(getattr(snap, "core_index_equity", None))
+        nav = _finite(getattr(snap, "nav", None))
 
         advice = evaluate_core_rotation(
             prev_regime,
@@ -1684,6 +1897,9 @@ class PushEngineDryRunCog(commands.Cog):
             cash,
             core_index_equity,
             red_line=SAFETY_PAYOUT_BASE,
+            nav=nav,
+            hy_oas_tier=hy_state.effective_tier,
+            hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
         )
         if advice.direction == "NONE" or advice.amount <= 0.0:
             return
@@ -1696,6 +1912,13 @@ class PushEngineDryRunCog(commands.Cog):
                 f"建議自 BOXX／超額現金輪動 ${advice.amount:,.0f} 至 {target_label}（Beta = 1.0）"
             )
             req_symbol = advice.target_symbols[0] if advice.target_symbols else "SPY"
+        elif hy_withdraw:
+            title = "[排程] 核心基地輪動｜SPY／QQQ → BOXX（HY OAS 節流）"
+            action_line = (
+                f"HY OAS {tier_badge(eff_tier)}（體制 {decision.regime}）："
+                f"建議將核心指數 SPY／QQQ ${advice.amount:,.0f} 撤回 BOXX 重建防禦水位"
+            )
+            req_symbol = BOXX_SYMBOL
         else:
             title = "[排程] 核心基地輪動｜SPY／QQQ → BOXX"
             action_line = (
@@ -1723,7 +1946,14 @@ class PushEngineDryRunCog(commands.Cog):
                 "target_symbols": list(advice.target_symbols),
                 "prev_regime": prev_regime,
                 "new_regime": decision.regime,
+                "hy_oas_tier": eff_tier,
+                "hy_oas_triggered": hy_withdraw,
             }
+        )
+        dedup_key = (
+            f"push_live_core_rotation_hy_{user_id}_{tick.date_text}"
+            if hy_withdraw
+            else f"push_live_core_rotation_{user_id}_{prev_regime}_to_{decision.regime}_{tick.date_text}"
         )
         await self._gate_and_record(
             tick,
@@ -1734,13 +1964,15 @@ class PushEngineDryRunCog(commands.Cog):
             payload=payload,
             embed=build_push_schedule_embed(card),
             notif_channel="push_engine_p2_watch",
-            dedup_key=f"push_live_core_rotation_{user_id}_{prev_regime}_to_{decision.regime}_{tick.date_text}",
+            dedup_key=dedup_key,
         )
         self._core_rotation_seen[seen_key] = True
 
     @staticmethod
     def _regime_payload(
-        decision: RegimeDecision, inputs: Optional[MarketRegimeInputs]
+        decision: RegimeDecision,
+        inputs: Optional[MarketRegimeInputs],
+        hy_oas: Optional[HyOasState] = None,
     ) -> dict[str, Any]:
         return {
             "regime": decision.regime,
@@ -1751,6 +1983,18 @@ class PushEngineDryRunCog(commands.Cog):
             "gamma_flip": _json_safe(inputs.gamma_flip) if inputs else None,
             "vix": _json_safe(inputs.vix) if inputs else None,
             "vts_ratio": _json_safe(inputs.vts_ratio) if inputs else None,
+            "hy_oas_tier": (
+                hy_oas.effective_tier if hy_oas is not None else decision.hy_oas_tier
+            ),
+            "hy_oas_pending_tier": (
+                hy_oas.pending_tier if hy_oas is not None else None
+            ),
+            "hy_oas_hysteresis_locked": (
+                hy_oas.hysteresis_locked if hy_oas is not None else False
+            ),
+            "hy_oas_recovery_streak_days": (
+                hy_oas.recovery_streak_days if hy_oas is not None else 0
+            ),
         }
 
     async def _users_already_dispatched(self, tick: _Tick) -> set[int]:
@@ -2118,6 +2362,24 @@ class PushEngineDryRunCog(commands.Cog):
         regime_decision = tick.regime_decision
         if regime_decision is not None and regime_decision.regime == "A":
             vts_ratio = tick.inputs.vts_ratio if tick.inputs is not None else None
+            hy = await self._hy_oas_state(tick)
+            eff_tier = effective_throttle_tier(hy.effective_tier, hy.hysteresis_locked)
+            nav: Optional[float] = None
+            core_index_value: Optional[float] = 0.0
+            if eff_tier == TIER_CAUTION:
+                try:
+                    snap = await asyncio.wait_for(
+                        load_account_snapshot(self.bot, user_id, need_nav=True),
+                        timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
+                    )
+                    nav = _finite(getattr(snap, "nav", None))
+                    core_index_value = _finite(getattr(snap, "core_index_equity", None))
+                except Exception as exc:
+                    logger.warning(
+                        f"[PushEngineDryRun] 使用者 {user_id} 讀取核心指數與 NAV 快照失敗（fail-closed）: {exc}"
+                    )
+                    nav = None
+                    core_index_value = None
             parking = compute_core_parking_plan(
                 regime_decision.regime,
                 regime_decision.spx_buffer_pct,
@@ -2125,6 +2387,10 @@ class PushEngineDryRunCog(commands.Cog):
                 0.0,
                 cash,
                 red_line=SAFETY_PAYOUT_BASE,
+                core_index_value=core_index_value,
+                nav=nav,
+                hy_oas_tier=hy.effective_tier,
+                hy_oas_hysteresis_locked=hy.hysteresis_locked,
             )
             if parking.allowed and parking.parkable_amount > 0.0:
                 target_label = "／".join(parking.target_symbols)
@@ -2331,12 +2597,23 @@ class PushEngineDryRunCog(commands.Cog):
                 f"[PushEngineDryRun] 讀取使用者 {user_id} MDD 檢視失敗: {exc}"
             )
 
+        meta = await asyncio.to_thread(push_state.get_ch4_meta, user_id, MODE, symbol)
+        entry_price = _finite(ch4_pos.avg_cost)
+        breakeven_locked = bool(meta.breakeven_locked) if meta is not None else False
+        current_stop_price = _finite(meta.stop_price) if meta is not None else None
+        hy = await self._hy_oas_state(tick)
+
         guard = REGIME_PROFILE_CONSERVATIVE
         liq_decision = evaluate_ch4_regime_or_mdd_exit(
             symbol,
             regime_decision,
             rolling_30d_mdd=rolling_30d_mdd,
             mdd_level=mdd_level,
+            hy_oas_tier=hy.effective_tier,
+            hy_oas_hysteresis_locked=hy.hysteresis_locked,
+            breakeven_locked=breakeven_locked,
+            entry_price=entry_price,
+            current_stop_price=current_stop_price,
         )
         if liq_decision.should_act:
             # 擴張版門檻較寬：只有基準版判定要強平時才需要讀守門參數組
@@ -2350,6 +2627,11 @@ class PushEngineDryRunCog(commands.Cog):
                     rolling_30d_mdd=rolling_30d_mdd,
                     mdd_level=mdd_level,
                     guard_profile=guard,
+                    hy_oas_tier=hy.effective_tier,
+                    hy_oas_hysteresis_locked=hy.hysteresis_locked,
+                    breakeven_locked=breakeven_locked,
+                    entry_price=entry_price,
+                    current_stop_price=current_stop_price,
                 )
         if liq_decision.should_act:
             await self._emit_ch4_p0_once(
@@ -2358,14 +2640,12 @@ class PushEngineDryRunCog(commands.Cog):
             tick.ch4_force_liquidated.add((user_id, symbol))
             return
 
-        meta = await asyncio.to_thread(push_state.get_ch4_meta, user_id, MODE, symbol)
         if (
             meta is None
             or meta.breakeven_locked
             or ch4_pos.breakeven_notified_date is not None
         ):
             return
-        entry_price = _finite(ch4_pos.avg_cost)
         spot = await self._last_price(tick, symbol)
         first_call_wall = await self._symbol_call_wall(
             tick, symbol, fallback=ch4_pos.breakout_wall
@@ -3153,6 +3433,8 @@ class PushEngineDryRunCog(commands.Cog):
             if spot is not None and spot > wall:
                 broke_resistance = True
         profile = await self._entry_profile(tick, user_id)
+        hy = await self._hy_oas_state(tick)
+        card_profile = throttled_ch4_card_profile(profile, hy)
         decision = evaluate_ch4_time_stop(
             symbol,
             days,
@@ -3162,6 +3444,8 @@ class PushEngineDryRunCog(commands.Cog):
             entry_price=ch4_pos.avg_cost,
             current_stop_price=current_stop_price,
             ch4_path=ch4_pos.ch4_path,
+            hy_oas_tier=hy.effective_tier,
+            hy_oas_hysteresis_locked=hy.hysteresis_locked,
         )
         if is_ch4_profit_protected(
             breakeven_locked,
@@ -3175,13 +3459,13 @@ class PushEngineDryRunCog(commands.Cog):
                 ch4_pos,
                 breakeven_locked=breakeven_locked,
                 current_stop_price=current_stop_price,
-                profile=profile,
+                profile=card_profile,
             )
             return
         if not decision.should_act:
             return
         try:
-            card_obj = build_p0_card(decision, tick.now_et, profile=profile)
+            card_obj = build_p0_card(decision, tick.now_et, profile=card_profile)
             card = card_obj.to_dict()
         except CardRefused as exc:
             logger.warning(

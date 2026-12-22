@@ -23,6 +23,11 @@ import re
 from datetime import date, datetime, timezone
 from typing import List, Dict, Optional, Tuple
 
+from market_analysis.hy_oas_throttle import (
+    HyOasState,
+    format_hy_oas_action_flags,
+    format_hy_oas_status_line,
+)
 from market_analysis.option_expiry_calendar import get_special_settlement_info
 
 from cogs.embed_builders._ansi_utils import (
@@ -55,12 +60,25 @@ from cogs.embed_builders._embed_helpers import (
 logger = logging.getLogger(__name__)
 
 
+def _prepend_hy_oas_description(
+    description: str, hy_oas_state: Optional[HyOasState]
+) -> str:
+    if hy_oas_state is None:
+        return description
+    head_parts = [format_hy_oas_status_line(hy_oas_state)]
+    flags = format_hy_oas_action_flags(hy_oas_state)
+    if flags:
+        head_parts.append(f"動作旗標：{'／'.join(flags)}")
+    return "\n".join(head_parts) + f"\n{description}"
+
+
 def create_portfolio_report_embed(  # type: ignore
     report_lines: Any,
     hedge_analysis: Any = None,
     runway: Any = None,
     runway_stale: bool = False,
     report_date: Optional[date | str] = None,
+    hy_oas_state: Optional[HyOasState] = None,
 ):
     """將盤後持倉結算資料渲染為欄位化、ANSI 友善的結算報告。"""
     special_info = get_special_settlement_info(report_date)
@@ -70,6 +88,7 @@ def create_portfolio_report_embed(  # type: ignore
         )
         if special_info is not None:
             empty_desc = f"{empty_desc}\n🏷️ {special_info.formatted_label}"
+        empty_desc = _prepend_hy_oas_description(empty_desc, hy_oas_state)
         embed = NexusEmbed(
             title="📊 Nexus Seeker 盤後風險結算報告",
             description=empty_desc,
@@ -145,6 +164,7 @@ def create_portfolio_report_embed(  # type: ignore
     description = "由 Nexus Seeker 風險引擎生成之每日持倉結算與風險控管摘要。"
     if special_info is not None:
         description = f"{description}\n🏷️ {special_info.formatted_label}"
+    description = _prepend_hy_oas_description(description, hy_oas_state)
     embed = NexusEmbed(
         title="📊 Nexus Seeker 盤後風險結算報告",
         description=description,

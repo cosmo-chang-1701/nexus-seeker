@@ -126,6 +126,11 @@ from market_analysis.push_engine.common import (
     EntryEvaluation,
     max_loss_pct_of_nav,
 )
+from market_analysis.hy_oas_throttle import (
+    TIER_NORMAL,
+    HyOasState,
+    resolve_throttle_caps,
+)
 from market_analysis.mdd_guard import STATE_RED
 from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
@@ -508,6 +513,92 @@ def _evaluate_ch3_with_profile(
     return evaluate_channel3(inputs, regime, now, profile=profile)
 
 
+def throttled_ch4_card_profile(
+    profile: RegimeRiskProfile, hy: HyOasState
+) -> RegimeRiskProfile:
+    """回傳供通道 4 卡片顯示用的節流後設定檔。
+
+    為何需要：`evaluate_channel4` 內部已套用節流上限，但卡片標籤直接讀取設定檔，
+    若不收斂會顯示未節流的激進上限（10.0%／0.60%／較長持有天數）。
+    僅在實際生效層級非 NORMAL 時，以 `min(...)` 於副本上收斂，絕不調高；
+    NORMAL 直接回傳原物件。
+    """
+    caps = resolve_throttle_caps(hy)
+    if caps.effective_tier == TIER_NORMAL:
+        return profile
+    nominal_cap = caps.ch4_max_nominal_pct
+    loss_cap = caps.ch4_max_loss_pct_nav
+    hold_cap = caps.ch4_max_hold_trading_days
+    return replace(
+        profile,
+        ch4_max_nominal_pct=(
+            profile.ch4_max_nominal_pct
+            if nominal_cap is None
+            else min(profile.ch4_max_nominal_pct, nominal_cap)
+        ),
+        ch4_max_loss_pct_nav=(
+            profile.ch4_max_loss_pct_nav
+            if loss_cap is None
+            else min(profile.ch4_max_loss_pct_nav, loss_cap)
+        ),
+        ch4_max_hold_trading_days=(
+            profile.ch4_max_hold_trading_days
+            if hold_cap is None
+            else min(profile.ch4_max_hold_trading_days, hold_cap)
+        ),
+    )
+
+
+def _evaluate_ch4_with_hy_oas(
+    inputs: Ch4Inputs,
+    regime: RegimeDecision,
+    now: datetime,
+    *,
+    profile: RegimeRiskProfile,
+    guard_profile: RegimeRiskProfile,
+    hy: HyOasState,
+) -> EntryEvaluation:
+    """常態且未遲滯鎖定時沿用純函式預設值，僅在節流啟用時顯式傳入 HY OAS 參數。"""
+    if hy.effective_tier == TIER_NORMAL and not hy.hysteresis_locked:
+        return evaluate_channel4(
+            inputs, regime, now, profile=profile, guard_profile=guard_profile
+        )
+    return evaluate_channel4(
+        inputs,
+        regime,
+        now,
+        profile=profile,
+        guard_profile=guard_profile,
+        hy_oas_tier=hy.effective_tier,
+        hy_oas_hysteresis_locked=hy.hysteresis_locked,
+    )
+
+
+def _evaluate_ch4_path_c_with_hy_oas(
+    inputs: Ch4PathCInputs,
+    regime: RegimeDecision,
+    now: datetime,
+    *,
+    profile: RegimeRiskProfile,
+    guard_profile: RegimeRiskProfile,
+    hy: HyOasState,
+) -> Ch4Evaluation:
+    """常態且未遲滯鎖定時沿用純函式預設值，僅在節流啟用時顯式傳入 HY OAS 參數。"""
+    if hy.effective_tier == TIER_NORMAL and not hy.hysteresis_locked:
+        return evaluate_channel4_path_c(
+            inputs, regime, now, profile=profile, guard_profile=guard_profile
+        )
+    return evaluate_channel4_path_c(
+        inputs,
+        regime,
+        now,
+        profile=profile,
+        guard_profile=guard_profile,
+        hy_oas_tier=hy.effective_tier,
+        hy_oas_hysteresis_locked=hy.hysteresis_locked,
+    )
+
+
 @dataclass(frozen=True)
 class _RegimeBPortfolioState:
     active_stage0: tuple[tuple[str, float], ...]
@@ -595,6 +686,7 @@ class Ch1DryRunPhases:
         if not in_confirm and not in_tail:
             return
 
+        hy = await self.host._hy_oas_state(tick)
         regime = tick.regime_decision
         if regime is None:
             inputs = await self.host._regime_inputs(tick)
@@ -605,6 +697,8 @@ class Ch1DryRunPhases:
                 inputs.vix if inputs else None,
                 inputs.vts_ratio if inputs else None,
                 None if unlock is None else (not unlock),
+                hy_oas_tier=hy.effective_tier,
+                hy_oas_hysteresis_locked=hy.hysteresis_locked,
             )
             tick.regime_decision = regime
         tick.regime = regime.regime
@@ -1629,6 +1723,7 @@ class Ch1DryRunPhases:
             )
             else 0
         )
+        hy = await self.host._hy_oas_state(tick)
         try:
             card = build_p1_card(
                 evaluation,
@@ -1651,6 +1746,7 @@ class Ch1DryRunPhases:
                     ch1_slots_max=None if limits is None else limits.max_slots,
                     boxx_after_pct=check.boxx_after_pct,
                     mid_price=check.mid_price,
+                    hy_oas_state=hy,
                 ),
                 nav=float("nan") if account.nav is None else account.nav,
                 is_add_on=stage >= 2,
@@ -1747,9 +1843,10 @@ class Ch1DryRunPhases:
     ) -> Optional[Ch4Evaluation]:
         """評估通道 4 路徑 C；僅 ENTRY 時回傳評估結果，其餘（含載入失敗）回傳 None 讓 A/B 繼續。"""
         try:
+            hy = await self.host._hy_oas_state(tick)
             raw_uoa = await _load_uoa_cache(symbol)
             data = await load_path_c_market_data(symbol, snap, tick.now_et, raw_uoa)
-            result = evaluate_channel4_path_c(
+            result = _evaluate_ch4_path_c_with_hy_oas(
                 Ch4PathCInputs(
                     symbol=symbol,
                     spot=spot,
@@ -1800,6 +1897,7 @@ class Ch1DryRunPhases:
                 tick.now_et,
                 profile=profile,
                 guard_profile=guard_profile,
+                hy=hy,
             )
         except Exception as exc:
             logger.warning(
@@ -1960,13 +2058,15 @@ class Ch1DryRunPhases:
             calendar_known=calendar_known,
             is_trading_day=market_time.is_nyse_trading_day,
         )
+        hy = await self.host._hy_oas_state(tick)
         if ch4_eval is None:
-            ch4_eval = evaluate_channel4(
+            ch4_eval = _evaluate_ch4_with_hy_oas(
                 ch4_inputs,
                 regime,
                 tick.now_et,
                 profile=profile,
                 guard_profile=guard_profile,
+                hy=hy,
             )
         if ch4_eval.status != "ENTRY":
             return
@@ -2000,10 +2100,11 @@ class Ch1DryRunPhases:
                     rs_leader_count=rs_leader_count,
                     mdd_level=mdd_level,
                     ch4_count=0,
+                    hy_oas_state=hy,
                 ),
                 nav=float("nan") if account.nav is None else account.nav,
                 is_add_on=False,
-                profile=profile,
+                profile=throttled_ch4_card_profile(profile, hy),
                 guard_profile=guard_profile,
             )
         except CardRefused as exc:
@@ -2250,6 +2351,7 @@ class Ch1DryRunPhases:
             if evaluation.session_vwap is None and snap.session_vwap is not None
             else evaluation
         )
+        hy = await self.host._hy_oas_state(tick)
         try:
             card = build_p1_card(
                 card_eval,
@@ -2273,6 +2375,7 @@ class Ch1DryRunPhases:
                     regime_b_total_pct=existing_total + cand_pct,
                     ch2_count=ch2_count,
                     ch3_count=ch3_count,
+                    hy_oas_state=hy,
                 ),
                 nav=nav_val,
                 is_add_on=False,
@@ -2577,6 +2680,7 @@ class Ch1DryRunPhases:
             reg_b.rs_leader_pct or 0.0
         )
         ch2_count = len(reg_b.active_stage0)
+        hy = await self.host._hy_oas_state(tick)
         try:
             card = build_p1_card(
                 evaluation,
@@ -2602,6 +2706,7 @@ class Ch1DryRunPhases:
                     regime_b_total_pct=existing_total + cand_pct,
                     ch2_count=ch2_count,
                     ch3_count=1,
+                    hy_oas_state=hy,
                 ),
                 nav=nav_val,
                 is_add_on=False,

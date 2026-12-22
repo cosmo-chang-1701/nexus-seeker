@@ -20,6 +20,12 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Iterable, Mapping, Optional, Sequence
 
+from market_analysis.hy_oas_throttle import (
+    TIER_NORMAL,
+    HyOasTier,
+    effective_throttle_tier,
+    tier_badge,
+)
 from market_analysis.regime_profile import RegimeRiskProfile
 
 # 現金等價物（淨 Delta 乘數 0，可動用資金）
@@ -334,15 +340,24 @@ def evaluate_plus2x_boost(
     spx_buffer_pct: Optional[float],
     vts_ratio: Optional[float],
     has_stop_market: bool = True,
+    hy_oas_tier: Optional[HyOasTier] = None,
+    hy_oas_hysteresis_locked: bool = False,
 ) -> Plus2xBoostDecision:
     """評估 +2x 槓桿 ETF（QLD／SSO）順勢加速進場資格與上限。
 
     僅允許於擴張模式（AGGRESSIVE）且確認體制 A 突破（`spx_buffer_pct > +1.0%`
-    且 `vts_ratio ≤ 1.00`）時啟動；總 +2x 配置上限 30% NAV、買後等效淨 Delta
-    上限 +160% NAV，且強制掛載 STOP MARKET（0.0% 融資）。
+    且 `vts_ratio ≤ 1.00`）且 HY OAS 為常態區（NORMAL，無遲滯鎖定）時啟動；
+    總 +2x 配置上限 30% NAV、買後等效淨 Delta 上限 +160% NAV，且強制掛載 STOP MARKET（0.0% 融資）。
     """
     sym = symbol.upper()
     reasons: list[str] = []
+
+    eff_tier = effective_throttle_tier(hy_oas_tier, hy_oas_hysteresis_locked)
+    hy_oas_blocked = eff_tier != TIER_NORMAL
+    if hy_oas_blocked:
+        reasons.append(
+            f"HY OAS {tier_badge(eff_tier)}：+2x ETF（QLD／SSO）上限收斂至 0%，鎖定純 1.0x Beta"
+        )
 
     if sym not in PLUS2X_ETF_SYMBOLS:
         reasons.append(f"{sym} 非核准 +2x 槓桿 ETF（僅限 QLD／SSO）")
@@ -455,7 +470,8 @@ def evaluate_plus2x_boost(
         )
 
     eligible_for_plus2x = (
-        sym in PLUS2X_ETF_SYMBOLS
+        not hy_oas_blocked
+        and sym in PLUS2X_ETF_SYMBOLS
         and profile is not None
         and getattr(profile, "name", None) == "AGGRESSIVE"
         and regime == "A"
@@ -489,8 +505,10 @@ def evaluate_plus2x_exit(
     regime: str,
     spx_buffer_pct: Optional[float],
     vts_ratio: Optional[float],
+    hy_oas_tier: Optional[HyOasTier] = None,
+    hy_oas_hysteresis_locked: bool = False,
 ) -> Plus2xExitDecision:
-    """檢查已持有的 +2x 槓桿 ETF（QLD／SSO）是否達 1–10 日波段上限或體制／VTS 轉弱出場。"""
+    """檢查已持有的 +2x 槓桿 ETF（QLD／SSO）是否達 1–10 日波段上限、體制／VTS 轉弱或 HY OAS 節流出場。"""
     sym = symbol.upper()
     if sym not in PLUS2X_ETF_SYMBOLS:
         return Plus2xExitDecision(
@@ -498,6 +516,11 @@ def evaluate_plus2x_exit(
         )
 
     reasons: list[str] = []
+    eff_tier = effective_throttle_tier(hy_oas_tier, hy_oas_hysteresis_locked)
+    if eff_tier != TIER_NORMAL:
+        reasons.append(
+            f"HY OAS {tier_badge(eff_tier)}：觸發退出 +2x ETF（QLD／SSO），鎖定純 1.0x Beta"
+        )
     if (
         holding_trading_days is not None
         and not isinstance(holding_trading_days, bool)

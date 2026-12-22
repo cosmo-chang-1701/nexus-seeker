@@ -24,6 +24,17 @@ from datetime import date, datetime, time
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Callable, Iterable, Optional
 
+from market_analysis.hy_oas_throttle import (
+    THROTTLED_CH4_MAX_HOLD_DAYS,
+    THROTTLED_CH4_MAX_LOSS_PCT_NAV,
+    THROTTLED_CH4_MAX_NOMINAL_PCT,
+    TIER_CAUTION,
+    TIER_REDUCE,
+    TIER_SYSTEMIC,
+    HyOasTier,
+    effective_throttle_tier,
+    tier_badge,
+)
 from market_analysis.push_engine.capital_guard import (
     CH4_DEEP_B_MAX_LOSS_PCT_NAV,
     CH4_DEEP_B_MAX_NOMINAL_PCT,
@@ -437,9 +448,16 @@ def _ch4_blocked_reasons(
     rolling_30d_mdd: Optional[float],
     mdd_level: Optional[str],
     guard_profile: RegimeRiskProfile,
+    hy_oas_tier: Optional[HyOasTier] = None,
+    hy_oas_hysteresis_locked: bool = False,
 ) -> list[str]:
-    """通道 4 共用阻擋閘門（體制、MDD 強制清倉、單檔上限）；A／B／C 路徑共用。"""
+    """通道 4 共用阻擋閘門（體制、MDD 強制清倉、HY OAS 系統性壓力、單檔上限）；A／B／C 路徑共用。"""
     blocked: list[str] = []
+    eff_tier = effective_throttle_tier(hy_oas_tier, hy_oas_hysteresis_locked)
+    if eff_tier == TIER_SYSTEMIC:
+        blocked.append(
+            f"HY OAS {tier_badge(eff_tier)}：全面停開通道 4 新倉（高度疑似體制 C 風險）"
+        )
     liquidate, mdd_reasons = is_channel4_force_liquidate(
         regime,
         rolling_30d_mdd=rolling_30d_mdd,
@@ -475,6 +493,8 @@ def evaluate_channel4(
     *,
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
     guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    hy_oas_tier: Optional[HyOasTier] = None,
+    hy_oas_hysteresis_locked: bool = False,
 ) -> EntryEvaluation:
     """評估通道 4 催化劑反彈戰術零股進場；回傳 ENTRY／VETOED／BLOCKED。"""
     today_et = to_et(now).date()
@@ -488,6 +508,8 @@ def evaluate_channel4(
         rolling_30d_mdd=inputs.rolling_30d_mdd,
         mdd_level=inputs.mdd_level,
         guard_profile=guard_profile,
+        hy_oas_tier=hy_oas_tier,
+        hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
     )
     if blocked:
         return _result(
@@ -724,6 +746,8 @@ def evaluate_channel4(
         inputs.current_non_boxx_equity,
         profile=profile,
         core_index_equity=inputs.core_index_equity,
+        hy_oas_tier=hy_oas_tier,
+        hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
     )
     sizing = compute_ch4_shares(
         inputs.nav,
@@ -732,6 +756,8 @@ def evaluate_channel4(
         budget,
         profile=profile,
         reduced_sizing=regime.ch4_reduced_sizing,
+        hy_oas_tier=hy_oas_tier,
+        hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
     )
     if sizing.abandoned or sizing.shares < 1:
         return _result(
@@ -759,15 +785,21 @@ def evaluate_channel4(
         notes.append(
             "[高價龍頭跨通道銜接] 屬高價龍頭且具月選 BTO Call（DTE ≥ 14），禁止轉正併入通道 1，維持通道 4 獨立運轉"
         )
-    eff_max_loss_pct = (
-        min(profile.ch4_max_loss_pct_nav, CH4_DEEP_B_MAX_LOSS_PCT_NAV)
-        if regime.ch4_reduced_sizing
-        else profile.ch4_max_loss_pct_nav
-    )
-    if regime.ch4_reduced_sizing:
-        eff_nominal_pct = min(profile.ch4_max_nominal_pct, CH4_DEEP_B_MAX_NOMINAL_PCT)
+    eff_tier = effective_throttle_tier(hy_oas_tier, hy_oas_hysteresis_locked)
+    eff_nominal_cap_pct = profile.ch4_max_nominal_pct
+    eff_max_loss_pct = profile.ch4_max_loss_pct_nav
+    if eff_tier in (TIER_CAUTION, TIER_REDUCE):
+        eff_nominal_cap_pct = min(eff_nominal_cap_pct, THROTTLED_CH4_MAX_NOMINAL_PCT)
+        eff_max_loss_pct = min(eff_max_loss_pct, THROTTLED_CH4_MAX_LOSS_PCT_NAV)
         notes.append(
-            f"體制 B 深負且 VTS ≤ 1.00：採用減半零股額度（名目上限 ≤ {eff_nominal_pct:.1f}% NAV、單筆風險 ≤ {eff_max_loss_pct:.2f}% NAV）"
+            f"HY OAS {tier_badge(eff_tier)} 節流：通道 4 上限收斂至名目 ≤ {eff_nominal_cap_pct:.1f}% NAV、"
+            f"單筆風險 ≤ {eff_max_loss_pct:.2f}% NAV、未保本最長持有 T+{THROTTLED_CH4_MAX_HOLD_DAYS}"
+        )
+    if regime.ch4_reduced_sizing:
+        eff_nominal_cap_pct = min(eff_nominal_cap_pct, CH4_DEEP_B_MAX_NOMINAL_PCT)
+        eff_max_loss_pct = min(eff_max_loss_pct, CH4_DEEP_B_MAX_LOSS_PCT_NAV)
+        notes.append(
+            f"體制 B 深負且 VTS ≤ 1.00：採用減半零股額度（名目上限 ≤ {eff_nominal_cap_pct:.1f}% NAV、單筆風險 ≤ {eff_max_loss_pct:.2f}% NAV）"
         )
     nominal_shares = int(math.floor((sizing.nominal_cap or 0.0) / inputs.spot))
     if sizing.shares < nominal_shares:
@@ -897,6 +929,8 @@ def evaluate_channel4_path_c(
     *,
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
     guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    hy_oas_tier: Optional[HyOasTier] = None,
+    hy_oas_hysteresis_locked: bool = False,
 ) -> Ch4Evaluation:
     """評估通道 4 路徑 C（財報後 PEAD 高價龍頭零股）；回傳 ENTRY／VETOED／BLOCKED。
 
@@ -914,6 +948,8 @@ def evaluate_channel4_path_c(
         rolling_30d_mdd=inputs.rolling_30d_mdd,
         mdd_level=inputs.mdd_level,
         guard_profile=guard_profile,
+        hy_oas_tier=hy_oas_tier,
+        hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
     )
     if to_et(now).time() < _PATH_C_EARLIEST_ET:
         blocked.append(f"路徑 C：開盤未滿 {CH4_PATH_C_MIN_MINUTES_AFTER_OPEN} 分鐘")
@@ -1193,6 +1229,8 @@ def evaluate_channel4_path_c(
         inputs.current_non_boxx_equity,
         profile=profile,
         core_index_equity=inputs.core_index_equity,
+        hy_oas_tier=hy_oas_tier,
+        hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
     )
     sizing = compute_ch4_shares(
         inputs.nav,
@@ -1201,6 +1239,8 @@ def evaluate_channel4_path_c(
         budget,
         profile=profile,
         reduced_sizing=regime.ch4_reduced_sizing,
+        hy_oas_tier=hy_oas_tier,
+        hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
     )
     if sizing.abandoned or sizing.shares < 1:
         return _path_c_result(
@@ -1227,13 +1267,21 @@ def evaluate_channel4_path_c(
             f"{CH4_GAP_SHOCK_PCT:.0f}% = ${gap_notional * CH4_GAP_SHOCK_PCT / 100.0:,.2f}"
             f"（{gap_loss_pct:.2f}% NAV）"
         )
-    if regime.ch4_reduced_sizing:
-        eff_max_loss_pct = min(
-            profile.ch4_max_loss_pct_nav, CH4_DEEP_B_MAX_LOSS_PCT_NAV
-        )
-        eff_nominal_pct = min(profile.ch4_max_nominal_pct, CH4_DEEP_B_MAX_NOMINAL_PCT)
+    eff_tier = effective_throttle_tier(hy_oas_tier, hy_oas_hysteresis_locked)
+    eff_nominal_cap_pct = profile.ch4_max_nominal_pct
+    eff_max_loss_pct = profile.ch4_max_loss_pct_nav
+    if eff_tier in (TIER_CAUTION, TIER_REDUCE):
+        eff_nominal_cap_pct = min(eff_nominal_cap_pct, THROTTLED_CH4_MAX_NOMINAL_PCT)
+        eff_max_loss_pct = min(eff_max_loss_pct, THROTTLED_CH4_MAX_LOSS_PCT_NAV)
         notes.append(
-            f"體制 B 深負且 VTS ≤ 1.00：採用減半零股額度（名目上限 ≤ {eff_nominal_pct:.1f}% NAV、單筆風險 ≤ {eff_max_loss_pct:.2f}% NAV）"
+            f"HY OAS {tier_badge(eff_tier)} 節流：通道 4 上限收斂至名目 ≤ {eff_nominal_cap_pct:.1f}% NAV、"
+            f"單筆風險 ≤ {eff_max_loss_pct:.2f}% NAV、未保本最長持有 T+{THROTTLED_CH4_MAX_HOLD_DAYS}"
+        )
+    if regime.ch4_reduced_sizing:
+        eff_max_loss_pct = min(eff_max_loss_pct, CH4_DEEP_B_MAX_LOSS_PCT_NAV)
+        eff_nominal_cap_pct = min(eff_nominal_cap_pct, CH4_DEEP_B_MAX_NOMINAL_PCT)
+        notes.append(
+            f"體制 B 深負且 VTS ≤ 1.00：採用減半零股額度（名目上限 ≤ {eff_nominal_cap_pct:.1f}% NAV、單筆風險 ≤ {eff_max_loss_pct:.2f}% NAV）"
         )
     notes.append("零股催化反彈部位嚴禁開立 Covered Call（CC）或買入 −3x 反向槓桿 ETF")
     notes.append(

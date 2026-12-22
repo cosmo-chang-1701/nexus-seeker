@@ -1,4 +1,9 @@
 from typing import List, Dict, Any, Optional, Union
+from market_analysis.hy_oas_throttle import (
+    HyOasState,
+    format_hy_oas_action_flags,
+    format_hy_oas_status_line,
+)
 from models.quant import (
     PORTFOLIO_BETA_TARGET_MAX,
     PORTFOLIO_BETA_TARGET_MIN,
@@ -11,12 +16,22 @@ EMPTY_LINE = f"{ZWS}\n"
 
 
 def format_macro_risk_report(
-    metrics: Union[MacroRiskMetrics, Dict[str, Any]], spy_price: float
+    metrics: Union[MacroRiskMetrics, Dict[str, Any]],
+    spy_price: float,
+    hy_oas_state: Optional[HyOasState] = None,
 ) -> List[str]:
     """
     將宏觀風險指標格式化為文字報告。
     """
     lines = ["🌐 **【宏觀風險與資金水位報告】**", EMPTY_LINE]
+    if hy_oas_state is not None:
+        lines.append(
+            f"🔹 **HY OAS 曝險降速:** {format_hy_oas_status_line(hy_oas_state)}\n"
+        )
+        flags = format_hy_oas_action_flags(hy_oas_state)
+        if flags:
+            lines.append(f" └─ 動作旗標: {'／'.join(flags)}\n")
+        lines.append(EMPTY_LINE)
 
     # 支援 Pydantic 模型與傳統 Dict
     if isinstance(metrics, MacroRiskMetrics):
@@ -195,9 +210,9 @@ def format_position_report(
         if current_price is not None
         else "-- (報價缺失)"
     )
-    pnl_str = f"{pnl_pct*100:+.2f}%" if pnl_pct is not None else "--"
+    pnl_str = f"{pnl_pct * 100:+.2f}%" if pnl_pct is not None else "--"
     delta_str = f"{spx_weighted_delta:+.2f}" if spx_weighted_delta is not None else "--"
-    iv_str = f"{iv*100:.1f}%" if iv is not None and iv > 0 else "--"
+    iv_str = f"{iv * 100:.1f}%" if iv is not None and iv > 0 else "--"
     ivr_str = f"{iv_rank:.1f}%" if iv_rank is not None else "--"
     return (
         f"🔹 **{symbol}** ｜ `{expiry}` ｜ `${strike}` **{opt_type_upper}**{cc_tag}\n"

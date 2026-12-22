@@ -1,9 +1,11 @@
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
 
 from market_analysis import mdd_lockout_policy
+from market_analysis.hy_oas_throttle import INITIAL_HY_OAS_STATE, HyOasState
 from market_analysis.option_guidance import is_spread_illiquid
 from market_analysis.sentiment.history_storage import get_indicator_percentile
 from market_analysis.sentiment.skew_taxonomy import SKEW_INDICATOR
+from services.hy_oas_service import get_hy_oas_state
 
 from . import logger
 from ._shared import format_cash_impact
@@ -1573,11 +1575,12 @@ async def check_satellite_rebalancing_impl(
         )
     risk_profile = resolve_risk_profile(risk_appetite)
 
-    # PYRAMID_ADD 條件八 (macro_tier == "NORMAL") 所需的宏觀逃頂評分，於首次
-    # 真正需要時才計算並快取（多數使用者的持倉可能沒有任何通過條件一～六的
-    # 部位，此舉避免每輪次對每個使用者都白算一次）。與 Scenario 6
-    # (macro_top_escape_defense.py) 各自獨立呼叫 evaluate_macro_top_escape_score()
-    # ——兩者觸發的動作完全不同 (條件閘門 vs 防禦性減碼)，共用的是評分公式本身。
+    # PYRAMID_ADD 條件八 (macro_tier == "NORMAL" 與 HY OAS 降速檢核) 所需的
+    # 狀態，於首次真正需要時才計算並記憶化（多數使用者的持倉可能沒有任何
+    # 多頭衛星部位或未通過前置條件，此舉避免每輪次對每個使用者都重複讀取）。
+    # 與 Scenario 6 (macro_top_escape_defense.py) 各自獨立呼叫
+    # evaluate_macro_top_escape_score()——兩者觸發的動作完全不同 (條件閘門 vs
+    # 防禦性減碼)，共用的是評分公式本身。
     _macro_tier_cache: Dict[str, str] = {}
 
     async def _resolve_macro_tier() -> str:
@@ -1590,6 +1593,19 @@ async def check_satellite_rebalancing_impl(
         tier = await compute_macro_escape_tier()
         _macro_tier_cache["tier"] = tier
         return tier
+
+    _hy_oas_cache: list[HyOasState] = []
+
+    async def _resolve_hy_oas_state() -> HyOasState:
+        if not _hy_oas_cache:
+            try:
+                _hy_oas_cache.append(await get_hy_oas_state())
+            except Exception as exc:
+                logger.warning(
+                    f"[PYRAMID_ADD] 讀取 HY OAS 狀態失敗，退回初始常態: {exc}"
+                )
+                _hy_oas_cache.append(INITIAL_HY_OAS_STATE)
+        return _hy_oas_cache[0]
 
     _red_cache: list[bool] = []
 
@@ -1893,6 +1909,7 @@ async def check_satellite_rebalancing_impl(
                         pyramid_risk_limit_pct,
                         vix_spot,
                         _resolve_macro_tier,
+                        hy_oas_state=await _resolve_hy_oas_state(),
                     )
                 )
 

@@ -8,6 +8,12 @@ from typing import Any, Dict, List, Optional, Tuple
 import discord
 
 from cogs.embed_builders._core import NexusEmbed
+from market_analysis.hy_oas_throttle import (
+    HyOasState,
+    format_hy_oas_action_flags,
+    format_hy_oas_status_line,
+    format_hy_oas_summary_lines,
+)
 from market_analysis.option_expiry_calendar import get_special_settlement_info
 from cogs.embed_builders._ansi_utils import (
     _clean_ansi,
@@ -24,6 +30,7 @@ from cogs.embed_builders._embed_helpers import (
     _add_ansi_field_safely,
     _ansi_tree_lines,
     _parse_and_format_positions_table,
+    _safe_embed_codeblock_value,
     _safe_embed_field_value,
     format_runway_lines,
     no_title_suffix,
@@ -138,6 +145,7 @@ def build_post_market_intelligence_embed(
     report_failed: bool = False,
     report_date: Optional[date | str] = None,
     regime_status_fields: Sequence[tuple[str, str, bool]] | None = None,
+    hy_oas_state: Optional[HyOasState] = None,
 ) -> List[discord.Embed]:
     """建立盤後綜合風險與 AI 策略報告 Embed (📋 盤後綜合風險與 AI 策略報告)
 
@@ -204,6 +212,12 @@ def build_post_market_intelligence_embed(
     description = "由 Nexus Seeker 風險引擎生成之每日風險控制結算報告。"
     if special_info is not None:
         description = f"{description}\n🏷️ {special_info.formatted_label}"
+    if hy_oas_state is not None:
+        hy_head_parts = [format_hy_oas_status_line(hy_oas_state)]
+        hy_flags = format_hy_oas_action_flags(hy_oas_state)
+        if hy_flags:
+            hy_head_parts.append(f"動作旗標：{'／'.join(hy_flags)}")
+        description = "\n".join(hy_head_parts) + f"\n{description}"
 
     embed = NexusEmbed(
         title="📋 報告：盤後綜合風險與 AI 策略",
@@ -211,6 +225,16 @@ def build_post_market_intelligence_embed(
         color=embed_color,
         timestamp=datetime.now(timezone.utc),
     )
+
+    if hy_oas_state is not None:
+        hy_summary = "\n".join(
+            f" {line}" for line in format_hy_oas_summary_lines(hy_oas_state)
+        )
+        embed.add_field(
+            name="🧭 HY OAS 曝險降速狀態",
+            value=_safe_embed_codeblock_value(hy_summary, "無數據", lang="ansi"),
+            inline=False,
+        )
 
     runway_lines_field = format_runway_lines(runway, stale=runway_stale)
     _add_ansi_field_safely(

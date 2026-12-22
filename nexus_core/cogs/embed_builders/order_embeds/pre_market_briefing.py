@@ -12,7 +12,11 @@ from cogs.embed_builders._ansi_utils import (
     fmt_or_dash,
 )
 from cogs.embed_builders._core import NexusEmbed
-from cogs.embed_builders._embed_helpers import _safe_embed_field_value
+from cogs.embed_builders._embed_helpers import (
+    _safe_embed_codeblock_value,
+    _safe_embed_field_value,
+)
+from market_analysis.hy_oas_throttle import HyOasState, format_hy_oas_summary_lines
 
 
 def build_pre_market_briefing_embed(
@@ -25,6 +29,7 @@ def build_pre_market_briefing_embed(
     fundamental_expected_date: str | None = None,
     mdd_fields: Sequence[tuple[str, str, bool]] | None = None,
     regime_status_fields: Sequence[tuple[str, str, bool]] | None = None,
+    hy_oas_state: HyOasState | None = None,
 ) -> discord.Embed:
     """建立盤前綜合宏觀與自選股報告 Embed (🌅 盤前綜合宏觀與自選股報告)
 
@@ -81,6 +86,16 @@ def build_pre_market_briefing_embed(
     )
     # 嚴格遵循 AGENTS.md：零散 Markdown 清理 (Zero loose markdown noise in body)
     embed.description = None
+
+    if hy_oas_state is not None:
+        hy_summary = "\n".join(
+            f" {line}" for line in format_hy_oas_summary_lines(hy_oas_state)
+        )
+        embed.add_field(
+            name="🧭 HY OAS 曝險降速狀態",
+            value=_safe_embed_codeblock_value(hy_summary, "無數據", lang="ansi"),
+            inline=False,
+        )
 
     # 1. 巨觀數據指標 ANSI 控制台
     if vix is None:
