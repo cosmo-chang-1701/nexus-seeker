@@ -57,10 +57,11 @@ $$\text{Skip Tier 1} \iff force\_live = \text{True}$$
 **例外：/x 遠月 Max Pain 改走快照。** 30 天內到期日中，除最近一個未結算者（到期日當天美東 16 時後視為已結算）仍以 `force_refresh=True` 即時計算外，其餘到期日以 `get_unified_max_pain(..., force_refresh=False, max_cache_age_s=_EDGE_SNAPSHOT_MAX_AGE_SECONDS)` 走 edge 快照（年齡上限 1800 秒），回傳列帶 `snapshot_age_s`（資料年齡未知為 `None`，小於 60 秒省略該鍵），以減少互動佇列壓力。
 
 ### 2.3 持倉標的 Priority 優先級同步協議
-為了防止邊緣爬蟲輪詢全體標的時造成持倉標的數據陳舊，系統實施優先級同步機制：
-設自選標的集合為 $S_{\text{watch}}$，全體持倉標的（現貨 HOLDINGS ＋ 期權 TRADES）集合為 $S_{\text{priority}}$。
-在每次 15 分鐘盤中巡邏（`dynamic_market_scanner`，總經快取更新之後）中，`nexus_core` 透過 `_sync_edge_watchlist()` → `edge_cache_client.sync_watchlist_symbols` 將兩份清單同步給邊緣節點（此段原本掛在已移除的 15 分鐘自選雷達開頭，搬移後行為不變；未設 `TUNNEL_URL` 時完全不執行）：
-$$S_{\text{priority}} = \left\{ \text{sym} \mid \text{sym} \in \text{database.get\_all\_portfolio()} \land \text{sym} \neq \emptyset \right\}$$
+為了防止邊緣爬蟲輪詢全體標的時造成持倉標的數據陳舊，系統實施優先級同步機制與依賴使用者過濾：
+在每次 15 分鐘盤中巡邏（`dynamic_market_scanner`，總經快取更新之後；即使 `market_macro_ddp` 關閉，常規盤仍會執行本同步以服務其餘依賴邊緣節點的排程）中，`nexus_core` 透過 `_sync_edge_watchlist()` 收集所有自選清單與持倉的候選使用者 ID，並以 `services/intraday_scanner_gate.py::filter_edge_sync_users()` 篩選出至少開啟任一依賴邊緣連線之排程（`EDGE_DEPENDENT_SCANNER_KEYS`：共 4 項——`market_macro_ddp`、`intraday_watchlist_pipeline`、`portfolio_risk_monitor`、`push_engine`）的使用者集合 $U_{\text{edge}}$：
+$$S_{\text{watch}} = \left\{ \text{sym} \mid (u, \text{sym}) \in \text{database.get\_all\_watchlist()} \land u \in U_{\text{edge}} \land \text{sym} \neq \emptyset \right\}$$
+$$S_{\text{priority}} = \left\{ \text{sym} \mid (u, \text{sym}) \in \text{database.get\_all\_portfolio()} \land u \in U_{\text{edge}} \land \text{sym} \neq \emptyset \right\}$$
+若 $U_{\text{edge}} = \emptyset$ 或過濾後兩份清單皆為空（亦或未設 `TUNNEL_URL`），則直接略過 `edge_cache_client.sync_watchlist_symbols()` 請求，避免為已停用盤中邊緣排程的使用者浪費邊緣輪詢配額；否則同步過濾後的 $S_{\text{watch}}$ 與 $S_{\text{priority}}$ 給邊緣節點（此段原本掛在已移除的 15 分鐘自選雷達開頭）。
 邊緣節點的排程器對 $S_{\text{priority}}$ 實施高頻循環，使其數據延遲上限從常規輪替的約 25 分鐘壓縮至單一輪詢週期（約 5 分鐘）：
 $$\Delta t_{\text{delay, priority}} \le 5 \text{ 分鐘} \ll \Delta t_{\text{delay, normal}} \approx 25 \text{ 分鐘}$$
 輪詢採固定 5 分鐘節奏（輪次起點對起點，睡眠 = 300 秒 − 本輪耗時，下限 30 秒，另加 1~5 秒隨機緩衝），非優先標的以 5 輪輪替（`POLL_ROTATION_CYCLES = 5`，約 25 分鐘）輪完一次，落在 nexus_core 1800 秒（30 分鐘）快照新鮮度門檻內並保留約 5 分鐘餘裕，避免快照過期而退回即時 Chromium 抓取。
@@ -185,7 +186,8 @@ flowchart TD
 | `X-Edge-Token` | HTTP 請求標頭 | edge 每個路由的 `require_edge_token` 依賴所驗證的應用層權杖 | `nexus_edge_scraper/local_api/auth.py` |
 | `CF_ACCESS_CLIENT_ID` ／ `CF_ACCESS_CLIENT_SECRET` | 環境變數；必須兩者同時設定 | core 以 `CF-Access-Client-Id`／`CF-Access-Client-Secret` 標頭通過 Cloudflare Access service token；缺一則不送 | `nexus_core/services/edge_auth.py`、`nexus_core/config.py` |
 | `MAX_RETRY_COUNT` | `1` 次 (`_retry_once`) | 外部請求失敗時的快速重試次數（避免阻塞過久） | `nexus_core/services/market_data_service/_utils.py` |
-| `PRIORITY_SYNC_INTERVAL` | 15 分鐘（隨盤中巡邏同步） | 持倉標的 Priority 清單同步頻率（`_sync_edge_watchlist`，未設 `TUNNEL_URL` 不同步） | `nexus_core/cogs/trading/scheduler.py:28` |
+| `PRIORITY_SYNC_INTERVAL` | 15 分鐘（隨盤中巡邏同步） | 持倉標的 Priority 清單同步頻率（`_sync_edge_watchlist`，依 `filter_edge_sync_users` 過濾；未設 `TUNNEL_URL` 或無人啟用不同步） | `nexus_core/cogs/trading/scheduler.py` |
+| `EDGE_DEPENDENT_SCANNER_KEYS` | `frozenset`（4 項） | 依賴 edge 快取／代理的盤中掃描器集合：`market_macro_ddp`、`intraday_watchlist_pipeline`、`portfolio_risk_monitor`、`push_engine` | `nexus_core/database/intraday_scanner_registry.py` |
 | `GEX_HISTORY_ENABLED` | `true`（環境變數） | 是否寫入 GEX 快照歷史 | `nexus_edge_scraper/database.py` |
 | `GEX_HISTORY_RETENTION_DAYS` | `180`（環境變數） | GEX 快照歷史保留天數 | `nexus_edge_scraper/database.py` |
 | `_GEX_HISTORY_BUCKET_MINUTES` | `15` | 歷史分桶粒度 | `nexus_edge_scraper/database.py` |
@@ -244,8 +246,10 @@ flowchart TD
   - `_fetch_option_chain_raw`: 三階式期權鏈抓取核心邏輯與 `force_live` 旁路實作
 - `nexus_core/services/edge_cache_client.py`
   - `get_cached_option_chain`: 讀取 Edge 背景寫入之 SQLite 期權鏈快照
-  - `sync_watchlist_symbols`: 同步自選與 Priority 持倉清單至邊緣節點
+  - `sync_watchlist_symbols`: 同步經 `filter_edge_sync_users()` 過濾後的自選與 Priority 持倉清單至邊緣節點
   - `get_gex_history`: 分頁讀取 GEX 快照歷史（僅供離線校準工具，bot 執行期不呼叫）
+- `nexus_core/services/intraday_scanner_gate.py`、`nexus_core/database/intraday_scanner_registry.py`
+  - `filter_edge_sync_users`／`EDGE_DEPENDENT_SCANNER_KEYS`: 篩選至少開啟任一依賴 Edge 之盤中掃描器（4 項）的使用者，無人啟用時略過 Edge 同步
 - `nexus_edge_scraper/database.py`
   - `save_gex_snapshot`（同交易寫入歷史；快照含 `expiry` 欄位；為 NULL 的情況包括舊列（下次輪詢前）、抓取或解析失敗的 fallback 結果，以及無法判定到期日；歷史表無 `expiry`）、`get_gex_history`、`prune_gex_history`
 - `nexus_edge_scraper/scheduler.py`
