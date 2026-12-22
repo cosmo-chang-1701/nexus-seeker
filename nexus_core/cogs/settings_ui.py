@@ -5,6 +5,7 @@ import discord
 import logging
 
 import database
+from database.intraday_scanner_registry import INTRADAY_SCANNERS
 from database.notification_channels import (
     CHANNELS,
     RISK_ROLE_TAGS,
@@ -18,6 +19,7 @@ from cogs.embed_builder import (
     create_account_settings_embed,
 )
 from market_analysis.regime_profile import PROFILE_MODES
+from services.intraday_scanner_gate import format_intraday_scanners_summary
 from services.regime_profile_service import (
     PROFILE_MODE_DISPLAY,
     describe_for_settings,
@@ -343,9 +345,9 @@ SETTINGS_LABELS = {
         "是否啟用虛擬交易室 GhostTrader 自動建倉",
         None,
     ),
-    "enable_psq_watchlist": (
-        "⚡ PowerSqueeze 追蹤（已退役，改由擠壓進場顧問）",
-        "此推播已退役，改由擠壓進場顧問（docs/strategies/10）取代；開關保留但不再產生警報",
+    "intraday_scanners": (
+        "🛰️ 盤中背景掃描排程",
+        "個別開關各盤中背景掃描與監控排程（預設全開）",
         None,
     ),
     "monthly_expense": (
@@ -692,6 +694,11 @@ class AccountSettingsView(discord.ui.View):
                 val_display = RISK_APPETITE_DISPLAY.get(str(raw_val), str(raw_val))
             elif key == "regime_profile_mode":
                 val_display = PROFILE_MODE_DISPLAY.get(str(raw_val), str(raw_val))
+            elif key == "intraday_scanners":
+                scanner_settings = database.get_user_intraday_scanner_settings(
+                    self.user_id
+                )
+                val_display = format_intraday_scanners_summary(scanner_settings)
             else:
                 val_display = str(raw_val)
 
@@ -731,7 +738,6 @@ class AccountSettingsView(discord.ui.View):
         # 針對布林值，直接切換狀態
         if key in [
             "enable_vtr",
-            "enable_psq_watchlist",
             "polymarket_use_llm",
             "can_trade_spreads",
             "cash_reserve_protection",
@@ -775,6 +781,11 @@ class AccountSettingsView(discord.ui.View):
                 ),
             )
             await interaction.response.edit_message(embed=embed, view=view)
+        elif key == "intraday_scanners":
+            scanner_view = IntradayScannersSelectView(self.user_id, parent_view=self)
+            await interaction.response.edit_message(
+                embed=scanner_view.build_embed(), view=scanner_view
+            )
         else:
             # 針對數值/字串類型，彈出 Modal 視窗
             modal_val: Any
@@ -795,13 +806,14 @@ class AccountSettingsView(discord.ui.View):
 
     def build_embed(self) -> discord.Embed:
         ctx = database.get_full_user_context(self.user_id)
+        scanner_settings = database.get_user_intraday_scanner_settings(self.user_id)
 
         # 分類展示當前設定
         basic_settings = [
             f"💰 **總資金**: `${ctx.capital:,.2f}` *(自動計算)*",
             f"🛡️ **基準風險上限**: `{ctx.risk_limit}%`",
             f"👻 **虛擬交易室 (VTR) 跟單**: `{'🟢 開啟' if ctx.enable_vtr else '🔴 關閉'}`",
-            f"⚡ **PowerSqueeze 追蹤（已退役，改由擠壓進場顧問）**: `{'🟢 開啟' if ctx.enable_psq_watchlist else '🔴 關閉'}`",
+            f"🛰️ **盤中背景掃描排程**: `{format_intraday_scanners_summary(scanner_settings)}`",
             f"📈 **期權 Spread 權限**: `{'🟢 開啟' if ctx.can_trade_spreads else '🔴 關閉'}`",
             f"🛡️ **備用金防護**: `{'🟢 開啟' if ctx.cash_reserve_protection else '🔴 關閉'}`",
             f"🧭 **宏觀逃頂前瞻防禦**: `{'🟢 開啟' if ctx.enable_macro_top_escape_defense else '🔴 關閉'}`",
@@ -1022,6 +1034,159 @@ class RegimeProfileModeSelectView(discord.ui.View):
         self.user_id = user_id
         self.parent_view = parent_view
         self.add_item(RegimeProfileModeSelect(user_id, parent_view))
+
+
+class IntradayScannersSelectView(discord.ui.View):
+    """盤中背景掃描排程多選與一鍵全開／全關子面板。"""
+
+    def __init__(self, user_id: int, parent_view: "AccountSettingsView") -> None:
+        super().__init__(timeout=180)
+        self.user_id = user_id
+        self.parent_view = parent_view
+        _ctx = database.get_full_user_context(user_id)
+        self._load_failed: bool = getattr(_ctx, "load_failed", False) is True
+        self.refresh_items()
+
+    def refresh_items(self) -> None:
+        self.clear_items()
+        settings = database.get_user_intraday_scanner_settings(self.user_id)
+
+        options = [
+            discord.SelectOption(
+                label=meta.label[:100],
+                value=meta.key,
+                description=f"{meta.schedule} | {meta.description}"[:100],
+                default=bool(settings.get(meta.key, meta.default)),
+            )
+            for meta in INTRADAY_SCANNERS
+        ]
+        select = discord.ui.Select(  # type: ignore
+            placeholder="勾選要開啟的盤中背景掃描排程...",
+            options=options,
+            custom_id="select_intraday_scanners",
+            min_values=0,
+            max_values=len(INTRADAY_SCANNERS),
+            row=0,
+        )
+        select.callback = self.on_select_callback  # type: ignore
+        self.add_item(select)
+
+        btn_enable_all = discord.ui.Button(  # type: ignore
+            label="🟢 全部開啟",
+            style=discord.ButtonStyle.green,
+            custom_id="btn_intraday_enable_all",
+            row=1,
+        )
+        btn_enable_all.callback = self.on_enable_all  # type: ignore
+        self.add_item(btn_enable_all)
+
+        btn_disable_all = discord.ui.Button(  # type: ignore
+            label="🔴 全部關閉",
+            style=discord.ButtonStyle.red,
+            custom_id="btn_intraday_disable_all",
+            row=1,
+        )
+        btn_disable_all.callback = self.on_disable_all  # type: ignore
+        self.add_item(btn_disable_all)
+
+        btn_back = discord.ui.Button(  # type: ignore
+            label="⬅️ 返回帳戶設定",
+            style=discord.ButtonStyle.secondary,
+            custom_id="btn_intraday_back",
+            row=1,
+        )
+        btn_back.callback = self.on_back  # type: ignore
+        self.add_item(btn_back)
+
+    async def _rerender(self, interaction: discord.Interaction) -> None:
+        self.refresh_items()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def on_select_callback(self, interaction: discord.Interaction) -> Any:
+        if self._load_failed:
+            await interaction.response.send_message(
+                _SETTINGS_LOAD_FAILED_MESSAGE, ephemeral=True
+            )
+            return
+        if interaction.data is None or not isinstance(interaction.data, dict):
+            return
+        raw_values = interaction.data.get("values")
+        if raw_values is None or not isinstance(raw_values, list):
+            return
+        selected = {str(v) for v in raw_values}
+        updates: dict[str, bool] = {
+            meta.key: meta.key in selected for meta in INTRADAY_SCANNERS
+        }
+        await asyncio.to_thread(
+            database.set_user_intraday_scanner_settings_bulk, self.user_id, updates
+        )
+        await self._rerender(interaction)
+
+    async def _set_all(self, interaction: discord.Interaction, enabled: bool) -> None:
+        if self._load_failed:
+            await interaction.response.send_message(
+                _SETTINGS_LOAD_FAILED_MESSAGE, ephemeral=True
+            )
+            return
+        await asyncio.to_thread(
+            database.set_all_user_intraday_scanner_settings, self.user_id, enabled
+        )
+        await self._rerender(interaction)
+
+    async def on_enable_all(self, interaction: discord.Interaction) -> Any:
+        await self._set_all(interaction, True)
+
+    async def on_disable_all(self, interaction: discord.Interaction) -> Any:
+        await self._set_all(interaction, False)
+
+    async def on_back(self, interaction: discord.Interaction) -> Any:
+        self.parent_view.refresh_items()
+        await interaction.response.edit_message(
+            embed=self.parent_view.build_embed(), view=self.parent_view
+        )
+
+    def build_embed(self) -> discord.Embed:
+        settings = database.get_user_intraday_scanner_settings(self.user_id)
+        summary = format_intraday_scanners_summary(settings)
+        embed = create_info_embed(
+            title="🛰️ 盤中背景掃描排程設定",
+            message=(
+                f"目前狀態：{summary}\n"
+                "請於下方選單勾選要開啟的排程（未勾選者關閉），或點擊一鍵全開／全關。"
+            ),
+        )
+        chunks: list[list[str]] = []
+        current_chunk: list[str] = []
+        current_len = 0
+        for meta in INTRADAY_SCANNERS:
+            is_on = bool(settings.get(meta.key, meta.default))
+            status = "🟢" if is_on else "🔴"
+            entry = (
+                f"{status} **{meta.label}** (`{meta.schedule}`)\n　└ {meta.description}"
+            )
+            added_len = len(entry) + (1 if current_chunk else 0)
+            if current_chunk and current_len + added_len > 1024:
+                chunks.append(current_chunk)
+                current_chunk = [entry]
+                current_len = len(entry)
+            else:
+                current_chunk.append(entry)
+                current_len += added_len
+        if current_chunk:
+            chunks.append(current_chunk)
+
+        for idx, chunk in enumerate(chunks, start=1):
+            field_name = (
+                "📡 盤中背景掃描與監控清單"
+                if len(chunks) == 1
+                else f"📡 盤中背景掃描與監控清單 ({idx}/{len(chunks)})"
+            )
+            embed.add_field(
+                name=field_name,
+                value="\n".join(chunk)[:1024],
+                inline=False,
+            )
+        return embed
 
 
 class WtiConfigModal(discord.ui.Modal, title="🛢️ WTI 原油價格警報閾值設定"):

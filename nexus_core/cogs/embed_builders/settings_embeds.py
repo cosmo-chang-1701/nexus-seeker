@@ -57,12 +57,12 @@ def create_account_settings_embed(
     )
     embed.add_field(
         name="📊 核心帳戶與交易參數 (Core Settings)",
-        value="\n".join(basic_settings),
+        value="\n".join(basic_settings)[:1024],
         inline=False,
     )
     embed.add_field(
         name="💸 財務生存跑道指標 (Runway Settings)",
-        value="\n".join(runway_settings),
+        value="\n".join(runway_settings)[:1024],
         inline=False,
     )
     embed.set_footer(text="Quantitative Preferences | Ephemeral Configuration")
