@@ -529,6 +529,30 @@ def test_post_market_intelligence_and_portfolio_report_embeds_render_hy_oas() ->
     assert "退出 +2x ETF（QLD／SSO）" in rep_desc
 
 
+def test_portfolio_report_embed_with_lines_prepends_hy_oas_description() -> None:
+    st = _state(
+        TIER_CAUTION,
+        hysteresis_locked=True,
+        recovery_streak_days=4,
+        hy_oas=452.0,
+        hy_oas_1m=40.0,
+    )
+    report_embed = create_portfolio_report_embed(
+        ["📊 宏觀風險摘要：測試行"], hy_oas_state=st
+    )
+    rep_desc = str(report_embed.description or "")
+    rep_first = rep_desc.splitlines()[0]
+    assert "🟡 警戒降速" in rep_first
+    assert "非對稱恢復倒數 4/5 日" in rep_first
+    assert "HY OAS 452 bps" in rep_first
+    assert "2026-12-18" in rep_first
+    assert "由 Nexus Seeker 風險引擎生成之每日持倉結算與風險控管摘要。" in rep_desc
+    assert rep_desc.index("HY OAS 452 bps") < rep_desc.index("由 Nexus Seeker")
+    assert any(
+        "宏觀風險摘要：測試行" in str(f.value or "") for f in report_embed.fields
+    )
+
+
 # ---------------------------------------------------------------------------
 # Push Engine card_payload.py 合規列測試
 # ---------------------------------------------------------------------------
