@@ -154,6 +154,7 @@ from market_analysis.push_engine.sto_cap import (
 from services import mdd_guard_service
 from services.account_snapshot import AccountSnapshot, load_account_snapshot
 from services.bounded_cache import BoundedCache
+from services.intraday_scanner_gate import filter_scanner_users
 from services.option_liquidity import load_option_liquidity
 from services.push_engine_ch1_inputs import (
     Ch1MarketSnapshot,
@@ -719,6 +720,18 @@ class Ch1DryRunPhases:
                     watchers.setdefault(symbol, set()).add(int(uid))
         except Exception as exc:
             logger.warning(f"[PushEngineDryRun] 讀取自選清單失敗，本輪中止: {exc}")
+            return
+
+        if not watchers:
+            return
+        all_watcher_uids = [uid for uids in watchers.values() for uid in uids]
+        enabled_uids = set(await filter_scanner_users(all_watcher_uids, "push_engine"))
+        watchers = {
+            symbol: kept
+            for symbol, uids in watchers.items()
+            if (kept := uids & enabled_uids)
+        }
+        if not watchers:
             return
 
         if in_tail:

@@ -148,14 +148,14 @@ class CcSellPhase:
             return
         if not is_within(tick.now_et, CONFIRMATION_WINDOW_ET):
             return
+        user_ids = await host._all_user_ids()
+        if not user_ids:
+            return
         regime = await host._live_regime(tick)
         if regime.unlock_full_cc is not True:
             return
         inputs = await host._regime_inputs(tick)
         vix = None if inputs is None else inputs.vix
-        user_ids = await host._all_user_ids()
-        if user_ids is None:
-            return
         for user_id in user_ids:
             try:
                 await self._run_user(tick, user_id, vix)
