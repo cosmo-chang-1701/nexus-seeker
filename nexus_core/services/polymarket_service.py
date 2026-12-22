@@ -41,6 +41,8 @@ POLY_WS_MAX_SUBSCRIBED_TOKENS = 500
 POLY_WS_MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 GAMMA_MARKETS_PAGE_SIZE = 100
 GAMMA_MARKETS_MAX_PAGES = 10
+# 快照價格無效的 WARNING：同一市場在此秒數內只記一次
+INVALID_PRICE_WARNING_INTERVAL_SECONDS = 300
 
 
 def _parse_level(level: Any) -> Optional[tuple[float, float]]:
@@ -147,6 +149,8 @@ class PolymarketService:
         self._book_fetch_generation = 0
         # asset_id -> 最近一次 /book 抓取失敗的 monotonic 時間
         self._book_fetch_failed = BoundedCache(max_size=MAX_CACHE_SIZE)
+        # 市場 slug／question -> 最近一次價格無效 WARNING 的 monotonic 時間
+        self._invalid_price_warned = BoundedCache(max_size=MAX_CACHE_SIZE)
         self._cache_lock = asyncio.Lock()
 
         # 狀態追蹤
@@ -171,7 +175,7 @@ class PolymarketService:
                 skipped = 0
                 for t in tokens:
                     tid = t.get("token_id")
-                    price = t.get("price", 0)
+                    price = t.get("price")
                     if tid in self._order_books:
                         mid = self._order_books[tid].get_mid_price()
                         if mid is not None:
@@ -186,10 +190,7 @@ class PolymarketService:
                     )
 
                 if skipped:
-                    logger.warning(
-                        f"市場快照略過 {skipped} 個價格無效的 token"
-                        f"（question={m.get('question')!r}、slug={m.get('slug')!r}）"
-                    )
+                    self._warn_invalid_price(m, skipped)
                     if not token_snapshots:
                         continue
 
@@ -206,6 +207,19 @@ class PolymarketService:
                     }
                 )
             return snapshot
+
+    def _warn_invalid_price(self, market: Mapping[str, Any], skipped: int) -> None:
+        """記錄快照略過無效價格的 WARNING（依市場節流，避免輪詢洗版）。"""
+        key = str(market.get("slug") or market.get("question") or "")
+        now = time.monotonic()
+        last = self._invalid_price_warned.get(key)
+        if last is not None and now - last < INVALID_PRICE_WARNING_INTERVAL_SECONDS:
+            return
+        self._invalid_price_warned[key] = now
+        logger.warning(
+            f"市場快照略過 {skipped} 個價格無效的 token"
+            f"（question={market.get('question')!r}、slug={market.get('slug')!r}）"
+        )
 
     def get_status(self) -> Dict[str, Any]:
         """獲取目前服務狀態摘要"""
@@ -583,7 +597,7 @@ class PolymarketService:
             outcome_name = (
                 str(outcomes[i]).strip().strip('"') if i < len(outcomes) else "未知選項"
             )
-            price_val = outcome_prices[i] if i < len(outcome_prices) else 0
+            price_val = outcome_prices[i] if i < len(outcome_prices) else None
             tokens.append(
                 {
                     "token_id": tid,
@@ -595,7 +609,7 @@ class PolymarketService:
         # 若無 clobTokenIds 但有 outcomes/prices，構建基本 token 清單
         if not tokens and outcomes:
             for i, out in enumerate(outcomes):
-                price_val = outcome_prices[i] if i < len(outcome_prices) else 0
+                price_val = outcome_prices[i] if i < len(outcome_prices) else None
                 tokens.append(
                     {
                         "token_id": str(i),
@@ -893,10 +907,11 @@ class PolymarketService:
                     else:
                         data = resp.json()
                         ob = OrderBook(token_id=aid)
-                        for bid in data.get("bids", []):
-                            ob.update("buy", float(bid["price"]), float(bid["size"]))
-                        for ask in data.get("asks", []):
-                            ob.update("sell", float(ask["price"]), float(ask["size"]))
+                        for side, key in (("buy", "bids"), ("sell", "asks")):
+                            for level in data.get(key, []):
+                                parsed = _parse_level(level)
+                                if parsed is not None:
+                                    ob.update(side, *parsed)
                         # 請求期間 WS book 事件已寫入較新的快照時，不以 REST 結果覆蓋
                         current = self._order_books.get(aid)
                         if current is None or current is book_before:

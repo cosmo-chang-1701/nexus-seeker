@@ -212,7 +212,15 @@ async def _db_fallback(old: Optional[dict[str, Any]]) -> dict[str, Any]:
                 sides[key] = None
                 continue
             sides[key] = summarize_oas([o for o in stored if o.available_date <= today])
-        return _merge_sides(base, sides, strict_newer=True)
+        merged = _merge_sides(base, sides, strict_newer=True)
+        adopted = [
+            f"{key.upper()}（觀測日 {side.get('obs_date')}）"
+            for key, side in merged.items()
+            if side is sides.get(key) and side is not None
+        ]
+        if adopted:
+            logger.info(f"[CreditSpread] 改採資料庫較新觀測: {'、'.join(adopted)}")
+        return merged
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[CreditSpread] 資料庫退回失敗，沿用舊值: {_describe_error(e)}")
         return base
@@ -263,9 +271,12 @@ async def get_credit_spreads() -> dict[str, Any]:
     except Exception as e:
         _last_failure_at = time.monotonic()
         elapsed = time.monotonic() - started
+        task = SingleFlightManager._active_tasks.get("credit_spread_refresh")
         tail = (
             "；背景刷新仍持續，完成後寫入快取"
             if isinstance(e, asyncio.TimeoutError)
+            and task is not None
+            and not task.done()
             else ""
         )
         logger.warning(

@@ -123,23 +123,8 @@ class AfterMarketCog(commands.Cog):
         self, dry_run: bool = False, triggered_by: Any = None
     ) -> Any:
         """共用盤後報告流程：支援排程與手動 dry-run。"""
-        if not dry_run:
-            analyst_cog = self.bot.get_cog("AnalystAgent")
-            if analyst_cog and hasattr(
-                analyst_cog, "dispatch_post_market_intelligence"
-            ):
-                await analyst_cog.dispatch_post_market_intelligence()
-                return {
-                    "users_total": len(database.get_all_user_ids()),
-                    "users_queued": len(database.get_all_user_ids()),
-                    "users_skipped": 0,
-                    "users_failed": 0,
-                    "errors": [],
-                }
         today_ny = datetime.now(ny_tz).date()
         special_info = get_special_settlement_info(today_ny)
-
-        mode = "DRY-RUN" if dry_run else "SEND"
         stats: dict[str, Any] = {
             "users_total": 0,
             "users_queued": 0,
@@ -154,6 +139,17 @@ class AfterMarketCog(commands.Cog):
                 f"tag={special_info.formatted_label}"
             )
 
+        if not dry_run:
+            analyst_cog = self.bot.get_cog("AnalystAgent")
+            if analyst_cog and hasattr(
+                analyst_cog, "dispatch_post_market_intelligence"
+            ):
+                await analyst_cog.dispatch_post_market_intelligence()
+                stats["users_total"] = len(database.get_all_user_ids())
+                stats["users_queued"] = len(database.get_all_user_ids())
+                return stats
+
+        mode = "DRY-RUN" if dry_run else "SEND"
         logger.info(f"[AfterMarketReport] Start pipeline mode={mode}")
 
         try:

@@ -399,7 +399,8 @@ async def _load_entry_profile(
     """
     if regime is None or regime.regime != "A":
         return REGIME_PROFILE_CONSERVATIVE
-    mode, state, read_ok = await regime_profile_service.load_effective_inputs(user_id)
+    inputs = await regime_profile_service.load_effective_inputs(user_id)
+    mode, state, read_ok = inputs
     if (
         not read_ok
         or state is None
@@ -411,6 +412,7 @@ async def _load_entry_profile(
         user_id,
         live_regime=regime.regime,
         live_unlock_aggressive_equity=regime.unlock_aggressive_equity,
+        inputs=inputs,
     )
 
 

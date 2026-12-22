@@ -218,3 +218,36 @@ async def test_connect_passes_enlarged_max_size(
         poly_mod.POLY_WS_URL, max_size=poly_mod.POLY_WS_MAX_MESSAGE_BYTES
     )
     assert poly_mod.POLY_WS_MAX_MESSAGE_BYTES == 8 * 1024 * 1024
+
+
+async def test_order_book_skips_invalid_levels(
+    poly_service: PolymarketService,
+) -> None:
+    response = MagicMock(status_code=200)
+    response.json.return_value = {
+        "bids": [
+            {"price": "nan", "size": "1"},
+            {"price": "0.3", "size": "inf"},
+            {"price": "0", "size": "5"},
+            {"price": "0.2"},
+            {"price": "0.48", "size": "30"},
+        ],
+        "asks": [{"price": "bad", "size": "1"}, {"price": "0.52", "size": "25"}],
+    }
+    with patch.object(poly_mod, "gated_request", AsyncMock(return_value=response)):
+        await poly_service._initialize_order_books(["tok"])
+
+    book = poly_service._order_books["tok"]
+    assert book.bids == {0.48: 30.0}
+    assert book.asks == {0.52: 25.0}
+
+
+def test_missing_outcome_prices_default_to_none(
+    poly_service: PolymarketService,
+) -> None:
+    with_ids = poly_service._format_gamma_market(_market(0, outcomePrices="[]"))
+    without_ids = poly_service._format_gamma_market(
+        _market(1, clobTokenIds="[]", outcomePrices="[]")
+    )
+    for market in (with_ids, without_ids):
+        assert [t["price"] for t in market["tokens"]] == [None, None]
