@@ -17,6 +17,13 @@ from discord.ext import tasks, commands
 import database
 import market_time
 
+from services.intraday_scanner_gate import (
+    filter_edge_sync_users,
+    filter_scanner_users,
+    should_skip_scanner_cycle,
+)
+from services.notification_dispatcher import is_channel_enabled
+
 ny_tz = ZoneInfo("America/New_York")
 logger = logging.getLogger(__name__)
 
@@ -50,11 +57,34 @@ async def _sync_edge_watchlist() -> None:
         from services import edge_cache_client
 
         all_watchlists = await asyncio.to_thread(database.get_all_watchlist)
-        all_symbols = sorted({row[1] for row in all_watchlists})
         all_portfolio_rows = await asyncio.to_thread(database.get_all_portfolio)
-        priority_symbols = list(
-            {row[2].upper() for row in all_portfolio_rows if row[2]}
+        candidate_uids: list[int] = [
+            int(row[0]) for row in all_watchlists if row and row[0] is not None
+        ] + [int(row[0]) for row in all_portfolio_rows if row and row[0] is not None]
+        if not candidate_uids:
+            return
+
+        enabled_edge_uids = await filter_edge_sync_users(candidate_uids)
+        if not enabled_edge_uids:
+            return
+
+        all_symbols = sorted(
+            {
+                row[1]
+                for row in all_watchlists
+                if row[0] is not None and int(row[0]) in enabled_edge_uids and row[1]
+            }
         )
+        priority_symbols = sorted(
+            {
+                row[2].upper()
+                for row in all_portfolio_rows
+                if row[0] is not None and int(row[0]) in enabled_edge_uids and row[2]
+            }
+        )
+        if not all_symbols and not priority_symbols:
+            return
+
         await edge_cache_client.sync_watchlist_symbols(all_symbols, priority_symbols)
     except Exception as sync_err:
         logger.warning(
@@ -267,6 +297,16 @@ class SchedulerCog(commands.Cog):
             )
             return
 
+        skip_macro_ddp = await should_skip_scanner_cycle("market_macro_ddp")
+        if skip_macro_ddp:
+            logger.info(
+                f"🕒 [{session_label}掃描] 所有使用者皆已關閉 market_macro_ddp，略過大盤總經與 DDP 掃描。"
+            )
+            # 常規盤仍執行 Edge 自選同步，避免依賴 Edge 的其餘 3 個盤中掃描器斷訊
+            if is_rth:
+                await _sync_edge_watchlist()
+            return
+
         logger.info(
             f"🕒 [{session_label}掃描] 美股{session_label}內，更新大盤總經快取..."
         )
@@ -374,7 +414,6 @@ class SchedulerCog(commands.Cog):
             )
 
             if is_vix_panic or is_vts_inversion_panic:
-                from database import get_all_user_ids, is_notification_enabled
                 from cogs.embed_builders.alert_embeds import create_vix_tail_risk_embed
 
                 trigger_reason = (
@@ -384,35 +423,45 @@ class SchedulerCog(commands.Cog):
                 )
 
                 today_str = market_time.get_23x5_session_date().strftime("%Y%m%d")
-                uids = get_all_user_ids()
-                for uid in uids:
-                    if is_notification_enabled(uid, "defense_macro_tail_risk"):
-                        cooldown_key = f"macro_tail_risk_alert_{uid}_{today_str}"
-                        if database.get_kv_cache(cooldown_key):
-                            continue
+                uids = await asyncio.to_thread(database.get_all_user_ids)
+                enabled_uids = await filter_scanner_users(uids, "market_macro_ddp")
+                for uid in enabled_uids:
+                    if not await is_channel_enabled(uid, "defense_macro_tail_risk"):
+                        continue
 
-                        embed = create_vix_tail_risk_embed(
-                            vts_ratio=vts_val if is_vts_valid else 0.0,
-                            vix=vix_val,
-                            trigger_reason=trigger_reason,
+                    ctx = await asyncio.to_thread(database.get_full_user_context, uid)
+                    if getattr(ctx, "load_failed", False) is True:
+                        logger.error(
+                            f"[Scheduler] 使用者 {uid} 帳戶資料讀取失敗，略過 VIX 黑天鵝預警"
                         )
-                        from services.notification_dispatcher import notify
+                        continue
 
-                        queued = await notify(
-                            self.bot,
-                            uid,
-                            "defense_macro_tail_risk",
-                            embed=embed,
-                            dedup_key=cooldown_key,
-                        )
-                        status = (
-                            "已排入 DM 佇列"
-                            if queued
-                            else "未入列（非 leader、頻道關閉或今日已送）"
-                        )
-                        logger.warning(
-                            f"🦇 [黑天鵝/尾部風險警報{status}] 使用者: {uid}, 原因: {trigger_reason}"
-                        )
+                    cooldown_key = f"macro_tail_risk_alert_{uid}_{today_str}"
+                    if database.get_kv_cache(cooldown_key):
+                        continue
+
+                    embed = create_vix_tail_risk_embed(
+                        vts_ratio=vts_val if is_vts_valid else 0.0,
+                        vix=vix_val,
+                        trigger_reason=trigger_reason,
+                    )
+                    from services.notification_dispatcher import notify
+
+                    queued = await notify(
+                        self.bot,
+                        uid,
+                        "defense_macro_tail_risk",
+                        embed=embed,
+                        dedup_key=cooldown_key,
+                    )
+                    status = (
+                        "已排入 DM 佇列"
+                        if queued
+                        else "未入列（非 leader、頻道關閉或今日已送）"
+                    )
+                    logger.warning(
+                        f"🦇 [黑天鵝/尾部風險警報{status}] 使用者: {uid}, 原因: {trigger_reason}"
+                    )
             elif not is_vix_valid and (
                 not isinstance(vix_q, dict) or vix_q.get("c", 0.0) <= 0.0
             ):

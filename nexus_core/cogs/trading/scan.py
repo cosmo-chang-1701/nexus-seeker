@@ -14,6 +14,7 @@ from discord.ext import commands
 
 import database
 from services import mdd_guard_service
+from services.intraday_scanner_gate import is_scanner_enabled
 from services.notification_dispatcher import is_channel_enabled, notify
 from services.trading_service import TradingService
 
@@ -64,58 +65,85 @@ class MarketScanCog(commands.Cog):
 
             # 🚀 1. 執行 DDP 掃描 (Davis Double Play)
             all_watchlists = database.get_all_watchlist()
-            symbols_all = sorted(list(set(row[1] for row in all_watchlists)))
-            if symbols_all:
-                ddp_results = await self.trading_service.run_ddp_scan(symbols_all)
-                for report in ddp_results:
-                    from cogs.embed_builder import create_ddp_embed
+            if not is_auto:
+                # 強制掃描：保留全量標的掃描並僅回覆觸發的管理員（不寫 ddp_signals）
+                symbols_all = sorted({row[1] for row in all_watchlists})
+                if symbols_all:
+                    ddp_results = await self.trading_service.run_ddp_scan(symbols_all)
+                    for report in ddp_results:
+                        from cogs.embed_builder import create_ddp_embed
 
-                    embed = create_ddp_embed(report)
-                    sym = report["symbol"]
-
-                    if not is_auto:
-                        # 強制掃描：只回覆觸發的管理員，不寫 ddp_signals（不消耗財季推播名額）
+                        embed = create_ddp_embed(report)
                         if triggered_by:
                             await triggered_by.send(embed=embed)
                             replied = True
-                        continue
+            else:
+                # 自動掃描：先篩選出實際符合資格的收件人與標的，無人可收的標的直接略過掃描
+                user_context_cache: dict[int, Any] = {}
+                user_eligible_cache: dict[int, bool] = {}
+                eligible_recipients_by_symbol: dict[str, list[int]] = {}
 
-                    # 先篩出實際會收到的使用者；無人可收時不寫財季去重，之後仍可推播
-                    recipients: list[int] = []
-                    for uid, watch_sym, _ in all_watchlists:
-                        if watch_sym != sym:
+                for uid, watch_sym, _ in all_watchlists:
+                    if uid not in user_eligible_cache:
+                        if not await is_scanner_enabled(uid, "market_macro_ddp"):
+                            user_eligible_cache[uid] = False
                             continue
                         if not await is_channel_enabled(uid, "alpha_market_signals"):
+                            user_eligible_cache[uid] = False
                             continue
                         ctx = database.get_full_user_context(uid)
                         if getattr(ctx, "load_failed", False) is True:
                             logger.error(
                                 f"[Scan] 使用者 {uid} 帳戶資料讀取失敗，略過 DDP 警報"
                             )
+                            user_eligible_cache[uid] = False
                             continue
                         if await _red(uid):
+                            user_eligible_cache[uid] = False
                             continue
-                        if await self._should_send_alert(
-                            uid, sym, ctx.option_alert_mode
-                        ):
-                            recipients.append(uid)
-                    if not recipients:
+                        user_context_cache[uid] = ctx
+                        user_eligible_cache[uid] = True
+
+                    if not user_eligible_cache[uid]:
                         continue
 
-                    # 自動掃描：同一標的同一財季只推一次（record_signal 回 True 才推）
-                    if not await self.trading_service.ddp_inspector.record_signal(
-                        report
+                    ctx = user_context_cache[uid]
+                    if await self._should_send_alert(
+                        uid, watch_sym, ctx.option_alert_mode
                     ):
-                        continue
-
-                    for uid in recipients:
-                        await notify(
-                            self.bot,
-                            uid,
-                            "alpha_market_signals",
-                            embed=embed,
-                            dedup_key=f"ddp_alert_{uid}_{sym}_{today_str}",
+                        sym_recipients = eligible_recipients_by_symbol.setdefault(
+                            watch_sym, []
                         )
+                        if uid not in sym_recipients:
+                            sym_recipients.append(uid)
+
+                if eligible_recipients_by_symbol:
+                    ddp_results = await self.trading_service.run_ddp_scan(
+                        sorted(eligible_recipients_by_symbol)
+                    )
+                    for report in ddp_results:
+                        from cogs.embed_builder import create_ddp_embed
+
+                        sym = report["symbol"]
+                        recipients = eligible_recipients_by_symbol.get(sym, [])
+                        if not recipients:
+                            continue
+
+                        # 自動掃描：同一標的同一財季只推一次（record_signal 回 True 才推）
+                        if not await self.trading_service.ddp_inspector.record_signal(
+                            report
+                        ):
+                            continue
+
+                        embed = create_ddp_embed(report)
+                        for uid in recipients:
+                            await notify(
+                                self.bot,
+                                uid,
+                                "alpha_market_signals",
+                                embed=embed,
+                                dedup_key=f"ddp_alert_{uid}_{sym}_{today_str}",
+                            )
 
             if not is_auto and triggered_by and not replied:
                 await triggered_by.send(

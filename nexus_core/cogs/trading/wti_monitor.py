@@ -15,7 +15,11 @@ from discord.ext import commands, tasks
 import database
 from database.wti_config import get_wti_config
 import market_time
-from services.notification_dispatcher import notify
+from services.intraday_scanner_gate import (
+    filter_scanner_users,
+    should_skip_scanner_cycle,
+)
+from services.notification_dispatcher import is_channel_enabled, notify
 from market_analysis.wti_analysis import (
     WtiAlertType,
     analyze_wti,
@@ -79,6 +83,12 @@ class WtiMonitorCog(commands.Cog, name="WtiMonitorCog"):
         # CL=F 休市保護（週末＋平日 17:00–18:00 ET 維護）：休市期間不抓取
         if _is_cl_weekend_closed(now_et):
             logger.debug("🛢️ [WTI Monitor] CL=F 休市中，跳過掃描")
+            return
+
+        if await should_skip_scanner_cycle("wti_oil_monitor"):
+            logger.info(
+                "🛢️ [WTI Monitor] 所有使用者皆已關閉 wti_oil_monitor，跳過本輪報價抓取與評估。"
+            )
             return
 
         try:
@@ -146,12 +156,13 @@ class WtiMonitorCog(commands.Cog, name="WtiMonitorCog"):
             return
         current_price, fresh_prev, pct_change = refreshed
 
-        # 3. 遍歷所有用戶，評估觸發條件
+        # 3. 遍歷所有已開啟 WTI 監控之用戶，評估觸發條件
         today_str = market_time.get_23x5_session_date().strftime("%Y%m%d")
-        uids: list[int] = database.get_all_user_ids()
+        uids: list[int] = await asyncio.to_thread(database.get_all_user_ids)
+        enabled_uids = await filter_scanner_users(uids, "wti_oil_monitor")
 
-        for uid in uids:
-            if not database.is_notification_enabled(uid, "alpha_wti_oil"):
+        for uid in enabled_uids:
+            if not await is_channel_enabled(uid, "alpha_wti_oil"):
                 continue
 
             config = await get_wti_config(uid)

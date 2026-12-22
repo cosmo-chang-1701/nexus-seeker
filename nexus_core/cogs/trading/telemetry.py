@@ -13,7 +13,8 @@ from discord.ext import tasks, commands
 
 import database
 import market_time
-from services.notification_dispatcher import notify_many
+from services.intraday_scanner_gate import filter_scanner_users
+from services.notification_dispatcher import is_channel_enabled, notify_many
 from cogs.embed_builder import create_telemetry_alignment_embeds
 
 logger = logging.getLogger(__name__)
@@ -92,8 +93,6 @@ async def _dispatch_order_telemetry_alignment_alert(
     if not all_orders:
         return
 
-    macro_event_dates = await collect_macro_event_dates()
-
     orders_by_uid: dict[int, list[dict[str, Any]]] = {}
     for o in all_orders:
         if str(o.get("side") or "BUY").upper() == "SELL":
@@ -108,9 +107,22 @@ async def _dispatch_order_telemetry_alignment_alert(
     if not orders_by_uid:
         return
 
-    for uid, orders in orders_by_uid.items():
-        if not database.is_notification_enabled(uid, "telemetry_orders"):
-            continue
+    # 先過濾已開啟掃描器與推播頻道的使用者，無人符合時不需抓取總經事件日曆
+    scanner_enabled_uids = await filter_scanner_users(
+        list(orders_by_uid), "order_telemetry"
+    )
+    eligible_uids = [
+        uid
+        for uid in scanner_enabled_uids
+        if await is_channel_enabled(uid, "telemetry_orders")
+    ]
+    if not eligible_uids:
+        return
+
+    macro_event_dates = await collect_macro_event_dates()
+
+    for uid in eligible_uids:
+        orders = orders_by_uid[uid]
 
         user_holdings = await asyncio.to_thread(database.get_user_holdings, uid)
         user_trades = await asyncio.to_thread(database.get_user_portfolio, uid)
