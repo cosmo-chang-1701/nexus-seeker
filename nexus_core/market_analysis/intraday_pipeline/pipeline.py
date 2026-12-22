@@ -24,6 +24,7 @@ from market_analysis.wall_break_entry import (
 )
 from market_analysis.intraday_pipeline.evaluation import evaluate_watchlist_symbol
 from services import mdd_guard_service
+from services.intraday_scanner_gate import filter_scanner_users
 from market_analysis.sentiment.skew_taxonomy import (
     is_broad_market_positive,
     is_long_gamma_sqz_callwall_exempt,
@@ -636,9 +637,14 @@ class IntradayScanPipeline:
         monitor.begin_cycle()
         try:
             rows = await asyncio.to_thread(database.get_all_watchlist)
+            all_uids = [uid for uid, _symbol, _meta in rows]
+            enabled_uids = set(
+                await filter_scanner_users(all_uids, "intraday_watchlist_pipeline")
+            )
             users_by_symbol: Dict[str, list] = {}
             for uid, symbol, _meta in rows:
-                users_by_symbol.setdefault(str(symbol).upper(), []).append(uid)
+                if uid in enabled_uids:
+                    users_by_symbol.setdefault(str(symbol).upper(), []).append(uid)
 
             now = datetime.now(ny_tz)
             # 清理評估快取：已不在任何自選清單、或已逾期的項目（本來就會被跳過）。
@@ -649,6 +655,10 @@ class IntradayScanPipeline:
                 or (now - ts).total_seconds() > _FAST_EVAL_MAX_AGE_SECONDS
             ]:
                 self._latest_evals.pop(stale_sym, None)
+
+            if not users_by_symbol:
+                return
+
             for sym, uids in users_by_symbol.items():
                 try:
                     cached = self._latest_evals.get(sym)
@@ -771,14 +781,30 @@ class IntradayScanPipeline:
                     f"🤖 [Intraday Pipeline] 盤中深度掃描觸發。當前時段: {phase}"
                 )
 
-                # 2. 獲取所有使用者資訊，執行量化分析
+                # 2. 獲取所有使用者資訊，過濾已開啟盤中深度掃描的使用者
                 import database
 
                 user_ids = await asyncio.to_thread(database.get_all_user_ids)
-                # UOA 快取每輪每標的只刷新一次（跨使用者共用）。
+                enabled_user_ids = await filter_scanner_users(
+                    user_ids, "intraday_watchlist_pipeline"
+                )
+                if not enabled_user_ids:
+                    logger.info(
+                        "🤖 [Intraday Pipeline] 無已開啟 intraday_watchlist_pipeline 之使用者，跳過本輪掃描。"
+                    )
+                    self._deep_cycle_running = False
+                    await asyncio.sleep(
+                        _seconds_until_next_slot(
+                            datetime.now(ny_tz), last_scan_start=self._last_scan_started
+                        )
+                    )
+                    continue
+
+                # 跨使用者共用：每輪每標的只執行一次深度評估與一次 UOA 快取刷新
+                cycle_evals: dict[str, Optional[WatchlistEvaluation]] = {}
                 uoa_refreshed: set[str] = set()
 
-                for uid in user_ids:
+                for uid in enabled_user_ids:
                     ctx = await asyncio.to_thread(database.get_full_user_context, uid)
                     if getattr(ctx, "load_failed", False) is True:
                         logger.error(
@@ -813,17 +839,23 @@ class IntradayScanPipeline:
 
                     evaluated: list[tuple[str, Optional[WatchlistEvaluation]]] = []
                     for ticker in ordered_tickers:
+                        sym_key = ticker.upper()
+                        if sym_key in cycle_evals:
+                            evaluated.append((ticker, cycle_evals[sym_key]))
+                            continue
                         try:
                             watchlist_eval = await self.evaluate_watchlist_symbol(
                                 ticker
                             )
+                            cycle_evals[sym_key] = watchlist_eval
                             if watchlist_eval is not None:
-                                self._latest_evals[ticker.upper()] = (
+                                self._latest_evals[sym_key] = (
                                     datetime.now(ny_tz),
                                     watchlist_eval,
                                 )
                             evaluated.append((ticker, watchlist_eval))
                         except Exception as ticker_err:
+                            cycle_evals[sym_key] = None
                             logger.error(
                                 f"❌ IntradayScanPipeline 處理標的 {ticker} 時發生錯誤: {ticker_err}",
                                 exc_info=True,
