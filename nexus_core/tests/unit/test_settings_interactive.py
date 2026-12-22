@@ -320,3 +320,31 @@ async def test_cash_reserve_unset_vs_explicit_zero_display(db_conn: Any) -> None
     embed_zero = view_zero.build_embed()
     runway_zero = embed_zero.fields[1].value
     assert runway_zero is not None and "現金儲備金額**: `$0`" in runway_zero
+
+
+def test_settings_no_longer_offers_psq_watchlist(db_conn: Any) -> None:
+    """enable_psq_watchlist 已退役：從 /settings UI 與指令參數移除，DB 欄位保留。"""
+    import inspect
+    from cogs.terminal.cog import TerminalCog
+    from cogs.terminal.settings import update_settings_impl
+
+    assert "enable_psq_watchlist" not in SETTINGS_LABELS
+    for label, desc, _ in SETTINGS_LABELS.values():
+        assert "PowerSqueeze" not in label and "PowerSqueeze" not in desc
+
+    assert (
+        "enable_psq_watchlist" not in inspect.signature(update_settings_impl).parameters
+    )
+    assert (
+        "enable_psq_watchlist"
+        not in inspect.signature(TerminalCog._update_settings_impl).parameters
+    )
+
+    view = AccountSettingsView(999889)
+    embed = view.build_embed()
+    text = " ".join(
+        [str(embed.title or ""), str(embed.description or "")]
+        + [f"{f.name} {f.value}" for f in embed.fields]
+    )
+    assert "PowerSqueeze" not in text
+    assert "盤中背景掃描排程" in text

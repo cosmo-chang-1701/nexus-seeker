@@ -13,7 +13,9 @@
 
 - `capital`（總資本，必須 `> 0`）
 - `risk_limit`（基礎風險百分比限制，範圍 `1.0` 至 `50.0`）
-- `enable_vtr`、`enable_psq_watchlist`（已退役：PSQ 戰情推播已移除，改由擠壓進場顧問，欄位保留但不再產生警報）、`monthly_expense`、`tax_reserve_rate`、`cash_reserve`
+- `enable_vtr`、`monthly_expense`、`tax_reserve_rate`、`cash_reserve`（`enable_psq_watchlist` 已自 `/settings` 互動面板標籤清單與 `/settings` 指令參數中移除，PSQ 戰情推播早已退役並改由擠壓進場顧問接手，僅保留 `user_settings` 資料表欄位維持 schema 向後相容）
+- **盤中背景掃描排程子面板（`🛰️ 盤中背景掃描排程`）**：在 `/settings` 主選單選擇「盤中背景掃描排程」（`intraday_scanners`）開啟互動子面板 `IntradayScannersSelectView`（`cogs/settings_ui.py`），可多選開啟／關閉或一鍵「🟢 全部開啟」／「🔴 全部關閉」10 項盤中背景掃描排程（`IntradayScannerKey`，預設皆為開啟 `True`；摘要透過 `format_intraday_scanners_summary()` 顯示於 `/settings` 主面板）。設定持久化於獨立的 key-value 資料表 `user_intraday_scanner_settings`（複合主鍵 `(user_id, scanner_key)`，遷移 `v109`），註冊表為 `database/intraday_scanner_registry.py`（10 項：`market_macro_ddp`、`intraday_watchlist_pipeline`、`portfolio_risk_monitor`、`push_engine`、`cc_close_scheduler`、`minus3x_live_scheduler`、`order_telemetry`、`vtr_monitor`、`hedge_monitor`、`wti_oil_monitor`），並由 `database/intraday_scanners.py` 提供 60 秒 TTL 快取 CRUD（寫入後立即失效）與 `services/intraday_scanner_gate.py` 統一執行排程門控。
+  - **與 `/notif_settings` 之關注點區隔**：`/settings` 的盤中背景掃描開關直接控制**是否為該使用者執行背景掃描、風險運算與外部 API／Edge 抓取**（當所有註冊使用者皆關閉某排程時，排程直接早停跳過整輪，零網路請求）；而 `/notif_settings` 的通知頻道開關僅控制**是否向該使用者派發 Discord DM**（背景監控、持倉／VTR 狀態或策略計算仍照常執行，除非對應的盤中掃描開關亦已關閉）。此外，`vtr_monitor` 排程對個別使用者的虛擬持倉管理亦同時受 `enable_vtr` 與 `vtr_monitor` 雙重把關（`GhostTrader._is_trade_user_enabled`）。
 - `trading_strategy`（`RIGHT_SIDE` / `LEFT_SIDE` / `SHORT_SIDE` / `DYNAMIC`，遷移 `v068`，預設 `RIGHT_SIDE`）——詳見 [`../strategies/01_regime_routing_matrix.md`](../strategies/01_regime_routing_matrix.md)。這是第一個既非布林開關、也非自由文字數值欄位的設定，因此 `AccountSettingsView.on_select_callback()` 新增了**第三分支**：一個固定 4 選項的 `TradingStrategySelectView`，直接寫入資料庫並導回父視圖，不經過 Modal（仿照 `ui/watchlist_tags.py` 的 Select 子類作法）。
   - `SHORT_SIDE`（做空交易）是後續新增的第四個值。因該欄位是 `TEXT DEFAULT 'RIGHT_SIDE'` 且無 `CHECK` 約束，新增 enum 值**不需要**新的 migration。選單描述文字刻意標明方向（「做多・逆勢均值回歸」／「做空・結構破位追空」），避免使用者把「左側」誤讀為「做空」——左側本質仍是做多。
 - `regime_profile_mode`（遷移 `v105`，預設 `LOCKED_CONSERVATIVE`）——「🧭 體制風控模式」，選項「固定基準」與「自動擴張」（`AUTO_SWITCH`），以固定 2 選項的 `RegimeProfileModeSelectView` 直接寫入。沒有全域旗標，此設定即唯一開關；與 `risk_appetite` 無關。規則見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.24。
@@ -129,7 +131,7 @@
 
 `/settings` 與 `/notif_settings`（定義於 `cogs/terminal.py`）皆使用 `cogs/settings_ui.py` 中定義的 ephemeral Discord Views：
 
-- **布林開關與切換**：選擇布林設定（如 `enable_vtr` 或通知開關）會立即在 SQLite 中翻轉狀態，觸發 `.refresh_items()` 重新生成選項（含狀態表情符號：`🟢` 為開、`🔴` 為關），並編輯目前訊息以更新 embed。
+- **布林開關與切換**：選擇布林設定（如 `enable_vtr` 或通知開關）會立即在 SQLite 中翻轉狀態，觸發 `.refresh_items()` 重新生成選項（含狀態表情符號：`🟢` 為開、`🔴` 為關），並編輯目前訊息以更新 embed；選擇 `intraday_scanners` 則進入 `IntradayScannersSelectView` 子面板（Row 0 為 10 選 `min_values=0` 多選 Select，Row 1 為「🟢 全部開啟」、「🔴 全部關閉」與「⬅️ 返回帳戶設定」按鈕，以 `set_user_intraday_scanner_settings_bulk()`／`set_all_user_intraday_scanner_settings()` 單一原子交易寫入並更新面板）。
 - **動態文字輸入 Modal**：選擇數值欄位會觸發 Discord Modal 彈窗（`AccountSettingsModal`）。
   - **前端驗證與清理**：Modal 的 `on_submit()` 執行嚴格驗證，例如數值邊界檢查、`capital > 0` 驗證、使用者輸入清理。
   - **視圖刷新**：驗證與持久化成功後，Modal 動態觸發父視圖重繪，即時刷新儀表板，不額外發送訊息區塊。
@@ -158,9 +160,11 @@ self.update_settings._callback = compat_callback
 ## 6. 核心程式碼檔案路徑關聯
 
 - `nexus_core/database/notification_channels.py`：通知頻道註冊表（`CHANNELS`、`NotificationKey` Literal、衍生的 key 清單／預設值／預設情境／UI 分組）
+- `nexus_core/database/intraday_scanner_registry.py`、`nexus_core/database/intraday_scanners.py`、`nexus_core/services/intraday_scanner_gate.py`：10 項盤中背景掃描排程註冊表（`IntradayScannerKey`、`EDGE_DEPENDENT_SCANNER_KEYS`）、60 秒 TTL 快取 CRUD 與非同步門控／早停輔助函式
+- `nexus_core/database/migrations/v109_add_intraday_scanner_settings.py`：遷移 `v109`，建立 `user_intraday_scanner_settings` 資料表
 - `nexus_core/services/notification_dispatcher.py`：`notify()`／`notify_many()`／`is_channel_enabled()` 集中推播入口
-- `nexus_core/cogs/settings_ui.py`：`AccountSettingsView`、`AccountSettingsModal`、`TradingStrategySelectView`、`PortfolioModeSelectView`
-- `nexus_core/cogs/terminal.py`：`/settings`、`/notif_settings` 指令入口
+- `nexus_core/cogs/settings_ui.py`：`AccountSettingsView`、`AccountSettingsModal`、`TradingStrategySelectView`、`RiskAppetiteSelectView`、`RegimeProfileModeSelectView`、`IntradayScannersSelectView`、`NotificationSettingsView`
+- `nexus_core/cogs/terminal/cog.py`：`/settings`、`/notif_settings` 指令入口（`_update_settings_impl` 已移除 `enable_psq_watchlist` 參數）
 - `nexus_core/ui/watchlist_tags.py`：自選股標籤系統
 - `nexus_core/database/migrations/v068_add_trading_strategy.py`：`trading_strategy` 欄位遷移
 - `nexus_core/database/migrations/v061_consolidate_notification_settings.py`：通知偏好 4 模組頻道整併遷移（當時為 13 頻道）

@@ -213,6 +213,7 @@ from services import push_engine_position_sync as position_sync
 from services.account_snapshot import load_account_snapshot
 from services.bounded_cache import BoundedCache
 from services.hy_oas_service import get_hy_oas_state
+from services.intraday_scanner_gate import filter_scanner_users
 from services.llm_service import is_memory_safe
 from services.market_data_service.quote import get_quote
 from services.notification_dispatcher import notify
@@ -651,6 +652,13 @@ class PushEngineDryRunCog(commands.Cog):
         if session is None or not session.is_trading_day:
             return
 
+        enabled_users = await self._all_user_ids()
+        if enabled_users is not None and len(enabled_users) == 0:
+            logger.debug(
+                "[PushEngineDryRun] 所有已註冊使用者皆已關閉 push_engine 掃描，略過本輪"
+            )
+            return
+
         tick = _Tick(now_et=now_et, trade_date=trade_date, session=session)
         if (
             self._regime_state is not None
@@ -1062,7 +1070,8 @@ class PushEngineDryRunCog(commands.Cog):
         """使用者清單；讀取失敗或為空回 None（fail-closed，呼叫端須視為失敗並重試）。
 
         `get_all_user_ids` 會吞掉例外並回空清單，因此空清單無法與「真的沒有使用者」
-        區分；視為失敗只會造成無害的重試。
+        區分；視為失敗只會造成無害的重試。若存在註冊使用者且全體皆已關閉
+        `push_engine` 掃描開關，則回傳空清單 `[]`（表示刻意停用而非讀取失敗）。
         """
         try:
             users = await asyncio.to_thread(get_all_user_ids)
@@ -1075,7 +1084,7 @@ class PushEngineDryRunCog(commands.Cog):
                 "[PushEngineDryRun] 使用者清單為空，視為讀取失敗，下一輪重試"
             )
             return None
-        return ids
+        return await filter_scanner_users(ids, "push_engine")
 
     # ── 靜默防火牆＋冷卻＋日誌 ─────────────────────────────────────────
     async def _gate(
@@ -1331,10 +1340,23 @@ class PushEngineDryRunCog(commands.Cog):
         if not self._in_regular_session(tick):
             return
         orders = await asyncio.to_thread(get_all_active_orders)
+        order_uids: list[int] = []
+        for order in orders:
+            try:
+                order_uids.append(int(order["user_id"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        enabled_uids = set(await filter_scanner_users(order_uids, "push_engine"))
         views: list[StopOrderView] = []
         stop_by_key: dict[tuple[int, str], float] = {}
         skipped_buy = 0
         for order in orders:
+            try:
+                user_id = int(order["user_id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if user_id not in enabled_uids:
+                continue
             order_type = str(order.get("order_type") or "").upper()
             side = str(order.get("side") or "").upper()
             if order_type not in ("STOP", "STOP_LIMIT"):
@@ -1346,10 +1368,6 @@ class PushEngineDryRunCog(commands.Cog):
                 continue
             stop = _finite(order.get("stop_price"))
             symbol = str(order.get("symbol") or "").upper()
-            try:
-                user_id = int(order["user_id"])
-            except (KeyError, TypeError, ValueError):
-                continue
             if not symbol or stop is None:
                 continue
             views.append(StopOrderView(user_id, symbol, stop))
@@ -2161,8 +2179,15 @@ class PushEngineDryRunCog(commands.Cog):
             tick.date_text,
             (push_state.ACTION_STATUS_PENDING,),
         )
+        enabled_uids = set(
+            await filter_scanner_users([a.user_id for a in actions], "push_engine")
+        )
         failures = 0
+        skipped_disabled = False
         for action in actions:
+            if action.user_id not in enabled_uids:
+                skipped_disabled = True
+                continue
             try:
                 updated = await push_state.update_action_status(
                     action.id, push_state.ACTION_STATUS_REMINDED
@@ -2193,7 +2218,7 @@ class PushEngineDryRunCog(commands.Cog):
             except Exception:
                 failures += 1
                 logger.exception(f"[PushEngineDryRun] 排程動作 {action.id} 提醒失敗")
-        if failures == 0:
+        if failures == 0 and not skipped_disabled:
             self._mark_node(NODE_REMINDER, tick)
 
     @staticmethod
@@ -2232,15 +2257,22 @@ class PushEngineDryRunCog(commands.Cog):
             tick.date_text,
             (push_state.ACTION_STATUS_PENDING, push_state.ACTION_STATUS_REMINDED),
         )
+        enabled_uids = set(
+            await filter_scanner_users([a.user_id for a in actions], "push_engine")
+        )
         failures = 0
+        skipped_disabled = False
         for action in actions:
+            if action.user_id not in enabled_uids:
+                skipped_disabled = True
+                continue
             try:
                 await self._execute_action(tick, action)
             except Exception:
                 failures += 1
                 logger.exception(f"[PushEngineDryRun] 排程動作 {action.id} 執行失敗")
         failures += await self._boxx_sweep_all(tick)
-        if failures == 0:
+        if failures == 0 and not skipped_disabled:
             self._mark_node(NODE_EXECUTION, tick)
 
     async def _still_held(self, user_id: int, symbol: str) -> Optional[bool]:
@@ -3886,7 +3918,15 @@ class PushEngineDryRunCog(commands.Cog):
                 found.extend(push_state.get_actions_for_date(MODE, day, statuses))
             return found
 
-        for action in await asyncio.to_thread(_read):
+        actions = await asyncio.to_thread(_read)
+        if not actions:
+            return
+        enabled_uids = set(
+            await filter_scanner_users([a.user_id for a in actions], "push_engine")
+        )
+        for action in actions:
+            if action.user_id not in enabled_uids:
+                continue
             warn_key = f"warn:{tick.date_text}:{action.id}"
             if not self._overdue_seen.get(warn_key):  # 每筆每日一次 warning
                 logger.warning(

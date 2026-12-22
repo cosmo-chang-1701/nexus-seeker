@@ -66,6 +66,7 @@ from market_analysis.push_engine.cc_close_schedule import (
 from market_analysis.push_engine.clock import ET_TZ, post_close_scan_time, to_et
 from market_analysis.regime_profile import profile_mode_label
 from services import regime_profile_service
+from services.intraday_scanner_gate import filter_scanner_users, is_scanner_enabled
 from services.notification_dispatcher import is_channel_enabled, notify
 
 logger = logging.getLogger(__name__)
@@ -405,11 +406,33 @@ class CcCloseSchedulerCog(commands.Cog):
             next_trading_day, today, market_time.is_nyse_trading_day
         )
 
+        candidate_uids: list[int] = []
+        for row in rows:
+            raw_uid = row.get("user_id")
+            if raw_uid is None:
+                continue
+            try:
+                candidate_uids.append(int(raw_uid))
+            except (TypeError, ValueError):
+                continue
+        enabled_uids = set(
+            await filter_scanner_users(candidate_uids, "cc_close_scheduler")
+        )
+
         quotes: dict[tuple[str, str, float], Optional[float]] = {}
         earnings: dict[str, Optional[float]] = {}
         unquoted: list[str] = []
         candidates: dict[tuple[int, str], _Candidate] = {}
         for row in rows:
+            raw_uid = row.get("user_id")
+            if raw_uid is None:
+                continue
+            try:
+                row_uid = int(raw_uid)
+            except (TypeError, ValueError):
+                continue
+            if row_uid not in enabled_uids:
+                continue
             if not _is_call(row):
                 continue
             contracts = _short_contracts(row)
@@ -617,6 +640,8 @@ class CcCloseSchedulerCog(commands.Cog):
         rows: list[dict[str, Any]],
     ) -> None:
         if not self._is_leader():
+            return
+        if not await is_scanner_enabled(action.user_id, "cc_close_scheduler"):
             return
         payload = _parse_payload(action.reason)
         if payload is None:

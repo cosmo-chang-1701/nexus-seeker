@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import Any
 import asyncio
 import logging
@@ -6,6 +7,7 @@ import math
 import database
 import market_time
 from database.cache import get_kv_cache_or_raise
+from services.intraday_scanner_gate import filter_scanner_users
 from services.notification_dispatcher import is_channel_enabled, notify
 from cogs.embed_builder import create_hedge_alert_embed
 from database.user_settings import get_full_user_context
@@ -47,15 +49,46 @@ class HedgeMonitorService:
             self._monitor_task.cancel()
         logger.info("🛑 Hedge Monitor Service stopped.")
 
+    async def _run_monitor_cycle(self) -> None:
+        """執行單輪對沖監控：強制驗證 leader、記憶體水位與美股 23/5 交易時段。"""
+        if not getattr(self.bot, "_is_leader_instance", True):
+            return
+        from services.llm_service import is_memory_safe
+
+        if not is_memory_safe():
+            logger.warning(
+                "🛡️ [Hedge Monitor] 記憶體水位過高 (RAM+Swap > 85%)，跳過本輪監控。"
+            )
+            return
+        if not market_time.is_equity_23x5_open():
+            return
+        await self._check_spikes_and_alerts()
+
     async def _monitor_loop(self) -> None:
         while self.running:
             try:
-                await self._check_spikes_and_alerts()
+                await self._run_monitor_cycle()
             except Exception as e:
                 logger.error(f"Hedge Monitor loop error: {e}", exc_info=True)
             await asyncio.sleep(self._check_interval)
 
     async def _check_spikes_and_alerts(self) -> None:
+        # 0. 先檢查是否仍有開啟 hedge_monitor 與警報頻道的使用者，無人啟用則略過報價抓取
+        user_ids = await asyncio.to_thread(database.get_all_user_ids)
+        enabled_users: list[int] | None = None
+        if user_ids:
+            scanner_enabled = await filter_scanner_users(user_ids, "hedge_monitor")
+            enabled_users = [
+                uid
+                for uid in scanner_enabled
+                if await is_channel_enabled(uid, "defense_hedge_advice")
+            ]
+            if not enabled_users:
+                logger.info(
+                    "🛡️ [Hedge Monitor] 所有使用者皆已關閉 hedge_monitor 或對沖警報頻道，略過 VIX 抓取。"
+                )
+                return
+
         # 1. Fetch current VIX
         current_vix = await market_data_service.get_vix_spot_strict()
         if current_vix is None:
@@ -95,13 +128,30 @@ class HedgeMonitorService:
             logger.warning(
                 f"🚨 VIX Spike detected! Current: {current_vix:.2f}, Move: {stage_move} stages."
             )
-            await self._trigger_global_hedge_assessment(current_vix, stage_move)
+            if enabled_users is not None:
+                await self._trigger_global_hedge_assessment(
+                    current_vix, stage_move, enabled_users=enabled_users
+                )
+            else:
+                await self._trigger_global_hedge_assessment(current_vix, stage_move)
 
     async def _trigger_global_hedge_assessment(
-        self, vix_level: float, stage_move: int
+        self,
+        vix_level: float,
+        stage_move: int,
+        enabled_users: Sequence[int] | None = None,
     ) -> Any:
-        user_ids = database.get_all_user_ids()
-        for uid in user_ids:
+        if enabled_users is None:
+            raw_ids = await asyncio.to_thread(database.get_all_user_ids)
+            scanner_enabled = await filter_scanner_users(raw_ids, "hedge_monitor")
+            target_uids = [
+                uid
+                for uid in scanner_enabled
+                if await is_channel_enabled(uid, "defense_hedge_advice")
+            ]
+        else:
+            target_uids = list(enabled_users)
+        for uid in target_uids:
             try:
                 await self._assess_and_alert_user(uid, vix_level, stage_move)
             except Exception as e:

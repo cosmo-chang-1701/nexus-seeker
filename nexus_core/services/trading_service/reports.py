@@ -10,6 +10,7 @@ import database
 import market_time
 from market_analysis import portfolio, hedging
 from services import market_data_service
+from services.intraday_scanner_gate import filter_scanner_users
 from market_analysis.risk_engine import BETA_HISTORY_PERIOD
 
 from services.trading_service.capital import get_adjusted_user_capital
@@ -222,6 +223,15 @@ class ReportsMixin:
         for row in all_portfolios:
             uid = row[0]
             user_ports.setdefault(uid, []).append(row[2:])
+
+        enabled_uids = set(
+            await filter_scanner_users(list(user_ports), "portfolio_risk_monitor")
+        )
+        if not enabled_uids:
+            return []
+        user_ports = {
+            uid: rows for uid, rows in user_ports.items() if uid in enabled_uids
+        }
 
         results = []
         spy_quote = await market_data_service.get_quote("SPY")
