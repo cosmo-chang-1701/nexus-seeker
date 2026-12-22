@@ -228,6 +228,7 @@ def test_conservative_matches_consumer_constants() -> None:
             rp.UNLOCK_MIN_BUFFER_PCT,
             router.UNLOCK_AGGRESSIVE_EQUITY_MIN_BUFFER_PCT,
         ),
+        (rp.UNLOCK_MAX_VTS_RATIO, router.REGIME_C_MIN_VTS_EXCLUSIVE),
     ]
     for index, (actual, expected) in enumerate(pairs):
         assert actual == expected, f"pair #{index}"

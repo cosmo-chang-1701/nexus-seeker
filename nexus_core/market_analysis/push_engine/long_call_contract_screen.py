@@ -154,7 +154,7 @@ def _evaluate(
                 f"（${nav_cap:.2f}），破例不成立"
             )
         contracts = min(contracts, math.floor((nav_cap + _EPS) / per_contract))
-    total = per_contract * contracts
+    total = round(per_contract * contracts, 2)
     tag = "；深價外破例" if deep else ""
     reason = (
         f"選定 {label}C：DTE {dte}、Delta {delta:.2f}、ask ${ask:.2f}、"

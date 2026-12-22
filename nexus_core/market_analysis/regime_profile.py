@@ -396,7 +396,7 @@ def reason_text(state: ProfileSelectorState) -> str:
     return {
         REASON_MODE_LOCKED: _TEXT_MODE_LOCKED,
         REASON_BUFFER_LOW: f"SPX 緩衝未超過 +{UNLOCK_MIN_BUFFER_PCT}%",
-        REASON_UNLOCK_FALSE: "積極權益解鎖未成立（VTS > 1.00 或未知）",
+        REASON_UNLOCK_FALSE: f"積極權益解鎖未成立（VTS > {UNLOCK_MAX_VTS_RATIO:.2f} 或未知）",
         REASON_MDD_RED_OR_UNKNOWN: "MDD 紅燈或狀態未知",
         REASON_MDD_NOT_RECOVERED: "MDD 非正常燈號或回撤未回到黃燈線以上",
         REASON_HY_OAS_LOCKED: "HY OAS 節流鎖定基準模式（實質減碼／系統性壓力或遲滯鎖定）",

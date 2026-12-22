@@ -88,6 +88,11 @@ def _valid(x: object) -> bool:
     )
 
 
+def _positive(x: object) -> bool:
+    """有效且大於 0 的數值。"""
+    return isinstance(x, (int, float)) and _valid(x) and x > 0
+
+
 def premium_pnl_pct(entry: Optional[float], mark: Optional[float]) -> Optional[float]:
     """(mark - entry) / entry × 100；缺值或 ≤ 0 → None。"""
     if not (_valid(entry) and _valid(mark)):
@@ -206,9 +211,11 @@ def _full_tp(inp: LongCallPositionInputs, pnl: Optional[float]) -> list[_RuleRes
             )
         )
     spot, wall, pain = inp.spot, inp.call_wall, inp.max_pain
-    if not (_valid(spot) and _valid(wall)):
+    if not (_positive(spot) and _positive(wall)):
         out.append(
-            _RuleResult(None, "全數止盈（CallWall）：現價或 CallWall 缺值，無法判定")
+            _RuleResult(
+                None, "全數止盈（CallWall）：現價或 CallWall 缺值或無效，無法判定"
+            )
         )
     else:
         assert spot is not None and wall is not None
@@ -219,8 +226,10 @@ def _full_tp(inp: LongCallPositionInputs, pnl: Optional[float]) -> list[_RuleRes
                     f"全數止盈：正股 {spot:.2f} 觸及 CallWall {wall:.2f}",
                 )
             )
-    if not (_valid(spot) and _valid(pain)) or (pain is not None and pain <= 0):
-        out.append(_RuleResult(None, "全數止盈（Max Pain）：痛點或現價缺值，無法判定"))
+    if not (_positive(spot) and _positive(pain)):
+        out.append(
+            _RuleResult(None, "全數止盈（Max Pain）：痛點或現價缺值或無效，無法判定")
+        )
     else:
         assert spot is not None and pain is not None
         prem = (spot - pain) / pain * 100.0
@@ -262,6 +271,10 @@ def evaluate_long_call_exit(inp: LongCallPositionInputs) -> LongCallExitDecision
     c = inp.contracts if _valid(inp.contracts) and inp.contracts is not None else 0
     if action == "CLOSE_ALL":
         close = max(int(c), 0)
+        if close == 0:
+            reasons += (
+                "口數缺值、無效或不足 1 口，建議平倉口數為 0 口，請確認實際持倉口數",
+            )
     elif action == "CLOSE_HALF":
         close = int(c) // 2
     else:

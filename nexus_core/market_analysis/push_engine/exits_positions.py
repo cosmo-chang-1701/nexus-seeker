@@ -585,15 +585,15 @@ def evaluate_ch4_trailing_stop(
     # 只採納量化後仍嚴格低於現價的支撐候選價位，避免建議立即可成交的停損價
     candidates: list[tuple[float, str]] = []
     q_breakeven = _quantize_cent(breakeven_stop)
-    if q_breakeven < current_price - PRICE_EPS:
+    if 0 < q_breakeven < current_price - PRICE_EPS:
         candidates.append((q_breakeven, f"保本鎖定線 {q_breakeven:.2f}"))
     if clean_sma is not None:
         q_sma = _quantize_cent(clean_sma)
-        if q_sma < current_price - PRICE_EPS:
+        if 0 < q_sma < current_price - PRICE_EPS:
             candidates.append((q_sma, f"10MA {q_sma:.2f}"))
     if clean_support is not None:
         q_support = _quantize_cent(clean_support)
-        if q_support < current_price - PRICE_EPS:
+        if 0 < q_support < current_price - PRICE_EPS:
             candidates.append((q_support, f"近端支撐 {q_support:.2f}"))
 
     if not candidates:
@@ -623,8 +623,7 @@ def evaluate_ch4_trailing_stop(
             near_support=clean_support,
         )
 
-    best_raw, best_label = max(candidates, key=lambda item: item[0])
-    candidate = _quantize_cent(best_raw)
+    candidate, best_label = max(candidates, key=lambda item: item[0])
     effective_stop = (
         max(candidate, current_stop_price)
         if current_stop_price is not None
