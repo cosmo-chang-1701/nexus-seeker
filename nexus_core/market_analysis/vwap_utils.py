@@ -40,29 +40,33 @@ async def fetch_session_vwap(
     資料缺失（不應顯示為 $0.00）。
     """
     try:
-        df_1d = await market_data_service.get_history_df(
+        df_hist = await market_data_service.get_history_df(
             symbol, period=period, interval="15m", force_refresh=force_refresh
         )
-        if df_1d is None or df_1d.empty:
+        if df_hist is None or df_hist.empty:
             return 0.0
 
         if period == "5d":
-            index = df_1d.index
+            index = df_hist.index
             if not isinstance(index, pd.DatetimeIndex):
                 return 0.0
-            df_1d = df_1d[index.normalize() == index[-1].normalize()]
+            df_hist = df_hist[index.normalize() == index[-1].normalize()]
             # pandas 的 sum() 預設略過 NaN，必須明確檢查，避免以殘缺資料算出假值
-            values = df_1d[["High", "Low", "Close", "Volume"]].to_numpy(dtype=float)
+            values = df_hist[["High", "Low", "Close", "Volume"]].to_numpy(dtype=float)
             if values.size == 0 or not np.isfinite(values).all():
+                logger.warning(
+                    f"[{symbol}] Session VWAP 輸入 K 棒含非有限值，視為資料缺失"
+                )
                 return 0.0
 
-        total_volume = float(df_1d["Volume"].sum())
+        total_volume = float(df_hist["Volume"].sum())
         if total_volume <= 0:
             return 0.0
 
-        typical_price = (df_1d["High"] + df_1d["Low"] + df_1d["Close"]) / 3.0
-        vwap = float((typical_price * df_1d["Volume"]).sum() / total_volume)
+        typical_price = (df_hist["High"] + df_hist["Low"] + df_hist["Close"]) / 3.0
+        vwap = float((typical_price * df_hist["Volume"]).sum() / total_volume)
         if period == "5d" and not np.isfinite(vwap):
+            logger.warning(f"[{symbol}] Session VWAP 計算結果為非有限值，視為資料缺失")
             return 0.0
         return vwap
     except Exception as e:
@@ -92,20 +96,20 @@ async def fetch_session_stats(
     """與 `fetch_session_vwap()` 同一份資料，額外回傳區間極值與總量；失敗回傳 None。
     force_refresh 語意同 `fetch_session_vwap()`（背景 intraday 由 bar 對齊快取承接）。"""
     try:
-        df_1d = await market_data_service.get_history_df(
+        df_hist = await market_data_service.get_history_df(
             symbol, period="1d", interval="15m", force_refresh=force_refresh
         )
-        if df_1d is None or df_1d.empty:
+        if df_hist is None or df_hist.empty:
             return None
 
-        total_volume = float(df_1d["Volume"].sum())
+        total_volume = float(df_hist["Volume"].sum())
         if total_volume <= 0:
             return None
 
-        typical_price = (df_1d["High"] + df_1d["Low"] + df_1d["Close"]) / 3.0
-        vwap = float((typical_price * df_1d["Volume"]).sum() / total_volume)
+        typical_price = (df_hist["High"] + df_hist["Low"] + df_hist["Close"]) / 3.0
+        vwap = float((typical_price * df_hist["Volume"]).sum() / total_volume)
 
-        last_idx = df_1d.index[-1]
+        last_idx = df_hist.index[-1]
         session_date = (
             last_idx.to_pydatetime().date()
             if hasattr(last_idx, "to_pydatetime")
@@ -113,10 +117,10 @@ async def fetch_session_stats(
         )
         return SessionStats(
             vwap=vwap,
-            high=float(df_1d["High"].max()),
-            low=float(df_1d["Low"].min()),
+            high=float(df_hist["High"].max()),
+            low=float(df_hist["Low"].min()),
             volume=total_volume,
-            bar_count=len(df_1d),
+            bar_count=len(df_hist),
             session_date=session_date,
         )
     except Exception as e:
