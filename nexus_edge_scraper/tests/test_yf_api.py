@@ -301,3 +301,26 @@ def test_silence_yfinance_pandas_inplace_warnings() -> None:
             msg, cat, "x.py", 1, module="nexus_test_module", registry={}
         )
         assert len(caught) == 1
+
+
+@pytest.mark.asyncio
+async def test_options_expiries_marks_confirmed_no_options() -> None:
+    """Yahoo 回傳了真實報價但沒有任何到期日，才回 no_options。"""
+    fake_ticker = _make_fake_ticker((), _FakeChain(pd.DataFrame(), pd.DataFrame()))
+    fake_ticker._underlying = {"symbol": "AAPL"}
+    with patch("yf_api.yf.Ticker", return_value=fake_ticker):
+        res = await scrape_yf_options_expiries("AAPL")
+    assert res == {"status": "success", "data": [], "no_options": True}
+
+
+@pytest.mark.parametrize("underlying", [None, {}])
+@pytest.mark.asyncio
+async def test_options_expiries_empty_without_quote_has_no_marker(
+    underlying: Any,
+) -> None:
+    """Yahoo 回錯誤 JSON 時 yfinance 同樣回空清單，不得視為確認。"""
+    fake_ticker = _make_fake_ticker((), _FakeChain(pd.DataFrame(), pd.DataFrame()))
+    fake_ticker._underlying = underlying
+    with patch("yf_api.yf.Ticker", return_value=fake_ticker):
+        res = await scrape_yf_options_expiries("AAPL")
+    assert res == {"status": "success", "data": []}

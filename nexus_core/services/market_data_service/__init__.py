@@ -74,6 +74,7 @@ from .caches import (  # noqa: F401,E402
     _earnings_calendar_cache,
     _etf_cache,
     _history_cache,
+    _no_options_confirmed_cache,
     _option_chain_cache,
     _option_chain_fingerprint_cache,
     _option_expiries_cache,
@@ -119,6 +120,7 @@ from .options import (  # noqa: F401,E402
     _retry_once,
     get_all_option_expiries,
     get_option_chain,
+    is_confirmed_no_options,
 )
 from .fundamentals import (  # noqa: F401,E402
     check_and_reconcile_max_pain_anomaly,

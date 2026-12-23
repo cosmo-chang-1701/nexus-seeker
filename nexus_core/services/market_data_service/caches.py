@@ -283,6 +283,9 @@ def _next_trading_pre_open_expiry(
 # ---------------------------------------------------------------------------
 _option_expiries_cache: Any = BoundedCache(max_size=_SCALAR_CACHE_SIZE)
 _OPTION_EXPIRIES_CACHE_TTL = 43200  # 12 小時
+# Yahoo 確認「該標的沒有期權」的記憶（symbol → 失效時間），沿用到期日清單的 TTL。
+# 只在記憶體中，抓取失敗或結果不明一律不寫入。
+_no_options_confirmed_cache: Any = BoundedCache(max_size=_SCALAR_CACHE_SIZE)
 
 _option_chain_cache: Any = BoundedCache(max_size=_OPTION_CHAIN_CACHE_SIZE)
 # 60 秒：這層快取的用途改為「同一輪評估內的請求去重」，不再是「資料新鮮度保證」。
@@ -367,6 +370,7 @@ def clear_history_cache() -> None:
 
 def clear_options_cache() -> None:
     _option_expiries_cache.clear()
+    _no_options_confirmed_cache.clear()
     _option_chain_cache.clear()
     _x_scope_chain_cache.clear()
     logger.info("Clarified options cache")

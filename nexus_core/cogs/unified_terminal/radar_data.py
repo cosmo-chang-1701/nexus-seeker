@@ -215,6 +215,46 @@ def _is_gex_missing(
     return not (put_wall or call_wall or net_gex or gex_profile)
 
 
+def _has_option_evidence(
+    sym: str, kv: _KvSnapshot, market_cache: Any, *live_results: Any
+) -> bool:
+    """任何「該標的有期權」的已知跡象；有跡象就不套用無期權豁免。
+
+    查 UOA 快取、market_cache 的到期日與 Max Pain、``gex_metrics_{SYM}``、雷達快照；
+    ``live_results`` 為本輪取得、與 market_cache 同欄位名的結果（如 Max Pain）。
+    """
+    up = sym.upper()
+    radar = kv.get(f"radar_terminal_{up}")
+    radar = radar if isinstance(radar, dict) else {}
+    if kv.get(f"uoa_{up}") or radar.get("uoa"):
+        return True
+    for row in (market_cache, *live_results):
+        if isinstance(row, dict) and (
+            _positive_number(row.get("max_pain")) or _parse_iso_date(row.get("expiry"))
+        ):
+            return True
+    # 快照保存的牆位／淨 GEX 同樣是期權存在證據（全零不算）。
+    if not _is_gex_missing(
+        radar.get("put_wall_strike"),
+        radar.get("call_wall_strike"),
+        radar.get("net_gex"),
+        None,
+    ):
+        return True
+    if _positive_number(radar.get("mp_near")) or _parse_iso_date(
+        radar.get("mp_near_expiry")
+    ):
+        return True
+    gex_row = kv.get(f"gex_metrics_{up}")
+    data = gex_row.get("data") if isinstance(gex_row, dict) else None
+    return isinstance(data, dict) and not _is_gex_missing(
+        data.get("put_wall"),
+        data.get("call_wall"),
+        data.get("net_gex"),
+        data.get("gex_profile"),
+    )
+
+
 def _updated_at_age_seconds(updated_at: str) -> float:
     """market_cache.updated_at（UTC，"%Y-%m-%d %H:%M:%S"）距今秒數；格式不符時拋出例外。"""
     updated_dt = datetime.strptime(updated_at, "%Y-%m-%d %H:%M:%S").replace(
@@ -742,8 +782,21 @@ class RadarDataMixin:
             put_wall, call_wall, net_gex, gex_data.get("gex_profile")
         )
 
+        # Yahoo 確認無期權且沒有任何期權跡象：GEX／UOA 本就不存在，不標缺失或過期。
+        no_options_exempt = (
+            gex_missing
+            and market_data_service.is_confirmed_no_options(sym) is True
+            and not _has_option_evidence(sym, kv, market_cache)
+        )
+        if no_options_exempt:
+            gex_missing = False
+            gex_is_stale = False
+            gex_rth_snapshot_ok = None
+            uoa_unpolled = False
+            uoa_fetch_failed = False
+
         # 盤中 GEX 過期或缺值時不阻塞主流程，啟動非同步 SWR 自癒（去重與節流）
-        if is_rth and (gex_is_stale or gex_missing):
+        if is_rth and not no_options_exempt and (gex_is_stale or gex_missing):
             gex_key = f"gex_{sym.upper()}"
             last_attempt = _gex_revalidate_last_attempt.get(gex_key)
             cooling_down = last_attempt is not None and (
@@ -883,6 +936,11 @@ class RadarDataMixin:
                 uoa_age_seconds is not None
                 and uoa_age_seconds > _EDGE_SNAPSHOT_MAX_AGE_SECONDS
             )
+
+        if no_options_exempt:
+            gex_age_seconds = None
+            uoa_age_seconds = None
+            uoa_is_stale = False
 
         kv_matrix = _serialize_psq_matrix(kv.get(f"psq_matrix_{sym.upper()}"))
         rc_matrix = _serialize_psq_matrix(radar_cache.get("psq_matrix"))
@@ -1453,6 +1511,26 @@ class RadarDataMixin:
             gex_data.get("gex_profile"),
         )
 
+        # 與快速路徑同一豁免條件。底層快取讀取函式遇 DB 錯誤會自行吞掉並回傳空值，
+        # 此時視同沒有已存證據（仍可能豁免）；下方 try 只攔其餘非預期例外。
+        no_options_exempt = False
+        if (
+            gex_missing_slow
+            and market_data_service.is_confirmed_no_options(sym) is True
+        ):
+            try:
+                kv, market_cache_row, _ = await asyncio.to_thread(
+                    _load_symbol_caches, sym, today_ny.strftime("%Y-%m-%d")
+                )
+                no_options_exempt = not uoa_data and not _has_option_evidence(
+                    sym, kv, market_cache_row, mp_data
+                )
+            except Exception as ev_err:
+                logger.warning(f"[{sym}] 讀取期權存在證據失敗: {ev_err}")
+        if no_options_exempt:
+            gex_missing_slow = False
+            gex_rth_snapshot_ok_slow = None
+
         result = {
             "symbol": sym,
             "quote": quote,
@@ -1471,7 +1549,7 @@ class RadarDataMixin:
             "max_pain": mp_data,
             "uoa": uoa_data,
             "uoa_age_seconds": 0.0,
-            "uoa_fetch_failed": not uoa_fetched,
+            "uoa_fetch_failed": not uoa_fetched and not no_options_exempt,
             "uoa_unpolled": False,
             "gex_missing": gex_missing_slow,
             "is_rth": is_rth,
@@ -1511,7 +1589,7 @@ class RadarDataMixin:
                 if isinstance(gex_data, dict)
                 else None,
                 "_is_stale_cache": bool(gex_data.get("_is_stale_cache", False))
-                if isinstance(gex_data, dict)
+                if isinstance(gex_data, dict) and not no_options_exempt
                 else False,
             },
             "gex_metrics": {
@@ -1529,7 +1607,7 @@ class RadarDataMixin:
                 "put_wall_gex": pw_gex,
                 "gamma_flip": gamma_flip,
                 "_is_stale_cache": bool(gex_data.get("_is_stale_cache", False))
-                if isinstance(gex_data, dict)
+                if isinstance(gex_data, dict) and not no_options_exempt
                 else False,
             },
             "psq_result": psq_res,
@@ -1566,7 +1644,7 @@ class RadarDataMixin:
                 # 過期成交不可餵給決策端（is_uoa_sweep），只保留年齡供面板標示。
                 if stale_age <= UOA_MAX_AGE_SECONDS:
                     result["uoa"] = list(stale_uoa)
-            result["uoa_age_seconds"] = real_uoa_age
+            result["uoa_age_seconds"] = None if no_options_exempt else real_uoa_age
 
         # 只在 POC 為本次新計算（vp_data.hvn）時寫入；備援值若存回會刷新自己的
         # updated_at，使交易日有效性永遠不會到期。
