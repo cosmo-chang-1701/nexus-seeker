@@ -106,7 +106,7 @@ _STO_CAP_STATUS_LABEL: dict[str, str] = {
 _CH4_P0_ACTION_META: dict[str, tuple[str, str]] = {
     CH4_ACTION_BREAKEVEN_LOCK: (
         "通道 4 保本鎖定",
-        "帳面達標，立即將 STOP MARKET 上移至保本鎖定價（+0.2%）",
+        "浮盈達標且達 +1R 或 1.0×ATR(1D)，將 STOP MARKET 上移至保本鎖定價（+0.2%）",
     ),
     CH4_ACTION_TIME_STOP: (
         "通道 4 T+3 時間停損",

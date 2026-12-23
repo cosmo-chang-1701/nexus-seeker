@@ -94,6 +94,7 @@ from database.user_settings import get_all_user_ids, get_cash_reserve_strict
 from database.wall_break import get_wall_break_event
 from discord.ext import commands, tasks
 from market_analysis import vwap_utils
+from market_analysis.atr_utils import fetch_atr_1d
 from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     MINUS1X_ETF_SYMBOLS,
     MINUS3X_ETF_SYMBOLS,
@@ -227,6 +228,8 @@ from services.notification_dispatcher import notify
 logger = logging.getLogger(__name__)
 
 MODE = push_state.MODE_DRY_RUN
+# 通道 4 保本判定抓取日線 ATR 的逾時（秒）
+CH4_ATR_TIMEOUT_SECONDS = 10.0
 
 # ── 節點視窗（皆為美東 ET，半開區間 [start, end)）──────────────────────
 # 09:55 提醒與 10:00 執行含 15 分鐘補跑寬限：以「節點時間之後的第一個 tick」為準，
@@ -3007,6 +3010,12 @@ class PushEngineDryRunCog(commands.Cog):
             tick, symbol, fallback=ch4_pos.breakout_wall
         )
         profile = await self._entry_profile(tick, user_id, regime_decision)
+        initial_stop: Optional[float] = None
+        atr_1d: Optional[float] = None
+        # 浮盈為正才可能達標，避免每輪無謂抓取進場卡與日線
+        if spot is not None and entry_price is not None and spot > entry_price:
+            initial_stop = await self._ch4_initial_stop(user_id, ch4_pos)
+            atr_1d = await self._ch4_atr_1d(symbol)
         be_decision = evaluate_ch4_breakeven_lock(
             symbol,
             entry_price,
@@ -3015,6 +3024,8 @@ class PushEngineDryRunCog(commands.Cog):
             first_call_wall,
             profile=profile,
             trigger_gain_pct=ch4_breakeven_trigger_pct(ch4_pos.ch4_path, profile),
+            initial_stop_price=initial_stop,
+            atr_1d=atr_1d,
         )
         if not be_decision.should_act or entry_price is None:
             return
@@ -3026,6 +3037,38 @@ class PushEngineDryRunCog(commands.Cog):
             await position_sync.mark_breakeven_notified(
                 user_id, MODE, ch4_pos, tick.date_text
             )
+
+    async def _ch4_initial_stop(
+        self, user_id: int, ch4_pos: push_state.EnginePosition
+    ) -> Optional[float]:
+        """進場卡記錄的初始停損；無卡或讀取失敗回 None（不得改用已可能上移的登記停損）。"""
+        card_id = ch4_pos.entry_card_id
+        if card_id is None:
+            return None
+        try:
+            cards = await asyncio.to_thread(
+                push_state.get_entry_cards_by_id, user_id, MODE, [card_id]
+            )
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取使用者 {user_id} {ch4_pos.symbol} 進場卡失敗: {exc}"
+            )
+            return None
+        card = cards.get(card_id)
+        return _finite(card.stop_price) if card is not None else None
+
+    async def _ch4_atr_1d(self, symbol: str) -> Optional[float]:
+        """日線 ATR(14)；逾時、失敗或非正值回 None。"""
+        try:
+            value = _finite(
+                await asyncio.wait_for(
+                    fetch_atr_1d(symbol), timeout=CH4_ATR_TIMEOUT_SECONDS
+                )
+            )
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] 取得 {symbol} ATR(1D) 失敗: {exc!r}")
+            return None
+        return value if value is not None and value > 0 else None
 
     async def _phase_tail(self, tick: _Tick) -> None:
         start = tail_core_time(tick.session.session_close_et)

@@ -12,7 +12,7 @@
   進場型態皆為 `CH4_DUAL_RESONANCE`。可驗證催化劑僅作標註，不作准入條件。
 - 財報隔離：距財報 0–3 個美東日曆日（≈ 72 小時）否決。
 - 最多同時持有 1 檔通道 4 部位；嚴禁 Covered Call 與 −3x 反向槓桿。
-- 停損採用 US $0.01 Tick（ROUND_HALF_UP）量化，單筆寬度 > 8.5% 或不足 1 股即放棄訊號；保本鎖觸發浮盈依路徑與參數組（基準組路徑 A 3.0%、其餘 2.5%）。
+- 停損採用 US $0.01 Tick（ROUND_HALF_UP）量化，單筆寬度 > 8.5% 或不足 1 股即放棄訊號；保本鎖觸發浮盈依路徑與參數組（基準組路徑 A 3.0%、其餘 2.5%），且須達 +1R 或 1.0×ATR(1D)。
 - 以上數值以基準組為例：倉位與事件參數取自 `profile`，MDD 門檻取自 `guard_profile`。
 """
 
@@ -596,7 +596,7 @@ def evaluate_channel4(
         entry_kind = "CH4_DUAL_RESONANCE"
         notes.append(
             "短線雙週期反轉共振（65m > 0 且 15m > 0，站上 Flip 與 Session VWAP）："
-            f"豁免 W／3D 負值與催化劑硬鎖，浮盈 +{breakeven_pct:.1f}% 立即上移保本鎖"
+            f"豁免 W／3D 負值與催化劑硬鎖，浮盈 +{breakeven_pct:.1f}% 且達 +1R 或 1.0×ATR(1D) 後才上移保本鎖"
         )
     elif ch4_path == "A":
         entry_kind = "CH4_DUAL_RESONANCE"
@@ -605,7 +605,7 @@ def evaluate_channel4(
         notes.append(
             "路徑 A（日線動能）准入：D > 0、綠點或由負收斂轉強，且 15m > 0，"
             "站上 Flip 與 Session VWAP（不要求 65m 與催化劑）；"
-            f"浮盈 +{breakeven_pct:.1f}% 立即上移保本鎖（保本門檻依出場檢查當下的模式判定）"
+            f"浮盈 +{breakeven_pct:.1f}% 且達 +1R 或 1.0×ATR(1D) 後才上移保本鎖（保本門檻依出場檢查當下的模式判定）"
         )
     else:
         reasons.append(
@@ -1285,7 +1285,7 @@ def evaluate_channel4_path_c(
         )
     notes.append("零股催化反彈部位嚴禁開立 Covered Call（CC）或買入 −3x 反向槓桿 ETF")
     notes.append(
-        f"路徑 C（財報後 PEAD 零股）：浮盈 +{CH4_PATH_C_BREAKEVEN_PCT:.1f}% 立即上移保本鎖"
+        f"路徑 C（財報後 PEAD 零股）：浮盈 +{CH4_PATH_C_BREAKEVEN_PCT:.1f}% 且達 +1R 或 1.0×ATR(1D) 後才上移保本鎖"
     )
     notes.append("催化分級：實質雙 beat＋上修指引")
     return _path_c_result(
