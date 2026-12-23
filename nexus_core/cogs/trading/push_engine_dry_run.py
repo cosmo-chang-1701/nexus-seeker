@@ -672,6 +672,8 @@ class PushEngineDryRunCog(commands.Cog):
         self._persisted_core_rotation: Optional[tuple[str, str]] = None
         # 推播未交付的使用者去重鍵：重試時不以日誌列視為已完成
         self._core_rotation_undelivered: BoundedCache = BoundedCache(max_size=256)
+        # 帳戶快照缺資料已記過 warning 的 seen_key（含日期，故每日一次）
+        self._core_rotation_missing_warned: BoundedCache = BoundedCache(max_size=256)
         self._tick_lock = asyncio.Lock()
         self._leader_tick_seen = False
         self._leader_catchup_task: Optional[asyncio.Task[None]] = None
@@ -1315,6 +1317,7 @@ class PushEngineDryRunCog(commands.Cog):
         dedup_key: Optional[str] = None,
         on_sent: Optional[Callable[[], Awaitable[None]]] = None,
         on_undelivered: Optional[Callable[[], None]] = None,
+        record_log: bool = True,
     ) -> GateDecision:
         has_live_dm = embed is not None and notif_channel is not None
         decision = await self._gate(
@@ -1344,17 +1347,18 @@ class PushEngineDryRunCog(commands.Cog):
         verdict = VERDICT_WOULD_PUSH if decision.allowed else VERDICT_SILENCED
         all_reasons = (*reasons, *decision.reasons)
         try:
-            await self._record(
-                tick,
-                user_id=user_id,
-                event_kind=event_kind,
-                verdict=verdict,
-                reasons=all_reasons,
-                symbol=request.symbol,
-                priority=request.priority,
-                channel=channel,
-                payload=payload,
-            )
+            if record_log:
+                await self._record(
+                    tick,
+                    user_id=user_id,
+                    event_kind=event_kind,
+                    verdict=verdict,
+                    reasons=all_reasons,
+                    symbol=request.symbol,
+                    priority=request.priority,
+                    channel=channel,
+                    payload=payload,
+                )
         except BaseException:
             # 尚未交給 notify：可安全退回認領
             if claimed:
@@ -2091,6 +2095,9 @@ class PushEngineDryRunCog(commands.Cog):
             return True
         rows = await self._log_rows(tick)
         all_done = True
+        reentry = (
+            not hy_withdraw and prev_regime in ("B", "C") and decision.regime == "A"
+        )
         for user_id in users:
             if hy_withdraw:
                 seen_key = f"{tick.date_text}:{user_id}:HY_CORE_TO_BOXX"
@@ -2117,7 +2124,13 @@ class PushEngineDryRunCog(commands.Cog):
                 seen_key
             ) or self._core_rotation_no_advice.get(seen_key):
                 continue
-            if already_logged and seen_key not in self._core_rotation_undelivered:
+            # B/C→A 回補：日誌列在 notify 之前寫入，不代表已送達（重啟或換 leader 後
+            # 仍須補送），重送由持久化的 notify 去重鍵阻擋；日誌列只用來避免重寫。
+            if (
+                already_logged
+                and not reentry
+                and seen_key not in self._core_rotation_undelivered
+            ):
                 self._core_rotation_seen[seen_key] = True
                 continue
             if not getattr(self.bot, "_is_leader_instance", False):
@@ -2132,6 +2145,7 @@ class PushEngineDryRunCog(commands.Cog):
                     seen_key,
                     hy=hy,
                     hy_withdraw=hy_withdraw,
+                    record_log=not (reentry and already_logged),
                 )
                 if not handled:
                     all_done = False
@@ -2155,6 +2169,7 @@ class PushEngineDryRunCog(commands.Cog):
         *,
         hy: Optional[HyOasState] = None,
         hy_withdraw: bool = False,
+        record_log: bool = True,
     ) -> bool:
         """回傳該使用者是否處理完畢；資料缺失或推播未交付回 False（待重試）。"""
         hy_state = hy or await self._hy_oas_state(tick)
@@ -2207,9 +2222,13 @@ class PushEngineDryRunCog(commands.Cog):
                 if eff_tier == TIER_CAUTION:
                     required.append(nav)
             if any(value is None or value < 0.0 for value in required):
-                # HY OAS 撤回每個 tick 都評估，缺資料只記 debug 以免洗版
+                # HY OAS 撤回每個 tick 都評估、回補每 5 分鐘重試：
+                # 只有回補路徑當日首次記 warning，其餘記 debug 以免洗版
+                warn = reentry and not self._core_rotation_missing_warned.get(seen_key)
+                if warn:
+                    self._core_rotation_missing_warned[seen_key] = True
                 logger.log(
-                    logging.WARNING if reentry else logging.DEBUG,
+                    logging.WARNING if warn else logging.DEBUG,
                     f"[PushEngineDryRun] 使用者 {user_id} 帳戶快照資料缺失，"
                     f"核心輪動暫無法評估: {getattr(snap, 'unknown_reasons', ())}",
                 )
@@ -2282,6 +2301,7 @@ class PushEngineDryRunCog(commands.Cog):
             notif_channel="push_engine_p2_watch",
             dedup_key=dedup_key,
             on_undelivered=lambda: undelivered.append(True),
+            record_log=record_log,
         )
         if undelivered:
             self._core_rotation_undelivered[seen_key] = True

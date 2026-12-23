@@ -14,6 +14,7 @@ from services.credit_spread_service import get_credit_spreads
 from services.hy_oas_service import refresh_and_evaluate_hy_oas
 from services.llm_service import is_memory_safe
 from services.market_data_service import BoundedCache
+from services.polymarket_service import parse_odds
 
 logger = logging.getLogger(__name__)
 
@@ -832,17 +833,11 @@ async def _get_matched_poly_markets(
 def _token_probability(token: dict[str, Any]) -> Optional[float]:
     """取 token 機率（先 `price` 後 `odds`）；僅接受 0–1 的有限數值，無報價回 None。
 
-    gamma 來源的 `price` 是字串，需先轉 float；bool 與缺值一律視為無報價。
+    有效性規則沿用 `parse_odds`（接受數字字串；bool 與缺值視為無報價）。
     """
     for key in ("price", "odds"):
-        raw = token.get(key)
-        if raw is None or isinstance(raw, bool):
-            continue
-        try:
-            value = float(raw)
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if math.isfinite(value) and 0.0 <= value <= 1.0:
+        value = parse_odds(token.get(key))
+        if value is not None:
             return value
     return None
 
