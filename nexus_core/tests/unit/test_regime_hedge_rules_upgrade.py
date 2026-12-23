@@ -23,7 +23,6 @@ from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     is_shallow_negative_gamma,
     minus3x_activation_block_reason,
 )
-from market_analysis.dynamic_rollover.regime_hedge_timing import MacroFreezeStatus
 
 TODAY = date(2026, 11, 16)
 PRICES: dict[str, float] = {
@@ -407,14 +406,6 @@ async def test_engine_shallow_negative_gamma_routes_without_minus3x() -> None:
             return_value=MagicMock(cash_reserve=20_000.0, load_failed=False),
         ),
         patch("database.orders.get_user_active_orders", return_value=[]),
-        patch(
-            "market_analysis.dynamic_rollover.regime_hedge.load_earnings_dates",
-            new=AsyncMock(return_value={}),
-        ),
-        patch(
-            "market_analysis.dynamic_rollover.regime_hedge.load_macro_freeze_status",
-            new=AsyncMock(return_value=MacroFreezeStatus(False, True)),
-        ),
         patch(
             "market_analysis.dynamic_rollover.regime_hedge.is_preliminary_window",
             return_value=False,

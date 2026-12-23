@@ -3,6 +3,7 @@
 from typing import Any, List, Optional, Tuple
 
 import discord
+import pytest
 
 from cogs.embed_builders._core import NexusEmbed
 from cogs.embed_builders.regime_hedge_embeds import create_regime_hedge_embed
@@ -132,6 +133,21 @@ def test_stop_short_mentions_40pct_cap() -> None:
     orders = _field(embed, "反向 ETF 委託")
     assert "1–10 個交易日波段" in orders
     assert "VTS < 1.00" in orders
+
+
+@pytest.mark.parametrize("mode", ["HEDGE", "STOP_SHORT"])
+def test_frozen_tier2_not_titled_stop_short_and_shows_no_caps(mode: str) -> None:
+    embed = create_regime_hedge_embed(
+        _plan(tier=2, mode=mode, liquidate=("NVDA",), frozen="不建議 −3x"),
+        market_regime="SHORT_GAMMA_CRITICAL",
+        is_preliminary=False,
+        reason="測試",
+    )
+    title = str(embed.title)
+    assert "清倉轉 BOXX" in title and "止損轉空" not in title
+    delta_txt = _field(embed, "等效淨 Delta")
+    assert "SQQQ" not in delta_txt and "SOXS" not in delta_txt
+    assert "目標" not in delta_txt
 
 
 def test_shallow_neg_gamma_and_exit_minus3x_and_spxu_sh_embeds() -> None:

@@ -42,7 +42,8 @@ def test_exact_minus_one_is_b() -> None:
 def test_below_minus_one_with_triple_lock_is_c() -> None:
     d = route_regime(_spot(-1.01), FLIP, 22.0, 1.01, False)
     assert d.regime == "C"
-    assert d.allow_minus3x and d.allow_inverse_etf
+    assert not (d.allow_minus3x or d.allow_inverse_etf)
+    assert "不建議任何 −3x" in d.reasons[0]
     assert not (d.allow_channel1 or d.allow_channel2 or d.allow_channel3)
     assert d.unlock_full_cc is False
     assert d.minus1x_band_pct is None

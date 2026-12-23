@@ -39,8 +39,7 @@ BOXX 歸集、尾盤核心、收盤後 15 分驗證）評估 −3x 清倉、排�
   `get_user_holdings` 會把缺少的 `quantity` 補成 0.0，故僅取其 `avg_cost`／`acquired_at`
   等中繼資料，股數一律取自嚴格讀取；缺值或無效為 NaN（未知、走保守分支），不當成「沒有持倉」。
   嚴格讀取拋例外時沿用各呼叫端既有的讀取失敗路徑。
-- 「無基差背離之系統性拋售」沒有資料來源，一律傳 None（未確認），−3x 保持禁止；
-  體制 C 分派日誌 payload 帶 `reason_tags` 供乾跑統計區分「沒有資料來源」。
+- 體制 C 分派不建議任何 −3x 開倉或加碼，既有 −3x 只走出場規則。
 - 體制參數組（基準／擴張）：新進場與通道 4 的保本觸發、時間停損、總經尾盤例外使用
   出卡當下的生效參數組；通道 4 MDD 強平使用持久化的守門參數組。每位使用者每輪各讀
   一次。守門參數組只在基準門檻判定要強平時才讀取（擴張版門檻較寬）；讀取失敗時沿用
@@ -346,7 +345,6 @@ BOXX_SYMBOL = "BOXX"
 _NON_CORE_SYMBOLS: frozenset[str] = (
     MINUS1X_ETF_SYMBOLS | MINUS3X_ETF_SYMBOLS | frozenset({BOXX_SYMBOL})
 )
-REGIME_C_REASON_TAGS: tuple[str, ...] = ("無基差背離資料來源",)
 
 _REMINDER_DEADLINE_NOTE = "今日 10:00 ET（冬令 23:00／夏令 22:00 UTC+8）開盤穩定後執行"
 
@@ -2497,20 +2495,17 @@ class PushEngineDryRunCog(commands.Cog):
                 f"[PushEngineDryRun] 讀取使用者 {user_id} 停損旗標失敗: {exc}"
             )
             stopout = None  # 未知視同已停損（dispatch_regime_c 只放行明確 False）
-        # 「無基差背離之系統性拋售」目前沒有資料來源：一律傳 None（未確認），−3x 保持禁止
-        dispatch = dispatch_regime_c(views, stopout, None)
+        dispatch = dispatch_regime_c(views, stopout)
         card = build_regime_c_card(
             dispatch.branch, dispatch.lines, dispatch.red_line, tick.now_et
         )
-        payload = card.to_dict()
-        payload["reason_tags"] = list(REGIME_C_REASON_TAGS)
         await self._gate_and_record(
             tick,
             user_id,
             SignalRequest(priority="P0", kind="EXIT"),
             event_kind=EVENT_EXIT,
             reasons=(f"體制 C 轉入，分派分支：{dispatch.branch}",),
-            payload=payload,
+            payload=card.to_dict(),
             channel=CHANNEL_REGIME_C,
             embed=build_push_p0_embed(card),
             notif_channel="push_engine_p0_risk",

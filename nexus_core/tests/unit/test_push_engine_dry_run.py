@@ -530,7 +530,7 @@ _SHORT_CALL = [(1, "AAPL", "call", 200.0, "2027-01-15", 1.0, -1.0, 100.0, 0, 0, 
         # 反向案例：核心持倉確認沒有 CC → 不得出現紅字
         ("CORE_HEDGE", [stock_row("AAPL", 150.0)], [], False, False),
         ("BLOCKED_STOPOUT", [stock_row("AAPL", 150.0)], [], True, False),
-        ("PURE_SHORT", [], [], False, False),
+        ("NO_LONG", [], [], False, False),
     ],
 )
 async def test_regime_c_dispatch_red_line_per_branch(
@@ -560,10 +560,12 @@ async def test_regime_c_unparsable_portfolio_row_keeps_red_line(h: Harness) -> N
     assert h.log_entries("EXIT")[0]["payload"]["red_line"] is not None
 
 
-async def test_regime_c_payload_carries_reason_tags(h: Harness) -> None:
+async def test_regime_c_card_recommends_no_minus3x(h: Harness) -> None:
     h.inputs = INPUTS_C
     await h.new_cog().run_tick(at(WED, 11, 0))
-    assert h.log_entries("EXIT")[0]["payload"]["reason_tags"] == ["無基差背離資料來源"]
+    payload = h.log_entries("EXIT")[0]["payload"]
+    assert any("不得加碼" in line for line in payload["lines"])
+    assert not any("NAV" in line for line in payload["lines"])
 
 
 async def test_regime_c_stopout_unknown_blocks_and_keeps_red_line(h: Harness) -> None:
@@ -590,14 +592,14 @@ async def test_regime_c_unreadable_holdings_fail_closed(h: Harness) -> None:
     assert row["payload"]["red_line"] is not None
 
 
-async def test_regime_c_pure_short_when_no_holdings_and_stopout_false(
+async def test_regime_c_no_long_when_no_holdings_and_stopout_false(
     h: Harness,
 ) -> None:
     h.holdings[1] = [stock_row("BOXX", 500.0, 110.0)]  # BOXX 不算核心持倉
     h.inputs = INPUTS_C
     await h.new_cog().run_tick(at(WED, 11, 0))
     row = h.log_entries("EXIT")[0]
-    assert "PURE_SHORT" in " ".join(row["reasons"])
+    assert "NO_LONG" in " ".join(row["reasons"])
     assert row["payload"]["red_line"] is None
 
 
@@ -612,8 +614,7 @@ async def test_regime_c_cc_flag_from_short_call_rows(h: Harness) -> None:
     row = h.log_entries("EXIT")[0]
     assert "CORE_HEDGE" in " ".join(row["reasons"])
     assert row["payload"]["red_line"] is not None
-    # −3x 因「未確認無基差背離」而禁止
-    assert any("−3x 禁止" in line for line in row["payload"]["lines"])
+    assert any("不得加碼" in line for line in row["payload"]["lines"])
 
 
 async def test_regime_c_nan_shares_is_unknown_not_zero(h: Harness) -> None:
