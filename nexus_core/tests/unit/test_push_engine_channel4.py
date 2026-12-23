@@ -928,4 +928,7 @@ def test_path_a_breakeven_note_mentions_current_mode() -> None:
         NOW_ET,
     )
     note = next(n for n in res.notes if "路徑 A" in n)
-    assert "立即上移保本鎖（保本門檻依出場檢查當下的模式判定）" in note
+    assert (
+        "且達 +1R 或 1.0×ATR(1D) 後才上移保本鎖（保本門檻依出場檢查當下的模式判定）"
+        in note
+    )

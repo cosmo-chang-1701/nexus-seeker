@@ -102,7 +102,10 @@ def test_all_passing_fixture_entry() -> None:
     assert (
         "零股催化反彈部位嚴禁開立 Covered Call（CC）或買入 −3x 反向槓桿 ETF" in ev.notes
     )
-    assert "路徑 C（財報後 PEAD 零股）：浮盈 +2.5% 立即上移保本鎖" in ev.notes
+    assert (
+        "路徑 C（財報後 PEAD 零股）：浮盈 +2.5% 且達 +1R 或 1.0×ATR(1D) 後才上移保本鎖"
+        in ev.notes
+    )
     assert "催化分級：實質雙 beat＋上修指引" in ev.notes
 
 

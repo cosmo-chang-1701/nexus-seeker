@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Optional, TypeGuard
 
+from market_analysis.breakeven_gate import can_move_breakeven_stop
 from market_analysis.hy_oas_throttle import (
     TIER_CAUTION,
     TIER_REDUCE,
@@ -296,9 +297,13 @@ def evaluate_ch4_breakeven_lock(
     *,
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
     trigger_gain_pct: Optional[float] = None,
+    initial_stop_price: Optional[float] = None,
+    atr_1d: Optional[float] = None,
 ) -> ExitDecision:
     """通道 4 保本鎖定判定：浮盈 ≥ +2.5%（或 profile 設定值）或觸及第一 CallWall（且現價嚴格高於保本目標）時，建議將 STOP MARKET 上移至 +0.2%。
 
+    上述觸發成立後，另須浮盈達 +1R（以進場卡初始停損 `initial_stop_price` 計）或 1.0×ATR(1D)；
+    兩者皆缺（預設值）一律不動作。
     若既有停損價已達標（≥ round(entry_price × 1.002, 2)）則不再重複觸發；輸入無效一律 fail-closed 不動作。
     """
     action = CH4_ACTION_BREAKEVEN_LOCK
@@ -357,6 +362,15 @@ def evaluate_ch4_breakeven_lock(
             f"通道 4 尚未達保本鎖定條件（浮盈 {gain_pct:+.2f}% < +{trigger_pct:.1f}%，且未觸及第一 CallWall）",
         )
 
+    gate = can_move_breakeven_stop(
+        entry_price=entry_price,
+        current_price=current_price,
+        initial_stop=initial_stop_price,
+        atr_1d=atr_1d,
+    )
+    if not gate.allowed:
+        return _hold(symbol, action, f"通道 4 {gate.reason}")
+
     reasons: list[str] = []
     if hit_gain:
         reasons.append(f"通道 4 帳面浮盈 {gain_pct:+.2f}% ≥ +{trigger_pct:.1f}%")
@@ -364,6 +378,7 @@ def evaluate_ch4_breakeven_lock(
         reasons.append(
             f"現價 {current_price:.2f} 觸及第一 CallWall {first_call_wall:.2f}"
         )
+    reasons.append(gate.reason)
     reasons.append(
         f"建議將 STOP MARKET 上移至 {breakeven_stop:.2f}（+0.2% 保本鎖），或部分獲利了結轉泊 BOXX"
     )
@@ -376,6 +391,7 @@ def evaluate_ch4_breakeven_lock(
         notes=(
             f"STOP MARKET 上移目標：{breakeven_stop:.2f}",
             "亦可選擇部分鎖利轉泊 BOXX",
+            "上移後即符合浮盈金字塔加碼條件 1",
         ),
         red_line=f"STOP MARKET {breakeven_stop:.2f}",
     )

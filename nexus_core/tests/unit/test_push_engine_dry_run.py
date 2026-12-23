@@ -91,6 +91,8 @@ class Harness:
         self.db_rows: list[dict[str, Any]] = []
         self.month_known = True
         self.holding_days: Optional[int] = 2
+        # 日線 ATR(1D)：預設小到讓保本閘門放行，各測試需要時覆寫
+        self.atr: Any = 2.0
         self.mocks: dict[str, Any] = {}
 
     # ── 日誌 ──
@@ -250,6 +252,11 @@ class Harness:
             raise value
         return value
 
+    async def _atr_1d(self, symbol: str) -> float:
+        if isinstance(self.atr, Exception):
+            raise self.atr
+        return float(self.atr)
+
     async def _quote(self, symbol: str) -> dict[str, float]:
         return {"c": self.prices.get(symbol.upper(), 0.0)}
 
@@ -337,6 +344,7 @@ def h() -> Generator[Harness, None, None]:
         ),
         # 持倉同步另有專屬測試；此處不讓它依登記持股清掉直接植入的引擎持倉
         patch.object(PushEngineDryRunCog, "_phase_position_sync", _noop_position_sync),
+        patch(f"{M}.fetch_atr_1d", side_effect=harness._atr_1d),
         patch(f"{M}.notify", new=AsyncMock(return_value=True)),
     ]
     started: list[Any] = []
@@ -2358,6 +2366,113 @@ async def test_ch4_breakeven_card_emitted_once_without_locking_meta(
     assert meta.breakeven_locked is False
     assert meta.stop_price == 96.0
     assert meta.catalyst_summary == "大型商用合約"
+
+
+async def _seed_breakeven_card(stop: float) -> None:
+    """寫入進場卡並掛到引擎持倉上（初始停損來源）。"""
+    await push_state.record_entry_card(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.EntryCard(
+            symbol="NVDA",
+            channel=push_state.CHANNEL_CH4,
+            stage=0,
+            sent_trade_date=WED.isoformat(),
+            stop_price=stop,
+        ),
+    )
+    card = push_state.get_unconsumed_entry_cards(
+        1, push_state.MODE_DRY_RUN, WED.isoformat()
+    )[0]
+    pos = push_state.get_engine_positions(1, push_state.MODE_DRY_RUN)[0]
+    await push_state.upsert_engine_position(
+        1, push_state.MODE_DRY_RUN, replace(pos, entry_card_id=card.id)
+    )
+
+
+async def _tick_breakeven(h: Harness, price: float) -> list[dict[str, Any]]:
+    h.prices["NVDA"] = price
+    with patch(
+        "services.mdd_guard_service.get_effective_mdd_view",
+        new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.01)),
+    ):
+        await h.new_cog().run_tick(at(WED, 11, 0))
+    return [r for r in h.log_entries("EXIT") if r.get("channel") == "CH4"]
+
+
+def _notified() -> Optional[str]:
+    return push_state.get_engine_positions(1, push_state.MODE_DRY_RUN)[
+        0
+    ].breakeven_notified_date
+
+
+@pytest.mark.parametrize(("price", "emitted"), [(103.5, False), (104.0, True)])
+async def test_ch4_breakeven_requires_one_r_from_entry_card(
+    h: Harness, price: float, emitted: bool
+) -> None:
+    await _seed_breakeven_position()
+    await _seed_breakeven_card(96.0)
+    h.atr = 5.0
+    assert len(await _tick_breakeven(h, price)) == int(emitted)
+    assert _notified() == (WED.isoformat() if emitted else None)
+
+
+async def test_ch4_breakeven_call_wall_without_gate_sends_nothing(h: Harness) -> None:
+    await _seed_breakeven_position()
+    await _seed_breakeven_card(96.0)
+    h.atr = 5.0
+    with patch(
+        f"{M}.fetch_symbol_gex_metrics",
+        new=AsyncMock(return_value={"call_wall": 101.0}),
+    ):
+        assert await _tick_breakeven(h, 101.5) == []
+    assert _notified() is None
+
+
+@pytest.mark.parametrize("atr", [0.0, float("nan"), RuntimeError("atr down")])
+async def test_ch4_breakeven_blocked_when_card_and_atr_missing(
+    h: Harness, atr: Any
+) -> None:
+    await _seed_breakeven_position()
+    h.atr = atr
+    assert await _tick_breakeven(h, 110.0) == []
+    assert _notified() is None
+
+
+@pytest.mark.parametrize(("atr", "emitted"), [(3.0, True), (5.0, False)])
+async def test_ch4_breakeven_card_read_failure_falls_back_to_atr_only(
+    h: Harness, atr: float, emitted: bool
+) -> None:
+    await _seed_breakeven_position()
+    await _seed_breakeven_card(99.0)  # 讀得到的話 1R 會直接放行
+    h.atr = atr
+    with patch.object(
+        push_state, "get_entry_cards_by_id", side_effect=RuntimeError("db")
+    ):
+        assert len(await _tick_breakeven(h, 103.5)) == int(emitted)
+
+
+@pytest.mark.parametrize(("price", "emitted"), [(103.5, False), (104.0, True)])
+async def test_ch4_breakeven_one_r_ignores_raised_registered_stop(
+    h: Harness, price: float, emitted: bool
+) -> None:
+    await _seed_breakeven_position()
+    await _seed_breakeven_card(96.0)
+    await push_state.upsert_ch4_meta(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.Ch4Meta(symbol="NVDA", stop_price=99.0, breakeven_locked=False),
+    )
+    h.atr = 50.0
+    assert len(await _tick_breakeven(h, price)) == int(emitted)
+
+
+async def test_ch4_breakeven_skips_fetch_without_profit(h: Harness) -> None:
+    await _seed_breakeven_position()
+    h.atr = AssertionError("不應抓取 ATR")
+    with patch.object(mod.PushEngineDryRunCog, "_ch4_atr_1d") as atr_mock:
+        assert await _tick_breakeven(h, 99.0) == []
+    atr_mock.assert_not_called()
 
 
 async def _run_path_breakeven(

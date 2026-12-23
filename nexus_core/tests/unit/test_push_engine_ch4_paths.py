@@ -103,7 +103,7 @@ def test_breakeven_note_follows_path_and_profile(
     r = _eval(profile, momentum=momentum)
     notes = [n for n in r.notes if "保本鎖" in n]
     assert len(notes) == 1
-    assert f"浮盈 {trigger} 立即上移保本鎖" in notes[0]
+    assert f"浮盈 {trigger} 且達 +1R 或 1.0×ATR(1D) 後才上移保本鎖" in notes[0]
 
 
 def test_blocked_result_has_no_path() -> None:

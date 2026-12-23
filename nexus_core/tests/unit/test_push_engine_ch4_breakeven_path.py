@@ -17,7 +17,7 @@ def _lock(
     price: float, trigger: Optional[float], wall: Optional[float] = None
 ) -> ExitDecision:
     return evaluate_ch4_breakeven_lock(
-        "MU", 100.0, price, 97.0, wall, trigger_gain_pct=trigger
+        "MU", 100.0, price, 97.0, wall, trigger_gain_pct=trigger, atr_1d=0.5
     )
 
 
