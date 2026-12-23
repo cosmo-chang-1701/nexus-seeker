@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 import services.credit_spread_service as svc
+from market_analysis.hy_oas_window import hy_oas_not_making_5d_high
 from market_analysis.macro_signals import Observation
 
 
@@ -133,3 +134,37 @@ async def test_timeout_returns_old_value_and_enters_backoff() -> None:
     ):
         assert await svc.get_credit_spreads() == _FRESH
     assert svc._last_failure_at is not None
+
+
+# ── HY OAS 近 5 日高點視窗讀取 ──
+
+_HY_ROWS = [
+    _obs(date(2026, 12, day), value)
+    for day, value in zip(range(12, 18), (3.5, 3.1, 3.2, 3.3, 3.4, 3.0))
+]
+
+
+async def test_load_hy_oas_window_reads_hy_series() -> None:
+    with patch.object(svc, "load_observations", return_value=_HY_ROWS) as load:
+        window = await svc.load_hy_oas_window(date(2026, 12, 18))
+    load.assert_called_once_with(svc.HY_OAS_SERIES)
+    assert window is not None and window.obs_date == date(2026, 12, 17)
+    assert hy_oas_not_making_5d_high(window) is True
+
+
+async def test_load_hy_oas_window_defaults_to_today_et() -> None:
+    with (
+        patch.object(svc, "load_observations", return_value=_HY_ROWS),
+        patch.object(svc, "_today_et", return_value=date(2026, 12, 18)),
+    ):
+        window = await svc.load_hy_oas_window()
+    assert window is not None
+    assert window.obs_date == date(2026, 12, 17)
+    assert window.lag_calendar_days == 1
+
+
+async def test_load_hy_oas_window_db_error_returns_none() -> None:
+    with patch.object(svc, "load_observations", side_effect=RuntimeError("db")):
+        window = await svc.load_hy_oas_window(date(2026, 12, 18))
+    assert window is None
+    assert hy_oas_not_making_5d_high(window) is False

@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 from database.cache import get_kv_cache_with_age, save_kv_cache
 from database.macro_signal_log import load_observations
 from market_analysis.hy_oas_throttle import HyOasObservation
+from market_analysis.hy_oas_window import HyOasWindow, build_hy_oas_window
 from market_analysis.macro_signals import Observation
 from services.macro_signal_service import fetch_fred_series
 from services.single_flight import SingleFlightManager
@@ -224,6 +225,19 @@ async def _db_fallback(old: Optional[dict[str, Any]]) -> dict[str, Any]:
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[CreditSpread] 資料庫退回失敗，沿用舊值: {_describe_error(e)}")
         return base
+
+
+async def load_hy_oas_window(as_of: Optional[date] = None) -> Optional[HyOasWindow]:
+    """讀資料庫觀測建立 HY OAS 近 5 日高點視窗（不抓網路）。
+
+    讀取失敗、歷史不足或過期回 `None`；`as_of` 預設美東今日。
+    """
+    try:
+        stored = await asyncio.to_thread(load_observations, HY_OAS_SERIES)
+        return build_hy_oas_window(stored, as_of if as_of is not None else _today_et())
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[CreditSpread] HY OAS 視窗讀取失敗: {_describe_error(e)}")
+        return None
 
 
 async def _refresh_and_store(
