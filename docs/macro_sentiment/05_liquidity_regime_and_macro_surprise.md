@@ -56,6 +56,15 @@ $$\sigma_{12} = \sqrt{\frac{1}{N - 1} \sum_{i=1}^{N} \left( (A_i - F_i) - \overl
 - 極端值箝制：$z_t = \text{clip}(z_t, -4.0, +4.0)$。
 - 時點約束：$\sigma_{12}$ 只取發布時間嚴格早於本次發布（$\text{release\_time\_utc} < t$）的最近 12 期樣本；Z 分數於首次入庫時定案，之後不重算。
 
+### 2.5 HY OAS 近 5 個觀測日高點 (HY OAS 5D High Window)
+判定最新 HY OAS（`BAMLH0A0HYM2`，百分比 ×100 為 bps，不四捨五入）是否未創近 5 個觀測日新高：
+$$\text{hy\_oas\_not\_making\_5d\_high} = \left( \text{OAS}_t \le \max(\text{OAS}_{t-5}, \dots, \text{OAS}_{t-1}) \right)$$
+- 資料只讀 `macro_series_observation`（不發網路請求），僅採 `available_date <= as_of` 且 `obs_date <= as_of` 的有限值；依觀測日去重後取最新 6 筆（同日取可用日最新者，仍相同取較大值）。
+- 相等（容差 $10^{-6}$ bps）視為未創新高。
+- 視窗另保留 `high_5d_bps`（hy_oas_5d_high）、`obs_date`（hy_oas_obs_date）與 `lag_calendar_days`；FRED 通常滯後 1～2 個交易日。
+- 歷史不足（不足 6 個觀測日）、觀測日逾 5 個日曆天或資料庫讀取失敗，判定一律為 `False`。
+- 目前僅提供純函式與讀取函式，尚未接入任何決策。
+
 ---
 
 ## 3. 決策邏輯與狀態機 / 流程圖
@@ -93,6 +102,9 @@ flowchart TD
 | `MAX_SURPRISE_LOOKBACK` | `12` (int) | 歷史預期差回溯樣本上限 |
 | `Z_SCORE_CLIP_MIN` | `-4.0` (float) | Z 分數極小值箝制下限 |
 | `Z_SCORE_CLIP_MAX` | `4.0` (float) | Z 分數極大值箝制上限 |
+| `HY_OAS_WINDOW_PRIOR_OBS` | `5` (int) | HY OAS 新高比較的前置觀測日數 |
+| `HY_OAS_WINDOW_STALE_DAYS` | `5` (int) | HY OAS 觀測日逾此日曆天視為缺值 |
+| `HY_OAS_WINDOW_TOLERANCE_BPS` | `1e-6` (float) | HY OAS 新高比較浮點容差 (bps) |
 
 ---
 
@@ -116,5 +128,7 @@ flowchart TD
 - `nexus_core/market_analysis/fundamental_pipeline/models.py`
 - `nexus_core/services/liquidity_service.py`
 - `nexus_core/services/macro_surprise_service.py`
+- `nexus_core/market_analysis/hy_oas_window.py`
+- `nexus_core/services/credit_spread_service.py`
 - `nexus_core/database/fundamental_pipeline.py`
 - `nexus_core/database/migrations/v090_add_liquidity_and_macro_surprise.py`
