@@ -23,6 +23,7 @@ from market_analysis.regime_profile import (
     ProfileSelectorState,
 )
 from services import downside_risk_service as dsvc
+from services import escape_valve_service
 from services import mdd_guard_service as svc
 from services import regime_profile_service
 
@@ -75,6 +76,8 @@ def env(db_conn: Any) -> Iterator[Env]:
     with (
         patch.object(svc, "notify", e.notify),
         patch.object(svc, "evaluate_mdd", e.evaluate),
+        # 逃生閥每輪都觀測體制，另由 test_escape_valve_service.py 驗證
+        patch.object(escape_valve_service, "run_escape_valve_eod", AsyncMock()),
         patch.object(
             dsvc, "get_users_with_positions", side_effect=lambda: list(e.users)
         ),
