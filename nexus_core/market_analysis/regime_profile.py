@@ -108,9 +108,9 @@ class RegimeRiskProfile:
 
 REGIME_PROFILE_CONSERVATIVE = RegimeRiskProfile(
     name="CONSERVATIVE",
-    mdd_yellow_dd=-0.050,
-    mdd_red_dd=-0.068,
-    mdd_design_target_dd=-0.075,
+    mdd_yellow_dd=-0.065,
+    mdd_red_dd=-0.090,
+    mdd_design_target_dd=-0.100,
     ch4_exempt_min_rolling_30d_mdd=-0.025,
     ch4_macro_keep_min_rolling_30d_mdd=-0.020,
     ch4_macro_keep_max_gap_loss_pct_nav=0.50,

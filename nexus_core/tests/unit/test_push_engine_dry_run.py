@@ -2282,11 +2282,11 @@ async def test_ch4_regime_c_and_mdd_liquidate_vs_regime_b_deep_hold(
         await cog.run_tick(at(WED, 11, 0))
     assert h.log_entries("EXIT") == []
 
-    # 30 日 MDD 觸及 -5.0%：P0 強平
+    # 30 日 MDD 觸及 -6.5%：P0 強平
     h.inputs = INPUTS_A
     with patch(
         "services.mdd_guard_service.get_effective_mdd_view",
-        new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.05)),
+        new=AsyncMock(return_value=SimpleNamespace(state="NORMAL", last_dd=-0.065)),
     ):
         await cog.run_tick(at(WED, 11, 5))
     ch4_exits = [r for r in h.log_entries("EXIT") if r.get("channel") == "CH4"]

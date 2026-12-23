@@ -194,9 +194,9 @@ def test_regime_profile_hy_oas_lock_forces_conservative_and_disables_guard_hold(
 
     guard = rp.guard_profile_of(downgraded)
     assert guard is rp.REGIME_PROFILE_CONSERVATIVE
-    assert guard.mdd_design_target_dd == pytest.approx(-0.075)
-    assert guard.mdd_yellow_dd == pytest.approx(-0.050)
-    assert guard.mdd_red_dd == pytest.approx(-0.068)
+    assert guard.mdd_design_target_dd == pytest.approx(-0.100)
+    assert guard.mdd_yellow_dd == pytest.approx(-0.065)
+    assert guard.mdd_red_dd == pytest.approx(-0.090)
 
     # 即時評估函式也強制返回 CONSERVATIVE
     eff = rp.effective_entry_profile(
@@ -712,7 +712,7 @@ def test_exits_ch4_caution_reduce_never_market_liquidate_and_never_weaken_c_mdd(
     liq_mdd = evaluate_ch4_regime_or_mdd_exit(
         "NVDA",
         reg_a,
-        rolling_30d_mdd=-0.055,
+        rolling_30d_mdd=-0.07,
         mdd_level="YELLOW_COOLDOWN",
         hy_oas_tier=TIER_REDUCE,
         breakeven_locked=True,

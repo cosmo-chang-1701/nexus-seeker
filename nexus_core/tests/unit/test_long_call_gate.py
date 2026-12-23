@@ -323,7 +323,7 @@ def test_mdd_rolling_above_line_open() -> None:
 
 def test_mdd_rolling_uses_guard_profile() -> None:
     wide = REGIME_PROFILE_AGGRESSIVE
-    inp = mkt(rolling_30d_mdd=-0.06)
+    inp = mkt(rolling_30d_mdd=-0.08)
     assert g.evaluate_long_call_market_gate(inp).tier == "CLOSED"
     assert g.evaluate_long_call_market_gate(inp, guard_profile=wide).tier == "FULL"
 
@@ -341,13 +341,13 @@ def test_mdd_state_strings_pinned() -> None:
 
 def test_mdd_line_falls_back_for_none_profile() -> None:
     bad: Any = None
-    r = g.evaluate_long_call_market_gate(mkt(rolling_30d_mdd=-0.06), guard_profile=bad)
+    r = g.evaluate_long_call_market_gate(mkt(rolling_30d_mdd=-0.08), guard_profile=bad)
     assert r.tier == "CLOSED" and r.profile == "UNKNOWN"
     assert g.evaluate_long_call_market_gate(mkt(), guard_profile=bad).tier == "FULL"
 
 
 def test_mdd_semantics_match_router() -> None:
-    for lvl, roll in [("NORMAL", -0.06), ("NORMAL", -0.01), ("YELLOW_COOLDOWN", None)]:
+    for lvl, roll in [("NORMAL", -0.08), ("NORMAL", -0.01), ("YELLOW_COOLDOWN", None)]:
         expect = router._mdd_blocks_ch4(roll, lvl)
         got = g.evaluate_long_call_market_gate(
             mkt(mdd_level=lvl, rolling_30d_mdd=roll)

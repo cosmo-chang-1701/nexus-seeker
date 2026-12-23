@@ -26,8 +26,8 @@ __all__ = ["h"]
     "profile,label",
     [
         (REGIME_PROFILE_AGGRESSIVE, "[積極模式 16.0%]"),
-        (REGIME_PROFILE_CONSERVATIVE, "[保守模式 7.5%]"),
-        (None, "[保守模式 7.5%]"),
+        (REGIME_PROFILE_CONSERVATIVE, "[保守模式 10.0%]"),
+        (None, "[保守模式 10.0%]"),
     ],
 )
 def test_profile_mode_label(profile: Optional[RegimeRiskProfile], label: str) -> None:
@@ -35,7 +35,7 @@ def test_profile_mode_label(profile: Optional[RegimeRiskProfile], label: str) ->
 
 
 def test_apply_mode_label_prefixes_once() -> None:
-    label = "[保守模式 7.5%]"
+    label = "[保守模式 10.0%]"
     embed = NexusEmbed(title="標題")
     assert apply_mode_label(embed, label) is embed
     apply_mode_label(embed, label)
@@ -52,7 +52,9 @@ def test_apply_mode_label_respects_title_limit() -> None:
 
 
 def test_apply_mode_label_empty_title() -> None:
-    assert apply_mode_label(NexusEmbed(), "[保守模式 7.5%]").title == "[保守模式 7.5%]"
+    assert (
+        apply_mode_label(NexusEmbed(), "[保守模式 10.0%]").title == "[保守模式 10.0%]"
+    )
 
 
 async def _emit(cog: PushEngineDryRunCog, hour: int, request: SignalRequest) -> None:
@@ -97,7 +99,7 @@ async def test_p0_uses_guard_profile(h: Harness) -> None:
     ):
         await _emit(h.new_cog(), 12, _P0)
     title = h.mocks["notify"].await_args.kwargs["embed"].title
-    assert title == "[保守模式 7.5%] 卡片"
+    assert title == "[保守模式 10.0%] 卡片"
 
 
 async def test_profile_failure_still_sends_with_conservative_label(
@@ -111,7 +113,7 @@ async def test_profile_failure_still_sends_with_conservative_label(
         await _emit(h.new_cog(), 12, _P1)
     h.mocks["notify"].assert_awaited_once()
     title = h.mocks["notify"].await_args.kwargs["embed"].title
-    assert title == "[保守模式 7.5%] 卡片"
+    assert title == "[保守模式 10.0%] 卡片"
 
 
 async def test_silenced_decision_does_not_resolve_label(h: Harness) -> None:

@@ -141,8 +141,8 @@ async def test_regime_profile_service_caution_clamps_guard_to_conservative(
 
     assert guard == REGIME_PROFILE_CONSERVATIVE
     assert guard is not None
-    assert guard.mdd_yellow_dd == pytest.approx(-0.050)
-    assert guard.mdd_red_dd == pytest.approx(-0.068)
+    assert guard.mdd_yellow_dd == pytest.approx(-0.065)
+    assert guard.mdd_red_dd == pytest.approx(-0.090)
     assert "HY OAS 節流：🟡 警戒降速" in desc
     assert "進場：基準（原因：HY OAS 節流鎖定基準模式" in desc
     # MDD 燈號與清倉仍用持久化的擴張版 guard，須如實顯示
@@ -282,8 +282,8 @@ async def test_mdd_eod_job_refreshes_hy_oas_and_forces_conservative_selector(
 ) -> None:
     database.upsert_user_config(_UID, regime_profile_mode=PROFILE_MODE_AUTO)
     await save_profile_state(_UID, _agg_selector())
-    # -7% 回撤在一般情況會保留 GUARD_HOLD=AGGRESSIVE，但 HY OAS REDUCE 須強制壓回雙基準
-    _seed_nav(db_conn, {_D0: 0.0, _D1: -0.07})
+    # -9.5% 回撤在一般情況會保留 GUARD_HOLD=AGGRESSIVE，但 HY OAS REDUCE 須強制壓回雙基準
+    _seed_nav(db_conn, {_D0: 0.0, _D1: -0.095})
 
     hy_reduce = _hy_state(TIER_REDUCE, locked=True, recovery_days=1, hy_oas=465.0)
     inputs = MarketRegimeInputs(
@@ -338,7 +338,7 @@ async def test_mdd_eod_job_hy_oas_failure_never_blocks_mdd_judgement(
             "CONSERVATIVE", "CONSERVATIVE", 0, _D0, "MODE_LOCKED", "A"
         ),
     )
-    _seed_nav(db_conn, {_D0: 0.0, _D1: -0.055})
+    _seed_nav(db_conn, {_D0: 0.0, _D1: -0.07})
 
     notify_mock = AsyncMock(return_value=True)
     with (
@@ -417,7 +417,7 @@ async def test_macro_state_service_hy_oas_tiers_clamping_and_fallback() -> None:
         assert st_norm.allow_channel1 is True
         assert "HY OAS 🟢 常態區" in st_norm.detail_label
 
-        # CAUTION：夾為 CONSERVATIVE (7.5%)
+        # CAUTION：夾為 CONSERVATIVE (10.0%)
         with patch.object(
             macro_state_service,
             "get_hy_oas_state",
@@ -425,7 +425,7 @@ async def test_macro_state_service_hy_oas_tiers_clamping_and_fallback() -> None:
         ):
             st_caut = await macro_state_service.get_shared_macro_state(_UID)
         assert st_caut.risk_mode == "CONSERVATIVE"
-        assert st_caut.mdd_design_target_pct == pytest.approx(7.5)
+        assert st_caut.mdd_design_target_pct == pytest.approx(10.0)
         assert "HY OAS 🟡 警戒降速" in st_caut.detail_label
 
         # REDUCE + 遲滯鎖定：夾為 CONSERVATIVE，關閉積極權益，顯示恢復倒數

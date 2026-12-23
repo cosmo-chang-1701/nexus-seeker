@@ -143,7 +143,7 @@ async def get_entry_profile(
 
 
 def mode_target_label(profile: Optional[RegimeRiskProfile]) -> str:
-    """回傳目前參數組的 MDD 設計目標文字（7.5%／16.0%）。"""
+    """回傳目前參數組的 MDD 設計目標文字（10.0%／16.0%）。"""
     resolved = (
         REGIME_PROFILE_AGGRESSIVE
         if profile is not None and profile.name == "AGGRESSIVE"

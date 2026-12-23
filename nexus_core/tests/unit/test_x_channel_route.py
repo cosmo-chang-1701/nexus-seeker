@@ -64,7 +64,7 @@ MACRO_B = MacroState(
     vts_ratio=0.94,
     allow_channel4=True,
     risk_mode="CONSERVATIVE",
-    mdd_design_target_pct=7.5,
+    mdd_design_target_pct=10.0,
 )
 MACRO_A = MacroState(
     regime="A",

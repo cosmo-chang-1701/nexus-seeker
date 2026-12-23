@@ -231,10 +231,10 @@ def test_baseline_capital_guard_strings() -> None:
 
 def test_baseline_router_and_channel_strings() -> None:
     assert rt.is_channel4_force_liquidate(
-        REGIME_A, rolling_30d_mdd=-0.06, mdd_level="NORMAL"
+        REGIME_A, rolling_30d_mdd=-0.07, mdd_level="NORMAL"
     ) == (
         True,
-        ("30 日滾動 MDD -6.00% ≤ -5.0%：通道 4 既有部位立即 P0 清倉轉泊 BOXX",),
+        ("30 日滾動 MDD -7.00% ≤ -6.5%：通道 4 既有部位立即 P0 清倉轉泊 BOXX",),
     )
     topup = _ch1(held_stage=0, held_shares=30, stage0_avg_cost=98.0)
     assert c1.evaluate_channel1(topup, REGIME_A, NOON).reasons == (
@@ -565,7 +565,7 @@ def test_force_liquidate_follows_guard_profile() -> None:
             "T", REGIME_A, rolling_30d_mdd=dd, guard_profile=guard
         ).should_act
 
-    assert exit_for(-0.06, CON) is True
+    assert exit_for(-0.065, CON) is True
     assert exit_for(-0.09, AGG) is False
     assert exit_for(-0.10, AGG) is True
     liquidate, reasons = rt.is_channel4_force_liquidate(
@@ -585,13 +585,13 @@ def test_route_and_entry_follow_guard_profile() -> None:
             15.0,
             0.9,
             False,
-            rolling_30d_mdd=-0.06,
+            rolling_30d_mdd=-0.08,
             guard_profile=guard,
         )
 
     assert route(CON).allow_channel4 is False
     assert route(AGG).allow_channel4 is True
-    inputs = _ch4(rolling_30d_mdd=-0.06)
+    inputs = _ch4(rolling_30d_mdd=-0.08)
     assert c4.evaluate_channel4(inputs, route(AGG), NOON).status == "BLOCKED"
     r = c4.evaluate_channel4(inputs, route(AGG), NOON, guard_profile=AGG)
     assert r.status == "ENTRY", r.reasons

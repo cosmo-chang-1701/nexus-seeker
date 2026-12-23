@@ -359,7 +359,7 @@ async def test_fetch_regime_observation_passes_raw_vts(vts: Optional[float]) -> 
 
 
 @pytest.mark.asyncio
-async def test_mdd_eod_job_caution_does_not_create_red_at_minus_seven(
+async def test_mdd_eod_job_caution_does_not_create_red_at_conservative_red_line(
     db_conn: Any,
 ) -> None:
     uid = 905777
@@ -370,7 +370,7 @@ async def test_mdd_eod_job_caution_does_not_create_red_at_minus_seven(
     db_conn.commit()
     database.upsert_user_config(uid, regime_profile_mode=rp.PROFILE_MODE_AUTO)
     await save_profile_state(uid, replace(_aggressive(), reason_code="ACTIVE"))
-    _seed_nav(db_conn, dict(zip(days, (0.0, -0.03, -0.07))), uid=uid)
+    _seed_nav(db_conn, dict(zip(days, (0.0, -0.03, -0.095))), uid=uid)
 
     caution = replace(
         INITIAL_HY_OAS_STATE, effective_tier=TIER_CAUTION, hysteresis_locked=True
