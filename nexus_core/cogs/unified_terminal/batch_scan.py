@@ -3,11 +3,14 @@
 import asyncio
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Optional
 
 import discord
 
+from market_analysis.sentiment.max_pain import select_magnet_pain
 from market_analysis.x_guards import MacroState
+from market_time import ny_tz
 from services import macro_state_service, market_data_service
 
 from cogs.embed_builder import create_error_embed, build_radar_scan_embed
@@ -268,9 +271,13 @@ class BatchScanMixin:
                 c_val = quote.get("c") if quote else 0.0
                 current_price = float(c_val) if c_val is not None else 0.0
 
-                mp_data = r.get("max_pain")
-                mp_val = mp_data.get("max_pain") if isinstance(mp_data, dict) else 0.0
-                max_pain_val = float(mp_val) if mp_val is not None else 0.0
+                # 近到期痛點不具磁吸意義：僅採 DTE 合格的痛點
+                magnet = select_magnet_pain(
+                    r.get("max_pain"),
+                    r.get("month_max_pains"),
+                    datetime.now(ny_tz).date(),
+                )
+                max_pain_val = magnet["max_pain"] if magnet else 0.0
 
                 gex_data = r.get("gex_profile_data", {})
                 pw_val = gex_data.get("put_wall") if gex_data else 0.0

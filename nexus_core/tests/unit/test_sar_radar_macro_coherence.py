@@ -1,11 +1,15 @@
 """雷達／即時洞察一致性：負 Gamma 否決 Max Pain 磁吸，與「禁賣Put」標示。"""
 
+from datetime import date, timedelta
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 from cogs.embed_builders.market_embeds import build_radar_scan_embed
 from market_analysis.insight_generator import compute_realtime_insights
+
+# 磁吸判讀只採 DTE >= 5 的到期日
+_FAR_EXPIRY = (date.today() + timedelta(days=10)).isoformat()
 
 
 def _scan(put_wall: float) -> list[dict[str, Any]]:
@@ -22,7 +26,7 @@ def _scan(put_wall: float) -> list[dict[str, Any]]:
             "dte_er": 5,
             "skew": 0.5,
             "skew_percentile": 60.0,
-            "max_pain": {"max_pain": 120.0},
+            "max_pain": {"max_pain": 120.0, "expiry": _FAR_EXPIRY},
             "uoa": [],
             "gex_metrics": {"put_wall": put_wall, "call_wall": 0.0},
             "psq_result": {
@@ -110,7 +114,7 @@ def _insight(**over: Any) -> str:
         "gex_status": "NEGATIVE_GAMMA_ZONE",
     }
     data.update(over)
-    return compute_realtime_insights(data)
+    return compute_realtime_insights(data, magnet_available=True)
 
 
 def test_insight_neg_non_crisis_has_no_bullish_advice() -> None:

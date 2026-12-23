@@ -16,9 +16,9 @@
 3. 因此，最大痛點猶如一個動態重力中心（Gravity Well）。當價格出現極端偏離時，將觸發強烈的均值回歸磁吸效應。
 
 ### 1.3 多 DTE 重力過濾體系 (Multi-DTE Gravity Ladder)
-單一到期日的最大痛點容易受到單一合約主力異動的干擾。Nexus Seeker 建立了涵蓋「末日到期（0–1 DTE）」與「次週/遠期到期（2–14 DTE）」的雙軌重力過濾體系：
-- **0–1 DTE 末日磁吸**：末日合約 Gamma 爆發，微小的價格波動即引發做市商巨額 Delta 調倉，極端偏離時磁吸力道最強。
-- **2–14 DTE 次週痛點壓制**：次週痛點反映中期籌碼壁壘。若現價大幅高於次週痛點，代表上方未平倉 Call 牆沉重，上方空間嚴重受限，將觸發下行磁吸預警。
+單一到期日的最大痛點容易受到單一合約主力異動的干擾；近到期痛點又會在數日內失效。因此磁吸判讀只採 $\text{DTE} \ge 5$（`MAGNET_MIN_DTE`）的到期日：
+- **磁吸痛點**：主痛點合格就用主痛點，否則取月內最近的合格痛點；都沒有則不產生任何磁吸警示、標籤或操作建議。
+- **5–14 DTE 次週痛點壓制**：次週痛點反映中期籌碼壁壘。若現價大幅高於該痛點，代表上方未平倉 Call 牆沉重，上方空間嚴重受限，將觸發下行磁吸預警。
 
 ---
 
@@ -73,14 +73,12 @@ $$\text{Max Pain} = \arg\min_{S \in \mathcal{K}_{\text{valid}}} \text{Pain}(S)$$
 計算現價 $S$ 相對於各到期日最大痛點的偏離百分比：
 $$\text{dev} = \frac{S - \text{MP}}{\text{MP}} \times 100\%$$
 
-系統建立雙重判定階梯：
-1. **末日痛點階梯 ($0 \le \text{DTE} \le 1$)**：
-   $$|\text{dev}| > 8.0\% \implies \text{觸發【做市商末日對沖磁吸力】}$$
-   - 若 $\text{dev} > 0$（現價顯著高於痛點），判定強烈下行引力：`mp_gravity_strong_down = True`。
-   - 若 $\text{dev} < 0$（現價顯著低於痛點），判定強烈向上修復引力。
-     負 Gamma（`is_neg_gamma`）時做市商順勢賣壓、向上磁吸不成立：略過該到期日，不附「向上末日磁吸」洞察，狀態標籤維持「負Gamma ⚠️」。
-2. **次週/遠期痛點階梯 ($1 < \text{DTE} \le 14$)**：
+判定分兩步：
+1. **磁吸痛點挑選**（`max_pain.py::select_magnet_pain()`）：主痛點 $\text{DTE} \ge$ `MAGNET_MIN_DTE`（$5$）時用主痛點，否則取 `month_max_pains` 中合格且最近者；到期日缺值、無法解析（含 `"WEEKLY"`）、痛點非正有限值或已觸發斷路器一律不可用。批次雷達的磁吸標籤、EM 下緣磁吸洞察、戰術欄的磁吸／壓回字句與高階磁吸過濾皆以此結果重新計算偏離；即時洞察僅在磁吸痛點偏離 $> 10\%$ 時採用它，否則主痛點偏離 $> 10\%$ 時仍以主痛點呼叫（磁吸不可用，保留底牆危機等風險警示）；沒有合格痛點時標籤回到「正常運行」（負 Gamma、結構未止跌、動能轉弱等風險標籤照舊，改看主痛點偏離）。
+2. **次週/遠期痛點階梯 ($5 \le \text{DTE} \le 14$)**：
    $$\text{dev} > +10.0\% \implies \text{觸發【下行磁吸預警 ⚠️】，上方空間受限，標記 } \text{mp_gravity_strong_down} = \text{True}$$
+
+$\text{DTE} < 5$ 的痛點不設 `mp_gravity_strong_down`，不會單獨促成「三重結構性風險合流」。
 
 ---
 
@@ -104,12 +102,12 @@ flowchart TD
     CBCheck -- 否 --> MultiDTE[遍歷月度合約計算各 DTE 痛點]
 
     MultiDTE --> GravityLadder{DTE 階梯評估}
-    GravityLadder -->|0 <= DTE <= 1 且 |dev| > 8%| NearGravity["觸發: 末日對沖磁吸力 ⚠️<br/>dev>0 設 mp_gravity_strong_down=True"]
-    GravityLadder -->|1 < DTE <= 14 且 dev > +10%| FarGravity["觸發: 下行磁吸預警 ⚠️<br/>設 mp_gravity_strong_down=True"]
+    GravityLadder -->|DTE < 5| Muted[不作磁吸判讀]
+    GravityLadder -->|5 <= DTE <= 14 且 dev > +10%| FarGravity["觸發: 下行磁吸預警 ⚠️<br/>設 mp_gravity_strong_down=True"]
     GravityLadder -->|正常範圍| NormalState[正常運行 / 磁吸回升]
 
     NormalState --> SaveCache[非同步寫回 SQLite market_cache]
-    NearGravity --> SaveCache
+    Muted --> SaveCache
     FarGravity --> SaveCache
     TriggerCB --> ReturnDegraded[返回降級 EM 數據]
     SaveCache --> Complete([輸出量化雷達欄位])
@@ -131,8 +129,8 @@ flowchart TD
 | `_STRADDLE_EM_MIN_DTE` / `_STRADDLE_EM_TARGET_DTE` / `_STRADDLE_EM_MAX_DTE` | `2` / `7` / `14` 天 | 跨式到期日選擇範圍與目標：排除 0/1-DTE，取最接近一週者 | `nexus_core/market_analysis/sentiment/iv_metrics.py` |
 | `weekly_days_baseline` | `7.0` 天 | 預期波幅時間標準化週基準天數 | `nexus_core/market_analysis/sentiment/iv_metrics.py` |
 | `_IV_STRADDLE_SCALE_MISMATCH` | `4.0` 倍 | 即時 IV 與跨式反推 IV 相差超過此倍數判定為尺度錯誤，改用跨式反推值 | `nexus_core/market_analysis/sentiment/iv_metrics.py` |
-| `near_dte_dev_limit` | `8.0%` | 0–1 DTE 末日合約偏離觸發磁吸的百分比門檻 | `nexus_core/cogs/embed_builders/market_embeds.py` |
-| `far_dte_dev_limit` | `10.0%` | 2–14 DTE 次週合約正偏離觸發下行壓制的百分比門檻 | `nexus_core/cogs/embed_builders/market_embeds.py` |
+| `MAGNET_MIN_DTE` | `5` 天 | 磁吸警示、標籤與操作建議的最小 DTE | `nexus_core/market_analysis/sentiment/max_pain.py` |
+| `far_dte_dev_limit` | `10.0%` | 5–14 DTE 合約正偏離觸發下行壓制的百分比門檻 | `nexus_core/cogs/embed_builders/market_embeds.py` |
 | `min_volatility_floor` | `0.15` ($15.0\%$) | 所有預期波幅計算降級失敗時的年化波動率絕對底線 | `nexus_core/market_analysis/sentiment/iv_metrics.py` |
 
 ---
@@ -175,17 +173,17 @@ if spot_price > 0 and abs(max_pain - spot_price) / spot_price > 0.30:
 - **3-DTE 的殘餘偏差**：縮放用的是日曆日。當最接近 7 天的到期日只有 3 DTE（例如週二看週五），$\sqrt{7/3}$ 把 3 個日曆日（可能只含 2~3 個交易日）當成 3/7 週，2026-09-22 的快照量測到中位數偏高約 20%。若 `calibration micro-report` 的「週EM相對7DTE直接量測之比值」在 DTE 4–14 組持續偏離 1.0 超過 ±10%，再評估改用交易日縮放 $\sqrt{5 / \text{交易日數}}$。
 - **退回 IV 公式的頻率**：只剩 0/1-DTE 的標的（多為週選流動性差的小型股）會退回 $S \sigma \sqrt{7/365}$；若 `[Straddle-Implied EM]` 日誌在自選標的中大量缺席，檢查到期日清單是否只含週選。
 
-### 5.2a 結算日痛點引力警告 (Settlement-Day Gravity Overlay)
-§2.3 的末日痛點階梯原本只以文字指引呈現，`/x` 的開倉評級與倉位都不受影響。現以 `max_pain.py::find_settlement_gravity()` 從 30 天內各到期日痛點中挑出最近一檔滿足下列條件者：
-- $0 \le \text{DTE} \le$ `SETTLEMENT_GRAVITY_MAX_DTE`（$1$）；到期當日 16:00 ET 之後該檔已結算，不列入。
-- `SETTLEMENT_GRAVITY_MIN_DIST_PCT`（$3\%$）$< |\text{偏離}| \le$ `SETTLEMENT_GRAVITY_MAX_DIST_PCT`（$30\%$，與 §5.1 斷路器同門檻）。
-
-命中時：(1) 分析中心在 📌 體制結論句尾追加 `⚠️ 結算日引力 DTE{n}` 短註（斷路器觸發時不加；2026-12 起「結算價操作指引」段落已自 /x 移除，見 §5.7）；**負 Gamma（局部短 Gamma、全鏈淨 GEX<0 或現價低於 PutWall）時改為短註 `⚠️ 結算日風險 DTE{n}`（不再宣稱「Gamma 釘住效應最強」）**（僅呈現，賣方前提「結算窗❌」不變）；(2) 結算日痛點偏離不再列入 Kelly 資料降級原因、不縮減風險額度（日曆狀態，已由賣方前提「結算窗❌」把關；2026-11-13 #226）（見 [`../risk_portfolio/02_vix_battle_ladder_and_kelly.md`](../risk_portfolio/02_vix_battle_ladder_and_kelly.md) §5.1b）。
+### 5.2a 近到期痛點不作磁吸判讀 (Near-Expiry Magnet Mute)
+$\text{DTE} < 5$ 的 Max Pain 不產生磁吸警示、磁吸標籤或磁吸操作建議（挑選規則見 §2.3）：
+- 批次雷達與高階磁吸過濾只採 `select_magnet_pain()` 的結果；沒有合格痛點時過濾器判為不符。
+- `compute_realtime_insights(data, magnet_available=False)` 預設不可用：只陳述偏差百分比，不寫磁吸效應或拉回壓力，也不給以磁吸為理由的操作建議。
+- `get_scenario_guidance(..., magnet_available=False)` 偏離超過門檻時僅陳述痛點價位。
+- `/x` 已移除結算日引力／結算日風險短註。
 
 **個股週一／週三到期**：Nasdaq／MIAX 自 2026-01-26 起對合格個股（含 MU 等大型股）掛牌週一、週三到期，`get_all_option_expiries()` 不做星期過濾是正確行為；DTE ≤ 7 的非週五到期標為「期中特約/末日週線」。
 
 ### 5.2b 結算後重心轉移提示（僅 /x）
-第一檔未結算痛點（DTE $\le$ `SETTLEMENT_GRAVITY_MAX_DTE`，未結算判定同 `find_settlement_gravity`）與其後一檔痛點的差距 $|MP_{next} - MP_{front}| / \text{Spot} \ge$ `_MP_SHIFT_MIN_PCT`（$3\%$，PRE_CALIBRATION／僅呈現；刻意不沿用 `SETTLEMENT_GRAVITY_MIN_DIST_PCT`）時，📌 體制結論句尾追加 `結算後重心轉移` 短註（2026-12 起不再有獨立的「結算價操作指引」段落，原 `重心轉移：前檔 $痛點 → 次檔 $痛點 (±x%)，結算後釘住失效` 長句已移除；短註不附兩檔價位；📌 句列的是最近週選與最近月線痛點，不保證就是本節比較的前檔與次檔，見 §5.7）；無效痛點（缺值、NaN、$\le 0$）先濾除再取前兩檔。不影響評級、Kelly 與引力判定。
+第一檔未結算痛點（DTE $\le$ `SETTLEMENT_GRAVITY_MAX_DTE`，未結算判定：DTE<0 跳過、到期當日 16:00 ET 後視為已結算）與其後一檔痛點的差距 $|MP_{next} - MP_{front}| / \text{Spot} \ge$ `_MP_SHIFT_MIN_PCT`（$3\%$，PRE_CALIBRATION／僅呈現）時，📌 體制結論句尾追加 `結算後重心轉移` 短註（2026-12 起不再有獨立的「結算價操作指引」段落，原 `重心轉移：前檔 $痛點 → 次檔 $痛點 (±x%)，結算後釘住失效` 長句已移除；短註不附兩檔價位；📌 句列的是最近週選與最近月線痛點，不保證就是本節比較的前檔與次檔，見 §5.7）；無效痛點（缺值、NaN、$\le 0$）先濾除再取前兩檔。不影響評級與 Kelly。
 
 ### 5.3 買賣價差過大與零成交量防護 (Wide Bid-Ask Spread Guard)
 若 ATM 期權無有效成交價且未提供 Bid/Ask 報價（`call_mid <= 0` 且 `put_mid <= 0`），系統自動跳過 Straddle 計算，平滑切換至 BSM 公式與歷史波動率降級管線，確保不拋出未捕捉異常。
@@ -211,7 +209,7 @@ $$F_{\text{split}} = \prod_{i:\ t_i \ge t_{\text{now}} - 30\text{d}} r_i$$
 
 ### 5.x 負 Gamma 否決 Max Pain 磁吸（雷達與即時洞察）
 
-Max Pain 向上磁吸只在做市商處於正 Gamma 時成立。批次雷達（`build_radar_scan_embed`）在 `is_neg_gamma` 為真時不印「多頭磁吸引力／限價捕獵／坑底捕獸夾」；若已有限價買單，改提示「負 Gamma 環境 Max Pain 磁吸不成立，建議重新評估」。`compute_realtime_insights` 的非危機路徑遇 `gex_status` 含 NEG 且現價低於 Max Pain 時，不稱磁吸效應、不推薦 CSP／Long Call／Bull Put Spread／逢低吸納，改為禁賣 Put 與左側接刀、持股可賣 Covered Call 防禦。負 Gamma 否決一律優先於 Max Pain 偏離度。
+Max Pain 向上磁吸只在做市商處於正 Gamma 時成立。批次雷達（`build_radar_scan_embed`）在 `is_neg_gamma` 為真時（以下磁吸字句僅在有合格磁吸痛點時出現，見 §5.2a）不印「多頭磁吸引力／限價捕獵／坑底捕獸夾」；若已有限價買單，改提示「負 Gamma 環境 Max Pain 磁吸不成立，建議重新評估」。`compute_realtime_insights` 的非危機路徑遇 `gex_status` 含 NEG 且現價低於 Max Pain 時，不稱磁吸效應、不推薦 CSP／Long Call／Bull Put Spread／逢低吸納，改為禁賣 Put 與左側接刀、持股可賣 Covered Call 防禦。負 Gamma 否決一律優先於 Max Pain 偏離度。
 
 ### 5.x Max Pain 磁吸僅在正 Gamma 成立（/x 雷達，2026-10-17）
 
@@ -221,11 +219,11 @@ Max Pain 向上磁吸只在做市商處於正 Gamma 時成立。批次雷達（`
 
 欄位標示為「7 日 1σ（到期日 跨式 ×√(7/DTE)）」，到期日與 DTE 由 `_select_straddle_expiry()` 提供（與 EM 計算同一定義）。只要 `reference_spot_price` 與週度 EM 皆有值（與 IV 來源無關），區間即以 `reference_spot_price`（跨式定價當下的現價）為中心：盤中標「現價」，盤後／盤前標「最新收盤」；因盤後 `quote.pc` 是**昨日**收盤，不得再用前收為中心。`reference_spot_price` 不可得時沿用前收並標「前收」。雷達與 Max Pain 路徑不變。
 
-**結算前 1σ 與依體制指引（僅 /x；2026-12 起 /x 不再顯示，見 §5.7）**：有 `straddle_implied_iv` 且 DTE ≥ 1 時，痛點列尾附 `±$x`，σ_exp = straddle_iv × 現價 × √(DTE/365)；DTE 0 改用同日交易時間：美東 09:30 前取整個常規盤、盤中取（距 16:00 分鐘數 / 390）、16:00 後不顯示，σ = straddle_iv × 現價 × √(該比例/252)（交易日 1/252 基準，與 DTE ≥ 1 的日曆 1/365 基準不同，僅呈現）。`get_scenario_guidance` 依序判定：(1) Long Gamma 釘住效應成立 → 以釘住履約價（CallWall）為主、痛點僅供參考；(2) 現價與痛點距離超過最近到期的結算前 1σ → 「收斂機率低」；(3) 其餘維持原三種文案。`find_settlement_gravity` 偵測條件不變；負 Gamma 時 overlay 改標「⚠️ 結算日風險」並述「負Gamma 下波動放大，避免追價新倉」（不再宣稱釘住效應），正 Gamma 維持「⚠️ 結算日引力」；結算日痛點偏離不再列入 Kelly 降級原因、無額度縮減；賣方前提「結算窗❌」與 overlay 不變（2026-11-13 #226）。　方向性文案（高於／低於痛點）會標明所用痛點的到期日（如 `10/23 痛點`，週五當天頭條痛點滾到下週五，價位見上方 Max Pain 清單）；負 Gamma（局部短 Gamma、全鏈淨 GEX<0 或現價低於 PutWall）時「低於痛點」改述「負Gamma，10/23 痛點磁吸不成立。」並以紅色呈現，不再宣稱回升動能；「高於痛點」的下拉壓制不受影響。
+**結算前 1σ 與依體制指引（僅 /x；2026-12 起 /x 不再顯示，見 §5.7）**：有 `straddle_implied_iv` 且 DTE ≥ 1 時，痛點列尾附 `±$x`，σ_exp = straddle_iv × 現價 × √(DTE/365)；DTE 0 改用同日交易時間：美東 09:30 前取整個常規盤、盤中取（距 16:00 分鐘數 / 390）、16:00 後不顯示，σ = straddle_iv × 現價 × √(該比例/252)（交易日 1/252 基準，與 DTE ≥ 1 的日曆 1/365 基準不同，僅呈現）。`get_scenario_guidance` 依序判定：(1) Long Gamma 釘住效應成立 → 以釘住履約價（CallWall）為主、痛點僅供參考；(2) 現價與痛點距離超過最近到期的結算前 1σ → 「收斂機率低」；(3) 其餘維持原三種文案。結算日引力偵測與短註已移除（見 §5.2a）；結算日痛點偏離不列入 Kelly 降級原因、無額度縮減（2026-11-13 #226）。方向性文案（高於／低於痛點）會標明所用痛點的到期日（如 `10/23 痛點`，週五當天頭條痛點滾到下週五，價位見上方 Max Pain 清單）；負 Gamma（局部短 Gamma、全鏈淨 GEX<0 或現價低於 PutWall）時「低於痛點」改述「負Gamma，10/23 痛點磁吸不成立。」並以紅色呈現，不再宣稱回升動能；「高於痛點」的下拉壓制不受影響。
 
 ### 5.7 /x 價差口徑、統一現價、月線 OpEx 分類與痛點呈現（2026-12，僅呈現）
 
-`/x` 奧卡姆版面對本檔相關呈現做了下列修訂；`find_settlement_gravity()`、斷路器、Max Pain 計算與 Kelly 賣方前提「結算窗」的偵測**一律不動**，只改顯示層。
+`/x` 奧卡姆版面對本檔相關呈現做了下列修訂；斷路器與 Max Pain 計算**一律不動**，只改顯示層。
 
 1. **價差口徑**：全面板的距離一律為帶號的
 $$\text{Spread\%} = \frac{\text{target} - \text{spot}}{\text{spot}} \times 100$$
@@ -233,7 +231,7 @@ $$\text{Spread\%} = \frac{\text{target} - \text{spot}}{\text{spot}} \times 100$$
 2. **統一現價**：`/x` 所有 %（GEX 各列、Max Pain、HVN／LVN、VWAP、擠壓停損、UOA 穿價重核對、Kelly 名目）共用同一個面板 spot。取值順序：即時 quote `c`（$> 0$）→ 日線最後一根收盤 `data["price"]` → GEX 快照 `spot`；唯一例外是 quote 帶有 `c` 欄位但 $\le 0$ 時，GEX 快照 `spot` 優先，其不可用才退回 `data["price"]`。沒有即時報價（`c` 缺值或 $\le 0$）時第 1 行印 `{標籤}: $X（暫無即時報價）`：分母取自日線 `data["price"]` 時，標籤依時段為 `前日收盤價`（盤前）、`日線最新價`（盤中，今日 K 棒未收完）、`日線收盤價`（盤後或休市）；分母回退到 GEX 快照 `spot` 時標 `快照現價`（`c` 缺值且日線價也無法作分母，或 `c` 存在但 $\le 0$ 且快照可用）；完全沒有價格才印 `現價: --（暫無即時報價）`。
 3. **月線 OpEx 判定**（`market_analysis/option_expiry_calendar.py`）：月線 OpEx 為當月**第三個週五**；若該日 NYSE 休市則提前到前一個交易日（`monthly_opex_date(year, month)`，假日一律透過 `market_time.is_nyse_trading_day`，不自建假日表）。`is_monthly_opex()`／`classify_expiry()` 以此判定，不再用「DTE $> 14$ 即月線主力」：該舊式在 2026-12-02 會把 12-24（週四，因 12-25 休市提前）DTE 22 標成月線，也只是碰巧把 12-18（DTE 16）標對。其餘到期日為「週選」。
 4. **📌 只保留最近週選與月線**：`nearest_weekly_and_monthly(month_max_pains, now_ny)` 回傳「最近一檔未結算的非月線」與「最近一檔未結算的月線」，皆需 `max_pain > 0`；已結算判定比照 `max_pain.py`——到期日當天美東 `_EXPIRY_SETTLE_HOUR_ET`（16，PRE_CALIBRATION）之後視為已結算。標籤由 `pain_label()` 組成：月線 → `月線 OpEx MM-DD`；週五週選 → `週五痛點`；其他 → `MM-DD 週選痛點`。例：`週五痛點 $310.00 (-6.77%)／月線 OpEx 12-18 $295.00 (-11.28%)`。
-5. **移除項目**：`/x` 不再顯示「結算價操作指引」段落（含 `get_scenario_guidance` 文案、結算前 1σ `±$x` 與「結算引力／結算轉移」overlay 長句；引力與重心轉移改成 📌 句尾的 `⚠️ 結算日引力 DTE{n}`／`⚠️ 結算日風險 DTE{n}`／`結算後重心轉移` 短註）、Max Pain 四檔清單，以及「釘住履約價 = CallWall」的描述（釘住目標改為 Pin Magnet，見 [`../microstructure/02_wall_physical_constraints.md`](../microstructure/02_wall_physical_constraints.md) §5 第 8 點）。`get_scenario_guidance` 等 helper 仍保留於模組內供其他測試引用，但不再接進 /x。
+5. **移除項目**：`/x` 不再顯示「結算價操作指引」段落（含 `get_scenario_guidance` 文案、結算前 1σ `±$x` 與「結算引力／結算轉移」overlay 長句；重心轉移改成 📌 句尾的 `結算後重心轉移` 短註）、Max Pain 四檔清單，以及「釘住履約價 = CallWall」的描述（釘住目標改為 Pin Magnet，見 [`../microstructure/02_wall_physical_constraints.md`](../microstructure/02_wall_physical_constraints.md) §5 第 8 點）。`get_scenario_guidance` 等 helper 仍保留於模組內供其他測試引用，但不再接進 /x。
 6. **7 日 1σ 區間與 $\sqrt{7/\text{DTE}}$ 近似值註記**：面板欄位為 `7日 1σ 區間: $lo ~ $hi (±$em…)`。跨式 EM 以 $\sqrt{7/\text{DTE}}$ 由 DTE $\in [2,14]$ 的到期日外推為 7 日（§5.2），本質是近似；7 天內（`events_within(catalysts, 168)`）有關鍵事件（非農、CPI、FOMC、ISM、PCE、財報）時，後綴加 `，近似值，含 {A/B…} 集中波動風險`（名稱以「/」連接），提醒事件日集中波動使平方根時間縮放失真。區間以 `expected_move_context.reference_price`（沒有則用面板 spot）為中心；中心價與面板 spot 相差超過 $\$0.005$ 時加 `，基準 {盤前現價|現價|前日收盤價} $x`：`reference_label` 為「現價」時依時段標 `盤前現價`（盤前）或 `現價`（其他時段），否則標 `前日收盤價`。IV 有值但週度 EM 缺值或 $\le 0$ 時整行不印，改在 ℹ️ 折疊列加 `7日 1σ 區間`（IV 本身缺值時只加 `市場 IV`）。事件加載（`event_loading_applied`）且沒有 `straddle_implied_iv` 時，EM 由 IV 推得（$\text{EM} \propto \text{IV}$），/x 將 EM 除以引擎的事件加載倍數（1.4，見 `iv_metrics._should_apply_event_loading()`）還原（見 [`04_ivr_regime_and_seller_lockout.md`](04_ivr_regime_and_seller_lockout.md) §5.4）；有跨式反推 IV 時 EM 不受 ×1.4 影響。引擎端的 ×1.4 行為與 IVR／推播的使用**不變**。
 7. **遠月痛點快照年齡後綴（僅呈現）**：📌 句中的週選／月線痛點若來自快照（`month_max_pains` 項目帶 `snapshot_age_s` 鍵），標籤後無空格追加後綴：值為 `None` → `(快照)`；小於 3600 秒 → `(快照{max(1, round(age/60))}m)`；其餘 → `(快照{max(1, round(age/3600))}h)`，例如 `月線 OpEx 10-16(快照13m)`。沒有該鍵（即時列）與頭條 fallback 不加後綴。資料來源：`/x` 深度分析對 30 天內到期日，除「最近一個未結算」到期日（`dte == 0` 且美東時間已達 `_EXPIRY_SETTLE_HOUR_ET` 者視為已結算，與 `nearest_weekly_and_monthly` 同規則）仍即時計算外，其餘到期日改走 edge 快照（`max_cache_age_s = 1800` 秒）；`snapshot_age_s` 由 `time.time() - data_as_of` 計算，小於 60 秒視同即時而省略該鍵，`data_as_of` 缺失（年齡未知）為 `None`。同理 `fetch_gaps`（欄位代號 → `cooldown`／`timeout`／`queue_full`／`busy`）會在 ℹ️ 折疊列最前面標示「排隊逾時：IV·UOA」等缺欄原因；僅呈現，不進 `data_fail_closed_reasons`、進場閘門或 Kelly。
 
@@ -242,12 +240,12 @@ $$\text{Spread\%} = \frac{\text{target} - \text{spot}}{\text{spot}} \times 100$$
 - **預期波幅雙軌計算引擎**:
   - `nexus_core/market_analysis/sentiment/iv_metrics.py`: `_calculate_straddle_implied_em()`, `fetch_and_calculate_iv_metrics()`, `straddle_implied_annual_iv()`, `_select_term_expiries()`
 - **最大痛點最佳化與快取斷路器**:
-  - `nexus_core/market_analysis/sentiment/max_pain.py`: `_calculate_max_pain_with_weights()`, `get_unified_max_pain()`, `_calculate_max_pain_raw()`, `select_default_expiry()`
+  - `nexus_core/market_analysis/sentiment/max_pain.py`: `_calculate_max_pain_with_weights()`, `get_unified_max_pain()`, `_calculate_max_pain_raw()`, `select_default_expiry()`, `select_magnet_pain()`
   - `nexus_core/database/market_cache.py`: `get_market_cache()`（`near_term` 快取列選擇）
 - **/x 月線 OpEx 與痛點挑選（leaf）**:
   - `nexus_core/market_analysis/option_expiry_calendar.py`: `monthly_opex_date()`, `is_monthly_opex()`, `classify_expiry()`, `nearest_weekly_and_monthly()`, `pain_label()`
   - `nexus_core/market_analysis/gex_pin_structure.py`: `signed_pct()`, `fmt_signed_pct()`
 - **多 DTE 重力過濾與終端雷達狀態整合**:
-  - `nexus_core/cogs/embed_builders/market_embeds.py`: lines 892–929 (多週期引力階梯), lines 1048–1055 (EM Z-Score 渲染)
+  - `nexus_core/cogs/embed_builders/market_embeds.py`: `build_radar_scan_embed()` (多週期引力階梯與 EM Z-Score 渲染)
 - **本地 SQLite 預熱快取資料表定義**:
   - `nexus_core/database/schema.py`: `market_cache` 資料表結構

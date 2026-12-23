@@ -38,7 +38,6 @@ from market_analysis.ivr_strategy_gate import is_selling_locked_by_ivr
 from market_analysis.sentiment.max_pain import (
     _EXPIRY_SETTLE_HOUR_ET,
     SETTLEMENT_GRAVITY_MAX_DTE,
-    find_settlement_gravity,
 )
 from market_analysis.gex_wall_depth import (
     is_wall_depth_sufficient,
@@ -378,14 +377,16 @@ def get_scenario_guidance(
     pin_strike: float | None = None,
     expiry: str | None = None,
     negative_gamma: bool = False,
+    magnet_available: bool = False,
 ) -> str:
     """Generate Max Pain settlement guidance from the spot/Max Pain spread.
 
     expiry（ISO YYYY-MM-DD）供方向性文案標明痛點所屬到期日；negative_gamma 為 True 時
     「價低於痛點」不再宣稱向上磁吸（負 Gamma 下做市商順勢賣壓，磁吸不成立）。
+    magnet_available 為 False（痛點 DTE 不足，見 `select_magnet_pain`）時僅陳述痛點價位。
     """
     if max_pain <= 0.0:
-        return "期權未平倉量數據不足，無法評估結算磁吸效應。"
+        return "期權未平倉量數據不足，無法評估結算痛點。"
     if pin_strike is not None:
         return (
             f"Long Gamma 釘住 ${pin_strike:.2f} 為主；痛點 ${max_pain:.2f} 僅供參考。"
@@ -405,6 +406,11 @@ def get_scenario_guidance(
             mp_label = f"{_ed.month:02d}/{_ed.day:02d}"
         except ValueError:
             mp_label = ""
+
+    if not magnet_available and abs(spread_pct) > threshold:
+        if mp_label:
+            return f"{mp_label} 痛點 ${max_pain:.2f}。"
+        return f"最大痛點 ${max_pain:.2f}。"
 
     if spread_pct > threshold:
         if mp_label:
@@ -1047,7 +1053,6 @@ RVOL_EXPANSION_THRESHOLD: float = _ENTRY_VOLUME_SURGE_MULTIPLIER
 # PRE_CALIBRATION／僅呈現：陽線量比低於此值且 15m 空方動能加速 → 疑似熊旗（無量反彈）
 _LOW_VOLUME_BOUNCE_RVOL: float = 0.7
 # PRE_CALIBRATION／僅呈現：次週痛點與即期痛點相差達此 % 才提示結算後重心轉移
-# （刻意不沿用 SETTLEMENT_GRAVITY_MIN_DIST_PCT，兩者語意不同）
 _MP_SHIFT_MIN_PCT: float = 3.0
 # PRE_CALIBRATION／僅呈現：Volume PCR 結構背離下緣（< 此值且 Skew 高分位 → High Divergence）
 _PCR_DIVERGENCE_LOW: float = 0.40
@@ -1058,7 +1063,7 @@ _PCR_BULLISH_NEUTRAL: float = 0.90
 def _settlement_shift_overlay(month_mps: Any, price: float) -> Optional[str]:
     """第一檔未結算痛點（DTE<=SETTLEMENT_GRAVITY_MAX_DTE）與次檔痛點差距 >= _MP_SHIFT_MIN_PCT 時回傳提示。
 
-    未結算判定同 `find_settlement_gravity`：DTE<0 跳過；DTE=0 且已過 16:00 ET 視為已結算。
+    未結算判定：DTE<0 跳過；DTE=0 且已過 16:00 ET 視為已結算。
     """
     if not isinstance(month_mps, list) or price <= 0:
         return None
@@ -1620,11 +1625,6 @@ def _fill_gex_view(
         )
 
     # --- 體制結論尾註 ---
-    if not cb_triggered:
-        gravity = find_settlement_gravity(data.get("month_max_pains"), now_ny)
-        if gravity is not None:
-            head = "⚠️ 結算日風險" if view.neg_gamma_hint else "⚠️ 結算日引力"
-            tail_notes.append(f"{head} DTE{gravity['dte']}")
     if _settlement_shift_overlay(data.get("month_max_pains"), eff):
         tail_notes.append("結算後重心轉移")
 

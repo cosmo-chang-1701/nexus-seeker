@@ -90,7 +90,9 @@ def _extract_tf_state(
     return _clean_opt_float(raw_mom), color
 
 
-def compute_realtime_insights(data: dict[str, Any]) -> str:
+def compute_realtime_insights(
+    data: dict[str, Any], magnet_available: bool = False
+) -> str:
     if not isinstance(data, dict):
         return ""
     sym = data.get("symbol") or "UNKNOWN"
@@ -222,8 +224,10 @@ def compute_realtime_insights(data: dict[str, Any]) -> str:
         neg or steep_plunge or (w_neg and d3_neg) or m15_weak or has_overhead_neg_swamp
     )
 
-    # 2. 量化偏離事實
-    if neg and dist_pct < -10.0:
+    # 2. 量化偏離事實（magnet_available 為 False 時僅陳述偏差，不作磁吸／壓回判讀）
+    if not magnet_available:
+        dev_fact = f"，股價距離 Max Pain 有 {dist_pct:.1f}% 的偏差"
+    elif neg and dist_pct < -10.0:
         dev_fact = f"，股價距離 Max Pain 有 {dist_pct:.1f}% 的偏差，但處負 Gamma 環境，磁吸效應不成立"
     elif suppress_magnet and dist_pct < -10.0:
         dev_fact = f"，股價距離 Max Pain 有 {dist_pct:.1f}% 的偏差，但短線結構／動能轉弱，磁吸效應不成立"
@@ -315,13 +319,20 @@ def compute_realtime_insights(data: dict[str, Any]) -> str:
     elif suppress_magnet and dist_pct <= 10.0:
         if neg and dist_pct < 0:
             guidance = "；負 Gamma 環境禁止賣 Put 與左側接刀，短線未止跌，勿盲目抄底，持股可逢反彈賣出 Covered Call 防禦。"
-        else:
+        elif magnet_available:
             guidance = "；短線未止跌，勿盲目抄底，磁吸效應不成立，建議維持防禦觀望。"
+        else:
+            guidance = "；短線未止跌，勿盲目抄底，建議維持防禦觀望。"
     elif math.isfinite(iv_rank) and iv_rank < 15.0:
-        if dist_pct < 0:
+        if not magnet_available:
+            guidance = "；IVR 處於絕對低位，避免賣出期權的 Vega 擴張風險。"
+        elif dist_pct < 0:
             guidance = "；IVR 處於絕對低位，具備高盈虧比的買方建倉條件。建議透過買入看漲期權 (Long Call) 或構建借方價差 (Debit Spread) 捕捉磁吸效應，避免 Vega 擴張風險。"
         else:
             guidance = "；IVR 處於絕對低位，建議以買入看跌期權 (Long Put) 或借方價差 (Debit Spread) 防禦，避免賣出期權的 Vega 擴張風險。"
+    elif not magnet_available and dist_pct < -10.0 and not sp_lo:
+        # 下行偏離的建倉建議以磁吸回升為理由，磁吸不可用時改為防禦
+        guidance = "；操作上建議保持現貨防禦，嚴禁單腿操作。"
     else:
         guidance = "；操作上建議於支撐區間分批逢低吸納，降低建倉成本。"
         if dist_pct < -10.0 and sp_hi:

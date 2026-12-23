@@ -470,12 +470,12 @@ def test_max_pain_calendar_label() -> Any:
 
 
 def test_scenario_guidance_above_max_pain() -> None:
-    guidance = get_scenario_guidance(394.39, 375.00)
+    guidance = get_scenario_guidance(394.39, 375.00, magnet_available=True)
     assert "價格高於最大痛點，結算日前需防範向痛點震盪拉回" in guidance
 
 
 def test_scenario_guidance_below_max_pain() -> None:
-    guidance = get_scenario_guidance(350.00, 375.00)
+    guidance = get_scenario_guidance(350.00, 375.00, magnet_available=True)
     assert "價格遠低於最大痛點，具備磁吸效應回升動能" in guidance
 
 
