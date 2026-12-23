@@ -180,6 +180,31 @@ $$\text{Payout} = \begin{cases}
 - **逃頂窗口已退役**：使用者自訂的「逃頂窗口（起~訖）」與 ±5／8 個交易日位移在程式中沒有任何消費端，且與 Buy & Hold 設計牴觸，已自簡報、`/market`（列名改為「流動性狀態」）、`/calendar`（「總經防護聯動」只陳述狀態）與 `/settings` 移除。DB 欄位 `escape_window_start`／`escape_window_end`、migration v048 保留於 DB 但不再使用；`UserSettings`／`UserContext` 已不讀寫這兩欄，既有使用者已存的值不受影響。
 - **Embed 顏色**：收縮紅、寬鬆綠、均衡金；標題後綴 `[歷史快取/備援]`／`[資料過期]` 不變。
 
+### 2.9 HY OAS 三段式曝險降速器
+
+實作於 `market_analysis/hy_oas_throttle.py`（純函式），由 `services/hy_oas_service.py` 持久化於 `hy_oas_state`。原則：**任何非綠燈層級（含 🟡）都強制保守**。
+
+**分級門檻**（水位或 1M 變動任一達標即屬該級，取最嚴格者）
+
+| 層級 | HY OAS (bps) | 1M 變動 (bps) |
+| :--- | :--- | :--- |
+| 🟢 `NORMAL` | $<420$ | 且 $<+60$ |
+| 🟡 `CAUTION` | $\ge 420$ | 或 $\ge +60$ |
+| 🟠 `REDUCE` | $\ge 450$ | 或 $\ge +75$ |
+| 🔴 `SYSTEMIC` | $\ge 550$ | 或 $\ge +120$ |
+
+1M 變動缺值且水位未達 🟡 時**無法分類**，不得判為綠燈：狀態機沿用前值；鎖定中且為新的 FRED 觀測日時，恢復計數歸零。前一狀態為綠燈時沿用綠燈（殘留風險）。面板在無持久化狀態且無法分類時顯示「資料不足」。
+
+**確認**：連續 2 個 FRED 觀測日達標，或任一交叉確認（VTS $>1.00$、IG OAS 1M $\ge +15$ bps）成立即升級。同一觀測日重算不推進計數。
+
+**鎖定**：確認進入任何非綠燈層級即上遲滯鎖。舊版寫入的「🟡 未鎖定」列視同已鎖定、恢復計數 0。鎖定期間 🟡 維持 🟡（不會升成 🟠，因此不觸發核心轉 BOXX）；🟠 維持 🟠；🔴 在原始層級回落後降為 🟠。
+
+**恢復**：HY OAS $\le 425$ bps 且 1M $<+40$ bps，連續 5 個 FRED 日；任一日不成立即歸零。滿 5 日時原始層級為 🟢 才解鎖；仍為 🟡（420–425 bps）則轉為（或維持）🟡 並保持鎖定、計數停在 5，待原始層級回到 🟢 且恢復條件仍成立的第一個 FRED 日解鎖。
+
+**🟡 的下游效果**：體制路由關閉積極股票解鎖（VTS $>1.00$ 或未知時封鎖通道 4，CC 全額解鎖不受影響）；新進場參數組鎖定基準版。收盤參數組選擇器中，只因 🟡 造成的降檔**不改**持久化的 `guard_profile`（不論回撤多少；黃燈解除後到重新升檔前亦沿用）；有 HY OAS 以外的降檔原因（非自動模式、非體制 A、緩衝不足、VTS $>1.00$ 或未知、MDD 燈號不符）時仍依既有回撤恢復規則解除，🟠／🔴 立即解除。黃燈期間路由疊加會關閉解鎖旗標，VTS 改由收盤觀測的原始值判定。
+
+MDD 燈號與清倉判定使用**持久化的** `guard_profile`；`get_guard_profile`（通道 4 滾動回撤檢查、卡片標籤）在任何非綠燈層級回基準版。
+
 ---
 
 ## 3. 決策邏輯與狀態機 / 流程圖
@@ -257,6 +282,13 @@ flowchart TD
 | `RECESSION_VIX_THRESHOLD` | `20.0` | 經濟衰退警告 VIX 門檻（§2.7） | `nexus_core/market_analysis/trading_orchestration.py` |
 | `MACRO_US10Y_CACHE_MAX_AGE_SECONDS` | `259200.0` (3 天) | `macro_us10y` KV 備援快取時效上限（§2.7） | `nexus_core/market_analysis/trading_orchestration.py` |
 | `MACRO_SAHM_CACHE_MAX_AGE_SECONDS` | `3888000.0` (45 天) | `macro_sahm_rule` 月度 KV 快取時效上限（§2.7） | `nexus_core/market_analysis/trading_orchestration.py` |
+| `CAUTION_HY_OAS_BPS` / `CAUTION_HY_OAS_1M_BPS` | `420.0` / `60.0` | HY OAS 🟡 門檻（§2.9） | `nexus_core/market_analysis/hy_oas_throttle.py` |
+| `REDUCE_HY_OAS_BPS` / `REDUCE_HY_OAS_1M_BPS` | `450.0` / `75.0` | HY OAS 🟠 門檻 | `nexus_core/market_analysis/hy_oas_throttle.py` |
+| `SYSTEMIC_HY_OAS_BPS` / `SYSTEMIC_HY_OAS_1M_BPS` | `550.0` / `120.0` | HY OAS 🔴 門檻 | `nexus_core/market_analysis/hy_oas_throttle.py` |
+| `CROSS_CONFIRM_VTS_EXCLUSIVE` / `CROSS_CONFIRM_IG_OAS_1M_BPS` | `1.00` / `15.0` | 單日交叉確認 | `nexus_core/market_analysis/hy_oas_throttle.py` |
+| `CONSECUTIVE_BREACH_CONFIRM_DAYS` | `2` | 無交叉確認時的連日確認 | `nexus_core/market_analysis/hy_oas_throttle.py` |
+| `RECOVERY_MAX_HY_OAS_BPS` / `RECOVERY_MAX_HY_OAS_1M_BPS` | `425.0` / `40.0`（嚴格小於） | 恢復條件 | `nexus_core/market_analysis/hy_oas_throttle.py` |
+| `RECOVERY_REQUIRED_DAYS` | `5` | 解鎖所需連續 FRED 日 | `nexus_core/market_analysis/hy_oas_throttle.py` |
 
 ---
 
@@ -302,6 +334,10 @@ flowchart TD
   - `evaluate_escape_window_regime`: 四因子宏觀流動性狀態矩陣（收縮／寬鬆／均衡，不含天數位移）
   - `evaluate_macro_top_escape_score`: 五因子複合逃頂評分階梯
   - `is_macro_gamma_flip_outlier`: 因子 4 大盤 Gamma Flip 合理性閘門
+- `nexus_core/market_analysis/hy_oas_throttle.py`
+  - `classify_raw_tier` / `evaluate_hy_oas_throttle` / `resolve_throttle_caps`: HY OAS 降速器分級、狀態機與下游上限（§2.9）
+- `nexus_core/services/hy_oas_service.py`、`nexus_core/database/hy_oas_state.py`: 狀態推進與持久化
+- `nexus_core/market_analysis/push_engine/router.py`、`nexus_core/market_analysis/regime_profile.py`: 體制路由疊加與參數組鎖定
 - `nexus_core/market_analysis/trading_orchestration.py`
   - `get_safety_payout_threshold`: 安全提領紅線（§2.6）
   - `evaluate_recession_warning` / `RecessionWarningStatus` / `is_covered_call_unlock_allowed`: 三值 fail-closed 經濟衰退警告評估與 Covered Call 解鎖閘門（§2.7）

@@ -166,7 +166,7 @@ async def test_hy_oas_state_cached_per_tick_and_fails_safe(h: Harness) -> None:
     ("tier", "locked", "exp_ch1", "exp_ch4", "exp_unlock", "exp_suspected_c"),
     [
         (TIER_NORMAL, False, True, True, True, False),
-        (TIER_CAUTION, False, True, True, True, False),
+        (TIER_CAUTION, False, True, True, False, False),
         (TIER_REDUCE, False, True, True, False, False),
         (TIER_NORMAL, True, True, True, False, False),
         (TIER_SYSTEMIC, False, False, False, False, True),
@@ -213,7 +213,7 @@ async def test_four_tiers_and_hysteresis_in_live_regime_and_payload(
     ("tier", "locked", "expected_name"),
     [
         (TIER_NORMAL, False, "AGGRESSIVE"),
-        (TIER_CAUTION, False, "AGGRESSIVE"),
+        (TIER_CAUTION, False, "CONSERVATIVE"),
         (TIER_REDUCE, False, "CONSERVATIVE"),
         (TIER_SYSTEMIC, False, "CONSERVATIVE"),
         (TIER_NORMAL, True, "CONSERVATIVE"),
