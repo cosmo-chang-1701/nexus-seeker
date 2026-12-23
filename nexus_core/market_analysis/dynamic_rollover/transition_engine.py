@@ -26,12 +26,74 @@ entry_regime 標籤**上。實務後果是 entry_regime 從不更新，路徑 1 
 與「OPTIONS IV 崩塌快速通道」兩個例外孔——階梯對所有部位一律照跑。
 """
 
+import math
+from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Mapping, Optional
+
+from market_analysis.breakeven_gate import BreakevenGate, can_move_breakeven_stop
 
 from . import logger
 from .constants import _TRANSITION_PATH1_VWAP_VOLUME_MULT
 from .models import RolloverInstruction, RolloverScenario
+
+
+# EnhancedWatchlistMetrics 取不到日線 ATR 時寫入的佔位值，視為缺值
+_ATR_1D_PLACEHOLDER = 0.01
+
+
+def usable_atr_1d(value: Any) -> Optional[float]:
+    """可用於保本閘門的日線 ATR；缺值、非有限值、布林、佔位值一律回傳 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    atr = float(value)
+    return atr if math.isfinite(atr) and atr > _ATR_1D_PLACEHOLDER else None
+
+
+def spot_breakeven_gate(
+    metrics: Mapping[str, Any], *, avg_cost: float, side: Literal["LONG", "SHORT"]
+) -> BreakevenGate:
+    """現貨部位的保本閘門（+1R／1.0×ATR(1D)），三條停損上移路徑共用。
+
+    持倉沒有可靠的初始停損，1R 項恆傳 None，由 ATR 項決定。
+    `breakeven_atr_1d` 為 `atr_14` 缺值時的補抓值，只供本閘門使用。
+    """
+    atr = usable_atr_1d(metrics.get("atr_14"))
+    if atr is None:
+        atr = usable_atr_1d(metrics.get("breakeven_atr_1d"))
+    gate = can_move_breakeven_stop(
+        entry_price=avg_cost,
+        current_price=float(metrics.get("spot_price", 0.0) or 0.0),
+        initial_stop=None,
+        atr_1d=atr,
+        side=side,
+    )
+    # 轉倉情境的部位可能已有上移過的停損，不稱「初始停損」
+    return replace(gate, reason=gate.reason.replace("維持初始停損", "維持現有停損"))
+
+
+def is_stop_behind_price(
+    stop: float, spot: float, side: Literal["LONG", "SHORT"]
+) -> bool:
+    """新停損（取到分）是否仍在現價的保護側：多頭嚴格低於、空頭嚴格高於。"""
+    if not (math.isfinite(stop) and math.isfinite(spot) and stop > 0 and spot > 0):
+        return False
+    rounded = round(stop, 2)
+    return rounded > spot if side == "SHORT" else rounded < spot
+
+
+def improves_ratchet_stop(
+    stop: float, metrics: Mapping[str, Any], side: Literal["LONG", "SHORT"]
+) -> bool:
+    """新停損（取到分）是否嚴格優於已持久化的 `ratchet_stop`（多頭更高、空頭更低）。
+
+    棘輪只能收緊；尚無 `ratchet_stop` 時一律成立。
+    """
+    ratchet = float(metrics.get("ratchet_stop", 0.0) or 0.0)
+    if not (math.isfinite(ratchet) and ratchet > 0):
+        return True
+    rounded = round(stop, 2)
+    return rounded < ratchet if side == "SHORT" else rounded > ratchet
 
 
 def build_initial_dynamic_strategy_state(
@@ -167,8 +229,28 @@ async def evaluate_transition_for_position(
             and session_vwap > 0
             and price_15m_close > session_vwap
         ):
+            side: Literal["LONG", "SHORT"] = (
+                "SHORT" if engine._resolve_position_side(metrics) == "SHORT" else "LONG"
+            )
+            gate_note = ""
+            # 現貨須先達保本門檻；未達時不發指令、不標記 pyramided，之後仍可觸發
+            if asset_class != "OPTIONS":
+                gate = spot_breakeven_gate(metrics, avg_cost=avg_cost, side=side)
+                if not gate.allowed:
+                    return []
+                gate_note = gate.reason
             anchor_base, _ = engine._correct_wall_topology(metrics)
-            new_stop = anchor_base if avg_cost <= 0 else max(avg_cost, anchor_base)
+            # 先濾掉位於現價錯誤側的候選，避免無效錨點蓋掉有效的成本停損
+            candidates = [
+                v
+                for v in (avg_cost, anchor_base)
+                if is_stop_behind_price(v, spot, side)
+            ]
+            if not candidates:
+                return []
+            new_stop = max(candidates)
+            if not improves_ratchet_stop(new_stop, metrics, side):
+                return []
             # 狀態刻意**不在此處**落地：DM 要到 portfolio_monitor 的派發迴圈才
             # 實際送出，中間還隔著通知開關、每日 dedup 與 OPTIONS_ROLLOVER_DRY_RUN
             # (預設為 true) 三道閘門。若在這裡就寫入 pyramided=True，一旦推播被
@@ -194,7 +276,7 @@ async def evaluate_transition_for_position(
                         f"(>= {_TRANSITION_PATH1_VWAP_VOLUME_MULT}x) 站上 Session VWAP "
                         f"(${session_vwap:.2f}) 與 Gamma Flip (${gamma_flip:.2f})，"
                         "價格動能延續。停損上移至保本點，"
-                        "鎖定無風險利潤。"
+                        "鎖定無風險利潤。" + (f"\n{gate_note}。" if gate_note else "")
                     ),
                     "suggested_strategy": f"移動止盈 (保本) @ ${new_stop:.2f}",
                     "scenario": RolloverScenario.TRANSITION_ENGINE.value,

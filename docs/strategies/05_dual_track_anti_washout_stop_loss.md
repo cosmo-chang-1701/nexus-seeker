@@ -60,6 +60,8 @@ $$
 \text{Limit Price} = \max\big(\text{Stop Loss} - 0.5 \times \text{ATR}_{15m}, \; \text{Stop Loss} \times 0.995\big)
 $$
 
+**保本閘門（現貨）**：凡把停損上移至成本的路徑（狀態切換引擎路徑 1、TP1 趨勢豁免、SL-動態保本）都先通過 `market_analysis/breakeven_gate.py::can_move_breakeven_stop`：浮盈達 $+1R$ 或 $1.0 \times \text{ATR}_{1D}$。持倉沒有可靠的初始停損，實際由 ATR 項決定；成本缺失、ATR 缺值（含 $\le 0.01$ 佔位值、非有限值）一律視為未達。`atr_14` 缺值且部位已浮盈時，以 `fetch_atr_1d()`（日線快取）補抓。期權部位不套用本閘門（無單筆成本，以結構錨點近似）。所有資產類別的新停損另須嚴格位於現價保護側（多頭低於、空頭高於），否則不輸出（多個候選先各自過濾再取值）。新停損還須嚴格優於已持久化的 `ratchet_stop`（多頭更高、空頭更低），棘輪只收緊不放寬；已持久化的既有值不回改。唯一起因是保本暫緩或無可上移停損的趨勢豁免時，本輪 `HOLD` 不發卡片、僅記 log（亦不轉為 `REDUCE`），以免佔用保本卡的當日去重鍵；IV 泡沫成立時照常發卡。
+
 ### 2.5 軌道二：極端瞬時停損 (Track 2)
 獨立於 LVN 吸附管線之外，作為黑天鵝最後防線：
 $$
@@ -90,7 +92,7 @@ $$
    \frac{\text{CallWall} - \text{CallWall}_{\text{prev}}}{\text{CallWall}_{\text{prev}}} \ge \text{\_TP1\_TREND\_EXEMPT\_MIGRATION\_PCT} = 1\%
    \;\wedge\; \text{NetGEX} > 0 \;\wedge\; \text{Spot} > \text{SessionVWAP}
    $$
-   豁免時的新棘輪停損為 $\max(\text{AvgCost}, \text{AnchorBase})$（兩者皆不可得時 fail-safe 退回正常 TP1 減碼，絕不在無法算出安全停損的情況下豁免）。當標的同時處於 `LONG_GAMMA`（$\text{NetGEX} > 0$）、日線 `SQZ` 動能擴張且出現動態 `CallWall` 向上重錨定（包含本項牆體上移）時，亦同步豁免於高 Skew 恐慌賣出處置（不得僅因 High Skew 減碼，見 [`../valuation_pricing/03_skew_pcr_divergence_confluence.md`](../valuation_pricing/03_skew_pcr_divergence_confluence.md) §2.4／§5.1），且於大盤轉正時晉升為**第一順位**追蹤標的（[`10_multi_timeframe_squeeze_entry.md`](10_multi_timeframe_squeeze_entry.md) §2.4）。
+   豁免時的新棘輪停損為 $\max(\text{AvgCost}, \text{AnchorBase})$；現貨未通過 §2.4 保本閘門時只用 $\text{AnchorBase}$。現貨無可安全上移的停損時仍維持 `HOLD`、停損不變、不發卡（不得變成減碼）；期權無任何停損候選時退回正常 TP1。當標的同時處於 `LONG_GAMMA`（$\text{NetGEX} > 0$）、日線 `SQZ` 動能擴張且出現動態 `CallWall` 向上重錨定（包含本項牆體上移）時，亦同步豁免於高 Skew 恐慌賣出處置（不得僅因 High Skew 減碼，見 [`../valuation_pricing/03_skew_pcr_divergence_confluence.md`](../valuation_pricing/03_skew_pcr_divergence_confluence.md) §2.4／§5.1），且於大盤轉正時晉升為**第一順位**追蹤標的（[`10_multi_timeframe_squeeze_entry.md`](10_multi_timeframe_squeeze_entry.md) §2.4）。
 
    $\tau_{\text{mig}} = 1\%$ 刻意**低於**下方 TP2 的 $\text{\_MICROSTRUCTURE\_TP2\_WALL\_MIGRATION\_PCT} = 3\%$：兩者回答不同問題——$3\%$ 是「牆大幅擴展、值得主動鎖利」（TP2），$1\%$ 是「牆還在動、不該減碼」（TP1 豁免）。中間 $1\%\sim3\%$ 的灰帶即為「不 TP1、也不 TP2」的續抱區，是趨勢延伸的主戰場，也是本機制存在的直接動機。
 
@@ -111,6 +113,7 @@ $$
    \frac{\text{Spot} - \text{Anchor Base}}{\text{Call Wall} - \text{Anchor Base}} \ge \text{\_MICROSTRUCTURE\_SL\_TRAILING\_CALLWALL\_PROGRESS\_PCT} = 0.50
    $$
    停損點上移至保本點：$\text{New Stop} = \max(\text{Average Cost}, \; \text{Anchor Base})$。
+   現貨須先通過 §2.4 保本閘門；未通過時維持 `HOLD`、停損不上移、不發卡（即使部位超額也不轉為 `REDUCE`）。空頭鏡像同理。
 
 ### 2.7 做空部位鏡像矩陣
 
@@ -164,8 +167,8 @@ flowchart TD
 
     StepTP -- 命中 TP3 --> ActTP3["執行 TP3-終局平倉: 減碼 20%<br/>Delta >= 0.85 或 15m 帶量失守 VWAP 或 DTE <= 5"]
     StepTP -- 命中 TP2 --> ActTP2["執行 TP2-空間擴展: 減碼 30%<br/>穿過 CallWall >= 1.5% 或 CallWall 向上遷移 >= 3%"]
-    StepTP -- 現價達 TP1 門檻 --> TP1ExemptCheck{"TP1 趨勢豁免?<br/>牆遷移>=1% 且 NetGEX>0 且 Spot>VWAP<br/>且可算出安全棘輪停損?"}
-    TP1ExemptCheck -- 是 --> ActTP1Exempt["🛡️ 暫緩 TP1 減碼<br/>棘輪停損上移至 max(AvgCost, AnchorBase)<br/>(HOLD，與 SL-動態保本共用呈現分支)"]
+    StepTP -- 現價達 TP1 門檻 --> TP1ExemptCheck{"TP1 趨勢豁免?<br/>牆遷移>=1% 且 NetGEX>0 且 Spot>VWAP?"}
+    TP1ExemptCheck -- 是 --> ActTP1Exempt["🛡️ 暫緩 TP1 減碼<br/>棘輪停損上移（通過保本閘門才含成本）<br/>(HOLD，與 SL-動態保本共用呈現分支)"]
     TP1ExemptCheck -- 否 --> ActTP1["執行 TP1-阻力初探: 減碼 50%<br/>現價 >= 0.995 * CallWall"]
 
     StepTP -- 未命中任何 TP --> StepTrack2{"軌道二: 極端瞬時停損?<br/>Spot < ExtremeStopLoss?"}
@@ -181,7 +184,7 @@ flowchart TD
     StepSL -- SL-結構失效 --> ActSL1["🚨 SL-結構失效: 100% 平倉<br/>SPOT: 15m 實體收盤跌破 / OPTIONS: 即時跌破"]
     StepSL -- SL-狀態翻轉 --> ActSL2["🚨 SL-狀態翻轉: 100% 平倉<br/>個股 Net GEX <= 0 翻入負 Gamma"]
     StepSL -- SL-主力對沖 --> ActSL3["🚨 SL-主力對沖: 100% 平倉<br/>偵測到近平值 PUT BTO 巨鯨壓制"]
-    StepSL -- SL-動態保本 --> ActSL4["🛡️ SL-動態保本: 維持 HOLD<br/>距 Call Wall 進度 >= 50%，停損上移保本點"]
+    StepSL -- SL-動態保本 --> ActSL4["🛡️ SL-動態保本: 維持 HOLD<br/>距 Call Wall 進度 >= 50%，通過保本閘門才上移"]
 
     StepSL -- 未觸發任何 SL --> StepReduce{"超額配置檢查<br/>佔比 > max_allocation_pct?"}
     StepReduce -- 是 --> ActReduce[常規再平衡: REDUCE 減碼至上限]

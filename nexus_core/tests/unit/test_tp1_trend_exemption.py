@@ -136,10 +136,22 @@ def test_short_position_does_not_enter_exemption_path(
 def test_no_exemption_when_no_safe_stop_available(
     engine: DynamicRolloverEngine,
 ) -> None:
-    """avg_cost 與 anchor_base 皆不可得時，無法安全抬停損 → fail-safe 退回
-    正常 TP1 減碼，不得在無停損保護下豁免。"""
+    """現貨 avg_cost 與 anchor_base 皆不可得時：維持 HOLD、停損不變，
+    不得把趨勢豁免變成減碼。"""
     tier, ratio, _reason, new_stop = engine._evaluate_microstructure_tp_ladder(
         _tp1_metrics(avg_cost=0.0), anchor_base=0.0
+    )
+    assert tier is None
+    assert ratio == 0.0
+    assert new_stop is None
+
+
+def test_options_without_stop_candidate_still_takes_tp1(
+    engine: DynamicRolloverEngine,
+) -> None:
+    """期權行為不變：無任何停損候選時退回正常 TP1。"""
+    tier, ratio, _reason, new_stop = engine._evaluate_microstructure_tp_ladder(
+        _tp1_metrics(avg_cost=0.0), anchor_base=0.0, asset_class="OPTIONS"
     )
     assert tier == "TP1"
     assert ratio == pytest.approx(0.5)

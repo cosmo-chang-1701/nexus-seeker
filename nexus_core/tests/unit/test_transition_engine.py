@@ -41,6 +41,8 @@ def _base_metrics(**overrides: Any) -> Dict[str, Any]:
         "gamma_flip": 45.0,
         "session_vwap": 48.0,
         "vwap_reclaim_with_volume": False,
+        # 保本閘門用的日線 ATR（現貨路徑 1 須浮盈 >= 1×ATR）
+        "atr_14": 2.0,
     }
     metrics.update(overrides)
     return metrics

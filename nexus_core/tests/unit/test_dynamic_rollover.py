@@ -1122,6 +1122,7 @@ async def test_microstructure_sl_trailing_breakeven_moves_stop_and_holds(
         "call_wall": 140.0,
         "atr_15m": 1.0,
         "avg_cost": 110.0,
+        "atr_14": 5.0,  # 浮盈 10 >= 1×ATR，通過保本閘門
     }
     report = await engine._generate_rule_based_rebalance_report(
         symbol="XYZ",
