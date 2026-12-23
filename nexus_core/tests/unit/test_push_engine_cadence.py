@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+import asyncio
+from datetime import date, datetime, time, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from discord.ext import tasks
 
+from cogs.trading import push_engine_cc_sell as cc
 from cogs.trading import push_engine_ch1 as ch1
 from cogs.trading import push_engine_dry_run as mod
 from market_analysis.push_engine.clock import ET_TZ
@@ -121,6 +123,31 @@ def test_unrelated_throttle_constants_unchanged() -> None:
     assert ch1.OPEX_REEVAL_MAX_PER_TICK == 6
 
 
+def _clock(now: datetime) -> MagicMock:
+    clock = MagicMock()
+    clock.now.return_value = now
+    return clock
+
+
+async def _startup_tick_arg(started: datetime) -> datetime:
+    cog = MagicMock()
+    cog.bot.wait_until_ready = AsyncMock()
+    cog.run_tick = AsyncMock()
+    with patch.object(mod, "datetime", _clock(started)):
+        await mod.PushEngineDryRunCog.before_push_engine_task(cog)
+    cog.run_tick.assert_awaited_once()
+    passed: datetime = cog.run_tick.await_args.args[0]
+    return passed
+
+
+def _bare_cog(leader: bool = True) -> mod.PushEngineDryRunCog:
+    bot = MagicMock()
+    bot.wait_until_ready = AsyncMock()
+    bot._is_leader_instance = leader
+    with patch.object(tasks.Loop, "start"):
+        return mod.PushEngineDryRunCog(bot)
+
+
 @pytest.mark.parametrize(
     "started,snapped",
     [
@@ -134,16 +161,152 @@ def test_unrelated_throttle_constants_unchanged() -> None:
 async def test_off_grid_startup_snaps_to_tick_grid(
     started: datetime, snapped: datetime
 ) -> None:
+    """格點只用於節流：啟動補跑傳實際時間。"""
     assert mod._snap_to_tick_grid(started) == snapped
+    assert await _startup_tick_arg(started) == started
 
-    cog = MagicMock()
-    cog.bot.wait_until_ready = AsyncMock()
-    cog.run_tick = AsyncMock()
-    clock = MagicMock()
-    clock.now.return_value = started
-    with patch.object(mod, "datetime", clock):
-        await mod.PushEngineDryRunCog.before_push_engine_task(cog)
-    cog.run_tick.assert_awaited_once_with(snapped)
+
+async def test_startup_catchup_uses_real_clock() -> None:
+    late = NOW.replace(hour=16, minute=1, second=0)
+    assert await _startup_tick_arg(late) == late
+
+
+async def test_catchup_right_after_open_keeps_grid_clock() -> None:
+    opened = NOW.replace(hour=9, minute=31, second=0)
+    assert await _startup_tick_arg(opened) == NOW.replace(hour=9, minute=27)
+    on_grid = NOW.replace(hour=9, minute=32, second=30)
+    assert await _startup_tick_arg(on_grid) == on_grid
+
+
+async def test_promotion_catchup_uses_real_clock() -> None:
+    late = NOW.replace(hour=16, minute=1, second=0)
+    cog = _bare_cog()
+    run_tick = AsyncMock()
+    with (
+        patch.object(cog, "run_tick", run_tick),
+        patch.object(mod, "datetime", _clock(late)),
+    ):
+        await cog._leader_promotion_catchup()
+    run_tick.assert_awaited_once_with(late)
+
+
+@pytest.mark.parametrize("throttle", ["ch1", "ch2", "skew", "cc_sell"])
+async def test_off_grid_tick_stamps_throttle_on_grid(throttle: str) -> None:
+    """11:34:50 評估過的標的，在 11:47:30 的 tick 即到期（skew 30 分、CC 依其間隔）。"""
+    off_grid = NOW.replace(minute=34, second=50)
+    grid = NOW.replace(minute=32, second=30)
+    session = mod.SessionContext(True, time(9, 30), time(16, 0))
+    tick = mod._Tick(now_et=off_grid, trade_date=off_grid.date(), session=session)
+    assert tick.grid_et == grid
+    host = MagicMock()
+    phases = ch1.Ch1DryRunPhases(host)
+
+    if throttle in ("ch1", "ch2"):
+        interval = ch1.CH1_EVAL_INTERVAL if throttle == "ch1" else ch1.CH2_EVAL_INTERVAL
+        select = (
+            phases._select_symbols if throttle == "ch1" else phases._select_ch2_symbols
+        )
+        stamps = phases._last_eval if throttle == "ch1" else phases._last_eval_ch2
+        host._in_regular_session.return_value = True
+        host._hy_oas_state = AsyncMock(return_value=mod.INITIAL_HY_OAS_STATE)
+        if throttle == "ch2":
+            tick.now_et = off_grid.replace(hour=15)
+        tick.regime_decision = MagicMock(
+            allow_channel1=True, allow_channel2=True, regime="A"
+        )
+        with (
+            patch.object(ch1, "get_all_watchlist", return_value=[(1, "AAA", 0)]),
+            patch.object(ch1, "filter_scanner_users", new=AsyncMock(return_value=[1])),
+            patch.object(phases, "_load_snapshot", new=AsyncMock(return_value=None)),
+        ):
+            await phases.phase_ch1(tick)
+        assert stamps["AAA"] == tick.grid_et
+        next_due = tick.grid_et + interval
+        assert select(["AAA"], next_due) == ["AAA"]
+    elif throttle == "skew":
+        load = AsyncMock(
+            return_value=snapshot(
+                "AAA", off_grid, skew_percentile=50.0, skew_percentile_source="test"
+            )
+        )
+        with patch.object(ch1, "load_ch1_market_snapshot", new=load):
+            await phases._load_snapshot(tick, "AAA")
+        assert phases._skew_cache["AAA"][0] == grid
+        assert load.await_args is not None
+        assert load.await_args.args[1] == off_grid
+        assert phases._recent_skew("AAA", grid + ch1.SKEW_REFRESH_INTERVAL) is None
+    else:
+        host._last_price = AsyncMock(return_value=None)
+        host._symbol_call_wall = AsyncMock(return_value=None)
+        phase = cc.CcSellPhase(host)
+        position = MagicMock(symbol="AAA")
+        key = f"{tick.date_text}:1:AAA"
+        await phase._run_symbol(tick, 1, position, 100.0, None, 0, 0)
+        assert phase._last_eval[key] == grid
+        later = grid + cc.CC_SELL_EVAL_INTERVAL
+        next_tick = mod._Tick(now_et=later, trade_date=later.date(), session=session)
+        await phase._run_symbol(next_tick, 1, position, 100.0, None, 0, 0)
+        assert phase._last_eval[key] == later
+
+
+async def test_run_tick_marks_leader_tick_seen() -> None:
+    cog = _bare_cog()
+    with (
+        patch.object(mod, "is_memory_safe", return_value=True),
+        patch.object(cog, "_load_session", new=AsyncMock(return_value=None)),
+    ):
+        assert cog._leader_tick_seen is False
+        await cog.run_tick(NOW)
+    assert cog._leader_tick_seen is True
+
+
+async def test_run_tick_serialised_by_lock() -> None:
+    cog = _bare_cog()
+    active = 0
+    peak = 0
+
+    async def _load(day: date) -> None:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+
+    with (
+        patch.object(mod, "is_memory_safe", return_value=True),
+        patch.object(cog, "_load_session", side_effect=_load) as load,
+    ):
+        await asyncio.gather(cog.run_tick(NOW), cog.run_tick(NOW))
+    assert load.call_count == 2
+    assert peak == 1
+
+
+async def test_run_tick_rechecks_leader_after_lock() -> None:
+    cog = _bare_cog()
+    load = AsyncMock(return_value=None)
+    with (
+        patch.object(mod, "is_memory_safe", return_value=True),
+        patch.object(cog, "_load_session", new=load),
+    ):
+        async with cog._tick_lock:
+            waiting = asyncio.create_task(cog.run_tick(NOW))
+            await asyncio.sleep(0)
+            cog.bot._is_leader_instance = False
+        await waiting
+    load.assert_not_awaited()
+    assert cog._leader_tick_seen is False
+
+
+async def test_cog_unload_cancels_leader_watcher() -> None:
+    cog = _bare_cog(leader=False)
+    with patch.object(mod, "LEADER_CATCHUP_POLL_SECONDS", 0.01):
+        cog._start_leader_catchup_watch()
+        watcher = cog._leader_catchup_task
+        assert watcher is not None
+        await asyncio.sleep(0)
+        await cog.cog_unload()
+        with pytest.raises(asyncio.CancelledError):
+            await watcher
 
 
 @pytest.mark.parametrize("scheduled_tick_first", [False, True])

@@ -256,10 +256,10 @@ class CcSellPhase:
         last: Optional[datetime] = self._last_eval.get(key)
         if (
             last is not None
-            and tick.now_et - last < CC_SELL_EVAL_INTERVAL - EVAL_DUE_SLACK
+            and tick.grid_et - last < CC_SELL_EVAL_INTERVAL - EVAL_DUE_SLACK
         ):
             return
-        self._last_eval[key] = tick.now_et
+        self._last_eval[key] = tick.grid_et
 
         spot = await host._last_price(tick, sym)
         call_wall = await host._symbol_call_wall(

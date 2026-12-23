@@ -1,4 +1,8 @@
-"""翻多前哨池：不受 15 分鐘間隔限制、每輪最多 3 檔、站上 Flip 或換日即清除。"""
+"""翻多前哨池：不受 15 分鐘間隔限制、每輪最多 3 檔。
+
+移出條件：現價站上 Flip、資料齊全但不再符合、60 分鐘（`PREFLIP_POOL_TTL`）未再命中、
+換日；資料缺漏者留池至 TTL 到期。
+"""
 
 from __future__ import annotations
 
@@ -193,3 +197,22 @@ async def test_reused_missing_skew_stays_missing(c: Ch1Harness) -> None:
     assert c.include_skew == [True, False]
     assert [i.skew_percentile for i in c.evaluated] == [None] * len(c.evaluated)
     assert "Skew 百分位缺失" in c.ch1_rows()[-1]["payload"]["diagnostics"]["data_gaps"]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"spot": 0.0},
+        {"spot": -1.0},
+        {"stock_gamma_flip": 0.0},
+        {"stock_gamma_flip": -5.0},
+        {"spot": float("nan")},
+        {"stock_gamma_flip": float("inf")},
+    ],
+)
+def test_nonpositive_spot_or_flip_stays_in_pool(bad: dict[str, Any]) -> None:
+    phases = ch1.Ch1DryRunPhases(MagicMock())
+    phases._track_preflip(NOW.date(), "AAA", _near_flip("AAA"), drop=True)
+    assert "AAA" in phases._preflip_pool
+    phases._track_preflip(NOW.date(), "AAA", _near_flip("AAA", **bad), drop=True)
+    assert "AAA" in phases._preflip_pool
