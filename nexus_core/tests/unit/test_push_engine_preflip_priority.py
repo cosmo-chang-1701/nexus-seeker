@@ -86,6 +86,39 @@ def test_pool_drops_after_cross_evaluated_but_not_in_tail() -> None:
 
 
 @pytest.mark.parametrize(
+    "drifted",
+    [
+        {"spot": 95.0},  # 距 Flip 超過 1.5%
+        {"momentum": MomentumSnapshot(d=10.0)},  # 日線動能消失
+    ],
+)
+def test_preflip_pool_evicts_non_qualifying_symbol(drifted: dict[str, Any]) -> None:
+    phases = _phases()
+    _track(phases, "AAA")
+    stale = _near_flip("AAA", **drifted)
+    phases._track_preflip(NOW.date(), "AAA", stale, drop=False)
+    assert phases._preflip_pool == {"AAA"}
+    # 資料缺漏不足以判定不符，留池
+    _track(phases, "AAA", momentum=MomentumSnapshot())
+    assert phases._preflip_pool == {"AAA"}
+    phases._track_preflip(NOW.date(), "AAA", stale, drop=True)
+    assert phases._preflip_pool == set()
+
+
+def test_preflip_pool_expires_after_ttl() -> None:
+    phases = _phases()
+    _track(phases, "AAA")
+    _track(phases, "BBB")
+    requalified = _near_flip("BBB", NOW + timedelta(minutes=30))
+    phases._track_preflip(NOW.date(), "BBB", requalified, drop=True)
+    phases._select_symbols(["AAA", "BBB"], NOW + ch1.PREFLIP_POOL_TTL)
+    assert phases._preflip_pool == {"AAA", "BBB"}
+    later = NOW + ch1.PREFLIP_POOL_TTL + timedelta(minutes=5)
+    phases._select_symbols(["AAA", "BBB"], later)
+    assert phases._preflip_pool == {"BBB"}
+
+
+@pytest.mark.parametrize(
     "fields",
     [
         {"stock_gamma_flip": None},

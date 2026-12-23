@@ -61,6 +61,7 @@ from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     MINUS3X_ETF_SYMBOLS,
 )
 from market_analysis.uoa_telemetry import is_uoa_direction_flipped
+from market_analysis.x_guards import UOA_MAX_AGE_SECONDS
 from market_analysis.push_engine.card_payload import (
     CardRefused,
     ComplianceSnapshot,
@@ -187,6 +188,8 @@ SKEW_REFRESH_INTERVAL = timedelta(minutes=30)
 EVAL_DUE_SLACK = timedelta(seconds=60)
 # 翻多前哨池每輪最多占用的名額（其餘留給一般輪轉）
 PREFLIP_MAX_SYMBOLS_PER_TICK = 3
+# PRE_CALIBRATION：池內標的超過此時間未再次符合前哨條件即移出
+PREFLIP_POOL_TTL = timedelta(minutes=60)
 CH2_EVAL_INTERVAL = timedelta(minutes=10)
 CH2_MAX_SYMBOLS_PER_TICK = 12
 _SUPPORT_TOUCH_MAX_DIST_PCT = 1.5
@@ -203,8 +206,6 @@ _STATUS_PENDING = "PENDING"
 _STATUS_ARCHIVED = "ARCHIVED"
 _MISSING = "缺值"
 _HEAVY_PUT_BTO_MIN_VOLUME: int = 5000
-# PRE_CALIBRATION：`uoa_{SYM}` 快取年齡上限（秒），沿用 UOA 30 分鐘新鮮度。
-_UOA_CACHE_MAX_AGE_SECONDS: float = 1800.0
 _UOA_UNLOADED: object = object()
 
 # 目前只有影子路徑能寫入重估清單，故歸檔／重估列一律以此常數標示來源。
@@ -279,7 +280,7 @@ def _diagnostics(
     evaluation: Optional[EntryEvaluation] = None,
 ) -> dict[str, Any]:
     e = evaluation
-    return {
+    diagnostics: dict[str, Any] = {
         "status": None if e is None else e.status,
         "stage": None if e is None else e.stage,
         "entry_kind": None if e is None else e.entry_kind,
@@ -302,6 +303,10 @@ def _diagnostics(
         },
         "earnings_date": _iso(earnings),
     }
+    if isinstance(e, Ch4Evaluation):
+        diagnostics["ch4_path"] = e.ch4_path
+        diagnostics["momentum_path_a"] = e.momentum_path_a
+    return diagnostics
 
 
 def _classify_pin(snap: Ch1MarketSnapshot, tick: _Tick, spot: float) -> PinNoiseResult:
@@ -446,7 +451,7 @@ async def _load_uoa_cache(symbol: str) -> Any:
         return await asyncio.to_thread(
             get_kv_cache_fresh,
             f"uoa_{symbol.upper()}",
-            _UOA_CACHE_MAX_AGE_SECONDS,
+            UOA_MAX_AGE_SECONDS,
         )
     except Exception as exc:
         logger.warning(f"[PushEngineDryRun] {symbol} 讀取 UOA 快取失敗: {exc}")
@@ -654,6 +659,8 @@ class Ch1DryRunPhases:
         self._cursor_ch2 = ""
         self._preflip_day: Optional[date] = None
         self._preflip_pool: set[str] = set()
+        # 標的 → 最近一次符合前哨條件的快照時刻（供 TTL 到期移出）
+        self._preflip_qualified_at: dict[str, datetime] = {}
         # 前哨 P2 卡當日已送出鍵（`日期:使用者:標的`）；僅在 DM 放行後寫入
         self._preflip_card_sent: BoundedCache = BoundedCache(max_size=1024)
         # STO 暫定封頂 P2 卡當日已閘門過鍵（日期:使用者:標的:到期:履約價）；僅在放行後寫入
@@ -816,26 +823,48 @@ class Ch1DryRunPhases:
         if day != self._preflip_day:
             self._preflip_day = day
             self._preflip_pool.clear()
+            self._preflip_qualified_at.clear()
 
     def _track_preflip(
         self, day: date, symbol: str, snap: Ch1MarketSnapshot, *, drop: bool
     ) -> None:
-        """前哨命中即入池；`drop`（本次快照會走確認期評估）時，已站上 Flip 即移出。"""
+        """前哨命中即入池。
+
+        `drop`（本次快照會走確認期評估）時，已站上 Flip，或資料齊全但不再符合前哨
+        條件即移出；資料缺漏者留池，交由 TTL 到期處理。
+        """
         self._reset_preflip(day)
-        spot, flip = snap.spot, snap.stock_gamma_flip
+        spot, flip, d = snap.spot, snap.stock_gamma_flip, snap.momentum.d
         if (
-            pre_flip_watch(
-                spot=spot, effective_gamma_flip=flip, d_momentum=snap.momentum.d
-            )
+            pre_flip_watch(spot=spot, effective_gamma_flip=flip, d_momentum=d)
             is not None
         ):
             self._preflip_pool.add(symbol)
-        elif drop and spot is not None and flip is not None and spot > flip:
-            self._preflip_pool.discard(symbol)
+            self._preflip_qualified_at[symbol] = snap.now_et
+            return
+        if not drop or spot is None or flip is None:
+            return
+        complete = d is not None and all(math.isfinite(v) for v in (spot, flip, d))
+        if spot > flip or complete:
+            self._evict_preflip(symbol)
+
+    def _evict_preflip(self, symbol: str) -> None:
+        self._preflip_pool.discard(symbol)
+        self._preflip_qualified_at.pop(symbol, None)
+
+    def _expire_preflip(self, now_et: datetime) -> None:
+        expired = [
+            symbol
+            for symbol, qualified_at in self._preflip_qualified_at.items()
+            if now_et - qualified_at > PREFLIP_POOL_TTL
+        ]
+        for symbol in expired:
+            self._evict_preflip(symbol)
 
     def _select_symbols(self, symbols: list[str], now_et: datetime) -> list[str]:
         """每輪最多 12 檔：前哨池（最多 3 檔、不受 15 分鐘限制）在前，其餘到期標的輪轉。"""
         self._reset_preflip(now_et.date())
+        self._expire_preflip(now_et)
         pooled: list[tuple[float, str]] = []
         due: list[str] = []
         for symbol in symbols:
