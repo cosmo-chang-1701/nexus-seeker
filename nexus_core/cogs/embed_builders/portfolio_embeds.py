@@ -75,6 +75,7 @@ from cogs.embed_builders._x_momentum import (
     short_term_weakness,
 )
 from market_analysis.x_guards import (
+    UOA_MAX_AGE_SECONDS,
     BADGE_WEEKLY_DOMINATED,
     UNKNOWN_MACRO,
     MacroState,
@@ -1164,8 +1165,6 @@ def _format_psq_freshness(
 # ---------------------------------------------------------------------------
 # 個別 HVN／LVN 距現價超過此 % 即視為射程外（再與 7 日 1σ 區間交叉）。
 HVN_LVN_MAX_DIST_PCT: float = 15.0  # PRE_CALIBRATION／僅呈現
-# UOA 資料超過此秒數視為過期（盤中不展開）；與 _radar_freshness 的 2 倍心跳緩衝相同。
-UOA_MAX_AGE_SECONDS: float = 1800.0  # PRE_CALIBRATION／僅呈現
 # 7 日 1σ 區間旁標註「集中波動風險」的關鍵事件窗（小時）。
 EM_EVENT_WINDOW_HOURS: float = 168.0  # PRE_CALIBRATION／僅呈現
 # OI PCR 分類：< 此值偏多、> OI_PCR_DEFENSE_MIN 防禦，其餘中性。
@@ -1349,6 +1348,30 @@ def _fetch_gap_fold_items(gaps: Any) -> List[str]:
         if names:
             out.append(f"{text}：{'·'.join(names)}")
     return out
+
+
+# 缺口代號 → 折疊列上指向同一資料的項目名稱（避免重複列名）
+_GAP_FOLD_COVERS: dict[str, tuple[str, ...]] = {
+    "VWAP": ("15m 量比",),
+    "15m K": ("15m 量比",),
+    "IV": ("期限結構", "市場 IV"),
+    "PCR": ("Vol PCR",),
+    "UOA": ("UOA",),
+    "日線": ("動能矩陣",),
+}
+
+
+def _gap_covered_fold_items(gaps: Any) -> set[str]:
+    """已列於抓取缺口列的資料所對應的折疊項目名稱。"""
+    if not isinstance(gaps, dict):
+        return set()
+    shown = {kind for kind, _ in _GAP_KIND_TEXT}
+    return {
+        item
+        for token, kind in gaps.items()
+        if kind in shown
+        for item in _GAP_FOLD_COVERS.get(str(token), ())
+    }
 
 
 def _snapshot_age_suffix(item: Mapping[str, Any]) -> str:
@@ -1968,6 +1991,7 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
         max_pain_degraded=bool(data.get("max_pain_degraded")),
         max_pain_breaker=bool(data.get("max_pain_breaker")),
         max_pain_breaker_pct=_to_float_or_none(data.get("max_pain_breaker_pct")),
+        ch4_active_ticker=data.get("ch4_active_ticker"),
     )
     data["x_channel_route"] = channel_route
     if channel_route is not None:
@@ -2657,6 +2681,7 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
 
     # ------------------------------------------------------------------ ℹ️ 折疊列
     fold: List[str] = _fetch_gap_fold_items(data.get("fetch_gaps"))
+    gap_item_count = len(fold)
     if not rvol_shown:
         fold.append("15m 量比")
     if ivr_fold:
@@ -2685,6 +2710,13 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
         fold.append("7日 1σ 區間")
     if fold_mom:
         fold.append("動能矩陣")
+    covered = _gap_covered_fold_items(data.get("fetch_gaps"))
+    fold[gap_item_count:] = [
+        item
+        for item in fold[gap_item_count:]
+        # UOA 可能帶「(快取 Nh)」後綴
+        if item not in covered and not ("UOA" in covered and item == uoa_fold)
+    ]
     if fold:
         embed.add_field(name=_FOLD_FIELD_NAME, value="、".join(fold), inline=False)
 

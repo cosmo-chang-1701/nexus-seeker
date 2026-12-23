@@ -156,6 +156,16 @@ def test_rows_edge_cases() -> None:
     assert rows[5].endswith("│ Turbo")
 
 
+def test_rows_all_empty_annotated_matrix_shows_reasons() -> None:
+    reasons = {tf: "缺資料" for tf in ("W", "3D", "D", "65m", "15m")}
+    rows = render_momentum_rows(AnnotatedPsqMatrix({}, reasons))
+    assert len(rows) == 6
+    assert all("缺資料" in r for r in rows[:5])
+    assert render_momentum_rows(AnnotatedPsqMatrix({}, {})) == []
+    assert render_momentum_rows({}) == []
+    assert render_momentum_rows(None) == []
+
+
 def test_rows_show_missing_reason() -> None:
     golden_w = render_momentum_rows(_golden_matrix())[0]
     m = AnnotatedPsqMatrix(
