@@ -10,7 +10,7 @@ import time
 from datetime import datetime, timedelta, date, timezone
 from typing import Dict, Iterable, Optional, Tuple
 from services import market_data_service
-from market_time import ny_tz
+from market_time import days_to_expiry_et, ny_tz
 
 
 logger = logging.getLogger(__name__)
@@ -110,6 +110,54 @@ def select_default_expiry(expiries: Iterable[str], today: date) -> Optional[str]
     已過期與無法解析的到期日一律跳過。
     """
     return _pick_default_expiry(expiries, today)[0]
+
+
+# 磁吸判讀的最小 DTE：近到期痛點不作為磁吸警示、標籤或操作建議的來源。
+MAGNET_MIN_DTE: int = 5
+
+
+def _magnet_candidate(item: Any, today: date) -> Optional[Dict[str, Any]]:
+    """單一痛點列可作磁吸來源時回傳 {"expiry", "max_pain", "dte"}，否則 None。
+
+    到期日缺值或無法解析（含 "WEEKLY"）、痛點非 >0 有限數值、已觸發斷路器、
+    DTE < `MAGNET_MIN_DTE` 一律不可用。
+    """
+    if not isinstance(item, dict) or item.get("circuit_breaker_triggered"):
+        return None
+    strike = item.get("max_pain")
+    if isinstance(strike, bool) or not isinstance(strike, (int, float)):
+        return None
+    if not math.isfinite(strike) or strike <= 0:
+        return None
+    try:
+        expiry = datetime.strptime(str(item.get("expiry")), "%Y-%m-%d")
+    except ValueError:
+        return None
+    dte = days_to_expiry_et(expiry, datetime.combine(today, datetime.min.time()))
+    if dte < MAGNET_MIN_DTE:
+        return None
+    return {
+        "expiry": expiry.date().isoformat(),
+        "max_pain": float(strike),
+        "dte": dte,
+    }
+
+
+def select_magnet_pain(
+    headline: Any, month_max_pains: Any, today: date
+) -> Optional[Dict[str, Any]]:
+    """選出可作磁吸判讀的痛點：主痛點 DTE 足夠用主痛點，否則取最近的合格月內痛點。"""
+    picked = _magnet_candidate(headline, today)
+    if picked is not None:
+        return picked
+    if not isinstance(month_max_pains, (list, tuple)):
+        return None
+    candidates = [
+        c
+        for c in (_magnet_candidate(item, today) for item in month_max_pains)
+        if c is not None
+    ]
+    return min(candidates, key=lambda c: c["dte"]) if candidates else None
 
 
 _SPLIT_ADJUST_LOOKBACK_DAYS: int = 30
@@ -956,69 +1004,15 @@ async def _calculate_max_pain_raw(
         return {"error": str(e)}
 
 
-# 結算日痛點引力：到期 DTE <= 此值、且現價偏離痛點超過下方門檻時，視為當日
-# 做市商 Gamma 釘住引力最強的情境（docs/valuation_pricing/02 §5）。
+# 「未結算的近到期」判定上限（僅 /x 結算後重心轉移提示使用，docs/valuation_pricing/02 §5.2b）。
 SETTLEMENT_GRAVITY_MAX_DTE: int = 1
-SETTLEMENT_GRAVITY_MIN_DIST_PCT: float = 3.0
-# 與 Max Pain 斷路器同一門檻：偏離過大時痛點已失去錨定意義，不再輸出引力警告。
-SETTLEMENT_GRAVITY_MAX_DIST_PCT: float = 30.0
 _EXPIRY_SETTLE_HOUR_ET: int = 16
-
-
-def find_settlement_gravity(
-    month_max_pains: Any, now_ny: datetime
-) -> Optional[Dict[str, Any]]:
-    """從 30 天內各到期日痛點中找出「結算日引力」情境；無則回傳 None。
-
-    取最近一檔 DTE <= SETTLEMENT_GRAVITY_MAX_DTE、痛點有效、且
-    SETTLEMENT_GRAVITY_MIN_DIST_PCT < |偏離| <= SETTLEMENT_GRAVITY_MAX_DIST_PCT
-    的到期日。到期當日 16:00 ET 之後該檔已結算，不再列入。
-    回傳 {"expiry", "dte", "max_pain", "distance_pct"}。
-    """
-    if not isinstance(month_max_pains, list):
-        return None
-    today = now_ny.date()
-    candidates: list[tuple[int, Dict[str, Any]]] = []
-    for item in month_max_pains:
-        if not isinstance(item, dict):
-            continue
-        try:
-            exp_dt = datetime.strptime(str(item.get("expiry", "")), "%Y-%m-%d").date()
-            mp_val = float(item.get("max_pain") or 0.0)
-            dist = float(item.get("distance_pct") or 0.0)
-        except (TypeError, ValueError):
-            continue
-        dte = (exp_dt - today).days
-        if dte < 0 or dte > SETTLEMENT_GRAVITY_MAX_DTE or mp_val <= 0:
-            continue
-        if dte == 0 and now_ny.hour >= _EXPIRY_SETTLE_HOUR_ET:
-            continue
-        if not (
-            SETTLEMENT_GRAVITY_MIN_DIST_PCT
-            < abs(dist)
-            <= SETTLEMENT_GRAVITY_MAX_DIST_PCT
-        ):
-            continue
-        candidates.append(
-            (
-                dte,
-                {
-                    "expiry": exp_dt.isoformat(),
-                    "dte": dte,
-                    "max_pain": mp_val,
-                    "distance_pct": dist,
-                },
-            )
-        )
-    if not candidates:
-        return None
-    return min(candidates, key=lambda c: c[0])[1]
 
 
 def next_unsettled_expiry(expiries: Iterable[str], now_ny: datetime) -> Optional[str]:
     """完整到期日清單中最近一檔尚未結算者（Yahoo 預設期權頁所涵蓋的到期日）。
 
-    規則同 `find_settlement_gravity`：DTE < 0 跳過；到期當日
+    DTE < 0 跳過；到期當日
     `_EXPIRY_SETTLE_HOUR_ET` 之後預設頁可能仍停在當日、也可能已換下一檔，
     無法確定時回傳 None（不標註），**不**跳到下一檔。
     """

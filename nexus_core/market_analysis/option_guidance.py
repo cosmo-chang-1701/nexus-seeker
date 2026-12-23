@@ -96,7 +96,7 @@ def derive_watchlist_option_guidance(
     if iv_rank > 0.0 and iv_rank < _LOW_IVR_THRESHOLD:
         return (
             f"IVR 處於絕對低位 ({iv_rank:.1f}%)，具備高盈虧比的買方建倉條件。"
-            "建議透過買入看漲期權 (Long Call) 或構建借方價差 (Debit Spread) 捕捉磁吸效應，"
+            "建議透過買入看漲期權 (Long Call) 或構建借方價差 (Debit Spread)，"
             "避免 Vega 擴張風險。嚴禁部署任何賣方收租策略 (CSP / Credit Spread)。"
         )
 

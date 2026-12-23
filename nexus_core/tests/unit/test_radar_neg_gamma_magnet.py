@@ -1,5 +1,6 @@
 """負 Gamma（淨 GEX<0）不得再亮超跌磁吸／磁吸回升；/market Flip 行顯示 SPY Flip 與估算標示。"""
 
+from datetime import date, timedelta
 from types import SimpleNamespace
 from typing import Any, Dict, List
 from unittest.mock import patch
@@ -13,6 +14,9 @@ from cogs.embed_builders.market_embeds import (
 )
 from market_analysis.x_guards import MacroState
 
+# 磁吸判讀只採 DTE >= 5 的到期日
+_FAR_EXPIRY = (date.today() + timedelta(days=10)).isoformat()
+
 
 def _scan(price: float, net_gex: float) -> List[Dict[str, Any]]:
     # max_pain=100、put_wall=50：現價恆高於 PutWall，單靠 net_gex 決定負 Gamma
@@ -24,7 +28,7 @@ def _scan(price: float, net_gex: float) -> List[Dict[str, Any]]:
             "dte_er": 5,
             "skew": 0.5,
             "skew_percentile": 60.0,
-            "max_pain": {"max_pain": 100.0},
+            "max_pain": {"max_pain": 100.0, "expiry": _FAR_EXPIRY},
             "uoa": [],
             "gex_metrics": {"put_wall": 50.0, "call_wall": 0.0, "net_gex": net_gex},
             "psq_result": {"is_squeezing": False, "momentum": 0.0},
@@ -189,15 +193,11 @@ def _render_rows(rows: List[Dict[str, Any]]) -> str:
     return "\n".join(parts)
 
 
-def test_neg_gamma_dte0_no_upward_expiry_magnet() -> None:
-    text = _render_rows(_scan_dte0(100.0, -5e8))
-    assert "向上末日磁吸" not in text
+@pytest.mark.parametrize("net_gex", [-5e8, 5e8])
+def test_dte0_pain_has_no_expiry_magnet(net_gex: float) -> None:
+    text = _render_rows(_scan_dte0(100.0, net_gex))
+    assert "末日" not in text
     assert "向上磁吸力" not in text
-
-
-def test_pos_gamma_dte0_keeps_upward_expiry_magnet() -> None:
-    text = _render_rows(_scan_dte0(100.0, 5e8))
-    assert "向上磁吸力" in text
 
 
 def _calibration_base_row(symbol: str, **overrides: Any) -> Dict[str, Any]:
@@ -214,7 +214,7 @@ def _calibration_base_row(symbol: str, **overrides: Any) -> Dict[str, Any]:
         "dte_er": 10,
         "skew": 4.0,
         "skew_percentile": 95.0,
-        "max_pain": {"max_pain": 120.0},
+        "max_pain": {"max_pain": 120.0, "expiry": _FAR_EXPIRY},
         "uoa": [],
         "gex_metrics": {
             "put_wall": 80.0,
@@ -298,7 +298,7 @@ def _render_with_regime(
                     "expected_move_lower": 370.0,
                     "expected_move_upper": 400.0,
                 },
-                "max_pain": {"max_pain": 430.0},
+                "max_pain": {"max_pain": 430.0, "expiry": _FAR_EXPIRY},
                 "gex_metrics": {
                     "put_wall": 340.0,
                     "call_wall": 410.0,
@@ -325,7 +325,7 @@ def _render_with_regime(
                     "expected_move_lower": 372.0,
                     "expected_move_upper": 402.0,
                 },
-                "max_pain": {"max_pain": 430.0},
+                "max_pain": {"max_pain": 430.0, "expiry": _FAR_EXPIRY},
                 "gex_metrics": {
                     "put_wall": 340.0,
                     "call_wall": 410.0,
@@ -359,7 +359,7 @@ def _render_with_regime(
                     "expected_move_lower": 56.0,
                     "expected_move_upper": 64.0,
                 },
-                "max_pain": {"max_pain": 65.0},
+                "max_pain": {"max_pain": 65.0, "expiry": _FAR_EXPIRY},
                 "gex_metrics": {
                     "put_wall": 55.0,
                     "call_wall": 70.0,
@@ -431,12 +431,12 @@ def test_radar_priority_sort_demotes_skew_exempt_override_row() -> None:
     good_row = _calibration_base_row(
         "GOOD",
         quote={"c": 125.0, "dp": 1.0},
-        max_pain={"max_pain": 120.0},
+        max_pain={"max_pain": 120.0, "expiry": _FAR_EXPIRY},
     )
     bad_net_row = _calibration_base_row(
         "NET",
         quote={"c": 367.73, "dp": -1.0},
-        max_pain={"max_pain": 365.0},
+        max_pain={"max_pain": 365.0, "expiry": _FAR_EXPIRY},
         gex_metrics={
             "put_wall": 340.0,
             "call_wall": 410.0,
