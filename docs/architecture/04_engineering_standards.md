@@ -141,7 +141,7 @@ sequenceDiagram
     Discord->>View: 觸發 BatchScanRefreshButton 回調
     Note over View: 防連點（任何 await 之前判斷）：更新進行中或 View 已停用時只 defer() 回應互動，不重複重算
     View->>View: 記憶體閘門 is_memory_safe()（不足則回覆 ephemeral 錯誤並結束）
-    Note over View: N＝抓取失敗標的 ∪ 快照年齡（含掃描後經過時間）≥30 分鐘或從未計算 ∪ 標示 🕓（盤前良性 🌙 除外）且 30 分鐘內未被本按鈕重算者。N=0 時停用，仍有非即時列顯示「☑️ 暫無可更新項目」，否則「✅ 資料皆在 30 分鐘內」
+    Note over View: N＝抓取失敗標的 ∪ 快照年齡（含掃描後經過時間）超過 30 分鐘或從未計算 ∪ 有過期／降級來源（含表格不標示的盤後 GEX；盤前良性 🌙 除外）且 30 分鐘內未被本按鈕重算者。N=0 時停用，仍有非即時列顯示「☑️ 暫無可更新項目」，否則「✅ 資料皆在 30 分鐘內」
     View->>Discord: 停用所有元件並就地編輯（⏳ 更新中）
     Note over View: 此次編輯失敗時復原進行中旗標與按鈕狀態，可再次點擊
     View->>View: stop()（舊 View 停用）
@@ -302,9 +302,9 @@ sequenceDiagram
 兩層皆放行 loopback 與 AF_UNIX；`localhost` 名稱比對不分大小寫並容許單一尾點（`LOCALHOST`、`localhost.`），`localhost.evil.com` 等其他名稱仍會阻擋。嚴格守衛晚於全域守衛安裝、包在最外層，嘗試記錄在該檔的守衛實例上；安裝檢查以包裝函式的 `_nexus_network_guard_owner` 屬性分辨最外層是哪一層。
 
 ### 5.8 互動逾時（10062／40060）全域處理與事件迴圈延遲監看
-`NexusBot.__init__` 以 `tree.error` 註冊 `cogs/app_command_errors.py::make_app_command_error_handler`。slash command 拋出 `discord.NotFound`（code 10062，互動已過期）或 `discord.HTTPException`（code 40060，互動已回應）時，只記一筆繁中 WARNING（含指令名稱、錯誤碼、互動建立距今秒數、gateway 延遲 ms；非有限值寫「未知」）後放棄，不對失效互動呼叫 `followup`／`response`／`edit_original_response`。其餘例外維持 ERROR＋`exc_info`，不發訊息給使用者。根因（事件迴圈阻塞、gateway 延遲或冷啟動）尚未驗證，此處僅為防禦與觀測。
+`NexusBot.__init__` 以 `tree.error` 註冊 `cogs/app_command_errors.py::make_app_command_error_handler`。slash command 拋出 `discord.NotFound`（code 10062，互動已過期）或 `discord.HTTPException`（code 40060，互動已回應）時，只記一筆繁中 WARNING（含指令名稱、錯誤碼、互動建立距今秒數、gateway 延遲 ms；非有限值寫「未知」）後放棄，不對失效互動呼叫 `followup`／`response`／`edit_original_response`。其餘例外：指令自帶錯誤處理器者不重複記錄，否則維持 ERROR＋`exc_info`；兩者皆不發訊息給使用者。根因（事件迴圈阻塞、gateway 延遲或冷啟動）尚未驗證，此處僅為防禦與觀測。
 
-`services/loop_lag_monitor.py::run_loop_lag_monitor` 於 `setup_hook` 啟動（不受 leader 限制），以週期 sleep 的實際耗時偏差量測事件迴圈延遲；`LagTracker` 只累積超過門檻者，並限制 WARNING 頻率（非有限值忽略）。
+`services/loop_lag_monitor.py::run_loop_lag_monitor` 於 `setup_hook` 啟動（不受 leader 限制），以週期 sleep 的實際耗時偏差量測事件迴圈延遲；`LagTracker` 只累積超過門檻者，首次超標立即記錄、之後 ≤ 1 次／60 秒（非有限值忽略）。
 
 | 常數 | 值 | 說明 |
 |---|---|---|
@@ -341,3 +341,7 @@ sequenceDiagram
   - `history.py::get_history_df`、`quote.py::get_quote`、`options.py::get_all_option_expiries` / `get_option_chain`: 四個套用 Single-Flight 的市場資料抓取入口
 - `nexus_core/tests/unit/test_concurrency_robustness.py`
   - Single-Flight 兩條不變式的迴歸測試（取消隔離、不共乘已完成任務、跨 loop 殘跡、例外傳播）
+- `nexus_core/cogs/app_command_errors.py`
+  - `make_app_command_error_handler`: slash command 全域錯誤處理（10062／40060 降為 WARNING；其餘 ERROR，指令自帶錯誤處理器者不重複記錄；見 §5.8）
+- `nexus_core/services/loop_lag_monitor.py`
+  - `run_loop_lag_monitor`／`LagTracker`: 事件迴圈延遲量測與 WARNING 節流（見 §5.8）

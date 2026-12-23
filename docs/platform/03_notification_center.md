@@ -100,7 +100,7 @@
   - embed：核心模組每個頻道顯示 `🟢/🔴 標籤` 與「頻率 · 作用」標籤（`channel_status_tags()`）；進階收合時只顯示一行摘要（例如「情報 N 項（M 開啟）、戰報 N 項（M 開啟）」，`build_advanced_summary()`），展開後才逐項列出。
 - **集中式推播入口（`services/notification_dispatcher.py`）**：所有主動推播一律經 `notify()`／`notify_many()`，順序固定為「頻道開關 → 去重讀取 → 入列持久化 DM 佇列 → 寫入去重旗標」：
   - 關閉的頻道不做任何 I/O、**不寫去重旗標**，使用者重新開啟後當日尚未送達的事件仍能送出；入列失敗不會燒掉旗標。
-  - 昂貴工作之前先以 `is_channel_enabled()` 判斷：對沖警報的 LLM 敘述、Covered Call 解套推薦。對沖警報的 VTR 紀錄與 `hedge_alerts` 仍照常寫入（餵給 Brinson 歸因）。
+  - 昂貴工作之前先以 `is_channel_enabled()` 判斷：對沖警報的 LLM 敘述、Covered Call 解套推薦。對沖警報的 VTR 紀錄與 `hedge_alerts` 只為 `hedge_monitor` 與 `defense_hedge_advice` 兩項皆開啟的使用者寫入（警報被去重時仍寫入），供 Brinson 歸因。
   - 事件預警（`services/event_monitor.py`）改為先查開關、實際入列後才標記已提醒；過去先標記後查開關，靜音期間的事件永久遺失。
   - 補上每日去重：DDP（`ddp_alert_`）、DITM 獲利鎖定（`profit_lock_alert_`）、負 Gamma 斷層（`gamma_fragility_alert_`）、掛單遙測（`telemetry_align_`，以建議價／量簽章區分，建議變動即視為新事件）。自動掃描才去重；DDP 另以財季去重（`ddp_signals` 的 symbol × fiscal_period 唯一索引，每標的每財季只推一次）。管理員強制掃描的 DDP 只回覆管理員本人，不私訊其他使用者、不寫入 `ddp_signals`（15 分鐘自選高 IV 自動推播已移除）。
   - `/iv_scan` 只掃描、只回覆呼叫者自己的觀察清單（過去會私訊所有其他使用者）。
@@ -127,9 +127,9 @@
 | 配置偏離「移出股票」提醒（`risk_allocation_drift`） | **放行** | `move_amount < 0`（減碼回現金）不受紅燈抑制 |
 | 左尾風險警示、情報追蹤與定時戰報 | **放行** | `risk_portfolio_downside`（含 MDD 黃／紅燈推播）、`risk_withdrawal_runway`、`defense_margin_call`（純減碼轉現金等價物）、`defense_structure_break`（目標轉 `BOXX`）、`defense_gamma_fragility`（持倉負 Gamma 斷層與高 IV 崩跌風險）、`defense_hedge_advice`（僅 VIX 急升的 SPY 對沖建議；NRO 期權掃描的 Re-hedge 卡已隨該推播移除）、`defense_macro_tail_risk`、`defense_event_calendar`、`defense_fundamental_thesis`、`telemetry_orders`、`briefing_*`；靜默白名單之 `EXIT`、`CC_CLOSE`、`PRE_EXECUTION_REMINDER`、`SCHEDULED_EXECUTION`、`BOXX_SWEEP` 亦照常放行 |
 
-## 3. UI 元件管線（`cogs/settings_ui.py` & `cogs/terminal.py`）
+## 3. UI 元件管線（`cogs/settings_ui.py` & `cogs/terminal/cog.py`）
 
-`/settings` 與 `/notif_settings`（定義於 `cogs/terminal.py`）皆使用 `cogs/settings_ui.py` 中定義的 ephemeral Discord Views：
+`/settings` 與 `/notif_settings`（定義於 `cogs/terminal/cog.py`）皆使用 `cogs/settings_ui.py` 中定義的 ephemeral Discord Views：
 
 - **布林開關與切換**：選擇布林設定（如 `enable_vtr` 或通知開關）會立即在 SQLite 中翻轉狀態，觸發 `.refresh_items()` 重新生成選項（含狀態表情符號：`🟢` 為開、`🔴` 為關），並編輯目前訊息以更新 embed；選擇 `intraday_scanners` 則進入 `IntradayScannersSelectView` 子面板（Row 0 為 10 選 `min_values=0` 多選 Select，Row 1 為「🟢 全部開啟」、「🔴 全部關閉」與「⬅️ 返回帳戶設定」按鈕，以 `set_user_intraday_scanner_settings_bulk()`／`set_all_user_intraday_scanner_settings()` 單一原子交易寫入並更新面板）。
 - **動態文字輸入 Modal**：選擇數值欄位會觸發 Discord Modal 彈窗（`AccountSettingsModal`）。
