@@ -1,0 +1,439 @@
+"""個股倉位分級純函式測試。"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import replace
+from datetime import date, timedelta
+from typing import Any, Optional
+
+import pytest
+
+from market_analysis.push_engine.position_tiers import (
+    CODE_NO_PYRAMID_REGIME_B,
+    FLAG_TIER2_MACRO_EXEMPT,
+    REASON_SLOT_CAP,
+    PositionTier,
+    SlotCounts,
+    StockHolding,
+    Tier2GateInputs,
+    Tier2Subtype,
+    Tier2UpgradeInputs,
+    apply_tier2_upgrade,
+    check_new_stock_slot,
+    compute_tier2_stop,
+    count_stock_slots,
+    evaluate_tier2_gate,
+    evaluate_tier2_upgrade,
+    format_tier2_status,
+    rank_weakest_tier1,
+    size_tier2_order,
+    tier2_remaining_budget,
+    tier2_remaining_risk,
+)
+
+NAV = 100_000.0
+TODAY = date(2026, 12, 23)
+T1 = PositionTier.TIER1_ATTACK
+T2 = PositionTier.TIER2_HTF_PROBE
+PROBE = PositionTier.STAGE0_PROBE
+
+
+def holding(
+    symbol: str, tier: PositionTier = T1, value: Optional[float] = 500.0, **kw: Any
+) -> StockHolding:
+    kw.setdefault("quantity", 10.0)
+    kw.setdefault("open_risk", 50.0)
+    return StockHolding(symbol=symbol, tier=tier, market_value=value, **kw)
+
+
+def gate_inputs(**changes: Any) -> Tier2GateInputs:
+    base = Tier2GateInputs(
+        symbol="NEW",
+        holdings=(),
+        nav=NAV,
+        regime="B",
+        hy_tier="NORMAL",
+        hy_oas_locked=False,
+        mdd_level="NORMAL",
+        escape_valve_status="INACTIVE",
+        has_long_stopout_today=False,
+        daily_active_trades=0,
+        w_positive=True,
+        d3_positive=True,
+        d_positive=False,
+        daily_close=101.0,
+        ema_21=100.0,
+        active_blackout_events=(),
+        today_et=TODAY,
+        earnings_date=TODAY + timedelta(days=30),
+        near_dte_share=0.1,
+    )
+    return replace(base, **changes)
+
+
+def upgrade_inputs(**changes: Any) -> Tier2UpgradeInputs:
+    base = Tier2UpgradeInputs(
+        symbol="UP",
+        holdings=(holding("UP", T2, unrealized_r=1.5), holding("AAA")),
+        regime="A",
+        aggressive_mode=True,
+        pyramid_conditions_met=True,
+        hy_tier="NORMAL",
+        hy_oas_locked=False,
+        mdd_level="NORMAL",
+        escape_valve_status="INACTIVE",
+        has_long_stopout_today=False,
+        daily_active_trades=0,
+    )
+    return replace(base, **changes)
+
+
+def test_slot_counting_dedup_exclusions_and_signed_quantity() -> None:
+    holdings = (
+        holding("A", T2),
+        holding("a", T1),
+        holding("B", T2, quantity=-5.0),
+        holding("C", PROBE, quantity=None),
+        holding("D", quantity=0.0),
+        holding("SPY"),
+        holding("QQQ"),
+        holding("BOXX"),
+    )
+    assert count_stock_slots(holdings) == SlotCounts(tier1=1, tier2=1, probe=1)
+    assert count_stock_slots(None) is None
+
+
+@pytest.mark.parametrize("tier", [T1, T2, PROBE])
+def test_five_slot_cap_blocks_every_new_symbol(tier: PositionTier) -> None:
+    holdings = (
+        holding("A"),
+        holding("B"),
+        holding("C"),
+        holding("D", T2),
+        holding("E", PROBE),
+    )
+    decision = check_new_stock_slot(holdings, "NEW", tier)
+    assert not decision.allowed
+    assert decision.reason == REASON_SLOT_CAP
+    assert check_new_stock_slot(holdings, "A", T1).allowed
+
+
+def test_sub_limits_and_unknown_holdings() -> None:
+    two_tier2 = (holding("A", T2), holding("B", T2))
+    assert not check_new_stock_slot(two_tier2, "NEW", T2).allowed
+    assert check_new_stock_slot(two_tier2, "NEW", T1).allowed
+    assert not check_new_stock_slot((holding("A", PROBE),), "NEW", PROBE).allowed
+    assert not check_new_stock_slot(None, "NEW", T1).allowed
+    assert evaluate_tier2_gate(gate_inputs(holdings=None)).code == (
+        "BLOCK_HOLDINGS_UNKNOWN"
+    )
+
+
+def test_regime_b_legacy_tier1_over_budget_reports_percentage() -> None:
+    legacy = tuple(holding(s, value=3_100.0) for s in ("A", "B", "C", "D"))
+    decision = evaluate_tier2_gate(gate_inputs(holdings=legacy))
+    assert not decision.allowed
+    assert decision.tier2_max_nav_pct == 0.0
+    assert decision.reason == (
+        "BLOCKED: 體制 B 既有個股總市值 12.4% 已超 Tier 2 5.0% 上限，不新開 Tier 2"
+    )
+
+
+def test_budget_regime_difference() -> None:
+    legacy = (holding("A", value=2_000.0),)
+    assert evaluate_tier2_gate(gate_inputs(holdings=legacy)).allowed
+    assert tier2_remaining_budget(legacy, NAV, "B") == pytest.approx(3_000.0)
+    assert tier2_remaining_budget(legacy, NAV, "A") == pytest.approx(5_000.0)
+    assert tier2_remaining_budget(legacy, NAV, "C") == 0.0
+    full = (holding("A", value=5_000.0),)
+    assert tier2_remaining_budget(full, NAV, "B") == 0.0
+
+
+@pytest.mark.parametrize("value", [None, math.nan, True, 0.0])
+def test_missing_market_value_blocks(value: Optional[float]) -> None:
+    holdings = (holding("A", value=value),)
+    assert tier2_remaining_budget(holdings, NAV, "A") == 0.0
+    decision = evaluate_tier2_gate(gate_inputs(holdings=holdings, regime="A"))
+    assert decision.code == "BLOCK_MARKET_VALUE_UNKNOWN"
+
+
+def test_gate_baseline_allows() -> None:
+    decision = evaluate_tier2_gate(gate_inputs())
+    assert decision.tier2_allowed
+    assert decision.tier2_max_nav_pct == 0.05
+    assert not decision.disable_wall_tp_rr
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"hy_tier": "CAUTION"},
+        {"hy_tier": "REDUCE"},
+        {"hy_tier": "SYSTEMIC"},
+        {"hy_tier": None},
+        {"hy_oas_locked": True},
+        {"hy_oas_locked": None},
+        {"regime": "C"},
+        {"regime": "UNKNOWN"},
+        {"regime": None},
+        {"mdd_level": "YELLOW_COOLDOWN"},
+        {"mdd_level": "RED_LOCKOUT"},
+        {"mdd_level": None},
+        {"escape_valve_status": "ACTIVE_COOLDOWN"},
+        {"escape_valve_status": "RECOVERY_STAGE_1"},
+        {"escape_valve_status": None},
+        {"has_long_stopout_today": True},
+        {"has_long_stopout_today": None},
+        {"daily_active_trades": 3},
+        {"daily_active_trades": None},
+        {"nav": None},
+        {"nav": math.nan},
+        {"d3_positive": False},
+        {"d3_positive": None},
+        {"daily_close": 99.0},
+        {"daily_close": math.nan},
+        {"ema_21": None},
+        {"active_blackout_events": None},
+        {"active_blackout_events": ("FOMC 利率決策",)},
+        {"active_blackout_events": ("CPI", "Nonfarm Payrolls")},
+        {"earnings_date": TODAY + timedelta(days=2)},
+    ],
+)
+def test_each_condition_blocks_alone(changes: dict[str, Any]) -> None:
+    decision = evaluate_tier2_gate(gate_inputs(**changes))
+    assert not decision.tier2_allowed
+    assert decision.tier2_max_nav_pct == 0.0
+
+
+def test_vwap_m15_and_iv_do_not_veto() -> None:
+    decision = evaluate_tier2_gate(
+        gate_inputs(below_vwap=True, m15_momentum=-1.0, iv_fetch_failed=True)
+    )
+    assert decision.allowed
+    assert len(decision.warnings) == 2
+
+
+@pytest.mark.parametrize("name", ["Core PCE Price Index", "CPI MoM"])
+def test_pce_cpi_blackout_is_exempt(name: str) -> None:
+    decision = evaluate_tier2_gate(gate_inputs(active_blackout_events=(name,)))
+    assert decision.allowed
+    assert FLAG_TIER2_MACRO_EXEMPT in decision.flags
+
+
+def test_unknown_earnings_passes_with_note() -> None:
+    decision = evaluate_tier2_gate(gate_inputs(earnings_date=None))
+    assert decision.allowed
+    assert any("財報日未知" in w for w in decision.warnings)
+
+
+@pytest.mark.parametrize("share", [1.0, 0.5, None, math.nan])
+def test_near_dte_share_warns_without_blocking(share: Optional[float]) -> None:
+    decision = evaluate_tier2_gate(gate_inputs(near_dte_share=share))
+    assert decision.allowed
+    assert decision.disable_wall_tp_rr
+    assert any(w.startswith("WARNING") for w in decision.warnings)
+
+
+def test_held_symbol_cannot_add() -> None:
+    held = (holding("NEW", T2),)
+    assert evaluate_tier2_gate(gate_inputs(holdings=held)).code == (
+        CODE_NO_PYRAMID_REGIME_B
+    )
+    decision = evaluate_tier2_gate(gate_inputs(holdings=held, regime="A"))
+    assert decision.code == "BLOCK_ALREADY_HELD"
+
+
+def test_stop_is_capped_and_ch1_tighter_stop_wins() -> None:
+    assert compute_tier2_stop(100.0, 2.0, 90.0) == pytest.approx(97.0)
+    assert compute_tier2_stop(100.0, 8.0, 88.0) == pytest.approx(91.5)
+    assert compute_tier2_stop(100.0, 8.0, 88.0, ch1_stop=95.0) == pytest.approx(95.0)
+    assert compute_tier2_stop(100.0, 2.0, 90.0, ch1_stop=90.0) == pytest.approx(97.0)
+    for bad in (None, math.nan, True, 0.0):
+        assert compute_tier2_stop(100.0, bad, 90.0) is None
+        assert compute_tier2_stop(100.0, 2.0, bad) is None
+    assert compute_tier2_stop(100.0, 2.0, 90.0, ch1_stop=math.nan) is None
+
+
+def size(**changes: Any) -> int:
+    args: dict[str, Any] = {
+        "nav": NAV,
+        "subtype": Tier2Subtype.MTF_PS_PULLBACK,
+        "entry_price": 100.0,
+        "stop_price": 97.0,
+        "remaining_notional": 5_000.0,
+        "remaining_risk": 450.0,
+        "tier2_count": 0,
+    }
+    args.update(changes)
+    return size_tier2_order(**args).shares
+
+
+def test_sizing_takes_minimum_of_three_tracks() -> None:
+    assert size() == 30
+    assert size(subtype=Tier2Subtype.HIGH_COMPRESSION_BREAKOUT) == 15
+    assert size(remaining_notional=1_050.0) == 10
+    assert size(stop_price=91.5) == 29
+
+
+def test_second_position_shrinks_on_combined_risk() -> None:
+    first = (holding("A", T2, open_risk=250.0),)
+    remaining = tier2_remaining_risk(first, NAV)
+    assert remaining == pytest.approx(200.0)
+    assert size(stop_price=91.5, remaining_risk=remaining, tier2_count=1) == 23
+    assert tier2_remaining_risk((holding("A", T2, open_risk=None),), NAV) == 0.0
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "nav",
+        "entry_price",
+        "stop_price",
+        "remaining_notional",
+        "remaining_risk",
+    ],
+)
+@pytest.mark.parametrize("value", [None, math.nan, True, 0.0, -1.0])
+def test_sizing_invalid_input_gives_zero(field: str, value: Any) -> None:
+    assert size(**{field: value}) == 0
+
+
+def test_sizing_other_zero_cases() -> None:
+    assert size(subtype=None) == 0
+    assert size(tier2_count=2) == 0
+    assert size(tier2_count=None) == 0
+    assert size(tier2_count=math.nan) == 0
+    assert size(tier2_count=True) == 0
+    assert size(tier2_count=-1) == 0
+    assert size(stop_price=100.0) == 0
+    assert size(remaining_notional=50.0) == 0
+
+
+def test_upgrade_moves_slot() -> None:
+    inputs = upgrade_inputs()
+    assert inputs.holdings is not None
+    decision = evaluate_tier2_upgrade(inputs)
+    assert decision.allowed
+    after = apply_tier2_upgrade(inputs.holdings, decision)
+    assert count_stock_slots(inputs.holdings) == SlotCounts(1, 1, 0)
+    assert count_stock_slots(after) == SlotCounts(2, 0, 0)
+
+
+@pytest.mark.parametrize(
+    "changes,code",
+    [
+        ({"regime": "B"}, CODE_NO_PYRAMID_REGIME_B),
+        ({"regime": None}, "BLOCK_NOT_AGGRESSIVE"),
+        ({"aggressive_mode": False}, "BLOCK_NOT_AGGRESSIVE"),
+        ({"pyramid_conditions_met": None}, "BLOCK_PYRAMID_CONDITIONS"),
+        ({"hy_tier": "CAUTION"}, "BLOCK_HY_OAS"),
+        ({"mdd_level": "YELLOW_COOLDOWN"}, "BLOCK_MDD"),
+        ({"escape_valve_status": "ACTIVE_COOLDOWN"}, "BLOCK_ESCAPE_VALVE"),
+        ({"has_long_stopout_today": True}, "BLOCK_LONG_STOPOUT"),
+        ({"daily_active_trades": 3}, "BLOCK_DAILY_TRADES"),
+        ({"holdings": None}, "BLOCK_HOLDINGS_UNKNOWN"),
+        ({"holdings": (holding("UP", T2, unrealized_r=0.9),)}, "BLOCK_BELOW_1R"),
+        ({"holdings": (holding("UP", T2, unrealized_r=None),)}, "BLOCK_BELOW_1R"),
+    ],
+)
+def test_upgrade_blocks(changes: dict[str, Any], code: str) -> None:
+    decision = evaluate_tier2_upgrade(upgrade_inputs(**changes))
+    assert not decision.allowed
+    assert decision.code == code
+
+
+def test_upgrade_with_full_tier1_lists_weakest_in_layers() -> None:
+    tier1 = (
+        holding("LOW", unrealized_r=-0.5),
+        holding("EMA", unrealized_r=2.0, below_ema8_unreclaimed=True),
+        holding("EXH", unrealized_r=3.0, space_exhausted=True),
+        holding("NONE", unrealized_r=None),
+        holding("HIGH", unrealized_r=1.0),
+    )
+    holdings = (*tier1, holding("UP", T2, unrealized_r=1.5))
+    decision = evaluate_tier2_upgrade(upgrade_inputs(holdings=holdings))
+    assert decision.code == "BLOCK_TIER1_FULL"
+    assert decision.weakest_tier1 == ("EXH", "EMA", "NONE", "LOW", "HIGH")
+    assert rank_weakest_tier1(holdings) == decision.weakest_tier1
+    assert apply_tier2_upgrade(holdings, decision) == holdings
+
+
+def test_status_text() -> None:
+    inputs = gate_inputs(holdings=(holding("A", T2, value=1_000.0),))
+    text = format_tier2_status(
+        inputs,
+        evaluate_tier2_gate(inputs),
+        subtype=Tier2Subtype.MTF_PS_PULLBACK,
+        stop_price=97.0,
+    )
+    assert "名目已用 1.0%／剩餘 4.0%｜檔數 1/2｜風險 0.05%" in text
+    assert "HTF 共振：W／3D" in text
+    assert "STOP MARKET (GTC_90)：$97.00" in text
+    assert "體制 B 禁止加碼" in text
+
+
+@pytest.mark.parametrize(
+    "tier,regime", [(T1, "B"), (T2, "B"), (T2, "A")], ids=["t1-b", "t2-b", "t2-a"]
+)
+def test_probe_lot_of_charged_symbol_counts_toward_budget(
+    tier: PositionTier, regime: str
+) -> None:
+    holdings = (
+        holding("A", tier, value=1_000.0),
+        holding("A", PROBE, value=2_000.0),
+    )
+    assert tier2_remaining_budget(holdings, NAV, regime) == pytest.approx(2_000.0)
+
+
+def test_probe_lot_of_tier2_symbol_counts_toward_risk() -> None:
+    lots = (holding("A", T2, open_risk=100.0), holding("A", PROBE, open_risk=200.0))
+    assert tier2_remaining_risk(lots, NAV) == pytest.approx(150.0)
+    missing = (holding("A", T2), holding("A", PROBE, open_risk=None))
+    assert tier2_remaining_risk(missing, NAV) == 0.0
+
+
+def test_regime_a_keeps_tier2_lot_of_tier1_symbol_charged() -> None:
+    holdings = (holding("A", value=2_000.0), holding("A", T2, value=1_000.0))
+    assert tier2_remaining_budget(holdings, NAV, "A") == pytest.approx(4_000.0)
+
+
+@pytest.mark.parametrize(
+    "holdings,code",
+    [
+        (tuple(holding(s) for s in "ABCDE"), "BLOCK_STOCK_SLOT_CAP"),
+        ((holding("A", T2), holding("B", T2)), "BLOCK_TIER2_SLOT_CAP"),
+    ],
+)
+def test_gate_enforces_slot_caps(holdings: tuple[StockHolding, ...], code: str) -> None:
+    decision = evaluate_tier2_gate(gate_inputs(holdings=holdings, regime="A"))
+    assert not decision.allowed
+    assert decision.code == code
+
+
+def test_sub_limit_applies_to_symbol_held_in_another_tier() -> None:
+    holdings = (holding("A", T2), holding("B", T2), holding("C"))
+    assert not check_new_stock_slot(holdings, "C", T2).allowed
+    assert check_new_stock_slot(holdings, "A", T2).allowed
+
+
+@pytest.mark.parametrize("quantity", [None, math.nan, -10.0])
+def test_upgrade_requires_long_quantity(quantity: Optional[float]) -> None:
+    holdings = (holding("UP", T2, unrealized_r=1.5, quantity=quantity),)
+    decision = evaluate_tier2_upgrade(upgrade_inputs(holdings=holdings))
+    assert not decision.allowed
+    assert decision.code == "BLOCK_INVALID_QUANTITY"
+
+
+def test_upgrade_releases_tier2_slot_and_budget() -> None:
+    holdings = (
+        holding("UP", T2, value=2_000.0, unrealized_r=1.5),
+        holding("OTHER", T2, value=1_000.0),
+        holding("AAA"),
+    )
+    decision = evaluate_tier2_upgrade(upgrade_inputs(holdings=holdings))
+    after = apply_tier2_upgrade(holdings, decision)
+    assert count_stock_slots(holdings) == SlotCounts(tier1=1, tier2=2, probe=0)
+    assert count_stock_slots(after) == SlotCounts(tier1=2, tier2=1, probe=0)
+    assert tier2_remaining_budget(holdings, NAV, "A") == pytest.approx(2_000.0)
+    assert tier2_remaining_budget(after, NAV, "A") == pytest.approx(4_000.0)
