@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import ast
 import pathlib
+from datetime import date, datetime, timezone
+from typing import Any, Optional
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -23,6 +26,9 @@ from market_analysis.push_engine.sto_cap import (
     unlock_if_friday_close,
     verify_sto_cap_next_day_oi,
 )
+from tests.unit.test_push_engine_dry_run import Harness, M, _tick_at, at, h
+
+__all__ = ["h"]
 
 _STO_CAP_PATH = (
     pathlib.Path(__file__).resolve().parents[2]
@@ -303,3 +309,35 @@ def test_is_weekly_pin_noise_sto_predicate() -> None:
     # 無效值 fail-safe 回傳 False
     for bad in (-1, -0.5, True, False, None, "1", float("nan"), float("inf")):
         assert is_weekly_pin_noise_sto({"dte": bad}) is False
+
+
+@pytest.mark.parametrize(
+    "written,expected",
+    [
+        (datetime(2026, 12, 4, 20, 40, tzinfo=timezone.utc), True),
+        # UTC 已跨日、美東仍為本交易日
+        (datetime(2026, 12, 5, 1, 0, tzinfo=timezone.utc), True),
+        # 前一交易日 15:40 ET、UTC 為本日但美東仍為前一日、時間未知
+        (datetime(2026, 12, 3, 20, 40, tzinfo=timezone.utc), None),
+        (datetime(2026, 12, 4, 3, 0, tzinfo=timezone.utc), None),
+        (None, None),
+    ],
+)
+async def test_post_market_sto_ignores_prior_day_uoa(
+    h: Harness, written: Optional[datetime], expected: Optional[bool]
+) -> None:
+    fri = date(2026, 12, 4)
+    rec = create_intraday_sto_cap(
+        "NVDA", "2026-12-18", 112.0, 14, 1000, 800, fri.isoformat()
+    )
+    rows: list[dict[str, Any]] = [
+        {"expiry": "2026-12-18", "strike": 112.0, "type": "CALL", "action": "STO"}
+    ]
+    cog = h.new_cog()
+    tick = await _tick_at(cog, at(fri, 16, 15))
+    with (
+        patch(f"{M}.get_kv_cache_with_updated_at", return_value=(rows, written)),
+        patch(f"{M}._find_contract_row", new=AsyncMock(return_value=None)),
+    ):
+        result = await cog._resolve_post_market_sto_flag(tick, rec, {}, {})
+    assert result is expected

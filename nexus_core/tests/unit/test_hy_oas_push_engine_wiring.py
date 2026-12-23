@@ -941,3 +941,26 @@ async def test_ch4_p1_card_shows_throttled_limits_for_aggressive_profile(
         assert passed_profile is REGIME_PROFILE_AGGRESSIVE
     else:
         assert passed_profile is not REGIME_PROFILE_AGGRESSIVE
+
+
+@pytest.mark.parametrize("tier", [TIER_REDUCE, TIER_SYSTEMIC])
+async def test_same_tick_core_rotation_dispatched_once(
+    h: Harness, tier: HyOasTier
+) -> None:
+    cog = h.new_cog()
+    h.inputs = INPUTS_A_WIDE
+    normal = AsyncMock(return_value=_hy_state(TIER_NORMAL))
+    with patch(f"{M}.get_hy_oas_state", normal):
+        await cog.run_tick(at(WED, 11, 0))
+
+    h.inputs = INPUTS_B
+    rotation = AsyncMock()
+    with (
+        patch(f"{M}.get_hy_oas_state", AsyncMock(return_value=_hy_state(tier))),
+        patch.object(cog, "_dispatch_core_rotation_all", rotation),
+    ):
+        await cog.run_tick(at(WED, 11, 5))
+        assert rotation.await_count == 1
+        # 體制未再切換時，HY OAS 覆蓋層仍照常評估
+        await cog.run_tick(at(WED, 11, 10))
+        assert rotation.await_count == 2
