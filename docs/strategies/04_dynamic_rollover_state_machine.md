@@ -97,6 +97,7 @@ $$
      $$
      \text{Ratchet Stop} = \max(\text{Average Cost}, \; \text{Anchor Base})
      $$
+  **保本閘門（現貨）**：浮盈未達 $+1R$ 或 $1.0 \times \text{ATR}_{1D}$（見 [`05_dual_track_anti_washout_stop_loss.md`](05_dual_track_anti_washout_stop_loss.md) §2.4）、或新停損未嚴格低於現價時，本輪不發指令、也不標記 `pyramided`，之後達標仍可觸發。
   `pyramided` 旗標僅讓此保本上移建議只發一次；加碼一律走 `PYRAMID_ADD`（情境十）。
 
 ### 2.9 情境九：做空進場訊號 (`SHORT_ENTRY`)
