@@ -7,6 +7,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pandas as pd
+import pytest
 
 from cogs.embed_builders._core import NexusEmbed
 from cogs.trading import push_engine_ch1 as ch1
@@ -532,3 +533,64 @@ async def test_regime_memory_backward_compatible_with_legacy_rows(h: Harness) ->
     assert mem is not None
     assert mem.logged == ("B", False, False)
     assert mem.known == ("B", False, False)
+
+
+@pytest.mark.parametrize("cash,expected_rows", [(13_499.0, 0), (13_500.0, 1)])
+async def test_core_parking_card_skipped_below_min_excess(
+    h: Harness, cash: float, expected_rows: int
+) -> None:
+    h.inputs = INPUTS_A
+    h.prices["BOXX"] = 100.0
+    h.cash = {1: cash}
+    await h.new_cog().run_tick(at(WED, 10, 0, 1))
+    assert len(h.log_entries(mod.EVENT_BOXX)) == expected_rows
+
+
+async def test_deferred_core_rotation_dispatches_when_vts_recovers(
+    h: Harness,
+) -> None:
+    snap = AccountSnapshot(
+        nav=100_000.0,
+        boxx_shares=100.0,
+        boxx_price=100.0,
+        held_qty={},
+        red_line=13_000.0,
+        unknown_reasons=(),
+        non_boxx_equity=0.0,
+        cash=15_000.0,
+        core_index_equity=0.0,
+    )
+    cog = h.new_cog()
+    inverted = regime_inputs(505.0, 500.0, vts=1.05)
+    with patch(
+        f"{mod.__name__}.load_account_snapshot", new=AsyncMock(return_value=snap)
+    ):
+        h.inputs = INPUTS_B
+        await cog.run_tick(at(WED, 11, 0))
+        h.inputs = inverted
+        await cog.run_tick(at(WED, 11, 5))
+        await cog.run_tick(at(WED, 11, 10))
+        assert h.log_entries(mod.EVENT_CORE_ROTATION) == []
+        h.inputs = INPUTS_A
+        await cog.run_tick(at(WED, 11, 15))
+        await cog.run_tick(at(WED, 11, 20))
+
+    rows = h.log_entries(mod.EVENT_CORE_ROTATION)
+    assert len(rows) == 1
+    assert rows[0]["payload"]["direction"] == "BOXX_TO_CORE"
+    assert rows[0]["payload"]["prev_regime"] == "B"
+    assert cog._pending_core_rotation_from is None
+
+
+async def test_deferred_core_rotation_cleared_on_leaving_regime_a(
+    h: Harness,
+) -> None:
+    cog = h.new_cog()
+    h.inputs = INPUTS_B
+    await cog.run_tick(at(WED, 11, 0))
+    h.inputs = regime_inputs(505.0, 500.0, vts=1.05)
+    await cog.run_tick(at(WED, 11, 5))
+    assert cog._pending_core_rotation_from == (WED.isoformat(), "B")
+    h.inputs = INPUTS_B
+    await cog.run_tick(at(WED, 11, 10))
+    assert cog._pending_core_rotation_from is None

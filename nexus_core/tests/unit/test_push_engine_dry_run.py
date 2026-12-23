@@ -2779,7 +2779,8 @@ async def test_sto_stage2a_post_close_and_friday_weekly_unlock(h: Harness) -> No
         {"expiry": "2026-12-18", "strike": 112.0, "type": "CALL", "action": "STO"},
         {"expiry": "2026-12-18", "strike": 115.0, "type": "CALL", "action": "BTO"},
     ]
-    with patch(f"{M}.get_kv_cache", return_value=uoa_rows):
+    written = at(fri, 15, 40).astimezone(timezone.utc)
+    with patch(f"{M}.get_kv_cache_with_updated_at", return_value=(uoa_rows, written)):
         await h.new_cog().run_tick(at(fri, 16, 15))
 
     active = push_state.get_active_sto_caps(push_state.MODE_DRY_RUN, "NVDA")

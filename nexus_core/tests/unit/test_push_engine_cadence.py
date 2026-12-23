@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from discord.ext import tasks
 
 from cogs.trading import push_engine_ch1 as ch1
 from cogs.trading import push_engine_dry_run as mod
@@ -116,3 +119,57 @@ def test_unrelated_throttle_constants_unchanged() -> None:
     assert ch1.PREFLIP_MAX_SYMBOLS_PER_TICK == 3
     assert ch1.CH1_SNAPSHOT_TIMEOUT_SECONDS == 30.0
     assert ch1.OPEX_REEVAL_MAX_PER_TICK == 6
+
+
+@pytest.mark.parametrize(
+    "started,snapped",
+    [
+        (NOW, NOW),
+        (NOW + timedelta(seconds=1, microseconds=5), NOW),
+        (NOW - timedelta(microseconds=1), NOW - timedelta(minutes=5)),
+        (NOW + timedelta(minutes=4, seconds=59), NOW),
+        (NOW.replace(hour=11, minute=0, second=0), NOW.replace(hour=10, minute=57)),
+    ],
+)
+async def test_off_grid_startup_snaps_to_tick_grid(
+    started: datetime, snapped: datetime
+) -> None:
+    assert mod._snap_to_tick_grid(started) == snapped
+
+    cog = MagicMock()
+    cog.bot.wait_until_ready = AsyncMock()
+    cog.run_tick = AsyncMock()
+    clock = MagicMock()
+    clock.now.return_value = started
+    with patch.object(mod, "datetime", clock):
+        await mod.PushEngineDryRunCog.before_push_engine_task(cog)
+    cog.run_tick.assert_awaited_once_with(snapped)
+
+
+@pytest.mark.parametrize("scheduled_tick_first", [False, True])
+async def test_leader_promotion_runs_exactly_one_catchup(
+    scheduled_tick_first: bool,
+) -> None:
+    bot = MagicMock()
+    bot.wait_until_ready = AsyncMock()
+    bot._is_leader_instance = False
+    with patch.object(tasks.Loop, "start"):
+        cog = mod.PushEngineDryRunCog(bot)
+    run_tick = AsyncMock()
+    with (
+        patch.object(cog, "run_tick", run_tick),
+        patch.object(mod, "LEADER_CATCHUP_POLL_SECONDS", 0.0),
+    ):
+        # before_loop 立即返回（不等待晉升），重複啟動監看不會多開任務
+        await cog.before_push_engine_task()
+        watcher = cog._leader_catchup_task
+        assert watcher is not None
+        cog._start_leader_catchup_watch()
+        assert cog._leader_catchup_task is watcher
+        run_tick.assert_not_awaited()
+
+        bot._is_leader_instance = True
+        cog._leader_tick_seen = scheduled_tick_first
+        await watcher
+
+    assert run_tick.await_count == (0 if scheduled_tick_first else 1)
