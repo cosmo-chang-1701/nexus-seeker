@@ -163,6 +163,8 @@ class HyOasState:
     hy_ig_spread_1m: Optional[float] = None
     vts_ratio: Optional[float] = None
     reason: str = ""
+    data_available: bool = True
+    """False 表示狀態讀取失敗的替代值（不寫入資料庫），只限制新進場、不得產生賣出建議。"""
 
 
 INITIAL_HY_OAS_STATE = HyOasState(
@@ -173,6 +175,18 @@ INITIAL_HY_OAS_STATE = HyOasState(
     hysteresis_locked=False,
     recovery_streak_days=0,
     last_fred_date=None,
+)
+
+HY_OAS_UNAVAILABLE_STATE = HyOasState(
+    effective_tier=TIER_CAUTION,
+    raw_tier=TIER_CAUTION,
+    pending_tier=None,
+    consecutive_breach_days=0,
+    hysteresis_locked=True,
+    recovery_streak_days=0,
+    last_fred_date=None,
+    reason="HY OAS 狀態讀取失敗，暫以警戒處理",
+    data_available=False,
 )
 
 
@@ -537,6 +551,13 @@ def resolve_throttle_caps(
     hysteresis_locked: bool = False,
 ) -> HyOasThrottleCaps:
     """由狀態或層級解析下游倉位與通道上限（單一事實來源）。"""
+    if state is not None and not state.data_available:
+        # 讀取失敗：沿用黃燈的進場限制，但不得觸發任何賣出旗標
+        return replace(
+            resolve_throttle_caps(tier=TIER_CAUTION, hysteresis_locked=True),
+            flag_exit_plus2x=False,
+            flag_withdraw_core_to_boxx=False,
+        )
     if state is not None:
         eff_locked = bool(state.hysteresis_locked)
         eff_tier = effective_throttle_tier(state.effective_tier, eff_locked)
@@ -690,6 +711,8 @@ def format_hy_oas_metrics_summary(state: HyOasState) -> str:
 
 def format_hy_oas_status_line(state: HyOasState) -> str:
     """組合燈號、預警／恢復倒數與指標摘要的單行狀態字串。"""
+    if not state.data_available:
+        return "⚠️ 資料不可用（僅限制新進場）"
     parts: list[str] = [tier_badge(state.effective_tier)]
     if state.pending_tier is not None and state.consecutive_breach_days == 1:
         parts.append(_PENDING_SINGLE_DAY_WARNING)
@@ -703,6 +726,8 @@ def format_hy_oas_status_line(state: HyOasState) -> str:
 
 def format_hy_oas_action_flags(state: HyOasState) -> tuple[str, ...]:
     """依生效層級回傳目前啟用的風控動作旗標。"""
+    if not state.data_available:
+        return ()
     eff = effective_throttle_tier(state.effective_tier, state.hysteresis_locked)
     flags: list[str] = []
     if TIER_SEVERITY[eff] >= TIER_SEVERITY[TIER_CAUTION]:

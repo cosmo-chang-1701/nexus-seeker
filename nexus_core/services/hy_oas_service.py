@@ -11,7 +11,9 @@ from typing import Any, Optional
 
 from database.hy_oas_state import load_hy_oas_state, save_hy_oas_state
 from market_analysis.hy_oas_throttle import (
+    HY_OAS_UNAVAILABLE_STATE,
     INITIAL_HY_OAS_STATE,
+    TIER_NORMAL,
     HyOasObservation,
     HyOasState,
     evaluate_hy_oas_throttle,
@@ -59,12 +61,15 @@ def observation_from_credit_spreads(
 
 
 async def get_hy_oas_state_strict() -> tuple[HyOasState, bool]:
-    """讀取 HY OAS 狀態與資料庫健康旗標；DB 異常或毀損時回傳 (初始狀態, False)。"""
+    """讀取 HY OAS 狀態與資料庫健康旗標；DB 異常或毀損時回傳 (不可用狀態, False)。
+
+    查無資料列（全新安裝）回傳 (初始狀態, True)，讓狀態機可由首筆觀測啟動。
+    """
     try:
         loaded = await asyncio.to_thread(load_hy_oas_state)
     except Exception as exc:
-        logger.warning(f"[HyOas] 讀取資料庫狀態失敗，改採 fail-closed 初始值: {exc}")
-        return (INITIAL_HY_OAS_STATE, False)
+        logger.warning(f"[HyOas] 讀取資料庫狀態失敗，暫以警戒處理新進場: {exc}")
+        return (HY_OAS_UNAVAILABLE_STATE, False)
     if loaded is None:
         return (INITIAL_HY_OAS_STATE, True)
     return (loaded, True)
@@ -81,7 +86,7 @@ async def refresh_and_evaluate_hy_oas(
     vts_ratio: Optional[float] = None,
 ) -> HyOasState:
     """推進並持久化 HY OAS 節流閥狀態；任何例外皆攔截並安全降級，永不拋出。"""
-    prev: HyOasState = INITIAL_HY_OAS_STATE
+    prev: HyOasState = HY_OAS_UNAVAILABLE_STATE
     try:
         prev, ok = await get_hy_oas_state_strict()
         if not ok:
@@ -101,4 +106,7 @@ async def refresh_and_evaluate_hy_oas(
         return next_state
     except Exception as exc:
         logger.warning(f"[HyOas] 更新 HY OAS 節流閥狀態失敗: {exc}")
+        # 任何例外路徑都不得回傳綠燈；已持久化的非綠燈狀態照原樣沿用
+        if prev.effective_tier == TIER_NORMAL and not prev.hysteresis_locked:
+            return HY_OAS_UNAVAILABLE_STATE
         return prev

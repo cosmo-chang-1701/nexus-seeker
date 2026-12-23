@@ -3465,6 +3465,7 @@ def _coerce_hy_oas_state(raw: Any) -> Optional[HyOasState]:
         hy_ig_spread_1m=_coerce_finite_float(raw.get("hy_ig_spread_1m")),
         vts_ratio=_coerce_finite_float(raw.get("vts_ratio")),
         reason=str(raw.get("reason") or ""),
+        data_available=raw.get("data_available") is not False,
     )
 
 
@@ -3497,6 +3498,8 @@ def _format_hy_oas_risk_lines(
     credit_spreads: Dict[str, Any],
 ) -> List[str]:
     """格式化聯動風控引擎欄位中的 HY OAS 三段式曝險降速器狀態列。"""
+    if hy_state is not None and not hy_state.data_available:
+        return [" ├─ 曝險降速器: \u001b[1;33m⚠️ 資料不可用（僅限制新進場）\u001b[0m"]
     if hy_state is not None:
         eff_tier = hy_state.effective_tier
         ansi = _hy_oas_tier_ansi_color(eff_tier)

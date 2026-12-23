@@ -12,6 +12,7 @@ from discord.ext import tasks
 from cogs.trading import push_engine_cc_sell as cc
 from cogs.trading import push_engine_ch1 as ch1
 from cogs.trading import push_engine_dry_run as mod
+from market_analysis.hy_oas_throttle import INITIAL_HY_OAS_STATE
 from market_analysis.push_engine.clock import ET_TZ
 from market_analysis.push_engine.common import MomentumSnapshot
 from tests.unit.test_push_engine_dry_run_ch1 import snapshot
@@ -208,7 +209,7 @@ async def test_off_grid_tick_stamps_throttle_on_grid(throttle: str) -> None:
         )
         stamps = phases._last_eval if throttle == "ch1" else phases._last_eval_ch2
         host._in_regular_session.return_value = True
-        host._hy_oas_state = AsyncMock(return_value=mod.INITIAL_HY_OAS_STATE)
+        host._hy_oas_state = AsyncMock(return_value=INITIAL_HY_OAS_STATE)
         if throttle == "ch2":
             tick.now_et = off_grid.replace(hour=15)
         tick.regime_decision = MagicMock(
