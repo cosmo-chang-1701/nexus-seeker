@@ -711,6 +711,25 @@ $$
 | 實推（LIVE） | 30D MDD 守門燈號、戰報欄位與黃／紅燈推播（守門組門檻；黃燈倉位文字取收盤持久化的進場組且模式為自動擴張，不看即時體制）；T+1 准入卡的第一段股數、槽位、BOXX 下限與黃燈標籤；**通道 1 確認期自選評估與卡片**（§3.9，含動態評分、段位／槽位／BOXX 下限，惟因 UOA 掃單階梯未接線實際不出 `ENTRY`）；**通道 2（`STAGE0`）尾盤期與通道 3（`RS_LEADER`）確認期自選掃描與卡片**（§3.9，含體制 B 雙軌合併上限與跨通道預算守門；惟如前段所述，擴張組只在即時體制 A 生效，體制 B 與通道 2／3 擴張參數在現行切換規則下實際不可達）；**通道 4 短線雙週期反轉共振（`CH4_DUAL_RESONANCE`）新倉進場掃描與卡片**（§3.9，含跨通道權益預算與總經 48h→8h 縮窗豁免門檻）；**通道 1／2／3 追蹤持倉出場與通道 4 持倉守護**（§3.8：`evaluate_tail_confirmation`、`evaluate_rs_leader_regime_exit`、`evaluate_stage0_time_stop`、`evaluate_post_close_breakdown`／`ACTION_BREAKDOWN_EXECUTE`，以及通道 4 保本卡（基準／擴張 2.5%，基準組路徑 A 為 3.0%）、T+3／T+4 時間停損、總經尾盤例外、MDD 強平；`PUSH_ENGINE_DRY_RUN_LOG_ENABLED` 開啟時同步寫入診斷稽核日誌） |
 | 僅純函式（無執行期呼叫端） | CC 開倉 Delta 區間（0.20–0.25 → 0.25–0.30；CC 平倉規則兩組相同） |
 
+### 2.25 個股倉位分級：5 檔硬頂、Tier 2 與升級（`position_tiers.py`，尚未接線）
+
+> **尚未接線**：以下為無 I/O 純函式，目前沒有任何呼叫端，不影響任何推播。
+
+- **5 檔硬頂**：計槽 = Tier 1（含留存舊 Tier 1）+ Tier 2 + 第 0 段探針，以標的去重（多層以 Tier 1 計），股數 $\neq 0$ 或缺值即計；不含 `SPY`、`QQQ`、`BOXX`。$\ge 5$ 一律阻擋新標的。子上限：Tier 2 最多 2 檔、探針共用 1 槽。
+- **Tier 2 上限**（佔 NAV）：單檔 `HIGH_COMPRESSION_BREAKOUT` 1.5%、`MTF_PS_PULLBACK` 3.0%；合計名目 5.0%；單筆風險 0.25%、兩檔合計 0.45%。股數：
+
+$$
+N = \Big\lfloor \min\Big(\frac{\text{NAV} \times cap}{P},\ \frac{\text{剩餘名目}}{P},\ \frac{\min(0.0025 \times \text{NAV},\ \text{剩餘風險})}{P - Stop}\Big) \Big\rfloor
+$$
+
+- **停損**：$Stop = \max(P - 1.5 \times \text{ATR}_{1D},\ L_{5\sim10d},\ 0.915 P)$；通道 1 停損較緊時採用。
+- **閘門**：僅體制 A／B、HY OAS 🟢 且非恢復鎖定、MDD `NORMAL`、逃生閥 `INACTIVE`、無當日多單停損、當日主動 $< 3$ 筆；任一缺值即關閉（0%）。標的已持有不得經 Tier 2 加碼。
+- **技術**：`W／3D／D` 至少 2 個正向且日收盤 $\ge$ `21 EMA`；VWAP 與 15m 動能不否決。
+- **事件**：黑窗內僅 `PCE`、`CPI` 豁免（`TIER2_MACRO_EXEMPT`）；財報距今 0–2 個美東日曆日阻擋，財報日未知放行並附註。
+- **`DTE <= 2` 佔比** $\ge 50\%$ 或缺值：`WARNING` 且停用末日牆停利／R/R，不阻擋。
+- **體制 B 雙門檻**：剩餘名目 $= \max(0,\ 5\% \times \text{NAV} - \text{舊 Tier 1 市值} - \text{Tier 2 市值})$，且總槽 $< 5$、Tier 2 $< 2$。體制 A 不扣 Tier 1。任一個股市值缺值則額度為 0。同標的跨層時，批次自身層級或標的生效層級任一屬計費層級即計入名目與風險。
+- **升級 Tier 1**：體制 B 回 `BLOCK_TIER2_NO_PYRAMID_IN_REGIME_B`；須浮盈 $\ge +1R$、體制 A 積極模式、金字塔三條件、該標的每筆股數 $> 0$，且通過上述帳戶層閘門。升級後 Tier 2 檔數與額度釋出、總檔數不變。Tier 1 已 5 檔則阻擋並列汰弱序：(1) 空間耗盡 (2) 日收破 `8 EMA` 未站回 (3) 浮盈最低（缺值排同層最前）。
+
 ## 3. 決策邏輯與狀態機 / 流程圖
 
 ### 3.1 第二層：體制路由器
@@ -1462,6 +1481,7 @@ flowchart TD
 ## 6. 核心程式碼檔案路徑關聯
 
 - `nexus_core/market_analysis/push_engine/router.py`：`route_regime()`、`compute_spx_buffer_pct()`、`is_channel4_force_liquidate()`、`RegimeDecision`（第二層體制路由，含體制 B 淺負／深負分區與通道 4 強平判定）。
+- `nexus_core/market_analysis/push_engine/position_tiers.py`：`check_new_stock_slot()`、`evaluate_tier2_gate()`、`size_tier2_order()`、`evaluate_tier2_upgrade()`、`rank_weakest_tier1()`（尚未接線，§2.25；測試 `nexus_core/tests/unit/test_position_tiers.py`）。
 - `nexus_core/market_analysis/push_engine/silence_gate.py`：`evaluate_silence_gate()`、`active_macro_blackout()`、`evaluate_ch4_macro_blackout()`、`evaluate_ch4_macro_overnight_flatten()`、`classify_macro_tier()`、`signal_rank()`、`cooldown_key()`（第一層靜默防火牆，含通道 4 Tier-1 48h→8h 縮窗豁免與可執行尾盤平倉）。
 - `nexus_core/market_analysis/push_engine/clock.py`：ET 視窗常數、`is_within()`、`is_half_day()`、`tail_core_time()`、`post_close_scan_time()`、`tail_confirm_window_for_date()`、`tail_confirm_window_utc8_label()`、`last_regular_session_before()`、`utc8_window_label()`、`session_anchor_date()`。
 - `nexus_core/market_analysis/push_engine/common.py`：`evaluate_common_vetoes()`、`max_pain_premium_pct()`、`max_pain_deviation_from_price_pct()`、`risk_reward_ratio()`、`MomentumSnapshot`、`EntryEvaluation`、`ExitDecision`（第三層共用積木，含 `d_catalyst_momentum_ok` 與 CH4 價基 Max Pain 偏離 18%）。
