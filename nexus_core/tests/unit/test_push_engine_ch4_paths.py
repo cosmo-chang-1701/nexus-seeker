@@ -7,6 +7,8 @@ from typing import Any
 
 import pytest
 
+from cogs.trading.push_engine_ch1 import _diagnostics
+from market_analysis.push_engine.ch1_mechanisms import empty_pin_result
 from market_analysis.push_engine.channel4_catalyst_rebound import (
     CatalystEvidence,
     Ch4Evaluation,
@@ -25,6 +27,7 @@ from tests.unit.test_push_engine_channel4 import (
     VALID_CATALYST,
     _base_inputs,
 )
+from tests.unit.test_push_engine_dry_run_ch1 import snapshot
 
 _PATH_B = MomentumSnapshot(d=1.2, m65=0.5, m15=0.4)
 _PATH_A = MomentumSnapshot(d=-3.0, d_color="Golden", m65=-0.5, m15=0.4)
@@ -108,3 +111,19 @@ def test_blocked_result_has_no_path() -> None:
     assert isinstance(r, Ch4Evaluation)
     assert r.status == "BLOCKED"
     assert r.ch4_path is None
+
+
+@pytest.mark.parametrize(
+    ("momentum", "path", "path_a"), [(_PATH_A, "A", True), (_PATH_B, "B", False)]
+)
+def test_diagnostics_record_ch4_path(
+    momentum: MomentumSnapshot, path: str, path_a: bool
+) -> None:
+    diag = _diagnostics(
+        snapshot("NVDA", NOW_ET),
+        empty_pin_result("NOT_APPLICABLE", "測試"),
+        earnings=None,
+        evaluation=_eval(momentum=momentum),
+    )
+    assert diag["ch4_path"] == path
+    assert diag["momentum_path_a"] is path_a
