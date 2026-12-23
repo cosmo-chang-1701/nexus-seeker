@@ -54,6 +54,7 @@ def _ch1(**kw: Any) -> c1.Ch1Inputs:
     base = c1.Ch1Inputs(
         symbol="NVDA",
         spot=100.0,
+        session_vwap=99.0,
         atr_15m=0.8,
         call_wall=106.0,
         sto_cap_price=None,
@@ -129,6 +130,7 @@ def _ch3(**kw: Any) -> c3.Ch3Inputs:
     base = c3.Ch3Inputs(
         symbol="NVDA",
         spot=105.0,
+        session_vwap=99.0,
         nav=100_000.0,
         atr_15m=0.5,
         original_call_wall=100.0,

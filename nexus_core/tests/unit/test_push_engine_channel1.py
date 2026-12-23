@@ -52,6 +52,7 @@ def _inp(**kw: Any) -> Ch1Inputs:
     base = Ch1Inputs(
         symbol="NVDA",
         spot=100.0,
+        session_vwap=99.0,
         atr_15m=0.8,
         call_wall=106.0,
         sto_cap_price=None,
@@ -180,6 +181,7 @@ def _wall_room_stage3(wall: float) -> Ch1Inputs:
     """第三段：牆距鎖為唯一可能的失敗項。"""
     return _stage3(
         spot=24.0,
+        session_vwap=23.5,
         atr_15m=0.1,
         structure_invalidation=22.5,
         stock_gamma_flip=20.0,
@@ -564,6 +566,9 @@ def test_ch1_optional_vwap_m15_and_heavy_put_bto_guards() -> None:
         evaluate_channel1(_inp(session_vwap=101.0), _regime(), NOW).status == "VETOED"
     )
     assert evaluate_channel1(_inp(session_vwap=0.0), _regime(), NOW).status == "VETOED"
+    r_none = evaluate_channel1(_inp(session_vwap=None), _regime(), NOW)
+    assert r_none.status == "VETOED"
+    assert any("VWAP" in x for x in r_none.reasons)
     assert (
         evaluate_channel1(_inp(session_vwap=float("nan")), _regime(), NOW).status
         == "VETOED"

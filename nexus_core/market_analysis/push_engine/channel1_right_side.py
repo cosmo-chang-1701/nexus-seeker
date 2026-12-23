@@ -422,10 +422,13 @@ def evaluate_channel1(
         or not i.spot > (i.stock_gamma_flip or 0.0)
     ):
         reasons.append("現價未站上個股 Gamma Flip（或 Flip 缺失）")
-    if i.session_vwap is not None and (
-        not _ok(i.session_vwap) or i.session_vwap <= 0 or i.spot < i.session_vwap - _EPS
+    if (
+        i.session_vwap is None
+        or not _ok(i.session_vwap)
+        or i.session_vwap <= 0
+        or i.spot < i.session_vwap - _EPS
     ):
-        reasons.append("現價低於當日 VWAP（或 VWAP 無效）")
+        reasons.append("現價低於當日 VWAP（或 VWAP 缺失／無效）")
     if i.momentum.m15 is not None and (
         isinstance(i.momentum.m15, bool)
         or not math.isfinite(i.momentum.m15)

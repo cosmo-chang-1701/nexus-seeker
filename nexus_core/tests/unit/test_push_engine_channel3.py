@@ -41,6 +41,7 @@ def _inp(**kw: object) -> Ch3Inputs:
     base = Ch3Inputs(
         symbol="NVDA",
         spot=105.0,
+        session_vwap=99.0,
         nav=100_000.0,
         atr_15m=0.5,
         original_call_wall=100.0,
@@ -332,6 +333,9 @@ def test_ch3_optional_flip_vwap_m15_and_heavy_put_bto_guards() -> None:
         )
 
     assert evaluate_channel3(_inp(session_vwap=105.0), _regime(), NOW).status == "ENTRY"
+    r_none = evaluate_channel3(_inp(session_vwap=None), _regime(), NOW)
+    assert r_none.status == "VETOED"
+    assert any("VWAP" in x for x in r_none.reasons)
     for bad_vwap in (106.0, 0.0, float("nan")):
         assert (
             evaluate_channel3(_inp(session_vwap=bad_vwap), _regime(), NOW).status

@@ -109,6 +109,7 @@ async def test_scenario_a_equity_unlocks_while_cc_blocked_by_recession_warning()
     stage3 = c1.Ch1Inputs(
         symbol="NVDA",
         spot=112.0,
+        session_vwap=111.0,
         atr_15m=0.8,
         call_wall=106.0,
         sto_cap_price=None,

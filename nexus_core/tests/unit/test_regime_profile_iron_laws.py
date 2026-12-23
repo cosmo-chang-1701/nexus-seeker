@@ -47,6 +47,7 @@ def _ch1_add(
     return c1.Ch1Inputs(
         symbol="NVDA",
         spot=spot,
+        session_vwap=spot - 1.0,
         atr_15m=2.0,
         call_wall=106.0,
         sto_cap_price=None,
