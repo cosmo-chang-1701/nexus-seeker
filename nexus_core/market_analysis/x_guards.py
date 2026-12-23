@@ -113,7 +113,7 @@ class MacroState:
     allow_channel4: bool = False
     ch4_reduced_sizing: bool = False
     risk_mode: Optional[Literal["CONSERVATIVE", "AGGRESSIVE"]] = None
-    # MDD 設計目標，百分比正值（7.5 即 MDD ≤ 7.5%）
+    # MDD 設計目標，百分比正值（10.0 即 MDD ≤ 10.0%）
     mdd_design_target_pct: Optional[float] = None
     # 兩組獨立開關：積極權益解鎖（SPX > +1.0% 且 VTS ≤ 1.00）與 CC 開倉解鎖（含衰退警告）
     unlock_aggressive_equity: Optional[bool] = None

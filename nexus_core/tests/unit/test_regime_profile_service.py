@@ -82,7 +82,7 @@ async def test_entry_decoupled_from_cc_unlock() -> None:
         )
         == REGIME_PROFILE_CONSERVATIVE
     )
-    assert mode_target_label(REGIME_PROFILE_CONSERVATIVE) == "保守 MDD ≤ 7.5%"
+    assert mode_target_label(REGIME_PROFILE_CONSERVATIVE) == "保守 MDD ≤ 10.0%"
     assert mode_target_label(REGIME_PROFILE_AGGRESSIVE) == "積極 MDD ≤ 16.0%"
 
 
@@ -170,7 +170,7 @@ async def test_describe_splits_entry_and_guard_on_hold(
     )
     assert describe_for_settings(_UID) == (
         f"設定：自動擴張／進場：基準（原因：{expected}）／"
-        "MDD 門檻：擴張（降檔遲滯，回撤回到 −5.0% 以上才換回）" + _SUFFIX
+        "MDD 門檻：擴張（降檔遲滯，回撤回到 −6.5% 以上才換回）" + _SUFFIX
     )
     assert await get_guard_profile(_UID) == REGIME_PROFILE_AGGRESSIVE
 

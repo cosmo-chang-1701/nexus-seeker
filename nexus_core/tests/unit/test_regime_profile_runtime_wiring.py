@@ -267,7 +267,7 @@ def no_wall() -> Generator[None, None, None]:
     [
         (_AGGRESSIVE, -0.09, []),
         (_AGGRESSIVE, -0.105, ["LIQUIDATE_CH4"]),
-        (INITIAL_SELECTOR_STATE, -0.06, ["LIQUIDATE_CH4"]),
+        (INITIAL_SELECTOR_STATE, -0.07, ["LIQUIDATE_CH4"]),
     ],
 )
 async def test_ch4_force_liquidate_uses_guard_profile(
@@ -289,7 +289,7 @@ async def test_ch4_guard_read_failure_uses_baseline_threshold(
     h: Harness, no_wall: None, mode: str
 ) -> None:
     await _seed_keep_position(h)
-    with selector(mode=mode) as sel, _view(-0.06):
+    with selector(mode=mode) as sel, _view(-0.07):
         sel.load_state.side_effect = RuntimeError("boom")
         await h.new_cog().run_tick(at(WED, 11, 0))
     assert _ch4_actions(h) == ["LIQUIDATE_CH4"]

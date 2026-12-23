@@ -129,7 +129,7 @@ async def test_none_or_exception_uses_last_good(failure: AsyncMock) -> None:
 async def test_b_shallow_conservative_detail_label() -> None:
     with _user_reads():
         state = await _state(_inputs())
-    assert state.detail_label == "B 淺負（緩衝 −0.61%｜VTS 0.94）｜保守 MDD ≤ 7.5%"
+    assert state.detail_label == "B 淺負（緩衝 −0.61%｜VTS 0.94）｜保守 MDD ≤ 10.0%"
     assert state.label == "B 淺負（緩衝 −0.61%）"
     assert state.allow_channel4
     assert state.stale_age_seconds is None

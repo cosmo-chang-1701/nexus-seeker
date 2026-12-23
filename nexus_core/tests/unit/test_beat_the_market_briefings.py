@@ -103,7 +103,7 @@ def test_post_market_embed_omitting_regime_status_fields_backward_compatible() -
 @pytest.mark.parametrize(
     ("mode_text", "switches_text"),
     [
-        ("保守模式 7.5%", "積極權益：已解鎖／CC 開倉：封鎖"),
+        ("保守模式 10.0%", "積極權益：已解鎖／CC 開倉：封鎖"),
         ("積極模式 16.0%", "積極權益：已解鎖／CC 開倉：已解鎖"),
     ],
 )
@@ -139,7 +139,7 @@ def test_embeds_render_regime_status_fields_and_truncate_safely(
 
 @pytest.mark.asyncio
 async def test_build_regime_status_field_scenario_a_and_conservative_tier() -> None:
-    """情境 (a)：SPX 緩衝 +1.20%（積極權益已解鎖），但 CC 開倉受衰退封鎖；保守模式 7.5%。"""
+    """情境 (a)：SPX 緩衝 +1.20%（積極權益已解鎖），但 CC 開倉受衰退封鎖；保守模式 10.0%。"""
     agent = _make_agent()
     inputs = MarketRegimeInputs(
         regime="A",
@@ -183,8 +183,8 @@ async def test_build_regime_status_field_scenario_a_and_conservative_tier() -> N
     name, value, inline = field
     assert inline is False
     assert "體制" in name
-    assert "保守模式 MDD ≤ 7.5%" in value
-    assert "[保守模式 7.5%]" in value
+    assert "保守模式 MDD ≤ 10.0%" in value
+    assert "[保守模式 10.0%]" in value
     assert "積極權益：已解鎖／CC 開倉：封鎖" in value
     assert "BOXX <-> SPY/QQQ" in value
     assert "$13,000" in value
@@ -289,7 +289,7 @@ async def test_build_regime_status_field_a_to_b_withdrawal_rotation() -> None:
 
     assert field is not None
     _, value, _ = field
-    assert "保守模式 MDD ≤ 7.5%" in value
+    assert "保守模式 MDD ≤ 10.0%" in value
     assert "守門遲滯維持 16.0%" in value
     assert "積極權益：未解鎖／CC 開倉：封鎖" in value
     assert "體制 A → B" in value
@@ -334,7 +334,7 @@ async def test_build_regime_status_field_graceful_degradation_when_inputs_missin
 
     assert field is not None
     _, value, _ = field
-    assert "保守模式 MDD ≤ 7.5%" in value
+    assert "保守模式 MDD ≤ 10.0%" in value
     assert "積極權益：未評估／CC 開倉：未評估" in value
     assert "BOXX <-> SPY/QQQ" in value
     assert "市場或帳戶快照缺失" in value
@@ -350,7 +350,7 @@ async def test_pre_market_dispatch_passes_regime_status_fields() -> None:
     agent._fetch_macro_data = AsyncMock(return_value=_MACRO_BASE)  # type: ignore[method-assign]
     agent.run_fomc_escape_window_analysis = AsyncMock(return_value=None)  # type: ignore[method-assign]
     mdd_field = ("🛡️ 30D 滾動回撤守門", "正常", False)
-    status_field = ("🧭 雙模態體制與核心輪動", "保守模式 7.5%", False)
+    status_field = ("🧭 雙模態體制與核心輪動", "保守模式 10.0%", False)
     agent._build_regime_status_field = AsyncMock(return_value=status_field)  # type: ignore[method-assign]
 
     with (

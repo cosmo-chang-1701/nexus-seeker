@@ -52,7 +52,7 @@ $$
 \text{MDDBlocks} \iff \big(\text{mdd\_level} \neq \text{NORMAL}\big) \;\lor\; \big(\text{rolling\_30d\_mdd} \text{ 無效}\big) \;\lor\; \big(\text{rolling\_30d\_mdd} \le \theta_{\text{yellow}} + \varepsilon\big)
 $$
 
-其中 $\theta_{\text{yellow}}$ 取自 `guard_profile.mdd_yellow_dd`：基準版（保守模式）為 $-0.050$（$-5.0\%$），擴張版（跑贏大盤積極模式）為 $-0.085$（$-8.5\%$）；非 `AGGRESSIVE` 之任何輸入一律退回基準版線。
+其中 $\theta_{\text{yellow}}$ 取自 `guard_profile.mdd_yellow_dd`：基準版（保守模式）為 $-0.065$（$-6.5\%$），擴張版（跑贏大盤積極模式）為 $-0.100$（$-10.0\%$）；非 `AGGRESSIVE` 之任何輸入一律退回基準版線。
 
 單日主動換倉額度（`_daily_quota_blocks`）與 `silence_gate.py` 對齊，設當日已認領主動換倉總筆數（含通道 4）為 $N_{\text{today}}$，現金情境 $s \in \{\text{A}, \text{B}\}$ 的非通道 4 上限為 $C_{\text{non-CH4}}(\text{A}) = 1$、$C_{\text{non-CH4}}(\text{B}) = 2$：
 
@@ -228,8 +228,8 @@ flowchart TD
 | `CASH_SCENARIO_NON_CH4_CAP` | `{"A": 1, "B": 2}` | 現金情境 A／B 非通道 4 單日主動換倉上限 | `nexus_core/market_analysis/push_engine/silence_gate.py` |
 | `MOMENTUM_GAP_WINDOW_ET` | `10:15–11:30 ET` | 靜默防火牆動能缺口期（與 `LONG_CALL_ENTRY_WINDOW_ET` 衝突） | `nexus_core/market_analysis/push_engine/clock.py` |
 | `FIRST_ROUND_EXECUTION_WINDOW_ET` | `10:00–10:15 ET` | 首輪例行限價執行期（冬令 23:00–23:15／夏令 22:00–22:15 UTC+8） | `nexus_core/market_analysis/push_engine/clock.py` |
-| `REGIME_PROFILE_CONSERVATIVE.mdd_yellow_dd` | `-0.050`（`-5.0%`） | 基準版（保守模式）30D 滾動 MDD 黃燈封鎖門檻 | `nexus_core/market_analysis/regime_profile.py` |
-| `REGIME_PROFILE_AGGRESSIVE.mdd_yellow_dd` | `-0.085`（`-8.5%`） | 擴張版（跑贏大盤積極模式）30D 滾動 MDD 黃燈封鎖門檻 | `nexus_core/market_analysis/regime_profile.py` |
+| `REGIME_PROFILE_CONSERVATIVE.mdd_yellow_dd` | `-0.065`（`-6.5%`） | 基準版（保守模式）30D 滾動 MDD 黃燈封鎖門檻 | `nexus_core/market_analysis/regime_profile.py` |
+| `REGIME_PROFILE_AGGRESSIVE.mdd_yellow_dd` | `-0.100`（`-10.0%`） | 擴張版（跑贏大盤積極模式）30D 滾動 MDD 黃燈封鎖門檻 | `nexus_core/market_analysis/regime_profile.py` |
 
 ---
 
@@ -270,7 +270,7 @@ flowchart TD
 | **進場窗與動能缺口期衝突（`D-S6-4`）** | `LONG_CALL_ENTRY_WINDOW_ET`（`10:45–11:15 ET`，冬令 `23:45–00:15`／夏令 `22:45–23:15 UTC+8`）完全落在 `silence_gate.py` 所封鎖的 `MOMENTUM_GAP_WINDOW_ET`（`10:15–11:30 ET`）之內。未來接線時須由使用者決策 `D-S6-4`：是為 Long Call 在靜默防火牆新增進場窗例外，或是將進場窗延後至 `11:30 ET` 確認期。出場排程窗則直接沿用 `FIRST_ROUND_EXECUTION_WINDOW_ET`（`10:00–10:15 ET`），屬靜默防火牆白名單（`SCHEDULED_EXECUTION`／`EXIT`）。 | `nexus_core/market_analysis/push_engine/long_call_gate.py`、`clock.py`、`silence_gate.py` |
 | **HY OAS 閘門與 `01` 宏觀文件並存** | [`01_macro_escape_top_matrix.md`](../macro_sentiment/01_macro_escape_top_matrix.md) §2.7 規範 `/market` 面板上的高收益債利差（FRED `BAMLH0A0HYM2`，由 `services/credit_spread_service.py` 抓取）「僅呈現，不接任何閘門」。本規格**首次將 HY OAS 接為僅限 Long Call 衛星模組的專屬閘門**（`GREEN < 400`／`ORANGE 400–499`／`RED ≥ 500` bps），不影響 `01` 文件所描述之 `/market` 面板、`recession_warning`、`short_gamma_critical`、安全提領紅線與現貨通道 1／2／3／4；兩者並存。 | `docs/macro_sentiment/01_macro_escape_top_matrix.md`、`nexus_core/services/credit_spread_service.py`、`long_call_gate.py` |
 | **現金情境非通道 4 上限差異** | `long_call_gate.py` 共用 `silence_gate.py` 之 `CASH_SCENARIO_NON_CH4_CAP`（`A: 1`、`B: 2`）與 `DAILY_CIRCUIT_BREAKER_MAX_TRADES = 3`（**已在 gate leaf 實作**）。差別在於 `silence_gate.py` 對 `cash_scenario=None` 按情境 A 放行，而 Long Call 閘門對 `cash_scenario` 缺值採 fail-closed 直接封鎖。 | `nexus_core/market_analysis/push_engine/silence_gate.py`、`long_call_gate.py` |
-| **MDD 門檻與額度隨 `guard_profile` 連動** | `long_call_gate.py` 依 `guard_profile` 決定兩件事：(1) `_mdd_blocks` 採用 `guard_profile.mdd_yellow_dd`（基準版 `-5.0%`／擴張版 `-8.5%`）；(2) `caps_for_tier` 僅在 `FULL` 且為擴張版（跑贏大盤積極模式）時給予 `2.0% / 3.0% / 2 檔`，保守模式或 `HALF` 一律為 `1.0% / 1.5% / 1 檔`。 | `nexus_core/market_analysis/regime_profile.py`、`long_call_gate.py` |
+| **MDD 門檻與額度隨 `guard_profile` 連動** | `long_call_gate.py` 依 `guard_profile` 決定兩件事：(1) `_mdd_blocks` 採用 `guard_profile.mdd_yellow_dd`（基準版 `-6.5%`／擴張版 `-10.0%`）；(2) `caps_for_tier` 僅在 `FULL` 且為擴張版（跑贏大盤積極模式）時給予 `2.0% / 3.0% / 2 檔`，保守模式或 `HALF` 一律為 `1.0% / 1.5% / 1 檔`。 | `nexus_core/market_analysis/regime_profile.py`、`long_call_gate.py` |
 | **Max Pain 30% 斷路與「痛點嚴重過熱」** | 當 Max Pain 偏離現價 $> 30\%$ 觸發斷路器時，`max_pain.py` 將 `max_pain` 設為 `None` 並寫入 `circuit_breaker_triggered=True`（S3 UI 與乾跑 `data_gaps` 呈現為「痛點嚴重過熱」，見 [預期波幅與最大痛點規格](../valuation_pricing/02_expected_move_and_max_pain.md) §5.1.1）。因 `max_pain` 為 `None`，`long_call_exits.py::_full_tp()` 目前會將 Max Pain 過熱規則判為「不可判定」（有其他規則觸發則不壓制，無其他觸發則整體回 `UNKNOWN`）；第二波接線時須把斷路器旗標與偏離符號納入轉接層設計。 | `nexus_core/market_analysis/sentiment/max_pain.py`、`docs/valuation_pricing/02_expected_move_and_max_pain.md`、`long_call_exits.py` |
 | **持倉追蹤資料來源（不建 v108）** | 第二波持倉追蹤擬直接讀取既有期權持倉資料（即 `database/portfolio.py` 讀取之 `assets` 表 `context_type = 'TRADE'`，該表自 `v028` 自原 `portfolio` 表整併而來），**不新增 `v108` 資料庫遷移**；開倉成本、口數與既有損益即源自此表。 | `nexus_core/database/portfolio.py`、`nexus_core/database/migrations/v028_unified_assets.py` |
 
