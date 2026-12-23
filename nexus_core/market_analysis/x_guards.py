@@ -151,7 +151,9 @@ class MacroState:
                 age = _finite(self.stale_age_seconds)
                 minutes = "?" if age is None else str(max(1, math.ceil(age / 60.0)))
                 text += f"（{minutes} 分鐘前快照）"
-        if self.hy_oas_state is not None:
+        if self.hy_oas_state is not None and not self.hy_oas_state.data_available:
+            text += "｜HY OAS 資料不可用"
+        elif self.hy_oas_state is not None:
             eff_tier = effective_throttle_tier(
                 self.hy_oas_state.effective_tier,
                 self.hy_oas_state.hysteresis_locked,

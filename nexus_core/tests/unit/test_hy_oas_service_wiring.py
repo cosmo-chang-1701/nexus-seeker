@@ -233,7 +233,8 @@ async def test_regime_profile_service_hy_oas_db_error_fails_closed(
         desc = regime_profile_service.describe_for_settings(_UID)
 
     assert entry == REGIME_PROFILE_CONSERVATIVE
-    assert guard == REGIME_PROFILE_CONSERVATIVE
+    # 讀取失敗不得收緊清倉線：守門沿用持久化參數組
+    assert guard == REGIME_PROFILE_AGGRESSIVE
     assert "HY OAS 節流狀態讀取失敗" in desc
     assert "黃燈以上或遲滯鎖定" not in desc
 

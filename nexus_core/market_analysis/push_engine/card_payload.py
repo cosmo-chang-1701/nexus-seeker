@@ -403,7 +403,12 @@ def _compliance_line(
                 f"（通道2: {ch2}/{profile.stage0_max_tickers}"
                 f"・通道3: {ch3}/{RS_MAX_ACTIVE}）"
             )
-    if compliance.hy_oas_state is not None:
+    if (
+        compliance.hy_oas_state is not None
+        and not compliance.hy_oas_state.data_available
+    ):
+        parts.append("HY OAS 資料不可用")
+    elif compliance.hy_oas_state is not None:
         hy_state = compliance.hy_oas_state
         hy_items: list[str] = [f"HY OAS {tier_badge(hy_state.effective_tier)}"]
         if hy_state.pending_tier is not None and hy_state.consecutive_breach_days == 1:

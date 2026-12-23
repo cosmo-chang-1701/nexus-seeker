@@ -13,6 +13,7 @@ from database.core import get_migrations
 from database.hy_oas_state import load_hy_oas_state, save_hy_oas_state
 from database.migrations import v108_add_hy_oas_state as mig_v108
 from market_analysis.hy_oas_throttle import (
+    HY_OAS_UNAVAILABLE_STATE,
     INITIAL_HY_OAS_STATE,
     TIER_CAUTION,
     TIER_NORMAL,
@@ -379,9 +380,9 @@ async def test_hy_oas_service_strict_and_refresh_flow(db_conn: Any) -> None:
         ) as save_on_err,
     ):
         fail_state, fail_ok = await hy_oas_service.get_hy_oas_state_strict()
-        assert fail_state == INITIAL_HY_OAS_STATE and fail_ok is False
+        assert fail_state == HY_OAS_UNAVAILABLE_STATE and fail_ok is False
         res = await hy_oas_service.refresh_and_evaluate_hy_oas(credit_spreads=spreads)
-        assert res == INITIAL_HY_OAS_STATE
+        assert res == HY_OAS_UNAVAILABLE_STATE
         save_on_err.assert_not_awaited()
 
     # get_credit_spreads 拋錯也不往外拋，並保留已持久化狀態（不 fail-open 回 NORMAL）
