@@ -387,13 +387,15 @@ def evaluate_channel3(
             sto_cap_status=sto_cap_status,
             sto_cap_strike=sto_cap_strike,
         )
-    if inputs.session_vwap is not None and (
-        not _valid(inputs.session_vwap) or spot < inputs.session_vwap - _EPS
+    if (
+        inputs.session_vwap is None
+        or not _valid(inputs.session_vwap)
+        or spot < inputs.session_vwap - _EPS
     ):
         return _result(
             inputs,
             "VETOED",
-            ("現價低於當日 VWAP（或 VWAP 無效）",),
+            ("現價低於當日 VWAP（或 VWAP 缺失／無效）",),
             notes=all_notes,
             premium=veto.max_pain_premium_pct,
             sto_cap_status=sto_cap_status,
