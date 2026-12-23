@@ -474,6 +474,58 @@ async def test_selector_save_failure_keeps_mdd_and_push(db_conn: Any, env: Env) 
 
 
 @pytest.mark.asyncio
+async def test_eod_repair_write_failure_still_sends_push(
+    db_conn: Any, env: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    await _seed("AGGRESSIVE", "AGGRESSIVE")
+    _navs(db_conn, {D0: 0.0, D1: -0.07})
+    save_profile = AsyncMock(side_effect=RuntimeError("boom"))
+    with (
+        patch.object(svc, "load_profile_state", side_effect=_failing_load),
+        patch.object(svc, "save_profile_state", save_profile),
+    ):
+        await svc.run_mdd_eod_job(_bot(), D1)
+    save_profile.assert_awaited_once_with(UID, INITIAL_SELECTOR_STATE)
+    env.notify.assert_awaited_once()
+    assert (_mdd().state, _mdd().pending_push) == (g.STATE_RED, None)
+    assert any(
+        r.levelname == "ERROR" and "狀態列修復失敗" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", [False, True])
+async def test_eod_without_selector_day_keeps_corrupted_row(
+    db_conn: Any, env: Env, failing: bool
+) -> None:
+    await _seed("AGGRESSIVE", "AGGRESSIVE")
+    _navs(db_conn, {D0: 0.0, D1: -0.07})
+    calls: list[date] = []
+
+    def _trading_day(day: date) -> bool:
+        calls.append(day)
+        # 僅第一次呼叫（工作本身的 selector_day 判定）回否或失敗
+        if len(calls) == 1:
+            if failing:
+                raise RuntimeError("boom")
+            return False
+        return day.weekday() < 5
+
+    save_profile = AsyncMock()
+    with (
+        patch.object(market_time, "is_nyse_trading_day", _trading_day),
+        patch.object(svc, "load_profile_state", side_effect=_failing_load),
+        patch.object(svc, "save_profile_state", save_profile),
+    ):
+        await svc.run_mdd_eod_job(_bot(), D1)
+    assert len(calls) > 1
+    save_profile.assert_not_awaited()
+    env.notify.assert_awaited_once()
+    assert _mdd().state == g.STATE_RED
+
+
+@pytest.mark.asyncio
 async def test_mode_read_failure_locks_baseline_but_still_judges(
     db_conn: Any, env: Env
 ) -> None:

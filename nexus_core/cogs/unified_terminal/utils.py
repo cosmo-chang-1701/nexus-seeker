@@ -1,4 +1,4 @@
-from typing import Any, cast
+from typing import Any, Optional, cast
 import asyncio
 import inspect
 import logging
@@ -829,6 +829,24 @@ async def _get_matched_poly_markets(
     return matched_markets
 
 
+def _token_probability(token: dict[str, Any]) -> Optional[float]:
+    """取 token 機率（先 `price` 後 `odds`）；僅接受 0–1 的有限數值，無報價回 None。
+
+    gamma 來源的 `price` 是字串，需先轉 float；bool 與缺值一律視為無報價。
+    """
+    for key in ("price", "odds"):
+        raw = token.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(value) and 0.0 <= value <= 1.0:
+            return value
+    return None
+
+
 async def calculate_polymarket_weighted_odds(
     symbol: str, poly_markets: list, bot: Any = None
 ) -> str:
@@ -856,13 +874,9 @@ async def calculate_polymarket_weighted_odds(
                 yes_token = t
                 break
         target_token = yes_token if yes_token else tokens[0]
-        price_val = target_token.get("price")
-        if price_val is None:
-            price_val = target_token.get("odds", 0)
-
-        try:
-            price_float = float(price_val)
-        except Exception:
+        price_float = _token_probability(target_token)
+        if price_float is None:
+            # 無報價合約整筆略過（不計權重、檔數與池量），不可當成 0%
             continue
 
         # 方向性標準化：看跌事件 Yes 視為看空 (1 - P(Yes))
@@ -926,17 +940,12 @@ async def find_matching_polymarket_odds(
                     break
             target_token = yes_token if yes_token else tokens[0]
             outcome = target_token.get("outcome", "Yes")
-            price_val = target_token.get("price")
-            if price_val is None:
-                price_val = target_token.get("odds", 0)
-
-            val_str = ""
-            try:
-                price_float = float(price_val)
-                odds_pct = price_float * 100.0
-                val_str = f"{outcome}: {odds_pct:.1f}%"
-            except Exception:
-                val_str = f"{outcome}: {price_val}"
+            price_float = _token_probability(target_token)
+            val_str = (
+                f"{outcome}: 暫無報價"
+                if price_float is None
+                else f"{outcome}: {price_float * 100.0:.1f}%"
+            )
 
             # Format to a compact string with markdown hyperlink and contract volume
             stripped_q = _strip_redundant_symbol_prefix(question, symbol_upper)

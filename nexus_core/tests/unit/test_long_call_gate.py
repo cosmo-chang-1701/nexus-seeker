@@ -173,6 +173,15 @@ def test_unknown_profile_gets_half_caps() -> None:
     assert r.tier == "FULL" and r.caps == HALF_CAPS
 
 
+def test_modified_aggressive_profile_reported_as_conservative() -> None:
+    fake = dataclasses.replace(AGG, mdd_yellow_dd=AGG.mdd_yellow_dd - 0.01)
+    r = g.evaluate_long_call_market_gate(mkt(), guard_profile=fake)
+    assert r.caps == HALF_CAPS
+    assert r.profile == REGIME_PROFILE_CONSERVATIVE.name
+    agg = g.evaluate_long_call_market_gate(mkt(), guard_profile=AGG)
+    assert agg.profile == AGG.name
+
+
 def test_non_profile_object_gets_half_caps() -> None:
     not_profile: Any = None
     assert g.caps_for_tier("FULL", not_profile) == HALF_CAPS
@@ -217,11 +226,6 @@ def test_quota_circuit_breaker_and_cap_both_listed(scenario: str) -> None:
     assert r.tier == "CLOSED"
     assert any("熔斷" in x for x in r.reasons)
     assert any("額度已用盡" in x for x in r.reasons)
-
-
-def test_quota_circuit_breaker_total_three_closed() -> None:
-    r = g.evaluate_long_call_market_gate(mkt(cash_scenario="B", active_trades_today=3))
-    assert r.tier == "CLOSED" and any("熔斷" in x for x in r.reasons)
 
 
 def test_quota_both_invalid_lists_both_reasons() -> None:

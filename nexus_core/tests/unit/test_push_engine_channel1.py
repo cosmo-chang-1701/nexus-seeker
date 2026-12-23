@@ -560,7 +560,7 @@ def test_stage3_decoupled_from_cc_unlock() -> None:
     assert any("unlock_aggressive_equity" in x for x in r_blocked.reasons)
 
 
-def test_ch1_optional_vwap_m15_and_heavy_put_bto_guards() -> None:
+def test_ch1_session_vwap_m15_and_heavy_put_bto_guards() -> None:
     assert evaluate_channel1(_inp(session_vwap=100.0), _regime(), NOW).status == "ENTRY"
     assert (
         evaluate_channel1(_inp(session_vwap=101.0), _regime(), NOW).status == "VETOED"
@@ -588,6 +588,12 @@ def test_ch1_optional_vwap_m15_and_heavy_put_bto_guards() -> None:
         evaluate_channel1(_inp(has_heavy_put_bto=True), _regime(), NOW).status
         == "VETOED"
     )
+
+
+def test_ch1_missing_vwap_is_sole_reject_reason() -> None:
+    r = evaluate_channel1(_inp(session_vwap=None), _regime(), NOW)
+    assert r.status == "VETOED"
+    assert list(r.reasons) == ["現價低於當日 VWAP（或 VWAP 缺失／無效）"]
 
 
 def test_ch1_resolve_sto_cap_rejects_non_positive_and_below_spot_info() -> None:
