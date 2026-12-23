@@ -293,13 +293,13 @@ def test_router_hy_oas_overlay_reduce_and_systemic() -> None:
     assert sys_b.ch4_reduced_sizing is False
     assert sys_b.suspected_regime_c is True
 
-    # 絕不削弱既有體制 C 的 P0 路徑
+    # 體制 C 不因 HY OAS 覆蓋而改變；−3x／反向 ETF 一律不建議
     sys_c = route_regime(
         _spot(-1.5), FLIP, 25.0, 1.15, False, hy_oas_tier=TIER_SYSTEMIC
     )
     assert sys_c.regime == "C"
-    assert sys_c.allow_minus3x is True
-    assert sys_c.allow_inverse_etf is True
+    assert sys_c.allow_minus3x is False
+    assert sys_c.allow_inverse_etf is False
     assert sys_c.suspected_regime_c is True
 
 

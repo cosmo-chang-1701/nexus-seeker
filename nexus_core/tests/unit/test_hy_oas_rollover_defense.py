@@ -22,7 +22,6 @@ from market_analysis.dynamic_rollover.pyramid_add import (
     format_pyramid_add_hy_oas_check,
 )
 from market_analysis.dynamic_rollover.regime_hedge import evaluate_regime_hedge_impl
-from market_analysis.dynamic_rollover.regime_hedge_timing import MacroFreezeStatus
 from market_analysis.hy_oas_throttle import (
     INITIAL_HY_OAS_STATE,
     TIER_CAUTION,
@@ -680,16 +679,6 @@ async def test_regime_hedge_throttled_appends_hy_oas_notes_and_preserves_redline
         ),
         patch("database.orders.get_user_active_orders", return_value=[]),
         patch(
-            "market_analysis.dynamic_rollover.regime_hedge.load_earnings_dates",
-            new=AsyncMock(return_value={}),
-        ),
-        patch(
-            "market_analysis.dynamic_rollover.regime_hedge.load_macro_freeze_status",
-            new=AsyncMock(
-                return_value=MacroFreezeStatus(frozen=False, calendar_known=True)
-            ),
-        ),
-        patch(
             "market_analysis.dynamic_rollover.regime_hedge.is_preliminary_window",
             return_value=False,
         ),
@@ -708,7 +697,7 @@ async def test_regime_hedge_throttled_appends_hy_oas_notes_and_preserves_redline
     assert len(out) == 1
     ins = out[0]
     plan = ins["hedge_plan"]
-    # −3x 啟動紅線依然生效，不得開啟 SQQQ/SOXS
+    # −3x 政策凍結依然生效，不得開啟 SQQQ/SOXS
     assert plan.legs == ()
     assert plan.minus3x_frozen_reason is not None
 

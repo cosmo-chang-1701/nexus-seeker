@@ -191,7 +191,7 @@ class DynamicRolloverEngine(
     ) -> List[RolloverInstruction]:
         """
         兩級體制避險 (Regime Hedge)：NORMAL 個股跌破 PutWall → 第一級 PSQ；
-        大盤危機 → 第二級清倉＋SQQQ/SOXS 對沖或止損轉空。
+        大盤危機 → 第二級清倉轉 BOXX（不建議任何 −3x 反向 ETF）。
         """
         return await evaluate_regime_hedge_impl(
             self,

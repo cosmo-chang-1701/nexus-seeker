@@ -230,6 +230,7 @@ async def _push(
     account: Optional[AccountSnapshot] = None,
     sent: Optional[AsyncMock] = None,
     channel: bool | dict[str, bool] = True,
+    symbol: str = "nvda",
 ) -> tuple[AsyncMock, AsyncMock]:
     pipe, _ = _pipe(outcome)
     sent = sent or AsyncMock(return_value=True)
@@ -249,7 +250,7 @@ async def _push(
         "services.wall_break_entry_service.load_account_snapshot", new=load
     ):
         clock.now.return_value = now
-        await pipe._dispatch_wall_break_alerts(7, "nvda", _eval())
+        await pipe._dispatch_wall_break_alerts(7, symbol, _eval())
     return sent, load
 
 
@@ -286,6 +287,19 @@ async def test_settle_confirmed_breakout_in_gap_pushes_p2() -> None:
     assert "[P2 結構確認・暫列觀察名單]" in text and "首輪例行限價執行期" in text
     assert "CSP" not in text and "回踩" not in text
     assert _sent_rows() == [(1, "P2")]
+
+
+async def test_minus3x_gets_no_t1_entry_card_but_stop_check_still_runs() -> None:
+    stop_check = AsyncMock(return_value=False)
+    with patch.object(IntradayScanPipeline, "_check_live_stop_touches", new=stop_check):
+        sent, _ = await _push(_settle(_at(11, 40)), _at(11, 40), symbol="sqqq")
+        assert sent.await_count == 0 and _sent_rows() == []
+        stop_check.assert_awaited_once()
+        assert stop_check.await_args is not None
+        assert stop_check.await_args.args[1] == "SQQQ"
+        # 同樣的事件，一般標的照常出卡
+        sent, _ = await _push(_settle(_at(11, 40)), _at(11, 40))
+        assert sent.await_count == 1
 
 
 async def test_settle_inside_confirmation_window_direct_p1() -> None:
