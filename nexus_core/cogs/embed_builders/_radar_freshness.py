@@ -8,10 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from cogs.embed_builders._core import format_cache_age_suffix
-from services.market_data_service import _EDGE_SNAPSHOT_MAX_AGE_SECONDS
-
-# UOA kv_cache 新鮮度門檻：15 分鐘心跳週期的 2 倍緩衝，數值沿用 edge 快照最大年齡。
-_UOA_SNAPSHOT_MAX_AGE_SECONDS: float = float(_EDGE_SNAPSHOT_MAX_AGE_SECONDS)
+from market_analysis.x_guards import UOA_MAX_AGE_SECONDS
 
 # 尚無任何快取紀錄（尚未輪詢），並非過期
 _REASON_UNPOLLED: str = "待補抓"
@@ -81,8 +78,15 @@ def _source_note(source: StaleSource) -> str:
     return f"{source.label} {age_text}"
 
 
-def assess_radar_row(r: Mapping[str, Any]) -> RowFreshness:
-    """判定掃描列各資料來源是否過期／降級；缺鍵一律視為無異常。"""
+def assess_radar_row(
+    r: Mapping[str, Any], *, suppress_off_session_gex: bool = True
+) -> RowFreshness:
+    """判定掃描列各資料來源是否過期／降級；缺鍵一律視為無異常。
+
+    ``suppress_off_session_gex``：列明確帶 ``is_rth=False``（且非盤前良性過期）時，
+    不列 GEX 快取逾時／缺失來源；收盤快照不合格（``gex_rth_snapshot_ok=False``）時
+    仍列出，與戰術欄一致。UOA 與 MP 不受影響。更新按鈕的判定傳 False。
+    """
     iv_metrics: Any = r.get("iv_metrics")
     is_premarket = False
     if iv_metrics is not None:
@@ -90,6 +94,15 @@ def assess_radar_row(r: Mapping[str, Any]) -> RowFreshness:
             is_premarket = bool(iv_metrics.is_premarket)
         elif isinstance(iv_metrics, dict):
             is_premarket = bool(iv_metrics.get("is_premarket", False))
+
+    # 盤前列維持原本的 🌙 呈現；其餘明確非 RTH（盤後）不標示 GEX
+    suppress_gex = (
+        suppress_off_session_gex
+        and not is_premarket
+        and r.get("is_rth") is not None
+        and not bool(r["is_rth"])
+        and r.get("gex_rth_snapshot_ok") is not False
+    )
 
     sources: list[StaleSource] = []
     is_fixed_income = str(r.get("symbol") or "").upper() in FIXED_INCOME_SYMBOLS
@@ -99,11 +112,18 @@ def assess_radar_row(r: Mapping[str, Any]) -> RowFreshness:
         gex_metrics = r.get("gex_profile_data")
     # 固定收益標的沒有 GEX 曝險屬正常，不視為缺失
     gex_missing = bool(
-        r.get("gex_missing") and not is_premarket and not is_fixed_income
+        r.get("gex_missing")
+        and not is_premarket
+        and not is_fixed_income
+        and not suppress_gex
     )
     if gex_missing:
         sources.append(StaleSource("GEX", None, degraded=True, reason="缺失"))
-    elif isinstance(gex_metrics, dict) and gex_metrics.get("_is_stale_cache"):
+    elif (
+        not suppress_gex
+        and isinstance(gex_metrics, dict)
+        and gex_metrics.get("_is_stale_cache")
+    ):
         gex_age = (r.get("_freshness") or {}).get("gex_age_seconds")
         sources.append(StaleSource("GEX", gex_age))
 
@@ -113,7 +133,7 @@ def assess_radar_row(r: Mapping[str, Any]) -> RowFreshness:
         sources.append(StaleSource("UOA", None, degraded=True, reason="抓取失敗"))
     elif r.get("uoa_unpolled") and not is_premarket:
         sources.append(StaleSource("UOA", None, reason=_REASON_UNPOLLED))
-    elif uoa_age is not None and uoa_age > _UOA_SNAPSHOT_MAX_AGE_SECONDS:
+    elif uoa_age is not None and uoa_age > UOA_MAX_AGE_SECONDS:
         sources.append(StaleSource("UOA", uoa_age))
 
     mp_flagged = False

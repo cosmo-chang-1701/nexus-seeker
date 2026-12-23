@@ -5,12 +5,15 @@ from datetime import date, timedelta
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
 from cogs.embed_builders.market_embeds import (
     _clip_cell,
     _format_sto_cell,
     build_radar_scan_embed,
 )
 from market_analysis.push_engine.sto_cap import StoCapRecord, classify_sto_dte_bucket
+from market_analysis.x_guards import MacroState
 
 
 def _scan_row(**overrides: Any) -> dict[str, Any]:
@@ -319,3 +322,91 @@ def test_call_wall_insight_sto_veto_matches_tactical() -> None:
     assert "⛔ 禁止進場" in table
     assert "禁止進場" in insights
     assert "現貨重砲" not in insights
+
+
+_REGIME_A = MacroState("A", 1.2)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"quote": {"c": 0.0}},
+        {"uoa_fetch_failed": True},
+        {"session_vwap": 200.0},
+    ],
+    ids=["缺報價", "數據降級", "低於VWAP"],
+)
+def test_overridden_row_drops_priority_one_badge(override: dict[str, Any]) -> None:
+    def render(**extra: Any) -> str:
+        row = _scan_row(
+            gex_metrics={
+                "put_wall": 80.0,
+                "call_wall": 120.0,
+                "previous_call_wall": 110.0,
+                "net_gex": 5_000_000.0,
+            },
+            psq_result={
+                "momentum": 10.0,
+                "direction": "Long",
+                "is_squeezing": False,
+                "is_sqz_expanding": True,
+            },
+            skew_percentile=95.0,
+            uoa_age_seconds=60.0,
+            _freshness={"gex_age_seconds": 60.0},
+            is_rth=True,
+            session_vwap=99.0,
+        )
+        row.update(extra)
+        with patch(
+            "market_analysis.insights_engine.InsightsEngine.generate_cro_insight",
+            return_value=(None, None, None),
+        ):
+            embeds = build_radar_scan_embed(
+                [row], "WATCHLIST", 12345, macro_state=_REGIME_A
+            )
+        return "\n".join(str(f.value) for e in embeds for f in e.fields)
+
+    assert "🥇#1" in render()
+    text = render(**override)
+    assert "🥇#1" not in text
+    assert "🥇 #1" not in text
+
+
+def test_overridden_row_drops_priority_one_note_from_insight_generator() -> None:
+    def render(**extra: Any) -> str:
+        row = _scan_row(
+            max_pain={"max_pain": 80.0},
+            gex_metrics={
+                "put_wall": 80.0,
+                "call_wall": 120.0,
+                "previous_call_wall": 110.0,
+                "net_gex": 5_000_000.0,
+            },
+            psq_result={
+                "momentum": 10.0,
+                "direction": "Long",
+                "is_squeezing": False,
+                "is_sqz_expanding": True,
+            },
+            skew_percentile=95.0,
+            uoa_age_seconds=60.0,
+            _freshness={"gex_age_seconds": 60.0},
+            is_rth=True,
+            session_vwap=99.0,
+        )
+        row.update(extra)
+        with patch(
+            "market_analysis.insights_engine.InsightsEngine.generate_cro_insight",
+            return_value=(None, None, None),
+        ):
+            embeds = build_radar_scan_embed(
+                [row], "WATCHLIST", 12345, macro_state=_REGIME_A
+            )
+        return "\n".join(str(f.value) for e in embeds for f in e.fields)
+
+    assert "大盤轉正" in render()
+    text = render(session_vwap=200.0)
+    assert "高 Skew 豁免" in text
+    assert "大盤轉正" not in text
+    assert "🥇 #1" not in text

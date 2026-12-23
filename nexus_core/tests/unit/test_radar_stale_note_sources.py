@@ -481,3 +481,49 @@ def test_unpolled_only_page_awaits_backfill_without_expiry_claim() -> None:
     expired = next(ln for ln in lines if ">30m" in ln)
     assert "DDD GEX 40分鐘前" in expired and "待補抓" not in expired
     assert any("UOA 尚未抓取" in ln and "DDD" in ln for ln in lines)
+
+
+def test_post_market_suppresses_only_gex_note() -> None:
+    def row(symbol: str, **extra: Any) -> dict[str, Any]:
+        return {**_scan_row(symbol, gex_stale=True), "is_rth": False, **extra}
+
+    stale = row("AAA")
+    missing = {**_scan_row("BBB"), "is_rth": False, "gex_missing": True}
+    assert assess_radar_row(stale).is_stale is False
+    assert assess_radar_row(missing).is_stale is False
+    # UOA 抓取失敗與未輪詢來源照常提示
+    assert assess_radar_row(row("CCC", uoa_fetch_failed=True)).compact_note() == (
+        "UOA 抓取失敗"
+    )
+    assert assess_radar_row(row("DDD", uoa_unpolled=True)).compact_note() == (
+        "UOA 待補抓"
+    )
+    assert "🕓" not in _freshness_lines(stale)
+    assert "🕓" not in _freshness_lines(missing)
+    # 更新按鈕的判定仍看得到 GEX 來源
+    for target in (stale, missing):
+        full = assess_radar_row(target, suppress_off_session_gex=False)
+        assert [s.label for s in full.sources] == ["GEX"]
+    # 盤中與盤前行為不變
+    assert assess_radar_row(row("EEE", is_rth=True)).compact_note() != ""
+    premarket = {**_scan_row(gex_stale=True, premarket=True), "is_rth": False}
+    assert assess_radar_row(premarket).is_benign_premarket is True
+
+
+def test_post_market_bad_rth_snapshot_keeps_gex_note() -> None:
+    stale = {
+        **_scan_row(gex_stale=True),
+        "is_rth": False,
+        "gex_rth_snapshot_ok": False,
+    }
+    missing = {
+        **_scan_row(),
+        "is_rth": False,
+        "gex_rth_snapshot_ok": False,
+        "gex_missing": True,
+    }
+    assert [s.label for s in assess_radar_row(stale).sources] == ["GEX"]
+    assert assess_radar_row(missing).compact_note() == "GEX 缺失"
+    assert "🕓" in _freshness_lines(stale)
+    ok = {**stale, "gex_rth_snapshot_ok": True}
+    assert assess_radar_row(ok).is_stale is False
