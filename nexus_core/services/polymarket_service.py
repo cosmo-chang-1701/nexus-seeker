@@ -68,7 +68,7 @@ def _parse_volume(market: Mapping[str, Any]) -> float:
     return volume if math.isfinite(volume) else 0.0
 
 
-def _parse_odds(value: Any) -> Optional[float]:
+def parse_odds(value: Any) -> Optional[float]:
     """解析賠率；布林、缺值、無法解析、非有限值或超出 [0, 1] 回傳 None。"""
     if value is None or isinstance(value, bool):
         return None
@@ -181,7 +181,7 @@ class PolymarketService:
                         if mid is not None:
                             price = mid
 
-                    odds = _parse_odds(price)
+                    odds = parse_odds(price)
                     if odds is None:
                         skipped += 1
                         continue

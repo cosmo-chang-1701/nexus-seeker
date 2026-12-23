@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import date
@@ -869,3 +871,41 @@ async def test_clear_does_not_overwrite_pending_written_by_another_instance(
     tick = await _tick_at(cog, at(WED, 11, 0))
     await cog._load_pending_core_rotation(tick)
     assert cog._pending_core_rotation_from == (WED.isoformat(), "C")
+
+
+async def test_failed_send_is_resent_after_restart_with_log_on(
+    h: Harness, kv: dict[str, Any]
+) -> None:
+    h.mocks["notify"].side_effect = [RuntimeError("queue down"), True]
+    load = _snapshots({1: [_ROTATE_SNAP]})
+    with (
+        patch.object(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", True),
+        patch(f"{mod.__name__}.load_account_snapshot", new=load),
+        patch.object(
+            mod.push_state, "log_dry_run", wraps=mod.push_state.log_dry_run
+        ) as log,
+    ):
+        await _b_then_a(h, h.new_cog())
+        restarted = h.new_cog()
+        await restarted.run_tick(at(WED, 11, 10))
+    assert _sent_users(h) == [1, 1]
+    assert kv[_PENDING] is None
+    rotation_rows = [
+        c.args[0]
+        for c in log.await_args_list
+        if c.args[0].event_kind == mod.EVENT_CORE_ROTATION
+    ]
+    assert len(rotation_rows) == 1
+
+
+async def test_missing_snapshot_warns_once_per_day(
+    h: Harness, kv: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    load = _snapshots({1: [_PARTIAL_SNAP]})
+    with patch(f"{mod.__name__}.load_account_snapshot", new=load):
+        cog = h.new_cog()
+        with caplog.at_level(logging.DEBUG, logger=mod.logger.name):
+            await _b_then_a(h, cog)
+            await cog.run_tick(at(WED, 11, 10))
+    levels = [r.levelno for r in caplog.records if "帳戶快照資料缺失" in r.message]
+    assert levels == [logging.WARNING, logging.DEBUG]
