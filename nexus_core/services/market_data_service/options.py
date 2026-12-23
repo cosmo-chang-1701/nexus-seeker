@@ -30,6 +30,7 @@ from services.market_data_service.caches import (
     _X_SCOPE_CHAIN_REUSE_SECONDS,
     _x_scope_chain_cache,
     _option_chain_fingerprint_cache,
+    _no_options_confirmed_cache,
     _option_expiries_cache,
     _OPTION_EXPIRIES_CACHE_TTL,
 )
@@ -127,10 +128,17 @@ async def get_all_option_expiries(symbol: str) -> List[str]:
     return list(res) if res else []
 
 
+def is_confirmed_no_options(symbol: str) -> bool:
+    """Yahoo 是否已在 TTL 內確認該標的沒有期權（僅查記憶體，不發任何請求）。"""
+    expiry = _no_options_confirmed_cache.get(_sanitize_ticker(symbol))
+    return expiry is not None and time.time() < float(expiry)
+
+
 async def _fetch_option_expiries_uncached(symbol: str, now: float) -> List[str]:
     """實際抓取期權到期日並寫入 `_option_expiries_cache`（Edge 優先、yfinance 降級）。"""
     res: List[str] = []
     edge_blocked = False  # edge 忙碌／逾時：暫時性失敗，不得降級資料中心直連
+    no_options = False  # 僅在 Yahoo 明確回覆「無期權」時為 True
     from config import TUNNEL_URL
     import urllib.parse
 
@@ -152,6 +160,13 @@ async def _fetch_option_expiries_uncached(symbol: str, now: float) -> List[str]:
                     if data.get("status") == "success" and data.get("data"):
                         res = data.get("data", [])
                         logger.info(f"[{symbol}] Edge 節點成功抓取期權到期日")
+                    elif (
+                        data.get("status") == "success"
+                        and data.get("data") == []
+                        and data.get("no_options") is True
+                    ):
+                        no_options = True
+                        logger.info(f"[{symbol}] Edge 節點確認標的沒有期權")
         except YahooRateLimitedError:
             logger.warning(
                 f"[{symbol}] Yahoo 限流冷卻中，略過期權到期日抓取與資料中心直連"
@@ -165,7 +180,7 @@ async def _fetch_option_expiries_uncached(symbol: str, now: float) -> List[str]:
         except Exception as ex:
             logger.warning(f"[{symbol}] Edge 節點即時抓取期權到期日失敗: {ex}")
 
-    if not res and not edge_blocked and not is_yahoo_rate_limited():
+    if not res and not no_options and not edge_blocked and not is_yahoo_rate_limited():
         if base_url:
             logger.info(f"[{symbol}] 降級改用本地 yfinance 直連抓取期權到期日...")
         try:
@@ -175,6 +190,8 @@ async def _fetch_option_expiries_uncached(symbol: str, now: float) -> List[str]:
                 label=f"[{symbol}] yfinance 抓取期權到期日",
             )
             res = list(expiries)
+            underlying = getattr(ticker, "_underlying", None)
+            no_options = not res and isinstance(underlying, dict) and bool(underlying)
         except Exception as e:
             logger.warning(f"[{symbol}] yfinance 獲取期權到期日失敗: {e}")
 
@@ -183,6 +200,10 @@ async def _fetch_option_expiries_uncached(symbol: str, now: float) -> List[str]:
             list(res),
             now + _OPTION_EXPIRIES_CACHE_TTL,
         )
+        _no_options_confirmed_cache.pop(symbol, None)
+    elif no_options and symbol not in _option_expiries_cache:
+        # 快取仍留有到期日（即使已過期）代表該標的已知有期權，不得確認。
+        _no_options_confirmed_cache[symbol] = now + _OPTION_EXPIRIES_CACHE_TTL
     return res
 
 

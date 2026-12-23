@@ -42,6 +42,12 @@ $$E[T] = P_1 T_1 + (1 - P_1) P_2 T_2 + (1 - P_1)(1 - P_2) P_3 T_3$$
 $$E[T] = (0.85 \times 2) + (0.15 \times 0.90 \times 800) + (0.15 \times 0.10 \times 0.70 \times 2500) = 1.7 + 108.0 + 26.25 \approx 135.95\text{ms}$$
 這證明了第 1 階快照的大量命中能將平均查詢耗時拉低至遠低於 Discord 3 秒超時門檻的水準。
 
+**「確認無期權」訊號**：到期日清單為空有兩種可能——標的本來就沒有期權，或 Yahoo 回錯誤 JSON（`yfinance` 同樣回空清單）。只有「清單為空**且** `Ticker._underlying`（僅在 Yahoo 回傳真實結果時填入）為非空 dict」才視為確認：
+
+- edge `/api/v1/scrape/yf/options/{symbol}/expiries` 僅在確認時於回應加上 `"no_options": true`（其餘回應格式不變）。舊版 edge 沒有此欄位，core 一律視為「不明」。
+- core 收到 `status=success`、空清單且 `no_options: true` 時直接採信、略過直連；直連路徑則以同一條件自行判定。限流、503／逾時、例外、`status != success`、無標記的空清單都不算確認，也不清除既有確認；抓到非空清單即清除確認；`_option_expiries_cache` 仍留有該標的（即使已過期）時不得確認。
+- 確認記於 `_no_options_confirmed_cache`（僅記憶體），由 `is_confirmed_no_options()` 查詢；`get_all_option_expiries` 回傳值不變（仍為 `[]`），空清單不寫入到期日快取。雷達的使用方式見 [`../platform/01_analyst_agent_reporting.md`](../platform/01_analyst_agent_reporting.md)。
+
 ### 2.2 快照新鮮度門檻與 `force_live` 深度旁路判定
 在第 1 階讀取時，快取資料的有效性嚴格受限於新鮮度門檻：
 $$\text{is\_snapshot\_valid} = (\text{edge\_age} < \text{\_EDGE\_SNAPSHOT\_MAX\_AGE\_SECONDS} = 1800\text{s})$$
@@ -176,6 +182,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | `_EDGE_SNAPSHOT_MAX_AGE_SECONDS` | `1800` 秒 (30 分鐘) | Edge SQLite 快照新鮮度門檻（超過則視為失效，退回即時抓取） | `nexus_core/services/market_data_service/caches.py` |
 | `_OPTION_EXPIRIES_CACHE_TTL` | `43200` 秒 (12 小時) | 期權到期日清單之記憶體快取存活時間 | `nexus_core/services/market_data_service/caches.py` |
+| `_no_options_confirmed_cache` | 上限 `_SCALAR_CACHE_SIZE` = 500；存活 `_OPTION_EXPIRIES_CACHE_TTL` | Yahoo 確認無期權的標的（symbol → 失效時間），僅記憶體 | `nexus_core/services/market_data_service/caches.py` |
 | `POLL_ROTATION_CYCLES` | `5` | 非優先標的輪替輪數（約 25 分鐘輪完，須小於快照新鮮度門檻） | `nexus_edge_scraper/scheduler.py` |
 | `POLL_MIN_SLEEP_SECONDS` | `30` 秒 | 固定節奏輪詢的睡眠下限（單輪逾時也不會連續無間隔輪詢） | `nexus_edge_scraper/scheduler.py` |
 | `yahoo_slot()`／`get_gate("yahoo")` | 窗口 60/60s（互動保留 30，背景 ≤ 30/分）、併發 7（背景 2）；冷卻 60→900 秒 | Yahoo 統一預算與全域 429 冷卻（閘門規格見 [`07_outbound_rate_gate.md`](07_outbound_rate_gate.md)） | `nexus_core/services/rate_gate.py`、`nexus_core/services/market_data_service/_core.py` |

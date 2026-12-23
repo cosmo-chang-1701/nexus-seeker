@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import asyncio
 import re
 import threading
@@ -30,8 +30,22 @@ async def fetch_option_expiries(symbol: str) -> List[str]:
     供即時端點與背景排程 (scheduler.py) 共用，避免各自重複實作、
     也避免排程逐一輪詢多個標的時凍結 edge 自己的事件迴圈。"""
 
-    def _fetch() -> List[str]:
-        return list(yf.Ticker(symbol).options)
+    expiries, _ = await _fetch_option_expiries_with_flag(symbol)
+    return expiries
+
+
+async def _fetch_option_expiries_with_flag(symbol: str) -> Tuple[List[str], bool]:
+    """回傳 (到期日清單, 是否經 Yahoo 確認無期權)。
+
+    yfinance 在 Yahoo 回錯誤 JSON 時同樣回空清單，故空清單本身不算確認；
+    只有 `_underlying`（僅在 Yahoo 回傳真實結果時填入）為非空 dict 才算。"""
+
+    def _fetch() -> Tuple[List[str], bool]:
+        ticker = yf.Ticker(symbol)
+        expiries = list(ticker.options)
+        underlying = getattr(ticker, "_underlying", None)
+        no_options = not expiries and isinstance(underlying, dict) and bool(underlying)
+        return expiries, no_options
 
     return await asyncio.to_thread(_fetch)
 
@@ -192,8 +206,11 @@ def scrape_yf_history(
 @router.get("/api/v1/scrape/yf/options/{symbol}/expiries", response_model=None)
 async def scrape_yf_options_expiries(symbol: str) -> Dict[str, Any] | JSONResponse:
     try:
-        expiries = await fetch_option_expiries(symbol)
-        return {"status": "success", "data": expiries}
+        expiries, no_options = await _fetch_option_expiries_with_flag(symbol)
+        payload: Dict[str, Any] = {"status": "success", "data": expiries}
+        if no_options:
+            payload["no_options"] = True
+        return payload
     except Exception as e:
         if _is_rate_limit_error(e):
             return JSONResponse(status_code=429, content={"status": "rate_limited"})
