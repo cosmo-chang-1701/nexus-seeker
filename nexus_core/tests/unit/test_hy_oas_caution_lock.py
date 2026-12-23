@@ -364,8 +364,9 @@ async def test_mdd_eod_job_caution_does_not_create_red_at_minus_seven(
 ) -> None:
     uid = 905777
     days = [date(2026, 12, 9), date(2026, 12, 10), date(2026, 12, 11)]
-    for table in ("regime_profile_state", "portfolio_nav_daily", "user_settings"):
-        db_conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (uid,))
+    db_conn.execute("DELETE FROM regime_profile_state WHERE user_id = ?", (uid,))
+    db_conn.execute("DELETE FROM portfolio_nav_daily WHERE user_id = ?", (uid,))
+    db_conn.execute("DELETE FROM user_settings WHERE user_id = ?", (uid,))
     db_conn.commit()
     database.upsert_user_config(uid, regime_profile_mode=rp.PROFILE_MODE_AUTO)
     await save_profile_state(uid, replace(_aggressive(), reason_code="ACTIVE"))

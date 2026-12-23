@@ -48,11 +48,16 @@ def clean_table(db_conn: Any) -> Any:
 
 def _insert(conn: sqlite3.Connection, **overrides: object) -> None:
     values = {**_VALID, **overrides}
-    cols = ", ".join(values)
-    marks = ", ".join("?" for _ in values)
     conn.execute(
-        f"INSERT INTO escape_valve_state ({cols}) VALUES ({marks})",
-        tuple(values.values()),
+        "INSERT INTO escape_valve_state ("
+        "user_id, status, triggered_by_hy_oas_red, required_cooldown_days, "
+        "cooldown_days, stage1_hold_days, mdd_red_silence_days_remaining, "
+        "last_eval_date, near_limit_armed, red_light_armed"
+        ") VALUES ("
+        ":user_id, :status, :triggered_by_hy_oas_red, :required_cooldown_days, "
+        ":cooldown_days, :stage1_hold_days, :mdd_red_silence_days_remaining, "
+        ":last_eval_date, :near_limit_armed, :red_light_armed)",
+        values,
     )
 
 
