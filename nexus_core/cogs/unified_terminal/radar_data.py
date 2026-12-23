@@ -11,6 +11,7 @@ from market_analysis.sentiment.skew_taxonomy import (
     SKEW_DIVERGENCE_LOW_PERCENTILE,
     is_long_gamma_sqz_callwall_exempt,
 )
+from market_analysis.x_guards import UOA_MAX_AGE_SECONDS
 from services.background_tasks import spawn_background
 from services.bounded_cache import BoundedCache
 
@@ -422,7 +423,7 @@ class RadarDataMixin:
         # 快照過舊（或不明年齡）時，由快照回退的牆位／UOA 不得顯示為新鮮。
         radar_is_stale = (
             radar_age_seconds is None
-            or radar_age_seconds >= _EDGE_SNAPSHOT_MAX_AGE_SECONDS
+            or radar_age_seconds > _EDGE_SNAPSHOT_MAX_AGE_SECONDS
         )
         market_cache = market_cache_row or {}
 
@@ -1556,8 +1557,6 @@ class RadarDataMixin:
             result["uoa_age_seconds"] = real_uoa_age
         else:
             # 抓取失敗：沿用舊快照並帶真實年齡，不可回報年齡 0；本路徑只讀不寫。
-            from cogs.embed_builders.portfolio_embeds import UOA_MAX_AGE_SECONDS
-
             stale_uoa, stale_age = await asyncio.to_thread(
                 get_kv_cache_with_age, f"uoa_{sym.upper()}"
             )

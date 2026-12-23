@@ -578,18 +578,14 @@ def _row_weekly_share(r: Dict[str, Any]) -> Optional[float]:
         return None
     gex_prof = r.get("gex_profile_data")
     gex_met = r.get("gex_metrics")
-    if isinstance(gex_prof, dict) and (
-        "net_gex_dte_le2" in gex_prof or "net_gex_dte_gt2" in gex_prof
-    ):
-        return short_dte_gex_share(
-            gex_prof.get("net_gex_dte_le2"), gex_prof.get("net_gex_dte_gt2")
-        )
-    if isinstance(gex_met, dict) and (
-        "net_gex_dte_le2" in gex_met or "net_gex_dte_gt2" in gex_met
-    ):
-        return short_dte_gex_share(
-            gex_met.get("net_gex_dte_le2"), gex_met.get("net_gex_dte_gt2")
-        )
+    # 鍵存在但值為 None 時算不出佔比，續往下一層回退
+    for src in (gex_prof, gex_met):
+        if isinstance(src, dict):
+            share = short_dte_gex_share(
+                src.get("net_gex_dte_le2"), src.get("net_gex_dte_gt2")
+            )
+            if share is not None:
+                return share
     return short_dte_gex_share(r.get("net_gex_dte_le2"), r.get("net_gex_dte_gt2"))
 
 
@@ -2786,6 +2782,14 @@ def build_radar_scan_embed(
                 row_overridden = True
             if row_overridden:
                 overridden_rows_count += 1
+                # 覆寫列不得再掛優先追蹤標記（表格前綴與聯動警示一致）
+                is_priority_one = False
+                insights[:] = [
+                    text.replace(
+                        f"（大盤轉正，列為 {PRIORITY_TRACKING_BADGE}）", ""
+                    ).replace(f"（{PRIORITY_TRACKING_BADGE}）", "")
+                    for text in insights
+                ]
 
             if price_missing:
                 price_str_md = "--"
@@ -3514,7 +3518,7 @@ def _format_hy_oas_risk_lines(
             else "--"
         )
         metrics_line = (
-            f" │  ├─ HY OAS {_fmt_hy_oas_bps_compact(hy_state.hy_oas)} bps "
+            f" │  └─ HY OAS {_fmt_hy_oas_bps_compact(hy_state.hy_oas)} bps "
             f"(1M {_fmt_hy_oas_chg_compact(hy_state.hy_oas_1m)})"
             f"｜IG OAS {_fmt_hy_oas_bps_compact(hy_state.ig_oas)} bps "
             f"(1M {_fmt_hy_oas_chg_compact(hy_state.ig_oas_1m)})"

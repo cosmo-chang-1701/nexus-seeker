@@ -401,11 +401,6 @@ OPTION_DATA_TIMING_NOTE: str = (
 )
 
 
-def format_gex_stale_suffix(is_stale_cache: bool) -> str:
-    """GEX 快取降級標記後綴，供讀取 `_is_stale_cache` 旗標的 embed builder 共用。"""
-    return " [快取 / API 降級]" if is_stale_cache else ""
-
-
 def format_cache_age_suffix(
     age_seconds: Optional[float], stale_threshold_seconds: Optional[float] = None
 ) -> str:

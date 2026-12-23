@@ -1,6 +1,7 @@
 """批次量化雷達：更新逾 30 分鐘標的按鈕、進階過濾修正、失敗標的與返回面板還原。"""
 
 import threading
+import time
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -109,16 +110,17 @@ def test_refresh_button_disabled_when_all_fresh() -> None:
 
 
 def test_stale_boundary_is_stale_result() -> None:
-    """與表格 🕓 規則一致：age >= 門檻或 None 為過期，門檻前 1 秒不是。"""
-    assert _is_stale_result(_res("A", RADAR_REFRESH_STALE_SECONDS - 1)) is False
-    assert _is_stale_result(_res("A", RADAR_REFRESH_STALE_SECONDS)) is True
+    """age > 門檻或 None 為過期，恰好等於門檻仍視為新鮮。"""
+    assert _is_stale_result(_res("A", RADAR_REFRESH_STALE_SECONDS)) is False
+    assert _is_stale_result(_res("A", RADAR_REFRESH_STALE_SECONDS + 1)) is True
     assert _is_stale_result(_res("A", None)) is True
 
 
 def test_stale_boundary_button_state() -> None:
+    # 按鈕另計掃描後經過時間，故新鮮端取門檻前 1 秒
     fresh = _refresh_btn(_pager([_res("A", RADAR_REFRESH_STALE_SECONDS - 1)]))
     assert fresh.disabled is True
-    at = _refresh_btn(_pager([_res("A", RADAR_REFRESH_STALE_SECONDS)]))
+    at = _refresh_btn(_pager([_res("A", RADAR_REFRESH_STALE_SECONDS + 1)]))
     assert at.disabled is False
     assert at.label == "🔄 更新逾 30 分鐘標的 (1)"
     none = _refresh_btn(_pager([_res("A", None)]))
@@ -485,3 +487,11 @@ async def test_gex_missing_row_triggers_live_gex_refresh(_mock_live_gex: Any) ->
 
     _mock_live_gex.assert_awaited_once_with("A", force_live=True)
     slow.assert_awaited_once_with("A", force_refresh=True)
+
+
+def test_off_session_stale_gex_shows_idle_label() -> None:
+    row = _res("A", 10, is_rth=False, gex_metrics={"_is_stale_cache": True})
+    view = _pager([row], recently_refreshed={"A": time.monotonic()})
+    btn = _refresh_btn(view)
+    assert btn.disabled is True
+    assert btn.label == "☑️ 暫無可更新項目"

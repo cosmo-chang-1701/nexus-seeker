@@ -752,3 +752,18 @@ async def test_exact_1800_age_not_marked_stale() -> None:
     assert data["gex_metrics"]["_is_stale_cache"] is False
     assert data["_freshness"]["is_any_stale"] is False
     fetch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_radar_snapshot_at_exact_max_age_is_fresh() -> None:
+    radar = {"put_wall_strike": 140.0, "call_wall_strike": 160.0, "net_gex": 5.0}
+    with patch.object(
+        _KvSnapshot,
+        "get_with_age",
+        lambda self, key: (self.get(key), 1800.0 if self.get(key) else None),
+    ):
+        data = await _run_fast(_rows(radar), {})
+    # 由快照回退的牆位沿用快照新鮮度，恰好 1800 秒不算過期
+    assert data["gex_metrics"]["put_wall"] == 140.0
+    assert data["gex_metrics"]["_is_stale_cache"] is False
+    assert data["gex_profile_data"]["_is_stale_cache"] is False
