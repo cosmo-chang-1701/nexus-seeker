@@ -15,6 +15,7 @@ from typing import Any, Optional
 
 from cogs.embed_builders._x_track_gate import ChannelRouteGate
 from market_analysis.push_engine.common import (
+    CH4_MAX_ACTIVE,
     CH4_MAX_PAIN_MAX_DEVIATION_PCT,
     MAX_PAIN_PREMIUM_EPS,
     max_pain_deviation_from_price_pct,
@@ -294,6 +295,7 @@ def build_channel_route(
     max_pain_degraded: bool,
     max_pain_breaker: bool = False,
     max_pain_breaker_pct: Optional[float] = None,
+    ch4_active_ticker: Optional[str] = None,
 ) -> Optional[XChannelRoute]:
     """回傳路由結果；負 Gamma、未站上 Flip 或體制不放行時回 None。
 
@@ -382,6 +384,15 @@ def build_channel_route(
             s, max_pain, max_pain_degraded, max_pain_breaker, max_pain_breaker_pct
         )
     exempt = paths is not None and (paths.path_a or paths.path_b)
+    # 通道 4 單一部位：任何持有中的 CH4（含本標的）皆阻擋，與實盤否決一致
+    ch4_block: Optional[str] = None
+    if channel == "CH4" and ch4_active_ticker and ch4_active_ticker.strip():
+        ch4_block = f"已持有部位 {ch4_active_ticker}（最多 {CH4_MAX_ACTIVE} 檔）"
+    blockers = [
+        text
+        for text in (ch4_block, None if sto_records_ok else _TEXT_STO_READ_FAILED)
+        if text
+    ]
     gate = ChannelRouteGate(
         channel=channel,
         momentum_exempt=exempt,
@@ -394,7 +405,7 @@ def build_channel_route(
         rr_min=preview.min_rr,
         room_pct=None if first is None else first.room_pct,
         room_min=preview.min_room_pct,
-        data_gap=None if sto_records_ok else _TEXT_STO_READ_FAILED,
+        data_gap="／".join(blockers) or None,
         too_wide=stop is not None and stop.too_wide,
         max_pain_reason=mp_reason,
     )
@@ -425,6 +436,8 @@ def build_channel_route(
         f"路由: {label}",
         ch1_line,
     ]
+    if ch4_block is not None:
+        details.append(f"單一部位: ⛔ {ch4_block}")
     if paths is not None:
         details.append(_paths_line(paths))
     details += [

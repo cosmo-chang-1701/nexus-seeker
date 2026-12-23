@@ -186,7 +186,7 @@ def _render_at_night(data: dict[str, Any]) -> Any:
 
 
 # PR-A（牆體真偽）前的 MRVL fixture 總字數基準；淨增須 ≤ +120。
-_MRVL_BASELINE_CHARS = 4100
+_MRVL_BASELINE_CHARS = 4000
 
 
 def test_mrvl_net_increase_within_120_chars() -> None:

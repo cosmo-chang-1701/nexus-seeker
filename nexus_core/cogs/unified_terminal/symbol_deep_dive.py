@@ -333,6 +333,23 @@ async def _is_mdd_known(user_id: int) -> Optional[bool]:
         return False
 
 
+async def _load_ch4_active_ticker(user_id: int) -> Optional[str]:
+    """使用者持有中的通道 4 標的（唯讀、off-loop）；讀取失敗回 None。"""
+    try:
+        positions = await asyncio.to_thread(
+            push_engine_state.get_engine_positions,
+            user_id,
+            push_engine_state.MODE_DRY_RUN,
+        )
+        pos = push_engine_state.ch4_position(positions)
+    except Exception as e:
+        logger.warning(f"讀取通道 4 持倉失敗 ({user_id}): {e}")
+        return None
+    if pos is not None and (pos.shares is None or pos.shares > 0):
+        return pos.symbol
+    return None
+
+
 async def _load_pin_noise(symbol: str, gex_data: Any) -> Optional[Any]:
     """edge 的 pin_noise（剔週選 CallWall）。GEX 來源沒有該鍵（即時抓取備援）時
     讀 edge 背景快取，不觸發爬蟲；任何失敗回 None。"""
@@ -1154,6 +1171,7 @@ class SymbolDeepDiveMixin:
         result["macro_state"] = await get_shared_macro_state(user_id)
         result["macro_mdd_known"] = await _is_mdd_known(user_id)
         result["pin_noise"] = await _load_pin_noise(symbol, gex_profile_data)
+        result["ch4_active_ticker"] = await _load_ch4_active_ticker(user_id)
 
         # STO 封頂追蹤恆為啟用（讀取失敗仍不等於沒有封頂）
         result["sto_tracking_enabled"] = True
@@ -1414,7 +1432,7 @@ class SymbolDeepDiveMixin:
             if isinstance(gex_profile_data, dict) and gex_profile_data.get(
                 "_is_stale_cache"
             ):
-                degraded_reasons.append("GEX 快取降級")
+                degraded_reasons.append("GEX 快取逾時")
 
             # 單口 β 加權 Delta（SPY 等值股數），與 strategy/analyze.py 同定義：
             # Δ × β × (股價/SPY) × 100。舊版寫死 0.16 少乘了後三項。
@@ -1577,6 +1595,8 @@ class SymbolDeepDiveMixin:
         # 目前正在抓取的標的數；互動佇列壓力高時，已有一檔在跑就不啟動下一檔。
         active = [0]
         backoff_logged = [False]
+        # 放行排隊鎖（FIFO）：同一時間只有隊首檢查壓力，後到者不得越過等待中的標的
+        admission = asyncio.Lock()
 
         def _error_page(sym: str, message: str, title: str) -> SymbolHubPage:
             return SymbolHubPage(sym, None, create_error_embed(message, title=title))
@@ -1587,16 +1607,17 @@ class SymbolDeepDiveMixin:
                     return _error_page(
                         sym, f"記憶體水位過高，已略過 `{sym}`。", "資源不足"
                     )
-                while active[0] > 0 and _yahoo_interactive_pressure_high():
-                    if not backoff_logged[0]:
-                        backoff_logged[0] = True
-                        logger.info(
-                            "/x 多標的：yahoo 互動佇列壓力偏高，暫停啟動下一檔，"
-                            "待壓力解除後再繼續"
-                        )
-                    await asyncio.sleep(_BATCH_BACKOFF_POLL_S)
-                # 最後一次檢查與計數之間不得 await，確保原子性
-                active[0] += 1
+                async with admission:
+                    while active[0] > 0 and _yahoo_interactive_pressure_high():
+                        if not backoff_logged[0]:
+                            backoff_logged[0] = True
+                            logger.info(
+                                "/x 多標的：yahoo 互動佇列壓力偏高，暫停啟動下一檔，"
+                                "待壓力解除後再繼續"
+                            )
+                        await asyncio.sleep(_BATCH_BACKOFF_POLL_S)
+                    # 最後一次檢查與計數之間不得 await，確保原子性
+                    active[0] += 1
                 try:
                     return await self._build_symbol_hub_page(sym, user_id)
                 finally:

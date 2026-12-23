@@ -489,7 +489,7 @@ def _total_chars(embed: Any) -> int:
 
 
 # PR-A 之後的 MRVL fixture 總字數基準；PR-B 淨增須 ≤ +120。
-_MRVL_BASELINE_CHARS_AFTER_A = 4100
+_MRVL_BASELINE_CHARS_AFTER_A = 4000
 
 
 def test_mrvl_net_increase_within_120_chars() -> None:

@@ -274,6 +274,34 @@ async def test_empty_uoa_without_fetch_failure_is_not_a_gap() -> None:
     assert uoa.call_count == 1
 
 
+@pytest.mark.asyncio
+async def test_uoa_fetch_failed_reports_gap() -> None:
+    async def _detector(*args: Any, **kwargs: Any) -> Any:
+        note_gate_failure("yahoo", "cooldown")  # 冷卻類不補抓
+        raise RuntimeError("鏈暫時不可用")
+
+    with _patched(**_mocks(uoa=_detector)):
+        raw = await _fetch()
+
+    assert raw["uoa_fetch_failed"] is True
+    assert raw["fetch_gaps"] == {"UOA": "cooldown"}
+
+
+@pytest.mark.asyncio
+async def test_uoa_fetch_ok_reports_no_gap() -> None:
+    """抓取成功的空清單：即使期間有閘門失敗紀錄，也不算 UOA 缺欄。"""
+
+    async def _detector(*args: Any, **kwargs: Any) -> Any:
+        note_gate_failure("yahoo", "cooldown")
+        return [], []
+
+    with _patched(**_mocks(uoa=_detector)):
+        raw = await _fetch()
+
+    assert raw["uoa_fetch_failed"] is False
+    assert "UOA" not in raw["fetch_gaps"]
+
+
 def _unavailable_iv() -> IVMetrics:
     return IVMetrics(
         symbol="NVDA",
@@ -578,14 +606,16 @@ async def _month_rows(
 async def test_far_expiries_use_snapshot_with_age() -> None:
     now = datetime(2026, 6, 10, 12, 0, tzinfo=_ET)
     exps = _expiry_rows(now, [3, 10, 20])
-    rows, unified = await _month_rows(
-        now,
-        [3, 10, 20],
-        {
-            exps[1]: {"max_pain": 101.0, "data_as_of": time.time() - 300.0},
-            exps[2]: {"max_pain": 102.0, "data_as_of": time.time() - 5.0},
-        },
-    )
+    clock = time.time()
+    with patch(f"{_MODULE}.time.time", return_value=clock):
+        rows, unified = await _month_rows(
+            now,
+            [3, 10, 20],
+            {
+                exps[1]: {"max_pain": 101.0, "data_as_of": clock - 300.0},
+                exps[2]: {"max_pain": 102.0, "data_as_of": clock - 5.0},
+            },
+        )
 
     by_call = {c.kwargs["expiry"]: c.kwargs for c in unified.call_args_list}
     assert by_call[exps[0]] == {"expiry": exps[0], "force_refresh": True}
@@ -597,7 +627,7 @@ async def test_far_expiries_use_snapshot_with_age() -> None:
         }
     assert [r["expiry"] for r in rows] == exps
     assert "snapshot_age_s" not in rows[0]
-    assert 299.0 <= rows[1]["snapshot_age_s"] < 330.0
+    assert rows[1]["snapshot_age_s"] == pytest.approx(300.0, abs=0.5)
     assert "snapshot_age_s" not in rows[2]  # < 60 秒視同即時
 
 

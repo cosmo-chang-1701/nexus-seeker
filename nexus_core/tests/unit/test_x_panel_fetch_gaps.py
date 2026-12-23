@@ -58,6 +58,35 @@ def test_grouping_and_order_in_fold() -> None:
     assert fold.startswith("限流冷卻：MP、排隊逾時：IV·UOA")
 
 
+def test_fold_row_does_not_repeat_fetch_gaps() -> None:
+    data = _mrvl_data()
+    data["iv_data"] = None
+    data["pcr"] = {}
+    data["uoa"] = []
+    data["squeeze_eval"] = None
+    baseline = _fold_value(_render(copy.deepcopy(data))).split("、")
+    for name in ("15m 量比", "期限結構", "市場 IV", "Vol PCR", "UOA", "動能矩陣"):
+        assert name in baseline
+
+    for token in ("VWAP", "15m K"):
+        gapped = copy.deepcopy(data)
+        gapped["fetch_gaps"] = {token: "timeout"}
+        items = _fold_value(_render(gapped)).split("、")
+        assert items[0] == f"排隊逾時：{token}"
+        assert "15m 量比" not in items[1:]
+
+    data["fetch_gaps"] = {
+        "IV": "timeout",
+        "PCR": "timeout",
+        "UOA": "timeout",
+        "日線": "timeout",
+    }
+    items = _fold_value(_render(data)).split("、")
+    assert items[0] == "排隊逾時：IV·PCR·UOA·日線"
+    for name in ("期限結構", "市場 IV", "Vol PCR", "UOA", "動能矩陣"):
+        assert name not in items[1:]
+
+
 def test_unknown_kind_ignored() -> None:
     assert _fetch_gap_fold_items({"IV": "weird", "UOA": 3}) == []
     assert _fetch_gap_fold_items(None) == []
