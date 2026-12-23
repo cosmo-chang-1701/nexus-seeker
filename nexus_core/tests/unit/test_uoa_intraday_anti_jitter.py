@@ -574,10 +574,11 @@ def test_left_side_entry_c3_and_c4_skip_flipped() -> None:
         "ratio": 1.5,
         "notional_value": 300_000.0,
     }
+    gex_data = {"put_wall": 90.0, "gex_profile": {"90": 300_000.0}}
     reasons_unflipped: list[str] = []
     assert (
         _confirm_left_entry_condition3_no_panic_cliff(
-            [chase_put], {"put_wall": 90.0}, 90.0, 95.0, reasons_unflipped
+            [chase_put], gex_data, 90.0, 95.0, reasons_unflipped
         )
         is False
     )
@@ -585,7 +586,7 @@ def test_left_side_entry_c3_and_c4_skip_flipped() -> None:
     assert (
         _confirm_left_entry_condition3_no_panic_cliff(
             [{**chase_put, "direction_flipped": True}],
-            {"put_wall": 90.0, "gex_profile": {"90": 300_000.0}},
+            gex_data,
             90.0,
             95.0,
             reasons_flipped,

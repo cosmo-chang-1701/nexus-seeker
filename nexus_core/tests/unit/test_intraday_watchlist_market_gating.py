@@ -804,3 +804,27 @@ async def test_hedge_monitor_only_assesses_enabled_users_on_spike() -> None:
     service._assess_and_alert_user.assert_awaited_once()
     assert service._assess_and_alert_user.await_args is not None
     assert service._assess_and_alert_user.await_args.args[0] == 1
+
+
+@pytest.mark.asyncio
+async def test_sync_edge_watchlist_skips_empty_rows() -> None:
+    """空資料列不得讓整輪 edge 同步失敗。"""
+    import config
+    from cogs.trading.scheduler import _sync_edge_watchlist
+
+    with (
+        patch.object(config, "TUNNEL_URL", "http://edge.local", create=True),
+        patch("database.get_all_watchlist", return_value=[(), (1, "AAPL", True)]),
+        patch("database.get_all_portfolio", return_value=[(), (1, "a1", "nvda")]),
+        patch(
+            "services.intraday_scanner_gate.get_intraday_scanner_settings_many",
+            return_value={},
+        ),
+        patch(
+            "services.edge_cache_client.sync_watchlist_symbols",
+            new_callable=AsyncMock,
+        ) as mock_sync,
+    ):
+        await _sync_edge_watchlist()
+
+    mock_sync.assert_awaited_once_with(["AAPL"], ["NVDA"])

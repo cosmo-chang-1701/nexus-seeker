@@ -14,9 +14,9 @@ from cogs.embed_builders._radar_freshness import assess_radar_row
 
 logger = logging.getLogger(__name__)
 
-# 雷達快照（radar_terminal_{SYM}）達此秒數即視為過期，可由「更新逾 30 分鐘標的」重算；
+# 雷達快照（radar_terminal_{SYM}）超過此秒數即視為過期，可由「更新逾 30 分鐘標的」重算；
 # 沿用 edge 快照最大年齡。快照不分使用者且會被背景排程更新，故按鈕除快照年齡外，
-# 也重算表格標示 🕓 的列（盤前良性 🌙 除外），同一標的在此秒數內不因 🕓 重複重算。
+# 也重算有過期／降級來源的列（含盤後 GEX；盤前良性 🌙 除外），同一標的在此秒數內不因 🕓 重複重算。
 RADAR_REFRESH_STALE_SECONDS = _EDGE_SNAPSHOT_MAX_AGE_SECONDS
 _RADAR_REFRESH_STALE_MINUTES = RADAR_REFRESH_STALE_SECONDS // 60
 # 更新按鈕：同時重算的標的數與整體時間預算（秒）
@@ -27,23 +27,24 @@ _FOOTER_MAX_FAILED_SYMBOLS = 10
 
 
 def _is_stale_result(r: dict, elapsed_seconds: float = 0.0) -> bool:
-    """雷達快照年齡（加上掃描後經過時間）為 None（從未計算）或達 30 分鐘門檻。"""
+    """雷達快照年齡（加上掃描後經過時間）為 None（從未計算）或超過 30 分鐘門檻。"""
     age = (r.get("_freshness") or {}).get("radar_age_seconds")
-    return age is None or age + elapsed_seconds >= RADAR_REFRESH_STALE_SECONDS
+    return age is None or age + elapsed_seconds > RADAR_REFRESH_STALE_SECONDS
 
 
 def _has_refreshable_note(r: dict) -> bool:
-    """表格標示 🕓 且非盤前良性過期的列。"""
-    freshness = assess_radar_row(r)
+    """有過期／降級來源（含表格不標示的盤後 GEX）且非盤前良性過期的列。"""
+    freshness = assess_radar_row(r, suppress_off_session_gex=False)
     return freshness.is_stale and not freshness.is_benign_premarket
 
 
 def _needs_live_gex(r: dict, elapsed_seconds: float) -> bool:
-    """GEX 標示過期，或其資料年齡（加上掃描後經過時間）達門檻。"""
-    if any(source.label == "GEX" for source in assess_radar_row(r).sources):
+    """GEX 標示過期，或其資料年齡（加上掃描後經過時間）超過門檻。"""
+    freshness = assess_radar_row(r, suppress_off_session_gex=False)
+    if any(source.label == "GEX" for source in freshness.sources):
         return True
     age = (r.get("_freshness") or {}).get("gex_age_seconds")
-    return age is not None and age + elapsed_seconds >= RADAR_REFRESH_STALE_SECONDS
+    return age is not None and age + elapsed_seconds > RADAR_REFRESH_STALE_SECONDS
 
 
 def _footer_symbol_note(title: str, symbols: List[str]) -> str:
@@ -216,7 +217,7 @@ def _restore_unless_retired(view: "BatchScanPaginatedView") -> Iterator[None]:
 
 class BatchScanRefreshButton(discord.ui.Button):
     """
-    按鈕：重算（慢速路徑）快照達 30 分鐘門檻、標示非即時或抓取失敗的標的，
+    按鈕：重算（慢速路徑）快照超過 30 分鐘門檻、標示非即時或抓取失敗的標的，
     再就地重跑同一次掃描。
 
     GEX 過期的標的會先嘗試即時抓取並等待完成再重算；即時抓取失敗或沒有新資料
@@ -483,8 +484,8 @@ class BatchScanPaginatedView(discord.ui.View):
     def stale_symbols(self) -> List[str]:
         """回傳需重算的標的代號（去重、保持順序）。
 
-        依序為：快速路徑抓取失敗者；快照年齡（含掃描後經過時間）達 30 分鐘或從未
-        計算者；標示 🕓（盤前良性除外）且 30 分鐘內未被本按鈕重算過者。
+        依序為：快速路徑抓取失敗者；快照年齡（含掃描後經過時間）超過 30 分鐘或從未
+        計算者；有過期／降級來源（含盤後 GEX；盤前良性除外）且 30 分鐘內未被本按鈕重算過者。
         """
         now = time.monotonic()
         elapsed = now - self._created_at
@@ -551,7 +552,10 @@ class BatchScanPaginatedView(discord.ui.View):
         if self.refresh_button is not None:
             self.refresh_button.set_stale_count(
                 len(self.stale_symbols()),
-                any(assess_radar_row(r).is_stale for r in self.scan_results or []),
+                any(
+                    assess_radar_row(r, suppress_off_session_gex=False).is_stale
+                    for r in self.scan_results or []
+                ),
             )
 
     @discord.ui.button(label="◀ 上一頁", style=discord.ButtonStyle.primary, row=0)

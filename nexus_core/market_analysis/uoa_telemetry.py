@@ -27,6 +27,16 @@ def extract_uoa_direction_side(action: Any) -> Optional[str]:
     return None
 
 
+_UOA_FLIP_SUFFIX: str = f"｜⚠️ {UOA_DIRECTION_FLIP_TAG}"
+
+
+def _keep_flip_tag(leg: Mapping[str, Any], new_intent: str, prior_intent: str) -> str:
+    """改寫 intent 時保留流向翻轉標籤（置於句尾且只出現一次）。"""
+    if not (leg.get("direction_flipped") or UOA_DIRECTION_FLIP_TAG in prior_intent):
+        return new_intent
+    return new_intent.replace(_UOA_FLIP_SUFFIX, "") + _UOA_FLIP_SUFFIX
+
+
 def _uoa_entry_field(entry: Any, key: str) -> Any:
     if isinstance(entry, Mapping):
         return entry.get(key)
@@ -683,7 +693,8 @@ def annotate_spread_structures(entries: list[dict]) -> None:
             # 末段子句是單腿解讀（如「物理封頂鎖死上方天花板」），價差下改寫；
             # 價內外判定基準註記接在句尾，須先拿掉再截、最後接回。
             basis_note = str(short_leg.get("moneyness_basis_note") or "")
-            intent = str(short_leg.get("intent", ""))
+            prior_intent = str(short_leg.get("intent", ""))
+            intent = prior_intent.replace(_UOA_FLIP_SUFFIX, "")
             if basis_note and intent.endswith(basis_note):
                 intent = intent[: -len(basis_note)]
             head = intent.rsplit("，", 1)[0] if "，" in intent else intent
@@ -708,14 +719,17 @@ def annotate_spread_structures(entries: list[dict]) -> None:
                 role_note = "屬價差下行目標，非機構獨立承接地板"
             else:
                 role_note = "屬價差結構邊界，非機構獨立承接地板"
-            short_leg["intent"] = (
-                f"{head}，🔗 疑似{label}賣出腿（日累積配對），{role_note}{basis_note}"
+            short_leg["intent"] = _keep_flip_tag(
+                short_leg,
+                f"{head}，🔗 疑似{label}賣出腿（日累積配對），{role_note}{basis_note}",
+                prior_intent,
             )
             for leg in matched:
                 leg["spread_role"] = "LONG_LEG"
                 leg["spread_label"] = label
-                leg["intent"] = (
-                    f"{leg.get('intent', '')}｜🔗 疑似{label}買入腿（日累積配對）"
+                prior = str(leg.get("intent", ""))
+                leg["intent"] = _keep_flip_tag(
+                    leg, f"{prior}｜🔗 疑似{label}買入腿（日累積配對）", prior
                 )
 
 
@@ -763,6 +777,6 @@ def annotate_straddle_structures(entries: list[dict]) -> None:
             )
         for leg in (call, put):
             leg["structure"] = "STRADDLE"
-            leg["intent"] = text
+            leg["intent"] = _keep_flip_tag(leg, text, str(leg.get("intent", "")))
             if both_sto:
                 leg["spread_role"] = "SHORT_LEG"

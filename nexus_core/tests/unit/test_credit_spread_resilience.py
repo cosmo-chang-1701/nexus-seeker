@@ -1,7 +1,9 @@
 """信用利差韌性：逾時後背景落地、單側合併、DB 退回、失敗 log 內容（全部 mock，無網路）。"""
 
 import asyncio
+import contextlib
 import logging
+import re
 from datetime import date
 from typing import Any, Iterator
 from unittest.mock import AsyncMock, patch
@@ -29,7 +31,8 @@ STALE_AGE = 9 * 3600.0
 def _isolate() -> Iterator[None]:
     svc._last_failure_at = None
     SingleFlightManager._active_tasks.clear()
-    yield
+    with patch.object(svc, "load_observations", return_value=[]):
+        yield
     SingleFlightManager._active_tasks.clear()
 
 
@@ -217,10 +220,12 @@ async def test_timeout_warning_has_type_and_elapsed(
         out = await svc.get_credit_spreads()
         task = SingleFlightManager._active_tasks["credit_spread_refresh"]
         task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
     assert out == OLD
     msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert any(
-        "TimeoutError" in m and "耗時" in m and "秒" in m and "背景刷新" in m
+        "TimeoutError" in m and re.search(r"耗時 \d+\.\d+ 秒", m) and "背景刷新" in m
         for m in msgs
     )
 
@@ -262,3 +267,41 @@ async def test_fresh_partial_none_cache_does_not_skip_refresh() -> None:
     assert out["hy"]["bps"] == 371
     assert out["ig"]["bps"] == 99
     save.assert_awaited_once()
+
+
+async def test_db_fallback_logs_adoption(caplog: pytest.LogCaptureFixture) -> None:
+    newer = {
+        svc.HY_OAS_SERIES: [_obs(date(2026, 12, 15), 3.6)],
+        svc.IG_OAS_SERIES: [_obs(date(2026, 12, 1), 0.8)],
+    }
+    older = {
+        svc.HY_OAS_SERIES: [_obs(date(2026, 12, 1), 3.0)],
+        svc.IG_OAS_SERIES: [_obs(date(2026, 12, 1), 0.8)],
+    }
+    with caplog.at_level(logging.INFO, logger=svc.logger.name):
+        with _db(older):
+            await svc._db_fallback(OLD)
+        assert not [r for r in caplog.records if "改採資料庫" in r.getMessage()]
+        with _db(newer):
+            await svc._db_fallback(OLD)
+    [record] = [r for r in caplog.records if "改採資料庫" in r.getMessage()]
+    assert record.levelno == logging.INFO
+    assert "HY" in record.getMessage() and "IG" not in record.getMessage()
+
+
+async def test_timeout_without_live_task_omits_background_note(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with (
+        _kv(),
+        patch.object(
+            SingleFlightManager,
+            "run",
+            new=AsyncMock(side_effect=asyncio.TimeoutError()),
+        ),
+        caplog.at_level(logging.WARNING, logger=svc.logger.name),
+    ):
+        await svc.get_credit_spreads()
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("TimeoutError" in m for m in msgs)
+    assert not any("背景刷新仍持續" in m for m in msgs)

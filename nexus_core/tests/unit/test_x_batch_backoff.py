@@ -75,6 +75,31 @@ async def test_pressure_low_keeps_concurrency_two(cog: Any) -> None:
     assert len(tracker.done) == 3
 
 
+async def test_backoff_admits_in_fifo_order(cog: Any) -> None:
+    """等待中的標的不得被後到者越過（前一檔結束時 active 歸零的空窗）。"""
+    started: list[str] = []
+    tracker = _Tracker(hold_s=0.01)
+
+    async def _build(sym: str, user_id: int) -> SymbolHubPage:
+        started.append(sym)
+        return await tracker.build(sym, user_id)
+
+    symbols = ["AAA", "BBB", "CCC", "DDD", "EEE"]
+    with (
+        patch.object(cog, "_build_symbol_hub_page", _build),
+        # 輪詢間隔長於單檔耗時，確保等待者仍在睡眠時下一檔已取得名額
+        patch.object(symbol_deep_dive, "_BATCH_BACKOFF_POLL_S", 0.05),
+        patch.object(
+            symbol_deep_dive, "_yahoo_interactive_pressure_high", return_value=True
+        ),
+        patch("services.llm_service.is_memory_safe", return_value=True),
+    ):
+        await cog._gather_symbol_hub_pages(symbols, 1, _progress)
+
+    assert started == symbols
+    assert tracker.max_running == 1
+
+
 async def test_pressure_released_starts_second_immediately(cog: Any) -> None:
     tracker = _Tracker(hold_s=0.3)
     calls = {"n": 0}

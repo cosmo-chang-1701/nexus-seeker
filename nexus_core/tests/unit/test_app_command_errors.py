@@ -121,7 +121,10 @@ def test_interaction_age_seconds_guards() -> None:
     assert interaction_age_seconds(naive, now) is None
 
 
-def test_nexus_bot_registers_handler_on_tree() -> None:
+def test_nexus_bot_registers_handler_on_tree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(NexusBot, "_instance", NexusBot._instance)
     tree: Any = MagicMock()
     with patch("discord.Intents.default"), patch(
         "discord.ext.commands.Bot.__init__", return_value=None
@@ -151,3 +154,17 @@ async def test_real_nexus_bot_tree_on_error_is_handler(
         _assert_untouched(it)
     finally:
         await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_command_with_own_error_handler_is_not_logged_twice(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    handler = make_app_command_error_handler(lambda: 0.1)
+    it = _interaction()
+    it.command._has_any_error_handlers.return_value = True
+    with caplog.at_level(logging.DEBUG, logger="cogs.app_command_errors"):
+        await handler(it, _invoke_error(ValueError("bad")))
+        assert caplog.records == []
+        await handler(it, _invoke_error(_http_error(discord.NotFound, 10062)))
+    assert [r.levelno for r in caplog.records] == [logging.WARNING]

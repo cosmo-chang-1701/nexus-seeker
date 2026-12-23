@@ -316,3 +316,27 @@ async def test_non_finite_age_cap_treated_as_none(
     ):
         res = await mp.get_unified_max_pain("AAPL", "2027-01-15", max_cache_age_s=bad)
     assert "data_as_of" in res
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_old_cache", [False, True])
+async def test_swr_stale_returns_carry_data_as_of(
+    kv: Dict[str, Any], has_old_cache: bool
+) -> None:
+    old = {"max_pain": 100.0} if has_old_cache else None
+    snap_ts = time.time() - 900
+    with (
+        patch.object(mp, "_calculate_max_pain_with_weights", return_value=200.0),
+        patch(
+            "services.market_data_service.check_and_reconcile_max_pain_anomaly",
+            AsyncMock(),
+        ),
+        patch("database.get_market_cache", lambda *a, **k: old),
+    ):
+        res = await _raw(_Chain(snap_ts))
+    assert res["is_stale"] is True
+    assert "data_as_of" in res
+    if has_old_cache:
+        assert res["data_as_of"] is None
+    else:
+        assert res["data_as_of"] == pytest.approx(snap_ts, abs=1)

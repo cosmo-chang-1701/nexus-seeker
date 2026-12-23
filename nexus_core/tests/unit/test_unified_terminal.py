@@ -836,18 +836,6 @@ async def test_symbol_hub_batch_scan_watchlist_many_pages_single_followup(
             "services.market_data_service.get_history_df", new_callable=AsyncMock
         ) as mock_hist_df,
         patch(
-            "services.macro_state_service.get_shared_macro_state",
-            new_callable=AsyncMock,
-        ) as mock_macro_state,
-        patch(
-            "market_analysis.squeeze_entry.timeframes.fetch_psq_matrix",
-            new_callable=AsyncMock,
-        ) as mock_psq_matrix,
-        patch(
-            "market_analysis.vwap_utils.fetch_session_stats",
-            new_callable=AsyncMock,
-        ) as mock_session_stats,
-        patch(
             # 測試 DB 為 SQLite shared-cache 記憶體模式，背景 _revalidate_uoa 的
             # 55 筆寫入會與併發 _load_symbol_caches 讀取在 kv_cache 上碰撞鎖表。
             "database.cache.save_kv_cache",
@@ -874,11 +862,6 @@ async def test_symbol_hub_batch_scan_watchlist_many_pages_single_followup(
         mock_quote.return_value = {"c": 150.0, "dp": 1.2}
         mock_uoa.return_value = []
         mock_hist_df.return_value = None
-        from market_analysis.x_guards import UNKNOWN_MACRO
-
-        mock_macro_state.return_value = UNKNOWN_MACRO
-        mock_psq_matrix.return_value = ({}, None)
-        mock_session_stats.return_value = None
 
         mock_iv_metrics = MagicMock()
         mock_iv_metrics.iv_rank = 30.0
@@ -1277,6 +1260,121 @@ def _no_outbound_network(monkeypatch: pytest.MonkeyPatch) -> Iterator[NetworkGua
     guard.install(monkeypatch)
     yield guard
     guard.assert_clean()
+
+
+def _engine_position(symbol: str, channel: str, shares: float | None) -> Any:
+    from database.push_engine_state import EnginePosition
+
+    return EnginePosition(
+        symbol=symbol,
+        channel=channel,
+        stage=None,
+        shares=shares,
+        avg_cost=None,
+        capital_pct=None,
+        breakout_wall=None,
+        opened_trade_date=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_load_ch4_active_ticker_rules() -> None:
+    from cogs.unified_terminal.symbol_deep_dive import _load_ch4_active_ticker
+    from database import push_engine_state as state
+
+    cases: list[tuple[list[Any], str | None]] = [
+        ([_engine_position("AMD", state.CHANNEL_CH4, None)], "AMD"),
+        ([_engine_position("AMD", state.CHANNEL_CH4, 10.0)], "AMD"),
+        ([_engine_position("AMD", state.CHANNEL_CH4, 0.0)], None),
+        ([], None),
+        ([_engine_position("AMD", state.CHANNEL_STAGE0, 10.0)], None),
+    ]
+    for positions, expected in cases:
+        with patch.object(
+            state, "get_engine_positions", return_value=positions
+        ) as mock_get:
+            assert await _load_ch4_active_ticker(7) == expected
+        mock_get.assert_called_once_with(7, state.MODE_DRY_RUN)
+
+    with patch.object(
+        state, "get_engine_positions", side_effect=RuntimeError("boom")
+    ) as mock_get:
+        assert await _load_ch4_active_ticker(7) is None
+    mock_get.assert_called_once_with(7, state.MODE_DRY_RUN)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_offline_symbol_hub_externals")
+async def test_hub_page_carries_ch4_active_ticker(mock_bot: Any) -> None:
+    from database import push_engine_state as state
+
+    from market_analysis.x_guards import UNKNOWN_MACRO
+
+    cog = UnifiedTerminalCog(mock_bot)
+    raw: dict[str, Any] = {
+        "df_spy": None,
+        "macro_raw": None,
+        "quote": {"c": 150.0, "dp": 1.2},
+        "skew_data": None,
+        "pcr_data": None,
+        "uoa_data": [],
+        "max_pain_data": None,
+        "iv_metrics": None,
+        "poly_markets": [],
+        "ddp_report": None,
+        "df_hist_1d": None,
+    }
+    with (
+        patch(
+            "services.market_data_service.validate_symbol",
+            new_callable=AsyncMock,
+            return_value=True,
+        ),
+        patch(
+            "services.market_data_service.get_quote",
+            new_callable=AsyncMock,
+            return_value={"c": 150.0, "dp": 1.2},
+        ),
+        patch(
+            "services.market_data_service.get_history_df",
+            new_callable=AsyncMock,
+            return_value=pd.DataFrame(),
+        ),
+        patch(
+            "market_analysis.sentiment_engine.SentimentEngine.get_expected_move",
+            new_callable=AsyncMock,
+            return_value={},
+        ),
+        patch(
+            "cogs.unified_terminal.symbol_deep_dive.get_shared_macro_state",
+            new_callable=AsyncMock,
+            return_value=UNKNOWN_MACRO,
+        ),
+        patch(
+            "cogs.unified_terminal.symbol_deep_dive.analyze_psq",
+            return_value=None,
+        ),
+        patch(
+            "market_math.analyze_symbol",
+            new_callable=AsyncMock,
+            return_value=None,
+        ),
+        patch.object(
+            cog,
+            "_fetch_single_symbol_data_raw",
+            new_callable=AsyncMock,
+            return_value=raw,
+        ),
+        patch.object(
+            state,
+            "get_engine_positions",
+            return_value=[_engine_position("AMD", state.CHANNEL_CH4, 10.0)],
+        ),
+    ):
+        page = await cog._build_symbol_hub_page("NVDA", 7)
+
+    assert page.base_data is not None
+    assert page.base_data["ch4_active_ticker"] == "AMD"
 
 
 def test_network_guard_autouse_installed(

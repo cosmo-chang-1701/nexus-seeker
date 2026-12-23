@@ -383,3 +383,26 @@ async def test_snapshot_skips_invalid_token_price(
     assert len(warnings) == 2
     assert "部分異常" in warnings[0] and "partial-slug" in warnings[0]
     assert "全部異常" in warnings[1] and "all-bad-slug" in warnings[1]
+
+
+async def test_invalid_price_warning_is_throttled(
+    poly_service: PolymarketService, caplog: pytest.LogCaptureFixture
+) -> None:
+    poly_service._active_markets = [
+        {"question": f"Q{i}", "slug": f"s{i}", "tokens": [{"token_id": f"t{i}"}]}
+        for i in range(2)
+    ]
+
+    def _count() -> int:
+        return sum("價格無效" in r.getMessage() for r in caplog.records)
+
+    clock = MagicMock(return_value=1000.0)
+    with patch.object(poly_mod.time, "monotonic", clock), caplog.at_level(
+        "WARNING", logger=poly_mod.logger.name
+    ):
+        await poly_service.get_market_snapshot()
+        await poly_service.get_market_snapshot()
+        assert _count() == 2  # 每個市場各一次
+        clock.return_value = 1000.0 + poly_mod.INVALID_PRICE_WARNING_INTERVAL_SECONDS
+        await poly_service.get_market_snapshot()
+    assert _count() == 4

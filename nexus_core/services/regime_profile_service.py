@@ -50,13 +50,21 @@ PROFILE_MODE_DISPLAY: dict[str, str] = {
 }
 
 
+class _StateReadFailed(tuple[str, None, bool]):
+    """讀取失敗回傳值的標記：失敗的是狀態列本身（守門不需重讀）。"""
+
+
 def _read_inputs(user_id: int) -> tuple[str, Optional[ProfileSelectorState], bool]:
     try:
         mode = get_regime_profile_mode_strict(user_id)
-        state = load_profile_state(user_id)
     except Exception as e:
         logger.warning(f"讀取體制風控模式失敗 (uid={user_id}): {e}")
         return PROFILE_MODE_LOCKED, None, False
+    try:
+        state = load_profile_state(user_id)
+    except Exception as e:
+        logger.warning(f"讀取體制風控模式失敗 (uid={user_id}): {e}")
+        return _StateReadFailed((PROFILE_MODE_LOCKED, None, False))
     return mode, state, True
 
 
@@ -67,18 +75,30 @@ async def load_effective_inputs(
     return await asyncio.to_thread(_read_inputs, user_id)
 
 
-async def get_guard_profile(user_id: int) -> Optional[RegimeRiskProfile]:
+async def get_guard_profile(
+    user_id: int,
+    *,
+    inputs: Optional[tuple[str, Optional[ProfileSelectorState], bool]] = None,
+) -> Optional[RegimeRiskProfile]:
     """MDD 守門使用的參數組。
 
     只看選擇器狀態（降檔遲滯期間，模式已改回固定基準仍可能是擴張版）。
     查無列回基準版；任何讀取失敗（含狀態列毀損）回 None，是否以基準版代替由
     呼叫端決定。
+
+    inputs: 呼叫端已由 `load_effective_inputs` 讀好的結果，可免重讀狀態列；
+    其中僅模式讀取失敗時，狀態列尚未讀過，仍在此自行讀取。
     """
-    try:
-        state = await asyncio.to_thread(load_profile_state, user_id)
-    except Exception as e:
-        logger.warning(f"讀取體制守門狀態失敗 (uid={user_id}): {e}")
+    if isinstance(inputs, _StateReadFailed):
         return None
+    if inputs is not None and inputs[2]:
+        state = inputs[1]
+    else:
+        try:
+            state = await asyncio.to_thread(load_profile_state, user_id)
+        except Exception as e:
+            logger.warning(f"讀取體制守門狀態失敗 (uid={user_id}): {e}")
+            return None
     if state is None:
         return REGIME_PROFILE_CONSERVATIVE
     hy_state, hy_ok = await get_hy_oas_state_strict()
@@ -93,12 +113,18 @@ async def get_entry_profile(
     live_regime: Optional[str],
     live_unlock_aggressive_equity: Optional[bool] = None,
     live_unlock_full_cc: Optional[bool] = None,
+    inputs: Optional[tuple[str, Optional[ProfileSelectorState], bool]] = None,
 ) -> RegimeRiskProfile:
-    """新進場使用的參數組；固定基準、無狀態或讀取失敗一律基準版。"""
+    """新進場使用的參數組；固定基準、無狀態或讀取失敗一律基準版。
+
+    inputs: 呼叫端已由 `load_effective_inputs` 讀好的結果，可免重讀。
+    """
     hy_state, hy_ok = await get_hy_oas_state_strict()
     if not hy_ok:
         return REGIME_PROFILE_CONSERVATIVE
-    mode, state, read_ok = await load_effective_inputs(user_id)
+    if inputs is None:
+        inputs = await load_effective_inputs(user_id)
+    mode, state, read_ok = inputs
     if not read_ok or state is None:
         return REGIME_PROFILE_CONSERVATIVE
     return effective_entry_profile(

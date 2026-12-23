@@ -1366,3 +1366,39 @@ async def test_cc_close_scheduler_ignores_minus3x_rows(env: Env) -> None:
 
     cc_notify.assert_not_awaited()
     assert env.statuses() == ["PENDING"]
+
+
+async def test_json_decode_error_rebuilds_state(
+    env: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    env.db.execute(
+        "INSERT OR REPLACE INTO kv_cache (key, value) VALUES (?, ?)",
+        (mod.STATE_KEY, "{broken"),
+    )
+    env.db.commit()
+
+    state = await env.cog._load_state(FRI)
+
+    assert state is not None
+    assert (state.since, state.days, state.dirty) == (FRI, {}, True)
+    assert "JSON 無法解析" in caplog.text
+
+
+def test_rebuilt_state_keeps_valid_days_and_drops_malformed() -> None:
+    state = mod._State.rebuilt(
+        {
+            "since": WED.isoformat(),
+            "days": {
+                WED.isoformat(): {"complete": True, "handled": ["7:SQQQ"]},
+                THU.isoformat(): {"complete": "yes", "handled": []},
+                FRI.isoformat(): {"complete": True, "handled": [1]},
+                "bad": "corrupt",
+            },
+        },
+        FRI,
+    )
+
+    assert state.days == {
+        WED.isoformat(): {"complete": True, "handled": ["7:SQQQ"]},
+    }
+    assert state.is_complete(WED) and state.is_handled(WED, 7, "SQQQ")

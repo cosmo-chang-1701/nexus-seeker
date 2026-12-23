@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pytest
 
 import database
-from database.regime_profile_state import save_profile_state
+from database.regime_profile_state import load_profile_state, save_profile_state
 from market_analysis.regime_profile import (
     PROFILE_MODE_AUTO,
     PROFILE_MODE_LOCKED,
@@ -182,3 +182,41 @@ async def test_describe_shows_aggressive_guard_when_locked() -> None:
     assert "進場：基準（原因：設定為固定基準）" in text
     assert "MDD 門檻：擴張" in text
     assert await get_guard_profile(_UID) == REGIME_PROFILE_AGGRESSIVE
+
+
+@pytest.mark.asyncio
+async def test_guard_profile_survives_mode_read_failure() -> None:
+    await _setup(PROFILE_MODE_AUTO, _state())
+    with patch(_MODE_READER, side_effect=sqlite3.OperationalError("boom")), patch(
+        _STATE_READER, wraps=load_profile_state
+    ) as reader:
+        inputs = await load_effective_inputs(_UID)
+        assert inputs == (PROFILE_MODE_LOCKED, None, False)
+        guard = await get_guard_profile(_UID, inputs=inputs)
+    assert guard == REGIME_PROFILE_AGGRESSIVE
+    assert reader.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_guard_profile_none_on_state_read_failure() -> None:
+    await _setup(PROFILE_MODE_AUTO, _state())
+    with patch(_STATE_READER, side_effect=sqlite3.OperationalError("boom")) as reader:
+        inputs = await load_effective_inputs(_UID)
+        assert await get_guard_profile(_UID, inputs=inputs) is None
+    assert reader.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_preloaded_inputs_avoid_extra_reads() -> None:
+    await _setup(PROFILE_MODE_AUTO, _state())
+    with patch(_STATE_READER, wraps=load_profile_state) as reader:
+        inputs = await load_effective_inputs(_UID)
+        guard = await get_guard_profile(_UID, inputs=inputs)
+        entry = await get_entry_profile(
+            _UID,
+            live_regime="A",
+            live_unlock_aggressive_equity=True,
+            inputs=inputs,
+        )
+    assert guard == entry == REGIME_PROFILE_AGGRESSIVE
+    assert reader.call_count == 1

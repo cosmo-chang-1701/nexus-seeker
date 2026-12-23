@@ -60,6 +60,16 @@ def sym(**kw: Any) -> g.LongCallSymbolInputs:
     return g.LongCallSymbolInputs(**base)
 
 
+def test_is_aggressive_compares_profile_equality() -> None:
+    assert g._is_aggressive(dataclasses.replace(REGIME_PROFILE_AGGRESSIVE))
+    # 名稱相同但參數不同者不得視為擴張版
+    altered = dataclasses.replace(REGIME_PROFILE_AGGRESSIVE, mdd_yellow_dd=-0.5)
+    assert altered.name == REGIME_PROFILE_AGGRESSIVE.name
+    assert not g._is_aggressive(altered)
+    assert not g._is_aggressive(REGIME_PROFILE_CONSERVATIVE)
+    assert not g._is_aggressive(None)
+
+
 # ── 常數釘住 ─────────────────────────────────────────────────────────────
 def test_constants_pinned() -> None:
     assert g.LONG_CALL_HY_OAS_ORANGE_BPS == market_embeds._HY_OAS_YELLOW_BPS
@@ -194,13 +204,19 @@ def test_quota_b_used_one_open() -> None:
 
 def test_quota_b_used_two_closed() -> None:
     r = g.evaluate_long_call_market_gate(mkt(cash_scenario="B", active_trades_today=2))
+    # 總數（含 CH4）2 筆；情境 B 非通道 4 上限 2 → 只有額度封鎖，尚未熔斷
     assert r.tier == "CLOSED" and any("額度已用盡" in x for x in r.reasons)
+    assert not any("熔斷" in x for x in r.reasons)
 
 
-def test_quota_ch4_already_used_two_scenario_b_closed() -> None:
-    # 總數（含 CH4）2 筆；情境 B 非通道 4 上限 2 → 封鎖
-    r = g.evaluate_long_call_market_gate(mkt(cash_scenario="B", active_trades_today=2))
-    assert r.tier == "CLOSED" and not any("熔斷" in x for x in r.reasons)
+@pytest.mark.parametrize("scenario", ["A", "B"])
+def test_quota_circuit_breaker_and_cap_both_listed(scenario: str) -> None:
+    r = g.evaluate_long_call_market_gate(
+        mkt(cash_scenario=scenario, active_trades_today=3)
+    )
+    assert r.tier == "CLOSED"
+    assert any("熔斷" in x for x in r.reasons)
+    assert any("額度已用盡" in x for x in r.reasons)
 
 
 def test_quota_circuit_breaker_total_three_closed() -> None:

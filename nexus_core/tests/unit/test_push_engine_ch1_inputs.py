@@ -448,8 +448,7 @@ async def test_snapshot_vwap_reuses_5d_15m_frame(env: _Env) -> None:
         (c.kwargs.get("period"), c.kwargs.get("interval"))
         for c in history.await_args_list
     ]
-    assert ("1d", "15m") not in keys
-    assert (mod.timeframes._INTRADAY_15M_PERIOD, "15m") in keys
+    assert keys == [(mod.timeframes._INTRADAY_15M_PERIOD, "15m")]
 
 
 async def test_snapshot_vwap_and_sto_failures_are_fault_isolated(env: _Env) -> None:

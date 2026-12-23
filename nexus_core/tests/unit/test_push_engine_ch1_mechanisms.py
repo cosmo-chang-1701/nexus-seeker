@@ -78,6 +78,7 @@ def _bull(**kw: Any) -> Ch1Inputs:
     base = Ch1Inputs(
         symbol="TEST",
         spot=100.0,
+        session_vwap=97.0,
         atr_15m=0.5,
         call_wall=101.30,
         prev_call_wall=100.50,

@@ -190,3 +190,27 @@ async def test_fetch_session_vwap_5d_non_finite_returns_zero(
             mock_get_history_df.return_value = df
             result = await fetch_session_vwap("AAPL", period="5d")
             assert result == 0.0, (column, bad)
+
+
+@pytest.mark.asyncio
+@patch("services.market_data_service.get_history_df", new_callable=AsyncMock)
+async def test_non_finite_vwap_is_logged(
+    mock_get_history_df: AsyncMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """非有限輸入值或結果回傳 0.0 時必須留下 WARNING。"""
+    df = _make_session_df()
+    df.index = pd.DatetimeIndex(["2026-12-04 09:30", "2026-12-04 09:45"])
+    bad_input = df.copy()
+    bad_input.loc[bad_input.index[0], "Close"] = float("nan")
+    mock_get_history_df.return_value = bad_input
+
+    assert await fetch_session_vwap("AAPL", period="5d") == 0.0
+    assert "非有限值" in caplog.text
+
+    caplog.clear()
+    overflow = df.copy()
+    overflow[["High", "Low", "Close"]] = 1e308
+    mock_get_history_df.return_value = overflow
+
+    assert await fetch_session_vwap("AAPL", period="5d") == 0.0
+    assert "計算結果為非有限值" in caplog.text

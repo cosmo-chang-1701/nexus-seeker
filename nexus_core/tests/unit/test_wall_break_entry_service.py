@@ -315,3 +315,21 @@ async def test_entry_profile_outside_regime_a_never_queries_unlock() -> None:
         assert regime_a.unlock_aggressive_equity is True
         assert regime_a.unlock_full_cc is False
         assert await _load_entry_profile(1, regime_a) == REGIME_PROFILE_AGGRESSIVE
+
+
+async def test_entry_profile_reads_regime_state_once() -> None:
+    state = ProfileSelectorState(
+        "AGGRESSIVE", "AGGRESSIVE", 3, date(2026, 11, 30), "ACTIVE", "A"
+    )
+    regime_a = route_regime(607.2, 600.0, 21.0, 0.95, True)
+    with (
+        patch(
+            "services.regime_profile_service.get_regime_profile_mode_strict",
+            return_value=PROFILE_MODE_AUTO,
+        ),
+        patch(
+            "services.regime_profile_service.load_profile_state", return_value=state
+        ) as reader,
+    ):
+        assert await _load_entry_profile(1, regime_a) == REGIME_PROFILE_AGGRESSIVE
+    assert reader.call_count == 1

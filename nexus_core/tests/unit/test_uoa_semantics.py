@@ -16,6 +16,7 @@ import pandas as pd
 from market_analysis.index_microstructure import detect_uoa_sto_call_physical_cap
 from market_analysis.sentiment.uoa_detector import _process_uoa_candidate_rows
 from market_analysis.uoa_telemetry import (
+    UOA_DIRECTION_FLIP_TAG,
     UOATradeInput,
     annotate_spread_structures,
     check_uoa_moneyness,
@@ -404,3 +405,32 @@ def test_weekly_pin_noise_sto_excluded_from_physical_cap() -> None:
         ],
         125.0,
     ) == (True, 135.0)
+
+
+def test_straddle_annotation_keeps_direction_flip_tag() -> None:
+    from market_analysis.uoa_telemetry import annotate_straddle_structures
+
+    call = _leg("CALL", "🔴 賣出開倉 (STO - Bid)", 24000)
+    put = _leg("PUT", "🔴 賣出開倉 (STO - Bid)", 15000)
+    call["direction_flipped"] = True
+    put["intent"] = f"x｜⚠️ {UOA_DIRECTION_FLIP_TAG}"
+    entries = [call, put]
+    annotate_straddle_structures(entries)
+    annotate_straddle_structures([call, put])
+    for leg in entries:
+        assert "賣出跨式" in leg["intent"]
+        assert leg["intent"].count(UOA_DIRECTION_FLIP_TAG) == 1
+
+
+def test_spread_annotation_keeps_direction_flip_tag() -> None:
+    short_leg = _entry(100.0, STO, 500)
+    long_leg = _entry(105.0, BTO, 500)
+    basis = "（價內外以首次偵測價判定）"
+    short_leg["moneyness_basis_note"] = basis
+    short_leg["intent"] += f"｜⚠️ {UOA_DIRECTION_FLIP_TAG}{basis}"
+    long_leg["direction_flipped"] = True
+    annotate_spread_structures([short_leg, long_leg])
+    assert short_leg["spread_role"] == "SHORT_LEG"
+    assert basis in short_leg["intent"]
+    for leg in (short_leg, long_leg):
+        assert leg["intent"].count(UOA_DIRECTION_FLIP_TAG) == 1

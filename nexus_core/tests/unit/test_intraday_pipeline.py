@@ -1133,3 +1133,43 @@ async def test_build_watchlist_event_context_earnings_failure_surfaces_warning(
     assert ctx_macro.risk_mode == "macro-guard"
     assert "FOMC Rate Decision" in ctx_macro.summary
     assert "財報日查詢失敗" in ctx_macro.summary
+
+
+@pytest.mark.asyncio
+async def test_first_user_failure_still_records_evaluated_symbol(
+    intraday_pipeline: Any,
+) -> None:
+    """首位使用者評估失敗時，各使用者的 evaluated 清單仍須一致。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    intraday_pipeline.is_running = True
+    mock_now = datetime(2026, 6, 5, 10, 0, 0, tzinfo=ZoneInfo("America/New_York"))
+    evaluate = AsyncMock(side_effect=ValueError("boom"))
+    dispatch = AsyncMock()
+    intraday_pipeline.evaluate_watchlist_symbol = evaluate
+    intraday_pipeline._dispatch_wall_break_alerts = dispatch
+
+    async def mock_sleep(secs: Any) -> None:
+        intraday_pipeline.is_running = False
+
+    with patch(
+        "market_analysis.intraday_pipeline.pipeline.is_market_open", return_value=True
+    ), patch(
+        "market_analysis.intraday_pipeline.pipeline.datetime"
+    ) as mock_datetime, patch(
+        "database.get_all_user_ids", return_value=[41, 42]
+    ), patch(
+        "database.get_full_user_context",
+        return_value=SimpleNamespace(load_failed=False),
+    ), patch("database.get_user_watchlist", return_value=[("AAPL", 1)]), patch(
+        "services.llm_service.is_memory_safe", return_value=True
+    ), patch("asyncio.sleep", side_effect=mock_sleep):
+        mock_datetime.now.return_value = mock_now
+        await intraday_pipeline._run_loop()
+
+    evaluate.assert_awaited_once_with("AAPL")
+    assert [c.args for c in dispatch.await_args_list] == [
+        (41, "AAPL", None),
+        (42, "AAPL", None),
+    ]

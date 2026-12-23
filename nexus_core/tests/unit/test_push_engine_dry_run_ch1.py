@@ -66,6 +66,7 @@ def snapshot(symbol: str, now_et: datetime, **overrides: Any) -> Ch1MarketSnapsh
         symbol=symbol,
         now_et=now_et,
         spot=100.0,
+        session_vwap=99.0,
         atr_15m=0.5,
         atr_1d=None,
         call_wall=110.0,

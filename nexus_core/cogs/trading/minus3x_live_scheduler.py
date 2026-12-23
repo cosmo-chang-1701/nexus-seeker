@@ -31,8 +31,9 @@
   股數未知）、且前一交易日尚無明確結果的 −3x 標的補送缺失卡（涵蓋跨午夜停機、週末與連假）。
   只回看到首次啟用日（啟用前的日子不算漏跑）。
 - 補送卡只送給「沒有被實際評估過」的使用者／標的；已評估、已排程清倉者不會收到「評估未完成」。
-- 永久狀態結構損毀（讀得到但無法解析）時重建：保留可解析的首次啟用日（否則取當日）與相容欄位
-  `disabled`，完成紀錄清空後覆寫；讀取失敗（例外）不重建，下一輪重試。
+- 永久狀態損毀（讀得到但無法解析，含 JSON 解碼失敗）時重建：保留可解析的首次啟用日（否則取當日）、
+  相容欄位 `disabled` 與結構完好的各日完成紀錄，僅丟棄損毀項目後覆寫；讀取失敗（其他例外）不重建，
+  下一輪重試。
 - 當日已有清倉排程的標的不送資料缺失卡；該列仍 PENDING 且執行日未到時，以原去重鍵補推 P0 卡。
 
 安全邊界（刻意設計，不可放寬）：
@@ -45,6 +46,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 from dataclasses import dataclass, field, replace
@@ -254,6 +256,21 @@ class _PassData:
     momentum: dict[str, Optional[float]] = field(default_factory=dict)
 
 
+def _parse_day_entry(entry: object) -> Optional[dict[str, Any]]:
+    """單日紀錄須為 `{"complete": bool, "handled": list[str]}`；結構不符回 None。"""
+    if not isinstance(entry, dict):
+        return None
+    complete = entry.get("complete")
+    handled = entry.get("handled")
+    if (
+        not isinstance(complete, bool)
+        or not isinstance(handled, list)
+        or not all(isinstance(h, str) for h in handled)
+    ):
+        return None
+    return {"complete": complete, "handled": list(handled)}
+
+
 @dataclass
 class _State:
     """永久狀態（kv `minus3x_live_state`）：首次啟用日、各日完成旗標、逐標的明確結果。
@@ -332,23 +349,18 @@ class _State:
                 return None
         days: dict[str, dict[str, Any]] = {}
         for key, entry in days_raw.items():
-            handled = entry.get("handled") if isinstance(entry, dict) else None
-            if (
-                not isinstance(key, str)
-                or not isinstance(entry, dict)
-                or not isinstance(entry.get("complete"), bool)
-                or not isinstance(handled, list)
-                or not all(isinstance(h, str) for h in handled)
-            ):
+            parsed = _parse_day_entry(entry)
+            if not isinstance(key, str) or parsed is None:
                 return None
-            days[key] = {"complete": entry["complete"], "handled": list(handled)}
+            days[key] = parsed
         return cls(since=since, days=days, disabled=disabled)
 
     @classmethod
     def rebuilt(cls, raw: object, fallback_since: Optional[date]) -> "_State":
-        """由損毀內容重建：只保留可解析的首次啟用日與明確的停用紀錄，完成紀錄清空。"""
+        """由損毀內容重建：保留可解析的首次啟用日、明確的停用紀錄與結構完好的單日紀錄。"""
         since = fallback_since
         disabled = False
+        days: dict[str, dict[str, Any]] = {}
         if isinstance(raw, dict):
             since_raw = raw.get("since")
             if isinstance(since_raw, str):
@@ -357,7 +369,13 @@ class _State:
                 except ValueError:
                     logger.error("[Minus3xLive] 首次啟用日無法解析，不沿用")
             disabled = raw.get("disabled") is True
-        return cls(since=since, disabled=disabled, dirty=True)
+            days_raw = raw.get("days")
+            if isinstance(days_raw, dict):
+                for key, entry in days_raw.items():
+                    parsed = _parse_day_entry(entry)
+                    if isinstance(key, str) and parsed is not None:
+                        days[key] = parsed
+        return cls(since=since, days=days, disabled=disabled, dirty=True)
 
 
 class Minus3xLiveSchedulerCog(commands.Cog):
@@ -411,6 +429,11 @@ class Minus3xLiveSchedulerCog(commands.Cog):
         """
         try:
             raw = await asyncio.to_thread(get_kv_cache_or_raise, STATE_KEY)
+        except json.JSONDecodeError as exc:
+            logger.error(
+                f"[Minus3xLive] 永久狀態內容損毀（JSON 無法解析），重建狀態: {exc}"
+            )
+            return _State.rebuilt(None, fallback_since)
         except Exception as exc:
             logger.warning(f"[Minus3xLive] 狀態讀取失敗，本輪略過: {exc}")
             return None
@@ -418,7 +441,7 @@ class Minus3xLiveSchedulerCog(commands.Cog):
             return _State()
         state = _State.from_json(raw)
         if state is None:
-            logger.error("[Minus3xLive] 永久狀態結構無效，重建狀態（完成紀錄清空）")
+            logger.error("[Minus3xLive] 永久狀態結構無效，重建狀態（僅丟棄損毀的紀錄）")
             return _State.rebuilt(raw, fallback_since)
         return state
 

@@ -643,3 +643,11 @@ def test_push_engine_compliance_line_renders_hy_oas_state() -> None:
         call_wall=605.0,
     )
     assert "HY OAS 🔴 系統性壓力" in cc.items[4]
+
+
+def test_hy_oas_metrics_line_uses_leaf_glyph() -> None:
+    text = _risk_field_text(
+        build_market_macro_overview_embed(_macro_base(hy_oas_state=_state()))
+    )
+    line = next(ln for ln in text.splitlines() if "HY−IG" in ln)
+    assert line.startswith(" │  └─ HY OAS ")

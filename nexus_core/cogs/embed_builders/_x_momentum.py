@@ -69,7 +69,8 @@ def render_momentum_field_name(
 def render_momentum_rows(
     matrix: Optional[Mapping[str, Any]], *, d_bar_live: bool = False
 ) -> list[str]:
-    if not matrix:
+    # 全空矩陣但帶缺值原因（AnnotatedPsqMatrix）時仍逐列呈現原因
+    if matrix is None or (not matrix and not getattr(matrix, "missing_reasons", None)):
         return []
     lines: list[str] = []
     reasons = getattr(matrix, "missing_reasons", None)

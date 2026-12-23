@@ -360,3 +360,56 @@ async def test_cc_close_label_computed_before_final_leader_check(cc: CcEnv) -> N
 
     resolver.assert_awaited()
     cc.notify.assert_not_awaited()
+
+
+# ── −3x 即時評估 ──────────────────────────────────────────────────────
+@pytest.mark.parametrize("lose_leadership", [False, True], ids=["leader", "lost"])
+async def test_minus3x_evaluate_symbol_labels_then_rechecks_leader(
+    db_conn: Any, lose_leadership: bool
+) -> None:
+    cog = Minus3xLiveSchedulerCog(MagicMock())
+    cog.bot._is_leader_instance = True
+
+    async def _resolve(user_id: int) -> str:
+        # 標籤須在排程寫入之後解析
+        assert push_state.get_actions_for_date("LIVE", FRI.isoformat(), ("PENDING",))
+        if lose_leadership:
+            cog.bot._is_leader_instance = False
+        return AGGR
+
+    resolver = AsyncMock(side_effect=_resolve)
+    notify_p0 = AsyncMock()
+    decision = ExitDecision(
+        symbol="SQQQ",
+        action="−3x 清倉",
+        priority="P0",
+        should_act=True,
+        reasons=("VTS 0.90 < 1.00",),
+        notes=(),
+        red_line=None,
+    )
+    with (
+        patch.object(m3_mod, "_mode_label", resolver),
+        patch.object(m3_mod, "evaluate_minus3x_liquidation", return_value=decision),
+        patch.object(cog, "_regime_inputs", AsyncMock(return_value=None)),
+        patch.object(cog, "_momentum", AsyncMock(return_value=None)),
+        patch.object(cog, "_notify_p0", notify_p0),
+    ):
+        done = await cog._evaluate_symbol(
+            THU,
+            at(THU, 16, 15),
+            "VERIFY",
+            USER,
+            FRI,
+            m3_mod._Holding("SQQQ", 100.0, "2026-12-01"),
+            m3_mod._PassData(),
+        )
+
+    resolver.assert_awaited_once_with(USER)
+    assert done is not lose_leadership
+    if lose_leadership:
+        notify_p0.assert_not_awaited()
+    else:
+        notify_p0.assert_awaited_once()
+        assert notify_p0.await_args is not None
+        assert notify_p0.await_args.kwargs["label"] == AGGR

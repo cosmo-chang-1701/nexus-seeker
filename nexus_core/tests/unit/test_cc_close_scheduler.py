@@ -14,6 +14,7 @@ import pytest
 
 from cogs.trading.cc_close_scheduler import CcCloseSchedulerCog
 from database import push_engine_state as push_state
+from database.intraday_scanners import set_user_intraday_scanner_setting
 from services.calendar_service import calendar_service
 
 ET = ZoneInfo("America/New_York")
@@ -841,3 +842,33 @@ async def test_non_leader_does_not_cancel_past_rows(env: Env) -> None:
     await env.cog._expire(FRI)
 
     assert env.statuses(THU) == ["PENDING"]
+
+
+async def test_non_leader_scan_and_expire_do_not_write(env: Env) -> None:
+    env.add()
+    env.cog.bot._is_leader_instance = False
+
+    assert await env.cog._scan(THU) is None
+    assert env.actions() == []
+
+    env.cog.bot._is_leader_instance = True
+    await env.cog._scan(THU)
+    env.cog.bot._is_leader_instance = False
+
+    await env.cog._expire(FRI)
+
+    assert env.statuses() == ["PENDING"]
+
+
+async def test_all_disabled_users_skip_strict_position_read(env: Env) -> None:
+    env.add()
+    await env.cog.run_tick(at(THU, 16, 15))
+    set_user_intraday_scanner_setting(USER, "cc_close_scheduler", False)
+    strict = MagicMock()
+
+    with patch(f"{M}.get_trade_positions_strict", strict):
+        await env.cog._send(FRI, "REMINDER")
+
+    strict.assert_not_called()
+    env.notify.assert_not_awaited()
+    assert env.statuses() == ["PENDING"]

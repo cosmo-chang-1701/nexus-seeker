@@ -266,6 +266,41 @@ def _build(**over: Any) -> Optional[XChannelRoute]:
     return build_channel_route(**args)
 
 
+def test_ch4_active_ticker_blocks_ch4_including_same_symbol() -> None:
+    free = _build()
+    assert free is not None and free.channel == "CH4"
+    assert free.gate.data_gap is None
+    for blank in (None, "", "  "):
+        route = _build(ch4_active_ticker=blank)
+        assert route is not None and route.gate.data_gap is None
+    # 查詢標的（SPCX）本身與其他標的皆阻擋
+    for ticker in ("SPCX", "AMD"):
+        route = _build(ch4_active_ticker=ticker)
+        assert route is not None and route.channel == "CH4"
+        assert f"已持有部位 {ticker}" in (route.gate.data_gap or "")
+        assert any(f"已持有部位 {ticker}" in line for line in route.detail_lines)
+    data = _data(ch4_active_ticker="SPCX")
+    assert "已持有部位 SPCX（最多 1 檔）" in (_render(data).description or "")
+    both = _build(ch4_active_ticker="AMD", sto_records_ok=False)
+    assert both is not None
+    assert "已持有部位 AMD" in (both.gate.data_gap or "")
+    assert "STO 封頂讀取失敗" in (both.gate.data_gap or "")
+
+
+def test_channel_1_ignores_ch4_active_ticker() -> None:
+    matrix = _matrix(**{"3D": 3.0})
+    matrix["W"] = _state("W", 4.0)
+    over: dict[str, Any] = {
+        "macro": MACRO_A,
+        "matrix": matrix,
+        "call_wall": 160.0,
+        "profile": {**PROFILE, "147.0": 2.0e6},
+    }
+    base = _build(**over)
+    assert base is not None and base.channel == "CH1"
+    assert _build(ch4_active_ticker="AMD", **over) == base
+
+
 # ── SPCX 端到端 ────────────────────────────────────────────────────────
 def test_legacy_squeeze_vetoes_on_daily_anchor_stop() -> None:
     result = _data()["squeeze_eval"].result

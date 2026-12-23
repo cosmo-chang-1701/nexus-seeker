@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import date, datetime
 from typing import Any, Iterator, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -17,6 +18,7 @@ from database.regime_profile_state import load_profile_state, save_profile_state
 from market_analysis import mdd_guard as g
 from market_analysis.index_microstructure import MarketRegimeInputs
 from market_analysis.regime_profile import (
+    INITIAL_SELECTOR_STATE,
     ProfileName,
     ProfileSelectorState,
 )
@@ -333,14 +335,62 @@ async def test_eod_corrupted_selector_evaluates_with_baseline(
     assert (_mdd().state, _mdd().pending_push) == (g.STATE_RED, None)
     env.notify.assert_awaited_once()
     assert "已觸及 -6.8% 紅燈門檻" in (env.embed().description or "")
-    save_profile.assert_not_awaited()
-    assert _profile() == seeded
+    save_profile.assert_awaited_once_with(UID, INITIAL_SELECTOR_STATE)
+    assert _profile() == seeded  # 寫入已被替身攔截
     assert any(
         r.levelname == "ERROR"
         and f"uid={UID}" in r.getMessage()
         and "以基準門檻判定" in r.getMessage()
         for r in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_eod_utf8_corruption_repaired_to_conservative(
+    db_conn: Any, env: Env
+) -> None:
+    await _seed("AGGRESSIVE", "AGGRESSIVE")
+    db_conn.execute(
+        "UPDATE regime_profile_state SET reason_code = CAST(X'FF' AS TEXT) "
+        "WHERE user_id = ?",
+        (UID,),
+    )
+    db_conn.commit()
+    with pytest.raises(sqlite3.OperationalError):
+        load_profile_state(UID)
+    _navs(db_conn, {D0: 0.0, D1: -0.07})
+
+    await svc.run_mdd_eod_job(_bot(), D1)
+
+    assert env.thresholds == [g.CONSERVATIVE_THRESHOLDS]
+    assert _mdd().state == g.STATE_RED
+    env.notify.assert_awaited_once()
+    assert _profile() == INITIAL_SELECTOR_STATE
+
+
+@pytest.mark.asyncio
+async def test_eod_other_operational_error_raises_without_write(
+    db_conn: Any, env: Env
+) -> None:
+    seeded = await _seed("AGGRESSIVE", "AGGRESSIVE")
+    _navs(db_conn, {D0: 0.0, D1: -0.07})
+    save_profile = AsyncMock()
+    with (
+        patch.object(
+            svc,
+            "load_profile_state",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ),
+        patch.object(svc, "save_profile_state", save_profile),
+    ):
+        with pytest.raises(sqlite3.OperationalError):
+            await svc._load_judgement_selector(UID)
+        await svc.run_mdd_eod_job(_bot(), D1)
+
+    save_profile.assert_not_awaited()
+    env.notify.assert_not_awaited()
+    assert load_mdd_state(UID) is None
+    assert _profile() == seeded
 
 
 @pytest.mark.asyncio

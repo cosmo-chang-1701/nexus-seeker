@@ -472,7 +472,7 @@ class CcCloseSchedulerCog(commands.Cog):
                 symbol, profit, dte, hours, (expiry - nxt).days
             )
 
-            key = (int(row["user_id"]), action_symbol)
+            key = (row_uid, action_symbol)
             found = candidates.get(key)
             if found is None:
                 candidates[key] = _Candidate(
@@ -542,6 +542,8 @@ class CcCloseSchedulerCog(commands.Cog):
                 },
                 ensure_ascii=False,
             )
+            if not self._is_leader():
+                return None
             inserted = await schedule_action(
                 user_id,
                 MODE_LIVE,
@@ -615,6 +617,15 @@ class CcCloseSchedulerCog(commands.Cog):
         if kind == "EXECUTION":
             statuses = (ACTION_STATUS_PENDING, ACTION_STATUS_REMINDED)
         actions = await self._actions(today, statuses)
+        if not actions:
+            return
+        # 已關閉掃描的使用者先濾掉，避免只為他們做嚴格部位讀取
+        enabled_uids = set(
+            await filter_scanner_users(
+                [a.user_id for a in actions], "cc_close_scheduler"
+            )
+        )
+        actions = [a for a in actions if a.user_id in enabled_uids]
         if not actions:
             return
         try:
@@ -711,6 +722,8 @@ class CcCloseSchedulerCog(commands.Cog):
             today, (ACTION_STATUS_PENDING, ACTION_STATUS_REMINDED)
         )
         for action in actions:
+            if not self._is_leader():
+                return
             logger.warning(
                 f"[CcClose] CC 平倉排程逾時未推播，已取消: {action.id} {action.symbol}"
             )

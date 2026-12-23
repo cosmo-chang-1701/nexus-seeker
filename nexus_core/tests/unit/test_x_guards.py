@@ -361,3 +361,8 @@ def test_fail_closed_distinguishes_missing_unpolled_and_expired() -> None:
     assert not g.is_cache_stale_only_reasons(("UOA 快取逾時", "GEX 資料缺失"))
     assert g.cache_stale_tactical("🟢 可進場") == g.LABEL_CACHE_STALE
     assert g.cache_stale_tactical("🔴 撤退") == "🔴 撤退（快取逾時）"
+
+
+def test_uoa_max_age_seconds_matches_key_data_limit() -> None:
+    assert g.UOA_MAX_AGE_SECONDS == 1800.0
+    assert g.UOA_MAX_AGE_SECONDS == g.KEY_DATA_MAX_AGE_SECONDS

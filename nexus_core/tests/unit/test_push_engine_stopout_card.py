@@ -289,3 +289,46 @@ async def test_restart_does_not_rewrite_stopout_exit_log(h: Harness) -> None:
         await h.new_cog().run_tick(at(WED, 10, 5))
     assert len(h.log_entries(EVENT_EXIT)) == 1
     assert len(_stop_calls(h)) == 1
+
+
+async def test_two_stop_symbols_emit_two_cards_and_no_generic(h: Harness) -> None:
+    h.orders = [stop_order(), stop_order(symbol="NVDA")]
+    h.prices.update({"AAPL": 99.5, "NVDA": 99.0})
+    h.stopout = True
+    store: dict[str, Any] = {}
+    get_p, save_p = _kv_patches(store)
+    cog = h.new_cog()
+    with get_p, save_p:
+        await cog.run_tick(at(WED, 10, 0))
+        await cog.run_tick(at(WED, 10, 5))
+    assert sorted(c.kwargs["dedup_key"] for c in _stop_calls(h)) == [
+        f"push_live_stopout_1_{sym}_{WED.isoformat()}" for sym in ("AAPL", "NVDA")
+    ]
+
+
+async def test_mark_stopout_called_after_restart(h: Harness) -> None:
+    h.orders = [stop_order()]
+    h.prices["AAPL"] = 99.5
+    store: dict[str, Any] = {}
+    get_p, save_p = _kv_patches(store)
+    with get_p, save_p:
+        await h.new_cog().run_tick(at(WED, 10, 0))
+        store[f"push_live_stopout_1_AAPL_{WED.isoformat()}"] = True
+        h.mocks["mark_stopout"].reset_mock()
+        # 重啟後價格仍在停損之下：卡片去重，但停損鎖仍須重新寫入
+        await h.new_cog().run_tick(at(WED, 10, 5))
+    h.mocks["mark_stopout"].assert_awaited_once_with(1, "DRY_RUN", WED.isoformat())
+    assert len(_stop_calls(h)) == 1
+
+
+async def test_generic_key_write_failure_logs_warning(
+    h: Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    h.orders = [stop_order()]
+    h.prices["AAPL"] = 99.5
+    with patch(f"{M}.save_kv_cache", new=AsyncMock(return_value=False)):
+        await h.new_cog().run_tick(at(WED, 10, 0))
+    assert any(
+        r.levelname == "WARNING" and "push_live_stopout_any_1_" in r.getMessage()
+        for r in caplog.records
+    )
