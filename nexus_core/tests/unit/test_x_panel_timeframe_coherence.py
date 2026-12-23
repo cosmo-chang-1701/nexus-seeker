@@ -502,7 +502,7 @@ def test_mrvl_net_increase_within_120_chars() -> None:
 def _worst_case_data(extreme: bool = False) -> dict[str, Any]:
     """A、B 全部新增行＋既有條件行同時成立。
 
-    既有條件行：IV Rank 高、結算引力 overlay、0 口原因、時框建議、兩條 Kelly 風控
+    既有條件行：IV Rank 高、0 口原因、時框建議、兩條 Kelly 風控
     警示、兩個 triggers、resistance_warning。extreme=True 再加財報與 3 筆總經事件、
     每口 Delta 行、較長的 UOA intent——此時總字數會超過 5800（見極端案例測試）。
     """
@@ -573,7 +573,7 @@ def _worst_case_data(extreme: bool = False) -> dict[str, Any]:
         suggested_contracts=0, exposure_pct=10.0,
         warnings=["VIX 戰情階梯：賣方縮倉 50%", "單一標的集中度偏高，建議分散"],
     )  # fmt: skip
-    # 結算引力：第一檔 DTE<=1 且偏離 3%~30%，與 B4 同時成立
+    # 第一檔 DTE<=1，與 B4 重心轉移同時成立
     d["month_max_pains"] = [
         {"expiry": "2026-10-08", "max_pain": 270.0, "distance_pct": 5.2},
         {"expiry": "2026-10-16", "max_pain": 250.0, "distance_pct": 13.87},
@@ -594,7 +594,7 @@ def test_worst_case_all_new_lines_within_budget() -> None:
     for needle in (
         "PutWall 紙牆", "貼牆壓制", "日內衝突",
         "⚠封頂", "超寬", "重心轉移", "Skew 3.00% (93%)",
-        "結算日引力", "IVR 95% 極高", "賣 Put (16Δ)", "時框建議",
+        "IVR 95% 極高", "賣 Put (16Δ)", "時框建議",
         "⛔ 0 口", "W 擠壓釋放", "自動壓力區",
     ):  # fmt: skip
         assert needle in text, needle

@@ -42,18 +42,14 @@ def _tomorrow_mp() -> list[dict[str, Any]]:
 # --- 1 結算日 overlay --------------------------------------------------------
 
 
-def test_negative_gamma_gravity_overlay_has_no_pin_claim() -> None:
+@pytest.mark.parametrize("net_gex", [-5_000_000, 5_000_000])
+def test_near_expiry_has_no_gravity_note(net_gex: float) -> None:
     d = _mu_case(month_max_pains=_tomorrow_mp())
-    d["gex_profile_data"]["net_gex"] = -5_000_000
+    d["gex_profile_data"]["net_gex"] = net_gex
     text = _plain(_embed_text(d))
-    assert "⚠️ 結算日風險 DTE1" in text
+    assert "結算日風險" not in text
     assert "結算日引力" not in text
-    assert "釘住 $" not in text
-
-
-def test_positive_gamma_gravity_overlay_unchanged() -> None:
-    text = _plain(_embed_text(_mu_case(month_max_pains=_tomorrow_mp())))
-    assert "⚠️ 結算日引力 DTE1" in text
+    assert "磁吸" not in text
 
 
 def test_deep_dive_reason_wording_neutral() -> None:

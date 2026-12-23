@@ -27,7 +27,7 @@ from cogs.trading import push_engine_dry_run as mod
 from cogs.trading.push_engine_dry_run import _Tick
 from database import push_engine_state as push_state
 from market_analysis.hy_oas_throttle import (
-    INITIAL_HY_OAS_STATE,
+    HY_OAS_UNAVAILABLE_STATE,
     TIER_CAUTION,
     TIER_NORMAL,
     TIER_REDUCE,
@@ -156,7 +156,7 @@ async def test_hy_oas_state_cached_per_tick_and_fails_safe(h: Harness) -> None:
     tick2 = _tick_at()
     with patch(f"{M}.get_hy_oas_state", AsyncMock(side_effect=RuntimeError("db err"))):
         fallback = await cog._hy_oas_state(tick2)
-    assert fallback == INITIAL_HY_OAS_STATE
+    assert fallback == HY_OAS_UNAVAILABLE_STATE
 
 
 # ── 2. 四層級體制路由、Payload 與參數組鎖定 ──────────────────────────────
@@ -166,7 +166,7 @@ async def test_hy_oas_state_cached_per_tick_and_fails_safe(h: Harness) -> None:
     ("tier", "locked", "exp_ch1", "exp_ch4", "exp_unlock", "exp_suspected_c"),
     [
         (TIER_NORMAL, False, True, True, True, False),
-        (TIER_CAUTION, False, True, True, True, False),
+        (TIER_CAUTION, False, True, True, False, False),
         (TIER_REDUCE, False, True, True, False, False),
         (TIER_NORMAL, True, True, True, False, False),
         (TIER_SYSTEMIC, False, False, False, False, True),
@@ -213,7 +213,7 @@ async def test_four_tiers_and_hysteresis_in_live_regime_and_payload(
     ("tier", "locked", "expected_name"),
     [
         (TIER_NORMAL, False, "AGGRESSIVE"),
-        (TIER_CAUTION, False, "AGGRESSIVE"),
+        (TIER_CAUTION, False, "CONSERVATIVE"),
         (TIER_REDUCE, False, "CONSERVATIVE"),
         (TIER_SYSTEMIC, False, "CONSERVATIVE"),
         (TIER_NORMAL, True, "CONSERVATIVE"),

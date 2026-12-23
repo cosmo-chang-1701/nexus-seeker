@@ -163,6 +163,8 @@ class HyOasState:
     hy_ig_spread_1m: Optional[float] = None
     vts_ratio: Optional[float] = None
     reason: str = ""
+    data_available: bool = True
+    """False 表示狀態讀取失敗的替代值（不寫入資料庫），只限制新進場、不得產生賣出建議。"""
 
 
 INITIAL_HY_OAS_STATE = HyOasState(
@@ -173,6 +175,18 @@ INITIAL_HY_OAS_STATE = HyOasState(
     hysteresis_locked=False,
     recovery_streak_days=0,
     last_fred_date=None,
+)
+
+HY_OAS_UNAVAILABLE_STATE = HyOasState(
+    effective_tier=TIER_CAUTION,
+    raw_tier=TIER_CAUTION,
+    pending_tier=None,
+    consecutive_breach_days=0,
+    hysteresis_locked=True,
+    recovery_streak_days=0,
+    last_fred_date=None,
+    reason="HY OAS 狀態讀取失敗，暫以警戒處理",
+    data_available=False,
 )
 
 
@@ -230,8 +244,8 @@ def classify_raw_tier(
     ):
         return TIER_CAUTION
 
-    # 絕對水位缺值且 1M 未達標時，不得誤判為 NORMAL（fail-closed）
-    if hy is None:
+    # 綠燈需水位與 1M 同時成立；任一缺值且未達較高層級時不得誤判為 NORMAL（fail-closed）
+    if hy is None or hy_1m is None:
         return None
     return TIER_NORMAL
 
@@ -297,8 +311,6 @@ def _evaluate_same_date(prev: HyOasState, obs: HyOasObservation) -> HyOasState:
     if prev.pending_tier is not None and is_cross_confirmed(vts, ig_1m):
         promoted = prev.pending_tier
         if TIER_SEVERITY[promoted] > TIER_SEVERITY[prev.effective_tier]:
-            locks_now = promoted in (TIER_REDUCE, TIER_SYSTEMIC)
-            new_locked = prev.hysteresis_locked or locks_now
             next_ig = ig if ig is not None else prev.ig_oas
             next_ig_1m = ig_1m if ig_1m is not None else prev.ig_oas_1m
             next_spread = (
@@ -316,7 +328,7 @@ def _evaluate_same_date(prev: HyOasState, obs: HyOasObservation) -> HyOasState:
                 effective_tier=promoted,
                 pending_tier=None,
                 consecutive_breach_days=0,
-                hysteresis_locked=new_locked,
+                hysteresis_locked=True,
                 recovery_streak_days=0,
                 ig_oas=next_ig,
                 ig_oas_1m=next_ig_1m,
@@ -339,14 +351,13 @@ def _evaluate_escalation(
 ) -> HyOasState:
     """處理新 FRED 日且原始層級高於目前有效層級的升級邏輯。"""
     if is_cross_confirmed(obs.vts_ratio, obs.ig_oas_1m):
-        new_locked = prev.hysteresis_locked or (raw in (TIER_REDUCE, TIER_SYSTEMIC))
         return _build_state_from_obs(
             obs,
             effective_tier=raw,
             raw_tier=raw,
             pending_tier=None,
             consecutive_breach_days=0,
-            hysteresis_locked=new_locked,
+            hysteresis_locked=True,
             recovery_streak_days=0,
             as_of_date=as_of_date,
             reason=f"交叉確認成立，立即升級至 {_TIER_BADGES[raw]}",
@@ -356,9 +367,7 @@ def _evaluate_escalation(
         confirmed = min(prev.pending_tier, raw, key=lambda t: TIER_SEVERITY[t])
         if TIER_SEVERITY[confirmed] > TIER_SEVERITY[prev.effective_tier]:
             eff_tier = confirmed
-            new_locked = prev.hysteresis_locked or (
-                confirmed in (TIER_REDUCE, TIER_SYSTEMIC)
-            )
+            new_locked = True
             new_streak = 0
         else:
             eff_tier = prev.effective_tier
@@ -415,26 +424,31 @@ def _evaluate_non_escalation(
 ) -> HyOasState:
     """處理新 FRED 日且原始層級未高於目前有效層級的維持／恢復邏輯。"""
     if prev.hysteresis_locked:
+        # 鎖定期間黃燈維持黃燈（不得升成 REDUCE 而觸發核心轉 BOXX），其餘維持 REDUCE
+        hold_tier = TIER_CAUTION if prev.effective_tier == TIER_CAUTION else TIER_REDUCE
         if meets_recovery_condition(obs.hy_oas, obs.hy_oas_1m):
-            new_streak = prev.recovery_streak_days + 1
+            new_streak = min(prev.recovery_streak_days + 1, RECOVERY_REQUIRED_DAYS)
             if new_streak >= RECOVERY_REQUIRED_DAYS:
+                unlocked = raw == TIER_NORMAL
                 return _build_state_from_obs(
                     obs,
                     effective_tier=raw,
                     raw_tier=raw,
                     pending_tier=None,
                     consecutive_breach_days=0,
-                    hysteresis_locked=False,
-                    recovery_streak_days=0,
+                    hysteresis_locked=not unlocked,
+                    recovery_streak_days=0 if unlocked else new_streak,
                     as_of_date=as_of_date,
                     reason=(
                         f"連續 {RECOVERY_REQUIRED_DAYS} 日滿足恢復條件，"
                         f"解除遲滯鎖定並轉為 {_TIER_BADGES[raw]}"
+                        if unlocked
+                        else f"已滿足恢復條件但仍處 {_TIER_BADGES[raw]}，維持遲滯鎖定"
                     ),
                 )
             return _build_state_from_obs(
                 obs,
-                effective_tier=TIER_REDUCE,
+                effective_tier=hold_tier,
                 raw_tier=raw,
                 pending_tier=None,
                 consecutive_breach_days=0,
@@ -443,11 +457,11 @@ def _evaluate_non_escalation(
                 as_of_date=as_of_date,
                 reason=(
                     f"遲滯恢復倒數 {new_streak}/{RECOVERY_REQUIRED_DAYS} 日，"
-                    f"暫維持 {_TIER_BADGES[TIER_REDUCE]}"
+                    f"暫維持 {_TIER_BADGES[hold_tier]}"
                 ),
             )
 
-        eff_tier = TIER_SYSTEMIC if raw == TIER_SYSTEMIC else TIER_REDUCE
+        eff_tier = TIER_SYSTEMIC if raw == TIER_SYSTEMIC else hold_tier
         return _build_state_from_obs(
             obs,
             effective_tier=eff_tier,
@@ -460,7 +474,7 @@ def _evaluate_non_escalation(
             reason=f"尚未滿足恢復條件，維持 {_TIER_BADGES[eff_tier]} 遲滯鎖定",
         )
 
-    # 未被遲滯鎖定（NORMAL / CAUTION）：立即隨原始層級變動或解除
+    # 未被遲滯鎖定（僅 NORMAL）：隨原始層級更新
     return _build_state_from_obs(
         obs,
         effective_tier=raw,
@@ -474,13 +488,40 @@ def _evaluate_non_escalation(
     )
 
 
+def normalize_hy_oas_state(state: HyOasState) -> HyOasState:
+    """非綠燈層級一律視為已遲滯鎖定（相容舊版「CAUTION 未鎖定」列，恢復計數歸零）。"""
+    if state.effective_tier != TIER_NORMAL and not state.hysteresis_locked:
+        return replace(state, hysteresis_locked=True, recovery_streak_days=0)
+    return state
+
+
+def _reset_recovery_if_1m_missing(
+    prev: HyOasState, obs: HyOasObservation, as_of_date: date
+) -> HyOasState:
+    """無法分類的觀測：鎖定中且新 FRED 日缺 1M 變動時，恢復計數歸零；其餘沿用前值。"""
+    is_new_day = prev.last_fred_date is None or as_of_date > prev.last_fred_date
+    if (
+        prev.hysteresis_locked
+        and prev.recovery_streak_days > 0
+        and is_new_day
+        and _finite_float(obs.hy_oas_1m) is None
+    ):
+        return replace(
+            prev,
+            recovery_streak_days=0,
+            reason="HY OAS 1M 變動缺值，遲滯恢復倒數歸零",
+        )
+    return prev
+
+
 def evaluate_hy_oas_throttle(prev: HyOasState, obs: HyOasObservation) -> HyOasState:
     """推進 HY OAS 節流閥狀態機一步（純函式）。"""
+    prev = normalize_hy_oas_state(prev)
     if not _is_valid_date(obs.as_of_date):
         return prev
     raw = classify_raw_tier(obs.hy_oas, obs.hy_oas_1m)
     if raw is None:
-        return prev
+        return _reset_recovery_if_1m_missing(prev, obs, obs.as_of_date)
 
     as_of_date = obs.as_of_date
     if prev.last_fred_date is not None:
@@ -497,12 +538,8 @@ def evaluate_hy_oas_throttle(prev: HyOasState, obs: HyOasObservation) -> HyOasSt
 def effective_throttle_tier(
     tier: Optional[HyOasTier], hysteresis_locked: bool = False
 ) -> HyOasTier:
-    """解析實際生效層級；遲滯鎖定時至少強制維持 REDUCE。"""
-    if tier in (TIER_REDUCE, TIER_SYSTEMIC):
-        return tier
-    if hysteresis_locked and tier in (None, TIER_NORMAL, TIER_CAUTION):
-        return TIER_REDUCE
-    if tier in (TIER_NORMAL, TIER_CAUTION):
+    """解析實際生效層級；非綠燈照原層級，層級缺值或綠燈卻遲滯鎖定時強制 REDUCE。"""
+    if tier in (TIER_CAUTION, TIER_REDUCE, TIER_SYSTEMIC):
         return tier
     return TIER_REDUCE if hysteresis_locked else TIER_NORMAL
 
@@ -514,6 +551,13 @@ def resolve_throttle_caps(
     hysteresis_locked: bool = False,
 ) -> HyOasThrottleCaps:
     """由狀態或層級解析下游倉位與通道上限（單一事實來源）。"""
+    if state is not None and not state.data_available:
+        # 讀取失敗：沿用黃燈的進場限制，但不得觸發任何賣出旗標
+        return replace(
+            resolve_throttle_caps(tier=TIER_CAUTION, hysteresis_locked=True),
+            flag_exit_plus2x=False,
+            flag_withdraw_core_to_boxx=False,
+        )
     if state is not None:
         eff_locked = bool(state.hysteresis_locked)
         eff_tier = effective_throttle_tier(state.effective_tier, eff_locked)
@@ -667,6 +711,8 @@ def format_hy_oas_metrics_summary(state: HyOasState) -> str:
 
 def format_hy_oas_status_line(state: HyOasState) -> str:
     """組合燈號、預警／恢復倒數與指標摘要的單行狀態字串。"""
+    if not state.data_available:
+        return "⚠️ 資料不可用（僅限制新進場）"
     parts: list[str] = [tier_badge(state.effective_tier)]
     if state.pending_tier is not None and state.consecutive_breach_days == 1:
         parts.append(_PENDING_SINGLE_DAY_WARNING)
@@ -680,6 +726,8 @@ def format_hy_oas_status_line(state: HyOasState) -> str:
 
 def format_hy_oas_action_flags(state: HyOasState) -> tuple[str, ...]:
     """依生效層級回傳目前啟用的風控動作旗標。"""
+    if not state.data_available:
+        return ()
     eff = effective_throttle_tier(state.effective_tier, state.hysteresis_locked)
     flags: list[str] = []
     if TIER_SEVERITY[eff] >= TIER_SEVERITY[TIER_CAUTION]:

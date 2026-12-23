@@ -94,6 +94,7 @@ from database.user_settings import get_all_user_ids, get_cash_reserve_strict
 from database.wall_break import get_wall_break_event
 from discord.ext import commands, tasks
 from market_analysis import vwap_utils
+from market_analysis.atr_utils import fetch_atr_1d
 from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     MINUS1X_ETF_SYMBOLS,
     MINUS3X_ETF_SYMBOLS,
@@ -101,12 +102,14 @@ from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     evaluate_plus2x_exit,
 )
 from market_analysis.hy_oas_throttle import (
-    INITIAL_HY_OAS_STATE,
+    HY_OAS_UNAVAILABLE_STATE,
     TIER_CAUTION,
     TIER_NORMAL,
     TIER_REDUCE,
     TIER_SYSTEMIC,
     HyOasState,
+    HyOasTier,
+    resolve_throttle_caps,
     effective_throttle_tier,
     format_hy_oas_summary_lines,
     tier_badge,
@@ -227,6 +230,8 @@ from services.notification_dispatcher import notify
 logger = logging.getLogger(__name__)
 
 MODE = push_state.MODE_DRY_RUN
+# 通道 4 保本判定抓取日線 ATR 的逾時（秒）
+CH4_ATR_TIMEOUT_SECONDS = 10.0
 
 # ── 節點視窗（皆為美東 ET，半開區間 [start, end)）──────────────────────
 # 09:55 提醒與 10:00 執行含 15 分鐘補跑寬限：以「節點時間之後的第一個 tick」為準，
@@ -616,7 +621,10 @@ class _Tick:
     # 體制參數組：每位使用者每輪最多讀一次；守門值 None 代表讀取失敗
     entry_profiles: dict[int, RegimeRiskProfile] = field(default_factory=dict)
     guard_profiles: dict[int, Optional[RegimeRiskProfile]] = field(default_factory=dict)
-    # HY OAS 三段式曝險節流閥狀態：單輪最多讀取一次，失敗改採常態預設
+    exit_guard_profiles: dict[int, Optional[RegimeRiskProfile]] = field(
+        default_factory=dict
+    )
+    # HY OAS 三段式曝險節流閥狀態：單輪最多讀取一次，失敗改採不可用狀態
     hy_oas_state: Optional[HyOasState] = None
     hy_oas_loaded: bool = False
 
@@ -971,18 +979,20 @@ class PushEngineDryRunCog(commands.Cog):
         return allowed
 
     async def _hy_oas_state(self, tick: _Tick) -> HyOasState:
-        """取得單輪快取之 HY OAS 節流閥狀態；異常或缺失一律安全退回常態預設。"""
+        """取得單輪快取之 HY OAS 節流閥狀態；異常或缺失一律退回不可用狀態（限制新進場）。"""
         if not tick.hy_oas_loaded:
             tick.hy_oas_loaded = True
             try:
                 state = await get_hy_oas_state()
-                tick.hy_oas_state = state if state is not None else INITIAL_HY_OAS_STATE
+                tick.hy_oas_state = (
+                    state if state is not None else HY_OAS_UNAVAILABLE_STATE
+                )
             except Exception as exc:
                 logger.warning(
-                    f"[PushEngineDryRun] 讀取 HY OAS 狀態失敗，改採常態預設: {exc}"
+                    f"[PushEngineDryRun] 讀取 HY OAS 狀態失敗，暫以警戒處理: {exc}"
                 )
-                tick.hy_oas_state = INITIAL_HY_OAS_STATE
-        return tick.hy_oas_state or INITIAL_HY_OAS_STATE
+                tick.hy_oas_state = HY_OAS_UNAVAILABLE_STATE
+        return tick.hy_oas_state or HY_OAS_UNAVAILABLE_STATE
 
     async def _live_regime(self, tick: _Tick) -> RegimeDecision:
         inputs = await self._regime_inputs(tick)
@@ -1032,12 +1042,28 @@ class PushEngineDryRunCog(commands.Cog):
     async def _guard_profile(
         self, tick: _Tick, user_id: int
     ) -> Optional[RegimeRiskProfile]:
-        """持久化的 MDD 守門參數組；讀取失敗回 None。"""
+        """進場閘門用的守門參數組：HY OAS 不允許積極模式（含狀態不可用）時回基準版。"""
+        hy = await self._hy_oas_state(tick)
+        if not resolve_throttle_caps(hy).allow_aggressive_mode:
+            return REGIME_PROFILE_CONSERVATIVE
         if user_id not in tick.guard_profiles:
             tick.guard_profiles[
                 user_id
             ] = await regime_profile_service.get_guard_profile(user_id)
         return tick.guard_profiles[user_id]
+
+    async def _exit_guard_profile(
+        self, tick: _Tick, user_id: int
+    ) -> Optional[RegimeRiskProfile]:
+        """既有部位出場與燈號用的持久化守門參數組；讀取失敗回 None。
+
+        HY OAS 狀態不可用時沿用持久化值，不得因此收緊清倉線。
+        """
+        if user_id not in tick.exit_guard_profiles:
+            tick.exit_guard_profiles[
+                user_id
+            ] = await regime_profile_service.get_guard_profile(user_id)
+        return tick.exit_guard_profiles[user_id]
 
     async def _last_price(self, tick: _Tick, symbol: str) -> Optional[float]:
         key = symbol.upper()
@@ -1436,7 +1462,7 @@ class PushEngineDryRunCog(commands.Cog):
         """卡片標題的模式前綴；P0 用守門參數組，其餘用進場參數組。"""
         try:
             if priority == "P0":
-                return profile_mode_label(await self._guard_profile(tick, user_id))
+                return profile_mode_label(await self._exit_guard_profile(tick, user_id))
             return profile_mode_label(await self._entry_profile(tick, user_id))
         except Exception as exc:
             logger.warning(
@@ -1976,6 +2002,14 @@ class PushEngineDryRunCog(commands.Cog):
         """HY OAS 警戒降速以上且持有 +2x ETF（QLD／SSO）時，對每位使用者每日派發一次 P0 退出警報。"""
         eff_tier = effective_throttle_tier(hy.effective_tier, hy.hysteresis_locked)
         if eff_tier == TIER_NORMAL:
+            return
+        if not hy.data_available:
+            warn_key = f"{tick.date_text}:HY_OAS_UNAVAILABLE"
+            if not self._plus2x_exit_seen.get(warn_key):
+                self._plus2x_exit_seen[warn_key] = True
+                logger.warning(
+                    "[PushEngineDryRun] HY OAS 狀態不可用，略過 +2x ETF 退出警報"
+                )
             return
         users = await self._all_user_ids()
         if not users:
@@ -2973,7 +3007,7 @@ class PushEngineDryRunCog(commands.Cog):
         )
         if liq_decision.should_act:
             # 擴張版門檻較寬：只有基準版判定要強平時才需要讀守門參數組
-            loaded = await self._guard_profile(tick, user_id)
+            loaded = await self._exit_guard_profile(tick, user_id)
             # 讀取失敗（None）沿用上面的基準版判定
             if loaded is not None:
                 guard = loaded
@@ -3007,6 +3041,12 @@ class PushEngineDryRunCog(commands.Cog):
             tick, symbol, fallback=ch4_pos.breakout_wall
         )
         profile = await self._entry_profile(tick, user_id, regime_decision)
+        initial_stop: Optional[float] = None
+        atr_1d: Optional[float] = None
+        # 浮盈為正才可能達標，避免每輪無謂抓取進場卡與日線
+        if spot is not None and entry_price is not None and spot > entry_price:
+            initial_stop = await self._ch4_initial_stop(user_id, ch4_pos)
+            atr_1d = await self._ch4_atr_1d(symbol)
         be_decision = evaluate_ch4_breakeven_lock(
             symbol,
             entry_price,
@@ -3015,6 +3055,8 @@ class PushEngineDryRunCog(commands.Cog):
             first_call_wall,
             profile=profile,
             trigger_gain_pct=ch4_breakeven_trigger_pct(ch4_pos.ch4_path, profile),
+            initial_stop_price=initial_stop,
+            atr_1d=atr_1d,
         )
         if not be_decision.should_act or entry_price is None:
             return
@@ -3026,6 +3068,38 @@ class PushEngineDryRunCog(commands.Cog):
             await position_sync.mark_breakeven_notified(
                 user_id, MODE, ch4_pos, tick.date_text
             )
+
+    async def _ch4_initial_stop(
+        self, user_id: int, ch4_pos: push_state.EnginePosition
+    ) -> Optional[float]:
+        """進場卡記錄的初始停損；無卡或讀取失敗回 None（不得改用已可能上移的登記停損）。"""
+        card_id = ch4_pos.entry_card_id
+        if card_id is None:
+            return None
+        try:
+            cards = await asyncio.to_thread(
+                push_state.get_entry_cards_by_id, user_id, MODE, [card_id]
+            )
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取使用者 {user_id} {ch4_pos.symbol} 進場卡失敗: {exc}"
+            )
+            return None
+        card = cards.get(card_id)
+        return _finite(card.stop_price) if card is not None else None
+
+    async def _ch4_atr_1d(self, symbol: str) -> Optional[float]:
+        """日線 ATR(14)；逾時、失敗或非正值回 None。"""
+        try:
+            value = _finite(
+                await asyncio.wait_for(
+                    fetch_atr_1d(symbol), timeout=CH4_ATR_TIMEOUT_SECONDS
+                )
+            )
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] 取得 {symbol} ATR(1D) 失敗: {exc!r}")
+            return None
+        return value if value is not None and value > 0 else None
 
     async def _phase_tail(self, tick: _Tick) -> None:
         start = tail_core_time(tick.session.session_close_et)
@@ -3201,29 +3275,41 @@ class PushEngineDryRunCog(commands.Cog):
                                 last = await self._last_price(tick, symbol)
                                 if last is not None and last > 0:
                                     notional = shares_val * last
-                            profile = await self._entry_profile(tick, user_id)
-                            protected = False
-                            if profile.ch4_macro_keep_min_gain_pct is not None:
-                                protected = await self._ch4_stop_protected(
-                                    user_id, symbol, ch4_pos.shares, now_utc=now_utc
+                            hy = await self._hy_oas_state(tick)
+                            if hy.data_available:
+                                candidates = [await self._entry_profile(tick, user_id)]
+                            else:
+                                # 讀取失敗不得新增清倉：持久化守門組或基準組任一保留即保留
+                                candidates = [
+                                    await self._exit_guard_profile(tick, user_id)
+                                    or REGIME_PROFILE_CONSERVATIVE,
+                                    REGIME_PROFILE_CONSERVATIVE,
+                                ]
+                            for profile in candidates:
+                                protected = False
+                                if profile.ch4_macro_keep_min_gain_pct is not None:
+                                    protected = await self._ch4_stop_protected(
+                                        user_id, symbol, ch4_pos.shares, now_utc=now_utc
+                                    )
+                                decision = await asyncio.to_thread(
+                                    evaluate_ch4_macro_overnight_flatten,
+                                    symbol,
+                                    now_utc=now_utc,
+                                    entry_price=entry_price,
+                                    stop_price=stop_price,
+                                    events=events,
+                                    calendar_known=known,
+                                    is_trading_day=market_time.is_nyse_trading_day,
+                                    session_close_et=tick.session.session_close_et,
+                                    rolling_30d_mdd=mdd_val,
+                                    position_notional=notional,
+                                    account_nav=nav_val,
+                                    current_price=last,
+                                    stop_market_protected=protected,
+                                    profile=profile,
                                 )
-                            decision = await asyncio.to_thread(
-                                evaluate_ch4_macro_overnight_flatten,
-                                symbol,
-                                now_utc=now_utc,
-                                entry_price=entry_price,
-                                stop_price=stop_price,
-                                events=events,
-                                calendar_known=known,
-                                is_trading_day=market_time.is_nyse_trading_day,
-                                session_close_et=tick.session.session_close_et,
-                                rolling_30d_mdd=mdd_val,
-                                position_notional=notional,
-                                account_nav=nav_val,
-                                current_price=last,
-                                stop_market_protected=protected,
-                                profile=profile,
-                            )
+                                if not decision.should_act:
+                                    break
                         if decision.action == CH4_ACTION_MACRO_KEEP:
                             if not await self._record_ch4_macro_keep(
                                 tick,
@@ -3788,9 +3874,19 @@ class PushEngineDryRunCog(commands.Cog):
             spot = await self._last_price(tick, symbol)
             if spot is not None and spot > wall:
                 broke_resistance = True
-        profile = await self._entry_profile(tick, user_id)
         hy = await self._hy_oas_state(tick)
-        card_profile = throttled_ch4_card_profile(profile, hy)
+        stop_tier: Optional[HyOasTier] = None
+        if hy.data_available:
+            profile = await self._entry_profile(tick, user_id)
+            card_profile = throttled_ch4_card_profile(profile, hy)
+            stop_tier = hy.effective_tier
+        else:
+            # 讀取失敗不得提早出場：既有部位沿用持久化參數組，不套黃燈持有上限
+            profile = (
+                await self._exit_guard_profile(tick, user_id)
+                or REGIME_PROFILE_CONSERVATIVE
+            )
+            card_profile = profile
         decision = evaluate_ch4_time_stop(
             symbol,
             days,
@@ -3800,8 +3896,8 @@ class PushEngineDryRunCog(commands.Cog):
             entry_price=ch4_pos.avg_cost,
             current_stop_price=current_stop_price,
             ch4_path=ch4_pos.ch4_path,
-            hy_oas_tier=hy.effective_tier,
-            hy_oas_hysteresis_locked=hy.hysteresis_locked,
+            hy_oas_tier=stop_tier,
+            hy_oas_hysteresis_locked=hy.data_available and hy.hysteresis_locked,
         )
         if is_ch4_profit_protected(
             breakeven_locked,

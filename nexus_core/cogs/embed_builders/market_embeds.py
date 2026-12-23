@@ -47,7 +47,6 @@ from market_analysis.hy_oas_throttle import (
     HY_OAS_TIERS,
     RECOVERY_REQUIRED_DAYS,
     TIER_CAUTION,
-    TIER_NORMAL,
     TIER_REDUCE,
     TIER_SYSTEMIC,
     HyOasState,
@@ -70,6 +69,7 @@ from market_analysis.insights_engine import (
 )
 from market_analysis.push_engine.sto_cap import is_weekly_pin_noise_sto
 from market_analysis.room_threshold import resolve_atr_15m
+from market_analysis.sentiment.max_pain import MAGNET_MIN_DTE, select_magnet_pain
 from market_analysis.trading_orchestration import (
     RRP_MATERIAL_BALANCE_BILLIONS,
     evaluate_recession_warning,
@@ -1669,6 +1669,19 @@ def build_radar_scan_embed(
                 if max_pain_strike > 0 and price_val > 0:
                     dist_pct = (price_val - max_pain_strike) / max_pain_strike * 100
 
+            # 磁吸判讀只採 DTE 合格的痛點（近到期不作磁吸警示／標籤／建議）
+            mp_magnet = (
+                select_magnet_pain(mp_data, r.get("month_max_pains"), today_ny)
+                if not is_fixed_income and price_val > 0
+                else None
+            )
+            magnet_strike = mp_magnet["max_pain"] if mp_magnet else 0.0
+            magnet_dist = (
+                (price_val - magnet_strike) / magnet_strike * 100 if mp_magnet else 0.0
+            )
+            # 風險判定同時看主痛點與磁吸痛點的下行偏離
+            risk_dist = min(dist_pct, magnet_dist) if mp_magnet else dist_pct
+
             # 解析 PutWall
             put_wall = 0.0
             if "gex_metrics" in r and isinstance(r["gex_metrics"], dict):
@@ -1735,13 +1748,8 @@ def build_radar_scan_embed(
             )
             volume_poc = _safe_float(vpoc_raw)
             is_magnetic = False
-            if (
-                price_val > 0
-                and max_pain_strike > 0
-                and put_wall > 0
-                and volume_poc > 0
-            ):
-                dev = abs(price_val - max_pain_strike) / max_pain_strike
+            if price_val > 0 and magnet_strike > 0 and put_wall > 0 and volume_poc > 0:
+                dev = abs(price_val - magnet_strike) / magnet_strike
                 if (
                     dev > 0.10
                     and price_val >= put_wall
@@ -1803,22 +1811,22 @@ def build_radar_scan_embed(
             status_label = ""
             if is_magnetic:
                 status_label = "[🧲 共振磁吸]"
-            elif max_pain_strike > 0:
-                if is_neg_gamma and dist_pct <= -5.0:
+            elif max_pain_strike > 0 or mp_magnet:
+                if is_neg_gamma and risk_dist <= -5.0:
                     status_label = "負Gamma超跌 ⚠️"
-                elif is_neg_gamma and dist_pct < 0.0:
+                elif is_neg_gamma and risk_dist < 0.0:
                     status_label = "負Gamma ⚠️"
-                elif magnet_suppressed and dist_pct <= -5.0:
+                elif magnet_suppressed and risk_dist <= -5.0:
                     status_label = "結構未止跌 ⚠️"
-                elif magnet_suppressed and dist_pct < 0.0:
+                elif magnet_suppressed and risk_dist < 0.0:
                     status_label = "動能轉弱 ⚠️"
-                elif dist_pct < -10.0:
+                elif mp_magnet is None:
+                    status_label = "正常運行"
+                elif magnet_dist < -10.0:
                     status_label = "超跌磁吸 🚀"
-                elif -10.0 <= dist_pct <= -5.0:
+                elif magnet_dist < 0.0:
                     status_label = "磁吸回升"
-                elif -5.0 < dist_pct < 0.0:
-                    status_label = "磁吸回升"
-                elif 0.0 <= dist_pct <= 15.0:
+                elif magnet_dist <= 15.0:
                     status_label = "需防壓回 ⚠️"
                 else:  # > 15.0
                     status_label = "籌碼斷層 ⚠️"
@@ -1943,8 +1951,8 @@ def build_radar_scan_embed(
                         embed.color = 0x3498DB  # 資訊藍色
 
             # Local Rules: 聯動警示 insights
-            if max_pain_strike > 0 and price_val > 0:
-                if em_weekly > 0 and price_val <= em_low * 1.02 and dist_pct < -3.0:
+            if (max_pain_strike > 0 or mp_magnet) and price_val > 0:
+                if em_weekly > 0 and price_val <= em_low * 1.02 and risk_dist < -3.0:
                     matched_order = next(
                         (
                             o
@@ -1957,25 +1965,32 @@ def build_radar_scan_embed(
                     if is_neg_gamma:
                         # 負 Gamma 下 Max Pain 磁吸不成立：否決多頭磁吸／限價捕獵建議
                         if matched_order:
+                            reason = (
+                                "負 Gamma 環境 Max Pain 磁吸不成立"
+                                if mp_magnet
+                                else "負 Gamma 環境"
+                            )
                             insights.append(
-                                f"• ⚠️ 負 Gamma 環境 Max Pain 磁吸不成立，既有限價買單 ID: {matched_order['id']} (${matched_order['limit_price']:.2f}) 建議重新評估。"
+                                f"• ⚠️ {reason}，既有限價買單 ID: {matched_order['id']} (${matched_order['limit_price']:.2f}) 建議重新評估。"
                             )
                     elif magnet_suppressed:
                         if matched_order:
                             insights.append(
-                                f"• ⚠️ 結構／動能未止跌，Max Pain 磁吸不成立，既有限價買單 ID: {matched_order['id']} (${matched_order['limit_price']:.2f}) 建議重新評估。"
+                                f"• ⚠️ 結構／動能未止跌{'，Max Pain 磁吸不成立' if mp_magnet else ''}，既有限價買單 ID: {matched_order['id']} (${matched_order['limit_price']:.2f}) 建議重新評估。"
                             )
                         else:
                             insights.append(
-                                f"• ⚠️ 價格逼近本週波動下緣 (${em_low:.2f})，但結構／動能未止跌，痛點磁吸不成立，勿抄底。"
+                                f"• ⚠️ 價格逼近本週波動下緣 (${em_low:.2f})，但結構／動能未止跌{'，痛點磁吸不成立' if mp_magnet else ''}，勿抄底。"
                             )
+                    elif mp_magnet is None or magnet_dist >= -3.0:
+                        pass
                     elif matched_order:
                         insights.append(
-                            f"• 🚀 價格已極度逼近本週波動下緣 (${em_low:.2f})，且距離 Max Pain 有 {dist_pct:+.1f}% 的多頭磁吸引力，系統已自動激活 ID: {matched_order['id']} 坑底捕獸夾 (${matched_order['limit_price']:.2f})。"
+                            f"• 🚀 價格已極度逼近本週波動下緣 (${em_low:.2f})，且距離 Max Pain 有 {magnet_dist:+.1f}% 的多頭磁吸引力，系統已自動激活 ID: {matched_order['id']} 坑底捕獸夾 (${matched_order['limit_price']:.2f})。"
                         )
                     else:
                         insights.append(
-                            f"• 🚀 價格已極度逼近本週波動下緣 (${em_low:.2f})，且距離 Max Pain 有 {dist_pct:+.1f}% 的多頭磁吸引力，建議部署限價捕獵。"
+                            f"• 🚀 價格已極度逼近本週波動下緣 (${em_low:.2f})，且距離 Max Pain 有 {magnet_dist:+.1f}% 的多頭磁吸引力，建議部署限價捕獵。"
                         )
 
             radar_cache = r.get("radar_cache")
@@ -2014,11 +2029,18 @@ def build_radar_scan_embed(
             is_priority_one = is_skew_exempt and macro_allows_priority(effective_macro)
 
             # 穿透式 UOA 與偏離度聯動判定：當偏離度顯著時 (例如 |dist_pct| > 10%)
-            if max_pain_strike > 0 and price_val > 0 and abs(dist_pct) > 10.0:
+            # 磁吸痛點偏離夠大才用它（可作磁吸判讀）；否則主痛點偏離夠大時仍須呼叫，
+            # 以免底牆危機等風險警示隨磁吸痛點一起消失（此時不作磁吸判讀）。
+            insight_uses_magnet = mp_magnet is not None and abs(magnet_dist) > 10.0
+            insight_mp = magnet_strike if insight_uses_magnet else max_pain_strike
+            has_mp_insight = insight_uses_magnet or (
+                max_pain_strike > 0 and price_val > 0 and abs(dist_pct) > 10.0
+            )
+            if has_mp_insight:
                 data = {
                     "symbol": sym,
                     "spot": price_val,
-                    "max_pain": max_pain_strike,
+                    "max_pain": insight_mp,
                     "put_wall": put_wall,
                     "call_wall": call_wall_meta if call_wall_meta > 0 else None,
                     "previous_call_wall": (
@@ -2056,7 +2078,12 @@ def build_radar_scan_embed(
 
                 # Skew 分位未知時維持 None (insight_generator 跳過該指標)；
                 # 過去依 skew 正負號捏造 75/25/50 分位。
-                insight_str = _strip_sym_prefix(compute_realtime_insights(data), sym)
+                insight_str = _strip_sym_prefix(
+                    compute_realtime_insights(
+                        data, magnet_available=insight_uses_magnet
+                    ),
+                    sym,
+                )
                 if insight_str:
                     insights.append(insight_str)
 
@@ -2111,38 +2138,19 @@ def build_radar_scan_embed(
                             exp_dt = datetime.strptime(exp_str, "%Y-%m-%d").date()
                             dte = market_time.days_to_expiry_et(exp_dt)
                             mp_val = float(mp_entry.get("max_pain", 0.0) or 0.0)
-                            if mp_val > 0:
+                            if mp_val > 0 and MAGNET_MIN_DTE <= dte <= 14:
                                 dev = (price_val - mp_val) / mp_val * 100
-                                if (
-                                    0 <= dte <= 1
-                                    and abs(dev) > 8.0
-                                    and dev < 0
-                                    and is_neg_gamma
-                                ):
-                                    # 負 Gamma 下向上磁吸不成立（標籤已為「負Gamma」），略過此檔
-                                    continue
-                                if 0 <= dte <= 1 and abs(dev) > 8.0:
-                                    dir_text = "向下" if dev > 0 else "向上"
+                                if dev > 10.0:
                                     insights.append(
-                                        f"• 🧲 末日痛點 (DTE {dte}, ${mp_val:.2f}) 偏離高達 {dev:+.1f}%，觸發【做市商末日對沖{dir_text}磁吸力】，避免逆勢防守。"
+                                        f"• 🧲 遠期痛點 (DTE {dte}, ${mp_val:.2f}) 正乖離高達 +{dev:.1f}%，上方空間受限，觸發【下行磁吸預警】。"
                                     )
-                                    status_label = f"{dir_text}末日磁吸 ⚠️"
-                                    embed.color = 0xE74C3C
-                                    if dev > 0:
-                                        mp_gravity_strong_down = True
+                                    if (
+                                        "正常運行" in status_label
+                                        or "磁吸回升" in status_label
+                                    ):
+                                        status_label = "下行磁吸預警 ⚠️"
+                                    mp_gravity_strong_down = True
                                     break
-                                elif 1 < dte <= 14:
-                                    if dev > 10.0:
-                                        insights.append(
-                                            f"• 🧲 遠期痛點 (DTE {dte}, ${mp_val:.2f}) 正乖離高達 +{dev:.1f}%，上方空間受限，觸發【下行磁吸預警】。"
-                                        )
-                                        if (
-                                            "正常運行" in status_label
-                                            or "磁吸回升" in status_label
-                                        ):
-                                            status_label = "下行磁吸預警 ⚠️"
-                                        mp_gravity_strong_down = True
-                                        break
                         except Exception:
                             pass
 
@@ -2165,7 +2173,7 @@ def build_radar_scan_embed(
                 is_skew_exempt
                 and skew_percentile_val is not None
                 and skew_percentile_val > SKEW_DIVERGENCE_HIGH_PERCENTILE
-                and not (max_pain_strike > 0 and price_val > 0 and abs(dist_pct) > 10.0)
+                and not has_mp_insight
             ):
                 insights.append(
                     f"• 🟢 LONG_GAMMA + SQZ 擴張 + CallWall 上移，豁免高 Skew ({skew_percentile_val:.1f}%) 偽突破/防洗盤封鎖"
@@ -2684,14 +2692,22 @@ def build_radar_scan_embed(
                     tactical_adv = f"🔴 跌破底牆 ${put_wall:.1f}，負 Gamma Delta 拋售風險，嚴守 ${anti_washout_stop:.2f} (15分K收盤)"
                 else:
                     tactical_adv = f"🔴 跌破底牆 ${put_wall:.1f}，已破防守位，負 Gamma Delta 拋售風險"
-            elif dist_pct <= -5.0 and is_neg_gamma:
-                tactical_adv = "🔴 負 Gamma，痛點磁吸不成立，勿抄底"
-            elif dist_pct <= -5.0 and magnet_suppressed:
-                tactical_adv = "⚠️ 結構／動能未止跌，痛點磁吸不成立，勿抄底"
-            elif dist_pct <= -5.0:
-                tactical_adv = f"🟢 超跌磁吸，預期向 ${max_pain_strike:.1f} 收斂"
-            elif dist_pct >= 10.0:
-                tactical_adv = f"⚠️ 籌碼斷層，防範向 ${max_pain_strike:.1f} 壓回"
+            elif risk_dist <= -5.0 and is_neg_gamma:
+                tactical_adv = (
+                    "🔴 負 Gamma，痛點磁吸不成立，勿抄底"
+                    if mp_magnet
+                    else "🔴 負 Gamma，勿抄底"
+                )
+            elif risk_dist <= -5.0 and magnet_suppressed:
+                tactical_adv = (
+                    "⚠️ 結構／動能未止跌，痛點磁吸不成立，勿抄底"
+                    if mp_magnet
+                    else "⚠️ 結構／動能未止跌，勿抄底"
+                )
+            elif mp_magnet and magnet_dist <= -5.0:
+                tactical_adv = f"🟢 超跌磁吸，預期向 ${magnet_strike:.1f} 收斂"
+            elif mp_magnet and magnet_dist >= 10.0:
+                tactical_adv = f"⚠️ 籌碼斷層，防範向 ${magnet_strike:.1f} 壓回"
             elif is_skew_exempt:
                 tactical_adv = (
                     "🥇 #1 優先追蹤：高Skew豁免，現貨續抱"
@@ -3466,6 +3482,7 @@ def _coerce_hy_oas_state(raw: Any) -> Optional[HyOasState]:
         hy_ig_spread_1m=_coerce_finite_float(raw.get("hy_ig_spread_1m")),
         vts_ratio=_coerce_finite_float(raw.get("vts_ratio")),
         reason=str(raw.get("reason") or ""),
+        data_available=raw.get("data_available") is not False,
     )
 
 
@@ -3498,6 +3515,8 @@ def _format_hy_oas_risk_lines(
     credit_spreads: Dict[str, Any],
 ) -> List[str]:
     """格式化聯動風控引擎欄位中的 HY OAS 三段式曝險降速器狀態列。"""
+    if hy_state is not None and not hy_state.data_available:
+        return [" ├─ 曝險降速器: \u001b[1;33m⚠️ 資料不可用（僅限制新進場）\u001b[0m"]
     if hy_state is not None:
         eff_tier = hy_state.effective_tier
         ansi = _hy_oas_tier_ansi_color(eff_tier)
@@ -3537,9 +3556,13 @@ def _format_hy_oas_risk_lines(
         if hy_parsed is not None and hy_parsed[1] is not None
         else None
     )
-    fallback_tier = classify_raw_tier(hy_bps, hy_1m) or TIER_NORMAL
-    ansi = _hy_oas_tier_ansi_color(fallback_tier)
-    badge = tier_badge(fallback_tier)
+    fallback_tier = classify_raw_tier(hy_bps, hy_1m)
+    # 無法分類（缺值）不得顯示綠燈
+    if fallback_tier is None:
+        ansi, badge = "\u001b[1;33m", "資料不足"
+    else:
+        ansi = _hy_oas_tier_ansi_color(fallback_tier)
+        badge = tier_badge(fallback_tier)
     if hy_parsed is not None:
         ig_bps = float(ig_parsed[0]) if ig_parsed is not None else None
         ig_1m = (

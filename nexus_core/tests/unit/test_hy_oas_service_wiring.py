@@ -143,7 +143,10 @@ async def test_regime_profile_service_caution_clamps_guard_to_conservative(
     assert guard is not None
     assert guard.mdd_yellow_dd == pytest.approx(-0.050)
     assert guard.mdd_red_dd == pytest.approx(-0.068)
-    assert "HY OAS 節流" not in desc
+    assert "HY OAS 節流：🟡 警戒降速" in desc
+    assert "進場：基準（原因：HY OAS 節流鎖定基準模式" in desc
+    # MDD 燈號與清倉仍用持久化的擴張版 guard，須如實顯示
+    assert "MDD 門檻：擴張（降檔遲滯" in desc
 
 
 @pytest.mark.asyncio
@@ -230,8 +233,10 @@ async def test_regime_profile_service_hy_oas_db_error_fails_closed(
         desc = regime_profile_service.describe_for_settings(_UID)
 
     assert entry == REGIME_PROFILE_CONSERVATIVE
-    assert guard == REGIME_PROFILE_CONSERVATIVE
+    # 讀取失敗不得收緊清倉線：守門沿用持久化參數組
+    assert guard == REGIME_PROFILE_AGGRESSIVE
     assert "HY OAS 節流狀態讀取失敗" in desc
+    assert "黃燈以上或遲滯鎖定" not in desc
 
 
 # ---------------------------------------------------------------------------

@@ -106,7 +106,7 @@ _STO_CAP_STATUS_LABEL: dict[str, str] = {
 _CH4_P0_ACTION_META: dict[str, tuple[str, str]] = {
     CH4_ACTION_BREAKEVEN_LOCK: (
         "通道 4 保本鎖定",
-        "帳面達標，立即將 STOP MARKET 上移至保本鎖定價（+0.2%）",
+        "浮盈達標且達 +1R 或 1.0×ATR(1D)，將 STOP MARKET 上移至保本鎖定價（+0.2%）",
     ),
     CH4_ACTION_TIME_STOP: (
         "通道 4 T+3 時間停損",
@@ -403,7 +403,12 @@ def _compliance_line(
                 f"（通道2: {ch2}/{profile.stage0_max_tickers}"
                 f"・通道3: {ch3}/{RS_MAX_ACTIVE}）"
             )
-    if compliance.hy_oas_state is not None:
+    if (
+        compliance.hy_oas_state is not None
+        and not compliance.hy_oas_state.data_available
+    ):
+        parts.append("HY OAS 資料不可用")
+    elif compliance.hy_oas_state is not None:
         hy_state = compliance.hy_oas_state
         hy_items: list[str] = [f"HY OAS {tier_badge(hy_state.effective_tier)}"]
         if hy_state.pending_tier is not None and hy_state.consecutive_breach_days == 1:

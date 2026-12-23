@@ -194,14 +194,20 @@ def test_cro_insight_blocks_bullish_breakout_in_negative_gamma_zone() -> None:
     assert pos_status == "🟢 多頭推進 / 蓄力突破"
 
 
+def _insights(data: dict) -> str:
+    """磁吸可用（DTE 足夠）情境的即時洞察。"""
+    from market_analysis.insight_generator import compute_realtime_insights
+
+    return compute_realtime_insights(data, magnet_available=True)
+
+
 def test_realtime_insights_suppresses_magnet_on_flip_plunge_mtf_swamp_and_neg_pw() -> (
     None
 ):
     """F-14 回歸：低於 Flip、單日暴跌、W/3D 或 15m 轉弱、負泥淖與負 PutWall 危機均抑制向上磁吸。"""
-    from market_analysis.insight_generator import compute_realtime_insights
 
     # 1. NET：spot ($367.73) < gamma_flip ($370)，即使 gex_status 標示 POSITIVE 仍視為負 Gamma
-    net_below_flip = compute_realtime_insights(
+    net_below_flip = _insights(
         {
             "symbol": "NET",
             "spot": 367.73,
@@ -223,7 +229,7 @@ def test_realtime_insights_suppresses_magnet_on_flip_plunge_mtf_swamp_and_neg_pw
     assert "現貨續抱追蹤" not in net_below_flip
 
     # 2. NET：15m DarkBlue + 上方負 GEX 泥淖（經由 gex_profile_data / radar_cache 傳入）
-    net_swamp_decel = compute_realtime_insights(
+    net_swamp_decel = _insights(
         {
             "symbol": "NET",
             "spot": 371.0,
@@ -253,7 +259,7 @@ def test_realtime_insights_suppresses_magnet_on_flip_plunge_mtf_swamp_and_neg_pw
     assert "現貨續抱追蹤" not in net_swamp_decel
 
     # 3. INTC：現價 $55.60 逼近 $55 負 GEX PutWall -> 即使 gex_status=POSITIVE 也觸發底牆危機
-    intc_neg_pw = compute_realtime_insights(
+    intc_neg_pw = _insights(
         {
             "symbol": "INTC",
             "spot": 55.60,
@@ -267,7 +273,7 @@ def test_realtime_insights_suppresses_magnet_on_flip_plunge_mtf_swamp_and_neg_pw
     assert "向上磁吸" not in intc_neg_pw
 
     # 4. SNDK：單日暴跌 -10.73% 且 W/3D 皆負（由 radar_cache 傳入）
-    sndk_plunge = compute_realtime_insights(
+    sndk_plunge = _insights(
         {
             "symbol": "SNDK",
             "spot": 80.0,
@@ -290,7 +296,7 @@ def test_realtime_insights_suppresses_magnet_on_flip_plunge_mtf_swamp_and_neg_pw
     assert "Debit Spread" not in sndk_plunge
 
     # 5. SKHY：15m 動能轉負抑制低位磁吸與逢低吸納
-    skhy_15m_neg = compute_realtime_insights(
+    skhy_15m_neg = _insights(
         {
             "symbol": "SKHY",
             "spot": 92.0,
@@ -309,7 +315,6 @@ def test_realtime_insights_round2_edge_guards() -> None:
     """Round 2 回歸：暴跌不與高 Skew 豁免續抱矛盾、swamp strike=None 為 False、低於 Flip 逼近 PutWall 觸發底牆危機。"""
     from market_analysis.insight_generator import (
         _parse_overhead_neg_swamp,
-        compute_realtime_insights,
     )
 
     assert _parse_overhead_neg_swamp({"strike": None}) is False
@@ -317,7 +322,7 @@ def test_realtime_insights_round2_edge_guards() -> None:
     assert _parse_overhead_neg_swamp({"strike": 375.0}) is True
 
     # 單日暴跌 <= -5% 即使符合長 Gamma + SQZ + CallWall 上移且高 Skew，亦不得輸出續抱追蹤
-    plunge_exempt = compute_realtime_insights(
+    plunge_exempt = _insights(
         {
             "symbol": "SNDK",
             "spot": 100.0,
@@ -339,7 +344,7 @@ def test_realtime_insights_round2_edge_guards() -> None:
     assert "高 Skew 豁免" not in plunge_exempt
 
     # 低於 Gamma Flip 且距 PutWall <= 2%，即使 gex_status=POSITIVE 且無 put_wall_gex，亦觸發底牆危機
-    below_flip_near_pw = compute_realtime_insights(
+    below_flip_near_pw = _insights(
         {
             "symbol": "NET",
             "spot": 367.0,

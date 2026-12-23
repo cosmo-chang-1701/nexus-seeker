@@ -45,7 +45,7 @@ from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     CASH_EQUIVALENT_SYMBOLS,
 )
 from market_analysis.hy_oas_throttle import (
-    INITIAL_HY_OAS_STATE,
+    HY_OAS_UNAVAILABLE_STATE,
     HyOasState,
     HyOasTier,
 )
@@ -228,6 +228,7 @@ class _RegimeObservation:
     spx_buffer_pct: Optional[float] = None
     unlock_aggressive_equity: Optional[bool] = None
     unlock_full_cc: Optional[bool] = None
+    vts_ratio: Optional[float] = None
 
 
 async def _refresh_hy_oas_safe() -> HyOasState:
@@ -240,7 +241,7 @@ async def _refresh_hy_oas_safe() -> HyOasState:
             return await get_hy_oas_state()
         except Exception as inner:
             logger.warning(f"[MddGuard] 讀取 HY OAS 既有狀態失敗: {inner}")
-            return INITIAL_HY_OAS_STATE
+            return HY_OAS_UNAVAILABLE_STATE
 
 
 async def _fetch_regime_observation(
@@ -276,6 +277,7 @@ async def _fetch_regime_observation(
         decision.spx_buffer_pct,
         decision.unlock_aggressive_equity,
         decision.unlock_full_cc,
+        inputs.vts_ratio if inputs else None,
     )
 
 
@@ -320,6 +322,7 @@ async def _update_selector(
             mdd_state=mdd_state,
             last_dd=None if reading is None else reading.dd,
             unlock_full_cc=observation.unlock_full_cc,
+            vts_ratio=observation.vts_ratio,
             hy_oas_tier=hy_oas_tier,
             hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
         )
@@ -631,7 +634,8 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
             # 毀損列僅以保守初始狀態覆寫修復，不得由它推進出擴張版
             if selector_day and prev_sel is None:
                 await _repair_selector_state(uid)
-            elif selector_day and prev_sel is not None:
+            # HY OAS 不可用時不推進選擇器，避免讀取失敗改動持久化的守門參數組
+            elif selector_day and prev_sel is not None and hy_state.data_available:
                 mode = await _read_profile_mode(uid)
                 user_observation = _RegimeObservation()
                 if mode == PROFILE_MODE_AUTO:

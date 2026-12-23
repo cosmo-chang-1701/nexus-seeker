@@ -41,8 +41,13 @@ REASON_DEBOUNCING = "DEBOUNCING"
 REASON_ACTIVE = "ACTIVE"
 REASON_GUARD_HOLD = "GUARD_HOLD"
 REASON_HY_OAS_LOCKED = "HY_OAS_LOCKED"
+# 黃燈造成的降檔在黃燈解除後、重新升檔前的標記：期間沿用擴張版 guard
+REASON_HY_CAUTION_CARRY = "HY_CAUTION_CARRY"
+_CAUTION_CARRY_REASONS: frozenset[str] = frozenset(
+    {REASON_HY_OAS_LOCKED, REASON_HY_CAUTION_CARRY}
+)
 
-_HY_OAS_LOCKED_TIERS: frozenset[str] = frozenset({"REDUCE", "SYSTEMIC"})
+_HY_OAS_LOCKED_TIERS: frozenset[str] = frozenset({"CAUTION", "REDUCE", "SYSTEMIC"})
 
 # 燈號字串與 mdd_guard 的 STATE_* 相同（葉模組不得匯入它）
 _MDD_NORMAL = "NORMAL"
@@ -200,6 +205,8 @@ class ProfileObservation:
     unlock_full_cc: Optional[bool] = None
     hy_oas_tier: Optional[HyOasTier] = None
     hy_oas_hysteresis_locked: bool = False
+    # 未經 HY OAS 路由疊加的原始 VTS；黃燈時用來辨識期限倒掛
+    vts_ratio: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -238,7 +245,7 @@ def _dd_above(last_dd: Optional[float], threshold: float) -> bool:
 def _is_hy_oas_locked(
     hy_oas_tier: Optional[str], hy_oas_hysteresis_locked: bool
 ) -> bool:
-    """HY OAS 實質減碼／系統性壓力或遲滯鎖定時，強制鎖定基準模式。"""
+    """HY OAS 任何非綠燈層級或遲滯鎖定時，新進場強制鎖定基準模式。"""
     return hy_oas_hysteresis_locked is True or hy_oas_tier in _HY_OAS_LOCKED_TIERS
 
 
@@ -246,6 +253,11 @@ def _entry_blocker(obs: ProfileObservation) -> Optional[str]:
     """回傳第一個不成立的維持／升檔條件；全部成立回 None。"""
     if _is_hy_oas_locked(obs.hy_oas_tier, obs.hy_oas_hysteresis_locked):
         return REASON_HY_OAS_LOCKED
+    return _market_blocker(obs)
+
+
+def _market_blocker(obs: ProfileObservation) -> Optional[str]:
+    """HY OAS 以外的阻擋條件。"""
     if obs.regime != "A":
         return REASON_REGIME_NOT_A
     buffer_pct = obs.spx_buffer_pct
@@ -254,7 +266,12 @@ def _entry_blocker(obs: ProfileObservation) -> Optional[str]:
         and buffer_pct > UNLOCK_MIN_BUFFER_PCT + _BUFFER_EPS
     ):
         return REASON_BUFFER_LOW
-    if obs.unlock_aggressive_equity is not True:
+    # 黃燈時路由疊加必定關閉解鎖旗標，改以原始 VTS 判定（倒掛或未知即不成立）
+    if obs.hy_oas_tier == "CAUTION":
+        vts = obs.vts_ratio
+        if not (_is_finite_number(vts) and vts <= UNLOCK_MAX_VTS_RATIO + _BUFFER_EPS):
+            return REASON_UNLOCK_FALSE
+    elif obs.unlock_aggressive_equity is not True:
         return REASON_UNLOCK_FALSE
     if obs.mdd_state not in _ENTRY_OK_MDD_STATES:
         return REASON_MDD_RED_OR_UNKNOWN
@@ -322,11 +339,33 @@ def select_regime_profile(
             else:
                 reason = REASON_DEBOUNCING
 
-    hy_locked = _is_hy_oas_locked(obs.hy_oas_tier, obs.hy_oas_hysteresis_locked)
     guard: ProfileName = entry
-    if not hy_locked and entry != "AGGRESSIVE" and prev.guard_profile == "AGGRESSIVE":
+    # 黃燈只鎖進場參數組；🟠／🔴 與「綠燈仍鎖定」才解除降檔遲滯
+    hy_releases_guard = obs.hy_oas_tier != "CAUTION" and _is_hy_oas_locked(
+        obs.hy_oas_tier, obs.hy_oas_hysteresis_locked
+    )
+    if (
+        not hy_releases_guard
+        and entry != "AGGRESSIVE"
+        and prev.guard_profile == "AGGRESSIVE"
+    ):
+        # 只因黃燈造成的降檔，不論回撤多少都不改持久化的 guard
+        caused_by_caution = prev.reason_code in _CAUTION_CARRY_REASONS or (
+            obs.hy_oas_tier == "CAUTION" and prev.entry_profile == "AGGRESSIVE"
+        )
         recovered = _dd_above(obs.last_dd, REGIME_PROFILE_CONSERVATIVE.mdd_yellow_dd)
-        if not (recovered and obs.mdd_state != _MDD_RED):
+        if (
+            mode == PROFILE_MODE_AUTO
+            and caused_by_caution
+            and _market_blocker(obs) is None
+        ):
+            guard = "AGGRESSIVE"
+            reason = (
+                REASON_HY_OAS_LOCKED
+                if obs.hy_oas_tier == "CAUTION"
+                else REASON_HY_CAUTION_CARRY
+            )
+        elif not (recovered and obs.mdd_state != _MDD_RED):
             guard = "AGGRESSIVE"
             reason = REASON_GUARD_HOLD
 
@@ -390,6 +429,10 @@ def reason_text(state: ProfileSelectorState) -> str:
         return "體制未知"
     if code == REASON_DEBOUNCING:
         return f"升檔確認中 {state.upgrade_streak}/{UPGRADE_DEBOUNCE_EOD_COUNT}"
+    if code == REASON_HY_CAUTION_CARRY:
+        return (
+            f"黃燈解除後升檔確認中 {state.upgrade_streak}/{UPGRADE_DEBOUNCE_EOD_COUNT}"
+        )
     if code == REASON_GUARD_HOLD:
         line = f"{abs(REGIME_PROFILE_CONSERVATIVE.mdd_yellow_dd) * 100:.1f}"
         return f"降檔遲滯：MDD 門檻維持擴張版直到回撤回到 −{line}% 以上"
@@ -399,7 +442,7 @@ def reason_text(state: ProfileSelectorState) -> str:
         REASON_UNLOCK_FALSE: f"積極權益解鎖未成立（VTS > {UNLOCK_MAX_VTS_RATIO:.2f} 或未知）",
         REASON_MDD_RED_OR_UNKNOWN: "MDD 紅燈或狀態未知",
         REASON_MDD_NOT_RECOVERED: "MDD 非正常燈號或回撤未回到黃燈線以上",
-        REASON_HY_OAS_LOCKED: "HY OAS 節流鎖定基準模式（實質減碼／系統性壓力或遲滯鎖定）",
+        REASON_HY_OAS_LOCKED: "HY OAS 節流鎖定基準模式（黃燈以上或遲滯鎖定）",
         REASON_ACTIVE: "條件成立",
     }.get(code, _TEXT_NOT_EVALUATED)
 

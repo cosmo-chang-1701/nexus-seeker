@@ -40,7 +40,13 @@ from .structural_signals import (
     _resolve_canonical_anchor_base,
     evaluate_option_dte_tier,
 )
-from .transition_engine import evaluate_transition_for_position
+from .transition_engine import (
+    evaluate_transition_for_position,
+    improves_ratchet_stop,
+    is_stop_behind_price,
+    spot_breakeven_gate,
+    usable_atr_1d,
+)
 
 
 def apply_ivr_strategy_overlay_impl(
@@ -105,6 +111,10 @@ def resolve_short_anchor(metrics: Mapping[str, Any]) -> Tuple[float, float]:
         effective_support_floor = spot * 0.95
 
     return anchor_short, effective_support_floor
+
+
+def _breakeven_held_reason(basis: str) -> str:
+    return f"🛡️ **SL-動態保本暫緩**：{basis}，本輪維持現有停損，續抱 HOLD。"
 
 
 class _AntiWashoutMixin:
@@ -241,6 +251,7 @@ class _AntiWashoutMixin:
         metrics: dict,
         tp1_ratio: float = _MICROSTRUCTURE_TP1_RATIO,
         anchor_base: float = 0.0,
+        asset_class: str = "SPOT",
     ) -> Tuple[Optional[str], float, str, Optional[float]]:
         """微觀結構出場決策矩陣 - 止盈分層 (TP1/TP2/TP3)。
 
@@ -249,7 +260,10 @@ class _AntiWashoutMixin:
         (tier_name 或 None, sell_ratio, reason_text, new_stop_level)。
         new_stop_level 僅 TP1 趨勢豁免（見下）會有值，語意與 SL-動態保本一致：
         本輪不平倉，改為棘輪停損上移的候選值，供呼叫端寫入
-        `dynamic_state_patch["ratchet_stop"]`。
+        `dynamic_state_patch["ratchet_stop"]`。豁免成立但無可安全上移的停損時，
+        回傳 tier=None、new_stop_level=None 且 reason 非空（HOLD、停損不變）。
+
+        asset_class：現貨 (SPOT) 的成本價須通過保本閘門才納入停損候選。
 
         tp1_ratio：TP1 執行比例，預設為現行 _MICROSTRUCTURE_TP1_RATIO (50%)。
         呼叫端 (check_satellite_rebalancing_impl) 依使用者 risk_appetite 解析出
@@ -354,12 +368,38 @@ class _AntiWashoutMixin:
             )
             if trend_exempt:
                 avg_cost = float(metrics.get("avg_cost", 0.0))
-                # 只在能算出有意義的棘輪停損時才豁免；anchor_base 與 avg_cost
-                # 皆不可得時無法安全抬停損，fail-safe 退回正常 TP1 減碼——
-                # 寧可少豁免一次，也不讓部位在無停損保護下裸奔續抱。
-                stop_candidates = [v for v in (avg_cost, anchor_base) if v > 0]
-                if stop_candidates:
-                    new_stop = max(stop_candidates)
+                # 現貨未達保本門檻時，停損候選只用結構錨點（不含成本）。
+                gate_note = ""
+                cost_candidate = avg_cost
+                if asset_class != "OPTIONS":
+                    gate = spot_breakeven_gate(metrics, avg_cost=avg_cost, side="LONG")
+                    gate_note = f"（{gate.reason}）"
+                    if not gate.allowed:
+                        cost_candidate = 0.0
+                stop_candidates = [v for v in (cost_candidate, anchor_base) if v > 0]
+                # 期權無任何停損候選時維持原行為（退回正常 TP1）；現貨一律 HOLD，
+                # 不得因缺少錨點把豁免變成減碼。
+                if stop_candidates or asset_class != "OPTIONS":
+                    # 先濾掉不在現價下方的候選再取高；且只收緊既有棘輪停損
+                    candidate = max(
+                        (
+                            v
+                            for v in stop_candidates
+                            if is_stop_behind_price(v, spot, "LONG")
+                        ),
+                        default=0.0,
+                    )
+                    safe_stop: Optional[float] = (
+                        candidate
+                        if candidate > 0
+                        and improves_ratchet_stop(candidate, metrics, "LONG")
+                        else None
+                    )
+                    stop_note = (
+                        f"改為棘輪停損上移至 ${safe_stop:.2f}"
+                        if safe_stop is not None
+                        else "無可安全上移的停損錨點，維持現有停損"
+                    )
                     migration_pct = (
                         call_wall - previous_call_wall
                     ) / previous_call_wall
@@ -370,8 +410,8 @@ class _AntiWashoutMixin:
                         f"${previous_call_wall:.2f} → ${call_wall:.2f}（{migration_pct:+.1%}）"
                         f"快速上移、NetGEX {net_gex:+,.0f} 仍為正、現價 ${spot:.2f} 站穩 "
                         f"Session VWAP ${session_vwap:.2f}，判定趨勢仍在延伸，暫緩 TP1 "
-                        f"{tp1_ratio:.0%} 減碼，改為棘輪停損上移至 ${new_stop:.2f}。",
-                        new_stop,
+                        f"{tp1_ratio:.0%} 減碼，{stop_note}{gate_note}。",
+                        safe_stop,
                     )
             return (
                 "TP1",
@@ -397,6 +437,7 @@ class _AntiWashoutMixin:
 
         回傳 (tier_name 或 None, sell_ratio, reason_text, new_stop_level)。
         new_stop_level 僅 SL-動態保本 (HOLD，停損上移至保本點) 會有值。
+        進度已達但保本被擋下時回傳 tier=None 且 reason 非空（HOLD、停損不變）。
 
         空頭部位分流至鏡像版 `_evaluate_microstructure_sl_ladder_short()`。
         """
@@ -460,7 +501,19 @@ class _AntiWashoutMixin:
         if call_wall > anchor_base > 0 and spot > 0:
             progress = (spot - anchor_base) / (call_wall - anchor_base)
             if progress >= _MICROSTRUCTURE_SL_TRAILING_CALLWALL_PROGRESS_PCT:
+                gate_note = ""
+                if asset_class != "OPTIONS":
+                    gate = spot_breakeven_gate(metrics, avg_cost=avg_cost, side="LONG")
+                    if not gate.allowed:
+                        return None, 0.0, _breakeven_held_reason(gate.reason), None
+                    gate_note = f"（{gate.reason}）"
                 new_stop = anchor_base if avg_cost <= 0 else max(avg_cost, anchor_base)
+                if not is_stop_behind_price(new_stop, spot, "LONG"):
+                    held = f"保本點 ${new_stop:.2f} 未低於現價"
+                    return None, 0.0, _breakeven_held_reason(held), None
+                if not improves_ratchet_stop(new_stop, metrics, "LONG"):
+                    held = f"保本點 ${new_stop:.2f} 未優於現有停損"
+                    return None, 0.0, _breakeven_held_reason(held), None
                 approx_note = (
                     "（期權部位無單筆成本基礎資料，以結構錨點近似保本點）"
                     if avg_cost <= 0
@@ -471,7 +524,7 @@ class _AntiWashoutMixin:
                     0.0,
                     f"🛡️ **SL-動態保本**：現價距 Call Wall 空間已達 {progress:.0%}"
                     f"（>= {_MICROSTRUCTURE_SL_TRAILING_CALLWALL_PROGRESS_PCT:.0%}），"
-                    f"停損上移至保本點 ${new_stop:.2f}{approx_note}，"
+                    f"停損上移至保本點 ${new_stop:.2f}{approx_note}{gate_note}，"
                     "鎖定基礎成本，消除本金承險敞口。",
                     new_stop,
                 )
@@ -757,9 +810,21 @@ class _AntiWashoutMixin:
         if 0 < put_wall < anchor_short and spot > 0:
             progress = (anchor_short - spot) / (anchor_short - put_wall)
             if progress >= _MICROSTRUCTURE_SL_TRAILING_CALLWALL_PROGRESS_PCT:
+                gate_note = ""
+                if asset_class != "OPTIONS":
+                    gate = spot_breakeven_gate(metrics, avg_cost=avg_cost, side="SHORT")
+                    if not gate.allowed:
+                        return None, 0.0, _breakeven_held_reason(gate.reason), None
+                    gate_note = f"（{gate.reason}）"
                 new_stop = (
                     anchor_short if avg_cost <= 0 else min(avg_cost, anchor_short)
                 )
+                if not is_stop_behind_price(new_stop, spot, "SHORT"):
+                    held = f"保本點 ${new_stop:.2f} 未高於現價"
+                    return None, 0.0, _breakeven_held_reason(held), None
+                if not improves_ratchet_stop(new_stop, metrics, "SHORT"):
+                    held = f"保本點 ${new_stop:.2f} 未優於現有停損"
+                    return None, 0.0, _breakeven_held_reason(held), None
                 approx_note = (
                     "（期權部位無單筆成本基礎資料，以結構錨點近似保本點）"
                     if avg_cost <= 0
@@ -770,7 +835,7 @@ class _AntiWashoutMixin:
                     0.0,
                     f"🛡️ **SL-動態保本**：現價距 Put Wall 空間已達 {progress:.0%}"
                     f"（>= {_MICROSTRUCTURE_SL_TRAILING_CALLWALL_PROGRESS_PCT:.0%}），"
-                    f"停損下移至保本點 ${new_stop:.2f}{approx_note}，"
+                    f"停損下移至保本點 ${new_stop:.2f}{approx_note}{gate_note}，"
                     "鎖定基礎成本，消除本金承險敞口。",
                     new_stop,
                 )
@@ -989,7 +1054,12 @@ class _AntiWashoutMixin:
             system_conflict_note = sl_reason
             options_strategy = f"100% LIQUIDATE (轉入 {final_target})"
             fired_tier = sl_tier
-        elif sl_tier == "SL_TRAILING_BREAKEVEN" or tp_new_stop is not None:
+        elif (
+            sl_tier == "SL_TRAILING_BREAKEVEN"
+            or tp_new_stop is not None
+            # tier 為 None 而 reason 非空：趨勢豁免或保本暫緩，同樣 HOLD（不得落入 REDUCE）
+            or (sl_tier is None and bool(tp_reason or sl_reason))
+        ):
             # SL-動態保本與 TP1 趨勢豁免同屬「本輪不出場，改抬棘輪停損」的
             # HOLD 分支，合併於此以共用同一段呈現邏輯；兩者的候選停損取較高
             # 者（皆是保本/保護導向的下限，取高不會反過來壓低保護力道）。
@@ -1003,13 +1073,15 @@ class _AntiWashoutMixin:
                 fired_tier = sl_tier
                 if tp_new_stop is not None:
                     system_conflict_note += f"\n{tp_reason}"
-            else:
+            elif tp_reason:
                 system_conflict_note = tp_reason
                 fired_tier = "TP1_TREND_EXEMPT"
+            else:
+                system_conflict_note = sl_reason
             options_strategy = (
                 f"移動止盈 (保本) @ ${new_stop_level:.2f}"
                 if new_stop_level is not None
-                else "移動止盈 (保本)"
+                else "HOLD (停損不變)"
             )
         elif requested_action == "REDUCE":
             final_action = "REDUCE"
@@ -1162,7 +1234,10 @@ class _AntiWashoutMixin:
         )
 
         tp_tier_result = self._evaluate_microstructure_tp_ladder(
-            metrics, tp1_ratio=tp1_ratio, anchor_base=anchor_base
+            metrics,
+            tp1_ratio=tp1_ratio,
+            anchor_base=anchor_base,
+            asset_class=asset_class,
         )
         sl_tier_result = self._evaluate_microstructure_sl_ladder(
             metrics, anchor_base, stop_loss, asset_class
@@ -1824,6 +1899,22 @@ async def check_satellite_rebalancing_impl(
                 ),
             }
 
+            # 保本閘門的日線 ATR：缺值且現貨已浮盈時才補抓（日線快取，不強制
+            # 刷新）。另存鍵值，不改動 atr_14 以免影響停損距離等既有判定。
+            direction = (
+                -1.0 if engine._resolve_position_side(metrics) == "SHORT" else 1.0
+            )
+            if (
+                asset_class != "OPTIONS"
+                and usable_atr_1d(atr_14) is None
+                and avg_cost > 0
+                and spot > 0
+                and (spot - avg_cost) * direction > 0
+            ):
+                from market_analysis.atr_utils import fetch_atr_1d
+
+                metrics["breakeven_atr_1d"] = await fetch_atr_1d(symbol)
+
             # 微觀結構出場決策矩陣：TP 分層 (TP1/TP2/TP3) 與 SL 分層 (SL-結構
             # 失效/SL-狀態翻轉/SL-主力對沖/SL-動態保本)。兩者皆為純函式，
             # 於此處先行評估以決定是否需要進入本輪特殊評估路徑；
@@ -1838,9 +1929,9 @@ async def check_satellite_rebalancing_impl(
             stop_loss_gate, _limit_gate, extreme_gate = (
                 engine._compute_anti_washout_stop(anchor_base_gate, metrics)
             )
-            tp_tier, _tp_ratio, _tp_reason, tp_new_stop_gate = (
+            tp_tier, _tp_ratio, tp_reason_gate, _tp_new_stop_gate = (
                 engine._evaluate_microstructure_tp_ladder(
-                    metrics, anchor_base=anchor_base_gate
+                    metrics, anchor_base=anchor_base_gate, asset_class=asset_class
                 )
             )
 
@@ -1913,7 +2004,7 @@ async def check_satellite_rebalancing_impl(
                     )
                 )
 
-            sl_tier, _sl_ratio, _sl_reason, _sl_new_stop = (
+            sl_tier, _sl_ratio, sl_reason_gate, _sl_new_stop = (
                 engine._evaluate_microstructure_sl_ladder(
                     metrics, anchor_base_gate, stop_loss_gate, asset_class
                 )
@@ -1929,17 +2020,19 @@ async def check_satellite_rebalancing_impl(
             # price_15m_close 語意調整後，出現「軌道二已觸發卻無任何指令產出」
             # 的破口。
             #
-            # tp_new_stop_gate 一併納入閘門：TP1 趨勢豁免時 tp_tier 為 None（不
+            # tp_reason_gate 一併納入閘門：TP1 趨勢豁免時 tp_tier 為 None（不
             # 出場），若不納入，牆遷移 1%~3% 的灰帶（豁免已觸發，但 SL-動態
             # 保本的 50% 進度門檻尚未達標）會讓 tp_tier/sl_tier 同時為 None，
             # 整個報告產生流程被跳過——棘輪停損就算算出來也永遠傳不到派發端，
-            # 部位在這個本應受保護的區間反而裸奔。
+            # 部位在這個本應受保護的區間反而裸奔。sl_reason_gate 同理：保本被
+            # 擋下時須維持 HOLD，不得掉進下方比例控管變成 REDUCE。
             if (
                 tp_tier is not None
                 or sl_tier is not None
                 or is_iv_bubble
                 or is_extreme_breach_gate
-                or tp_new_stop_gate is not None
+                or bool(tp_reason_gate)
+                or bool(sl_reason_gate)
             ):
                 satellite_symbols = {
                     str(a.get("symbol", "")).upper()
@@ -1982,6 +2075,22 @@ async def check_satellite_rebalancing_impl(
                     asset_class,
                     stop_loss_gate,
                 )
+                # 唯一起因是保本暫緩或無可上移停損的趨勢豁免時不發卡：HOLD 卡與
+                # 真正的保本卡共用去重鍵，會讓當日稍後達標的保本卡被壓掉。
+                # 仍須 continue，不得落入下方比例控管變成 REDUCE。
+                if (
+                    report["final_action"] == "HOLD"
+                    and report["new_ratchet_stop"] is None
+                    and tp_tier is None
+                    and sl_tier is None
+                    and not is_iv_bubble
+                    and not is_extreme_breach_gate
+                ):
+                    logger.info(
+                        f"[{symbol}] 停損不上移、本輪不推播: "
+                        f"{tp_reason_gate or sl_reason_gate}"
+                    )
+                    continue
                 default_sell_ratio = report.get("sell_ratio", 0.0) or 0.0
                 tier_instruction = _net_and_build_rebalance_instruction(
                     engine,

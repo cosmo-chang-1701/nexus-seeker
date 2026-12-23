@@ -17,6 +17,7 @@ from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     TIER1_PSQ_MIN_PCT,
 )
 from market_analysis.hy_oas_throttle import (
+    TIER_CAUTION,
     TIER_REDUCE,
     TIER_SYSTEMIC,
     HyOasTier,
@@ -166,7 +167,7 @@ def _apply_hy_oas_overlay(
     unlock_eq = decision.unlock_aggressive_equity
     suspected_c = decision.suspected_regime_c
 
-    if eff_tier == TIER_REDUCE:
+    if eff_tier in (TIER_CAUTION, TIER_REDUCE):
         unlock_eq = False
         if _vts_blocks_ch4(vts_ratio):
             allow_ch4 = False

@@ -1278,7 +1278,10 @@ def test_build_radar_scan_embed() -> None:
                 "expected_move_weekly": 17.05,
             },
             "skew": 1.1,
-            "max_pain": {"max_pain": 492.50},
+            "max_pain": {
+                "max_pain": 492.50,
+                "expiry": (datetime.now() + timedelta(days=10)).strftime("%Y-%m-%d"),
+            },
             "psq_matrix": {
                 "D": {"momentum_value": -2.0, "momentum_color": "Red"},
                 "15m": {"momentum_value": -1.0, "momentum_color": "Red"},
@@ -1292,7 +1295,10 @@ def test_build_radar_scan_embed() -> None:
                 "expected_move_weekly": 44.21,
             },
             "skew": 1.1,
-            "max_pain": {"max_pain": 225.00},
+            "max_pain": {
+                "max_pain": 225.00,
+                "expiry": (datetime.now() + timedelta(days=10)).strftime("%Y-%m-%d"),
+            },
             "psq_matrix": {
                 "D": {"momentum_value": 2.0, "momentum_color": "LightBlue"},
                 "15m": {"momentum_value": 1.0, "momentum_color": "LightBlue"},

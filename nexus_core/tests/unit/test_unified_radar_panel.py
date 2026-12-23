@@ -1,3 +1,4 @@
+from datetime import date, timedelta
 from typing import Any
 import pytest
 from unittest.mock import AsyncMock, patch, MagicMock, PropertyMock
@@ -16,6 +17,9 @@ from cogs.unified_terminal.batch_scan_view import (
     BatchScanPaginatedView,
     BatchScanWarningButton,
 )
+
+# 磁吸判讀只採 DTE >= 5 的到期日
+_FAR_EXPIRY = (date.today() + timedelta(days=10)).isoformat()
 
 
 @pytest.fixture
@@ -260,7 +264,7 @@ async def test_execute_unified_scan_squeeze_mode_filter(
                     return {
                         "symbol": "AAPL",
                         "quote": {"c": 105.0},
-                        "max_pain": {"max_pain": 100.0},
+                        "max_pain": {"max_pain": 100.0, "expiry": _FAR_EXPIRY},
                         "psq_result": {"is_squeezing": True, "momentum_value": 1.2},
                         "gex_profile_data": {"put_wall": 100.0},
                         "uoa": [],
@@ -269,7 +273,7 @@ async def test_execute_unified_scan_squeeze_mode_filter(
                     return {
                         "symbol": "TSLA",
                         "quote": {"c": 105.0},
-                        "max_pain": {"max_pain": 100.0},
+                        "max_pain": {"max_pain": 100.0, "expiry": _FAR_EXPIRY},
                         "psq_result": {"is_squeezing": False, "momentum_value": 1.2},
                         "gex_profile_data": {"put_wall": 100.0},
                         "uoa": [],
@@ -325,6 +329,7 @@ async def test_execute_unified_scan_magnetic_filters(
                     {"symbol": "NVDA"},
                     {"symbol": "TSLA"},
                     {"symbol": "AMD"},
+                    {"symbol": "MSFT"},
                 ]
 
             return func(*args, **kwargs)
@@ -339,7 +344,10 @@ async def test_execute_unified_scan_magnetic_filters(
                     return {
                         "symbol": "AAPL",
                         "quote": {"c": 115.0},
-                        "max_pain": {"max_pain": 100.0},  # dev = 15.0/100 = 0.15 > 0.10
+                        "max_pain": {
+                            "max_pain": 100.0,
+                            "expiry": _FAR_EXPIRY,
+                        },  # dev = 15.0/100 = 0.15 > 0.10
                         "gex_profile_data": {"put_wall": 110.0},  # price 115 >= 110
                         "volume_poc": 110.5,  # abs(110.5 - 110)/110 = 0.0045 < 0.01
                         "dp_poc": 110.5,
@@ -349,7 +357,10 @@ async def test_execute_unified_scan_magnetic_filters(
                     return {
                         "symbol": "NVDA",
                         "quote": {"c": 105.0},
-                        "max_pain": {"max_pain": 100.0},  # dev = 5/100 = 0.05 <= 0.10
+                        "max_pain": {
+                            "max_pain": 100.0,
+                            "expiry": _FAR_EXPIRY,
+                        },  # dev = 5/100 = 0.05 <= 0.10
                         "gex_profile_data": {"put_wall": 100.0},
                         "volume_poc": 100.5,
                         "dp_poc": 100.5,
@@ -359,7 +370,10 @@ async def test_execute_unified_scan_magnetic_filters(
                     return {
                         "symbol": "TSLA",
                         "quote": {"c": 95.0},
-                        "max_pain": {"max_pain": 80.0},  # dev = 15/80 > 0.10
+                        "max_pain": {
+                            "max_pain": 80.0,
+                            "expiry": _FAR_EXPIRY,
+                        },  # dev = 15/80 > 0.10
                         "gex_profile_data": {"put_wall": 100.0},  # price 95 < 100
                         "volume_poc": 100.5,
                         "dp_poc": 100.5,
@@ -369,10 +383,26 @@ async def test_execute_unified_scan_magnetic_filters(
                     return {
                         "symbol": "AMD",
                         "quote": {"c": 115.0},
-                        "max_pain": {"max_pain": 100.0},  # dev = 0.15 > 0.10
+                        "max_pain": {
+                            "max_pain": 100.0,
+                            "expiry": _FAR_EXPIRY,
+                        },  # dev = 0.15 > 0.10
                         "gex_profile_data": {"put_wall": 110.0},
                         "volume_poc": 115.0,  # abs(115 - 110)/110 = 5/110 = 0.045 >= 0.01
                         "dp_poc": 115.0,
+                    }
+                elif sym == "MSFT":
+                    # 僅有 DTE < 5 的痛點：其餘條件全過，仍不得通過磁吸過濾
+                    return {
+                        "symbol": "MSFT",
+                        "quote": {"c": 115.0},
+                        "max_pain": {
+                            "max_pain": 100.0,
+                            "expiry": (date.today() + timedelta(days=2)).isoformat(),
+                        },
+                        "gex_profile_data": {"put_wall": 110.0},
+                        "volume_poc": 110.5,
+                        "dp_poc": 110.5,
                     }
                 return None
 
@@ -426,7 +456,7 @@ async def test_batch_scan_magnetic_filters_backward_compatible_with_dp_poc(
                 return {
                     "symbol": "AAPL",
                     "quote": {"c": 115.0},
-                    "max_pain": {"max_pain": 100.0},
+                    "max_pain": {"max_pain": 100.0, "expiry": _FAR_EXPIRY},
                     "gex_profile_data": {"put_wall": 110.0},
                     "dp_poc": 110.5,  # 僅提供舊版 dp_poc
                 }
@@ -477,7 +507,7 @@ async def test_batch_scan_alpha_filters_and_pagination(
             "symbol": sym,
             "quote": {"c": 90.0 if is_valid else 110.0},
             "ma20": 100.0,
-            "max_pain": {"max_pain": 100.0},
+            "max_pain": {"max_pain": 100.0, "expiry": _FAR_EXPIRY},
             "volume_poc": 100.0,
             "dp_poc": 100.0,
             "uoa": [{"trade_type": "SWEEP", "delta": 1.5 if is_valid else 0.5}],
@@ -544,7 +574,7 @@ async def test_batch_scan_reports_error_when_send_fails(
             "symbol": sym,
             "quote": {"c": 100.0},
             "ma20": 100.0,
-            "max_pain": {"max_pain": 100.0},
+            "max_pain": {"max_pain": 100.0, "expiry": _FAR_EXPIRY},
             "volume_poc": 100.0,
             "dp_poc": 100.0,
             "uoa": [],

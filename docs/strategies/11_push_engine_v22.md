@@ -559,7 +559,7 @@ $$
    - **−15% 跳空損失（資訊揭露）**：以最終股數 $n$ 計，$\text{GapLoss\%} = n \times S \times 15\% / \text{NAV}$（`CH4_GAP_SHOCK_PCT = 15.0`，`common.py::gap_shock_loss_pct_of_nav`），寫入決策 notes 與 P1 卡；不影響股數，僅供總經前夕保留例外（見 §2.6）與使用者判讀。
 
 4. **持倉出場與管理紀律（`exits_positions.py` + `silence_gate.py`）**：
-   - **保本鎖定（`evaluate_ch4_breakeven_lock` → `CH4_ACTION_BREAKEVEN_LOCK`, P0）**：觸發浮盈依進場路徑而定（`common.ch4_breakeven_trigger_pct(path, profile)`）：**路徑 A 且當下進場參數組為基準組（`CONSERVATIVE`）為 `+3.0%`（`CH4_PATH_A_CONSERVATIVE_BREAKEVEN_PCT`）**；路徑 B、路徑 C（`CH4_PATH_C_BREAKEVEN_PCT = 2.5`）、擴張組各路徑，以及**路徑未知（舊持倉或缺 `ch4_path`）一律 `+2.5%`**（`CH4_BREAKEVEN_TRIGGER_GAIN_PCT = 2.5`，與兩組 `ch4_breakeven_trigger_gain_pct = 2.5` 一致）。出場規則採**檢核當下**的參數組，而非進場當時的參數組，因此模式切換後，日後出場判定的門檻可能與進場時不同。P1 進場私訊**不顯示**保本百分比；路徑 A 的評估診斷備註（`notes`）寫為「浮盈 +X% 立即上移保本鎖（保本門檻依出場檢查當下的模式判定）」，其中 X 取自進場當下的參數組。進場當下的門檻不入庫（若要存入需遷移，待使用者決定）。帳面浮盈達標或現價觸及第一道 CallWall（且現價嚴格高於保本目標）時，建議將 `STOP MARKET` 上移至 $\text{round}(\text{Entry} \times 1.002, 2)$（`CH4_BREAKEVEN_LOCK_MULT = 1.002`，即 `+0.2%`）；既有停損已達標則不重複觸發；**保本卡每個持倉只送一張**（`breakeven_notified_date`）。**鎖定狀態不再由送卡決定**：持倉同步（§3.8.1）只在使用者已登記一張有效的保護性 STOP 委託，且停損價 $\ge \text{round}(\text{avg\_cost} \times 1.002, 2)$ 時才把 `breakeven_locked` 設為真；沒有登記 STOP 委託則持倉不算保本鎖定（T+3／T+4 時間停損與總經前夕清倉規則仍適用），保本卡照送一次但不鎖定。P0 卡使用 `CH4_ACTION_BREAKEVEN_LOCK` 專屬中繼資料（`_CH4_P0_ACTION_META`，標題「通道 4 保本鎖定」，預設紅字提示立即將 `STOP MARKET` 上移至 `+0.2%` 保本鎖定價）。
+   - **保本鎖定（`evaluate_ch4_breakeven_lock` → `CH4_ACTION_BREAKEVEN_LOCK`, P0）**：觸發浮盈依進場路徑而定（`common.ch4_breakeven_trigger_pct(path, profile)`）：**路徑 A 且當下進場參數組為基準組（`CONSERVATIVE`）為 `+3.0%`（`CH4_PATH_A_CONSERVATIVE_BREAKEVEN_PCT`）**；路徑 B、路徑 C（`CH4_PATH_C_BREAKEVEN_PCT = 2.5`）、擴張組各路徑，以及**路徑未知（舊持倉或缺 `ch4_path`）一律 `+2.5%`**（`CH4_BREAKEVEN_TRIGGER_GAIN_PCT = 2.5`，與兩組 `ch4_breakeven_trigger_gain_pct = 2.5` 一致）。出場規則採**檢核當下**的參數組，而非進場當時的參數組，因此模式切換後，日後出場判定的門檻可能與進場時不同。P1 進場私訊**不顯示**保本百分比；路徑 A 的評估診斷備註（`notes`）寫為「浮盈 +X% 且達 +1R 或 1.0×ATR(1D) 後才上移保本鎖（保本門檻依出場檢查當下的模式判定）」，其中 X 取自進場當下的參數組。進場當下的門檻不入庫（若要存入需遷移，待使用者決定）。帳面浮盈達標或現價觸及第一道 CallWall（且現價嚴格高於保本目標）時，建議將 `STOP MARKET` 上移至 $\text{round}(\text{Entry} \times 1.002, 2)$（`CH4_BREAKEVEN_LOCK_MULT = 1.002`，即 `+0.2%`）；既有停損已達標則不重複觸發。**必要條件（`breakeven_gate.can_move_breakeven_stop`）**：上述觸發（百分比或 CallWall）成立後，另須浮盈 $\ge 1R$（$R = \text{avg\_cost} - $ **進場卡的初始停損**，不取之後上移過的登記停損）**或** $\ge 1.0 \times \text{ATR(1D)}$，任一可用項達標即可；兩項皆缺（無進場卡、讀取失敗、無停損、$R \le 0$、ATR 抓取逾時或失敗）一律不提示，維持初始停損且不寫 `breakeven_notified_date`，下一輪再判定。本條件只會讓提示比原觸發更晚；允許時卡片原因列附達標依據，備註「上移後即符合浮盈金字塔加碼條件 1」。進場卡與 ATR 僅在浮盈為正且尚未通知時讀取。**保本卡每個持倉只送一張**（`breakeven_notified_date`）。**鎖定狀態不再由送卡決定**：持倉同步（§3.8.1）只在使用者已登記一張有效的保護性 STOP 委託，且停損價 $\ge \text{round}(\text{avg\_cost} \times 1.002, 2)$ 時才把 `breakeven_locked` 設為真；沒有登記 STOP 委託則持倉不算保本鎖定（T+3／T+4 時間停損與總經前夕清倉規則仍適用），保本卡照送一次但不鎖定。P0 卡使用 `CH4_ACTION_BREAKEVEN_LOCK` 專屬中繼資料（`_CH4_P0_ACTION_META`，標題「通道 4 保本鎖定」，預設紅字提示浮盈達標且達 +1R 或 1.0×ATR(1D) 後將 `STOP MARKET` 上移至 `+0.2%` 保本鎖定價）。
    - **T+3 時間停損（`evaluate_ch4_time_stop` → `CH4_ACTION_TIME_STOP`, P0）**：持有交易日數 $\ge 3$（`CH4_MAX_HOLD_TRADING_DAYS = 3`），且未突破上方阻力（`broke_resistance = False`）且未鎖定保本停損（`breakeven_locked = False`）時，盤後寫入 `ACTION_CH4_TIME_STOP`（`schedule_next_day = True`），於次交易日 `09:55 ET` 提醒、`10:00–10:15 ET`（冬令 `23:00–23:15`／夏令 `22:00–22:15 UTC+8`）清倉轉泊 BOXX。
    - **體制 C / MDD 強制清倉（`evaluate_ch4_regime_or_mdd_exit` → `LIQUIDATE_CH4`, P0）**：體制 C、MDD 黃／紅燈或 30 日 MDD $\le -5.0\%$ 立即觸發 P0 清倉轉泊 BOXX；體制 B 深負且 MDD 健康時免強平。
    - **總經前夕可執行尾盤平倉（`evaluate_ch4_macro_overnight_flatten` → `CH4_MACRO_FLATTEN`, P0）**：見 §2.6。
@@ -601,7 +601,7 @@ $$
 $$
 
      停損寬度仍須 $\le 8.5\%$（`CH4_STOP_MAX_PCT`），超過放棄；$T+0$ 超標時僅在 notes 註記「T+0 停損超標：本日放棄，T+1 起依當時價位重新評估（無專屬追蹤）」。股數、名目與風險上限、−15% 跳空揭露與零股禁 CC／−3x 與路徑 A／B 相同。
-   - **保本卡觸發**：浮盈 $+2.5\%$（`CH4_PATH_C_BREAKEVEN_PCT`；不鎖定，見第 4 點）。
+   - **保本卡觸發**：浮盈 $+2.5\%$（`CH4_PATH_C_BREAKEVEN_PCT`）且達 +1R 或 $1.0 \times$ ATR(1D)（不鎖定，見第 4 點）。
    - **資料對映（`services/push_engine_ch4_pathc_inputs.py::load_path_c_market_data`，唯讀、永不拋例外、缺口記於 `data_gaps`）**：
      - T0 與天數：`earnings_surprise` 中 `status = 'PROCESSED'` 的最新一列；`BMO` 取公告日、`AMC` 取公告日之後的下一個 NYSE 交易日，`UNKNOWN` 或無法解析即缺值。
      - 雙 beat：同列的 `eps_surprise_pct` 與 `revenue_surprise_pct` 皆 $> 0$；上修指引：同期 `guidance_extraction.tone_delta_score` $> 0$。
@@ -688,7 +688,7 @@ $$
 
 #### 通道 4 出場與總經前夕保留
 
-- 保本鎖浮盈門檻與時間停損天數取**當下生效**的進場參數組，不固定在進場時點。體制離開 A 或解鎖失效後，既有部位立即改用基準組規則（保本觸發 +2.5%、路徑 A 為 +3.0%；T+3）。基準與擴張的 `ch4_breakeven_trigger_gain_pct` 兩組現均為 +2.5%，路徑 A 在基準組另有 +3.0% 的路徑覆寫（§2.23）。
+- 保本鎖浮盈門檻與時間停損天數取**當下生效**的進場參數組，不固定在進場時點。體制離開 A 或解鎖失效後，既有部位立即改用基準組規則（保本觸發 +2.5%、路徑 A 為 +3.0%；T+3）。兩組皆另須達 +1R 或 1.0×ATR(1D)（§2.23 第 4 點）。基準與擴張的 `ch4_breakeven_trigger_gain_pct` 兩組現均為 +2.5%，路徑 A 在基準組另有 +3.0% 的路徑覆寫（§2.23）。
 - MDD 強平門檻取守門參數組（基準 −5.0%、擴張 −8.5%）；黃／紅燈與體制 C 照舊強平。
 - 總經前夕尾盤平倉的例外（依序）：(1) 停損已上移至保本（兩組相同）；(2) 低風險例外，基準 MDD > −2.0% 且 −15% 跳空損失 < 0.50% NAV，擴張 > −3.5% 且 < 0.75%；(3) **僅擴張組**：浮盈 ≥ +1.5% 且有 STOP MARKET 保護。
 - 「有 STOP MARKET 保護」以**使用者自填的 `active_orders`** 判定：同標的、`SELL`、`STOP`、`GTC_90`、`stop_price` > 0 且單一委託數量涵蓋全部引擎持股。這**不是券商確認**；委託建立時間 `created_at` 超過 90 天、缺值或無法解析者，視為已失效、不算隔夜保護；讀取失敗或缺值亦視為沒有保護。
@@ -710,6 +710,25 @@ $$
 | :--- | :--- |
 | 實推（LIVE） | 30D MDD 守門燈號、戰報欄位與黃／紅燈推播（守門組門檻；黃燈倉位文字取收盤持久化的進場組且模式為自動擴張，不看即時體制）；T+1 准入卡的第一段股數、槽位、BOXX 下限與黃燈標籤；**通道 1 確認期自選評估與卡片**（§3.9，含動態評分、段位／槽位／BOXX 下限，惟因 UOA 掃單階梯未接線實際不出 `ENTRY`）；**通道 2（`STAGE0`）尾盤期與通道 3（`RS_LEADER`）確認期自選掃描與卡片**（§3.9，含體制 B 雙軌合併上限與跨通道預算守門；惟如前段所述，擴張組只在即時體制 A 生效，體制 B 與通道 2／3 擴張參數在現行切換規則下實際不可達）；**通道 4 短線雙週期反轉共振（`CH4_DUAL_RESONANCE`）新倉進場掃描與卡片**（§3.9，含跨通道權益預算與總經 48h→8h 縮窗豁免門檻）；**通道 1／2／3 追蹤持倉出場與通道 4 持倉守護**（§3.8：`evaluate_tail_confirmation`、`evaluate_rs_leader_regime_exit`、`evaluate_stage0_time_stop`、`evaluate_post_close_breakdown`／`ACTION_BREAKDOWN_EXECUTE`，以及通道 4 保本卡（基準／擴張 2.5%，基準組路徑 A 為 3.0%）、T+3／T+4 時間停損、總經尾盤例外、MDD 強平；`PUSH_ENGINE_DRY_RUN_LOG_ENABLED` 開啟時同步寫入診斷稽核日誌） |
 | 僅純函式（無執行期呼叫端） | CC 開倉 Delta 區間（0.20–0.25 → 0.25–0.30；CC 平倉規則兩組相同） |
+
+### 2.25 個股倉位分級：5 檔硬頂、Tier 2 與升級（`position_tiers.py`，尚未接線）
+
+> **尚未接線**：以下為無 I/O 純函式，目前沒有任何呼叫端，不影響任何推播。
+
+- **5 檔硬頂**：計槽 = Tier 1（含留存舊 Tier 1）+ Tier 2 + 第 0 段探針，以標的去重（多層以 Tier 1 計），股數 $\neq 0$ 或缺值即計；不含 `SPY`、`QQQ`、`BOXX`。$\ge 5$ 一律阻擋新標的。子上限：Tier 2 最多 2 檔、探針共用 1 槽。
+- **Tier 2 上限**（佔 NAV）：單檔 `HIGH_COMPRESSION_BREAKOUT` 1.5%、`MTF_PS_PULLBACK` 3.0%；合計名目 5.0%；單筆風險 0.25%、兩檔合計 0.45%。股數：
+
+$$
+N = \Big\lfloor \min\Big(\frac{\text{NAV} \times cap}{P},\ \frac{\text{剩餘名目}}{P},\ \frac{\min(0.0025 \times \text{NAV},\ \text{剩餘風險})}{P - Stop}\Big) \Big\rfloor
+$$
+
+- **停損**：$Stop = \max(P - 1.5 \times \text{ATR}_{1D},\ L_{5\sim10d},\ 0.915 P)$；通道 1 停損較緊時採用。
+- **閘門**：僅體制 A／B、HY OAS 🟢 且非恢復鎖定、MDD `NORMAL`、逃生閥 `INACTIVE`、無當日多單停損、當日主動 $< 3$ 筆；任一缺值即關閉（0%）。標的已持有不得經 Tier 2 加碼。
+- **技術**：`W／3D／D` 至少 2 個正向且日收盤 $\ge$ `21 EMA`；VWAP 與 15m 動能不否決。
+- **事件**：黑窗內僅 `PCE`、`CPI` 豁免（`TIER2_MACRO_EXEMPT`）；財報距今 0–2 個美東日曆日阻擋，財報日未知放行並附註。
+- **`DTE <= 2` 佔比** $\ge 50\%$ 或缺值：`WARNING` 且停用末日牆停利／R/R，不阻擋。
+- **體制 B 雙門檻**：剩餘名目 $= \max(0,\ 5\% \times \text{NAV} - \text{舊 Tier 1 市值} - \text{Tier 2 市值})$，且總槽 $< 5$、Tier 2 $< 2$。體制 A 不扣 Tier 1。任一個股市值缺值則額度為 0。同標的跨層時，批次自身層級或標的生效層級任一屬計費層級即計入名目與風險。
+- **升級 Tier 1**：體制 B 回 `BLOCK_TIER2_NO_PYRAMID_IN_REGIME_B`；須浮盈 $\ge +1R$、體制 A 積極模式、金字塔三條件、該標的每筆股數 $> 0$，且通過上述帳戶層閘門。升級後 Tier 2 檔數與額度釋出、總檔數不變。Tier 1 已 5 檔則阻擋並列汰弱序：(1) 空間耗盡 (2) 日收破 `8 EMA` 未站回 (3) 浮盈最低（缺值排同層最前）。
 
 ## 3. 決策邏輯與狀態機 / 流程圖
 
@@ -1216,6 +1235,8 @@ flowchart TD
 | `PRICE_EPS` | 1e-9 | 持倉出場價格比較容差（嚴格低於須扣除容差） | `nexus_core/market_analysis/push_engine/exits_positions.py` |
 | `CH4_BREAKEVEN_TRIGGER_GAIN_PCT`／`CH4_BREAKEVEN_LOCK_MULT` | `2.5`／`1.002` | 通道 4 保本鎖定浮盈觸發門檻（預設 +2.5%；路徑未知亦用此值）與 STOP MARKET 上移倍率（+0.2%） | `nexus_core/market_analysis/push_engine/exits_positions.py`、`nexus_core/market_analysis/push_engine/channel4_catalyst_rebound.py` |
 | `CH4_PATH_A_CONSERVATIVE_BREAKEVEN_PCT`／`CH4_PATH_C_BREAKEVEN_PCT` | `3.0`／`2.5` | 通道 4 保本鎖依路徑：基準組路徑 A 為 +3.0%；路徑 C 為 +2.5%；路徑 B、擴張組與路徑未知取 `ch4_breakeven_trigger_gain_pct`（2.5）；`ch4_breakeven_trigger_pct(path, profile)` | `nexus_core/market_analysis/push_engine/common.py` |
+| `BREAKEVEN_MIN_UNREALIZED_R`／`BREAKEVEN_MIN_ATR_MULTIPLE` | `1.0`／`1.0` | 保本停損上移的必要條件：浮盈 +1R（相對進場卡初始停損）或 1.0×ATR(1D)，任一達標 | `nexus_core/market_analysis/breakeven_gate.py` |
+| `CH4_ATR_TIMEOUT_SECONDS` | `10.0` | 通道 4 保本判定抓取日線 ATR 的逾時秒數；逾時視為 ATR 缺值 | `nexus_core/cogs/trading/push_engine_dry_run.py` |
 | `CH4_PATH_C_MIN_PRICE`／`CH4_PATH_C_MAX_DAYS_SINCE_T0` | `450.0`／`3` | 路徑 C：現價須高於 \$450；距財報 T0 的交易日數上限（T+3） | `nexus_core/market_analysis/push_engine/channel4_catalyst_rebound.py` |
 | `CH4_PATH_C_GAP_MIN_PCT`／`CH4_PATH_C_GAP_MAX_PCT` | `3.0`／`12.0` | 路徑 C：T0 跳空幅度區間（%） | 同上 |
 | `CH4_PATH_C_MIN_IV_CRUSH_PCT`／`CH4_PATH_C_MAX_IVR` | `20.0`／`60.0` | 路徑 C：IV crush $\ge$ 20% 或 IVR $<$ 60 擇一（`ivr` 目前恆缺值） | 同上 |
@@ -1460,6 +1481,7 @@ flowchart TD
 ## 6. 核心程式碼檔案路徑關聯
 
 - `nexus_core/market_analysis/push_engine/router.py`：`route_regime()`、`compute_spx_buffer_pct()`、`is_channel4_force_liquidate()`、`RegimeDecision`（第二層體制路由，含體制 B 淺負／深負分區與通道 4 強平判定）。
+- `nexus_core/market_analysis/push_engine/position_tiers.py`：`check_new_stock_slot()`、`evaluate_tier2_gate()`、`size_tier2_order()`、`evaluate_tier2_upgrade()`、`rank_weakest_tier1()`（尚未接線，§2.25；測試 `nexus_core/tests/unit/test_position_tiers.py`）。
 - `nexus_core/market_analysis/push_engine/silence_gate.py`：`evaluate_silence_gate()`、`active_macro_blackout()`、`evaluate_ch4_macro_blackout()`、`evaluate_ch4_macro_overnight_flatten()`、`classify_macro_tier()`、`signal_rank()`、`cooldown_key()`（第一層靜默防火牆，含通道 4 Tier-1 48h→8h 縮窗豁免與可執行尾盤平倉）。
 - `nexus_core/market_analysis/push_engine/clock.py`：ET 視窗常數、`is_within()`、`is_half_day()`、`tail_core_time()`、`post_close_scan_time()`、`tail_confirm_window_for_date()`、`tail_confirm_window_utc8_label()`、`last_regular_session_before()`、`utc8_window_label()`、`session_anchor_date()`。
 - `nexus_core/market_analysis/push_engine/common.py`：`evaluate_common_vetoes()`、`max_pain_premium_pct()`、`max_pain_deviation_from_price_pct()`、`risk_reward_ratio()`、`MomentumSnapshot`、`EntryEvaluation`、`ExitDecision`（第三層共用積木，含 `d_catalyst_momentum_ok` 與 CH4 價基 Max Pain 偏離 18%）。

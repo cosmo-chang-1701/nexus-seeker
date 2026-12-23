@@ -18,7 +18,6 @@ from cogs.embed_builders.portfolio_embeds import (
     create_tactical_symbol_embed,
 )
 from market_analysis.price_volume_alert import compute_time_of_day_avg_volume
-from market_analysis.sentiment.max_pain import find_settlement_gravity
 from market_time import ny_tz
 
 import pandas as pd
@@ -162,7 +161,7 @@ def test_parse_poly_bullish_pct() -> None:
     assert _parse_poly_bullish_pct(None) is None
 
 
-def test_settlement_gravity_overlay() -> None:
+def test_no_settlement_gravity_note_near_expiry() -> None:
     tomorrow = (datetime.now(ny_tz).date() + timedelta(days=1)).isoformat()
     desc = _embed_text(
         _mu_case(
@@ -171,34 +170,9 @@ def test_settlement_gravity_overlay() -> None:
             ]
         )
     )
-    assert "⚠️ 結算日引力 DTE1" in desc
-
-
-def test_find_settlement_gravity_rules() -> None:
-    now = datetime(2026, 10, 2, 10, 0, tzinfo=ny_tz)
-    items = [
-        {"expiry": "2026-10-02", "max_pain": 1040.0, "distance_pct": 5.5},
-        {"expiry": "2026-10-05", "max_pain": 1050.0, "distance_pct": 4.5},
-    ]
-    hit = find_settlement_gravity(items, now)
-    assert hit is not None and hit["dte"] == 0 and hit["max_pain"] == 1040.0
-    # 到期日 16:00 之後該檔已結算
-    after_close = datetime(2026, 10, 2, 16, 30, tzinfo=ny_tz)
-    assert find_settlement_gravity(items, after_close) is None
-    # 偏離在 3% 內不觸發；>30% 屬斷路器範圍也不觸發
-    assert (
-        find_settlement_gravity(
-            [{"expiry": "2026-10-02", "max_pain": 1090.0, "distance_pct": 0.7}], now
-        )
-        is None
-    )
-    assert (
-        find_settlement_gravity(
-            [{"expiry": "2026-10-02", "max_pain": 700.0, "distance_pct": 56.0}], now
-        )
-        is None
-    )
-    assert find_settlement_gravity(None, now) is None
+    assert "結算日引力" not in desc
+    assert "結算日風險" not in desc
+    assert "磁吸" not in desc
 
 
 def test_compute_time_of_day_avg_volume() -> None:

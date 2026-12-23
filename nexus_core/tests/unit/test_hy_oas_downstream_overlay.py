@@ -167,7 +167,6 @@ def _hy_state(
         (TIER_REDUCE, False),
         (TIER_SYSTEMIC, False),
         (TIER_NORMAL, True),
-        (TIER_CAUTION, True),
         (None, True),
     ],
 )
@@ -211,9 +210,9 @@ def test_regime_profile_hy_oas_lock_forces_conservative_and_disables_guard_hold(
     assert eff is rp.REGIME_PROFILE_CONSERVATIVE
 
 
-def test_regime_profile_normal_and_caution_do_not_trigger_hy_oas_lock() -> None:
+def test_regime_profile_normal_does_not_trigger_hy_oas_lock() -> None:
     agg = _aggressive_selector_state()
-    for tier in (None, TIER_NORMAL, TIER_CAUTION):
+    for tier in (None, TIER_NORMAL):
         kept = rp.select_regime_profile(
             agg,
             _rp_obs(THU, hy_oas_tier=tier, hy_oas_hysteresis_locked=False),
@@ -228,7 +227,7 @@ def test_regime_profile_normal_and_caution_do_not_trigger_hy_oas_lock() -> None:
 
 
 def test_router_hy_oas_overlay_reduce_and_systemic() -> None:
-    # NORMAL / CAUTION 保持既有體制 A 路由
+    # NORMAL 保持既有體制 A 路由；CAUTION 僅收掉積極權益解鎖
     a_norm = route_regime(_spot(2.0), FLIP, 15.0, 0.90, False, hy_oas_tier=TIER_NORMAL)
     assert a_norm.regime == "A"
     assert a_norm.unlock_aggressive_equity is True
@@ -239,6 +238,8 @@ def test_router_hy_oas_overlay_reduce_and_systemic() -> None:
 
     a_caut = route_regime(_spot(2.0), FLIP, 15.0, 0.90, False, hy_oas_tier=TIER_CAUTION)
     assert a_caut.hy_oas_tier == TIER_CAUTION
+    assert a_caut.unlock_aggressive_equity is False
+    assert a_caut.allow_channel4 is True
     assert a_caut.suspected_regime_c is False
 
     # REDUCE / hysteresis_locked：鎖定 unlock_aggressive_equity，VTS <= 1.00 時仍許 Ch4、VTS > 1.00 或未知時封鎖 Ch4

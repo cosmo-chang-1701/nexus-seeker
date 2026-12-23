@@ -286,7 +286,7 @@ def test_all_acting_decisions_are_p0() -> None:
         evaluate_rs_leader_regime_exit("X", "C"),
         _s0(5),
         _bd(1, 90.0),
-        evaluate_ch4_breakeven_lock("MU", 100.0, 103.0, 97.0, 110.0),
+        evaluate_ch4_breakeven_lock("MU", 100.0, 103.0, 97.0, 110.0, atr_1d=0.1),
         evaluate_ch4_time_stop("MU", 3, False, False),
         evaluate_ch4_regime_or_mdd_exit("MU", regime_c),
     ]
@@ -299,7 +299,7 @@ def test_ch4_breakeven_lock_triggers_on_gain_or_call_wall() -> None:
     assert CH4_BREAKEVEN_TRIGGER_GAIN_PCT == 2.5
 
     # 漲幅剛好 +2.5%（100 -> 102.5）觸發上移 STOP MARKET 至 100.20
-    d_gain = evaluate_ch4_breakeven_lock("MU", 100.0, 102.5, 97.0, 110.0)
+    d_gain = evaluate_ch4_breakeven_lock("MU", 100.0, 102.5, 97.0, 110.0, atr_1d=0.1)
     assert d_gain.should_act is True
     assert d_gain.priority == "P0"
     assert d_gain.action == CH4_ACTION_BREAKEVEN_LOCK
@@ -307,46 +307,58 @@ def test_ch4_breakeven_lock_triggers_on_gain_or_call_wall() -> None:
     assert any("100.20" in r for r in d_gain.reasons)
 
     # 漲幅 +2.49% 且未觸及 CallWall -> 不動作
-    d_hold = evaluate_ch4_breakeven_lock("MU", 100.0, 102.49, 97.0, 110.0)
+    d_hold = evaluate_ch4_breakeven_lock("MU", 100.0, 102.49, 97.0, 110.0, atr_1d=0.1)
     assert d_hold.should_act is False
 
     # 漲幅僅 +1.0%，但現價觸及第一 CallWall 101.0 -> 觸發（含 current_stop_price=None）
-    d_wall = evaluate_ch4_breakeven_lock("CBRS", 100.0, 101.0, None, 101.0)
+    d_wall = evaluate_ch4_breakeven_lock("CBRS", 100.0, 101.0, None, 101.0, atr_1d=0.1)
     assert d_wall.should_act is True
     assert d_wall.action == CH4_ACTION_BREAKEVEN_LOCK
 
     # 四捨五入驗證：130.52 * 1.002 = 130.78104 -> 130.78
-    d_cbrs = evaluate_ch4_breakeven_lock("CBRS", 130.52, 134.50, 127.17, 140.0)
+    d_cbrs = evaluate_ch4_breakeven_lock(
+        "CBRS", 130.52, 134.50, 127.17, 140.0, atr_1d=0.1
+    )
     assert d_cbrs.should_act is True
     assert d_cbrs.red_line == "STOP MARKET 130.78"
 
     # 若停損已鎖在 >= +0.2%（100.20 或 130.78），不再重複觸發
-    assert not evaluate_ch4_breakeven_lock("MU", 100.0, 105.0, 100.20, 110.0).should_act
     assert not evaluate_ch4_breakeven_lock(
-        "CBRS", 130.52, 136.0, 130.78, 140.0
+        "MU", 100.0, 105.0, 100.20, 110.0, atr_1d=0.1
+    ).should_act
+    assert not evaluate_ch4_breakeven_lock(
+        "CBRS", 130.52, 136.0, 130.78, 140.0, atr_1d=0.1
     ).should_act
     # 低於 +0.2%（100.19）仍須觸發
-    assert evaluate_ch4_breakeven_lock("MU", 100.0, 105.0, 100.19, 110.0).should_act
+    assert evaluate_ch4_breakeven_lock(
+        "MU", 100.0, 105.0, 100.19, 110.0, atr_1d=0.1
+    ).should_act
 
 
 def test_ch4_breakeven_lock_call_wall_rolled_down_below_breakeven_holds() -> None:
     # CallWall 下移且現價低於進場價／保本目標（100.20）：不得誤觸發高於現價的 STOP MARKET
-    d_below_entry = evaluate_ch4_breakeven_lock("MU", 100.0, 98.0, 95.0, 97.0)
+    d_below_entry = evaluate_ch4_breakeven_lock(
+        "MU", 100.0, 98.0, 95.0, 97.0, atr_1d=0.1
+    )
     assert d_below_entry.should_act is False
     assert any("保本目標 100.20" in r for r in d_below_entry.reasons)
     assert not any("未觸及第一 CallWall" in r for r in d_below_entry.reasons)
 
     # CallWall 介於進場價與保本目標之間（100.00），現價 100.10 <= 100.20：不動作
-    d_between = evaluate_ch4_breakeven_lock("MU", 100.0, 100.10, 95.0, 100.00)
+    d_between = evaluate_ch4_breakeven_lock(
+        "MU", 100.0, 100.10, 95.0, 100.00, atr_1d=0.1
+    )
     assert d_between.should_act is False
     assert any("保本目標 100.20" in r for r in d_between.reasons)
 
     # 現價恰好等於保本目標 100.20：仍未嚴格高於，不動作；高於容差（100.21）才觸發
     assert (
-        evaluate_ch4_breakeven_lock("MU", 100.0, 100.20, 95.0, 100.00).should_act
+        evaluate_ch4_breakeven_lock(
+            "MU", 100.0, 100.20, 95.0, 100.00, atr_1d=0.1
+        ).should_act
         is False
     )
-    d_above = evaluate_ch4_breakeven_lock("MU", 100.0, 100.21, 95.0, 100.00)
+    d_above = evaluate_ch4_breakeven_lock("MU", 100.0, 100.21, 95.0, 100.00, atr_1d=0.1)
     assert d_above.should_act is True
     assert d_above.priority == "P0"
     assert d_above.red_line == "STOP MARKET 100.20"
@@ -354,11 +366,15 @@ def test_ch4_breakeven_lock_call_wall_rolled_down_below_breakeven_holds() -> Non
 
 @pytest.mark.parametrize("bad", BAD_PRICES)
 def test_ch4_breakeven_lock_bad_inputs_fail_closed(bad: Optional[float]) -> None:
-    assert not evaluate_ch4_breakeven_lock("MU", bad, 105.0, 97.0, 110.0).should_act
-    assert not evaluate_ch4_breakeven_lock("MU", 100.0, bad, 97.0, 110.0).should_act
+    assert not evaluate_ch4_breakeven_lock(
+        "MU", bad, 105.0, 97.0, 110.0, atr_1d=0.1
+    ).should_act
+    assert not evaluate_ch4_breakeven_lock(
+        "MU", 100.0, bad, 97.0, 110.0, atr_1d=0.1
+    ).should_act
     if bad is not None:
         assert not evaluate_ch4_breakeven_lock(
-            "MU", 100.0, 105.0, bad, 110.0
+            "MU", 100.0, 105.0, bad, 110.0, atr_1d=0.1
         ).should_act
 
 
@@ -574,3 +590,37 @@ def test_sub_cent_candidate_is_excluded() -> None:
     assert res.suggested_stop_price is None
     assert res.raised is False
     assert res.decision.should_act is False
+
+
+# ---------- 保本鎖的 +1R／1.0×ATR(1D) 必要條件 ----------
+def test_ch4_breakeven_lock_requires_one_r_or_one_atr() -> None:
+    def lock(price: float) -> ExitDecision:
+        return evaluate_ch4_breakeven_lock(
+            "MU", 100.0, price, 96.0, None, initial_stop_price=96.0, atr_1d=5.0
+        )
+
+    below = lock(103.5)
+    assert below.should_act is False
+    assert "未達 +1R 或 1.0×ATR(1D)，維持初始停損" in below.reasons[0]
+    hit = lock(104.0)
+    assert hit.should_act is True
+    assert any("+1.00R" in r for r in hit.reasons)
+    assert "上移後即符合浮盈金字塔加碼條件 1" in hit.notes
+
+
+def test_ch4_breakeven_lock_atr_item_alone_allows() -> None:
+    d = evaluate_ch4_breakeven_lock(
+        "MU", 100.0, 103.0, 90.0, None, initial_stop_price=90.0, atr_1d=3.0
+    )
+    assert d.should_act is True
+
+
+def test_ch4_breakeven_lock_call_wall_still_needs_gate() -> None:
+    d = evaluate_ch4_breakeven_lock(
+        "MU", 100.0, 101.0, 96.0, 101.0, initial_stop_price=96.0, atr_1d=5.0
+    )
+    assert d.should_act is False
+
+
+def test_ch4_breakeven_lock_defaults_to_blocked() -> None:
+    assert not evaluate_ch4_breakeven_lock("MU", 100.0, 110.0, 96.0, None).should_act
