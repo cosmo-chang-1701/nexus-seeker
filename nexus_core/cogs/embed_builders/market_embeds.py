@@ -47,7 +47,6 @@ from market_analysis.hy_oas_throttle import (
     HY_OAS_TIERS,
     RECOVERY_REQUIRED_DAYS,
     TIER_CAUTION,
-    TIER_NORMAL,
     TIER_REDUCE,
     TIER_SYSTEMIC,
     HyOasState,
@@ -3537,9 +3536,13 @@ def _format_hy_oas_risk_lines(
         if hy_parsed is not None and hy_parsed[1] is not None
         else None
     )
-    fallback_tier = classify_raw_tier(hy_bps, hy_1m) or TIER_NORMAL
-    ansi = _hy_oas_tier_ansi_color(fallback_tier)
-    badge = tier_badge(fallback_tier)
+    fallback_tier = classify_raw_tier(hy_bps, hy_1m)
+    # 無法分類（缺值）不得顯示綠燈
+    if fallback_tier is None:
+        ansi, badge = "\u001b[1;33m", "資料不足"
+    else:
+        ansi = _hy_oas_tier_ansi_color(fallback_tier)
+        badge = tier_badge(fallback_tier)
     if hy_parsed is not None:
         ig_bps = float(ig_parsed[0]) if ig_parsed is not None else None
         ig_1m = (

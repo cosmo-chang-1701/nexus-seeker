@@ -246,10 +246,11 @@ def test_market_embed_accepts_dict_state_and_fallback_preserves_liquidity_panel(
     assert "IG OAS" in liq_lines[idx_diff - 1]
     assert "CP−T-Bill" in liq_lines[idx_diff + 1]
 
-    # 無 credit_spreads 與無 hy_oas_state 時安全顯示常態區且守住樹狀尾節點
+    # 無 credit_spreads 與無 hy_oas_state 時顯示資料不足（不得顯示綠燈）且守住樹狀尾節點
     emb_empty = build_market_macro_overview_embed(_macro_base(credit_spreads=None))
     empty_risk = _risk_field_text(emb_empty)
-    assert "🟢 常態區" in empty_risk
+    assert "資料不足" in empty_risk
+    assert "🟢 常態區" not in empty_risk
     assert "└─ 安全提領紅線" in empty_risk
 
 

@@ -228,6 +228,7 @@ class _RegimeObservation:
     spx_buffer_pct: Optional[float] = None
     unlock_aggressive_equity: Optional[bool] = None
     unlock_full_cc: Optional[bool] = None
+    vts_ratio: Optional[float] = None
 
 
 async def _refresh_hy_oas_safe() -> HyOasState:
@@ -276,6 +277,7 @@ async def _fetch_regime_observation(
         decision.spx_buffer_pct,
         decision.unlock_aggressive_equity,
         decision.unlock_full_cc,
+        inputs.vts_ratio if inputs else None,
     )
 
 
@@ -320,6 +322,7 @@ async def _update_selector(
             mdd_state=mdd_state,
             last_dd=None if reading is None else reading.dd,
             unlock_full_cc=observation.unlock_full_cc,
+            vts_ratio=observation.vts_ratio,
             hy_oas_tier=hy_oas_tier,
             hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
         )

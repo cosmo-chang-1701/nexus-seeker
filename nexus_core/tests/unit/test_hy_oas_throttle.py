@@ -61,7 +61,7 @@ def _obs(
 def test_classify_raw_tier_boundaries_and_fail_closed() -> None:
     # 常態區與各層級精準邊界
     assert classify_raw_tier(419.99, 59.99) == TIER_NORMAL
-    assert classify_raw_tier(320.0, None) == TIER_NORMAL
+    assert classify_raw_tier(320.0, None) is None
     assert classify_raw_tier(420.0, 0.0) == TIER_CAUTION
     assert classify_raw_tier(350.0, 60.0) == TIER_CAUTION
     assert classify_raw_tier(449.99, 74.99) == TIER_CAUTION
@@ -80,7 +80,7 @@ def test_classify_raw_tier_boundaries_and_fail_closed() -> None:
     assert classify_raw_tier(float("nan"), 10.0) is None
     assert classify_raw_tier(float("inf"), 10.0) is None
     assert classify_raw_tier(True, 10.0) is None
-    assert classify_raw_tier(350.0, False) == TIER_NORMAL
+    assert classify_raw_tier(350.0, False) is None
     # 水位缺值但 1M 達標仍可觸發對應層級
     assert classify_raw_tier(None, 60.0) == TIER_CAUTION
     assert classify_raw_tier(None, 75.0) == TIER_REDUCE
@@ -167,7 +167,7 @@ def test_same_fred_date_never_advances_breach_or_recovery_counters() -> None:
     assert s1_cross.effective_tier == TIER_CAUTION
     assert s1_cross.pending_tier is None
     assert s1_cross.consecutive_breach_days == 0
-    assert s1_cross.hysteresis_locked is False
+    assert s1_cross.hysteresis_locked is True
 
     # 同日對 REDUCE pending 觸發 IG 1M >= 15 -> 升檔並啟用遲滯鎖定，且同步更新 IG 與 HY−IG 欄位
     d2 = date(2026, 12, 11)
@@ -199,26 +199,26 @@ def test_same_fred_date_never_advances_breach_or_recovery_counters() -> None:
     assert r1_same.vts_ratio == pytest.approx(0.88)
 
 
-def test_two_day_confirmation_cross_tier_jump_and_caution_immediate_unlock() -> None:
+def test_two_day_confirmation_cross_tier_jump_and_caution_lock() -> None:
     d1, d2, d3, d4 = (
         date(2026, 12, 1),
         date(2026, 12, 2),
         date(2026, 12, 3),
         date(2026, 12, 4),
     )
-    # Day 1 觸及 CAUTION（無交叉確認）-> Day 2 續達 CAUTION -> 升級 CAUTION 且無遲滯鎖
+    # Day 1 觸及 CAUTION（無交叉確認）-> Day 2 續達 CAUTION -> 升級 CAUTION 並上鎖
     s1 = evaluate_hy_oas_throttle(INITIAL_HY_OAS_STATE, _obs(d1, hy=420.0, hy_1m=10.0))
     assert s1.effective_tier == TIER_NORMAL and s1.pending_tier == TIER_CAUTION
     s2 = evaluate_hy_oas_throttle(s1, _obs(d2, hy=430.0, hy_1m=15.0))
     assert s2.effective_tier == TIER_CAUTION
-    assert s2.hysteresis_locked is False
+    assert s2.hysteresis_locked is True
     assert s2.pending_tier is None
 
-    # CAUTION 未鎖定，回落常態時立即解除（不須等 5 日）
+    # CAUTION 已鎖定，回落常態時不立即解除，僅開始恢復倒數
     s3 = evaluate_hy_oas_throttle(s2, _obs(d3, hy=390.0, hy_1m=5.0))
-    assert s3.effective_tier == TIER_NORMAL
-    assert s3.hysteresis_locked is False
-    assert s3.recovery_streak_days == 0
+    assert s3.effective_tier == TIER_CAUTION
+    assert s3.hysteresis_locked is True
+    assert s3.recovery_streak_days == 1
 
     # 跨級跳升：Day 1 CAUTION -> Day 2 REDUCE（無交叉確認）
     j1 = evaluate_hy_oas_throttle(INITIAL_HY_OAS_STATE, _obs(d1, hy=425.0, hy_1m=10.0))
@@ -226,7 +226,7 @@ def test_two_day_confirmation_cross_tier_jump_and_caution_immediate_unlock() -> 
     assert j2.effective_tier == TIER_CAUTION
     assert j2.pending_tier == TIER_REDUCE
     assert j2.consecutive_breach_days == 1
-    assert j2.hysteresis_locked is False
+    assert j2.hysteresis_locked is True
     # Day 3 續達 REDUCE -> 確認 REDUCE 並啟用遲滯鎖定
     j3 = evaluate_hy_oas_throttle(j2, _obs(d3, hy=455.0, hy_1m=75.0))
     assert j3.effective_tier == TIER_REDUCE
@@ -243,7 +243,8 @@ def test_two_day_confirmation_cross_tier_jump_and_caution_immediate_unlock() -> 
     r2 = evaluate_hy_oas_throttle(r1, _obs(d2, hy=430.0, hy_1m=65.0))
     assert r2.effective_tier == TIER_CAUTION
     assert r2.pending_tier is None
-    assert r2.hysteresis_locked is False
+    # REDUCE 單日未確認（僅 pending），次日確認的是 CAUTION 並上鎖
+    assert r2.hysteresis_locked is True
 
     # 交叉確認（VTS > 1.00 或 IG 1M >= 15）單日即直上 SYSTEMIC
     sys_s = evaluate_hy_oas_throttle(
@@ -318,7 +319,7 @@ def test_hysteresis_five_day_recovery_reset_and_systemic_stepdown() -> None:
 def test_effective_tier_and_resolve_throttle_caps() -> None:
     assert effective_throttle_tier(None, False) == TIER_NORMAL
     assert effective_throttle_tier(TIER_NORMAL, True) == TIER_REDUCE
-    assert effective_throttle_tier(TIER_CAUTION, True) == TIER_REDUCE
+    assert effective_throttle_tier(TIER_CAUTION, True) == TIER_CAUTION
     assert effective_throttle_tier(TIER_SYSTEMIC, True) == TIER_SYSTEMIC
 
     normal = resolve_throttle_caps(tier=TIER_NORMAL)

@@ -18,8 +18,7 @@ from database.regime_profile_state import load_profile_state
 from database.user_settings import get_regime_profile_mode_strict
 from market_analysis.hy_oas_throttle import (
     RECOVERY_REQUIRED_DAYS,
-    TIER_REDUCE,
-    TIER_SYSTEMIC,
+    TIER_NORMAL,
     effective_throttle_tier,
     resolve_throttle_caps,
     tier_badge,
@@ -29,6 +28,8 @@ from market_analysis.regime_profile import (
     PROFILE_MODE_LOCKED,
     REASON_DEBOUNCING,
     REASON_GUARD_HOLD,
+    REASON_HY_CAUTION_CARRY,
+    REASON_HY_OAS_LOCKED,
     REASON_REGIME_NOT_A,
     REGIME_PROFILE_AGGRESSIVE,
     REGIME_PROFILE_CONSERVATIVE,
@@ -158,19 +159,22 @@ def _held_entry_reason(state: ProfileSelectorState) -> str:
     return "進場條件未成立"
 
 
+_HY_READ_FAILED_NOTE = "｜HY OAS 節流狀態讀取失敗（安全降級基準）"
+
+
 def _hy_oas_settings_note(user_id: int) -> str:
-    """同步讀取 HY OAS 狀態，僅於實質減碼／系統性壓力／遲滯鎖定或讀取失敗時附加說明。"""
+    """同步讀取 HY OAS 狀態，僅於黃燈（警戒降速）以上、遲滯鎖定或讀取失敗時附加說明。"""
     try:
         hy_state = load_hy_oas_state()
     except Exception as e:
         logger.warning(f"讀取 HY OAS 節流狀態失敗 (uid={user_id}): {e}")
-        return "｜HY OAS 節流狀態讀取失敗（安全降級基準）"
+        return _HY_READ_FAILED_NOTE
     if hy_state is None:
         return ""
     eff_tier = effective_throttle_tier(
         hy_state.effective_tier, hy_state.hysteresis_locked
     )
-    if eff_tier not in (TIER_REDUCE, TIER_SYSTEMIC):
+    if eff_tier == TIER_NORMAL:
         return ""
     countdown = (
         f"（非對稱恢復倒數 {hy_state.recovery_streak_days}/{RECOVERY_REQUIRED_DAYS} 日）"
@@ -191,12 +195,28 @@ def describe_for_settings(user_id: int) -> str:
     suffix = "（依最近一次收盤評估）"
     hy_note = _hy_oas_settings_note(user_id)
 
+    if hy_note and mode == PROFILE_MODE_AUTO and state is not None:
+        # HY OAS 節流中新進場用基準版，不得沿用收盤狀態顯示「擴張」
+        name = "基準"
+        reason = (
+            "HY OAS 節流狀態讀取失敗"
+            if hy_note == _HY_READ_FAILED_NOTE
+            else reason_text(replace(state, reason_code=REASON_HY_OAS_LOCKED))
+        )
+
+    # MDD 燈號與清倉以持久化的 guard_profile 判定，HY OAS 節流中仍須如實顯示
     if name == "基準" and state is not None and state.guard_profile == "AGGRESSIVE":
         if reason == reason_text(replace(state, reason_code=REASON_GUARD_HOLD)):
             reason = _held_entry_reason(state)
         line = f"{abs(REGIME_PROFILE_CONSERVATIVE.mdd_yellow_dd) * 100:.1f}"
+        hold_note = (
+            "沿用收盤參數組"
+            if mode == PROFILE_MODE_AUTO
+            and state.reason_code in (REASON_HY_OAS_LOCKED, REASON_HY_CAUTION_CARRY)
+            else f"降檔遲滯，回撤回到 −{line}% 以上才換回"
+        )
         return (
             f"設定：{setting}／進場：{name}（原因：{reason}）／"
-            f"MDD 門檻：擴張（降檔遲滯，回撤回到 −{line}% 以上才換回）{suffix}{hy_note}"
+            f"MDD 門檻：擴張（{hold_note}）{suffix}{hy_note}"
         )
     return f"設定：{setting}／目前生效：{name}（原因：{reason}）{suffix}{hy_note}"
