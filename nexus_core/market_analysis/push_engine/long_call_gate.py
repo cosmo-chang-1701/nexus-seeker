@@ -277,11 +277,13 @@ def evaluate_long_call_market_gate(
         _daily_quota_blocks(inputs.active_trades_today, inputs.cash_scenario)
     )
 
-    pname = (
-        guard_profile.name
-        if isinstance(guard_profile, RegimeRiskProfile)
-        else "UNKNOWN"
-    )
+    # 回報實際生效的參數組：非擴張版一律按保守版判定與給額度
+    if not isinstance(guard_profile, RegimeRiskProfile):
+        pname = "UNKNOWN"
+    elif _is_aggressive(guard_profile):
+        pname = guard_profile.name
+    else:
+        pname = REGIME_PROFILE_CONSERVATIVE.name
     if reasons:
         return LongCallGateResult("CLOSED", tuple(reasons), hy, None, pname)
     tier: Tier = "FULL" if regime == "A" else "HALF"

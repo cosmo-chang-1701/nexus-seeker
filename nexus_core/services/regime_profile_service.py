@@ -63,7 +63,7 @@ def _read_inputs(user_id: int) -> tuple[str, Optional[ProfileSelectorState], boo
     try:
         state = load_profile_state(user_id)
     except Exception as e:
-        logger.warning(f"讀取體制風控模式失敗 (uid={user_id}): {e}")
+        logger.warning(f"讀取體制參數組狀態列失敗 (uid={user_id}): {e}")
         return _StateReadFailed((PROFILE_MODE_LOCKED, None, False))
     return mode, state, True
 

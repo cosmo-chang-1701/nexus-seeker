@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from datetime import date, datetime, timedelta
-from typing import Any, Dict
+from typing import Any, Dict, Iterator
 
 import numpy as np
 import pandas as pd
@@ -981,3 +981,82 @@ async def test_persistently_empty_intraday_is_throttled(
         assert len(tfm._empty_frame_throttle) == 0
     finally:
         tfm._empty_frame_throttle.clear()
+
+
+@pytest.fixture
+def _fresh_throttles() -> Iterator[None]:
+    from market_analysis.squeeze_entry import timeframes as tfm
+
+    tfm._empty_frame_throttle.clear()
+    tfm._cooldown_warn_throttle.clear()
+    yield
+    tfm._empty_frame_throttle.clear()
+    tfm._cooldown_warn_throttle.clear()
+
+
+def _frames_missing(*names: str) -> Dict[str, list]:
+    responses = {
+        "1d": _daily(pd.bdate_range("2026-06-01", "2026-10-01")),
+        "15m": _intraday("15min", 60),
+        "5m": _intraday("5min", 60),
+    }
+    return {
+        k: [pd.DataFrame(), pd.DataFrame()] if k in names else [v]
+        for k, v in responses.items()
+    }
+
+
+def _miss_levels(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.levelname for r in caplog.records if "K 線抓取失敗" in r.getMessage()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_fresh_throttles")
+async def test_cooldown_missing_frames_warn_once_per_window(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from market_analysis.squeeze_entry import timeframes as tfm
+
+    caplog.set_level("DEBUG", logger=tfm.__name__)
+    await _run_fetch(_frames_missing("15m"), cooling=True)
+    await _run_fetch(_frames_missing("15m", "5m"), cooling=True)
+    assert _miss_levels(caplog) == ["WARNING", "DEBUG"]
+    assert len(tfm._empty_frame_throttle) == 0
+
+    for symbol in list(tfm._cooldown_warn_throttle):
+        tfm._cooldown_warn_throttle[symbol] = 0.0
+    await _run_fetch(_frames_missing("15m"), cooling=True)
+    assert _miss_levels(caplog) == ["WARNING", "DEBUG", "WARNING"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_fresh_throttles")
+async def test_cooldown_keeps_existing_throttle_record() -> None:
+    from market_analysis.squeeze_entry import timeframes as tfm
+
+    await _run_fetch(_frames_missing("15m"), cooling=False)
+    assert list(tfm._empty_frame_throttle) == [("TEST", ("15m",))]
+    await _run_fetch(_frames_missing("15m", "5m"), cooling=True)
+    assert list(tfm._empty_frame_throttle) == [("TEST", ("15m",))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_fresh_throttles")
+async def test_changed_missing_set_replaces_throttle_record() -> None:
+    from market_analysis.squeeze_entry import timeframes as tfm
+
+    await _run_fetch(_frames_missing("15m"), cooling=False)
+    await _run_fetch(_frames_missing("15m", "5m"), cooling=False)
+    assert list(tfm._empty_frame_throttle) == [("TEST", ("15m", "5m"))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_fresh_throttles")
+async def test_first_cycle_after_cooldown_retries() -> None:
+    _, calls, m_sleep = await _run_fetch(_frames_missing("15m"), cooling=True)
+    assert calls.count("15m") == 1
+    m_sleep.assert_not_awaited()
+
+    _, calls, m_sleep = await _run_fetch(_frames_missing("15m"), cooling=False)
+    assert calls.count("15m") == 2
+    m_sleep.assert_awaited_once()

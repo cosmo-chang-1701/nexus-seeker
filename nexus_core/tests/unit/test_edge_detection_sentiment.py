@@ -355,3 +355,79 @@ async def test_polymarket_volume_weighted_bearish_probability() -> None:
     assert "🔴 20.0% 巨鯨偏空" in summary
     assert "2檔加權" in summary
     assert "$2.00M" in summary
+
+
+def _poly_market(question: str, token: Dict[str, Any], vol: float) -> Dict[str, Any]:
+    return {"question": question, "tokens": [token], "volumeNum": vol}
+
+
+@pytest.mark.asyncio
+async def test_polymarket_unpriced_contract_excluded_from_weighting() -> None:
+    from cogs.unified_terminal.utils import calculate_polymarket_weighted_odds
+
+    markets = [
+        _poly_market(
+            "Will Nvidia hit $150?", {"outcome": "Yes", "odds": 0.70}, 1_000_000.0
+        ),
+        _poly_market(
+            "Will Nvidia drop below $100?",
+            {"outcome": "Yes", "price": None},
+            5_000_000.0,
+        ),
+        _poly_market(
+            "Will Nvidia split in 2026?",
+            {"outcome": "Yes", "price": True, "odds": float("nan")},
+            5_000_000.0,
+        ),
+    ]
+    summary = await calculate_polymarket_weighted_odds("NVDA", markets)
+    assert "🟢 70.0% 巨鯨看多" in summary
+    assert "1檔加權" in summary
+    assert "$1.00M" in summary
+
+
+@pytest.mark.asyncio
+async def test_polymarket_unpriced_contract_shows_no_quote() -> None:
+    from cogs.unified_terminal.utils import find_matching_polymarket_odds
+
+    markets = [
+        _poly_market("Will Nvidia hit $150?", {"outcome": "Yes"}, 3_000.0),
+        _poly_market(
+            "Will Nvidia hit $200?", {"outcome": "Yes", "odds": 0.25}, 2_000.0
+        ),
+        _poly_market("Will Nvidia hit $300?", {"outcome": "Yes", "price": 0}, 1_000.0),
+    ]
+    text = await find_matching_polymarket_odds("NVDA", markets)
+    lines = text.split("\n")
+    assert "Yes: 暫無報價" in lines[0]
+    assert "Yes: 25.0%" in lines[1]
+    assert "Yes: 0.0%" in lines[2]
+
+
+@pytest.mark.asyncio
+async def test_polymarket_string_price_accepted() -> None:
+    from cogs.unified_terminal.utils import (
+        calculate_polymarket_weighted_odds,
+        find_matching_polymarket_odds,
+    )
+
+    markets = [
+        _poly_market(
+            "Will Nvidia hit $150?", {"outcome": "Yes", "price": "0.65"}, 500_000.0
+        )
+    ]
+    assert "65.0%" in await calculate_polymarket_weighted_odds("NVDA", markets)
+    assert "Yes: 65.0%" in await find_matching_polymarket_odds("NVDA", markets)
+
+
+@pytest.mark.asyncio
+async def test_polymarket_all_unpriced_returns_na() -> None:
+    from cogs.unified_terminal.utils import calculate_polymarket_weighted_odds
+
+    markets = [
+        _poly_market("Will Nvidia hit $150?", {"outcome": "Yes"}, 1_000_000.0),
+        _poly_market(
+            "Will Nvidia hit $200?", {"outcome": "Yes", "price": "1.5"}, 1_000_000.0
+        ),
+    ]
+    assert await calculate_polymarket_weighted_odds("NVDA", markets) == "N/A"

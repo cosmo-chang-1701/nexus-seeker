@@ -163,7 +163,7 @@ class ChannelRouteGate:
     rr_min: float
     room_pct: Optional[float]
     room_min: float
-    # 無法驗證天花板等資料缺口（fail-closed 阻擋）
+    # 無法驗證天花板等資料缺口（fail-closed 阻擋）；同欄亦承載 CH4 持倉上限阻擋
     data_gap: Optional[str] = None
     # 幾何葉節點以量化前原始距離判定（與實盤一致），不得改用量化後寬度比較
     too_wide: bool = False

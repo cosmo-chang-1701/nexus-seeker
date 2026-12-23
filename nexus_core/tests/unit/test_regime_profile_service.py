@@ -207,6 +207,18 @@ async def test_guard_profile_none_on_state_read_failure() -> None:
 
 
 @pytest.mark.asyncio
+async def test_state_row_read_failure_log_names_state_row(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await _setup(PROFILE_MODE_AUTO, _state())
+    with patch(_STATE_READER, side_effect=sqlite3.OperationalError("boom")):
+        await load_effective_inputs(_UID)
+    messages = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("讀取體制參數組狀態列失敗" in m for m in messages)
+    assert not any("讀取體制風控模式失敗" in m for m in messages)
+
+
+@pytest.mark.asyncio
 async def test_preloaded_inputs_avoid_extra_reads() -> None:
     await _setup(PROFILE_MODE_AUTO, _state())
     with patch(_STATE_READER, wraps=load_profile_state) as reader:

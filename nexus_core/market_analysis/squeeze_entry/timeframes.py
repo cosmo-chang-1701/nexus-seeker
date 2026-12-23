@@ -56,6 +56,8 @@ _EMPTY_FRAME_RETRY_DELAY_SECONDS = 1.5
 _EMPTY_FRAME_THROTTLE_SECONDS = 1800.0
 # (symbol, 缺漏來源) → 節流到期的 monotonic 時間；期間內不重試、不重複 WARNING
 _empty_frame_throttle = BoundedCache(max_size=1000)
+# symbol → 冷卻期 WARNING 抑制到期的 monotonic 時間；只管日誌，不影響重試
+_cooldown_warn_throttle = BoundedCache(max_size=1000)
 
 
 @dataclass(frozen=True)
@@ -301,6 +303,20 @@ def _clear_stale_empty_throttle(symbol: str, missing: List[str]) -> None:
             del _empty_frame_throttle[key]
 
 
+def _log_cooldown_miss(symbol: str, missing: List[str]) -> None:
+    """冷卻期缺資料：同一標的每個節流窗最多一次 WARNING，其餘記 DEBUG。"""
+    message = (
+        f"[{symbol}] 多時間框架 K 線抓取失敗（{'、'.join(missing)}）："
+        "Yahoo 限流冷卻中，略過重試"
+    )
+    now = time.monotonic()
+    if symbol in _cooldown_warn_throttle and now < _cooldown_warn_throttle[symbol]:
+        logger.debug(message)
+        return
+    logger.warning(message)
+    _cooldown_warn_throttle[symbol] = now + _EMPTY_FRAME_THROTTLE_SECONDS
+
+
 def _build_matrix_detail(
     df_daily: Optional[pd.DataFrame],
     df_15m: Optional[pd.DataFrame],
@@ -394,6 +410,8 @@ async def fetch_psq_matrix(
     記憶體超過 85% 時回傳空矩陣（呼叫端視為資料不足、fail-closed）。
     抓到空資料的來源在 Yahoo 未冷卻時重抓一次；矩陣為 `AnnotatedPsqMatrix`。
     重抓後仍空的組合會節流 30 分鐘（不再重抓、不重複 WARNING）。
+    冷卻中不重抓、不寫入上述節流紀錄（冷卻結束後仍會重試），也不清除既有紀錄；
+    WARNING 每個標的每 30 分鐘最多一次，其餘記 DEBUG。
     """
     import asyncio
 
@@ -432,23 +450,27 @@ async def fetch_psq_matrix(
 
     frames = await _fetch(list(requests))
     missing = [n for n in requests if _is_empty(frames[n])]
+    skipped_for_cooldown = False
     if missing and not _is_empty_frame_throttled(symbol, missing):
-        cooling = is_yahoo_rate_limited()
-        if not cooling:
+        if is_yahoo_rate_limited():
+            # 沒有實際重試，不能據此判定為持續缺資料
+            skipped_for_cooldown = True
+            _log_cooldown_miss(symbol, missing)
+        else:
             await asyncio.sleep(_EMPTY_FRAME_RETRY_DELAY_SECONDS)
             frames.update(await _fetch(missing))
             missing = [n for n in missing if _is_empty(frames[n])]
-        if missing and not _is_empty_frame_throttled(symbol, missing):
-            note = "Yahoo 限流冷卻中，略過重試" if cooling else "重試一次後仍為空"
-            logger.warning(
-                f"[{symbol}] 多時間框架 K 線抓取失敗（{'、'.join(missing)}）：{note}"
-            )
-            # 冷卻期間沒有實際重試，不能據此判定為持續缺資料
-            if not cooling:
+            if missing and not _is_empty_frame_throttled(symbol, missing):
+                logger.warning(
+                    f"[{symbol}] 多時間框架 K 線抓取失敗"
+                    f"（{'、'.join(missing)}）：重試一次後仍為空"
+                )
                 _empty_frame_throttle[(symbol, tuple(missing))] = (
                     time.monotonic() + _EMPTY_FRAME_THROTTLE_SECONDS
                 )
-    _clear_stale_empty_throttle(symbol, missing)
+    # 冷卻期缺漏組合可能只是暫時擴大，不可因此刪掉仍有效的節流紀錄
+    if not skipped_for_cooldown:
+        _clear_stale_empty_throttle(symbol, missing)
     df_daily, df_15m, df_5m = frames["1d"], frames["15m"], frames["5m"]
 
     ordinals: Dict[date, int] = {}

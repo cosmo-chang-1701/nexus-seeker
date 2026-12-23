@@ -321,7 +321,7 @@ def test_confirmed_hard_cap_vetoes_when_room_below_2pct_and_allows_above() -> No
     assert any("有效上限受確認 STO 硬封頂" in n for n in r_edge.notes)
 
 
-def test_ch3_optional_flip_vwap_m15_and_heavy_put_bto_guards() -> None:
+def test_ch3_flip_session_vwap_m15_and_heavy_put_bto_guards() -> None:
     assert (
         evaluate_channel3(_inp(stock_gamma_flip=100.0), _regime(), NOW).status
         == "ENTRY"

@@ -1288,6 +1288,7 @@ async def test_load_ch4_active_ticker_rules() -> None:
         ([_engine_position("AMD", state.CHANNEL_CH4, 0.0)], None),
         ([], None),
         ([_engine_position("AMD", state.CHANNEL_STAGE0, 10.0)], None),
+        ([_engine_position("AMD", state.CHANNEL_CH1, 10.0)], None),
     ]
     for positions, expected in cases:
         with patch.object(

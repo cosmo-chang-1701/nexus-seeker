@@ -87,7 +87,7 @@ _TIER_BADGES: dict[HyOasTier, str] = {
 
 _FLAG_EXIT_PLUS2X = "退出 +2x ETF（QLD／SSO）"
 _FLAG_WITHDRAW_CORE_TO_BOXX = "撤出 SPY／QQQ 轉回 BOXX"
-_FLAG_BLOCK_ALL_NEW_LONGS = "禁止任何多頭加碼與新倉（高度疑似體制 C 風險）"
+FLAG_BLOCK_ALL_NEW_LONGS = "禁止任何多頭加碼與新倉（高度疑似體制 C 風險）"
 _PENDING_SINGLE_DAY_WARNING = "連 1 日達標預警（待次日確認或交叉確認）"
 
 
@@ -687,7 +687,7 @@ def format_hy_oas_action_flags(state: HyOasState) -> tuple[str, ...]:
     if TIER_SEVERITY[eff] >= TIER_SEVERITY[TIER_REDUCE]:
         flags.append(_FLAG_WITHDRAW_CORE_TO_BOXX)
     if eff == TIER_SYSTEMIC:
-        flags.append(_FLAG_BLOCK_ALL_NEW_LONGS)
+        flags.append(FLAG_BLOCK_ALL_NEW_LONGS)
     return tuple(flags)
 
 
