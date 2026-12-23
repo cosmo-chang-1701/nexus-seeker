@@ -713,48 +713,47 @@ class PushEngineDryRunCog(commands.Cog):
         self._leader_tick_seen = True
         # 晉升補跑與排程 tick 可能重疊，序列化以免重複分派
         async with self._tick_lock:
-            await self._run_tick_locked(now_et)
+            now_et = to_et(now_et)
+            trade_date = now_et.date()
+            session = await self._load_session(trade_date)
+            if session is None or not session.is_trading_day:
+                return
 
-    async def _run_tick_locked(self, now_et: datetime) -> None:
-        now_et = to_et(now_et)
-        trade_date = now_et.date()
-        session = await self._load_session(trade_date)
-        if session is None or not session.is_trading_day:
-            return
+            enabled_users = await self._all_user_ids()
+            if enabled_users is not None and len(enabled_users) == 0:
+                logger.debug(
+                    "[PushEngineDryRun] 所有已註冊使用者皆已關閉 push_engine 掃描，略過本輪"
+                )
+                return
 
-        enabled_users = await self._all_user_ids()
-        if enabled_users is not None and len(enabled_users) == 0:
-            logger.debug(
-                "[PushEngineDryRun] 所有已註冊使用者皆已關閉 push_engine 掃描，略過本輪"
+            tick = _Tick(now_et=now_et, trade_date=trade_date, session=session)
+            if (
+                self._regime_state is not None
+                and self._regime_state.date_text == tick.date_text
+            ):
+                tick.regime = self._regime_state.logged[0]
+            phases = (
+                self._phase_position_sync,
+                self._phase_overdue,
+                self._phase_stop_touches,
+                self._phase_regime,
+                self._phase_ch4,
+                self._phase_reminder,
+                self._phase_execution,
+                self._phase_tail,
+                self._phase_verify,
+                self._phase_ch1,
+                self._phase_cc_sell,
+                self._phase_opex_archive,
+                self._phase_opex_reeval,
             )
-            return
-
-        tick = _Tick(now_et=now_et, trade_date=trade_date, session=session)
-        if (
-            self._regime_state is not None
-            and self._regime_state.date_text == tick.date_text
-        ):
-            tick.regime = self._regime_state.logged[0]
-        phases = (
-            self._phase_position_sync,
-            self._phase_overdue,
-            self._phase_stop_touches,
-            self._phase_regime,
-            self._phase_ch4,
-            self._phase_reminder,
-            self._phase_execution,
-            self._phase_tail,
-            self._phase_verify,
-            self._phase_ch1,
-            self._phase_cc_sell,
-            self._phase_opex_archive,
-            self._phase_opex_reeval,
-        )
-        for phase in phases:
-            try:
-                await phase(tick)
-            except Exception:
-                logger.exception(f"[PushEngineDryRun] 階段 {phase.__name__} 發生例外")
+            for phase in phases:
+                try:
+                    await phase(tick)
+                except Exception:
+                    logger.exception(
+                        f"[PushEngineDryRun] 階段 {phase.__name__} 發生例外"
+                    )
 
     # ── 持倉同步（每輪第一階段）──────────────────────────────────────
     async def _phase_position_sync(self, tick: _Tick) -> None:
