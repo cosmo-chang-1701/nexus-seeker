@@ -213,6 +213,36 @@ stateDiagram-v2
 
 **2025 回測現況（2026-09-23 重跑）**：Defensive Sortino 1.45、Aggressive 1.13，皆低於 B&H 1.73，超額報酬 vs 減碼 B&H 分別為 −2.08 / −4.44 pp；唯一在 Sortino 上超越 B&H 的組合是 Aggressive + `PYRAMID_ADD`（1.87，+1.01 pp）。逃頂三級階梯雖使 MDD 與 CVaR95 下降，Sortino 卻降至 0.21（Aggressive），是「以截斷上行換取低回撤」的典型。詳見 [`../strategies/04_dynamic_rollover_state_machine.md`](../strategies/04_dynamic_rollover_state_machine.md) §2.10 與 [`../architecture/05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.12。
 
+**極端防禦逃生閥狀態機（尚未接線，不影響任何推播）**：
+
+純函式位於 `market_analysis/escape_valve.py`，每位使用者狀態存於 `escape_valve_state`（v110）。比例一律用小數（$0.010 = 1\%$），每日 RTH 收盤評估，依 `last_eval_date` 冪等。
+
+```mermaid
+stateDiagram-v2
+    [*] --> INACTIVE
+    INACTIVE --> ACTIVE_COOLDOWN: HY OAS 🔴（5 日）或逼近上限（3 日）或紅燈（靜默 3 日）
+    ACTIVE_COOLDOWN --> ACTIVE_COOLDOWN: 🔴 黏性升級 5 日且歸零 / 紅燈重新靜默
+    ACTIVE_COOLDOWN --> RECOVERY_STAGE_1: 冷卻日數達標
+    RECOVERY_STAGE_1 --> ACTIVE_COOLDOWN: [P0] 跌破 Flip、VTS > 1.00 或任一新觸發
+    RECOVERY_STAGE_1 --> INACTIVE: 觀察日達標、🟢、恢復鎖已解、緩衝 > 0.010、VTS <= 1.00
+```
+
+| 常數 | 值 |
+| :--- | :--- |
+| `NEAR_LIMIT_DD_CONSERVATIVE` / `_AGGRESSIVE` | $-0.080$ / $-0.125$ |
+| `RED_LIGHT_DD_CONSERVATIVE` / `_AGGRESSIVE` | $-0.090$ / $-0.140$ |
+| `COOLDOWN_DAYS_DEFAULT` / `COOLDOWN_DAYS_HY_OAS_RED` | $3$ / $5$ |
+| `RED_SILENCE_DAYS` | $3$ |
+| `STAGE1_REQUIRED_DAYS_DEFAULT`（僅接受 1–2） | $2$ |
+| `RECOVERY_MIN_SPX_BUFFER_EXCLUSIVE` / `MAX_VTS_INCLUSIVE` | $0.010$ / $1.00$ |
+| BOXX 下限：靜默 / 冷卻 / 第 1 階（🟡 或體制要求） / 第 1 階 | $1.00$ / $0.40$ / $0.20$ / $0.10$ |
+
+- **每日順序**：靜默中只倒數（仍記錄 🔴 黏性升級）；跌破 Flip 或 $VTS > 1.00$ 歸零冷卻；緩衝 $> 0.010$、$VTS \le 1.00$、層級 🟡/🟢 且 HY OAS 未創 5 日高三項全成立才加 1；其餘不變。第 1 階僅在緩衝 $> 0$ 且 VTS、層級、30D 回撤與守門參數組皆有值時累計觀察日或解除，任一缺漏則計數不變。
+- **武裝旗標**：逼近與紅燈各觸發一次後解除武裝，回撤回到該門檻之上才重新武裝；`ACTIVE_COOLDOWN` 期間的逼近觸發不重置計數。
+- **守門參數組**：`guard_mode` 必須取自持久化的 `ProfileSelectorState.guard_profile`（經 `guard_profile_of(state)`），不得使用 `get_guard_profile()`，也不是進場模式；為 `None` 或未知時不評估 MDD 觸發與重新武裝。
+- **缺值與讀取失敗**：缺值不加計、不解除、不觸發也不歸零；狀態查無列、毀損或 DB 例外時回傳 `ACTIVE_COOLDOWN`（5 日、解除武裝）且不寫回。
+- **政策**：冷卻與第 1 階禁止積極進場、加碼、通道 4、第 0 段試單、新 Long Call、`2x` ETF，新多頭預算 $0$。第 1 階僅首輪限價窗（由呼叫端傳入）可補回 `SPY`/`QQQ`，層級未知、🟠/🔴 或跌破 Flip 時不補回。
+
 ---
 
 ## 4. 關鍵具名常數與物理約束
@@ -282,4 +312,5 @@ stateDiagram-v2
 - `nexus_core/market_analysis/regime_profile.py`、`nexus_core/services/regime_profile_service.py`、`nexus_core/database/regime_profile_state.py`：基準／擴張守門參數組、降檔遲滯與狀態讀寫。
 - `nexus_core/database/mdd_guard_state.py`、`nexus_core/database/migrations/v102_add_mdd_guard_state.py`：`mdd_guard_state` 狀態表與遷移。
 - `nexus_core/cogs/embed_builders/alert_embeds/mdd_alerts.py`：`create_mdd_yellow_embed()`、`create_mdd_red_embed()`。
+- `nexus_core/market_analysis/escape_valve.py`、`nexus_core/database/escape_valve_state.py`、`nexus_core/database/migrations/v110_add_escape_valve_state.py`：極端防禦逃生閥狀態機、狀態讀寫與遷移（尚未接線）。
 - `nexus_core/market_analysis/mdd_lockout_policy.py`：紅燈鎖定攔截、出場轉 `BOXX` 改寫與盤中報價萃取（`extract_mdd_quotes`）。
