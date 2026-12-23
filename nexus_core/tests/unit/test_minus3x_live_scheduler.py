@@ -1402,3 +1402,18 @@ def test_rebuilt_state_keeps_valid_days_and_drops_malformed() -> None:
         WED.isoformat(): {"complete": True, "handled": ["7:SQQQ"]},
     }
     assert state.is_complete(WED) and state.is_handled(WED, 7, "SQQQ")
+
+
+@pytest.mark.parametrize("bad", ["bad", "20261202", "2026-W49-3", "2026-12-2", ""])
+def test_rebuilt_state_drops_non_iso_day_keys(bad: str) -> None:
+    entry = {"complete": True, "handled": []}
+    state = mod._State.rebuilt({"days": {WED.isoformat(): entry, bad: entry}}, FRI)
+    assert list(state.days) == [WED.isoformat()]
+
+
+@pytest.mark.parametrize("bad", ["bad", "20261202", "2026-W49-3", "2026-12-2", ""])
+def test_from_json_rejects_non_iso_day_key(bad: str) -> None:
+    entry = {"complete": True, "handled": []}
+    good = {"since": None, "days": {WED.isoformat(): entry}, "disabled": False}
+    assert mod._State.from_json(good) is not None
+    assert mod._State.from_json({**good, "days": {bad: entry}}) is None

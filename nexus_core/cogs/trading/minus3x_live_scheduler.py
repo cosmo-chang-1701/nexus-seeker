@@ -271,6 +271,16 @@ def _parse_day_entry(entry: object) -> Optional[dict[str, Any]]:
     return {"complete": complete, "handled": list(handled)}
 
 
+def _is_day_key(key: object) -> bool:
+    """單日紀錄的鍵必須是標準 ISO 日期（`prune` 以字串比較，壞鍵永遠清不掉）。"""
+    if not isinstance(key, str):
+        return False
+    try:
+        return date.fromisoformat(key).isoformat() == key
+    except ValueError:
+        return False
+
+
 @dataclass
 class _State:
     """永久狀態（kv `minus3x_live_state`）：首次啟用日、各日完成旗標、逐標的明確結果。
@@ -350,7 +360,7 @@ class _State:
         days: dict[str, dict[str, Any]] = {}
         for key, entry in days_raw.items():
             parsed = _parse_day_entry(entry)
-            if not isinstance(key, str) or parsed is None:
+            if not _is_day_key(key) or parsed is None:
                 return None
             days[key] = parsed
         return cls(since=since, days=days, disabled=disabled)
@@ -373,7 +383,7 @@ class _State:
             if isinstance(days_raw, dict):
                 for key, entry in days_raw.items():
                     parsed = _parse_day_entry(entry)
-                    if isinstance(key, str) and parsed is not None:
+                    if _is_day_key(key) and parsed is not None:
                         days[key] = parsed
         return cls(since=since, days=days, disabled=disabled, dirty=True)
 

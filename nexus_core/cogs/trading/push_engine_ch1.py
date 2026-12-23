@@ -11,7 +11,9 @@
 - 讀取失敗一律不當成空值：自選清單失敗中止本輪；引擎持倉、實際持股、財報日查詢
   失敗只寫 INFO、不出卡。
 - 翻多前哨（現價在 Flip 下方不到 1.5% 且日線動能 > 20）的標的進當日記憶體池：不受 15 分鐘
-  間隔限制、排在最前（每輪最多 3 檔，最久未評估者先），確認期評估到現價站上 Flip 即移出。
+  間隔限制、排在最前（每輪最多 3 檔，最久未評估者先）。確認期評估到現價站上 Flip 或
+  資料齊全但不再符合條件即移出；60 分鐘（`PREFLIP_POOL_TTL`）未再命中或換日亦移出；
+  資料缺漏者留池至 TTL 到期。
   Skew 每檔每 30 分鐘（`SKEW_REFRESH_INTERVAL`，與評估間隔脫鉤）至多即時計算一次（每次計算都寫入 `sentiment_history`），快速重估沿用
   同日上次完整評估的百分位與來源，無值即缺值。
 - 本輪到期標的先全部載入快照，再依動態評分（含中價位加分）由高到低評估。
@@ -742,7 +744,7 @@ class Ch1DryRunPhases:
             return
 
         if in_tail:
-            selected_ch2 = self._select_ch2_symbols(sorted(watchers), tick.now_et)
+            selected_ch2 = self._select_ch2_symbols(sorted(watchers), tick.grid_et)
             if not selected_ch2:
                 return
             for symbol in selected_ch2:
@@ -760,7 +762,7 @@ class Ch1DryRunPhases:
                     logger.exception(f"[PushEngineDryRun] {symbol} CH2 評估失敗")
             return
 
-        selected = self._select_symbols(sorted(watchers), tick.now_et)
+        selected = self._select_symbols(sorted(watchers), tick.grid_et)
         if not selected:
             return
         snapshots: dict[str, Ch1MarketSnapshot] = {}
@@ -830,8 +832,9 @@ class Ch1DryRunPhases:
     ) -> None:
         """前哨命中即入池。
 
-        `drop`（本次快照會走確認期評估）時，已站上 Flip，或資料齊全但不再符合前哨
-        條件即移出；資料缺漏者留池，交由 TTL 到期處理。
+        移出條件：`drop`（本次快照會走確認期評估）時現價站上 Flip，或資料齊全但不再
+        符合前哨條件；最近一次命中起超過 `PREFLIP_POOL_TTL`（60 分鐘）；換日。
+        資料缺漏（含現價或 Flip 非有限值、≤ 0）者留池至 TTL 到期。
         """
         self._reset_preflip(day)
         spot, flip, d = snap.spot, snap.stock_gamma_flip, snap.momentum.d
@@ -844,7 +847,9 @@ class Ch1DryRunPhases:
             return
         if not drop or spot is None or flip is None:
             return
-        complete = d is not None and all(math.isfinite(v) for v in (spot, flip, d))
+        if not all(math.isfinite(v) and v > 0 for v in (spot, flip)):
+            return
+        complete = d is not None and math.isfinite(d)
         if spot > flip or complete:
             self._evict_preflip(symbol)
 
@@ -928,7 +933,7 @@ class Ch1DryRunPhases:
         self, tick: _Tick, symbol: str, *, include_ch2_inputs: bool = False
     ) -> Optional[Ch1MarketSnapshot]:
         # 每次 Skew 即時計算都會寫入 sentiment_history：每檔每 SKEW_REFRESH_INTERVAL 至多一次
-        cached = None if include_ch2_inputs else self._recent_skew(symbol, tick.now_et)
+        cached = None if include_ch2_inputs else self._recent_skew(symbol, tick.grid_et)
         try:
             if include_ch2_inputs:
                 coro = load_ch1_market_snapshot(
@@ -938,7 +943,7 @@ class Ch1DryRunPhases:
                 coro = load_ch1_market_snapshot(symbol, tick.now_et, include_skew=False)
             else:
                 # 先記錄嘗試時刻：逾時或失敗同樣不在間隔內重算（百分位維持缺值）
-                self._skew_cache[symbol] = (tick.now_et, None, None)
+                self._skew_cache[symbol] = (tick.grid_et, None, None)
                 coro = load_ch1_market_snapshot(symbol, tick.now_et, include_skew=True)
             snap = await asyncio.wait_for(
                 coro,
@@ -948,7 +953,7 @@ class Ch1DryRunPhases:
                 return snap
             if cached is None:
                 self._skew_cache[symbol] = (
-                    tick.now_et,
+                    tick.grid_et,
                     snap.skew_percentile,
                     snap.skew_percentile_source,
                 )
