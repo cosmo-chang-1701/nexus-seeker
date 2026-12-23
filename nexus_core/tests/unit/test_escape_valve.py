@@ -9,7 +9,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from database.escape_valve_state import load_escape_valve_state_or_fail_closed
+from database.escape_valve_state import (
+    load_escape_valve_state,
+    load_escape_valve_state_or_fail_closed,
+)
 from market_analysis.escape_valve import (
     EVENT_ENTER_COOLDOWN,
     EVENT_ENTER_STAGE_1,
@@ -371,7 +374,14 @@ def test_unknown_guard_mode_skips_mdd_triggers_and_rearm(mode: Any) -> None:
 
 def test_invariants_ssot_cleanups_and_corrupt_state_fail_closed() -> None:
     assert DAILY_CIRCUIT_BREAKER_MAX_TRADES == 3
-    corrupt = ("BAD", 0, 3, 0, 0, 0, None, 1, 1)
+    corrupt = ("BAD", 0, 3, 0, 0, 0, None, 1, 1, None)
+    bad_conn = MagicMock()
+    bad_conn.cursor.return_value.fetchone.return_value = corrupt
+    with patch(
+        "database.escape_valve_state.get_read_connection", return_value=bad_conn
+    ):
+        with pytest.raises(ValueError, match="status"):
+            load_escape_valve_state(1)
     for row in (None, corrupt):
         conn = MagicMock()
         conn.cursor.return_value.fetchone.return_value = row
@@ -384,3 +394,139 @@ def test_invariants_ssot_cleanups_and_corrupt_state_fail_closed() -> None:
         # 讀取失敗本身不得衍生清倉事件
         _, events = evaluate_escape_valve_eod(state, _obs(0, rolling_30d_mdd=-0.095))
         assert events == ()
+
+
+@pytest.mark.parametrize("overrides", [{"rolling_30d_mdd": None}, {"guard_mode": None}])
+def test_cooldown_needs_known_drawdown(overrides: dict[str, Any]) -> None:
+    held, events = evaluate_escape_valve_eod(
+        _cooldown(cooldown_days=2), _obs(0, **overrides)
+    )
+    assert (held.status, held.cooldown_days, events) == ("ACTIVE_COOLDOWN", 2, ())
+
+
+def test_flat_account_completes_cooldown_and_unlocks() -> None:
+    def obs(day: int) -> EscapeValveObservation:
+        return _obs(day, rolling_30d_mdd=None, guard_mode=None, account_flat=True)
+
+    state, events = evaluate_escape_valve_eod(_cooldown(cooldown_days=2), obs(0))
+    assert events == (EVENT_ENTER_STAGE_1,)
+    state = _run(state, obs(1), obs(2))
+    assert state.status == "INACTIVE"
+
+
+def _unlocked_at_9_5() -> EscapeValveState:
+    start = _stage1(near_limit_armed=False, red_light_armed=False)
+    state = _run(
+        start, _obs(0, rolling_30d_mdd=-0.095), _obs(1, rolling_30d_mdd=-0.095)
+    )
+    assert (state.status, state.retrigger_ref_mdd) == ("INACTIVE", -0.095)
+    return state
+
+
+def test_retrigger_after_unlock_on_1pct_worsening() -> None:
+    unlocked = _unlocked_at_9_5()
+    held, events = evaluate_escape_valve_eod(unlocked, _obs(2, rolling_30d_mdd=-0.104))
+    assert (held.status, held.retrigger_ref_mdd, events) == ("INACTIVE", -0.095, ())
+
+    fired, events = evaluate_escape_valve_eod(unlocked, _obs(2, rolling_30d_mdd=-0.105))
+    assert events == (EVENT_ENTER_COOLDOWN,)
+    assert (fired.status, fired.retrigger_ref_mdd) == ("ACTIVE_COOLDOWN", -0.105)
+    assert fired.mdd_red_silence_days_remaining == 0
+
+
+def test_retrigger_in_stage1_reverts() -> None:
+    start = _stage1(
+        near_limit_armed=False, red_light_armed=False, retrigger_ref_mdd=-0.095
+    )
+    state, events = evaluate_escape_valve_eod(start, _obs(0, rolling_30d_mdd=-0.105))
+    assert events == (EVENT_P0_REVERT,)
+    assert state.status == "ACTIVE_COOLDOWN"
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        replace(
+            INITIAL_ESCAPE_VALVE_STATE, near_limit_armed=False, red_light_armed=False
+        ),
+        _stage1(near_limit_armed=False, red_light_armed=False),
+    ],
+)
+def test_retrigger_ref_initialises_without_firing(start: EscapeValveState) -> None:
+    state, events = evaluate_escape_valve_eod(start, _obs(0, rolling_30d_mdd=-0.13))
+    assert (state.status, events) == (start.status, ())
+    assert state.retrigger_ref_mdd == -0.13
+
+
+def test_retrigger_ref_tracks_low_in_cooldown_and_clears_on_rearm() -> None:
+    start = _cooldown(
+        near_limit_armed=False, red_light_armed=False, retrigger_ref_mdd=-0.095
+    )
+    assert _run(start, _obs(0, rolling_30d_mdd=-0.12)).retrigger_ref_mdd == -0.12
+    assert _run(start, _obs(0, rolling_30d_mdd=-0.085)).retrigger_ref_mdd == -0.095
+    assert _run(start, _obs(0, rolling_30d_mdd=None)).retrigger_ref_mdd == -0.095
+    rearmed = _run(start, _obs(0, rolling_30d_mdd=-0.01))
+    assert rearmed.near_limit_armed
+    assert rearmed.retrigger_ref_mdd is None
+
+
+@pytest.mark.parametrize("mdd", [-0.07, None])
+def test_guard_red_today_clears_like_red_light(mdd: Any) -> None:
+    obs = _obs(0, rolling_30d_mdd=mdd, mdd_guard_red_today=True, mdd_guard_locked=True)
+    state, events = evaluate_escape_valve_eod(INITIAL_ESCAPE_VALVE_STATE, obs)
+    assert events == (EVENT_P0_RED_CLEAR,)
+    assert state.mdd_red_silence_days_remaining == 3
+    assert not state.near_limit_armed and not state.red_light_armed
+    assert state.retrigger_ref_mdd == mdd
+
+    state, events = evaluate_escape_valve_eod(
+        state, replace(obs, trade_date=_D0 + timedelta(days=1))
+    )
+    assert events == ()
+    assert state.mdd_red_silence_days_remaining == 2
+
+
+def test_new_guard_red_fires_with_disarmed_flag_outside_silence() -> None:
+    start = replace(
+        INITIAL_ESCAPE_VALVE_STATE,
+        near_limit_armed=False,
+        red_light_armed=False,
+        retrigger_ref_mdd=-0.095,
+    )
+    obs = _obs(
+        0, rolling_30d_mdd=-0.092, mdd_guard_red_today=True, mdd_guard_locked=True
+    )
+    state, events = evaluate_escape_valve_eod(start, obs)
+    assert events == (EVENT_P0_RED_CLEAR,)
+    assert state.mdd_red_silence_days_remaining == 3
+
+    again, events = evaluate_escape_valve_eod(
+        state, replace(obs, trade_date=_D0 + timedelta(days=1))
+    )
+    assert events == ()
+    assert again.mdd_red_silence_days_remaining == 2
+
+
+def test_guard_red_and_eod_red_fire_once() -> None:
+    state, events = evaluate_escape_valve_eod(
+        _stage1(), _obs(0, rolling_30d_mdd=-0.095, mdd_guard_red_today=True)
+    )
+    assert events == (EVENT_P0_REVERT, EVENT_P0_RED_CLEAR)
+    assert state.mdd_red_silence_days_remaining == 3
+
+
+def test_second_dip_during_guard_lockout_keeps_silence() -> None:
+    state = _run(
+        INITIAL_ESCAPE_VALVE_STATE,
+        _obs(0, rolling_30d_mdd=-0.07, mdd_guard_red_today=True, mdd_guard_locked=True),
+        _obs(1, rolling_30d_mdd=-0.07, mdd_guard_locked=True),
+    )
+    state, events = evaluate_escape_valve_eod(
+        state, _obs(2, rolling_30d_mdd=-0.095, mdd_guard_locked=True)
+    )
+    assert events == ()
+    assert state.mdd_red_silence_days_remaining == 1
+
+    # 解鎖後回撤回到紅燈線之上才重新武裝
+    state = _run(state, _obs(3, mdd_guard_locked=False))
+    assert state.red_light_armed
