@@ -76,6 +76,7 @@ from market_analysis.regime_profile import (
     PROFILE_MODE_AUTO,
     PROFILE_MODE_LOCKED,
     REGIME_PROFILE_CONSERVATIVE,
+    ProfileName,
     ProfileObservation,
     ProfileSelectorState,
     RegimeRiskProfile,
@@ -286,7 +287,11 @@ async def _observe_regime(
     hy_oas_tier: Optional[HyOasTier] = None,
     hy_oas_hysteresis_locked: bool = False,
 ) -> _RegimeObservation:
-    """收盤體制觀測；任何失敗回未知。僅在有使用者選自動模式時呼叫。"""
+    """收盤體制觀測；任何失敗回未知。
+
+    MDD 迴圈僅在有使用者選自動模式時呼叫；逃生閥每個交易日都需要，沿用該次結果，
+    否則自行觀測一次。
+    """
     try:
         return await asyncio.wait_for(
             _fetch_regime_observation(
@@ -462,6 +467,67 @@ async def _is_account_flat(user_id: int, trading_date: date) -> bool:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class MddEodContext:
+    """收盤判定交給逃生閥的輸入（`guard_mode` 取自更新選擇器之前）。"""
+
+    guard_mode: Optional[ProfileName]
+    reading: Optional[DrawdownReading]
+    red_today: Optional[bool]
+    locked: Optional[bool]
+
+
+def mdd_context_of(
+    guard_mode: Optional[ProfileName],
+    reading: Optional[DrawdownReading],
+    state: MddState,
+    trading_date: date,
+) -> MddEodContext:
+    """`red_today` 僅限紅燈觸發的那個交易日；鎖定期間其後各日為 False。"""
+    locked = state.state == STATE_RED
+    return MddEodContext(
+        guard_mode,
+        reading,
+        locked and state.red_lockout_trigger_date == trading_date,
+        locked,
+    )
+
+
+async def _is_trading_day_safe(trading_date: date) -> bool:
+    try:
+        return await asyncio.to_thread(market_time.is_nyse_trading_day, trading_date)
+    except Exception as e:
+        logger.error(f"[MddGuard] 交易日判定失敗，本次不更新體制參數組與逃生閥: {e}")
+        return False
+
+
+async def _run_escape_valve_safe(
+    bot: Any,
+    trading_date: date,
+    holders: list[int],
+    tracked: list[int],
+    contexts: Mapping[int, MddEodContext],
+    hy_state: HyOasState,
+    observation: Optional[_RegimeObservation],
+) -> None:
+    """逃生閥收盤評估；任何例外不得影響 MDD 守門。"""
+    try:
+        # 延後匯入：escape_valve_service 反向依賴本模組
+        from services.escape_valve_service import run_escape_valve_eod
+
+        await run_escape_valve_eod(
+            bot,
+            trading_date,
+            holders=holders,
+            tracked=tracked,
+            contexts=contexts,
+            hy_state=hy_state,
+            observation=observation,
+        )
+    except Exception as e:
+        logger.error(f"[MddGuard] 逃生閥收盤評估失敗: {e}")
+
+
 def _job_allowed(bot: Any) -> bool:
     if not getattr(bot, "_is_leader_instance", True):
         return False
@@ -571,8 +637,10 @@ def _eod_reading_sync(user_id: int, trading_date: date) -> Optional[DrawdownRead
 
 
 async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
-    """16:15 ET：NAV 快照寫入後判定回撤燈號。"""
+    """16:15 ET：NAV 快照寫入後判定回撤燈號，最後評估逃生閥。"""
     if not _job_allowed(bot):
+        if getattr(bot, "_is_leader_instance", True):
+            logger.warning("[MddGuard] 記憶體閘門擋下收盤作業，本日逃生閥未評估")
         return
     from services.downside_risk_service import get_users_with_positions
 
@@ -581,18 +649,18 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
         tracked = await asyncio.to_thread(list_mdd_user_ids)
     except Exception as e:
         logger.error(f"[MddGuard] 使用者清單讀取失敗: {e}")
+        # 逃生閥另有自己的名單來源，仍須評估
+        if await _is_trading_day_safe(trading_date):
+            await _run_escape_valve_safe(
+                bot, trading_date, [], [], {}, await _refresh_hy_oas_safe(), None
+            )
         return
     # 非交易日不更新選擇器（否則下一交易日的升檔連續天數會重算）
-    try:
-        selector_day = await asyncio.to_thread(
-            market_time.is_nyse_trading_day, trading_date
-        )
-    except Exception as e:
-        logger.error(f"[MddGuard] 交易日判定失敗，本次不更新體制參數組: {e}")
-        selector_day = False
+    selector_day = await _is_trading_day_safe(trading_date)
     # 先刷新今日最新 FRED HY OAS 節流閥狀態，再推進收盤選擇器（不影響當次 MDD 既有門檻）
     hy_state = await _refresh_hy_oas_safe()
     observation: Optional[_RegimeObservation] = None  # 每輪只觀測一次
+    contexts: dict[int, MddEodContext] = {}
     for uid in sorted(set(holders) | set(tracked)):
         try:
             try:
@@ -626,6 +694,13 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
                 flat_account=flat,
             )
             await save_mdd_state(uid, transition.state)
+            # 存檔成功後才交給逃生閥：守門卡送不出時不得抑制逃生閥的卡片
+            contexts[uid] = mdd_context_of(
+                None if prev_sel is None else guard.name,
+                reading,
+                transition.state,
+                trading_date,
+            )
             entry = (
                 REGIME_PROFILE_CONSERVATIVE
                 if prev_sel is None
@@ -661,6 +736,11 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
             )
         except Exception as e:
             logger.error(f"[MddGuard] 收盤判定 uid={uid} 失敗: {e}")
+
+    if selector_day:
+        await _run_escape_valve_safe(
+            bot, trading_date, holders, tracked, contexts, hy_state, observation
+        )
 
 
 def _intraday_reading_sync(
