@@ -4290,6 +4290,29 @@ def test_find_best_rollover_target_ignores_stale_or_low_ev(
     assert engine._find_best_rollover_target(1) == "VOO"
 
 
+@patch("database.market_cache.get_market_cache")
+@patch("database.watchlist.get_user_watchlist")
+def test_find_best_rollover_target_skips_minus3x(
+    mock_watchlist: MagicMock, mock_cache: MagicMock, engine: DynamicRolloverEngine
+) -> None:
+    mock_watchlist.return_value = [("SQQQ", True), ("SOXS", True), ("XYZ", True)]
+
+    def _row(symbol: str) -> dict:
+        # −3x 的預期波幅遠大於一般標的
+        upper = 140.0 if symbol != "XYZ" else 110.0
+        return {
+            "reference_spot_price": 100.0,
+            "expected_move_upper": upper,
+            "is_stale": 0,
+            "is_degraded": 0,
+        }
+
+    mock_cache.side_effect = _row
+    assert engine._find_best_rollover_target(1) == "XYZ"
+    mock_watchlist.return_value = [("SQQQ", True), ("SOXS", True)]
+    assert engine._find_best_rollover_target(1) == "VOO"
+
+
 def test_find_best_rollover_target_no_watchlist_returns_voo(
     engine: DynamicRolloverEngine,
 ) -> None:

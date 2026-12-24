@@ -889,7 +889,7 @@ def test_insight_generator_exempt_replaces_defensive_covered_call_guidance() -> 
 # ------------------------------------------------------------------ 9. embeds & deep dive
 
 
-def test_dash_regime_hedge_copy_includes_spxu_and_shallow_gamma_lock() -> None:
+def test_dash_regime_hedge_copy_recommends_no_minus3x() -> None:
     ctx = SimpleNamespace(
         total_theta=0.0,
         monthly_expense=0.0,
@@ -911,9 +911,9 @@ def test_dash_regime_hedge_copy_includes_spxu_and_shallow_gamma_lock() -> None:
             market_regime="SHORT_GAMMA_CRITICAL",
         )
     nro = next(str(f.value) for f in embed.fields if "NRO" in str(f.name))
-    assert "SQQQ／SPXU／SOXS" in nro
+    assert "不建議開立或加碼 −3x" in nro
     assert "0%～−1.0%" in nro
-    assert "三重硬鎖" in nro
+    assert "SQQQ" not in nro and "SOXS" not in nro
 
 
 def test_x_panel_exempt_suppresses_high_skew_defense_and_shows_rank1() -> None:

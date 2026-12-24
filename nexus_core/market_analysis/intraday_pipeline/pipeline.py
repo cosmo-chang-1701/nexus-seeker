@@ -23,7 +23,8 @@ from market_analysis.wall_break_entry import (
     T1EntryDecision,
 )
 from market_analysis.intraday_pipeline.evaluation import evaluate_watchlist_symbol
-from services import mdd_guard_service
+from market_analysis.dynamic_rollover.regime_hedge_sizing import MINUS3X_ETF_SYMBOLS
+from services import escape_valve_service, mdd_guard_service
 from services.intraday_scanner_gate import filter_scanner_users
 from market_analysis.sentiment.skew_taxonomy import (
     is_broad_market_positive,
@@ -313,6 +314,9 @@ class IntradayScanPipeline:
             stopout_check_failed = await self._check_live_stop_touches(
                 user_id, sym, watchlist_eval, now_et.strftime("%Y-%m-%d")
             )
+            # 不建議開立或加碼 −3x：只略過進場卡；上面的停損觸價檢查照常執行
+            if sym in MINUS3X_ETF_SYMBOLS:
+                return
             if not outcome.t1 and not outcome.t1_upgrades:
                 return
 
@@ -418,6 +422,10 @@ class IntradayScanPipeline:
             return
         if await mdd_guard_service.is_red_lockout_active(user_id):
             logger.info(f"[{sym}] MDD 紅燈鎖定，T+1 卡片不推播 (uid={user_id})")
+            return
+        valve = await escape_valve_service.get_escape_valve_entry_block(user_id)
+        if valve is not None:
+            logger.info(f"[{sym}] {valve.reason}，T+1 卡片不推播 (uid={user_id})")
             return
         event_id = int(row["id"])
         today = now_et.strftime("%Y-%m-%d")

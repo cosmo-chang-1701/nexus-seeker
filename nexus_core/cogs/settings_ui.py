@@ -18,7 +18,10 @@ from cogs.embed_builder import (
     create_notification_settings_embed,
     create_account_settings_embed,
 )
-from market_analysis.regime_profile import PROFILE_MODES
+from market_analysis.regime_profile import (
+    PROFILE_MODES,
+    REGIME_PROFILE_CONSERVATIVE,
+)
 from services.intraday_scanner_gate import format_intraday_scanners_summary
 from services.regime_profile_service import (
     PROFILE_MODE_DISPLAY,
@@ -465,7 +468,10 @@ RISK_APPETITE_DESCRIPTIONS = {
 }
 
 REGIME_PROFILE_MODE_DESCRIPTIONS = {
-    "LOCKED_CONSERVATIVE": "保守 MDD ≤ 7.5%：MDD 守門與倉位上限一律使用基準參數（預設）",
+    "LOCKED_CONSERVATIVE": (
+        f"保守 MDD ≤ {abs(REGIME_PROFILE_CONSERVATIVE.mdd_design_target_dd) * 100:.1f}%："
+        "MDD 守門與倉位上限一律使用基準參數（預設）"
+    ),
     "AUTO_SWITCH": (
         "積極 MDD ≤ 16.0%：SPX>+1.0% 且 VTS≤1.00 連續確認後解鎖積極權益"
         "（與 CC 開倉開關獨立，MDD 降檔遲滯）"

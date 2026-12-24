@@ -44,13 +44,13 @@ async def test_symbol_absent_from_strict_map_is_unknown(h: Harness) -> None:  # 
     assert math.isnan(views[0].shares)
 
 
-async def test_regime_c_missing_quantity_is_not_pure_short(h: Harness) -> None:  # noqa: F811
+async def test_regime_c_missing_quantity_is_not_no_long(h: Harness) -> None:  # noqa: F811
     h.holdings[1] = [stock_row("AAPL", 0.0)]
     h.inputs = INPUTS_C
     with _strict({"AAPL": None}):
         await h.new_cog().run_tick(at(WED, 11, 0))
     row = h.log_entries("EXIT")[0]
-    assert "PURE_SHORT" not in " ".join(row["reasons"])
+    assert "NO_LONG" not in " ".join(row["reasons"])
     assert "ODD_LOT_ONLY" in " ".join(row["reasons"])
 
 

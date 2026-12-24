@@ -142,6 +142,14 @@ async def test_all_conditions_pass_produces_instruction() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("symbol", ["SQQQ", "spxu", "SOXS"])
+async def test_minus3x_holding_never_gets_pyramid_add(symbol: str) -> None:
+    assert await _evaluate(_asset(symbol=symbol), _metrics()) == []
+    # 同樣條件下一般標的仍通過
+    assert len(await _evaluate(_asset(symbol="NVDA"), _metrics())) == 1
+
+
+@pytest.mark.asyncio
 async def test_condition1_profit_threshold_not_met() -> None:
     """條件一：獲利未達 3% 門檻 -> 不加碼。"""
     instructions = await _evaluate(_asset(), _metrics(spot_price=101.0))

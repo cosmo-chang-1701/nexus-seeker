@@ -92,7 +92,7 @@ async def test_stop_touch_sends_one_p0_card_per_day(h: Harness) -> None:
     assert call.args[1:] == (1, "push_engine_p0_risk")
     assert call.kwargs["dedup_key"] == f"push_live_stopout_1_AAPL_{WED.isoformat()}"
     title = call.kwargs["embed"].title
-    assert title.startswith("[保守模式 7.5%] [P0 緊急風控]")
+    assert title.startswith("[保守模式 10.0%] [P0 緊急風控]")
 
 
 async def test_mark_failure_sends_nothing(h: Harness) -> None:

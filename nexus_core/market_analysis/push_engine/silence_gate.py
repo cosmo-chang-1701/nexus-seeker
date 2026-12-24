@@ -2,7 +2,7 @@
 
 規則：開盤點差期（09:30–10:00）／首輪例行限價執行期（10:00–10:15）／動能斷層期（10:15–11:30）、半日市、總經 Tier-1/Tier-2 黑窗、每日 3 筆熔斷、
 第 3 筆通道 4 保留額度（依現金情境限制非通道 4 的 P1 新倉／加碼）、
-多單 −3x 停損鎖、60 分鐘可被升級覆寫的冷卻，以及 P0／排程白名單。
+多單 −3x 停損鎖、60 分鐘可被升級覆寫的冷卻、逃生閥新倉封鎖，以及 P0／排程白名單。
 不做 I/O、不讀系統時間；`now` 由呼叫端傳入。
 僅通道 4 的總經例外讀取 `profile`；`evaluate_silence_gate` 的規則與參數組無關。
 """
@@ -107,6 +107,11 @@ MDD_RED_LOCKOUT_BLOCKED_KINDS: frozenset[str] = frozenset(
 # 同日多單停損後禁止的類型（−3x 買入另有專屬鎖）
 LONG_STOPOUT_BLOCKED_KINDS: frozenset[str] = frozenset({"NEW_POSITION", "ADD_POSITION"})
 
+# 逃生閥啟動時禁止的類型（僅新倉；出場、避險與 CC 賣出不受影響）
+ESCAPE_VALVE_BLOCKED_KINDS: frozenset[str] = frozenset(
+    {"NEW_POSITION", "ADD_POSITION", "MINUS3X_BUY"}
+)
+
 _PRIORITY_ORDER: dict[str, int] = {"P2": 1, "P1": 2, "P0": 3}
 _US_COUNTRIES = frozenset({"", "US"})
 
@@ -124,6 +129,7 @@ class DailyCounters:
     has_long_stopout_today: bool
     mdd_red_lockout: bool = False
     cash_scenario: Optional[CashScenario] = None  # None 一律按情境 A
+    escape_valve_block: Optional[str] = None  # 逃生閥封鎖原因；None 表示放行
 
 
 @dataclass(frozen=True)
@@ -280,7 +286,7 @@ def evaluate_silence_gate(
     reasons: list[str] = []
     whitelisted = request.priority == "P0" or request.kind in WHITELIST_KINDS
 
-    # −3x 鎖、同日停損鎖與 MDD 紅燈鎖：僅此三條連 P0 與白名單類型也適用
+    # −3x 鎖、同日停損鎖、MDD 紅燈鎖與逃生閥：僅此四條連 P0 與白名單類型也適用
     if request.kind == "MINUS3X_BUY" and daily.has_long_stopout_today is not False:
         reasons.append("今日多單已停損，−3x 買入鎖定")
     if (
@@ -293,6 +299,11 @@ def evaluate_silence_gate(
         and request.kind in MDD_RED_LOCKOUT_BLOCKED_KINDS
     ):
         reasons.append("MDD 紅燈鎖定：禁止新倉推播")
+    if (
+        daily.escape_valve_block is not None
+        and request.kind in ESCAPE_VALVE_BLOCKED_KINDS
+    ):
+        reasons.append(daily.escape_valve_block)
 
     if not whitelisted:
         if not session.is_trading_day:

@@ -124,7 +124,7 @@ BASELINE_P0: dict[str, tuple[str, str]] = {
     ),
     CH4_ACTION_LIQUIDATE: (
         "[P0 緊急風控] BE｜通道 4 強制清倉",
-        "體制 C 或 30 日 MDD 觸及 −5.0% 強制清倉，立即市價全數出清轉泊 BOXX",
+        "體制 C 或 30 日 MDD 觸及 −6.5% 強制清倉，立即市價全數出清轉泊 BOXX",
     ),
     CH4_ACTION_MACRO_FLATTEN: (
         "[P0 緊急風控] BE｜通道 4 總經前夕尾盤平倉",
@@ -309,7 +309,7 @@ def test_p0_threshold_follows_guard_profile_not_entry_profile() -> None:
     liquidate = build_p0_card(
         _p0_decision(CH4_ACTION_LIQUIDATE), NOW, profile=WIDE, guard_profile=BASE
     )
-    assert "−5.0%" in (liquidate.red_line or "")
+    assert "−6.5%" in (liquidate.red_line or "")
     time_stop = build_p0_card(
         _p0_decision(CH4_ACTION_TIME_STOP), NOW, profile=BASE, guard_profile=WIDE
     )

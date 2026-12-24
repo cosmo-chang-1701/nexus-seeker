@@ -7,6 +7,7 @@
 `push_engine.router.compute_spx_buffer_pct` 回傳的是百分比，呼叫端須先除以 100。
 
 缺值（`None`／非有限值／`bool`）一律不加計、不解除，也不單獨造成觸發或歸零。
+唯一例外是 `account_flat is True`：空手帳戶沒有回撤可量，視為回撤已知。
 """
 
 from __future__ import annotations
@@ -41,6 +42,8 @@ NEAR_LIMIT_DD_CONSERVATIVE = -0.080
 NEAR_LIMIT_DD_AGGRESSIVE = -0.125
 RED_LIGHT_DD_CONSERVATIVE = -0.090
 RED_LIGHT_DD_AGGRESSIVE = -0.140
+# 逼近上限解除武裝期間，回撤比基準再惡化此幅度即重新進入冷卻（不清倉）
+RETRIGGER_WORSENING_DD = 0.010
 
 # 天數
 COOLDOWN_DAYS_DEFAULT = 3
@@ -76,6 +79,9 @@ class EscapeValveState:
 
     `near_limit_armed`／`red_light_armed`：轉入 BOXX 後 30 日回撤不會立刻回升，
     因此各門檻觸發後即解除武裝，回撤回到該門檻之上才重新武裝。
+
+    `retrigger_ref_mdd`：逼近上限解除武裝期間的回撤基準（<= 0）；武裝中必為 None。
+    解鎖時保留。
     """
 
     status: EscapeValveStatus
@@ -87,6 +93,7 @@ class EscapeValveState:
     last_eval_date: Optional[date]
     near_limit_armed: bool
     red_light_armed: bool
+    retrigger_ref_mdd: Optional[float] = None
 
 
 INITIAL_ESCAPE_VALVE_STATE = EscapeValveState(
@@ -124,6 +131,13 @@ class EscapeValveObservation:
     （經 `guard_profile_of(state)`），不得使用 `get_guard_profile()`，也不是
     進場模式：否則積極模式於 -12.5% 觸發後，隔日改用保守門檻會立刻命中
     -9.0% 紅燈而全數清倉。讀不到或未知時傳 `None`：不評估 MDD 觸發與重新武裝。
+
+    `account_flat`：帳戶確認空手。
+    `mdd_guard_red_today`：僅在 MDD 守門紅燈「觸發的那個交易日」（含盤中觸發）
+    為 True，鎖定期間的其後各日不得為 True；效果等同紅燈觸發。
+    `mdd_guard_locked`：取自該日 EOD 轉移之後的守門狀態，整段鎖定期間皆為 True；
+    期間紅燈旗標不重新武裝。
+    三者皆僅 `True` 生效。
     """
 
     trade_date: date
@@ -134,6 +148,9 @@ class EscapeValveObservation:
     hy_oas_not_making_5d_high: Optional[bool]
     spx_buffer: Optional[float]
     vts: Optional[float]
+    account_flat: Optional[bool] = None
+    mdd_guard_red_today: Optional[bool] = None
+    mdd_guard_locked: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -212,16 +229,38 @@ def evaluate_escape_valve_eod(
         elif near_armed:
             near_fired, near_armed = True, False
         if mdd > red_line + MDD_EPS:
-            red_armed = True
+            if obs.mdd_guard_locked is not True:
+                red_armed = True
         elif red_armed:
             # 紅燈涵蓋逼近上限，兩者一併解除武裝
             red_fired, red_armed, near_armed = True, False, False
+    # 守門盤中紅燈（收盤可能已回升或缺值）。旗標已解除但不在靜默中，代表守門
+    # 的新紅燈，仍須清倉；靜默中則視為同一次紅燈，不重複
+    if obs.mdd_guard_red_today is True and (
+        red_armed or prev.mdd_red_silence_days_remaining == 0
+    ):
+        red_fired, red_armed, near_armed = True, False, False
+
+    ref = prev.retrigger_ref_mdd
+    current = None if mdd is None else min(mdd, 0.0)
+    if near_armed:
+        ref = None
+    elif near_fired or red_fired:
+        ref = ref if current is None else current
+    elif current is not None and lines is not None:
+        if prev.status == STATUS_ACTIVE_COOLDOWN:
+            ref = current if ref is None else min(ref, current)
+        elif ref is None:
+            ref = current
+        elif current <= ref - RETRIGGER_WORSENING_DD + MDD_EPS:
+            near_fired, ref = True, current
 
     state = replace(
         prev,
         last_eval_date=obs.trade_date,
         near_limit_armed=near_armed,
         red_light_armed=red_armed,
+        retrigger_ref_mdd=ref,
     )
     in_stage1 = prev.status == STATUS_RECOVERY_STAGE_1
 
@@ -252,18 +291,13 @@ def evaluate_escape_valve_eod(
 
     flip_broken = buffer is not None and buffer < 0.0
     vts_inverted = vts is not None and vts > MAX_VTS_INCLUSIVE
+    drawdown_known = (mdd is not None and lines is not None) or obs.account_flat is True
 
     if in_stage1:
         if hy_red or near_fired or flip_broken or vts_inverted:
             return _enter_cooldown(state, hy_red=hy_red), (EVENT_P0_REVERT,)
         # 任一輸入缺漏（含守門參數組，缺了就沒評估 MDD 觸發）：計數不變、不解除
-        if (
-            buffer is None
-            or vts is None
-            or mdd is None
-            or lines is None
-            or obs.hy_tier is None
-        ):
+        if buffer is None or vts is None or not drawdown_known or obs.hy_tier is None:
             return state, ()
         if buffer > 0.0:
             state = replace(state, stage1_hold_days=state.stage1_hold_days + 1)
@@ -281,6 +315,7 @@ def evaluate_escape_valve_eod(
                     last_eval_date=obs.trade_date,
                     near_limit_armed=near_armed,
                     red_light_armed=red_armed,
+                    retrigger_ref_mdd=ref,
                 ),
                 (EVENT_UNLOCKED,),
             )
@@ -295,7 +330,8 @@ def evaluate_escape_valve_eod(
     if flip_broken or vts_inverted:
         return replace(state, cooldown_days=0), ()
     if (
-        buffer is not None
+        drawdown_known
+        and buffer is not None
         and buffer > RECOVERY_MIN_SPX_BUFFER_EXCLUSIVE
         and vts is not None
         and obs.hy_tier in (TIER_NORMAL, TIER_CAUTION)

@@ -38,9 +38,9 @@ NEXT_TUE = date(2026, 3, 10)
 
 CONSERVATIVE_VALUES: dict[str, object] = {
     "name": "CONSERVATIVE",
-    "mdd_yellow_dd": -0.050,
-    "mdd_red_dd": -0.068,
-    "mdd_design_target_dd": -0.075,
+    "mdd_yellow_dd": -0.065,
+    "mdd_red_dd": -0.090,
+    "mdd_design_target_dd": -0.100,
     "ch4_exempt_min_rolling_30d_mdd": -0.025,
     "ch4_macro_keep_min_rolling_30d_mdd": -0.020,
     "ch4_macro_keep_max_gap_loss_pct_nav": 0.50,
@@ -373,8 +373,8 @@ def test_non_trading_day_does_not_count() -> None:
     ("mdd_state", "last_dd"),
     [
         ("YELLOW_COOLDOWN", -0.01),
-        ("NORMAL", -0.050),
-        ("NORMAL", -0.06),
+        ("NORMAL", -0.065),
+        ("NORMAL", -0.08),
         ("NORMAL", None),
         ("NORMAL", math.nan),
         ("NORMAL", -math.inf),
@@ -429,8 +429,8 @@ def test_guard_hysteresis_on_regime_downgrade() -> None:
 @pytest.mark.parametrize(
     ("mdd_state", "last_dd", "guard"),
     [
-        ("NORMAL", -0.049, "CONSERVATIVE"),
-        ("NORMAL", -0.050, "AGGRESSIVE"),
+        ("NORMAL", -0.064, "CONSERVATIVE"),
+        ("NORMAL", -0.065, "AGGRESSIVE"),
         ("NORMAL", None, "AGGRESSIVE"),
         ("NORMAL", math.nan, "AGGRESSIVE"),
         ("RED_LOCKOUT", -0.01, "AGGRESSIVE"),
@@ -459,7 +459,7 @@ def test_guard_hysteresis_applies_when_locked() -> None:
     held = _step(_aggressive(), _obs(THU, last_dd=-0.07), mode)
     assert (held.entry_profile, held.guard_profile) == ("CONSERVATIVE", "AGGRESSIVE")
     assert held.reason_code == rp.REASON_GUARD_HOLD
-    released = _step(held, _obs(FRI, last_dd=-0.049), mode)
+    released = _step(held, _obs(FRI, last_dd=-0.064), mode)
     assert released.guard_profile == "CONSERVATIVE"
 
 
@@ -518,7 +518,7 @@ def test_explain_effective() -> None:
     )
     assert rp.explain_effective(auto, _held()) == (
         "基準",
-        "降檔遲滯：MDD 門檻維持擴張版直到回撤回到 −5.0% 以上",
+        "降檔遲滯：MDD 門檻維持擴張版直到回撤回到 −6.5% 以上",
     )
 
 

@@ -1,4 +1,4 @@
-"""Dual-mode MDD（保守 7.5% vs 積極 16.0%）與「積極權益解鎖 vs CC 開倉封鎖」獨立雙開關測試。"""
+"""Dual-mode MDD（保守 10.0% vs 積極 16.0%）與「積極權益解鎖 vs CC 開倉封鎖」獨立雙開關測試。"""
 
 from __future__ import annotations
 
@@ -329,9 +329,9 @@ def test_conservative_and_ch4_keep_thresholds_unchanged() -> None:
     con = rp.REGIME_PROFILE_CONSERVATIVE
     agg = rp.REGIME_PROFILE_AGGRESSIVE
     assert (con.mdd_yellow_dd, con.mdd_red_dd, con.mdd_design_target_dd) == (
-        -0.050,
-        -0.068,
-        -0.075,
+        -0.065,
+        -0.090,
+        -0.100,
     )
     assert (
         con.ch4_exempt_min_rolling_30d_mdd,

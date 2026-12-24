@@ -245,14 +245,14 @@ def route_regime(
                 allow_channel1=False,
                 allow_channel2=False,
                 allow_channel3=False,
-                allow_minus3x=True,
-                allow_inverse_etf=True,
+                allow_minus3x=False,
+                allow_inverse_etf=False,
                 minus1x_band_pct=None,
                 reasons=(
                     f"體制 C：緩衝 {buf_txt} 低於 {REGIME_C_MAX_BUFFER_PCT:+.1f}%，"
                     f"VIX {float(vix or 0.0):.2f} ≥ {REGIME_C_MIN_VIX:.1f}，"
                     f"VTS {float(vts_ratio or 0.0):.3f} > {REGIME_C_MIN_VTS_EXCLUSIVE:.2f}；"
-                    "封鎖通道 1／2／3／4，開放 P0 避險路徑",
+                    "封鎖通道 1／2／3／4，不建議任何 −3x 反向 ETF",
                 ),
                 allow_channel4=False,
                 regime_b_zone=None,

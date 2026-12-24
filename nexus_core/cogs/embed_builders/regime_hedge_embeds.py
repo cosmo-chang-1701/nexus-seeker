@@ -37,6 +37,8 @@ _MODE_TITLES = {
     "EXIT_MINUS3X": "🛑 −3x 波段出場｜無條件次日平倉",
 }
 
+_FROZEN_TIER2_TITLE = "🚨 第二級避險｜負 Gamma 踩踏・清倉轉 BOXX（禁用 −3x）"
+
 _STOP_MARKET_RULE = (
     "停損一律用 STOP MARKET（市價停損），禁用窄價差 STOP_LIMIT（跳空時可能不成交）"
 )
@@ -55,8 +57,15 @@ def _pct(value: float) -> str:
     return f"{value:+.0f}%".replace("-", "−")
 
 
+def _is_frozen_tier2(plan: HedgePlan) -> bool:
+    """第二級且 −3x 已凍結：不得顯示「止損轉空」標題或 −3x 上限。"""
+    return plan.mode in ("HEDGE", "STOP_SHORT") and bool(plan.minus3x_frozen_reason)
+
+
 def _title(plan: HedgePlan, is_preliminary: bool) -> str:
-    if plan.mode in _MODE_TITLES:
+    if _is_frozen_tier2(plan):
+        base = _FROZEN_TIER2_TITLE
+    elif plan.mode in _MODE_TITLES:
         base = _MODE_TITLES[plan.mode]
     elif plan.tier >= 2:
         base = _MODE_TITLES["HEDGE"]
@@ -73,7 +82,9 @@ def _delta_field(plan: HedgePlan) -> str:
     ]
     if not plan.within_guard:
         lines.append("⚠️ 超出守門區間")
-    if plan.mode == "HEDGE":
+    if _is_frozen_tier2(plan):
+        lines.append("不新增 −3x 反向 ETF，清倉資金泊入 BOXX")
+    elif plan.mode == "HEDGE":
         lo, hi = HEDGE_MODE_NET_DELTA_RANGE_PCT
         lines.append(f"目標 {hi:.0f}%～{_pct(lo)}")
     elif plan.mode == "STOP_SHORT":

@@ -34,6 +34,7 @@ from market_analysis.risk_engine import kelly_position_fraction
 from services.hy_oas_service import get_hy_oas_state
 
 from . import logger
+from .regime_hedge_sizing import MINUS3X_ETF_SYMBOLS
 from .constants import (
     _PYRAMID_ACCOUNT_RISK_PCT,
     _PYRAMID_COOLDOWN_BARS,
@@ -220,6 +221,9 @@ async def evaluate_pyramid_add_impl(
     """
     quantity = float(asset.get("quantity", 0.0))
     if quantity <= 0:
+        return []
+    # 不建議加碼 −3x；既有部位的出場與停損規則不經此路徑
+    if str(asset.get("symbol", "")).upper() in MINUS3X_ETF_SYMBOLS:
         return []
 
     state: Dict[str, Any] = asset.get("dynamic_strategy_state") or {}

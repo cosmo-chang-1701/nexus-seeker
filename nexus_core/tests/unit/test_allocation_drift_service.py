@@ -6,7 +6,7 @@ import dataclasses
 import logging
 from datetime import date
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -22,6 +22,15 @@ UID = 6101
 DAY1 = date(2026, 11, 2)
 DAY2 = date(2026, 11, 3)
 NEXT_MONTH = date(2026, 12, 1)
+
+
+@pytest.fixture(autouse=True)
+def _valve_open() -> Iterator[None]:
+    with patch(
+        "services.escape_valve_service.get_escape_valve_entry_block",
+        new=AsyncMock(return_value=None),
+    ):
+        yield
 
 
 def _bot() -> Any:

@@ -20,6 +20,7 @@ from .constants import (
 from .models import (
     EntryDirection,
 )
+from .regime_hedge_sizing import MINUS3X_ETF_SYMBOLS
 
 
 async def _confirm_entry_condition5_macro_earnings_gate(
@@ -198,6 +199,8 @@ class _OpportunityCostMixin:
         best_symbol = "VOO"
         best_ev = _EV_SPREAD_MIN_THRESHOLD  # 門檻 EV > _EV_SPREAD_MIN_THRESHOLD
         for sym_u in self._iter_rollover_candidates(user_id, exclude_symbols):
+            if sym_u in MINUS3X_ETF_SYMBOLS:
+                continue  # 轉倉目標是買進建議，不建議開立或加碼 −3x
             ev = self._calculate_ev_proxy(sym_u)
             if ev > best_ev:
                 best_ev = ev

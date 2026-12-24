@@ -414,7 +414,7 @@ async def test_mdd_eod_db_failure_does_not_touch_selector_or_turn_red(
 ) -> None:
     database.upsert_user_config(_UID, regime_profile_mode=PROFILE_MODE_AUTO)
     await save_profile_state(_UID, _agg_selector())
-    _seed_nav(db_conn, {_D0: 0.0, _D1: -0.08})
+    _seed_nav(db_conn, {_D0: 0.0, _D1: -0.095})
     before = load_profile_state(_UID)
 
     with (

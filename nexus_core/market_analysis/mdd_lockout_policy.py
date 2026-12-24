@@ -1,9 +1,12 @@
-"""MDD 紅燈鎖定的推播判定（純函式，不做 I/O）。
+"""MDD 紅燈鎖定與逃生閥的推播判定（純函式，不做 I/O）。
 
 紅燈有效時：開倉／加倉（含 −1x／−3x 避險買入）推播一律攔截；出場、減碼、停利與
 風險警示照常送出，但賣出後的資金只能轉入現金等價物（BOXX）。
 鎖定狀態由呼叫端以 `services.mdd_guard_service.is_red_lockout_active` 讀取
 （讀取失敗視為鎖定）。
+
+逃生閥（`services.escape_valve_service.get_escape_valve_entry_block`）只封鎖
+新倉／加倉；避險與保護性 Put 照常放行。兩者同時生效時以紅燈規則為準。
 """
 
 from __future__ import annotations
@@ -21,6 +24,12 @@ from market_analysis.dynamic_rollover.regime_hedge_sizing import (
 RED_LOCKOUT_PUSH_BLOCK_REASON = "MDD 紅燈鎖定：禁止新倉推播"
 RED_LOCKOUT_EXIT_NOTE = "紅燈鎖定：賣出後資金一律轉入 BOXX"
 RED_LOCKOUT_CASH_TARGET = "BOXX"
+
+ESCAPE_VALVE_PUSH_BLOCK_REASON = "逃生閥啟動：禁止新倉推播"
+ESCAPE_VALVE_EXIT_NOTE = "逃生閥啟動：賣出後資金一律轉入 BOXX"
+# 逃生閥下僅這些指令（實際賣出與輪動觀察卡）需改寫轉入目標
+ESCAPE_VALVE_REDIRECT_ACTIONS = frozenset({"LIQUIDATE", "REDUCE", "HOLD"})
+_ESCAPE_VALVE_OPENING_ACTIONS = frozenset({"OPEN_PYRAMID", "OPEN_SHORT"})
 
 RED_LOCKOUT_OPENING_ACTIONS = frozenset(
     {
@@ -77,7 +86,27 @@ def red_lockout_block_reason(ins: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
-def redirect_exit_instruction(ins: Mapping[str, Any]) -> dict[str, Any]:
+def escape_valve_block_reason(ins: Mapping[str, Any]) -> Optional[str]:
+    """逃生閥期間該指令應攔截時回傳原因；避險、保護性 Put 與 CC 賣出一律放行。"""
+    # Covered Call Overlay 掛在 CORE_DEPLOYMENT 情境下，實為賣出建議
+    if ins.get("is_covered_call_overlay"):
+        return None
+    action = _upper(ins, "action")
+    scenario = _upper(ins, "scenario")
+    if (
+        action in _ESCAPE_VALVE_OPENING_ACTIONS
+        or scenario in RED_LOCKOUT_OPENING_SCENARIOS
+    ):
+        return (
+            f"{ESCAPE_VALVE_PUSH_BLOCK_REASON}"
+            f"（{scenario or '未知情境'}／{action or '未知動作'}）"
+        )
+    return None
+
+
+def redirect_exit_instruction(
+    ins: Mapping[str, Any], note: str = RED_LOCKOUT_EXIT_NOTE
+) -> dict[str, Any]:
     """放行指令的轉入目標若非現金等價物，改為 BOXX；不改股數、停損與時機。"""
     out = dict(ins)
     target = _upper(ins, "target_core")
@@ -89,7 +118,7 @@ def redirect_exit_instruction(ins: Mapping[str, Any]) -> dict[str, Any]:
     for key in ("reason", "suggested_strategy"):
         if isinstance(out.get(key), str):
             out[key] = pattern.sub(RED_LOCKOUT_CASH_TARGET, out[key])
-    out["reason"] = f"{RED_LOCKOUT_EXIT_NOTE}\n{out.get('reason') or ''}"
+    out["reason"] = f"{note}\n{out.get('reason') or ''}"
     out["target_core"] = RED_LOCKOUT_CASH_TARGET
     out["buy_action_label"] = f"轉入 {RED_LOCKOUT_CASH_TARGET}"
     # 這兩欄是針對原轉入目標估算的股數與限價

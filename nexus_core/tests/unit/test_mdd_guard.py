@@ -40,19 +40,19 @@ def ev(
 
 
 def yellow() -> g.MddState:
-    return ev(g.INITIAL_MDD_STATE, -0.055).state
+    return ev(g.INITIAL_MDD_STATE, -0.07).state
 
 
 def red() -> g.MddState:
-    return ev(g.INITIAL_MDD_STATE, -0.068).state
+    return ev(g.INITIAL_MDD_STATE, -0.09).state
 
 
 def test_yellow_entry_boundary() -> None:
-    t = ev(g.INITIAL_MDD_STATE, -0.05)
+    t = ev(g.INITIAL_MDD_STATE, -0.065)
     assert t.state.state == g.STATE_YELLOW
     assert t.events == (g.EVENT_YELLOW_ENTERED,)
     assert t.state.pending_push == "YELLOW"
-    assert ev(g.INITIAL_MDD_STATE, -0.0499).state.state == g.STATE_NORMAL
+    assert ev(g.INITIAL_MDD_STATE, -0.0649).state.state == g.STATE_NORMAL
 
 
 def test_yellow_hold_and_release() -> None:
@@ -65,13 +65,13 @@ def test_yellow_hold_and_release() -> None:
 
 
 def test_red_entry_boundary() -> None:
-    t = ev(g.INITIAL_MDD_STATE, -0.068)
+    t = ev(g.INITIAL_MDD_STATE, -0.09)
     assert t.state.state == g.STATE_RED
     assert t.events == (g.EVENT_RED_ENTERED,)
     assert t.state.red_lockout_until == date(2026, 12, 4)
     assert t.state.red_lockout_remaining_trading_days == 3
     assert t.state.pending_push == "RED"
-    assert ev(g.INITIAL_MDD_STATE, -0.0679).state.state == g.STATE_YELLOW
+    assert ev(g.INITIAL_MDD_STATE, -0.0899).state.state == g.STATE_YELLOW
 
 
 @pytest.mark.parametrize("day,remaining", [(1, 3), (2, 3), (3, 2), (4, 1)])
@@ -96,7 +96,7 @@ def test_effective_view_after_lockout_and_corrupt() -> None:
 def test_holiday_lockout() -> None:
     t = g.evaluate_mdd(
         g.INITIAL_MDD_STATE,
-        reading(-0.07),
+        reading(-0.095),
         date(2026, 11, 25),
         eod=True,
         is_trading_day=holiday_aware,
@@ -105,15 +105,15 @@ def test_holiday_lockout() -> None:
 
 
 def test_red_release_rearm_and_reentry() -> None:
-    released = ev(red(), -0.07, date(2026, 12, 7))
+    released = ev(red(), -0.095, date(2026, 12, 7))
     assert released.events == (g.EVENT_RED_RELEASED,)
     assert released.state.state == g.STATE_YELLOW
     assert released.state.red_armed is False
     assert released.state.pending_push == "RED"
-    armed = ev(released.state, -0.067, date(2026, 12, 8))
+    armed = ev(released.state, -0.089, date(2026, 12, 8))
     assert armed.state.red_armed is True
     assert armed.state.state == g.STATE_YELLOW
-    again = ev(armed.state, -0.069, date(2026, 12, 9))
+    again = ev(armed.state, -0.092, date(2026, 12, 9))
     assert again.state.state == g.STATE_RED
     assert again.events == (g.EVENT_RED_ENTERED,)
 
@@ -123,17 +123,17 @@ def test_red_release_straight_to_normal_keeps_pending_red() -> None:
     assert t.events == (g.EVENT_RED_RELEASED, g.EVENT_YELLOW_RELEASED)
     assert t.state.state == g.STATE_NORMAL
     assert t.state.pending_push == "RED"
-    assert ev(t.state, -0.055, date(2026, 12, 8)).state.pending_push == "RED"
+    assert ev(t.state, -0.07, date(2026, 12, 8)).state.pending_push == "RED"
 
 
 @pytest.mark.parametrize(
     "prev,dd,day",
     [
+        (g.INITIAL_MDD_STATE, -0.095, T),
         (g.INITIAL_MDD_STATE, -0.07, T),
-        (g.INITIAL_MDD_STATE, -0.055, T),
         (
-            g.MddState(g.STATE_RED, False, T, date(2026, 12, 4), 3, 1.0, -0.07, T),
-            -0.07,
+            g.MddState(g.STATE_RED, False, T, date(2026, 12, 4), 3, 1.0, -0.095, T),
+            -0.095,
             date(2026, 12, 7),
         ),
     ],
@@ -291,8 +291,8 @@ def test_report_field_example() -> None:
     assert value.split("\n") == [
         "30D 回撤：-2.13%",
         "30D 峰值淨值：$100,000.00",
-        "距 -5.0% 黃燈安全空間：+2.87%",
-        "距 -6.8% 紅燈安全空間：+4.67%",
+        "距 -6.5% 黃燈安全空間：+4.37%",
+        "距 -9.0% 紅燈安全空間：+6.87%",
         "目前 MDD 等級：正常",
         "資料日期：2026-12-01（收盤）",
     ]
@@ -305,8 +305,8 @@ def test_report_field_variants() -> None:
     assert lines == [
         "30D 回撤：資料不足（NAV 快照少於 2 筆）",
         "30D 峰值淨值：資料不足（NAV 快照少於 2 筆）",
-        "距 -5.0% 黃燈安全空間：資料不足（NAV 快照少於 2 筆）",
-        "距 -6.8% 紅燈安全空間：資料不足（NAV 快照少於 2 筆）",
+        "距 -6.5% 黃燈安全空間：資料不足（NAV 快照少於 2 筆）",
+        "距 -9.0% 紅燈安全空間：資料不足（NAV 快照少於 2 筆）",
         "目前 MDD 等級：讀取失敗（新倉推播暫停，fail-closed）",
     ]
     unset = g.format_mdd_report_field(view(), None, cash_unset=True)[1]
@@ -401,23 +401,23 @@ def test_flat_intraday_base_zeroes_yellow_dd() -> None:
 
 
 def test_flat_yellow_dd_does_not_block_red() -> None:
-    t = evf(g.INITIAL_MDD_STATE, flat_reading(-0.07))
+    t = evf(g.INITIAL_MDD_STATE, flat_reading(-0.095))
     assert t.state.state == g.STATE_RED and t.events == (g.EVENT_RED_ENTERED,)
 
 
 def test_flat_yellow_dd_prevents_yellow_reentry() -> None:
-    t = evf(g.INITIAL_MDD_STATE, flat_reading(-0.06))
+    t = evf(g.INITIAL_MDD_STATE, flat_reading(-0.08))
     assert t.state.state == g.STATE_NORMAL and t.events == ()
 
 
 def test_flat_yellow_release_keeps_red_armed() -> None:
-    t = evf(YELLOW_STATE, flat_reading(-0.06))
+    t = evf(YELLOW_STATE, flat_reading(-0.08))
     assert t.state.state == g.STATE_NORMAL and t.state.red_armed is True
     assert t.events == (g.EVENT_YELLOW_RELEASED,)
 
 
 def test_flat_yellow_release_beyond_red_stays_disarmed() -> None:
-    r = flat_reading(-0.08)
+    r = flat_reading(-0.095)
     t = evf(replace(YELLOW_STATE, red_armed=False), r)
     assert t.state.state == g.STATE_NORMAL and t.state.red_armed is False
     again = evf(t.state, r)
@@ -428,7 +428,7 @@ def test_flat_account_without_reading_releases_yellow() -> None:
     prev = replace(
         YELLOW_STATE,
         red_armed=False,
-        last_dd=-0.06,
+        last_dd=-0.08,
         peak_index=1.1,
         pending_push=g.PENDING_YELLOW,
     )
@@ -444,6 +444,6 @@ def test_flat_account_does_not_release_otherwise() -> None:
     assert held.state.state == g.STATE_YELLOW and held.events == ()
     intraday = evf(YELLOW_STATE, None, eod=False, flat_account=True)
     assert intraday.state == YELLOW_STATE
-    red = evf(g.INITIAL_MDD_STATE, reading(-0.07)).state
+    red = evf(g.INITIAL_MDD_STATE, reading(-0.095)).state
     locked = evf(red, None, flat_account=True, day=date(2026, 12, 2))
     assert locked.state.state == g.STATE_RED and locked.events == ()

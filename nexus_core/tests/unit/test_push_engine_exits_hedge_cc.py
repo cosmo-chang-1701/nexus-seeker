@@ -13,8 +13,6 @@ from market_analysis.push_engine.card_payload import build_p0_card
 from market_analysis.push_engine.common import ExitDecision
 from market_analysis.push_engine.exits_hedge_cc import (
     CC_STOP_RESTORE_WARNING,
-    CORE_HEDGE_MINUS3X_MAX_PCT,
-    CORE_HEDGE_MINUS3X_MIN_PCT,
     BoxxSweep,
     HoldingView,
     compute_boxx_sweep,
@@ -139,15 +137,12 @@ def _h(sym: str, shares: float, cc: bool | None = False) -> HoldingView:
     return HoldingView(sym, shares, shares * 100.0, cc)
 
 
-@pytest.mark.parametrize("divergence", [True, False])
 @pytest.mark.parametrize(
     "holdings",
     [[], [_h("A", 50)], [_h("A", 300, True)], [_h("A", 300), _h("B", 10)]],
 )
-def test_stopout_never_allows_minus3x(
-    holdings: list[HoldingView], divergence: bool
-) -> None:
-    d = dispatch_regime_c(holdings, True, divergence)
+def test_stopout_never_allows_minus3x(holdings: list[HoldingView]) -> None:
+    d = dispatch_regime_c(holdings, True)
     assert d.branch == "BLOCKED_STOPOUT" and not d.minus3x_allowed
 
 
@@ -156,7 +151,7 @@ def test_stopout_never_allows_minus3x(
 def test_stopout_flag_not_explicit_false_blocks(
     holdings: list[HoldingView], flag: object
 ) -> None:
-    d = dispatch_regime_c(holdings, flag, True)
+    d = dispatch_regime_c(holdings, flag)
     assert d.branch == "BLOCKED_STOPOUT"
     assert not d.minus3x_allowed and d.minus3x_band_pct is None
     assert d.red_line is None
@@ -175,7 +170,7 @@ def test_stopout_flag_not_explicit_false_blocks(
 def test_stopout_branch_keeps_cc_red_line(
     holdings: list[HoldingView], flag: object
 ) -> None:
-    d = dispatch_regime_c(holdings, flag, True)
+    d = dispatch_regime_c(holdings, flag)
     assert d.branch == "BLOCKED_STOPOUT" and not d.minus3x_allowed
     assert d.red_line is not None and "Covered Call" in d.red_line
 
@@ -185,7 +180,7 @@ def test_stopout_branch_keeps_cc_red_line(
 def test_stopout_branch_no_red_line_when_not_needed(
     holdings: list[HoldingView], flag: object
 ) -> None:
-    assert dispatch_regime_c(holdings, flag, True).red_line is None
+    assert dispatch_regime_c(holdings, flag).red_line is None
 
 
 def test_np_types_for_dte_and_floats() -> None:
@@ -196,82 +191,97 @@ def test_np_types_for_dte_and_floats() -> None:
 
 
 def test_odd_lot_only() -> None:
-    d = dispatch_regime_c([_h("A", 99), _h("B", 1)], False, True)
+    d = dispatch_regime_c([_h("A", 99), _h("B", 1)], False)
     assert d.branch == "ODD_LOT_ONLY" and not d.minus3x_allowed
     assert "零股" in d.lines[0] and "追空" in d.lines[0]
 
 
 def test_odd_lot_vs_core_boundary() -> None:
-    assert dispatch_regime_c([_h("A", 99)], False, True).branch == "ODD_LOT_ONLY"
-    assert dispatch_regime_c([_h("A", 100)], False, True).branch == "CORE_HEDGE"
+    assert dispatch_regime_c([_h("A", 99)], False).branch == "ODD_LOT_ONLY"
+    assert dispatch_regime_c([_h("A", 100)], False).branch == "CORE_HEDGE"
 
 
-def test_core_hedge_with_divergence_free() -> None:
-    d = dispatch_regime_c([_h("A", 100), _h("B", 5)], False, True)
-    assert d.branch == "CORE_HEDGE" and d.minus3x_allowed
-    assert d.minus3x_band_pct == (
-        CORE_HEDGE_MINUS3X_MIN_PCT,
-        CORE_HEDGE_MINUS3X_MAX_PCT,
-    )
+def test_core_hedge_has_no_minus3x() -> None:
+    d = dispatch_regime_c([_h("A", 100), _h("B", 5)], False)
+    assert d.branch == "CORE_HEDGE" and not d.minus3x_allowed
+    assert d.minus3x_band_pct is None
     assert d.lines[0].startswith("①") and "BOXX" in d.lines[0]
     assert d.lines[1].startswith("②") and "Protective Put" in d.lines[1]
-    assert d.lines[2].startswith("③") and "10%" in d.lines[2] and "35%" in d.lines[2]
     assert d.red_line is None
 
 
-def test_core_hedge_with_basis_divergence_forbids_minus3x() -> None:
-    d = dispatch_regime_c([_h("A", 200)], False, False)
-    assert d.branch == "CORE_HEDGE" and not d.minus3x_allowed
-    assert d.minus3x_band_pct is None and "禁止" in d.lines[2]
+@pytest.mark.parametrize(
+    "holdings,stopout,branch",
+    [
+        ([], False, "NO_LONG"),
+        ([_h("A", 50)], False, "ODD_LOT_ONLY"),
+        ([_h("A", 300)], False, "CORE_HEDGE"),
+        ([_h("A", 300), _h("B", NAN)], False, "CORE_HEDGE"),
+        ([_h("A", NAN)], False, "ODD_LOT_ONLY"),
+        ([_h("A", 300)], True, "BLOCKED_STOPOUT"),
+        ([], None, "BLOCKED_STOPOUT"),
+    ],
+)
+def test_every_branch_has_no_minus3x_and_keeps_exit_line(
+    holdings: list[HoldingView], stopout: object, branch: str
+) -> None:
+    d = dispatch_regime_c(holdings, stopout)
+    assert d.branch == branch
+    assert not d.minus3x_allowed and d.minus3x_band_pct is None
+    assert d.lines[-1] == (
+        "若仍持有 SQQQ／SPXU／SOXS，不得加碼，依既有 −3x 出場規則處理"
+        "（最長 10 個交易日）"
+    )
+    body = "".join(d.lines[:-1])
+    assert "NAV" not in body and "SQQQ" not in body and "SOXS" not in body
 
 
 def test_core_cc_red_line() -> None:
-    d = dispatch_regime_c([_h("A", 200, True)], False, True)
+    d = dispatch_regime_c([_h("A", 200, True)], False)
     assert d.red_line is not None and "Covered Call" in d.red_line
     assert "買回" in d.red_line
 
 
 def test_red_line_only_for_core_holdings() -> None:
-    d = dispatch_regime_c([_h("A", 200, False), _h("B", 50, True)], False, True)
+    d = dispatch_regime_c([_h("A", 200, False), _h("B", 50, True)], False)
     assert d.red_line is None
 
 
-def test_pure_short() -> None:
-    d = dispatch_regime_c([], False, False)
-    assert d.branch == "PURE_SHORT" and d.minus3x_allowed
-    assert d.minus3x_band_pct == (0.0, rhs.STOP_SHORT_MAX_INVERSE_PCT)
-    assert "40%" in d.lines[0] and "25%" in d.lines[1] and "30%" in d.lines[1]
-    assert "-120%" in d.lines[2]
+def test_no_long() -> None:
+    d = dispatch_regime_c([], False)
+    assert d.branch == "NO_LONG" and not d.minus3x_allowed
+    assert d.minus3x_band_pct is None
+    assert "無多頭持股" in d.lines[0] and "BOXX" in d.lines[0]
 
 
 def test_float_shares_are_real_holdings() -> None:
-    d = dispatch_regime_c([_h("A", 300.0, True)], False, True)
-    assert d.branch == "CORE_HEDGE" and d.minus3x_allowed
+    d = dispatch_regime_c([_h("A", 300.0, True)], False)
+    assert d.branch == "CORE_HEDGE" and not d.minus3x_allowed
     assert d.red_line is not None
-    assert dispatch_regime_c([_h("A", 99.0)], False, True).branch == "ODD_LOT_ONLY"
-    assert dispatch_regime_c([_h("A", 100.0)], False, True).branch == "CORE_HEDGE"
+    assert dispatch_regime_c([_h("A", 99.0)], False).branch == "ODD_LOT_ONLY"
+    assert dispatch_regime_c([_h("A", 100.0)], False).branch == "CORE_HEDGE"
 
 
 @pytest.mark.parametrize("bad", [NAN, INF, -INF, -5.0, 100.5, -1])
 def test_invalid_shares_never_allow_minus3x(bad: float) -> None:
-    only_bad = dispatch_regime_c([_h("A", bad)], False, True)
+    only_bad = dispatch_regime_c([_h("A", bad)], False)
     assert only_bad.branch == "ODD_LOT_ONLY" and not only_bad.minus3x_allowed
     assert any("資料未知" in ln for ln in only_bad.lines)
-    mixed = dispatch_regime_c([_h("A", bad), _h("B", 300)], False, True)
+    mixed = dispatch_regime_c([_h("A", bad), _h("B", 300)], False)
     assert mixed.branch == "CORE_HEDGE" and not mixed.minus3x_allowed
     assert mixed.minus3x_band_pct is None
     assert any("資料無效" in ln for ln in mixed.lines)
 
 
 def test_explicit_zero_shares_is_flat() -> None:
-    d = dispatch_regime_c([_h("A", 0), _h("B", 0.0, True)], False, False)
-    assert d.branch == "PURE_SHORT" and d.minus3x_allowed
+    d = dispatch_regime_c([_h("A", 0), _h("B", 0.0, True)], False)
+    assert d.branch == "NO_LONG" and not d.minus3x_allowed
 
 
 def test_unknown_cc_state_shows_red_line() -> None:
-    d = dispatch_regime_c([_h("A", 200, None)], False, True)
+    d = dispatch_regime_c([_h("A", 200, None)], False)
     assert d.red_line is not None
-    assert dispatch_regime_c([_h("A", 200, False)], False, True).red_line is None
+    assert dispatch_regime_c([_h("A", 200, False)], False).red_line is None
 
 
 def test_liquidation_nonpositive_vts_not_triggering() -> None:
@@ -301,32 +311,32 @@ def test_liquidation_passes_cleaned_inputs_to_base() -> None:
 
 def test_np_int64_shares_accepted() -> None:
     np = pytest.importorskip("numpy")
-    d = dispatch_regime_c([_h("A", np.int64(300), True)], False, True)
-    assert d.branch == "CORE_HEDGE" and d.minus3x_allowed
+    d = dispatch_regime_c([_h("A", np.int64(300), True)], False)
+    assert d.branch == "CORE_HEDGE" and not d.minus3x_allowed
     assert d.red_line is not None
-    assert dispatch_regime_c([_h("A", np.float64(50.0))], False, True).branch == (
+    assert dispatch_regime_c([_h("A", np.float64(50.0))], False).branch == (
         "ODD_LOT_ONLY"
     )
 
 
 def test_unknown_shares_cc_red_line_case_a() -> None:
-    d = dispatch_regime_c([HoldingView("A", NAN, 0.0, True)], False, True)
+    d = dispatch_regime_c([HoldingView("A", NAN, 0.0, True)], False)
     assert d.branch == "ODD_LOT_ONLY" and d.red_line is not None
     assert "清倉零股" not in d.lines[0] and "核對持股" in d.lines[0]
 
 
 def test_unknown_shares_cc_red_line_case_b() -> None:
     d = dispatch_regime_c(
-        [_h("A", 300, False), HoldingView("B", NAN, 0.0, True)], False, True
+        [_h("A", 300, False), HoldingView("B", NAN, 0.0, True)], False
     )
     assert d.branch == "CORE_HEDGE" and d.red_line is not None
     assert not d.minus3x_allowed
 
 
 def test_unknown_shares_without_cc_no_red_line() -> None:
-    d = dispatch_regime_c([HoldingView("A", NAN, 0.0, False)], False, True)
+    d = dispatch_regime_c([HoldingView("A", NAN, 0.0, False)], False)
     assert d.red_line is None
-    d2 = dispatch_regime_c([_h("A", 300, False), _h("B", NAN, False)], False, True)
+    d2 = dispatch_regime_c([_h("A", 300, False), _h("B", NAN, False)], False)
     assert d2.red_line is None
 
 
@@ -502,7 +512,7 @@ def test_dispatch_regime_c_channel4_excluded_from_core_minus3x_and_cc_red_line()
         allow_covered_call=False,
         allow_inverse_3x=False,
     )
-    d = dispatch_regime_c([ch4], False, True)
+    d = dispatch_regime_c([ch4], False)
     assert d.branch == "ODD_LOT_ONLY"
     assert not d.minus3x_allowed
     assert d.red_line is None
@@ -510,7 +520,7 @@ def test_dispatch_regime_c_channel4_excluded_from_core_minus3x_and_cc_red_line()
 
     # 僅設定 allow_inverse_3x=False 同樣視為通道 4 禁對沖
     banned = HoldingView("AAPL", 150, 15_000.0, None, allow_inverse_3x=False)
-    d_ban = dispatch_regime_c([banned], False, True)
+    d_ban = dispatch_regime_c([banned], False)
     assert d_ban.branch == "ODD_LOT_ONLY"
     assert not d_ban.minus3x_allowed
     assert d_ban.red_line is None
@@ -518,14 +528,14 @@ def test_dispatch_regime_c_channel4_excluded_from_core_minus3x_and_cc_red_line()
 
     # 混合正常核心倉：Ch4 不會觸發 CC 紅字，且附帶 Ch4 清倉指示
     core = HoldingView("MSFT", 200, 40_000.0, False, channel="CH1")
-    d_mix = dispatch_regime_c([ch4, core], False, True)
+    d_mix = dispatch_regime_c([ch4, core], False)
     assert d_mix.branch == "CORE_HEDGE"
-    assert d_mix.minus3x_allowed
+    assert not d_mix.minus3x_allowed
     assert d_mix.red_line is None
     assert "通道 4 零股（NVDA）立即清倉轉泊 BOXX（嚴禁 −3x 對沖）" in d_mix.lines
 
     # 停損日封鎖分支同樣附帶 Ch4 清倉指示且不觸發 CC 紅字
-    d_stop = dispatch_regime_c([ch4], True, True)
+    d_stop = dispatch_regime_c([ch4], True)
     assert d_stop.branch == "BLOCKED_STOPOUT"
     assert not d_stop.minus3x_allowed
     assert d_stop.red_line is None
@@ -535,7 +545,7 @@ def test_dispatch_regime_c_channel4_excluded_from_core_minus3x_and_cc_red_line()
     no_cc_core = HoldingView(
         "MSFT", 200, 40_000.0, True, channel="CH1", allow_covered_call=False
     )
-    d_no_cc = dispatch_regime_c([no_cc_core], False, True)
+    d_no_cc = dispatch_regime_c([no_cc_core], False)
     assert d_no_cc.branch == "CORE_HEDGE"
     assert d_no_cc.red_line is None
 

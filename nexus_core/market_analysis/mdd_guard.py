@@ -16,11 +16,14 @@ from datetime import date, timedelta
 from typing import Callable, Mapping, Optional, Sequence
 
 from market_analysis.downside_monitor import NavSnapshot
-from market_analysis.regime_profile import RegimeRiskProfile
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_CONSERVATIVE,
+    RegimeRiskProfile,
+)
 
 MDD_WINDOW_SIZE = 30
-MDD_YELLOW_DD = -0.050
-MDD_RED_DD = -0.068
+MDD_YELLOW_DD = REGIME_PROFILE_CONSERVATIVE.mdd_yellow_dd
+MDD_RED_DD = REGIME_PROFILE_CONSERVATIVE.mdd_red_dd
 MDD_EPS = 1e-12
 RED_LOCKOUT_TRADING_DAYS = 3
 MDD_MIN_LIVE_COVERAGE = 0.8

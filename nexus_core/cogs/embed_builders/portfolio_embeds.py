@@ -1021,8 +1021,8 @@ def create_strategic_dash_embed(
     elif market_regime in ("SHORT_GAMMA_CRITICAL", "SYSTEMIC_LIQUIDITY_CRISIS"):
         regime_row = (
             f"{_y}⚠️ 體制避險: 大盤 {market_regime}｜第二級條件成立"
-            "（SQQQ／SPXU／SOXS；淺負 Gamma 0%～−1.0% 維持 PSQ，"
-            "跌破 −1.0% 且達三重硬鎖始啟用 −3x，見體制避險推播）"
+            "（清倉轉 BOXX，不建議開立或加碼 −3x；"
+            "淺負 Gamma 0%～−1.0% 至多 PSQ／SH，見體制避險推播）"
             f"{_z}"
         )
     else:

@@ -522,7 +522,7 @@ async def test_ch4_intraday_mdd_guard_still_liquidates_under_caution(
         patch(
             f"{M}.mdd_guard_service.get_effective_mdd_view",
             AsyncMock(
-                return_value=SimpleNamespace(state="YELLOW_COOLDOWN", last_dd=-0.055)
+                return_value=SimpleNamespace(state="YELLOW_COOLDOWN", last_dd=-0.07)
             ),
         ),
         patch(

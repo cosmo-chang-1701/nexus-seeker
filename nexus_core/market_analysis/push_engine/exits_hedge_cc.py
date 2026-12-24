@@ -15,12 +15,7 @@ from typing import Literal, Optional
 
 from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     CORE_HEDGE_MIN_SHARES,
-    HEDGE_MODE_NET_DELTA_RANGE_PCT,
     MINUS3X_ETF_SYMBOLS,
-    NET_DELTA_FLOOR_PCT,
-    STOP_SHORT_MAX_INVERSE_PCT,
-    STOP_SHORT_SOXS_MAX_PCT,
-    STOP_SHORT_SOXS_MIN_PCT,
     evaluate_minus3x_exit,
 )
 from market_analysis.push_engine.common import ExitDecision
@@ -33,9 +28,6 @@ _EPS: float = 1e-9
 MINUS3X_UNDERLYING: dict[str, str] = {"SQQQ": "QQQ", "SPXU": "SPY", "SOXS": "SOXX"}
 # 緩衝回到此值（含）以上即無條件清倉
 MINUS3X_EXIT_MIN_BUFFER_PCT: float = -1.0
-# 核心持倉 −3x 佔 NAV 區間（規格③）
-CORE_HEDGE_MINUS3X_MIN_PCT: float = 10.0
-CORE_HEDGE_MINUS3X_MAX_PCT: float = 35.0
 # CC 平倉：獲利門檻（計畫 Q12）、DTE 上限、財報前小時數上限
 CC_CLOSE_PROFIT_PCT: float = 50.0
 CC_CLOSE_MAX_DTE: int = 14
@@ -49,6 +41,10 @@ _MINUS3X_NEXT_DAY_NOTE: str = (
     "次日 09:55 ET（冬令 22:55／夏令 21:55 UTC+8）重推提醒，"
     "10:00 ET（冬令 23:00／夏令 22:00 UTC+8）開盤穩定後無條件全數清倉轉回 BOXX"
 )
+# 體制 C 分派每個分支都附帶：不建議新增 −3x，既有部位只走出場規則
+_EXISTING_MINUS3X_LINE: str = (
+    "若仍持有 SQQQ／SPXU／SOXS，不得加碼，依既有 −3x 出場規則處理（最長 10 個交易日）"
+)
 _CC_CLOSE_NOTE: str = "嚴禁 Roll Down 凹單"
 CC_STOP_RESTORE_WARNING: str = (
     "平倉釋放現貨後，立即重新掛回該批 100 股之 `STOP MARKET` 硬停損單"
@@ -58,7 +54,7 @@ _CC_CORE_RED_LINE: str = (
     "須先平倉／買回該口 Covered Call 釋放現貨，始得執行現貨減倉轉 BOXX"
 )
 
-DispatchBranch = Literal["BLOCKED_STOPOUT", "ODD_LOT_ONLY", "CORE_HEDGE", "PURE_SHORT"]
+DispatchBranch = Literal["BLOCKED_STOPOUT", "ODD_LOT_ONLY", "CORE_HEDGE", "NO_LONG"]
 
 
 def _finite(value: object) -> Optional[float]:
@@ -198,8 +194,7 @@ def _is_ch4_holding(h: HoldingView) -> bool:
 class RegimeCDispatch:
     """體制 C 下游分派結果。
 
-    `minus3x_band_pct` 為 SQQQ／SPXU 的 NAV 區間；PURE_SHORT 下的 SOXS 區間（25–30%）
-    不適用該欄位，僅寫在 `lines`。
+    體制 C 不建議任何 −3x：`minus3x_allowed` 恆為假、`minus3x_band_pct` 恆為 None。
     """
 
     branch: DispatchBranch
@@ -212,13 +207,12 @@ class RegimeCDispatch:
 def dispatch_regime_c(
     holdings: Sequence[HoldingView],
     has_long_stopout_today: object,
-    systemic_no_basis_divergence: object,
 ) -> RegimeCDispatch:
-    """體制 C 下游分派：停損日封鎖 → 僅零股 → 核心對沖 → 純空頭。
+    """體制 C 下游分派：停損日封鎖 → 僅零股 → 核心防禦 → 無多頭持倉。
 
-    `has_long_stopout_today` 僅明確為 `False` 才往下判斷（None／未知值一律視為已停損而封鎖）；
-    `systemic_no_basis_divergence` 僅 `is True` 才開放 −3x。任一持倉股數無效（NaN、負值、
-    非整數）時視為資料未知，不得開放 −3x。明確的 0 股代表空手。
+    任何分支都不建議開立或加碼 −3x。`has_long_stopout_today` 僅明確為 `False` 才往下判斷
+    （None／未知值一律視為已停損而封鎖）。任一持倉股數無效（NaN、負值、非整數）時視為
+    資料未知。明確的 0 股代表空手。
     """
     counts = [(h, _share_count(h.shares)) for h in holdings]
     unknown = any(c is None for _, c in counts)
@@ -262,7 +256,7 @@ def dispatch_regime_c(
             branch="BLOCKED_STOPOUT",
             minus3x_allowed=False,
             minus3x_band_pct=None,
-            lines=tuple(stopout_lines),
+            lines=(*stopout_lines, _EXISTING_MINUS3X_LINE),
             red_line=red_line,
         )
 
@@ -277,52 +271,32 @@ def dispatch_regime_c(
             branch="ODD_LOT_ONLY",
             minus3x_allowed=False,
             minus3x_band_pct=None,
-            lines=tuple(lines),
+            lines=(*lines, _EXISTING_MINUS3X_LINE),
             red_line=red_line,
         )
 
     if core:
-        allowed = systemic_no_basis_divergence is True and not unknown
         lines = [
             "① 優先直接減碼現貨轉泊 BOXX",
             "② 其次個股單腳 Protective Put",
         ]
-        if allowed:
-            lo, hi = HEDGE_MODE_NET_DELTA_RANGE_PCT
-            lines.append(
-                f"③ 確認為無基差背離之系統性拋售，−3x 佔 NAV "
-                f"{CORE_HEDGE_MINUS3X_MIN_PCT:.0f}%–{CORE_HEDGE_MINUS3X_MAX_PCT:.0f}%，"
-                f"目標淨 Delta {lo:.0f}% 至 {hi:.0f}%"
-            )
-        elif unknown:
-            lines.append("③ 資料無效：部分持倉股數未知，−3x 禁止")
-        else:
-            lines.append("③ 未確認無基差背離，−3x 禁止")
+        if unknown:
+            lines.append("資料無效：部分持倉股數未知，請先核對持股")
         if ch4_line is not None:
             lines.append(ch4_line)
         return RegimeCDispatch(
             branch="CORE_HEDGE",
-            minus3x_allowed=allowed,
-            minus3x_band_pct=(
-                (CORE_HEDGE_MINUS3X_MIN_PCT, CORE_HEDGE_MINUS3X_MAX_PCT)
-                if allowed
-                else None
-            ),
-            lines=tuple(lines),
+            minus3x_allowed=False,
+            minus3x_band_pct=None,
+            lines=(*lines, _EXISTING_MINUS3X_LINE),
             red_line=red_line,
         )
 
     return RegimeCDispatch(
-        branch="PURE_SHORT",
-        minus3x_allowed=True,
-        minus3x_band_pct=(0.0, STOP_SHORT_MAX_INVERSE_PCT),
-        lines=(
-            f"SQQQ／SPXU 上限 {STOP_SHORT_MAX_INVERSE_PCT:.0f}% NAV"
-            f"（其餘 {100.0 - STOP_SHORT_MAX_INVERSE_PCT:.0f}% 以上泊入 BOXX）",
-            f"SOXS {STOP_SHORT_SOXS_MIN_PCT:.0f}%–{STOP_SHORT_SOXS_MAX_PCT:.0f}% NAV"
-            f"（{100.0 - STOP_SHORT_SOXS_MAX_PCT:.0f}%–{100.0 - STOP_SHORT_SOXS_MIN_PCT:.0f}% 泊入 BOXX）",
-            f"等效淨 Delta 不得低於 {NET_DELTA_FLOOR_PCT:.0f}%",
-        ),
+        branch="NO_LONG",
+        minus3x_allowed=False,
+        minus3x_band_pct=None,
+        lines=("目前無多頭持股，維持 BOXX", _EXISTING_MINUS3X_LINE),
     )
 
 

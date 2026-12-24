@@ -166,5 +166,5 @@ def test_embed_shows_effective_profile_before_first_evaluation() -> None:
 def test_mode_descriptions_distinguish_targets_and_decoupled_switches() -> None:
     locked = REGIME_PROFILE_MODE_DESCRIPTIONS["LOCKED_CONSERVATIVE"]
     auto = REGIME_PROFILE_MODE_DESCRIPTIONS["AUTO_SWITCH"]
-    assert "7.5%" in locked and len(locked) <= 100
+    assert "10.0%" in locked and len(locked) <= 100
     assert "16.0%" in auto and "1.0%" in auto and "CC" in auto and len(auto) <= 100

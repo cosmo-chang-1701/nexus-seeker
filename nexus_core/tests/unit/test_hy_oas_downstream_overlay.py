@@ -194,9 +194,9 @@ def test_regime_profile_hy_oas_lock_forces_conservative_and_disables_guard_hold(
 
     guard = rp.guard_profile_of(downgraded)
     assert guard is rp.REGIME_PROFILE_CONSERVATIVE
-    assert guard.mdd_design_target_dd == pytest.approx(-0.075)
-    assert guard.mdd_yellow_dd == pytest.approx(-0.050)
-    assert guard.mdd_red_dd == pytest.approx(-0.068)
+    assert guard.mdd_design_target_dd == pytest.approx(-0.100)
+    assert guard.mdd_yellow_dd == pytest.approx(-0.065)
+    assert guard.mdd_red_dd == pytest.approx(-0.090)
 
     # 即時評估函式也強制返回 CONSERVATIVE
     eff = rp.effective_entry_profile(
@@ -293,13 +293,13 @@ def test_router_hy_oas_overlay_reduce_and_systemic() -> None:
     assert sys_b.ch4_reduced_sizing is False
     assert sys_b.suspected_regime_c is True
 
-    # 絕不削弱既有體制 C 的 P0 路徑
+    # 體制 C 不因 HY OAS 覆蓋而改變；−3x／反向 ETF 一律不建議
     sys_c = route_regime(
         _spot(-1.5), FLIP, 25.0, 1.15, False, hy_oas_tier=TIER_SYSTEMIC
     )
     assert sys_c.regime == "C"
-    assert sys_c.allow_minus3x is True
-    assert sys_c.allow_inverse_etf is True
+    assert sys_c.allow_minus3x is False
+    assert sys_c.allow_inverse_etf is False
     assert sys_c.suspected_regime_c is True
 
 
@@ -712,7 +712,7 @@ def test_exits_ch4_caution_reduce_never_market_liquidate_and_never_weaken_c_mdd(
     liq_mdd = evaluate_ch4_regime_or_mdd_exit(
         "NVDA",
         reg_a,
-        rolling_30d_mdd=-0.055,
+        rolling_30d_mdd=-0.07,
         mdd_level="YELLOW_COOLDOWN",
         hy_oas_tier=TIER_REDUCE,
         breakeven_locked=True,

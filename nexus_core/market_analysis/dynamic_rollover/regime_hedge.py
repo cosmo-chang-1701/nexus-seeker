@@ -2,8 +2,8 @@
 
 - 第一級：大盤 NORMAL 且有多頭現貨跌破 PutWall → PSQ（-1x）局部對沖計畫。
 - 第二級：大盤 SHORT_GAMMA_CRITICAL／SYSTEMIC_LIQUIDITY_CRISIS → 結構無勝率者清倉，
-  並以 SQQQ／SOXS 對沖或止損轉空；
-  -3x 另須通過啟動紅線（VIX≥22、VTS>1、SPY 低於 Flip ≥1%，未知視為未達），否則凍結轉 BOXX。
+  政策上不建議開立或加碼任何 −3x（SQQQ／SPXU／SOXS），資金一律轉 BOXX；
+  既有 −3x 部位的出場紀律不受影響。
 
 每位使用者每輪最多產生一筆投資組合層級（symbol="PORTFOLIO"）指令。
 本引擎只「算」：不寫 DB、不推播、不讀乾跑旗標（由呼叫端接線處理）。
@@ -44,16 +44,31 @@ from .regime_hedge_sizing import (
     evaluate_minus3x_exit,
     is_shallow_negative_gamma,
     is_within_net_delta_guard,
-    minus3x_activation_block_reason,
 )
-from .regime_hedge_timing import (
-    is_preliminary_window,
-    load_earnings_dates,
-    load_macro_freeze_status,
-)
+from .regime_hedge_timing import is_preliminary_window
 
 _NY_TZ = ZoneInfo("America/New_York")
 _HEDGE_ETFS: tuple[str, ...] = ("PSQ", "SH", "SQQQ", "SPXU", "SOXS")
+# 第二級一律以此作為 `minus3x_frozen_reason`：政策上不建議任何 −3x 新倉或加碼
+MINUS3X_POLICY_FROZEN_REASON: str = (
+    "避險政策：不建議開立或加碼 −3x 反向 ETF（SQQQ／SPXU／SOXS），資金轉入 BOXX"
+)
+# 覆寫 sizing 的核心部位順位說明（sizing 原文仍假設會部署 −3x）
+_CORE_HEDGE_PRIORITY_NOTE: str = (
+    "≥100 股核心持倉優先「直接減碼現貨 → BOXX」，其次「個股單腳 Protective Put」"
+)
+
+
+def _frozen_tier2_notes(notes: tuple[str, ...]) -> tuple[str, ...]:
+    """移除 sizing 在凍結前寫入、仍假設會部署 −3x 的部位說明。"""
+    return tuple(
+        # 通道 4 說明保留標的與禁令本身，只去掉「計算排除」尾句
+        n.removesuffix("，已排除於 −3x 對沖計算")
+        for n in notes
+        if not n.startswith("SOXS 單腿上限")
+        and "止損轉空" not in n
+        and not (n.startswith("未滿 ") and n.endswith("已排除於 −3x 對沖計算"))
+    )
 
 
 def _resolve_holding_trading_days(
@@ -521,66 +536,38 @@ async def evaluate_regime_hedge_impl(
             )
             strategy = f"淺負 Gamma 區：優先直接減碼轉 BOXX（{_describe_legs(plan)}）"
         else:
-            long_symbols = sorted(
-                {
-                    str(a.get("symbol", "")).upper()
-                    for a in spot_assets
-                    if _is_hedgeable_long(a, str(a.get("symbol", "")).upper(), set())
-                }
-            )
-            earnings_dates: Dict[str, Optional[date]] = {}
-            try:
-                earnings_dates = await load_earnings_dates(long_symbols)
-            except Exception as e:
-                logger.warning(f"[REGIME_HEDGE] 載入財報日失敗: {e}")
-            frozen_reason: Optional[str] = None
-            try:
-                status = await load_macro_freeze_status()
-                if status.frozen:
-                    frozen_reason = status.reason_text()
-            except Exception as e:
-                logger.warning(f"[REGIME_HEDGE] 載入總經凍結狀態失敗: {e}")
-                # fail-closed：讀取失敗時保守凍結新建 -3x
-                frozen_reason = "總經凍結狀態讀取失敗，保守凍結新建 −3x 反向 ETF"
-
-            # −3x 啟動紅線（fail-closed：資料不足視為未達）
-            redline_reason: Optional[str]
-            if regime_inputs is None:
-                redline_reason = (
-                    "−3x 啟動紅線資料不足（VIX／VTS／Gamma Flip 無法取得），"
-                    "保守凍結新建 −3x 反向 ETF"
-                )
-            else:
-                redline_reason = minus3x_activation_block_reason(
-                    regime_inputs.vix,
-                    regime_inputs.vts_ratio,
-                    regime_inputs.spy_spot,
-                    regime_inputs.gamma_flip,
-                )
-            frozen_reason = (
-                "；".join(r for r in (frozen_reason, redline_reason) if r) or None
-            )
-
             plan = build_tier2_plan(
                 positions,
                 nav,
                 liquidate,
                 available,
                 prices,
-                earnings_dates,
+                {},
                 today_et,
-                frozen_reason,
+                MINUS3X_POLICY_FROZEN_REASON,
             )
             if not plan.legs and not plan.liquidate_symbols:
                 return []
+            sizing_note = plan.core_hedge_priority_note
+            notes = _frozen_tier2_notes(plan.notes)
+            if sizing_note is not None:
+                notes = tuple(
+                    _CORE_HEDGE_PRIORITY_NOTE if n == sizing_note else n for n in notes
+                )
+            plan = replace(
+                plan,
+                core_hedge_priority_note=(
+                    None if sizing_note is None else _CORE_HEDGE_PRIORITY_NOTE
+                ),
+                notes=notes,
+            )
             tier = 2
             trigger_text = (
                 f"結構無勝率清倉：{'、'.join(plan.liquidate_symbols)}"
                 if plan.liquidate_symbols
                 else "無清倉標的"
             )
-            mode_label = "止損轉空" if plan.mode == "STOP_SHORT" else "對沖"
-            strategy = f"第二級：{mode_label}（{_describe_legs(plan)}）"
+            strategy = "第二級：清倉轉 BOXX（不新增 −3x 反向 ETF）"
 
     if committed > 0:
         # 被 GTC 買單承諾的現金等價物必須留在 BOXX 目標內，避免使用者誤賣。
@@ -597,9 +584,13 @@ async def evaluate_regime_hedge_impl(
 
     target_core = "/".join(leg.symbol for leg in plan.legs) or "BOXX"
     recovered = plan.liquidate_value + plan.sell_for_funding_value
+    # 第二級凍結 −3x 時不得顯示 STOP_SHORT／HEDGE 代碼（`plan.mode` 仍保留供去重鍵使用）
+    mode_text = (
+        "清倉轉 BOXX" if plan.mode in ("HEDGE", "STOP_SHORT") else str(plan.mode)
+    )
     reason = (
         f"🛡️ **兩級體制避險（第{tier}級）**\n"
-        f"大盤 Regime: `{regime}`；{trigger_text}；模式: {plan.mode}。"
+        f"大盤 Regime: `{regime}`；{trigger_text}；模式: {mode_text}。"
     )
     plan, reason = _apply_hy_oas_overlay(plan, reason, resolved_hy_oas)
     instruction: RolloverInstruction = {

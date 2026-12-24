@@ -9,11 +9,13 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from cogs.embed_builders.regime_hedge_embeds import create_regime_hedge_embed
+from market_analysis.mdd_lockout_policy import red_lockout_block_reason
 from market_time import is_nyse_trading_day
 from database import push_engine_state as push_state
 from market_analysis.dynamic_rollover import DynamicRolloverEngine
 from market_analysis.index_microstructure import MarketRegimeInputs
-from market_analysis.dynamic_rollover.regime_hedge_timing import MacroFreezeStatus
+from market_analysis.dynamic_rollover.regime_hedge import MINUS3X_POLICY_FROZEN_REASON
 
 _MOD = "market_analysis.dynamic_rollover.regime_hedge"
 _REGIME = "market_analysis.index_microstructure.get_market_regime"
@@ -79,10 +81,8 @@ async def _run(
     cash: float = 10000.0,
     load_failed: bool = False,
     no_edge: Any = False,
-    frozen: bool = False,
     preliminary: bool = False,
     flagged: Any = None,
-    freeze_error: bool = False,
     orders: Any = None,
     inputs: Any = _UNSET,
 ) -> List[Any]:
@@ -99,26 +99,10 @@ async def _run(
     else:
         edge = AsyncMock(return_value=(no_edge, False, False))
     setattr(eng, "_evaluate_structural_no_edge", edge)
-    status = MacroFreezeStatus(
-        frozen=frozen,
-        calendar_known=True,
-        event_name="FOMC 利率決策",
-        event_time_utc=None,
-    )
-    if frozen:
-        status = MacroFreezeStatus(frozen=True, calendar_known=False)
     with (
         patch(_REGIME, new=AsyncMock(return_value=regime)),
         patch(_INPUTS, new=inputs_mock),
         patch(_CTX, return_value=_ctx(cash, load_failed)),
-        patch(f"{_MOD}.load_earnings_dates", new=AsyncMock(return_value={})),
-        patch(
-            f"{_MOD}.load_macro_freeze_status",
-            new=AsyncMock(
-                side_effect=RuntimeError("x") if freeze_error else None,
-                return_value=status,
-            ),
-        ),
         patch(f"{_MOD}.is_preliminary_window", return_value=preliminary),
         patch(_ORDERS, **_orders_kw(orders)),
     ):
@@ -180,19 +164,54 @@ async def test_crisis_no_edge_emits_tier2_with_liquidations() -> None:
     assert ins["hedge_tier"] == 2
     plan = ins["hedge_plan"]
     assert set(plan.liquidate_symbols) == {"NVDA", "AAPL"}
-    assert {leg.symbol for leg in plan.legs} == {"SOXS", "SPXU"}
-    assert ins["target_core"] == "SOXS/SPXU"
-
-
-async def test_crisis_macro_freeze_drops_minus3x_legs() -> None:
-    assets = [_asset("NVDA", 30000.0), _asset("AAPL", 30000.0)]
-    out = await _run(assets, "SYSTEMIC_LIQUIDITY_CRISIS", no_edge=True, frozen=True)
-    assert len(out) == 1
-    plan = out[0]["hedge_plan"]
     assert plan.legs == ()
-    assert plan.minus3x_frozen_reason
-    assert plan.liquidate_symbols
-    assert out[0]["target_core"] == "BOXX"
+    assert ins["target_core"] == "BOXX"
+    assert "STOP_SHORT" not in ins["reason"] and "HEDGE" not in ins["reason"]
+    assert "−3x 反向 ETF" in ins["suggested_strategy"]
+
+
+async def test_tier2_all_activation_inputs_met_has_no_minus3x_legs() -> None:
+    # VIX≥22、VTS>1、SPY 低於 Flip 2%、≥100 股核心、大量現金：舊紅線全數通過仍不得建議 −3x
+    assets = [_asset("NVDA", 30000.0), _asset("AAPL", 30000.0)]
+    for regime in ("SHORT_GAMMA_CRITICAL", "SYSTEMIC_LIQUIDITY_CRISIS"):
+        out = await _run(assets, regime, cash=40000.0, no_edge=True)
+        assert len(out) == 1
+        plan = out[0]["hedge_plan"]
+        assert plan.legs == ()
+        assert plan.minus3x_frozen_reason == MINUS3X_POLICY_FROZEN_REASON
+        assert set(plan.liquidate_symbols) == {"NVDA", "AAPL"}
+        assert plan.boxx_target_value == pytest.approx(100000.0)
+        assert out[0]["target_core"] == "BOXX"
+
+
+async def test_frozen_tier2_embed_has_no_minus3x_sizing_text() -> None:
+    # 僅半導體清倉且現金充足：凍結前 sizing 會算出超過 30% 的 SOXS 腿並寫入上限說明
+    out = await _run([_asset("NVDA", 30000.0)], "SHORT_GAMMA_CRITICAL", no_edge=True)
+    ins = out[0]
+    embed = create_regime_hedge_embed(
+        ins["hedge_plan"],
+        market_regime=ins["market_regime"],
+        is_preliminary=False,
+        reason=ins["reason"],
+    )
+    texts = [str(embed.title), str(embed.description)] + [
+        f"{f.name}\n{f.value}" for f in embed.fields
+    ]
+    assert any("清倉" in t for t in texts)
+    for text in texts:
+        assert "單腿上限" not in text and "止損轉空" not in text
+
+
+async def test_frozen_tier2_is_sell_only_under_mdd_red_lockout() -> None:
+    out = await _run([_asset("NVDA", 30000.0)], "SHORT_GAMMA_CRITICAL", no_edge=True)
+    ins = out[0]
+    assert ins["action"] == "HEDGE_TIER2" and ins["hedge_plan"].legs == ()
+    assert red_lockout_block_reason(ins) is None
+
+
+async def test_tier2_without_liquidation_emits_nothing() -> None:
+    assets = [_asset("NVDA", 30000.0), _asset("MSFT", 30000.0)]
+    assert await _run(assets, "SHORT_GAMMA_CRITICAL", cash=40000.0) == []
 
 
 async def test_options_positions_ignored() -> None:
@@ -211,20 +230,6 @@ async def test_is_preliminary_passed_through() -> None:
     off = await _run(assets, "NORMAL", preliminary=False)
     assert on[0]["is_preliminary"] is True
     assert off[0]["is_preliminary"] is False
-
-
-async def test_macro_freeze_load_failure_fails_closed() -> None:
-    assets = [_asset("NVDA", 30000.0), _asset("AAPL", 30000.0)]
-    out = await _run(
-        assets,
-        "SHORT_GAMMA_CRITICAL",
-        no_edge=True,
-        freeze_error=True,
-    )
-    plan = out[0]["hedge_plan"]
-    assert plan.legs == ()
-    assert plan.minus3x_frozen_reason
-    assert plan.liquidate_symbols
 
 
 async def test_fallback_reference_price_treated_as_missing() -> None:
@@ -326,68 +331,13 @@ async def test_gtc_commitment_orders_read_failure_falls_back() -> None:
     assert not any("GTC" in n for n in out[0]["hedge_plan"].notes)
 
 
-_REDLINE_PREFIX = "−3x 啟動紅線未達："
-
-
-async def test_redline_not_met_freezes_minus3x_keeps_liquidations() -> None:
-    assets = [_asset("NVDA", 30000.0), _asset("AAPL", 30000.0)]
-    out = await _run(
-        assets,
-        "SHORT_GAMMA_CRITICAL",
-        no_edge=True,
-        inputs=_inputs(vix=21.0, vts=1.05, spot=98.0, flip=100.0),
-    )
-    assert len(out) == 1
-    plan = out[0]["hedge_plan"]
-    assert not [leg for leg in plan.legs if leg.symbol in ("SQQQ", "SOXS")]
-    assert set(plan.liquidate_symbols) == {"NVDA", "AAPL"}
-    assert plan.minus3x_frozen_reason.startswith(_REDLINE_PREFIX)
-    assert plan.boxx_target_value > 0
-
-
-async def test_redline_met_produces_minus3x_legs() -> None:
-    assets = [_asset("NVDA", 30000.0), _asset("AAPL", 30000.0)]
-    out = await _run(assets, "SHORT_GAMMA_CRITICAL", no_edge=True)
-    plan = out[0]["hedge_plan"]
-    assert {leg.symbol for leg in plan.legs} == {"SOXS", "SQQQ"}
-    assert plan.minus3x_frozen_reason is None
-
-
 @pytest.mark.parametrize("bad", [None, RuntimeError("boom")])
-async def test_redline_inputs_unavailable_fails_closed(bad: Any) -> None:
+async def test_tier2_inputs_unavailable_has_no_minus3x_legs(bad: Any) -> None:
     assets = [_asset("NVDA", 30000.0), _asset("AAPL", 30000.0)]
     out = await _run(assets, "SHORT_GAMMA_CRITICAL", no_edge=True, inputs=bad)
     plan = out[0]["hedge_plan"]
     assert not plan.legs
-    assert "啟動紅線資料不足" in plan.minus3x_frozen_reason
-
-
-async def test_redline_and_macro_freeze_reasons_joined() -> None:
-    assets = [_asset("NVDA", 30000.0), _asset("AAPL", 30000.0)]
-    out = await _run(
-        assets,
-        "SHORT_GAMMA_CRITICAL",
-        no_edge=True,
-        frozen=True,
-        inputs=_inputs(vix=20.0),
-    )
-    reason = out[0]["hedge_plan"].minus3x_frozen_reason
-    assert "；" in reason
-    assert _REDLINE_PREFIX in reason
-    assert not out[0]["hedge_plan"].legs
-
-
-async def test_redline_liquidity_crisis_with_low_vix_frozen() -> None:
-    assets = [_asset("NVDA", 30000.0), _asset("AAPL", 30000.0)]
-    out = await _run(
-        assets,
-        "SYSTEMIC_LIQUIDITY_CRISIS",
-        no_edge=True,
-        inputs=_inputs(vix=18.0, regime="SYSTEMIC_LIQUIDITY_CRISIS"),
-    )
-    plan = out[0]["hedge_plan"]
-    assert not [leg for leg in plan.legs if leg.symbol in ("SQQQ", "SOXS")]
-    assert plan.minus3x_frozen_reason.startswith(_REDLINE_PREFIX)
+    assert plan.minus3x_frozen_reason == MINUS3X_POLICY_FROZEN_REASON
 
 
 async def test_channel4_holdings_forwarded_and_excluded_from_minus3x() -> None:
@@ -407,20 +357,9 @@ async def test_channel4_holdings_forwarded_and_excluded_from_minus3x() -> None:
     assert plan.liquidate_symbols == ("AAPL",)
     assert any("NVDA" in n and "通道 4" in n for n in plan.notes)
 
-    # 混合：NVDA（CH4, 200 股）與 MSFT（CH1, 200 股）→ 僅對 MSFT 開 SQQQ，不開 SOXS
-    assets_mixed = [
-        _asset("NVDA", 30000.0, quantity=200.0, channel="CH4"),
-        _asset("MSFT", 50000.0, quantity=200.0, channel="CH1"),
-    ]
-    out_mixed = await _run(assets_mixed, "SHORT_GAMMA_CRITICAL", no_edge=False)
-    assert len(out_mixed) == 1
-    plan_mixed = out_mixed[0]["hedge_plan"]
-    assert [leg.symbol for leg in plan_mixed.legs] == ["SQQQ"]
-    assert any("NVDA" in n and "通道 4" in n for n in plan_mixed.notes)
-
 
 async def test_stop_short_excludes_channel4_liquidation_from_minus3x() -> None:
-    # (a) 全為 CH4 持倉且全數無勝率清倉 → STOP_SHORT 不開 −3x，全數轉泊 BOXX
+    # 全為 CH4 持倉且全數無勝率清倉 → STOP_SHORT 不開 −3x，全數轉泊 BOXX
     ch4_only = [
         _asset("NVDA", 40000.0, quantity=50.0, channel="CH4", allow_inverse_3x=False),
     ]
@@ -434,18 +373,6 @@ async def test_stop_short_excludes_channel4_liquidation_from_minus3x() -> None:
     assert plan_only.liquidate_symbols == ("NVDA",)
     assert plan_only.boxx_target_value == pytest.approx(50000.0)
     assert any("NVDA" in n and "通道 4" in n for n in plan_only.notes)
-
-    # (b) 混合 CH4（NVDA）與 CH1（MSFT）皆無勝率清倉 → 排除 NVDA 的 SOXS 權重，僅開 SQQQ
-    mixed = [
-        _asset("NVDA", 40000.0, quantity=200.0, channel="CH4"),
-        _asset("MSFT", 40000.0, quantity=200.0, channel="CH1"),
-    ]
-    out_mixed = await _run(mixed, "SHORT_GAMMA_CRITICAL", cash=20000.0, no_edge=True)
-    assert len(out_mixed) == 1
-    plan_mixed = out_mixed[0]["hedge_plan"]
-    assert plan_mixed.mode == "STOP_SHORT"
-    assert [leg.symbol for leg in plan_mixed.legs] == ["SQQQ"]
-    assert any("NVDA" in n and "通道 4" in n for n in plan_mixed.notes)
 
 
 # ---------------------------------------------------------------------------
