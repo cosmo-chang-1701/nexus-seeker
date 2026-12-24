@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 # 但 kv_cache 沒有 TTL 欄位、也沒有排程清理，過去會隨時間無限累積。
 # 刻意採用白名單前綴（而非依 updated_at 全域清除），避免誤刪任何具持久意義的
 # 快取（如 last-known-good 備援快照、使用者設定、月度/年度資料）。
+# 例外：push_engine_ch4_tail_kept_ 的值是交易日，但只在當日有效，清除無害。
 _KV_CACHE_DEDUP_KEY_PREFIXES: tuple[str, ...] = (
     "rollover_alert_",
     "cc_unlock_",
@@ -41,6 +42,7 @@ _KV_CACHE_DEDUP_KEY_PREFIXES: tuple[str, ...] = (
     "hedge_spike_alert_",
     "push_live_",
     "escape_valve_",
+    "push_engine_ch4_tail_kept_",
 )
 # 新增任何「每日去重旗標」寫入點時，必須同步加入上方白名單，否則旗標會永久堆積；
 # 由 tests/unit/test_kv_cache_dedup_whitelist.py 以 AST 掃描強制。

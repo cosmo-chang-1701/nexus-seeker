@@ -705,3 +705,29 @@ async def test_put_collateral_reads_trades_once_only_when_requested(
         trades.assert_not_called()
         assert await _collateral() == 0.0
         trades.assert_called_once_with(UID)
+
+
+async def test_put_collateral_contract_cap(env: _Env) -> None:
+    cap = mod._MAX_PUT_CONTRACTS
+
+    async def _wipe() -> None:
+        await execute_write_async("DELETE FROM assets WHERE user_id = ?", (UID,))
+
+    await _trade("SPY", _put(quantity=-(cap + 1)))
+    assert await _collateral() is None
+
+    # 多空合計超過上限
+    await _wipe()
+    await _trade("SPY", _put(quantity=-cap))
+    await _trade("SPY", _put(400.0, 1))
+    assert await _collateral() is None
+
+    await _wipe()
+    await _trade("SPY", _put(quantity=-cap))
+    assert await _collateral() == 500.0 * 100 * cap
+
+
+async def test_put_collateral_different_expiry_not_offset(env: _Env) -> None:
+    await _trade("SPY", _put())
+    await _trade("SPY", _put(400.0, 1, "2027-02-19"))
+    assert await _collateral() == 50_000.0

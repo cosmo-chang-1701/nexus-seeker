@@ -124,6 +124,8 @@ class MddView:
     red_lockout_until: Optional[date]
     remaining_trading_days: int
     last_dd: Optional[float]
+    # None 代表從未評估，呼叫端不得把它當成健康的 NORMAL
+    last_eval_trade_date: Optional[date] = None
 
 
 def _finite(x: object) -> Optional[float]:
@@ -495,7 +497,15 @@ def effective_view(
         if trigger is None or until is None:
             raise ValueError("紅燈鎖定狀態缺少觸發日或解除日")
         if today > until:
-            return MddView(STATE_YELLOW, STATE_RED, False, None, 0, last_dd)
+            return MddView(
+                STATE_YELLOW,
+                STATE_RED,
+                False,
+                None,
+                0,
+                last_dd,
+                stored.last_eval_trade_date,
+            )
         first = max(today, trigger + timedelta(days=1))
         remaining = trading_days_between(
             first - timedelta(days=1), until, is_trading_day
@@ -507,6 +517,7 @@ def effective_view(
             until,
             remaining,
             last_dd,
+            stored.last_eval_trade_date,
         )
     return MddView(
         stored.state,
@@ -515,6 +526,7 @@ def effective_view(
         stored.red_lockout_until,
         0,
         last_dd,
+        stored.last_eval_trade_date,
     )
 
 

@@ -35,6 +35,8 @@ _BOXX = "BOXX"
 _ROTATION_SYMBOLS = ("SPY", "QQQ", _BOXX)
 _ET_ZONE = ZoneInfo("America/New_York")
 _RRP_CHANGE_KEY = "macro_rrp_change_30d"
+# 未過期 put（多空皆計）的口數上限，超過視為資料毀損
+_MAX_PUT_CONTRACTS = 5_000
 
 _REASON_HOLDINGS_READ = "持倉讀取失敗"
 _REASON_BOXX_QUOTE = "BOXX 報價缺失"
@@ -147,6 +149,7 @@ def _put_collateral(
     先逐列嚴格驗證，再交由 short_put_collateral 做價差配對（僅限同標的、同到期）。
     """
     puts: list[dict[str, Any]] = []
+    contracts = 0.0
     for row_symbol, raw_metadata in rows:
         try:
             meta = json.loads(raw_metadata or "")
@@ -171,6 +174,10 @@ def _put_collateral(
             or not quantity.is_integer()
             or strike is None
         ):
+            return None
+        # 配對會按口數展開清單，毀損的巨大口數會耗盡記憶體
+        contracts += abs(quantity)
+        if contracts > _MAX_PUT_CONTRACTS:
             return None
         puts.append(
             {
