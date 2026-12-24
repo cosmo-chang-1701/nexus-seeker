@@ -204,3 +204,56 @@ async def test_report_shows_cash_unset(db_conn: Any) -> None:
     assert _mdd(db_conn, uid, D0)["ok"] is False
     _, value, _ = await svc.build_mdd_report_field(uid, D0)
     assert "現金儲備未設定，MDD 守門停用" in value
+
+
+# ---------------------------------------------------------------------------
+# 回撤讀值判定（真實實作與測試資料庫）
+# ---------------------------------------------------------------------------
+
+
+def _nav_row(
+    db_conn: Any, uid: int, day: date, *, base: Optional[date] = None, ok: bool = True
+) -> None:
+    payload: dict[str, Any] = {
+        "shares": {},
+        "closes": {},
+        "mdd": {
+            "v": 1,
+            "ok": ok,
+            "base_date": None if base is None else base.isoformat(),
+            "returns": {},
+            "cash_unset": False,
+        },
+    }
+    db_conn.execute(
+        "INSERT OR REPLACE INTO portfolio_nav_daily "
+        "(user_id, date, nav, positions_json) VALUES (?, ?, ?, ?)",
+        (uid, day.isoformat(), 1000.0, json.dumps(payload)),
+    )
+    db_conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_has_eod_reading_real_implementation(db_conn: Any) -> None:
+    uid = 6101
+    assert await svc.has_eod_reading(uid, D1) is False
+    _nav_row(db_conn, uid, D0)
+    # 只有一筆算不出回撤
+    assert await svc.has_eod_reading(uid, D0) is False
+    _nav_row(db_conn, uid, D1, base=D0)
+    assert await svc.has_eod_reading(uid, D1) is True
+    assert await svc.has_eod_reading(uid, D2) is False
+    _nav_row(db_conn, uid, D2, base=D1, ok=False)
+    assert await svc.has_eod_reading(uid, D2) is False
+
+
+@pytest.mark.asyncio
+async def test_last_eod_reading_date_skips_carried_values(db_conn: Any) -> None:
+    uid = 6102
+    assert await svc.last_eod_reading_date(uid, D2) is None
+    _nav_row(db_conn, uid, D0)
+    assert await svc.last_eod_reading_date(uid, D2) is None
+    _nav_row(db_conn, uid, D1, base=D0)
+    _nav_row(db_conn, uid, D2, base=D1, ok=False)
+    assert await svc.last_eod_reading_date(uid, D2) == D1
+    assert await svc.last_eod_reading_date(uid, D0) is None

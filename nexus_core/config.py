@@ -147,6 +147,11 @@ WALL_BREAK_FAST_PASS_ENABLED = (
     get_env_or_secret("WALL_BREAK_FAST_PASS_ENABLED", "true").lower() == "true"
 )
 
+# 核心輪動卡總開關 (預設開啟)：關閉時停發新輪動卡，進場資金也不得賣出核心部位。
+CORE_ROTATION_CARDS_ENABLED = (
+    get_env_or_secret("CORE_ROTATION_CARDS_ENABLED", "true").lower() == "true"
+)
+
 # 基本面分析管線 (Fundamental Event Pipeline) 核心開關與前向乾跑標記
 ENABLE_FUNDAMENTAL_PIPELINE_LOG = (
     get_env_or_secret("ENABLE_FUNDAMENTAL_PIPELINE_LOG", "true").lower() == "true"
