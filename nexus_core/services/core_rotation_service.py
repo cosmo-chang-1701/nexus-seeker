@@ -10,7 +10,7 @@ import asyncio
 import json
 import logging
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from functools import lru_cache
 from typing import Any, Callable, Literal, Optional
@@ -48,16 +48,20 @@ from market_analysis.regime_allocation import (
     ConfirmedRegime,
     LegInput,
     RegimeName,
+    RotationOrder,
     RotationPlan,
     allocation_target_key,
     confirm_critical_zone,
     confirm_regime,
     is_ignored_rotation,
     is_repeat_of_blocked_rotation,
+    plan_boxx_sweep,
     plan_core_rotation,
     resolve_action_regime,
     resolve_allocation_target,
     resolve_min_trade_usd,
+    rotation_plan_violations,
+    sellable_shares,
 )
 from market_analysis.regime_profile import PROFILE_MODE_AUTO
 from services.account_snapshot import AccountSnapshot, load_account_snapshot
@@ -85,7 +89,7 @@ HY_MAX_LAG_TRADING_DAYS = 3
 MDD_MAX_LAG_TRADING_DAYS = 1
 # 超過此日曆天數直接視為過期，避免逐日計數
 _STALE_CALENDAR_DAYS = 14
-_PLAN_JSON_VERSION = 1
+_PLAN_JSON_VERSION = 2
 _CLOSES_LIMIT = 400
 _LEG_SYMBOLS = (BOXX_SYMBOL, "SPY", "QQQ")
 
@@ -105,11 +109,24 @@ class RotationMarketContext:
 
 
 @dataclass(frozen=True)
+class DecisionAccount:
+    """決策當下的帳戶輸入，僅供組卡片使用；不得寫入日誌。"""
+
+    quantities: dict[str, float]
+    prices: dict[str, float]
+    locked_shares: dict[str, Optional[float]]
+    nav: float
+    cash: float
+    short_put_collateral: float
+
+
+@dataclass(frozen=True)
 class CoreRotationDecision:
     """僅 `READY` 的 `plan` 含可執行指令；`HOLD`／`INSUFFICIENT_DATA` 不附計畫。
 
-    `collateral_gap_usd` 僅在 `target` 與 `target_key` 皆有值時有效；
-    提早結束的決策為預設 0.0，代表未計算而非無缺口。
+    `collateral_gap_usd` 為 None 代表未計算（提早結束的決策），不是無缺口。
+    `sweep` 僅在 `NO_ACTION` 時可能有值。`previous_trade_date` 為上次已送出
+    輪動卡的交易日。
     """
 
     status: DecisionStatus
@@ -119,15 +136,23 @@ class CoreRotationDecision:
     plan: Optional[RotationPlan]
     reasons: tuple[str, ...]
     plan_json: Optional[str] = None
-    collateral_gap_usd: float = 0.0
+    collateral_gap_usd: Optional[float] = None
+    sweep: Optional[RotationOrder] = None
+    account: Optional[DecisionAccount] = field(default=None, repr=False)
+    previous_trade_date: Optional[date] = None
 
 
 @dataclass(frozen=True)
 class ParsedPlan:
-    """`plan_json` 內容：出卡當時的持股與指令方向。"""
+    """`plan_json` 內容：出卡當時的持股、可賣股數與指令方向。
+
+    `sellable`／`blocked` 為 None 代表舊版（v1）紀錄，沒有該資訊。
+    """
 
     quantities: dict[str, float]
     orders: frozenset[tuple[str, str]]
+    sellable: Optional[dict[str, Optional[int]]] = None
+    blocked: Optional[frozenset[str]] = None
 
 
 def _held_quantities(legs: dict[str, LegInput]) -> dict[str, float]:
@@ -141,11 +166,13 @@ def _held_quantities(legs: dict[str, LegInput]) -> dict[str, float]:
 
 
 def _dump_plan_json(legs: dict[str, LegInput], plan: RotationPlan) -> str:
-    # 只存持股與指令；不得含淨值、現金或價格
+    # 只存持股、可賣股數與指令；不得含淨值、現金或價格
     return json.dumps(
         {
             "v": _PLAN_JSON_VERSION,
             "quantities": _held_quantities(legs),
+            "sellable": {s: sellable_shares(legs[s]) for s in _LEG_SYMBOLS},
+            "blocked": [symbol for symbol, _ in plan.cc_blocked],
             "orders": [
                 {"symbol": o.symbol, "side": o.side, "shares": o.shares}
                 for o in plan.orders
@@ -163,7 +190,7 @@ def parse_plan_json(raw: Optional[str]) -> Optional[ParsedPlan]:
         data = json.loads(raw)
         version = data["v"]
         # bool 是 int 的子類，須另外排除
-        if isinstance(version, bool) or version != _PLAN_JSON_VERSION:
+        if isinstance(version, bool) or version not in (1, _PLAN_JSON_VERSION):
             return None
         quantities: dict[str, float] = {}
         for symbol in _LEG_SYMBOLS:
@@ -186,9 +213,35 @@ def parse_plan_json(raw: Optional[str]) -> Optional[ParsedPlan]:
             if isinstance(shares, bool) or not isinstance(shares, int) or shares <= 0:
                 return None
             orders.add((symbol, side))
+        sellable: Optional[dict[str, Optional[int]]] = None
+        blocked: Optional[frozenset[str]] = None
+        if version == _PLAN_JSON_VERSION:
+            sellable = {}
+            for symbol in _LEG_SYMBOLS:
+                count = data["sellable"][symbol]
+                if count is not None and (
+                    isinstance(count, bool) or not isinstance(count, int) or count < 0
+                ):
+                    return None
+                sellable[symbol] = count
+            names = data["blocked"]
+            if not isinstance(names, list) or any(n not in _LEG_SYMBOLS for n in names):
+                return None
+            blocked = frozenset(names)
     except Exception:
         return None
-    return ParsedPlan(quantities, frozenset(orders))
+    return ParsedPlan(quantities, frozenset(orders), sellable, blocked)
+
+
+def _load_previous_plan(record: CoreRotationRecord) -> Optional[ParsedPlan]:
+    previous = parse_plan_json(record.plan_json)
+    if previous is None:
+        logger.warning(
+            "[CoreRotation] 上次輪動紀錄無法解析 (uid=%s, date=%s)",
+            record.user_id,
+            record.trade_date,
+        )
+    return previous
 
 
 def _hold(reason: str, regime: Optional[RegimeName] = None) -> CoreRotationDecision:
@@ -287,7 +340,7 @@ def _is_ignored(
     confirmed_since: Optional[date],
     target_changed_since: bool,
 ) -> bool:
-    previous = parse_plan_json(record.plan_json)
+    previous = _load_previous_plan(record)
     return is_ignored_rotation(
         previous_key=record.target_key,
         previous_date=record.trade_date,
@@ -419,6 +472,48 @@ def _finite(value: Optional[float]) -> Optional[float]:
     return value if value is not None and math.isfinite(value) else None
 
 
+def _is_blocked_repeat(
+    record: CoreRotationRecord,
+    target_key: str,
+    legs: dict[str, LegInput],
+    plan: RotationPlan,
+) -> bool:
+    if not record.blocked:
+        return False
+    previous = _load_previous_plan(record)
+    return is_repeat_of_blocked_rotation(
+        previous_key=record.target_key,
+        previous_blocked=record.blocked,
+        previous_quantities=None if previous is None else previous.quantities,
+        previous_orders=None if previous is None else previous.orders,
+        previous_sellable=None if previous is None else previous.sellable,
+        previous_cc_blocked=None if previous is None else previous.blocked,
+        current_key=target_key,
+        current_quantities=_held_quantities(legs),
+        current_sellable={s: sellable_shares(legs[s]) for s in _LEG_SYMBOLS},
+        plan=plan,
+    )
+
+
+def _decision_account(
+    legs: dict[str, LegInput], *, nav: float, cash: float, collateral: float
+) -> DecisionAccount:
+    prices: dict[str, float] = {}
+    for symbol in _LEG_SYMBOLS:
+        price = legs[symbol].price
+        if price is None:
+            raise ValueError("報價缺值")
+        prices[symbol] = price
+    return DecisionAccount(
+        quantities=_held_quantities(legs),
+        prices=prices,
+        locked_shares={s: legs[s].locked_shares for s in _LEG_SYMBOLS},
+        nav=nav,
+        cash=cash,
+        short_put_collateral=collateral,
+    )
+
+
 def _checked_legs(
     snapshot: AccountSnapshot, now_ts: float
 ) -> dict[str, LegInput] | str:
@@ -469,7 +564,7 @@ async def _decide(
         view = await get_effective_mdd_view(user_id, today)
     except Exception as e:
         _log_failure("MDD 狀態讀取", e, user_id)
-        return _hold("MDD 狀態讀取失敗", action)
+        return _insufficient("MDD 狀態讀取失敗", regime=action)
     if view.state == STATE_RED:
         return _hold("MDD 紅燈鎖定中", action)
     if view.state not in (STATE_NORMAL, STATE_YELLOW):
@@ -578,6 +673,34 @@ async def _decide(
     reasons = (*notes, *target.reasons, *plan.reasons)
     if not plan.ok:
         return _insufficient(*reasons, regime=action)
+    sweep = plan_boxx_sweep(
+        target,
+        nav=nav,
+        spendable_cash=spendable,
+        locked_cash=locked_cash,
+        boxx=legs[BOXX_SYMBOL],
+        min_action_usd=min_action,
+    )
+    # 補買單僅在無其他動作時採用，但同樣須通過安全檢查
+    if plan.orders or plan.cc_blocked:
+        sweep = None
+    violations = rotation_plan_violations(
+        plan if sweep is None else replace(plan, orders=(sweep,)),
+        boxx=legs[BOXX_SYMBOL],
+        spy=legs["SPY"],
+        qqq=legs["QQQ"],
+        spendable_cash=spendable,
+    )
+    if violations:
+        logger.error(
+            "[CoreRotation] 輪動單未通過安全檢查 (uid=%s): %s",
+            user_id,
+            "；".join(violations),
+        )
+        # 不帶 plan.reasons：其中含股數
+        return _insufficient(
+            *notes, *target.reasons, "輪動單未通過安全檢查", regime=action
+        )
 
     def _held(reason: str) -> CoreRotationDecision:
         return CoreRotationDecision(
@@ -588,6 +711,7 @@ async def _decide(
             None,
             (*reasons, reason),
             collateral_gap_usd=collateral_gap,
+            previous_trade_date=None if sent is None else sent.trade_date,
         )
 
     confirmed_since = market.confirmed.since
@@ -597,12 +721,7 @@ async def _decide(
         sent is not None
         and not target_changed_since
         and (confirmed_since is None or sent.trade_date >= confirmed_since)
-        and is_repeat_of_blocked_rotation(
-            previous_key=sent.target_key,
-            previous_blocked=sent.blocked,
-            current_key=target_key,
-            plan=plan,
-        )
+        and _is_blocked_repeat(sent, target_key, legs, plan)
     ):
         return _held("同一目標上次已提醒受阻，不重複發送")
 
@@ -635,6 +754,9 @@ async def _decide(
         reasons,
         plan_json=_dump_plan_json(legs, plan) if actionable else None,
         collateral_gap_usd=collateral_gap,
+        sweep=sweep,
+        account=_decision_account(legs, nav=nav, cash=cash, collateral=collateral),
+        previous_trade_date=None if sent is None else sent.trade_date,
     )
 
 

@@ -484,6 +484,20 @@ def _parse_leg(leg: LegInput, symbols: tuple[str, ...]) -> Optional[_Leg]:
     return _Leg(leg.symbol, quantity, price, locked)
 
 
+def sellable_shares(leg: LegInput) -> Optional[int]:
+    """扣除鎖定後可賣出的整股數；持股或鎖定股數未知回傳 None。"""
+    quantity = _finite(leg.quantity)
+    locked = _finite(leg.locked_shares)
+    if quantity is None or locked is None or locked < 0:
+        return None
+    return _floor_shares(quantity - locked)
+
+
+def _locked_reason(leg: _Leg, shares: int) -> str:
+    cause = "鎖定股數未知" if leg.locked is None else "遭 CC 鎖定"
+    return f"{leg.symbol} 有 {shares} 股{cause}，需先平倉 CC 才能賣出"
+
+
 def _refused(reason: str) -> RotationPlan:
     return RotationPlan(False, (), (), (reason,))
 
@@ -500,18 +514,52 @@ def is_repeat_of_blocked_rotation(
     *,
     previous_key: Optional[str],
     previous_blocked: bool,
+    previous_quantities: Optional[Mapping[str, float]],
+    previous_orders: Optional[AbstractSet[tuple[str, str]]],
+    previous_sellable: Optional[Mapping[str, Optional[int]]],
+    previous_cc_blocked: Optional[AbstractSet[str]],
     current_key: str,
+    current_quantities: Mapping[str, float],
+    current_sellable: Mapping[str, Optional[int]],
     plan: RotationPlan,
 ) -> bool:
-    """同一目標上次受阻、本次仍有 CC 鎖定或空頭腿時回傳 True（不應重送）。
+    """同一目標上次受阻、本次仍受阻且內容未變時回傳 True（不應重送）。
 
+    比對核心指令方向（含因鎖定而賣不出的腿）、各腿持股與可賣股數。
+    上次的持股或指令讀不到時回傳 True：讀取失敗不得促成再次建議賣出。
+    `previous_sellable`／`previous_cc_blocked` 為 None（舊版紀錄）時不比較。
     只處理受阻的卡片；使用者未理會的卡片由 `is_ignored_rotation` 判定。
     """
-    return (
+    if not (
         previous_key == current_key
         and previous_blocked
         and bool(plan.cc_blocked or plan.short_legs)
-    )
+    ):
+        return False
+    if previous_quantities is None or previous_orders is None:
+        return True
+    current_cc = {symbol for symbol, _ in plan.cc_blocked}
+    before_cc = current_cc if previous_cc_blocked is None else previous_cc_blocked
+    before_sides = set(previous_orders) | {(symbol, "SELL") for symbol in before_cc}
+    after_sides = {(o.symbol, str(o.side)) for o in plan.orders} | {
+        (symbol, "SELL") for symbol in current_cc
+    }
+    if _core_sides(before_sides) != _core_sides(after_sides):
+        return False
+    for symbol in (BOXX_SYMBOL, *CORE_SYMBOLS):
+        before = previous_quantities.get(symbol)
+        after = current_quantities.get(symbol)
+        if before is not None and after is not None and abs(after - before) > 1e-6:
+            return False
+        # 本次可賣股數未知（讀取失敗）不算變動；未知轉為已知才算
+        sellable = current_sellable.get(symbol)
+        if (
+            previous_sellable is not None
+            and sellable is not None
+            and previous_sellable.get(symbol) != sellable
+        ):
+            return False
+    return True
 
 
 def _core_sides(orders: AbstractSet[tuple[str, str]]) -> set[str]:
@@ -573,10 +621,7 @@ def _sell_core(
         shares = min(want, leg.sellable)
         if want > shares:
             blocked.append((leg.symbol, want - shares))
-            cause = "鎖定股數未知" if leg.locked is None else "遭 CC 鎖定"
-            reasons.append(
-                f"{leg.symbol} 有 {want - shares} 股{cause}，需先平倉 CC 才能賣出"
-            )
+            reasons.append(_locked_reason(leg, want - shares))
         if shares > 0 and shares * leg.price >= min_trade:
             orders.append(RotationOrder(leg.symbol, "SELL", shares))
             proceeds += shares * leg.price
@@ -689,10 +734,13 @@ def plan_core_rotation(
         if need > 0 and (proceeds > 0 or need >= min_action):
             _buy_boxx(boxx_leg, min(need, cash + proceeds), min_trade, orders)
         elif above_band and target.allow_core_sell:
-            shares = min(
+            want = min(
                 _floor_shares(-need / boxx_leg.price),
                 _floor_shares(boxx_leg.quantity),
             )
+            shares = min(want, boxx_leg.sellable)
+            if want > shares:
+                reasons.append(_locked_reason(boxx_leg, want - shares))
             if shares > 0 and shares * boxx_leg.price >= min_trade:
                 orders.append(RotationOrder(BOXX_SYMBOL, "SELL", shares))
     elif shortfall > _EPS and shortfall >= max(min_trade, min_action):
@@ -725,10 +773,13 @@ def plan_core_rotation(
         cash_usable = max(0.0, min(cash, -shortfall))
         boxx_max = 0
         if above_band:
-            boxx_max = min(
+            want = min(
                 _floor_shares((boxx_leg.value - boxx_needed) / boxx_leg.price),
                 _floor_shares(boxx_leg.quantity),
             )
+            boxx_max = min(want, boxx_leg.sellable)
+            if want > boxx_max:
+                reasons.append(_locked_reason(boxx_leg, want - boxx_max))
         budget = cash_usable + boxx_max * boxx_leg.price
         if budget < min_action:
             budget = 0.0
@@ -748,6 +799,109 @@ def plan_core_rotation(
 
     short_legs = tuple(leg.symbol for leg in (spy_leg, qqq_leg) if leg.quantity < 0)
     return RotationPlan(True, tuple(orders), tuple(blocked), tuple(reasons), short_legs)
+
+
+def plan_boxx_sweep(
+    target: AllocationTarget,
+    *,
+    nav: Optional[float],
+    spendable_cash: Optional[float],
+    locked_cash: Optional[float],
+    boxx: LegInput,
+    min_action_usd: Optional[float],
+) -> Optional[RotationOrder]:
+    """總準備金足夠但 BOXX 本身低於下限時，以閒置現金補買 BOXX 至下限。
+
+    缺口 = 下限 × 淨值 − 擔保現金 − BOXX 市值；擔保現金永遠不得動用，
+    超過下限的現金保留。任何輸入無效或目標不可用一律回傳 None。
+    """
+    if not target.ok:
+        return None
+    floor = _finite(target.boxx_floor)
+    nav_value = _finite(nav)
+    cash = _finite(spendable_cash)
+    locked = _finite(locked_cash)
+    min_action = _finite(min_action_usd)
+    leg = _parse_leg(boxx, (BOXX_SYMBOL,))
+    if (
+        floor is None
+        or not 0.0 <= floor <= 1.0
+        or nav_value is None
+        or nav_value <= 0
+        or cash is None
+        or cash < 0
+        or locked is None
+        or locked < 0
+        or min_action is None
+        or min_action < 0
+        or leg is None
+        or leg.quantity < 0
+    ):
+        return None
+    amount = min(floor * nav_value - locked - leg.value, cash)
+    if amount <= 0 or amount < min_action:
+        return None
+    shares = _floor_shares(amount / leg.price)
+    return RotationOrder(BOXX_SYMBOL, "BUY", shares) if shares > 0 else None
+
+
+def rotation_plan_violations(
+    plan: RotationPlan,
+    *,
+    boxx: LegInput,
+    spy: LegInput,
+    qqq: LegInput,
+    spendable_cash: Optional[float],
+) -> tuple[str, ...]:
+    """獨立於規劃邏輯的安全檢查；回傳違規說明（不含任何金額或股數）。
+
+    刻意不沿用規劃端的持倉解析與可賣股數計算，避免同一個錯誤同時騙過兩邊。
+    """
+    legs = {BOXX_SYMBOL: boxx, "SPY": spy, "QQQ": qqq}
+    violations: list[str] = []
+    sold: dict[str, int] = {}
+    bought: set[str] = set()
+    buy_usd = 0.0
+    sell_usd = 0.0
+    for order in plan.orders:
+        leg = legs.get(order.symbol)
+        if leg is None or leg.symbol != order.symbol:
+            violations.append("指令含非核心標的")
+            continue
+        shares: Any = order.shares
+        if isinstance(shares, bool) or not isinstance(shares, int) or shares <= 0:
+            violations.append(f"{order.symbol} 股數不是正整數")
+            continue
+        price = _finite(leg.price)
+        if price is None or price <= 0:
+            violations.append(f"{order.symbol} 價格無效")
+            continue
+        if order.side == "BUY":
+            bought.add(order.symbol)
+            buy_usd += shares * price
+        elif order.side == "SELL":
+            sold[order.symbol] = sold.get(order.symbol, 0) + shares
+            sell_usd += shares * price
+        else:
+            violations.append(f"{order.symbol} 買賣方向無效")
+
+    for symbol, total in sold.items():
+        quantity = _finite(legs[symbol].quantity)
+        locked = _finite(legs[symbol].locked_shares)
+        if (
+            quantity is None
+            or locked is None
+            or locked < 0
+            or total > quantity - locked + _EPS
+        ):
+            violations.append(f"{symbol} 賣出超過未鎖定持股")
+    if bought:
+        cash = _finite(spendable_cash)
+        if cash is None or cash < 0 or buy_usd > cash + sell_usd + _FUNDING_DUST_USD:
+            violations.append("買進金額超過可動用現金與賣出款")
+    for symbol in sorted(bought & set(sold)):
+        violations.append(f"{symbol} 同時買進與賣出")
+    return tuple(violations)
 
 
 # ---------------------------------------------------------------------------
@@ -806,9 +960,13 @@ def plan_entry_funding(
 
     無法籌足全額即整份拒絕，不回傳部分方案。`locked_cash` 為賣出 Put 的
     擔保現金：計入 BOXX 下限，但永遠不得動用。籌資單不受最低交易金額限制。
+    尚缺 0.005 美元以下視為浮點誤差，不為此多賣一股，也不因此拒絕。
     """
     if not target.ok:
         return _funding_refused(["配置目標不可用：" + "；".join(target.reasons)])
+    floor = _finite(target.boxx_floor)
+    if floor is None or not 0.0 <= floor <= 1.0:
+        return _funding_refused(["BOXX 下限無效"])
     nav_value = _finite(nav)
     min_trade = resolve_min_trade_usd(nav)
     if nav_value is None or min_trade is None:
@@ -836,7 +994,7 @@ def plan_entry_funding(
         return _funding_refused(["BOXX 持倉為負數"])
 
     reserve = boxx_leg.value + cash + locked
-    excess = reserve - target.boxx_floor * nav_value
+    excess = reserve - floor * nav_value
     if -excess >= min_trade:
         return _funding_refused(["BOXX 低於下限，須先完成核心輪動"])
     excess = max(0.0, excess)
@@ -845,19 +1003,27 @@ def plan_entry_funding(
     rest = buy - cash_usd
     sells: list[RotationOrder] = []
 
+    cc_locked: list[tuple[str, int]] = []
+    reasons: list[str] = []
     available = min(boxx_leg.value, excess - cash_usd)
-    boxx_shares = min(
+    boxx_want = min(
         _shares_to_raise(rest, boxx_leg.price),
         _floor_shares(available / boxx_leg.price),
     )
+    boxx_shares = min(boxx_want, boxx_leg.sellable)
+    if boxx_want > boxx_shares:
+        cc_locked.append((BOXX_SYMBOL, boxx_want - boxx_shares))
+        cause = "鎖定股數未知" if boxx_leg.locked is None else "遭 CC 鎖定"
+        reasons.append(f"BOXX 部分持股{cause}，需先平倉 CC 才能賣出")
+        # 鎖定未知時不得改賣 SPY／QQQ 代替
+        if boxx_leg.locked is None:
+            return _funding_refused(reasons, cc_locked)
     boxx_sold = boxx_shares * boxx_leg.price
     if boxx_shares > 0:
         sells.append(RotationOrder(BOXX_SYMBOL, "SELL", boxx_shares))
     rest -= boxx_sold
     sell_usd = boxx_sold
 
-    cc_locked: list[tuple[str, int]] = []
-    reasons: list[str] = []
     if target.allow_core_sell:
         # 市值較大者先賣；空頭腿不賣也不補
         core = sorted(
