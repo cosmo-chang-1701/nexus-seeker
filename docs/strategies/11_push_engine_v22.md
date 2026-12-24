@@ -125,6 +125,8 @@ $$
 
 其中 $\text{MDD}_{30d}$ 為小數（`view.last_dd`，例 $-0.02$ 即 $-2.0\%$；具名常數 `CH4_MACRO_KEEP_MIN_ROLLING_30D_MDD = -0.02`），名目以**現價** $S$ 計（$q \times S$），跳空損失比例由 `gap_shock_loss_pct_of_nav` 計得（`CH4_GAP_SHOCK_PCT = 15.0`），上限 `CH4_MACRO_KEEP_MAX_GAP_LOSS_PCT_NAV = 0.5`（% NAV）；兩條件皆為嚴格不等式（含容差 $\varepsilon = 10^{-9}$）。MDD、NAV、部位名目或停損價任一缺值或無效即例外不成立，fail-closed 維持 P0 平倉。保留時輸出動作 `CH4_ACTION_MACRO_KEEP`（`CH4_MACRO_KEEP`；乾跑 INFO 列載明 MDD 與跳空損失百分比、保留原 STOP MARKET；該 INFO 列每使用者／標的／交易日僅一筆）。
 
+HY OAS 讀取失敗期間，今日已保留過的持倉不會改出清倉卡，尾盤節點於視窗內重試。
+
 ### 2.7 冷卻階級與到期
 
 階級（rank）由優先級與階段組成，$\text{order}(P2)=1,\ \text{order}(P1)=2,\ \text{order}(P0)=3$：
@@ -731,9 +733,9 @@ $$
 - **體制 B 雙門檻**：剩餘名目 $= \max(0,\ 5\% \times \text{NAV} - \text{舊 Tier 1 市值} - \text{Tier 2 市值})$，且總槽 $< 5$、Tier 2 $< 2$。體制 A 不扣 Tier 1。任一個股市值缺值則額度為 0。同標的跨層時，批次自身層級或標的生效層級任一屬計費層級即計入名目與風險。
 - **升級 Tier 1**：體制 B 回 `BLOCK_TIER2_NO_PYRAMID_IN_REGIME_B`；須浮盈 $\ge +1R$、體制 A 積極模式、金字塔三條件、該標的每筆股數 $> 0$，且通過上述帳戶層閘門。升級後 Tier 2 檔數與額度釋出、總檔數不變。Tier 1 已 5 檔則阻擋並列汰弱序：(1) 空間耗盡 (2) 日收破 `8 EMA` 未站回 (3) 浮盈最低（缺值排同層最前）。
 
-### 2.26 收盤體制序列、2 收盤確認與核心輪動（`regime_allocation.py`，尚未接線）
+### 2.26 收盤體制序列、2 收盤確認與核心輪動（`regime_allocation.py`，僅影子紀錄接線）
 
-> **尚未接線**：收盤體制序列已由 16:15 ET 收盤任務寫入；下列確認、BOXX 下限與整股指令皆為無 I/O 純函式，僅由本節末的「決策服務」呼叫，該服務目前沒有任何使用端，不影響任何推播。
+> **僅影子紀錄接線**：收盤體制序列已由 16:15 ET 收盤任務寫入；下列確認、BOXX 下限與整股指令皆為無 I/O 純函式，僅由本節末的「決策服務」呼叫，該服務目前只供「影子紀錄」使用，**不發送任何卡片**，不影響任何推播。
 
 #### 收盤體制序列（`regime_close_daily`，遷移 v113）
 
@@ -795,7 +797,7 @@ $$
 
 #### 決策服務（`services/core_rotation_service.py`）
 
-唯讀回答「此使用者現在需要什麼輪動、原因為何」：不寫資料庫、不推播、不佔額度。**目前沒有任何使用端。**
+唯讀回答「此使用者現在需要什麼輪動、原因為何」：不寫資料庫、不推播、不佔額度。目前唯一使用端為下述影子紀錄。
 
 `load_rotation_market_context` 每輪載入一次、各使用者共用：最新已收盤交易日、其前 400 列收盤、自最舊收盤日起的盤中 C 日期，據以計算確認體制與臨界區；任何例外（含 `now` 缺時區）回 `ok=False`。
 
@@ -824,6 +826,14 @@ $$
 | `INSUFFICIENT_DATA` | 資料缺失或過期（不附計畫） |
 
 限制：yfinance 備援報價的時間戳是查詢時間，年齡檢查無法辨識備援回傳的舊價。
+
+#### 影子紀錄（`_phase_rotation_shadow`）
+
+推播引擎每輪的**最後一個階段**，只寫紀錄：**不發送任何卡片**、不佔額度、不寫輪動紀錄與冷卻，既有卡片不受影響。
+
+- **盤中體制 C 日期**：正規交易時段內路由體制為 C 時寫入 `regime_intraday_c`（逾時 5 秒；成功後當日不再寫，失敗下一輪重試）。全體使用者皆關閉 `push_engine` 掃描，或記憶體守門擋下該輪時，盤中 C 日期不會被記錄。
+- **建議紀錄**：僅在 10:00 ET 執行視窗內，每個程序每交易日對每位啟用使用者評估一次（程序重啟後會再評估；不論成敗只嘗試一次，使用者清單讀取失敗除外）。整段上限 60 秒、單一使用者 15 秒，未評估到的使用者僅記於 log。
+- 每位使用者記一行 log（僅狀態與目標識別）；乾跑稽核日誌開啟時另寫一列 `CORE_ROTATION_SHADOW`（`INFO`），payload 為狀態、體制、目標識別、BOXX 下限、指令（代號、方向、股數）、CC 鎖定股數與三檔報價年齡（秒，紀錄當下沿用報價快取），不含淨值與現金。
 
 ## 3. 決策邏輯與狀態機 / 流程圖
 
@@ -1144,7 +1154,7 @@ flowchart TD
 排程執行層（`cogs/trading/push_engine_dry_run.py`）負責於背景以固定週期輪詢（每輪第一階段為持倉同步，§3.8.1）體制與停損觸價、在盤中守護通道 4 持倉（`_phase_ch4`：體制 C／MDD $\le -6.5\%$ 強平與保本卡（依路徑 +3.0%／+2.5% 或首道 CallWall；每持倉只送一次，不鎖定，鎖定僅來自持倉同步依已登記 STOP 寫入 `push_engine_ch4_meta`）檢核）、於轉入體制 C 時評估通道 3 `RS_LEADER` 持倉強制退出（`_evaluate_rs_leader_regime_c_positions`）、在 ET 排程節點呼叫第四層規則（含 `NODE_POS_TAIL` 尾盤確認持倉出場檢核 `_pos_tail_node`、`NODE_CH4_TAIL_MACRO` 總經前夕可執行尾盤平倉、`NODE_POS_VERIFY` 盤後第 0 段時間停損與開倉 $\le 5$ 日破底並排程次日 `ACTION_BREAKDOWN_EXECUTE`、`NODE_CH4_VERIFY` 盤後 T+3 時間停損排程、`NODE_STO_VERIFY` 階段 2a 盤後 STO 複核與週五短週期解鎖），並在盤前 `08:45 ET`（`pre_market_risk_monitor`）無條件於交易日且 `is_memory_safe()` 時呼叫 `run_preopen_sto_oi_verification` 執行階段 2b OI 驗證。
 
 - **即時私訊派發語意與送達後冷卻**：凡通過靜默防火牆之決策與卡片（非 −3x 排程提醒／執行，後者由 `Minus3xLiveSchedulerCog` 專責），皆透過 `_gate_and_record()` 呼叫 `services/notification_dispatcher.notify()`，以 `push_live_*` 去重鍵派發至使用者於 `/notif_settings` 啟用之頻道——P0 風控與排程提醒／執行走 `push_engine_p0_risk`（`push_live_regime_c_`、`push_live_pos_exit_`、`push_live_ch4_p0_`、`push_live_ch4_timestop_`、`push_live_action_reminder_`、`push_live_action_execution_`）、P1 進場卡走 `push_engine_p1_entry`（`push_live_ch1_p1_`、`push_live_ch2_p1_`、`push_live_ch3_p1_`、`push_live_ch4_p1_`；以及由 `IntradayScanPipeline` 收斂派發之 `push_live_t1_p1_`）、P2 觀察與 BOXX 歸集走 `push_engine_p2_watch`（`push_live_ch1_p2_`、`push_live_ch3_p2_`、`push_live_boxx_`；以及由 `IntradayScanPipeline` 收斂派發之 `push_live_t1_p2_`／`push_live_t1_fund_`）。當 `_gate_and_record()` 附帶即時私訊（`embed` 與 `notif_channel` 皆非 `None`）時，`_gate()` 以 `commit_cooldown=False` 執行，直到 `notify()` 明確回傳 `True`（確定入列）後才呼叫 `push_state.set_cooldown()` 寫入冷卻，避免使用者關閉頻道、去重命中或入列失敗時消耗冷卻窗。
-- **可選診斷稽核日誌**：環境設定 `PUSH_ENGINE_DRY_RUN_LOG_ENABLED`（預設 `false`）**僅控制**是否將稽核紀錄寫入 `push_engine_dry_run_log`；關閉時 `run_tick()` 與即時私訊派發仍照常運作，完全不受影響（惟體制跨輪記憶體備援與部分日誌去重於日誌關閉時僅依 `notify()` 的 `push_live_*` 去重鍵與記憶體快取運作）。寫入範圍如下：會動作的決策（經靜默防火牆後為 `WOULD_PUSH`／`SILENCED`）；`REGIME` 列於 (regime, `unlock_full_cc`) 變動時寫入（每個交易日第一個 tick 視為新觀測，連續處於 C 的日子每日分派一次；UNKNOWN 列會寫入但不算觀測，故 C→UNKNOWN→C 不會再次分派）；同一使用者、標的、日一列 `STATE`（停損觸價）；以及 INFO 列：`OVERDUE_ACTION`、`EXIT_DATA_INVALID`、`CH4_MACRO_KEEP`、排程取消之 `EXECUTION` 列。**不寫入**：因規則條件未達的 HOLD、未變動的體制輪詢、未達門檻的 BOXX 歸集。執行期守門為本實例為 leader、`is_memory_safe()` 通過、當日為 NYSE 交易日（體制輪詢與停損觸價另須在正規交易時段內）。
+- **可選診斷稽核日誌**：環境設定 `PUSH_ENGINE_DRY_RUN_LOG_ENABLED`（預設 `false`）**僅控制**是否將稽核紀錄寫入 `push_engine_dry_run_log`；關閉時 `run_tick()` 與即時私訊派發仍照常運作，完全不受影響（惟體制跨輪記憶體備援與部分日誌去重於日誌關閉時僅依 `notify()` 的 `push_live_*` 去重鍵與記憶體快取運作）。寫入範圍如下：會動作的決策（經靜默防火牆後為 `WOULD_PUSH`／`SILENCED`）；`REGIME` 列於 (regime, `unlock_full_cc`) 變動時寫入（每個交易日第一個 tick 視為新觀測，連續處於 C 的日子每日分派一次；UNKNOWN 列會寫入但不算觀測，故 C→UNKNOWN→C 不會再次分派）；同一使用者、標的、日一列 `STATE`（停損觸價）；以及 INFO 列：`OVERDUE_ACTION`、`EXIT_DATA_INVALID`、`CH4_MACRO_KEEP`、`CORE_ROTATION_SHADOW`（核心輪動影子紀錄，§2.26；不發卡片、不在控制面掃描範圍）、排程取消之 `EXECUTION` 列。**不寫入**：因規則條件未達的 HOLD、未變動的體制輪詢、未達門檻的 BOXX 歸集。執行期守門為本實例為 leader、`is_memory_safe()` 通過、當日為 NYSE 交易日（體制輪詢與停損觸價另須在正規交易時段內）。
 - **盤中背景掃描排程開關門控（`push_engine`／`cc_close_scheduler`／`minus3x_live_scheduler`，預設皆為開啟 `True`）**：
   - `PushEngineDryRunCog`（含 `CcSellPhase` 經由 `host._all_user_ids()`）及 `Ch1DryRunPhases` 皆遵循使用者於 `/settings` 設定的 `push_engine` 盤中掃描開關：`_all_user_ids()` 透過 `services/intraday_scanner_gate.py::filter_scanner_users(ids, "push_engine")` 過濾使用者——若資料庫讀取失敗或註冊使用者清單本身為空，仍回傳 `None` 以維持 fail-closed 下一輪重試語意；僅當存在註冊使用者且全體皆已關閉 `push_engine` 時才回傳空清單 `[]` 進行早停，不觸及體制、報價或快取寫入。`_phase_stop_touches`、`_phase_reminder`、`_phase_execution` 與 `_phase_overdue` 亦會先以 `filter_scanner_users(..., "push_engine")` 過濾，對已關閉 `push_engine` 的使用者於該輪跳過且不誤標節點完成（`skipped_disabled`）。
   - 同理，`CcCloseSchedulerCog`（`cc_close_scheduler`）於 `_scan()` 抓價前以 `filter_scanner_users(..., "cc_close_scheduler")` 過濾並在 `_send_one()` 以 `is_scanner_enabled(..., "cc_close_scheduler")` 確認；`Minus3xLiveSchedulerCog`（`minus3x_live_scheduler`）於 `_all_user_ids()` 以 `filter_scanner_users(ids, "minus3x_live_scheduler")` 過濾（DB 讀取失敗回 `None` 重試，全員關閉回 `[]` 早停）並在 `_handle_one()` 確認 `is_scanner_enabled(..., "minus3x_live_scheduler")`。
@@ -1368,14 +1378,14 @@ flowchart TD
 | `UNLOCK_MIN_BUFFER_PCT` | 1.0 | 選擇器的 SPX 緩衝門檻（嚴格大於；與 `UNLOCK_AGGRESSIVE_EQUITY_MIN_BUFFER_PCT` 相等） | `nexus_core/market_analysis/regime_profile.py` |
 | `PROFILE_MODE_LOCKED`／`PROFILE_MODE_AUTO` | `LOCKED_CONSERVATIVE`／`AUTO_SWITCH` | 個人模式（固定保守／自動切換） | `nexus_core/market_analysis/regime_profile.py` |
 | `_REGIME_OBSERVATION_TIMEOUT_SECONDS` | 60.0 | 收盤體制觀測逾時（秒），逾時視為未知 | `nexus_core/services/mdd_guard_service.py` |
-| `CONFIRM_CLOSES` | `2` | 體制 A／B 與臨界區進出所需的相鄰收盤數（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
-| `CRITICAL_BUFFER_PCT`／`AGGRESSIVE_BUFFER_PCT` | `0.50`／`1.00` | SPX 緩衝臨界區（嚴格小於）與積極分區（嚴格大於）門檻（%）（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
-| `AGGRESSIVE_MAX_VTS` | `1.00` | 積極分區 VTS 上限（含）（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
-| `BOXX_FLOOR_BUFFER`／`BOXX_FLOOR_HY_THROTTLE`／`BOXX_FLOOR_REGIME_C`／`BOXX_FLOOR_HY_SYSTEMIC` | `0.15`／`0.20`／`0.30`／`0.40` | BOXX 下限（佔 NAV；`BOXX_FLOOR_NONE` = 0）（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
-| `TOLERANCE_ZERO_FLOOR`／`TOLERANCE_WITH_FLOOR` | `0.10`／`0.05` | BOXX 容忍帶（下限為 0／大於 0）（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
-| `DEFAULT_MIN_TRADE_USD` | `500.0` | 輪動單最低交易金額（美元）（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
-| `MIN_TRADE_NAV_PCT` | `0.01` | 整份輪動單最低行動金額占淨值比例（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
-| `QUOTE_MAX_AGE_SECONDS` | `900` | 輪動決策接受的報價年齡上限（秒）（§2.26，尚未接線） | `nexus_core/services/core_rotation_service.py` |
+| `CONFIRM_CLOSES` | `2` | 體制 A／B 與臨界區進出所需的相鄰收盤數（§2.26，僅影子紀錄接線） | `nexus_core/market_analysis/regime_allocation.py` |
+| `CRITICAL_BUFFER_PCT`／`AGGRESSIVE_BUFFER_PCT` | `0.50`／`1.00` | SPX 緩衝臨界區（嚴格小於）與積極分區（嚴格大於）門檻（%）（§2.26，僅影子紀錄接線） | `nexus_core/market_analysis/regime_allocation.py` |
+| `AGGRESSIVE_MAX_VTS` | `1.00` | 積極分區 VTS 上限（含）（§2.26，僅影子紀錄接線） | `nexus_core/market_analysis/regime_allocation.py` |
+| `BOXX_FLOOR_BUFFER`／`BOXX_FLOOR_HY_THROTTLE`／`BOXX_FLOOR_REGIME_C`／`BOXX_FLOOR_HY_SYSTEMIC` | `0.15`／`0.20`／`0.30`／`0.40` | BOXX 下限（佔 NAV；`BOXX_FLOOR_NONE` = 0）（§2.26，僅影子紀錄接線） | `nexus_core/market_analysis/regime_allocation.py` |
+| `TOLERANCE_ZERO_FLOOR`／`TOLERANCE_WITH_FLOOR` | `0.10`／`0.05` | BOXX 容忍帶（下限為 0／大於 0）（§2.26，僅影子紀錄接線） | `nexus_core/market_analysis/regime_allocation.py` |
+| `DEFAULT_MIN_TRADE_USD` | `500.0` | 輪動單最低交易金額（美元）（§2.26，僅影子紀錄接線） | `nexus_core/market_analysis/regime_allocation.py` |
+| `MIN_TRADE_NAV_PCT` | `0.01` | 整份輪動單最低行動金額占淨值比例（§2.26，僅影子紀錄接線） | `nexus_core/market_analysis/regime_allocation.py` |
+| `QUOTE_MAX_AGE_SECONDS` | `900` | 輪動決策接受的報價年齡上限（秒）（§2.26，僅影子紀錄接線） | `nexus_core/services/core_rotation_service.py` |
 
 ### 體制參數組欄位（`RegimeRiskProfile`）
 
@@ -1583,8 +1593,8 @@ flowchart TD
 
 - `nexus_core/market_analysis/push_engine/router.py`：`route_regime()`、`compute_spx_buffer_pct()`、`is_channel4_force_liquidate()`、`RegimeDecision`（第二層體制路由，含體制 B 淺負／深負分區與通道 4 強平判定）。
 - `nexus_core/market_analysis/push_engine/position_tiers.py`：`check_new_stock_slot()`、`evaluate_tier2_gate()`、`size_tier2_order()`、`evaluate_tier2_upgrade()`、`rank_weakest_tier1()`（尚未接線，§2.25；測試 `nexus_core/tests/unit/test_position_tiers.py`）。
-- `nexus_core/market_analysis/regime_allocation.py`：`confirm_regime()`、`confirm_critical_zone()`、`resolve_action_regime()`、`classify_spx_flip_buffer()`、`resolve_allocation_target()`、`plan_core_rotation()`（尚未接線，§2.26；測試 `nexus_core/tests/unit/test_regime_allocation.py`）。
-- `nexus_core/services/core_rotation_service.py`：`load_rotation_market_context()`、`decide_core_rotation()`（唯讀決策服務，尚無使用端，§2.26；測試 `nexus_core/tests/unit/test_core_rotation_service.py`）。
+- `nexus_core/market_analysis/regime_allocation.py`：`confirm_regime()`、`confirm_critical_zone()`、`resolve_action_regime()`、`classify_spx_flip_buffer()`、`resolve_allocation_target()`、`plan_core_rotation()`（僅影子紀錄接線，§2.26；測試 `nexus_core/tests/unit/test_regime_allocation.py`）。
+- `nexus_core/services/core_rotation_service.py`：`load_rotation_market_context()`、`decide_core_rotation()`（唯讀決策服務，僅供影子紀錄使用，§2.26；測試 `nexus_core/tests/unit/test_core_rotation_service.py`）。
 - `nexus_core/database/core_rotation_state.py`、`nexus_core/database/migrations/v114_add_core_rotation_state.py`：盤中 C 日期與輪動每日紀錄（§3.3）。
 - `nexus_core/database/regime_close_daily.py`、`nexus_core/database/migrations/v113_add_regime_close_daily.py`：收盤體制序列讀寫 `save_regime_close()`／`load_regime_closes()` 與資料表（由 `nexus_core/services/mdd_guard_service.py::run_mdd_eod_job` 寫入，§2.26；測試 `nexus_core/tests/unit/test_regime_close_recorder.py`、`nexus_core/tests/unit/test_migration_v113_regime_close_daily.py`）。
 - `nexus_core/market_analysis/push_engine/silence_gate.py`：`evaluate_silence_gate()`、`active_macro_blackout()`、`evaluate_ch4_macro_blackout()`、`evaluate_ch4_macro_overnight_flatten()`、`classify_macro_tier()`、`signal_rank()`、`cooldown_key()`（第一層靜默防火牆，含通道 4 Tier-1 48h→8h 縮窗豁免與可執行尾盤平倉）。
