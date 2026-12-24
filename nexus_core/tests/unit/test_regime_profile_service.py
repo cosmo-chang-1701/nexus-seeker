@@ -62,26 +62,12 @@ async def _entry(regime: str | None = "A", unlock: bool | None = True) -> object
 
 
 @pytest.mark.asyncio
-async def test_entry_decoupled_from_cc_unlock() -> None:
+async def test_entry_follows_equity_unlock() -> None:
     await _setup(PROFILE_MODE_AUTO, _state())
-    assert (
-        await get_entry_profile(
-            _UID,
-            live_regime="A",
-            live_unlock_aggressive_equity=True,
-            live_unlock_full_cc=False,
-        )
-        == REGIME_PROFILE_AGGRESSIVE
-    )
-    assert (
-        await get_entry_profile(
-            _UID,
-            live_regime="A",
-            live_unlock_aggressive_equity=False,
-            live_unlock_full_cc=True,
-        )
-        == REGIME_PROFILE_CONSERVATIVE
-    )
+    assert await _entry("A", True) == REGIME_PROFILE_AGGRESSIVE
+    # 權益解鎖缺值一律保守，不再退回 CC 開倉開關
+    assert await _entry("A", None) == REGIME_PROFILE_CONSERVATIVE
+    assert await _entry("A", False) == REGIME_PROFILE_CONSERVATIVE
     assert mode_target_label(REGIME_PROFILE_CONSERVATIVE) == "保守 MDD ≤ 10.0%"
     assert mode_target_label(REGIME_PROFILE_AGGRESSIVE) == "積極 MDD ≤ 16.0%"
 
@@ -92,7 +78,7 @@ async def test_all_conditions_met_returns_aggressive() -> None:
     assert await _entry() == REGIME_PROFILE_AGGRESSIVE
     assert await get_guard_profile(_UID) == REGIME_PROFILE_AGGRESSIVE
     assert describe_for_settings(_UID) == (
-        "設定：自動擴張／目前生效：擴張（原因：條件成立）" + _SUFFIX
+        "設定：自動切換（預設）／目前生效：擴張（原因：條件成立）" + _SUFFIX
     )
 
 
@@ -108,12 +94,12 @@ async def test_live_conditions_block_entry(
 
 
 @pytest.mark.asyncio
-async def test_no_settings_and_no_row_are_conservative() -> None:
-    assert await load_effective_inputs(_UID) == (PROFILE_MODE_LOCKED, None, True)
+async def test_no_settings_and_no_row_are_automatic_but_not_evaluated() -> None:
+    assert await load_effective_inputs(_UID) == (PROFILE_MODE_AUTO, None, True)
     assert await _entry() == REGIME_PROFILE_CONSERVATIVE
     assert await get_guard_profile(_UID) == REGIME_PROFILE_CONSERVATIVE
     assert describe_for_settings(_UID) == (
-        "設定：固定基準／目前生效：基準（原因：設定為固定基準）" + _SUFFIX
+        "設定：自動切換（預設）／目前生效：基準（原因：尚未評估）" + _SUFFIX
     )
 
 
@@ -169,7 +155,7 @@ async def test_describe_splits_entry_and_guard_on_hold(
         _state("CONSERVATIVE", "AGGRESSIVE", "GUARD_HOLD", regime, streak),
     )
     assert describe_for_settings(_UID) == (
-        f"設定：自動擴張／進場：基準（原因：{expected}）／"
+        f"設定：自動切換（預設）／進場：基準（原因：{expected}）／"
         "MDD 門檻：擴張（降檔遲滯，回撤回到 −6.5% 以上才換回）" + _SUFFIX
     )
     assert await get_guard_profile(_UID) == REGIME_PROFILE_AGGRESSIVE
@@ -179,7 +165,7 @@ async def test_describe_splits_entry_and_guard_on_hold(
 async def test_describe_shows_aggressive_guard_when_locked() -> None:
     await _setup(PROFILE_MODE_LOCKED, _state())
     text = describe_for_settings(_UID)
-    assert "進場：基準（原因：設定為固定基準）" in text
+    assert "進場：基準（原因：設定為固定保守）" in text
     assert "MDD 門檻：擴張" in text
     assert await get_guard_profile(_UID) == REGIME_PROFILE_AGGRESSIVE
 

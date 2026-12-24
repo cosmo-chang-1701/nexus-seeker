@@ -74,7 +74,6 @@ from market_analysis.push_engine.router import route_regime
 from market_analysis.regime_profile import (
     INITIAL_SELECTOR_STATE,
     PROFILE_MODE_AUTO,
-    PROFILE_MODE_LOCKED,
     REGIME_PROFILE_CONSERVATIVE,
     ProfileName,
     ProfileObservation,
@@ -196,14 +195,13 @@ async def _repair_selector_state(user_id: int) -> None:
         logger.error(f"[MddGuard] uid={user_id} 體制參數組狀態列修復失敗: {e}")
 
 
-async def _read_profile_mode(user_id: int) -> str:
+async def _read_profile_mode(user_id: int) -> Optional[str]:
+    """讀取失敗回 None：倉位文字用基準版，收盤作業不推進選擇器。"""
     try:
         return await asyncio.to_thread(get_regime_profile_mode_strict, user_id)
     except Exception as e:
-        logger.warning(
-            f"[MddGuard] uid={user_id} 體制風控模式讀取失敗，視為固定基準: {e}"
-        )
-        return PROFILE_MODE_LOCKED
+        logger.warning(f"[MddGuard] uid={user_id} 體制風控模式讀取失敗: {e}")
+        return None
 
 
 async def _entry_text_profile(
@@ -712,25 +710,27 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
             # HY OAS 不可用時不推進選擇器，避免讀取失敗改動持久化的守門參數組
             elif selector_day and prev_sel is not None and hy_state.data_available:
                 mode = await _read_profile_mode(uid)
-                user_observation = _RegimeObservation()
-                if mode == PROFILE_MODE_AUTO:
-                    if observation is None:
-                        observation = await _observe_regime(
-                            hy_oas_tier=hy_state.effective_tier,
-                            hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
-                        )
-                    user_observation = observation
-                await _update_selector(
-                    uid,
-                    prev_sel,
-                    mode,
-                    user_observation,
-                    trading_date,
-                    transition.state.state,
-                    reading,
-                    hy_oas_tier=hy_state.effective_tier,
-                    hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
-                )
+                # 模式讀取失敗同樣不推進，避免重置守門參數組與升檔計數
+                if mode is not None:
+                    user_observation = _RegimeObservation()
+                    if mode == PROFILE_MODE_AUTO:
+                        if observation is None:
+                            observation = await _observe_regime(
+                                hy_oas_tier=hy_state.effective_tier,
+                                hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
+                            )
+                        user_observation = observation
+                    await _update_selector(
+                        uid,
+                        prev_sel,
+                        mode,
+                        user_observation,
+                        trading_date,
+                        transition.state.state,
+                        reading,
+                        hy_oas_tier=hy_state.effective_tier,
+                        hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
+                    )
             await _dispatch_events(
                 bot, uid, transition, reading, trading_date, guard, entry
             )

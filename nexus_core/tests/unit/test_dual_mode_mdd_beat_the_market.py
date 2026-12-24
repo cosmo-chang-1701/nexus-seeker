@@ -92,7 +92,6 @@ async def test_scenario_a_equity_unlocks_while_cc_blocked_by_recession_warning()
         mode=rp.PROFILE_MODE_AUTO,
         live_regime=decision.regime,
         live_unlock_aggressive_equity=decision.unlock_aggressive_equity,
-        live_unlock_full_cc=decision.unlock_full_cc,
     )
     assert entry == rp.REGIME_PROFILE_AGGRESSIVE
 

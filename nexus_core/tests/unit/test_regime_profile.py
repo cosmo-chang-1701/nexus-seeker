@@ -469,27 +469,16 @@ def test_effective_entry_profile() -> None:
         mode: object = rp.PROFILE_MODE_AUTO,
         live_regime: Optional[str] = "A",
         live_unlock_equity: Optional[bool] = True,
-        live_unlock_cc: Optional[bool] = None,
     ) -> str:
         return rp.effective_entry_profile(
             state,
             mode=mode,
             live_regime=live_regime,
             live_unlock_aggressive_equity=live_unlock_equity,
-            live_unlock_full_cc=live_unlock_cc,
         ).name
 
     state = _aggressive()
     assert effective(state) == "AGGRESSIVE"
-    assert effective(state, live_unlock_equity=True, live_unlock_cc=False) == (
-        "AGGRESSIVE"
-    )
-    assert effective(state, live_unlock_equity=False, live_unlock_cc=True) == (
-        "CONSERVATIVE"
-    )
-    assert effective(state, live_unlock_equity=None, live_unlock_cc=True) == (
-        "AGGRESSIVE"
-    )
     assert effective(rp.INITIAL_SELECTOR_STATE) == "CONSERVATIVE"
     assert effective(state, mode=rp.PROFILE_MODE_LOCKED) == "CONSERVATIVE"
     assert effective(state, mode=None) == "CONSERVATIVE"
@@ -503,7 +492,7 @@ def test_explain_effective() -> None:
     auto = rp.PROFILE_MODE_AUTO
     active = _aggressive()
     for mode in (rp.PROFILE_MODE_LOCKED, None, "???"):
-        assert rp.explain_effective(mode, active) == ("基準", "設定為固定基準")
+        assert rp.explain_effective(mode, active) == ("基準", "設定為固定保守")
     assert rp.explain_effective(auto, None) == ("基準", "尚未評估")
     assert rp.explain_effective(auto, rp.INITIAL_SELECTOR_STATE) == (
         "基準",

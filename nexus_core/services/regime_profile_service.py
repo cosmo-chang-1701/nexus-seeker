@@ -47,8 +47,8 @@ from services.hy_oas_service import get_hy_oas_state_strict
 logger = logging.getLogger(__name__)
 
 PROFILE_MODE_DISPLAY: dict[str, str] = {
-    PROFILE_MODE_LOCKED: "固定基準",
-    PROFILE_MODE_AUTO: "自動擴張",
+    PROFILE_MODE_LOCKED: "固定保守",
+    PROFILE_MODE_AUTO: "自動切換（預設）",
 }
 
 
@@ -73,7 +73,7 @@ def _read_inputs(user_id: int) -> tuple[str, Optional[ProfileSelectorState], boo
 async def load_effective_inputs(
     user_id: int,
 ) -> tuple[str, Optional[ProfileSelectorState], bool]:
-    """回傳 (mode, state, read_ok)；任何讀取失敗回 (固定基準, None, False)。"""
+    """回傳 (mode, state, read_ok)；任何讀取失敗回 (固定保守, None, False)。"""
     return await asyncio.to_thread(_read_inputs, user_id)
 
 
@@ -84,7 +84,7 @@ async def get_guard_profile(
 ) -> Optional[RegimeRiskProfile]:
     """MDD 守門使用的參數組。
 
-    只看選擇器狀態（降檔遲滯期間，模式已改回固定基準仍可能是擴張版）。
+    只看選擇器狀態（降檔遲滯期間，模式已改為固定保守仍可能是擴張版）。
     查無列回基準版；任何讀取失敗（含狀態列毀損）回 None，是否以基準版代替由
     呼叫端決定。HY OAS 讀取失敗時回持久化的守門參數組：收緊清倉線等同產生賣出建議。
 
@@ -116,10 +116,9 @@ async def get_entry_profile(
     *,
     live_regime: Optional[str],
     live_unlock_aggressive_equity: Optional[bool] = None,
-    live_unlock_full_cc: Optional[bool] = None,
     inputs: Optional[tuple[str, Optional[ProfileSelectorState], bool]] = None,
 ) -> RegimeRiskProfile:
-    """新進場使用的參數組；固定基準、無狀態或讀取失敗一律基準版。
+    """新進場使用的參數組；固定保守、無狀態或讀取失敗一律基準版。
 
     inputs: 呼叫端已由 `load_effective_inputs` 讀好的結果，可免重讀。
     """
@@ -136,7 +135,6 @@ async def get_entry_profile(
         mode=mode,
         live_regime=live_regime,
         live_unlock_aggressive_equity=live_unlock_aggressive_equity,
-        live_unlock_full_cc=live_unlock_full_cc,
         hy_oas_tier=hy_state.effective_tier,
         hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
     )

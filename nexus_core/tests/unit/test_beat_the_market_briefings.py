@@ -17,6 +17,7 @@ from cogs.embed_builders.order_embeds.post_market_intelligence import (
 from cogs.embed_builders.order_embeds.pre_market_briefing import (
     build_pre_market_briefing_embed,
 )
+from market_analysis.hy_oas_throttle import TIER_REDUCE, HyOasState
 from market_analysis.index_microstructure import MarketRegimeInputs
 from market_analysis.regime_profile import (
     PROFILE_MODE_AUTO,
@@ -241,15 +242,15 @@ async def test_build_regime_status_field_aggressive_mode_and_b_to_a_rotation() -
     assert "積極模式 MDD ≤ 16.0%" in value
     assert "[積極模式 16.0%]" in value
     assert "積極權益：已解鎖／CC 開倉：已解鎖" in value
-    assert "BOXX <-> SPY/QQQ" in value
-    assert "體制 B → A 確認" in value
+    assert _PENDING_LINE in value
+    assert "體制 B → A 確認" not in value
     assert "$13,000" in value
     assert "$18,000" in value
 
 
 @pytest.mark.asyncio
 async def test_build_regime_status_field_a_to_b_withdrawal_rotation() -> None:
-    """體制 A → B 降檔（含守門遲滯提示）且撤回核心 SPY/QQQ 至 BOXX。"""
+    """收盤時體制 A、簡報時體制 B（含守門遲滯提示）：不顯示撤回 BOXX 的方向與金額。"""
     agent = _make_agent()
     inputs = MarketRegimeInputs(
         regime="B",
@@ -294,8 +295,9 @@ async def test_build_regime_status_field_a_to_b_withdrawal_rotation() -> None:
     assert "保守模式 MDD ≤ 10.0%" in value
     assert "守門遲滯維持 16.0%" in value
     assert "積極權益：未解鎖／CC 開倉：封鎖" in value
-    assert "體制 A → B" in value
-    assert "$12,500" in value
+    assert _PENDING_LINE in value.split("\n")
+    assert "撤回 BOXX" not in value
+    assert "$12,500" not in value
     assert "$13,000" in value
 
 
@@ -474,6 +476,7 @@ async def test_post_market_dispatch_passes_regime_status_and_portfolio_beta() ->
 
 # ── 逃生閥改寫輪動行 ─────────────────────────────────────────────────────
 
+_PENDING_LINE = "核心輪動：新配置規則上線前暫不建議"
 _VALVE_LINE = "逃生閥啟動：暫停轉泊核心指數，維持 BOXX"
 
 
@@ -484,6 +487,7 @@ async def _field_value(
     last_regime: str,
     valve: str,
     core_index_equity: float = 0.0,
+    hy_state: HyOasState | None = None,
 ) -> str:
     """valve：`on`／`off`／`read_failed`（讓真正的查詢函式讀取狀態失敗）。"""
     agent = _make_agent()
@@ -536,7 +540,7 @@ async def _field_value(
             new=AsyncMock(return_value=_snapshot(core_index_equity=core_index_equity)),
         ),
     ):
-        field = await agent._build_regime_status_field(105)
+        field = await agent._build_regime_status_field(105, hy_state=hy_state)
     assert field is not None
     return field[1]
 
@@ -553,6 +557,10 @@ async def test_regime_field_entry_line_follows_escape_valve(
     lines = value.split("\n")
     if valve == "off":
         assert _VALVE_LINE not in value
+        if last_regime == "B":
+            assert _PENDING_LINE in lines
+            assert "$24,000" not in value
+            return
         assert any(
             line.startswith("核心輪動（BOXX <-> SPY/QQQ）：") and "$24,000" in line
             for line in lines
@@ -577,4 +585,43 @@ async def test_regime_field_core_to_boxx_unchanged_under_valve(valve: str) -> No
 
     value = await _value(valve)
     assert value == await _value("off")
-    assert "$12,500" in value and _VALVE_LINE not in value
+    assert _PENDING_LINE in value and _VALVE_LINE not in value
+    assert "$12,500" not in value
+
+
+@pytest.mark.asyncio
+async def test_regime_field_transition_under_hy_reduce_shows_pending_line() -> None:
+    """體制切換且 HY OAS 實質減碼：輪動行不給金額，HY 動作旗標照常顯示。"""
+    hy_state = HyOasState(
+        effective_tier=TIER_REDUCE,
+        raw_tier=TIER_REDUCE,
+        pending_tier=None,
+        consecutive_breach_days=3,
+        hysteresis_locked=False,
+        recovery_streak_days=0,
+        last_fred_date=date(2026, 12, 1),
+        hy_oas=465.0,
+        hy_oas_1m=82.0,
+        ig_oas=110.0,
+        ig_oas_1m=12.0,
+        hy_ig_spread=355.0,
+        hy_ig_spread_1m=70.0,
+        vts_ratio=0.92,
+        reason="測試狀態",
+    )
+    value = await _field_value(
+        regime="B",
+        spy_spot=596.0,
+        last_regime="A",
+        valve="off",
+        core_index_equity=12_500.0,
+        hy_state=hy_state,
+    )
+    lines = value.split("\n")
+    rotation = [line for line in lines if line.startswith("核心輪動")]
+    assert rotation == [_PENDING_LINE]
+    assert "$" not in rotation[0]
+    assert any(
+        line.startswith("HY OAS 動作旗標：") and "撤出 SPY／QQQ 轉回 BOXX" in line
+        for line in lines
+    )

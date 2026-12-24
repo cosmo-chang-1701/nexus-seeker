@@ -157,7 +157,7 @@ def _mdd(uid: int = UID) -> g.MddState:
 
 
 # ---------------------------------------------------------------------------
-# (a) 固定基準模式
+# (a) 固定保守模式
 # ---------------------------------------------------------------------------
 
 
@@ -529,7 +529,7 @@ async def test_eod_without_selector_day_keeps_corrupted_row(
 
 
 @pytest.mark.asyncio
-async def test_mode_read_failure_locks_baseline_but_still_judges(
+async def test_mode_read_failure_skips_selector_but_still_judges(
     db_conn: Any, env: Env
 ) -> None:
     await _seed("AGGRESSIVE", "AGGRESSIVE")
@@ -541,9 +541,12 @@ async def test_mode_read_failure_locks_baseline_but_still_judges(
     assert _mdd().state == g.STATE_YELLOW
     env.notify.assert_awaited_once()
     assert "由 30 股降為 15 股" in (env.embed().description or "")
+    # 選擇器不推進：守門參數組與升檔計數原樣保留
     state = _profile()
-    assert (state.entry_profile, state.guard_profile) == ("CONSERVATIVE", "AGGRESSIVE")
-    assert state.last_observed_trade_date == D1
+    assert (state.entry_profile, state.guard_profile) == ("AGGRESSIVE", "AGGRESSIVE")
+    assert state.upgrade_streak == 3
+    assert state.last_observed_trade_date == D0
+    env.inputs.assert_not_awaited()
 
 
 @pytest.mark.asyncio
