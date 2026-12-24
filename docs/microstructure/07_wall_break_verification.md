@@ -208,7 +208,7 @@ $$
 
 紅線（`services/account_snapshot.py`）：取 `get_safety_payout_threshold()` 與常態值 \$13,000 的較大者（常態 \$13,000、4 天內有 FOMC／CPI／PCE 為 \$16,500、RRP 流動性壓力 \$18,000）；RRP 30 日變動率快取缺值或紅線函式拋出例外時採保守上限 \$18,000。紅線函式內部的總經事件查詢失敗時改採 fail-closed，保守套用事件週紅線 \$16,500（`SAFETY_PAYOUT_EVENT_WEEK`），不放寬回常態值。
 
-選用的輪動部位（同模組，`load_account_snapshot(need_rotation_legs=True)`）：`rotation_legs` 固定回傳 SPY、QQQ、BOXX 三檔的帶號持股（讀取成功且無持倉列為 0）、價格、報價時間，以及被備兌買權（未到期或當日（美東）到期的空頭 call，每口 100 股、不足一口進位、不與多頭 call 抵銷）鎖住的股數。任一值未知為 None（鎖定股數未知須視為全數鎖定），不寫入 `unknown_reasons`；報價是否過期由呼叫端判定。未要求時為 None，不增加任何查詢。目前尚無任何執行期呼叫端使用。
+選用的輪動部位（同模組，`load_account_snapshot(need_rotation_legs=True)`）：`rotation_legs` 固定回傳 SPY、QQQ、BOXX 三檔的帶號持股（讀取成功且無持倉列為 0）、價格、報價時間，以及被備兌買權（未到期或當日（美東）到期的空頭 call，每口 100 股、不足一口進位、不與多頭 call 抵銷）鎖住的股數。任一值未知為 None（鎖定股數未知須視為全數鎖定），不寫入 `unknown_reasons`；報價是否過期由呼叫端判定。同時回報 `short_put_collateral`：全部標的未到期（含當日（美東）到期）短 put 占用的擔保金（美元），裸賣為履約價 × 100 × 口數，僅同標的、同到期、較低履約價的多頭 put 可組成價差抵減（計算沿用 `market_analysis/payout_coverage.py`）；讀取成功且無 put 為 0。期權列讀取失敗、任一列資料無法解析或類型不是 call／put、任一 put 到期日無效，或未過期 put 的口數不是非零整數、履約價不是正數時，整個值為 None（已過期的 put 忽略）。未要求時兩者皆為 None，不增加任何查詢。目前尚無任何執行期呼叫端使用。
 
 #### 3.3.4 版面
 
