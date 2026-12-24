@@ -20,7 +20,7 @@ from database.mdd_guard_state import load_mdd_state
 from database.regime_profile_state import load_profile_state, save_profile_state
 from market_analysis import x_guards as xg
 from market_analysis.hy_oas_throttle import (
-    INITIAL_HY_OAS_STATE,
+    HY_OAS_UNAVAILABLE_STATE,
     TIER_CAUTION,
     TIER_NORMAL,
     TIER_REDUCE,
@@ -725,7 +725,7 @@ async def test_analyst_dispatches_pass_hy_oas_state_and_fail_safe() -> None:
     ):
         await agent.dispatch_post_market_intelligence()
 
-    assert mock_post.call_args.kwargs["hy_oas_state"] == INITIAL_HY_OAS_STATE
+    assert mock_post.call_args.kwargs["hy_oas_state"] == HY_OAS_UNAVAILABLE_STATE
 
 
 @pytest.mark.asyncio
@@ -879,4 +879,4 @@ async def test_after_market_pipeline_passes_hy_oas_state_and_fails_safe() -> Non
     ):
         mk_embed_err.return_value = MagicMock(fields=[])
         await cog._run_after_market_report_pipeline(dry_run=True)
-    assert mk_embed_err.call_args.kwargs["hy_oas_state"] == INITIAL_HY_OAS_STATE
+    assert mk_embed_err.call_args.kwargs["hy_oas_state"] == HY_OAS_UNAVAILABLE_STATE

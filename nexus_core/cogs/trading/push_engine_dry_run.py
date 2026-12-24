@@ -46,11 +46,16 @@ BOXX 歸集、尾盤核心、收盤後 15 分驗證）評估 −3x 清倉、排�
   基準版門檻的判定結果。模式改回固定基準後仍照常讀取守門狀態（降檔遲滯）。
 - 總經尾盤的浮盈例外（僅擴張版）要求使用者登錄的同標的 SELL STOP（GTC_90）涵蓋全部
   引擎持股；委託讀取失敗或任一缺值視為沒有保護。
+- HY OAS 狀態不可用時，總經尾盤與時間停損改用持久化守門參數組（總經尾盤另併用基準組，
+  任一保留即保留）；總經尾盤僅因此而保留的部位不標記節點完成，視窗內重試；今日已保留過
+  的部位在讀取恢復前一律不出清倉卡。
+- 體制 A→B／C 的撤回核心卡暫停推播（新輪動卡上線前）；HY OAS 觸發的撤回卡照常。
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import math
 import numbers
@@ -175,7 +180,11 @@ from market_analysis.push_engine.exits_positions import (
     evaluate_tail_confirmation,
     is_ch4_profit_protected,
 )
-from market_analysis.push_engine.router import RegimeDecision, route_regime
+from market_analysis.push_engine.router import (
+    RegimeDecision,
+    relabel_unavailable_hy,
+    route_regime,
+)
 from market_analysis.regime_profile import (
     PROFILE_MODE_AUTO,
     REGIME_PROFILE_CONSERVATIVE,
@@ -340,6 +349,8 @@ CHANNEL_PLUS2X_HY_OAS = "PLUS2X_HY_OAS"
 
 # B／C → A 延後核心輪動的待辦（單一列，跨重啟保留）
 PENDING_CORE_ROTATION_KV_KEY = "push_engine_core_rotation_pending"
+# 總經尾盤已保留部位（值為交易日），HY OAS 讀取失敗期間據此不改出清倉卡
+CH4_TAIL_KEPT_KV_PREFIX = "push_engine_ch4_tail_kept_"
 CC_UNLOCK_CACHE_MINUTES = 30
 LOG_SCAN_LIMIT = 5000
 MAX_NEXT_DATE_LOOKAHEAD_DAYS = 10
@@ -1007,6 +1018,7 @@ class PushEngineDryRunCog(commands.Cog):
             None if unlock is None else (not unlock),
             hy_oas_tier=hy.effective_tier,
             hy_oas_hysteresis_locked=hy.hysteresis_locked,
+            hy_oas_available=hy.data_available,
         )
 
     async def _entry_profile(
@@ -1761,6 +1773,7 @@ class PushEngineDryRunCog(commands.Cog):
             cc_open_blocked,
             hy_oas_tier=hy.effective_tier,
             hy_oas_hysteresis_locked=hy.hysteresis_locked,
+            hy_oas_available=hy.data_available,
         )
         tick.regime = decision.regime
         tick.regime_decision = decision
@@ -2124,11 +2137,11 @@ class PushEngineDryRunCog(commands.Cog):
         eff_tier = effective_throttle_tier(hy.effective_tier, hy.hysteresis_locked)
         hy_withdraw = eff_tier in (TIER_REDUCE, TIER_SYSTEMIC)
         if not hy_withdraw:
-            if prev_regime in ("B", "C") and decision.regime == "A":
-                if not _core_reentry_ready(decision, inputs):
-                    return False
-            elif not (prev_regime == "A" and decision.regime in ("B", "C")):
+            # 體制 A→B／C 的撤回核心卡已暫停（新輪動卡上線前）：不推播、不留待辦
+            if not (prev_regime in ("B", "C") and decision.regime == "A"):
                 return True
+            if not _core_reentry_ready(decision, inputs):
+                return False
 
         users = await self._all_user_ids()
         if users is None:
@@ -2308,12 +2321,8 @@ class PushEngineDryRunCog(commands.Cog):
             )
             req_symbol = BOXX_SYMBOL
         else:
-            title = "[排程] 核心基地輪動｜SPY／QQQ → BOXX"
-            action_line = (
-                f"體制 {prev_regime} → {decision.regime}："
-                f"建議將核心指數 SPY／QQQ ${advice.amount:,.0f} 撤回 BOXX 重建防禦水位"
-            )
-            req_symbol = BOXX_SYMBOL
+            # 非 HY OAS 觸發的撤回一律不推播
+            return True
 
         card = build_schedule_card(
             title,
@@ -2809,6 +2818,9 @@ class PushEngineDryRunCog(commands.Cog):
                 hy_oas_tier=hy.effective_tier,
                 hy_oas_hysteresis_locked=hy.hysteresis_locked,
             )
+            parking_reasons = relabel_unavailable_hy(
+                parking.reasons, hy_oas_available=hy.data_available
+            )
             if parking.allowed and parking.parkable_amount >= BOXX_SWEEP_MIN_EXCESS:
                 target_label = "／".join(parking.target_symbols)
                 card = build_schedule_card(
@@ -2817,7 +2829,7 @@ class PushEngineDryRunCog(commands.Cog):
                         f"超額現金 ${parking.parkable_amount:,.2f}"
                         f"（現金儲備扣除保留金 ${SAFETY_PAYOUT_BASE:,.0f}）",
                         f"體制 A 已確認，建議將超額現金泊入 {target_label} 核心基地（Beta = 1.0），替代 BOXX",
-                        *parking.reasons,
+                        *parking_reasons,
                     ),
                     tick.now_et,
                 )
@@ -2842,7 +2854,7 @@ class PushEngineDryRunCog(commands.Cog):
                         else "SPY",
                     ),
                     event_kind=EVENT_BOXX,
-                    reasons=parking.reasons,
+                    reasons=parking_reasons,
                     payload=payload,
                     embed=build_push_schedule_embed(card),
                     notif_channel="push_engine_p2_watch",
@@ -3244,6 +3256,46 @@ class PushEngineDryRunCog(commands.Cog):
         self._ch4_exit_seen[seen_key] = True
         return True
 
+    async def _mark_ch4_tail_kept(self, tick: _Tick, user_id: int, symbol: str) -> None:
+        """記下今日總經尾盤已保留的部位；另寫入 kv，重啟後仍有效（不受日誌開關影響）。"""
+        seen_key = f"{tick.date_text}:{user_id}:{symbol}:TAIL_KEPT"
+        if self._ch4_exit_seen.get(seen_key):
+            return
+        try:
+            saved = await save_kv_cache(
+                f"{CH4_TAIL_KEPT_KV_PREFIX}{user_id}_{symbol}", tick.date_text
+            )
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] 寫入尾盤保留紀錄失敗: {exc}")
+            saved = False
+        # 寫入失敗時仍記於記憶體，下一輪保留判定會再補寫
+        self._ch4_exit_seen[f"{tick.date_text}:{user_id}:{symbol}:TAIL_KEPT_MEM"] = True
+        if saved:
+            self._ch4_exit_seen[seen_key] = True
+
+    async def _ch4_tail_kept(self, tick: _Tick, user_id: int, symbol: str) -> bool:
+        """今日是否已保留過（記憶體、kv 或日誌列）；kv 讀取失敗視為已保留。"""
+        if self._ch4_exit_seen.get(
+            f"{tick.date_text}:{user_id}:{symbol}:TAIL_KEPT_MEM"
+        ):
+            return True
+        try:
+            stored = await asyncio.to_thread(
+                get_kv_cache_or_raise, f"{CH4_TAIL_KEPT_KV_PREFIX}{user_id}_{symbol}"
+            )
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] 讀取尾盤保留紀錄失敗: {exc}")
+            return True
+        if stored == tick.date_text:
+            return True
+        # 日誌不可讀時回 False：出卡路徑本身會回 LOG_UNAVAILABLE 而不推播
+        return any(
+            row.get("event_kind") == EVENT_CH4_MACRO_KEEP
+            and row.get("user_id") == user_id
+            and str(row.get("symbol") or "").upper() == symbol
+            for row in await self._log_rows(tick) or []
+        )
+
     async def _ch4_tail_macro_node(self, tick: _Tick) -> None:
         if self._node_done(NODE_CH4_TAIL_MACRO, tick):
             return
@@ -3291,6 +3343,7 @@ class PushEngineDryRunCog(commands.Cog):
                         nav_val: Optional[float] = None
                         notional: Optional[float] = None
                         profile = REGIME_PROFILE_CONSERVATIVE
+                        baseline_retry = False
                         if decision.should_act:
                             # 惰性載入：僅在首次判定為 P0 時才讀 MDD／NAV／現價，
                             # 以評估低風險保留例外
@@ -3318,7 +3371,7 @@ class PushEngineDryRunCog(commands.Cog):
                                     protected = await self._ch4_stop_protected(
                                         user_id, symbol, ch4_pos.shares, now_utc=now_utc
                                     )
-                                decision = await asyncio.to_thread(
+                                evaluate = functools.partial(
                                     evaluate_ch4_macro_overnight_flatten,
                                     symbol,
                                     now_utc=now_utc,
@@ -3332,12 +3385,29 @@ class PushEngineDryRunCog(commands.Cog):
                                     position_notional=notional,
                                     account_nav=nav_val,
                                     current_price=last,
+                                )
+                                decision = await asyncio.to_thread(
+                                    evaluate,
                                     stop_market_protected=protected,
                                     profile=profile,
                                 )
                                 if not decision.should_act:
+                                    baseline = REGIME_PROFILE_CONSERVATIVE
+                                    if not hy.data_available and profile != baseline:
+                                        # 基準組會平倉代表僅因讀取失敗而保留：
+                                        # 本輪不出平倉卡，節點留待重試
+                                        # 基準組沒有浮盈例外，不需讀停損單
+                                        baseline_decision = await asyncio.to_thread(
+                                            evaluate,
+                                            stop_market_protected=False,
+                                            profile=baseline,
+                                        )
+                                        baseline_retry = baseline_decision.should_act
                                     break
+                        if baseline_retry:
+                            retry_needed = True
                         if decision.action == CH4_ACTION_MACRO_KEEP:
+                            await self._mark_ch4_tail_kept(tick, user_id, symbol)
                             if not await self._record_ch4_macro_keep(
                                 tick,
                                 user_id,
@@ -3350,6 +3420,13 @@ class PushEngineDryRunCog(commands.Cog):
                             ):
                                 retry_needed = True
                         elif decision.should_act:
+                            hy = await self._hy_oas_state(tick)
+                            if not hy.data_available and await self._ch4_tail_kept(
+                                tick, user_id, symbol
+                            ):
+                                # 今日已保留過：讀取失敗期間不得改出清倉卡
+                                retry_needed = True
+                                continue
                             outcome = await self._emit_ch4_p0_once(
                                 tick, user_id, symbol, decision, profile=profile
                             )

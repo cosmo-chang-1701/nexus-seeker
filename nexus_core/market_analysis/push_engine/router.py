@@ -47,6 +47,7 @@ UNLOCK_FULL_CC_MIN_BUFFER_PCT: float = 1.5
 CH4_MDD_CLOSE_THRESHOLD: float = MDD_YELLOW_DD
 CH4_MDD_RED_THRESHOLD: float = MDD_RED_DD
 _EPS: float = 1e-9
+HY_OAS_UNAVAILABLE_LABEL: str = "HY OAS 資料不可用（保守處理）"
 
 
 Regime = Literal["A", "B", "C", "UNKNOWN"]
@@ -92,6 +93,16 @@ def _is_known(value: Optional[float]) -> bool:
         return math.isfinite(float(value))
     except (TypeError, ValueError):
         return False
+
+
+def relabel_unavailable_hy(
+    reasons: tuple[str, ...], *, hy_oas_available: bool
+) -> tuple[str, ...]:
+    """HY OAS 不可用時，將沿用黃燈限制產生的原因文字中的燈號改為資料不可用。"""
+    if hy_oas_available:
+        return reasons
+    badge = f"HY OAS {tier_badge(TIER_CAUTION)}"
+    return tuple(r.replace(badge, HY_OAS_UNAVAILABLE_LABEL) for r in reasons)
 
 
 def _unknown(buffer: Optional[float], reason: str) -> RegimeDecision:
@@ -153,6 +164,7 @@ def _apply_hy_oas_overlay(
     vts_ratio: Optional[float],
     hy_oas_tier: Optional[HyOasTier],
     hy_oas_hysteresis_locked: bool,
+    hy_oas_available: bool = True,
 ) -> RegimeDecision:
     """疊加 HY OAS 節流閥（只收緊不放寬，絕不削弱既有體制 C／UNKNOWN／VTS／MDD）。"""
     if hy_oas_tier is None and not hy_oas_hysteresis_locked:
@@ -166,15 +178,22 @@ def _apply_hy_oas_overlay(
     ch4_reduced = decision.ch4_reduced_sizing
     unlock_eq = decision.unlock_aggressive_equity
     suspected_c = decision.suspected_regime_c
+    hy_label = (
+        f"HY OAS {tier_badge(eff_tier)}"
+        if hy_oas_available
+        else HY_OAS_UNAVAILABLE_LABEL
+    )
 
     if eff_tier in (TIER_CAUTION, TIER_REDUCE):
         unlock_eq = False
         if _vts_blocks_ch4(vts_ratio):
             allow_ch4 = False
             ch4_reduced = False
-        lock_note = "（遲滯鎖定）" if hy_oas_hysteresis_locked else ""
+        lock_note = (
+            "（遲滯鎖定）" if hy_oas_hysteresis_locked and hy_oas_available else ""
+        )
         reasons.append(
-            f"HY OAS {tier_badge(eff_tier)}{lock_note}：鎖定積極權益解鎖"
+            f"{hy_label}{lock_note}：鎖定積極權益解鎖"
             "（VTS > 1.00 或未知時封鎖通道 4 新倉）"
         )
     elif eff_tier == TIER_SYSTEMIC:
@@ -186,7 +205,7 @@ def _apply_hy_oas_overlay(
         unlock_eq = False
         suspected_c = True
         reasons.append(
-            f"HY OAS {tier_badge(eff_tier)}：全面封鎖通道 1／2／3／4 新倉並進入全域防禦（高度疑似體制 C 風險）"
+            f"{hy_label}：全面封鎖通道 1／2／3／4 新倉並進入全域防禦（高度疑似體制 C 風險）"
         )
 
     return replace(
@@ -215,6 +234,7 @@ def route_regime(
     guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
     hy_oas_tier: Optional[HyOasTier] = None,
     hy_oas_hysteresis_locked: bool = False,
+    hy_oas_available: bool = True,
 ) -> RegimeDecision:
     """依 SPX（SPY 代理）相對 Gamma Flip 的緩衝與 VIX／VTS 路由體制。
 
@@ -232,6 +252,7 @@ def route_regime(
             vts_ratio=vts_ratio,
             hy_oas_tier=hy_oas_tier,
             hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
+            hy_oas_available=hy_oas_available,
         )
 
     buf_txt = f"{buffer:+.2f}%"
@@ -260,6 +281,7 @@ def route_regime(
             vts_ratio=vts_ratio,
             hy_oas_tier=hy_oas_tier,
             hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
+            hy_oas_available=hy_oas_available,
         )
 
     # 深層破位但 VIX／VTS 未知：無法排除 C，不能誤判為 B。
@@ -274,6 +296,7 @@ def route_regime(
             vts_ratio=vts_ratio,
             hy_oas_tier=hy_oas_tier,
             hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
+            hy_oas_available=hy_oas_available,
         )
 
     mdd_blocked = _mdd_blocks_ch4(
@@ -328,6 +351,7 @@ def route_regime(
             vts_ratio=vts_ratio,
             hy_oas_tier=hy_oas_tier,
             hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
+            hy_oas_available=hy_oas_available,
         )
 
     zone: RegimeBZone = (
@@ -373,6 +397,7 @@ def route_regime(
         vts_ratio=vts_ratio,
         hy_oas_tier=hy_oas_tier,
         hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
+        hy_oas_available=hy_oas_available,
     )
 
 

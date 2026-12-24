@@ -15,7 +15,7 @@ from discord.ext import tasks, commands
 
 import database
 import market_time
-from market_analysis.hy_oas_throttle import INITIAL_HY_OAS_STATE, HyOasState
+from market_analysis.hy_oas_throttle import HY_OAS_UNAVAILABLE_STATE, HyOasState
 from market_analysis.option_expiry_calendar import get_special_settlement_info
 from services.hy_oas_service import get_hy_oas_state
 from services.notification_dispatcher import notify
@@ -163,7 +163,7 @@ class AfterMarketCog(commands.Cog):
             f"[AfterMarketReport] mode={mode}, users_total={stats['users_total']}"
         )
 
-        hy_state: HyOasState = INITIAL_HY_OAS_STATE
+        hy_state: HyOasState = HY_OAS_UNAVAILABLE_STATE
         try:
             hy_state = await get_hy_oas_state()
         except Exception as e:

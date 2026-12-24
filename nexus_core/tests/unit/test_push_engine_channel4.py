@@ -13,10 +13,12 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 from datetime import date, datetime, timezone
+from typing import Any
 
 import pytest
 
 from market_analysis.push_engine.capital_guard import can_merge_ch4_into_ch1
+from market_analysis.hy_oas_throttle import TIER_CAUTION, tier_badge
 from market_analysis.push_engine.channel4_catalyst_rebound import (
     CH4_ACTION_BREAKEVEN_LOCK,
     CH4_ACTION_LIQUIDATE,
@@ -931,4 +933,28 @@ def test_path_a_breakeven_note_mentions_current_mode() -> None:
     assert (
         "且達 +1R 或 1.0×ATR(1D) 後才上移保本鎖（保本門檻依出場檢查當下的模式判定）"
         in note
+    )
+
+
+@pytest.mark.parametrize("regime", [REGIME_A, REGIME_B_DEEP])
+def test_ch4_unavailable_hy_note_has_no_badge(regime: RegimeDecision) -> None:
+    def _run(available: bool) -> Any:
+        return evaluate_channel4(
+            _base_inputs(),
+            regime,
+            NOW_ET,
+            hy_oas_tier=TIER_CAUTION,
+            hy_oas_hysteresis_locked=True,
+            hy_oas_available=available,
+        )
+
+    unavailable, real = _run(False), _run(True)
+    assert real.status == "ENTRY"
+    assert tier_badge(TIER_CAUTION) in "\n".join(real.notes)
+    text = "\n".join((*unavailable.notes, *unavailable.reasons))
+    assert "HY OAS 資料不可用（保守處理）" in text
+    assert tier_badge(TIER_CAUTION) not in text
+    assert (unavailable.status, unavailable.target_shares) == (
+        real.status,
+        real.target_shares,
     )
