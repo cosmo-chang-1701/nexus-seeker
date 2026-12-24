@@ -345,6 +345,10 @@ def h() -> Generator[Harness, None, None]:
         # 持倉同步另有專屬測試；此處不讓它依登記持股清掉直接植入的引擎持倉
         patch.object(PushEngineDryRunCog, "_phase_position_sync", _noop_position_sync),
         patch(f"{M}.fetch_atr_1d", side_effect=harness._atr_1d),
+        patch(
+            "services.escape_valve_service.get_escape_valve_entry_block",
+            new=AsyncMock(return_value=None),
+        ),
         patch(f"{M}.notify", new=AsyncMock(return_value=True)),
     ]
     started: list[Any] = []

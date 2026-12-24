@@ -24,7 +24,7 @@ from market_analysis.wall_break_entry import (
 )
 from market_analysis.intraday_pipeline.evaluation import evaluate_watchlist_symbol
 from market_analysis.dynamic_rollover.regime_hedge_sizing import MINUS3X_ETF_SYMBOLS
-from services import mdd_guard_service
+from services import escape_valve_service, mdd_guard_service
 from services.intraday_scanner_gate import filter_scanner_users
 from market_analysis.sentiment.skew_taxonomy import (
     is_broad_market_positive,
@@ -422,6 +422,10 @@ class IntradayScanPipeline:
             return
         if await mdd_guard_service.is_red_lockout_active(user_id):
             logger.info(f"[{sym}] MDD 紅燈鎖定，T+1 卡片不推播 (uid={user_id})")
+            return
+        valve = await escape_valve_service.get_escape_valve_entry_block(user_id)
+        if valve is not None:
+            logger.info(f"[{sym}] {valve.reason}，T+1 卡片不推播 (uid={user_id})")
             return
         event_id = int(row["id"])
         today = now_et.strftime("%Y-%m-%d")

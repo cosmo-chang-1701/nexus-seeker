@@ -1477,7 +1477,7 @@ def _net_and_build_rebalance_instruction(
     default_sell_ratio: float,
     asset_class: str = "SPOT",
     asset_id: Optional[int] = None,
-    red_lockout: bool = False,
+    lockout_note: Optional[str] = None,
 ) -> RolloverInstruction:
     """套用既有委託單淨額扣抵並組裝 instruction dict：一般清倉/灰階判定分支與
     常規比例修剪分支皆遵循「report 決定 final_action → 依情境算出預設
@@ -1524,11 +1524,14 @@ def _net_and_build_rebalance_instruction(
         "exit_tier": report.get("exit_tier"),
     }
 
-    if red_lockout:
-        # 置於開頭，避免 embed 截斷時遺失
-        instruction["reason"] = (
-            f"{mdd_lockout_policy.RED_LOCKOUT_EXIT_NOTE}\n{net_reason}"
-        )
+    if lockout_note:
+        # 逃生閥警語僅加在實際賣出的卡片；HOLD 卡無需動作
+        if lockout_note == mdd_lockout_policy.RED_LOCKOUT_EXIT_NOTE or net_action in (
+            "LIQUIDATE",
+            "REDUCE",
+        ):
+            # 置於開頭，避免 embed 截斷時遺失
+            instruction["reason"] = f"{lockout_note}\n{net_reason}"
         if net_action in ("LIQUIDATE", "REDUCE"):
             instruction["buy_action_label"] = f"轉入 {report['final_target']}"
 
@@ -1549,7 +1552,7 @@ def _build_forced_settlement_instruction(
     quantity: float,
     current_value: float,
     dte: int,
-    red_lockout: bool = False,
+    lockout_note: Optional[str] = None,
 ) -> RolloverInstruction:
     """DTE<=1 末日結算保護 (EXPIRATION_SETTLEMENT_ALERT)：完全略過錨點/破位
     判定與停損計算，無條件產生 LIQUIDATE 指令，轉倉至**同標的**次月主力合約
@@ -1587,11 +1590,11 @@ def _build_forced_settlement_instruction(
         "extreme_breach_detail_block": None,
         "instrument_type": asset_class,
     }
-    if red_lockout:
-        # 紅燈鎖定：只出場，不建議展期
+    if lockout_note:
+        # 紅燈鎖定或逃生閥：只出場，不建議展期
         cash = mdd_lockout_policy.RED_LOCKOUT_CASH_TARGET
         instruction["reason"] = (
-            f"{mdd_lockout_policy.RED_LOCKOUT_EXIT_NOTE}\n"
+            f"{lockout_note}\n"
             "🆘 **末日結算保護 (Forced Settlement Protection)**\n"
             f"{symbol} 合約 DTE={dte}（<= {_HOLDING_DTE_FORCED_SETTLEMENT_THRESHOLD}），"
             "已進入最後結算週期，無條件強制平倉，嚴禁透過擴大停損空間抗單。" + tax_note
@@ -1682,15 +1685,24 @@ async def check_satellite_rebalancing_impl(
                 _hy_oas_cache.append(INITIAL_HY_OAS_STATE)
         return _hy_oas_cache[0]
 
-    _red_cache: list[bool] = []
+    _lockout_cache: list[Optional[str]] = []
 
-    async def _resolve_red_lockout() -> bool:
-        # 有出場指令要產生時才讀取；讀取失敗視為鎖定 (fail-closed)
-        if not _red_cache:
-            from services import mdd_guard_service
+    async def _resolve_lockout_note() -> Optional[str]:
+        # 有出場指令要產生時才讀取；讀取失敗視為鎖定 (fail-closed)。
+        # 回傳鎖定警語（紅燈優先於逃生閥），None 表示未鎖定。
+        if not _lockout_cache:
+            from services import escape_valve_service, mdd_guard_service
 
-            _red_cache.append(await mdd_guard_service.is_red_lockout_active(user_id))
-        return _red_cache[0]
+            note: Optional[str] = None
+            if await mdd_guard_service.is_red_lockout_active(user_id):
+                note = mdd_lockout_policy.RED_LOCKOUT_EXIT_NOTE
+            elif (
+                await escape_valve_service.get_escape_valve_entry_block(user_id)
+                is not None
+            ):
+                note = mdd_lockout_policy.ESCAPE_VALVE_EXIT_NOTE
+            _lockout_cache.append(note)
+        return _lockout_cache[0]
 
     for asset in portfolio_assets:
         if asset.get("asset_class") == "SATELLITE":
@@ -1725,7 +1737,7 @@ async def check_satellite_rebalancing_impl(
                             quantity=quantity,
                             current_value=current_value,
                             dte=dte,
-                            red_lockout=await _resolve_red_lockout(),
+                            lockout_note=await _resolve_lockout_note(),
                         )
                     )
                     continue
@@ -2043,9 +2055,9 @@ async def check_satellite_rebalancing_impl(
                 # 核心資產 (VOO)，嚴禁在停損時又去追逐另一檔高波動衛星標的
                 # (避免 Hot Potato Rotation 擴大虧損)；僅 TP 分層 (獲利了結
                 # 輪動) 才尋找下一個高 EV 自選標的。
-                red_lockout = await _resolve_red_lockout()
-                if red_lockout:
-                    # 紅燈鎖定：不輪動，賣出資金一律轉入現金等價物
+                lockout_note = await _resolve_lockout_note()
+                if lockout_note:
+                    # 紅燈鎖定或逃生閥：不輪動，賣出資金一律轉入現金等價物
                     next_target = mdd_lockout_policy.RED_LOCKOUT_CASH_TARGET
                 elif tp_tier is not None:
                     next_target = engine._find_best_rollover_target(
@@ -2100,7 +2112,7 @@ async def check_satellite_rebalancing_impl(
                     default_sell_ratio,
                     asset_class,
                     asset_id=asset.get("asset_id"),
-                    red_lockout=red_lockout,
+                    lockout_note=lockout_note,
                 )
                 # 顧問模式 (B&H)：把減碼/換股指令轉為位階告知或丟棄。轉換必須在
                 # 迴圈內完成（指令上沒有 spot/call wall），且 `continue` 照舊執行，
@@ -2133,13 +2145,13 @@ async def check_satellite_rebalancing_impl(
                     excess_value / abs(current_value) if current_value != 0 else 0.0
                 )
 
-                red_lockout = await _resolve_red_lockout()
+                lockout_note = await _resolve_lockout_note()
                 report = await engine._generate_rule_based_rebalance_report(
                     symbol,
                     metrics,
                     requested_action="REDUCE",
                     target=mdd_lockout_policy.RED_LOCKOUT_CASH_TARGET
-                    if red_lockout
+                    if lockout_note
                     else "VOO",
                     asset_class=asset_class,
                     active_orders=user_orders,
@@ -2170,7 +2182,7 @@ async def check_satellite_rebalancing_impl(
                     default_sell_ratio,
                     asset_class,
                     asset_id=asset.get("asset_id"),
-                    red_lockout=red_lockout,
+                    lockout_note=lockout_note,
                 )
                 if is_advisory_asset(asset):
                     # 比例控管的 REDUCE (exit_tier=None) 對 B&H 是雜訊 → 丟棄；

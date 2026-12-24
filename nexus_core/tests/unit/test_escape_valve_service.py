@@ -124,15 +124,6 @@ def _navs(db_conn: Any, drawdowns: dict[date, float], uid: int = UID) -> None:
     db_conn.commit()
 
 
-def _hold(db_conn: Any, uid: int = UID) -> None:
-    db_conn.execute(
-        "INSERT INTO assets (user_id, symbol, context_type, metadata) "
-        "VALUES (?, 'AAA', 'HOLDING', ?)",
-        (uid, json.dumps({"quantity": 10})),
-    )
-    db_conn.commit()
-
-
 def _state(uid: int = UID) -> ev.EscapeValveState:
     state = load_escape_valve_state(uid)
     assert state is not None
@@ -559,7 +550,7 @@ async def test_production_header_has_no_sell_wording(event: str, silence: int) -
     for word in _SELL_WORDS:
         assert word not in text
     if event == ev.EVENT_ENTER_STAGE_1:
-        assert "例外開放首輪限價窗補回 SPY／QQQ" in text
+        assert "首輪限價窗手動補回 SPY／QQQ" in text
 
 
 @pytest.mark.asyncio

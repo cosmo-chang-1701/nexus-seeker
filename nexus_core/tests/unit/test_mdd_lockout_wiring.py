@@ -3,7 +3,7 @@
 from contextlib import AbstractContextManager
 from datetime import date
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Iterator
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -20,6 +20,15 @@ from tests.unit import test_wall_break_pipeline as wall
 from tests.unit.test_user_context_load_failed import _ctx
 
 _RED = "services.mdd_guard_service.is_red_lockout_active"
+
+
+@pytest.fixture(autouse=True)
+def _valve_open() -> Iterator[None]:
+    with patch(
+        "services.escape_valve_service.get_escape_valve_entry_block",
+        new=AsyncMock(return_value=None),
+    ):
+        yield
 
 
 def _lockout(active: bool) -> AbstractContextManager[Any]:

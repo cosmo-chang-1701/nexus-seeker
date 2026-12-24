@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from datetime import date
 from types import SimpleNamespace
 from typing import Any
@@ -26,6 +27,7 @@ from market_analysis.regime_profile import (
 )
 from models.quant import MacroRiskMetrics
 from services.account_snapshot import AccountSnapshot
+from services.escape_valve_service import EscapeValveBlock
 
 _MACRO_BASE: dict[str, Any] = {
     "vix": 16.5,
@@ -468,3 +470,111 @@ async def test_post_market_dispatch_passes_regime_status_and_portfolio_beta() ->
     assert agg["portfolio_beta"] == 1.12
     assert agg["portfolio_beta_target_band"] == "1.05x-1.15x"
     assert mock_build.call_args.kwargs["regime_status_fields"] == [status_field]
+
+
+# ── 逃生閥改寫輪動行 ─────────────────────────────────────────────────────
+
+_VALVE_LINE = "逃生閥啟動：暫停轉泊核心指數，維持 BOXX"
+
+
+async def _field_value(
+    *,
+    regime: str,
+    spy_spot: float,
+    last_regime: str,
+    valve: str,
+    core_index_equity: float = 0.0,
+) -> str:
+    """valve：`on`／`off`／`read_failed`（讓真正的查詢函式讀取狀態失敗）。"""
+    agent = _make_agent()
+    inputs = MarketRegimeInputs(
+        regime=regime,
+        vix=16.0,
+        vts_ratio=0.90,
+        spy_spot=spy_spot,
+        gamma_flip=600.0,
+        computed_at=1_000.0,
+    )
+    sel = _selector(last_regime=last_regime)
+    valve_patch: AbstractContextManager[Any]
+    if valve == "read_failed":
+        valve_patch = patch(
+            "services.escape_valve_service.load_escape_valve_state",
+            side_effect=RuntimeError("db"),
+        )
+    else:
+        block = EscapeValveBlock("逃生閥測試封鎖", False) if valve == "on" else None
+        valve_patch = patch(
+            "services.escape_valve_service.get_escape_valve_entry_block",
+            new=AsyncMock(return_value=block),
+        )
+
+    with (
+        valve_patch,
+        patch(
+            "market_analysis.index_microstructure.get_market_regime_inputs",
+            new=AsyncMock(return_value=inputs),
+        ),
+        patch(
+            "market_analysis.trading_orchestration.is_covered_call_unlock_allowed",
+            new=AsyncMock(return_value=True),
+        ),
+        patch(
+            "services.regime_profile_service.load_effective_inputs",
+            new=AsyncMock(return_value=(PROFILE_MODE_LOCKED, sel, True)),
+        ),
+        patch(
+            "services.regime_profile_service.get_guard_profile",
+            new=AsyncMock(return_value=REGIME_PROFILE_CONSERVATIVE),
+        ),
+        patch(
+            "services.regime_profile_service.get_entry_profile",
+            new=AsyncMock(return_value=REGIME_PROFILE_CONSERVATIVE),
+        ),
+        patch(
+            "services.account_snapshot.load_account_snapshot",
+            new=AsyncMock(return_value=_snapshot(core_index_equity=core_index_equity)),
+        ),
+    ):
+        field = await agent._build_regime_status_field(105)
+    assert field is not None
+    return field[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last_regime", ["A", "B"], ids=["parking", "to_core"])
+@pytest.mark.parametrize("valve", ["on", "read_failed", "off"])
+async def test_regime_field_entry_line_follows_escape_valve(
+    last_regime: str, valve: str
+) -> None:
+    value = await _field_value(
+        regime="A", spy_spot=612.0, last_regime=last_regime, valve=valve
+    )
+    lines = value.split("\n")
+    if valve == "off":
+        assert _VALVE_LINE not in value
+        assert any(
+            line.startswith("核心輪動（BOXX <-> SPY/QQQ）：") and "$24,000" in line
+            for line in lines
+        )
+    else:
+        assert _VALVE_LINE in lines
+        assert "$24,000" not in value
+        assert any("$13,000" in line for line in lines)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("valve", ["on", "read_failed"])
+async def test_regime_field_core_to_boxx_unchanged_under_valve(valve: str) -> None:
+    async def _value(mode: str) -> str:
+        return await _field_value(
+            regime="B",
+            spy_spot=596.0,
+            last_regime="A",
+            valve=mode,
+            core_index_equity=12_500.0,
+        )
+
+    value = await _value(valve)
+    assert value == await _value("off")
+    assert "$12,500" in value and _VALVE_LINE not in value
