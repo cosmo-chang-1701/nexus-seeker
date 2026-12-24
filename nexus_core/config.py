@@ -130,15 +130,6 @@ REGIME_HEDGE_TIER1_DRY_RUN = (
     get_env_or_secret("REGIME_HEDGE_TIER1_DRY_RUN", "true").lower() == "true"
 )
 
-# 推播引擎 v2.2 診斷用乾跑稽核日誌開關 (預設關閉)：只控制是否寫入
-# `push_engine_dry_run_log` 資料表作為診斷紀錄；不影響 Cog 執行、不影響由
-# `/notif_settings` 控制的即時推播，亦不影響 STO 封頂追蹤。
-# 需讀取真實持倉，請先確認 v100 遷移已套用再開啟。
-PUSH_ENGINE_DRY_RUN_LOG_ENABLED = (
-    get_env_or_secret("PUSH_ENGINE_DRY_RUN_LOG_ENABLED", "false").lower() == "true"
-)
-
-
 # /x 盤後／盤前沿用上次盤中 IV（STORED_IV）時是否僅顯示 ℹ️ 期權快取徽章、不列入
 # 阻擋原因 (預設開啟)。盤中抓取失敗仍照常阻擋；推播引擎閘門不受此旗標影響。
 X_IGNORE_OPTION_CACHE = (

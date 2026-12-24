@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import logging
 
 from collections.abc import Iterator
@@ -13,7 +15,6 @@ from unittest.mock import AsyncMock, patch
 import pandas as pd
 import pytest
 
-import config
 from cogs.embed_builders._core import NexusEmbed
 from cogs.trading import push_engine_ch1 as ch1
 from cogs.trading import push_engine_dry_run as mod
@@ -730,7 +731,6 @@ async def test_pending_core_rotation_survives_restart(
 ) -> None:
     load = _snapshots({1: [_ROTATE_SNAP]})
     with (
-        patch.object(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False),
         patch(f"{mod.__name__}.load_account_snapshot", new=load),
     ):
         first = h.new_cog()
@@ -943,7 +943,6 @@ async def test_failed_send_is_resent_after_restart_with_log_on(
     h.mocks["notify"].side_effect = [RuntimeError("queue down"), True]
     load = _snapshots({1: [_ROTATE_SNAP]})
     with (
-        patch.object(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", True),
         patch(f"{mod.__name__}.load_account_snapshot", new=load),
         patch.object(
             mod.push_state, "log_dry_run", wraps=mod.push_state.log_dry_run
@@ -973,3 +972,98 @@ async def test_missing_snapshot_warns_once_per_day(
             await cog.run_tick(at(WED, 11, 10))
     levels = [r.levelno for r in caplog.records if "帳戶快照資料缺失" in r.message]
     assert levels == [logging.WARNING, logging.DEBUG]
+
+
+# ════════════════════════════════════════════════════════════════════
+# 重啟後：移動止盈卡與 BOXX 歸集卡未送達須補送
+# ════════════════════════════════════════════════════════════════════
+@contextmanager
+def _trailing_patches() -> Iterator[None]:
+    daily_df = pd.DataFrame(
+        {"Close": [float(v) for v in range(101, 111)]},
+        index=pd.date_range("2026-11-18", periods=10, freq="B"),
+    )
+    with (
+        patch(f"{_PS}.load_profile_state", return_value=_AGGRESSIVE_STATE),
+        patch(f"{_PS}.get_regime_profile_mode_strict", return_value=PROFILE_MODE_AUTO),
+        patch(
+            f"{mod.__name__}.market_data_service.get_history_df",
+            new=AsyncMock(return_value=daily_df),
+        ),
+        patch(
+            f"{mod.__name__}.vwap_utils.fetch_session_vwap",
+            new=AsyncMock(return_value=108.25),
+        ),
+    ):
+        yield
+
+
+async def _seed_trailing(h: Harness) -> None:
+    await _seed_ch4(h, "AVGO", stop_price=100.20, breakeven_locked=False, ch4_path="C")
+    h.inputs = regime_inputs(506.0, 500.0, vix=16.0, vts=0.95)
+    h.prices["AVGO"] = 112.0
+    h.holding_days = 4
+
+
+def _trailing_sends(h: Harness) -> int:
+    return sum(
+        str(c.kwargs.get("dedup_key")).startswith("push_live_ch4_trailing_")
+        for c in h.mocks["notify"].await_args_list
+    )
+
+
+async def test_undelivered_trailing_card_is_sent_once_after_restart(
+    h: Harness,
+) -> None:
+    await _seed_trailing(h)
+    with _trailing_patches():
+        h.mocks["notify"].return_value = False
+        await h.new_cog().run_tick(at(WED, 16, 15))
+        assert len(h.log_entries(mod.EVENT_CH4_TRAILING)) == 1
+
+        h.mocks["notify"].return_value = True
+        h.mocks["notify"].reset_mock()
+        await h.new_cog().run_tick(at(WED, 16, 20))
+        await h.new_cog().run_tick(at(WED, 16, 25))
+    assert _trailing_sends(h) == 1
+
+
+async def test_trailing_dedup_key_read_error_retries_in_window(h: Harness) -> None:
+    await _seed_trailing(h)
+    with _trailing_patches():
+        h.mocks["notify"].return_value = False
+        await h.new_cog().run_tick(at(WED, 16, 15))
+
+        h.mocks["notify"].return_value = True
+        h.mocks["notify"].reset_mock()
+        cog = h.new_cog()
+        with patch.object(mod, "get_kv_cache_or_raise", side_effect=RuntimeError("db")):
+            await cog.run_tick(at(WED, 16, 20))
+        assert _trailing_sends(h) == 0
+        await cog.run_tick(at(WED, 16, 25))
+    assert _trailing_sends(h) == 1
+
+
+def _boxx_sends(h: Harness) -> int:
+    return sum(
+        str(c.kwargs.get("dedup_key")).startswith("push_live_boxx_")
+        for c in h.mocks["notify"].await_args_list
+    )
+
+
+async def test_undelivered_boxx_card_is_sent_once_after_restart(h: Harness) -> None:
+    h.cash[1] = 40_000.0
+    h.prices[mod.BOXX_SYMBOL] = 110.0
+    h.mocks["notify"].return_value = False
+    await h.new_cog().run_tick(at(WED, 10, 0))
+    assert len(h.log_entries(mod.EVENT_BOXX)) == 1
+
+    h.mocks["notify"].return_value = True
+    h.mocks["notify"].reset_mock()
+    cog = h.new_cog()
+    with patch.object(mod, "get_kv_cache_or_raise", side_effect=RuntimeError("db")):
+        await cog.run_tick(at(WED, 10, 5))
+    assert _boxx_sends(h) == 0
+    await cog.run_tick(at(WED, 10, 10))
+    await h.new_cog().run_tick(at(WED, 10, 15))
+    assert _boxx_sends(h) == 1

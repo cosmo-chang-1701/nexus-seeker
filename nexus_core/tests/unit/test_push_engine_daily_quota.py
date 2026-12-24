@@ -179,9 +179,7 @@ def host() -> Generator[SimpleNamespace, None, None]:
     ), patch(
         "services.mdd_guard_service.is_red_lockout_active",
         new=AsyncMock(return_value=False),
-    ), patch.object(mod, "notify", new=notify), patch.object(
-        mod.config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False, create=True
-    ):
+    ), patch.object(mod, "notify", new=notify):
         yield SimpleNamespace(
             cog=cog,
             notify=notify,

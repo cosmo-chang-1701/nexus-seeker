@@ -204,6 +204,15 @@ class SchedulerCog(commands.Cog):
         except Exception as e:
             logger.error(f"wall_break 逾期未結算標記失敗: {e}")
 
+        # 推播引擎決策日誌一律寫入，保留 90 天。
+        try:
+            from database.push_engine_state import purge_stale_dry_run_log
+
+            purged_log = await purge_stale_dry_run_log()
+            logger.info(f"🧹 [推播引擎日誌清理] 已清除 {purged_log} 筆過期紀錄。")
+        except Exception as e:
+            logger.error(f"push_engine_dry_run_log 保留期清理失敗: {type(e).__name__}")
+
         # 情緒指標保留期清理：高頻日誌保留 60 個交易日，日級規範母體保留約一年
         # (見 market_analysis/sentiment/canonical_history.py)。
         try:

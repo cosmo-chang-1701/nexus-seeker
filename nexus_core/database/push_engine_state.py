@@ -19,8 +19,9 @@ import logging
 import math
 import sqlite3
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Iterable, Mapping, Optional, Sequence, cast
+from zoneinfo import ZoneInfo
 
 from services.bounded_cache import BoundedCache
 from database.connection import (
@@ -1054,6 +1055,26 @@ async def log_dry_run(entry: DryRunLogEntry) -> bool:
             f"寫入推播引擎乾跑日誌失敗 (event={entry.event_kind}, symbol={entry.symbol}): {e}"
         )
         return False
+
+
+async def purge_stale_dry_run_log(retention_days: int = 90) -> int:
+    """刪除交易日早於（美東今日 − `retention_days` 天）的乾跑日誌列。
+
+    回傳刪除列數；`retention_days` 小於 1 不刪除任何列；失敗只記 log 並回 0。
+    """
+    if retention_days < 1:
+        return 0
+    try:
+        cutoff = (
+            datetime.now(ZoneInfo("America/New_York")).date()
+            - timedelta(days=retention_days)
+        ).isoformat()
+        return await execute_write_rowcount_async(
+            "DELETE FROM push_engine_dry_run_log WHERE trade_date < ?", (cutoff,)
+        )
+    except Exception as e:
+        logger.error(f"推播引擎乾跑日誌保留期清理失敗: {type(e).__name__}")
+        return 0
 
 
 async def add_opex_reeval_item(

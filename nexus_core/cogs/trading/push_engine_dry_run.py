@@ -3,8 +3,9 @@
 每 5 分鐘（對齊每 5 分鐘邊界後 150 秒）輪詢大盤體制路由與 STOP 觸價；在美東排程節點（09:55 提醒、10:00 執行與
 BOXX 歸集、尾盤核心、收盤後 15 分驗證）評估 −3x 清倉、排程動作與體制 C 分派。
 每個決策都經過靜默防火牆，即時私訊透過 `services.notification_dispatcher.notify()`
-依使用者 `/notif_settings` 頻道開關派發；`PUSH_ENGINE_DRY_RUN_LOG_ENABLED`
-開啟時另將決策連同卡片內容寫入 `push_engine_dry_run_log` 作為診斷稽核日誌。
+依使用者 `/notif_settings` 頻道開關派發；決策連同卡片內容一律寫入
+`push_engine_dry_run_log`（保留 90 天）。日誌列只代表決策過，不代表已送達：出場類去重
+另要求 `push_live_*` 持久鍵存在。
 
 安全邊界（刻意設計，不可放寬）：
 - 私訊推播一律經 `notify()` 與 `/notif_settings` 頻道開關，不直接呼叫底層私訊佇列。
@@ -65,7 +66,6 @@ from typing import Any, Awaitable, Callable, Literal, Optional, Sequence, cast
 
 import pandas as pd
 
-import config
 import market_time
 from cogs.embed_builders._core import NexusEmbed
 from cogs.embed_builders.push_engine_embeds import (
@@ -703,6 +703,8 @@ class PushEngineDryRunCog(commands.Cog):
         self._ch4_trailing_seen: BoundedCache = BoundedCache(max_size=256)
         self._plus2x_exit_seen: BoundedCache = BoundedCache(max_size=256)
         self._regime_state: Optional[_RegimeMemory] = None
+        # 本實例最後一次完成體制 C 分派的交易日
+        self._regime_c_dispatched_date: Optional[str] = None
         # B／C → A 尚未完成的核心輪動：(交易日, 原體制)；記憶體為準，另存一列 kv
         self._pending_core_rotation_from: Optional[tuple[str, str]] = None
         # 本次 B／C → A 轉入中「資料完整且無建議」的使用者去重鍵；新的轉入時清空
@@ -1240,6 +1242,19 @@ class PushEngineDryRunCog(commands.Cog):
             raise _LogUnavailable("當日乾跑日誌不可用")
         return rows
 
+    async def _was_delivered(self, dedup_key: str) -> bool:
+        """持久去重鍵存在才代表 DM 已入列；日誌列在 notify 之前寫入，不能單獨當作已送出。
+
+        讀取失敗拋 `_LogUnavailable`：是否送達未知，呼叫端本輪不出卡、不視為完成。
+        """
+        try:
+            return bool(await asyncio.to_thread(get_kv_cache_or_raise, dedup_key))
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取推播去重鍵失敗: {type(exc).__name__}"
+            )
+            raise _LogUnavailable("推播去重鍵不可讀") from exc
+
     async def _all_user_ids(self) -> Optional[list[int]]:
         """使用者清單；讀取失敗或為空回 None（fail-closed，呼叫端須視為失敗並重試）。
 
@@ -1325,8 +1340,6 @@ class PushEngineDryRunCog(commands.Cog):
         channel: Optional[str] = None,
         payload: Optional[dict[str, Any]] = None,
     ) -> bool:
-        if not getattr(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False):
-            return True
         return await push_state.log_dry_run(
             push_state.DryRunLogEntry(
                 trade_date=tick.date_text,
@@ -1816,6 +1829,19 @@ class PushEngineDryRunCog(commands.Cog):
         prev_regime_for_hy = (
             previous_known[0] if previous_known is not None else decision.regime
         )
+        # UNKNOWN 視為沒有觀測：以「上一個已知體制」判斷是否轉入 C。
+        entered_c = decision.regime == "C" and (
+            previous_known is None or previous_known[0] != "C"
+        )
+        # 本實例今日尚未分派過體制 C（重啟或換 leader 後由日誌回推而非「轉入」）：
+        # 補派一次，已送達者由 `_users_already_dispatched` 排除
+        if (
+            decision.regime == "C"
+            and not entered_c
+            and self._regime_c_dispatched_date != tick.date_text
+        ):
+            if await self._dispatch_regime_c_all(tick) == 0:
+                self._regime_c_dispatched_date = tick.date_text
         if previous_logged == current:
             self._regime_state = _RegimeMemory(tick.date_text, current, known_now)
             if decision.regime == "C":
@@ -1833,11 +1859,7 @@ class PushEngineDryRunCog(commands.Cog):
             return
 
         # 先分派、最後才寫 REGIME 列：中途崩潰時，重啟後仍會偵測到「尚未記錄的轉入」，
-        # 並以「晚於基準 REGIME 列的分派列」略過已處理的使用者。
-        # UNKNOWN 視為沒有觀測：以「上一個已知體制」判斷是否轉入 C。
-        entered_c = decision.regime == "C" and (
-            previous_known is None or previous_known[0] != "C"
-        )
+        # 並以「晚於基準 REGIME 列的分派列」略過已送達的使用者。
         if entered_c:
             failures = await self._dispatch_regime_c_all(tick)
             if failures:
@@ -1845,6 +1867,7 @@ class PushEngineDryRunCog(commands.Cog):
                     f"[PushEngineDryRun] 體制 C 分派有 {failures} 位使用者失敗，下一輪重試"
                 )
                 return
+            self._regime_c_dispatched_date = tick.date_text
         await self._record(
             tick,
             user_id=None,
@@ -2077,6 +2100,7 @@ class PushEngineDryRunCog(commands.Cog):
                 seen_key = f"{tick.date_text}:{user_id}:{sym}"
                 if self._plus2x_exit_seen.get(seen_key):
                     continue
+                dedup_key = f"push_live_plus2x_exit_{user_id}_{sym}_{tick.date_text}"
                 if any(
                     row.get("event_kind") == EVENT_EXIT
                     and row.get("user_id") == user_id
@@ -2084,8 +2108,13 @@ class PushEngineDryRunCog(commands.Cog):
                     and row.get("channel") == CHANNEL_PLUS2X_HY_OAS
                     for row in rows
                 ):
-                    self._plus2x_exit_seen[seen_key] = True
-                    continue
+                    try:
+                        delivered = await self._was_delivered(dedup_key)
+                    except _LogUnavailable:
+                        continue  # 是否送達未知：不標記，下一輪重試
+                    if delivered:
+                        self._plus2x_exit_seen[seen_key] = True
+                        continue
                 plus2x_dec = evaluate_plus2x_exit(
                     sym,
                     None,
@@ -2137,7 +2166,7 @@ class PushEngineDryRunCog(commands.Cog):
                     channel=CHANNEL_PLUS2X_HY_OAS,
                     embed=build_push_p0_embed(card),
                     notif_channel="push_engine_p0_risk",
-                    dedup_key=f"push_live_plus2x_exit_{user_id}_{sym}_{tick.date_text}",
+                    dedup_key=dedup_key,
                 )
                 self._plus2x_exit_seen[seen_key] = True
 
@@ -2207,8 +2236,17 @@ class PushEngineDryRunCog(commands.Cog):
                 and not reentry
                 and seen_key not in self._core_rotation_undelivered
             ):
-                self._core_rotation_seen[seen_key] = True
-                continue
+                # 走到這裡只會是 HY OAS 撤回：同樣要求持久去重鍵存在才視為已送出
+                try:
+                    delivered = await self._was_delivered(
+                        f"push_live_core_rotation_hy_{user_id}_{tick.date_text}"
+                    )
+                except _LogUnavailable:
+                    all_done = False
+                    continue
+                if delivered:
+                    self._core_rotation_seen[seen_key] = True
+                    continue
             if not getattr(self.bot, "_is_leader_instance", False):
                 return False
             try:
@@ -2424,7 +2462,7 @@ class PushEngineDryRunCog(commands.Cog):
         }
 
     async def _users_already_dispatched(self, tick: _Tick) -> set[int]:
-        """本次進入 C 之後已有體制 C 分派列的使用者。
+        """本次進入 C 之後已有體制 C 分派列、且 DM 已入列的使用者。
 
         基準為最近一筆「非 C 且非 UNKNOWN」的 REGIME 列（即進入 C 之前的最後一個已知
         體制），因此中間的 UNKNOWN 列或本次 C 的 REGIME 列都不會切斷判斷。
@@ -2450,7 +2488,13 @@ class PushEngineDryRunCog(commands.Cog):
                 and row.get("user_id") is not None
             ):
                 done.add(int(row["user_id"]))
-        return done
+        return {
+            user_id
+            for user_id in done
+            if await self._was_delivered(
+                f"push_live_regime_c_{user_id}_{tick.date_text}"
+            )
+        }
 
     async def _dispatch_regime_c_all(self, tick: _Tick) -> int:
         """對所有使用者派發體制 C；回傳失敗數（使用者清單讀取失敗也算失敗）。"""
@@ -2753,17 +2797,28 @@ class PushEngineDryRunCog(commands.Cog):
         rows = await self._log_rows(tick)
         if rows is None:
             return 1  # 日誌未知：無法去重，視為失敗，EXECUTION 節點不標記完成
-        done = {
+        logged = {
             int(r["user_id"])
             for r in rows
             if r.get("event_kind") == EVENT_BOXX and r.get("user_id") is not None
         }
-        pending = [u for u in users if u not in done]
+        pending: list[int] = []
+        failures = 0
+        for user_id in users:
+            if user_id in logged:
+                try:
+                    if await self._was_delivered(
+                        f"push_live_boxx_{user_id}_{tick.date_text}"
+                    ):
+                        continue
+                except _LogUnavailable:
+                    failures += 1  # 是否送達未知：本輪不出卡，節點不標記完成
+                    continue
+            pending.append(user_id)
         if not pending:
-            return 0
+            return failures
         boxx_price = await self._last_price(tick, BOXX_SYMBOL)
         dynamic_note = await self._dynamic_reserve_note()
-        failures = 0
         for user_id in pending:
             try:
                 await self._boxx_sweep_user(tick, user_id, boxx_price, dynamic_note)
@@ -2955,9 +3010,17 @@ class PushEngineDryRunCog(commands.Cog):
             and row["payload"].get("action") == decision.action
             for row in rows
         )
+        dedup_key = (
+            f"push_live_ch4_p0_{user_id}_{symbol}_{decision.action}_{tick.date_text}"
+        )
         if already:
-            self._ch4_exit_seen[seen_key] = True
-            return "ALREADY_EMITTED"
+            try:
+                delivered = await self._was_delivered(dedup_key)
+            except _LogUnavailable:
+                return "LOG_UNAVAILABLE"
+            if delivered:
+                self._ch4_exit_seen[seen_key] = True
+                return "ALREADY_EMITTED"
         try:
             card_obj = build_p0_card(
                 decision,
@@ -2987,7 +3050,7 @@ class PushEngineDryRunCog(commands.Cog):
             channel=push_state.CHANNEL_CH4,
             embed=build_push_p0_embed(card_obj),
             notif_channel="push_engine_p0_risk",
-            dedup_key=f"push_live_ch4_p0_{user_id}_{symbol}_{decision.action}_{tick.date_text}",
+            dedup_key=dedup_key,
         )
         self._ch4_exit_seen[seen_key] = True
         return "EMITTED"
@@ -3278,7 +3341,7 @@ class PushEngineDryRunCog(commands.Cog):
         return True
 
     async def _mark_ch4_tail_kept(self, tick: _Tick, user_id: int, symbol: str) -> None:
-        """記下今日總經尾盤已保留的部位；另寫入 kv，重啟後仍有效（不受日誌開關影響）。"""
+        """記下今日總經尾盤已保留的部位；另寫入 kv，重啟後仍有效（不依賴日誌寫入成功）。"""
         seen_key = f"{tick.date_text}:{user_id}:{symbol}:TAIL_KEPT"
         if self._ch4_exit_seen.get(seen_key):
             return
@@ -3508,8 +3571,13 @@ class PushEngineDryRunCog(commands.Cog):
             for row in rows
         )
         if already:
-            self._pos_exit_seen[seen_key] = True
-            return "ALREADY_EMITTED"
+            try:
+                delivered = await self._was_delivered(dedup_key)
+            except _LogUnavailable:
+                return "LOG_UNAVAILABLE"
+            if delivered:
+                self._pos_exit_seen[seen_key] = True
+                return "ALREADY_EMITTED"
         try:
             card_obj = build_p0_card(decision, tick.now_et)
             card = card_obj.to_dict()
@@ -4100,14 +4168,17 @@ class PushEngineDryRunCog(commands.Cog):
         rows = await self._log_rows(tick)
         if rows is None:
             return
+        dedup_key = f"push_live_ch4_trailing_{user_id}_{symbol}_{tick.date_text}"
         if any(
             row.get("event_kind") == EVENT_CH4_TRAILING
             and row.get("user_id") == user_id
             and row.get("symbol") == symbol
             for row in rows
         ):
-            self._ch4_trailing_seen[seen_key] = True
-            return
+            # 讀取失敗往外拋：盤後節點不標記完成，視窗內重試
+            if await self._was_delivered(dedup_key):
+                self._ch4_trailing_seen[seen_key] = True
+                return
 
         sma_10: Optional[float] = None
         try:
@@ -4186,7 +4257,7 @@ class PushEngineDryRunCog(commands.Cog):
             channel=push_state.CHANNEL_CH4,
             embed=build_push_schedule_embed(card_obj),
             notif_channel="push_engine_p2_watch",
-            dedup_key=f"push_live_ch4_trailing_{user_id}_{symbol}_{tick.date_text}",
+            dedup_key=dedup_key,
         )
         self._ch4_trailing_seen[seen_key] = True
 
@@ -4611,12 +4682,7 @@ class PushEngineDryRunCog(commands.Cog):
             f"status={decision.status} target={decision.target_key}"
         )
         plan = decision.plan
-        # 報價年齡只寫入稽核日誌，日誌關閉時不另外抓報價
-        quote_ages = (
-            await self._shadow_quote_ages()
-            if getattr(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False)
-            else {}
-        )
+        quote_ages = await self._shadow_quote_ages()
         await self._record(
             tick,
             user_id=user_id,
