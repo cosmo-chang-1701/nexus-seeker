@@ -622,6 +622,6 @@ async def test_regime_field_transition_under_hy_reduce_shows_pending_line() -> N
     assert rotation == [_PENDING_LINE]
     assert "$" not in rotation[0]
     assert any(
-        line.startswith("HY OAS 動作旗標：") and "撤出 SPY／QQQ 轉回 BOXX" in line
+        line.startswith("HY OAS 動作旗標：") and "維持 BOXX ≥ 20%" in line
         for line in lines
     )

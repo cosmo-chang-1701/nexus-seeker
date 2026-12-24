@@ -127,7 +127,6 @@ def test_unavailable_caps_restrict_entries_without_any_sell_flag() -> None:
     assert caps.allow_aggressive_mode is False
     assert caps.ch4_max_nominal_pct == pytest.approx(6.0)
     assert caps.flag_exit_plus2x is False
-    assert caps.flag_withdraw_core_to_boxx is False
     assert format_hy_oas_action_flags(HY_OAS_UNAVAILABLE_STATE) == ()
     line = format_hy_oas_status_line(HY_OAS_UNAVAILABLE_STATE)
     assert "資料不可用" in line

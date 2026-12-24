@@ -50,8 +50,25 @@ CC_STOP_RESTORE_WARNING: str = (
     "平倉釋放現貨後，立即重新掛回該批 100 股之 `STOP MARKET` 硬停損單"
 )
 _CC_SELL_RED_LINE: str = "下單前必先撤銷該批百股之 STOP MARKET 硬停損單，嚴守一券一用"
-_CC_CORE_RED_LINE: str = (
-    "須先平倉／買回該口 Covered Call 釋放現貨，始得執行現貨減倉轉 BOXX"
+_CC_CORE_RED_LINE: str = "須先平倉／買回該口 Covered Call 釋放現貨，始得賣出該批現股"
+# 體制 C 分派的配置說明：個股不因體制賣出，核心部位只依輪動卡調整
+_REGIME_C_TARGET_LINE: str = (
+    "核心配置（SPY／QQQ＋BOXX）：BOXX 至少 30%"
+    "（HY OAS 紅燈或逃生閥啟動時更高，以核心輪動卡為準）"
+)
+_REGIME_C_STOCK_LINE: str = (
+    "個股不因大盤體制減碼，沿用既有停損"
+    "（結構失效者、通道 4、RS 龍頭零股除外；收到出場卡者依該卡執行）"
+)
+_REGIME_C_ROTATION_LINES: tuple[str, ...] = (
+    "若另收到核心輪動卡，依該卡股數執行（每日最多一次）",
+    "今日已發過輪動卡時，防守輪動最快次一交易日",
+)
+_REGIME_C_PUT_LINE: str = "個股單腳 Protective Put 可自行評估（非必要）"
+_REGIME_C_COMMON_LINES: tuple[str, ...] = (
+    _REGIME_C_TARGET_LINE,
+    _REGIME_C_STOCK_LINE,
+    *_REGIME_C_ROTATION_LINES,
 )
 
 DispatchBranch = Literal["BLOCKED_STOPOUT", "ODD_LOT_ONLY", "CORE_HEDGE", "NO_LONG"]
@@ -249,7 +266,10 @@ def dispatch_regime_c(
     )
 
     if has_long_stopout_today is not False:
-        stopout_lines: list[str] = ["當日已有多頭停損：嚴禁 −3x，僅允許清倉轉泊 BOXX"]
+        stopout_lines: list[str] = ["當日已有多頭停損：嚴禁 −3x"]
+        if unknown:
+            stopout_lines.append("資料未知：先核對持股")
+        stopout_lines.extend(_REGIME_C_COMMON_LINES)
         if ch4_line is not None:
             stopout_lines.append(ch4_line)
         return RegimeCDispatch(
@@ -262,9 +282,10 @@ def dispatch_regime_c(
 
     if (longs or unknown) and not core:
         if unknown:
-            lines = ["資料未知：先核對持股後再轉泊 BOXX（禁 −3x）"]
+            lines = ["資料未知：先核對持股（禁 −3x）"]
         else:
-            lines = ["清倉零股轉泊 BOXX（當日不得再追空）"]
+            lines = ["僅零股持倉：無需另行對沖，當日不得追空"]
+        lines.extend(_REGIME_C_COMMON_LINES)
         if ch4_line is not None:
             lines.append(ch4_line)
         return RegimeCDispatch(
@@ -276,10 +297,7 @@ def dispatch_regime_c(
         )
 
     if core:
-        lines = [
-            "① 優先直接減碼現貨轉泊 BOXX",
-            "② 其次個股單腳 Protective Put",
-        ]
+        lines = [*_REGIME_C_COMMON_LINES, _REGIME_C_PUT_LINE]
         if unknown:
             lines.append("資料無效：部分持倉股數未知，請先核對持股")
         if ch4_line is not None:
@@ -296,7 +314,12 @@ def dispatch_regime_c(
         branch="NO_LONG",
         minus3x_allowed=False,
         minus3x_band_pct=None,
-        lines=("目前無多頭持股，維持 BOXX", _EXISTING_MINUS3X_LINE),
+        lines=(
+            "目前無多頭持股",
+            _REGIME_C_TARGET_LINE,
+            *_REGIME_C_ROTATION_LINES,
+            _EXISTING_MINUS3X_LINE,
+        ),
     )
 
 

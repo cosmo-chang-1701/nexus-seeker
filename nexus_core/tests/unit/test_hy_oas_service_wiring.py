@@ -571,7 +571,7 @@ def _snapshot(*, core_index_equity: float = 15_000.0) -> AccountSnapshot:
             [
                 "HY OAS 降速器：🟠 實質減碼",
                 "非對稱恢復倒數 2/5 日",
-                "退出 +2x ETF（QLD／SSO）／撤出 SPY／QQQ 轉回 BOXX",
+                "退出 +2x ETF（QLD／SSO）／維持 BOXX ≥ 20%",
                 "禁止轉泊核心指數",
             ],
         ),

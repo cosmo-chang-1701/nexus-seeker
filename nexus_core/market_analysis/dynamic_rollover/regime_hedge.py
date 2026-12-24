@@ -55,7 +55,8 @@ MINUS3X_POLICY_FROZEN_REASON: str = (
 )
 # 覆寫 sizing 的核心部位順位說明（sizing 原文仍假設會部署 −3x）
 _CORE_HEDGE_PRIORITY_NOTE: str = (
-    "≥100 股核心持倉優先「直接減碼現貨 → BOXX」，其次「個股單腳 Protective Put」"
+    "≥100 股核心持倉：個股不因大盤體制減碼（結構失效者除外），"
+    "資金依體制配置目標；可評估「個股單腳 Protective Put」"
 )
 
 
@@ -530,11 +531,14 @@ async def evaluate_regime_hedge_impl(
                 return []
             tier = 2
             trigger_text = (
-                f"淺負 Gamma 區減碼清倉：{'、'.join(plan.liquidate_symbols)}"
+                f"淺負 Gamma 區結構失效清倉：{'、'.join(plan.liquidate_symbols)}"
                 if plan.liquidate_symbols
                 else f"淺負 Gamma 區局部 −1x 對沖：{'、'.join(kept_broken)}"
             )
-            strategy = f"淺負 Gamma 區：優先直接減碼轉 BOXX（{_describe_legs(plan)}）"
+            strategy = (
+                "淺負 Gamma 區：個股不因大盤體制減碼（結構失效者除外），"
+                f"資金依體制配置目標（{_describe_legs(plan)}）"
+            )
         else:
             plan = build_tier2_plan(
                 positions,
@@ -567,7 +571,11 @@ async def evaluate_regime_hedge_impl(
                 if plan.liquidate_symbols
                 else "無清倉標的"
             )
-            strategy = "第二級：清倉轉 BOXX（不新增 −3x 反向 ETF）"
+            strategy = (
+                "第二級：結構失效標的清倉轉 BOXX（不新增 −3x 反向 ETF）"
+                if plan.liquidate_symbols
+                else "第二級：個股不因大盤體制減碼，資金依體制配置目標（不新增 −3x 反向 ETF）"
+            )
 
     if committed > 0:
         # 被 GTC 買單承諾的現金等價物必須留在 BOXX 目標內，避免使用者誤賣。
@@ -585,9 +593,11 @@ async def evaluate_regime_hedge_impl(
     target_core = "/".join(leg.symbol for leg in plan.legs) or "BOXX"
     recovered = plan.liquidate_value + plan.sell_for_funding_value
     # 第二級凍結 −3x 時不得顯示 STOP_SHORT／HEDGE 代碼（`plan.mode` 仍保留供去重鍵使用）
-    mode_text = (
-        "清倉轉 BOXX" if plan.mode in ("HEDGE", "STOP_SHORT") else str(plan.mode)
-    )
+    mode_text = str(plan.mode)
+    if plan.mode in ("HEDGE", "STOP_SHORT"):
+        mode_text = (
+            "結構失效清倉轉 BOXX" if plan.liquidate_symbols else "不新增反向部位"
+        )
     reason = (
         f"🛡️ **兩級體制避險（第{tier}級）**\n"
         f"大盤 Regime: `{regime}`；{trigger_text}；模式: {mode_text}。"

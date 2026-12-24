@@ -86,7 +86,11 @@ _TIER_BADGES: dict[HyOasTier, str] = {
 }
 
 _FLAG_EXIT_PLUS2X = "退出 +2x ETF（QLD／SSO）"
-_FLAG_WITHDRAW_CORE_TO_BOXX = "撤出 SPY／QQQ 轉回 BOXX"
+# 須與 `regime_allocation` 的 BOXX 下限一致（匯入會循環，以測試鎖定）
+HY_THROTTLE_BOXX_MIN_PCT = 20.0
+HY_SYSTEMIC_BOXX_MIN_PCT = 40.0
+_FLAG_BOXX_THROTTLE = f"維持 BOXX ≥ {HY_THROTTLE_BOXX_MIN_PCT:.0f}%"
+_FLAG_BOXX_SYSTEMIC = f"維持 BOXX ≥ {HY_SYSTEMIC_BOXX_MIN_PCT:.0f}%、暫停買進 SPY／QQQ"
 FLAG_BLOCK_ALL_NEW_LONGS = "禁止任何多頭加碼與新倉（高度疑似體制 C 風險）"
 _PENDING_SINGLE_DAY_WARNING = "連 1 日達標預警（待次日確認或交叉確認）"
 
@@ -214,7 +218,6 @@ class HyOasThrottleCaps:
     allow_any_new_long: bool
     suspected_regime_c: bool
     flag_exit_plus2x: bool
-    flag_withdraw_core_to_boxx: bool
 
 
 # ---------------------------------------------------------------------------
@@ -556,7 +559,6 @@ def resolve_throttle_caps(
         return replace(
             resolve_throttle_caps(tier=TIER_CAUTION, hysteresis_locked=True),
             flag_exit_plus2x=False,
-            flag_withdraw_core_to_boxx=False,
         )
     if state is not None:
         eff_locked = bool(state.hysteresis_locked)
@@ -587,7 +589,6 @@ def resolve_throttle_caps(
             allow_any_new_long=True,
             suspected_regime_c=False,
             flag_exit_plus2x=False,
-            flag_withdraw_core_to_boxx=False,
         )
 
     if eff_tier == TIER_CAUTION:
@@ -612,7 +613,6 @@ def resolve_throttle_caps(
             allow_any_new_long=True,
             suspected_regime_c=False,
             flag_exit_plus2x=True,
-            flag_withdraw_core_to_boxx=False,
         )
 
     if eff_tier == TIER_REDUCE:
@@ -637,7 +637,6 @@ def resolve_throttle_caps(
             allow_any_new_long=True,
             suspected_regime_c=False,
             flag_exit_plus2x=True,
-            flag_withdraw_core_to_boxx=True,
         )
 
     return HyOasThrottleCaps(
@@ -661,7 +660,6 @@ def resolve_throttle_caps(
         allow_any_new_long=False,
         suspected_regime_c=True,
         flag_exit_plus2x=True,
-        flag_withdraw_core_to_boxx=True,
     )
 
 
@@ -732,9 +730,10 @@ def format_hy_oas_action_flags(state: HyOasState) -> tuple[str, ...]:
     flags: list[str] = []
     if TIER_SEVERITY[eff] >= TIER_SEVERITY[TIER_CAUTION]:
         flags.append(_FLAG_EXIT_PLUS2X)
-    if TIER_SEVERITY[eff] >= TIER_SEVERITY[TIER_REDUCE]:
-        flags.append(_FLAG_WITHDRAW_CORE_TO_BOXX)
+    if eff in (TIER_CAUTION, TIER_REDUCE):
+        flags.append(_FLAG_BOXX_THROTTLE)
     if eff == TIER_SYSTEMIC:
+        flags.append(_FLAG_BOXX_SYSTEMIC)
         flags.append(FLAG_BLOCK_ALL_NEW_LONGS)
     return tuple(flags)
 

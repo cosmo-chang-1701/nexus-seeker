@@ -155,7 +155,7 @@ def test_stopout_flag_not_explicit_false_blocks(
     assert d.branch == "BLOCKED_STOPOUT"
     assert not d.minus3x_allowed and d.minus3x_band_pct is None
     assert d.red_line is None
-    assert "BOXX" in d.lines[0]
+    assert "−3x" in d.lines[0] and any("BOXX" in line for line in d.lines)
 
 
 @pytest.mark.parametrize("flag", [True, None])
@@ -205,8 +205,8 @@ def test_core_hedge_has_no_minus3x() -> None:
     d = dispatch_regime_c([_h("A", 100), _h("B", 5)], False)
     assert d.branch == "CORE_HEDGE" and not d.minus3x_allowed
     assert d.minus3x_band_pct is None
-    assert d.lines[0].startswith("①") and "BOXX" in d.lines[0]
-    assert d.lines[1].startswith("②") and "Protective Put" in d.lines[1]
+    assert "BOXX 至少 30%" in d.lines[0]
+    assert any("Protective Put" in line for line in d.lines)
     assert d.red_line is None
 
 
@@ -251,7 +251,7 @@ def test_no_long() -> None:
     d = dispatch_regime_c([], False)
     assert d.branch == "NO_LONG" and not d.minus3x_allowed
     assert d.minus3x_band_pct is None
-    assert "無多頭持股" in d.lines[0] and "BOXX" in d.lines[0]
+    assert "無多頭持股" in d.lines[0] and "BOXX" in d.lines[1]
 
 
 def test_float_shares_are_real_holdings() -> None:

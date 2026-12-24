@@ -198,7 +198,7 @@ def test_market_embed_pending_and_recovery_countdown_and_flags() -> None:
     assert "🟠 實質減碼" in locked_text
     assert "非對稱恢復倒數 3/5 日" in locked_text
     assert "退出 +2x ETF（QLD／SSO）" in locked_text
-    assert "撤出 SPY／QQQ 轉回 BOXX" in locked_text
+    assert "維持 BOXX ≥ 20%" in locked_text
 
     sys_text = _risk_field_text(
         build_market_macro_overview_embed(
@@ -408,7 +408,7 @@ def test_format_macro_risk_report_prepends_hy_oas_status_and_preserves_backward_
     assert "IG OAS 125 bps" in lines[2]
     assert "HY−IG 345 bps" in lines[2]
     assert "2026-12-18" in lines[2]
-    assert "撤出 SPY／QQQ 轉回 BOXX" in lines[3]
+    assert "維持 BOXX ≥ 20%" in lines[3]
 
     # 送入 build_post_market_intelligence_embed 時不得出現「宏觀指標」假標題
     embeds = build_post_market_intelligence_embed(report_lines=lines)

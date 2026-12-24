@@ -31,7 +31,7 @@ _NOTE_LIMIT = 100
 
 _MODE_TITLES = {
     "TIER1_PSQ": "🛡️ 第一級避險｜震盪市 PSQ／SH 局部對沖",
-    "SHALLOW_NEG_GAMMA": "⚠️ 淺負 Gamma 區｜優先減碼轉 BOXX（禁用 −3x）",
+    "SHALLOW_NEG_GAMMA": "⚠️ 淺負 Gamma 區｜個股不因體制減碼（禁用 −3x）",
     "HEDGE": "🚨 第二級避險｜負 Gamma 踩踏・反向對沖",
     "STOP_SHORT": "🚨 第二級避險｜負 Gamma 踩踏・止損轉空",
     "EXIT_MINUS3X": "🛑 −3x 波段出場｜無條件次日平倉",
@@ -94,7 +94,8 @@ def _delta_field(plan: HedgePlan) -> str:
         )
     elif plan.mode == "SHALLOW_NEG_GAMMA":
         lines.append(
-            "淺負 Gamma 區（0%～−1.0%）：優先直接減碼轉 BOXX，至多 −1x PSQ／SH，嚴禁 −3x"
+            "淺負 Gamma 區（0%～−1.0%）：個股不因大盤體制減碼（結構失效者除外），"
+            "資金依體制配置目標；至多 −1x PSQ／SH，嚴禁 −3x"
         )
     elif plan.mode == "EXIT_MINUS3X":
         lines.append("−3x 部位無條件次日平倉，收回資金全數泊入 BOXX")

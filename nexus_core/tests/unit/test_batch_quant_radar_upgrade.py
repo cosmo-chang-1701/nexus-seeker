@@ -531,7 +531,7 @@ def test_market_overview_shallow_vs_deep_triple_lock() -> None:
     )
     shallow_text = _all_text([shallow_embed])
     assert (
-        "🟡 淺負 Gamma 區 (0%~-1.0%)：嚴禁 -3x，減碼轉 BOXX／至多 -1x PSQ/SH"
+        "🟡 淺負 Gamma 區 (0%~-1.0%)：嚴禁 -3x，至多 -1x PSQ/SH；個股不因體制減碼，依 BOXX 下限配置"
         in shallow_text
     )
     assert "低於 Flip -0.80%" in shallow_text
