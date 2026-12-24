@@ -154,11 +154,6 @@ def _load_reading_sync(
     return reading, cash_unset, _latest_closed_trading_day(today)
 
 
-# ---------------------------------------------------------------------------
-# 體制參數組
-# ---------------------------------------------------------------------------
-
-
 def _last_ok_snapshot_date_sync(user_id: int, today: date) -> Optional[date]:
     from services.downside_risk_service import load_mdd_snapshots
 
@@ -173,6 +168,16 @@ def _last_ok_snapshot_date_sync(user_id: int, today: date) -> Optional[date]:
 async def last_ok_snapshot_date(user_id: int, today: date) -> Optional[date]:
     """today（含）以前最近一筆 ok 快照的日期；查無回傳 None，讀取失敗直接拋出。"""
     return await asyncio.to_thread(_last_ok_snapshot_date_sync, user_id, today)
+
+
+async def has_eod_reading(user_id: int, trading_date: date) -> bool:
+    """該交易日收盤是否算得出回撤讀值；否則 `last_dd` 沿用舊值。讀取失敗直接拋出。"""
+    return await asyncio.to_thread(_eod_reading_sync, user_id, trading_date) is not None
+
+
+# ---------------------------------------------------------------------------
+# 體制參數組
+# ---------------------------------------------------------------------------
 
 
 async def _load_selector_state(user_id: int) -> ProfileSelectorState:
