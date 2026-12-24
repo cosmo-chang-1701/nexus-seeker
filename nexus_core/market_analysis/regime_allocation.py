@@ -16,7 +16,16 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from datetime import date, timedelta
-from typing import Any, Callable, Iterable, Literal, Optional, Sequence
+from typing import (
+    AbstractSet,
+    Any,
+    Callable,
+    Iterable,
+    Literal,
+    Mapping,
+    Optional,
+    Sequence,
+)
 
 from market_analysis.hy_oas_throttle import (
     HY_OAS_TIERS,
@@ -494,12 +503,59 @@ def is_repeat_of_blocked_rotation(
     current_key: str,
     plan: RotationPlan,
 ) -> bool:
-    """同一目標上次受阻、本次仍有 CC 鎖定或空頭腿時回傳 True（不應重送）。"""
+    """同一目標上次受阻、本次仍有 CC 鎖定或空頭腿時回傳 True（不應重送）。
+
+    只處理受阻的卡片；使用者未理會的卡片由 `is_ignored_rotation` 判定。
+    """
     return (
         previous_key == current_key
         and previous_blocked
         and bool(plan.cc_blocked or plan.short_legs)
     )
+
+
+def _core_sides(orders: AbstractSet[tuple[str, str]]) -> set[str]:
+    return {side for symbol, side in orders if symbol in CORE_SYMBOLS}
+
+
+def is_ignored_rotation(
+    *,
+    previous_key: str,
+    previous_date: date,
+    previous_quantities: Optional[Mapping[str, float]],
+    previous_orders: Optional[AbstractSet[tuple[str, str]]],
+    current_key: str,
+    current_quantities: Mapping[str, float],
+    current_orders: AbstractSet[tuple[str, str]],
+    confirmed_since: Optional[date],
+    target_changed_since: bool,
+) -> bool:
+    """上次的輪動卡未被理會時回傳 True（目標沒變，不應重送）。
+
+    指令為（代號，方向）集合，只比方向：SPY／QQQ 的方向組合不同、或兩次
+    都有 BOXX 且方向相反才算改變；單一腿增減多半是價格造成的整股進位。
+    目標改變、期間體制重新確認、方向改變或持股變動（使用者已行動）皆回傳
+    False。上次的持股或指令讀不到時回傳
+    True：讀取失敗不得促成再次建議賣出。單邊缺少的代號視為未知、不比較。
+    """
+    if previous_key != current_key or target_changed_since:
+        return False
+    if confirmed_since is not None and previous_date < confirmed_since:
+        return False
+    if previous_quantities is None or previous_orders is None:
+        return True
+    if _core_sides(current_orders) != _core_sides(previous_orders):
+        return False
+    previous_boxx = {side for symbol, side in previous_orders if symbol == BOXX_SYMBOL}
+    current_boxx = {side for symbol, side in current_orders if symbol == BOXX_SYMBOL}
+    if previous_boxx and current_boxx and previous_boxx != current_boxx:
+        return False
+    for symbol in (BOXX_SYMBOL, *CORE_SYMBOLS):
+        before = previous_quantities.get(symbol)
+        after = current_quantities.get(symbol)
+        if before is not None and after is not None and abs(after - before) > 1e-6:
+            return False
+    return True
 
 
 def _sell_core(
@@ -562,6 +618,7 @@ def plan_core_rotation(
     *,
     nav: Optional[float],
     spendable_cash: Optional[float],
+    locked_cash: Optional[float] = 0.0,
     boxx: LegInput,
     spy: LegInput,
     qqq: LegInput,
@@ -573,6 +630,7 @@ def plan_core_rotation(
     `stock_first`（體制 A 積極）時核心目標為 0，賣出款保留現金，僅補足 BOXX 下限。
     `min_trade_usd` 為單筆下限；`min_action_usd` 比對整份缺口或整份閒置預算
     （非各腿），積極模式出清核心不受其限制。
+    `locked_cash` 為賣出 Put 的擔保現金：計入 BOXX 下限，但永遠不得用於買進。
     """
     if not target.ok:
         return _refused("配置目標不可用：" + "；".join(target.reasons))
@@ -582,6 +640,9 @@ def plan_core_rotation(
     cash = _finite(spendable_cash)
     if cash is None or cash < 0:
         return _refused("可動用現金無效")
+    locked = _finite(locked_cash)
+    if locked is None or locked < 0:
+        return _refused("鎖定現金無效")
     min_trade = _finite(min_trade_usd)
     if min_trade is None or min_trade < 0:
         return _refused("最低交易金額無效")
@@ -608,10 +669,13 @@ def plan_core_rotation(
     has_short_leg = len(long_legs) < len(CORE_SYMBOLS)
 
     floor_value = target.boxx_floor * nav_value
+    # 擔保現金已補足的部分，BOXX 不必重複持有
+    boxx_needed = max(0.0, floor_value - locked)
     above_band = (
-        boxx_leg.value / nav_value > target.boxx_floor + target.boxx_tolerance + _EPS
+        boxx_leg.value / nav_value
+        > boxx_needed / nav_value + target.boxx_tolerance + _EPS
     )
-    shortfall = floor_value - (boxx_leg.value + cash)
+    shortfall = floor_value - (boxx_leg.value + cash + locked)
 
     if target.stock_first:
         proceeds = 0.0
@@ -620,7 +684,7 @@ def plan_core_rotation(
             proceeds = _sell_core(
                 long_legs, wanted, min_trade, orders, blocked, reasons
             )
-        need = floor_value - boxx_leg.value
+        need = boxx_needed - boxx_leg.value
         # 沒有出清核心時，單純補 BOXX 仍受整份最低行動金額限制
         if need > 0 and (proceeds > 0 or need >= min_action):
             _buy_boxx(boxx_leg, min(need, cash + proceeds), min_trade, orders)
@@ -662,7 +726,7 @@ def plan_core_rotation(
         boxx_max = 0
         if above_band:
             boxx_max = min(
-                _floor_shares((boxx_leg.value - floor_value) / boxx_leg.price),
+                _floor_shares((boxx_leg.value - boxx_needed) / boxx_leg.price),
                 _floor_shares(boxx_leg.quantity),
             )
         budget = cash_usable + boxx_max * boxx_leg.price
