@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 from datetime import date, timedelta
 from typing import Any, Optional
@@ -882,3 +883,236 @@ def test_blocked_rotation_not_repeated() -> None:
     assert repeat(None, True, locked) is False
     other = ra.allocation_target_key("B", target(regime="B"))
     assert repeat(other, True, locked) is False
+
+
+# ---------------------------------------------------------------------------
+# 擔保現金計入 BOXX 下限、未理會的卡片
+# ---------------------------------------------------------------------------
+
+
+def test_locked_cash_counts_toward_floor() -> None:
+    result = plan(
+        target(regime="C"), locked_cash=30_000, spy=spy(35_000), qqq=qqq(35_000)
+    )
+    assert (result.ok, result.orders) == (True, ())
+
+
+def test_locked_cash_partial_shortfall() -> None:
+    result = plan(
+        target(regime="C"), locked_cash=10_000, spy=spy(45_000), qqq=qqq(45_000)
+    )
+    assert orders(result) == {
+        ("SELL", "SPY", 20),
+        ("SELL", "QQQ", 40),
+        ("BUY", "BOXX", 200),
+    }
+
+
+def test_locked_cash_excess_boxx_keeps_floor() -> None:
+    result = plan(
+        target(regime="C"),
+        locked_cash=20_000,
+        boxx=boxx(40_000),
+        spy=spy(20_000),
+        qqq=qqq(20_000),
+    )
+    assert orders(result) == {
+        ("SELL", "BOXX", 300),
+        ("BUY", "SPY", 30),
+        ("BUY", "QQQ", 60),
+    }
+    assert 40_000 - 300 * 100 + 20_000 >= 0.30 * NAV
+
+
+def test_locked_cash_aggressive_tactical() -> None:
+    tgt = target(entry_aggressive=True, tactical_buffer=True)
+    result = plan(tgt, spendable_cash=20_000, locked_cash=10_000)
+    assert orders(result) == {("BUY", "BOXX", 50)}
+    # BOXX $20,000、擔保 $10,000：只需留 $5,000
+    held = plan(tgt, locked_cash=10_000, boxx=boxx(20_000))
+    assert orders(held) == {("SELL", "BOXX", 150)}
+
+
+def test_locked_cash_never_spent() -> None:
+    prices = {"SPY": 500.0, "QQQ": 250.0, "BOXX": 100.0}
+    values = (0.0, 5_000.0, 20_000.0, 40_000.0)
+    for floor in (0.0, 0.15, 0.30, 0.40):
+        for stock_first in (False, True):
+            tgt = ra.AllocationTarget(
+                True, floor, 0.05, not stock_first, True, stock_first, ()
+            )
+            needed = floor * NAV
+            for held, cash, locked, core in itertools.product(
+                values, values, values, (0.0, 40_000.0)
+            ):
+                result = plan(
+                    tgt,
+                    spendable_cash=cash,
+                    locked_cash=locked,
+                    boxx=boxx(held),
+                    spy=spy(core),
+                    qqq=qqq(core),
+                )
+                bought = sum(
+                    o.shares * prices[o.symbol]
+                    for o in result.orders
+                    if o.side == "BUY"
+                )
+                sold = sum(
+                    o.shares * prices[o.symbol]
+                    for o in result.orders
+                    if o.side == "SELL"
+                )
+                assert bought <= cash + sold + 1e-6
+                end_boxx = held + sum(
+                    (1 if o.side == "BUY" else -1) * o.shares * prices["BOXX"]
+                    for o in result.orders
+                    if o.symbol == "BOXX"
+                )
+                if held + locked >= needed:
+                    assert end_boxx + locked >= needed - 1e-6
+                if held + cash + locked >= needed:
+                    assert end_boxx + (cash + sold - bought) + locked >= needed - 1e-6
+
+
+@pytest.mark.parametrize(
+    "overrides,holdings,expected",
+    [
+        (
+            {},
+            {"boxx": boxx(12_000), "spy": spy(44_000), "qqq": qqq(44_000)},
+            {("SELL", "BOXX", 120), ("BUY", "SPY", 12), ("BUY", "QQQ", 24)},
+        ),
+        (
+            {"regime": "B"},
+            {"boxx": boxx(40_000)},
+            {("SELL", "BOXX", 400), ("BUY", "SPY", 40), ("BUY", "QQQ", 80)},
+        ),
+        (
+            {"regime": "C"},
+            {"spendable_cash": 10_000, "spy": spy(25_000), "qqq": qqq(25_000)},
+            {("SELL", "SPY", 20), ("SELL", "QQQ", 40), ("BUY", "BOXX", 300)},
+        ),
+        (
+            {"regime": "C"},
+            {"spendable_cash": 30_000, "boxx": boxx(20_000)},
+            {("BUY", "SPY", 20), ("BUY", "QQQ", 40)},
+        ),
+        (
+            {"entry_aggressive": True},
+            {"boxx": boxx(12_000), "spy": spy(44_000), "qqq": qqq(44_000)},
+            {("SELL", "BOXX", 120), ("SELL", "SPY", 88), ("SELL", "QQQ", 176)},
+        ),
+        (
+            {"entry_aggressive": True, "tactical_buffer": True},
+            {"spendable_cash": 20_000},
+            {("BUY", "BOXX", 150)},
+        ),
+        (
+            {"entry_aggressive": True, "tactical_buffer": True},
+            {"boxx": boxx(30_000), "spy": spy(35_000), "qqq": qqq(35_000)},
+            {("SELL", "BOXX", 150), ("SELL", "SPY", 70), ("SELL", "QQQ", 140)},
+        ),
+        (
+            {"regime": "B", "tactical_buffer": True},
+            {"boxx": boxx(30_000), "spy": spy(35_000), "qqq": qqq(35_000)},
+            {("SELL", "BOXX", 150), ("BUY", "SPY", 15), ("BUY", "QQQ", 30)},
+        ),
+    ],
+)
+def test_locked_cash_zero_is_unchanged(
+    overrides: dict[str, Any], holdings: dict[str, Any], expected: set[Any]
+) -> None:
+    # 期望值取自加入 `locked_cash` 前的實作
+    assert orders(plan(target(**overrides), **holdings)) == expected
+
+
+@pytest.mark.parametrize("bad", [None, math.nan, math.inf, True, -1.0])
+def test_locked_cash_invalid_refused(bad: Any) -> None:
+    result = plan(target(regime="C"), locked_cash=bad, spy=spy(50_000))
+    assert (result.ok, result.orders) == (False, ())
+    assert result.reasons == ("鎖定現金無效",)
+
+
+def test_ignored_rotation_rules() -> None:
+    held = {"BOXX": 100.0, "SPY": 50.0, "QQQ": 80.0}
+    sells = {("SPY", "SELL"), ("BOXX", "BUY")}
+
+    def ignored(**overrides: Any) -> bool:
+        kwargs: dict[str, Any] = {
+            "previous_key": "C|core_first|30",
+            "previous_date": day(3),
+            "previous_quantities": held,
+            "previous_orders": sells,
+            "current_key": "C|core_first|30",
+            "current_quantities": held,
+            "current_orders": set(sells),
+            "confirmed_since": day(1),
+            "target_changed_since": False,
+        }
+        kwargs.update(overrides)
+        return ra.is_ignored_rotation(**kwargs)
+
+    assert ignored() is True
+    assert ignored(current_key="B|core_first|0") is False
+    assert ignored(target_changed_since=True) is False
+    assert ignored(confirmed_since=day(4)) is False
+    assert ignored(confirmed_since=day(3)) is True
+    assert ignored(confirmed_since=None) is True
+    assert ignored(previous_quantities=None) is True
+    assert ignored(previous_orders=None) is True
+    assert ignored(previous_orders={("SPY", "BUY")}, current_orders=sells) is False
+    assert (
+        ignored(
+            previous_orders={("QQQ", "BUY")},
+            current_orders={("SPY", "BUY"), ("QQQ", "BUY")},
+        )
+        is True
+    )
+    assert (
+        ignored(
+            previous_orders={("SPY", "SELL"), ("QQQ", "SELL"), ("BOXX", "BUY")},
+            current_orders=sells,
+        )
+        is True
+    )
+    assert (
+        ignored(previous_orders={("BOXX", "SELL")}, current_orders={("BOXX", "BUY")})
+        is False
+    )
+    for symbol in held:
+        assert ignored(current_quantities={**held, symbol: held[symbol] - 1}) is False
+    assert ignored(current_quantities={**held, "SPY": 50.0 + 1e-9}) is True
+    assert ignored(current_quantities={"BOXX": 100.0}) is True
+    assert ignored(previous_quantities={"BOXX": 100.0}) is True
+
+
+@pytest.mark.parametrize(
+    "core,expected",
+    [(2_500.0, {("SELL", "SPY", 5), ("BUY", "BOXX", 10)}), (0.0, set())],
+)
+def test_aggressive_tactical_topup_min_action_exempt(
+    core: float, expected: set[Any]
+) -> None:
+    # BOXX 缺口 $1,000 低於最低行動金額 $3,000
+    tgt = target(entry_aggressive=True, tactical_buffer=True)
+    result = plan(
+        tgt,
+        spendable_cash=5_000,
+        boxx=boxx(14_000),
+        spy=spy(core),
+        min_action_usd=3_000.0,
+    )
+    assert orders(result) == expected
+
+
+@pytest.mark.parametrize(
+    "cash,expected",
+    [(1_700.0, set()), (1_900.0, {("BUY", "SPY", 1), ("BUY", "QQQ", 3)})],
+)
+def test_cash_only_fallback_respects_min_action(
+    cash: float, expected: set[Any]
+) -> None:
+    tgt = ra.AllocationTarget(True, 0.0, 0.0, True, True, False, ())
+    result = plan(tgt, spendable_cash=cash, boxx=boxx(300), min_action_usd=1_800.0)
+    assert orders(result) == expected
