@@ -36,6 +36,7 @@ from market_analysis.regime_profile import (
     REGIME_PROFILE_AGGRESSIVE,
     REGIME_PROFILE_CONSERVATIVE,
 )
+from services.core_rotation_service import CoreRotationDecision
 
 ET = ZoneInfo("America/New_York")
 WED = date(2026, 12, 2)  # 一般交易日（冬令）
@@ -349,6 +350,17 @@ def h() -> Generator[Harness, None, None]:
             "services.escape_valve_service.get_escape_valve_entry_block",
             new=AsyncMock(return_value=None),
         ),
+        # 核心輪動影子紀錄：不得碰真實資料庫與帳戶快照
+        patch(f"{M}.save_regime_intraday_c", new_callable=AsyncMock),
+        patch(f"{M}.load_rotation_market_context", new_callable=AsyncMock),
+        patch(
+            f"{M}.decide_core_rotation",
+            new=AsyncMock(
+                return_value=CoreRotationDecision(
+                    "NO_ACTION", None, None, None, None, ()
+                )
+            ),
+        ),
         patch(f"{M}.notify", new=AsyncMock(return_value=True)),
     ]
     started: list[Any] = []
@@ -367,6 +379,9 @@ def h() -> Generator[Harness, None, None]:
             "schedule": started[21],
             "update_status": started[20],
             "memory": started[1],
+            "save_c": started[-4],
+            "rotation_market": started[-3],
+            "decide": started[-2],
             "notify": started[-1],
         }
         yield harness

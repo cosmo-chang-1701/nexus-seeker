@@ -90,6 +90,7 @@ from database.cache import (
     save_kv_cache,
 )
 from database.calendar_cache import get_macro_month_status, read_macro_events_between
+from database.core_rotation_state import save_regime_intraday_c
 from database.holdings import get_holding_quantities_strict, get_user_holdings
 from database.notification_channels import NotificationKey
 from database.orders import get_all_active_orders, get_user_active_orders
@@ -230,6 +231,12 @@ from services import escape_valve_service
 from services import push_engine_position_sync as position_sync
 from services.account_snapshot import load_account_snapshot
 from services.bounded_cache import BoundedCache
+from services.core_rotation_service import (
+    CoreRotationDecision,
+    RotationMarketContext,
+    decide_core_rotation,
+    load_rotation_market_context,
+)
 from services.hy_oas_service import get_hy_oas_state
 from services.intraday_scanner_gate import filter_scanner_users
 from services.llm_service import is_memory_safe
@@ -263,6 +270,16 @@ NODE_CH4_VERIFY = "CH4_POST_CLOSE_VERIFY"
 NODE_STO_VERIFY = "STO_POST_CLOSE_VERIFY"
 NODE_POS_TAIL = "POS_TAIL_CONFIRM"
 NODE_POS_VERIFY = "POS_POST_CLOSE_VERIFY"
+NODE_ROTATION_SHADOW = "ROTATION_SHADOW"
+# 盤中體制 C 當日已寫入的記憶體記號
+NODE_REGIME_INTRADAY_C = "REGIME_INTRADAY_C"
+
+# 核心輪動影子紀錄的逾時（秒）：C 日寫入、單一使用者、整段評估、單檔報價年齡
+SHADOW_C_WRITE_TIMEOUT_SECONDS = 5.0
+SHADOW_USER_TIMEOUT_SECONDS = 15.0
+SHADOW_TOTAL_TIMEOUT_SECONDS = 60.0
+SHADOW_QUOTE_TIMEOUT_SECONDS = 2.0
+_SHADOW_QUOTE_SYMBOLS = ("BOXX", "SPY", "QQQ")
 
 # 乾跑日誌列的 event_kind
 EVENT_REGIME = "REGIME"
@@ -277,6 +294,8 @@ EVENT_OVERDUE = "OVERDUE_ACTION"
 EVENT_DATA_GAP = "EXIT_DATA_INVALID"
 EVENT_CH4_MACRO_KEEP = "CH4_MACRO_KEEP"
 EVENT_CORE_ROTATION = "CORE_ROTATION"
+# 僅供事後比對，刻意不列入 _CONTROL_EVENT_KINDS
+EVENT_ROTATION_SHADOW = "CORE_ROTATION_SHADOW"
 EVENT_CH4_TRAILING = "CH4_TRAILING_STOP"
 # 僅掃描控制面與日結去重所需的事件類別，避免高頻 CH1 / OPEX_REEVAL 列填滿 LOG_SCAN_LIMIT
 _CONTROL_EVENT_KINDS: tuple[str, ...] = (
@@ -804,6 +823,8 @@ class PushEngineDryRunCog(commands.Cog):
                 self._phase_cc_sell,
                 self._phase_opex_archive,
                 self._phase_opex_reeval,
+                # 必須排最後：影子紀錄不得延後任何卡片
+                self._phase_rotation_shadow,
             )
             for phase in phases:
                 try:
@@ -4498,6 +4519,144 @@ class PushEngineDryRunCog(commands.Cog):
                     },
                 )
             self._overdue_seen[row_key] = True
+
+    # ── 核心輪動影子紀錄：只寫紀錄，不推播、不佔額度、不寫冷卻 ──────────
+    async def _phase_rotation_shadow(self, tick: _Tick) -> None:
+        """記錄盤中體制 C 日期；10:00 視窗內每程序每日記一次新輪動規則的建議。"""
+        await self._record_intraday_c(tick)
+        window = _window(tick.trade_date, EXECUTION_ET, EXECUTION_WINDOW_END)
+        if not _in_window(tick.now_et, window) or self._node_done(
+            NODE_ROTATION_SHADOW, tick
+        ):
+            return
+        pending: list[int] = []
+        try:
+            await asyncio.wait_for(
+                self._rotation_shadow_all(tick, pending),
+                timeout=SHADOW_TOTAL_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            if pending:
+                logger.warning(
+                    f"[PushEngineDryRun] 輪動影子紀錄整段逾時，未評估的使用者: {pending}"
+                )
+            else:
+                # 清單未讀到（下一輪重試），或逾時時已無待評估者
+                logger.warning(
+                    "[PushEngineDryRun] 輪動影子紀錄整段逾時，無未評估使用者可列出"
+                )
+
+    async def _record_intraday_c(self, tick: _Tick) -> None:
+        decision = tick.regime_decision
+        if (
+            not self._in_regular_session(tick)
+            or decision is None
+            or decision.regime != "C"
+            or self._node_done(NODE_REGIME_INTRADAY_C, tick)
+        ):
+            return
+        try:
+            await asyncio.wait_for(
+                save_regime_intraday_c(tick.trade_date),
+                timeout=SHADOW_C_WRITE_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 寫入盤中體制 C 日期失敗，下一輪重試: "
+                f"{type(exc).__name__}"
+            )
+            return
+        self._mark_node(NODE_REGIME_INTRADAY_C, tick)
+
+    async def _rotation_shadow_all(self, tick: _Tick, pending: list[int]) -> None:
+        """`pending` 供呼叫端在整段逾時時得知尚未評估的使用者。"""
+        users = await self._all_user_ids()
+        if users is None:
+            return
+        pending.extend(users)
+        # 不論結果只嘗試一次
+        self._mark_node(NODE_ROTATION_SHADOW, tick)
+        regime = tick.regime_decision or await self._live_regime(tick)
+        market = await load_rotation_market_context(
+            live_regime=regime.regime,
+            spx_buffer_pct=regime.spx_buffer_pct,
+            now=tick.now_et,
+        )
+        for user_id in users:
+            try:
+                await asyncio.wait_for(
+                    self._rotation_shadow_user(tick, user_id, market),
+                    timeout=SHADOW_USER_TIMEOUT_SECONDS,
+                )
+            except Exception as exc:
+                # 只記例外類型：訊息可能含淨值、現金或股數
+                logger.warning(
+                    f"[PushEngineDryRun] 使用者 {user_id} 輪動影子紀錄失敗: "
+                    f"{type(exc).__name__}"
+                )
+            pending.remove(user_id)
+
+    async def _rotation_shadow_user(
+        self, tick: _Tick, user_id: int, market: RotationMarketContext
+    ) -> None:
+        decision: CoreRotationDecision = await decide_core_rotation(
+            self.bot, user_id, market=market
+        )
+        logger.info(
+            f"[PushEngineDryRun] 輪動影子紀錄 uid={user_id} "
+            f"status={decision.status} target={decision.target_key}"
+        )
+        plan = decision.plan
+        # 報價年齡只寫入稽核日誌，日誌關閉時不另外抓報價
+        quote_ages = (
+            await self._shadow_quote_ages()
+            if getattr(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False)
+            else {}
+        )
+        await self._record(
+            tick,
+            user_id=user_id,
+            event_kind=EVENT_ROTATION_SHADOW,
+            verdict=VERDICT_INFO,
+            reasons=decision.reasons,
+            payload={
+                "status": decision.status,
+                "regime": decision.regime,
+                "target_key": decision.target_key,
+                "boxx_floor": (
+                    None
+                    if decision.target is None
+                    else _json_safe(decision.target.boxx_floor)
+                ),
+                "orders": [
+                    {"symbol": o.symbol, "side": o.side, "shares": o.shares}
+                    for o in (plan.orders if plan is not None else ())
+                ],
+                "cc_blocked": [
+                    {"symbol": symbol, "shares": shares}
+                    for symbol, shares in (plan.cc_blocked if plan is not None else ())
+                ],
+                "quote_age_seconds": quote_ages,
+            },
+        )
+
+    async def _shadow_quote_ages(self) -> dict[str, Optional[int]]:
+        """紀錄當下三檔報價的年齡（秒，沿用報價快取）；讀不到為 None。"""
+        ages: dict[str, Optional[int]] = {}
+        for symbol in _SHADOW_QUOTE_SYMBOLS:
+            try:
+                quote = await asyncio.wait_for(
+                    get_quote(symbol), timeout=SHADOW_QUOTE_TIMEOUT_SECONDS
+                )
+                stamp = _finite(quote.get("t")) if quote else None
+            except Exception:
+                stamp = None
+            ages[symbol] = (
+                None
+                if stamp is None or stamp <= 0
+                else round(datetime.now(ET_TZ).timestamp() - stamp)
+            )
+        return ages
 
 
 async def _find_contract_row(
