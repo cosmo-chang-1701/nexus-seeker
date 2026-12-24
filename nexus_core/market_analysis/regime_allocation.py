@@ -53,6 +53,8 @@ TOLERANCE_ZERO_FLOOR = 0.10
 TOLERANCE_WITH_FLOOR = 0.05
 
 DEFAULT_MIN_TRADE_USD = 500.0
+# 整份輪動單的最低行動金額占淨值比例（小數）
+MIN_TRADE_NAV_PCT = 0.01
 
 _EPS = 1e-9
 
@@ -110,12 +112,16 @@ class RotationOrder:
 
 @dataclass(frozen=True)
 class RotationPlan:
-    """`cc_blocked` 為（代號，因 CC 鎖定而無法賣出的股數）。"""
+    """`cc_blocked` 為（代號，因 CC 鎖定而無法賣出的股數）。
+
+    `short_legs` 為因空頭部位而不產生指令的核心代號。
+    """
 
     ok: bool
     orders: tuple[RotationOrder, ...]
     cc_blocked: tuple[tuple[str, int], ...]
     reasons: tuple[str, ...]
+    short_legs: tuple[str, ...] = ()
 
 
 def _finite(value: Any) -> Optional[float]:
@@ -345,6 +351,7 @@ def resolve_allocation_target(
     """決定 BOXX 下限與核心可否買賣；任何必要輸入未知即拒絕。
 
     `critical_zone` 取自 `confirm_critical_zone`，僅作用於體制 A 保守模式。
+    臨界區尚未確認但即時緩衝 < +0.50% 時，暫停買進核心。
     """
     reasons: list[str] = []
     if regime not in ("A", "B", "C"):
@@ -397,8 +404,20 @@ def resolve_allocation_target(
     floor = max(floors)
 
     fault = valve_from_fault is not False
+    buffer = _finite(spx_buffer_pct)
+    # 與 `confirm_critical_zone` 相同的邊界判定
+    unconfirmed_critical = (
+        regime == "A"
+        and not aggressive
+        and critical_zone is False
+        and buffer is not None
+        and buffer < CRITICAL_BUFFER_PCT - _EPS
+    )
+    if unconfirmed_critical:
+        reasons.append("SPX 緩衝低於 +0.50%、臨界區尚未確認，暫停買進 SPY／QQQ")
     allow_buy = not (
         aggressive
+        or unconfirmed_critical
         or fault
         or tier == TIER_SYSTEMIC
         or (valve_blocked and valve_core_refill is not True)
@@ -410,8 +429,14 @@ def resolve_allocation_target(
         allow_core_buy=allow_buy,
         allow_core_sell=not fault,
         stock_first=aggressive,
-        reasons=(),
+        reasons=tuple(reasons),
     )
+
+
+def allocation_target_key(regime: RegimeName, target: AllocationTarget) -> str:
+    """目標的穩定識別字串：體制、個股或核心優先、BOXX 下限整數百分比。"""
+    priority = "stock_first" if target.stock_first else "core_first"
+    return f"{regime}|{priority}|{round(target.boxx_floor * 100)}"
 
 
 # ---------------------------------------------------------------------------
@@ -452,6 +477,29 @@ def _parse_leg(leg: LegInput, symbols: tuple[str, ...]) -> Optional[_Leg]:
 
 def _refused(reason: str) -> RotationPlan:
     return RotationPlan(False, (), (), (reason,))
+
+
+def resolve_min_trade_usd(nav: Optional[float]) -> Optional[float]:
+    """整份輪動單的最低行動金額：500 美元與淨值 1% 取大者；淨值無效回傳 None。"""
+    value = _finite(nav)
+    if value is None or value <= 0:
+        return None
+    return max(DEFAULT_MIN_TRADE_USD, value * MIN_TRADE_NAV_PCT)
+
+
+def is_repeat_of_blocked_rotation(
+    *,
+    previous_key: Optional[str],
+    previous_blocked: bool,
+    current_key: str,
+    plan: RotationPlan,
+) -> bool:
+    """同一目標上次受阻、本次仍有 CC 鎖定或空頭腿時回傳 True（不應重送）。"""
+    return (
+        previous_key == current_key
+        and previous_blocked
+        and bool(plan.cc_blocked or plan.short_legs)
+    )
 
 
 def _sell_core(
@@ -518,10 +566,13 @@ def plan_core_rotation(
     spy: LegInput,
     qqq: LegInput,
     min_trade_usd: float = DEFAULT_MIN_TRADE_USD,
+    min_action_usd: Optional[float] = None,
 ) -> RotationPlan:
     """依配置目標產生整股指令；任何必要輸入無效即整份拒絕。
 
     `stock_first`（體制 A 積極）時核心目標為 0，賣出款保留現金，僅補足 BOXX 下限。
+    `min_trade_usd` 為單筆下限；`min_action_usd` 比對整份缺口或整份閒置預算
+    （非各腿），積極模式出清核心不受其限制。
     """
     if not target.ok:
         return _refused("配置目標不可用：" + "；".join(target.reasons))
@@ -534,6 +585,9 @@ def plan_core_rotation(
     min_trade = _finite(min_trade_usd)
     if min_trade is None or min_trade < 0:
         return _refused("最低交易金額無效")
+    min_action = 0.0 if min_action_usd is None else _finite(min_action_usd)
+    if min_action is None or min_action < 0:
+        return _refused("最低行動金額無效")
     boxx_leg = _parse_leg(boxx, (BOXX_SYMBOL,))
     spy_leg = _parse_leg(spy, ("SPY",))
     qqq_leg = _parse_leg(qqq, ("QQQ",))
@@ -567,7 +621,8 @@ def plan_core_rotation(
                 long_legs, wanted, min_trade, orders, blocked, reasons
             )
         need = floor_value - boxx_leg.value
-        if need > 0:
+        # 沒有出清核心時，單純補 BOXX 仍受整份最低行動金額限制
+        if need > 0 and (proceeds > 0 or need >= min_action):
             _buy_boxx(boxx_leg, min(need, cash + proceeds), min_trade, orders)
         elif above_band and target.allow_core_sell:
             shares = min(
@@ -576,7 +631,7 @@ def plan_core_rotation(
             )
             if shares > 0 and shares * boxx_leg.price >= min_trade:
                 orders.append(RotationOrder(BOXX_SYMBOL, "SELL", shares))
-    elif shortfall > _EPS and shortfall >= min_trade:
+    elif shortfall > _EPS and shortfall >= max(min_trade, min_action):
         proceeds = 0.0
         capacity = 0.0
         if target.allow_core_sell:
@@ -611,6 +666,8 @@ def plan_core_rotation(
                 _floor_shares(boxx_leg.quantity),
             )
         budget = cash_usable + boxx_max * boxx_leg.price
+        if budget < min_action:
+            budget = 0.0
         buys = _core_buys(long_legs, budget, has_short_leg, min_trade)
         need = sum(shares * leg.price for leg, shares in buys) - cash_usable
         boxx_shares = 0
@@ -619,9 +676,11 @@ def plan_core_rotation(
             if boxx_shares * boxx_leg.price < min_trade:
                 # BOXX 賣單低於最低金額：改為只用現金買核心
                 boxx_shares = 0
-                buys = _core_buys(long_legs, cash_usable, has_short_leg, min_trade)
+                cash_budget = cash_usable if cash_usable >= min_action else 0.0
+                buys = _core_buys(long_legs, cash_budget, has_short_leg, min_trade)
         if boxx_shares > 0:
             orders.append(RotationOrder(BOXX_SYMBOL, "SELL", boxx_shares))
         orders.extend(RotationOrder(leg.symbol, "BUY", shares) for leg, shares in buys)
 
-    return RotationPlan(True, tuple(orders), tuple(blocked), tuple(reasons))
+    short_legs = tuple(leg.symbol for leg in (spy_leg, qqq_leg) if leg.quantity < 0)
+    return RotationPlan(True, tuple(orders), tuple(blocked), tuple(reasons), short_legs)
