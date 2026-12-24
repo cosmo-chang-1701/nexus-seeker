@@ -19,6 +19,7 @@ from database.cache import get_kv_cache
 from database.holdings import _strict_quantity, get_holding_quantities_strict
 from database.mdd_guard_state import list_trade_metadata
 from database.user_settings import get_cash_reserve_strict
+from market_analysis.payout_coverage import short_put_collateral
 from market_analysis.push_engine.capital_guard import CORE_BASE_INDEX_SYMBOLS
 from market_analysis.trading_orchestration import (
     SAFETY_PAYOUT_BASE,
@@ -70,6 +71,8 @@ class AccountSnapshot:
         None  # 核心指數基地（SPY／QQQ）市值；未讀取或失敗為 None
     )
     rotation_legs: Optional[dict[str, RotationLeg]] = None  # 未要求時為 None
+    # 短 put 占用的擔保金（美元）；None = 未要求或未知
+    short_put_collateral: Optional[float] = None
 
 
 def _finite(value: Any) -> Optional[float]:
@@ -136,12 +139,58 @@ def _cc_locked_shares(
     return _finite(locked)
 
 
+def _put_collateral(
+    rows: Sequence[tuple[str, Optional[str]]], today: date
+) -> Optional[float]:
+    """全部標的未到期（含當日到期）短 put 的擔保金；任一列無法判讀回傳 None。
+
+    先逐列嚴格驗證，再交由 short_put_collateral 做價差配對（僅限同標的、同到期）。
+    """
+    puts: list[dict[str, Any]] = []
+    for row_symbol, raw_metadata in rows:
+        try:
+            meta = json.loads(raw_metadata or "")
+            opt_type = str(meta.get("opt_type") or "").lower()
+        except (ValueError, TypeError, AttributeError):
+            return None
+        if opt_type == "call":
+            continue
+        if opt_type != "put":
+            return None
+        try:
+            expiry = date.fromisoformat(str(meta.get("expiry")))
+        except ValueError:
+            return None
+        if expiry < today:
+            continue
+        quantity = _strict_quantity(raw_metadata)
+        strike = _positive(meta.get("strike"))
+        if (
+            quantity is None
+            or quantity == 0.0
+            or not quantity.is_integer()
+            or strike is None
+        ):
+            return None
+        puts.append(
+            {
+                "symbol": row_symbol,
+                "opt_type": opt_type,
+                "expiry": expiry.isoformat(),
+                "strike": strike,
+                "quantity": quantity,
+            }
+        )
+    return _finite(short_put_collateral(puts))
+
+
 async def _load_rotation_legs(
     user_id: int,
     holdings: Optional[dict[str, Optional[float]]],
     boxx_quote: tuple[Optional[float], Optional[int]],
     today: date,
-) -> dict[str, RotationLeg]:
+) -> tuple[dict[str, RotationLeg], Optional[float]]:
+    """回傳 (輪動部位, 短 put 擔保金)；期權列只讀一次。"""
     rows: Optional[list[tuple[str, Optional[str]]]]
     try:
         rows = await asyncio.to_thread(list_trade_metadata, user_id)
@@ -161,7 +210,7 @@ async def _load_rotation_legs(
                 None if rows is None else _cc_locked_shares(symbol, rows, today)
             ),
         )
-    return legs
+    return legs, None if rows is None else _put_collateral(rows, today)
 
 
 async def _load_core_index_equity(
@@ -291,9 +340,10 @@ async def load_account_snapshot(
         reasons.append(_REASON_BOXX_QUOTE)
 
     rotation_legs: Optional[dict[str, RotationLeg]] = None
+    put_collateral: Optional[float] = None
     if need_rotation_legs:
         # today 僅供測試注入；預設為美東日期
-        rotation_legs = await _load_rotation_legs(
+        rotation_legs, put_collateral = await _load_rotation_legs(
             user_id,
             holdings,
             boxx_quote,
@@ -339,4 +389,5 @@ async def load_account_snapshot(
         cash=_finite(cash),
         core_index_equity=core_index_equity,
         rotation_legs=rotation_legs,
+        short_put_collateral=put_collateral,
     )

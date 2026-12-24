@@ -19,6 +19,7 @@ from cogs.trading import push_engine_ch1 as ch1
 from cogs.trading import push_engine_dry_run as mod
 from cogs.trading.push_engine_dry_run import PushEngineDryRunCog
 from database import push_engine_state as push_state
+from market_analysis.hy_oas_throttle import INITIAL_HY_OAS_STATE, TIER_REDUCE
 from market_analysis.push_engine.channel4_catalyst_rebound import (
     Ch4Evaluation,
     evaluate_channel4 as real_evaluate_channel4,
@@ -249,7 +250,7 @@ async def test_scenario_c_core_index_equity_does_not_crowd_out_ch4_inputs(
 async def test_scenario_c_regime_switch_emits_core_rotation_and_protects_red_line(
     h: Harness, kv: dict[str, Any]
 ) -> None:
-    """體制 B → A（BOXX→SPY/QQQ）與 A → B（SPY/QQQ→BOXX）皆產出排程建議卡並嚴守 $13,000 紅線。"""
+    """體制 B → A 產出 BOXX→SPY/QQQ 排程建議卡並嚴守 $13,000 紅線；A → B 撤回卡暫停。"""
     snap_b_to_a = AccountSnapshot(
         nav=100_000.0,
         boxx_shares=100.0,
@@ -296,7 +297,7 @@ async def test_scenario_c_regime_switch_emits_core_rotation_and_protects_red_lin
         notify_call.kwargs["dedup_key"] == "push_live_core_rotation_1_B_to_A_2026-12-02"
     )
 
-    # 2. A → B
+    # 2. A → B：撤回卡暫停
     h.mocks["notify"].reset_mock()
     h.inputs = INPUTS_B
     with patch(
@@ -304,15 +305,78 @@ async def test_scenario_c_regime_switch_emits_core_rotation_and_protects_red_lin
     ):
         await cog.run_tick(at(WED, 11, 10))
 
-    rows = h.log_entries(mod.EVENT_CORE_ROTATION)
-    assert len(rows) == 2
-    assert rows[1]["payload"]["direction"] == "CORE_TO_BOXX"
-    assert rows[1]["payload"]["amount"] == 30_000.0
-    notify_call = h.mocks["notify"].await_args
-    assert notify_call.args[2] == "push_engine_p2_watch"
-    assert (
-        notify_call.kwargs["dedup_key"] == "push_live_core_rotation_1_A_to_B_2026-12-02"
+    assert len(h.log_entries(mod.EVENT_CORE_ROTATION)) == 1
+    h.mocks["notify"].assert_not_awaited()
+
+
+_HELD_CORE_SNAP = AccountSnapshot(
+    nav=100_000.0,
+    boxx_shares=0.0,
+    boxx_price=100.0,
+    held_qty={},
+    red_line=13_000.0,
+    unknown_reasons=(),
+    non_boxx_equity=30_000.0,
+    cash=13_000.0,
+    core_index_equity=30_000.0,
+)
+
+
+@pytest.mark.parametrize("new_regime", ["B", "C"])
+async def test_regime_switch_core_withdraw_muted(
+    h: Harness, kv: dict[str, Any], new_regime: str
+) -> None:
+    """A → B／C 不推播撤回卡、不留待辦，之後的 tick 也不補送。"""
+    load = AsyncMock(return_value=_HELD_CORE_SNAP)
+    cog = h.new_cog()
+    with patch(f"{mod.__name__}.load_account_snapshot", new=load):
+        h.inputs = INPUTS_A
+        await cog.run_tick(at(WED, 11, 0))
+        h.inputs = (
+            INPUTS_B
+            if new_regime == "B"
+            else regime_inputs(490.0, 500.0, vix=30.0, vts=1.10)
+        )
+        await cog.run_tick(at(WED, 11, 5))
+        await cog.run_tick(at(WED, 11, 10))
+
+    assert [r["payload"]["regime"] for r in h.log_entries(mod.EVENT_REGIME)] == [
+        "A",
+        new_regime,
+    ]
+    assert h.log_entries(mod.EVENT_CORE_ROTATION) == []
+    assert kv.get(_PENDING) is None
+    assert cog._pending_core_rotation_from is None
+    assert len(cog._core_rotation_seen) == 0
+    assert not any(
+        str(call.kwargs.get("dedup_key", "")).startswith("push_live_core_rotation")
+        for call in h.mocks["notify"].await_args_list
     )
+
+
+async def test_hy_oas_core_withdraw_still_sent(h: Harness, kv: dict[str, Any]) -> None:
+    """靜音的切換之後 HY OAS 升至實質減碼，撤回卡照常推播。"""
+    hy = AsyncMock(return_value=INITIAL_HY_OAS_STATE)
+    cog = h.new_cog()
+    with patch.object(mod, "get_hy_oas_state", hy), patch(
+        f"{mod.__name__}.load_account_snapshot",
+        new=AsyncMock(return_value=_HELD_CORE_SNAP),
+    ):
+        h.inputs = INPUTS_A
+        await cog.run_tick(at(WED, 11, 0))
+        h.inputs = INPUTS_B
+        await cog.run_tick(at(WED, 11, 5))
+        assert h.log_entries(mod.EVENT_CORE_ROTATION) == []
+        hy.return_value = replace(INITIAL_HY_OAS_STATE, effective_tier=TIER_REDUCE)
+        await cog.run_tick(at(WED, 11, 10))
+
+    rows = h.log_entries(mod.EVENT_CORE_ROTATION)
+    assert [r["payload"]["direction"] for r in rows] == ["CORE_TO_BOXX"]
+    assert rows[0]["payload"]["hy_oas_triggered"] is True
+    h.mocks["notify"].assert_awaited()
+    assert "push_live_core_rotation_hy_1_2026-12-02" in [
+        call.kwargs.get("dedup_key") for call in h.mocks["notify"].await_args_list
+    ]
 
 
 async def test_core_rotation_snapshot_failure_does_not_block_phase_regime(

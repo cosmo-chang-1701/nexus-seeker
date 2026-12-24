@@ -50,7 +50,7 @@
 | | | `advisory_core_levels` | 顧問模式目標區位階告知（去重鍵 `advisory_exit_{uid}_{SYMBOL}_{EXIT_TIER}_{YYYYMMDD}`） |
 | 📡 盤中情報 | `INTEL` | `telemetry_orders` | 待成交掛單遙測對齊 |
 | | | `alpha_market_signals` | 僅 DDP（戴維斯雙擊；廉價期權推播與 Gamma Squeeze SPEAR 已退役） |
-| | | `push_engine_p2_watch` | 🔭 推播引擎 P2 觀察與排程（`INTRADAY`、預設開啟）：承載通道 1 回踩埋伏／即期週選釘住觀察（`push_live_ch1_p2_`）、通道 3 逼近觀察（`push_live_ch3_p2_`）、T+1 確認突破觀察／升級觀察卡（`push_live_t1_p2_`／`push_live_t1_fund_`）、**STO 盤中暫定封頂警示卡（`push_live_sto_p2_`）、翻多前哨「蓄力強勢股觀察」卡（`push_live_preflip_p2_`，僅在即時體制允許通道 4 時）**與 BOXX 歸集排程卡（`push_live_boxx_`） |
+| | | `push_engine_p2_watch` | 🔭 推播引擎 P2 觀察與排程（`INTRADAY`、預設開啟）：承載通道 1 回踩埋伏／即期週選釘住觀察（`push_live_ch1_p2_`）、通道 3 逼近觀察（`push_live_ch3_p2_`）、T+1 確認突破觀察／升級觀察卡（`push_live_t1_p2_`／`push_live_t1_fund_`）、**STO 盤中暫定封頂警示卡（`push_live_sto_p2_`）、翻多前哨「蓄力強勢股觀察」卡（`push_live_preflip_p2_`，僅在即時體制允許通道 4 時）**與 BOXX 歸集排程卡（`push_live_boxx_`）；另承載核心基地輪動卡（`push_live_core_rotation_`：B／C→A 回補與 HY OAS 節流撤回）。**體制 A→B／C 的「SPY／QQQ 撤回 BOXX」卡暫停推播，待新輪動卡上線**（不排隊、不重試、不影響之後的 HY OAS 撤回卡）。HY OAS 狀態讀取失敗時，卡片原因顯示「HY OAS 資料不可用（保守處理）」而非燈號 |
 | | | **卡片標題模式標籤** | 推播引擎各卡標題以 `[保守模式 10.0%]`／`[積極模式 16.0%]` 為前綴（`apply_mode_label`）：P0 卡（含停損觸價卡、−3x 與 CC 平倉排程卡）取守門參數組、P1／P2 卡與 T+1 准入卡取進場參數組；標籤讀取失敗退回保守標籤、不阻擋送出；僅標示，不改變任何切換機制。卡文中僅有 ET 的時間另加註 UTC+8 換算，所有時間窗未更動 |
 | 🌐 全天候情報 | `INTEL` | `alpha_wti_oil` | WTI 原油（自訂門檻） |
 | 📋 定時戰報與系統 | `BRIEFING` | `briefing_pre_market`、`briefing_post_market` | 盤前／盤後戰報 |
@@ -133,13 +133,13 @@
 | :--- | :---: | :--- |
 | 動態轉倉：開倉／加碼／核心部署 | **攔截** | `escape_valve_block_reason()` 攔截 `action` ∈ `{OPEN_PYRAMID, OPEN_SHORT}` 與 `scenario` ∈ `{CORE_DEPLOYMENT, PYRAMID_ADD, SHORT_ENTRY}`；帶 `is_covered_call_overlay` 的 Covered Call 賣出卡（掛在 `CORE_DEPLOYMENT` 下）除外，卡片與未啟動時相同 |
 | 動態轉倉：`BUY_PROTECTIVE_PUT`、`HEDGE_TIER1`／`HEDGE_TIER2`（含避險腿） | **放行（不改寫）** | 指令與未啟動時完全相同 |
-| 動態轉倉：`LIQUIDATE`／`REDUCE`／`HOLD` 輪動卡 | **放行（轉 BOXX）** | `redirect_exit_instruction()` 附「逃生閥啟動：賣出後資金一律轉入 BOXX」；HOLD 版面顯示「轉入 BOXX（逃生閥）」；`anti_washout.py` 同樣不輪動，DTE ≤ 1 末日結算只平倉、不建議展期同標的新合約 |
+| 動態轉倉：`LIQUIDATE`／`REDUCE`／`HOLD` 輪動卡 | **放行（轉 BOXX）** | `redirect_exit_instruction()` 附「逃生閥啟動：賣出後資金一律轉入 BOXX」；警語只加在實際賣出（`LIQUIDATE`／`REDUCE`）的卡片，原本就轉入現金等價物的 HOLD 卡不附（監控層需改寫非現金轉入目標時仍附）；HOLD 版面顯示「轉入 BOXX（逃生閥）」；`anti_washout.py` 同樣不輪動，DTE ≤ 1 末日結算只平倉、不建議展期同標的新合約 |
 | Covered Call 備兌解鎖推薦、`CC_SELL`、`CC_CLOSE` | **放行** | 不受逃生閥限制 |
 | T+1 確認突破進場卡 | **攔截** | P1 與 P2 皆不推播、不認領 `wall_break_t1_sent` |
 | 自動掃描 DDP | **攔截** | 比照紅燈使用者（不寫財季去重）；手動強制掃描不變 |
 | 配置偏離「移入股票」提醒 | **攔截** | 狀態不推進，解除後補送；「移出股票」照常 |
 | 推播引擎靜默防火牆 | **攔截（含 P0）** | `ESCAPE_VALVE_BLOCKED_KINDS`：`NEW_POSITION`、`ADD_POSITION`、`MINUS3X_BUY` |
-| 核心輪動 `BOXX_TO_CORE` | **攔截** | 風控封鎖視為該次轉入已處理（不補送）；讀取失敗則不推播並重試。`CORE_TO_BOXX` 照常 |
+| 核心輪動 `BOXX_TO_CORE` | **攔截** | 風控封鎖視為該次轉入已處理（不補送）；讀取失敗則不推播並重試。`CORE_TO_BOXX` 僅剩 HY OAS 節流觸發者，照常（體制 A→B／C 撤回卡暫停推播） |
 | BOXX 歸集排程 | **略過 SPY／QQQ 泊車** | 改走一般 BOXX 歸集 |
 | 盤前／盤後簡報體制欄位（`briefing_*`） | **改寫輪動行** | 體制切換時建議為 `BOXX_TO_CORE`，或未切換而可泊入核心時，該行改為「逃生閥啟動：暫停轉泊核心指數，維持 BOXX」（含讀取失敗）；其他體制切換（含 `CORE_TO_BOXX`）一律顯示「核心輪動：新配置規則上線前暫不建議」 |
 | 掛單遙測上調價格（`telemetry_orders`） | **放行** | 僅調整既有委託價格、不增加數量，與紅燈鎖定期間相同 |

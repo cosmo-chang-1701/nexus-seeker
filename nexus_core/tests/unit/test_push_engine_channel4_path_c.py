@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from market_analysis.hy_oas_throttle import TIER_CAUTION, tier_badge
 from market_analysis.push_engine.channel4_catalyst_rebound import (
     Ch4Evaluation,
     Ch4PathCInputs,
@@ -457,3 +458,26 @@ def test_invalid_spot_vetoed() -> None:
     ev = _eval(spot=math.nan)
     assert ev.status == "VETOED"
     assert ev.ch4_path == "C"
+
+
+def test_path_c_unavailable_hy_note_has_no_badge() -> None:
+    def _run(available: bool) -> Ch4Evaluation:
+        return evaluate_channel4_path_c(
+            _inputs(),
+            REGIME_A,
+            NOW_ET,
+            hy_oas_tier=TIER_CAUTION,
+            hy_oas_hysteresis_locked=True,
+            hy_oas_available=available,
+        )
+
+    unavailable, real = _run(False), _run(True)
+    assert real.status == "ENTRY"
+    assert tier_badge(TIER_CAUTION) in "\n".join(real.notes)
+    text = "\n".join((*unavailable.notes, *unavailable.reasons))
+    assert "HY OAS 資料不可用（保守處理）" in text
+    assert tier_badge(TIER_CAUTION) not in text
+    assert (unavailable.status, unavailable.target_shares) == (
+        real.status,
+        real.target_shares,
+    )

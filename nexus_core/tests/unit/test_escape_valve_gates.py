@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -15,6 +16,7 @@ import pytest
 
 from cogs.trading import push_engine_dry_run as mod
 from market_analysis.dynamic_rollover import DynamicRolloverEngine
+from market_analysis.hy_oas_throttle import INITIAL_HY_OAS_STATE, TIER_REDUCE
 from market_analysis.dynamic_rollover.anti_washout import (
     _net_and_build_rebalance_instruction,
 )
@@ -39,6 +41,7 @@ from services.escape_valve_service import (
 from tests.unit import test_allocation_drift_service as drift
 from tests.unit import test_mdd_lockout_wiring as wiring
 from tests.unit import test_regime_hedge_engine as hedge
+from tests.unit import test_rollover_breakeven_gate as breakeven
 from tests.unit import test_wall_break_pipeline as wall
 from tests.unit.test_push_engine_beat_the_market_wiring import _b_then_a, kv
 from tests.unit.test_push_engine_dry_run import (
@@ -201,8 +204,12 @@ async def test_boxx_to_core_read_failure_retries(
 async def test_core_to_boxx_still_sent(
     h: Harness, kv: dict[str, Any], mode: str
 ) -> None:
+    """HY OAS 觸發的撤回卡不受逃生閥限制（體制切換撤回卡已暫停）。"""
     cog = h.new_cog()
-    with _blocked(mode), _snapshot(_TO_BOXX):
+    hy = AsyncMock(
+        return_value=replace(INITIAL_HY_OAS_STATE, effective_tier=TIER_REDUCE)
+    )
+    with _blocked(mode), _snapshot(_TO_BOXX), patch.object(mod, "get_hy_oas_state", hy):
         h.inputs = INPUTS_A
         await cog.run_tick(at(WED, 11, 0))
         h.inputs = INPUTS_B
@@ -381,6 +388,16 @@ async def test_stop_exit_targets_boxx_under_valve(mode: str) -> None:
     assert (ins["action"], ins["sell_ratio"]) == ("LIQUIDATE", 1.0)
     assert ins["target_core"] == "BOXX"
     assert ESCAPE_VALVE_EXIT_NOTE in ins["reason"]
+
+
+async def test_hold_under_valve_has_no_exit_note() -> None:
+    """保本上移停損的 HOLD 卡沒有賣出動作，不附逃生閥警語。"""
+    valve = AsyncMock(return_value=EscapeValveBlock(_REASON, False))
+    with wiring._lockout(False), patch(_GET, new=valve):
+        out, _ = await breakeven._run(105.0, fetched=5.0)
+    valve.assert_awaited()
+    assert [i["action"] for i in out] == ["HOLD"]
+    assert ESCAPE_VALVE_EXIT_NOTE not in wiring._all_text(out[0])
 
 
 @pytest.mark.parametrize("mode", _MODES)

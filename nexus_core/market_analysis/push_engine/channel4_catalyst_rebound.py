@@ -69,6 +69,7 @@ from market_analysis.push_engine.common import (
 )
 from market_analysis.push_engine.entry_geometry import ch4_momentum_paths
 from market_analysis.push_engine.router import (
+    HY_OAS_UNAVAILABLE_LABEL,
     RegimeDecision,
     is_channel4_force_liquidate,
 )
@@ -495,6 +496,7 @@ def evaluate_channel4(
     guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
     hy_oas_tier: Optional[HyOasTier] = None,
     hy_oas_hysteresis_locked: bool = False,
+    hy_oas_available: bool = True,
 ) -> EntryEvaluation:
     """評估通道 4 催化劑反彈戰術零股進場；回傳 ENTRY／VETOED／BLOCKED。"""
     today_et = to_et(now).date()
@@ -789,10 +791,15 @@ def evaluate_channel4(
     eff_nominal_cap_pct = profile.ch4_max_nominal_pct
     eff_max_loss_pct = profile.ch4_max_loss_pct_nav
     if eff_tier in (TIER_CAUTION, TIER_REDUCE):
+        hy_label = (
+            f"HY OAS {tier_badge(eff_tier)} 節流"
+            if hy_oas_available
+            else HY_OAS_UNAVAILABLE_LABEL
+        )
         eff_nominal_cap_pct = min(eff_nominal_cap_pct, THROTTLED_CH4_MAX_NOMINAL_PCT)
         eff_max_loss_pct = min(eff_max_loss_pct, THROTTLED_CH4_MAX_LOSS_PCT_NAV)
         notes.append(
-            f"HY OAS {tier_badge(eff_tier)} 節流：通道 4 上限收斂至名目 ≤ {eff_nominal_cap_pct:.1f}% NAV、"
+            f"{hy_label}：通道 4 上限收斂至名目 ≤ {eff_nominal_cap_pct:.1f}% NAV、"
             f"單筆風險 ≤ {eff_max_loss_pct:.2f}% NAV、未保本最長持有 T+{THROTTLED_CH4_MAX_HOLD_DAYS}"
         )
     if regime.ch4_reduced_sizing:
@@ -931,6 +938,7 @@ def evaluate_channel4_path_c(
     guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
     hy_oas_tier: Optional[HyOasTier] = None,
     hy_oas_hysteresis_locked: bool = False,
+    hy_oas_available: bool = True,
 ) -> Ch4Evaluation:
     """評估通道 4 路徑 C（財報後 PEAD 高價龍頭零股）；回傳 ENTRY／VETOED／BLOCKED。
 
@@ -1271,10 +1279,15 @@ def evaluate_channel4_path_c(
     eff_nominal_cap_pct = profile.ch4_max_nominal_pct
     eff_max_loss_pct = profile.ch4_max_loss_pct_nav
     if eff_tier in (TIER_CAUTION, TIER_REDUCE):
+        hy_label = (
+            f"HY OAS {tier_badge(eff_tier)} 節流"
+            if hy_oas_available
+            else HY_OAS_UNAVAILABLE_LABEL
+        )
         eff_nominal_cap_pct = min(eff_nominal_cap_pct, THROTTLED_CH4_MAX_NOMINAL_PCT)
         eff_max_loss_pct = min(eff_max_loss_pct, THROTTLED_CH4_MAX_LOSS_PCT_NAV)
         notes.append(
-            f"HY OAS {tier_badge(eff_tier)} 節流：通道 4 上限收斂至名目 ≤ {eff_nominal_cap_pct:.1f}% NAV、"
+            f"{hy_label}：通道 4 上限收斂至名目 ≤ {eff_nominal_cap_pct:.1f}% NAV、"
             f"單筆風險 ≤ {eff_max_loss_pct:.2f}% NAV、未保本最長持有 T+{THROTTLED_CH4_MAX_HOLD_DAYS}"
         )
     if regime.ch4_reduced_sizing:

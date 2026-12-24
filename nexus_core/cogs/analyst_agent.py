@@ -31,7 +31,7 @@ from market_analysis.analyst_runners import (
 # ``from cogs.analyst_agent import SECTORS``
 from market_analysis.analyst_runners.sector_runner import SECTORS  # noqa: F401
 from market_analysis.hy_oas_throttle import (
-    INITIAL_HY_OAS_STATE,
+    HY_OAS_UNAVAILABLE_STATE,
     HyOasState,
     format_hy_oas_action_flags,
     format_hy_oas_status_line,
@@ -197,7 +197,7 @@ class AnalystAgent(commands.Cog):
             return await get_hy_oas_state()
         except Exception as e:
             logger.warning(f"[AnalystAgent] 讀取 HY OAS 節流狀態失敗: {e}")
-            return INITIAL_HY_OAS_STATE
+            return HY_OAS_UNAVAILABLE_STATE
 
     async def _build_regime_status_field(
         self, uid: int, *, hy_state: HyOasState | None = None
@@ -211,7 +211,10 @@ class AnalystAgent(commands.Cog):
                 compute_core_parking_plan,
                 evaluate_core_rotation,
             )
-            from market_analysis.push_engine.router import route_regime
+            from market_analysis.push_engine.router import (
+                relabel_unavailable_hy,
+                route_regime,
+            )
             from market_analysis.regime_profile import (
                 REGIME_PROFILE_CONSERVATIVE,
                 format_unlock_switches,
@@ -262,6 +265,7 @@ class AnalystAgent(commands.Cog):
                 guard_profile=guard_profile,
                 hy_oas_tier=resolved_hy_state.effective_tier,
                 hy_oas_hysteresis_locked=resolved_hy_state.hysteresis_locked,
+                hy_oas_available=resolved_hy_state.data_available,
             )
 
             entry_profile = REGIME_PROFILE_CONSERVATIVE
@@ -386,7 +390,11 @@ class AnalystAgent(commands.Cog):
                     hy_oas_tier=resolved_hy_state.effective_tier,
                     hy_oas_hysteresis_locked=resolved_hy_state.hysteresis_locked,
                 )
-                rotation_line = f"核心輪動（BOXX <-> SPY/QQQ）：{parking.reasons[0]}"
+                parking_reason = relabel_unavailable_hy(
+                    parking.reasons,
+                    hy_oas_available=resolved_hy_state.data_available,
+                )[0]
+                rotation_line = f"核心輪動（BOXX <-> SPY/QQQ）：{parking_reason}"
                 if parking.allowed and (
                     await escape_valve_service.get_escape_valve_entry_block(uid)
                     is not None

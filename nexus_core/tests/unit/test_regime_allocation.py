@@ -757,3 +757,128 @@ def test_plan_bad_leg(bad: Any, name: str, symbol: str) -> None:
 
 def test_negative_boxx_refused() -> None:
     assert plan(target(), boxx=boxx(-100)).ok is False
+
+
+# ---------------------------------------------------------------------------
+# 臨界區未確認、最低行動金額、受阻不重送
+# ---------------------------------------------------------------------------
+
+
+def test_critical_buffer_unconfirmed_blocks_core_buy() -> None:
+    blocked = target(spx_buffer_pct=0.49)
+    assert (blocked.ok, blocked.allow_core_buy, blocked.allow_core_sell) == (
+        True,
+        False,
+        True,
+    )
+    assert blocked.boxx_floor == 0.0
+    assert any("暫停買進" in r for r in blocked.reasons)
+    assert plan(blocked, spendable_cash=10_000).orders == ()
+    assert plan(blocked, boxx=boxx(40_000)).orders == ()
+
+    boundary = target(spx_buffer_pct=0.50)
+    assert (boundary.allow_core_buy, boundary.reasons) == (True, ())
+    assert plan(boundary, spendable_cash=10_000).orders
+
+    assert target(regime="B", spx_buffer_pct=0.49).allow_core_buy is True
+    aggressive = target(spx_buffer_pct=0.49, entry_aggressive=True)
+    assert aggressive == target(entry_aggressive=True)
+    confirmed = target(spx_buffer_pct=0.49, critical_zone=True)
+    assert confirmed.allow_core_buy is True
+    assert ("BUY", "BOXX", 150) in orders(
+        plan(confirmed, spy=spy(50_000), qqq=qqq(50_000))
+    )
+
+
+@pytest.mark.parametrize(
+    "nav,expected",
+    [(20_000.0, 500.0), (300_000.0, 3_000.0), (0.0, None), (-1.0, None)]
+    + [(bad, None) for bad in BAD_NUMBERS],
+)
+def test_resolve_min_trade_usd(nav: Any, expected: Optional[float]) -> None:
+    assert ra.resolve_min_trade_usd(nav) == expected
+
+
+def test_min_action_applies_to_total_not_leg() -> None:
+    nav = 300_000.0
+    action = ra.resolve_min_trade_usd(nav)
+    # 積極模式出清：QQQ $2,900 一腿仍賣出
+    sold = plan(
+        target(entry_aggressive=True),
+        nav=nav,
+        qqq=ra.LegInput("QQQ", 29.0, 100.0, 0.0),
+        min_action_usd=action,
+    )
+    assert orders(sold) == {("SELL", "QQQ", 29)}
+
+    # 缺口 $5,700（下限 30% = $90,000）分兩腿各 $2,850 仍賣出
+    floor = ra.AllocationTarget(True, 0.3, 0.05, True, True, False, ())
+    result = plan(
+        floor,
+        nav=nav,
+        boxx=boxx(84_300),
+        spy=ra.LegInput("SPY", 1_000.0, 50.0, 0.0),
+        qqq=ra.LegInput("QQQ", 1_000.0, 50.0, 0.0),
+        min_action_usd=action,
+    )
+    assert orders(result) == {
+        ("SELL", "SPY", 57),
+        ("SELL", "QQQ", 57),
+        ("BUY", "BOXX", 57),
+    }
+
+    # 整份缺口 $2,900 低於 $3,000：不動作
+    small = plan(
+        floor,
+        nav=nav,
+        boxx=boxx(87_100),
+        spy=spy(50_000),
+        qqq=qqq(50_000),
+        min_action_usd=action,
+    )
+    assert small.orders == ()
+
+
+@pytest.mark.parametrize("cash,traded", [(2_999.0, False), (3_000.0, True)])
+def test_min_action_on_spare_budget(cash: float, traded: bool) -> None:
+    result = plan(target(), spendable_cash=cash, min_action_usd=3_000.0)
+    assert bool(result.orders) is traded
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, True, -1.0])
+def test_plan_bad_min_action(bad: Any) -> None:
+    result = plan(target(), boxx=boxx(50_000), min_action_usd=bad)
+    assert (result.ok, result.orders) == (False, ())
+
+
+def test_allocation_target_key() -> None:
+    base = ra.allocation_target_key("A", target())
+    assert base == ra.allocation_target_key("A", target(spx_buffer_pct=0.9))
+    assert base != ra.allocation_target_key("B", target(regime="B"))
+    assert base != ra.allocation_target_key("A", target(tactical_buffer=True))
+    assert base != ra.allocation_target_key("A", target(entry_aggressive=True))
+
+
+def test_blocked_rotation_not_repeated() -> None:
+    tgt = target(regime="C")
+    key = ra.allocation_target_key("C", tgt)
+    locked = plan(tgt, spy=spy(25_000, locked=None), qqq=qqq(25_000))
+    short = plan(tgt, spy=spy(-5_000), qqq=qqq(50_000))
+    clear = plan(tgt, spy=spy(25_000), qqq=qqq(25_000))
+    assert (short.short_legs, clear.short_legs) == (("SPY",), ())
+
+    def repeat(previous: Optional[str], was_blocked: bool, now: Any) -> bool:
+        return ra.is_repeat_of_blocked_rotation(
+            previous_key=previous,
+            previous_blocked=was_blocked,
+            current_key=key,
+            plan=now,
+        )
+
+    assert repeat(key, True, locked) is True
+    assert repeat(key, True, short) is True
+    assert repeat(key, True, clear) is False
+    assert repeat(key, False, locked) is False
+    assert repeat(None, True, locked) is False
+    other = ra.allocation_target_key("B", target(regime="B"))
+    assert repeat(other, True, locked) is False

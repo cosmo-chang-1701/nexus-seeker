@@ -28,12 +28,14 @@ from cogs.trading.push_engine_dry_run import _Tick
 from database import push_engine_state as push_state
 from market_analysis.hy_oas_throttle import (
     HY_OAS_UNAVAILABLE_STATE,
+    INITIAL_HY_OAS_STATE,
     TIER_CAUTION,
     TIER_NORMAL,
     TIER_REDUCE,
     TIER_SYSTEMIC,
     HyOasState,
     HyOasTier,
+    tier_badge,
 )
 from market_analysis.push_engine.channel1_right_side import (
     evaluate_channel1 as real_evaluate_channel1,
@@ -60,12 +62,16 @@ from market_analysis.regime_profile import (
 from services.account_snapshot import AccountSnapshot
 from tests.unit.test_push_engine_cc_sell_wiring import CcEnv, cc, run_at
 from tests.unit.test_push_engine_dry_run import (
+    FRI,
     INPUTS_A,
     INPUTS_A_WIDE,
     INPUTS_B,
     INPUTS_C,
     Harness,
     M,
+    _keep_patches,
+    _macro_flatten_rows,
+    _seed_keep_position,
     at,
     h,
 )
@@ -964,3 +970,151 @@ async def test_same_tick_core_rotation_dispatched_once(
         # 體制未再切換時，HY OAS 覆蓋層仍照常評估
         await cog.run_tick(at(WED, 11, 10))
         assert rotation.await_count == 2
+
+
+async def test_tail_node_retries_when_hy_unavailable(h: Harness) -> None:
+    """僅因 HY OAS 讀取失敗而保留時節點不得標記完成；恢復後同一視窗內重新評估。"""
+    await _seed_keep_position(h)
+    h.prices["NVDA"] = 102.0
+    cog = h.new_cog()
+    events, view, account = _keep_patches(
+        -0.025, AsyncMock(return_value=SimpleNamespace(nav=100_000.0))
+    )
+    hy = AsyncMock(side_effect=RuntimeError("db locked"))
+
+    async def _tick() -> _Tick:
+        tick = _Tick(
+            now_et=at(FRI, 15, 25),
+            trade_date=FRI,
+            session=SessionContext(True, time(9, 30), time(16, 0)),
+        )
+        await cog._ch4_tail_macro_node(tick)
+        return tick
+
+    with (
+        patch.object(mod, "get_hy_oas_state", hy),
+        patch(
+            "services.regime_profile_service.get_guard_profile",
+            new=AsyncMock(return_value=REGIME_PROFILE_AGGRESSIVE),
+        ),
+        patch.object(cog, "_ch4_stop_protected", AsyncMock(return_value=True)),
+        patch.object(
+            cog,
+            "_entry_profile",
+            AsyncMock(return_value=REGIME_PROFILE_CONSERVATIVE),
+        ),
+        events,
+        view,
+        account,
+    ):
+        tick = await _tick()
+        assert _macro_flatten_rows(h) == []
+        assert not cog._node_done(mod.NODE_CH4_TAIL_MACRO, tick)
+
+        hy.side_effect = None
+        hy.return_value = INITIAL_HY_OAS_STATE
+        tick = await _tick()
+        assert len(_macro_flatten_rows(h)) == 1
+        assert cog._node_done(mod.NODE_CH4_TAIL_MACRO, tick)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize(
+    ("failure", "mdd", "price"),
+    [
+        ("guard_none", -0.025, 102.0),
+        # 僅靠低風險例外（需 NAV）保留
+        ("nav_none", -0.025, 101.0),
+        # 僅靠浮盈例外（需停損單）保留
+        ("stop_unprotected", -0.04, 102.0),
+    ],
+)
+async def test_tail_keep_not_flipped_to_flatten_while_hy_unavailable(
+    h: Harness, failure: str, mdd: float, price: float, restart: bool
+) -> None:
+    """今日已保留的部位，HY OAS 仍不可讀時，其他讀取失敗（含重啟後）不得改出清倉卡。"""
+    await _seed_keep_position(h)
+    h.prices["NVDA"] = price
+    events, view, account = _keep_patches(
+        mdd, AsyncMock(return_value=SimpleNamespace(nav=100_000.0))
+    )
+    hy = AsyncMock(side_effect=RuntimeError("db locked"))
+    guard = AsyncMock(return_value=REGIME_PROFILE_AGGRESSIVE)
+    protected = AsyncMock(return_value=True)
+    store: dict[str, Any] = {}
+
+    async def _save(key: str, value: Any) -> bool:
+        store[key] = value
+        return True
+
+    async def _tick(cog: Any) -> _Tick:
+        tick = _Tick(
+            now_et=at(FRI, 15, 25),
+            trade_date=FRI,
+            session=SessionContext(True, time(9, 30), time(16, 0)),
+        )
+        with patch.object(cog, "_ch4_stop_protected", protected), patch.object(
+            cog,
+            "_entry_profile",
+            AsyncMock(return_value=REGIME_PROFILE_CONSERVATIVE),
+        ):
+            await cog._ch4_tail_macro_node(tick)
+        return tick
+
+    with (
+        patch.object(mod.config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", not restart),
+        patch.object(mod, "save_kv_cache", side_effect=_save),
+        patch.object(mod, "get_kv_cache_or_raise", side_effect=store.get),
+        patch.object(mod, "get_hy_oas_state", hy),
+        patch("services.regime_profile_service.get_guard_profile", new=guard),
+        events,
+        view,
+        account,
+    ):
+        cog = h.new_cog()
+        await _tick(cog)
+        h.mocks["notify"].assert_not_awaited()
+
+        if restart:
+            cog = h.new_cog()
+        if failure == "guard_none":
+            guard.return_value = None
+        elif failure == "stop_unprotected":
+            protected.return_value = False
+        nav = None if failure == "nav_none" else 100_000.0
+        with patch.object(
+            mod,
+            "load_account_snapshot",
+            new=AsyncMock(return_value=SimpleNamespace(nav=nav)),
+        ):
+            tick = await _tick(cog)
+        h.mocks["notify"].assert_not_awaited()
+        assert _macro_flatten_rows(h) == []
+        assert not cog._node_done(mod.NODE_CH4_TAIL_MACRO, tick)
+
+        hy.side_effect = None
+        hy.return_value = INITIAL_HY_OAS_STATE
+        tick = await _tick(cog)
+        h.mocks["notify"].assert_awaited_once()
+        assert cog._node_done(mod.NODE_CH4_TAIL_MACRO, tick)
+
+
+async def test_parking_card_relabels_unavailable_hy(h: Harness) -> None:
+    """泊車卡在 HY OAS 不可用時顯示資料不可用，不得呈現黃燈燈號。"""
+    h.inputs = INPUTS_A
+    h.prices["BOXX"] = 100.0
+    h.cash = {1: 20_000.0}
+    with patch.object(
+        mod, "get_hy_oas_state", AsyncMock(side_effect=RuntimeError("db"))
+    ), patch(
+        f"{mod.__name__}.load_account_snapshot",
+        new=AsyncMock(
+            return_value=SimpleNamespace(nav=100_000.0, core_index_equity=0.0)
+        ),
+    ):
+        await h.new_cog().run_tick(at(WED, 10, 0, 1))
+
+    rows = h.log_entries(mod.EVENT_BOXX)
+    text = str(rows[0]["payload"]) + str(rows[0].get("reasons"))
+    assert "HY OAS 資料不可用（保守處理）" in text
+    assert tier_badge(TIER_CAUTION) not in text

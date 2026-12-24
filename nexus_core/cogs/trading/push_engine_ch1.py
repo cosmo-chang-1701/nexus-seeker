@@ -579,6 +579,7 @@ def _evaluate_ch4_with_hy_oas(
         guard_profile=guard_profile,
         hy_oas_tier=hy.effective_tier,
         hy_oas_hysteresis_locked=hy.hysteresis_locked,
+        hy_oas_available=hy.data_available,
     )
 
 
@@ -604,6 +605,7 @@ def _evaluate_ch4_path_c_with_hy_oas(
         guard_profile=guard_profile,
         hy_oas_tier=hy.effective_tier,
         hy_oas_hysteresis_locked=hy.hysteresis_locked,
+        hy_oas_available=hy.data_available,
     )
 
 
@@ -709,6 +711,7 @@ class Ch1DryRunPhases:
                 None if unlock is None else (not unlock),
                 hy_oas_tier=hy.effective_tier,
                 hy_oas_hysteresis_locked=hy.hysteresis_locked,
+                hy_oas_available=hy.data_available,
             )
             tick.regime_decision = regime
         tick.regime = regime.regime

@@ -162,7 +162,7 @@ def _mdd(uid: int = UID) -> g.MddState:
 
 
 @pytest.mark.asyncio
-async def test_locked_mode_has_no_regime_io_and_baseline_output(
+async def test_locked_mode_observes_regime_once_and_baseline_output(
     db_conn: Any, env: Env
 ) -> None:
     _navs(db_conn, {D0: 0.0, D1: -0.065})
