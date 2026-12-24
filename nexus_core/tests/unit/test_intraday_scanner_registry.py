@@ -58,7 +58,7 @@ def test_v109_migration_metadata_and_contiguous() -> None:
     versions = [m["version"] for m in get_migrations() if m["version"] >= 90]
     assert versions == list(range(90, max(versions) + 1))
     assert len(versions) == len(set(versions))
-    assert max(versions) == 111
+    assert max(versions) == 113
 
 
 def test_v109_ddl_primary_key_default_and_check_constraint() -> None:

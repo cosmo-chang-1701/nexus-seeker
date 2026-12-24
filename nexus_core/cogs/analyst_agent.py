@@ -52,6 +52,8 @@ logger = logging.getLogger(__name__)
 
 # 逃生閥封鎖時取代「BOXX → 核心指數」建議的輪動行
 _ESCAPE_VALVE_ROTATION_LINE = "逃生閥啟動：暫停轉泊核心指數，維持 BOXX"
+# 體制切換的輪動方向與金額在新配置規則上線前不顯示（舊方向與新規則相反）
+_CORE_ROTATION_PENDING_LINE = "核心輪動：新配置規則上線前暫不建議"
 
 
 class AnalystAgent(commands.Cog):
@@ -268,7 +270,6 @@ class AnalystAgent(commands.Cog):
                     uid,
                     live_regime=decision.regime,
                     live_unlock_aggressive_equity=decision.unlock_aggressive_equity,
-                    live_unlock_full_cc=decision.unlock_full_cc,
                     inputs=profile_inputs,
                 )
             except Exception as e:
@@ -364,7 +365,7 @@ class AnalystAgent(commands.Cog):
                     hy_oas_tier=resolved_hy_state.effective_tier,
                     hy_oas_hysteresis_locked=resolved_hy_state.hysteresis_locked,
                 )
-                rotation_line = f"核心輪動（BOXX <-> SPY/QQQ）：{rotation.reasons[0]}"
+                rotation_line = _CORE_ROTATION_PENDING_LINE
                 if rotation.direction == "BOXX_TO_CORE" and (
                     await escape_valve_service.get_escape_valve_entry_block(uid)
                     is not None

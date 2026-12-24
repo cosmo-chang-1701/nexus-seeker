@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import date
 from typing import Any, Iterator, Optional
 from unittest.mock import AsyncMock, patch
 
@@ -361,3 +362,208 @@ async def test_account_core_index_equity_skips_quotes_when_any_core_qty_none(
     assert snap.core_index_equity is None
     assert "SPY 持股數量缺失" in snap.unknown_reasons
     mock_quote.assert_awaited_once_with("BOXX")
+
+
+# ── 輪動部位（need_rotation_legs）──────────────────────────────────────
+_TODAY = date(2026, 12, 24)
+_LEG_SYMBOLS = ("SPY", "QQQ", "BOXX")
+
+
+async def _trade(symbol: str, metadata: str) -> None:
+    await execute_write_async(
+        "INSERT INTO assets (user_id, symbol, context_type, metadata) "
+        "VALUES (?, ?, 'TRADE', ?)",
+        (UID, symbol, metadata),
+    )
+
+
+def _option(
+    opt_type: str = "call", quantity: Any = -1, expiry: str = "2027-01-15"
+) -> str:
+    return json.dumps(
+        {
+            "opt_type": opt_type,
+            "strike": 500.0,
+            "expiry": expiry,
+            "quantity": quantity,
+        }
+    )
+
+
+async def _legs() -> dict[str, mod.RotationLeg]:
+    snap = await mod.load_account_snapshot(
+        None, UID, need_nav=False, need_rotation_legs=True, today=_TODAY
+    )
+    assert snap.rotation_legs is not None
+    assert tuple(snap.rotation_legs) == _LEG_SYMBOLS
+    return snap.rotation_legs
+
+
+async def test_rotation_legs_default_call_unchanged(env: _Env) -> None:
+    await _cash(1000.0)
+    await _holding("SPY", json.dumps({"quantity": 10}))
+    await _holding("BOXX", json.dumps({"quantity": 100}))
+    with (
+        patch.object(
+            mod.market_data_service,
+            "get_quote",
+            AsyncMock(return_value={"c": 115.0}),
+        ) as quote,
+        patch.object(mod, "list_trade_metadata") as trades,
+    ):
+        snap = await mod.load_account_snapshot(None, UID)
+    assert snap.rotation_legs is None
+    assert [c.args for c in quote.await_args_list] == [("BOXX",), ("SPY",)]
+    trades.assert_not_called()
+
+
+async def test_rotation_legs_one_quote_per_symbol(env: _Env) -> None:
+    await _cash(1000.0)
+    await _holding("SPY", json.dumps({"quantity": 10}))
+    await _holding("QQQ", json.dumps({"quantity": 5}))
+    quotes = {
+        "BOXX": {"c": 115.0, "t": 1000},
+        "SPY": {"c": 500.0, "t": 2000},
+        "QQQ": {"c": 450.0, "t": 3000},
+    }
+    with patch.object(
+        mod.market_data_service, "get_quote", AsyncMock(side_effect=quotes.get)
+    ) as quote:
+        snap = await mod.load_account_snapshot(None, UID, need_rotation_legs=True)
+    assert sorted(c.args[0] for c in quote.await_args_list) == ["BOXX", "QQQ", "SPY"]
+    assert snap.core_index_equity == pytest.approx(10 * 500.0 + 5 * 450.0)
+    assert snap.rotation_legs is not None
+    assert {
+        k: (v.symbol, v.price, v.price_time) for k, v in snap.rotation_legs.items()
+    } == {
+        "SPY": ("SPY", 500.0, 2000),
+        "QQQ": ("QQQ", 450.0, 3000),
+        "BOXX": ("BOXX", 115.0, 1000),
+    }
+    assert snap.unknown_reasons == ()
+
+
+async def test_rotation_legs_signed_quantity_and_absent_zero(env: _Env) -> None:
+    await _holding("SPY", json.dumps({"quantity": -10}))
+    legs = await _legs()
+    assert legs["SPY"].quantity == -10.0
+    assert legs["QQQ"].quantity == 0.0
+    assert legs["BOXX"].quantity == 0.0
+
+
+async def test_rotation_legs_no_spy_row_is_zero(env: _Env) -> None:
+    assert (await _legs())["SPY"].quantity == 0.0
+
+
+async def test_rotation_legs_missing_quantity_is_unknown(env: _Env) -> None:
+    await _holding("SPY", "{}")
+    snap = await mod.load_account_snapshot(
+        None, UID, need_nav=False, need_rotation_legs=True
+    )
+    assert snap.rotation_legs is not None
+    assert snap.rotation_legs["SPY"].quantity is None
+    assert snap.rotation_legs["QQQ"].quantity == 0.0
+    assert snap.unknown_reasons == ()
+
+
+async def test_rotation_legs_holdings_read_failure(env: _Env) -> None:
+    with patch.object(
+        mod,
+        "get_holding_quantities_strict",
+        side_effect=sqlite3.OperationalError("boom"),
+    ):
+        legs = await _legs()
+    assert [leg.quantity for leg in legs.values()] == [None, None, None]
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        {"c": float("nan"), "t": 1000},
+        {"c": 0.0, "t": 1000},
+        {"c": True, "t": 1000},
+        {"t": 1000},
+        {},
+        RuntimeError("boom"),
+    ],
+)
+async def test_rotation_legs_bad_price_is_unknown(env: _Env, quote: Any) -> None:
+    kwargs = (
+        {"side_effect": quote}
+        if isinstance(quote, Exception)
+        else {"return_value": quote}
+    )
+    with patch.object(mod.market_data_service, "get_quote", AsyncMock(**kwargs)):
+        legs = await _legs()
+    for leg in legs.values():
+        assert leg.price is None
+        assert leg.price_time is None
+
+
+@pytest.mark.parametrize("stamp", [None, 0, -5, float("nan"), True, "n/a"])
+async def test_rotation_legs_bad_time_keeps_price(env: _Env, stamp: Any) -> None:
+    with patch.object(
+        mod.market_data_service,
+        "get_quote",
+        AsyncMock(return_value={"c": 115.0, "t": stamp}),
+    ):
+        legs = await _legs()
+    for leg in legs.values():
+        assert leg.price == 115.0
+        assert leg.price_time is None
+
+
+@pytest.mark.parametrize(
+    "trades, locked",
+    [
+        ([], 0.0),
+        ([_option(), _option()], 200.0),
+        ([_option(quantity=-2)], 200.0),
+        ([_option(expiry="2026-12-23")], 0.0),
+        ([_option(expiry="2026-12-24")], 100.0),
+        ([_option(), _option(quantity=1)], 100.0),
+        ([_option("CALL")], 100.0),
+        ([_option("put")], 0.0),
+        ([_option("put", quantity=None, expiry="bad")], 0.0),
+        ([_option(quantity=1, expiry="bad")], 0.0),
+    ],
+)
+async def test_rotation_legs_cc_locked_shares(
+    env: _Env, trades: list[str], locked: float
+) -> None:
+    for metadata in trades:
+        await _trade("SPY", metadata)
+    assert (await _legs())["SPY"].cc_locked_shares == locked
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "{not json",
+        "[]",
+        _option("straddle"),
+        _option(quantity=None),
+        _option(quantity=True),
+        _option(quantity=float("nan")),
+        _option(expiry="bad"),
+    ],
+)
+async def test_rotation_legs_bad_row_only_affects_its_symbol(
+    env: _Env, bad: str
+) -> None:
+    await _trade("SPY", _option())
+    await _trade("QQQ", _option())
+    await _trade("QQQ", bad)
+    legs = await _legs()
+    assert legs["QQQ"].cc_locked_shares is None
+    assert legs["SPY"].cc_locked_shares == 100.0
+    assert legs["BOXX"].cc_locked_shares == 0.0
+
+
+async def test_rotation_legs_trade_read_failure(env: _Env) -> None:
+    with patch.object(
+        mod, "list_trade_metadata", side_effect=sqlite3.OperationalError("boom")
+    ):
+        legs = await _legs()
+    assert [leg.cc_locked_shares for leg in legs.values()] == [None, None, None]
+    assert [leg.quantity for leg in legs.values()] == [0.0, 0.0, 0.0]

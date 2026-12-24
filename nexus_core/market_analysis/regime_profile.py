@@ -388,24 +388,17 @@ def effective_entry_profile(
     mode: object,
     live_regime: Optional[str],
     live_unlock_aggressive_equity: Optional[bool] = None,
-    live_unlock_full_cc: Optional[bool] = None,
     hy_oas_tier: Optional[HyOasTier] = None,
     hy_oas_hysteresis_locked: bool = False,
 ) -> RegimeRiskProfile:
     """新進場實際使用的參數組：收盤狀態與即時條件都成立才回擴張版。"""
     if _is_hy_oas_locked(hy_oas_tier, hy_oas_hysteresis_locked):
         return REGIME_PROFILE_CONSERVATIVE
-    # 僅在呼叫端尚未遷移（未傳 live_unlock_aggressive_equity）時退回舊參數
-    effective_unlock = (
-        live_unlock_full_cc
-        if live_unlock_aggressive_equity is None
-        else live_unlock_aggressive_equity
-    )
     if (
         state.entry_profile == "AGGRESSIVE"
         and mode == PROFILE_MODE_AUTO
         and live_regime == "A"
-        and effective_unlock is True
+        and live_unlock_aggressive_equity is True
     ):
         return REGIME_PROFILE_AGGRESSIVE
     return REGIME_PROFILE_CONSERVATIVE
@@ -416,7 +409,7 @@ def guard_profile_of(state: ProfileSelectorState) -> RegimeRiskProfile:
     return profile_by_name(state.guard_profile)
 
 
-_TEXT_MODE_LOCKED = "設定為固定基準"
+_TEXT_MODE_LOCKED = "設定為固定保守"
 _TEXT_NOT_EVALUATED = "尚未評估"
 
 
