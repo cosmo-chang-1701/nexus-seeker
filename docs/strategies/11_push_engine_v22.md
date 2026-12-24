@@ -731,6 +731,63 @@ $$
 - **體制 B 雙門檻**：剩餘名目 $= \max(0,\ 5\% \times \text{NAV} - \text{舊 Tier 1 市值} - \text{Tier 2 市值})$，且總槽 $< 5$、Tier 2 $< 2$。體制 A 不扣 Tier 1。任一個股市值缺值則額度為 0。同標的跨層時，批次自身層級或標的生效層級任一屬計費層級即計入名目與風險。
 - **升級 Tier 1**：體制 B 回 `BLOCK_TIER2_NO_PYRAMID_IN_REGIME_B`；須浮盈 $\ge +1R$、體制 A 積極模式、金字塔三條件、該標的每筆股數 $> 0$，且通過上述帳戶層閘門。升級後 Tier 2 檔數與額度釋出、總檔數不變。Tier 1 已 5 檔則阻擋並列汰弱序：(1) 空間耗盡 (2) 日收破 `8 EMA` 未站回 (3) 浮盈最低（缺值排同層最前）。
 
+### 2.26 收盤體制序列、2 收盤確認與核心輪動（`regime_allocation.py`，尚未接線）
+
+> **尚未接線**：收盤體制序列已由 16:15 ET 收盤任務寫入，但下列確認、BOXX 下限與整股指令皆為無 I/O 純函式，目前沒有任何呼叫端，不影響任何推播。
+
+#### 收盤體制序列（`regime_close_daily`，遷移 v113）
+
+`services/mdd_guard_service.py::run_mdd_eod_job` 於每個 NYSE 交易日的使用者迴圈之後寫入一列：體制（A／B／C／UNKNOWN）、SPX 緩衝（百分比）、VIX、VTS。整輪至多觀測一次；使用者清單讀取失敗當日仍寫入。觀測失敗或逾時（60 秒）記 UNKNOWN；非有限數值存 NULL。同日重跑僅允許 UNKNOWN 被已知體制覆寫。寫入失敗只記 log，不影響 MDD、選擇器與逃生閥；不回填歷史。
+
+#### 2 收盤確認（`confirm_regime`）
+
+- **C**：當日即確認；晚於最新應有資料日的盤中 C 亦當天生效。
+- **A／B**：需相鄰 `CONFIRM_CLOSES` = 2 個交易日收盤相同；中間缺任一交易日或出現 UNKNOWN，累計歸零。尾端缺列同樣清除待確認狀態。
+- 非交易日與晚於最新應有資料日的列忽略；同日重複列整份視為不可用。
+- `fresh`：最新應有資料日（或當日盤中 C）的體制已知。
+- **臨界區**（`confirm_critical_zone`）：緩衝 $< +0.50\%$ 為臨界區，**進入與離開**皆需相鄰 2 個交易日收盤相同；缺值或缺日使累計歸零；最新應有資料日沒有有效緩衝、或尚未確認過，回傳未知。
+
+#### 行動體制（`resolve_action_regime`）
+
+盤中為 C 直接用 C；盤中非 A／B／C 不動作；確認結果不 `fresh` 不動作；已確認 A 但盤中轉 B 不動作（等 B 確認）；其餘採用已確認體制。
+
+#### 緩衝分區（`classify_spx_flip_buffer`）
+
+| 分區 | 條件 |
+| :--- | :--- |
+| `UNKNOWN` | 緩衝缺值 |
+| `CRITICAL` | $b < 0.50\%$ |
+| `AGGRESSIVE` | $b > 1.00\%$ 且 VTS $\le 1.00$ 且生效 HY 層級 🟢 |
+| `CONSERVATIVE` | 其餘 |
+
+#### 配置目標與 BOXX 下限（`resolve_allocation_target`）
+
+體制、HY OAS、遲滯鎖定、逃生閥、戰術緩衝任一未知即拒絕（`ok=False`，不買賣核心）；體制 A 另要求緩衝、臨界區狀態與進場模式已知。**積極模式** = 體制 A $\wedge$ 進場擴張 $\wedge$ 生效 HY 層級 🟢（生效層級含遲滯鎖定）。BOXX 下限取下表所有成立列的最大值：
+
+| 條件 | BOXX 下限 |
+| :--- | :--- |
+| 基本 | 0% |
+| 戰術緩衝啟用 | 15% |
+| 體制 A 非積極模式且臨界區已確認 | 15% |
+| 生效 HY 層級為注意或減碼 | 20% |
+| 體制 C | 30% |
+| 生效 HY 層級為系統性 | 40% |
+| 逃生閥啟動中 | 逃生閥指定下限 |
+
+- 容忍帶：下限 0% 時 10%，否則 5%。
+- 禁止買核心：積極模式、逃生閥資料故障、HY 系統性，或逃生閥啟動中且未允許回補核心。
+- 禁止賣核心：僅逃生閥資料故障。
+- 積極模式為「個股優先」：核心目標 0。
+
+#### 股數規則（`plan_core_rotation`）
+
+只產生 `SPY`／`QQQ`／`BOXX` 整股指令，永遠不建議賣出個股。目標不可用、NAV／現金／持倉股數或價格缺漏無效、BOXX 持倉為負即整份拒絕；空頭核心腿不產生指令。單筆金額低於 `DEFAULT_MIN_TRADE_USD` = 500 美元不下單。
+
+- **積極模式**：允許賣出時賣出**全部**可賣的 SPY／QQQ；賣出款保留現金，BOXX 僅補到下限；BOXX 高於下限加容忍帶時賣出超額。
+- **補下限**（BOXX＋現金低於下限且缺口 $\ge$ 500 美元）：按 SPY／QQQ 市值比例賣出缺口（另一腿為空頭時本腿至多承擔一半），現金與賣出款買 BOXX；可賣部位不足時註記。
+- **回補核心**（非補下限且允許買核心）：以超出下限的現金，加上 BOXX 超出容忍帶時可賣的超額為預算，使 SPY／QQQ 市值趨於相等（只買不賣）；另一腿為空頭時本腿只用一半預算。BOXX 賣單低於最低金額時只用現金。
+- **CC 鎖定**：被 Covered Call 鎖住或鎖定股數未知的股數不賣，不轉嫁另一腿，並列出需先平倉 CC 的股數。
+
 ## 3. 決策邏輯與狀態機 / 流程圖
 
 ### 3.1 第二層：體制路由器
@@ -1272,6 +1329,12 @@ flowchart TD
 | `UNLOCK_MIN_BUFFER_PCT` | 1.0 | 選擇器的 SPX 緩衝門檻（嚴格大於；與 `UNLOCK_AGGRESSIVE_EQUITY_MIN_BUFFER_PCT` 相等） | `nexus_core/market_analysis/regime_profile.py` |
 | `PROFILE_MODE_LOCKED`／`PROFILE_MODE_AUTO` | `LOCKED_CONSERVATIVE`／`AUTO_SWITCH` | 個人模式（固定保守／自動切換） | `nexus_core/market_analysis/regime_profile.py` |
 | `_REGIME_OBSERVATION_TIMEOUT_SECONDS` | 60.0 | 收盤體制觀測逾時（秒），逾時視為未知 | `nexus_core/services/mdd_guard_service.py` |
+| `CONFIRM_CLOSES` | `2` | 體制 A／B 與臨界區進出所需的相鄰收盤數（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
+| `CRITICAL_BUFFER_PCT`／`AGGRESSIVE_BUFFER_PCT` | `0.50`／`1.00` | SPX 緩衝臨界區（嚴格小於）與積極分區（嚴格大於）門檻（%）（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
+| `AGGRESSIVE_MAX_VTS` | `1.00` | 積極分區 VTS 上限（含）（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
+| `BOXX_FLOOR_BUFFER`／`BOXX_FLOOR_HY_THROTTLE`／`BOXX_FLOOR_REGIME_C`／`BOXX_FLOOR_HY_SYSTEMIC` | `0.15`／`0.20`／`0.30`／`0.40` | BOXX 下限（佔 NAV；`BOXX_FLOOR_NONE` = 0）（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
+| `TOLERANCE_ZERO_FLOOR`／`TOLERANCE_WITH_FLOOR` | `0.10`／`0.05` | BOXX 容忍帶（下限為 0／大於 0）（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
+| `DEFAULT_MIN_TRADE_USD` | `500.0` | 輪動單最低交易金額（美元）（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
 
 ### 體制參數組欄位（`RegimeRiskProfile`）
 
@@ -1479,6 +1542,8 @@ flowchart TD
 
 - `nexus_core/market_analysis/push_engine/router.py`：`route_regime()`、`compute_spx_buffer_pct()`、`is_channel4_force_liquidate()`、`RegimeDecision`（第二層體制路由，含體制 B 淺負／深負分區與通道 4 強平判定）。
 - `nexus_core/market_analysis/push_engine/position_tiers.py`：`check_new_stock_slot()`、`evaluate_tier2_gate()`、`size_tier2_order()`、`evaluate_tier2_upgrade()`、`rank_weakest_tier1()`（尚未接線，§2.25；測試 `nexus_core/tests/unit/test_position_tiers.py`）。
+- `nexus_core/market_analysis/regime_allocation.py`：`confirm_regime()`、`confirm_critical_zone()`、`resolve_action_regime()`、`classify_spx_flip_buffer()`、`resolve_allocation_target()`、`plan_core_rotation()`（尚未接線，§2.26；測試 `nexus_core/tests/unit/test_regime_allocation.py`）。
+- `nexus_core/database/regime_close_daily.py`、`nexus_core/database/migrations/v113_add_regime_close_daily.py`：收盤體制序列讀寫 `save_regime_close()`／`load_regime_closes()` 與資料表（由 `nexus_core/services/mdd_guard_service.py::run_mdd_eod_job` 寫入，§2.26；測試 `nexus_core/tests/unit/test_regime_close_recorder.py`、`nexus_core/tests/unit/test_migration_v113_regime_close_daily.py`）。
 - `nexus_core/market_analysis/push_engine/silence_gate.py`：`evaluate_silence_gate()`、`active_macro_blackout()`、`evaluate_ch4_macro_blackout()`、`evaluate_ch4_macro_overnight_flatten()`、`classify_macro_tier()`、`signal_rank()`、`cooldown_key()`（第一層靜默防火牆，含通道 4 Tier-1 48h→8h 縮窗豁免與可執行尾盤平倉）。
 - `nexus_core/market_analysis/push_engine/clock.py`：ET 視窗常數、`is_within()`、`is_half_day()`、`tail_core_time()`、`post_close_scan_time()`、`tail_confirm_window_for_date()`、`tail_confirm_window_utc8_label()`、`last_regular_session_before()`、`utc8_window_label()`、`session_anchor_date()`。
 - `nexus_core/market_analysis/push_engine/common.py`：`evaluate_common_vetoes()`、`max_pain_premium_pct()`、`max_pain_deviation_from_price_pct()`、`risk_reward_ratio()`、`MomentumSnapshot`、`EntryEvaluation`、`ExitDecision`（第三層共用積木，含 `d_catalyst_momentum_ok` 與 CH4 價基 Max Pain 偏離 18%）。

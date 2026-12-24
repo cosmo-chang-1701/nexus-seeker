@@ -39,6 +39,7 @@ from database.mdd_guard_state import (
     load_mdd_state,
     save_mdd_state,
 )
+from database.regime_close_daily import save_regime_close
 from database.regime_profile_state import load_profile_state, save_profile_state
 from database.user_settings import get_regime_profile_mode_strict
 from market_analysis.dynamic_rollover.regime_hedge_sizing import (
@@ -71,6 +72,7 @@ from market_analysis.mdd_guard import (
     thresholds_for,
 )
 from market_analysis.push_engine.router import route_regime
+from market_analysis.regime_allocation import RegimeClose, RegimeName
 from market_analysis.regime_profile import (
     INITIAL_SELECTOR_STATE,
     PROFILE_MODE_AUTO,
@@ -228,6 +230,7 @@ class _RegimeObservation:
     unlock_aggressive_equity: Optional[bool] = None
     unlock_full_cc: Optional[bool] = None
     vts_ratio: Optional[float] = None
+    vix: Optional[float] = None
 
 
 async def _refresh_hy_oas_safe() -> HyOasState:
@@ -277,6 +280,7 @@ async def _fetch_regime_observation(
         decision.unlock_aggressive_equity,
         decision.unlock_full_cc,
         inputs.vts_ratio if inputs else None,
+        inputs.vix if inputs else None,
     )
 
 
@@ -287,8 +291,8 @@ async def _observe_regime(
 ) -> _RegimeObservation:
     """收盤體制觀測；任何失敗回未知。
 
-    MDD 迴圈僅在有使用者選自動模式時呼叫；逃生閥每個交易日都需要，沿用該次結果，
-    否則自行觀測一次。
+    MDD 迴圈僅在有使用者選自動模式時呼叫；收盤體制紀錄與逃生閥每個交易日都需要，
+    沿用該次結果，否則收盤任務於迴圈後觀測一次。
     """
     try:
         return await asyncio.wait_for(
@@ -499,6 +503,31 @@ async def _is_trading_day_safe(trading_date: date) -> bool:
         return False
 
 
+_KNOWN_REGIMES: tuple[RegimeName, ...] = ("A", "B", "C")
+
+
+async def _record_regime_close_safe(
+    trading_date: date, observation: _RegimeObservation
+) -> None:
+    """寫入當日收盤體制（觀測不到記為 UNKNOWN）；任何失敗只記 log。"""
+    try:
+        regime: RegimeName = "UNKNOWN"
+        for known in _KNOWN_REGIMES:
+            if observation.regime == known:
+                regime = known
+        await save_regime_close(
+            RegimeClose(
+                trading_date,
+                regime,
+                observation.spx_buffer_pct,
+                observation.vix,
+                observation.vts_ratio,
+            )
+        )
+    except Exception as e:
+        logger.error(f"[MddGuard] 收盤體制紀錄寫入失敗: {e}")
+
+
 async def _run_escape_valve_safe(
     bot: Any,
     trading_date: date,
@@ -635,7 +664,7 @@ def _eod_reading_sync(user_id: int, trading_date: date) -> Optional[DrawdownRead
 
 
 async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
-    """16:15 ET：NAV 快照寫入後判定回撤燈號，最後評估逃生閥。"""
+    """16:15 ET：NAV 快照寫入後判定回撤燈號、記錄收盤體制，最後評估逃生閥。"""
     if not _job_allowed(bot):
         if getattr(bot, "_is_leader_instance", True):
             logger.warning("[MddGuard] 記憶體閘門擋下收盤作業，本日逃生閥未評估")
@@ -647,10 +676,16 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
         tracked = await asyncio.to_thread(list_mdd_user_ids)
     except Exception as e:
         logger.error(f"[MddGuard] 使用者清單讀取失敗: {e}")
-        # 逃生閥另有自己的名單來源，仍須評估
+        # 逃生閥另有自己的名單來源，仍須評估；收盤體制照常記錄
         if await _is_trading_day_safe(trading_date):
+            hy_state = await _refresh_hy_oas_safe()
+            fallback = await _observe_regime(
+                hy_oas_tier=hy_state.effective_tier,
+                hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
+            )
+            await _record_regime_close_safe(trading_date, fallback)
             await _run_escape_valve_safe(
-                bot, trading_date, [], [], {}, await _refresh_hy_oas_safe(), None
+                bot, trading_date, [], [], {}, hy_state, fallback
             )
         return
     # 非交易日不更新選擇器（否則下一交易日的升檔連續天數會重算）
@@ -738,6 +773,13 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
             logger.error(f"[MddGuard] 收盤判定 uid={uid} 失敗: {e}")
 
     if selector_day:
+        # 放在使用者迴圈之後，避免觀測延後 MDD 卡片
+        if observation is None:
+            observation = await _observe_regime(
+                hy_oas_tier=hy_state.effective_tier,
+                hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
+            )
+        await _record_regime_close_safe(trading_date, observation)
         await _run_escape_valve_safe(
             bot, trading_date, holders, tracked, contexts, hy_state, observation
         )

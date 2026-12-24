@@ -65,7 +65,7 @@ def test_v110_metadata_and_contiguous() -> None:
     assert mig.version == 110
     assert mig.description
     versions = [m["version"] for m in core.get_migrations() if m["version"] >= 100]
-    assert versions == list(range(100, 113))
+    assert versions == list(range(100, 114))
     assert "INSERT" not in mig.sql.upper()
 
 
