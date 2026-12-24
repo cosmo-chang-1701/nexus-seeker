@@ -741,8 +741,9 @@ $$
 
 #### 2 收盤確認（`confirm_regime`）
 
-- **C**：當日即確認；晚於最新應有資料日的盤中 C 亦當天生效。
+- **C**：當日即確認；晚於最新應有資料日的盤中 C 亦當天生效。盤中曾為 C 的交易日，以 C 覆蓋當日收盤列。
 - **A／B**：需相鄰 `CONFIRM_CLOSES` = 2 個交易日收盤相同；中間缺任一交易日或出現 UNKNOWN，累計歸零。尾端缺列同樣清除待確認狀態。
+- 缺列日（記憶體守門略過或寫入失敗）使 A／B 累計歸零。
 - 非交易日與晚於最新應有資料日的列忽略；同日重複列整份視為不可用。
 - `fresh`：最新應有資料日（或當日盤中 C）的體制已知。
 - **臨界區**（`confirm_critical_zone`）：緩衝 $< +0.50\%$ 為臨界區，**進入與離開**皆需相鄰 2 個交易日收盤相同；缺值或缺日使累計歸零；最新應有資料日沒有有效緩衝、或尚未確認過，回傳未知。
@@ -762,7 +763,7 @@ $$
 
 #### 配置目標與 BOXX 下限（`resolve_allocation_target`）
 
-體制、HY OAS、遲滯鎖定、逃生閥、戰術緩衝任一未知即拒絕（`ok=False`，不買賣核心）；體制 A 另要求緩衝、臨界區狀態與進場模式已知。**積極模式** = 體制 A $\wedge$ 進場擴張 $\wedge$ 生效 HY 層級 🟢（生效層級含遲滯鎖定）。BOXX 下限取下表所有成立列的最大值：
+體制、HY OAS、遲滯鎖定、逃生閥、戰術緩衝任一未知即拒絕（`ok=False`，不買賣核心）；逃生閥啟動中但 BOXX 下限無效（缺值或不在 0–100%）同樣 `ok=False`；體制 A 另要求緩衝、臨界區狀態與進場模式已知。**積極模式** = 體制 A $\wedge$ 進場擴張 $\wedge$ 生效 HY 層級 🟢（生效層級含遲滯鎖定）。BOXX 下限取下表所有成立列的最大值：
 
 | 條件 | BOXX 下限 |
 | :--- | :--- |
@@ -776,12 +777,16 @@ $$
 
 - 容忍帶：下限 0% 時 10%，否則 5%。
 - 禁止買核心：積極模式、逃生閥資料故障、HY 系統性，或逃生閥啟動中且未允許回補核心。
+- 臨界區未確認暫停買核心：體制 A 非積極模式、臨界區確認值為否、但即時緩衝 $< +0.50\%$ 時，現金與 BOXX 皆不轉入 SPY／QQQ；下限與可否賣出不變（賣出仍需 2 個收盤確認）。
 - 禁止賣核心：僅逃生閥資料故障。
 - 積極模式為「個股優先」：核心目標 0。
 
 #### 股數規則（`plan_core_rotation`）
 
 只產生 `SPY`／`QQQ`／`BOXX` 整股指令，永遠不建議賣出個股。目標不可用、NAV／現金／持倉股數或價格缺漏無效、BOXX 持倉為負即整份拒絕；空頭核心腿不產生指令。單筆金額低於 `DEFAULT_MIN_TRADE_USD` = 500 美元不下單。
+
+- **整份最低行動金額**（`resolve_min_trade_usd`、參數 `min_action_usd`）：$\max(500,\ \text{NAV} \times 1\%)$，NAV 無效回傳未知。比對整份缺口或整份閒置預算（非各腿），未達不動作；積極模式出清核心不受限（未出清、僅補 BOXX 時仍受限）。未傳入時只套用單筆下限。
+- **受阻不重送**（`allocation_target_key`、`is_repeat_of_blocked_rotation`）：目標識別由體制、個股或核心優先、BOXX 下限整數百分比組成。識別相同、上次受阻、且本次仍有 CC 鎖定或空頭腿（`short_legs`）時視為重複；解鎖或目標改變後恢復。
 
 - **積極模式**：允許賣出時賣出**全部**可賣的 SPY／QQQ；賣出款保留現金，BOXX 僅補到下限；BOXX 高於下限加容忍帶時賣出超額。
 - **補下限**（BOXX＋現金低於下限且缺口 $\ge$ 500 美元）：按 SPY／QQQ 市值比例賣出缺口（另一腿為空頭時本腿至多承擔一半），現金與賣出款買 BOXX；可賣部位不足時註記。
@@ -1335,6 +1340,7 @@ flowchart TD
 | `BOXX_FLOOR_BUFFER`／`BOXX_FLOOR_HY_THROTTLE`／`BOXX_FLOOR_REGIME_C`／`BOXX_FLOOR_HY_SYSTEMIC` | `0.15`／`0.20`／`0.30`／`0.40` | BOXX 下限（佔 NAV；`BOXX_FLOOR_NONE` = 0）（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
 | `TOLERANCE_ZERO_FLOOR`／`TOLERANCE_WITH_FLOOR` | `0.10`／`0.05` | BOXX 容忍帶（下限為 0／大於 0）（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
 | `DEFAULT_MIN_TRADE_USD` | `500.0` | 輪動單最低交易金額（美元）（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
+| `MIN_TRADE_NAV_PCT` | `0.01` | 整份輪動單最低行動金額占淨值比例（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
 
 ### 體制參數組欄位（`RegimeRiskProfile`）
 
