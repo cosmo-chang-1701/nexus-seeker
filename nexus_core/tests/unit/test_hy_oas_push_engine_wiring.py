@@ -1099,6 +1099,165 @@ async def test_tail_keep_not_flipped_to_flatten_while_hy_unavailable(
         assert cog._node_done(mod.NODE_CH4_TAIL_MACRO, tick)
 
 
+async def _run_tail_tick(cog: Any, *, protected: bool = True) -> _Tick:
+    tick = _Tick(
+        now_et=at(FRI, 15, 25),
+        trade_date=FRI,
+        session=SessionContext(True, time(9, 30), time(16, 0)),
+    )
+    with patch.object(
+        cog, "_ch4_stop_protected", AsyncMock(return_value=protected)
+    ), patch.object(
+        cog,
+        "_entry_profile",
+        AsyncMock(return_value=REGIME_PROFILE_CONSERVATIVE),
+    ):
+        await cog._ch4_tail_macro_node(tick)
+    return tick
+
+
+async def test_tail_suppressed_flatten_logs_warning(h: Harness) -> None:
+    """因今日已保留而扣住平倉卡時須留下一筆 warning，不得靜默略過。"""
+    await _seed_keep_position(h)
+    h.prices["NVDA"] = 102.0
+    events, view, account = _keep_patches(
+        -0.025, AsyncMock(return_value=SimpleNamespace(nav=100_000.0))
+    )
+    cog = h.new_cog()
+
+    with (
+        patch.object(
+            mod, "get_kv_cache_or_raise", return_value=FRI.strftime("%Y-%m-%d")
+        ),
+        patch.object(
+            mod, "get_hy_oas_state", AsyncMock(side_effect=RuntimeError("db locked"))
+        ),
+        patch(
+            "services.regime_profile_service.get_guard_profile",
+            new=AsyncMock(return_value=REGIME_PROFILE_CONSERVATIVE),
+        ),
+        patch.object(mod.logger, "warning") as warning,
+        events,
+        view,
+        account,
+    ):
+        tick = await _run_tail_tick(cog)
+
+    named = [call for call in warning.call_args_list if "NVDA" in str(call)]
+    assert len(named) == 1
+    h.mocks["notify"].assert_not_awaited()
+    assert not cog._node_done(mod.NODE_CH4_TAIL_MACRO, tick)
+
+
+async def test_tail_kept_read_error_on_first_tick(h: Harness) -> None:
+    """重啟後首輪即讀不到保留紀錄時視為已保留，不得出清倉卡。"""
+    await _seed_keep_position(h)
+    h.prices["NVDA"] = 102.0
+    events, view, account = _keep_patches(
+        -0.025, AsyncMock(return_value=SimpleNamespace(nav=100_000.0))
+    )
+    cog = h.new_cog()
+    read = patch.object(
+        mod, "get_kv_cache_or_raise", side_effect=RuntimeError("db locked")
+    )
+
+    with (
+        read as kv_read,
+        patch.object(
+            mod, "get_hy_oas_state", AsyncMock(side_effect=RuntimeError("db locked"))
+        ),
+        patch(
+            "services.regime_profile_service.get_guard_profile",
+            new=AsyncMock(return_value=REGIME_PROFILE_CONSERVATIVE),
+        ),
+        events,
+        view,
+        account,
+    ):
+        tick = await _run_tail_tick(cog)
+
+    kv_read.assert_called_once()
+    h.mocks["notify"].assert_not_awaited()
+    assert _macro_flatten_rows(h) == []
+    assert not cog._node_done(mod.NODE_CH4_TAIL_MACRO, tick)
+
+
+async def test_tail_kept_old_date_is_ignored(h: Harness) -> None:
+    """前一交易日的保留紀錄不得扣住今日的平倉卡。"""
+    await _seed_keep_position(h)
+    h.prices["NVDA"] = 102.0
+    events, view, account = _keep_patches(
+        -0.025, AsyncMock(return_value=SimpleNamespace(nav=100_000.0))
+    )
+    cog = h.new_cog()
+
+    with (
+        patch.object(
+            mod, "get_kv_cache_or_raise", return_value=WED.strftime("%Y-%m-%d")
+        ),
+        patch.object(
+            mod, "get_hy_oas_state", AsyncMock(side_effect=RuntimeError("db locked"))
+        ),
+        patch(
+            "services.regime_profile_service.get_guard_profile",
+            new=AsyncMock(return_value=REGIME_PROFILE_CONSERVATIVE),
+        ),
+        events,
+        view,
+        account,
+    ):
+        await _run_tail_tick(cog)
+        await _run_tail_tick(cog)
+
+    h.mocks["notify"].assert_awaited_once()
+    assert len(_macro_flatten_rows(h)) == 1
+
+
+async def test_tail_kept_write_failure_retried(h: Harness) -> None:
+    """保留紀錄寫入失敗時靠記憶體擋住改判，且下一輪保留判定會再補寫。"""
+    await _seed_keep_position(h)
+    h.prices["NVDA"] = 102.0
+    events, view, account = _keep_patches(
+        -0.025, AsyncMock(return_value=SimpleNamespace(nav=100_000.0))
+    )
+    guard = AsyncMock(return_value=REGIME_PROFILE_AGGRESSIVE)
+    save = AsyncMock(side_effect=[False, RuntimeError("db locked"), True])
+    cog = h.new_cog()
+
+    with (
+        # 關閉日誌，避免日誌列取代記憶體標記
+        patch.object(mod.config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False),
+        patch.object(mod, "save_kv_cache", save),
+        patch.object(mod, "get_kv_cache_or_raise", return_value=None),
+        patch.object(
+            mod, "get_hy_oas_state", AsyncMock(side_effect=RuntimeError("db locked"))
+        ),
+        patch("services.regime_profile_service.get_guard_profile", new=guard),
+        events,
+        view,
+        account,
+    ):
+        await _run_tail_tick(cog)
+        assert save.await_count == 1
+
+        guard.return_value = REGIME_PROFILE_CONSERVATIVE
+        tick = await _run_tail_tick(cog)
+        h.mocks["notify"].assert_not_awaited()
+        assert not cog._node_done(mod.NODE_CH4_TAIL_MACRO, tick)
+        assert save.await_count == 1
+
+        guard.return_value = REGIME_PROFILE_AGGRESSIVE
+        await _run_tail_tick(cog)
+        assert save.await_count == 2
+        await _run_tail_tick(cog)
+        assert save.await_count == 3
+        # 寫入成功後不再重寫
+        await _run_tail_tick(cog)
+        assert save.await_count == 3
+
+    h.mocks["notify"].assert_not_awaited()
+
+
 async def test_parking_card_relabels_unavailable_hy(h: Harness) -> None:
     """泊車卡在 HY OAS 不可用時顯示資料不可用，不得呈現黃燈燈號。"""
     h.inputs = INPUTS_A
