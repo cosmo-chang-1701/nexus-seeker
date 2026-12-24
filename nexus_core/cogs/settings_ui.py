@@ -6,6 +6,7 @@ import logging
 
 import database
 from database.intraday_scanner_registry import INTRADAY_SCANNERS
+from database.user_settings import get_tactical_buffer_strict
 from database.notification_channels import (
     CHANNELS,
     RISK_ROLE_TAGS,
@@ -433,6 +434,11 @@ SETTINGS_LABELS = {
         "宣告的股票占比 % (其餘為 BOXX＋現金；用於配置偏離提醒)",
         "輸入 0-100，-1 = 關閉",
     ),
+    "tactical_buffer": (
+        "🛟 戰術緩衝",
+        "手動保留 BOXX 至少 15%（體制 A 保守與體制 B 亦適用）",
+        None,
+    ),
 }
 
 # 交易策略模式 (trading_strategy) 中文顯示對照與說明 —— DB 內部一律儲存英文
@@ -650,6 +656,17 @@ class AccountSettingsModal(discord.ui.Modal):
 
 
 _SETTINGS_LOAD_FAILED_MESSAGE = "⚠️ 帳戶設定讀取失敗，請稍後再試"
+_TACTICAL_BUFFER_SAVE_FAILED_MESSAGE = "⚠️ 戰術緩衝設定未儲存，請稍後再試"
+
+
+def _tactical_buffer_display(user_id: int) -> str:
+    """戰術緩衝的顯示文字；讀取失敗或值異常時不可誤顯示為「關閉」。"""
+    try:
+        enabled = get_tactical_buffer_strict(user_id)
+    except Exception as e:
+        logger.warning("戰術緩衝設定讀取失敗: %s", type(e).__name__)
+        return "讀取失敗"
+    return "開啟" if enabled else "關閉"
 
 
 class AccountSettingsView(discord.ui.View):
@@ -669,7 +686,10 @@ class AccountSettingsView(discord.ui.View):
             raw_val = getattr(ctx, key, None)
 
             # 美化展示格式
-            if isinstance(raw_val, bool):
+            if key == "tactical_buffer":
+                # UserContext 無此欄位，一律走嚴格讀取
+                val_display = _tactical_buffer_display(self.user_id)
+            elif isinstance(raw_val, bool):
                 val_display = "開啟" if raw_val else "關閉"
             elif key == "capital":
                 val_display = f"${raw_val:,.2f}"
@@ -743,8 +763,11 @@ class AccountSettingsView(discord.ui.View):
             )
             return
 
+        # 戰術緩衝不在 UserContext 上，不可走下方通用布林切換（會永遠寫入 True）
+        if key == "tactical_buffer":
+            await self._toggle_tactical_buffer(interaction)
         # 針對布林值，直接切換狀態
-        if key in [
+        elif key in [
             "enable_vtr",
             "polymarket_use_llm",
             "can_trade_spreads",
@@ -812,6 +835,39 @@ class AccountSettingsView(discord.ui.View):
             )
             await interaction.response.send_modal(modal)
 
+    async def _toggle_tactical_buffer(self, interaction: discord.Interaction) -> None:
+        try:
+            current = await asyncio.to_thread(get_tactical_buffer_strict, self.user_id)
+        except Exception as e:
+            logger.warning("戰術緩衝設定讀取失敗: %s", type(e).__name__)
+            await interaction.response.send_message(
+                _SETTINGS_LOAD_FAILED_MESSAGE, ephemeral=True
+            )
+            return
+
+        new_val = not current
+        try:
+            success = await asyncio.to_thread(
+                database.upsert_user_config,
+                self.user_id,
+                tactical_buffer=int(new_val),
+            )
+            saved = bool(success) and (
+                await asyncio.to_thread(get_tactical_buffer_strict, self.user_id)
+                is new_val
+            )
+        except Exception as e:
+            logger.warning("戰術緩衝設定寫入失敗: %s", type(e).__name__)
+            saved = False
+        if not saved:
+            await interaction.response.send_message(
+                _TACTICAL_BUFFER_SAVE_FAILED_MESSAGE, ephemeral=True
+            )
+            return
+
+        self.refresh_items()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
     def build_embed(self) -> discord.Embed:
         ctx = database.get_full_user_context(self.user_id)
         scanner_settings = database.get_user_intraday_scanner_settings(self.user_id)
@@ -828,6 +884,8 @@ class AccountSettingsView(discord.ui.View):
             f"📐 **交易策略**: `{TRADING_STRATEGY_DISPLAY.get(ctx.trading_strategy, ctx.trading_strategy)}`",
             f"⚖️ **風險偏好**: `{RISK_APPETITE_DISPLAY.get(ctx.risk_appetite, ctx.risk_appetite)}`",
             f"🧭 **體制風控模式**: {describe_for_settings(self.user_id)}",
+            f"🛟 **戰術緩衝**: `{_tactical_buffer_display(self.user_id)}`"
+            " *(手動保留 BOXX 至少 15%，體制 A 保守與體制 B 亦適用)*",
         ]
 
         runway_settings = [
