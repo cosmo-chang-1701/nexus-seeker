@@ -168,8 +168,9 @@ async def test_locked_mode_has_no_regime_io_and_baseline_output(
     _navs(db_conn, {D0: 0.0, D1: -0.065})
     database.upsert_user_config(UID, regime_profile_mode="LOCKED_CONSERVATIVE")
     await svc.run_mdd_eod_job(_bot(), D1)
-    env.inputs.assert_not_awaited()
-    env.unlock.assert_not_awaited()
+    # 選擇器不抓體制；僅收盤體制紀錄於迴圈後觀測一次
+    env.inputs.assert_awaited_once()
+    env.unlock.assert_awaited_once()
     assert env.thresholds == [g.CONSERVATIVE_THRESHOLDS]
     assert _mdd().state == g.STATE_YELLOW
     env.notify.assert_awaited_once()
@@ -546,7 +547,7 @@ async def test_mode_read_failure_skips_selector_but_still_judges(
     assert (state.entry_profile, state.guard_profile) == ("AGGRESSIVE", "AGGRESSIVE")
     assert state.upgrade_streak == 3
     assert state.last_observed_trade_date == D0
-    env.inputs.assert_not_awaited()
+    env.inputs.assert_awaited_once()  # 收盤體制紀錄仍觀測一次
 
 
 @pytest.mark.asyncio
