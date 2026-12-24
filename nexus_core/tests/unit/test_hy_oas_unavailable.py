@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import date, time
 from types import SimpleNamespace
 from typing import Any
@@ -35,15 +36,17 @@ from market_analysis.hy_oas_throttle import (
     format_hy_oas_action_flags,
     format_hy_oas_status_line,
     resolve_throttle_caps,
+    tier_badge,
 )
 from market_analysis.mdd_guard import STATE_RED
 from market_analysis.push_engine import card_payload
+from market_analysis.push_engine.capital_guard import compute_core_parking_plan
 from market_analysis.push_engine.channel4_catalyst_rebound import (
     evaluate_channel4 as real_evaluate_channel4,
 )
 from market_analysis.push_engine.common import MomentumSnapshot
 from market_analysis.push_engine.exits_positions import evaluate_ch4_regime_or_mdd_exit
-from market_analysis.push_engine.router import route_regime
+from market_analysis.push_engine.router import relabel_unavailable_hy, route_regime
 from market_analysis.push_engine.silence_gate import SessionContext
 from market_analysis.regime_profile import (
     PROFILE_MODE_AUTO,
@@ -514,3 +517,50 @@ def test_x_guards_detail_label_shows_unavailable() -> None:
     assert "HY OAS 資料不可用" in state.detail_label
     assert "警戒降速" not in state.detail_label
     assert "恢復" not in state.detail_label
+
+
+# ---------------------------------------------------------------------------
+# 原因文字：不可用不得呈現為燈號
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("spot", [506.0, 497.0])
+def test_unavailable_hy_reason_has_no_badge(spot: float) -> None:
+    def _route(available: bool) -> Any:
+        return route_regime(
+            spot,
+            500.0,
+            16.0,
+            0.95,
+            False,
+            hy_oas_tier=HY_OAS_UNAVAILABLE_STATE.effective_tier,
+            hy_oas_hysteresis_locked=HY_OAS_UNAVAILABLE_STATE.hysteresis_locked,
+            hy_oas_available=available,
+        )
+
+    unavailable, real = _route(False), _route(True)
+    text = "\n".join(unavailable.reasons)
+    assert "HY OAS 資料不可用（保守處理）" in text
+    assert tier_badge(TIER_CAUTION) not in text
+    assert "遲滯鎖定" not in text
+    # 真實黃燈仍顯示燈號；限制完全相同
+    assert tier_badge(TIER_CAUTION) in "\n".join(real.reasons)
+    assert replace(unavailable, reasons=()) == replace(real, reasons=())
+
+
+def test_unavailable_hy_parking_reason_has_no_badge() -> None:
+    plan = compute_core_parking_plan(
+        "A",
+        1.2,
+        0.95,
+        20_000.0,
+        20_000.0,
+        core_index_value=0.0,
+        nav=100_000.0,
+        hy_oas_tier=TIER_CAUTION,
+        hy_oas_hysteresis_locked=True,
+    )
+    text = "".join(relabel_unavailable_hy(plan.reasons, hy_oas_available=False))
+    assert "HY OAS 資料不可用（保守處理）" in text
+    assert tier_badge(TIER_CAUTION) not in text
+    assert relabel_unavailable_hy(plan.reasons, hy_oas_available=True) == plan.reasons

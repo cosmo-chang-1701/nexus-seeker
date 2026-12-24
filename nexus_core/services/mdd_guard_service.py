@@ -667,7 +667,9 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
     """16:15 ET：NAV 快照寫入後判定回撤燈號、記錄收盤體制，最後評估逃生閥。"""
     if not _job_allowed(bot):
         if getattr(bot, "_is_leader_instance", True):
-            logger.warning("[MddGuard] 記憶體閘門擋下收盤作業，本日逃生閥未評估")
+            logger.warning(
+                "[MddGuard] 記憶體閘門擋下收盤作業，本日逃生閥未評估、收盤體制未記錄"
+            )
         return
     from services.downside_risk_service import get_users_with_positions
 

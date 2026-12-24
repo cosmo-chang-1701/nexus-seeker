@@ -256,7 +256,7 @@ flowchart TD
 | `_COVERED_CALL_MIN_SHARES` | `100` | 賣出 1 口 Covered Call 之最低現貨股數 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_EV_SPREAD_MIN_THRESHOLD` | `0.05` ($5\%$) | 多空候選挑選最低期望值差距 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `TIER1_PSQ_MIN_PCT` / `TIER1_PSQ_MAX_PCT` | `10.0` / `30.0` (% NAV) | 第一級／淺負 Gamma 區（$0\%$ 至 $-1.0\%$ 含）優先現股減碼 $\to$ `BOXX`，至多採用 `-1x` `PSQ`（或 `SH`）佔 NAV 區間 | `nexus_core/market_analysis/dynamic_rollover/regime_hedge_sizing.py` |
-| `NET_DELTA_FLOOR_PCT` / `NET_DELTA_CEILING_PCT` | `-120.0` / `145.0` (% NAV) | 等效淨 Delta 守門區間（超出僅於卡片警示） | `nexus_core/market_analysis/dynamic_rollover/regime_hedge_sizing.py` |
+| `NET_DELTA_FLOOR_PCT` / `NET_DELTA_CEILING_PCT` | `-120.0` / `160.0` (% NAV) | 等效淨 Delta 守門區間（超出僅於卡片警示） | `nexus_core/market_analysis/dynamic_rollover/regime_hedge_sizing.py` |
 | `MINUS3X_ACTIVATION_MIN_VIX` | `22.0` | −3x 啟動紅線：VIX 瞬時值下限（含）；未回測 | `nexus_core/market_analysis/dynamic_rollover/regime_hedge_sizing.py` |
 | `MINUS3X_ACTIVATION_MIN_VTS` | `1.0` | −3x 啟動紅線：VTS 比率須嚴格大於此值；未回測 | `nexus_core/market_analysis/dynamic_rollover/regime_hedge_sizing.py` |
 | `MINUS3X_ACTIVATION_MIN_FLIP_BREACH_PCT` | `1.0` (%) | −3x 啟動三重硬鎖：`SPX`／`SPY` 代理跌破 Gamma Flip 須**嚴格大於**此幅度（$> 1.0\%$；$0\% \sim -1.0\%$ 含屬淺負 Gamma 區嚴禁 `-3x`）；未回測 | `nexus_core/market_analysis/dynamic_rollover/regime_hedge_sizing.py` |
