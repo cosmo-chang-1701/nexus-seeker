@@ -282,13 +282,13 @@ def _yellow_reading() -> DrawdownReading:
 
 async def _job_outcome(env: Env, db_conn: Any) -> tuple[Any, ...]:
     """重置狀態後跑一次黃燈收盤，回傳 MDD、卡片、選擇器與逃生閥的結果。"""
-    for table in (
-        "mdd_guard_state",
-        "regime_profile_state",
-        "portfolio_nav_daily",
-        "kv_cache",
+    for statement in (
+        "DELETE FROM mdd_guard_state",
+        "DELETE FROM regime_profile_state",
+        "DELETE FROM portfolio_nav_daily",
+        "DELETE FROM kv_cache",
     ):
-        db_conn.execute(f"DELETE FROM {table} ")  # nosec B608
+        db_conn.execute(statement)
     db_conn.commit()
     env.notify.reset_mock()
     env.valve.reset_mock()
