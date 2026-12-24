@@ -469,12 +469,14 @@ RISK_APPETITE_DESCRIPTIONS = {
 
 REGIME_PROFILE_MODE_DESCRIPTIONS = {
     "LOCKED_CONSERVATIVE": (
-        f"保守 MDD ≤ {abs(REGIME_PROFILE_CONSERVATIVE.mdd_design_target_dd) * 100:.1f}%："
-        "MDD 守門與倉位上限一律使用基準參數（預設）"
+        "新進場立即改用保守參數"
+        f"（MDD ≤ {abs(REGIME_PROFILE_CONSERVATIVE.mdd_design_target_dd) * 100:.1f}%）；"
+        "已放寬的 MDD 紅線須待回撤回到 "
+        f"-{abs(REGIME_PROFILE_CONSERVATIVE.mdd_yellow_dd) * 100:.1f}% 以上才收回"
     ),
     "AUTO_SWITCH": (
-        "積極 MDD ≤ 16.0%：SPX>+1.0% 且 VTS≤1.00 連續確認後解鎖積極權益"
-        "（與 CC 開倉開關獨立，MDD 降檔遲滯）"
+        "市況連續確認後會自動改用積極紅線（MDD ≤ 16.0%），"
+        "SPX>+1.0% 且 VTS≤1.00，與 CC 開倉開關獨立"
     ),
 }
 
@@ -987,7 +989,7 @@ class RiskAppetiteSelectView(discord.ui.View):
 
 
 class RegimeProfileModeSelect(discord.ui.Select):
-    """體制風控模式 (固定基準/自動擴張) 固定 2 選項選單，選中即直接寫入 DB 並
+    """體制風控模式 (自動切換/固定保守) 固定 2 選項選單，選中即直接寫入 DB 並
     導回父層 AccountSettingsView（比照 RiskAppetiteSelect）。"""
 
     def __init__(self, user_id: int, parent_view: "AccountSettingsView") -> None:
@@ -1025,9 +1027,17 @@ class RegimeProfileModeSelect(discord.ui.Select):
             return
 
         selected = str(select_values[0])
-        await asyncio.to_thread(
+        success = await asyncio.to_thread(
             database.upsert_user_config, self.user_id, regime_profile_mode=selected
         )
+        if not success:
+            await interaction.response.send_message(
+                embed=create_error_embed(
+                    "設定更新失敗，請稍後再試。", title="系統錯誤"
+                ),
+                ephemeral=True,
+            )
+            return
 
         self.parent_view.refresh_items()
         embed = self.parent_view.build_embed()

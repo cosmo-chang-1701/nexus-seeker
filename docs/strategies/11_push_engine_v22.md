@@ -4,7 +4,7 @@
 >
 > 本版涵蓋已合併的部分：第一層（靜默防火牆，含 MDD 紅燈鎖定、送達後寫入冷卻與通道 4 總經 Tier-1 48h→8h 縮窗豁免及可執行尾盤平倉）、第二層（Regime A／B 淺負深負／C 路由器與通道 4 強平判定）、附錄 A（狀態表，含 v103 `push_engine_sto_caps` 與 `push_engine_ch4_meta`）、附錄 B（排程時刻對照，含 08:45 ET 盤前 STO OI 驗證）、第三層的共通否決積木、體制 A／B 資金守門與跨通道權益預算（`capital_guard.py`）、STO 物理封頂三桶與兩階段狀態機（`sto_cap.py`）、通道 1 動態評分（`ch1_scoring.py`）、CC 開倉篩選與平倉排程（`cc_contract_screen.py`、`cc_close_schedule.py`）、通道 1／2／3／4 的進場評估器、第四層（出場、避險、備兌買權與 BOXX 歸集的純規則，含通道 1／2／3／4 出場規則）與第五層（P0／P1／P2／排程卡片內容與 Embed 版面），皆為純函式或純資料。另有執行層（§3.8、§3.9）於背景排程呼叫這些規則並派發即時私訊；**仍待後續階段補齊之項目**：通道 1 UOA 掃單階梯／CallWall 向上重錨定／段位持倉均價來源，以及需要 `systemic_no_basis_divergence` 之體制 C 核心 −3x 對沖分支（見 §5.4、§5.5）。
 >
-> 部分風控與倉位參數另有「基準／擴張」雙模式（§2.24，使用者設定預設固定基準）；本文未特別註明的數值皆為基準組。
+> 部分風控與倉位參數另有「基準／擴張」雙模式（§2.24，使用者設定預設自動切換）；本文未特別註明的數值皆為基準組。
 >
 > v1.20.9 補強：持倉同步與進場卡帳本（§3.8.1）、多頭停損觸價 P0 卡（§2.14）、卡片標題模式標籤（§2.24）、通道 2 殺幅 1.2×ATR1D 與 8.0% 停損寬度上限（§2.11）、通道 4 財報隔離 0–3 日／路徑 A 放寬／路徑依賴的保本觸發／路徑 C（§2.23）、CC 賣出卡接線（§2.15）、STO 與翻多前哨 P2 卡（§3.5、§3.9），以及卡片文字的 UTC+8 加註；**所有輪詢、靜默防火牆、通道與 09:55／10:00 ET 等時間窗均未更動**。
 
@@ -621,17 +621,17 @@ $$
 
 擴張組由使用者個人模式決定，沒有全域旗標：
 
-- **個人模式** `user_settings.regime_profile_mode`：`/settings` 的「🧭 體制風控模式」，選項為「固定基準」（`LOCKED_CONSERVATIVE`，預設）與「自動擴張」（`AUTO_SWITCH`）。缺值、未知值與讀取失敗一律視為固定基準。
+- **個人模式** `user_settings.regime_profile_mode_choice`（遷移 `v112`；程式鍵名仍為 `regime_profile_mode`）：`/settings` 的「🧭 體制風控模式」，選項為「自動切換（預設）」（`AUTO_SWITCH`）與「固定保守」（`LOCKED_CONSERVATIVE`）。`NULL`、未知值與查無設定列一律視為自動切換，只有明確選擇固定保守才停用。自動切換在市況達標時會改用擴張組（積極）紅線。讀取失敗時新進場用基準組，收盤作業不推進選擇器。`v105` 的舊欄位 `regime_profile_mode` 保留但不再讀寫。
 
 #### 卡片標題的模式標籤
 
 推播卡片標題以 `profile_mode_label` 加上前綴：基準組為 `[保守模式 10.0%]`、擴張組為 `[積極模式 16.0%]`（百分比取各組 `mdd_design_target_dd` 的絕對值，10.0%／16.0% 為設計目標，非保證）。取值規則（切換機制本身**未更動**）：**P0 卡用守門參數組，P1／P2 卡用進場參數組**。標籤由 `_gate_and_record` 加在引擎放行的每張卡上（P0／P1／P2，含通道 4 P0 卡、持倉出場卡、體制 C 卡與多頭停損觸價卡），另加在各排程卡（−3x 清倉提醒／執行、CC 平倉預告／執行為守門組；T+1 准入卡為進場組）。**T+1 准入卡的標籤**與該卡股數換算所用的參數組完全相同（`build_t1_user_card_with_account` 回傳 `(card, snapshot, profile)`，每張卡只讀取一次進場參數組，不再另讀第二次，也不再有第二次讀取的失敗記錄；`_load_entry_profile` 在讀取不成功或不明時回傳基準組，此時標籤即為保守標籤）。**排程卡**（`Minus3xLiveSchedulerCog`、`CcCloseSchedulerCog`）在最後一次 leader 重新確認之前先解析標籤，確認與 `notify` 之間沒有 `await`；`Minus3xLiveSchedulerCog._send_gap` 送出前亦重新確認 leader，失聯時回傳 `False`（視為未完成、下一輪重試）。所有引擎閘門卡與排程卡的標籤讀取失敗或查無一律退回保守標籤（`_gate_and_record` 內記錄「解析模式標籤失敗，以保守模式標示」），**不阻擋卡片送出**；重複套用不會疊加前綴。
 
-`/settings` 顯示例：「設定：自動擴張／目前生效：基準（原因：體制 B）（依最近一次收盤評估）」。降檔遲滯期間改為分列「進場」與「MDD 門檻」兩段。此設定與「⚖️ 風險偏好」（`risk_appetite`，TP1 減碼與衛星預算）無關。
+`/settings` 顯示例：「設定：自動切換（預設）／目前生效：基準（原因：體制 B）（依最近一次收盤評估）」。降檔遲滯期間改為分列「進場」與「MDD 門檻」兩段。此設定與「⚖️ 風險偏好」（`risk_appetite`，TP1 減碼與衛星預算）無關。
 
 #### 兩種生效參數組
 
-- **進場參數組（entry）**：段位股數、槽位、BOXX 下限、通道 4 出場參數等。出卡當下須同時符合：收盤持久化的 `entry_profile` 為擴張、模式為自動擴張、即時體制為 A、即時 `unlock_full_cc` 為真；否則立即用基準組。
+- **進場參數組（entry）**：段位股數、槽位、BOXX 下限、通道 4 出場參數等。出卡當下須同時符合：收盤持久化的 `entry_profile` 為擴張、模式為自動切換、即時體制為 A、即時積極權益解鎖 `unlock_aggressive_equity` 為真（缺值視為未解鎖，不再退回 CC 開倉開關 `unlock_full_cc`）；否則立即用基準組。
 - **守門參數組（guard）**：MDD 黃燈、紅燈（同時是再武裝線）與通道 4 的 MDD 強平門檻。只看持久化的 `guard_profile`，不看模式與即時體制。
 
 #### 收盤選擇器（16:15 ET）
@@ -641,7 +641,7 @@ $$
 令 $b$ 為 SPX 緩衝（§2.1）、$dd$ 為收盤 30D 回撤：
 
 $$
-\text{Maintain} \iff \text{自動擴張} \wedge \text{體制} = A \wedge b > 1.5\% \wedge \text{unlock\_full\_cc} \wedge \text{燈號} \in \{\text{NORMAL}, \text{YELLOW\_COOLDOWN}\}
+\text{Maintain} \iff \text{自動切換} \wedge \text{體制} = A \wedge b > 1.0\% \wedge \text{unlock\_aggressive\_equity} \wedge \text{燈號} \in \{\text{NORMAL}, \text{YELLOW\_COOLDOWN}\}
 $$
 
 $$
@@ -650,9 +650,9 @@ $$
 
 - **升檔**：連續 `UPGRADE_DEBOUNCE_EOD_COUNT` = 3 個交易日收盤都符合 `UpgradeDay` 才升為擴張。任一日不符即歸零；漏掉一個交易日的觀測則從 1 重算；同一日重送不重複計數；非交易日不更新選擇器。
 - **維持**：已是擴張組時只需 `Maintain`，因此黃燈不會讓進場參數組降回基準（改用擴張組的黃燈股數與槽位）。
-- **降檔**：`Maintain` 任一項不成立（含紅燈、燈號未知）即在該次收盤降回基準。自動擴張使用者的體制觀測失敗或逾時（60 秒）視為未知，同樣立即降檔。
+- **降檔**：`Maintain` 任一項不成立（含紅燈、燈號未知）即在該次收盤降回基準。自動切換使用者的體制觀測失敗或逾時（60 秒）視為未知，同樣立即降檔。
 - **降檔遲滯**：原守門參數組為擴張時，即使進場已降回基準，MDD 門檻仍維持擴張組，直到某次收盤 $dd > -6.5\%$ **且**不在紅燈鎖定中。當日缺回撤讀值也維持遲滯。目的是避免回撤落在 −9.0%～−14.0% 時，因換成較緊的紅燈線而立即觸發清倉。
-- 固定基準使用者的收盤任務仍讀寫 `regime_profile_state`（降檔遲滯需要）；沒有任何使用者選自動擴張時不抓體制資料。
+- 固定保守使用者的收盤任務仍讀寫 `regime_profile_state`（降檔遲滯需要）；本輪沒有任何使用者為自動切換時，選擇器不抓體制資料。
 
 ```mermaid
 stateDiagram-v2
@@ -672,11 +672,12 @@ stateDiagram-v2
 | 讀取失敗項目 | 處置 |
 | :--- | :--- |
 | 進場參數組（模式或狀態） | 用基準組 |
+| 個人模式讀取失敗（收盤選擇器） | **不推進該使用者的選擇器**（守門參數組與升檔計數原樣保留）；MDD 判定照常，倉位文字用基準組 |
 | `regime_profile_state` 暫時性讀取錯誤（MDD 守門收盤與盤中） | **略過該使用者本輪**（含未送達推播的重送），下一輪重試；不以基準門檻代替 |
 | `regime_profile_state` 資料列毀損（`ValueError`，或 UTF-8 解碼造成的 `sqlite3.OperationalError`；MDD 守門收盤與盤中） | 以**基準（較嚴）門檻**判定並照常重送通知，記 ERROR，倉位文字用基準組；盤中不覆寫該列，僅收盤作業於 NYSE 交易日將其重置為保守初始狀態（基準組），重置失敗僅記錄、下次收盤再試 |
 | `regime_profile_state`（通道 4 乾跑強平） | 沿用基準門檻的判定結果照常記錄 |
 
-上述 MDD 守門的處置不分個人模式（固定基準或自動擴張）一律適用，因為守門狀態照常讀取。戰報欄位在任何讀取失敗時以基準門檻顯示，並加註「守門參數讀取失敗：本欄暫以基準門檻（較嚴）顯示；參數列毀損時燈號判定亦改用基準門檻」。
+上述 MDD 守門的處置不分個人模式（固定保守或自動切換）一律適用，因為守門狀態照常讀取。戰報欄位在任何讀取失敗時以基準門檻顯示，並加註「守門參數讀取失敗：本欄暫以基準門檻（較嚴）顯示；參數列毀損時燈號判定亦改用基準門檻」。
 
 #### 通道 1 段位與股數單位
 
@@ -708,7 +709,7 @@ $$
 
 | 範圍 | 隨參數組改變的內容 |
 | :--- | :--- |
-| 實推（LIVE） | 30D MDD 守門燈號、戰報欄位與黃／紅燈推播（守門組門檻；黃燈倉位文字取收盤持久化的進場組且模式為自動擴張，不看即時體制）；T+1 准入卡的第一段股數、槽位、BOXX 下限與黃燈標籤；**通道 1 確認期自選評估與卡片**（§3.9，含動態評分、段位／槽位／BOXX 下限，惟因 UOA 掃單階梯未接線實際不出 `ENTRY`）；**通道 2（`STAGE0`）尾盤期與通道 3（`RS_LEADER`）確認期自選掃描與卡片**（§3.9，含體制 B 雙軌合併上限與跨通道預算守門；惟如前段所述，擴張組只在即時體制 A 生效，體制 B 與通道 2／3 擴張參數在現行切換規則下實際不可達）；**通道 4 短線雙週期反轉共振（`CH4_DUAL_RESONANCE`）新倉進場掃描與卡片**（§3.9，含跨通道權益預算與總經 48h→8h 縮窗豁免門檻）；**通道 1／2／3 追蹤持倉出場與通道 4 持倉守護**（§3.8：`evaluate_tail_confirmation`、`evaluate_rs_leader_regime_exit`、`evaluate_stage0_time_stop`、`evaluate_post_close_breakdown`／`ACTION_BREAKDOWN_EXECUTE`，以及通道 4 保本卡（基準／擴張 2.5%，基準組路徑 A 為 3.0%）、T+3／T+4 時間停損、總經尾盤例外、MDD 強平；`PUSH_ENGINE_DRY_RUN_LOG_ENABLED` 開啟時同步寫入診斷稽核日誌） |
+| 實推（LIVE） | 30D MDD 守門燈號、戰報欄位與黃／紅燈推播（守門組門檻；黃燈倉位文字取收盤持久化的進場組且模式為自動切換，不看即時體制）；T+1 准入卡的第一段股數、槽位、BOXX 下限與黃燈標籤；**通道 1 確認期自選評估與卡片**（§3.9，含動態評分、段位／槽位／BOXX 下限，惟因 UOA 掃單階梯未接線實際不出 `ENTRY`）；**通道 2（`STAGE0`）尾盤期與通道 3（`RS_LEADER`）確認期自選掃描與卡片**（§3.9，含體制 B 雙軌合併上限與跨通道預算守門；惟如前段所述，擴張組只在即時體制 A 生效，體制 B 與通道 2／3 擴張參數在現行切換規則下實際不可達）；**通道 4 短線雙週期反轉共振（`CH4_DUAL_RESONANCE`）新倉進場掃描與卡片**（§3.9，含跨通道權益預算與總經 48h→8h 縮窗豁免門檻）；**通道 1／2／3 追蹤持倉出場與通道 4 持倉守護**（§3.8：`evaluate_tail_confirmation`、`evaluate_rs_leader_regime_exit`、`evaluate_stage0_time_stop`、`evaluate_post_close_breakdown`／`ACTION_BREAKDOWN_EXECUTE`，以及通道 4 保本卡（基準／擴張 2.5%，基準組路徑 A 為 3.0%）、T+3／T+4 時間停損、總經尾盤例外、MDD 強平；`PUSH_ENGINE_DRY_RUN_LOG_ENABLED` 開啟時同步寫入診斷稽核日誌） |
 | 僅純函式（無執行期呼叫端） | CC 開倉 Delta 區間（0.20–0.25 → 0.25–0.30；CC 平倉規則兩組相同） |
 
 ### 2.25 個股倉位分級：5 檔硬頂、Tier 2 與升級（`position_tiers.py`，尚未接線）
@@ -1268,8 +1269,8 @@ flowchart TD
 | `CC_STOP_RESTORE_WARNING` | 「平倉釋放現貨後，立即重新掛回該批 100 股之 `STOP MARKET` 硬停損單」 | CC 平倉卡首行紅字警示 | `nexus_core/market_analysis/push_engine/exits_hedge_cc.py` |
 | `PUSH_ENGINE_DRY_RUN_LOG_ENABLED` | 預設 `"false"`（可選診斷稽核日誌開關） | 僅控制是否寫入 `push_engine_dry_run_log` 診斷稽核表，不影響 `run_tick()` 與 `/notif_settings` 即時私訊派發（§3.8） | `nexus_core/config.py` |
 | `UPGRADE_DEBOUNCE_EOD_COUNT` | 3 | 升檔需連續成立的交易日收盤數 | `nexus_core/market_analysis/regime_profile.py` |
-| `UNLOCK_MIN_BUFFER_PCT` | 1.5 | 選擇器的 SPX 緩衝門檻（嚴格大於；與 `UNLOCK_FULL_CC_MIN_BUFFER_PCT` 相等） | `nexus_core/market_analysis/regime_profile.py` |
-| `PROFILE_MODE_LOCKED`／`PROFILE_MODE_AUTO` | `LOCKED_CONSERVATIVE`／`AUTO_SWITCH` | 個人模式（固定基準／自動擴張） | `nexus_core/market_analysis/regime_profile.py` |
+| `UNLOCK_MIN_BUFFER_PCT` | 1.0 | 選擇器的 SPX 緩衝門檻（嚴格大於；與 `UNLOCK_AGGRESSIVE_EQUITY_MIN_BUFFER_PCT` 相等） | `nexus_core/market_analysis/regime_profile.py` |
+| `PROFILE_MODE_LOCKED`／`PROFILE_MODE_AUTO` | `LOCKED_CONSERVATIVE`／`AUTO_SWITCH` | 個人模式（固定保守／自動切換） | `nexus_core/market_analysis/regime_profile.py` |
 | `_REGIME_OBSERVATION_TIMEOUT_SECONDS` | 60.0 | 收盤體制觀測逾時（秒），逾時視為未知 | `nexus_core/services/mdd_guard_service.py` |
 
 ### 體制參數組欄位（`RegimeRiskProfile`）
@@ -1406,7 +1407,7 @@ flowchart TD
 - **CC 賣出**：距牆為負（現價高於牆）不賣；剛好距牆 1.5% 賣；持股非整數值視為無效不賣。
 - **CC 平倉**：獲利剛好 50%、DTE 剛好 14、距財報剛好 48 小時皆觸發；財報已過去（小時數為負）不觸發。
 - **BOXX 歸集**：超額剛好 \$500 歸集；買入股數 < 1 不歸集；任一輸入缺失即不歸集。
-- **體制 A 核心基地泊車卡**（排程 `[排程] 體制 A 核心基地泊車`）：可停泊額（超額現金）< \$500 不推卡；B／C → A 核心輪動卡與晨報不受此門檻限制。
+- **體制 A 核心基地泊車卡**（排程 `[排程] 體制 A 核心基地泊車`）：可停泊額（超額現金）< \$500 不推卡；B／C → A 核心輪動卡與晨報不受此門檻限制。盤前／盤後簡報在體制與上次收盤不同時，暫不顯示輪動方向與金額，改顯示「核心輪動：新配置規則上線前暫不建議」（逃生閥封鎖轉入時仍顯示其中性說明）；體制未切換時的泊車說明照舊。
 
 **第五層（卡片）邊界**
 
@@ -1464,15 +1465,15 @@ flowchart TD
 4. **盤中掃描開關與跨排程一致性**：`PushEngineDryRunCog`、`CcSellPhase`、`Ch1DryRunPhases`（受 `push_engine` 控制）、`CcCloseSchedulerCog`（受 `cc_close_scheduler` 控制）與 `Minus3xLiveSchedulerCog`（受 `minus3x_live_scheduler` 控制）皆在 `/settings` 預設為開啟 `True`，僅在對應開關關閉時略過掃描與發卡，不改變既有資料庫讀取失敗 fail-closed 重試語意（詳見 [`../platform/03_notification_center.md`](../platform/03_notification_center.md) §2.1）。
 5. **未接線分支（待補齊輸入轉接，目前不會產出實推卡）**：通道 1 UOA 掃單階梯與第 2／3 段段位加碼，仍待補齊對應資料源（見 §5.4）。
 
-#### 啟用「自動擴張」的注意事項、停用與回滾
+#### 「自動切換」的注意事項、停用與回滾
 
-「自動擴張」不新增實推家族，但會改變已上線的 MDD 守門門檻與 T+1 准入卡（§2.24）。選用前須知：
+「自動切換」為預設，不新增實推家族，但會改變已上線的 MDD 守門門檻與 T+1 准入卡（§2.24）。須知：
 
 1. **停損鎖與熔斷的現況**：同日任一筆多單停損（任一命名空間）即鎖住所有通道的新倉、加碼與 −3x 買入，嚴於「單日停損 2 筆才鎖」。當日 3 筆熔斷由 P1 進場卡送出前的原子認領累加（含 T+1）；`mark_long_stopout` 不增加熔斷計數。
-2. 確認 v105 遷移已套用（`user_settings.regime_profile_mode`、`regime_profile_state`）。
+2. 確認 v105 與 v112 遷移已套用（`regime_profile_state`、`user_settings.regime_profile_mode_choice`）。
 
-- **停用**：使用者在 `/settings` 改選「固定基準」，無須部署。進場參數立即回基準；**MDD 門檻不會立即恢復基準**，已在擴張守門組的使用者要等某次收盤回撤回到 −6.5% 以上且非紅燈鎖定才換回。
-- **回滾版本的風險**：舊版程式不讀 `regime_profile_state`。若啟用後回滾，`guard_profile = 'AGGRESSIVE'` 且回撤介於舊版基準紅線（比本版的 −9.0% 更緊）與 −14.0% 的使用者（紅燈仍武裝時）會立刻被判紅燈。停用功能應改回「固定基準」，不要回滾版本；回滾前須先確認 `regime_profile_state` 沒有任何 `guard_profile = 'AGGRESSIVE'` 的列。
+- **停用**：逐一使用者在 `/settings` 改選「固定保守」，無須部署。進場參數立即回基準；**MDD 門檻不會立即恢復基準**，已在擴張守門組的使用者要等某次收盤回撤回到 −6.5% 以上且非紅燈鎖定才換回。
+- **回滾版本的風險**：舊版程式不讀 `regime_profile_state`。若啟用後回滾，`guard_profile = 'AGGRESSIVE'` 且回撤介於舊版基準紅線（比本版的 −9.0% 更緊）與 −14.0% 的使用者（紅燈仍武裝時）會立刻被判紅燈。停用功能應改選「固定保守」，不要回滾版本；回滾前須先確認 `regime_profile_state` 沒有任何 `guard_profile = 'AGGRESSIVE'` 的列。`v112` 之後在 `/settings` 所做的選擇不會回寫舊欄位 `regime_profile_mode`，回滾後舊版程式讀到的仍是舊值。
 
 ## 6. 核心程式碼檔案路徑關聯
 

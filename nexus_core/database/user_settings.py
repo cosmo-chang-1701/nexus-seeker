@@ -54,8 +54,9 @@ class UserContext:
     withdrawal_target_weights: Optional[str] = None  # JSON；None = 現有持股等權
     # 宣告的股票占比 0–100，其餘為 BOXX＋現金；-1 = 未啟用
     target_equity_pct: float = -1.0
-    # 體制風控模式: LOCKED_CONSERVATIVE（固定基準）/AUTO_SWITCH（自動擴張）
-    regime_profile_mode: str = "LOCKED_CONSERVATIVE"
+    # 體制風控模式: AUTO_SWITCH（自動切換，預設）/LOCKED_CONSERVATIVE（固定保守）
+    # 持久化於 regime_profile_mode_choice 欄位
+    regime_profile_mode: str = "AUTO_SWITCH"
     # True = 讀取帳戶資料失敗，其餘欄位僅為佔位值，呼叫端須 fail closed
     load_failed: bool = False
 
@@ -77,10 +78,13 @@ _VALID_REGIME_PROFILE_MODES: frozenset[str] = frozenset(
 
 
 def _normalize_regime_profile_mode(value: Any) -> str:
-    """未知值、NULL 或型別不符一律回固定基準 (fail-closed)。"""
+    """僅明確的 LOCKED_CONSERVATIVE 為固定保守；未知值、NULL 或型別不符回自動切換。
+
+    讀取失敗不經此函式，由呼叫端 fail-closed。
+    """
     if isinstance(value, str) and value in _VALID_REGIME_PROFILE_MODES:
         return value
-    return "LOCKED_CONSERVATIVE"
+    return "AUTO_SWITCH"
 
 
 # CPIAUCSL 自 1947-01 起有資料；基準月早於此或晚於本月都查不到 CPI，
@@ -215,7 +219,13 @@ def upsert_user_config(user_id: int, **kwargs) -> bool:  # type: ignore
                     if value is None:
                         continue
 
-                update_pairs.append(f"{key} = ?")
+                # 對外鍵名不變，實際寫入 v112 的新欄位
+                column = (
+                    "regime_profile_mode_choice"
+                    if key == "regime_profile_mode"
+                    else key
+                )
+                update_pairs.append(f"{column} = ?")
                 values.append(value)
                 touched_withdrawal = touched_withdrawal or key in _WITHDRAWAL_KEYS
 
@@ -460,13 +470,13 @@ def get_cash_reserve_strict(user_id: int) -> Optional[float]:
 def get_regime_profile_mode_strict(user_id: int) -> str:
     """嚴格讀取體制風控模式。
 
-    查無設定列、NULL 或未知值回固定基準；DB 例外直接拋出，由呼叫端 fail-closed。
+    查無設定列、NULL 或未知值回自動切換；DB 例外直接拋出，由呼叫端 fail-closed。
     """
     conn = get_read_connection()
     try:
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT regime_profile_mode FROM user_settings WHERE user_id = ?",
+            "SELECT regime_profile_mode_choice FROM user_settings WHERE user_id = ?",
             (user_id,),
         )
         row = cursor.fetchone()
@@ -562,13 +572,22 @@ def get_full_user_context(user_id: int) -> UserContext:
             withdrawal_target_weights=_get_val("withdrawal_target_weights", None),
             target_equity_pct=float(_get_val("target_equity_pct", -1.0)),
             regime_profile_mode=_normalize_regime_profile_mode(
-                _get_val("regime_profile_mode", None)
+                _get_val("regime_profile_mode_choice", None)
             ),
         )
 
     except Exception as e:
         logger.error(f"獲取 UserContext 失敗 (UID: {user_id}): {e}")
-        return UserContext(user_id, 100000.0, 15.0, 0.0, 0.0, 0.0, load_failed=True)
+        return UserContext(
+            user_id,
+            100000.0,
+            15.0,
+            0.0,
+            0.0,
+            0.0,
+            regime_profile_mode="LOCKED_CONSERVATIVE",
+            load_failed=True,
+        )
     finally:
         if conn:
             conn.close()
