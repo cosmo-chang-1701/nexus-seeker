@@ -20,7 +20,7 @@ from database.rollover_audit import (
     DELIVERY_NOT_QUEUED,
     DELIVERY_QUEUED,
 )
-from services import mdd_guard_service
+from services import escape_valve_service, mdd_guard_service
 from services.intraday_scanner_gate import (
     filter_scanner_users,
     should_skip_scanner_cycle,
@@ -46,7 +46,10 @@ from market_analysis.dynamic_rollover.constants import (
     _TRANSITION_PATH1_VWAP_VOLUME_MULT,
 )
 from market_analysis.mdd_lockout_policy import (
+    ESCAPE_VALVE_EXIT_NOTE,
+    ESCAPE_VALVE_REDIRECT_ACTIONS,
     RED_LOCKOUT_CASH_TARGET,
+    escape_valve_block_reason,
     extract_mdd_quotes,
     red_lockout_block_reason,
     redirect_exit_instruction,
@@ -106,15 +109,17 @@ portfolio_scanner_times = [
 ]
 
 
-def _redirect_embed_rotation_text(embed: Any) -> None:
-    """通用轉倉卡的 HOLD 版面固定寫「轉入 VOO」；紅燈期間改為現金等價物。"""
+def _redirect_embed_rotation_text(embed: Any, label: str = "") -> None:
+    """通用轉倉卡的 HOLD 版面固定寫「轉入 VOO」；紅燈／逃生閥期間改為現金等價物。"""
     for index, field in enumerate(list(getattr(embed, "fields", []))):
         value = str(field.value)
         if "轉入 VOO" in value:
             embed.set_field_at(
                 index,
                 name=field.name,
-                value=value.replace("轉入 VOO", f"轉入 {RED_LOCKOUT_CASH_TARGET}"),
+                value=value.replace(
+                    "轉入 VOO", f"轉入 {RED_LOCKOUT_CASH_TARGET}{label}"
+                ),
                 inline=field.inline,
             )
 
@@ -1344,7 +1349,17 @@ class PortfolioMonitorCog(commands.Cog):
                     red_lockout = bool(
                         rebalance_instructions
                     ) and await mdd_guard_service.is_red_lockout_active(u_id)
+                    # 紅燈規則較嚴，兩者同時生效時只套紅燈
+                    valve_locked = bool(rebalance_instructions) and not red_lockout
+                    if valve_locked:
+                        valve_locked = (
+                            await escape_valve_service.get_escape_valve_entry_block(
+                                u_id
+                            )
+                            is not None
+                        )
                     for ins in rebalance_instructions:
+                        valve_redirect = False
                         if red_lockout:
                             if block := red_lockout_block_reason(ins):
                                 logger.info(
@@ -1354,6 +1369,24 @@ class PortfolioMonitorCog(commands.Cog):
                             ins = cast(
                                 RolloverInstruction, redirect_exit_instruction(ins)
                             )
+                        elif valve_locked:
+                            if block := escape_valve_block_reason(ins):
+                                logger.info(
+                                    f"[逃生閥] uid={u_id} {ins.get('symbol')} {block}，略過推播"
+                                )
+                                continue
+                            valve_redirect = str(
+                                ins.get("action")
+                            ) in ESCAPE_VALVE_REDIRECT_ACTIONS and not ins.get(
+                                "is_covered_call_overlay"
+                            )
+                            if valve_redirect:
+                                ins = cast(
+                                    RolloverInstruction,
+                                    redirect_exit_instruction(
+                                        ins, note=ESCAPE_VALVE_EXIT_NOTE
+                                    ),
+                                )
                         scenario = ins.get("scenario", "UNKNOWN")
                         # 頻道對照集中於 database/notification_channels.py 的
                         # resolve_rollover_channel()：保證金防禦 → defense_margin_call；
@@ -1608,6 +1641,8 @@ class PortfolioMonitorCog(commands.Cog):
                                 )
                         if red_lockout:
                             _redirect_embed_rotation_text(embed)
+                        elif valve_redirect:
+                            _redirect_embed_rotation_text(embed, "（逃生閥）")
                         # 期權相關轉倉指令是「首次真正被生產環境觸發」的分支，
                         # 行為分佈尚未經過實際流量驗證；dry-run 期間僅記錄
                         # log 與審計軌跡，不實際推播 DM，待觀察 1-2 週分佈合理

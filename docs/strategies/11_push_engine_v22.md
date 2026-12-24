@@ -782,8 +782,11 @@ flowchart TD
     M3 -- 否 --> MDD
     R1 --> MDD{"MDD 紅燈鎖定?<br/>mdd_red_lockout 非 False<br/>且 kind ∈ 封鎖集合"}
     MDD -- 是 --> RM["加入原因：MDD 紅燈鎖定<br/>（P0 也適用）"]
-    MDD -- 否 --> WL
-    RM --> WL{"白名單?<br/>priority = P0 或 kind ∈ WHITELIST_KINDS"}
+    MDD -- 否 --> EV
+    RM --> EV{"逃生閥封鎖?<br/>escape_valve_block 非 None<br/>且 kind ∈ 新倉集合"}
+    EV -- 是 --> RE["加入原因：逃生閥封鎖說明<br/>（P0 也適用）"]
+    EV -- 否 --> WL
+    RE --> WL{"白名單?<br/>priority = P0 或 kind ∈ WHITELIST_KINDS"}
     WL -- 是 --> KEY
     WL -- 否 --> S1{"交易日?"}
     S1 -- 否 --> R2["原因：非交易日"]
@@ -813,7 +816,7 @@ flowchart TD
     NCD --> END
 ```
 
-白名單（`WHITELIST_KINDS`）為 `PRE_EXECUTION_REMINDER`、`SCHEDULED_EXECUTION`、`BOXX_SWEEP`、`EXIT`、`CC_CLOSE`；另外所有 P0 也視為白名單。白名單請求**略過**交易日、半日市、時段、黑窗、每日熔斷與冷卻檢查，**三條連 P0 與白名單也無法豁免的硬鎖**為：（1）`MINUS3X_BUY` 且今日多單已停損；（2）**同日停損鎖**（`daily.has_long_stopout_today is not False`，即已停損或未知）且 `kind ∈ LONG_STOPOUT_BLOCKED_KINDS`（`NEW_POSITION`、`ADD_POSITION`），涵蓋所有通道，原因為「今日多單已停損：暫停所有新倉與加碼（僅放行出場與停損預警）」；`EXIT`、`CC_CLOSE`、`CC_SELL`、`HEDGE_SWITCH` 與排程類不受此鎖影響；（3）**MDD 紅燈鎖定**（`daily.mdd_red_lockout is not False`，即為 `True` 或未知時 fail-closed）且 `kind ∈ MDD_RED_LOCKOUT_BLOCKED_KINDS`（`NEW_POSITION`、`ADD_POSITION`、`MINUS3X_BUY`、`CC_SELL`、`HEDGE_SWITCH`）。白名單中的出場、CC 平倉、排程提醒／執行與 BOXX 歸集仍於紅燈期間放行。
+白名單（`WHITELIST_KINDS`）為 `PRE_EXECUTION_REMINDER`、`SCHEDULED_EXECUTION`、`BOXX_SWEEP`、`EXIT`、`CC_CLOSE`；另外所有 P0 也視為白名單。白名單請求**略過**交易日、半日市、時段、黑窗、每日熔斷與冷卻檢查，**四條連 P0 與白名單也無法豁免的硬鎖**為：（1）`MINUS3X_BUY` 且今日多單已停損；（2）**同日停損鎖**（`daily.has_long_stopout_today is not False`，即已停損或未知）且 `kind ∈ LONG_STOPOUT_BLOCKED_KINDS`（`NEW_POSITION`、`ADD_POSITION`），涵蓋所有通道，原因為「今日多單已停損：暫停所有新倉與加碼（僅放行出場與停損預警）」；`EXIT`、`CC_CLOSE`、`CC_SELL`、`HEDGE_SWITCH` 與排程類不受此鎖影響；（3）**MDD 紅燈鎖定**（`daily.mdd_red_lockout is not False`，即為 `True` 或未知時 fail-closed）且 `kind ∈ MDD_RED_LOCKOUT_BLOCKED_KINDS`（`NEW_POSITION`、`ADD_POSITION`、`MINUS3X_BUY`、`CC_SELL`、`HEDGE_SWITCH`）。白名單中的出場、CC 平倉、排程提醒／執行與 BOXX 歸集仍於紅燈期間放行。第（4）條硬鎖為**極端防禦逃生閥**（`daily.escape_valve_block` 非 `None`，含讀取失敗）且 `kind ∈ ESCAPE_VALVE_BLOCKED_KINDS`（`NEW_POSITION`、`ADD_POSITION`、`MINUS3X_BUY`），同樣連 P0 與白名單也無法豁免，原因列即封鎖說明；`CC_SELL`、`HEDGE_SWITCH`、出場與排程類不受影響。核心輪動（`SCHEDULED_EXECUTION`）的 `BOXX_TO_CORE` 與 BOXX 歸集內的核心泊車（`BOXX_SWEEP`）不屬新倉類型，由 `_dispatch_core_rotation_user`／`_boxx_sweep_user` 另行檢查：前者不推播（讀取失敗則重試），後者改走一般 BOXX 歸集。
 
 ### 3.3 附錄 A：狀態表（`push_engine_state.py`）
 

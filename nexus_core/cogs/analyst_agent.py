@@ -43,11 +43,15 @@ from market_time import (
     get_sleep_seconds,
     ny_tz,
 )
+from services import escape_valve_service
 from services.hy_oas_service import get_hy_oas_state
 from services.llm_service import generate_analyst_report, is_memory_safe
 from services.notification_dispatcher import notify, notify_many
 
 logger = logging.getLogger(__name__)
+
+# 逃生閥封鎖時取代「BOXX → 核心指數」建議的輪動行
+_ESCAPE_VALVE_ROTATION_LINE = "逃生閥啟動：暫停轉泊核心指數，維持 BOXX"
 
 
 class AnalystAgent(commands.Cog):
@@ -361,6 +365,11 @@ class AnalystAgent(commands.Cog):
                     hy_oas_hysteresis_locked=resolved_hy_state.hysteresis_locked,
                 )
                 rotation_line = f"核心輪動（BOXX <-> SPY/QQQ）：{rotation.reasons[0]}"
+                if rotation.direction == "BOXX_TO_CORE" and (
+                    await escape_valve_service.get_escape_valve_entry_block(uid)
+                    is not None
+                ):
+                    rotation_line = _ESCAPE_VALVE_ROTATION_LINE
             else:
                 parking = compute_core_parking_plan(
                     decision.regime,
@@ -377,6 +386,11 @@ class AnalystAgent(commands.Cog):
                     hy_oas_hysteresis_locked=resolved_hy_state.hysteresis_locked,
                 )
                 rotation_line = f"核心輪動（BOXX <-> SPY/QQQ）：{parking.reasons[0]}"
+                if parking.allowed and (
+                    await escape_valve_service.get_escape_valve_entry_block(uid)
+                    is not None
+                ):
+                    rotation_line = _ESCAPE_VALVE_ROTATION_LINE
 
             hy_lines = [
                 f"HY OAS 降速器：{format_hy_oas_status_line(resolved_hy_state)}"

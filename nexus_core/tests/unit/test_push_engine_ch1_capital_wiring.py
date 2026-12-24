@@ -241,7 +241,10 @@ async def test_daily_counters_red_lockout_and_failure_fallback(
         side_effect=RuntimeError("db"),
     ):
         assert await cog._daily_counters(tick, 1) == DailyCounters(
-            DAILY_CIRCUIT_BREAKER_MAX_TRADES, True, True
+            DAILY_CIRCUIT_BREAKER_MAX_TRADES,
+            True,
+            True,
+            escape_valve_block=mod.ESCAPE_VALVE_UNKNOWN_REASON,
         )
     assert push_state.MODE_DRY_RUN == ch1.MODE
 

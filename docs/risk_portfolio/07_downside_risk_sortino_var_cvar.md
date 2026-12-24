@@ -213,7 +213,7 @@ stateDiagram-v2
 
 **2025 回測現況（2026-09-23 重跑）**：Defensive Sortino 1.45、Aggressive 1.13，皆低於 B&H 1.73，超額報酬 vs 減碼 B&H 分別為 −2.08 / −4.44 pp；唯一在 Sortino 上超越 B&H 的組合是 Aggressive + `PYRAMID_ADD`（1.87，+1.01 pp）。逃頂三級階梯雖使 MDD 與 CVaR95 下降，Sortino 卻降至 0.21（Aggressive），是「以截斷上行換取低回撤」的典型。詳見 [`../strategies/04_dynamic_rollover_state_machine.md`](../strategies/04_dynamic_rollover_state_machine.md) §2.10 與 [`../architecture/05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.12。
 
-**極端防禦逃生閥（收盤評估已接線；新倉推播路徑尚未引用封鎖結果）**：
+**極端防禦逃生閥（收盤評估與新倉推播封鎖皆已接線；各路徑處置見 [`../platform/03_notification_center.md`](../platform/03_notification_center.md) §2.2.6）**：
 
 純函式位於 `market_analysis/escape_valve.py`，每位使用者狀態存於 `escape_valve_state`（v110）。比例一律用小數（$0.010 = 1\%$），每日 RTH 收盤評估，依 `last_eval_date` 冪等。
 
@@ -242,16 +242,16 @@ stateDiagram-v2
 - **再觸發規則（`retrigger_ref_mdd`）**：逼近上限解除武裝期間記錄回撤基準（新欄位；冷卻中追蹤最差值）；離開冷卻後回撤比基準再惡化 `RETRIGGER_WORSENING_DD`（$0.010$）以上即重新進入冷卻（不清倉）。
 - **守門參數組**：`guard_mode` 必須取自持久化的 `ProfileSelectorState.guard_profile`（經 `guard_profile_of(state)`），不得使用 `get_guard_profile()`，也不是進場模式；為 `None` 或未知時不評估 MDD 觸發與重新武裝。
 - **缺值與讀取失敗**：缺值不加計、不解除、不觸發也不歸零。唯讀的 `load_escape_valve_state_or_fail_closed` 在查無列、毀損或 DB 例外時回傳 `ACTIVE_COOLDOWN`（5 日、解除武裝）且不寫回。
-- **政策**：冷卻與第 1 階禁止積極進場、加碼、通道 4、第 0 段試單、新 Long Call、`2x` ETF，新多頭預算 $0$。第 1 階僅首輪限價窗（由呼叫端傳入）可補回 `SPY`/`QQQ`，層級未知、🟠/🔴 或跌破 Flip 時不補回。
+- **政策**：冷卻與第 1 階禁止積極進場、加碼、通道 4、第 0 段試單、新 Long Call、`2x` ETF，新多頭預算 $0$。第 1 階僅首輪限價窗（由呼叫端傳入）可補回 `SPY`/`QQQ`，層級未知、🟠/🔴 或跌破 Flip 時不補回。此例外由使用者自行於限價窗內手動執行；系統不推播回補卡，`BOXX_TO_CORE` 輪動在逃生閥期間一律封鎖。
 
 **收盤評估（`services/escape_valve_service.py::run_escape_valve_eod`）**：由 16:15 ET `run_mdd_eod_job` 於最後呼叫一次（僅 NYSE 交易日），任何例外不影響 MDD 守門；持股／追蹤清單讀取失敗時仍評估納入名單與全體使用者；記憶體閘門擋下整個收盤作業時只記 log。
 
 - **對象**：持股者 ∪ MDD 追蹤者 ∪ 納入名單（`escape_valve_enrollment`，v111）∪ `get_all_user_ids()`。納入名單讀取失敗記 error 後續跑其他來源。
 - **納入與載入**：有狀態列即評估；無列且未納入（既有使用者一律由 `INACTIVE` 起算並立即評估）以初始狀態評估、存檔、納入；無列但已納入、或狀態列毀損，以失敗安全狀態評估、存檔並記 error；狀態或納入名單 DB 例外則不評估、不寫入。
 - **輸入**：`guard_mode` 取當日 MDD 判定實際使用的參數組（更新選擇器之前），選擇器毀損或讀取失敗為 `None`；`account_flat` 僅在無當日讀值時以嚴格持倉判定；`mdd_guard_red_today` 只在守門紅燈觸發日（`red_lockout_trigger_date` 等於當日）為 True；`mdd_guard_locked` 取當日 EOD 轉移後的狀態；`spx_buffer` 由百分比除以 100；HY 狀態不可用時層級與鎖定為 `None`。
-- **通知**（`risk_portfolio_downside`，`cogs/embed_builders/alert_embeds/escape_valve_alerts.py`，去重鍵 `escape_valve_{event}_{uid}_{yyyymmdd}`）：`ENTER_COOLDOWN`、`HY_OAS_RED_ESCALATION`、`ENTER_STAGE_1`、`P0_REVERT`、`UNLOCKED`；`P0_RED_CLEAR` 僅在守門當日未觸發紅燈時發送（告知新倉暫停），守門紅燈當日不發 `P0_RED_CLEAR`／`P0_REVERT`。卡片不含任何出場指示；靜默期的卡片與封鎖原因改用中性標頭「[極端防禦逃生閥｜紅燈靜默・暫停新倉（剩餘 N 日）]」。`ENTER_STAGE_1` 卡片註明首輪限價窗補回 `SPY`／`QQQ` 的例外。狀態先存檔再推播，**推播失敗或頻道關閉不補送**（已接受的限制；封鎖仍依存檔狀態生效）。
+- **通知**（`risk_portfolio_downside`，`cogs/embed_builders/alert_embeds/escape_valve_alerts.py`，去重鍵 `escape_valve_{event}_{uid}_{yyyymmdd}`）：`ENTER_COOLDOWN`、`HY_OAS_RED_ESCALATION`、`ENTER_STAGE_1`、`P0_REVERT`、`UNLOCKED`；`P0_RED_CLEAR` 僅在守門當日未觸發紅燈時發送（告知新倉暫停），守門紅燈當日不發 `P0_RED_CLEAR`／`P0_REVERT`。卡片不含任何出場指示；靜默期的卡片與封鎖原因改用中性標頭「[極端防禦逃生閥｜紅燈靜默・暫停新倉（剩餘 N 日）]」。`ENTER_STAGE_1` 卡片註明使用者可自行於首輪限價窗手動補回 `SPY`／`QQQ`、系統不推播回補卡。狀態先存檔再推播，**推播失敗或頻道關閉不補送**（已接受的限制；封鎖仍依存檔狀態生效）。
 
-**新倉封鎖查詢（`get_escape_valve_entry_block`）**：回傳 `None`（放行）或 `EscapeValveBlock(reason, read_failed)`。狀態 DB 例外、毀損、已納入者查無列、HY 或回撤狀態讀取失敗一律封鎖（`read_failed=True`）；非 `INACTIVE` 或靜默中以政策標頭封鎖；`INACTIVE`（含未納入新使用者）另做即時複查：HY 有效層級為 🔴，或存檔的 `last_dd` 已達目前守門參數組（未知時取保守）的逼近上限則封鎖（`near_limit_armed=False` 時略過回撤部分）；缺值不封鎖。
+**新倉封鎖查詢（`get_escape_valve_entry_block`）**：回傳 `None`（放行）或 `EscapeValveBlock(reason, read_failed)`。狀態 DB 例外、毀損、已納入者查無列、HY 或回撤狀態讀取失敗一律封鎖（`read_failed=True`）；非 `INACTIVE` 以政策標頭封鎖，靜默中改用中性標頭；`INACTIVE`（含未納入新使用者）另做即時複查：HY 有效層級為 🔴，或存檔的 `last_dd` 已達目前守門參數組（未知時取保守）的逼近上限則封鎖（`near_limit_armed=False` 時略過回撤部分）；缺值不封鎖。
 
 ---
 

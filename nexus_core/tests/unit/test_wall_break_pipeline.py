@@ -11,7 +11,7 @@ import logging
 from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -41,6 +41,15 @@ from services.wall_break_service import WallBreakOutcome
 from tests.unit.test_wall_break_entry import inputs
 
 _GATES = (GateResult("body", "K 棒實體", "PASS", "收紅 K"),)
+
+
+@pytest.fixture(autouse=True)
+def _valve_open() -> Iterator[None]:
+    with patch(
+        "services.escape_valve_service.get_escape_valve_entry_block",
+        new=AsyncMock(return_value=None),
+    ):
+        yield
 
 
 def _result(

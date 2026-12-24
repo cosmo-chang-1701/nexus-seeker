@@ -29,8 +29,8 @@ _NO_EXIT_NOTE = (
 _UNLOCKED_HEADER = "[極端防禦逃生閥｜已解除]"
 _STAGE1_PAUSED_TEXT = (
     "積極進場、順勢加碼、通道 4、第 0 段試單、新 Long Call、2 倍 ETF；"
-    "新倉僅例外開放首輪限價窗補回 SPY／QQQ 核心"
-    "（HY OAS 🟢／🟡 且 SPY 未跌破 Gamma Flip）"
+    "你可自行於首輪限價窗手動補回 SPY／QQQ 核心"
+    "（HY OAS 🟢／🟡 且 SPY 未跌破 Gamma Flip）；系統不會推播回補卡"
 )
 
 _CARDS: dict[str, tuple[str, str, discord.Color]] = {
@@ -82,6 +82,7 @@ def create_escape_valve_embed(event: str, header_prefix: str) -> discord.Embed:
     lines = [header_prefix or _UNLOCKED_HEADER, cause]
     if event == EVENT_UNLOCKED:
         lines.append("逃生閥不再限制新倉；其他風控閘門照常適用。")
+        lines.append("期間未推播的 SPY／QQQ 回補不會補發。")
     elif event == EVENT_ENTER_STAGE_1:
         lines.append(f"暫停：{_STAGE1_PAUSED_TEXT}。")
     else:

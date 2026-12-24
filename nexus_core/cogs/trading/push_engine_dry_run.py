@@ -217,6 +217,7 @@ from services import (
     mdd_guard_service,
     regime_profile_service,
 )
+from services import escape_valve_service
 from services import push_engine_position_sync as position_sync
 from services.account_snapshot import load_account_snapshot
 from services.bounded_cache import BoundedCache
@@ -261,6 +262,8 @@ EVENT_STATE = "STATE"
 EVENT_REMINDER = "REMINDER"
 EVENT_EXECUTION = "EXECUTION"
 EVENT_BOXX = "BOXX_SWEEP"
+# 每日計數讀取失敗時的逃生閥封鎖原因（fail-closed）
+ESCAPE_VALVE_UNKNOWN_REASON = "逃生閥狀態讀取失敗，暫停新倉"
 EVENT_OVERDUE = "OVERDUE_ACTION"
 EVENT_DATA_GAP = "EXIT_DATA_INVALID"
 EVENT_CH4_MACRO_KEEP = "CH4_MACRO_KEEP"
@@ -1144,19 +1147,26 @@ class PushEngineDryRunCog(commands.Cog):
             stopout = await asyncio.to_thread(
                 push_state.has_long_stopout_any_mode, user_id, tick.date_text
             )
+            valve = await escape_valve_service.get_escape_valve_entry_block(user_id)
             counters = DailyCounters(
                 state.active_trades_today,
                 stopout,
                 mdd_red_lockout=await mdd_guard_service.is_red_lockout_active(
                     user_id, tick.trade_date
                 ),
+                escape_valve_block=None if valve is None else valve.reason,
             )
         except Exception as exc:
             logger.warning(
                 f"[PushEngineDryRun] 讀取使用者 {user_id} 每日計數失敗: {exc}"
             )
-            # fail-closed：視為熔斷已滿、今日已停損且 MDD 紅燈鎖定
-            counters = DailyCounters(DAILY_CIRCUIT_BREAKER_MAX_TRADES, True, True)
+            # fail-closed：視為熔斷已滿、今日已停損、MDD 紅燈鎖定且逃生閥封鎖
+            counters = DailyCounters(
+                DAILY_CIRCUIT_BREAKER_MAX_TRADES,
+                True,
+                True,
+                escape_valve_block=ESCAPE_VALVE_UNKNOWN_REASON,
+            )
         tick.daily[user_id] = counters
         return counters
 
@@ -2271,6 +2281,18 @@ class PushEngineDryRunCog(commands.Cog):
             return True
 
         if advice.direction == "BOXX_TO_CORE":
+            valve = await escape_valve_service.get_escape_valve_entry_block(user_id)
+            if valve is not None:
+                logger.info(
+                    f"[PushEngineDryRun] 使用者 {user_id} 不推播 BOXX→核心輪動："
+                    f"{valve.reason}"
+                )
+                # 讀取失敗回 False 走既有重試；風控封鎖視為本次轉入已處理
+                if valve.read_failed:
+                    return False
+                self._core_rotation_undelivered.pop(seen_key, None)
+                self._core_rotation_seen[seen_key] = True
+                return True
             target_label = "／".join(advice.target_symbols)
             title = f"[排程] 核心基地輪動｜BOXX → {target_label}"
             action_line = (
@@ -2745,7 +2767,17 @@ class PushEngineDryRunCog(commands.Cog):
         if cash is None:
             return
         regime_decision = tick.regime_decision
-        if regime_decision is not None and regime_decision.regime == "A":
+        parking_open = regime_decision is not None and regime_decision.regime == "A"
+        if parking_open:
+            # 逃生閥封鎖時不建議泊入 SPY／QQQ，仍照常評估 BOXX 歸集
+            valve = await escape_valve_service.get_escape_valve_entry_block(user_id)
+            if valve is not None:
+                parking_open = False
+                logger.info(
+                    f"[PushEngineDryRun] 使用者 {user_id} 不建議核心基地泊車："
+                    f"{valve.reason}"
+                )
+        if parking_open and regime_decision is not None:
             vts_ratio = tick.inputs.vts_ratio if tick.inputs is not None else None
             hy = await self._hy_oas_state(tick)
             eff_tier = effective_throttle_tier(hy.effective_tier, hy.hysteresis_locked)

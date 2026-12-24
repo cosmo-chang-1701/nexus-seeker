@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from discord.ext import commands
 
 import database
-from services import mdd_guard_service
+from services import escape_valve_service, mdd_guard_service
 from services.intraday_scanner_gate import is_scanner_enabled
 from services.notification_dispatcher import is_channel_enabled, notify
 from services.trading_service import TradingService
@@ -55,13 +55,17 @@ class MarketScanCog(commands.Cog):
             today_str = datetime.now(ny_tz).strftime("%Y%m%d")
             replied = False
 
-            # MDD 紅燈鎖定中的使用者不收開倉類推播（每輪每人只讀一次）
-            red: dict[int, bool] = {}
+            # MDD 紅燈鎖定或逃生閥封鎖中的使用者不收開倉類推播（每輪每人只讀一次）
+            locked: dict[int, bool] = {}
 
-            async def _red(uid: int) -> bool:
-                if uid not in red:
-                    red[uid] = await mdd_guard_service.is_red_lockout_active(uid)
-                return red[uid]
+            async def _locked(uid: int) -> bool:
+                if uid not in locked:
+                    locked[uid] = (
+                        await mdd_guard_service.is_red_lockout_active(uid)
+                        or await escape_valve_service.get_escape_valve_entry_block(uid)
+                        is not None
+                    )
+                return locked[uid]
 
             # 🚀 1. 執行 DDP 掃描 (Davis Double Play)
             all_watchlists = database.get_all_watchlist()
@@ -98,7 +102,7 @@ class MarketScanCog(commands.Cog):
                             )
                             user_eligible_cache[uid] = False
                             continue
-                        if await _red(uid):
+                        if await _locked(uid):
                             user_eligible_cache[uid] = False
                             continue
                         user_context_cache[uid] = ctx
