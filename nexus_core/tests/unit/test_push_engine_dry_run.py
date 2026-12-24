@@ -16,10 +16,9 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Optional
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
-import config
 import pytest
 from cogs.embed_builders._core import NexusEmbed
 from cogs.trading import push_engine_dry_run as mod
@@ -70,6 +69,9 @@ INPUTS_C = regime_inputs(480.0, 500.0, vix=25.0, vts=1.1)
 INPUTS_B = regime_inputs(497.0, 500.0, vix=18.0, vts=0.9)
 
 
+_REAL_KV_GET = mod.get_kv_cache_or_raise
+
+
 class Harness:
     """把所有外部依賴換成 mock，並用記憶體模擬日誌／排程動作／UNIQUE 約束。"""
 
@@ -90,6 +92,7 @@ class Harness:
         self.actions: dict[int, push_state.ScheduledAction] = {}
         self.scheduled_keys: set[tuple[int, str, str, str]] = set()
         self.db_rows: list[dict[str, Any]] = []
+        self.delivered: set[str] = set()
         self.month_known = True
         self.holding_days: Optional[int] = 2
         # 日線 ATR(1D)：預設小到讓保本閘門放行，各測試需要時覆寫
@@ -165,6 +168,11 @@ class Harness:
             return False
         self.scheduled_keys.add(key)
         return True
+
+    def _kv_get(self, key: str) -> Any:
+        if key.startswith("push_live_"):
+            return True if key in self.delivered else None
+        return _REAL_KV_GET(key)
 
     async def _log(self, entry: push_state.DryRunLogEntry) -> bool:
         payload = (
@@ -292,7 +300,6 @@ async def _noop_position_sync(self: Any, tick: Any) -> None:
 def h() -> Generator[Harness, None, None]:
     harness = Harness()
     patches: list[Any] = [
-        patch.object(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", True, create=True),
         patch(f"{M}.is_memory_safe", return_value=True),
         patch(f"{M}.get_market_regime_inputs", side_effect=harness._inputs),
         patch(f"{M}.is_covered_call_unlock_allowed", side_effect=harness._unlock),
@@ -363,22 +370,34 @@ def h() -> Generator[Harness, None, None]:
         ),
         patch(f"{M}.notify", new=AsyncMock(return_value=True)),
     ]
+    # 去重鍵讀取放在最後啟動（不影響上面的索引）
+    kv_patch = patch(f"{M}.get_kv_cache_or_raise", side_effect=harness._kv_get)
     started: list[Any] = []
     try:
         started = [p.start() for p in patches]
+        kv_patch.start()
+        notify = started[-1]
+
+        def _deliver(*args: Any, **kwargs: Any) -> Any:
+            # 比照正式 notify：入列成功才寫持久去重鍵
+            if notify.return_value is True and kwargs.get("dedup_key"):
+                harness.delivered.add(kwargs["dedup_key"])
+            return DEFAULT
+
+        notify.side_effect = _deliver
         harness.mocks = {
-            "inputs": started[2],
-            "unlock": started[3],
-            "orders": started[4],
-            "holdings": started[5],
-            "quote": started[9],
-            "mark_stopout": started[22],
-            "claim": started[23],
-            "release": started[24],
-            "set_cooldown": started[25],
-            "schedule": started[21],
-            "update_status": started[20],
-            "memory": started[1],
+            "inputs": started[1],
+            "unlock": started[2],
+            "orders": started[3],
+            "holdings": started[4],
+            "quote": started[8],
+            "mark_stopout": started[21],
+            "claim": started[22],
+            "release": started[23],
+            "set_cooldown": started[24],
+            "schedule": started[20],
+            "update_status": started[19],
+            "memory": started[0],
             "save_c": started[-4],
             "rotation_market": started[-3],
             "decide": started[-2],
@@ -386,6 +405,7 @@ def h() -> Generator[Harness, None, None]:
         }
         yield harness
     finally:
+        kv_patch.stop()
         for p in reversed(patches[: len(started)]):
             p.stop()
 
@@ -428,33 +448,27 @@ def stock_row(symbol: str, qty: Any, cost: Any = 100.0) -> dict[str, Any]:
 # ════════════════════════════════════════════════════════════════════
 # 守衛與 no-op
 # ════════════════════════════════════════════════════════════════════
-async def test_runs_unconditionally_when_audit_log_flag_disabled(h: Harness) -> None:
-    """PUSH_ENGINE_DRY_RUN_LOG_ENABLED 僅控制乾跑稽核日誌表，不阻擋 run_tick 與即時推播。"""
+async def test_dry_run_log_always_written(h: Harness) -> None:
+    """日誌沒有開關：一輪 tick 即寫入 REGIME 列，即時推播照常。"""
     h.inputs = INPUTS_C
     h.holdings[1] = [stock_row("NVDA", 10.0)]
-    with patch.object(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False):
-        await h.new_cog().run_tick(at(WED, 11, 0))
-    h.mocks["inputs"].assert_awaited()
-    assert h.db_rows == []
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    assert h.log_entries("REGIME")
+    assert regime_c_rows(h)
     h.mocks["notify"].assert_awaited_once()
     assert h.mocks["notify"].await_args.args[2] == "push_engine_p0_risk"
 
 
-async def test_audit_log_flag_missing_still_runs_and_skips_db_log(h: Harness) -> None:
-    """稽核日誌設定屬性缺失時仍執行評估，僅略過寫入 push_engine_dry_run_log。"""
+async def test_log_write_failure_does_not_block_push(h: Harness) -> None:
+    """日誌寫入失敗不阻擋推播，同一實例下一輪也不重送。"""
     h.inputs = INPUTS_C
-    with patch.object(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False):
-        delattr(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED")
-        await h.new_cog().run_tick(at(WED, 11, 0))
-    h.mocks["inputs"].assert_awaited()
+    h.holdings[1] = [stock_row("NVDA", 10.0)]
+    with patch.object(push_state, "log_dry_run", new=AsyncMock(return_value=False)):
+        cog = h.new_cog()
+        await cog.run_tick(at(WED, 11, 0))
+        await cog.run_tick(at(WED, 11, 5))
     assert h.db_rows == []
     h.mocks["notify"].assert_awaited_once()
-
-
-def test_flag_default_is_disabled() -> None:
-    """稽核日誌開關預設為關閉（不影響即時推播）。"""
-    source = pathlib.Path(config.__file__).read_text(encoding="utf-8")
-    assert 'get_env_or_secret("PUSH_ENGINE_DRY_RUN_LOG_ENABLED", "false")' in source
 
 
 async def test_non_leader_is_noop(h: Harness) -> None:
@@ -2166,6 +2180,7 @@ async def test_baseline_skips_regime_rows_with_non_dict_payload(h: Harness) -> N
             row(3, "REGIME", None),  # 格式不符：回推與基準都應略過
         ]
     )
+    h.delivered.add(f"push_live_regime_c_1_{WED.isoformat()}")
     cog = h.new_cog()
     tick = await _tick_at(cog, at(WED, 11, 0))
     assert await cog._users_already_dispatched(tick) == {1}
@@ -3608,3 +3623,72 @@ async def test_real_sync_keeps_breakeven_mark_and_card_emitted_once(
     assert meta is not None
     assert meta.breakeven_locked is False
     assert meta.stop_price == 96.0
+
+
+# ════════════════════════════════════════════════════════════════════
+# 重啟後：有日誌列但 DM 未送達的出場卡須補送
+# ════════════════════════════════════════════════════════════════════
+def _p0_exit(symbol: str = "NVDA") -> Any:
+    return mod.ExitDecision(
+        symbol=symbol,
+        action="清倉測試",
+        priority="P0",
+        should_act=True,
+        reasons=("測試出場",),
+    )
+
+
+async def _emit_exit(cog: PushEngineDryRunCog, path: str) -> Any:
+    tick = await _tick_at(cog, at(WED, 11, 0))
+    if path == "ch4":
+        return await cog._emit_ch4_p0_once(tick, 1, "NVDA", _p0_exit())
+    return await cog._emit_pos_exit_p0_once(
+        tick,
+        1,
+        "NVDA",
+        push_state.CHANNEL_CH1,
+        _p0_exit(),
+        dedup_key=f"push_live_pos_exit_1_NVDA_TAIL_{tick.date_text}",
+    )
+
+
+@pytest.mark.parametrize("path", ["ch4", "pos"])
+async def test_undelivered_exit_is_sent_once_after_restart(
+    h: Harness, path: str
+) -> None:
+    h.mocks["notify"].return_value = False
+    await _emit_exit(h.new_cog(), path)
+    assert h.log_entries("EXIT")
+
+    h.mocks["notify"].return_value = True
+    h.mocks["notify"].reset_mock()
+    assert await _emit_exit(h.new_cog(), path) == "EMITTED"
+    assert await _emit_exit(h.new_cog(), path) == "ALREADY_EMITTED"
+    h.mocks["notify"].assert_awaited_once()
+
+
+@pytest.mark.parametrize("path", ["ch4", "pos"])
+async def test_unreadable_dedup_key_sends_nothing(h: Harness, path: str) -> None:
+    await _emit_exit(h.new_cog(), path)
+    h.mocks["notify"].reset_mock()
+    with patch.object(mod, "get_kv_cache_or_raise", side_effect=RuntimeError("db")):
+        assert await _emit_exit(h.new_cog(), path) == "LOG_UNAVAILABLE"
+    h.mocks["notify"].assert_not_awaited()
+
+
+async def test_undelivered_regime_c_card_is_sent_once_after_restart(
+    h: Harness,
+) -> None:
+    h.inputs = INPUTS_C
+    h.holdings[1] = [stock_row("NVDA", 10.0)]
+    h.mocks["notify"].return_value = False
+    await h.new_cog().run_tick(at(WED, 11, 0))
+    assert regime_c_rows(h) and h.log_entries("REGIME")
+
+    h.mocks["notify"].return_value = True
+    h.mocks["notify"].reset_mock()
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 11, 5))
+    await cog.run_tick(at(WED, 11, 10))
+    await h.new_cog().run_tick(at(WED, 11, 15))
+    h.mocks["notify"].assert_awaited_once()

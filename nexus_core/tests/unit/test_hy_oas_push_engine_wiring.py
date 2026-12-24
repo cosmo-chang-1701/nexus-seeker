@@ -74,6 +74,7 @@ from tests.unit.test_push_engine_dry_run import (
     _seed_keep_position,
     at,
     h,
+    stock_row,
 )
 from tests.unit.test_push_engine_dry_run_ch1 import (
     N,
@@ -1062,7 +1063,12 @@ async def test_tail_keep_not_flipped_to_flatten_while_hy_unavailable(
         return tick
 
     with (
-        patch.object(mod.config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", not restart),
+        # 重啟情境模擬日誌寫入失敗：保留判定只能靠持久化 kv
+        patch.object(
+            mod.push_state,
+            "log_dry_run",
+            new=AsyncMock(return_value=False) if restart else h._log,
+        ),
         patch.object(mod, "save_kv_cache", side_effect=_save),
         patch.object(mod, "get_kv_cache_or_raise", side_effect=store.get),
         patch.object(mod, "get_hy_oas_state", hy),
@@ -1225,8 +1231,8 @@ async def test_tail_kept_write_failure_retried(h: Harness) -> None:
     cog = h.new_cog()
 
     with (
-        # 關閉日誌，避免日誌列取代記憶體標記
-        patch.object(mod.config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False),
+        # 模擬日誌寫入失敗，避免日誌列取代記憶體標記
+        patch.object(mod.push_state, "log_dry_run", new=AsyncMock(return_value=False)),
         patch.object(mod, "save_kv_cache", save),
         patch.object(mod, "get_kv_cache_or_raise", return_value=None),
         patch.object(
@@ -1277,3 +1283,72 @@ async def test_parking_card_relabels_unavailable_hy(h: Harness) -> None:
     text = str(rows[0]["payload"]) + str(rows[0].get("reasons"))
     assert "HY OAS 資料不可用（保守處理）" in text
     assert tier_badge(TIER_CAUTION) not in text
+
+
+# ════════════════════════════════════════════════════════════════════
+# 重啟後：有日誌列但未送達的 HY OAS 卡須補送
+# ════════════════════════════════════════════════════════════════════
+async def _overlay_tick(cog: Any) -> _Tick:
+    return _Tick(
+        now_et=at(FRI, 11, 0),
+        trade_date=FRI,
+        session=SessionContext(True, time(9, 30), time(16, 0)),
+    )
+
+
+async def _emit_hy_card(h: Harness, cog: Any, card: str) -> Any:
+    tick = await _overlay_tick(cog)
+    tier = TIER_CAUTION if card == "plus2x" else TIER_REDUCE
+    state = _hy_state(tier, hy_oas=430.0 if card == "plus2x" else 520.0)
+    decision = route_regime(505.0, 500.0, 18.0, 0.9, False, hy_oas_tier=tier)
+    with patch.object(mod, "get_hy_oas_state", AsyncMock(return_value=state)):
+        if card == "plus2x":
+            return await cog._dispatch_plus2x_exit_all(tick, decision, None, state)
+        return await cog._dispatch_core_rotation_all(tick, "A", decision, None)
+
+
+def _hy_card_setup(h: Harness, card: str) -> Any:
+    h.holdings[1] = [stock_row("QLD" if card == "plus2x" else "SPY", 10.0)]
+    snap = SimpleNamespace(
+        boxx_shares=0.0,
+        boxx_price=110.0,
+        cash=5_000.0,
+        core_index_equity=60_000.0,
+        nav=100_000.0,
+        unknown_reasons=(),
+    )
+    return patch.object(mod, "load_account_snapshot", new=AsyncMock(return_value=snap))
+
+
+@pytest.mark.parametrize("card", ["plus2x", "core_withdraw"])
+async def test_undelivered_hy_card_is_sent_once_after_restart(
+    h: Harness, card: str
+) -> None:
+    with _hy_card_setup(h, card):
+        h.mocks["notify"].return_value = False
+        await _emit_hy_card(h, h.new_cog(), card)
+        assert h.db_rows
+
+        h.mocks["notify"].return_value = True
+        h.mocks["notify"].reset_mock()
+        await _emit_hy_card(h, h.new_cog(), card)
+        await _emit_hy_card(h, h.new_cog(), card)
+    h.mocks["notify"].assert_awaited_once()
+
+
+@pytest.mark.parametrize("card", ["plus2x", "core_withdraw"])
+async def test_unreadable_dedup_key_retries_hy_card(h: Harness, card: str) -> None:
+    with _hy_card_setup(h, card):
+        h.mocks["notify"].return_value = False
+        await _emit_hy_card(h, h.new_cog(), card)
+
+        h.mocks["notify"].return_value = True
+        h.mocks["notify"].reset_mock()
+        cog = h.new_cog()
+        with patch.object(mod, "get_kv_cache_or_raise", side_effect=RuntimeError("db")):
+            result = await _emit_hy_card(h, cog, card)
+        h.mocks["notify"].assert_not_awaited()
+        if card == "core_withdraw":
+            assert result is False
+        await _emit_hy_card(h, cog, card)
+    h.mocks["notify"].assert_awaited_once()

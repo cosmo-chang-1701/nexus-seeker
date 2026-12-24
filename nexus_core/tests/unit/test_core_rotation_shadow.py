@@ -7,7 +7,6 @@ import logging
 from typing import Any
 from unittest.mock import patch
 
-import config
 from cogs.trading import push_engine_dry_run as mod
 from market_analysis.regime_allocation import (
     AllocationTarget,
@@ -177,23 +176,6 @@ async def test_shadow_phase_runs_last(h: Harness) -> None:  # noqa: F811
     await cog.run_tick(at(WED, 10, 2))
     assert order[-1] == "_phase_rotation_shadow"
     assert order.count("_phase_rotation_shadow") == 1
-
-
-async def test_log_disabled_fetches_no_quotes(
-    h: Harness,  # noqa: F811
-) -> None:
-    h.mocks["decide"].return_value = _ready()
-    cog = h.new_cog()
-    # 直接跑影子階段：其他階段（BOXX 歸集）本就會抓報價
-    tick = mod._Tick(
-        now_et=at(WED, 10, 2),
-        trade_date=WED,
-        session=await cog._load_session(WED),  # type: ignore[arg-type]
-    )
-    with patch.object(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False):
-        await cog._phase_rotation_shadow(tick)
-    assert _evaluated(h) == [1]
-    h.mocks["quote"].assert_not_called()
 
 
 async def test_total_timeout_without_pending_users_logs_differently(
