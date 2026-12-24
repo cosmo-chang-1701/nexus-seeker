@@ -341,7 +341,6 @@ def test_effective_tier_and_resolve_throttle_caps() -> None:
     assert caution.ch4_max_hold_trading_days == THROTTLED_CH4_MAX_HOLD_DAYS
     assert caution.block_ch4_when_vts_above_1 is True
     assert caution.flag_exit_plus2x is True
-    assert caution.flag_withdraw_core_to_boxx is False
 
     reduce_caps = resolve_throttle_caps(tier=TIER_NORMAL, hysteresis_locked=True)
     assert reduce_caps.effective_tier == TIER_REDUCE
@@ -349,7 +348,6 @@ def test_effective_tier_and_resolve_throttle_caps() -> None:
     assert reduce_caps.boxx_min_regime_a_pct == REDUCE_BOXX_MIN_REGIME_A_PCT
     assert reduce_caps.boxx_min_regime_b_pct == REDUCE_BOXX_MIN_REGIME_B_PCT
     assert reduce_caps.flag_exit_plus2x is True
-    assert reduce_caps.flag_withdraw_core_to_boxx is True
     assert reduce_caps.suspected_regime_c is False
 
     sys_caps = resolve_throttle_caps(tier=TIER_SYSTEMIC, hysteresis_locked=True)
@@ -397,7 +395,7 @@ def test_traditional_chinese_display_formatters() -> None:
     assert "非對稱恢復倒數 2/5 日" in status_line
     assert format_hy_oas_action_flags(state) == (
         "退出 +2x ETF（QLD／SSO）",
-        "撤出 SPY／QQQ 轉回 BOXX",
+        "維持 BOXX ≥ 20%",
     )
 
     pending_state = replace(
@@ -412,7 +410,7 @@ def test_traditional_chinese_display_formatters() -> None:
     sys_state = replace(state, effective_tier=TIER_SYSTEMIC, raw_tier=TIER_SYSTEMIC)
     assert format_hy_oas_action_flags(sys_state) == (
         "退出 +2x ETF（QLD／SSO）",
-        "撤出 SPY／QQQ 轉回 BOXX",
+        "維持 BOXX ≥ 40%、暫停買進 SPY／QQQ",
         "禁止任何多頭加碼與新倉（高度疑似體制 C 風險）",
     )
     summary = format_hy_oas_summary_lines(sys_state)

@@ -3718,7 +3718,7 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
         gamma_state = "NEGATIVE"
         unmet = _gamma_unmet_reasons(macro_data, triple_lock=False)
         short_gamma_desc = (
-            f"🟡 淺負 Gamma 區 (0%~-1.0%)：嚴禁 -3x，減碼轉 BOXX／至多 -1x PSQ/SH"
+            f"🟡 淺負 Gamma 區 (0%~-1.0%)：嚴禁 -3x，至多 -1x PSQ/SH；個股不因體制減碼，依 BOXX 下限配置"
             f"（低於 Flip {approx}{flip_buf:+.2f}%，踩踏條件未全成立：{unmet or '未達危機門檻'}）"
         )
     elif flip_buf is not None and flip_buf < 0:
