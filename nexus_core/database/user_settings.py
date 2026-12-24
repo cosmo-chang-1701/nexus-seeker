@@ -163,6 +163,7 @@ def upsert_user_config(user_id: int, **kwargs) -> bool:  # type: ignore
             "withdrawal_target_weights",
             "target_equity_pct",
             "regime_profile_mode",
+            "tactical_buffer",
         }
         update_pairs = []
         values = []
@@ -201,6 +202,11 @@ def upsert_user_config(user_id: int, **kwargs) -> bool:  # type: ignore
                     value = value if value in _VALID_RISK_APPETITES else "DEFENSIVE"
                 elif key == "regime_profile_mode":
                     value = _normalize_regime_profile_mode(value)
+                elif key == "tactical_buffer":
+                    # 僅接受 True/False/0/1；其他值略過此欄位、保留原值
+                    if not isinstance(value, int) or value not in (0, 1):
+                        continue
+                    value = int(value)
 
                 elif key == "target_equity_pct":
                     # < 0 → -1.0（未啟用）；0 是合法目標（全數 BOXX）；> 100 夾到 100
@@ -483,6 +489,29 @@ def get_regime_profile_mode_strict(user_id: int) -> str:
     finally:
         conn.close()
     return _normalize_regime_profile_mode(None if row is None else row[0])
+
+
+def get_tactical_buffer_strict(user_id: int) -> bool:
+    """嚴格讀取戰術緩衝設定。
+
+    查無設定列或 NULL 回 False；0／1 以外的值拋出 ValueError；DB 例外直接拋出。
+    """
+    conn = get_read_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT tactical_buffer FROM user_settings WHERE user_id = ?", (user_id,)
+        )
+        row = cursor.fetchone()
+    finally:
+        conn.close()
+
+    if row is None or row[0] is None:
+        return False
+    value = row[0]
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise ValueError(f"tactical_buffer 值異常: {value!r}")
 
 
 def get_full_user_context(user_id: int) -> UserContext:
