@@ -869,10 +869,18 @@ def test_blocked_rotation_not_repeated() -> None:
     assert (short.short_legs, clear.short_legs) == (("SPY",), ())
 
     def repeat(previous: Optional[str], was_blocked: bool, now: Any) -> bool:
+        same = {(o.symbol, str(o.side)) for o in now.orders}
+        cc = {symbol for symbol, _ in now.cc_blocked}
         return ra.is_repeat_of_blocked_rotation(
             previous_key=previous,
             previous_blocked=was_blocked,
+            previous_quantities={},
+            previous_orders=same,
+            previous_sellable=None,
+            previous_cc_blocked=cc,
             current_key=key,
+            current_quantities={},
+            current_sellable={},
             plan=now,
         )
 
