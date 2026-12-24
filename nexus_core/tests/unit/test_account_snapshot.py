@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Any, Iterator, Optional
 from unittest.mock import AsyncMock, patch
 
@@ -567,3 +567,141 @@ async def test_rotation_legs_trade_read_failure(env: _Env) -> None:
         legs = await _legs()
     assert [leg.cc_locked_shares for leg in legs.values()] == [None, None, None]
     assert [leg.quantity for leg in legs.values()] == [0.0, 0.0, 0.0]
+
+
+async def test_rotation_legs_fractional_short_call_rounds_up(env: _Env) -> None:
+    await _trade("SPY", _option(quantity=-1.5))
+    assert (await _legs())["SPY"].cc_locked_shares == 200.0
+
+
+async def test_rotation_legs_default_today_is_us_eastern(env: _Env) -> None:
+    # UTC 已是 12/25，美東仍是 12/24：當日到期的部位必須計入
+    instant = datetime(2026, 12, 25, 2, 0, tzinfo=timezone.utc)
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> Any:
+            return instant.astimezone(tz)
+
+    await _trade("SPY", _option(expiry="2026-12-24"))
+    await _trade("SPY", _option("put", expiry="2026-12-24"))
+    with patch.object(mod, "datetime", _Clock):
+        snap = await mod.load_account_snapshot(
+            None, UID, need_nav=False, need_rotation_legs=True
+        )
+    assert snap.rotation_legs is not None
+    assert snap.rotation_legs["SPY"].cc_locked_shares == 100.0
+    assert snap.short_put_collateral == 50_000.0
+
+
+async def test_rotation_legs_one_quote_failure_keeps_others(env: _Env) -> None:
+    await _holding("QQQ", json.dumps({"quantity": 5}))
+
+    async def _quote(sym: str) -> dict[str, float]:
+        if sym == "QQQ":
+            raise RuntimeError("boom")
+        return {"c": 500.0 if sym == "SPY" else 115.0, "t": 1000}
+
+    with patch.object(mod.market_data_service, "get_quote", side_effect=_quote):
+        legs = await _legs()
+    assert (legs["QQQ"].price, legs["QQQ"].price_time) == (None, None)
+    assert legs["QQQ"].quantity == 5.0
+    assert (legs["SPY"].price, legs["SPY"].price_time) == (500.0, 1000)
+    assert (legs["BOXX"].price, legs["BOXX"].price_time) == (115.0, 1000)
+
+
+# ── 短 put 擔保金 ──────────────────────────────────────────────────────
+def _put(strike: Any = 500.0, quantity: Any = -1, expiry: str = "2027-01-15") -> str:
+    return json.dumps(
+        {
+            "opt_type": "put",
+            "strike": strike,
+            "expiry": expiry,
+            "quantity": quantity,
+        }
+    )
+
+
+async def _collateral() -> Optional[float]:
+    snap = await mod.load_account_snapshot(
+        None, UID, need_nav=False, need_rotation_legs=True, today=_TODAY
+    )
+    return snap.short_put_collateral
+
+
+@pytest.mark.parametrize(
+    "trades, expected",
+    [
+        ([], 0.0),
+        ([_option()], 0.0),
+        ([_option(quantity=None, expiry="bad")], 0.0),
+        ([_put(quantity=-2)], 100_000.0),
+        ([_put(), _put(490.0, 1)], 1_000.0),
+        ([_put(490.0, 1)], 0.0),
+        ([_put(expiry="2026-12-24")], 50_000.0),
+        ([_put(expiry="2026-12-23")], 0.0),
+        ([_put(None, None, "2026-12-23")], 0.0),
+    ],
+)
+async def test_put_collateral_values(
+    env: _Env, trades: list[str], expected: float
+) -> None:
+    for metadata in trades:
+        await _trade("SPY", metadata)
+    assert await _collateral() == expected
+
+
+async def test_put_collateral_does_not_pair_across_symbols(env: _Env) -> None:
+    await _trade("SPY", _put())
+    await _trade("AAPL", _put(490.0, 1))
+    assert await _collateral() == 50_000.0
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "{not json",
+        "[]",
+        _option("straddle"),
+        _put(expiry="bad"),
+        _put(quantity=None),
+        _put(quantity=0),
+        _put(quantity=-1.5),
+        _put(quantity=True),
+        _put(quantity=float("nan")),
+        _put(strike=None),
+        _put(strike=0),
+        _put(strike=-5.0),
+        _put(strike=True),
+        _put(strike=float("inf")),
+    ],
+)
+async def test_put_collateral_bad_row_is_unknown(env: _Env, bad: str) -> None:
+    await _trade("SPY", _option())
+    await _trade("SPY", _put())
+    await _trade("AAPL", bad)
+    snap = await mod.load_account_snapshot(
+        None, UID, need_nav=False, need_rotation_legs=True, today=_TODAY
+    )
+    assert snap.short_put_collateral is None
+    assert snap.rotation_legs is not None
+    assert snap.rotation_legs["SPY"].cc_locked_shares == 100.0
+    assert snap.unknown_reasons == ()
+
+
+async def test_put_collateral_read_failure_is_unknown(env: _Env) -> None:
+    with patch.object(
+        mod, "list_trade_metadata", side_effect=sqlite3.OperationalError("boom")
+    ):
+        assert await _collateral() is None
+
+
+async def test_put_collateral_reads_trades_once_only_when_requested(
+    env: _Env,
+) -> None:
+    with patch.object(mod, "list_trade_metadata", return_value=[]) as trades:
+        snap = await mod.load_account_snapshot(None, UID, need_nav=False)
+        assert snap.short_put_collateral is None
+        trades.assert_not_called()
+        assert await _collateral() == 0.0
+        trades.assert_called_once_with(UID)
