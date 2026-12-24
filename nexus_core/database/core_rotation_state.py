@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from typing import Literal, Optional
 
 from database.connection import (
@@ -31,6 +31,13 @@ class CoreRotationRecord:
     status: RotationStatus
     blocked: bool
     plan_json: Optional[str]
+
+
+def _date_text(trade_date: object) -> str:
+    # datetime 是 date 的子類，isoformat 會帶時間而繞過每日一筆的主鍵
+    if isinstance(trade_date, datetime) or not isinstance(trade_date, date):
+        raise TypeError(f"trade_date 型別異常: {type(trade_date).__name__}")
+    return trade_date.isoformat()
 
 
 def _parse_date(raw: object) -> date:
@@ -86,7 +93,7 @@ async def claim_core_rotation(
         "ON CONFLICT(user_id, trade_date) DO NOTHING",
         (
             user_id,
-            trade_date.isoformat(),
+            _date_text(trade_date),
             target_key,
             regime,
             int(blocked),
@@ -102,7 +109,7 @@ async def mark_core_rotation_sent(user_id: int, trade_date: date) -> None:
         "UPDATE core_rotation_daily "
         "SET status = 'SENT', updated_at = CURRENT_TIMESTAMP "
         "WHERE user_id = ? AND trade_date = ?",
-        (user_id, trade_date.isoformat()),
+        (user_id, _date_text(trade_date)),
     )
 
 
@@ -111,7 +118,7 @@ async def release_core_rotation(user_id: int, trade_date: date) -> None:
     await execute_write_async(
         "DELETE FROM core_rotation_daily "
         "WHERE user_id = ? AND trade_date = ? AND status = 'CLAIMED'",
-        (user_id, trade_date.isoformat()),
+        (user_id, _date_text(trade_date)),
     )
 
 
@@ -153,7 +160,7 @@ async def save_regime_intraday_c(trade_date: date) -> None:
     await execute_write_async(
         "INSERT INTO regime_intraday_c (trade_date) VALUES (?) "
         "ON CONFLICT(trade_date) DO NOTHING",
-        (trade_date.isoformat(),),
+        (_date_text(trade_date),),
     )
 
 

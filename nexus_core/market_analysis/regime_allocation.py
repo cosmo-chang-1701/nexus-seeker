@@ -1,4 +1,4 @@
-"""體制確認、BOXX 下限與 SPY／QQQ／BOXX 整股輪動單的純函式（葉模組，尚未接線）。
+"""體制確認、BOXX 下限、SPY／QQQ／BOXX 整股輪動單與進場資金調度的純函式（葉模組，尚未接線）。
 
 不做任何 I/O、不讀寫資料庫、不讀取系統時鐘，也不含任何時間窗；
 交易日判定由呼叫端以 `is_trading_day` 傳入。
@@ -16,7 +16,16 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from datetime import date, timedelta
-from typing import Any, Callable, Iterable, Literal, Optional, Sequence
+from typing import (
+    AbstractSet,
+    Any,
+    Callable,
+    Iterable,
+    Literal,
+    Mapping,
+    Optional,
+    Sequence,
+)
 
 from market_analysis.hy_oas_throttle import (
     HY_OAS_TIERS,
@@ -494,12 +503,59 @@ def is_repeat_of_blocked_rotation(
     current_key: str,
     plan: RotationPlan,
 ) -> bool:
-    """同一目標上次受阻、本次仍有 CC 鎖定或空頭腿時回傳 True（不應重送）。"""
+    """同一目標上次受阻、本次仍有 CC 鎖定或空頭腿時回傳 True（不應重送）。
+
+    只處理受阻的卡片；使用者未理會的卡片由 `is_ignored_rotation` 判定。
+    """
     return (
         previous_key == current_key
         and previous_blocked
         and bool(plan.cc_blocked or plan.short_legs)
     )
+
+
+def _core_sides(orders: AbstractSet[tuple[str, str]]) -> set[str]:
+    return {side for symbol, side in orders if symbol in CORE_SYMBOLS}
+
+
+def is_ignored_rotation(
+    *,
+    previous_key: str,
+    previous_date: date,
+    previous_quantities: Optional[Mapping[str, float]],
+    previous_orders: Optional[AbstractSet[tuple[str, str]]],
+    current_key: str,
+    current_quantities: Mapping[str, float],
+    current_orders: AbstractSet[tuple[str, str]],
+    confirmed_since: Optional[date],
+    target_changed_since: bool,
+) -> bool:
+    """上次的輪動卡未被理會時回傳 True（目標沒變，不應重送）。
+
+    指令為（代號，方向）集合，只比方向：SPY／QQQ 的方向組合不同、或兩次
+    都有 BOXX 且方向相反才算改變；單一腿增減多半是價格造成的整股進位。
+    目標改變、期間體制重新確認、方向改變或持股變動（使用者已行動）皆回傳
+    False。上次的持股或指令讀不到時回傳
+    True：讀取失敗不得促成再次建議賣出。單邊缺少的代號視為未知、不比較。
+    """
+    if previous_key != current_key or target_changed_since:
+        return False
+    if confirmed_since is not None and previous_date < confirmed_since:
+        return False
+    if previous_quantities is None or previous_orders is None:
+        return True
+    if _core_sides(current_orders) != _core_sides(previous_orders):
+        return False
+    previous_boxx = {side for symbol, side in previous_orders if symbol == BOXX_SYMBOL}
+    current_boxx = {side for symbol, side in current_orders if symbol == BOXX_SYMBOL}
+    if previous_boxx and current_boxx and previous_boxx != current_boxx:
+        return False
+    for symbol in (BOXX_SYMBOL, *CORE_SYMBOLS):
+        before = previous_quantities.get(symbol)
+        after = current_quantities.get(symbol)
+        if before is not None and after is not None and abs(after - before) > 1e-6:
+            return False
+    return True
 
 
 def _sell_core(
@@ -562,6 +618,7 @@ def plan_core_rotation(
     *,
     nav: Optional[float],
     spendable_cash: Optional[float],
+    locked_cash: Optional[float] = 0.0,
     boxx: LegInput,
     spy: LegInput,
     qqq: LegInput,
@@ -573,6 +630,7 @@ def plan_core_rotation(
     `stock_first`（體制 A 積極）時核心目標為 0，賣出款保留現金，僅補足 BOXX 下限。
     `min_trade_usd` 為單筆下限；`min_action_usd` 比對整份缺口或整份閒置預算
     （非各腿），積極模式出清核心不受其限制。
+    `locked_cash` 為賣出 Put 的擔保現金：計入 BOXX 下限，但永遠不得用於買進。
     """
     if not target.ok:
         return _refused("配置目標不可用：" + "；".join(target.reasons))
@@ -582,6 +640,9 @@ def plan_core_rotation(
     cash = _finite(spendable_cash)
     if cash is None or cash < 0:
         return _refused("可動用現金無效")
+    locked = _finite(locked_cash)
+    if locked is None or locked < 0:
+        return _refused("鎖定現金無效")
     min_trade = _finite(min_trade_usd)
     if min_trade is None or min_trade < 0:
         return _refused("最低交易金額無效")
@@ -608,10 +669,13 @@ def plan_core_rotation(
     has_short_leg = len(long_legs) < len(CORE_SYMBOLS)
 
     floor_value = target.boxx_floor * nav_value
+    # 擔保現金已補足的部分，BOXX 不必重複持有
+    boxx_needed = max(0.0, floor_value - locked)
     above_band = (
-        boxx_leg.value / nav_value > target.boxx_floor + target.boxx_tolerance + _EPS
+        boxx_leg.value / nav_value
+        > boxx_needed / nav_value + target.boxx_tolerance + _EPS
     )
-    shortfall = floor_value - (boxx_leg.value + cash)
+    shortfall = floor_value - (boxx_leg.value + cash + locked)
 
     if target.stock_first:
         proceeds = 0.0
@@ -620,7 +684,7 @@ def plan_core_rotation(
             proceeds = _sell_core(
                 long_legs, wanted, min_trade, orders, blocked, reasons
             )
-        need = floor_value - boxx_leg.value
+        need = boxx_needed - boxx_leg.value
         # 沒有出清核心時，單純補 BOXX 仍受整份最低行動金額限制
         if need > 0 and (proceeds > 0 or need >= min_action):
             _buy_boxx(boxx_leg, min(need, cash + proceeds), min_trade, orders)
@@ -662,7 +726,7 @@ def plan_core_rotation(
         boxx_max = 0
         if above_band:
             boxx_max = min(
-                _floor_shares((boxx_leg.value - floor_value) / boxx_leg.price),
+                _floor_shares((boxx_leg.value - boxx_needed) / boxx_leg.price),
                 _floor_shares(boxx_leg.quantity),
             )
         budget = cash_usable + boxx_max * boxx_leg.price
@@ -684,3 +748,149 @@ def plan_core_rotation(
 
     short_legs = tuple(leg.symbol for leg in (spy_leg, qqq_leg) if leg.quantity < 0)
     return RotationPlan(True, tuple(orders), tuple(blocked), tuple(reasons), short_legs)
+
+
+# ---------------------------------------------------------------------------
+# 進場資金調度
+# ---------------------------------------------------------------------------
+
+# 半美分以下視為浮點誤差，不為此多賣一股
+_FUNDING_DUST_USD = 0.005
+
+
+@dataclass(frozen=True)
+class EntryFundingPlan:
+    """個股買進的籌資方式。`ok=False` 時不含任何賣單。
+
+    `cc_locked` 為（代號，本次需要但因鎖定而無法賣出的股數）。
+    """
+
+    ok: bool
+    cash_usd: float
+    sells: tuple[RotationOrder, ...]
+    sell_usd: float
+    boxx_pct_after: Optional[float]  # 0-100，買後 BOXX 市值占淨值
+    reserve_pct_after: Optional[float]  # 0-100，買後 BOXX＋現金＋擔保現金占淨值
+    cc_locked: tuple[tuple[str, int], ...]
+    reasons: tuple[str, ...]
+
+
+def _funding_refused(
+    reasons: Sequence[str], cc_locked: Sequence[tuple[str, int]] = ()
+) -> EntryFundingPlan:
+    return EntryFundingPlan(
+        False, 0.0, (), 0.0, None, None, tuple(cc_locked), tuple(reasons)
+    )
+
+
+def _shares_to_raise(amount: float, price: float) -> int:
+    """籌得 `amount` 至少需賣出的整股數。"""
+    if amount <= _FUNDING_DUST_USD:
+        return 0
+    return max(0, math.ceil(amount / price - _EPS))
+
+
+def plan_entry_funding(
+    target: AllocationTarget,
+    *,
+    nav: Optional[float],
+    spendable_cash: Optional[float],
+    locked_cash: Optional[float],
+    collateral_gap_usd: Optional[float],
+    buy_usd: Optional[float],
+    boxx: LegInput,
+    spy: LegInput,
+    qqq: LegInput,
+) -> EntryFundingPlan:
+    """依序以現金、BOXX 下限以上部分、未鎖定的 SPY／QQQ 籌措買進款。
+
+    無法籌足全額即整份拒絕，不回傳部分方案。`locked_cash` 為賣出 Put 的
+    擔保現金：計入 BOXX 下限，但永遠不得動用。籌資單不受最低交易金額限制。
+    """
+    if not target.ok:
+        return _funding_refused(["配置目標不可用：" + "；".join(target.reasons)])
+    nav_value = _finite(nav)
+    min_trade = resolve_min_trade_usd(nav)
+    if nav_value is None or min_trade is None:
+        return _funding_refused(["帳戶淨值無效"])
+    cash = _finite(spendable_cash)
+    if cash is None or cash < 0:
+        return _funding_refused(["可動用現金無效"])
+    locked = _finite(locked_cash)
+    if locked is None or locked < 0:
+        return _funding_refused(["鎖定現金無效"])
+    gap = _finite(collateral_gap_usd)
+    if gap is None or gap < 0:
+        return _funding_refused(["Short Put 擔保金缺口未知"])
+    if gap > 0:
+        return _funding_refused(["Short Put 擔保金未足額，暫停進場"])
+    buy = _finite(buy_usd)
+    if buy is None or buy <= 0:
+        return _funding_refused(["買進金額無效"])
+    boxx_leg = _parse_leg(boxx, (BOXX_SYMBOL,))
+    spy_leg = _parse_leg(spy, ("SPY",))
+    qqq_leg = _parse_leg(qqq, ("QQQ",))
+    if boxx_leg is None or spy_leg is None or qqq_leg is None:
+        return _funding_refused(["持倉股數或價格缺漏、無效"])
+    if boxx_leg.quantity < 0:
+        return _funding_refused(["BOXX 持倉為負數"])
+
+    reserve = boxx_leg.value + cash + locked
+    excess = reserve - target.boxx_floor * nav_value
+    if -excess >= min_trade:
+        return _funding_refused(["BOXX 低於下限，須先完成核心輪動"])
+    excess = max(0.0, excess)
+
+    cash_usd = min(cash, buy, excess)
+    rest = buy - cash_usd
+    sells: list[RotationOrder] = []
+
+    available = min(boxx_leg.value, excess - cash_usd)
+    boxx_shares = min(
+        _shares_to_raise(rest, boxx_leg.price),
+        _floor_shares(available / boxx_leg.price),
+    )
+    boxx_sold = boxx_shares * boxx_leg.price
+    if boxx_shares > 0:
+        sells.append(RotationOrder(BOXX_SYMBOL, "SELL", boxx_shares))
+    rest -= boxx_sold
+    sell_usd = boxx_sold
+
+    cc_locked: list[tuple[str, int]] = []
+    reasons: list[str] = []
+    if target.allow_core_sell:
+        # 市值較大者先賣；空頭腿不賣也不補
+        core = sorted(
+            (leg for leg in (spy_leg, qqq_leg) if leg.quantity > 0),
+            key=lambda leg: leg.value,
+            reverse=True,
+        )
+        for leg in core:
+            want = min(_shares_to_raise(rest, leg.price), _floor_shares(leg.quantity))
+            shares = min(want, leg.sellable)
+            if want > shares:
+                cc_locked.append((leg.symbol, want - shares))
+                cause = "鎖定股數未知" if leg.locked is None else "遭 CC 鎖定"
+                reasons.append(f"{leg.symbol} 部分持股{cause}，需先平倉 CC 才能賣出")
+            if shares > 0:
+                sells.append(RotationOrder(leg.symbol, "SELL", shares))
+                rest -= shares * leg.price
+                sell_usd += shares * leg.price
+    elif rest > _FUNDING_DUST_USD:
+        reasons.append("目前不允許賣出核心部位")
+
+    if rest > _FUNDING_DUST_USD:
+        reasons.append("可動用資金不足，無法籌足整筆買進款")
+        return _funding_refused(reasons, cc_locked)
+
+    # 整股進位多賣的款項留在現金
+    return EntryFundingPlan(
+        ok=True,
+        cash_usd=cash_usd,
+        sells=tuple(sells),
+        sell_usd=sell_usd,
+        boxx_pct_after=(boxx_leg.value - boxx_sold) / nav_value * 100,
+        reserve_pct_after=(reserve + sell_usd - boxx_sold - buy) / nav_value * 100,
+        cc_locked=tuple(cc_locked),
+        reasons=tuple(reasons),
+    )

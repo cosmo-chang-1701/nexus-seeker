@@ -29,6 +29,7 @@ from market_analysis.hy_oas_throttle import (
     HY_OAS_UNAVAILABLE_STATE,
     INITIAL_HY_OAS_STATE,
     TIER_NORMAL,
+    HyOasState,
 )
 from market_analysis.mdd_guard import (
     STATE_NORMAL,
@@ -121,12 +122,21 @@ class Sources:
     c_dates: Any = field(default_factory=frozenset)
     record: Any = None
     mdd: Any = STATE_NORMAL
-    hy: Any = field(default_factory=lambda: (INITIAL_HY_OAS_STATE, True))
+    last_dd: Any = -0.01
+    eval_date: Any = LATEST
+    ok_snapshot: Any = LATEST
+    eod_reading: Any = True
+    flat: Any = False
+    hy: Any = field(default_factory=lambda: (_hy_state(), True))
     block: Any = None
     valve: Any = None
     profile: Any = field(default_factory=lambda: (PROFILE_MODE_AUTO, _profile(), True))
     tactical: Any = False
     snapshot: Any = field(default_factory=_snapshot)
+
+
+def _hy_state(observed: Optional[date] = LATEST) -> HyOasState:
+    return replace(INITIAL_HY_OAS_STATE, last_fred_date=observed)
 
 
 def _give(value: Any) -> Any:
@@ -141,7 +151,16 @@ def src(monkeypatch: pytest.MonkeyPatch) -> Sources:
 
     async def _mdd(user_id: int, today: date) -> MddView:
         state = _give(sources.mdd)
-        return MddView(state, state, True, None, 0, None)
+        return MddView(state, state, True, None, 0, sources.last_dd, sources.eval_date)
+
+    async def _ok_snapshot(user_id: int, today: date) -> Any:
+        return _give(sources.ok_snapshot)
+
+    async def _eod(user_id: int, trading_date: date) -> Any:
+        return _give(sources.eod_reading)
+
+    async def _flat(user_id: int, today: date) -> Any:
+        return _give(sources.flat)
 
     async def _hy() -> Any:
         return _give(sources.hy)
@@ -161,6 +180,9 @@ def src(monkeypatch: pytest.MonkeyPatch) -> Sources:
         "load_regime_intraday_c": lambda **kw: _give(sources.c_dates),
         "load_latest_core_rotation": lambda uid: _give(sources.record),
         "get_effective_mdd_view": _mdd,
+        "last_ok_snapshot_date": _ok_snapshot,
+        "has_eod_reading": _eod,
+        "is_account_flat_strict": _flat,
         "get_hy_oas_state_strict": _hy,
         "get_escape_valve_entry_block": _block,
         "load_escape_valve_state": lambda uid: _give(sources.valve),
@@ -517,3 +539,225 @@ async def test_huge_option_quantity_is_insufficient(
     decision = await _decide("B")
     assert decision.status == "INSUFFICIENT_DATA"
     assert decision.reasons == ("帳戶快照讀取失敗",)
+
+
+# ---------------------------------------------------------------------------
+# 資料新鮮度、擔保金、忽略卡
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "observed,fresh",
+    [
+        (None, False),
+        (TODAY + timedelta(days=1), False),
+        (date(2026, 12, 16), False),  # 落後 4 個交易日
+        (date(2000, 1, 3), False),
+        (date(2026, 12, 17), True),  # 落後 3 個交易日
+    ],
+)
+async def test_hy_unobserved_or_stale_is_insufficient(
+    src: Sources, observed: Optional[date], fresh: bool
+) -> None:
+    src.hy = (_hy_state(observed), True)
+    decision = await _decide("B")
+    assert decision.status == ("READY" if fresh else "INSUFFICIENT_DATA")
+    assert (decision.plan is not None) == fresh
+
+
+@pytest.mark.parametrize(
+    "changes,expected",
+    [
+        ({"last_dd": None}, "INSUFFICIENT_DATA"),
+        ({"last_dd": float("nan")}, "INSUFFICIENT_DATA"),
+        ({"eval_date": None}, "INSUFFICIENT_DATA"),
+        ({"eval_date": TODAY + timedelta(days=1)}, "INSUFFICIENT_DATA"),
+        ({"eval_date": date(2026, 12, 18)}, "INSUFFICIENT_DATA"),  # 落後 2 日
+        ({"eval_date": date(2026, 12, 21)}, "READY"),  # 落後 1 日
+        # 評估日新鮮但沿用舊讀值
+        ({"ok_snapshot": date(2026, 12, 18)}, "INSUFFICIENT_DATA"),
+        ({"ok_snapshot": None}, "INSUFFICIENT_DATA"),
+        ({"ok_snapshot": TODAY + timedelta(days=1)}, "INSUFFICIENT_DATA"),
+        # 當日快照 ok 但只有一筆，收盤算不出回撤
+        ({"ok_snapshot": TODAY, "eod_reading": False}, "INSUFFICIENT_DATA"),
+        ({"ok_snapshot": TODAY, "eod_reading": False, "flat": True}, "READY"),
+        # 從未評估：零部位放行，有部位不放行
+        ({"last_dd": None, "eval_date": None, "flat": True}, "READY"),
+        ({"last_dd": None, "eval_date": None}, "INSUFFICIENT_DATA"),
+        ({"ok_snapshot": _BOOM, "flat": True}, "INSUFFICIENT_DATA"),
+        ({"eod_reading": _BOOM, "flat": True}, "INSUFFICIENT_DATA"),
+        ({"flat": _BOOM, "last_dd": None}, "INSUFFICIENT_DATA"),
+        ({"mdd": STATE_RED, "eval_date": None, "last_dd": None}, "HOLD"),
+    ],
+)
+async def test_mdd_unobserved_or_stale_is_insufficient(
+    src: Sources, changes: dict[str, Any], expected: str
+) -> None:
+    for name, value in changes.items():
+        setattr(src, name, value)
+    decision = await _decide("B")
+    assert decision.status == expected
+    assert (decision.plan is not None) == (expected == "READY")
+
+
+async def test_put_collateral_counts_toward_floor(src: Sources) -> None:
+    src.closes = _closes("C")
+    src.snapshot = _snapshot(
+        cash=30_000.0, collateral=30_000.0, legs=_legs(boxx=0, spy=70, qqq=87.5)
+    )
+    decision = await _decide("C")
+    assert decision.status == "NO_ACTION" and _orders(decision) == []
+    assert decision.collateral_gap_usd == 0.0
+
+
+async def test_collateral_gap_reported(src: Sources) -> None:
+    src.snapshot = _snapshot(cash=10_000.0, collateral=23_456.0)
+    decision = await _decide("B")
+    assert decision.collateral_gap_usd == pytest.approx(13_456.0)
+    assert _core(decision, "BUY") == 0
+    assert decision.reasons
+    text = "".join(decision.reasons)
+    for amount in ("13456", "13,456", "23456", "23,456"):
+        assert amount not in text
+
+
+async def test_min_action_none_is_insufficient(
+    src: Sources, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mod, "resolve_min_trade_usd", lambda nav: None)
+    decision = await _decide("B")
+    assert decision.status == "INSUFFICIENT_DATA" and decision.plan is None
+
+
+async def _sent_record(src: Sources) -> CoreRotationRecord:
+    """以目前來源產生一張卡，回傳其已送出的紀錄。"""
+    card = await _decide("B")
+    assert card.status == "READY" and card.target_key is not None
+    return CoreRotationRecord(
+        UID, LATEST, card.target_key, "B", "SENT", False, card.plan_json
+    )
+
+
+async def test_ignored_card_not_resent(src: Sources) -> None:
+    record = await _sent_record(src)
+    src.record = record
+    held = await _decide("B")
+    assert held.status == "HOLD" and held.plan is None and held.plan_json is None
+
+    for unreadable in (None, "", "{", '{"v": 2}', "[" * 100_000):
+        src.record = replace(record, plan_json=unreadable)
+        assert (await _decide("B")).status == "HOLD"
+
+    for changed in (
+        replace(record, target_key="B|core_first|20"),
+        replace(record, trade_date=date(2026, 12, 18)),  # 早於本次確認起日
+        replace(record, status="CLAIMED"),
+    ):
+        src.record = changed
+        assert (await _decide("B")).status == "READY"
+
+    src.record = record
+    market = await mod.load_rotation_market_context(
+        live_regime="B", spx_buffer_pct=0.8, now=NOW
+    )
+    changed_target = await mod.decide_core_rotation(
+        None, UID, market=market, clock=lambda: NOW, target_changed_since=True
+    )
+    assert changed_target.status == "READY"
+
+    # 同方向但持股已變（使用者已行動）
+    src.snapshot = _snapshot(legs=_legs(boxx=900))
+    assert (await _decide("B")).status == "READY"
+
+
+async def test_ignored_card_direction_change_is_resent(src: Sources) -> None:
+    record = await _sent_record(src)
+    assert record.plan_json is not None
+    data = json.loads(record.plan_json)
+    for order in data["orders"]:
+        order["side"] = "SELL" if order["side"] == "BUY" else "BUY"
+    src.record = replace(record, plan_json=json.dumps(data))
+    assert (await _decide("B")).status == "READY"
+
+
+async def test_unblocked_card_is_sent_again(src: Sources) -> None:
+    src.closes = _closes("A")
+    src.profile = (PROFILE_MODE_AUTO, _profile("AGGRESSIVE"), True)
+    src.snapshot = _snapshot(legs=_legs(boxx=0, spy=100, qqq=100, locked=100))
+    blocked = await _decide("A", 1.5)
+    assert blocked.status == "CC_BLOCKED" and blocked.target_key is not None
+    record = CoreRotationRecord(
+        UID, LATEST, blocked.target_key, "A", "SENT", True, blocked.plan_json
+    )
+    src.record = record
+    src.snapshot = _snapshot(legs=_legs(boxx=0, spy=100, qqq=100))
+    assert (await _decide("A", 1.5)).status == "READY"
+
+    # 受阻重複：目標曾改變或紀錄早於確認起日時不抑制
+    src.snapshot = _snapshot(legs=_legs(boxx=0, spy=100, qqq=100, locked=100))
+    assert (await _decide("A", 1.5)).status == "HOLD"
+    src.record = replace(record, trade_date=date(2026, 12, 18))
+    assert (await _decide("A", 1.5)).status == "CC_BLOCKED"
+    src.record = record
+    market = await mod.load_rotation_market_context(
+        live_regime="A", spx_buffer_pct=1.5, now=NOW
+    )
+    changed = await mod.decide_core_rotation(
+        None, UID, market=market, clock=lambda: NOW, target_changed_since=True
+    )
+    assert changed.status == "CC_BLOCKED"
+
+
+async def test_plan_json_round_trip(src: Sources) -> None:
+    for spy, qqq in ((0.0, 0.0), (-10.0, 25.0)):
+        src.snapshot = _snapshot(
+            nav=123_456.0, cash=7_890.0, legs=_legs(boxx=1000, spy=spy, qqq=qqq)
+        )
+        decision = await _decide("B")
+        assert decision.status == "READY" and decision.plan_json is not None
+        parsed = mod.parse_plan_json(decision.plan_json)
+        assert parsed is not None
+        assert parsed.quantities == {"BOXX": 1000.0, "SPY": spy, "QQQ": qqq}
+        assert parsed.orders == {(s, side) for s, side, _ in _orders(decision)}
+        data = json.loads(decision.plan_json)
+        assert set(data) == {"v", "quantities", "orders"}
+        assert all(set(o) == {"symbol", "side", "shares"} for o in data["orders"])
+        for secret in ("123456", "7890", "500.0", "400.0"):
+            assert secret not in decision.plan_json
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        "null",
+        "[]",
+        '{"v": true, "quantities": {"BOXX": 1, "SPY": 1, "QQQ": 1}, "orders": []}',
+        '{"v": 1, "quantities": {"BOXX": 1, "SPY": 1}, "orders": []}',
+        '{"v": 1, "quantities": {"BOXX": NaN, "SPY": 1, "QQQ": 1}, "orders": []}',
+        '{"v": 1, "quantities": {"BOXX": "1", "SPY": 1, "QQQ": 1}, "orders": []}',
+        '{"v": 1, "quantities": {"BOXX": 1, "SPY": 1, "QQQ": 1}, "orders": {}}',
+        '{"v": 1, "quantities": {"BOXX": 1, "SPY": 1, "QQQ": 1},'
+        ' "orders": [{"symbol": "SPY", "side": "HOLD", "shares": 1}]}',
+    ],
+)
+def test_plan_json_rejects_malformed(raw: Optional[str]) -> None:
+    assert mod.parse_plan_json(raw) is None
+
+
+async def test_future_dated_record_holds(src: Sources) -> None:
+    src.record = CoreRotationRecord(
+        UID, TODAY + timedelta(days=5), "k", "B", "SENT", False, None
+    )
+    decision = await _decide("B")
+    assert decision.status == "HOLD" and decision.plan is None
+
+
+async def test_valve_not_inactive_without_block_is_treated_as_active(
+    src: Sources,
+) -> None:
+    src.valve = replace(FAIL_CLOSED_ESCAPE_VALVE_STATE, triggered_by_hy_oas_red=True)
+    src.block = None
+    decision = await _decide("B")
+    assert decision.target is not None and decision.target.boxx_floor > 0
+    assert _core(decision, "BUY") == 0

@@ -3446,6 +3446,10 @@ class PushEngineDryRunCog(commands.Cog):
                                 tick, user_id, symbol
                             ):
                                 # 今日已保留過：讀取失敗期間不得改出清倉卡
+                                logger.warning(
+                                    f"[PushEngineDryRun] 使用者 {user_id} {symbol} "
+                                    "今日尾盤已保留且 HY OAS 不可讀，暫不出平倉卡"
+                                )
                                 retry_needed = True
                                 continue
                             outcome = await self._emit_ch4_p0_once(

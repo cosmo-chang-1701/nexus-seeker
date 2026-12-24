@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 from unittest.mock import patch
 
@@ -184,3 +184,21 @@ def test_db_errors_propagate() -> None:
             load_latest_core_rotation(_USER)
         with pytest.raises(sqlite3.OperationalError):
             load_regime_intraday_c(since=_DAY)
+
+
+@pytest.mark.asyncio
+async def test_datetime_trade_date_rejected(db_conn: Any) -> None:
+    stamp = datetime(2026, 12, 1, 9, 30)
+    with pytest.raises(TypeError):
+        await _claim(day=stamp)
+    with pytest.raises(TypeError):
+        await mark_core_rotation_sent(_USER, stamp)
+    with pytest.raises(TypeError):
+        await release_core_rotation(_USER, stamp)
+    with pytest.raises(TypeError):
+        await save_regime_intraday_c(stamp)
+    for table_count in (
+        db_conn.execute("SELECT COUNT(*) FROM core_rotation_daily").fetchone(),
+        db_conn.execute("SELECT COUNT(*) FROM regime_intraday_c").fetchone(),
+    ):
+        assert table_count[0] == 0

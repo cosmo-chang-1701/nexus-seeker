@@ -154,6 +154,27 @@ def _load_reading_sync(
     return reading, cash_unset, _latest_closed_trading_day(today)
 
 
+def _last_ok_snapshot_date_sync(user_id: int, today: date) -> Optional[date]:
+    from services.downside_risk_service import load_mdd_snapshots
+
+    for s in reversed(load_mdd_snapshots(user_id)):
+        if s.ok:
+            day = date.fromisoformat(s.date)
+            if day <= today:
+                return day
+    return None
+
+
+async def last_ok_snapshot_date(user_id: int, today: date) -> Optional[date]:
+    """today（含）以前最近一筆 ok 快照的日期；查無回傳 None，讀取失敗直接拋出。"""
+    return await asyncio.to_thread(_last_ok_snapshot_date_sync, user_id, today)
+
+
+async def has_eod_reading(user_id: int, trading_date: date) -> bool:
+    """該交易日收盤是否算得出回撤讀值；否則 `last_dd` 沿用舊值。讀取失敗直接拋出。"""
+    return await asyncio.to_thread(_eod_reading_sync, user_id, trading_date) is not None
+
+
 # ---------------------------------------------------------------------------
 # 體制參數組
 # ---------------------------------------------------------------------------
@@ -462,6 +483,11 @@ async def _is_account_flat(user_id: int, trading_date: date) -> bool:
         logger.error(f"[MddGuard] uid={user_id} 持倉讀取失敗，不視為零部位: {e}")
         return False
     return not lines
+
+
+async def is_account_flat_strict(user_id: int, today: date) -> bool:
+    """對外唯讀版的零部位判定；讀取失敗回 False。"""
+    return await _is_account_flat(user_id, today)
 
 
 # ---------------------------------------------------------------------------

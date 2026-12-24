@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 from dataclasses import dataclass, replace
@@ -16,6 +17,7 @@ from typing import Any, Callable, Literal, Optional
 
 import market_time
 from database.core_rotation_state import (
+    CoreRotationRecord,
     load_latest_core_rotation,
     load_regime_intraday_c,
 )
@@ -29,7 +31,13 @@ from market_analysis.escape_valve import (
     resolve_escape_valve_policy,
 )
 from market_analysis.hy_oas_throttle import HyOasState
-from market_analysis.mdd_guard import STATE_NORMAL, STATE_RED, STATE_YELLOW
+from market_analysis.mdd_guard import (
+    STATE_NORMAL,
+    STATE_RED,
+    STATE_YELLOW,
+    MddView,
+    trading_days_between,
+)
 from market_analysis.push_engine.clock import (
     FIRST_ROUND_EXECUTION_WINDOW_ET,
     is_within,
@@ -44,6 +52,7 @@ from market_analysis.regime_allocation import (
     allocation_target_key,
     confirm_critical_zone,
     confirm_regime,
+    is_ignored_rotation,
     is_repeat_of_blocked_rotation,
     plan_core_rotation,
     resolve_action_regime,
@@ -54,7 +63,12 @@ from market_analysis.regime_profile import PROFILE_MODE_AUTO
 from services.account_snapshot import AccountSnapshot, load_account_snapshot
 from services.escape_valve_service import get_escape_valve_entry_block
 from services.hy_oas_service import get_hy_oas_state_strict
-from services.mdd_guard_service import get_effective_mdd_view
+from services.mdd_guard_service import (
+    get_effective_mdd_view,
+    has_eod_reading,
+    is_account_flat_strict,
+    last_ok_snapshot_date,
+)
 from services.regime_profile_service import load_effective_inputs
 
 logger = logging.getLogger(__name__)
@@ -66,6 +80,12 @@ DecisionStatus = Literal[
 # 報價年齡上限（秒），與允許的時鐘誤差（秒）
 QUOTE_MAX_AGE_SECONDS = 900
 _QUOTE_MAX_FUTURE_SECONDS = 60
+# HY 資料常態落後 1 個交易日，債市假日又逢漏抓時最多 3 日
+HY_MAX_LAG_TRADING_DAYS = 3
+MDD_MAX_LAG_TRADING_DAYS = 1
+# 超過此日曆天數直接視為過期，避免逐日計數
+_STALE_CALENDAR_DAYS = 14
+_PLAN_JSON_VERSION = 1
 _CLOSES_LIMIT = 400
 _LEG_SYMBOLS = (BOXX_SYMBOL, "SPY", "QQQ")
 
@@ -86,7 +106,11 @@ class RotationMarketContext:
 
 @dataclass(frozen=True)
 class CoreRotationDecision:
-    """僅 `READY` 的 `plan` 含可執行指令；`HOLD`／`INSUFFICIENT_DATA` 不附計畫。"""
+    """僅 `READY` 的 `plan` 含可執行指令；`HOLD`／`INSUFFICIENT_DATA` 不附計畫。
+
+    `collateral_gap_usd` 僅在 `target` 與 `target_key` 皆有值時有效；
+    提早結束的決策為預設 0.0，代表未計算而非無缺口。
+    """
 
     status: DecisionStatus
     regime: Optional[RegimeName]
@@ -94,6 +118,77 @@ class CoreRotationDecision:
     target_key: Optional[str]
     plan: Optional[RotationPlan]
     reasons: tuple[str, ...]
+    plan_json: Optional[str] = None
+    collateral_gap_usd: float = 0.0
+
+
+@dataclass(frozen=True)
+class ParsedPlan:
+    """`plan_json` 內容：出卡當時的持股與指令方向。"""
+
+    quantities: dict[str, float]
+    orders: frozenset[tuple[str, str]]
+
+
+def _held_quantities(legs: dict[str, LegInput]) -> dict[str, float]:
+    quantities: dict[str, float] = {}
+    for symbol in _LEG_SYMBOLS:
+        quantity = legs[symbol].quantity
+        if quantity is None:
+            raise ValueError("持股缺值")
+        quantities[symbol] = quantity
+    return quantities
+
+
+def _dump_plan_json(legs: dict[str, LegInput], plan: RotationPlan) -> str:
+    # 只存持股與指令；不得含淨值、現金或價格
+    return json.dumps(
+        {
+            "v": _PLAN_JSON_VERSION,
+            "quantities": _held_quantities(legs),
+            "orders": [
+                {"symbol": o.symbol, "side": o.side, "shares": o.shares}
+                for o in plan.orders
+            ],
+        },
+        allow_nan=False,
+    )
+
+
+def parse_plan_json(raw: Optional[str]) -> Optional[ParsedPlan]:
+    """嚴格解析 `plan_json`；版本不符、缺代號或任何值異常一律回 None，不拋例外。"""
+    try:
+        if raw is None:
+            return None
+        data = json.loads(raw)
+        version = data["v"]
+        # bool 是 int 的子類，須另外排除
+        if isinstance(version, bool) or version != _PLAN_JSON_VERSION:
+            return None
+        quantities: dict[str, float] = {}
+        for symbol in _LEG_SYMBOLS:
+            value = data["quantities"][symbol]
+            # 空頭腿為負數，屬合法值
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
+                return None
+            quantities[symbol] = float(value)
+        if not isinstance(data["orders"], list):
+            return None
+        orders: set[tuple[str, str]] = set()
+        for order in data["orders"]:
+            symbol, side, shares = order["symbol"], order["side"], order["shares"]
+            if symbol not in _LEG_SYMBOLS or side not in ("BUY", "SELL"):
+                return None
+            if isinstance(shares, bool) or not isinstance(shares, int) or shares <= 0:
+                return None
+            orders.add((symbol, side))
+    except Exception:
+        return None
+    return ParsedPlan(quantities, frozenset(orders))
 
 
 def _hold(reason: str, regime: Optional[RegimeName] = None) -> CoreRotationDecision:
@@ -132,6 +227,78 @@ def _load_confirmation_sync(
         closes, latest_expected=latest_expected, is_trading_day=is_trading_day
     )
     return confirmed, critical
+
+
+def _lag_trading_days(day: date, latest_expected: date) -> int:
+    is_trading_day = lru_cache(maxsize=None)(market_time.is_nyse_trading_day)
+    return trading_days_between(day, latest_expected, is_trading_day)
+
+
+async def _is_current(
+    day: Optional[date], *, today: date, latest_expected: date, max_lag: int
+) -> bool:
+    """`day` 已知、不在未來，且落後最新應有資料日不超過 `max_lag` 個交易日。"""
+    if day is None or day > today:
+        return False
+    if (latest_expected - day).days > _STALE_CALENDAR_DAYS:
+        return False
+    lag = await asyncio.to_thread(_lag_trading_days, day, latest_expected)
+    return lag <= max_lag
+
+
+async def _mdd_usable(
+    user_id: int, view: MddView, *, today: date, latest_expected: date
+) -> bool:
+    """回撤狀態是否出自近期的真實讀值；讀取失敗直接拋出。
+
+    收盤任務沒有讀值時仍會推進評估日並沿用舊 `last_dd`，故另查快照與該日讀值。
+    只有現金（或現金等價物）的帳戶從不評估，確認零部位才放行。
+    """
+    eval_day = view.last_eval_trade_date
+    snapshot_day = await last_ok_snapshot_date(user_id, today)
+    if (
+        view.last_dd is not None
+        and math.isfinite(view.last_dd)
+        and eval_day is not None
+        and await _is_current(
+            eval_day,
+            today=today,
+            latest_expected=latest_expected,
+            max_lag=MDD_MAX_LAG_TRADING_DAYS,
+        )
+        and await _is_current(
+            snapshot_day,
+            today=today,
+            latest_expected=latest_expected,
+            max_lag=MDD_MAX_LAG_TRADING_DAYS,
+        )
+        and await has_eod_reading(user_id, eval_day)
+    ):
+        return True
+    return await is_account_flat_strict(user_id, today) is True
+
+
+def _is_ignored(
+    record: CoreRotationRecord,
+    target_key: str,
+    legs: dict[str, LegInput],
+    plan: RotationPlan,
+    *,
+    confirmed_since: Optional[date],
+    target_changed_since: bool,
+) -> bool:
+    previous = parse_plan_json(record.plan_json)
+    return is_ignored_rotation(
+        previous_key=record.target_key,
+        previous_date=record.trade_date,
+        previous_quantities=None if previous is None else previous.quantities,
+        previous_orders=None if previous is None else previous.orders,
+        current_key=target_key,
+        current_quantities=_held_quantities(legs),
+        current_orders={(o.symbol, o.side) for o in plan.orders},
+        confirmed_since=confirmed_since,
+        target_changed_since=target_changed_since,
+    )
 
 
 async def load_rotation_market_context(
@@ -277,6 +444,7 @@ async def _decide(
     user_id: int,
     market: RotationMarketContext,
     clock: Callable[[], datetime],
+    target_changed_since: bool,
 ) -> CoreRotationDecision:
     if not market.ok or market.confirmed is None or market.latest_expected is None:
         return _insufficient(*(market.reasons or ("市場資料不可用",)))
@@ -307,10 +475,26 @@ async def _decide(
     if view.state not in (STATE_NORMAL, STATE_YELLOW):
         return _hold("MDD 狀態無法判讀", action)
     yellow = view.state == STATE_YELLOW
+    try:
+        usable = await _mdd_usable(
+            user_id, view, today=today, latest_expected=market.latest_expected
+        )
+    except Exception as e:
+        _log_failure("回撤讀值讀取", e, user_id)
+        return _insufficient("回撤讀值讀取失敗", regime=action)
+    if not usable:
+        return _insufficient("回撤資料未評估或已過期", regime=action)
 
     hy_state, hy_ok = await get_hy_oas_state_strict()
     if not hy_ok:
         return _insufficient("HY OAS 狀態讀取失敗", regime=action)
+    if not await _is_current(
+        hy_state.last_fred_date,
+        today=today,
+        latest_expected=market.latest_expected,
+        max_lag=HY_MAX_LAG_TRADING_DAYS,
+    ):
+        return _insufficient("HY OAS 資料未觀測或已過期", regime=action)
 
     valve = await _load_valve(user_id, market, hy_state)
     if isinstance(valve, CoreRotationDecision):
@@ -367,27 +551,25 @@ async def _decide(
     if yellow:
         target = replace(target, allow_core_buy=False)
         notes.append("MDD 黃燈：暫停買進 SPY／QQQ")
-    spendable = cash - collateral
-    if spendable < 0:
-        spendable = 0.0
+    # 擔保現金計入 BOXX 下限，但永遠不得用於買進
+    spendable = max(0.0, cash - collateral)
+    locked_cash = min(cash, collateral)
+    collateral_gap = max(0.0, collateral - cash)
+    if collateral_gap > 0:
         target = replace(target, allow_core_buy=False)
         notes.append("現金不足以覆蓋 Short Put 擔保金：暫停買進 SPY／QQQ")
 
     target_key = allocation_target_key(action, target)
     min_action = resolve_min_trade_usd(nav)
     if min_action is None:
-        return CoreRotationDecision(
-            "NO_ACTION",
-            action,
-            target,
-            target_key,
-            None,
-            (*notes, *target.reasons, "最低行動金額無法計算"),
+        return _insufficient(
+            *notes, *target.reasons, "最低行動金額無法計算", regime=action
         )
     plan = plan_core_rotation(
         target,
         nav=nav,
         spendable_cash=spendable,
+        locked_cash=locked_cash,
         boxx=legs[BOXX_SYMBOL],
         spy=legs["SPY"],
         qqq=legs["QQQ"],
@@ -397,30 +579,63 @@ async def _decide(
     if not plan.ok:
         return _insufficient(*reasons, regime=action)
 
-    # CLAIMED 紀錄可能從未送達，不得據以抑制後續提醒
-    if (
-        record is not None
-        and record.status == "SENT"
-        and is_repeat_of_blocked_rotation(
-            previous_key=record.target_key,
-            previous_blocked=record.blocked,
-            current_key=target_key,
-            plan=plan,
-        )
-    ):
+    def _held(reason: str) -> CoreRotationDecision:
         return CoreRotationDecision(
             "HOLD",
             action,
             target,
             target_key,
             None,
-            (*reasons, "同一目標上次已提醒受阻，不重複發送"),
+            (*reasons, reason),
+            collateral_gap_usd=collateral_gap,
         )
+
+    confirmed_since = market.confirmed.since
+    # CLAIMED 紀錄可能從未送達，不得據以抑制後續提醒
+    sent = record if record is not None and record.status == "SENT" else None
+    if (
+        sent is not None
+        and not target_changed_since
+        and (confirmed_since is None or sent.trade_date >= confirmed_since)
+        and is_repeat_of_blocked_rotation(
+            previous_key=sent.target_key,
+            previous_blocked=sent.blocked,
+            current_key=target_key,
+            plan=plan,
+        )
+    ):
+        return _held("同一目標上次已提醒受阻，不重複發送")
 
     status: DecisionStatus = (
         "READY" if plan.orders else "CC_BLOCKED" if plan.cc_blocked else "NO_ACTION"
     )
-    return CoreRotationDecision(status, action, target, target_key, plan, reasons)
+    actionable = status in ("READY", "CC_BLOCKED")
+    # 上次受阻、現已解除者須重送，故只比對未受阻的卡片
+    if (
+        actionable
+        and sent is not None
+        and not sent.blocked
+        and _is_ignored(
+            sent,
+            target_key,
+            legs,
+            plan,
+            confirmed_since=confirmed_since,
+            target_changed_since=target_changed_since,
+        )
+    ):
+        return _held("同一目標的輪動卡已送出且持股未變，不重複發送")
+
+    return CoreRotationDecision(
+        status,
+        action,
+        target,
+        target_key,
+        plan,
+        reasons,
+        plan_json=_dump_plan_json(legs, plan) if actionable else None,
+        collateral_gap_usd=collateral_gap,
+    )
 
 
 def _now_et() -> datetime:
@@ -433,10 +648,14 @@ async def decide_core_rotation(
     *,
     market: RotationMarketContext,
     clock: Callable[[], datetime] = _now_et,
+    target_changed_since: bool = False,
 ) -> CoreRotationDecision:
-    """單一使用者的輪動決策；`clock` 僅用於報價年齡（測試注入）。"""
+    """單一使用者的輪動決策；`clock` 僅用於報價年齡（測試注入）。
+
+    `target_changed_since`：上次出卡後目標識別是否曾改變，由呼叫端追蹤。
+    """
     try:
-        return await _decide(bot, user_id, market, clock)
+        return await _decide(bot, user_id, market, clock, target_changed_since)
     except Exception as e:
         _log_failure("輪動決策", e, user_id)
         return _insufficient("輪動決策發生非預期錯誤")

@@ -6,10 +6,13 @@ import math
 from dataclasses import replace
 from datetime import date, timedelta
 from typing import Mapping, Optional
+from unittest.mock import patch
 
 import pytest
 
 from market_analysis import mdd_guard as g
+from services import downside_risk_service as dsvc
+from services import mdd_guard_service as svc
 
 
 def weekday(d: date) -> bool:
@@ -447,3 +450,43 @@ def test_flat_account_does_not_release_otherwise() -> None:
     red = evf(g.INITIAL_MDD_STATE, reading(-0.095)).state
     locked = evf(red, None, flat_account=True, day=date(2026, 12, 2))
     assert locked.state.state == g.STATE_RED and locked.events == ()
+
+
+def test_effective_view_carries_eval_date() -> None:
+    normal = ev(g.INITIAL_MDD_STATE, -0.01).state
+    assert g.effective_view(normal, T, weekday).last_eval_trade_date == T
+    assert g.effective_view(red(), T, weekday).last_eval_trade_date == T
+    expired = g.effective_view(red(), date(2026, 12, 7), weekday)
+    assert (expired.state, expired.last_eval_trade_date) == (g.STATE_YELLOW, T)
+    never = g.effective_view(g.INITIAL_MDD_STATE, T, weekday)
+    assert never.last_eval_trade_date is None
+
+
+def _row(day: str, ok: bool) -> g.MddSnapshot:
+    return g.MddSnapshot(date=day, nav=1.0, shares={}, closes={}, ok=ok)
+
+
+@pytest.mark.asyncio
+async def test_last_ok_snapshot_date() -> None:
+    rows = [
+        _row("2026-11-27", True),
+        _row("2026-11-30", True),
+        _row("2026-12-01", False),
+        _row("2026-12-02", True),
+    ]
+    with patch.object(dsvc, "load_mdd_snapshots", return_value=rows):
+        assert await svc.last_ok_snapshot_date(1, T) == date(2026, 11, 30)
+        assert await svc.last_ok_snapshot_date(1, date(2026, 11, 26)) is None
+    with patch.object(dsvc, "load_mdd_snapshots", side_effect=RuntimeError("boom")):
+        with pytest.raises(RuntimeError):
+            await svc.last_ok_snapshot_date(1, T)
+
+
+@pytest.mark.asyncio
+async def test_account_flat_strict() -> None:
+    with patch.object(svc, "_liquidation_lines_sync", return_value=[]):
+        assert await svc.is_account_flat_strict(1, T) is True
+    with patch.object(svc, "_liquidation_lines_sync", return_value=["SPY"]):
+        assert await svc.is_account_flat_strict(1, T) is False
+    with patch.object(svc, "_liquidation_lines_sync", side_effect=RuntimeError("boom")):
+        assert await svc.is_account_flat_strict(1, T) is False
