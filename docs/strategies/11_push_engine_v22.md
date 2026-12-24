@@ -733,7 +733,7 @@ $$
 
 ### 2.26 收盤體制序列、2 收盤確認與核心輪動（`regime_allocation.py`，尚未接線）
 
-> **尚未接線**：收盤體制序列已由 16:15 ET 收盤任務寫入，但下列確認、BOXX 下限與整股指令皆為無 I/O 純函式，目前沒有任何呼叫端，不影響任何推播。
+> **尚未接線**：收盤體制序列已由 16:15 ET 收盤任務寫入；下列確認、BOXX 下限與整股指令皆為無 I/O 純函式，僅由本節末的「決策服務」呼叫，該服務目前沒有任何使用端，不影響任何推播。
 
 #### 收盤體制序列（`regime_close_daily`，遷移 v113）
 
@@ -792,6 +792,38 @@ $$
 - **補下限**（BOXX＋現金低於下限且缺口 $\ge$ 500 美元）：按 SPY／QQQ 市值比例賣出缺口（另一腿為空頭時本腿至多承擔一半），現金與賣出款買 BOXX；可賣部位不足時註記。
 - **回補核心**（非補下限且允許買核心）：以超出下限的現金，加上 BOXX 超出容忍帶時可賣的超額為預算，使 SPY／QQQ 市值趨於相等（只買不賣）；另一腿為空頭時本腿只用一半預算。BOXX 賣單低於最低金額時只用現金。
 - **CC 鎖定**：被 Covered Call 鎖住或鎖定股數未知的股數不賣，不轉嫁另一腿，並列出需先平倉 CC 的股數。
+
+#### 決策服務（`services/core_rotation_service.py`）
+
+唯讀回答「此使用者現在需要什麼輪動、原因為何」：不寫資料庫、不推播、不佔額度。**目前沒有任何使用端。**
+
+`load_rotation_market_context` 每輪載入一次、各使用者共用：最新已收盤交易日、其前 400 列收盤、自最舊收盤日起的盤中 C 日期，據以計算確認體制與臨界區；任何例外（含 `now` 缺時區）回 `ok=False`。
+
+`decide_core_rotation` 依序判定，第一個不通過即停止：
+
+1. 市場資料不可用 → `INSUFFICIENT_DATA`。
+2. 無行動體制：即時 A／B 且收盤資料 `fresh` → `HOLD`（待確認）；即時 UNKNOWN 或收盤資料過期 → `INSUFFICIENT_DATA`。
+3. 最新輪動紀錄讀取失敗 → `INSUFFICIENT_DATA`；已有今日（ET）紀錄 → `HOLD`。
+4. MDD 讀取失敗、狀態無法判讀或紅燈 → `HOLD`；黃燈續行但禁止買核心。
+5. HY OAS 嚴格讀取失敗 → `INSUFFICIENT_DATA`。
+6. 逃生閥：讀取失敗 → `INSUFFICIENT_DATA`；MDD 紅燈靜默天數 > 0 → `HOLD`（由清倉卡處理）。啟動中依政策取 BOXX 下限與可否回補（回補僅限首輪限價窗；SPX 緩衝由百分比除以 100）。狀態非 INACTIVE、冷卻天數為 HY 紅燈天數但非 HY 紅燈觸發者視為資料故障，核心不買不賣。
+7. 進場模式：逃生閥啟動中一律非積極；否則僅「自動切換」且狀態列觀測日等於最新已收盤交易日時採其進場參數組，觀測日過期或讀取失敗為未知（僅影響體制 A）；固定保守或無狀態列為非積極。
+8. 戰術緩衝嚴格讀取失敗為未知。
+9. 配置目標不可用 → `INSUFFICIENT_DATA`。
+10. 帳戶快照讀取失敗，或 NAV、現金、擔保金、任一腿股數／價格／報價時間缺失，或報價超過 `QUOTE_MAX_AGE_SECONDS`、領先時鐘逾 60 秒 → `INSUFFICIENT_DATA`（年齡以快照取得後的時鐘衡量）。
+11. 可動用現金 = 現金 − Short Put 擔保金；為負時以 0 計並禁止買核心。
+12. 以同一 NAV 的整份最低行動金額產生計畫；計畫不可用 → `INSUFFICIENT_DATA`。
+13. 上一筆紀錄為 `SENT` 且為同一目標的受阻重複 → `HOLD`；`CLAIMED` 紀錄可能從未送達，不抑制。
+
+| 狀態 | 意義 |
+| :--- | :--- |
+| `READY` | 有可執行指令 |
+| `CC_BLOCKED` | 無指令，因可賣股數被 CC 鎖定（或鎖定股數未知） |
+| `NO_ACTION` | 資料完整，不需動作 |
+| `HOLD` | 依規則暫不動作（不附計畫） |
+| `INSUFFICIENT_DATA` | 資料缺失或過期（不附計畫） |
+
+限制：yfinance 備援報價的時間戳是查詢時間，年齡檢查無法辨識備援回傳的舊價。
 
 ## 3. 決策邏輯與狀態機 / 流程圖
 
@@ -901,6 +933,8 @@ flowchart TD
 **惰性每日重置**：呼叫端傳入 ET 的 `session_date`。讀取時若存列的 `trade_date` 與 `session_date` 不同，回傳 0／False；寫入以 UPSERT 同步重置另一欄位（`claim_active_trade`／`increment_active_trades` 跨日重置計數為 1 並清除停損旗標；`release_active_trade` 只扣當日列且不低於 0；`mark_long_stopout` 跨日重置計數為 0）。沒有定時重置工作。
 
 時間欄位為 UTC `YYYY-MM-DD HH:MM:SS`，交易日為 ET `YYYY-MM-DD`，標的一律大寫儲存。寫入一律經 `database.connection` 的單一寫入者；讀取使用 `get_read_connection()`。乾跑日誌寫入失敗只記錄 log、不中斷主流程。前六張表的遷移為 v100（`v100_add_push_engine_state.py`），重估清單表為 v101（`v101_add_t1_metrics_and_opex_reeval.py`），STO 物理封頂與通道 4 中繼資料表為 v103（`v103_add_sto_cap_and_ch4_state.py`），進場卡帳本與 `push_engine_positions` 新欄位為 v107（`v107_push_engine_position_sync.py`；建表用 `CREATE TABLE IF NOT EXISTS`，`ALTER TABLE ADD COLUMN` 在 `migrate_data` 內逐欄檢查後執行，可重複執行）。
+
+**核心輪動狀態**（遷移 v114，不屬上表、無 `mode` 欄，讀寫於 `database/core_rotation_state.py`）：`regime_intraday_c`（主鍵交易日，盤中出現體制 C 的日期）、`core_rotation_daily`（主鍵 (user_id, trade_date)，狀態 `CLAIMED`／`SENT`、目標識別、是否受阻、計畫 JSON）；另有欄位 `user_settings.tactical_buffer`（手動戰術緩衝，NULL 即關閉，預設關閉，尚無設定介面）。兩張表與此欄位目前尚無執行期寫入端。
 
 ### 3.4 附錄 B：排程時刻對照（UTC+8 ↔ ET）
 
@@ -1341,6 +1375,7 @@ flowchart TD
 | `TOLERANCE_ZERO_FLOOR`／`TOLERANCE_WITH_FLOOR` | `0.10`／`0.05` | BOXX 容忍帶（下限為 0／大於 0）（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
 | `DEFAULT_MIN_TRADE_USD` | `500.0` | 輪動單最低交易金額（美元）（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
 | `MIN_TRADE_NAV_PCT` | `0.01` | 整份輪動單最低行動金額占淨值比例（§2.26，尚未接線） | `nexus_core/market_analysis/regime_allocation.py` |
+| `QUOTE_MAX_AGE_SECONDS` | `900` | 輪動決策接受的報價年齡上限（秒）（§2.26，尚未接線） | `nexus_core/services/core_rotation_service.py` |
 
 ### 體制參數組欄位（`RegimeRiskProfile`）
 
@@ -1549,6 +1584,8 @@ flowchart TD
 - `nexus_core/market_analysis/push_engine/router.py`：`route_regime()`、`compute_spx_buffer_pct()`、`is_channel4_force_liquidate()`、`RegimeDecision`（第二層體制路由，含體制 B 淺負／深負分區與通道 4 強平判定）。
 - `nexus_core/market_analysis/push_engine/position_tiers.py`：`check_new_stock_slot()`、`evaluate_tier2_gate()`、`size_tier2_order()`、`evaluate_tier2_upgrade()`、`rank_weakest_tier1()`（尚未接線，§2.25；測試 `nexus_core/tests/unit/test_position_tiers.py`）。
 - `nexus_core/market_analysis/regime_allocation.py`：`confirm_regime()`、`confirm_critical_zone()`、`resolve_action_regime()`、`classify_spx_flip_buffer()`、`resolve_allocation_target()`、`plan_core_rotation()`（尚未接線，§2.26；測試 `nexus_core/tests/unit/test_regime_allocation.py`）。
+- `nexus_core/services/core_rotation_service.py`：`load_rotation_market_context()`、`decide_core_rotation()`（唯讀決策服務，尚無使用端，§2.26；測試 `nexus_core/tests/unit/test_core_rotation_service.py`）。
+- `nexus_core/database/core_rotation_state.py`、`nexus_core/database/migrations/v114_add_core_rotation_state.py`：盤中 C 日期與輪動每日紀錄（§3.3）。
 - `nexus_core/database/regime_close_daily.py`、`nexus_core/database/migrations/v113_add_regime_close_daily.py`：收盤體制序列讀寫 `save_regime_close()`／`load_regime_closes()` 與資料表（由 `nexus_core/services/mdd_guard_service.py::run_mdd_eod_job` 寫入，§2.26；測試 `nexus_core/tests/unit/test_regime_close_recorder.py`、`nexus_core/tests/unit/test_migration_v113_regime_close_daily.py`）。
 - `nexus_core/market_analysis/push_engine/silence_gate.py`：`evaluate_silence_gate()`、`active_macro_blackout()`、`evaluate_ch4_macro_blackout()`、`evaluate_ch4_macro_overnight_flatten()`、`classify_macro_tier()`、`signal_rank()`、`cooldown_key()`（第一層靜默防火牆，含通道 4 Tier-1 48h→8h 縮窗豁免與可執行尾盤平倉）。
 - `nexus_core/market_analysis/push_engine/clock.py`：ET 視窗常數、`is_within()`、`is_half_day()`、`tail_core_time()`、`post_close_scan_time()`、`tail_confirm_window_for_date()`、`tail_confirm_window_utc8_label()`、`last_regular_session_before()`、`utc8_window_label()`、`session_anchor_date()`。
