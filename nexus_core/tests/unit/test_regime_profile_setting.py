@@ -220,8 +220,8 @@ def eod_env(db_conn: Any) -> Iterator[None]:
         gamma_flip=600.0,
         computed_at=0.0,
     )
-    for table in ("portfolio_nav_daily", "mdd_guard_state"):
-        db_conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (_UID,))
+    db_conn.execute("DELETE FROM portfolio_nav_daily WHERE user_id = ?", (_UID,))
+    db_conn.execute("DELETE FROM mdd_guard_state WHERE user_id = ?", (_UID,))
     db_conn.commit()
     with (
         patch.object(svc, "notify", AsyncMock(return_value=True)),
