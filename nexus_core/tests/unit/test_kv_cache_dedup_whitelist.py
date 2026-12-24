@@ -43,6 +43,10 @@ _EXCLUDED_PARTS = {"build", "venv", "__pycache__", "migrations"}
 _PENDING_WRITERS: frozenset[str] = frozenset()
 
 
+# 值為字串（非 True/1）且鍵經具名常數組成的寫入點，AST 掃描看不到，反向檢查豁免。
+_VALUE_WRITER_PREFIXES: frozenset[str] = frozenset({"push_engine_ch4_tail_kept_"})
+
+
 def _iter_source_files() -> Iterator[tuple[str, pathlib.Path]]:
     for d in _SCAN_DIRS:
         root = _CORE_ROOT / d
@@ -162,7 +166,9 @@ def test_every_whitelist_prefix_has_a_writer() -> None:
     dead = [
         w
         for w in _KV_CACHE_DEDUP_KEY_PREFIXES
-        if w not in _PENDING_WRITERS and not any(_matches(p, w) for p in prefixes)
+        if w not in _PENDING_WRITERS
+        and w not in _VALUE_WRITER_PREFIXES
+        and not any(_matches(p, w) for p in prefixes)
     ]
     assert not dead, f"白名單前綴沒有任何寫入點（死前綴）: {dead}"
 
@@ -178,3 +184,17 @@ def test_pending_writers_are_removed_once_implemented() -> None:
     prefixes = {p for _, _, p in _collect_dedup_writers()}
     implemented = [w for w in _PENDING_WRITERS if any(_matches(p, w) for p in prefixes)]
     assert not implemented, f"{implemented} 已有寫入點，請從 _PENDING_WRITERS 移除"
+
+
+def test_value_writer_prefixes_exist() -> None:
+    """豁免前綴必須仍以字面量存在於正式碼，避免豁免過期。"""
+    assert _VALUE_WRITER_PREFIXES <= set(_KV_CACHE_DEDUP_KEY_PREFIXES)
+    literals = {
+        node.value
+        for rel, path in _iter_source_files()
+        if rel != "database/cache.py"
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    missing = _VALUE_WRITER_PREFIXES - literals
+    assert not missing, f"豁免前綴在正式碼中已不存在: {sorted(missing)}"
