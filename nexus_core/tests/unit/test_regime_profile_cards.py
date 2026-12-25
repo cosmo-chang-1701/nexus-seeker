@@ -11,6 +11,7 @@ from typing import Any, Optional
 
 import pytest
 
+from market_analysis.regime_allocation import EntryFundingPlan, RotationOrder
 from market_analysis.push_engine.card_payload import (
     _BAD_TOKEN_RE,
     ComplianceSnapshot,
@@ -47,7 +48,9 @@ FOOTER = "2026-12-05 01:00 UTC+8"
 BASE = REGIME_PROFILE_CONSERVATIVE
 WIDE = REGIME_PROFILE_AGGRESSIVE
 
-_FUNDING_LINE = "賣出 BOXX 34 股 → 限價買入 BE 20 股 @ $200.00"
+_FUNDING_LINE = (
+    "賣出 BOXX 34 股 → 限價買入 BE 20 股 @ $200.00" "（下單後請先更新持股與現金）"
+)
 _STOP_LINE = "成交後 30 秒內掛 STOP MARKET @ $190.00（距離 −5.00%）"
 _RR_LINE = "R/R = 2.00 : 1 ｜ 單筆最大止損 $200.00 (0.20%)"
 _MICRO_LINE = "現價 $200.00 / 原突破牆 $198 / 新頂牆 $220 ｜ 尾盤防守線鎖定 $198"
@@ -66,7 +69,8 @@ BASELINE: Specs = {
         _RR_LINE,
         _COMPLIANCE_HEAD + " ｜ Max Pain 乖離 +5.0% (≤15% PASS) ｜ "
         "MDD 等級：黃燈降檔 首段 15 股・單槽 ｜ 通道 1 槽位 0/1 ｜ "
-        "BOXX 佔比 55.0%（下限 ≥ 40%） ｜ 中價位效率標的（$150–$265） ｜ 慢牛豁免",
+        "中價位效率標的（$150–$265） ｜ BOXX＋現金 55.0%（下限 ≥ 40%） ｜ "
+        "整組計 1 筆主動交易 ｜ 慢牛豁免",
         _MICRO_LINE,
     ),
     "ch1_normal": (
@@ -76,7 +80,8 @@ BASELINE: Specs = {
         _RR_LINE,
         _COMPLIANCE_HEAD + " ｜ Max Pain 乖離 +5.0% (≤15% PASS) ｜ "
         "MDD 等級：正常 ｜ 通道 1 槽位 0/1 ｜ "
-        "BOXX 佔比 55.0%（下限 ≥ 40%） ｜ 中價位效率標的（$150–$265） ｜ 慢牛豁免",
+        "中價位效率標的（$150–$265） ｜ BOXX＋現金 55.0%（下限 ≥ 40%） ｜ "
+        "整組計 1 筆主動交易 ｜ 慢牛豁免",
         _MICRO_LINE,
     ),
     "stage0": (
@@ -85,7 +90,8 @@ BASELINE: Specs = {
         _STOP_LINE,
         _RR_LINE,
         _COMPLIANCE_HEAD + " ｜ Max Pain 乖離 +5.0% (≤15% PASS) ｜ "
-        "體制 B 雙軌曝險 12.0% / 22%（通道2: 1/2・通道3: 0/1）",
+        "體制 B 雙軌曝險 12.0% / 22%（通道2: 1/2・通道3: 0/1） ｜ "
+        "BOXX＋現金 55.0%（下限 ≥ 40%） ｜ 整組計 1 筆主動交易",
         _MICRO_LINE,
     ),
     "ch4": (
@@ -94,7 +100,8 @@ BASELINE: Specs = {
         "成交後 30 秒內掛 STOP MARKET @ $190.00（距離 −5.00%｜停損寬度 <= 8.5%）",
         "R/R = 2.00 : 1 ｜ 單筆最大止損 $200.00 (0.20%，上限 <= 0.30% NAV)"
         " ｜ −15% 跳空損失 $600.00（0.60% NAV）",
-        _COMPLIANCE_HEAD + " ｜ 通道 4 持有 0/1 ｜ Max Pain 偏離 +5.0% (≤18% PASS)",
+        _COMPLIANCE_HEAD + " ｜ 通道 4 持有 0/1 ｜ Max Pain 偏離 +5.0% (≤18% PASS) ｜ "
+        "BOXX＋現金 55.0%（下限 ≥ 40%） ｜ 整組計 1 筆主動交易",
         "現價 $200.00 / Session VWAP 缺值 / 上檔壓力牆 $220 ｜ 尾盤防守線鎖定 $198",
     ),
     "cc_sell": (
@@ -133,6 +140,12 @@ BASELINE_P0: dict[str, tuple[str, str]] = {
 }
 
 
+def _plan(boxx_shares: int, price: float = 118.5) -> EntryFundingPlan:
+    """只賣 BOXX 的籌資方案。"""
+    sells = (RotationOrder("BOXX", "SELL", boxx_shares),) if boxx_shares else ()
+    return EntryFundingPlan(True, 0.0, sells, boxx_shares * price, None, None, (), ())
+
+
 def _eval(**over: Any) -> EntryEvaluation:
     base = EntryEvaluation(
         channel="CH1",
@@ -167,7 +180,8 @@ def _comp(**over: Any) -> ComplianceSnapshot:
         mdd_level="YELLOW_COOLDOWN",
         ch1_slots_used=0,
         ch1_slots_max=1,
-        boxx_after_pct=55.0,
+        reserve_after_pct=55.0,
+        boxx_floor_pct=40.0,
         mid_price=True,
         regime_b_total_pct=12.0,
         ch2_count=1,
@@ -195,9 +209,7 @@ def _p1_items(
     return build_p1_card(
         ev,
         generated_at=NOW,
-        funding=FundingInstruction(
-            boxx_shares_to_sell=34, boxx_price=118.5, buy_shares=20, limit_price=200.0
-        ),
+        funding=FundingInstruction(plan=_plan(34), buy_shares=20, limit_price=200.0),
         compliance=comp,
         nav=100_000.0,
         is_add_on=False,
@@ -236,7 +248,9 @@ def _cards(profile: Optional[RegimeRiskProfile]) -> Specs:
         "cc_sell": build_cc_sell_card(
             cc,
             generated_at=NOW,
-            compliance=_comp(is_odd_lot=False),
+            compliance=_comp(
+                is_odd_lot=False, reserve_after_pct=None, boxx_floor_pct=None
+            ),
             spot=200.0,
             call_wall=220.0,
             **kw,
@@ -277,7 +291,8 @@ def test_expanded_card_text() -> None:
     assert "上限 <= 0.60% NAV" in cards["ch4"][3]
     assert "右側第一段慢牛豁免建倉（20 股）｜P1｜買入 20 股" in cards["ch1_yellow"][0]
     assert "MDD 等級：黃燈降檔 首段 20 股・2 槽" in cards["ch1_yellow"][4]
-    assert "下限 ≥ 20%" in cards["ch1_yellow"][4]
+    # 下限取自配置目標，與參數組無關
+    assert "下限 ≥ 40%" in cards["ch1_yellow"][4]
     assert "慢牛豁免建倉（40 股）" in cards["ch1_normal"][0]
     assert "MDD 等級：正常" in cards["ch1_normal"][4]
     assert cards["stage0"][4] == BASELINE["stage0"][4]

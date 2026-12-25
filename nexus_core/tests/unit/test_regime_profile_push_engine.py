@@ -6,11 +6,17 @@ import math
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from itertools import product
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import pytest
 
 from cogs.trading.push_engine_dry_run import _has_stop_market_protection
+from market_analysis.regime_allocation import (
+    AllocationTarget,
+    EntryFundingPlan,
+    LegInput,
+    plan_entry_funding,
+)
 from market_analysis.push_engine import capital_guard as cg
 from market_analysis.push_engine import channel1_right_side as c1
 from market_analysis.push_engine import channel2_stage0 as c2
@@ -192,24 +198,45 @@ def _exemption(mdd: float) -> sg.Ch4MacroExemptionInputs:
 
 
 # ---------- 基準組逐字不變（字串擷取自改動前版本） ----------
+def _fund(
+    boxx_shares: Any, boxx_price: Any, nav: Any, floor: float
+) -> Callable[[float], EntryFundingPlan]:
+    """以真實籌資規則組出 `fund`：無現金、只可動用 BOXX 下限以上部分。"""
+    target = AllocationTarget(True, floor, 0.0, True, True, False, ())
+
+    def fund(buy_usd: float) -> EntryFundingPlan:
+        return plan_entry_funding(
+            target,
+            nav=nav,
+            spendable_cash=0.0,
+            locked_cash=0.0,
+            collateral_gap_usd=0.0,
+            buy_usd=buy_usd,
+            boxx=LegInput("BOXX", boxx_shares, boxx_price, 0.0),
+            spy=LegInput("SPY", 0.0, 600.0, 0.0),
+            qqq=LegInput("QQQ", 0.0, 500.0, 0.0),
+        )
+
+    return fund
+
+
 def test_baseline_capital_guard_strings() -> None:
     def reasons(boxx_shares: float) -> tuple[str, ...]:
         return cg.evaluate_regime_a_capital(
             spot=100.0,
             nav=100_000.0,
-            boxx_shares=boxx_shares,
-            boxx_price=100.0,
+            fund=_fund(boxx_shares, 100.0, 100_000.0, 0.40),
             slots_used=0,
             mdd_level="NORMAL",
         ).reasons
 
     assert reasons(420.0) == (
-        "買入後 BOXX 佔比 39.00% 低於 40% 下限",
-        "可改以 20 股建倉（維持 BOXX ≥ 40%）",
+        "可動用資金不足，無法籌足整筆買進款",
+        "可改以 20 股建倉",
     )
     assert reasons(300.0) == (
-        "買入後 BOXX 佔比 27.00% 低於 40% 下限",
-        "BOXX 已低於 40% 下限，無可建倉股數",
+        "BOXX 低於下限，須先完成核心輪動",
+        "無可建倉股數",
     )
     assert cg.check_regime_b_cap(
         (6.0, 6.0),
@@ -344,12 +371,13 @@ def test_expanded_ch1_limits() -> None:
 
 
 def test_expanded_regime_a_capital_slots_and_boxx_floor() -> None:
-    def check(profile: RegimeRiskProfile, boxx: float, used: int) -> cg.RegimeACheck:
+    def check(
+        profile: RegimeRiskProfile, boxx: float, used: int, floor: float = 0.20
+    ) -> cg.RegimeACheck:
         return cg.evaluate_regime_a_capital(
             spot=100.0,
             nav=100_000.0,
-            boxx_shares=boxx,
-            boxx_price=100.0,
+            fund=_fund(boxx, 100.0, 100_000.0, floor),
             slots_used=used,
             mdd_level="NORMAL",
             profile=profile,
@@ -362,8 +390,8 @@ def test_expanded_regime_a_capital_slots_and_boxx_floor() -> None:
     low = check(AGG, 220.0, 0)
     assert low.suggested_max_shares == 20
     assert low.reasons == (
-        "買入後 BOXX 佔比 18.00% 低於 20% 下限",
-        "可改以 20 股建倉（維持 BOXX ≥ 20%）",
+        "可動用資金不足，無法籌足整筆買進款",
+        "可改以 20 股建倉",
     )
 
 

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Iterable, Literal, Mapping, Optional, Sequence, TypeGuard
+from typing import Callable, Iterable, Literal, Mapping, Optional, Sequence, TypeGuard
 
 from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     CASH_EQUIVALENT_SYMBOLS,
@@ -31,6 +31,7 @@ from market_analysis.hy_oas_throttle import (
     effective_throttle_tier,
     tier_badge,
 )
+from market_analysis.regime_allocation import EntryFundingPlan
 from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
     RegimeRiskProfile,
@@ -78,7 +79,7 @@ class RegimeACheck:
     stage1_shares: int
     buy_shares: int
     full_lot_pct: Optional[float]
-    boxx_after_pct: Optional[float]
+    funding: Optional[EntryFundingPlan]  # 本次買進股數的籌資方案
     slots_used: Optional[int]
     slots_max: Optional[int]
     suggested_max_shares: Optional[int]
@@ -188,14 +189,16 @@ def evaluate_regime_a_capital(
     *,
     spot: Optional[float],
     nav: Optional[float],
-    boxx_shares: Optional[float],
-    boxx_price: Optional[float],
+    fund: Optional[Callable[[float], EntryFundingPlan]],
     slots_used: Optional[int],
     mdd_level: Optional[str],
     buy_shares: Optional[int] = None,
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> RegimeACheck:
-    """體制 A 通道 1 建倉資金檢核；蒐集所有阻擋原因。"""
+    """體制 A 通道 1 建倉資金檢核；蒐集所有阻擋原因。
+
+    `fund` 以買進金額（美元）回傳籌資方案；None 或方案被拒一律阻擋。
+    """
     reasons: list[str] = []
     limits = ch1_limits(mdd_level, profile=profile)
     if limits is None:
@@ -211,9 +214,8 @@ def evaluate_regime_a_capital(
     nav_ok = _positive(nav)
     if not (spot_ok and nav_ok):
         reasons.append("現價或總資產（NAV）無效（fail-closed）")
-    boxx_ok = _non_negative(boxx_shares) and _positive(boxx_price)
-    if not boxx_ok:
-        reasons.append("BOXX 持股或報價缺失（fail-closed）")
+    if fund is None:
+        reasons.append("籌資方案無法計算（fail-closed）")
 
     used = slots_used if _non_negative(slots_used) else None
     slots_max = None if limits is None else limits.max_slots
@@ -233,28 +235,21 @@ def evaluate_regime_a_capital(
                 f"單檔百股 {shown_pct:.2f}% NAV 超過 {FULL_LOT_MAX_NAV_PCT:.0f}% 上限"
             )
 
-    boxx_after: Optional[float] = None
+    funding: Optional[EntryFundingPlan] = None
     suggested: Optional[int] = None
-    if spot is not None and spot_ok and nav_ok and boxx_ok:
-        boxx_min = profile.ch1_boxx_min_nav_pct
-        floor_pct = boxx_min - CAPITAL_EPS
-        boxx_after = boxx_after_buy_pct(boxx_shares, boxx_price, buy * spot, nav)
-        if boxx_after is not None and boxx_after < floor_pct:
-            reasons.append(
-                f"買入後 BOXX 佔比 {boxx_after:.2f}% 低於 {boxx_min:.0f}% 下限"
-            )
+    if fund is not None and spot is not None and spot_ok and nav_ok and buy > 0:
+        funding = fund(buy * spot)
+        if not funding.ok:
+            reasons.extend(funding.reasons or ("籌資方案被拒（fail-closed）",))
             suggested = 0
-            for n in range(buy, 0, -1):
-                after = boxx_after_buy_pct(boxx_shares, boxx_price, n * spot, nav)
-                if after is not None and after >= floor_pct:
+            for n in range(buy - 1, 0, -1):
+                if fund(n * spot).ok:
                     suggested = n
                     break
             if suggested >= 1:
-                reasons.append(
-                    f"可改以 {suggested} 股建倉（維持 BOXX ≥ {boxx_min:.0f}%）"
-                )
+                reasons.append(f"可改以 {suggested} 股建倉")
             else:
-                reasons.append(f"BOXX 已低於 {boxx_min:.0f}% 下限，無可建倉股數")
+                reasons.append("無可建倉股數")
 
     if buy <= 0 and not reasons:
         reasons.append("可買股數為 0")
@@ -265,7 +260,7 @@ def evaluate_regime_a_capital(
         stage1_shares=stage1,
         buy_shares=buy,
         full_lot_pct=full_lot_pct,
-        boxx_after_pct=boxx_after,
+        funding=funding,
         slots_used=used,
         slots_max=slots_max,
         suggested_max_shares=suggested,

@@ -24,7 +24,7 @@ from market_analysis.regime_profile import (
 )
 from market_analysis.wall_break import T1StructureMetrics
 from market_analysis.wall_break_entry import T1EntryDecision
-from services.account_snapshot import AccountSnapshot
+from tests.unit.test_wall_break_entry import funding_sources, t1_snapshot
 from services.wall_break_entry_service import (
     _load_entry_profile,
     build_t1_user_card,
@@ -81,6 +81,12 @@ def sources(**over: Any) -> Iterator[None]:
     with ExitStack() as stack:
         for target, new in mocks.items():
             stack.enter_context(patch(target, new=new))
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _funding_sources() -> Iterator[None]:
+    with funding_sources():
         yield
 
 
@@ -249,7 +255,7 @@ async def test_build_t1_user_card_with_account_reuses_snapshot(
         decision = await _decide(now=NOW)
     metrics = T1StructureMetrics(1604.0, 1413.0, 106.0, 92.9, 10.0, 9.29, 100.0)
     row = {"trade_date": "2026-11-30", "old_wall": 99.0}
-    snap = AccountSnapshot(150000.0, 1000.0, 115.0, {"ABC": 0.0}, 13000.0, ())
+    snap = t1_snapshot({"ABC": 0.0})
     load = AsyncMock(return_value=snap)
     with patch(f"{_M}.load_account_snapshot", new=load):
         p1_card, loaded, _profile = await build_t1_user_card_with_account(
@@ -286,7 +292,7 @@ async def test_build_t1_user_card_stopout_blocks_p1(card_sources: None) -> None:
         decision = await _decide(now=NOW)
     metrics = T1StructureMetrics(1604.0, 1413.0, 106.0, 92.9, 10.0, 9.29, 100.0)
     row = {"trade_date": "2026-11-30", "old_wall": 99.0}
-    snap = AccountSnapshot(150000.0, 1000.0, 115.0, {"ABC": 0.0}, 13000.0, ())
+    snap = t1_snapshot({"ABC": 0.0})
     with patch(f"{_M}.load_account_snapshot", new=AsyncMock(return_value=snap)):
         card_true = await build_t1_user_card(
             None, 7, "ABC", row, metrics, decision, NOW, 0, has_long_stopout_today=True

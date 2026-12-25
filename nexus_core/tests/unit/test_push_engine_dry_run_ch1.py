@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import pathlib
+import time
 from collections.abc import Generator
 from dataclasses import replace
 from datetime import date, datetime, timezone
@@ -40,13 +41,16 @@ from market_analysis.push_engine.common import (
     MomentumSnapshot,
 )
 from market_analysis.push_engine.silence_gate import SessionContext
+from market_analysis.regime_allocation import AllocationTarget
 from market_analysis.push_engine.sto_cap import (
     StoCapRecord,
     create_intraday_sto_cap,
     review_sto_cap_post_market,
     verify_sto_cap_next_day_oi,
 )
-from services.account_snapshot import AccountSnapshot
+from services.account_snapshot import AccountSnapshot, RotationLeg
+from services.core_rotation_service import RotationMarketContext, UserAllocation
+from services.core_rotation_target_tracker import FundingLedger
 from services.push_engine_ch1_inputs import Ch1MarketSnapshot, EdgePinNoise
 from services.push_engine_ch4_pathc_inputs import PathCMarketData
 from tests.unit.test_push_engine_dry_run import Harness, M, at, h
@@ -59,6 +63,32 @@ THU = date(2026, 12, 3)
 FRI = date(2026, 12, 4)
 MON = date(2026, 12, 7)
 MONTHLY = date(2026, 12, 18)
+
+
+def ok_allocation(floor: float = 0.0) -> UserAllocation:
+    """配置目標可用、下限 `floor`、允許賣核心、帳本為空。"""
+    target = AllocationTarget(True, floor, 0.1, True, True, False, ())
+    return UserAllocation(
+        "OK",
+        "A",
+        target,
+        "A|test",
+        False,
+        None,
+        (),
+        funding_ledger=FundingLedger(),
+    )
+
+
+def rotation_legs(
+    boxx_price: Optional[float] = 115.0, boxx_shares: float = 1000.0
+) -> dict[str, RotationLeg]:
+    stamp = int(time.time())
+    return {
+        "BOXX": RotationLeg("BOXX", boxx_shares, boxx_price, stamp, 0.0),
+        "SPY": RotationLeg("SPY", 0.0, 600.0, stamp, 0.0),
+        "QQQ": RotationLeg("QQQ", 0.0, 500.0, stamp, 0.0),
+    }
 
 
 def snapshot(symbol: str, now_et: datetime, **overrides: Any) -> Ch1MarketSnapshot:
@@ -190,6 +220,9 @@ class Ch1Harness:
         self.archive_error: Optional[Exception] = None
         self.expired: list[str] = []
         self.record_entry_card: AsyncMock = AsyncMock(return_value=1)
+        self.allocation: UserAllocation = ok_allocation()
+        self.record_funding: AsyncMock = AsyncMock(return_value=True)
+        self.release_funding: AsyncMock = AsyncMock(return_value=True)
         self.archived_weeks: list[str] = []
 
     def _watchlist(self) -> Any:
@@ -227,6 +260,7 @@ class Ch1Harness:
         *,
         symbols: Any = (),
         need_nav: bool = True,
+        need_rotation_legs: bool = False,
     ) -> AccountSnapshot:
         if need_nav:
             self.nav_calls += 1
@@ -238,6 +272,26 @@ class Ch1Harness:
             red_line=13000.0,
             unknown_reasons=(),
             non_boxx_equity=self.non_boxx_equity if need_nav else None,
+            cash=0.0,
+            rotation_legs=(
+                rotation_legs(self.boxx_price) if need_rotation_legs else None
+            ),
+            short_put_collateral=0.0 if need_rotation_legs else None,
+        )
+
+    async def _resolve(self, user_id: int, *, market: Any) -> UserAllocation:
+        return self.allocation
+
+    async def _market(self, **kwargs: Any) -> RotationMarketContext:
+        return RotationMarketContext(
+            True,
+            (),
+            kwargs["live_regime"],
+            kwargs["spx_buffer_pct"],
+            None,
+            None,
+            None,
+            kwargs["now"],
         )
 
     async def _strict(self, symbol: str) -> Optional[date]:
@@ -335,6 +389,11 @@ def c(h: Harness) -> Generator[Ch1Harness, None, None]:
         patch(f"{N}.load_ch1_market_snapshot", side_effect=env._load),
         patch(f"{N}.evaluate_channel1", side_effect=env._evaluate),
         patch(f"{N}.load_account_snapshot", side_effect=env._account),
+        patch(f"{N}.resolve_user_allocation", side_effect=env._resolve),
+        patch(f"{N}.load_rotation_market_context", side_effect=env._market),
+        patch(f"{N}.record_target_key", new_callable=AsyncMock),
+        patch(f"{N}.record_funding_instruction", new=env.record_funding),
+        patch(f"{N}.release_funding_instruction", new=env.release_funding),
         patch(
             "services.calendar_service.calendar_service"
             ".lookup_next_earnings_date_strict",
@@ -765,7 +824,12 @@ async def test_ch1_user_and_entry_account_timeouts_fail_closed(
     orig_account = c._account
 
     async def entry_timeout(
-        bot: Any, user_id: int, *, symbols: Any = (), need_nav: bool = True
+        bot: Any,
+        user_id: int,
+        *,
+        symbols: Any = (),
+        need_nav: bool = True,
+        need_rotation_legs: bool = False,
     ) -> AccountSnapshot:
         if need_nav:
             raise asyncio.TimeoutError

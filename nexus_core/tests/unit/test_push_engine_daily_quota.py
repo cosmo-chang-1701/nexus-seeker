@@ -31,7 +31,13 @@ from market_analysis.push_engine.silence_gate import (
     classify_cash_scenario,
     evaluate_silence_gate,
 )
-from tests.unit.test_wall_break_pipeline import _account, _at, _push, _settle
+from tests.unit.test_wall_break_pipeline import (
+    _account,
+    _at,
+    _funding_sources,
+    _push,
+    _settle,
+)
 
 DAY = date(2026, 12, 2)
 DAY_TEXT = DAY.isoformat()
@@ -48,6 +54,9 @@ _USERS = itertools.count(9000)
 async def _wipe() -> None:
     await execute_write_async("DELETE FROM wall_break_t1_sent")
     await execute_write_async("DELETE FROM push_engine_daily_state")
+
+
+__all__ = ["_funding_sources"]
 
 
 @pytest.fixture(autouse=True)
@@ -89,12 +98,14 @@ async def test_claim_with_non_positive_cap_is_refused() -> None:
 
 # ---------- 現金情境 ----------
 @pytest.mark.parametrize(
-    ("cash", "red_line", "nav", "expected"),
+    ("cash", "collateral", "nav", "expected"),
     [
         (19000.0, 13000.0, 100000.0, "B"),
         (18999.0, 13000.0, 100000.0, "A"),
+        (6000.0, 0.0, 100000.0, "B"),
         (None, 13000.0, 100000.0, "A"),
         (19000.0, None, 100000.0, "A"),
+        (19000.0, -1.0, 100000.0, "A"),
         (19000.0, 13000.0, None, "A"),
         (19000.0, 13000.0, 0.0, "A"),
         (math.nan, 13000.0, 100000.0, "A"),
@@ -105,11 +116,11 @@ async def test_claim_with_non_positive_cap_is_refused() -> None:
 )
 def test_classify_cash_scenario(
     cash: Optional[float],
-    red_line: Optional[float],
+    collateral: Optional[float],
     nav: Optional[float],
     expected: str,
 ) -> None:
-    assert classify_cash_scenario(cash, red_line, nav) == expected
+    assert classify_cash_scenario(cash, collateral, nav) == expected
 
 
 # ---------- 靜默防火牆 ----------

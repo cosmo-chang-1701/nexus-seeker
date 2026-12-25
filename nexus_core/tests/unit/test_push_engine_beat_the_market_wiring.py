@@ -44,7 +44,7 @@ from tests.unit.test_push_engine_dry_run import (
     regime_inputs,
     stock_row,
 )
-from tests.unit.test_push_engine_dry_run_ch1 import Ch1Harness, N, c, run
+from tests.unit.test_push_engine_dry_run_ch1 import Ch1Harness, N, c, run, rotation_legs
 
 __all__ = ["c", "h"]
 
@@ -224,6 +224,8 @@ async def test_scenario_c_core_index_equity_does_not_crowd_out_ch4_inputs(
         non_boxx_equity=55_000.0,
         cash=16_250.0,
         core_index_equity=40_000.0,
+        rotation_legs=rotation_legs(115.0, 250.0),
+        short_put_collateral=0.0,
     )
     with (
         patch(

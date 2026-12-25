@@ -17,6 +17,7 @@ from cogs.embed_builders.push_engine_embeds import (
     build_push_p2_embed,
     build_push_schedule_embed,
 )
+from market_analysis.regime_allocation import EntryFundingPlan, RotationOrder
 from market_analysis.push_engine.card_payload import (
     CC_CANCEL_STOP_LINE,
     ComplianceSnapshot,
@@ -48,6 +49,12 @@ WINTER = datetime(2026, 11, 30, 20, 30, tzinfo=timezone.utc)  # UTC+8 12-01 04:3
 SUMMER = datetime(2026, 7, 1, 20, 30, tzinfo=timezone.utc)  # UTC+8 07-02 04:30
 
 
+def _plan(boxx_shares: int, price: float = 118.5) -> EntryFundingPlan:
+    """只賣 BOXX 的籌資方案。"""
+    sells = (RotationOrder("BOXX", "SELL", boxx_shares),) if boxx_shares else ()
+    return EntryFundingPlan(True, 0.0, sells, boxx_shares * price, None, None, (), ())
+
+
 def _eval(**over: Any) -> EntryEvaluation:
     base = EntryEvaluation(
         channel="RS_LEADER",
@@ -74,9 +81,7 @@ def _eval(**over: Any) -> EntryEvaluation:
 
 
 def _funding() -> FundingInstruction:
-    return FundingInstruction(
-        boxx_shares_to_sell=80, boxx_price=118.5, buy_shares=47, limit_price=201.5
-    )
+    return FundingInstruction(plan=_plan(80), buy_shares=47, limit_price=201.5)
 
 
 def _comp() -> ComplianceSnapshot:
@@ -120,7 +125,9 @@ def test_p1_spec_examples_exact() -> None:
     card = _p1()
     items = card.items
     assert len(items) == 6
-    assert items[1] == "賣出 BOXX 80 股 → 限價買入 BE 47 股 @ $201.50"
+    assert items[1] == (
+        "賣出 BOXX 80 股 → 限價買入 BE 47 股 @ $201.50" "（下單後請先更新持股與現金）"
+    )
     assert items[2] == (
         "成交後 30 秒內掛 STOP MARKET @ $185.00（距離 −8.19%／2.0×ATR_15m 達標）"
     )
@@ -177,7 +184,7 @@ def test_p1_fail_closed(over: dict[str, Any]) -> None:
 
 
 def test_p1_funding_zero_boxx_and_invalid() -> None:
-    zero = dataclasses.replace(_funding(), boxx_shares_to_sell=0)
+    zero = dataclasses.replace(_funding(), plan=_plan(0))
     card = build_p1_card(
         _eval(),
         generated_at=WINTER,
@@ -186,8 +193,8 @@ def test_p1_funding_zero_boxx_and_invalid() -> None:
         nav=1.0,
         is_add_on=False,
     )
-    assert card.items[1].startswith("無需賣出 BOXX")
-    bad = dataclasses.replace(_funding(), boxx_price=math.nan)
+    assert card.items[1].startswith("使用現金 $0.00 → 限價買入")
+    bad = dataclasses.replace(_funding(), plan=dataclasses.replace(_plan(80), ok=False))
     with pytest.raises(ValueError):
         build_p1_card(
             _eval(),
@@ -399,7 +406,11 @@ def test_p1_buy_shares_mismatch_refused() -> None:
 
 
 def test_p1_invalid_funding_inputs_refused() -> None:
-    for over in ({"limit_price": math.nan}, {"boxx_price": 0.0}, {"buy_shares": 0}):
+    for over in (
+        {"limit_price": math.nan},
+        {"plan": dataclasses.replace(_plan(80), cash_usd=math.nan)},
+        {"buy_shares": 0},
+    ):
         bad = dataclasses.replace(_funding(), **over)
         with pytest.raises(CardRefused):
             build_p1_card(
@@ -520,9 +531,7 @@ def test_ch4_p1_six_items_and_all_fields_gap_shock() -> None:
         sto_cap_strike=520.0,
         macro_close_deadline_utc8="2026-12-08 04:20–04:40 UTC+8",
     )
-    funding = FundingInstruction(
-        boxx_shares_to_sell=43, boxx_price=118.5, buy_shares=10, limit_price=500.0
-    )
+    funding = FundingInstruction(plan=_plan(43), buy_shares=10, limit_price=500.0)
     # 即使 caller 未標記 is_odd_lot，通道 4 合規欄仍必須強制顯示零股禁開 CC / 禁開 -3x
     comp = dataclasses.replace(_comp(), is_odd_lot=False, ch4_count=0)
     card = build_p1_card(
@@ -538,7 +547,9 @@ def test_ch4_p1_six_items_and_all_fields_gap_shock() -> None:
         "NVDA｜通道 4（<= 6.0%／T+3）｜P1｜買入 10 股｜[高價龍頭跨通道銜接]"
         == card.items[0]
     )
-    assert card.items[1] == "賣出 BOXX 43 股 → 限價買入 NVDA 10 股 @ $500.00"
+    assert card.items[1] == (
+        "賣出 BOXX 43 股 → 限價買入 NVDA 10 股 @ $500.00" "（下單後請先更新持股與現金）"
+    )
     assert "STOP MARKET @ $475.00" in card.items[2]
     assert "−5.00%" in card.items[2]
     assert "<= 8.5%" in card.items[2]
@@ -581,9 +592,7 @@ def test_ch4_p1_without_bridge_and_max_pain_fail_and_nan_safe() -> None:
         sto_cap_status=None,
         macro_close_deadline_utc8=None,
     )
-    funding = FundingInstruction(
-        boxx_shares_to_sell=26, boxx_price=118.5, buy_shares=20, limit_price=150.0
-    )
+    funding = FundingInstruction(plan=_plan(26), buy_shares=20, limit_price=150.0)
     card = build_p1_card(
         ev,
         generated_at=SUMMER,
@@ -614,9 +623,7 @@ def test_ch4_p1_invalid_nav_gap_shock_shows_missing(nav: float) -> None:
         stop_price=144.0,
         max_loss_pct_nav=None,
     )
-    funding = FundingInstruction(
-        boxx_shares_to_sell=26, boxx_price=118.5, buy_shares=20, limit_price=150.0
-    )
+    funding = FundingInstruction(plan=_plan(26), buy_shares=20, limit_price=150.0)
     card = build_p1_card(
         ev,
         generated_at=WINTER,
@@ -649,9 +656,7 @@ def test_sto_cap_status_badges_distinguished(status: str) -> None:
         sto_cap_status=status,
         sto_cap_strike=105.0,
     )
-    funding = FundingInstruction(
-        boxx_shares_to_sell=17, boxx_price=118.5, buy_shares=20, limit_price=100.0
-    )
+    funding = FundingInstruction(plan=_plan(17), buy_shares=20, limit_price=100.0)
     card = build_p1_card(
         ev,
         generated_at=WINTER,
@@ -798,9 +803,7 @@ def test_ch4_p1_dual_resonance_and_reduced_sizing_card() -> None:
         entry_kind="CH4_DUAL_RESONANCE",
         ch4_reduced_sizing=True,
     )
-    funding = FundingInstruction(
-        boxx_shares_to_sell=35, boxx_price=115.0, buy_shares=40, limit_price=100.0
-    )
+    funding = FundingInstruction(plan=_plan(35), buy_shares=40, limit_price=100.0)
     card = build_p1_card(
         ev,
         generated_at=WINTER,
@@ -910,9 +913,7 @@ def test_p1_stage0_without_walls_renders_stop_and_rebound_target() -> None:
         new_call_wall=None,
         session_vwap=99.5,
     )
-    funding = FundingInstruction(
-        boxx_shares_to_sell=13, boxx_price=118.5, buy_shares=15, limit_price=100.0
-    )
+    funding = FundingInstruction(plan=_plan(13), buy_shares=15, limit_price=100.0)
     card = build_p1_card(
         ev,
         generated_at=WINTER,

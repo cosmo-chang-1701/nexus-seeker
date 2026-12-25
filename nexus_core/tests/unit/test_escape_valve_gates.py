@@ -44,6 +44,7 @@ from tests.unit import test_regime_hedge_engine as hedge
 from tests.unit import test_rollover_breakeven_gate as breakeven
 from tests.unit import test_wall_break_pipeline as wall
 from tests.unit.test_push_engine_beat_the_market_wiring import _b_then_a, kv
+from tests.unit.test_wall_break_pipeline import _funding_sources  # noqa: F401
 from tests.unit.test_push_engine_dry_run import (
     INPUTS_A,
     INPUTS_B,
