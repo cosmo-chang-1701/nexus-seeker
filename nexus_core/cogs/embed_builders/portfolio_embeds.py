@@ -558,10 +558,48 @@ def _format_uoa_field(uoa_data: list) -> str:
 # ---------------------------------------------------------------------------
 
 
+# 摘要欄內長期持有代號清單的長度上限（保留其餘摘要列的空間，不超過欄位 1024 字元）
+_MARKED_SYMBOLS_MAX_LEN = 500
+
+
+def _holding_slot_rows(
+    holdings_data: List[Dict[str, Any]], slot_count: Optional[int]
+) -> List[str]:
+    """個股槽位與長期持有標記的摘要列。"""
+    from market_analysis.push_engine.position_tiers import MAX_STOCK_SLOTS
+
+    if slot_count is None:
+        slot_row = f"🎯 個股槽位 {_ANSI_W}未知{_ANSI_0}"
+    else:
+        slot_row = f"🎯 個股槽位 {_ANSI_W}{slot_count}/{MAX_STOCK_SLOTS}{_ANSI_0}"
+        if slot_count >= MAX_STOCK_SLOTS:
+            slot_row += " \u001b[1;33m(已滿,暫停新開個股)\u001b[0m"
+
+    marked = sorted(
+        str(h.get("symbol", "")) for h in holdings_data if h.get("buy_and_hold") is True
+    )
+    marked_row = f"🏷️ 長期持有 {_ANSI_W}{len(marked)}{_ANSI_0} 檔"
+    if marked:
+        shown: List[str] = []
+        for symbol in marked:
+            if len(", ".join(shown + [symbol])) > _MARKED_SYMBOLS_MAX_LEN:
+                break
+            shown.append(symbol)
+        marked_row += f": {', '.join(shown)}"
+        if len(shown) < len(marked):
+            marked_row += f" …另 {len(marked) - len(shown)} 檔"
+    return [slot_row, marked_row]
+
+
 def create_holdings_embed(
-    holdings_data: List[Dict[str, Any]], total_capital: float
+    holdings_data: List[Dict[str, Any]],
+    total_capital: float,
+    slot_count: Optional[int] = None,
 ) -> discord.Embed:
-    """建構現貨持倉 (Holdings) 狀態報告 Embed"""
+    """建構現貨持倉 (Holdings) 狀態報告 Embed
+
+    slot_count 為嚴格讀取的個股槽位數；None 代表未知。
+    """
     embed = NexusEmbed(
         title="💰 Nexus Seeker | 現貨持倉清單",
         description="追蹤您的長期股權資產與成本分佈。\n\u200b",
@@ -724,6 +762,7 @@ def create_holdings_embed(
         f"💰 持倉總市值: {_w}${total_value:,.2f}{_z}",
         f"📈 累計未實現損益: {_pnl_c}${total_pnl:,.2f}{_z}",
         f"⚖️ 佔總預算比例: {_w}{_ratio:.1f}%{_z}",
+        *_holding_slot_rows(sorted_holdings, slot_count),
     ]
     if missing_quotes:
         summary_rows.append(

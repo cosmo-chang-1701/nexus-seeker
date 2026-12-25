@@ -130,11 +130,15 @@ class PortfolioHubView(discord.ui.View):
             assets = await asyncio.to_thread(
                 manager.get_assets, self.user_id, ContextType.HOLDING
             )
-            from cogs.terminal.holdings import build_holdings_display_rows
+            from cogs.terminal.holdings import (
+                build_holdings_display_rows,
+                load_stock_slot_count,
+            )
 
             holdings = await build_holdings_display_rows(assets)
             ctx = await asyncio.to_thread(database.get_full_user_context, self.user_id)
-            embed = create_holdings_embed(holdings, ctx.capital)
+            slot_count = await load_stock_slot_count(self.user_id)
+            embed = create_holdings_embed(holdings, ctx.capital, slot_count)
         except Exception as e:
             await interaction.followup.send(
                 embed=create_error_embed(f"獲取現貨失敗: {e}"), ephemeral=True
@@ -187,3 +191,24 @@ class PortfolioHubView(discord.ui.View):
             )
         finally:
             await self._reset_loading(interaction, embed=embed)
+
+    @discord.ui.button(
+        label="🏷️ 長期持有標記", style=discord.ButtonStyle.secondary, row=1
+    )
+    async def btn_buy_and_hold(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> Any:
+        # 另開 ephemeral 子面板，不動看板本身的 embed 與按鈕狀態
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            from cogs.unified_terminal.buy_and_hold_view import (
+                open_buy_and_hold_panel,
+            )
+
+            await open_buy_and_hold_panel(interaction, self.user_id)
+        except Exception as e:
+            logger.exception("開啟長期持有標記面板失敗")
+            await interaction.followup.send(
+                embed=create_error_embed(f"開啟長期持有標記失敗: {e}"),
+                ephemeral=True,
+            )
