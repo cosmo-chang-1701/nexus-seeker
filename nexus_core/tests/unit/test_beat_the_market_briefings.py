@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager
-from datetime import date
+from datetime import date, datetime
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import config
 from cogs.analyst_agent import AnalystAgent
 from cogs.embed_builders.order_embeds.post_market_intelligence import (
     build_post_market_intelligence_embed,
@@ -17,8 +17,13 @@ from cogs.embed_builders.order_embeds.post_market_intelligence import (
 from cogs.embed_builders.order_embeds.pre_market_briefing import (
     build_pre_market_briefing_embed,
 )
-from market_analysis.hy_oas_throttle import TIER_REDUCE, HyOasState
+from market_analysis.hy_oas_throttle import TIER_SYSTEMIC, HyOasState
 from market_analysis.index_microstructure import MarketRegimeInputs
+from market_analysis.regime_allocation import (
+    AllocationTarget,
+    ConfirmedRegime,
+    RegimeClose,
+)
 from market_analysis.regime_profile import (
     PROFILE_MODE_AUTO,
     PROFILE_MODE_LOCKED,
@@ -26,9 +31,9 @@ from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
     ProfileSelectorState,
 )
+from market_time import ny_tz
 from models.quant import MacroRiskMetrics
-from services.account_snapshot import AccountSnapshot
-from services.escape_valve_service import EscapeValveBlock
+from services.core_rotation_service import RotationMarketContext, UserAllocation
 
 _MACRO_BASE: dict[str, Any] = {
     "vix": 16.5,
@@ -49,25 +54,72 @@ def _make_agent() -> AnalystAgent:
         return AnalystAgent(bot)
 
 
-def _snapshot(
+_PRE_MARKET = datetime(2026, 12, 23, 9, 0, tzinfo=ny_tz)
+_POST_MARKET = datetime(2026, 12, 23, 16, 15, tzinfo=ny_tz)
+_TODAY = date(2026, 12, 23)
+
+
+def _market(
     *,
-    boxx_shares: float | None = 200.0,
-    boxx_price: float | None = 110.0,
-    cash: float | None = 15_000.0,
-    core_index_equity: float | None = 0.0,
-    red_line: float = 13_000.0,
-) -> AccountSnapshot:
-    return AccountSnapshot(
-        nav=100_000.0,
-        boxx_shares=boxx_shares,
-        boxx_price=boxx_price,
-        held_qty={},
-        red_line=red_line,
-        unknown_reasons=(),
-        non_boxx_equity=0.0,
-        cash=cash,
-        core_index_equity=core_index_equity,
+    confirmed: str | None = "A",
+    live: str | None = "A",
+    pending: str | None = None,
+    fresh: bool = True,
+    now: datetime = _PRE_MARKET,
+    latest_expected: date = date(2026, 12, 22),
+) -> RotationMarketContext:
+    return RotationMarketContext(
+        True,
+        (),
+        live,  # type: ignore[arg-type]
+        1.2,
+        ConfirmedRegime(confirmed, None, pending, fresh),  # type: ignore[arg-type]
+        False,
+        latest_expected,
+        now,
     )
+
+
+def _allocation(
+    *,
+    regime: str = "A",
+    floor: float = 0.0,
+    stock_first: bool = False,
+    allow_buy: bool = True,
+    pending: bool = False,
+) -> UserAllocation:
+    target = AllocationTarget(
+        True, floor, 0.05, allow_buy and not stock_first, True, stock_first, ()
+    )
+    return UserAllocation(
+        "OK",
+        regime,  # type: ignore[arg-type]
+        target,
+        "key",
+        pending,
+        None,
+        (),
+    )
+
+
+def _not_ok_allocation(*reasons: str) -> UserAllocation:
+    return UserAllocation("INSUFFICIENT_DATA", None, None, None, False, None, reasons)
+
+
+@pytest.fixture(autouse=True)
+def shared_target() -> Any:
+    """共用配置目標的預設替身；個別測試改 `return_value`。"""
+    with (
+        patch(
+            "services.core_rotation_service.load_live_market_context",
+            new=AsyncMock(return_value=_market()),
+        ) as market,
+        patch(
+            "services.core_rotation_service.resolve_user_allocation",
+            new=AsyncMock(return_value=_allocation()),
+        ) as allocation,
+    ):
+        yield SimpleNamespace(market=market, allocation=allocation)
 
 
 def _selector(
@@ -175,10 +227,6 @@ async def test_build_regime_status_field_scenario_a_and_conservative_tier() -> N
             "services.regime_profile_service.get_entry_profile",
             new=AsyncMock(return_value=REGIME_PROFILE_CONSERVATIVE),
         ),
-        patch(
-            "services.account_snapshot.load_account_snapshot",
-            new=AsyncMock(return_value=_snapshot()),
-        ),
     ):
         field = await agent._build_regime_status_field(101)
 
@@ -189,10 +237,7 @@ async def test_build_regime_status_field_scenario_a_and_conservative_tier() -> N
     assert "保守模式 MDD ≤ 10.0%" in value
     assert "[保守模式 10.0%]" in value
     assert "積極權益：已解鎖／CC 開倉：封鎖" in value
-    assert "BOXX <-> SPY/QQQ" in value
-    assert "$13,000" in value
-    # BOXX 22,000 + cash 15,000 - red_line 13,000 = $24,000 可泊入核心
-    assert "$24,000" in value
+    assert "配置目標：BOXX ≥ 0%、其餘 SPY／QQQ 各半" in value.split("\n")
 
 
 @pytest.mark.asyncio
@@ -230,10 +275,6 @@ async def test_build_regime_status_field_aggressive_mode_and_b_to_a_rotation() -
             "services.regime_profile_service.get_entry_profile",
             new=AsyncMock(return_value=REGIME_PROFILE_AGGRESSIVE),
         ),
-        patch(
-            "services.account_snapshot.load_account_snapshot",
-            new=AsyncMock(return_value=_snapshot(red_line=18_000.0)),
-        ),
     ):
         field = await agent._build_regime_status_field(102)
 
@@ -242,10 +283,8 @@ async def test_build_regime_status_field_aggressive_mode_and_b_to_a_rotation() -
     assert "積極模式 MDD ≤ 16.0%" in value
     assert "[積極模式 16.0%]" in value
     assert "積極權益：已解鎖／CC 開倉：已解鎖" in value
-    assert _PENDING_LINE in value
+    assert "輪動卡：由推播引擎發送" in value.split("\n")
     assert "體制 B → A 確認" not in value
-    assert "$13,000" in value
-    assert "$18,000" in value
 
 
 @pytest.mark.asyncio
@@ -283,10 +322,6 @@ async def test_build_regime_status_field_a_to_b_withdrawal_rotation() -> None:
             "services.regime_profile_service.get_entry_profile",
             new=AsyncMock(return_value=REGIME_PROFILE_CONSERVATIVE),
         ),
-        patch(
-            "services.account_snapshot.load_account_snapshot",
-            new=AsyncMock(return_value=_snapshot(core_index_equity=12_500.0)),
-        ),
     ):
         field = await agent._build_regime_status_field(103)
 
@@ -295,18 +330,16 @@ async def test_build_regime_status_field_a_to_b_withdrawal_rotation() -> None:
     assert "保守模式 MDD ≤ 10.0%" in value
     assert "守門遲滯維持 16.0%" in value
     assert "積極權益：未解鎖／CC 開倉：封鎖" in value
-    assert _PENDING_LINE in value.split("\n")
     assert "撤回 BOXX" not in value
-    assert "$12,500" not in value
-    assert "$13,000" in value
 
 
 @pytest.mark.asyncio
-async def test_build_regime_status_field_graceful_degradation_when_inputs_missing() -> (
-    None
-):
-    """市場輸入或帳戶快照缺失／例外時不得拋出例外，須優雅降級並保留 $13,000 紅線。"""
+async def test_build_regime_status_field_graceful_degradation_when_inputs_missing(
+    shared_target: SimpleNamespace,
+) -> None:
+    """市場輸入、設定或配置目標解析例外時不得拋出例外，須優雅降級。"""
     agent = _make_agent()
+    shared_target.market.side_effect = RuntimeError("market down")
 
     with (
         patch(
@@ -329,10 +362,6 @@ async def test_build_regime_status_field_graceful_degradation_when_inputs_missin
             "services.regime_profile_service.get_entry_profile",
             new=AsyncMock(return_value=REGIME_PROFILE_CONSERVATIVE),
         ),
-        patch(
-            "services.account_snapshot.load_account_snapshot",
-            new=AsyncMock(side_effect=RuntimeError("snap down")),
-        ),
     ):
         field = await agent._build_regime_status_field(104)
 
@@ -340,9 +369,8 @@ async def test_build_regime_status_field_graceful_degradation_when_inputs_missin
     _, value, _ = field
     assert "保守模式 MDD ≤ 10.0%" in value
     assert "積極權益：未評估／CC 開倉：未評估" in value
-    assert "BOXX <-> SPY/QQQ" in value
-    assert "市場或帳戶快照缺失" in value
-    assert "$13,000" in value
+    assert "配置目標：資料不足" in value.split("\n")
+    assert "BOXX ≥" not in value
 
 
 # ── Pre-market & post-market dispatch integration ────────────────────────
@@ -474,47 +502,25 @@ async def test_post_market_dispatch_passes_regime_status_and_portfolio_beta() ->
     assert mock_build.call_args.kwargs["regime_status_fields"] == [status_field]
 
 
-# ── 逃生閥改寫輪動行 ─────────────────────────────────────────────────────
-
-_PENDING_LINE = "核心輪動：新配置規則上線前暫不建議"
-_VALVE_LINE = "逃生閥啟動：暫停轉泊核心指數，維持 BOXX"
+# ── 共用配置目標 ─────────────────────────────────────────────────────────
 
 
 async def _field_value(
     *,
-    regime: str,
-    spy_spot: float,
-    last_regime: str,
-    valve: str,
-    core_index_equity: float = 0.0,
+    gamma_flip: float | None = 600.0,
     hy_state: HyOasState | None = None,
 ) -> str:
-    """valve：`on`／`off`／`read_failed`（讓真正的查詢函式讀取狀態失敗）。"""
     agent = _make_agent()
     inputs = MarketRegimeInputs(
-        regime=regime,
+        regime="A",
         vix=16.0,
         vts_ratio=0.90,
-        spy_spot=spy_spot,
-        gamma_flip=600.0,
+        spy_spot=612.0,
+        gamma_flip=gamma_flip,
         computed_at=1_000.0,
     )
-    sel = _selector(last_regime=last_regime)
-    valve_patch: AbstractContextManager[Any]
-    if valve == "read_failed":
-        valve_patch = patch(
-            "services.escape_valve_service.load_escape_valve_state",
-            side_effect=RuntimeError("db"),
-        )
-    else:
-        block = EscapeValveBlock("逃生閥測試封鎖", False) if valve == "on" else None
-        valve_patch = patch(
-            "services.escape_valve_service.get_escape_valve_entry_block",
-            new=AsyncMock(return_value=block),
-        )
-
+    sel = _selector(last_regime="A")
     with (
-        valve_patch,
         patch(
             "market_analysis.index_microstructure.get_market_regime_inputs",
             new=AsyncMock(return_value=inputs),
@@ -535,10 +541,6 @@ async def _field_value(
             "services.regime_profile_service.get_entry_profile",
             new=AsyncMock(return_value=REGIME_PROFILE_CONSERVATIVE),
         ),
-        patch(
-            "services.account_snapshot.load_account_snapshot",
-            new=AsyncMock(return_value=_snapshot(core_index_equity=core_index_equity)),
-        ),
     ):
         field = await agent._build_regime_status_field(105, hy_state=hy_state)
     assert field is not None
@@ -546,59 +548,144 @@ async def _field_value(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("last_regime", ["A", "B"], ids=["parking", "to_core"])
-@pytest.mark.parametrize("valve", ["on", "read_failed", "off"])
-async def test_regime_field_entry_line_follows_escape_valve(
-    last_regime: str, valve: str
+@pytest.mark.parametrize(
+    ("allocation", "expected"),
+    [
+        (
+            _allocation(stock_first=True),
+            "配置目標：BOXX ≥ 0%、其餘個股優先、SPY／QQQ 出清",
+        ),
+        (
+            _allocation(regime="B", floor=0.2),
+            "配置目標：BOXX ≥ 20%、其餘 SPY／QQQ 各半",
+        ),
+        (_allocation(regime="C", floor=0.3), "配置目標：SPY／QQQ 70%、BOXX 30%"),
+        (_allocation(regime="C", floor=0.4), "配置目標：SPY／QQQ 60%、BOXX 40%"),
+        (
+            _allocation(floor=0.15, allow_buy=False),
+            "配置目標：BOXX ≥ 15%、其餘 SPY／QQQ 各半（暫停買進 SPY／QQQ）",
+        ),
+    ],
+    ids=["aggressive", "regime_b", "regime_c", "higher_floor", "buy_paused"],
+)
+async def test_regime_field_shows_shared_target(
+    shared_target: SimpleNamespace, allocation: UserAllocation, expected: str
 ) -> None:
-    value = await _field_value(
-        regime="A", spy_spot=612.0, last_regime=last_regime, valve=valve
+    shared_target.allocation.return_value = allocation
+    lines = (await _field_value()).split("\n")
+    assert expected in lines
+    assert "收盤確認體制：A（盤中 A）" in lines
+    assert shared_target.allocation.await_args.args == (105,)
+    assert (
+        shared_target.allocation.await_args.kwargs["market"]
+        is shared_target.market.return_value
     )
-    lines = value.split("\n")
-    if valve == "off":
-        assert _VALVE_LINE not in value
-        if last_regime == "B":
-            assert _PENDING_LINE in lines
-            assert "$24,000" not in value
-            return
-        assert any(
-            line.startswith("核心輪動（BOXX <-> SPY/QQQ）：") and "$24,000" in line
-            for line in lines
-        )
-    else:
-        assert _VALVE_LINE in lines
-        assert "$24,000" not in value
-        assert any("$13,000" in line for line in lines)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("valve", ["on", "read_failed"])
-async def test_regime_field_core_to_boxx_unchanged_under_valve(valve: str) -> None:
-    async def _value(mode: str) -> str:
-        return await _field_value(
-            regime="B",
-            spy_spot=596.0,
-            last_regime="A",
-            valve=mode,
-            core_index_equity=12_500.0,
-        )
-
-    value = await _value(valve)
-    assert value == await _value("off")
-    assert _PENDING_LINE in value and _VALVE_LINE not in value
-    assert "$12,500" not in value
+async def test_regime_field_unknown_allocation_shows_no_floor(
+    shared_target: SimpleNamespace,
+) -> None:
+    shared_target.allocation.return_value = _not_ok_allocation(
+        "HY OAS 狀態讀取失敗", "第二原因"
+    )
+    value = await _field_value()
+    assert "配置目標：資料不足（HY OAS 狀態讀取失敗）" in value.split("\n")
+    assert "BOXX ≥" not in value
+    assert "第二原因" not in value
 
 
 @pytest.mark.asyncio
-async def test_regime_field_transition_under_hy_reduce_shows_pending_line() -> None:
-    """體制切換且 HY OAS 實質減碼：輪動行不給金額，HY 動作旗標照常顯示。"""
+@pytest.mark.parametrize(
+    ("market", "expected"),
+    [
+        (
+            _market(confirmed="A", live="B"),
+            "收盤確認體制：A（盤中 B）｜待收盤確認",
+        ),
+        (
+            _market(confirmed="B", live="B", pending="A"),
+            "收盤確認體制：B（盤中 B）｜待收盤確認",
+        ),
+        (_market(confirmed="A", live="C"), "收盤確認體制：A（盤中 C）"),
+        (
+            _market(confirmed="A", live="UNKNOWN", fresh=False),
+            "收盤確認體制：未知（盤中 未知）",
+        ),
+    ],
+    ids=["live_differs", "one_close", "live_c", "unknown"],
+)
+async def test_regime_field_pending_confirmation(
+    shared_target: SimpleNamespace, market: RotationMarketContext, expected: str
+) -> None:
+    shared_target.market.return_value = market
+    assert expected in (await _field_value()).split("\n")
+
+
+_NOT_WRITTEN_LINE = "今日收盤體制尚未寫入，下一交易日 10:00 依最新收盤判定"
+
+
+@pytest.mark.asyncio
+async def test_regime_field_post_market_before_and_after_eod_write(
+    shared_target: SimpleNamespace,
+) -> None:
+    shared_target.market.return_value = _market(
+        now=_POST_MARKET, latest_expected=_TODAY
+    )
+    rows = [RegimeClose(date(2026, 12, 22), "A", 1.2, 16.0, 0.9)]
+    with patch(
+        "cogs.analyst_agent.load_regime_closes", side_effect=lambda **_: list(rows)
+    ):
+        before = await _field_value()
+        rows.append(RegimeClose(_TODAY, "A", 1.2, 16.0, 0.9))
+        after = await _field_value()
+    assert _NOT_WRITTEN_LINE in before.split("\n")
+    assert _NOT_WRITTEN_LINE not in after
+
+
+@pytest.mark.asyncio
+async def test_regime_field_pre_market_has_no_eod_note() -> None:
+    with patch("cogs.analyst_agent.load_regime_closes") as loader:
+        value = await _field_value()
+    assert _NOT_WRITTEN_LINE not in value
+    loader.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_regime_field_has_no_red_line() -> None:
+    value = await _field_value()
+    for text in ("安全提領", "$13,000", "核心輪動（BOXX", "股"):
+        assert text not in value
+
+
+@pytest.mark.asyncio
+async def test_regime_field_buffer_zones_with_spy_levels() -> None:
+    zones = "緩衝分區：< +0.50% 臨界｜+0.50%～+1.00% 保守｜> +1.00% 積極"
+    value = await _field_value()
+    assert f"{zones}（SPY 分界 $603.00／$606.00）" in value.split("\n")
+    unknown = await _field_value(gamma_flip=None)
+    assert zones in unknown.split("\n")
+
+
+@pytest.mark.asyncio
+async def test_regime_field_kill_switch_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(config, "CORE_ROTATION_CARDS_ENABLED", False)
+    lines = (await _field_value()).split("\n")
+    assert "輪動卡已暫停" in lines
+    assert "輪動卡：由推播引擎發送" not in lines
+
+
+@pytest.mark.asyncio
+async def test_regime_field_within_1024(shared_target: SimpleNamespace) -> None:
     hy_state = HyOasState(
-        effective_tier=TIER_REDUCE,
-        raw_tier=TIER_REDUCE,
-        pending_tier=None,
-        consecutive_breach_days=3,
-        hysteresis_locked=False,
-        recovery_streak_days=0,
+        effective_tier=TIER_SYSTEMIC,
+        raw_tier=TIER_SYSTEMIC,
+        pending_tier=TIER_SYSTEMIC,
+        consecutive_breach_days=1,
+        hysteresis_locked=True,
+        recovery_streak_days=4,
         last_fred_date=date(2026, 12, 1),
         hy_oas=465.0,
         hy_oas_1m=82.0,
@@ -609,19 +696,14 @@ async def test_regime_field_transition_under_hy_reduce_shows_pending_line() -> N
         vts_ratio=0.92,
         reason="測試狀態",
     )
-    value = await _field_value(
-        regime="B",
-        spy_spot=596.0,
-        last_regime="A",
-        valve="off",
-        core_index_equity=12_500.0,
-        hy_state=hy_state,
+    shared_target.market.return_value = _market(
+        confirmed="A", live="B", now=_POST_MARKET, latest_expected=_TODAY
     )
-    lines = value.split("\n")
-    rotation = [line for line in lines if line.startswith("核心輪動")]
-    assert rotation == [_PENDING_LINE]
-    assert "$" not in rotation[0]
-    assert any(
-        line.startswith("HY OAS 動作旗標：") and "維持 BOXX ≥ 20%" in line
-        for line in lines
+    shared_target.allocation.return_value = _not_ok_allocation(
+        "回撤資料未評估或已過期（最近一次有效讀值：2026-12-01）"
     )
+    with patch("cogs.analyst_agent.load_regime_closes", return_value=[]):
+        value = await _field_value(hy_state=hy_state)
+    assert _NOT_WRITTEN_LINE in value
+    assert "緩衝分區" in value
+    assert len(value) <= 1024

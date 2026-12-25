@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import date
+from datetime import date, datetime
 from types import SimpleNamespace
 from typing import Any, Iterator, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -37,6 +37,7 @@ from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
     ProfileSelectorState,
 )
+from market_time import ny_tz
 from services import (
     downside_risk_service,
     macro_state_service,
@@ -44,7 +45,7 @@ from services import (
     regime_profile_service,
     wall_break_entry_service,
 )
-from services.account_snapshot import AccountSnapshot
+from services.core_rotation_service import RotationMarketContext, UserAllocation
 
 _UID = 905101
 _D0 = date(2026, 12, 10)
@@ -528,23 +529,24 @@ async def test_wall_break_entry_service_hy_oas_reduce_and_systemic() -> None:
 # ---------------------------------------------------------------------------
 
 
+_NO_MARKET = RotationMarketContext(
+    False,
+    ("測試",),
+    None,
+    None,
+    None,
+    None,
+    None,
+    datetime(2026, 12, 23, 9, 0, tzinfo=ny_tz),
+)
+_NO_ALLOCATION = UserAllocation(
+    "INSUFFICIENT_DATA", None, None, None, False, None, ("測試",)
+)
+
+
 def _make_agent() -> AnalystAgent:
     with patch("discord.ext.tasks.Loop.start"):
         return AnalystAgent(MagicMock())
-
-
-def _snapshot(*, core_index_equity: float = 15_000.0) -> AccountSnapshot:
-    return AccountSnapshot(
-        nav=100_000.0,
-        boxx_shares=500.0,
-        boxx_price=110.0,
-        held_qty={},
-        red_line=13_000.0,
-        unknown_reasons=(),
-        non_boxx_equity=core_index_equity,
-        cash=15_000.0,
-        core_index_equity=core_index_equity,
-    )
 
 
 @pytest.mark.asyncio
@@ -553,15 +555,13 @@ def _snapshot(*, core_index_equity: float = 15_000.0) -> AccountSnapshot:
     [
         (
             _hy_state(TIER_NORMAL),
-            ["HY OAS 降速器：🟢 常態區", "可將 $57,000 泊入核心指數"],
+            ["HY OAS 降速器：🟢 常態區"],
         ),
         (
             _hy_state(TIER_CAUTION, hy_oas=430.0, hy_oas_1m=65.0),
             [
                 "HY OAS 降速器：🟡 警戒降速",
                 "HY OAS 動作旗標：退出 +2x ETF（QLD／SSO）",
-                "收斂至 50%–60%",
-                "$45,000",
             ],
         ),
         (
@@ -572,7 +572,6 @@ def _snapshot(*, core_index_equity: float = 15_000.0) -> AccountSnapshot:
                 "HY OAS 降速器：🟠 實質減碼",
                 "非對稱恢復倒數 2/5 日",
                 "退出 +2x ETF（QLD／SSO）／維持 BOXX ≥ 20%",
-                "禁止轉泊核心指數",
             ],
         ),
         (
@@ -580,7 +579,6 @@ def _snapshot(*, core_index_equity: float = 15_000.0) -> AccountSnapshot:
             [
                 "HY OAS 降速器：🔴 系統性壓力",
                 "禁止任何多頭加碼與新倉（高度疑似體制 C 風險）",
-                "非 BOXX 總曝險收斂至 ≤ 25%",
             ],
         ),
     ],
@@ -622,8 +620,12 @@ async def test_analyst_build_regime_status_field_hy_oas_tiers(
             AsyncMock(return_value=REGIME_PROFILE_CONSERVATIVE),
         ),
         patch(
-            "services.account_snapshot.load_account_snapshot",
-            AsyncMock(return_value=_snapshot()),
+            "services.core_rotation_service.load_live_market_context",
+            AsyncMock(return_value=_NO_MARKET),
+        ),
+        patch(
+            "services.core_rotation_service.resolve_user_allocation",
+            AsyncMock(return_value=_NO_ALLOCATION),
         ),
         patch(
             "cogs.analyst_agent.get_hy_oas_state",
