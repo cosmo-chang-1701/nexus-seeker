@@ -130,15 +130,6 @@ REGIME_HEDGE_TIER1_DRY_RUN = (
     get_env_or_secret("REGIME_HEDGE_TIER1_DRY_RUN", "true").lower() == "true"
 )
 
-# 推播引擎 v2.2 診斷用乾跑稽核日誌開關 (預設關閉)：只控制是否寫入
-# `push_engine_dry_run_log` 資料表作為診斷紀錄；不影響 Cog 執行、不影響由
-# `/notif_settings` 控制的即時推播，亦不影響 STO 封頂追蹤。
-# 需讀取真實持倉，請先確認 v100 遷移已套用再開啟。
-PUSH_ENGINE_DRY_RUN_LOG_ENABLED = (
-    get_env_or_secret("PUSH_ENGINE_DRY_RUN_LOG_ENABLED", "false").lower() == "true"
-)
-
-
 # /x 盤後／盤前沿用上次盤中 IV（STORED_IV）時是否僅顯示 ℹ️ 期權快取徽章、不列入
 # 阻擋原因 (預設開啟)。盤中抓取失敗仍照常阻擋；推播引擎閘門不受此旗標影響。
 X_IGNORE_OPTION_CACHE = (
@@ -154,6 +145,11 @@ WALL_BREAK_ALERT_ENABLED = (
 # 輕量路徑，獨立於深度心跳；關閉後仍由 :10/:40 深度心跳偵測，判定門檻不變。
 WALL_BREAK_FAST_PASS_ENABLED = (
     get_env_or_secret("WALL_BREAK_FAST_PASS_ENABLED", "true").lower() == "true"
+)
+
+# 核心輪動卡總開關 (預設開啟)：關閉時停發新輪動卡，進場資金也不得賣出核心部位。
+CORE_ROTATION_CARDS_ENABLED = (
+    get_env_or_secret("CORE_ROTATION_CARDS_ENABLED", "true").lower() == "true"
 )
 
 # 基本面分析管線 (Fundamental Event Pipeline) 核心開關與前向乾跑標記

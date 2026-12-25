@@ -1,25 +1,22 @@
-"""Beat-the-Market 實作接線端到端單元測試：情境 (a)、(c)、(d) 與體制 A 泊車／標題強化。"""
+"""Beat-the-Market 實作接線端到端單元測試：情境 (a)、(c)、(d) 與標題強化。"""
 
 from __future__ import annotations
 
-import logging
+from contextlib import contextmanager
+
 
 from collections.abc import Iterator
-from dataclasses import replace
 from datetime import date
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pandas as pd
-import pytest
 
-import config
 from cogs.embed_builders._core import NexusEmbed
 from cogs.trading import push_engine_ch1 as ch1
 from cogs.trading import push_engine_dry_run as mod
 from cogs.trading.push_engine_dry_run import PushEngineDryRunCog
 from database import push_engine_state as push_state
-from market_analysis.hy_oas_throttle import INITIAL_HY_OAS_STATE, TIER_REDUCE
 from market_analysis.push_engine.channel4_catalyst_rebound import (
     Ch4Evaluation,
     evaluate_channel4 as real_evaluate_channel4,
@@ -34,7 +31,6 @@ from market_analysis.regime_profile import (
 from services.account_snapshot import AccountSnapshot
 from tests.unit.test_push_engine_dry_run import (
     INPUTS_A,
-    INPUTS_B,
     WED,
     Harness,
     _tick_at,
@@ -43,7 +39,7 @@ from tests.unit.test_push_engine_dry_run import (
     regime_inputs,
     stock_row,
 )
-from tests.unit.test_push_engine_dry_run_ch1 import Ch1Harness, N, c, run
+from tests.unit.test_push_engine_dry_run_ch1 import Ch1Harness, N, c, run, rotation_legs
 
 __all__ = ["c", "h"]
 
@@ -147,7 +143,7 @@ async def test_regime_unlock_aggressive_equity_transition_is_logged(
 
 
 # ════════════════════════════════════════════════════════════════════
-# 情境 (c)：核心基地 SPY/QQQ 不排擠 CH4 額度 + 體制切換核心輪動 + 體制 A 泊車
+# 情境 (c)：核心基地 SPY/QQQ 不排擠 CH4 額度
 # ════════════════════════════════════════════════════════════════════
 async def test_scenario_c_core_index_equity_does_not_crowd_out_ch4_inputs(
     c: Ch1Harness,
@@ -218,11 +214,12 @@ async def test_scenario_c_core_index_equity_does_not_crowd_out_ch4_inputs(
         boxx_shares=250.0,
         boxx_price=115.0,
         held_qty={"NVDA": 0.0},
-        red_line=13_000.0,
         unknown_reasons=(),
         non_boxx_equity=55_000.0,
         cash=16_250.0,
         core_index_equity=40_000.0,
+        rotation_legs=rotation_legs(115.0, 250.0),
+        short_put_collateral=0.0,
     )
     with (
         patch(
@@ -245,172 +242,6 @@ async def test_scenario_c_core_index_equity_does_not_crowd_out_ch4_inputs(
     ch4_rows = c.base.log_entries(ch1.EVENT_CH4)
     assert len(ch4_rows) == 1
     assert ch4_rows[0]["verdict"] == "WOULD_PUSH"
-
-
-async def test_scenario_c_regime_switch_emits_core_rotation_and_protects_red_line(
-    h: Harness, kv: dict[str, Any]
-) -> None:
-    """體制 B → A 產出 BOXX→SPY/QQQ 排程建議卡並嚴守 $13,000 紅線；A → B 撤回卡暫停。"""
-    snap_b_to_a = AccountSnapshot(
-        nav=100_000.0,
-        boxx_shares=100.0,
-        boxx_price=100.0,
-        held_qty={},
-        red_line=13_000.0,
-        unknown_reasons=(),
-        non_boxx_equity=0.0,
-        cash=15_000.0,  # BOXX $10k + cash $15k = $25k → 可輪動 $12k（保留 $13k）
-        core_index_equity=0.0,
-    )
-    snap_a_to_b = AccountSnapshot(
-        nav=100_000.0,
-        boxx_shares=0.0,
-        boxx_price=100.0,
-        held_qty={},
-        red_line=13_000.0,
-        unknown_reasons=(),
-        non_boxx_equity=30_000.0,
-        cash=13_000.0,
-        core_index_equity=30_000.0,
-    )
-    cog = h.new_cog()
-
-    # 1. B → A
-    h.inputs = INPUTS_B
-    with patch(
-        f"{mod.__name__}.load_account_snapshot", new=AsyncMock(return_value=snap_b_to_a)
-    ):
-        await cog.run_tick(at(WED, 11, 0))
-        assert h.log_entries(mod.EVENT_CORE_ROTATION) == []
-
-        h.inputs = INPUTS_A
-        await cog.run_tick(at(WED, 11, 5))
-
-    rows = h.log_entries(mod.EVENT_CORE_ROTATION)
-    assert len(rows) == 1
-    assert rows[0]["payload"]["direction"] == "BOXX_TO_CORE"
-    assert rows[0]["payload"]["amount"] == 12_000.0
-    assert rows[0]["payload"]["protected_red_line"] == 13_000.0
-    notify_call = h.mocks["notify"].await_args
-    assert notify_call.args[2] == "push_engine_p2_watch"
-    assert (
-        notify_call.kwargs["dedup_key"] == "push_live_core_rotation_1_B_to_A_2026-12-02"
-    )
-
-    # 2. A → B：撤回卡暫停
-    h.mocks["notify"].reset_mock()
-    h.inputs = INPUTS_B
-    with patch(
-        f"{mod.__name__}.load_account_snapshot", new=AsyncMock(return_value=snap_a_to_b)
-    ):
-        await cog.run_tick(at(WED, 11, 10))
-
-    assert len(h.log_entries(mod.EVENT_CORE_ROTATION)) == 1
-    h.mocks["notify"].assert_not_awaited()
-
-
-_HELD_CORE_SNAP = AccountSnapshot(
-    nav=100_000.0,
-    boxx_shares=0.0,
-    boxx_price=100.0,
-    held_qty={},
-    red_line=13_000.0,
-    unknown_reasons=(),
-    non_boxx_equity=30_000.0,
-    cash=13_000.0,
-    core_index_equity=30_000.0,
-)
-
-
-@pytest.mark.parametrize("new_regime", ["B", "C"])
-async def test_regime_switch_core_withdraw_muted(
-    h: Harness, kv: dict[str, Any], new_regime: str
-) -> None:
-    """A → B／C 不推播撤回卡、不留待辦，之後的 tick 也不補送。"""
-    load = AsyncMock(return_value=_HELD_CORE_SNAP)
-    cog = h.new_cog()
-    with patch(f"{mod.__name__}.load_account_snapshot", new=load):
-        h.inputs = INPUTS_A
-        await cog.run_tick(at(WED, 11, 0))
-        h.inputs = (
-            INPUTS_B
-            if new_regime == "B"
-            else regime_inputs(490.0, 500.0, vix=30.0, vts=1.10)
-        )
-        await cog.run_tick(at(WED, 11, 5))
-        await cog.run_tick(at(WED, 11, 10))
-
-    assert [r["payload"]["regime"] for r in h.log_entries(mod.EVENT_REGIME)] == [
-        "A",
-        new_regime,
-    ]
-    assert h.log_entries(mod.EVENT_CORE_ROTATION) == []
-    assert kv.get(_PENDING) is None
-    assert cog._pending_core_rotation_from is None
-    assert len(cog._core_rotation_seen) == 0
-    assert not any(
-        str(call.kwargs.get("dedup_key", "")).startswith("push_live_core_rotation")
-        for call in h.mocks["notify"].await_args_list
-    )
-
-
-async def test_hy_oas_core_withdraw_still_sent(h: Harness, kv: dict[str, Any]) -> None:
-    """靜音的切換之後 HY OAS 升至實質減碼，撤回卡照常推播。"""
-    hy = AsyncMock(return_value=INITIAL_HY_OAS_STATE)
-    cog = h.new_cog()
-    with patch.object(mod, "get_hy_oas_state", hy), patch(
-        f"{mod.__name__}.load_account_snapshot",
-        new=AsyncMock(return_value=_HELD_CORE_SNAP),
-    ):
-        h.inputs = INPUTS_A
-        await cog.run_tick(at(WED, 11, 0))
-        h.inputs = INPUTS_B
-        await cog.run_tick(at(WED, 11, 5))
-        assert h.log_entries(mod.EVENT_CORE_ROTATION) == []
-        hy.return_value = replace(INITIAL_HY_OAS_STATE, effective_tier=TIER_REDUCE)
-        await cog.run_tick(at(WED, 11, 10))
-
-    rows = h.log_entries(mod.EVENT_CORE_ROTATION)
-    assert [r["payload"]["direction"] for r in rows] == ["CORE_TO_BOXX"]
-    assert rows[0]["payload"]["hy_oas_triggered"] is True
-    h.mocks["notify"].assert_awaited()
-    assert "push_live_core_rotation_hy_1_2026-12-02" in [
-        call.kwargs.get("dedup_key") for call in h.mocks["notify"].await_args_list
-    ]
-
-
-async def test_core_rotation_snapshot_failure_does_not_block_phase_regime(
-    h: Harness, kv: dict[str, Any]
-) -> None:
-    """load_account_snapshot 拋例外時，體制切換日誌與記憶體更新不得被阻斷。"""
-    cog = h.new_cog()
-    h.inputs = INPUTS_B
-    await cog.run_tick(at(WED, 11, 0))
-    h.inputs = INPUTS_A
-    with patch(
-        f"{mod.__name__}.load_account_snapshot",
-        new=AsyncMock(side_effect=RuntimeError("snapshot down")),
-    ):
-        await cog.run_tick(at(WED, 11, 5))
-    assert [r["regime"] for r in h.log_entries(mod.EVENT_REGIME)] == ["B", "A"]
-    assert h.log_entries(mod.EVENT_CORE_ROTATION) == []
-
-
-async def test_regime_a_standby_cash_parks_in_core_index_instead_of_boxx(
-    h: Harness,
-) -> None:
-    """確認處於體制 A 時，10:00 閒置現金超過 $13,000 改建議泊入 SPY/QQQ 核心基地（不推 BOXX 歸集）。"""
-    h.inputs = INPUTS_A
-    h.prices["BOXX"] = 100.0
-    h.user_ids = [1, 2]
-    h.cash = {1: 20_000.0, 2: 12_500.0}
-    await h.new_cog().run_tick(at(WED, 10, 0, 1))
-    rows = h.log_entries(mod.EVENT_BOXX)
-    assert [r["user_id"] for r in rows] == [1]
-    assert rows[0]["payload"]["title"] == "[排程] 體制 A 核心基地泊車"
-    assert rows[0]["payload"]["parking_plan"]["parkable_amount"] == 7_000.0
-    assert rows[0]["payload"]["parking_plan"]["protected_red_line"] == 13_000.0
-    assert any("SPY／QQQ" in line for line in rows[0]["payload"]["lines"])
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -604,372 +435,71 @@ async def test_regime_memory_backward_compatible_with_legacy_rows(h: Harness) ->
     assert mem.known == ("B", False, False)
 
 
-@pytest.mark.parametrize("cash,expected_rows", [(13_499.0, 0), (13_500.0, 1)])
-async def test_core_parking_card_skipped_below_min_excess(
-    h: Harness, cash: float, expected_rows: int
-) -> None:
-    h.inputs = INPUTS_A
-    h.prices["BOXX"] = 100.0
-    h.cash = {1: cash}
-    await h.new_cog().run_tick(at(WED, 10, 0, 1))
-    assert len(h.log_entries(mod.EVENT_BOXX)) == expected_rows
-
-
-async def test_deferred_core_rotation_dispatches_when_vts_recovers(
-    h: Harness, kv: dict[str, Any]
-) -> None:
-    snap = AccountSnapshot(
-        nav=100_000.0,
-        boxx_shares=100.0,
-        boxx_price=100.0,
-        held_qty={},
-        red_line=13_000.0,
-        unknown_reasons=(),
-        non_boxx_equity=0.0,
-        cash=15_000.0,
-        core_index_equity=0.0,
-    )
-    cog = h.new_cog()
-    inverted = regime_inputs(505.0, 500.0, vts=1.05)
-    with patch(
-        f"{mod.__name__}.load_account_snapshot", new=AsyncMock(return_value=snap)
-    ):
-        h.inputs = INPUTS_B
-        await cog.run_tick(at(WED, 11, 0))
-        h.inputs = inverted
-        await cog.run_tick(at(WED, 11, 5))
-        await cog.run_tick(at(WED, 11, 10))
-        assert h.log_entries(mod.EVENT_CORE_ROTATION) == []
-        h.inputs = INPUTS_A
-        await cog.run_tick(at(WED, 11, 15))
-        await cog.run_tick(at(WED, 11, 20))
-
-    rows = h.log_entries(mod.EVENT_CORE_ROTATION)
-    assert len(rows) == 1
-    assert rows[0]["payload"]["direction"] == "BOXX_TO_CORE"
-    assert rows[0]["payload"]["prev_regime"] == "B"
-    assert cog._pending_core_rotation_from is None
-
-
-async def test_deferred_core_rotation_cleared_on_leaving_regime_a(
-    h: Harness, kv: dict[str, Any]
-) -> None:
-    cog = h.new_cog()
-    h.inputs = INPUTS_B
-    await cog.run_tick(at(WED, 11, 0))
-    h.inputs = regime_inputs(505.0, 500.0, vts=1.05)
-    await cog.run_tick(at(WED, 11, 5))
-    assert cog._pending_core_rotation_from == (WED.isoformat(), "B")
-    h.inputs = INPUTS_B
-    await cog.run_tick(at(WED, 11, 10))
-    assert cog._pending_core_rotation_from is None
-
-
 # ════════════════════════════════════════════════════════════════════
-# B／C → A 核心輪動待辦：跨重啟保留與失敗重試
+# 重啟後：移動止盈卡未送達須補送
 # ════════════════════════════════════════════════════════════════════
-_PENDING = mod.PENDING_CORE_ROTATION_KV_KEY
-_ROTATE_SNAP = AccountSnapshot(
-    nav=100_000.0,
-    boxx_shares=100.0,
-    boxx_price=100.0,
-    held_qty={},
-    red_line=13_000.0,
-    unknown_reasons=(),
-    non_boxx_equity=0.0,
-    cash=15_000.0,
-    core_index_equity=0.0,
-)
-_PARTIAL_SNAP = replace(_ROTATE_SNAP, cash=None, unknown_reasons=("現金讀取失敗",))
-_NO_ADVICE_SNAP = replace(_ROTATE_SNAP, boxx_shares=0.0, cash=5_000.0)
-_INVERTED = regime_inputs(505.0, 500.0, vts=1.05)
-
-
-@pytest.fixture
-def kv() -> Iterator[dict[str, Any]]:
-    """以記憶體字典取代待辦的 kv 讀寫。"""
-    store: dict[str, Any] = {}
-
-    async def _save(key: str, value: Any) -> bool:
-        store[key] = value
-        return True
-
-    with (
-        patch.object(mod, "save_kv_cache", side_effect=_save),
-        patch.object(mod, "get_kv_cache_or_raise", side_effect=store.get),
-    ):
-        yield store
-
-
-def _snapshots(by_user: dict[int, list[Any]]) -> AsyncMock:
-    """每位使用者依序回傳；序列只剩一個時持續沿用。例外物件會拋出。"""
-
-    async def _load(bot: Any, user_id: int, **_: Any) -> Any:
-        queue = by_user[user_id]
-        item = queue.pop(0) if len(queue) > 1 else queue[0]
-        if isinstance(item, Exception):
-            raise item
-        return item
-
-    return AsyncMock(side_effect=_load)
-
-
-def _sent_users(h: Harness) -> list[int]:
-    return [call.args[1] for call in h.mocks["notify"].await_args_list]
-
-
-async def _b_then_a(h: Harness, cog: PushEngineDryRunCog) -> None:
-    h.inputs = INPUTS_B
-    await cog.run_tick(at(WED, 11, 0))
-    h.inputs = INPUTS_A
-    await cog.run_tick(at(WED, 11, 5))
-
-
-async def test_pending_core_rotation_survives_restart(
-    h: Harness, kv: dict[str, Any]
-) -> None:
-    load = _snapshots({1: [_ROTATE_SNAP]})
-    with (
-        patch.object(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False),
-        patch(f"{mod.__name__}.load_account_snapshot", new=load),
-    ):
-        first = h.new_cog()
-        h.inputs = INPUTS_B
-        await first.run_tick(at(WED, 11, 0))
-        h.inputs = _INVERTED
-        await first.run_tick(at(WED, 11, 5))
-        assert kv[_PENDING] == {"date": WED.isoformat(), "prev_regime": "B"}
-        assert _sent_users(h) == []
-
-        second = h.new_cog()
-        h.inputs = INPUTS_A
-        await second.run_tick(at(WED, 11, 10))
-        await second.run_tick(at(WED, 11, 15))
-
-    assert _sent_users(h) == [1]
-    assert kv[_PENDING] is None
-    assert second._pending_core_rotation_from is None
-
-
-@pytest.mark.parametrize(
-    "stored",
-    [
-        {"date": "2026-12-01", "prev_regime": "B"},
-        {"date": WED.isoformat(), "prev_regime": "A"},
-        {"date": WED.isoformat()},
-        "broken",
-        None,
-    ],
-)
-async def test_pending_core_rotation_ignores_other_day_or_malformed(
-    h: Harness, kv: dict[str, Any], stored: Any
-) -> None:
-    kv[_PENDING] = stored
-    load = _snapshots({1: [_ROTATE_SNAP]})
-    with patch(f"{mod.__name__}.load_account_snapshot", new=load):
-        cog = h.new_cog()
-        h.inputs = INPUTS_A
-        await cog.run_tick(at(WED, 11, 0))
-    assert cog._pending_core_rotation_from is None
-    assert _sent_users(h) == []
-
-
-async def test_failed_core_rotation_user_is_retried_without_resending_others(
-    h: Harness, kv: dict[str, Any]
-) -> None:
-    h.user_ids = [1, 2]
-    load = _snapshots(
-        {1: [_ROTATE_SNAP], 2: [RuntimeError("snapshot down"), _ROTATE_SNAP]}
+@contextmanager
+def _trailing_patches() -> Iterator[None]:
+    daily_df = pd.DataFrame(
+        {"Close": [float(v) for v in range(101, 111)]},
+        index=pd.date_range("2026-11-18", periods=10, freq="B"),
     )
-    with patch(f"{mod.__name__}.load_account_snapshot", new=load):
-        cog = h.new_cog()
-        await _b_then_a(h, cog)
-        assert _sent_users(h) == [1]
-        assert cog._pending_core_rotation_from == (WED.isoformat(), "B")
-        await cog.run_tick(at(WED, 11, 10))
-        await cog.run_tick(at(WED, 11, 15))
-    assert _sent_users(h) == [1, 2]
-    assert kv[_PENDING] is None
-
-
-async def test_partial_snapshot_core_rotation_is_retried(
-    h: Harness, kv: dict[str, Any]
-) -> None:
-    load = _snapshots({1: [_PARTIAL_SNAP, _ROTATE_SNAP]})
-    with patch(f"{mod.__name__}.load_account_snapshot", new=load):
-        cog = h.new_cog()
-        await _b_then_a(h, cog)
-        assert _sent_users(h) == []
-        assert cog._pending_core_rotation_from == (WED.isoformat(), "B")
-        await cog.run_tick(at(WED, 11, 10))
-    assert _sent_users(h) == [1]
-    assert kv[_PENDING] is None
-
-
-async def test_no_advice_user_not_reevaluated(h: Harness, kv: dict[str, Any]) -> None:
-    h.user_ids = [1, 2]
-    load = _snapshots(
-        {
-            1: [_NO_ADVICE_SNAP, _ROTATE_SNAP],
-            2: [RuntimeError("snapshot down"), _ROTATE_SNAP],
-        }
-    )
-    with patch(f"{mod.__name__}.load_account_snapshot", new=load):
-        cog = h.new_cog()
-        await _b_then_a(h, cog)
-        await cog.run_tick(at(WED, 11, 10))
-    assert _sent_users(h) == [2]
-    assert [c.args[1] for c in load.await_args_list] == [1, 2, 2]
-    assert kv[_PENDING] is None
-
-
-async def test_leadership_lost_mid_dispatch_keeps_pending(
-    h: Harness, kv: dict[str, Any]
-) -> None:
-    h.user_ids = [1, 2]
-
-    async def _notify(bot: Any, user_id: int, *args: Any, **kwargs: Any) -> bool:
-        bot._is_leader_instance = False
-        return False
-
-    h.mocks["notify"].side_effect = _notify
-    load = _snapshots({1: [_ROTATE_SNAP], 2: [_ROTATE_SNAP]})
-    with patch(f"{mod.__name__}.load_account_snapshot", new=load):
-        cog = h.new_cog()
-        await _b_then_a(h, cog)
-        assert cog._pending_core_rotation_from == (WED.isoformat(), "B")
-        assert kv[_PENDING] == {"date": WED.isoformat(), "prev_regime": "B"}
-        assert _sent_users(h) == [1]
-
-        h.bot._is_leader_instance = True
-        h.mocks["notify"].reset_mock(side_effect=True)
-        await cog.run_tick(at(WED, 11, 10))
-    assert _sent_users(h) == [1, 2]
-    assert kv[_PENDING] is None
-
-
-async def test_notify_exception_core_rotation_is_retried(
-    h: Harness, kv: dict[str, Any]
-) -> None:
-    h.mocks["notify"].side_effect = [RuntimeError("queue down"), True]
-    load = _snapshots({1: [_ROTATE_SNAP]})
-    with patch(f"{mod.__name__}.load_account_snapshot", new=load):
-        cog = h.new_cog()
-        await _b_then_a(h, cog)
-        assert cog._pending_core_rotation_from == (WED.isoformat(), "B")
-        await cog.run_tick(at(WED, 11, 10))
-        await cog.run_tick(at(WED, 11, 15))
-    assert h.mocks["notify"].await_count == 2
-    assert kv[_PENDING] is None
-
-
-async def test_pending_core_rotation_reloaded_after_leadership_returns(
-    h: Harness, kv: dict[str, Any]
-) -> None:
-    load = _snapshots({1: [_ROTATE_SNAP]})
-    with patch(f"{mod.__name__}.load_account_snapshot", new=load):
-        cog = h.new_cog()
-        h.inputs = INPUTS_A
-        await cog.run_tick(at(WED, 11, 0))
-        h.bot._is_leader_instance = False
-        await cog.run_tick(at(WED, 11, 5))
-        # 期間另一個實例留下待辦
-        kv[_PENDING] = {"date": WED.isoformat(), "prev_regime": "B"}
-        h.bot._is_leader_instance = True
-        await cog.run_tick(at(WED, 11, 10))
-    assert _sent_users(h) == [1]
-    assert kv[_PENDING] is None
-
-
-async def test_second_reentry_same_day_reevaluates_no_advice_user(
-    h: Harness, kv: dict[str, Any]
-) -> None:
-    load = _snapshots({1: [_NO_ADVICE_SNAP]})
-    with patch(f"{mod.__name__}.load_account_snapshot", new=load):
-        cog = h.new_cog()
-        await _b_then_a(h, cog)
-        h.inputs = INPUTS_B
-        await cog.run_tick(at(WED, 11, 10))
-    assert _sent_users(h) == []
-    load = _snapshots({1: [_ROTATE_SNAP]})
-    with patch(f"{mod.__name__}.load_account_snapshot", new=load):
-        h.inputs = INPUTS_A
-        await cog.run_tick(at(WED, 11, 15))
-        await cog.run_tick(at(WED, 11, 20))
-    assert _sent_users(h) == [1]
-    rows = h.log_entries(mod.EVENT_CORE_ROTATION)
-    assert [r["payload"]["direction"] for r in rows] == ["BOXX_TO_CORE"]
-
-
-async def test_failed_pending_write_is_retried_next_tick(
-    h: Harness, kv: dict[str, Any]
-) -> None:
-    results = [False, True]
-
-    async def _save(key: str, value: Any) -> bool:
-        ok = results.pop(0)
-        if ok:
-            kv[key] = value
-        return ok
-
-    with patch.object(mod, "save_kv_cache", side_effect=_save):
-        cog = h.new_cog()
-        h.inputs = INPUTS_B
-        await cog.run_tick(at(WED, 11, 0))
-        h.inputs = _INVERTED
-        await cog.run_tick(at(WED, 11, 5))
-        assert _PENDING not in kv
-        await cog.run_tick(at(WED, 11, 10))
-    assert kv[_PENDING] == {"date": WED.isoformat(), "prev_regime": "B"}
-
-
-async def test_clear_does_not_overwrite_pending_written_by_another_instance(
-    h: Harness, kv: dict[str, Any]
-) -> None:
-    cog = h.new_cog()
-    await cog._set_pending_core_rotation((WED.isoformat(), "B"))
-    other = {"date": WED.isoformat(), "prev_regime": "C"}
-    kv[_PENDING] = other
-    await cog._set_pending_core_rotation(None)
-    assert kv[_PENDING] == other
-    tick = await _tick_at(cog, at(WED, 11, 0))
-    await cog._load_pending_core_rotation(tick)
-    assert cog._pending_core_rotation_from == (WED.isoformat(), "C")
-
-
-async def test_failed_send_is_resent_after_restart_with_log_on(
-    h: Harness, kv: dict[str, Any]
-) -> None:
-    h.mocks["notify"].side_effect = [RuntimeError("queue down"), True]
-    load = _snapshots({1: [_ROTATE_SNAP]})
     with (
-        patch.object(config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", True),
-        patch(f"{mod.__name__}.load_account_snapshot", new=load),
-        patch.object(
-            mod.push_state, "log_dry_run", wraps=mod.push_state.log_dry_run
-        ) as log,
+        patch(f"{_PS}.load_profile_state", return_value=_AGGRESSIVE_STATE),
+        patch(f"{_PS}.get_regime_profile_mode_strict", return_value=PROFILE_MODE_AUTO),
+        patch(
+            f"{mod.__name__}.market_data_service.get_history_df",
+            new=AsyncMock(return_value=daily_df),
+        ),
+        patch(
+            f"{mod.__name__}.vwap_utils.fetch_session_vwap",
+            new=AsyncMock(return_value=108.25),
+        ),
     ):
-        await _b_then_a(h, h.new_cog())
-        restarted = h.new_cog()
-        await restarted.run_tick(at(WED, 11, 10))
-    assert _sent_users(h) == [1, 1]
-    assert kv[_PENDING] is None
-    rotation_rows = [
-        c.args[0]
-        for c in log.await_args_list
-        if c.args[0].event_kind == mod.EVENT_CORE_ROTATION
-    ]
-    assert len(rotation_rows) == 1
+        yield
 
 
-async def test_missing_snapshot_warns_once_per_day(
-    h: Harness, kv: dict[str, Any], caplog: pytest.LogCaptureFixture
+async def _seed_trailing(h: Harness) -> None:
+    await _seed_ch4(h, "AVGO", stop_price=100.20, breakeven_locked=False, ch4_path="C")
+    h.inputs = regime_inputs(506.0, 500.0, vix=16.0, vts=0.95)
+    h.prices["AVGO"] = 112.0
+    h.holding_days = 4
+
+
+def _trailing_sends(h: Harness) -> int:
+    return sum(
+        str(c.kwargs.get("dedup_key")).startswith("push_live_ch4_trailing_")
+        for c in h.mocks["notify"].await_args_list
+    )
+
+
+async def test_undelivered_trailing_card_is_sent_once_after_restart(
+    h: Harness,
 ) -> None:
-    load = _snapshots({1: [_PARTIAL_SNAP]})
-    with patch(f"{mod.__name__}.load_account_snapshot", new=load):
+    await _seed_trailing(h)
+    with _trailing_patches():
+        h.mocks["notify"].return_value = False
+        await h.new_cog().run_tick(at(WED, 16, 15))
+        assert len(h.log_entries(mod.EVENT_CH4_TRAILING)) == 1
+
+        h.mocks["notify"].return_value = True
+        h.mocks["notify"].reset_mock()
+        await h.new_cog().run_tick(at(WED, 16, 20))
+        await h.new_cog().run_tick(at(WED, 16, 25))
+    assert _trailing_sends(h) == 1
+
+
+async def test_trailing_dedup_key_read_error_retries_in_window(h: Harness) -> None:
+    await _seed_trailing(h)
+    with _trailing_patches():
+        h.mocks["notify"].return_value = False
+        await h.new_cog().run_tick(at(WED, 16, 15))
+
+        h.mocks["notify"].return_value = True
+        h.mocks["notify"].reset_mock()
         cog = h.new_cog()
-        with caplog.at_level(logging.DEBUG, logger=mod.logger.name):
-            await _b_then_a(h, cog)
-            await cog.run_tick(at(WED, 11, 10))
-    levels = [r.levelno for r in caplog.records if "帳戶快照資料缺失" in r.message]
-    assert levels == [logging.WARNING, logging.DEBUG]
+        with patch.object(mod, "get_kv_cache_or_raise", side_effect=RuntimeError("db")):
+            await cog.run_tick(at(WED, 16, 20))
+        assert _trailing_sends(h) == 0
+        await cog.run_tick(at(WED, 16, 25))
+    assert _trailing_sends(h) == 1

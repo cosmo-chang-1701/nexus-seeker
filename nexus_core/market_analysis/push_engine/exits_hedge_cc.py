@@ -1,7 +1,7 @@
-"""推播引擎出場／避險／CC 純規則：−3x 無條件清倉、體制 C 下游分派、CC 賣出／平倉、BOXX 閒置現金歸倉。
+"""推播引擎出場／避險／CC 純規則：−3x 無條件清倉、體制 C 下游分派、CC 賣出／平倉。
 
-純函式模組：不做 I/O、不讀資料庫、不呼叫 `now()`、不呼叫 `get_safety_payout_threshold()`
-（保留金由呼叫端傳入）。所有輸入皆 fail-closed：NaN／None／inf／負值一律視為無效，
+純函式模組：不做 I/O、不讀資料庫、不呼叫 `now()`。
+所有輸入皆 fail-closed：NaN／None／inf／負值一律視為無效，
 不拋例外、不憑空觸發任何動作，並於 notes 註明哪項條件因資料無效而未判定。
 """
 
@@ -34,9 +34,6 @@ CC_CLOSE_MAX_DTE: int = 14
 CC_CLOSE_EARNINGS_HOURS: float = 48.0
 # CC 賣出：現價須落在 CallWall 下方此百分比內（計畫 Q26）
 CC_SELL_WALL_PROXIMITY_PCT: float = 1.5
-# BOXX 歸倉：最小超額現金
-BOXX_SWEEP_MIN_EXCESS: float = 500.0
-
 _MINUS3X_NEXT_DAY_NOTE: str = (
     "次日 09:55 ET（冬令 22:55／夏令 21:55 UTC+8）重推提醒，"
     "10:00 ET（冬令 23:00／夏令 22:00 UTC+8）開盤穩定後無條件全數清倉轉回 BOXX"
@@ -50,8 +47,25 @@ CC_STOP_RESTORE_WARNING: str = (
     "平倉釋放現貨後，立即重新掛回該批 100 股之 `STOP MARKET` 硬停損單"
 )
 _CC_SELL_RED_LINE: str = "下單前必先撤銷該批百股之 STOP MARKET 硬停損單，嚴守一券一用"
-_CC_CORE_RED_LINE: str = (
-    "須先平倉／買回該口 Covered Call 釋放現貨，始得執行現貨減倉轉 BOXX"
+_CC_CORE_RED_LINE: str = "須先平倉／買回該口 Covered Call 釋放現貨，始得賣出該批現股"
+# 體制 C 分派的配置說明：個股不因體制賣出，核心部位只依輪動卡調整
+_REGIME_C_TARGET_LINE: str = (
+    "核心配置（SPY／QQQ＋BOXX）：BOXX 至少 30%"
+    "（HY OAS 紅燈或逃生閥啟動時更高，以核心輪動卡為準）"
+)
+_REGIME_C_STOCK_LINE: str = (
+    "個股不因大盤體制減碼，沿用既有停損"
+    "（結構失效者、通道 4、RS 龍頭零股除外；收到出場卡者依該卡執行）"
+)
+_REGIME_C_ROTATION_LINES: tuple[str, ...] = (
+    "若另收到核心輪動卡，依該卡股數執行（每日最多一次）",
+    "今日已發過輪動卡時，防守輪動最快次一交易日",
+)
+_REGIME_C_PUT_LINE: str = "個股單腳 Protective Put 可自行評估（非必要）"
+_REGIME_C_COMMON_LINES: tuple[str, ...] = (
+    _REGIME_C_TARGET_LINE,
+    _REGIME_C_STOCK_LINE,
+    *_REGIME_C_ROTATION_LINES,
 )
 
 DispatchBranch = Literal["BLOCKED_STOPOUT", "ODD_LOT_ONLY", "CORE_HEDGE", "NO_LONG"]
@@ -249,7 +263,10 @@ def dispatch_regime_c(
     )
 
     if has_long_stopout_today is not False:
-        stopout_lines: list[str] = ["當日已有多頭停損：嚴禁 −3x，僅允許清倉轉泊 BOXX"]
+        stopout_lines: list[str] = ["當日已有多頭停損：嚴禁 −3x"]
+        if unknown:
+            stopout_lines.append("資料未知：先核對持股")
+        stopout_lines.extend(_REGIME_C_COMMON_LINES)
         if ch4_line is not None:
             stopout_lines.append(ch4_line)
         return RegimeCDispatch(
@@ -262,9 +279,10 @@ def dispatch_regime_c(
 
     if (longs or unknown) and not core:
         if unknown:
-            lines = ["資料未知：先核對持股後再轉泊 BOXX（禁 −3x）"]
+            lines = ["資料未知：先核對持股（禁 −3x）"]
         else:
-            lines = ["清倉零股轉泊 BOXX（當日不得再追空）"]
+            lines = ["僅零股持倉：無需另行對沖，當日不得追空"]
+        lines.extend(_REGIME_C_COMMON_LINES)
         if ch4_line is not None:
             lines.append(ch4_line)
         return RegimeCDispatch(
@@ -276,10 +294,7 @@ def dispatch_regime_c(
         )
 
     if core:
-        lines = [
-            "① 優先直接減碼現貨轉泊 BOXX",
-            "② 其次個股單腳 Protective Put",
-        ]
+        lines = [*_REGIME_C_COMMON_LINES, _REGIME_C_PUT_LINE]
         if unknown:
             lines.append("資料無效：部分持倉股數未知，請先核對持股")
         if ch4_line is not None:
@@ -296,7 +311,12 @@ def dispatch_regime_c(
         branch="NO_LONG",
         minus3x_allowed=False,
         minus3x_band_pct=None,
-        lines=("目前無多頭持股，維持 BOXX", _EXISTING_MINUS3X_LINE),
+        lines=(
+            "目前無多頭持股",
+            _REGIME_C_TARGET_LINE,
+            *_REGIME_C_ROTATION_LINES,
+            _EXISTING_MINUS3X_LINE,
+        ),
     )
 
 
@@ -391,37 +411,3 @@ def evaluate_cc_close(
         notes=(_CC_CLOSE_NOTE, *notes),
         red_line=CC_STOP_RESTORE_WARNING,
     )
-
-
-# ── F4.5 BOXX 閒置現金歸倉 ───────────────────────────────────────────
-@dataclass(frozen=True)
-class BoxxSweep:
-    """BOXX 歸倉建議。"""
-
-    excess_cash: float
-    shares: int
-    limit_price: float
-
-
-def compute_boxx_sweep(
-    available_cash: Optional[float],
-    reserve: Optional[float],
-    boxx_price: Optional[float],
-    min_excess: float = BOXX_SWEEP_MIN_EXCESS,
-) -> Optional[BoxxSweep]:
-    """超額現金 = 可用現金 − 保留金；≥ min_excess 且可買 ≥ 1 股 BOXX 才歸倉，否則 None。"""
-    cash = _finite(available_cash)
-    reserve_f = _finite(reserve)
-    price = _finite(boxx_price)
-    threshold = _finite(min_excess)
-    if cash is None or reserve_f is None or price is None or threshold is None:
-        return None
-    if cash < 0.0 or reserve_f < 0.0 or price <= 0.0 or threshold < 0.0:
-        return None
-    excess = cash - reserve_f
-    if excess < threshold - _EPS or excess <= 0.0:
-        return None
-    shares = int(math.floor(excess / price + _EPS))
-    if shares < 1:
-        return None
-    return BoxxSweep(excess_cash=excess, shares=shares, limit_price=price)

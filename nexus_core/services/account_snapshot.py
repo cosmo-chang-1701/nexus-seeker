@@ -1,4 +1,4 @@
-"""帳戶快照轉接層：NAV、BOXX 持股與報價、指定標的持股、安全提領紅線。
+"""帳戶快照轉接層：NAV、BOXX 持股與報價、指定標的持股。
 
 嚴格區分「沒有」與「未知」：讀取成功且確實沒有持倉列時持股為 0.0；任何讀取
 失敗或缺值一律為 None，並在 unknown_reasons 說明。本模組不做任何資料庫寫入。
@@ -15,17 +15,11 @@ from datetime import date, datetime
 from typing import Any, Optional, Sequence
 from zoneinfo import ZoneInfo
 
-from database.cache import get_kv_cache
 from database.holdings import _strict_quantity, get_holding_quantities_strict
 from database.mdd_guard_state import list_trade_metadata
 from database.user_settings import get_cash_reserve_strict
 from market_analysis.payout_coverage import short_put_collateral
 from market_analysis.push_engine.capital_guard import CORE_BASE_INDEX_SYMBOLS
-from market_analysis.trading_orchestration import (
-    SAFETY_PAYOUT_BASE,
-    SAFETY_PAYOUT_LIQUIDITY_STRESS,
-    get_safety_payout_threshold,
-)
 from services import market_data_service
 from services.trading_service import TradingService
 
@@ -34,7 +28,6 @@ logger = logging.getLogger(__name__)
 _BOXX = "BOXX"
 _ROTATION_SYMBOLS = ("SPY", "QQQ", _BOXX)
 _ET_ZONE = ZoneInfo("America/New_York")
-_RRP_CHANGE_KEY = "macro_rrp_change_30d"
 # 未過期 put（多空皆計）的口數上限，超過視為資料毀損
 _MAX_PUT_CONTRACTS = 5_000
 
@@ -65,7 +58,6 @@ class AccountSnapshot:
     held_qty: dict[
         str, Optional[float]
     ]  # 只含查詢的標的；讀取成功且無此列 → 0.0；未知 → None
-    red_line: float
     unknown_reasons: tuple[str, ...]
     non_boxx_equity: Optional[float] = None
     cash: Optional[float] = None  # 現金儲備；未讀取或讀取失敗為 None
@@ -293,24 +285,6 @@ async def _load_nav(
     return nav, cash
 
 
-async def _load_red_line() -> float:
-    """紅線不得因缺值偏低：RRP 變動率未知或計算失敗時採保守上限。
-
-    保守上限本身即為可用值，不列入 unknown_reasons。
-    """
-    try:
-        rrp_change = await asyncio.to_thread(get_kv_cache, _RRP_CHANGE_KEY)
-        if _finite(rrp_change) is not None:
-            value = _finite(await asyncio.to_thread(get_safety_payout_threshold))
-            if value is not None:
-                return max(SAFETY_PAYOUT_BASE, value)
-    except Exception as e:
-        logger.warning(f"安全提領紅線計算失敗: {e}")
-    else:
-        logger.warning("安全提領紅線資料缺失，採保守上限")
-    return SAFETY_PAYOUT_LIQUIDITY_STRESS
-
-
 async def load_account_snapshot(
     bot: Any,
     user_id: int,
@@ -365,7 +339,6 @@ async def load_account_snapshot(
         core_index_equity = await _load_core_index_equity(
             holdings, wanted, reasons, rotation_legs
         )
-    red_line = await _load_red_line()
 
     non_boxx_equity: Optional[float] = None
     nav_val = _positive(nav)
@@ -390,7 +363,6 @@ async def load_account_snapshot(
         boxx_shares=boxx_shares,
         boxx_price=boxx_price,
         held_qty=held_qty,
-        red_line=red_line,
         unknown_reasons=tuple(reasons),
         non_boxx_equity=non_boxx_equity,
         cash=_finite(cash),

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from datetime import date
+from datetime import date, datetime
 from types import SimpleNamespace
 from typing import Any, Iterator, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,11 +12,19 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import database
+import market_time
 from database.user_settings import UserContext
 from database.withdrawal_runway import RunwaySnapshot
 from market_analysis.downside_monitor import NavSnapshot
+from market_analysis.regime_allocation import AllocationTarget
 from services import allocation_drift_service as svc
+from services import core_rotation_service as rotation
 from services.downside_risk_service import PortfolioExposure
+from tests.unit import test_core_rotation_service as base
+from tests.unit.test_core_rotation_service import Sources
+
+# 沿用輪動服務測試的來源假實作 fixture
+src = base.src
 
 UID = 6101
 DAY1 = date(2026, 11, 2)
@@ -53,6 +61,25 @@ class _World:
         self.nav_date_override: Optional[str] = None  # 模擬 NAV 快照非當日
         self.runway: Optional[RunwaySnapshot] = None
         self.macro: list[tuple[str, str, Optional[str]]] = []
+        # None → 體制配置與固定目標一致；否則依此 BOXX 下限
+        self.boxx_floor: Optional[float] = None
+        self.allocation_ok = True
+        self.context_loads = 0
+
+    async def market_context(self, now: datetime) -> Any:
+        self.context_loads += 1
+        return MagicMock()
+
+    async def allocation(self, uid: int, *, market: Any) -> rotation.UserAllocation:
+        if not self.allocation_ok:
+            return rotation.UserAllocation(
+                "INSUFFICIENT_DATA", None, None, None, False, None, ("未知",)
+            )
+        floor = self.boxx_floor
+        if floor is None:
+            floor = 1.0 - self.target / 100.0
+        target = AllocationTarget(True, floor, 0.0, True, True, False, ())
+        return rotation.UserAllocation("OK", "B", target, "k", False, None, ())
 
     def ctx(self, uid: int) -> UserContext:
         return UserContext(
@@ -105,6 +132,8 @@ async def _run(world: _World, bot: Any, day: date) -> int:
         patch.object(svc, "load_portfolio_exposure", side_effect=world.exposure),
         patch.object(svc, "get_runway_snapshot", side_effect=world.runway_snap),
         patch.object(svc, "load_recent_regimes", side_effect=world.regimes),
+        patch.object(svc, "load_live_market_context", new=world.market_context),
+        patch.object(svc, "resolve_user_allocation", new=world.allocation),
     ):
         return await svc.run_allocation_drift_job(bot, day)
 
@@ -310,3 +339,158 @@ async def test_after_market_runs_drift_job_after_runway_job() -> None:
     ):
         await AfterMarketCog.dynamic_after_market_report.coro(fake_self)  # type: ignore[arg-type]
     assert order == ["snapshot", "downside", "macro", "runway", "drift"]
+
+
+@pytest.mark.asyncio
+async def test_conflicting_target_is_muted_without_advancing(
+    db_conn: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    world, bot = _World(), _bot()
+    world.boxx_floor = 0.30  # 體制股票比例 70% vs 固定目標 100%
+    with caplog.at_level(logging.INFO, logger=svc.logger.name):
+        await _run(world, bot, DAY1)
+    bot.queue_dm.assert_not_awaited()
+    assert _state() is None
+    assert any("靜音提醒" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_matching_target_still_reminds(db_conn: Any) -> None:
+    world, bot = _World(), _bot()
+    world.boxx_floor = 0.05  # 差距恰為 5 pp，不算衝突
+    await _run(world, bot, DAY1)
+    bot.queue_dm.assert_awaited_once()
+    assert world.context_loads == 1
+
+
+@pytest.mark.asyncio
+async def test_unknown_allocation_is_muted(db_conn: Any) -> None:
+    world, bot = _World(), _bot()
+    world.allocation_ok = False
+    await _run(world, bot, DAY1)
+    bot.queue_dm.assert_not_awaited()
+    assert _state() is None
+
+
+@pytest.mark.asyncio
+async def test_scanner_off_user_keeps_reminder(db_conn: Any) -> None:
+    world, bot = _World(), _bot()
+    world.allocation_ok = False
+    database.set_user_intraday_scanner_setting(UID, "push_engine", False)
+    await _run(world, bot, DAY1)
+    bot.queue_dm.assert_awaited_once()
+    assert world.context_loads == 0
+
+
+@pytest.mark.asyncio
+async def test_reminder_returns_after_conflict_ends(db_conn: Any) -> None:
+    world, bot = _World(), _bot()
+    world.boxx_floor = 0.30
+    await _run(world, bot, DAY1)
+    bot.queue_dm.assert_not_awaited()
+    world.boxx_floor = 0.0
+    await _run(world, bot, DAY2)
+    bot.queue_dm.assert_awaited_once()
+    assert "已達 5 pp 門檻" in _embed(bot).description
+    assert _state()["last_sent"] == DAY2.isoformat()
+
+
+@pytest.mark.asyncio
+async def test_context_loaded_once_for_many_users(db_conn: Any) -> None:
+    world, bot = _World(), _bot()
+    world.nav_date = DAY1.isoformat()
+    with (
+        patch.object(svc, "is_memory_safe", return_value=True),
+        patch.object(svc, "get_users_with_positions", return_value=[UID, UID + 1]),
+        patch.object(svc, "get_full_user_context", side_effect=world.ctx),
+        patch.object(svc, "load_nav_snapshots", side_effect=world.navs),
+        patch.object(svc, "load_portfolio_exposure", side_effect=world.exposure),
+        patch.object(svc, "load_recent_regimes", side_effect=world.regimes),
+        patch.object(svc, "load_live_market_context", new=world.market_context),
+        patch.object(svc, "resolve_user_allocation", new=world.allocation),
+    ):
+        await svc.run_allocation_drift_job(bot, DAY1)
+    assert bot.queue_dm.await_count == 2
+    assert world.context_loads == 1
+
+
+async def _run_at_close(
+    src: Sources, monkeypatch: pytest.MonkeyPatch, close_days: tuple[date, date]
+) -> Any:
+    """12/23 16:15 執行，體制配置走真實解析；`close_days` 為已寫入的收盤紀錄日。"""
+    monkeypatch.setattr(
+        market_time,
+        "get_last_completed_trading_date",
+        lambda now: base.TODAY.isoformat(),
+    )
+    src.closes = [
+        dataclasses.replace(row, trade_date=day)
+        for row, day in zip(base._closes("A"), close_days)
+    ]
+    src.eval_date = base.TODAY
+    src.ok_snapshot = base.TODAY
+    src.hy = (base._hy_state(base.TODAY), True)
+    src.profile = (src.profile[0], base._profile(observed=base.TODAY), True)
+    now = datetime(2026, 12, 23, 16, 15, tzinfo=market_time.ny_tz)
+
+    async def _context(at: datetime) -> Any:
+        assert at == now
+        return await rotation.load_rotation_market_context(
+            live_regime="A", spx_buffer_pct=2.0, now=at
+        )
+
+    world, bot = _World(), _bot()
+    world.nav_date = base.TODAY.isoformat()
+    with (
+        patch.object(svc, "_now_et", return_value=now),
+        patch.object(svc, "is_memory_safe", return_value=True),
+        patch.object(svc, "get_users_with_positions", return_value=[UID]),
+        patch.object(svc, "get_full_user_context", side_effect=world.ctx),
+        patch.object(svc, "load_nav_snapshots", side_effect=world.navs),
+        patch.object(svc, "load_portfolio_exposure", side_effect=world.exposure),
+        patch.object(svc, "load_recent_regimes", side_effect=world.regimes),
+        patch.object(svc, "load_live_market_context", new=_context),
+    ):
+        await svc.run_allocation_drift_job(bot, base.TODAY)
+    return bot
+
+
+@pytest.mark.asyncio
+async def test_reminder_judged_after_selector_update(
+    src: Sources, db_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """當日收盤紀錄已寫入且體制 A：以真實配置解析判定，不是一律靜音。"""
+    bot = await _run_at_close(src, monkeypatch, (date(2026, 12, 22), base.TODAY))
+    bot.queue_dm.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_reminder_muted_without_today_close_row(
+    src: Sources, db_conn: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot = await _run_at_close(
+        src, monkeypatch, (date(2026, 12, 21), date(2026, 12, 22))
+    )
+    bot.queue_dm.assert_not_awaited()
+    assert _state() is None
+
+
+@pytest.mark.asyncio
+async def test_scanner_filter_error_is_muted(db_conn: Any) -> None:
+    world, bot = _World(), _bot()
+    with patch.object(
+        svc, "filter_scanner_users", new=AsyncMock(side_effect=RuntimeError("boom"))
+    ):
+        await _run(world, bot, DAY1)
+    bot.queue_dm.assert_not_awaited()
+    assert _state() is None
+
+
+@pytest.mark.asyncio
+async def test_scanner_default_on_conflict_is_muted(db_conn: Any) -> None:
+    """未寫任何掃描設定（預設開啟）且配置衝突 → 靜音。"""
+    world, bot = _World(), _bot()
+    world.boxx_floor = 0.30
+    await _run(world, bot, DAY1)
+    bot.queue_dm.assert_not_awaited()
+    assert _state() is None

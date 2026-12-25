@@ -93,7 +93,6 @@ def _snapshot(
         boxx_shares=None,
         boxx_price=None,
         held_qty={},
-        red_line=0.0,
         unknown_reasons=(),
         cash=cash,
         rotation_legs=_legs() if legs is None else legs,
@@ -720,7 +719,7 @@ async def test_plan_json_round_trip(src: Sources) -> None:
         assert parsed.quantities == {"BOXX": 1000.0, "SPY": spy, "QQQ": qqq}
         assert parsed.orders == {(s, side) for s, side, _ in _orders(decision)}
         data = json.loads(decision.plan_json)
-        assert set(data) == {"v", "quantities", "orders"}
+        assert set(data) == {"v", "quantities", "sellable", "blocked", "orders"}
         assert all(set(o) == {"symbol", "side", "shares"} for o in data["orders"])
         for secret in ("123456", "7890", "500.0", "400.0"):
             assert secret not in decision.plan_json

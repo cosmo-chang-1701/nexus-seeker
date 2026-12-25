@@ -16,7 +16,6 @@ from datetime import date, datetime
 from typing import Optional
 
 from market_analysis.push_engine.capital_guard import (
-    boxx_after_buy_pct,
     check_regime_b_cap,
 )
 from market_analysis.push_engine.clock import TAIL_WINDOW_ET, is_within, to_et
@@ -85,8 +84,6 @@ class Ch2Inputs:
     active_stage0: tuple[tuple[str, float], ...] = ()
     # 以下為體制 B 合併檢核輸入；None 表示未知（阻擋），確實沒有時傳 0.0／()
     rs_leader_pct: Optional[float] = None
-    boxx_shares: Optional[float] = None
-    boxx_price: Optional[float] = None
     open_stop_loss_pcts: Optional[tuple[Optional[float], ...]] = None
 
 
@@ -297,9 +294,6 @@ def evaluate_channel2(
         tuple(p for _, p in inputs.active_stage0),
         inputs.rs_leader_pct,
         pct,
-        boxx_after_pct=boxx_after_buy_pct(
-            inputs.boxx_shares, inputs.boxx_price, shares * inputs.spot, inputs.nav
-        ),
         existing_stop_loss_pcts=inputs.open_stop_loss_pcts,
         candidate_stop_loss_pct=max_loss,
         profile=profile,

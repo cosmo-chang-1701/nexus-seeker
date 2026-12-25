@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from market_analysis.regime_allocation import EntryFundingPlan, RotationOrder
 from market_analysis.push_engine.card_payload import (
     CardRefused,
     ComplianceSnapshot,
@@ -26,6 +27,12 @@ from market_analysis.push_engine.ch1_mechanisms import (
 from market_analysis.push_engine.common import EntryEvaluation
 
 NOW = datetime(2026, 12, 4, 17, 0, tzinfo=timezone.utc)
+
+
+def _boxx_plan(boxx_shares: int, price: float = 118.5) -> EntryFundingPlan:
+    """只賣 BOXX 的籌資方案。"""
+    sells = (RotationOrder("BOXX", "SELL", boxx_shares),) if boxx_shares else ()
+    return EntryFundingPlan(True, 0.0, sells, boxx_shares * price, None, None, (), ())
 
 
 def _eval(**over: Any) -> EntryEvaluation:
@@ -70,7 +77,7 @@ def _p1(nav: float = 100_000.0, **over: Any) -> P1CardPayload:
         _eval(**over),
         generated_at=NOW,
         funding=FundingInstruction(
-            boxx_shares_to_sell=26, boxx_price=118.5, buy_shares=30, limit_price=100.0
+            plan=_boxx_plan(26), buy_shares=30, limit_price=100.0
         ),
         compliance=ComplianceSnapshot(
             is_odd_lot=True,

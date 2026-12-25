@@ -26,7 +26,6 @@ from market_analysis.regime_profile import (
 )
 from market_analysis.wall_break import T1StructureMetrics
 from market_analysis.wall_break_entry import T1Card
-from services.account_snapshot import AccountSnapshot
 from services.wall_break_entry_service import build_t1_user_card
 from tests.unit.test_push_engine_dry_run import (
     _KEEP_CPI,
@@ -48,6 +47,7 @@ from tests.unit.test_push_engine_dry_run_ch1 import (
     evaluation,
     run,
 )
+from tests.unit.test_wall_break_entry import funding_sources, t1_snapshot
 from tests.unit.test_wall_break_entry_service import NOW, _decide, sources
 
 __all__ = ["c", "h"]
@@ -95,6 +95,7 @@ async def _t1_card(
     mdd_state: str = "NORMAL",
     nav: float = 150000.0,
     boxx_shares: float = 1000.0,
+    floor: float = 0.40,
 ) -> T1Card:
     """flip 590：spot 600 為體制 A（緩衝 +1.69%），596.5 為 +1.10%，585 為體制 B。"""
     regime_inputs = AsyncMock(
@@ -102,7 +103,7 @@ async def _t1_card(
             spy_spot=spot, gamma_flip=590.0, vix=15.0, vts_ratio=vts
         )
     )
-    snap = AccountSnapshot(nav, boxx_shares, 115.0, {"ABC": 0.0}, 13000.0, ())
+    snap = t1_snapshot({"ABC": 0.0}, nav=nav, boxx_shares=boxx_shares)
     metrics = T1StructureMetrics(1604.0, 1413.0, 106.0, 92.9, 10.0, 9.29, 100.0)
     row = {"trade_date": "2026-11-30", "old_wall": 99.0}
     overrides: dict[str, Any] = {
@@ -110,7 +111,7 @@ async def _t1_card(
         _MDD: AsyncMock(return_value=SimpleNamespace(state=mdd_state)),
         f"{_S}.load_account_snapshot": AsyncMock(return_value=snap),
     }
-    with sources(**overrides):
+    with sources(**overrides), funding_sources(floor):
         decision = await _decide(now=NOW)
         return await build_t1_user_card(
             None,
@@ -137,7 +138,7 @@ _BASELINE_LINE = (
     "｜同日停損鎖：無｜非總經淨空窗"
     "｜MDD 等級：正常"
     "｜通道 1 槽位 1/2"
-    "｜BOXX 佔比 74.6%（下限 ≥ 40%）"
+    "｜BOXX＋現金 74.7%（下限 ≥ 40%）｜整組計 1 筆主動交易"
 )
 
 
@@ -158,7 +159,7 @@ async def test_t1_baseline_state_does_not_query_unlock() -> None:
 async def test_t1_aggressive_state_regime_a_unlocked() -> None:
     # spot=597.1 -> 緩衝 +1.20% (> +1.0%, 仍 <= +1.5%) 且 VTS=0.95 → 積極權益仍解鎖
     with selector():
-        card = await _t1_card(spot=597.1, vts=0.95)
+        card = await _t1_card(spot=597.1, vts=0.95, floor=0.20)
     assert card.tier == "P1"
     assert "目標百股 40% = 40 股" in card.body_lines[0]
     line = _compliance(card)
@@ -167,10 +168,13 @@ async def test_t1_aggressive_state_regime_a_unlocked() -> None:
 
 
 async def test_t1_aggressive_boxx_floor_and_yellow_label() -> None:
-    # 買後 BOXX 約 30%：低於基準 40%、高於擴張 20%
+    # 買後 BOXX 約 22%：下限取自配置目標（此處 20%），與參數組無關
     with selector():
         card = await _t1_card(
-            nav=100000.0, boxx_shares=300.0, mdd_state="YELLOW_COOLDOWN"
+            nav=100000.0,
+            boxx_shares=300.0,
+            mdd_state="YELLOW_COOLDOWN",
+            floor=0.20,
         )
     assert card.tier == "P1"
     assert "20 股" in card.body_lines[0]
@@ -236,7 +240,8 @@ async def test_ch1_aggressive_profile_reaches_evaluator_and_card(
     card = c.ch1_rows()[0]["payload"]["card"]
     assert "買入 40 股" in card["items"][0]
     assert "通道 1 槽位 1/3" in card["items"][4]
-    assert "下限 ≥ 20%" in card["items"][4]
+    # 下限取自配置目標，與參數組無關
+    assert "下限 ≥ 0%" in card["items"][4]
 
 
 # ════════════════════════════════════════════════════════════════════

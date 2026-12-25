@@ -1,9 +1,18 @@
+from contextlib import contextmanager
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Optional
+from unittest.mock import AsyncMock, patch
 
 from cogs.embed_builders.wall_break_embeds import create_wall_break_t1_entry_embed
 from market_analysis.push_engine.clock import ET_TZ
+from market_analysis.regime_allocation import (
+    AllocationTarget,
+    EntryFundingPlan,
+    LegInput,
+    plan_entry_funding,
+)
 from market_analysis.push_engine.router import Regime, RegimeDecision
 from market_analysis.push_engine.silence_gate import MacroEvent, SessionContext
 from market_analysis.wall_break import (
@@ -22,6 +31,8 @@ from market_analysis.wall_break_entry import (
     evaluate_t1_entry_gates,
     plan_t1_funding,
 )
+from services.account_snapshot import AccountSnapshot
+from tests.unit.test_push_engine_dry_run_ch1 import ok_allocation, rotation_legs
 
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=ET_TZ)
 SESSION = SessionContext(True, time(9, 30), time(16, 0))
@@ -66,18 +77,78 @@ METRICS = T1StructureMetrics(1604.0, 1413.0, 106.0, 92.9, 10.0, 9.29, 100.0)
 STRUCTURE = T1Structure("ABC", "2026-11-30", 99.0, METRICS)
 
 
-def account(**kw: Any) -> T1AccountInputs:
+def account(
+    boxx_shares: float = 1000.0,
+    boxx_price: Optional[float] = 115.0,
+    floor: float = 0.40,
+    **kw: Any,
+) -> T1AccountInputs:
+    nav = kw.get("nav", 150000.0)
+    target = AllocationTarget(True, floor, 0.1, True, True, False, ())
+
+    def fund(buy_usd: float) -> EntryFundingPlan:
+        return plan_entry_funding(
+            target,
+            nav=nav,
+            spendable_cash=0.0,
+            locked_cash=0.0,
+            collateral_gap_usd=0.0,
+            buy_usd=buy_usd,
+            boxx=LegInput("BOXX", boxx_shares, boxx_price, 0.0),
+            spy=LegInput("SPY", 0.0, 600.0, 0.0),
+            qqq=LegInput("QQQ", 0.0, 500.0, 0.0),
+        )
+
     base = T1AccountInputs(
-        150000.0,
-        1000.0,
-        115.0,
-        0.0,
-        13000.0,
-        (),
+        nav=150000.0,
+        symbol_held_qty=0.0,
+        unknown_reasons=(),
+        fund=fund,
+        boxx_floor_pct=floor * 100.0,
         mdd_level="NORMAL",
         ch1_slots_used=0,
     )
     return replace(base, **kw)
+
+
+def t1_snapshot(
+    held_qty: dict[str, Optional[float]],
+    nav: float = 150000.0,
+    boxx_shares: float = 1000.0,
+    cash: float = 0.0,
+) -> AccountSnapshot:
+    return AccountSnapshot(
+        nav,
+        boxx_shares,
+        115.0,
+        held_qty,
+        (),
+        cash=cash,
+        rotation_legs=rotation_legs(115.0, boxx_shares),
+        short_put_collateral=0.0,
+    )
+
+
+@contextmanager
+def funding_sources(floor: float = 0.40) -> Iterator[None]:
+    """服務層的配置目標與資金帳本假來源（下限 `floor`、帳本為空）。"""
+    wes = "services.wall_break_entry_service"
+    tracker = "services.core_rotation_target_tracker"
+    with (
+        patch(f"{wes}.load_live_market_context", new=AsyncMock()),
+        patch(
+            f"{wes}.resolve_user_allocation",
+            new=AsyncMock(return_value=ok_allocation(floor)),
+        ),
+        patch(f"{wes}.record_target_key", new=AsyncMock()),
+        patch(
+            f"{tracker}.record_funding_instruction", new=AsyncMock(return_value=True)
+        ),
+        patch(
+            f"{tracker}.release_funding_instruction", new=AsyncMock(return_value=True)
+        ),
+    ):
+        yield
 
 
 def card_for(
@@ -179,10 +250,10 @@ def test_p1_all_gates_pass_card_layout() -> None:
     assert len(card.body_lines) == 6
     body = "\n".join(card.body_lines)
     for part in (
-        "賣出 27 股 BOXX（約 $3,105.00）",
+        "賣出 BOXX 27 股",
         "@ $100.00",
         "佔總資金 2.00%",
-        "剩餘 BOXX $111,895.00 覆蓋 $13,000 紅線",
+        "BOXX＋現金 74.7%（下限 ≥ 40%）",
         "STOP MARKET @ $98.00（寬度 -2.00%",
         "R/R = 3.00",
         "單筆最大止損 $60.00（佔總資金 0.04%）",
@@ -316,11 +387,11 @@ def test_funding_nav_unknown_p2() -> None:
 
 
 def test_funding_boxx_insufficient_p2() -> None:
-    assert_funding_p2(account(boxx_shares=10.0), "BOXX 持股不足：需賣出 27 股")
+    assert_funding_p2(account(boxx_shares=10.0), "BOXX 低於下限")
 
 
-def test_funding_red_line_breach_p2() -> None:
-    assert_funding_p2(account(boxx_shares=130.0), "資金紅線")
+def test_funding_floor_breach_p2() -> None:
+    assert_funding_p2(account(boxx_shares=540.0), "可改以 20 股建倉")
 
 
 def test_funding_already_held_p2() -> None:
@@ -332,7 +403,7 @@ def test_funding_holdings_unknown_p2() -> None:
 
 
 def test_funding_boxx_price_missing_p2() -> None:
-    assert_funding_p2(account(boxx_price=None), "BOXX 報價缺失")
+    assert_funding_p2(account(boxx_price=None), "持倉股數或價格缺漏")
 
 
 def test_metrics_missing_forces_p2() -> None:

@@ -60,6 +60,7 @@ from market_analysis.mdd_guard import (
     STATE_RED,
     STATE_YELLOW,
     DrawdownReading,
+    MddSnapshot,
     MddState,
     MddTransition,
     MddView,
@@ -173,6 +174,29 @@ async def last_ok_snapshot_date(user_id: int, today: date) -> Optional[date]:
 async def has_eod_reading(user_id: int, trading_date: date) -> bool:
     """該交易日收盤是否算得出回撤讀值；否則 `last_dd` 沿用舊值。讀取失敗直接拋出。"""
     return await asyncio.to_thread(_eod_reading_sync, user_id, trading_date) is not None
+
+
+def _last_eod_reading_date_sync(user_id: int, today: date) -> Optional[date]:
+    from services.downside_risk_service import load_mdd_snapshots
+
+    limit = today.isoformat()
+    snaps = [s for s in load_mdd_snapshots(user_id) if s.date <= limit]
+    for end in range(len(snaps), 0, -1):
+        last = snaps[end - 1]
+        if not last.ok:
+            continue
+        day = date.fromisoformat(last.date)
+        if not market_time.is_nyse_trading_day(day):
+            continue
+        window = snaps[max(0, end - MDD_WINDOW_SIZE - 1) : end]
+        if _reading_at(window, day) is not None:
+            return day
+    return None
+
+
+async def last_eod_reading_date(user_id: int, today: date) -> Optional[date]:
+    """today（含）以前最近一個算得出回撤讀值的交易日；查無回 None，讀取失敗直接拋出。"""
+    return await asyncio.to_thread(_last_eod_reading_date_sync, user_id, today)
 
 
 # ---------------------------------------------------------------------------
@@ -678,6 +702,13 @@ def _eod_reading_sync(user_id: int, trading_date: date) -> Optional[DrawdownRead
         for s in load_mdd_snapshots(user_id, MDD_WINDOW_SIZE + 1)
         if s.date <= date_str
     ]
+    return _reading_at(snaps, trading_date)
+
+
+def _reading_at(
+    snaps: list[MddSnapshot], trading_date: date
+) -> Optional[DrawdownReading]:
+    date_str = trading_date.isoformat()
     # 本日列缺漏或不完整時不得以前一日讀值轉換狀態
     if not snaps or snaps[-1].date != date_str or not snaps[-1].ok:
         return None

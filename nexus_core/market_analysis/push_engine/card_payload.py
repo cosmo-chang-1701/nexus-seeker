@@ -59,6 +59,7 @@ from market_analysis.push_engine.common import (
 from market_analysis.push_engine.silence_gate import (
     DAILY_CIRCUIT_BREAKER_MAX_TRADES,
 )
+from market_analysis.regime_allocation import EntryFundingPlan
 from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
     RegimeRiskProfile,
@@ -205,10 +206,9 @@ def _wall(value: Optional[float]) -> str:
 
 @dataclass(frozen=True)
 class FundingInstruction:
-    """資金調度：賣出 BOXX 以限價買入標的。"""
+    """資金調度：依籌資方案（現金、BOXX、SPY／QQQ）以限價買入標的。"""
 
-    boxx_shares_to_sell: int
-    boxx_price: float
+    plan: EntryFundingPlan
     buy_shares: int
     limit_price: float
 
@@ -225,7 +225,8 @@ class ComplianceSnapshot:
     mdd_level: Optional[str] = None
     ch1_slots_used: Optional[int] = None
     ch1_slots_max: Optional[int] = None
-    boxx_after_pct: Optional[float] = None
+    reserve_after_pct: Optional[float] = None
+    boxx_floor_pct: Optional[float] = None  # 有值代表個股進場卡
     mid_price: bool = False
     regime_b_total_pct: Optional[float] = None
     ch2_count: Optional[int] = None
@@ -318,21 +319,6 @@ class ScheduleCardPayload:
         }
 
 
-def boxx_shares_to_fund(amount: float, boxx_price: float) -> int:
-    """籌措 amount 美元所需賣出的 BOXX 股數（無條件進位）。
-
-    amount ≤ 0 代表不需籌資，回 0；金額或 BOXX 價格非有限、或價格 ≤ 0 時
-    拋出 CardRefused（不可把缺值當成「不需賣出」）。
-    """
-    if not (math.isfinite(amount) and math.isfinite(boxx_price)):
-        raise CardRefused("籌資金額或 BOXX 價格無效，拒絕出卡")
-    if boxx_price <= 0:
-        raise CardRefused("BOXX 價格必須為正，拒絕出卡")
-    if amount <= 0:
-        return 0
-    return int(math.ceil(amount / boxx_price))
-
-
 def _compliance_line(
     compliance: ComplianceSnapshot,
     *,
@@ -378,10 +364,6 @@ def _compliance_line(
         used, slots_max = compliance.ch1_slots_used, compliance.ch1_slots_max
         if used is not None and slots_max is not None:
             parts.append(f"通道 1 槽位 {used}/{slots_max}")
-        boxx = compliance.boxx_after_pct
-        if boxx is not None and math.isfinite(boxx):
-            floor = profile.ch1_boxx_min_nav_pct
-            parts.append(f"BOXX 佔比 {boxx:.1f}%（下限 ≥ {floor:.0f}%）")
         if compliance.mid_price:
             parts.append(f"中價位效率標的（${MID_PRICE_MIN:.0f}–${MID_PRICE_MAX:.0f}）")
     total = compliance.regime_b_total_pct
@@ -419,7 +401,36 @@ def _compliance_line(
             )
         hy_items.append(format_hy_oas_metrics_summary(hy_state))
         parts.append(" / ".join(hy_items))
+    parts.extend(
+        entry_reserve_parts(
+            compliance.reserve_after_pct,
+            compliance.boxx_floor_pct,
+            compliance.active_trades_today,
+        )
+    )
     return " ｜ ".join(parts)
+
+
+def entry_reserve_parts(
+    reserve_after_pct: Optional[float],
+    boxx_floor_pct: Optional[float],
+    active_trades_today: int,
+) -> list[str]:
+    """個股進場卡的資金水位與單日額度提示；無下限（非進場卡）回傳空清單。"""
+    if boxx_floor_pct is None or not math.isfinite(boxx_floor_pct):
+        return []
+    after = (
+        MISSING_TEXT
+        if reserve_after_pct is None or not math.isfinite(reserve_after_pct)
+        else f"{reserve_after_pct:.1f}%"
+    )
+    parts = [
+        f"BOXX＋現金 {after}（下限 ≥ {boxx_floor_pct:.0f}%）",
+        "整組計 1 筆主動交易",
+    ]
+    if active_trades_today > 0:
+        parts.append("今日已有主動交易：請先更新持股與現金再下單")
+    return parts
 
 
 def _p1_stage_text(
@@ -467,16 +478,36 @@ def _sto_cap_inline(status: Optional[str], strike: Optional[float]) -> str:
     return f" ｜ STO {clean_status}（{label}{strike_text}）"
 
 
+def funding_sources_text(plan: EntryFundingPlan) -> str:
+    """籌資來源文字：使用現金與各檔賣出股數；方案被拒或異常一律拒絕出卡。"""
+    if not plan.ok:
+        raise CardRefused("籌資方案被拒，拒絕出卡")
+    if not math.isfinite(plan.cash_usd) or plan.cash_usd < 0:
+        raise CardRefused("籌資現金金額無效，拒絕出卡")
+    # 現金為零且有賣單時不列現金段
+    cash_text = _money(plan.cash_usd)
+    parts = [] if plan.sells and cash_text == _money(0.0) else [f"使用現金 {cash_text}"]
+    for order in plan.sells:
+        if order.side != "SELL" or order.shares <= 0:
+            raise CardRefused("籌資賣單無效，拒絕出卡")
+        parts.append(f"賣出 {order.symbol} {order.shares} 股")
+    text = " ＋ ".join(parts)
+    if plan.cc_locked:
+        locked = "、".join(f"{symbol} {shares} 股" for symbol, shares in plan.cc_locked)
+        text += f"（CC 鎖定或鎖定狀態未知：{locked}）"
+    return text
+
+
 def _funding_line(funding: FundingInstruction, symbol: str) -> str:
-    if funding.buy_shares <= 0 or funding.boxx_shares_to_sell < 0:
+    if funding.buy_shares <= 0:
         raise CardRefused("資金調度股數無效，拒絕出卡")
-    for v in (funding.boxx_price, funding.limit_price):
-        if not math.isfinite(v) or v <= 0:
-            raise CardRefused("資金調度價格無效，拒絕出卡")
-    buy = f"限價買入 {symbol} {funding.buy_shares} 股 @ {_money(funding.limit_price)}"
-    if funding.boxx_shares_to_sell == 0:
-        return f"無需賣出 BOXX → {buy}"
-    return f"賣出 BOXX {funding.boxx_shares_to_sell} 股 → {buy}"
+    if not math.isfinite(funding.limit_price) or funding.limit_price <= 0:
+        raise CardRefused("資金調度價格無效，拒絕出卡")
+    return (
+        f"{funding_sources_text(funding.plan)} → 限價買入 {symbol} "
+        f"{funding.buy_shares} 股 @ {_money(funding.limit_price)}"
+        "（下單後請先更新持股與現金）"
+    )
 
 
 def build_p1_card(

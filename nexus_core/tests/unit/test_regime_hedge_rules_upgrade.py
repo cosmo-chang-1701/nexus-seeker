@@ -155,7 +155,7 @@ def test_core_100_plus_shares_priority_and_basis_divergence_suppression() -> Non
     )
     assert [leg.symbol for leg in confirmed.legs] == ["SPXU"]
     assert confirmed.core_hedge_priority_note is not None
-    assert "BOXX" in confirmed.core_hedge_priority_note
+    assert "資金依體制配置目標" in confirmed.core_hedge_priority_note
     assert "Protective Put" in confirmed.core_hedge_priority_note
 
     # 未確認（存在個股／板塊基差背離）：壓抑 -3x，全數轉 BOXX／Protective Put

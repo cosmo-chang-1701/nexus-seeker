@@ -30,6 +30,7 @@ from tests.unit.test_push_engine_dry_run_ch1 import (
     Ch1Harness,
     c,
     evaluation,
+    ok_allocation,
     run,
 )
 
@@ -131,7 +132,7 @@ async def test_second_slot_would_push(c: Ch1Harness, w: Wiring) -> None:
     assert row["priority"] == "P1"
     assert "MDD 等級：正常" in item5(row)
     assert "通道 1 槽位 2/2" in item5(row)
-    assert "BOXX 佔比 " in item5(row)
+    assert "BOXX＋現金 " in item5(row)
 
 
 async def test_holdings_not_admitted_by_t1_do_not_use_slots(
@@ -151,7 +152,8 @@ async def test_two_held_slots_full(c: Ch1Harness, w: Wiring) -> None:
 
 
 async def test_boxx_floor_blocks(c: Ch1Harness, w: Wiring) -> None:
-    # BOXX 買後 = (1000 - 27) * 115 / 300000 = 37.3%
+    # 下限 38%：300000 × 38% = 114000，BOXX 115000 只能動用 1000 → 最多 9 股
+    c.allocation = ok_allocation(0.38)
     original = c._account
 
     async def account(*args: Any, **kwargs: Any) -> Any:
@@ -161,7 +163,7 @@ async def test_boxx_floor_blocks(c: Ch1Harness, w: Wiring) -> None:
     with patch(f"{N}.load_account_snapshot", side_effect=account):
         row = await one(c)
     assert row["verdict"] == "INFO"
-    assert any("低於 40% 下限" in r for r in row["reasons"])
+    assert "可改以 9 股建倉" in row["reasons"]
 
 
 async def test_third_entry_in_same_tick_blocked(c: Ch1Harness, w: Wiring) -> None:
@@ -184,11 +186,12 @@ async def test_yellow_buys_15_single_slot_slow_bull(c: Ch1Harness, w: Wiring) ->
     assert "通道 1 槽位 1/1" in items[4]
 
 
-async def test_red_lockout_silences_new_position(c: Ch1Harness, w: Wiring) -> None:
+async def test_red_lockout_builds_no_card(c: Ch1Harness, w: Wiring) -> None:
     w.state, w.red = "RED_LOCKOUT", True
     row = await one(c)
-    assert row["verdict"] == "SILENCED"
-    assert "MDD 紅燈鎖定：禁止新倉推播" in row["reasons"]
+    assert row["verdict"] == "INFO"
+    assert row["reasons"] == ["MDD 紅燈鎖定：禁止新倉"]
+    assert "card" not in row["payload"]
 
 
 async def test_red_view_without_gate_lock_still_blocked(
@@ -249,9 +252,9 @@ async def test_daily_counters_red_lockout_and_failure_fallback(
     assert push_state.MODE_DRY_RUN == ch1.MODE
 
 
-@pytest.mark.parametrize(("cash", "scenario"), [(None, "A"), (50000.0, "B")])
+@pytest.mark.parametrize(("cash", "scenario"), [(0.0, "A"), (50000.0, "B")])
 async def test_card_shows_cash_scenario_from_account(
-    c: Ch1Harness, w: Wiring, cash: Optional[float], scenario: str
+    c: Ch1Harness, w: Wiring, cash: float, scenario: str
 ) -> None:
     original = c._account
 

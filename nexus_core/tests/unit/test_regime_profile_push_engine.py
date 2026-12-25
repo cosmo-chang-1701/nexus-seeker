@@ -6,11 +6,17 @@ import math
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from itertools import product
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import pytest
 
 from cogs.trading.push_engine_dry_run import _has_stop_market_protection
+from market_analysis.regime_allocation import (
+    AllocationTarget,
+    EntryFundingPlan,
+    LegInput,
+    plan_entry_funding,
+)
 from market_analysis.push_engine import capital_guard as cg
 from market_analysis.push_engine import channel1_right_side as c1
 from market_analysis.push_engine import channel2_stage0 as c2
@@ -119,8 +125,6 @@ def _ch2(**kw: Any) -> c2.Ch2Inputs:
         earnings_date=date(2027, 1, 20),
         quality=QUALITY,
         rs_leader_pct=0.0,
-        boxx_shares=1000.0,
-        boxx_price=100.0,
         open_stop_loss_pcts=(),
     )
     return replace(base, **kw)
@@ -142,8 +146,6 @@ def _ch3(**kw: Any) -> c3.Ch3Inputs:
         quality=QUALITY,
         rs_leader_active_ticker=None,
         stage0_pcts=(),
-        boxx_shares=1000.0,
-        boxx_price=100.0,
         open_stop_loss_pcts=(),
     )
     return replace(base, **kw)
@@ -165,6 +167,7 @@ def _ch4(**kw: Any) -> c4.Ch4Inputs:
         quality=QUALITY,
         catalyst=c4.CatalystEvidence(tier1_bank_upgrade=True),
         current_non_boxx_equity=0.0,
+        core_index_equity=0.0,
         rolling_30d_mdd=-0.01,
         mdd_level="NORMAL",
     )
@@ -192,36 +195,55 @@ def _exemption(mdd: float) -> sg.Ch4MacroExemptionInputs:
 
 
 # ---------- 基準組逐字不變（字串擷取自改動前版本） ----------
+def _fund(
+    boxx_shares: Any, boxx_price: Any, nav: Any, floor: float
+) -> Callable[[float], EntryFundingPlan]:
+    """以真實籌資規則組出 `fund`：無現金、只可動用 BOXX 下限以上部分。"""
+    target = AllocationTarget(True, floor, 0.0, True, True, False, ())
+
+    def fund(buy_usd: float) -> EntryFundingPlan:
+        return plan_entry_funding(
+            target,
+            nav=nav,
+            spendable_cash=0.0,
+            locked_cash=0.0,
+            collateral_gap_usd=0.0,
+            buy_usd=buy_usd,
+            boxx=LegInput("BOXX", boxx_shares, boxx_price, 0.0),
+            spy=LegInput("SPY", 0.0, 600.0, 0.0),
+            qqq=LegInput("QQQ", 0.0, 500.0, 0.0),
+        )
+
+    return fund
+
+
 def test_baseline_capital_guard_strings() -> None:
     def reasons(boxx_shares: float) -> tuple[str, ...]:
         return cg.evaluate_regime_a_capital(
             spot=100.0,
             nav=100_000.0,
-            boxx_shares=boxx_shares,
-            boxx_price=100.0,
+            fund=_fund(boxx_shares, 100.0, 100_000.0, 0.40),
             slots_used=0,
             mdd_level="NORMAL",
         ).reasons
 
     assert reasons(420.0) == (
-        "買入後 BOXX 佔比 39.00% 低於 40% 下限",
-        "可改以 20 股建倉（維持 BOXX ≥ 40%）",
+        "可動用資金不足，無法籌足整筆買進款",
+        "可改以 20 股建倉",
     )
     assert reasons(300.0) == (
-        "買入後 BOXX 佔比 27.00% 低於 40% 下限",
-        "BOXX 已低於 40% 下限，無可建倉股數",
+        "BOXX 低於下限，須先完成核心輪動",
+        "無可建倉股數",
     )
     assert cg.check_regime_b_cap(
         (6.0, 6.0),
         10.0,
         6.0,
-        boxx_after_pct=70.0,
         existing_stop_loss_pcts=(0.5, 0.5, 0.5),
         candidate_stop_loss_pct=0.2,
     ).reasons == (
         "體制 B 雙軌曝險上限：新增後合計 28.00% 超過 22%"
         "（通道2 12.00%・通道3 10.00%・本筆 6.00%）",
-        "體制 B 買進後 BOXX 佔比 70.00% 低於 78% 下限",
         "體制 B 停損虧損合計 1.70% NAV 超過 1.4% 上限",
     )
     assert cg.regime_b_line(18.0, 2, 2, 1, 1) == (
@@ -244,7 +266,7 @@ def test_baseline_router_and_channel_strings() -> None:
     assert c2.evaluate_channel2(full, REGIME_B, TAIL).reasons == (
         "第 0 段持有標的已達 2 檔，自動靜音",
     )
-    small = _ch2(nav=1_000.0, boxx_shares=10.0)
+    small = _ch2(nav=1_000.0)
     assert c2.evaluate_channel2(small, REGIME_B, TAIL).reasons == (
         "部位否決：受單筆 6%／總 12%／虧損 0.2% NAV 上限，可買股數 < 1",
     )
@@ -267,7 +289,7 @@ def test_baseline_channel3_strings() -> None:
     assert c3.evaluate_channel3(_ch3(atr_15m=6.0), REGIME_B, NOON).reasons == (
         "停損寬度 11.43% 超過上限 10.0%",
     )
-    tiny = _ch3(nav=500.0, boxx_shares=5.0)
+    tiny = _ch3(nav=500.0)
     assert c3.evaluate_channel3(tiny, REGIME_B, NOON).reasons == (
         "可買股數為 0（NAV 不足以滿足 10% 資金與 1% 風險上限）",
     )
@@ -344,12 +366,13 @@ def test_expanded_ch1_limits() -> None:
 
 
 def test_expanded_regime_a_capital_slots_and_boxx_floor() -> None:
-    def check(profile: RegimeRiskProfile, boxx: float, used: int) -> cg.RegimeACheck:
+    def check(
+        profile: RegimeRiskProfile, boxx: float, used: int, floor: float = 0.20
+    ) -> cg.RegimeACheck:
         return cg.evaluate_regime_a_capital(
             spot=100.0,
             nav=100_000.0,
-            boxx_shares=boxx,
-            boxx_price=100.0,
+            fund=_fund(boxx, 100.0, 100_000.0, floor),
             slots_used=used,
             mdd_level="NORMAL",
             profile=profile,
@@ -362,8 +385,8 @@ def test_expanded_regime_a_capital_slots_and_boxx_floor() -> None:
     low = check(AGG, 220.0, 0)
     assert low.suggested_max_shares == 20
     assert low.reasons == (
-        "買入後 BOXX 佔比 18.00% 低於 20% 下限",
-        "可改以 20 股建倉（維持 BOXX ≥ 20%）",
+        "可動用資金不足，無法籌足整筆買進款",
+        "可改以 20 股建倉",
     )
 
 
@@ -423,14 +446,14 @@ def test_any_profile_sequence_never_exceeds_one_lot() -> None:
 # ---------- 通道 2 ----------
 def test_expanded_stage0_loss_cap() -> None:
     # 停損寬度 7.88%（≤ 8% 上限）；NAV 2 萬使各組虧損上限綁定
-    wide = _ch2(intraday_low=94.0, upper_target=140.0, nav=20_000.0, boxx_shares=200.0)
+    wide = _ch2(intraday_low=94.0, upper_target=140.0, nav=20_000.0)
     base = c2.evaluate_channel2(wide, REGIME_B, TAIL)
     expanded = c2.evaluate_channel2(wide, REGIME_B, TAIL, profile=AGG)
     assert base.target_shares == 5
     assert expanded.target_shares == 8
     assert expanded.max_loss_pct_nav is not None
     assert 0.20 < expanded.max_loss_pct_nav <= 0.35
-    small = _ch2(nav=1_000.0, boxx_shares=10.0)
+    small = _ch2(nav=1_000.0)
     assert c2.evaluate_channel2(small, REGIME_B, TAIL, profile=AGG).reasons == (
         "部位否決：受單筆 6%／總 15%／虧損 0.35% NAV 上限，可買股數 < 1",
     )
@@ -439,7 +462,6 @@ def test_expanded_stage0_loss_cap() -> None:
 def test_expanded_stage0_total_cap_never_binds() -> None:
     held = _ch2(
         nav=10_000.0,
-        boxx_shares=100.0,
         intraday_low=99.0,
         active_stage0=(("X", AGG.stage0_max_single_pct),),
         open_stop_loss_pcts=(0.0,),
@@ -475,7 +497,7 @@ def test_expanded_rs_strings_and_width_limit() -> None:
     watch = _ch3(spot=99.0, volume_breakout=False)
     note = c3.evaluate_channel3(watch, REGIME_B, NOON, profile=AGG).notes[0]
     assert "停損寬度 ≤ 7.5%" in note
-    tiny = _ch3(nav=500.0, boxx_shares=5.0)
+    tiny = _ch3(nav=500.0)
     assert c3.evaluate_channel3(tiny, REGIME_B, NOON, profile=AGG).reasons == (
         "可買股數為 0（NAV 不足以滿足 15% 資金與 1.1% 風險上限）",
     )
@@ -488,19 +510,26 @@ def test_regime_b_dual_track_cap_keeps_expanded_ch4_total_unbound() -> None:
         AGG.regime_b_max_total_pct + AGG.ch4_max_nominal_pct
         < AGG.regime_b_with_ch4_max_total_pct
     )
-    budget = cg.available_equity_budget("B", 100_000.0, 22_000.0, profile=AGG)
+    budget = cg.available_equity_budget(
+        "B", 100_000.0, 22_000.0, profile=AGG, core_index_equity=0.0
+    )
     assert budget is not None
     assert budget > 100_000.0 * AGG.ch4_max_nominal_pct / 100.0
 
 
 def test_expanded_equity_budget() -> None:
     assert cg.available_equity_budget(
-        "A", 100_000.0, 0.0, profile=AGG
+        "A", 100_000.0, 0.0, profile=AGG, core_index_equity=0.0
     ) == pytest.approx(80_000.0)
     assert cg.available_equity_budget(
-        "B", 100_000.0, 0.0, profile=AGG
+        "B", 100_000.0, 0.0, profile=AGG, core_index_equity=0.0
     ) == pytest.approx(35_000.0)
-    assert cg.available_equity_budget("C", 100_000.0, 0.0, profile=AGG) == 0.0
+    assert (
+        cg.available_equity_budget(
+            "C", 100_000.0, 0.0, profile=AGG, core_index_equity=0.0
+        )
+        == 0.0
+    )
 
 
 # ---------- 通道 4 倉位 ----------

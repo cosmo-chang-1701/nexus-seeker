@@ -19,7 +19,12 @@ import pytest
 import market_time
 from database.connection import execute_write_async, get_read_connection
 from database.orders import add_active_order
-from database.push_engine_state import MODE_LIVE, get_daily_state, mark_long_stopout
+from database.push_engine_state import (
+    MODE_DRY_RUN,
+    MODE_LIVE,
+    get_daily_state,
+    mark_long_stopout,
+)
 from database.wall_break import claim_t1_send, has_t1_sent
 from market_analysis.intraday_pipeline import IntradayScanPipeline
 from market_analysis.wall_break import (
@@ -37,6 +42,8 @@ from market_analysis.wall_break_entry import (
     evaluate_t1_entry_gates,
 )
 from services.account_snapshot import AccountSnapshot
+from tests.unit.test_push_engine_dry_run_ch1 import rotation_legs
+from tests.unit.test_wall_break_entry import funding_sources
 from services.wall_break_service import WallBreakOutcome
 from tests.unit.test_wall_break_entry import inputs
 
@@ -205,16 +212,25 @@ def _row(event_id: int = 1, **over: Any) -> dict[str, Any]:
 
 
 def _account(**over: Any) -> AccountSnapshot:
+    boxx_shares = over.pop("boxx_shares", 1000.0)
     values: dict[str, Any] = {
         "nav": 150000.0,
-        "boxx_shares": 1000.0,
+        "boxx_shares": boxx_shares,
         "boxx_price": 115.0,
         "held_qty": {"NVDA": 0.0},
-        "red_line": 13000.0,
         "unknown_reasons": (),
+        "cash": 0.0,
+        "rotation_legs": rotation_legs(115.0, boxx_shares),
+        "short_put_collateral": 0.0,
     }
     values.update(over)
     return AccountSnapshot(**values)
+
+
+@pytest.fixture(autouse=True)
+def _funding_sources() -> Any:
+    with funding_sources():
+        yield
 
 
 def _upgrade(now: datetime, event_id: int = 1, **kw: Any) -> WallBreakOutcome:
@@ -646,3 +662,86 @@ async def test_post_1520_settlement_card_uses_window_reason_and_ended_hint() -> 
     assert "資金條件滿足" not in text
     assert "已結束" in text and "不再自動重估" in text
     assert "內自動重估" not in text
+
+
+# ------------------------------------------------------------------ T+1 資金帳本接線
+
+_T1_KEY = "push_live_t1_p1_7_NVDA_20261130"
+_TRACKER = "services.core_rotation_target_tracker"
+
+
+def _quota_used() -> int:
+    return get_daily_state(7, MODE_DRY_RUN, "2026-12-01").active_trades_today
+
+
+async def test_t1_funding_recorded_before_notify() -> None:
+    order: list[str] = []
+
+    def _log(name: str) -> bool:
+        order.append(name)
+        return True
+
+    record = AsyncMock(side_effect=lambda *a: _log("record"))
+    sent = AsyncMock(side_effect=lambda *a, **k: _log("notify"))
+    with patch(f"{_TRACKER}.record_funding_instruction", new=record):
+        await _push(_settle(_at(11, 40)), _at(11, 40), sent=sent)
+    assert order == ["record", "notify"]
+    assert record.await_args is not None
+    user_id, day, card_id, orders, quantities = record.await_args.args
+    assert (user_id, day, card_id) == (7, _at(11, 40).date(), _T1_KEY)
+    assert card_id == _last(sent)[1]["dedup_key"]
+    assert [o.side for o in orders] == ["SELL", "BUY"]
+    assert (orders[-1].symbol, orders[-1].shares > 0) == ("NVDA", True)
+    assert quantities["BOXX"] == 1000.0
+
+
+@pytest.mark.parametrize("failure", [False, RuntimeError("db")])
+async def test_t1_record_failure_releases_claim_and_quota(failure: Any) -> None:
+    used_at_record: list[int] = []
+
+    async def record(*args: Any) -> bool:
+        used_at_record.append(_quota_used())
+        if isinstance(failure, Exception):
+            raise failure
+        return bool(failure)
+
+    with patch(f"{_TRACKER}.record_funding_instruction", new=record):
+        sent, _ = await _push(_settle(_at(11, 40)), _at(11, 40))
+    sent.assert_not_called()
+    # 記錄當下額度已認領，失敗後退回
+    assert used_at_record == [1]
+    assert _quota_used() == 0
+    assert _sent_rows() == []
+
+
+async def test_t1_notify_false_releases_funding_ledger() -> None:
+    record = AsyncMock(return_value=True)
+    release = AsyncMock(return_value=True)
+    with patch(f"{_TRACKER}.record_funding_instruction", new=record), patch(
+        f"{_TRACKER}.release_funding_instruction", new=release
+    ):
+        await _push(
+            _settle(_at(11, 40)),
+            _at(11, 40),
+            sent=AsyncMock(return_value=False),
+        )
+    assert record.await_args is not None
+    release.assert_awaited_once_with(7, record.await_args.args[1], _T1_KEY)
+    assert _quota_used() == 0 and _sent_rows() == []
+
+
+async def test_t1_notify_exception_keeps_funding_ledger() -> None:
+    record = AsyncMock(return_value=True)
+    release = AsyncMock(return_value=True)
+    with patch(f"{_TRACKER}.record_funding_instruction", new=record), patch(
+        f"{_TRACKER}.release_funding_instruction", new=release
+    ):
+        sent, _ = await _push(
+            _settle(_at(11, 40)),
+            _at(11, 40),
+            sent=AsyncMock(side_effect=RuntimeError("boom")),
+        )
+    sent.assert_awaited_once()
+    record.assert_awaited_once()
+    release.assert_not_awaited()
+    assert _quota_used() == 1 and _sent_rows() == [(1, "P1")]

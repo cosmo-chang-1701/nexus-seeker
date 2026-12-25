@@ -5,16 +5,19 @@
 之後呼叫：對 `target_equity_pct ≥ 0` 的使用者比較實際股票占比與目標，偏離 ≥ 5 pp 時經
 `risk_allocation_drift` 頻道推播；第一天超標一次、之後仍超標則每個新月份的第一次執行再推。
 固定比例、不擇時：總經狀態只顯示於註記。
+固定目標與當下的體制配置衝突（差距超過 5 pp）或體制配置未知時，體制配置優先：
+對開啟 `push_engine` 掃描的使用者靜音本提醒，狀態不推進，衝突解除後補送。
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Optional
 
 import database
+import market_time
 from database.macro_signal_log import load_recent_regimes
 from database.user_settings import get_full_user_context
 from market_analysis.allocation_drift import (
@@ -28,11 +31,17 @@ from market_analysis.allocation_drift import (
     state_to_json,
 )
 from services import escape_valve_service, mdd_guard_service
+from services.core_rotation_service import (
+    RotationMarketContext,
+    load_live_market_context,
+    resolve_user_allocation,
+)
 from services.downside_risk_service import (
     get_users_with_positions,
     load_nav_snapshots,
     load_portfolio_exposure,
 )
+from services.intraday_scanner_gate import filter_scanner_users
 from services.llm_service import is_memory_safe
 from services.notification_dispatcher import notify
 from services.withdrawal_runway_service import get_runway_snapshot
@@ -40,6 +49,9 @@ from services.withdrawal_runway_service import get_runway_snapshot
 __all__ = ["run_allocation_drift_job"]
 
 logger = logging.getLogger(__name__)
+
+# 固定目標與體制配置股票比例（1 − BOXX 下限）相差超過此百分點即視為衝突
+_CONFLICT_PP = 5.0
 
 
 def _state_key(user_id: int) -> str:
@@ -70,8 +82,52 @@ async def _macro_state(trading_date: date) -> Optional[str]:
     return None
 
 
+def _now_et() -> datetime:
+    return datetime.now(market_time.ny_tz)
+
+
+class _MarketOnce:
+    """單次任務共用的市場輸入：首次需要時才讀取，之後沿用。
+
+    以實際當下時間建立（收盤任務已在本任務之前跑完）；收盤資料缺漏時
+    配置目標即為未知，靜音提醒是正確行為。
+    """
+
+    def __init__(self) -> None:
+        self._context: Optional[RotationMarketContext] = None
+
+    async def get(self) -> RotationMarketContext:
+        if self._context is None:
+            self._context = await load_live_market_context(_now_et())
+        return self._context
+
+
+async def _conflicts_with_allocation(
+    uid: int, target: float, market: _MarketOnce
+) -> bool:
+    """固定目標是否應讓位給體制配置；任何未知一律視為衝突（靜音）。"""
+    try:
+        # 掃描設定讀取失敗時回傳預設值（開啟），因此仍會照常比對體制配置
+        if not await filter_scanner_users([uid], "push_engine"):
+            return False  # 沒有輪動卡，就沒有衝突
+        allocation = await resolve_user_allocation(uid, market=await market.get())
+        if not allocation.ok or allocation.target is None:
+            return True
+        equity_pct = (1.0 - allocation.target.boxx_floor) * 100.0
+        return abs(target - equity_pct) > _CONFLICT_PP + 1e-9
+    except Exception as e:
+        logger.warning(
+            f"[AllocationDrift] uid={uid} 配置衝突判定失敗: {type(e).__name__}"
+        )
+        return True
+
+
 async def _evaluate_user(
-    bot: Any, uid: int, trading_date: date, macro: Optional[str]
+    bot: Any,
+    uid: int,
+    trading_date: date,
+    macro: Optional[str],
+    market: _MarketOnce,
 ) -> bool:
     """評估單一使用者；回傳是否完成評估（略過者為 False）。"""
     from cogs.embed_builders.alert_embeds.allocation_alerts import (
@@ -139,6 +195,11 @@ async def _evaluate_user(
                     f"[AllocationDrift] uid={uid} {valve.reason}，不推播移入股票提醒"
                 )
                 reason = None
+    if reason and await _conflicts_with_allocation(uid, target, market):
+        logger.info(
+            f"[AllocationDrift] uid={uid} 固定目標與體制配置衝突或配置未知，靜音提醒"
+        )
+        reason = None
     if reason:
         sent = await notify(
             bot,
@@ -159,10 +220,11 @@ async def run_allocation_drift_job(bot: Any, trading_date: date) -> int:
         return 0
     uids = await asyncio.to_thread(get_users_with_positions)
     macro = await _macro_state(trading_date)
+    market = _MarketOnce()
     evaluated = 0
     for uid in uids:
         try:
-            if await _evaluate_user(bot, uid, trading_date, macro):
+            if await _evaluate_user(bot, uid, trading_date, macro, market):
                 evaluated += 1
         except Exception as e:
             logger.error(f"[AllocationDrift] uid={uid} 評估失敗: {e}")

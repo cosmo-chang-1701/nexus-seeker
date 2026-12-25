@@ -31,8 +31,10 @@
   標的最快每個 tick 一次）。`LOG_SCAN_LIMIT`（5000）只計控制面事件類別
   （`_CONTROL_EVENT_KINDS`），這些評估列不在其中，不會讓控制面讀取達到上限。
 - OpEx：當週最後交易日收盤後 15 分歸檔；當週第一個交易日 10:00–15:20 ET 重估。
-- 段位股數、槽位、BOXX 下限與卡片文字依該使用者當下生效的參數組（基準／擴張，
+- 段位股數、槽位與卡片文字依該使用者當下生效的參數組（基準／擴張，
   由宿主 Cog 判定並於單輪內快取）；影子評估使用同一組。
+- 進場卡籌資：BOXX 下限取自共用配置目標，依序動用現金、下限以上的 BOXX、未鎖定的
+  SPY／QQQ；送卡前記同日資金帳本，未送達即撤銷。配置或籌資未知一律不出卡。
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ import json
 import logging
 import math
 import numbers
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
@@ -68,7 +71,6 @@ from market_analysis.push_engine.card_payload import (
     CardRefused,
     ComplianceSnapshot,
     FundingInstruction,
-    boxx_shares_to_fund,
     build_p1_card,
     build_p2_card,
     build_preflip_watch_card,
@@ -135,6 +137,7 @@ from market_analysis.hy_oas_throttle import (
     resolve_throttle_caps,
 )
 from market_analysis.mdd_guard import STATE_RED
+from market_analysis.regime_allocation import EntryFundingPlan
 from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
     RegimeRiskProfile,
@@ -147,6 +150,7 @@ from market_analysis.push_engine.router import RegimeDecision, route_regime
 from market_analysis.push_engine.silence_gate import (
     DAILY_CIRCUIT_BREAKER_MAX_TRADES,
     CashScenario,
+    GateDecision,
     SignalRequest,
     classify_cash_scenario,
 )
@@ -157,6 +161,18 @@ from market_analysis.push_engine.sto_cap import (
 from services import mdd_guard_service
 from services.account_snapshot import AccountSnapshot, load_account_snapshot
 from services.bounded_cache import BoundedCache
+from services.core_rotation_service import (
+    RotationMarketContext,
+    UserAllocation,
+    fund_entry,
+    load_rotation_market_context,
+    resolve_user_allocation,
+)
+from services.core_rotation_target_tracker import (
+    record_funding_instruction,
+    record_target_key,
+    release_funding_instruction,
+)
 from services.intraday_scanner_gate import filter_scanner_users
 from services.option_liquidity import load_option_liquidity
 from services.push_engine_ch1_inputs import (
@@ -164,6 +180,7 @@ from services.push_engine_ch1_inputs import (
     load_ch1_market_snapshot,
 )
 from services.push_engine_ch4_pathc_inputs import load_path_c_market_data
+from services.wall_break_entry_service import funding_orders, ledger_quantities
 
 if TYPE_CHECKING:
     from cogs.trading.push_engine_dry_run import PushEngineDryRunCog, _Tick
@@ -636,7 +653,9 @@ def _note_cash_scenario(
     tick: _Tick, user_id: int, account: AccountSnapshot
 ) -> CashScenario:
     """依剛載入的帳戶快照記錄現金情境（供靜默防火牆與額度認領使用）。"""
-    scenario = classify_cash_scenario(account.cash, account.red_line, account.nav)
+    scenario = classify_cash_scenario(
+        account.cash, account.short_put_collateral, account.nav
+    )
     tick.cash_scenarios[user_id] = scenario
     return scenario
 
@@ -648,6 +667,22 @@ def _held_ch1_slots(user_id: int, exclude: str) -> Optional[int]:
     return count_regime_a_slots(
         {s: qty for s, qty in holdings.items() if s in admitted}, exclude=(exclude,)
     )
+
+
+@dataclass(frozen=True)
+class _EntryFunding:
+    """單一進場卡的配置目標與帳戶快照（籌資與帳本共用同一份持股）。"""
+
+    allocation: UserAllocation
+    account: AccountSnapshot
+
+    def plan(self, buy_usd: float) -> EntryFundingPlan:
+        return fund_entry(self.allocation, self.account, buy_usd, now_ts=time.time())
+
+    @property
+    def boxx_floor_pct(self) -> Optional[float]:
+        target = self.allocation.target
+        return None if target is None else target.boxx_floor * 100.0
 
 
 class Ch1DryRunPhases:
@@ -674,6 +709,134 @@ class Ch1DryRunPhases:
         # 標的 → (計算時刻, Skew 百分位, 來源)；節流前哨池快速重估的 Skew 計算
         self._skew_cache: BoundedCache = BoundedCache(max_size=256)
         self._reeval_cursor: tuple[str, str] = ("", "")
+        # 本輪的配置市場輸入：(tick, 內容)，換輪即重新載入
+        self._market: Optional[tuple[_Tick, RotationMarketContext]] = None
+
+    async def _market_context(self, tick: _Tick) -> RotationMarketContext:
+        """全體使用者共用的配置市場輸入，每輪最多載入一次。"""
+        if self._market is None or self._market[0] is not tick:
+            decision = tick.regime_decision
+            live = None if decision is None else decision.regime
+            context = await load_rotation_market_context(
+                live_regime=live if live in ("A", "B", "C") else None,
+                spx_buffer_pct=None if decision is None else decision.spx_buffer_pct,
+                now=tick.now_et,
+            )
+            self._market = (tick, context)
+        return self._market[1]
+
+    async def _entry_funding(
+        self,
+        tick: _Tick,
+        user_id: int,
+        symbol: str,
+        account: Optional[AccountSnapshot] = None,
+    ) -> _EntryFunding:
+        """解析配置目標並備妥含帳本標的持股的快照；讀取逾時拋出 `TimeoutError`。"""
+        allocation = await resolve_user_allocation(
+            user_id, market=await self._market_context(tick)
+        )
+        await record_target_key(user_id, tick.trade_date, allocation.target_key)
+        symbols = tuple(dict.fromkeys((symbol, *allocation.funding_ledger.symbols)))
+        if (
+            account is None
+            or account.rotation_legs is None
+            or any(s not in account.held_qty for s in symbols)
+        ):
+            account = await asyncio.wait_for(
+                load_account_snapshot(
+                    self.host.bot,
+                    user_id,
+                    symbols=list(symbols),
+                    need_nav=True,
+                    need_rotation_legs=True,
+                ),
+                timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
+            )
+        return _EntryFunding(allocation, account)
+
+    async def _send_entry_card(
+        self,
+        tick: _Tick,
+        user_id: int,
+        request: SignalRequest,
+        funding: _EntryFunding,
+        plan: EntryFundingPlan,
+        buy_shares: int,
+        *,
+        event_kind: str,
+        channel: str,
+        reasons: tuple[str, ...],
+        payload: dict[str, Any],
+        diag: dict[str, Any],
+        embed: Any,
+        dedup_key: str,
+        on_sent: Callable[[], Awaitable[None]],
+    ) -> Optional[GateDecision]:
+        """先記資金指令帳本再送卡；卡片未送達即撤銷。回傳 None 代表未送卡。"""
+        symbol = request.symbol
+        assert symbol is not None  # 進場卡一定帶標的
+        refusal: Optional[str] = None
+        if any(
+            leg.card_id == dedup_key for leg in funding.allocation.funding_ledger.legs
+        ):
+            refusal = "本卡今日已發出資金指令，不重複出卡"
+        elif not await record_funding_instruction(
+            user_id,
+            tick.trade_date,
+            dedup_key,
+            funding_orders(symbol, plan, buy_shares),
+            ledger_quantities(funding.account),
+        ):
+            refusal = "資金指令無法記錄（他卡指令尚未反映或寫入失敗），不出卡"
+        if refusal is not None:
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                (refusal,),
+                diag,
+                event_kind=event_kind,
+                channel=channel,
+            )
+            return None
+
+        delivered = False
+
+        async def _on_sent() -> None:
+            nonlocal delivered
+            delivered = True
+            await on_sent()
+
+        async def _release_if_undelivered() -> None:
+            if not delivered and not await release_funding_instruction(
+                user_id, tick.trade_date, dedup_key
+            ):
+                logger.warning(
+                    f"[PushEngineDryRun] 使用者 {user_id} 資金帳本撤銷失敗（今日維持阻擋）"
+                )
+
+        # `notify()` 的例外在 `_gate_and_record` 內攔下並視為已交付（保留帳本）；
+        # 傳到這裡的一般例外若尚未交付即撤銷，取消（CancelledError）則保留
+        try:
+            decision = await self.host._gate_and_record(
+                tick,
+                user_id,
+                request,
+                event_kind=event_kind,
+                reasons=reasons,
+                payload=payload,
+                channel=channel,
+                embed=embed,
+                notif_channel="push_engine_p1_entry",
+                dedup_key=dedup_key,
+                on_sent=_on_sent,
+            )
+        except Exception:
+            await _release_if_undelivered()
+            raise
+        await _release_if_undelivered()
+        return decision
 
     async def _cached_trading_day_flag(
         self,
@@ -1698,12 +1861,7 @@ class Ch1DryRunPhases:
         symbol = evaluation.symbol
         stage = 1 if evaluation.stage is None else evaluation.stage
         try:
-            account = await asyncio.wait_for(
-                load_account_snapshot(
-                    self.host.bot, user_id, symbols=[symbol], need_nav=True
-                ),
-                timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
-            )
+            funding = await self._entry_funding(tick, user_id, symbol)
         except asyncio.TimeoutError:
             logger.warning(
                 f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} 帳戶快照讀取逾時（fail-closed）"
@@ -1712,10 +1870,10 @@ class Ch1DryRunPhases:
                 tick, user_id, symbol, ("帳戶快照讀取逾時（fail-closed）",), diag
             )
             return
+        account = funding.account
         scenario = _note_cash_scenario(tick, user_id, account)
         counters = await self.host._daily_counters(tick, user_id)
         spot = float("nan") if snap.spot is None else snap.spot
-        price = float("nan") if account.boxx_price is None else account.boxx_price
         try:
             view = await mdd_guard_service.get_effective_mdd_view(
                 user_id, tick.trade_date
@@ -1726,6 +1884,9 @@ class Ch1DryRunPhases:
                 f"[PushEngineDryRun] 使用者 {user_id} MDD 狀態讀取失敗: {exc}"
             )
             mdd_level = None
+        if mdd_level == STATE_RED:
+            await self._info(tick, user_id, symbol, ("MDD 紅燈鎖定：禁止新倉",), diag)
+            return
         try:
             held = await asyncio.to_thread(_held_ch1_slots, user_id, symbol)
         except Exception as exc:
@@ -1735,26 +1896,29 @@ class Ch1DryRunPhases:
             None if held is None else held + tick.ch1_slots_reserved.get(user_id, 0)
         )
         limits = ch1_limits(mdd_level, profile=profile)
-        # 紅燈的股數上限為 0：保留原目標股數出卡，交由靜默防火牆記為 SILENCED
-        red = mdd_level == STATE_RED
         target = evaluation.target_shares
-        if stage == 1 and limits is not None and not red:
+        if stage == 1 and limits is not None:
             target = min(target, limits.stage1_shares)
         check = evaluate_regime_a_capital(
             spot=spot,
             nav=account.nav,
-            boxx_shares=account.boxx_shares,
-            boxx_price=account.boxx_price,
+            fund=funding.plan,
             slots_used=slots_used,
             mdd_level=mdd_level,
             buy_shares=target,
             profile=profile,
         )
-        if stage == 1 and not check.allowed:
-            # 只有防火牆確定持有紅燈鎖時才放行到防火牆，否則在此阻擋
-            if not (red and counters.mdd_red_lockout):
-                await self._info(tick, user_id, symbol, check.reasons, diag)
-                return
+        plan = check.funding
+        # 槽位與百股上限只約束第 1 段；加碼段僅要求籌資成立
+        if (stage == 1 and not check.allowed) or plan is None or not plan.ok:
+            await self._info(
+                tick,
+                user_id,
+                symbol,
+                check.reasons or ("籌資方案無法計算（fail-closed）",),
+                diag,
+            )
+            return
         if target != evaluation.target_shares:
             evaluation = replace(
                 evaluation, target_shares=target, max_loss_pct_nav=None
@@ -1778,9 +1942,7 @@ class Ch1DryRunPhases:
             card = build_p1_card(
                 evaluation,
                 generated_at=tick.now_et,
-                funding=FundingInstruction(
-                    boxx_shares_to_fund(target * spot, price), price, target, spot
-                ),
+                funding=FundingInstruction(plan, target, spot),
                 compliance=ComplianceSnapshot(
                     is_odd_lot=True,
                     active_trades_today=counters.active_trades_today,
@@ -1794,7 +1956,8 @@ class Ch1DryRunPhases:
                     mdd_level=mdd_level,
                     ch1_slots_used=shown_slots,
                     ch1_slots_max=None if limits is None else limits.max_slots,
-                    boxx_after_pct=check.boxx_after_pct,
+                    reserve_after_pct=plan.reserve_pct_after,
+                    boxx_floor_pct=funding.boxx_floor_pct,
                     mid_price=check.mid_price,
                     hy_oas_state=hy,
                 ),
@@ -1805,7 +1968,7 @@ class Ch1DryRunPhases:
         except CardRefused as exc:
             await self._info(tick, user_id, symbol, (str(exc),), diag)
             return
-        decision = await self.host._gate_and_record(
+        decision = await self._send_entry_card(
             tick,
             user_id,
             SignalRequest(
@@ -1815,12 +1978,15 @@ class Ch1DryRunPhases:
                 "CH1",
                 stage,
             ),
+            funding,
+            plan,
+            target,
             event_kind=EVENT_CH1,
+            channel="CH1",
             reasons=evaluation.notes,
             payload={"card": card.to_dict(), "diagnostics": diag},
-            channel="CH1",
+            diag=diag,
             embed=build_push_p1_embed(card),
-            notif_channel="push_engine_p1_entry",
             dedup_key=f"push_live_ch1_p1_{user_id}_{symbol}_{stage}_{tick.date_text}",
             on_sent=self._entry_card_recorder(
                 tick,
@@ -1832,7 +1998,7 @@ class Ch1DryRunPhases:
                 breakout_wall=evaluation.breakout_wall,
             ),
         )
-        if decision.allowed and stage == 1:
+        if decision is not None and decision.allowed and stage == 1:
             tick.ch1_slots_reserved[user_id] = (
                 tick.ch1_slots_reserved.get(user_id, 0) + 1
             )
@@ -1932,11 +2098,7 @@ class Ch1DryRunPhases:
                     sto_cap_records=snap.sto_cap_records,
                     ch4_active_ticker=ch4_active_ticker,
                     current_non_boxx_equity=account.non_boxx_equity,
-                    core_index_equity=(
-                        account.core_index_equity
-                        if account.core_index_equity is not None
-                        else 0.0
-                    ),
+                    core_index_equity=account.core_index_equity,
                     rolling_30d_mdd=rolling_30d_mdd,
                     mdd_level=mdd_level,
                     macro_events=tuple(macro_events),
@@ -2025,7 +2187,11 @@ class Ch1DryRunPhases:
             try:
                 account = await asyncio.wait_for(
                     load_account_snapshot(
-                        self.host.bot, user_id, symbols=[symbol], need_nav=True
+                        self.host.bot,
+                        user_id,
+                        symbols=[symbol],
+                        need_nav=True,
+                        need_rotation_legs=True,
                     ),
                     timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
                 )
@@ -2097,11 +2263,7 @@ class Ch1DryRunPhases:
             sto_cap_records=snap.sto_cap_records,
             ch4_active_ticker=ch4_active_ticker,
             current_non_boxx_equity=account.non_boxx_equity,
-            core_index_equity=(
-                account.core_index_equity
-                if account.core_index_equity is not None
-                else 0.0
-            ),
+            core_index_equity=account.core_index_equity,
             rolling_30d_mdd=rolling_30d_mdd,
             mdd_level=mdd_level,
             macro_events=tuple(macro_events),
@@ -2123,7 +2285,35 @@ class Ch1DryRunPhases:
 
         scenario = _note_cash_scenario(tick, user_id, account)
         counters = await self.host._daily_counters(tick, user_id)
-        boxx_price = float("nan") if account.boxx_price is None else account.boxx_price
+        diag = _diagnostics(snap, pin, earnings=earnings, evaluation=ch4_eval)
+        try:
+            funding = await self._entry_funding(tick, user_id, symbol, account)
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} CH4 帳戶快照讀取逾時（fail-closed）"
+            )
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                ("帳戶快照讀取逾時（fail-closed）",),
+                diag,
+                event_kind=EVENT_CH4,
+                channel="CH4",
+            )
+            return
+        plan = funding.plan(ch4_eval.target_shares * spot)
+        if not plan.ok:
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                plan.reasons,
+                diag,
+                event_kind=EVENT_CH4,
+                channel="CH4",
+            )
+            return
         stage0_count = len(push_state.stage0_active_tickers(positions))
         rs_leader_count = (
             1 if push_state.rs_leader_position(positions) is not None else 0
@@ -2132,12 +2322,7 @@ class Ch1DryRunPhases:
             card = build_p1_card(
                 ch4_eval,
                 generated_at=tick.now_et,
-                funding=FundingInstruction(
-                    boxx_shares_to_fund(ch4_eval.target_shares * spot, boxx_price),
-                    boxx_price,
-                    ch4_eval.target_shares,
-                    spot,
-                ),
+                funding=FundingInstruction(plan, ch4_eval.target_shares, spot),
                 compliance=ComplianceSnapshot(
                     is_odd_lot=True,
                     active_trades_today=counters.active_trades_today,
@@ -2150,6 +2335,8 @@ class Ch1DryRunPhases:
                     rs_leader_count=rs_leader_count,
                     mdd_level=mdd_level,
                     ch4_count=0,
+                    reserve_after_pct=plan.reserve_pct_after,
+                    boxx_floor_pct=funding.boxx_floor_pct,
                     hy_oas_state=hy,
                 ),
                 nav=float("nan") if account.nav is None else account.nav,
@@ -2163,20 +2350,22 @@ class Ch1DryRunPhases:
             )
             return
 
-        diag = _diagnostics(snap, pin, earnings=earnings, evaluation=ch4_eval)
         ch4_path: str = "B"
         if isinstance(ch4_eval, Ch4Evaluation):
             ch4_path = ch4_eval.ch4_path or ("A" if ch4_eval.momentum_path_a else "B")
-        await self.host._gate_and_record(
+        await self._send_entry_card(
             tick,
             user_id,
             SignalRequest("P1", "NEW_POSITION", symbol, "CH4"),
+            funding,
+            plan,
+            ch4_eval.target_shares,
             event_kind=EVENT_CH4,
+            channel="CH4",
             reasons=ch4_eval.notes,
             payload={"card": card.to_dict(), "diagnostics": diag},
-            channel="CH4",
+            diag=diag,
             embed=build_push_p1_embed(card),
-            notif_channel="push_engine_p1_entry",
             dedup_key=f"push_live_ch4_p1_{user_id}_{symbol}_{tick.date_text}",
             on_sent=self._entry_card_recorder(
                 tick,
@@ -2284,7 +2473,11 @@ class Ch1DryRunPhases:
         try:
             account = await asyncio.wait_for(
                 load_account_snapshot(
-                    self.host.bot, user_id, symbols=[symbol], need_nav=True
+                    self.host.bot,
+                    user_id,
+                    symbols=[symbol],
+                    need_nav=True,
+                    need_rotation_legs=True,
                 ),
                 timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
             )
@@ -2358,8 +2551,6 @@ class Ch1DryRunPhases:
             ),
             active_stage0=reg_b.active_stage0,
             rs_leader_pct=reg_b.rs_leader_pct,
-            boxx_shares=account.boxx_shares,
-            boxx_price=account.boxx_price,
             open_stop_loss_pcts=reg_b.open_stop_loss_pcts,
         )
         profile = await self.host._entry_profile(tick, user_id, regime)
@@ -2379,7 +2570,34 @@ class Ch1DryRunPhases:
 
         scenario = _note_cash_scenario(tick, user_id, account)
         counters = await self.host._daily_counters(tick, user_id)
-        boxx_price = float("nan") if account.boxx_price is None else account.boxx_price
+        try:
+            funding = await self._entry_funding(tick, user_id, symbol, account)
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} CH2 帳戶快照讀取逾時（fail-closed）"
+            )
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                ("帳戶快照讀取逾時（fail-closed）",),
+                diag,
+                event_kind=EVENT_CH2,
+                channel="STAGE0",
+            )
+            return
+        plan = funding.plan(evaluation.target_shares * spot)
+        if not plan.ok:
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                plan.reasons,
+                diag,
+                event_kind=EVENT_CH2,
+                channel="STAGE0",
+            )
+            return
         nav_val = float("nan") if account.nav is None else account.nav
         cand_pct = (
             evaluation.target_capital_pct
@@ -2406,12 +2624,7 @@ class Ch1DryRunPhases:
             card = build_p1_card(
                 card_eval,
                 generated_at=tick.now_et,
-                funding=FundingInstruction(
-                    boxx_shares_to_fund(evaluation.target_shares * spot, boxx_price),
-                    boxx_price,
-                    evaluation.target_shares,
-                    spot,
-                ),
+                funding=FundingInstruction(plan, evaluation.target_shares, spot),
                 compliance=ComplianceSnapshot(
                     is_odd_lot=True,
                     active_trades_today=counters.active_trades_today,
@@ -2426,6 +2639,8 @@ class Ch1DryRunPhases:
                     ch2_count=ch2_count,
                     ch3_count=ch3_count,
                     hy_oas_state=hy,
+                    reserve_after_pct=plan.reserve_pct_after,
+                    boxx_floor_pct=funding.boxx_floor_pct,
                 ),
                 nav=nav_val,
                 is_add_on=False,
@@ -2443,16 +2658,19 @@ class Ch1DryRunPhases:
             )
             return
 
-        decision = await self.host._gate_and_record(
+        decision = await self._send_entry_card(
             tick,
             user_id,
             SignalRequest("P1", "NEW_POSITION", symbol, "STAGE0", 0),
+            funding,
+            plan,
+            evaluation.target_shares,
             event_kind=EVENT_CH2,
+            channel="STAGE0",
             reasons=evaluation.notes or evaluation.reasons,
             payload={"card": card.to_dict(), "diagnostics": diag},
-            channel="STAGE0",
+            diag=diag,
             embed=build_push_p1_embed(card),
-            notif_channel="push_engine_p1_entry",
             dedup_key=f"push_live_ch2_p1_{user_id}_{symbol}_{tick.date_text}",
             on_sent=self._entry_card_recorder(
                 tick,
@@ -2464,7 +2682,7 @@ class Ch1DryRunPhases:
                 breakout_wall=None,
             ),
         )
-        if decision.allowed:
+        if decision is not None and decision.allowed:
             tick.stage0_reserved.setdefault(user_id, []).append((symbol, cand_pct))
             loss_pct = evaluation.max_loss_pct_nav
             if (
@@ -2574,7 +2792,11 @@ class Ch1DryRunPhases:
         try:
             account = await asyncio.wait_for(
                 load_account_snapshot(
-                    self.host.bot, user_id, symbols=[symbol], need_nav=True
+                    self.host.bot,
+                    user_id,
+                    symbols=[symbol],
+                    need_nav=True,
+                    need_rotation_legs=True,
                 ),
                 timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
             )
@@ -2647,8 +2869,6 @@ class Ch1DryRunPhases:
                 ),
                 rs_leader_active_ticker=reg_b.rs_leader_active_ticker,
                 stage0_pcts=reg_b.stage0_pcts,
-                boxx_shares=account.boxx_shares,
-                boxx_price=account.boxx_price,
                 open_stop_loss_pcts=reg_b.open_stop_loss_pcts,
                 sto_cap_records=snap.sto_cap_records,
                 stock_gamma_flip=snap.stock_gamma_flip,
@@ -2714,7 +2934,34 @@ class Ch1DryRunPhases:
         scenario = _note_cash_scenario(tick, user_id, account)
         counters = await self.host._daily_counters(tick, user_id)
         spot = float("nan") if snap.spot is None else snap.spot
-        boxx_price = float("nan") if account.boxx_price is None else account.boxx_price
+        try:
+            funding = await self._entry_funding(tick, user_id, symbol, account)
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} CH3 帳戶快照讀取逾時（fail-closed）"
+            )
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                ("帳戶快照讀取逾時（fail-closed）",),
+                diag,
+                event_kind=EVENT_CH3,
+                channel="RS_LEADER",
+            )
+            return
+        plan = funding.plan(evaluation.target_shares * spot)
+        if not plan.ok:
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                plan.reasons,
+                diag,
+                event_kind=EVENT_CH3,
+                channel="RS_LEADER",
+            )
+            return
         nav_val = float("nan") if account.nav is None else account.nav
         cand_pct = (
             evaluation.target_capital_pct
@@ -2735,12 +2982,7 @@ class Ch1DryRunPhases:
             card = build_p1_card(
                 evaluation,
                 generated_at=tick.now_et,
-                funding=FundingInstruction(
-                    boxx_shares_to_fund(evaluation.target_shares * spot, boxx_price),
-                    boxx_price,
-                    evaluation.target_shares,
-                    spot,
-                ),
+                funding=FundingInstruction(plan, evaluation.target_shares, spot),
                 compliance=ComplianceSnapshot(
                     is_odd_lot=True,
                     active_trades_today=counters.active_trades_today,
@@ -2757,6 +2999,8 @@ class Ch1DryRunPhases:
                     ch2_count=ch2_count,
                     ch3_count=1,
                     hy_oas_state=hy,
+                    reserve_after_pct=plan.reserve_pct_after,
+                    boxx_floor_pct=funding.boxx_floor_pct,
                 ),
                 nav=nav_val,
                 is_add_on=False,
@@ -2774,16 +3018,19 @@ class Ch1DryRunPhases:
             )
             return
 
-        decision = await self.host._gate_and_record(
+        decision = await self._send_entry_card(
             tick,
             user_id,
             SignalRequest("P1", "NEW_POSITION", symbol, "RS_LEADER", None),
+            funding,
+            plan,
+            evaluation.target_shares,
             event_kind=EVENT_CH3,
+            channel="RS_LEADER",
             reasons=evaluation.notes or evaluation.reasons,
             payload={"card": card.to_dict(), "diagnostics": diag},
-            channel="RS_LEADER",
+            diag=diag,
             embed=build_push_p1_embed(card),
-            notif_channel="push_engine_p1_entry",
             dedup_key=f"push_live_ch3_p1_{user_id}_{symbol}_{tick.date_text}",
             on_sent=self._entry_card_recorder(
                 tick,
@@ -2795,7 +3042,7 @@ class Ch1DryRunPhases:
                 breakout_wall=evaluation.breakout_wall,
             ),
         )
-        if decision.allowed:
+        if decision is not None and decision.allowed:
             tick.rs_leader_reserved[user_id] = (symbol, cand_pct)
             loss_pct = evaluation.max_loss_pct_nav
             if (

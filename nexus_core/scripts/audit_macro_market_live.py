@@ -606,7 +606,6 @@ async def _run_audit_phases(target_db: str) -> dict[str, Any]:
     escape_win_status = macro_data.get("escape_win_status")
     escape_dir = macro_data.get("escape_window_direction")
     escape_tier = macro_data.get("escape_window_tier")
-    payout_threshold = macro_data.get("payout_threshold")
 
     # 驗證衰退警告邏輯（共用 evaluate_recession_warning 並套用時效與即時 VIX 閘門）
     expected_recession_status = _expected_recession_for_audit(macro_data)
@@ -663,9 +662,6 @@ async def _run_audit_phases(target_db: str) -> dict[str, Any]:
             f" (is_neg_gamma={is_neg_gamma}, vix={vix}, is_backwardation={is_backwardation})"
         )
 
-    if payout_threshold != 13000.0:
-        b6_warnings.append(f"安全提領紅線門檻非預設 13,000: {payout_threshold}")
-
     batteries["battery_6"] = BatteryResult(
         battery_id="battery_6",
         name="風控引擎聯動判定狀態機",
@@ -684,7 +680,6 @@ async def _run_audit_phases(target_db: str) -> dict[str, Any]:
             "escape_win_status": escape_win_status,
             "escape_window_direction": escape_dir,
             "escape_window_tier": escape_tier,
-            "payout_threshold": payout_threshold,
         },
         errors=b6_errors,
         warnings=b6_warnings,

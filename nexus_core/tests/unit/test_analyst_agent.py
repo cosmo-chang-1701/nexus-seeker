@@ -1214,7 +1214,21 @@ async def test_guard_hold_note_only_for_aggressive_guard(
         REGIME_PROFILE_AGGRESSIVE,
         REGIME_PROFILE_CONSERVATIVE,
     )
+    from services.core_rotation_service import RotationMarketContext, UserAllocation
 
+    no_market = RotationMarketContext(
+        False,
+        ("測試",),
+        None,
+        None,
+        None,
+        None,
+        None,
+        datetime(2026, 12, 23, tzinfo=ZoneInfo("America/New_York")),
+    )
+    no_allocation = UserAllocation(
+        "INSUFFICIENT_DATA", None, None, None, False, None, ("測試",)
+    )
     profiles = {
         "AGGRESSIVE": REGIME_PROFILE_AGGRESSIVE,
         "CONSERVATIVE": REGIME_PROFILE_CONSERVATIVE,
@@ -1238,8 +1252,12 @@ async def test_guard_hold_note_only_for_aggressive_guard(
         patch("services.regime_profile_service.get_guard_profile", guard),
         patch("services.regime_profile_service.get_entry_profile", entry),
         patch(
-            "services.account_snapshot.load_account_snapshot",
-            AsyncMock(return_value=None),
+            "services.core_rotation_service.load_live_market_context",
+            AsyncMock(return_value=no_market),
+        ),
+        patch(
+            "services.core_rotation_service.resolve_user_allocation",
+            AsyncMock(return_value=no_allocation),
         ),
         patch.object(agent, "_load_hy_oas_safe", AsyncMock()) as hy,
     ):

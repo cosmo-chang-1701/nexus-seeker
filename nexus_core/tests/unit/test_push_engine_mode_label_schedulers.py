@@ -28,7 +28,15 @@ from market_analysis.push_engine.card_payload import build_p0_card
 from market_analysis.push_engine.common import ExitDecision
 from services.calendar_service import calendar_service
 from tests.unit.test_wall_break_pipeline import _clean_sent as _clean_sent
-from tests.unit.test_wall_break_pipeline import _at, _push, _settle, _upgrade
+from tests.unit.test_wall_break_pipeline import (
+    _at,
+    _funding_sources,
+    _push,
+    _settle,
+    _upgrade,
+)
+
+__all__ = ["_funding_sources"]
 
 ET = ZoneInfo("America/New_York")
 USER = 7

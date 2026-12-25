@@ -510,7 +510,6 @@ def _macro(**over: Any) -> dict[str, Any]:
         "fear_greed": 48.0,
         "uer": 4.0,
         "sahm_rule": 0.1,
-        "payout_threshold": 13000.0,
         "short_gamma_critical": False,
         "recession_warning": False,
         "fedwatch_probability": 0.3,
@@ -531,7 +530,7 @@ def test_market_overview_shallow_vs_deep_triple_lock() -> None:
     )
     shallow_text = _all_text([shallow_embed])
     assert (
-        "🟡 淺負 Gamma 區 (0%~-1.0%)：嚴禁 -3x，減碼轉 BOXX／至多 -1x PSQ/SH"
+        "🟡 淺負 Gamma 區 (0%~-1.0%)：嚴禁 -3x，至多 -1x PSQ/SH；個股不因體制減碼，依 BOXX 下限配置"
         in shallow_text
     )
     assert "低於 Flip -0.80%" in shallow_text
@@ -620,10 +619,6 @@ async def test_utils_get_macro_overview_data_populates_gamma_flip_zone_and_tripl
             "cogs.unified_terminal.utils.get_credit_spreads",
             new_callable=AsyncMock,
             return_value={"hy": None, "ig": None},
-        ),
-        patch(
-            "market_analysis.trading_orchestration.get_safety_payout_threshold",
-            return_value=13000.0,
         ),
     ):
         data = await get_macro_overview_data(1)

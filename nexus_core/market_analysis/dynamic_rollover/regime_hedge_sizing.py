@@ -2,12 +2,12 @@
 
 取代 margin_defense.py 的反向 ETF 路由：
 - 第一級（大盤 NORMAL、個股跌破 PutWall）只允許 −1x（PSQ／SH），佔 NAV 10–30%。
-- 淺負 Gamma 區（SPY 低於 Flip 0%～−1.0% 含）嚴禁 −3x，優先直接減碼現貨 → BOXX，
-  至多搭配 −1x（PSQ／SH）。
+- 淺負 Gamma 區（SPY 低於 Flip 0%～−1.0% 含）嚴禁 −3x，個股不因大盤體制減碼
+  （結構失效者除外），資金依體制配置目標，至多搭配 −1x（PSQ／SH）。
 - 第二級（大盤 SHORT_GAMMA_CRITICAL／SYSTEMIC_LIQUIDITY_CRISIS）須通過深層破位
   「−3x 啟動紅線」（VIX ≥ 22.0、VTS > 1.00、SPY 低於 Flip 嚴格 > 1.0%），
   否則凍結轉 BOXX。
-- ≥ 100 股核心持倉優先評估直接減碼 → BOXX 或個股單腳 Protective Put，確認無基差
+- ≥ 100 股核心持倉不因大盤體制減碼，可評估個股單腳 Protective Put，確認無基差
   背離的系統性拋售才部署 −3x；< 100 股零股嚴格排除於 −3x 對沖之外。
 - 止損轉空：SQQQ／SPXU 上限 40% NAV（60% 泊入 BOXX）；SOXS 上限 25%–30% NAV。
 
@@ -85,6 +85,11 @@ STOP_SHORT_MAX_INVERSE_PCT: float = 40.0
 # 止損轉空：SOXS 單腿上限 25%–30% NAV（防費半隔夜跳空軋空，超出轉 BOXX）
 STOP_SHORT_SOXS_MIN_PCT: float = 25.0
 STOP_SHORT_SOXS_MAX_PCT: float = 30.0
+_SHALLOW_NEG_GAMMA_NOTE: str = (
+    "淺負 Gamma 區（0%～−1.0%）：個股不因大盤體制減碼（結構失效者除外），"
+    "資金依體制配置目標；至多 −1x PSQ／SH"
+)
+
 # 剩餘多頭低於此 NAV % 視為已清倉 → 止損轉空模式
 STOP_SHORT_RESIDUAL_LONG_PCT: float = 1.0
 # 第一級 −1x（PSQ／SH）佔 NAV 區間
@@ -692,14 +697,13 @@ def build_tier1_plan(
     cash = max(0.0, cash_equivalent_value)
     mode = "SHALLOW_NEG_GAMMA" if shallow_negative_gamma else "TIER1_PSQ"
     frozen_reason: Optional[str] = (
-        "處於淺負 Gamma 區（0%～−1.0%），嚴禁 −3x，優先直接減碼轉 BOXX（至多 −1x PSQ／SH）"
+        "處於淺負 Gamma 區（0%～−1.0%），嚴禁 −3x，至多 −1x PSQ／SH；"
+        "個股不因大盤體制減碼（結構失效者除外），資金依體制配置目標"
         if shallow_negative_gamma
         else None
     )
     if shallow_negative_gamma:
-        notes.append(
-            "淺負 Gamma 區（0%～−1.0%）優先直接減碼現貨 → BOXX（零耗損），至多搭配 −1x PSQ／SH"
-        )
+        notes.append(_SHALLOW_NEG_GAMMA_NOTE)
 
     def _empty() -> HedgePlan:
         return HedgePlan(
@@ -780,7 +784,7 @@ def build_shallow_negative_gamma_plan(
     tier: int = 2,
     inverse_symbol: str = "PSQ",
 ) -> HedgePlan:
-    """淺負 Gamma 區（0%～−1.0%）計畫：優先直接減碼轉 BOXX，嚴禁 −3x，至多 −1x（PSQ／SH）。"""
+    """淺負 Gamma 區（0%～−1.0%）計畫：僅結構失效者清倉，嚴禁 −3x，至多 −1x（PSQ／SH）。"""
     inv_sym = inverse_symbol.upper()
     if inv_sym not in MINUS1X_ETF_SYMBOLS:
         raise ValueError(
@@ -789,10 +793,11 @@ def build_shallow_negative_gamma_plan(
 
     before = equivalent_net_delta_pct(positions, nav)
     cash = max(0.0, cash_equivalent_value)
-    frozen_reason = "處於淺負 Gamma 區（0%～−1.0%），嚴禁 −3x，優先直接減碼轉 BOXX（至多 −1x PSQ／SH）"
-    notes: list[str] = [
-        "淺負 Gamma 區（0%～−1.0%）優先直接減碼現貨 → BOXX（零耗損），至多搭配 −1x PSQ／SH"
-    ]
+    frozen_reason = (
+        "處於淺負 Gamma 區（0%～−1.0%），嚴禁 −3x，至多 −1x PSQ／SH；"
+        "個股不因大盤體制減碼（結構失效者除外），資金依體制配置目標"
+    )
+    notes: list[str] = [_SHALLOW_NEG_GAMMA_NOTE]
     liq_set = {s.upper() for s in liquidate_symbols}
     broken_set = {s.upper() for s in broken_symbols} - liq_set
 
@@ -986,15 +991,16 @@ def build_tier2_plan(
             if not systemic_no_basis_divergence:
                 s_amt = 0.0
                 core_hedge_priority_note = (
-                    f"≥{CORE_HEDGE_MIN_SHARES} 股核心持倉優先評估「直接減碼現貨 → BOXX」或"
-                    "「個股單腳 Protective Put」；未確認系統性大盤拋售且無明顯基差背離前，"
-                    "暫不部署 −3x，資金轉入 BOXX"
+                    f"≥{CORE_HEDGE_MIN_SHARES} 股核心：個股不因大盤體制減碼"
+                    "（結構失效者除外），資金依體制配置目標；可評估 Protective Put；"
+                    "系統性拋售未確認或有基差背離時，暫不部署 −3x"
                 )
                 notes.append(core_hedge_priority_note)
             else:
                 core_hedge_priority_note = (
-                    f"≥{CORE_HEDGE_MIN_SHARES} 股核心持倉優先評估「直接減碼現貨 → BOXX」或"
-                    "「個股單腳 Protective Put」；已確認系統性大盤拋售且無明顯基差背離方部署 −3x"
+                    f"≥{CORE_HEDGE_MIN_SHARES} 股核心：個股不因大盤體制減碼"
+                    "（結構失效者除外），資金依體制配置目標；可評估 Protective Put；"
+                    "已確認系統性拋售且無明顯基差背離方部署 −3x"
                 )
                 t_nav = HEDGE_MODE_TARGET_NET_DELTA_PCT / 100.0 * nav
                 base = core_kept_long + existing_inverse_delta

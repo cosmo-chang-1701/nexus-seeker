@@ -1,13 +1,13 @@
 """逃生閥接線：紅燈鎖定一律關閉，只切換逃生閥。
 
 封鎖新倉／加碼／BOXX 轉股票；出場、避險、保護性 Put、CC 賣出與 BOXX 歸集照常。
+核心輪動卡的逃生閥規則見 `test_core_rotation_service.py`。
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import replace
 from datetime import date, datetime, timezone
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -16,7 +16,6 @@ import pytest
 
 from cogs.trading import push_engine_dry_run as mod
 from market_analysis.dynamic_rollover import DynamicRolloverEngine
-from market_analysis.hy_oas_throttle import INITIAL_HY_OAS_STATE, TIER_REDUCE
 from market_analysis.dynamic_rollover.anti_washout import (
     _net_and_build_rebalance_instruction,
 )
@@ -33,7 +32,6 @@ from market_analysis.push_engine.silence_gate import (
     SignalRequest,
     evaluate_silence_gate,
 )
-from services.account_snapshot import AccountSnapshot
 from services.escape_valve_service import (
     EscapeValveBlock,
     get_escape_valve_entry_block,
@@ -43,23 +41,19 @@ from tests.unit import test_mdd_lockout_wiring as wiring
 from tests.unit import test_regime_hedge_engine as hedge
 from tests.unit import test_rollover_breakeven_gate as breakeven
 from tests.unit import test_wall_break_pipeline as wall
-from tests.unit.test_push_engine_beat_the_market_wiring import _b_then_a, kv
+from tests.unit.test_wall_break_pipeline import _funding_sources  # noqa: F401
 from tests.unit.test_push_engine_dry_run import (
-    INPUTS_A,
-    INPUTS_B,
     WED,
     Harness,
     at,
     h,
 )
 
-__all__ = ["h", "kv"]
+__all__ = ["h"]
 
 _GET = "services.escape_valve_service.get_escape_valve_entry_block"
 _LOAD = "services.escape_valve_service.load_escape_valve_state"
 _REASON = "逃生閥測試封鎖"
-_PARKING_TITLE = "[排程] 體制 A 核心基地泊車"
-_SWEEP_TITLE = "[排程] BOXX 歸集"
 
 
 def _valve(active: bool) -> AbstractContextManager[Any]:
@@ -139,97 +133,6 @@ async def test_daily_counters_carry_valve_reason(h: Harness, mode: str) -> None:
     tick.daily.clear()
     with _valve(False):
         assert (await cog._daily_counters(tick, 1)).escape_valve_block is None
-
-
-# ── 核心輪動 ───────────────────────────────────────────────
-
-_TO_CORE = AccountSnapshot(
-    nav=100_000.0,
-    boxx_shares=100.0,
-    boxx_price=100.0,
-    held_qty={},
-    red_line=13_000.0,
-    unknown_reasons=(),
-    non_boxx_equity=0.0,
-    cash=15_000.0,
-    core_index_equity=0.0,
-)
-_TO_BOXX = AccountSnapshot(
-    nav=100_000.0,
-    boxx_shares=0.0,
-    boxx_price=100.0,
-    held_qty={},
-    red_line=13_000.0,
-    unknown_reasons=(),
-    non_boxx_equity=30_000.0,
-    cash=13_000.0,
-    core_index_equity=30_000.0,
-)
-
-
-def _snapshot(snap: AccountSnapshot) -> AbstractContextManager[Any]:
-    return patch(
-        f"{mod.__name__}.load_account_snapshot", new=AsyncMock(return_value=snap)
-    )
-
-
-async def test_boxx_to_core_blocked_and_handled(h: Harness, kv: dict[str, Any]) -> None:
-    cog = h.new_cog()
-    with _valve(True), _snapshot(_TO_CORE):
-        await _b_then_a(h, cog)
-    assert h.log_entries(mod.EVENT_CORE_ROTATION) == []
-    h.mocks["notify"].assert_not_awaited()
-    # 視為已處理：待辦清除，之後解除封鎖也不再補送同一次轉入
-    assert cog._pending_core_rotation_from is None
-    with _valve(False), _snapshot(_TO_CORE):
-        await cog.run_tick(at(WED, 11, 10))
-    assert h.log_entries(mod.EVENT_CORE_ROTATION) == []
-
-
-async def test_boxx_to_core_read_failure_retries(
-    h: Harness, kv: dict[str, Any]
-) -> None:
-    cog = h.new_cog()
-    with _read_fails(), _snapshot(_TO_CORE):
-        await _b_then_a(h, cog)
-    assert h.log_entries(mod.EVENT_CORE_ROTATION) == []
-    assert cog._pending_core_rotation_from == (WED.isoformat(), "B")
-    with _valve(False), _snapshot(_TO_CORE):
-        await cog.run_tick(at(WED, 11, 10))
-    rows = h.log_entries(mod.EVENT_CORE_ROTATION)
-    assert [r["payload"]["direction"] for r in rows] == ["BOXX_TO_CORE"]
-
-
-@pytest.mark.parametrize("mode", _MODES)
-async def test_core_to_boxx_still_sent(
-    h: Harness, kv: dict[str, Any], mode: str
-) -> None:
-    """HY OAS 觸發的撤回卡不受逃生閥限制（體制切換撤回卡已暫停）。"""
-    cog = h.new_cog()
-    hy = AsyncMock(
-        return_value=replace(INITIAL_HY_OAS_STATE, effective_tier=TIER_REDUCE)
-    )
-    with _blocked(mode), _snapshot(_TO_BOXX), patch.object(mod, "get_hy_oas_state", hy):
-        h.inputs = INPUTS_A
-        await cog.run_tick(at(WED, 11, 0))
-        h.inputs = INPUTS_B
-        await cog.run_tick(at(WED, 11, 5))
-    rows = h.log_entries(mod.EVENT_CORE_ROTATION)
-    assert [r["payload"]["direction"] for r in rows] == ["CORE_TO_BOXX"]
-
-
-# ── BOXX 歸集／核心泊車 ────────────────────────────────────
-
-
-@pytest.mark.parametrize("mode", ["off", *_MODES])
-async def test_parking_skipped_but_plain_sweep_runs(h: Harness, mode: str) -> None:
-    h.inputs = INPUTS_A
-    h.prices["BOXX"] = 100.0
-    h.cash = {1: 20000.0}
-    with _valve(False) if mode == "off" else _blocked(mode):
-        await h.new_cog().run_tick(at(WED, 10, 0, 1))
-    titles = [r["payload"]["title"] for r in h.log_entries("BOXX_SWEEP")]
-    assert titles == [_PARKING_TITLE if mode == "off" else _SWEEP_TITLE]
 
 
 # ── T+1 進場卡 ─────────────────────────────────────────────

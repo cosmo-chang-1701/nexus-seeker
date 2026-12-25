@@ -2,9 +2,7 @@
 
 驗證 `push_engine_dry_run.py`、`push_engine_ch1.py` 與 `push_engine_cc_sell.py`：
 - 四層級（NORMAL／CAUTION／REDUCE／SYSTEMIC）與遲滯鎖定對體制路由、參數組之影響；
-- 體制 A 下 `REDUCE`／`SYSTEMIC`／遲滯鎖定之核心基地撤回（`CORE_TO_BOXX`）與日誌去重；
 - `CAUTION`+ 持有 `QLD`／`SSO` 時之 `+2x ETF` 退出警報與 `push_live_` 去重；
-- `CAUTION` 下 `_boxx_sweep_user` 載入 `nav` 與 `core_index_equity` 嚴守 50%–60% 上限；
 - 通道 4 盤中保本保護（`CAUTION`／`REDUCE` 不清倉保本贏家，體制 C／MDD 照常強平）
   與盤後 `T+3` 收斂／移動止盈；
 - `SYSTEMIC` 全面封鎖通道 1／2／3／4（含路徑 C）新倉；
@@ -35,7 +33,6 @@ from market_analysis.hy_oas_throttle import (
     TIER_SYSTEMIC,
     HyOasState,
     HyOasTier,
-    tier_badge,
 )
 from market_analysis.push_engine.channel1_right_side import (
     evaluate_channel1 as real_evaluate_channel1,
@@ -59,7 +56,6 @@ from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
     ProfileSelectorState,
 )
-from services.account_snapshot import AccountSnapshot
 from tests.unit.test_push_engine_cc_sell_wiring import CcEnv, cc, run_at
 from tests.unit.test_push_engine_dry_run import (
     FRI,
@@ -74,6 +70,7 @@ from tests.unit.test_push_engine_dry_run import (
     _seed_keep_position,
     at,
     h,
+    stock_row,
 )
 from tests.unit.test_push_engine_dry_run_ch1 import (
     N,
@@ -253,82 +250,6 @@ async def test_entry_profile_locked_conservative_on_reduce_systemic_or_hysteresi
     assert prof.name == expected_name
 
 
-# ── 3. 體制 A 維持期間之 HY OAS 核心基地撤回（CORE_TO_BOXX）與去重 ────────
-
-
-@pytest.mark.parametrize(
-    ("tier", "locked"),
-    [(TIER_REDUCE, False), (TIER_SYSTEMIC, False), (TIER_NORMAL, True)],
-)
-async def test_regime_a_escalation_triggers_core_to_boxx_even_when_regime_unchanged(
-    h: Harness, tier: HyOasTier, locked: bool
-) -> None:
-    """即使大盤維持體制 A 且 previous_logged == current，HY OAS 升檔仍須觸發 CORE_TO_BOXX 並去重。"""
-    h.inputs = INPUTS_A  # 緩衝 +1%：unlock_aggressive_equity 原即 False
-    cog = h.new_cog()
-
-    # 第一輪：常態體制 A，先寫入 REGIME 列
-    with patch(f"{M}.get_hy_oas_state", AsyncMock(return_value=_hy_state(TIER_NORMAL))):
-        await cog.run_tick(at(WED, 11, 0))
-    assert len(h.log_entries("REGIME")) == 1
-    assert h.log_entries("CORE_ROTATION") == []
-
-    # 第二輪：體制不變（仍是 A，previous_logged == current），HY OAS 升至 REDUCE/SYSTEMIC/遲滯鎖定
-    snap = AccountSnapshot(
-        nav=100_000.0,
-        boxx_shares=200.0,
-        boxx_price=100.0,
-        held_qty={},
-        red_line=13_000.0,
-        unknown_reasons=(),
-        cash=5_000.0,
-        core_index_equity=45_000.0,
-    )
-    escalated = _hy_state(tier, locked=locked, hy_oas=470.0, hy_oas_1m=80.0)
-    with (
-        patch(f"{M}.get_hy_oas_state", AsyncMock(return_value=escalated)),
-        patch(f"{M}.load_account_snapshot", AsyncMock(return_value=snap)),
-    ):
-        await cog.run_tick(at(WED, 11, 5))
-        # 第三輪同條件：不得重複推播
-        await cog.run_tick(at(WED, 11, 10))
-
-    rotations = h.log_entries("CORE_ROTATION")
-    assert len(rotations) == 1
-    payload = rotations[0]["payload"]
-    assert payload["direction"] == "CORE_TO_BOXX"
-    assert payload["amount"] == 45_000.0
-    assert payload["hy_oas_triggered"] is True
-    assert h.mocks["notify"].await_count == 1
-    assert h.mocks["notify"].await_args.kwargs["dedup_key"] == (
-        f"push_live_core_rotation_hy_1_{WED.isoformat()}"
-    )
-
-
-async def test_core_to_boxx_skipped_when_user_has_no_core_index(h: Harness) -> None:
-    h.inputs = INPUTS_A
-    cog = h.new_cog()
-    snap = AccountSnapshot(
-        nav=100_000.0,
-        boxx_shares=800.0,
-        boxx_price=100.0,
-        held_qty={},
-        red_line=13_000.0,
-        unknown_reasons=(),
-        cash=20_000.0,
-        core_index_equity=0.0,
-    )
-    with (
-        patch(
-            f"{M}.get_hy_oas_state",
-            AsyncMock(return_value=_hy_state(TIER_REDUCE, hy_oas=460.0)),
-        ),
-        patch(f"{M}.load_account_snapshot", AsyncMock(return_value=snap)),
-    ):
-        await cog.run_tick(at(WED, 11, 0))
-    assert h.log_entries("CORE_ROTATION") == []
-
-
 # ── 4. +2x ETF（QLD／SSO）退出警報與去重 ─────────────────────────────────
 
 
@@ -377,98 +298,6 @@ async def test_caution_no_plus2x_alert_without_qld_or_sso(h: Harness) -> None:
     ):
         await cog.run_tick(at(WED, 11, 0))
     assert h.log_entries("EXIT") == []
-
-
-# ── 5. _boxx_sweep_user 在 CAUTION 下嚴守核心 50%–60% NAV 上限 ───────────
-
-
-async def test_boxx_sweep_caution_caps_core_at_60pct_nav_and_sweeps_excess_to_boxx(
-    h: Harness,
-) -> None:
-    h.inputs = INPUTS_A
-    h.cash[1] = 30_000.0  # 扣除保留金 13,000 後超額現金 17,000
-    h.prices["BOXX"] = 100.0
-    cog = h.new_cog()
-    tick = _tick_at(10, 5)
-    tick.inputs = INPUTS_A
-    tick.regime_decision = route_regime(
-        INPUTS_A.spy_spot,
-        INPUTS_A.gamma_flip,
-        INPUTS_A.vix,
-        INPUTS_A.vts_ratio,
-        False,
-        hy_oas_tier=TIER_CAUTION,
-    )
-
-    # 情形 1：NAV 100,000、現有核心 SPY/QQQ 50,000 → 距 60% 上限僅剩 10,000 空間
-    snap_partial = AccountSnapshot(
-        nav=100_000.0,
-        boxx_shares=200.0,
-        boxx_price=100.0,
-        held_qty={},
-        red_line=13_000.0,
-        unknown_reasons=(),
-        cash=30_000.0,
-        core_index_equity=50_000.0,
-    )
-    with (
-        patch(
-            f"{M}.get_hy_oas_state",
-            AsyncMock(return_value=_hy_state(TIER_CAUTION, hy_oas=430.0)),
-        ),
-        patch(f"{M}.load_account_snapshot", AsyncMock(return_value=snap_partial)),
-    ):
-        await cog._boxx_sweep_user(tick, 1, 100.0, None)
-
-    rows = h.log_entries("BOXX_SWEEP")
-    assert len(rows) == 1
-    assert rows[0]["payload"]["parking_plan"]["parkable_amount"] == 10_000.0
-
-    # 情形 2：現有核心已達 60,000 (60% NAV) → 不可再泊 SPY/QQQ，改歸集 BOXX
-    h.db_rows.clear()
-    tick2 = _tick_at(10, 5)
-    tick2.inputs = INPUTS_A
-    tick2.regime_decision = tick.regime_decision
-    snap_full = replace(snap_partial, core_index_equity=60_000.0)
-    with (
-        patch(
-            f"{M}.get_hy_oas_state",
-            AsyncMock(return_value=_hy_state(TIER_CAUTION, hy_oas=430.0)),
-        ),
-        patch(f"{M}.load_account_snapshot", AsyncMock(return_value=snap_full)),
-    ):
-        await cog._boxx_sweep_user(tick2, 1, 100.0, None)
-
-    rows2 = h.log_entries("BOXX_SWEEP")
-    assert len(rows2) == 1
-    assert rows2[0]["symbol"] == "BOXX"
-    assert "BOXX 歸集" in rows2[0]["payload"]["title"]
-
-
-async def test_boxx_sweep_reduce_sweeps_to_boxx_not_core_index(h: Harness) -> None:
-    h.inputs = INPUTS_A
-    h.cash[1] = 30_000.0
-    cog = h.new_cog()
-    tick = _tick_at(10, 5)
-    tick.inputs = INPUTS_A
-    tick.regime_decision = route_regime(
-        INPUTS_A.spy_spot,
-        INPUTS_A.gamma_flip,
-        INPUTS_A.vix,
-        INPUTS_A.vts_ratio,
-        False,
-        hy_oas_tier=TIER_REDUCE,
-    )
-    with patch(
-        f"{M}.get_hy_oas_state",
-        AsyncMock(return_value=_hy_state(TIER_REDUCE, hy_oas=460.0)),
-    ):
-        await cog._boxx_sweep_user(tick, 1, 100.0, None)
-
-    rows = h.log_entries("BOXX_SWEEP")
-    assert len(rows) == 1
-    assert rows[0]["symbol"] == "BOXX"
-    assert "BOXX 歸集" in rows[0]["payload"]["title"]
 
 
 # ── 6. 通道 4 盤中保本保護與盤後 T+3 收斂／移動止盈 ─────────────────────
@@ -949,29 +778,6 @@ async def test_ch4_p1_card_shows_throttled_limits_for_aggressive_profile(
         assert passed_profile is not REGIME_PROFILE_AGGRESSIVE
 
 
-@pytest.mark.parametrize("tier", [TIER_REDUCE, TIER_SYSTEMIC])
-async def test_same_tick_core_rotation_dispatched_once(
-    h: Harness, tier: HyOasTier
-) -> None:
-    cog = h.new_cog()
-    h.inputs = INPUTS_A_WIDE
-    normal = AsyncMock(return_value=_hy_state(TIER_NORMAL))
-    with patch(f"{M}.get_hy_oas_state", normal):
-        await cog.run_tick(at(WED, 11, 0))
-
-    h.inputs = INPUTS_B
-    rotation = AsyncMock()
-    with (
-        patch(f"{M}.get_hy_oas_state", AsyncMock(return_value=_hy_state(tier))),
-        patch.object(cog, "_dispatch_core_rotation_all", rotation),
-    ):
-        await cog.run_tick(at(WED, 11, 5))
-        assert rotation.await_count == 1
-        # 體制未再切換時，HY OAS 覆蓋層仍照常評估
-        await cog.run_tick(at(WED, 11, 10))
-        assert rotation.await_count == 2
-
-
 async def test_tail_node_retries_when_hy_unavailable(h: Harness) -> None:
     """僅因 HY OAS 讀取失敗而保留時節點不得標記完成；恢復後同一視窗內重新評估。"""
     await _seed_keep_position(h)
@@ -1062,7 +868,12 @@ async def test_tail_keep_not_flipped_to_flatten_while_hy_unavailable(
         return tick
 
     with (
-        patch.object(mod.config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", not restart),
+        # 重啟情境模擬日誌寫入失敗：保留判定只能靠持久化 kv
+        patch.object(
+            mod.push_state,
+            "log_dry_run",
+            new=AsyncMock(return_value=False) if restart else h._log,
+        ),
         patch.object(mod, "save_kv_cache", side_effect=_save),
         patch.object(mod, "get_kv_cache_or_raise", side_effect=store.get),
         patch.object(mod, "get_hy_oas_state", hy),
@@ -1225,8 +1036,8 @@ async def test_tail_kept_write_failure_retried(h: Harness) -> None:
     cog = h.new_cog()
 
     with (
-        # 關閉日誌，避免日誌列取代記憶體標記
-        patch.object(mod.config, "PUSH_ENGINE_DRY_RUN_LOG_ENABLED", False),
+        # 模擬日誌寫入失敗，避免日誌列取代記憶體標記
+        patch.object(mod.push_state, "log_dry_run", new=AsyncMock(return_value=False)),
         patch.object(mod, "save_kv_cache", save),
         patch.object(mod, "get_kv_cache_or_raise", return_value=None),
         patch.object(
@@ -1258,22 +1069,48 @@ async def test_tail_kept_write_failure_retried(h: Harness) -> None:
     h.mocks["notify"].assert_not_awaited()
 
 
-async def test_parking_card_relabels_unavailable_hy(h: Harness) -> None:
-    """泊車卡在 HY OAS 不可用時顯示資料不可用，不得呈現黃燈燈號。"""
-    h.inputs = INPUTS_A
-    h.prices["BOXX"] = 100.0
-    h.cash = {1: 20_000.0}
-    with patch.object(
-        mod, "get_hy_oas_state", AsyncMock(side_effect=RuntimeError("db"))
-    ), patch(
-        f"{mod.__name__}.load_account_snapshot",
-        new=AsyncMock(
-            return_value=SimpleNamespace(nav=100_000.0, core_index_equity=0.0)
-        ),
-    ):
-        await h.new_cog().run_tick(at(WED, 10, 0, 1))
+# ════════════════════════════════════════════════════════════════════
+# 重啟後：有日誌列但未送達的 +2x ETF 退出卡須補送
+# ════════════════════════════════════════════════════════════════════
+async def _overlay_tick(cog: Any) -> _Tick:
+    return _Tick(
+        now_et=at(FRI, 11, 0),
+        trade_date=FRI,
+        session=SessionContext(True, time(9, 30), time(16, 0)),
+    )
 
-    rows = h.log_entries(mod.EVENT_BOXX)
-    text = str(rows[0]["payload"]) + str(rows[0].get("reasons"))
-    assert "HY OAS 資料不可用（保守處理）" in text
-    assert tier_badge(TIER_CAUTION) not in text
+
+async def _emit_hy_card(h: Harness, cog: Any) -> Any:
+    tick = await _overlay_tick(cog)
+    state = _hy_state(TIER_CAUTION, hy_oas=430.0)
+    decision = route_regime(505.0, 500.0, 18.0, 0.9, False, hy_oas_tier=TIER_CAUTION)
+    with patch.object(mod, "get_hy_oas_state", AsyncMock(return_value=state)):
+        return await cog._dispatch_plus2x_exit_all(tick, decision, None, state)
+
+
+async def test_undelivered_hy_card_is_sent_once_after_restart(h: Harness) -> None:
+    h.holdings[1] = [stock_row("QLD", 10.0)]
+    h.mocks["notify"].return_value = False
+    await _emit_hy_card(h, h.new_cog())
+    assert h.db_rows
+
+    h.mocks["notify"].return_value = True
+    h.mocks["notify"].reset_mock()
+    await _emit_hy_card(h, h.new_cog())
+    await _emit_hy_card(h, h.new_cog())
+    h.mocks["notify"].assert_awaited_once()
+
+
+async def test_unreadable_dedup_key_retries_hy_card(h: Harness) -> None:
+    h.holdings[1] = [stock_row("QLD", 10.0)]
+    h.mocks["notify"].return_value = False
+    await _emit_hy_card(h, h.new_cog())
+
+    h.mocks["notify"].return_value = True
+    h.mocks["notify"].reset_mock()
+    cog = h.new_cog()
+    with patch.object(mod, "get_kv_cache_or_raise", side_effect=RuntimeError("db")):
+        await _emit_hy_card(h, cog)
+    h.mocks["notify"].assert_not_awaited()
+    await _emit_hy_card(h, cog)
+    h.mocks["notify"].assert_awaited_once()

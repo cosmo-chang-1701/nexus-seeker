@@ -18,6 +18,7 @@ from cogs.embed_builders.order_embeds.pre_market_briefing import (
     build_pre_market_briefing_embed,
 )
 from cogs.embed_builders.report_embeds import create_portfolio_report_embed
+from market_analysis.regime_allocation import EntryFundingPlan, RotationOrder
 from market_analysis.hy_oas_throttle import (
     TIER_CAUTION,
     TIER_NORMAL,
@@ -38,6 +39,12 @@ from market_analysis.report_formatter import format_macro_risk_report
 
 _OBS_DATE = date(2026, 12, 18)
 _NOW = datetime(2026, 12, 18, 15, 0, tzinfo=timezone.utc)
+
+
+def _plan(boxx_shares: int, price: float = 118.5) -> EntryFundingPlan:
+    """只賣 BOXX 的籌資方案。"""
+    sells = (RotationOrder("BOXX", "SELL", boxx_shares),) if boxx_shares else ()
+    return EntryFundingPlan(True, 0.0, sells, boxx_shares * price, None, None, (), ())
 
 
 def _state(
@@ -198,7 +205,7 @@ def test_market_embed_pending_and_recovery_countdown_and_flags() -> None:
     assert "🟠 實質減碼" in locked_text
     assert "非對稱恢復倒數 3/5 日" in locked_text
     assert "退出 +2x ETF（QLD／SSO）" in locked_text
-    assert "撤出 SPY／QQQ 轉回 BOXX" in locked_text
+    assert "維持 BOXX ≥ 20%" in locked_text
 
     sys_text = _risk_field_text(
         build_market_macro_overview_embed(
@@ -251,7 +258,7 @@ def test_market_embed_accepts_dict_state_and_fallback_preserves_liquidity_panel(
     empty_risk = _risk_field_text(emb_empty)
     assert "資料不足" in empty_risk
     assert "🟢 常態區" not in empty_risk
-    assert "└─ 安全提領紅線" in empty_risk
+    assert "└─ 曝險降速器" in empty_risk
 
 
 def test_market_embed_worst_case_risk_field_length() -> None:
@@ -408,7 +415,7 @@ def test_format_macro_risk_report_prepends_hy_oas_status_and_preserves_backward_
     assert "IG OAS 125 bps" in lines[2]
     assert "HY−IG 345 bps" in lines[2]
     assert "2026-12-18" in lines[2]
-    assert "撤出 SPY／QQQ 轉回 BOXX" in lines[3]
+    assert "維持 BOXX ≥ 20%" in lines[3]
 
     # 送入 build_post_market_intelligence_embed 時不得出現「宏觀指標」假標題
     embeds = build_post_market_intelligence_embed(report_lines=lines)
@@ -600,9 +607,7 @@ def test_push_engine_compliance_line_renders_hy_oas_state() -> None:
         notes=("測試",),
         risk_basis="2.0×ATR",
     )
-    funding = FundingInstruction(
-        boxx_shares_to_sell=34, boxx_price=118.0, buy_shares=20, limit_price=200.0
-    )
+    funding = FundingInstruction(plan=_plan(34), buy_shares=20, limit_price=200.0)
     p1 = build_p1_card(
         ev,
         generated_at=_NOW,
@@ -651,4 +656,4 @@ def test_hy_oas_metrics_line_uses_leaf_glyph() -> None:
         build_market_macro_overview_embed(_macro_base(hy_oas_state=_state()))
     )
     line = next(ln for ln in text.splitlines() if "HY−IG" in ln)
-    assert line.startswith(" │  └─ HY OAS ")
+    assert line.startswith("    └─ HY OAS ")

@@ -29,13 +29,9 @@ from market_analysis.dynamic_rollover.regime_hedge_sizing import (
 )
 from market_analysis.portfolio import PortfolioStatusOrchestrator
 from market_analysis.push_engine.capital_guard import (
-    CORE_BASE_INDEX_SYMBOLS,
-    SAFETY_RED_LINE_USD,
     available_equity_budget,
     compute_ch4_shares,
-    compute_core_parking_plan,
     count_regime_a_slots,
-    evaluate_core_rotation,
 )
 from market_analysis.push_engine.channel4_catalyst_rebound import (
     evaluate_channel4,
@@ -64,159 +60,6 @@ def _ch4_inputs(**overrides: Any) -> Any:
     return base_ch4_inputs(**overrides)
 
 
-# ── F4：情境 (c) 核心泊車、輪動與預算校準 ───────────────────────────────
-def test_scenario_c_core_parking_protects_13k_red_line() -> None:
-    assert SAFETY_RED_LINE_USD == 13_000.0
-    assert CORE_BASE_INDEX_SYMBOLS == frozenset({"SPY", "QQQ"})
-
-    plan = compute_core_parking_plan(
-        "A",
-        spx_buffer_pct=0.5,
-        vts_ratio=0.92,
-        boxx_value=45_000.0,
-        cash=5_000.0,
-    )
-    assert plan.allowed is True
-    assert plan.protected_red_line == pytest.approx(13_000.0)
-    assert plan.parkable_amount == pytest.approx(37_000.0)
-    assert plan.remaining_cash_buffer == pytest.approx(13_000.0)
-    assert plan.assumed_beta == 1.0
-    assert set(plan.target_symbols) == {"SPY", "QQQ"}
-
-    # 流動性壓力時紅線高於 $13,000 → 嚴守更高紅線
-    stress_plan = compute_core_parking_plan(
-        "A",
-        spx_buffer_pct=0.5,
-        vts_ratio=0.95,
-        boxx_value=20_000.0,
-        cash=5_000.0,
-        red_line=18_000.0,
-    )
-    assert stress_plan.allowed is True
-    assert stress_plan.protected_red_line == pytest.approx(18_000.0)
-    assert stress_plan.parkable_amount == pytest.approx(7_000.0)
-
-    # 低於紅線、體制 B／C、VTS > 1.00、或緩衝負值皆禁止轉泊
-    assert (
-        compute_core_parking_plan(
-            "A", spx_buffer_pct=0.5, vts_ratio=0.92, boxx_value=10_000.0, cash=3_000.0
-        ).parkable_amount
-        == 0.0
-    )
-    for bad_regime in ("B", "C", "UNKNOWN"):
-        r = compute_core_parking_plan(
-            bad_regime,
-            spx_buffer_pct=1.0,
-            vts_ratio=0.90,
-            boxx_value=50_000.0,
-            cash=5_000.0,
-        )
-        assert r.allowed is False and r.parkable_amount == 0.0
-    assert (
-        compute_core_parking_plan(
-            "A", spx_buffer_pct=-0.1, vts_ratio=0.90, boxx_value=50_000.0, cash=5_000.0
-        ).allowed
-        is False
-    )
-    assert (
-        compute_core_parking_plan(
-            "A", spx_buffer_pct=0.5, vts_ratio=1.01, boxx_value=50_000.0, cash=5_000.0
-        ).allowed
-        is False
-    )
-    assert (
-        compute_core_parking_plan(
-            "A",
-            spx_buffer_pct=float("nan"),
-            vts_ratio=0.90,
-            boxx_value=50_000.0,
-            cash=5_000.0,
-        ).allowed
-        is False
-    )
-
-
-def test_core_rotation_boxx_to_core_and_back() -> None:
-    to_core = evaluate_core_rotation(
-        "B",
-        "A",
-        spx_buffer_pct=0.2,
-        vts_ratio=0.94,
-        boxx_value=60_000.0,
-        cash=3_000.0,
-        core_index_value=0.0,
-    )
-    assert to_core.direction == "BOXX_TO_CORE"
-    assert to_core.amount == pytest.approx(50_000.0)
-    assert to_core.protected_red_line == pytest.approx(13_000.0)
-    assert set(to_core.target_symbols) == {"SPY", "QQQ"}
-
-    to_boxx_b = evaluate_core_rotation(
-        "A",
-        "B",
-        spx_buffer_pct=-0.3,
-        vts_ratio=1.05,
-        boxx_value=15_000.0,
-        cash=2_000.0,
-        core_index_value=45_000.0,
-    )
-    assert to_boxx_b.direction == "CORE_TO_BOXX"
-    assert to_boxx_b.amount == pytest.approx(45_000.0)
-    assert to_boxx_b.target_symbols == ("BOXX",)
-
-    to_boxx_c = evaluate_core_rotation(
-        "A",
-        "C",
-        spx_buffer_pct=-2.0,
-        vts_ratio=1.20,
-        boxx_value=13_000.0,
-        cash=0.0,
-        core_index_value=30_000.0,
-    )
-    assert to_boxx_c.direction == "CORE_TO_BOXX"
-    assert to_boxx_c.amount == pytest.approx(30_000.0)
-
-    # A → B（淺負 Gamma）即使 vts_ratio / spx_buffer_pct / boxx_value / cash 為 None 仍須撤回 BOXX
-    to_boxx_missing_vts = evaluate_core_rotation(
-        "A",
-        "B",
-        spx_buffer_pct=None,
-        vts_ratio=None,
-        boxx_value=None,
-        cash=None,
-        core_index_value=42_000.0,
-    )
-    assert to_boxx_missing_vts.direction == "CORE_TO_BOXX"
-    assert to_boxx_missing_vts.amount == pytest.approx(42_000.0)
-    assert to_boxx_missing_vts.target_symbols == ("BOXX",)
-
-    # 無效輸入 fail-closed
-    assert (
-        evaluate_core_rotation(
-            "B",
-            "A",
-            spx_buffer_pct=None,
-            vts_ratio=0.9,
-            boxx_value=50_000.0,
-            cash=0.0,
-            core_index_value=0.0,
-        ).direction
-        == "NONE"
-    )
-    assert (
-        evaluate_core_rotation(
-            "A",
-            "B",
-            spx_buffer_pct=None,
-            vts_ratio=None,
-            boxx_value=None,
-            cash=None,
-            core_index_value=None,
-        ).direction
-        == "NONE"
-    )
-
-
 def test_scenario_c_core_spy_qqq_does_not_crowd_out_ch1_or_ch4() -> None:
     # 體制 A 核心 SPY／QQQ 不佔用通道 1 槽位
     assert count_regime_a_slots({"SPY": 100.0, "QQQ": 50.0, "BOXX": 300.0}) == 0
@@ -243,11 +86,11 @@ def test_scenario_c_core_spy_qqq_does_not_crowd_out_ch1_or_ch4() -> None:
     )
     assert tight_budget == pytest.approx(5_000.0)
 
-    # 體制 B 仍以全額非 BOXX 權益計入（維持 BOXX >= 75% 底線）
+    # 體制 B 同樣扣除核心指數，衛星僅 $2k
     budget_b = available_equity_budget(
         "B", 100_000.0, 22_000.0, core_index_equity=20_000.0
     )
-    assert budget_b == pytest.approx(3_000.0)
+    assert budget_b == pytest.approx(23_000.0)
 
     # evaluate_channel4 在體制 A 持有核心 SPY/QQQ 時不會被排擠否決
     ev_allowed = evaluate_channel4(

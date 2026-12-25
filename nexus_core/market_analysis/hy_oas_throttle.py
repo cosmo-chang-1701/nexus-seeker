@@ -61,15 +61,6 @@ RECOVERY_REQUIRED_DAYS = 5
 # 下游倉位上限常數（Stage 2 單一事實來源）
 # ---------------------------------------------------------------------------
 
-CAUTION_CORE_INDEX_CAP_BAND_PCT: tuple[float, float] = (50.0, 60.0)
-CAUTION_CORE_INDEX_MAX_PCT = 60.0
-
-REDUCE_BOXX_MIN_REGIME_A_PCT = 40.0
-REDUCE_BOXX_MIN_REGIME_B_PCT = 75.0
-
-SYSTEMIC_NON_BOXX_CAP_BAND_PCT: tuple[float, float] = (15.0, 25.0)
-SYSTEMIC_NON_BOXX_MAX_PCT = 25.0
-
 THROTTLED_CH4_MAX_NOMINAL_PCT = 6.0
 THROTTLED_CH4_MAX_LOSS_PCT_NAV = 0.30
 THROTTLED_CH4_MAX_HOLD_DAYS = 3
@@ -86,7 +77,11 @@ _TIER_BADGES: dict[HyOasTier, str] = {
 }
 
 _FLAG_EXIT_PLUS2X = "退出 +2x ETF（QLD／SSO）"
-_FLAG_WITHDRAW_CORE_TO_BOXX = "撤出 SPY／QQQ 轉回 BOXX"
+# 須與 `regime_allocation` 的 BOXX 下限一致（匯入會循環，以測試鎖定）
+HY_THROTTLE_BOXX_MIN_PCT = 20.0
+HY_SYSTEMIC_BOXX_MIN_PCT = 40.0
+_FLAG_BOXX_THROTTLE = f"維持 BOXX ≥ {HY_THROTTLE_BOXX_MIN_PCT:.0f}%"
+_FLAG_BOXX_SYSTEMIC = f"維持 BOXX ≥ {HY_SYSTEMIC_BOXX_MIN_PCT:.0f}%、暫停買進 SPY／QQQ"
 FLAG_BLOCK_ALL_NEW_LONGS = "禁止任何多頭加碼與新倉（高度疑似體制 C 風險）"
 _PENDING_SINGLE_DAY_WARNING = "連 1 日達標預警（待次日確認或交叉確認）"
 
@@ -200,12 +195,6 @@ class HyOasThrottleCaps:
     allow_unlock_aggressive_equity: bool
     lock_pure_1x_beta: bool
     plus2x_max_nav_pct: Optional[float]
-    core_index_max_pct: Optional[float]
-    core_index_cap_band_pct: Optional[tuple[float, float]]
-    boxx_min_regime_a_pct: Optional[float]
-    boxx_min_regime_b_pct: Optional[float]
-    non_boxx_max_exposure_pct: Optional[float]
-    non_boxx_cap_band_pct: Optional[tuple[float, float]]
     ch4_max_nominal_pct: Optional[float]
     ch4_max_loss_pct_nav: Optional[float]
     ch4_max_hold_trading_days: Optional[int]
@@ -214,7 +203,6 @@ class HyOasThrottleCaps:
     allow_any_new_long: bool
     suspected_regime_c: bool
     flag_exit_plus2x: bool
-    flag_withdraw_core_to_boxx: bool
 
 
 # ---------------------------------------------------------------------------
@@ -556,7 +544,6 @@ def resolve_throttle_caps(
         return replace(
             resolve_throttle_caps(tier=TIER_CAUTION, hysteresis_locked=True),
             flag_exit_plus2x=False,
-            flag_withdraw_core_to_boxx=False,
         )
     if state is not None:
         eff_locked = bool(state.hysteresis_locked)
@@ -573,12 +560,6 @@ def resolve_throttle_caps(
             allow_unlock_aggressive_equity=True,
             lock_pure_1x_beta=False,
             plus2x_max_nav_pct=None,
-            core_index_max_pct=None,
-            core_index_cap_band_pct=None,
-            boxx_min_regime_a_pct=None,
-            boxx_min_regime_b_pct=None,
-            non_boxx_max_exposure_pct=None,
-            non_boxx_cap_band_pct=None,
             ch4_max_nominal_pct=None,
             ch4_max_loss_pct_nav=None,
             ch4_max_hold_trading_days=None,
@@ -587,7 +568,6 @@ def resolve_throttle_caps(
             allow_any_new_long=True,
             suspected_regime_c=False,
             flag_exit_plus2x=False,
-            flag_withdraw_core_to_boxx=False,
         )
 
     if eff_tier == TIER_CAUTION:
@@ -598,12 +578,6 @@ def resolve_throttle_caps(
             allow_unlock_aggressive_equity=False,
             lock_pure_1x_beta=True,
             plus2x_max_nav_pct=0.0,
-            core_index_max_pct=CAUTION_CORE_INDEX_MAX_PCT,
-            core_index_cap_band_pct=CAUTION_CORE_INDEX_CAP_BAND_PCT,
-            boxx_min_regime_a_pct=None,
-            boxx_min_regime_b_pct=None,
-            non_boxx_max_exposure_pct=None,
-            non_boxx_cap_band_pct=None,
             ch4_max_nominal_pct=THROTTLED_CH4_MAX_NOMINAL_PCT,
             ch4_max_loss_pct_nav=THROTTLED_CH4_MAX_LOSS_PCT_NAV,
             ch4_max_hold_trading_days=THROTTLED_CH4_MAX_HOLD_DAYS,
@@ -612,7 +586,6 @@ def resolve_throttle_caps(
             allow_any_new_long=True,
             suspected_regime_c=False,
             flag_exit_plus2x=True,
-            flag_withdraw_core_to_boxx=False,
         )
 
     if eff_tier == TIER_REDUCE:
@@ -623,12 +596,6 @@ def resolve_throttle_caps(
             allow_unlock_aggressive_equity=False,
             lock_pure_1x_beta=True,
             plus2x_max_nav_pct=0.0,
-            core_index_max_pct=CAUTION_CORE_INDEX_MAX_PCT,
-            core_index_cap_band_pct=CAUTION_CORE_INDEX_CAP_BAND_PCT,
-            boxx_min_regime_a_pct=REDUCE_BOXX_MIN_REGIME_A_PCT,
-            boxx_min_regime_b_pct=REDUCE_BOXX_MIN_REGIME_B_PCT,
-            non_boxx_max_exposure_pct=None,
-            non_boxx_cap_band_pct=None,
             ch4_max_nominal_pct=THROTTLED_CH4_MAX_NOMINAL_PCT,
             ch4_max_loss_pct_nav=THROTTLED_CH4_MAX_LOSS_PCT_NAV,
             ch4_max_hold_trading_days=THROTTLED_CH4_MAX_HOLD_DAYS,
@@ -637,7 +604,6 @@ def resolve_throttle_caps(
             allow_any_new_long=True,
             suspected_regime_c=False,
             flag_exit_plus2x=True,
-            flag_withdraw_core_to_boxx=True,
         )
 
     return HyOasThrottleCaps(
@@ -647,12 +613,6 @@ def resolve_throttle_caps(
         allow_unlock_aggressive_equity=False,
         lock_pure_1x_beta=True,
         plus2x_max_nav_pct=0.0,
-        core_index_max_pct=SYSTEMIC_NON_BOXX_MAX_PCT,
-        core_index_cap_band_pct=SYSTEMIC_NON_BOXX_CAP_BAND_PCT,
-        boxx_min_regime_a_pct=100.0 - SYSTEMIC_NON_BOXX_MAX_PCT,
-        boxx_min_regime_b_pct=100.0 - SYSTEMIC_NON_BOXX_MAX_PCT,
-        non_boxx_max_exposure_pct=SYSTEMIC_NON_BOXX_MAX_PCT,
-        non_boxx_cap_band_pct=SYSTEMIC_NON_BOXX_CAP_BAND_PCT,
         ch4_max_nominal_pct=0.0,
         ch4_max_loss_pct_nav=0.0,
         ch4_max_hold_trading_days=THROTTLED_CH4_MAX_HOLD_DAYS,
@@ -661,7 +621,6 @@ def resolve_throttle_caps(
         allow_any_new_long=False,
         suspected_regime_c=True,
         flag_exit_plus2x=True,
-        flag_withdraw_core_to_boxx=True,
     )
 
 
@@ -732,9 +691,10 @@ def format_hy_oas_action_flags(state: HyOasState) -> tuple[str, ...]:
     flags: list[str] = []
     if TIER_SEVERITY[eff] >= TIER_SEVERITY[TIER_CAUTION]:
         flags.append(_FLAG_EXIT_PLUS2X)
-    if TIER_SEVERITY[eff] >= TIER_SEVERITY[TIER_REDUCE]:
-        flags.append(_FLAG_WITHDRAW_CORE_TO_BOXX)
+    if eff in (TIER_CAUTION, TIER_REDUCE):
+        flags.append(_FLAG_BOXX_THROTTLE)
     if eff == TIER_SYSTEMIC:
+        flags.append(_FLAG_BOXX_SYSTEMIC)
         flags.append(FLAG_BLOCK_ALL_NEW_LONGS)
     return tuple(flags)
 

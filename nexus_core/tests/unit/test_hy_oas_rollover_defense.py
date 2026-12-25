@@ -132,20 +132,24 @@ async def test_margin_defense_normal_preserves_existing_behavior() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("hy_state", "expect_reduce_flag", "expect_systemic_flag"),
+    ("hy_state", "boxx_flag", "expect_systemic_flag"),
     [
-        (_state(TIER_CAUTION, hy=428.0, hy_1m=62.0), False, False),
+        (_state(TIER_CAUTION, hy=428.0, hy_1m=62.0), "維持 BOXX ≥ 20%", False),
         (
             _state(TIER_REDUCE, locked=True, recovery_days=2, hy=465.0, hy_1m=80.0),
-            True,
+            "維持 BOXX ≥ 20%",
             False,
         ),
-        (_state(TIER_SYSTEMIC, locked=True, hy=565.0, hy_1m=130.0), True, True),
+        (
+            _state(TIER_SYSTEMIC, locked=True, hy=565.0, hy_1m=130.0),
+            "維持 BOXX ≥ 40%、暫停買進 SPY／QQQ",
+            True,
+        ),
     ],
 )
 async def test_margin_defense_caution_plus_exits_plus2x_without_gtc_deficit(
     hy_state: HyOasState,
-    expect_reduce_flag: bool,
+    boxx_flag: str,
     expect_systemic_flag: bool,
 ) -> None:
     """CAUTION / REDUCE / SYSTEMIC 即使大盤 NORMAL 且無 GTC 赤字，仍強制退出 QLD/SSO。"""
@@ -206,7 +210,7 @@ async def test_margin_defense_caution_plus_exits_plus2x_without_gtc_deficit(
     assert "退出 +2x ETF（QLD／SSO）" in ins["reason"]
     assert "1.0x Beta" in ins["reason"]
     assert format_hy_oas_status_line(hy_state) in ins["reason"]
-    assert ("撤出 SPY／QQQ 轉回 BOXX" in ins["reason"]) is expect_reduce_flag
+    assert boxx_flag in ins["reason"]
     assert (
         "禁止任何多頭加碼與新倉（高度疑似體制 C 風險）" in ins["reason"]
     ) is expect_systemic_flag
@@ -281,7 +285,7 @@ async def test_margin_defense_systemic_triggers_suspected_regime_c_on_normal_reg
     nvda_reason = by_sym["NVDA"]["reason"]
     assert format_hy_oas_status_line(sys_state) in nvda_reason
     assert "禁止任何多頭加碼與新倉（高度疑似體制 C 風險）" in nvda_reason
-    assert "撤出 SPY／QQQ 轉回 BOXX" in nvda_reason
+    assert "維持 BOXX ≥ 40%、暫停買進 SPY／QQQ" in nvda_reason
 
 
 @pytest.mark.asyncio
@@ -618,7 +622,7 @@ async def test_regime_hedge_normal_hy_oas_unchanged() -> None:
     [
         (
             _state(TIER_CAUTION, locked=False, hy=430.0, hy_1m=65.0),
-            ("🟡 警戒降速", "退出 +2x ETF"),
+            ("🟡 警戒降速", "退出 +2x ETF", "維持 BOXX ≥ 20%"),
         ),
         (
             _state(TIER_REDUCE, locked=True, recovery_days=2, hy=470.0, hy_1m=85.0),
@@ -626,7 +630,7 @@ async def test_regime_hedge_normal_hy_oas_unchanged() -> None:
                 "🟠 實質減碼",
                 "非對稱恢復倒數 2/5 日",
                 "退出 +2x ETF",
-                "撤出 SPY／QQQ 轉回 BOXX",
+                "維持 BOXX ≥ 20%",
             ),
         ),
         (
@@ -634,7 +638,7 @@ async def test_regime_hedge_normal_hy_oas_unchanged() -> None:
             (
                 "🔴 系統性壓力",
                 "退出 +2x ETF",
-                "撤出 SPY／QQQ 轉回 BOXX",
+                "維持 BOXX ≥ 40%、暫停買進 SPY／QQQ",
                 "高度疑似體制 C",
             ),
         ),

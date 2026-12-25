@@ -9,7 +9,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from collections.abc import Mapping
+import time as time_module
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Optional
@@ -19,7 +20,7 @@ from database.calendar_cache import get_macro_month_status, read_macro_events_be
 from database.connection import get_read_connection
 from database.holdings import get_holding_quantities_strict
 from market_analysis import index_microstructure
-from market_analysis.hy_oas_throttle import INITIAL_HY_OAS_STATE, HyOasState
+from market_analysis.hy_oas_throttle import HY_OAS_UNAVAILABLE_STATE, HyOasState
 from market_analysis.gex_pin_structure import find_pin_magnet
 from market_analysis.push_engine.capital_guard import (
     ch1_limits,
@@ -45,6 +46,7 @@ from market_analysis.push_engine.silence_gate import (
     SessionContext,
     classify_cash_scenario,
 )
+from market_analysis.regime_allocation import EntryFundingPlan, RotationOrder
 from market_analysis.regime_profile import (
     PROFILE_MODE_AUTO,
     REGIME_PROFILE_CONSERVATIVE,
@@ -67,6 +69,12 @@ from models.schemas import WatchlistEvaluation
 from services import mdd_guard_service, regime_profile_service
 from services.account_snapshot import AccountSnapshot, load_account_snapshot
 from services.calendar_service import calendar_service
+from services.core_rotation_service import (
+    fund_entry,
+    load_live_market_context,
+    resolve_user_allocation,
+)
+from services.core_rotation_target_tracker import record_target_key
 from services.hy_oas_service import get_hy_oas_state
 from services.push_engine_ch1_inputs import load_ch1_market_snapshot
 
@@ -102,7 +110,7 @@ async def _load_hy_oas_safe(sym: str) -> HyOasState:
         return await get_hy_oas_state()
     except Exception as e:
         logger.warning(f"[{sym}] T+1 HY OAS 節流狀態讀取失敗: {e}")
-        return INITIAL_HY_OAS_STATE
+        return HY_OAS_UNAVAILABLE_STATE
 
 
 async def _load_regime(sym: str) -> RegimeDecision:
@@ -118,6 +126,7 @@ async def _load_regime(sym: str) -> RegimeDecision:
                 None,
                 hy_oas_tier=hy_state.effective_tier,
                 hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
+                hy_oas_available=hy_state.data_available,
             )
     except Exception as e:
         logger.warning(f"[{sym}] T+1 體制輸入讀取失敗: {e}")
@@ -129,6 +138,7 @@ async def _load_regime(sym: str) -> RegimeDecision:
         None,
         hy_oas_tier=hy_state.effective_tier,
         hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
+        hy_oas_available=hy_state.data_available,
     )
 
 
@@ -416,6 +426,57 @@ async def _load_entry_profile(
     )
 
 
+def funding_orders(
+    symbol: str, plan: EntryFundingPlan, buy_shares: int
+) -> tuple[RotationOrder, ...]:
+    """一張進場卡寫入資金帳本的全部股數指令（籌資賣單＋個股買進）。"""
+    return (*plan.sells, RotationOrder(symbol.upper(), "BUY", buy_shares))
+
+
+def ledger_quantities(account: AccountSnapshot) -> dict[str, Optional[float]]:
+    """資金帳本核對用持股：查詢標的＋輪動三檔。"""
+    quantities = dict(account.held_qty)
+    for symbol, leg in (account.rotation_legs or {}).items():
+        quantities[symbol] = leg.quantity
+    return quantities
+
+
+async def _load_funding(
+    bot: Any,
+    user_id: int,
+    sym: str,
+    now_et: datetime,
+    account: Optional[AccountSnapshot],
+) -> tuple[
+    AccountSnapshot, Optional[Callable[[float], EntryFundingPlan]], Optional[float]
+]:
+    """回傳（快照, 籌資函式, BOXX 下限 %）；配置目標不可用時籌資函式回傳拒絕方案。"""
+    market = await load_live_market_context(now_et)
+    allocation = await resolve_user_allocation(user_id, market=market)
+    await record_target_key(user_id, to_et(now_et).date(), allocation.target_key)
+    symbols = tuple(dict.fromkeys((sym.upper(), *allocation.funding_ledger.symbols)))
+    if (
+        account is None
+        or account.rotation_legs is None
+        or any(s not in account.held_qty for s in symbols)
+    ):
+        account = await load_account_snapshot(
+            bot,
+            user_id,
+            symbols=list(symbols),
+            need_nav=True,
+            need_rotation_legs=True,
+        )
+    snapshot = account
+
+    def _fund(buy_usd: float) -> EntryFundingPlan:
+        return fund_entry(allocation, snapshot, buy_usd, now_ts=time_module.time())
+
+    target = allocation.target
+    floor = None if target is None else target.boxx_floor * 100.0
+    return snapshot, _fund, floor
+
+
 async def build_t1_user_card_with_account(
     bot: Any,
     user_id: int,
@@ -443,19 +504,17 @@ async def build_t1_user_card_with_account(
     )
     if decision.all_passed:
         if is_within(now_et, CONFIRMATION_WINDOW_ET):
-            if loaded_account is None:
-                loaded_account = await load_account_snapshot(
-                    bot, user_id, symbols=[sym], need_nav=True
-                )
+            loaded_account, fund, floor_pct = await _load_funding(
+                bot, user_id, sym, now_et, loaded_account
+            )
             funding, funding_reasons = plan_t1_funding(
                 decision,
                 T1AccountInputs(
                     nav=loaded_account.nav,
-                    boxx_shares=loaded_account.boxx_shares,
-                    boxx_price=loaded_account.boxx_price,
                     symbol_held_qty=loaded_account.held_qty.get(sym.upper()),
-                    red_line=loaded_account.red_line,
                     unknown_reasons=loaded_account.unknown_reasons,
+                    fund=fund,
+                    boxx_floor_pct=floor_pct,
                     mdd_level=mdd_level,
                     ch1_slots_used=await _load_ch1_slots(user_id, sym),
                     profile=profile,
@@ -486,7 +545,9 @@ async def build_t1_user_card_with_account(
             "A"
             if loaded_account is None
             else classify_cash_scenario(
-                loaded_account.cash, loaded_account.red_line, loaded_account.nav
+                loaded_account.cash,
+                loaded_account.short_put_collateral,
+                loaded_account.nav,
             )
         ),
     )

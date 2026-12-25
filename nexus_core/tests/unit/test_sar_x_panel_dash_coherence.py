@@ -1,7 +1,7 @@
 """/x 與 /dash 的四項呈現矛盾修正（sar/x-panel-dash-coherence）。
 
 B1 弱 PutWall 不得稱進場甜蜜點；B2 近到期／背離 IV 不得算 IV/HV20；
-B3 0 口原因顯示數字；B4 /dash 安全提領紅線對照可動用現金。
+B3 0 口原因顯示數字；B4 /dash 可動用現金扣除 Short Put 擔保金。
 """
 
 import re
@@ -14,7 +14,7 @@ from cogs.embed_builders.portfolio_embeds import (
     create_strategic_dash_embed,
     create_tactical_symbol_embed,
 )
-from market_analysis.payout_coverage import payout_coverage, short_put_collateral
+from market_analysis.payout_coverage import short_put_collateral
 from market_analysis.risk_engine import optimize_position_risk
 from models.quant import IVMetrics, OptimizationResult
 
@@ -223,12 +223,6 @@ def test_collateral_ignores_calls_and_bad_rows() -> None:
     assert short_put_collateral(trades) == 3000.0
 
 
-def test_payout_coverage_math() -> None:
-    assert payout_coverage(47011.63, 35000.0, 16500.0) == pytest.approx(
-        (12011.63, -4488.37)
-    )
-
-
 def _dash(cash: float, pnl: dict[str, Any]) -> str:
     ctx = SimpleNamespace(
         total_theta=10.0,
@@ -243,11 +237,7 @@ def _dash(cash: float, pnl: dict[str, Any]) -> str:
     return _plain("\n".join(str(f.value) for f in embed.fields))
 
 
-def test_dash_real_case_below_red_line(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "market_analysis.trading_orchestration.get_safety_payout_threshold",
-        lambda: 16500.0,
-    )
+def test_dash_real_case_collateral() -> None:
     pnl = {
         "trades": [
             _put("SPCX", 145.0, -2),
@@ -255,19 +245,18 @@ def test_dash_real_case_below_red_line(monkeypatch: pytest.MonkeyPatch) -> None:
         ]
     }
     text = _dash(47011.63, pnl)
-    assert "安全提領紅線: $16,500" in text
     assert "可動用現金 $12,012" in text
     assert "Short Put 擔保金 $35,000" in text
-    assert "❌ 低於紅線 $4,488：擔保金解鎖前暫停新 CSP" in text
+    assert "紅線" not in text
 
 
-def test_dash_above_red_line_and_no_puts() -> None:
+def test_dash_no_puts() -> None:
     text = _dash(60000.0, {})
     assert "擔保金 $0" in text
-    assert "✅ 高於紅線 $" in text
+    assert "擔保金超過現金" not in text
 
 
 def test_dash_cash_unset() -> None:
     text = _dash(0.0, {"trades": [_put("A", 100.0, -1)]})
     assert "可動用現金 --（未設定現金儲備）" in text
-    assert "✅ 高於" not in text and "❌ 低於" not in text
+    assert "擔保金超過現金" not in text

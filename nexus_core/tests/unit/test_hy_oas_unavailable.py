@@ -40,7 +40,6 @@ from market_analysis.hy_oas_throttle import (
 )
 from market_analysis.mdd_guard import STATE_RED
 from market_analysis.push_engine import card_payload
-from market_analysis.push_engine.capital_guard import compute_core_parking_plan
 from market_analysis.push_engine.channel4_catalyst_rebound import (
     evaluate_channel4 as real_evaluate_channel4,
 )
@@ -127,7 +126,6 @@ def test_unavailable_caps_restrict_entries_without_any_sell_flag() -> None:
     assert caps.allow_aggressive_mode is False
     assert caps.ch4_max_nominal_pct == pytest.approx(6.0)
     assert caps.flag_exit_plus2x is False
-    assert caps.flag_withdraw_core_to_boxx is False
     assert format_hy_oas_action_flags(HY_OAS_UNAVAILABLE_STATE) == ()
     line = format_hy_oas_status_line(HY_OAS_UNAVAILABLE_STATE)
     assert "資料不可用" in line
@@ -549,18 +547,8 @@ def test_unavailable_hy_reason_has_no_badge(spot: float) -> None:
 
 
 def test_unavailable_hy_parking_reason_has_no_badge() -> None:
-    plan = compute_core_parking_plan(
-        "A",
-        1.2,
-        0.95,
-        20_000.0,
-        20_000.0,
-        core_index_value=0.0,
-        nav=100_000.0,
-        hy_oas_tier=TIER_CAUTION,
-        hy_oas_hysteresis_locked=True,
-    )
-    text = "".join(relabel_unavailable_hy(plan.reasons, hy_oas_available=False))
+    reasons = (f"HY OAS {tier_badge(TIER_CAUTION)}：體制 A 確認，核心上限收斂",)
+    text = "".join(relabel_unavailable_hy(reasons, hy_oas_available=False))
     assert "HY OAS 資料不可用（保守處理）" in text
     assert tier_badge(TIER_CAUTION) not in text
-    assert relabel_unavailable_hy(plan.reasons, hy_oas_available=True) == plan.reasons
+    assert relabel_unavailable_hy(reasons, hy_oas_available=True) == reasons

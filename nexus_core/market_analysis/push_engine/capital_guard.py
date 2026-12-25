@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Iterable, Literal, Mapping, Optional, Sequence, TypeGuard
+from typing import Callable, Iterable, Literal, Mapping, Optional, Sequence, TypeGuard
 
 from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     CASH_EQUIVALENT_SYMBOLS,
@@ -18,10 +18,6 @@ from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     MINUS3X_ETF_SYMBOLS,
 )
 from market_analysis.hy_oas_throttle import (
-    CAUTION_CORE_INDEX_MAX_PCT,
-    REDUCE_BOXX_MIN_REGIME_A_PCT,
-    REDUCE_BOXX_MIN_REGIME_B_PCT,
-    SYSTEMIC_NON_BOXX_MAX_PCT,
     THROTTLED_CH4_MAX_LOSS_PCT_NAV,
     THROTTLED_CH4_MAX_NOMINAL_PCT,
     TIER_CAUTION,
@@ -31,6 +27,7 @@ from market_analysis.hy_oas_throttle import (
     effective_throttle_tier,
     tier_badge,
 )
+from market_analysis.regime_allocation import EntryFundingPlan
 from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
     RegimeRiskProfile,
@@ -39,17 +36,13 @@ from market_analysis.regime_profile import (
 MAX_REGIME_A_SLOTS: int = 2
 YELLOW_REGIME_A_SLOTS: int = 1
 CORE_BASE_INDEX_SYMBOLS: frozenset[str] = frozenset({"SPY", "QQQ"})
-SAFETY_RED_LINE_USD: float = 13_000.0
 FULL_LOT_SHARES: int = 100
 FULL_LOT_MAX_NAV_PCT: float = 45.0
-BOXX_MIN_NAV_PCT: float = 40.0
 NORMAL_STAGE1_SHARES: int = 30
 YELLOW_STAGE1_SHARES: int = 15
 REGIME_B_MAX_TOTAL_PCT: float = 22.0
-REGIME_B_BOXX_MIN_NAV_PCT: float = 78.0
 REGIME_B_MAX_STOP_LOSS_PCT_NAV: float = 1.4
 REGIME_B_WITH_CH4_MAX_TOTAL_PCT: float = 25.0
-REGIME_B_WITH_CH4_BOXX_MIN_PCT: float = 75.0
 REGIME_A_MAX_EQUITY_PCT: float = 60.0
 CH4_MAX_NOMINAL_PCT: float = 6.0
 CH4_MAX_LOSS_PCT_NAV: float = 0.30
@@ -78,7 +71,7 @@ class RegimeACheck:
     stage1_shares: int
     buy_shares: int
     full_lot_pct: Optional[float]
-    boxx_after_pct: Optional[float]
+    funding: Optional[EntryFundingPlan]  # 本次買進股數的籌資方案
     slots_used: Optional[int]
     slots_max: Optional[int]
     suggested_max_shares: Optional[int]
@@ -167,35 +160,20 @@ def count_regime_a_slots(
     )
 
 
-def boxx_after_buy_pct(
-    boxx_shares: Optional[float],
-    boxx_price: Optional[float],
-    buy_cost: Optional[float],
-    nav: Optional[float],
-) -> Optional[float]:
-    """賣出整數股 BOXX 支應買進後的 BOXX 佔 NAV %；任一輸入缺值或無效回傳 None。"""
-    if boxx_shares is None or boxx_price is None or buy_cost is None or nav is None:
-        return None
-    if not (_non_negative(boxx_shares) and _positive(boxx_price)):
-        return None
-    if not (_non_negative(buy_cost) and _positive(nav)):
-        return None
-    sell = math.ceil(buy_cost / boxx_price - CAPITAL_EPS)
-    return (boxx_shares - sell) * boxx_price / nav * 100.0
-
-
 def evaluate_regime_a_capital(
     *,
     spot: Optional[float],
     nav: Optional[float],
-    boxx_shares: Optional[float],
-    boxx_price: Optional[float],
+    fund: Optional[Callable[[float], EntryFundingPlan]],
     slots_used: Optional[int],
     mdd_level: Optional[str],
     buy_shares: Optional[int] = None,
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> RegimeACheck:
-    """體制 A 通道 1 建倉資金檢核；蒐集所有阻擋原因。"""
+    """體制 A 通道 1 建倉資金檢核；蒐集所有阻擋原因。
+
+    `fund` 以買進金額（美元）回傳籌資方案；None 或方案被拒一律阻擋。
+    """
     reasons: list[str] = []
     limits = ch1_limits(mdd_level, profile=profile)
     if limits is None:
@@ -211,9 +189,8 @@ def evaluate_regime_a_capital(
     nav_ok = _positive(nav)
     if not (spot_ok and nav_ok):
         reasons.append("現價或總資產（NAV）無效（fail-closed）")
-    boxx_ok = _non_negative(boxx_shares) and _positive(boxx_price)
-    if not boxx_ok:
-        reasons.append("BOXX 持股或報價缺失（fail-closed）")
+    if fund is None:
+        reasons.append("籌資方案無法計算（fail-closed）")
 
     used = slots_used if _non_negative(slots_used) else None
     slots_max = None if limits is None else limits.max_slots
@@ -233,28 +210,21 @@ def evaluate_regime_a_capital(
                 f"單檔百股 {shown_pct:.2f}% NAV 超過 {FULL_LOT_MAX_NAV_PCT:.0f}% 上限"
             )
 
-    boxx_after: Optional[float] = None
+    funding: Optional[EntryFundingPlan] = None
     suggested: Optional[int] = None
-    if spot is not None and spot_ok and nav_ok and boxx_ok:
-        boxx_min = profile.ch1_boxx_min_nav_pct
-        floor_pct = boxx_min - CAPITAL_EPS
-        boxx_after = boxx_after_buy_pct(boxx_shares, boxx_price, buy * spot, nav)
-        if boxx_after is not None and boxx_after < floor_pct:
-            reasons.append(
-                f"買入後 BOXX 佔比 {boxx_after:.2f}% 低於 {boxx_min:.0f}% 下限"
-            )
+    if fund is not None and spot is not None and spot_ok and nav_ok and buy > 0:
+        funding = fund(buy * spot)
+        if not funding.ok:
+            reasons.extend(funding.reasons or ("籌資方案被拒（fail-closed）",))
             suggested = 0
-            for n in range(buy, 0, -1):
-                after = boxx_after_buy_pct(boxx_shares, boxx_price, n * spot, nav)
-                if after is not None and after >= floor_pct:
+            for n in range(buy - 1, 0, -1):
+                if fund(n * spot).ok:
                     suggested = n
                     break
             if suggested >= 1:
-                reasons.append(
-                    f"可改以 {suggested} 股建倉（維持 BOXX ≥ {boxx_min:.0f}%）"
-                )
+                reasons.append(f"可改以 {suggested} 股建倉")
             else:
-                reasons.append(f"BOXX 已低於 {boxx_min:.0f}% 下限，無可建倉股數")
+                reasons.append("無可建倉股數")
 
     if buy <= 0 and not reasons:
         reasons.append("可買股數為 0")
@@ -265,7 +235,7 @@ def evaluate_regime_a_capital(
         stage1_shares=stage1,
         buy_shares=buy,
         full_lot_pct=full_lot_pct,
-        boxx_after_pct=boxx_after,
+        funding=funding,
         slots_used=used,
         slots_max=slots_max,
         suggested_max_shares=suggested,
@@ -278,18 +248,20 @@ def check_regime_b_cap(
     rs_leader_pct: Optional[float],
     candidate_pct: Optional[float],
     *,
-    boxx_after_pct: Optional[float] = None,
     existing_stop_loss_pcts: Optional[Sequence[Optional[float]]] = None,
     candidate_stop_loss_pct: Optional[float] = None,
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> RegimeBCapCheck:
-    """體制 B 雙軌合併檢核：曝險 ≤ 22%、買後 BOXX ≥ 78%、停損虧損合計 ≤ 1.4% NAV。
+    """體制 B 雙軌合併檢核：曝險 ≤ 22%、停損虧損合計 ≤ 1.4% NAV。
+
+    買後 BOXX 下限不在此檢核，由進場籌資（`services.core_rotation_service.fund_entry`／
+    `regime_allocation.plan_entry_funding`）把關。
 
     上述數值取自 profile，兩組參數相同；擴張組含通道 4 的合計上限 35% 因此不會綁定
     （雙軌 22% + 通道 4 名目 10% < 35%）。
 
     所有百分比皆為佔 NAV %。existing_stop_loss_pcts 為現有體制 B 部位各自的停損虧損，
-    筆數少於現有部位數視為停損未知。任一缺值即阻擋，三項原因各自列出。
+    筆數少於現有部位數視為停損未知。任一缺值即阻擋，各項原因分別列出。
     """
     reasons: list[str] = []
     total: Optional[float] = None
@@ -312,14 +284,6 @@ def check_regime_b_cap(
                 f"（通道2 {stage0_sum:.2f}%・通道3 {rs_leader_pct:.2f}%・"
                 f"本筆 {candidate_pct:.2f}%）"
             )
-
-    if boxx_after_pct is None or not _finite(boxx_after_pct):
-        reasons.append("體制 B 買進後 BOXX 佔比未知（fail-closed）")
-    elif boxx_after_pct < profile.regime_b_boxx_min_nav_pct - CAPITAL_EPS:
-        reasons.append(
-            f"體制 B 買進後 BOXX 佔比 {boxx_after_pct:.2f}% 低於 "
-            f"{profile.regime_b_boxx_min_nav_pct:.0f}% 下限"
-        )
 
     held = len(stage0_pcts or ())
     if rs_leader_pct is not None and _positive(rs_leader_pct):
@@ -426,17 +390,19 @@ def available_equity_budget(
     current_non_boxx_equity: Optional[float],
     *,
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
-    core_index_equity: Optional[float] = 0.0,
+    core_index_equity: Optional[float],
     hy_oas_tier: Optional[HyOasTier] = None,
     hy_oas_hysteresis_locked: bool = False,
 ) -> Optional[float]:
-    """依大盤體制計算尚可用的非 BOXX 權益類資產預算（美元）；輸入無效回傳 None。
+    """依大盤體制計算尚可用的衛星權益預算（美元）；輸入無效或核心部位未知回傳 None。
 
-    體制 A 核心指數基地（SPY／QQQ）不排擠通道 1／4 衛星額度，故計算衛星曝險時
-    扣除 `core_index_equity`；體制 B 須維持高水位 BOXX（≥ 75%），不扣除核心指數。
+    核心指數基地（SPY／QQQ）不排擠通道 1／4 衛星額度：體制 A、B 與 HY OAS 實質減碼時，
+    衛星曝險一律為非 BOXX 權益扣除 `core_index_equity`（必填，None 表示未知）。
+    BOXX 下限由進場籌資（`services.core_rotation_service.fund_entry`／
+    `regime_allocation.plan_entry_funding`）把關。
     基準組：體制 A 上限 60% NAV、體制 B（含通道 4）上限 25% NAV（擴張組 80%／35%）；
     體制 C／UNKNOWN 為 0.0。
-    HY OAS 實質減碼／遲滯鎖定時強制套用基準上限且不扣除核心指數以確保 BOXX ≥ 40%／75%；
+    HY OAS 實質減碼／遲滯鎖定時強制套用基準上限；
     系統性壓力時非 BOXX 上限收斂至 ≤ 25% NAV 並將新多單可用預算歸零。
     """
     if not (
@@ -459,22 +425,21 @@ def available_equity_budget(
                 profile.regime_a_max_equity_pct,
                 REGIME_PROFILE_CONSERVATIVE.regime_a_max_equity_pct,
             )
-            return max(0.0, nav * (cap_pct / 100.0) - current_non_boxx_equity)
-        if regime == "B":
+        elif regime == "B":
             cap_pct = min(
                 profile.regime_b_with_ch4_max_total_pct,
                 REGIME_PROFILE_CONSERVATIVE.regime_b_with_ch4_max_total_pct,
             )
-            return max(0.0, nav * (cap_pct / 100.0) - current_non_boxx_equity)
+        else:
+            return 0.0
+    elif regime == "A":
+        cap_pct = profile.regime_a_max_equity_pct
+    elif regime == "B":
+        cap_pct = profile.regime_b_with_ch4_max_total_pct
+    else:
         return 0.0
-    if regime == "A":
-        satellite_equity = max(0.0, current_non_boxx_equity - core_index_equity)
-        cap = nav * (profile.regime_a_max_equity_pct / 100.0)
-        return max(0.0, cap - satellite_equity)
-    if regime == "B":
-        cap = nav * (profile.regime_b_with_ch4_max_total_pct / 100.0)
-        return max(0.0, cap - current_non_boxx_equity)
-    return 0.0
+    satellite_equity = max(0.0, current_non_boxx_equity - core_index_equity)
+    return max(0.0, nav * (cap_pct / 100.0) - satellite_equity)
 
 
 def compute_ch4_shares(
@@ -593,361 +558,4 @@ def compute_ch4_shares(
         nominal_pct_nav=nominal_pct_nav,
         risk_pct_nav=risk_pct_nav,
         reasons=(),
-    )
-
-
-@dataclass(frozen=True)
-class CoreParkingPlan:
-    """體制 A 核心指數待命泊車計畫（BOXX → SPY／QQQ，嚴守安全提領紅線）。"""
-
-    allowed: bool
-    parkable_amount: float
-    protected_red_line: float
-    remaining_cash_buffer: float
-    core_index_value: float
-    target_symbols: tuple[str, ...]
-    assumed_beta: float
-    reasons: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class CoreRotationAdvice:
-    """體制切換核心基地輪動建議（BOXX ↔ SPY／QQQ）。"""
-
-    direction: Literal["NONE", "BOXX_TO_CORE", "CORE_TO_BOXX"]
-    amount: float
-    protected_red_line: float
-    target_symbols: tuple[str, ...]
-    reasons: tuple[str, ...] = ()
-
-
-def _is_confirmed_regime_a_for_parking(
-    regime: str, spx_buffer_pct: float, vts_ratio: float
-) -> bool:
-    return (
-        regime == "A"
-        and spx_buffer_pct >= -CAPITAL_EPS
-        and vts_ratio <= 1.00 + CAPITAL_EPS
-    )
-
-
-def compute_core_parking_plan(
-    regime: str,
-    spx_buffer_pct: Optional[float],
-    vts_ratio: Optional[float],
-    boxx_value: Optional[float],
-    cash: Optional[float],
-    *,
-    red_line: Optional[float] = SAFETY_RED_LINE_USD,
-    core_index_value: Optional[float] = 0.0,
-    nav: Optional[float] = None,
-    hy_oas_tier: Optional[HyOasTier] = None,
-    hy_oas_hysteresis_locked: bool = False,
-) -> CoreParkingPlan:
-    """計算體制 A 待命資金可轉泊核心指數（SPY／QQQ）之額度。
-
-    確認進入體制 A（`spx_buffer_pct ≥ 0%` 且 `vts_ratio ≤ 1.00`）時，
-    允許將超過安全提領紅線（≥ $13,000）的 BOXX 與現金餘裕轉泊 Beta=1.0 的 SPY／QQQ；
-    HY OAS 警戒降速（CAUTION）時核心上限收斂至 50%–60%（≤ 60.0%），餘額泊入 BOXX；
-    實質減碼／系統性壓力／遲滯鎖定或體制 B／C 或輸入無效時嚴禁轉泊，維持高水位 BOXX 防禦緩衝。
-    """
-    red_line_valid = _non_negative(red_line)
-    protected_red_line = (
-        max(SAFETY_RED_LINE_USD, float(red_line))
-        if red_line_valid and red_line is not None
-        else SAFETY_RED_LINE_USD
-    )
-    reasons: list[str] = []
-    if not _finite(spx_buffer_pct):
-        reasons.append("SPX 緩衝距離無效（fail-closed）")
-    if not _non_negative(vts_ratio):
-        reasons.append("VTS 比率無效（fail-closed）")
-    if not _non_negative(boxx_value):
-        reasons.append("BOXX 市值無效（fail-closed）")
-    if not _non_negative(cash):
-        reasons.append("現金儲備無效（fail-closed）")
-    if not red_line_valid:
-        reasons.append("安全提領紅線無效（fail-closed）")
-    if not _non_negative(core_index_value):
-        reasons.append("核心指數市值無效（fail-closed）")
-    if nav is not None and not _positive(nav):
-        reasons.append("總資產（NAV）無效（fail-closed）")
-
-    if reasons:
-        return CoreParkingPlan(
-            allowed=False,
-            parkable_amount=0.0,
-            protected_red_line=protected_red_line,
-            remaining_cash_buffer=0.0,
-            core_index_value=0.0,
-            target_symbols=(),
-            assumed_beta=1.0,
-            reasons=tuple(reasons),
-        )
-
-    assert (
-        spx_buffer_pct is not None
-        and vts_ratio is not None
-        and boxx_value is not None
-        and cash is not None
-        and core_index_value is not None
-    )
-    liquid_total = boxx_value + cash
-    eff_tier = effective_throttle_tier(hy_oas_tier, hy_oas_hysteresis_locked)
-    if eff_tier in (TIER_REDUCE, TIER_SYSTEMIC):
-        if eff_tier == TIER_SYSTEMIC:
-            block_reason = (
-                f"HY OAS {tier_badge(eff_tier)}：禁止轉泊核心指數，"
-                f"須撤出 SPY／QQQ 轉回 BOXX（非 BOXX 總曝險收斂至 ≤ {SYSTEMIC_NON_BOXX_MAX_PCT:.0f}%，目標帶 15%–25%）"
-            )
-        else:
-            block_reason = (
-                f"HY OAS {tier_badge(eff_tier)}：禁止轉泊核心指數，"
-                f"須撤出 SPY／QQQ 轉回 BOXX（維持體制 A BOXX ≥ {REDUCE_BOXX_MIN_REGIME_A_PCT:.0f}%／"
-                f"體制 B BOXX ≥ {REDUCE_BOXX_MIN_REGIME_B_PCT:.0f}%）"
-            )
-        return CoreParkingPlan(
-            allowed=False,
-            parkable_amount=0.0,
-            protected_red_line=protected_red_line,
-            remaining_cash_buffer=liquid_total,
-            core_index_value=core_index_value,
-            target_symbols=(),
-            assumed_beta=1.0,
-            reasons=(block_reason,),
-        )
-
-    if not _is_confirmed_regime_a_for_parking(regime, spx_buffer_pct, vts_ratio):
-        if regime != "A":
-            reason = (
-                f"目前體制為 {regime}，須維持高水位 BOXX 防禦底線，禁止轉泊核心指數"
-            )
-        elif spx_buffer_pct < -CAPITAL_EPS:
-            reason = f"SPX 緩衝 {spx_buffer_pct:.2f}% < 0.00%，尚未確認體制 A，禁止轉泊核心指數"
-        else:
-            reason = (
-                f"VTS={vts_ratio:.2f} > 1.00（波動率期限結構逆價差），禁止轉泊核心指數"
-            )
-        return CoreParkingPlan(
-            allowed=False,
-            parkable_amount=0.0,
-            protected_red_line=protected_red_line,
-            remaining_cash_buffer=liquid_total,
-            core_index_value=core_index_value,
-            target_symbols=(),
-            assumed_beta=1.0,
-            reasons=(reason,),
-        )
-
-    base_parkable = max(0.0, liquid_total - protected_red_line)
-    if eff_tier == TIER_CAUTION:
-        cap_base = (
-            float(nav) if nav is not None else float(core_index_value) + base_parkable
-        )
-        core_cap_dollars = cap_base * (CAUTION_CORE_INDEX_MAX_PCT / 100.0)
-        remaining_core_room = max(0.0, core_cap_dollars - float(core_index_value))
-        parkable_amount = min(base_parkable, remaining_core_room)
-        remaining_cash_buffer = liquid_total - parkable_amount
-        if parkable_amount <= CAPITAL_EPS:
-            caution_empty_reason = (
-                f"BOXX 與現金合計 ${liquid_total:,.0f} 未超過安全提領紅線 "
-                f"${protected_red_line:,.0f}，全數保留於 BOXX／現金"
-                if base_parkable <= CAPITAL_EPS
-                else (
-                    f"HY OAS {tier_badge(eff_tier)}：核心 SPY／QQQ 已達 50%–60% 上限"
-                    f"（≤ {CAUTION_CORE_INDEX_MAX_PCT:.0f}%），餘額全數泊入 BOXX"
-                )
-            )
-            return CoreParkingPlan(
-                allowed=False,
-                parkable_amount=0.0,
-                protected_red_line=protected_red_line,
-                remaining_cash_buffer=liquid_total,
-                core_index_value=core_index_value,
-                target_symbols=(),
-                assumed_beta=1.0,
-                reasons=(caution_empty_reason,),
-            )
-        return CoreParkingPlan(
-            allowed=True,
-            parkable_amount=parkable_amount,
-            protected_red_line=protected_red_line,
-            remaining_cash_buffer=remaining_cash_buffer,
-            core_index_value=core_index_value,
-            target_symbols=tuple(sorted(CORE_BASE_INDEX_SYMBOLS)),
-            assumed_beta=1.0,
-            reasons=(
-                f"HY OAS {tier_badge(eff_tier)}：體制 A 確認且保留安全提領紅線 ${protected_red_line:,.0f} 後，"
-                f"SPY／QQQ 核心上限收斂至 50%–60%（≤ {CAUTION_CORE_INDEX_MAX_PCT:.0f}%），"
-                f"可轉泊 ${parkable_amount:,.0f}（餘額 ${remaining_cash_buffer:,.0f} 泊入 BOXX）",
-            ),
-        )
-
-    parkable_amount = base_parkable
-    remaining_cash_buffer = liquid_total - parkable_amount
-    if parkable_amount <= CAPITAL_EPS:
-        return CoreParkingPlan(
-            allowed=False,
-            parkable_amount=0.0,
-            protected_red_line=protected_red_line,
-            remaining_cash_buffer=liquid_total,
-            core_index_value=core_index_value,
-            target_symbols=(),
-            assumed_beta=1.0,
-            reasons=(
-                f"BOXX 與現金合計 ${liquid_total:,.0f} 未超過安全提領紅線 "
-                f"${protected_red_line:,.0f}，全數保留於 BOXX／現金",
-            ),
-        )
-
-    return CoreParkingPlan(
-        allowed=True,
-        parkable_amount=parkable_amount,
-        protected_red_line=protected_red_line,
-        remaining_cash_buffer=remaining_cash_buffer,
-        core_index_value=core_index_value,
-        target_symbols=tuple(sorted(CORE_BASE_INDEX_SYMBOLS)),
-        assumed_beta=1.0,
-        reasons=(
-            f"體制 A 確認：保留安全提領紅線 ${protected_red_line:,.0f} 後，"
-            f"可將 ${parkable_amount:,.0f} 泊入核心指數 SPY／QQQ（Beta = 1.0）",
-        ),
-    )
-
-
-def evaluate_core_rotation(
-    prev_regime: str,
-    current_regime: str,
-    spx_buffer_pct: Optional[float],
-    vts_ratio: Optional[float],
-    boxx_value: Optional[float],
-    cash: Optional[float],
-    core_index_value: Optional[float],
-    *,
-    red_line: Optional[float] = SAFETY_RED_LINE_USD,
-    nav: Optional[float] = None,
-    hy_oas_tier: Optional[HyOasTier] = None,
-    hy_oas_hysteresis_locked: bool = False,
-) -> CoreRotationAdvice:
-    """依體制轉換方向與 HY OAS 節流閥產生 BOXX ↔ SPY／QQQ 核心基地輪動建議。
-
-    - HY OAS 處於實質減碼／系統性壓力／遲滯鎖定時，即使維持體制 A，仍優先撤出 SPY／QQQ 轉回 BOXX，且嚴禁 BOXX_TO_CORE。
-    - `B／C → A`（確認體制 A）：將超出安全提領紅線（≥ $13,000）的資金自 BOXX 輪動至 SPY／QQQ（CAUTION 受 50%–60% 上限節流）。
-    - `A → B／C`：將 SPY／QQQ 核心持倉撤回 BOXX，重建體制 B（≥ 75%）／體制 C（100%）防禦水位。
-    """
-    red_line_valid = _non_negative(red_line)
-    protected_red_line = (
-        max(SAFETY_RED_LINE_USD, float(red_line))
-        if red_line_valid and red_line is not None
-        else SAFETY_RED_LINE_USD
-    )
-
-    eff_tier = effective_throttle_tier(hy_oas_tier, hy_oas_hysteresis_locked)
-    if eff_tier in (TIER_REDUCE, TIER_SYSTEMIC):
-        if not _non_negative(core_index_value):
-            return CoreRotationAdvice(
-                direction="NONE",
-                amount=0.0,
-                protected_red_line=protected_red_line,
-                target_symbols=(),
-                reasons=("核心指數市值缺失或無效（fail-closed），暫不建議核心輪動",),
-            )
-        assert core_index_value is not None
-        if core_index_value > CAPITAL_EPS:
-            if eff_tier == TIER_SYSTEMIC:
-                target_desc = f"將非 BOXX 總曝險收斂至 ≤ {SYSTEMIC_NON_BOXX_MAX_PCT:.0f}%（目標帶 15%–25%）"
-            else:
-                target_desc = (
-                    f"重建 BOXX 防禦水位（體制 A ≥ {REDUCE_BOXX_MIN_REGIME_A_PCT:.0f}%／"
-                    f"體制 B ≥ {REDUCE_BOXX_MIN_REGIME_B_PCT:.0f}%）"
-                )
-            return CoreRotationAdvice(
-                direction="CORE_TO_BOXX",
-                amount=float(core_index_value),
-                protected_red_line=protected_red_line,
-                target_symbols=("BOXX",),
-                reasons=(
-                    f"HY OAS {tier_badge(eff_tier)}：撤出 SPY／QQQ 轉回 BOXX "
-                    f"（${core_index_value:,.0f}），{target_desc}",
-                ),
-            )
-        return CoreRotationAdvice(
-            direction="NONE",
-            amount=0.0,
-            protected_red_line=protected_red_line,
-            target_symbols=(),
-            reasons=(
-                f"HY OAS {tier_badge(eff_tier)}：未持有核心指數 SPY／QQQ 部位，無需撤回 BOXX（禁止 BOXX_TO_CORE）",
-            ),
-        )
-
-    if prev_regime in ("B", "C") and current_regime == "A":
-        parking = compute_core_parking_plan(
-            current_regime,
-            spx_buffer_pct,
-            vts_ratio,
-            boxx_value,
-            cash,
-            red_line=red_line,
-            core_index_value=core_index_value,
-            nav=nav,
-            hy_oas_tier=hy_oas_tier,
-            hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
-        )
-        if parking.parkable_amount > CAPITAL_EPS:
-            return CoreRotationAdvice(
-                direction="BOXX_TO_CORE",
-                amount=parking.parkable_amount,
-                protected_red_line=parking.protected_red_line,
-                target_symbols=tuple(sorted(CORE_BASE_INDEX_SYMBOLS)),
-                reasons=(
-                    f"體制 {prev_regime} → A 確認：自 BOXX 輪動 ${parking.parkable_amount:,.0f} "
-                    f"至核心指數 SPY／QQQ，嚴守安全提領紅線 ${parking.protected_red_line:,.0f}",
-                ),
-            )
-        return CoreRotationAdvice(
-            direction="NONE",
-            amount=0.0,
-            protected_red_line=parking.protected_red_line,
-            target_symbols=(),
-            reasons=parking.reasons,
-        )
-
-    if prev_regime == "A" and current_regime in ("B", "C"):
-        if not _non_negative(core_index_value):
-            return CoreRotationAdvice(
-                direction="NONE",
-                amount=0.0,
-                protected_red_line=protected_red_line,
-                target_symbols=(),
-                reasons=("核心指數市值缺失或無效（fail-closed），暫不建議核心輪動",),
-            )
-        assert core_index_value is not None
-        if core_index_value > CAPITAL_EPS:
-            floor_desc = "75% 以上" if current_regime == "B" else "100%"
-            return CoreRotationAdvice(
-                direction="CORE_TO_BOXX",
-                amount=float(core_index_value),
-                protected_red_line=protected_red_line,
-                target_symbols=("BOXX",),
-                reasons=(
-                    f"體制 A → {current_regime}：將核心指數 SPY／QQQ "
-                    f"${core_index_value:,.0f} 撤回 BOXX，重建體制 {current_regime} "
-                    f"防禦水位（BOXX {floor_desc}）",
-                ),
-            )
-        return CoreRotationAdvice(
-            direction="NONE",
-            amount=0.0,
-            protected_red_line=protected_red_line,
-            target_symbols=(),
-            reasons=("未持有核心指數 SPY／QQQ 部位，無需自核心撤回 BOXX",),
-        )
-
-    return CoreRotationAdvice(
-        direction="NONE",
-        amount=0.0,
-        protected_red_line=protected_red_line,
-        target_symbols=(),
-        reasons=(f"體制未發生核心輪動切換（{prev_regime} → {current_regime}）",),
     )

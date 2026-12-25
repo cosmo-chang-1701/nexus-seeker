@@ -25,7 +25,7 @@ from market_analysis.hy_oas_throttle import (
     classify_raw_tier,
     effective_throttle_tier,
     evaluate_hy_oas_throttle,
-    resolve_throttle_caps,
+    format_hy_oas_action_flags,
 )
 from market_analysis.index_microstructure import MarketRegimeInputs
 from market_analysis.mdd_guard import STATE_RED
@@ -76,7 +76,7 @@ def test_confirmed_caution_locks_and_needs_five_recovery_days() -> None:
         assert state.effective_tier == TIER_CAUTION
         assert state.hysteresis_locked is True
         assert state.recovery_streak_days == offset - 1
-        assert resolve_throttle_caps(state).flag_withdraw_core_to_boxx is False
+        assert "維持 BOXX ≥ 20%" in format_hy_oas_action_flags(state)
     state = evaluate_hy_oas_throttle(state, _obs(6, 390.0, 10.0))
     assert state.effective_tier == TIER_NORMAL
     assert state.hysteresis_locked is False

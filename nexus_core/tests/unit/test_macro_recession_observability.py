@@ -84,10 +84,6 @@ def _overview_patches(
             new_callable=AsyncMock,
             return_value={"hy": None, "ig": None},
         ),
-        patch(
-            "market_analysis.trading_orchestration.get_safety_payout_threshold",
-            return_value=13000.0,
-        ),
     ]
 
 

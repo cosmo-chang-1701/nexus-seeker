@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import pytest
 
@@ -13,14 +13,12 @@ from market_analysis.push_engine.capital_guard import (
     CH4_MAX_NOMINAL_PCT,
     HIGH_PRICE_LEADER_USD,
     REGIME_A_MAX_EQUITY_PCT,
-    REGIME_B_WITH_CH4_BOXX_MIN_PCT,
     REGIME_B_WITH_CH4_MAX_TOTAL_PCT,
     Ch1Limits,
     Ch4SizingResult,
     RegimeACheck,
     RegimeBCapCheck,
     available_equity_budget,
-    boxx_after_buy_pct,
     can_merge_ch4_into_ch1,
     ch1_limits,
     check_regime_b_cap,
@@ -31,9 +29,37 @@ from market_analysis.push_engine.capital_guard import (
     is_mid_price,
     regime_b_line,
 )
+from market_analysis.regime_allocation import (
+    AllocationTarget,
+    EntryFundingPlan,
+    LegInput,
+    plan_entry_funding,
+)
 
 NAN = float("nan")
 INF = float("inf")
+
+
+def _fund(
+    boxx_shares: Any, boxx_price: Any, nav: Any, floor: float
+) -> Callable[[float], EntryFundingPlan]:
+    """以真實籌資規則組出 `fund`：無現金、只可動用 BOXX 下限以上部分。"""
+    target = AllocationTarget(True, floor, 0.0, True, True, False, ())
+
+    def fund(buy_usd: float) -> EntryFundingPlan:
+        return plan_entry_funding(
+            target,
+            nav=nav,
+            spendable_cash=0.0,
+            locked_cash=0.0,
+            collateral_gap_usd=0.0,
+            buy_usd=buy_usd,
+            boxx=LegInput("BOXX", boxx_shares, boxx_price, 0.0),
+            spy=LegInput("SPY", 0.0, 600.0, 0.0),
+            qqq=LegInput("QQQ", 0.0, 500.0, 0.0),
+        )
+
+    return fund
 
 
 def _a(**kw: Any) -> RegimeACheck:
@@ -47,13 +73,20 @@ def _a(**kw: Any) -> RegimeACheck:
         "buy_shares": 30,
     }
     args.update(kw)
+    args["fund"] = _fund(
+        args.pop("boxx_shares"), args.pop("boxx_price"), args["nav"], 0.40
+    )
     return evaluate_regime_a_capital(**args)
+
+
+def _after(r: RegimeACheck) -> Optional[float]:
+    return None if r.funding is None else r.funding.reserve_pct_after
 
 
 def test_second_slot_boxx_exact_floor() -> None:
     r = _a()
     assert r.allowed, r.reasons
-    assert r.boxx_after_pct == pytest.approx(40.0)
+    assert _after(r) == pytest.approx(40.0)
     assert r.stage1_shares == 30 and r.buy_shares == 30
     assert r.slots_used == 1 and r.slots_max == 2
     assert r.suggested_max_shares is None and r.mid_price
@@ -62,17 +95,14 @@ def test_second_slot_boxx_exact_floor() -> None:
 def test_boxx_below_floor_suggests_smaller_lot() -> None:
     r = _a(boxx_shares=459.0)
     assert not r.allowed
-    assert r.reasons == (
-        "買入後 BOXX 佔比 39.90% 低於 40% 下限",
-        "可改以 29 股建倉（維持 BOXX ≥ 40%）",
-    )
+    assert r.reasons == ("可動用資金不足，無法籌足整筆買進款", "可改以 29 股建倉")
     assert r.suggested_max_shares == 29
 
 
 def test_boxx_already_below_floor() -> None:
     r = _a(boxx_shares=400.0)
     assert r.suggested_max_shares == 0
-    assert "BOXX 已低於 40% 下限，無可建倉股數" in r.reasons
+    assert "無可建倉股數" in r.reasons
 
 
 def test_slots_full() -> None:
@@ -128,6 +158,14 @@ def test_invalid_values_blocked(field: str, bad: Any) -> None:
     assert not _a(**{field: bad}).allowed
 
 
+def test_no_funding_function_blocks() -> None:
+    r = evaluate_regime_a_capital(
+        spot=200.0, nav=100_000.0, fund=None, slots_used=0, mdd_level="NORMAL"
+    )
+    assert not r.allowed and r.funding is None
+    assert r.reasons == ("籌資方案無法計算（fail-closed）",)
+
+
 @pytest.mark.parametrize("bad", [None, True, -1])
 def test_unknown_slots(bad: Any) -> None:
     assert _a(slots_used=bad).reasons == ("通道 1 槽位數未知（fail-closed）",)
@@ -168,17 +206,10 @@ def test_count_slots() -> None:
         assert count_regime_a_slots({"AAPL": bad}) is None
 
 
-def test_boxx_after_unknown() -> None:
-    assert boxx_after_buy_pct(880.0, 100.0, 10_000.0, 100_000.0) == pytest.approx(78.0)
-    for bad in (None, NAN, True, -1.0):
-        assert boxx_after_buy_pct(bad, 100.0, 10_000.0, 100_000.0) is None
-
-
 def _b(
     stage0: Any = (6.0, 6.0), rs: Any = 0.0, cand: Any = 10.0, **kw: Any
 ) -> RegimeBCapCheck:
     args: dict[str, Any] = {
-        "boxx_after_pct": 78.0,
         "existing_stop_loss_pcts": (0.5, 0.5),
         "candidate_stop_loss_pct": 0.4,
     }
@@ -211,9 +242,6 @@ def test_regime_b_invalid_exposure(bad: Any) -> None:
 @pytest.mark.parametrize(
     ("kw", "needle"),
     [
-        ({"boxx_after_pct": 77.99}, "低於 78% 下限"),
-        ({"boxx_after_pct": None}, "BOXX 佔比未知"),
-        ({"boxx_after_pct": NAN}, "BOXX 佔比未知"),
         ({"candidate_stop_loss_pct": 0.41}, "超過 1.4% 上限"),
         ({"candidate_stop_loss_pct": None}, "停損未知"),
         ({"candidate_stop_loss_pct": NAN}, "停損未知"),
@@ -222,7 +250,7 @@ def test_regime_b_invalid_exposure(bad: Any) -> None:
         ({"existing_stop_loss_pcts": (0.5,)}, "停損未知"),
     ],
 )
-def test_regime_b_boxx_and_stop_rules(kw: dict[str, Any], needle: str) -> None:
+def test_regime_b_stop_rules(kw: dict[str, Any], needle: str) -> None:
     r = _b(**kw)
     assert not r.allowed
     assert len(r.reasons) == 1 and needle in r.reasons[0], r.reasons
@@ -230,7 +258,7 @@ def test_regime_b_boxx_and_stop_rules(kw: dict[str, Any], needle: str) -> None:
 
 def test_regime_b_reasons_are_separate_and_default_closed() -> None:
     r = check_regime_b_cap((6.0, 6.0), 0.0, 10.01)
-    assert len(r.reasons) == 3
+    assert len(r.reasons) == 2
 
 
 def test_regime_b_line() -> None:
@@ -241,7 +269,6 @@ def test_regime_b_line() -> None:
 
 def test_ch4_capital_constants() -> None:
     assert REGIME_B_WITH_CH4_MAX_TOTAL_PCT == 25.0
-    assert REGIME_B_WITH_CH4_BOXX_MIN_PCT == 75.0
     assert REGIME_A_MAX_EQUITY_PCT == 60.0
     assert CH4_MAX_NOMINAL_PCT == 6.0
     assert CH4_MAX_LOSS_PCT_NAV == 0.30
@@ -309,31 +336,45 @@ def test_can_merge_ch4_into_ch1() -> None:
 
 
 def test_available_equity_budget_and_regime_b_compression() -> None:
-    assert available_equity_budget("A", 100_000.0, 40_000.0) == pytest.approx(20_000.0)
-    assert available_equity_budget("A", 100_000.0, 65_000.0) == pytest.approx(0.0)
+    assert available_equity_budget(
+        "A", 100_000.0, 40_000.0, core_index_equity=0.0
+    ) == pytest.approx(20_000.0)
+    assert available_equity_budget(
+        "A", 100_000.0, 65_000.0, core_index_equity=0.0
+    ) == pytest.approx(0.0)
 
     # 體制 B 已佔 22%（Ch2+Ch3）→ 通道 4 僅餘 3%（$3,000）可用預算
-    assert available_equity_budget("B", 100_000.0, 22_000.0) == pytest.approx(3_000.0)
-    assert available_equity_budget("B", 100_000.0, 26_000.0) == pytest.approx(0.0)
+    assert available_equity_budget(
+        "B", 100_000.0, 22_000.0, core_index_equity=0.0
+    ) == pytest.approx(3_000.0)
+    assert available_equity_budget(
+        "B", 100_000.0, 26_000.0, core_index_equity=0.0
+    ) == pytest.approx(0.0)
 
-    assert available_equity_budget("C", 100_000.0, 0.0) == pytest.approx(0.0)
-    assert available_equity_budget("UNKNOWN", 100_000.0, 0.0) == pytest.approx(0.0)
+    assert available_equity_budget(
+        "C", 100_000.0, 0.0, core_index_equity=0.0
+    ) == pytest.approx(0.0)
+    assert available_equity_budget(
+        "UNKNOWN", 100_000.0, 0.0, core_index_equity=0.0
+    ) == pytest.approx(0.0)
 
     for bad in (None, NAN, INF, True, -1.0):
-        assert available_equity_budget("A", 100_000.0, bad) is None
-        assert available_equity_budget("A", bad, 0.0) is None
+        assert (
+            available_equity_budget("A", 100_000.0, bad, core_index_equity=0.0) is None
+        )
+        assert available_equity_budget("A", bad, 0.0, core_index_equity=0.0) is None
         assert (
             available_equity_budget("A", 100_000.0, 0.0, core_index_equity=bad) is None
         )
-    assert available_equity_budget("A", 0.0, 0.0) is None
+    assert available_equity_budget("A", 0.0, 0.0, core_index_equity=0.0) is None
 
-    # 體制 A 核心指數 SPY/QQQ 不排擠衛星可用預算；體制 B 仍要求高水位 BOXX 不予扣除
+    # 體制 A、B 的核心指數 SPY/QQQ 皆不排擠衛星可用預算
     assert available_equity_budget(
         "A", 100_000.0, 60_000.0, core_index_equity=45_000.0
     ) == pytest.approx(45_000.0)
     assert available_equity_budget(
         "B", 100_000.0, 22_000.0, core_index_equity=20_000.0
-    ) == pytest.approx(3_000.0)
+    ) == pytest.approx(23_000.0)
 
 
 def test_ch4_width_7_5_risk_term_shrinks_shares() -> None:
@@ -365,7 +406,7 @@ def test_compute_ch4_shares_nominal_risk_and_compression() -> None:
     assert r_risk.risk_pct_nav == pytest.approx(0.30)
 
     # 體制 B 22% 已占用 → 剩餘 3%（$3,000）壓縮通道 4 至 <= 3%
-    budget = available_equity_budget("B", 100_000.0, 22_000.0)
+    budget = available_equity_budget("B", 100_000.0, 22_000.0, core_index_equity=0.0)
     r_comp = compute_ch4_shares(100_000.0, 100.0, 98.0, budget)
     assert r_comp.abandoned is False
     assert r_comp.shares == 30

@@ -899,17 +899,13 @@ def test_dash_regime_hedge_copy_recommends_no_minus3x() -> None:
         total_weighted_delta=10.0,
         capital=100000.0,
     )
-    with patch(
-        "market_analysis.trading_orchestration.get_safety_payout_threshold",
-        lambda: 1000.0,
-    ):
-        embed = create_strategic_dash_embed(
-            ctx,
-            {},
-            spy_price=600.0,
-            vix_spot=24.0,
-            market_regime="SHORT_GAMMA_CRITICAL",
-        )
+    embed = create_strategic_dash_embed(
+        ctx,
+        {},
+        spy_price=600.0,
+        vix_spot=24.0,
+        market_regime="SHORT_GAMMA_CRITICAL",
+    )
     nro = next(str(f.value) for f in embed.fields if "NRO" in str(f.name))
     assert "不建議開立或加碼 −3x" in nro
     assert "0%～−1.0%" in nro

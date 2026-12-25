@@ -550,7 +550,7 @@ async def test_production_header_has_no_sell_wording(event: str, silence: int) -
     for word in _SELL_WORDS:
         assert word not in text
     if event == ev.EVENT_ENTER_STAGE_1:
-        assert "首輪限價窗手動補回 SPY／QQQ" in text
+        assert "首輪限價窗以核心輪動卡呈現" in text
 
 
 @pytest.mark.asyncio

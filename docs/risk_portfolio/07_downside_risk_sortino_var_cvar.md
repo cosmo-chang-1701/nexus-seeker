@@ -242,7 +242,7 @@ stateDiagram-v2
 - **再觸發規則（`retrigger_ref_mdd`）**：逼近上限解除武裝期間記錄回撤基準（新欄位；冷卻中追蹤最差值）；離開冷卻後回撤比基準再惡化 `RETRIGGER_WORSENING_DD`（$0.010$）以上即重新進入冷卻（不清倉）。
 - **守門參數組**：`guard_mode` 必須取自持久化的 `ProfileSelectorState.guard_profile`（經 `guard_profile_of(state)`），不得使用 `get_guard_profile()`，也不是進場模式；為 `None` 或未知時不評估 MDD 觸發與重新武裝。
 - **缺值與讀取失敗**：缺值不加計、不解除、不觸發也不歸零。唯讀的 `load_escape_valve_state_or_fail_closed` 在查無列、毀損或 DB 例外時回傳 `ACTIVE_COOLDOWN`（5 日、解除武裝）且不寫回。
-- **政策**：冷卻與第 1 階禁止積極進場、加碼、通道 4、第 0 段試單、新 Long Call、`2x` ETF，新多頭預算 $0$。第 1 階僅首輪限價窗（由呼叫端傳入）可補回 `SPY`/`QQQ`，層級未知、🟠/🔴 或跌破 Flip 時不補回。此例外由使用者自行於限價窗內手動執行；系統不推播回補卡，`BOXX_TO_CORE` 輪動在逃生閥期間一律封鎖。
+- **政策**：冷卻與第 1 階禁止積極進場、加碼、通道 4、第 0 段試單、新 Long Call、`2x` ETF，新多頭預算 $0$。第 1 階僅首輪限價窗（由呼叫端傳入）可補回 `SPY`/`QQQ`，層級未知、🟠/🔴 或跌破 Flip 時不補回。回補可能於首輪限價窗以核心輪動卡呈現（仍須通過 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.26 的全部條件）；限價窗外或政策不允許回補時，輪動不建議買進 `SPY`/`QQQ`。
 
 **收盤評估（`services/escape_valve_service.py::run_escape_valve_eod`）**：由 16:15 ET `run_mdd_eod_job` 於最後呼叫一次（僅 NYSE 交易日），任何例外不影響 MDD 守門；持股／追蹤清單讀取失敗時仍評估納入名單與全體使用者；記憶體閘門擋下整個收盤作業時只記 log。
 

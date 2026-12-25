@@ -64,6 +64,7 @@ def _inputs(**overrides: Any) -> Ch4PathCInputs:
         "has_new_uoa": False,
         "new_uoa_min_dte": None,
         "current_non_boxx_equity": 0.0,
+        "core_index_equity": 0.0,
         "rolling_30d_mdd": -0.01,
         "mdd_level": "NORMAL",
     }

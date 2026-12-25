@@ -412,8 +412,14 @@ class IntradayScanPipeline:
         from services.notification_dispatcher import is_channel_enabled, notify
         from cogs.embed_builders.push_engine_embeds import apply_mode_label
         from market_analysis.regime_profile import profile_mode_label
+        from services.core_rotation_target_tracker import (
+            record_funding_instruction,
+            release_funding_instruction,
+        )
         from services.wall_break_entry_service import (
             build_t1_user_card_with_account,
+            funding_orders,
+            ledger_quantities,
         )
 
         p1_enabled = await is_channel_enabled(user_id, "push_engine_p1_entry")
@@ -559,7 +565,9 @@ class IntradayScanPipeline:
             cap = non_ch4_cap(
                 None
                 if account is None
-                else classify_cash_scenario(account.cash, account.red_line, account.nav)
+                else classify_cash_scenario(
+                    account.cash, account.short_put_collateral, account.nav
+                )
             )
             try:
                 quota_claimed = await claim_active_trade(
@@ -572,6 +580,33 @@ class IntradayScanPipeline:
                     f"[{sym}] 換倉額度未認領到，T+1 准入卡不推播 (uid={user_id})"
                 )
                 await release_t1_send(event_id, user_id, claimed_tier)
+                return
+
+        # 送卡前記資金帳本；記錄失敗即不送並退回認領
+        fund_day = now_et.date()
+        if card.tier == "P1":
+            recorded = False
+            funding = card.funding
+            if funding is not None and account is not None:
+                try:
+                    recorded = await record_funding_instruction(
+                        user_id,
+                        fund_day,
+                        dedup_key,
+                        funding_orders(sym, funding.plan, funding.target_shares),
+                        ledger_quantities(account),
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"[{sym}] 資金指令紀錄失敗 (uid={user_id}): {type(e).__name__}"
+                    )
+            if not recorded:
+                logger.warning(
+                    f"[{sym}] 資金指令未記錄，T+1 准入卡不推播 (uid={user_id})"
+                )
+                await release_t1_send(event_id, user_id, claimed_tier)
+                if quota_claimed:
+                    await release_active_trade(user_id, MODE_DRY_RUN, today)
                 return
 
         try:
@@ -613,6 +648,8 @@ class IntradayScanPipeline:
             await release_t1_send(event_id, user_id, claimed_tier)
             if quota_claimed:
                 await release_active_trade(user_id, MODE_DRY_RUN, today)
+            if card.tier == "P1":
+                await release_funding_instruction(user_id, fund_day, dedup_key)
 
     async def _run_wall_break_fast_pass(self) -> None:
         """單輪快速偵測：用深度掃描快取的評估，僅重跑牆突破偵測（不新增期權鏈抓取）。

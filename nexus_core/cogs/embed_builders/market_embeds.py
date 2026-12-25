@@ -3685,7 +3685,6 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
     fear_greed = macro_data.get("fear_greed")
     uer = macro_data.get("uer")
     sahm_rule = macro_data.get("sahm_rule")
-    payout_threshold = macro_data.get("payout_threshold") or 13000.0
     rrp_change_30d = macro_data.get("rrp_change_30d")
 
     # 狀態標記
@@ -3718,7 +3717,7 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
         gamma_state = "NEGATIVE"
         unmet = _gamma_unmet_reasons(macro_data, triple_lock=False)
         short_gamma_desc = (
-            f"🟡 淺負 Gamma 區 (0%~-1.0%)：嚴禁 -3x，減碼轉 BOXX／至多 -1x PSQ/SH"
+            f"🟡 淺負 Gamma 區 (0%~-1.0%)：嚴禁 -3x，至多 -1x PSQ/SH；個股不因體制減碼，依 BOXX 下限配置"
             f"（低於 Flip {approx}{flip_buf:+.2f}%，踩踏條件未全成立：{unmet or '未達危機門檻'}）"
         )
     elif flip_buf is not None and flip_buf < 0:
@@ -3968,17 +3967,23 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
     raw_credit = macro_data.get("credit_spreads")
     credit_spreads: dict[str, Any] = raw_credit if isinstance(raw_credit, dict) else {}
 
+    hy_lines = _format_hy_oas_risk_lines(_hy_oas_state_obj, credit_spreads)
     risk_lines = [
         f" ├─ 零 Gamma 踩踏: {short_gamma_status}",
         f" ├─ 經濟衰退警告: {recession_status}",
         f" ├─ 流動性狀態: {escape_win_display}",
-        *_format_hy_oas_risk_lines(_hy_oas_state_obj, credit_spreads),
-        f" └─ 安全提領紅線: \u001b[1;31m${payout_threshold:,.0f}\u001b[0m",
+        *hy_lines,
     ]
     complacency_note = _complacency_note(macro_data, vix, us10y, wti)
     if complacency_note:
-        risk_lines[-1] = risk_lines[-1].replace(" └─ ", " ├─ ", 1)
         risk_lines.append(complacency_note)
+    else:
+        # 降速器列為樹尾節點；其子列（若有）不再接續直線
+        tail = len(risk_lines) - len(hy_lines)
+        risk_lines[tail] = risk_lines[tail].replace(" ├─ ", " └─ ", 1)
+        risk_lines[tail + 1 :] = [
+            line.replace(" │  ", "    ", 1) for line in risk_lines[tail + 1 :]
+        ]
     risk_inner = "\n".join(risk_lines)
     if len(risk_inner) > 1024 - len("```ansi\n\n```"):
         risk_inner = _truncate_with_boundary(risk_inner, 1024 - len("```ansi\n\n```"))
