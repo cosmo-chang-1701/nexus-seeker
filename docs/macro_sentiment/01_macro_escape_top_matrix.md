@@ -135,32 +135,23 @@ $$
 
 $\Delta_{\beta\text{-weighted}}$ 直接複用 `user_ctx.total_weighted_delta`（[`01_beta_weighted_greeks.md`](../risk_portfolio/01_beta_weighted_greeks.md) 的單一權威來源，`hedging.py` 對沖建議引擎已採同一欄位）；標的固定為 $\_MACRO\_TOP\_ESCAPE\_HEDGE\_SYMBOL = \text{SPY}$（沿用 `hedging.py` 既有以 SPY 作為組合對沖代理的慣例——逃頂訊號是系統性的，指數 Put 的流動性與價差優於個股）；建議合約 Delta $\approx -0.275$（範圍 $-0.25 \sim -0.30$）、DTE $30\sim60$ 天。組合已淨平/淨空（$\Delta_{\beta\text{-weighted}} \le 0$）時無下檔方向性曝險可對沖，fail-safe 不建議一筆語意矛盾的「加碼防護」。
 
-**核心持倉（$\ge 100$ 股）與零股（$< 100$ 股）防禦優先序協調**：與兩級體制避險（[`../strategies/04_dynamic_rollover_state_machine.md`](../strategies/04_dynamic_rollover_state_machine.md) §2.12）一致，任何持倉都不建議開立或加碼 `-3x` 反向 ETF；零股採直接現股減碼 $\to$ `BOXX`，$\ge 100$ 股核心部位面對系統性危機時優先直接現股減碼 $\to$ `BOXX`，其次單腿個股／大盤保護性 Put（Protective Put）。
+**核心持倉（$\ge 100$ 股）與零股（$< 100$ 股）防禦優先序協調**：與兩級體制避險（[`../strategies/04_dynamic_rollover_state_machine.md`](../strategies/04_dynamic_rollover_state_machine.md) §2.12）一致，任何持倉都不建議開立或加碼 `-3x` 反向 ETF；個股不因大盤體制減碼（結構失效者除外），資金依體制配置目標；可評估單腿個股／大盤保護性 Put（Protective Put）。
 
 ⚠️ **保護性 Put 指令必須標記 `trade_category = "HEDGE"`**：對沖績效引擎（`hedging.analyze_hedge_performance`）以此欄位區分「對沖」與「刻意建立的方向性部位」，標記錯誤會使對沖績效與 Brinson 歸因失真。（原先依此欄位建議解除對沖的函式已隨死碼移除，不再有自動建議平掉保護的路徑。）
 
-### 2.6 安全提領紅線（RRP 流動性退潮）
-`/market` 面板「安全提領紅線」由 `get_safety_payout_threshold()`（`market_analysis/trading_orchestration.py`）決定應保留的現金底線，依序判定：
-$$\text{Payout} = \begin{cases}
-\$18{,}000 & \text{若 } RRP \ge \$20\text{B} \land \Delta RRP_{30d} > 20\% \\
-\$16{,}500 & \text{若未來 4 天內有 FOMC／CPI／PCE 事件（總經日曆）} \\
-\$13{,}000 & \text{其餘常態}
-\end{cases}$$
-
-- **$\Delta RRP_{30d}$ 一律是百分比**：edge `core_metrics` 以 $(RRP_t - RRP_{t-30}) / RRP_{t-30} \times 100$ 計算後寫入 `macro_rrp_change_30d`。系統只認百分比，不相容小數比例——否則 $+0.5\%$ 會被讀成 $+50\%$ 而誤觸 \$18,000。無法解析的值視為 $0\%$。
-- **\$20B 小基數門檻**：RRP 餘額已從 2022 年的 \$2.5T 高峰降到約 \$1B，此時 \$0.8B 的微幅變動就能產生 $+400\%$ 的百分比跳升。餘額低於 \$20B 時百分比變動不具系統意義，不觸發 \$18,000；餘額未知時保守視為具實質規模（不因缺值放寬紅線）。
-- 不存在獨立的「RRP 突波」旗標：舊版讀取的 `macro_rrp_spike` 沒有任何寫入者，已刪除。
+### 2.6 現金底線（已移除）
+`/market` 面板不再顯示固定金額的提領現金底線，程式亦無對應判定。應保留的防守部位改由各體制的 BOXX 下限決定（見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.26）。
 
 ### 2.7 /market 面板呈現層標示（僅呈現，不接任何閘門；衰退警告與 CC 閘門同源）
 
-以下七項的使用者可見變更集中於 `build_market_macro_overview_embed()` 與 `get_macro_overview_data()`：前六項為面板呈現（例外：VTS、TED 與信用利差三項另於 `get_macro_overview_data` 新增呈現用鍵，其中信用利差的 `credit_spreads` 鍵由 `services/credit_spread_service.py` 抓取；TED 項另使 `build_radar_scan_embed` 不再顯示宏觀區塊），`short_gamma_critical` 三條件與 `get_safety_payout_threshold()` 的判定完全不動；第七項（經濟衰退警告三態）與 `is_covered_call_unlock_allowed()` 共用 `evaluate_recession_warning()` 單一權威判定：
+以下七項的使用者可見變更集中於 `build_market_macro_overview_embed()` 與 `get_macro_overview_data()`：前六項為面板呈現（例外：VTS、TED 與信用利差三項另於 `get_macro_overview_data` 新增呈現用鍵，其中信用利差的 `credit_spreads` 鍵由 `services/credit_spread_service.py` 抓取；TED 項另使 `build_radar_scan_embed` 不再顯示宏觀區塊），`short_gamma_critical` 三條件完全不動；第七項（經濟衰退警告三態）與 `is_covered_call_unlock_allowed()` 共用 `evaluate_recession_warning()` 單一權威判定：
 
 - **VIX 期限結構 (VTS)**：位於「📊 大盤與核心指標」欄 VIX 之後，格式 `x.xx (狀態)`：< `_VTS_INVERTED_RATIO`（1.00）綠 正價差；1.00 至 < `_VTS_SEVERE_INVERTED_RATIO`（1.10）黃 期限倒掛；≥ 1.10 紅 嚴重倒掛。兩常數為 PRE_CALIBRATION／僅呈現：1.00 與 `is_backwardation` 及 VIX 尾部預警「期限倒掛」對齊，1.10 與「嚴重倒掛」及 scheduler 恐慌門檻對齊。來源 kv `macro_vts_ratio`（15 分鐘巡邏，僅 0.5–3.0 且有效時寫入）；快取逾 `MACRO_GEX_STALE_MAX_AGE_SECONDS`（3 天）顯示 `⚪ 未知 [N 天前快取・不納入判定]`，絕不顯示舊值；缺值或 ≤ 0 顯示「獲取數據失敗」。`get_macro_overview_data` 輸出 `vts_is_expired`／`vts_cache_age_seconds`。不接任何閘門。
 - **零 Gamma 踩踏三態（區分淺負 Gamma 與深跌破位三重硬鎖）**：以 SPY 現價與 SPY Gamma Flip（與閘門同基準，避開 SPX/SPY 10 倍基差）計算緩衝 $buf = (S_{SPY} - Flip_{SPY}) / Flip_{SPY} \times 100$。判定順序：(1) `short_gamma_critical` 成立 → `🚨 CRITICAL`（並依 `buf < -1.0%` 嚴格超過 `1.0%` 且 `VIX >= 22.0` 且 `VTS > 1.00` 之深跌破位三重硬鎖是否成立，區分 `/market` 文案中的三重硬鎖狀態；避險政策上不建議開立或加碼任何 `-3x`）；(2) 若 (1) 未成立且 $buf < 0\%$（窮舉所有低於 Flip 情境，不因缺值或過期落入 `NORMAL`）：若 `-1.0% <= buf < 0%`（即低於 Flip `0%` 至 `-1.0%` 含）→ `🟡 淺負 Gamma 區（0% 至 -1.0% 含，低於 Flip）`，明確註明嚴禁 `-3x` 反向 ETF，防禦優先直接現股減碼 $\to$ `BOXX`（至多允許 `-1x` `PSQ`／`SH`）、網格維持；若 `buf < -1.0%`（包含 `VIX < 22.0`、`VTS <= 1.00`，或 `VIX`／`VTS` 任一缺值或快取過期）→ `🟡 負 Gamma 區（低於 Flip 逾 1%，但 VIX／VTS 未達三重硬鎖門檻或資料缺失）`，同樣凍結 `-3x` 並導向 `BOXX`；(3) $0 \le buf <$ `_FLIP_KNIFE_EDGE_PCT`（0.5%）→ `🟡 臨界，盤中轉負即踩踏`；(4) 其餘 `🟢 NORMAL`。Flip 或 SPY 現價缺值、或 GEX 快取過期時不算緩衝，維持原顯示。GEX Flip 行另附 `(SPY 緩衝 ±x.xx%)`。2026-10-09 實跑稽查：SPY 773.93／Flip 774.17（緩衝 −0.03%），SPX 7765.36／Flip 線 7767.77，兩個尺度一致、快取無過期，未重現 −520 點。現行程式碼下基差結構上不可能造成 520 點（`unified_terminal/utils.py` 在 SPX/SPY 比值落於 [9.8, 10.3] 時以該比值換算 Flip 線，兩尺度的百分比恆等）；可能是不同時點的快照，或 edge Flip 高於現價且落在離群閘門 20% 上限以內的雜訊（520 點約為 SPX 的 6.7%）。比值超出該區間時，Flip 行不附 SPY 緩衝後綴。🟡 負 Gamma 區文案只列出實際未成立的條件（VIX < 22.0／缺值、VTS <= 1.00／缺值或 Flip 跌幅未嚴格超過 1.0%）；🟡 狀態的邊框為警示色。
 - **CP−T-Bill 利差（TED 代理）**：計算 $DCPF3M - DTB3$（金融商業本票減國庫券，取兩序列共同最新日期），是融資成本利差，**不反映二級市場訂單簿深度**，故使用者可見標籤由「TED Spread (流動性指標)」改為「CP−T-Bill 利差 (TED 代理)」。資料源優先呼叫 edge `/api/v1/scrape/macro/liquidity`；當未設定 `TUNNEL_URL` 或 edge 失敗／回傳備援值時，core 端 `fetch_liquidity_metrics()` 會經 `fred` 限流閘門直連 FRED 抓取 `DCPF3M` 與 `DTB3`（並盡力一併抓取 `BAMLH0A0HYM2`）作為備援計算。kv key `macro_ted_spread` 與 $0.5$ 警戒判定不變。顯示位置為 `/market`「📈 流動性與總經指標」欄、投資級債利差下方：值 > $0.5$ 紅色附「⚠️ 流動性警戒」，否則青色（0 與負值為合法利差）。快取逾 `MACRO_GEX_STALE_MAX_AGE_SECONDS`（3 天）附黃色 `[N 天前快取]`；未過期但最近一次抓取（含 edge 與直連 FRED 備援）皆失敗（kv `macro_liquidity_is_fallback` = 1，保留舊值）附黃色 `[即時抓取失敗，沿用快取]`；缺值或無法解析顯示「獲取數據失敗」（僅於 edge 與直連 FRED 備援皆失敗且無可用快取時發生）。`get_macro_overview_data` 輸出 `ted_spread`／`ted_cache_age_seconds`／`ted_is_expired`／`ted_is_fallback`。批次雷達（`build_radar_scan_embed`）不再顯示宏觀區塊（原 GEX Flip 與 TED 兩列）。`get_market_regime()` 的流動性危機判定不受面板呈現影響。
 - **RRP 小基數**：現值與 30 天前（$past = RRP / (1 + \Delta\%/100)$）兩端皆低於 `RRP_MATERIAL_BALANCE_BILLIONS`（\$20B）時，30 日變動百分比不具意義，面板改顯示絕對變動 `(30天 +x.xB，小基數不計%)`（$past = RRP / (1 + \Delta\%/100)$）；$\Delta\% \le -100$ 時無法反推 $past$，仍印百分比。
 - **低波自滿（參考級）**：VIX < `_COMPLACENCY_VIX_MAX`（20，與 short_gamma_critical 的 VIX > 20 閘門對齊；原 16 在 VIX 16.68 配 10Y 5.146%、WTI \$98 時漏報）且下列任一成立時，於風控面板末端附加一行：10Y ≥ `_COMPLACENCY_US10Y`（5.0%）、WTI ≥ `_COMPLACENCY_WTI`（\$90）、FedWatch 升息機率 ≥ `_COMPLACENCY_HIKE_PROB_PCT`（15%，資料過期、缺值或備援值略過）。四個常數皆為 PRE_CALIBRATION／僅呈現。**盤前延後**：美股交易日 09:30 ET 開盤前，`^VIX` 仍是前日收盤，而 10Y／WTI／FedWatch 已重新定價，此時條件成立改印「⚪ 低波自滿：盤前 VIX 為前日收盤，開盤後判讀」，不印 ⚠ 判定；週末、假日與 09:30 起維持原判定。
-- **信用利差（HY／IG OAS，參考級）**：「📈 流動性與總經指標」於「聯準會資產負債表」下方新增兩列：高收益債利差（FRED `BAMLH0A0HYM2`）與投資級債利差（FRED `BAMLC0A0CM`，ICE BofA 選擇權調整利差），單位 bps（FRED 百分比值 × 100，取整），格式如 `343 bps (1M +29) 11/02`。1M 變動 = 最新觀測 − 觀測日 ≤ 最新觀測日 − 30 天的最近一筆（無此筆則省略 `(1M …)`）；末尾為觀測日 MM/DD。著色（`_HY_OAS_*`／`_IG_OAS_*`，PRE_CALIBRATION／僅呈現，不接任何閘門；另供擠壓進場影子否決前向紀錄（architecture/05 §5.18）讀取，不參與判定）：HY < 400 綠、400–499 黃、≥ 500 紅；IG < 150 綠、150–199 黃、≥ 200 紅。觀測日距今逾 `_CREDIT_SPREAD_STALE_DAYS`（5 日曆天，PRE_CALIBRATION）加黃色 `[逾 N 天]`。FRED 約落後 1 個營業日，故一律顯示觀測日。資料由 `services/credit_spread_service.py` 經 `fred` 閘門抓取，kv_cache 鍵 `macro_credit_spreads`，快取 4 小時、失敗退避 15 分鐘、單次逾時 8 秒；刷新（抓取＋與舊值逐側合併＋寫入 kv）作為共享任務執行：外層 8 秒逾時只代表呼叫端不再等待，背景刷新仍會完成並寫入快取，下一次呼叫於 4 小時內直接命中。單側失敗（另一側成功）時該側保留舊的有效值，不以 None 覆蓋；兩側皆有時取 `obs_date` 較新者（日期無效不得勝出）。刷新失敗（含逾時與 15 分鐘退避窗內）改讀資料庫 `macro_series_observation` 既有觀測，僅在觀測日嚴格較新於舊值時取代，且不寫入 kv（不重設 4 小時 TTL）；資料庫值可能落後 1 日以上，觀測日照常顯示，讀取失敗回舊值，兩者皆無則該列顯示「獲取數據失敗」。失敗 WARNING log 含例外型別與訊息、自呼叫起的耗時秒數與逾時上限，逾時另註明「背景刷新仍持續，完成後寫入快取」；單側失敗 log 逐筆列出序列代號。任何失敗沿用舊值，缺值該列顯示「獲取數據失敗」，不影響 /market 其他欄位。`recession_warning`、`short_gamma_critical`、安全提領紅線與流動性狀態判定完全不讀這兩個值。另於投資級債利差列下方（CP−T-Bill 利差列上方）新增「HY−IG 利差差值」列（僅呈現、不著色、不加逾期標示、不寫入任何前向紀錄且不新增 kv 鍵）：當兩側 `bps` 皆為有效數值（非布林值、有限）且兩側 `obs_date` 皆可解析（`YYYY-MM-DD`）且相同時，顯示 `{hy − ig} bps`，若兩側 1M 變動皆為有效數值則附 ` (1M {hy_chg − ig_chg:+d})`；任一側無效顯示 `--（需 HY 與 IG 同日資料）`；兩側皆有效但觀測日不同顯示 `--（HY／IG 觀測日不同）`。
+- **信用利差（HY／IG OAS，參考級）**：「📈 流動性與總經指標」於「聯準會資產負債表」下方新增兩列：高收益債利差（FRED `BAMLH0A0HYM2`）與投資級債利差（FRED `BAMLC0A0CM`，ICE BofA 選擇權調整利差），單位 bps（FRED 百分比值 × 100，取整），格式如 `343 bps (1M +29) 11/02`。1M 變動 = 最新觀測 − 觀測日 ≤ 最新觀測日 − 30 天的最近一筆（無此筆則省略 `(1M …)`）；末尾為觀測日 MM/DD。著色（`_HY_OAS_*`／`_IG_OAS_*`，PRE_CALIBRATION／僅呈現，不接任何閘門；另供擠壓進場影子否決前向紀錄（architecture/05 §5.18）讀取，不參與判定）：HY < 400 綠、400–499 黃、≥ 500 紅；IG < 150 綠、150–199 黃、≥ 200 紅。觀測日距今逾 `_CREDIT_SPREAD_STALE_DAYS`（5 日曆天，PRE_CALIBRATION）加黃色 `[逾 N 天]`。FRED 約落後 1 個營業日，故一律顯示觀測日。資料由 `services/credit_spread_service.py` 經 `fred` 閘門抓取，kv_cache 鍵 `macro_credit_spreads`，快取 4 小時、失敗退避 15 分鐘、單次逾時 8 秒；刷新（抓取＋與舊值逐側合併＋寫入 kv）作為共享任務執行：外層 8 秒逾時只代表呼叫端不再等待，背景刷新仍會完成並寫入快取，下一次呼叫於 4 小時內直接命中。單側失敗（另一側成功）時該側保留舊的有效值，不以 None 覆蓋；兩側皆有時取 `obs_date` 較新者（日期無效不得勝出）。刷新失敗（含逾時與 15 分鐘退避窗內）改讀資料庫 `macro_series_observation` 既有觀測，僅在觀測日嚴格較新於舊值時取代，且不寫入 kv（不重設 4 小時 TTL）；資料庫值可能落後 1 日以上，觀測日照常顯示，讀取失敗回舊值，兩者皆無則該列顯示「獲取數據失敗」。失敗 WARNING log 含例外型別與訊息、自呼叫起的耗時秒數與逾時上限，逾時另註明「背景刷新仍持續，完成後寫入快取」；單側失敗 log 逐筆列出序列代號。任何失敗沿用舊值，缺值該列顯示「獲取數據失敗」，不影響 /market 其他欄位。`recession_warning`、`short_gamma_critical` 與流動性狀態判定完全不讀這兩個值。另於投資級債利差列下方（CP−T-Bill 利差列上方）新增「HY−IG 利差差值」列（僅呈現、不著色、不加逾期標示、不寫入任何前向紀錄且不新增 kv 鍵）：當兩側 `bps` 皆為有效數值（非布林值、有限）且兩側 `obs_date` 皆可解析（`YYYY-MM-DD`）且相同時，顯示 `{hy − ig} bps`，若兩側 1M 變動皆為有效數值則附 ` (1M {hy_chg − ig_chg:+d})`；任一側無效顯示 `--（需 HY 與 IG 同日資料）`；兩側皆有效但觀測日不同顯示 `--（HY／IG 觀測日不同）`。
 - **經濟衰退警告三態、觸發歸因與輸入時效邊界**：`/market` 的 `get_macro_overview_data()` 與 Covered Call 解鎖閘門 `is_covered_call_unlock_allowed()` 共用純三值函式 `evaluate_recession_warning(sahm_rule, us10y, vix)` → `RecessionWarningStatus(state, triggers, missing)`（觸發條件：$\text{Sahm} \ge \text{RECESSION\_SAHM\_THRESHOLD} (0.50)$，或 $US10Y > \text{RECESSION\_US10Y\_THRESHOLD} (4.5\%) \land VIX > \text{RECESSION\_VIX\_THRESHOLD} (20)$）。面板輸出 `recession_state`（`"WARNING"`／`"NORMAL"`／`"UNKNOWN"`）、`recession_triggers` 與 `recession_missing`：
   - **WARNING**：紅色顯示 `🚨 WARNING (CC 開倉阻斷已生效：{觸發明細})`（如 `US10Y 4.94% > 4.5% & VIX 23.81 > 20` 或 `薩姆規則 0.55 ≥ 0.50`；同時成立時以 `；` 並列）。
   - **UNKNOWN（Fail-Closed）**：當輸入缺失或逾時效（`macro_us10y` 退回 KV 且逾 `MACRO_US10Y_CACHE_MAX_AGE_SECONDS` 3 天、`macro_sahm_rule` 逾 `MACRO_SAHM_CACHE_MAX_AGE_SECONDS` 45 天，或即時 `^VIX` 抓取失敗改用 KV 備援）導致無法排除衰退時，面板顯示黃色 `⚪ 未知 (資料不足，CC 開倉保守阻斷：{缺失項目})` 並將綠色邊框升級為金色，與 `is_covered_call_unlock_allowed()` 回傳 `False` 完全一致；VIX／US10Y 列於使用 KV 快取時附 `[快取]` 或 `[N 天前快取・不納入判定]`。若部分核心指標刷新失敗（例如 `sahm_rule` 為 `None`），`_fetch_core_macro_metrics_uncached()` 寫入 `macro_core_is_fallback = 1`，且 `get_macro_overview_data()` 個別追蹤 `sahm_cache_age`（僅當 `sahm_rule` 實際刷新時才歸零）。
@@ -214,7 +205,8 @@ MDD 燈號與清倉判定使用**持久化的** `guard_profile`；`get_guard_pro
 | 積極股票解鎖、新進場參數組 | 關閉解鎖、基準版 |
 | 通道 4 新倉 | 套用 🟡 上限（名目 6%） |
 | 通道 4 既有部位時間停損／移動止盈 | 用持久化的 `guard_profile`（擴張版維持 T+4），不套 🟡 持有上限 |
-| 退出 +2x ETF（指令與 P0 警報）、核心撤回 BOXX | 不發出 |
+| 退出 +2x ETF（指令與 P0 警報） | 不發出 |
+| 核心輪動卡與進場籌資 | 資料不足，不給指令 |
 | 收盤參數組選擇器 | 不更新 |
 | `get_guard_profile`（僅供出場與燈號） | 回持久化的 `guard_profile` |
 | 通道 4 進場回撤閘門（推播引擎 `_guard_profile`） | 基準版（任何非綠燈層級皆同） |
@@ -289,9 +281,6 @@ flowchart TD
 | `_MACRO_TOP_ESCAPE_PUT_DTE_MIN` / `_MAX` | `30` / `60` | WATCH 級建議合約 DTE 範圍 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_PROFIT_UNLOCK_TOLERANCE` | `0.005` (0.5%) | 衛星持倉現價逼近 Call Wall 的判斷容差 | `nexus_core/market_analysis/dynamic_rollover/constants.py:14` |
 | `_EUPHORIA_SKEW_PERCENTILE` | `20.0` | 衛星持倉 Skew 倒掛亢奮門檻 | `nexus_core/market_analysis/dynamic_rollover/constants.py:11` |
-| `SAFETY_PAYOUT_LIQUIDITY_STRESS` | `18000.0` | RRP 實質規模下 30 日變動率 $> 20\%$ 的最高戒備提領紅線（§2.6） | `nexus_core/market_analysis/trading_orchestration.py` |
-| `SAFETY_PAYOUT_EVENT_WEEK` | `16500.0` | 4 天內有 FOMC／CPI／PCE 的事件週提領紅線 | `nexus_core/market_analysis/trading_orchestration.py` |
-| `SAFETY_PAYOUT_BASE` | `13000.0` | 常態提領紅線 | `nexus_core/market_analysis/trading_orchestration.py` |
 | `RRP_CHANGE_30D_STRESS_PCT` | `20.0` (%) | RRP 30 日變動率門檻（百分比，嚴格大於） | `nexus_core/market_analysis/trading_orchestration.py` |
 | `RRP_MATERIAL_BALANCE_BILLIONS` | `20.0` ($B) | RRP 小基數門檻：餘額低於此值時百分比變動不觸發 | `nexus_core/market_analysis/trading_orchestration.py` |
 | `MACRO_GEX_FLIP_MAX_ABOVE_SPOT_PCT` / `_BELOW_` | `0.20` / `0.08` | 因子 4 所用大盤 Flip 的非對稱合理性區間（§2.3） | `nexus_core/market_analysis/index_microstructure.py` |
@@ -357,7 +346,6 @@ flowchart TD
 - `nexus_core/services/hy_oas_service.py`、`nexus_core/database/hy_oas_state.py`: 狀態推進與持久化
 - `nexus_core/market_analysis/push_engine/router.py`、`nexus_core/market_analysis/regime_profile.py`: 體制路由疊加與參數組鎖定
 - `nexus_core/market_analysis/trading_orchestration.py`
-  - `get_safety_payout_threshold`: 安全提領紅線（§2.6）
   - `evaluate_recession_warning` / `RecessionWarningStatus` / `is_covered_call_unlock_allowed`: 三值 fail-closed 經濟衰退警告評估與 Covered Call 解鎖閘門（§2.7）
 - `nexus_core/cogs/embed_builders/market_embeds.py`
   - `build_market_macro_overview_embed`: `/market` 面板三態衰退警告、觸發歸因與快取標示呈現（§2.7）

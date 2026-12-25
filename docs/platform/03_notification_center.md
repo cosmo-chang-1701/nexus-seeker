@@ -18,6 +18,7 @@
   - **與 `/notif_settings` 之關注點區隔**：`/settings` 的盤中背景掃描開關直接控制**是否為該使用者執行背景掃描、風險運算與外部 API／Edge 抓取**（當所有註冊使用者皆關閉某排程時，排程直接早停跳過整輪，零網路請求）；而 `/notif_settings` 的通知頻道開關僅控制**是否向該使用者派發 Discord DM**（背景監控、持倉／VTR 狀態或策略計算仍照常執行，除非對應的盤中掃描開關亦已關閉）。此外，`vtr_monitor` 排程對個別使用者的虛擬持倉管理亦同時受 `enable_vtr` 與 `vtr_monitor` 雙重把關（`GhostTrader._is_trade_user_enabled`）。
 - `trading_strategy`（`RIGHT_SIDE` / `LEFT_SIDE` / `SHORT_SIDE` / `DYNAMIC`，遷移 `v068`，預設 `RIGHT_SIDE`）——詳見 [`../strategies/01_regime_routing_matrix.md`](../strategies/01_regime_routing_matrix.md)。這是第一個既非布林開關、也非自由文字數值欄位的設定，因此 `AccountSettingsView.on_select_callback()` 新增了**第三分支**：一個固定 4 選項的 `TradingStrategySelectView`，直接寫入資料庫並導回父視圖，不經過 Modal（仿照 `ui/watchlist_tags.py` 的 Select 子類作法）。
   - `SHORT_SIDE`（做空交易）是後續新增的第四個值。因該欄位是 `TEXT DEFAULT 'RIGHT_SIDE'` 且無 `CHECK` 約束，新增 enum 值**不需要**新的 migration。選單描述文字刻意標明方向（「做多・逆勢均值回歸」／「做空・結構破位追空」），避免使用者把「左側」誤讀為「做空」——左側本質仍是做多。
+- `tactical_buffer`（遷移 `v114`）——「🛟 戰術緩衝」開關，開啟後手動保留 BOXX 至少 15%（體制 A 保守與體制 B 亦適用），預設關閉；讀取失敗時面板顯示「讀取失敗」、核心輪動與進場籌資視為未知而不給指令。
 - `regime_profile_mode`（持久化欄位 `regime_profile_mode_choice`，遷移 `v112`，可為 `NULL`）——「🧭 體制風控模式」，選項「自動切換（預設）」（`AUTO_SWITCH`）與「固定保守」（`LOCKED_CONSERVATIVE`），以固定 2 選項的 `RegimeProfileModeSelectView` 直接寫入。`NULL`、未知值與查無設定列皆視為自動切換（可能改用積極紅線）；`v105` 的舊欄位保留但不再讀寫。沒有全域旗標，此設定即唯一開關；與 `risk_appetite` 無關。規則見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.24。
 - `portfolio_mode`（遷移 `v079`）——**已停用**：欄位保留但不再讀寫；多頭現貨的停利停損一律顧問化（見 [`../strategies/05_dual_track_anti_washout_stop_loss.md`](../strategies/05_dual_track_anti_washout_stop_loss.md) §3.1）。
 - 也整合了**自選股標籤系統**：允許使用者透過互動下拉選單與 Modal，為自選股資產附加自訂分類標籤（如 `TECH`、`CORE`，`ui/watchlist_tags.py`）。此標籤引擎也完整暴露於 `/list_watch` 指令輸出中，透過在地化的「🏷️ 原地編輯標籤」捷徑按鈕，實現自動重建並替換原始 Discord 視圖的無縫、類 SPA 編輯體驗。
@@ -39,7 +40,7 @@
 | | | `defense_gamma_fragility` | 持倉負 Gamma 斷層與高 IV 崩跌風險（僅持倉 `portfolio_monitor.py`；15 分鐘自選高 IV 自動掃描已移除） |
 | | | `risk_portfolio_downside` | 投組下行風險與 30D 滾動回撤守門：（1）距一年高點回撤跨越 −10%／−15%／−20% 階梯（盤中與收盤檢查），或 1 日 CVaR95 超出 `risk_limit` 推導的預算／尾部體制轉換（收盤檢查），去重前綴 `downside_dd_`／`downside_cvar_`（`services/downside_risk_service.py`）；（2）**30D 滾動回撤守門**：觸及 −6.5% 黃燈 `[P2]` 降檔冷卻或 −9.0% 紅燈 `[P0]` 清倉並將資金轉回 `BOXX`（`BIL`／`SHV`／`SGOV` 等現金等價物保留）（附期權／現股清倉清單，盤中與收盤檢查），去重前綴 `mdd_guard_`（`mdd_guard_yellow_`／`mdd_guard_red_`），未送達狀態保留於 `mdd_guard_state.pending_push` 直到 `notify()` 回傳 `True`（`services/mdd_guard_service.py`、[`../risk_portfolio/07_downside_risk_sortino_var_cvar.md`](../risk_portfolio/07_downside_risk_sortino_var_cvar.md) §2.9）；（3）**極端防禦逃生閥**狀態變化通知（收盤評估；僅限制新倉，不含出場指示），去重前綴 `escape_valve_`（`services/escape_valve_service.py`，同上文件） |
 | | | `risk_withdrawal_runway` | 提領跑道（收盤檢查）：壓力跑道跌破 3／2／1 年門檻（回升至門檻 + 0.5 年才重新武裝；NAV 快照過期時不推播），以及提領前置提醒（前一個月 15 日起）與提領月份首個交易日的提領額與賣出清單。去重前綴 `runway_warn_`／`runway_remind_`；狀態鍵 `runway_state_` 不列入去重清理，推播未送達時狀態不前進（`services/withdrawal_runway_service.py`，見 [`../risk_portfolio/05_financial_runway_and_liquidity.md`](../risk_portfolio/05_financial_runway_and_liquidity.md)） |
-| | | `risk_allocation_drift` | 配置偏離提醒（收盤檢查）：股票占比偏離宣告目標 `target_equity_pct` ≥ 5 pp 時，於首次超標當天與仍超標時每月第一次執行推播（固定比例、不擇時，總經狀態僅作註記；有提領設定時扣除下次提領預留，缺當日跑道快照則略過）。**MDD 紅燈鎖定（含讀取失敗）期間抑制「移入股票（`move_amount > 0`）」提醒，且狀態不推進（解除後補送）**；「移出股票」照常推播。去重前綴 `alloc_drift_remind_`；狀態鍵 `alloc_drift_state_` 不列入去重清理，推播未送達時狀態不前進（`services/allocation_drift_service.py`，見 [`../strategies/09_static_allocation_rebalance.md`](../strategies/09_static_allocation_rebalance.md) §7） |
+| | | `risk_allocation_drift` | 配置偏離提醒（收盤檢查；固定目標與體制配置衝突或配置未知時靜音，見策略文件 09 §7）：股票占比偏離宣告目標 `target_equity_pct` ≥ 5 pp 時，於首次超標當天與仍超標時每月第一次執行推播（固定比例、不擇時，總經狀態僅作註記；有提領設定時扣除下次提領預留，缺當日跑道快照則略過）。**MDD 紅燈鎖定（含讀取失敗）期間抑制「移入股票（`move_amount > 0`）」提醒，且狀態不推進（解除後補送）**；「移出股票」照常推播。去重前綴 `alloc_drift_remind_`；狀態鍵 `alloc_drift_state_` 不列入去重清理，推播未送達時狀態不前進（`services/allocation_drift_service.py`，見 [`../strategies/09_static_allocation_rebalance.md`](../strategies/09_static_allocation_rebalance.md) §7） |
 | | | `push_engine_p0_risk` | 🚨 推播引擎 P0 風控出場（`INTRADAY`、`preset_immune`）：承載體制 C 分派（`push_live_regime_c_`）、追蹤持倉（`CH1`／`STAGE0`／`RS_LEADER`）尾盤確認與體制 C／第 0 段時間停損／破底出場（`push_live_pos_exit_`）、通道 4 強制清倉／保本卡（依進場路徑 +2.5%／+3.0%，每個持倉只送一張）／總經前夕尾盤平倉（`push_live_ch4_p0_`）與 T+3 時間停損（`push_live_ch4_timestop_`）、**多頭停損觸價卡「多頭停損觸價（防雙巴鎖）」（`push_live_stopout_`）與停損鎖由其他路徑寫入時的通用鎖卡（`push_live_stopout_any_`）**、排程預執行提醒／執行卡（`push_live_action_reminder_`、`push_live_action_execution_`），以及 `Minus3xLiveSchedulerCog` −3x 無條件清倉 P0／提醒／執行／逾期／資料缺失說明卡（`push_live_minus3x_*`）；無環境變數開關，由 `/notif_settings` 單一控制（開啟時舊版 `REGIME_HEDGE` 於存在未結案 LIVE 清倉排程時略過體制避險；見 [`11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §5.5） |
 | 🚀 上行捕捉 | `UPSIDE_CAPTURE` | `entry_pyramid_add` | `PYRAMID_ADD`、`TRANSITION_ENGINE`（停損上推）、`CORE_DEPLOYMENT` |
 | | | `alpha_short_entry` | `SHORT_ENTRY` 做空進場（校準中，歸雜訊；另受 `SHORT_ENTRY_DRY_RUN` 控制） |
@@ -50,7 +51,7 @@
 | | | `advisory_core_levels` | 顧問模式目標區位階告知（去重鍵 `advisory_exit_{uid}_{SYMBOL}_{EXIT_TIER}_{YYYYMMDD}`） |
 | 📡 盤中情報 | `INTEL` | `telemetry_orders` | 待成交掛單遙測對齊 |
 | | | `alpha_market_signals` | 僅 DDP（戴維斯雙擊；廉價期權推播與 Gamma Squeeze SPEAR 已退役） |
-| | | `push_engine_p2_watch` | 🔭 推播引擎 P2 觀察與排程（`INTRADAY`、預設開啟）：承載通道 1 回踩埋伏／即期週選釘住觀察（`push_live_ch1_p2_`）、通道 3 逼近觀察（`push_live_ch3_p2_`）、T+1 確認突破觀察／升級觀察卡（`push_live_t1_p2_`／`push_live_t1_fund_`）、**STO 盤中暫定封頂警示卡（`push_live_sto_p2_`）、翻多前哨「蓄力強勢股觀察」卡（`push_live_preflip_p2_`，僅在即時體制允許通道 4 時）**與 BOXX 歸集排程卡（`push_live_boxx_`）；另承載核心基地輪動卡（`push_live_core_rotation_`：B／C→A 回補與 HY OAS 節流撤回）。**體制 A→B／C 的「SPY／QQQ 撤回 BOXX」卡暫停推播，待新輪動卡上線**（不排隊、不重試、不影響之後的 HY OAS 撤回卡）。HY OAS 狀態讀取失敗時，卡片原因顯示「HY OAS 資料不可用（保守處理）」而非燈號 |
+| | | `push_engine_p2_watch` | 🔭 推播引擎 P2 觀察與排程（`INTRADAY`、預設開啟）：承載通道 1 回踩埋伏／即期週選釘住觀察（`push_live_ch1_p2_`）、通道 3 逼近觀察（`push_live_ch3_p2_`）、T+1 確認突破觀察／升級觀察卡（`push_live_t1_p2_`／`push_live_t1_fund_`）、**STO 盤中暫定封頂警示卡（`push_live_sto_p2_`）、翻多前哨「蓄力強勢股觀察」卡（`push_live_preflip_p2_`，僅在即時體制允許通道 4 時）**與 BOXX 歸集卡（`push_live_boxx_`）；另承載核心輪動卡（`push_live_core_rotation_`，體制 A／B／C 配置調整；體制 C 含核心賣單或 CC 受阻者改走 `push_engine_p0_risk`），規則與總開關 `CORE_ROTATION_CARDS_ENABLED` 見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.26。 |
 | | | **卡片標題模式標籤** | 推播引擎各卡標題以 `[保守模式 10.0%]`／`[積極模式 16.0%]` 為前綴（`apply_mode_label`）：P0 卡（含停損觸價卡、−3x 與 CC 平倉排程卡）取守門參數組、P1／P2 卡與 T+1 准入卡取進場參數組；標籤讀取失敗退回保守標籤、不阻擋送出；僅標示，不改變任何切換機制。卡文中僅有 ET 的時間另加註 UTC+8 換算，所有時間窗未更動 |
 | 🌐 全天候情報 | `INTEL` | `alpha_wti_oil` | WTI 原油（自訂門檻） |
 | 📋 定時戰報與系統 | `BRIEFING` | `briefing_pre_market`、`briefing_post_market` | 盤前／盤後戰報 |
@@ -127,7 +128,7 @@
 | 配置偏離「移出股票」提醒（`risk_allocation_drift`） | **放行** | `move_amount < 0`（減碼回現金）不受紅燈抑制 |
 | 左尾風險警示、情報追蹤與定時戰報 | **放行** | `risk_portfolio_downside`（含 MDD 黃／紅燈推播）、`risk_withdrawal_runway`、`defense_margin_call`（純減碼轉現金等價物）、`defense_structure_break`（目標轉 `BOXX`）、`defense_gamma_fragility`（持倉負 Gamma 斷層與高 IV 崩跌風險）、`defense_hedge_advice`（僅 VIX 急升的 SPY 對沖建議；NRO 期權掃描的 Re-hedge 卡已隨該推播移除）、`defense_macro_tail_risk`、`defense_event_calendar`、`defense_fundamental_thesis`、`telemetry_orders`、`briefing_*`；靜默白名單之 `EXIT`、`CC_CLOSE`、`PRE_EXECUTION_REMINDER`、`SCHEDULED_EXECUTION`、`BOXX_SWEEP` 亦照常放行 |
 
-**極端防禦逃生閥（`get_escape_valve_entry_block`）**：回傳非 `None`（含讀取失敗的 fail-closed）時，於下列路徑暫停新倉、加碼與 BOXX 轉股票的建議；出場、`-1x` 避險、保護性 Put 與 CC 賣出不受影響。兩者同時生效時以紅燈規則為準。
+**極端防禦逃生閥（`get_escape_valve_entry_block`）**：回傳非 `None`（含讀取失敗的 fail-closed）時，於下列路徑暫停新倉、加碼與 BOXX 轉股票的建議；出場、`-1x` 避險、保護性 Put 與 CC 賣出不受影響；核心輪動的限制見下表。兩者同時生效時以紅燈規則為準。
 
 | 類別／路徑 | 逃生閥期間處置 | 具體規則與備註 |
 | :--- | :---: | :--- |
@@ -139,9 +140,9 @@
 | 自動掃描 DDP | **攔截** | 比照紅燈使用者（不寫財季去重）；手動強制掃描不變 |
 | 配置偏離「移入股票」提醒 | **攔截** | 狀態不推進，解除後補送；「移出股票」照常 |
 | 推播引擎靜默防火牆 | **攔截（含 P0）** | `ESCAPE_VALVE_BLOCKED_KINDS`：`NEW_POSITION`、`ADD_POSITION`、`MINUS3X_BUY` |
-| 核心輪動 `BOXX_TO_CORE` | **攔截** | 風控封鎖視為該次轉入已處理（不補送）；讀取失敗則不推播並重試。`CORE_TO_BOXX` 僅剩 HY OAS 節流觸發者，照常（體制 A→B／C 撤回卡暫停推播） |
-| BOXX 歸集排程 | **略過 SPY／QQQ 泊車** | 改走一般 BOXX 歸集 |
-| 盤前／盤後簡報體制欄位（`briefing_*`） | **改寫輪動行** | 體制切換時建議為 `BOXX_TO_CORE`，或未切換而可泊入核心時，該行改為「逃生閥啟動：暫停轉泊核心指數，維持 BOXX」（含讀取失敗）；其他體制切換（含 `CORE_TO_BOXX`）一律顯示「核心輪動：新配置規則上線前暫不建議」 |
+| 核心輪動卡（`push_live_core_rotation_`） | **限制買進核心** | 由輪動決策服務處理：僅逃生閥政策允許且在首輪限價窗時可回補 SPY／QQQ；狀態讀取失敗為資料不足、不出卡；資料故障時核心不買不賣；BOXX 下限取逃生閥指定值（策略文件 11 §2.26） |
+| BOXX 歸集卡 | **照常** | 只把 BOXX 補到配置下限（含逃生閥指定下限） |
+| 盤前／盤後簡報體制欄位（`briefing_*`） | **照常呈現配置目標** | 顯示收盤確認體制、共用配置目標（已含逃生閥下限）與輪動卡狀態，不含股數；讀不到時顯示「配置目標：資料不足」 |
 | 掛單遙測上調價格（`telemetry_orders`） | **放行** | 僅調整既有委託價格、不增加數量，與紅燈鎖定期間相同 |
 | 出場警示、停損、排程提醒／執行、戰報 | **放行** | 不受逃生閥限制 |
 
