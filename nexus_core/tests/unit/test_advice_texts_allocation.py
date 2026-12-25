@@ -163,7 +163,7 @@ def test_market_panel_shallow_gamma_text() -> None:
     # 截斷後：系統性紅燈的完整旗標與欄位末行仍須保留
     risk = next(f.value or "" for f in embed.fields if "風控引擎" in str(f.name))
     assert "／".join(format_hy_oas_action_flags(_state(TIER_SYSTEMIC))) in risk
-    assert "安全提領紅線" in risk
+    assert "曝險降速器" in risk
     assert risk.endswith("```")
 
 

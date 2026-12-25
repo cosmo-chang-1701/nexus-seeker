@@ -11,7 +11,6 @@ from cogs.unified_terminal import PortfolioHubView, UnifiedTerminalCog
 from cogs.unified_terminal.utils import get_macro_overview_data
 from tests.unit.network_guard import NetworkGuard
 
-_THRESHOLD = "market_analysis.trading_orchestration.get_safety_payout_threshold"
 _MACRO_KEYS: tuple[str, ...] = (
     "macro_spx",
     "macro_vix",
@@ -124,7 +123,6 @@ async def test_portfolio_hub_reads_user_context_off_event_loop(
             new_callable=AsyncMock,
             return_value={},
         ),
-        patch(_THRESHOLD, return_value=13000.0),
     ):
         await cog.portfolio_hub.callback(cog, mock_interaction)  # type: ignore[call-arg, arg-type]
 
@@ -177,7 +175,6 @@ async def test_portfolio_view_btn_home_reads_user_context_off_event_loop(
             new_callable=AsyncMock,
             return_value="NORMAL",
         ),
-        patch(_THRESHOLD, return_value=13000.0),
     ):
         await view.btn_home.callback(mock_interaction)
 
@@ -237,7 +234,6 @@ async def test_macro_overview_kv_fallback_and_cpi_reads_off_event_loop() -> None
             new_callable=AsyncMock,
             return_value={"hy": None, "ig": None},
         ),
-        patch(_THRESHOLD, return_value=13000.0),
     ):
         await get_macro_overview_data(1)
 
@@ -303,7 +299,6 @@ async def test_macro_overview_quote_exception_fallback_reads_off_event_loop() ->
             new_callable=AsyncMock,
             return_value={"hy": None, "ig": None},
         ),
-        patch(_THRESHOLD, return_value=13000.0),
     ):
         await get_macro_overview_data(2)
 

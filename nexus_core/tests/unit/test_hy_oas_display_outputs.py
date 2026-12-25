@@ -258,7 +258,7 @@ def test_market_embed_accepts_dict_state_and_fallback_preserves_liquidity_panel(
     empty_risk = _risk_field_text(emb_empty)
     assert "資料不足" in empty_risk
     assert "🟢 常態區" not in empty_risk
-    assert "└─ 安全提領紅線" in empty_risk
+    assert "└─ 曝險降速器" in empty_risk
 
 
 def test_market_embed_worst_case_risk_field_length() -> None:
@@ -656,4 +656,4 @@ def test_hy_oas_metrics_line_uses_leaf_glyph() -> None:
         build_market_macro_overview_embed(_macro_base(hy_oas_state=_state()))
     )
     line = next(ln for ln in text.splitlines() if "HY−IG" in ln)
-    assert line.startswith(" │  └─ HY OAS ")
+    assert line.startswith("    └─ HY OAS ")

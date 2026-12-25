@@ -93,7 +93,6 @@ async def get_macro_overview_data(user_id: int) -> dict[str, Any]:
         MACRO_SAHM_CACHE_MAX_AGE_SECONDS,
         MACRO_US10Y_CACHE_MAX_AGE_SECONDS,
         evaluate_recession_warning,
-        get_safety_payout_threshold,
         normalize_us10y_pct,
     )
     from services.market_data_service import get_quote
@@ -599,8 +598,6 @@ async def get_macro_overview_data(user_id: int) -> dict[str, Any]:
         sahm_for_gate, us10y_for_gate, vix_for_gate
     )
 
-    payout_threshold = await asyncio.to_thread(get_safety_payout_threshold)
-
     # 同步 SQLite 讀取移出 event loop；過期時 fedwatch_prob=None、fedwatch_is_stale=True
     (
         fedwatch_prob,
@@ -690,7 +687,6 @@ async def get_macro_overview_data(user_id: int) -> dict[str, Any]:
         "us10y_cache_age_seconds": us10y_cache_age,
         "sahm_is_expired": sahm_is_expired,
         "sahm_cache_age_seconds": sahm_cache_age,
-        "payout_threshold": payout_threshold,
         "fedwatch_probability": fedwatch_prob,
         "fedwatch_is_fallback": fedwatch_is_fallback,
         "fedwatch_is_stale": fedwatch_is_stale,

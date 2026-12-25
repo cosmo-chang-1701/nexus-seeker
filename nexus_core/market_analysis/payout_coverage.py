@@ -1,4 +1,4 @@
-"""/dash 安全提領紅線與可動用現金比較（純函式，僅供呈現，不阻擋任何操作）。
+"""Short Put 擔保金計算（純函式，不阻擋任何操作）。
 
 可動用現金 = 現金儲備 − 未平倉 Short Put 擔保金。Short Put 由同標的、同到期、
 較低履約價的 Long Put 組成價差時，該口只需 (short − long) × 100 擔保。
@@ -66,11 +66,3 @@ def short_put_collateral(trades: List[Dict[str, Any]]) -> float:
                 l_k = long_units.pop(cover)
                 total += (s_k - l_k) * 100.0
     return total
-
-
-def payout_coverage(
-    cash_reserve: float, collateral: float, threshold: float
-) -> Tuple[float, float]:
-    """回傳 (可動用現金, 相對紅線的餘裕)。"""
-    usable = cash_reserve - collateral
-    return usable, usable - threshold
