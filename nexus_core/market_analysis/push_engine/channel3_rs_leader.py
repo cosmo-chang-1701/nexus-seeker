@@ -13,7 +13,6 @@ from datetime import date, datetime
 from typing import Optional
 
 from market_analysis.push_engine.capital_guard import (
-    boxx_after_buy_pct,
     check_regime_b_cap,
 )
 from market_analysis.push_engine.clock import CONFIRMATION_WINDOW_ET, is_within, to_et
@@ -89,8 +88,6 @@ class Ch3Inputs:
     rs_leader_active_ticker: Optional[str]
     # 以下為體制 B 合併檢核輸入；None 表示未知（阻擋），確實沒有時傳 ()
     stage0_pcts: Optional[tuple[float, ...]] = None
-    boxx_shares: Optional[float] = None
-    boxx_price: Optional[float] = None
     open_stop_loss_pcts: Optional[tuple[Optional[float], ...]] = None
     sto_cap_price: Optional[float] = None
     sto_cap_records: tuple[StoCapRecord, ...] = ()
@@ -481,9 +478,6 @@ def evaluate_channel3(
         inputs.stage0_pcts,
         0.0,  # 已持有 RS Leader 者於前段即阻擋
         candidate_pct,
-        boxx_after_pct=boxx_after_buy_pct(
-            inputs.boxx_shares, inputs.boxx_price, shares * spot, inputs.nav
-        ),
         existing_stop_loss_pcts=inputs.open_stop_loss_pcts,
         candidate_stop_loss_pct=max_loss,
         profile=profile,

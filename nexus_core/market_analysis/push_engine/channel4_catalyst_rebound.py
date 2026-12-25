@@ -153,6 +153,7 @@ CH4_PATH_C_MIN_MINUTES_AFTER_OPEN: int = 75
 _PATH_C_EARLIEST_ET: time = time(10, 45)
 
 _PRIORITY: str = "P1"
+_CORE_UNKNOWN_REASON: str = "核心指數部位未知（fail-closed）"
 _EPS: float = 1e-9
 _TICK_CENT: Decimal = Decimal("0.01")
 _STO_NON_HARD_PRIORITY: dict[str, int] = {
@@ -213,7 +214,7 @@ class Ch4Inputs:
     sto_cap_records: tuple[StoCapRecord, ...] = ()
     ch4_active_ticker: Optional[str] = None
     current_non_boxx_equity: Optional[float] = None
-    core_index_equity: float = 0.0
+    core_index_equity: Optional[float] = None
     rolling_30d_mdd: Optional[float] = None
     mdd_level: Optional[str] = None
     has_monthly_bto_call_dte14: bool = False
@@ -253,7 +254,7 @@ class Ch4PathCInputs:
     sto_cap_records: tuple[StoCapRecord, ...] = ()
     ch4_active_ticker: Optional[str] = None
     current_non_boxx_equity: Optional[float] = None
-    core_index_equity: float = 0.0
+    core_index_equity: Optional[float] = None
     rolling_30d_mdd: Optional[float] = None
     mdd_level: Optional[str] = None
     macro_events: tuple[MacroEvent, ...] = ()
@@ -765,7 +766,9 @@ def evaluate_channel4(
         return _result(
             inputs,
             "VETOED",
-            list(sizing.reasons)
+            [_CORE_UNKNOWN_REASON]
+            if inputs.core_index_equity is None
+            else list(sizing.reasons)
             or ["可用預算或風險額度不足以買進 1 股，放棄本筆通道 4 進場"],
             notes,
             risk=effective_risk,
@@ -1254,7 +1257,9 @@ def evaluate_channel4_path_c(
         return _path_c_result(
             inputs,
             "VETOED",
-            list(sizing.reasons)
+            [_CORE_UNKNOWN_REASON]
+            if inputs.core_index_equity is None
+            else list(sizing.reasons)
             or ["可用預算或風險額度不足以買進 1 股，放棄本筆通道 4 進場"],
             notes,
             risk=effective_risk,

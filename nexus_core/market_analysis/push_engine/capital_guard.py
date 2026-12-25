@@ -273,18 +273,19 @@ def check_regime_b_cap(
     rs_leader_pct: Optional[float],
     candidate_pct: Optional[float],
     *,
-    boxx_after_pct: Optional[float] = None,
     existing_stop_loss_pcts: Optional[Sequence[Optional[float]]] = None,
     candidate_stop_loss_pct: Optional[float] = None,
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> RegimeBCapCheck:
-    """體制 B 雙軌合併檢核：曝險 ≤ 22%、買後 BOXX ≥ 78%、停損虧損合計 ≤ 1.4% NAV。
+    """體制 B 雙軌合併檢核：曝險 ≤ 22%、停損虧損合計 ≤ 1.4% NAV。
+
+    買後 BOXX 下限不在此檢核，由進場籌資（`regime_allocation.fund_entry`）把關。
 
     上述數值取自 profile，兩組參數相同；擴張組含通道 4 的合計上限 35% 因此不會綁定
     （雙軌 22% + 通道 4 名目 10% < 35%）。
 
     所有百分比皆為佔 NAV %。existing_stop_loss_pcts 為現有體制 B 部位各自的停損虧損，
-    筆數少於現有部位數視為停損未知。任一缺值即阻擋，三項原因各自列出。
+    筆數少於現有部位數視為停損未知。任一缺值即阻擋，各項原因分別列出。
     """
     reasons: list[str] = []
     total: Optional[float] = None
@@ -307,14 +308,6 @@ def check_regime_b_cap(
                 f"（通道2 {stage0_sum:.2f}%・通道3 {rs_leader_pct:.2f}%・"
                 f"本筆 {candidate_pct:.2f}%）"
             )
-
-    if boxx_after_pct is None or not _finite(boxx_after_pct):
-        reasons.append("體制 B 買進後 BOXX 佔比未知（fail-closed）")
-    elif boxx_after_pct < profile.regime_b_boxx_min_nav_pct - CAPITAL_EPS:
-        reasons.append(
-            f"體制 B 買進後 BOXX 佔比 {boxx_after_pct:.2f}% 低於 "
-            f"{profile.regime_b_boxx_min_nav_pct:.0f}% 下限"
-        )
 
     held = len(stage0_pcts or ())
     if rs_leader_pct is not None and _positive(rs_leader_pct):
@@ -421,17 +414,18 @@ def available_equity_budget(
     current_non_boxx_equity: Optional[float],
     *,
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
-    core_index_equity: Optional[float] = 0.0,
+    core_index_equity: Optional[float],
     hy_oas_tier: Optional[HyOasTier] = None,
     hy_oas_hysteresis_locked: bool = False,
 ) -> Optional[float]:
-    """依大盤體制計算尚可用的非 BOXX 權益類資產預算（美元）；輸入無效回傳 None。
+    """依大盤體制計算尚可用的衛星權益預算（美元）；輸入無效或核心部位未知回傳 None。
 
-    體制 A 核心指數基地（SPY／QQQ）不排擠通道 1／4 衛星額度，故計算衛星曝險時
-    扣除 `core_index_equity`；體制 B 須維持高水位 BOXX（≥ 75%），不扣除核心指數。
+    核心指數基地（SPY／QQQ）不排擠通道 1／4 衛星額度：體制 A、B 與 HY OAS 實質減碼時，
+    衛星曝險一律為非 BOXX 權益扣除 `core_index_equity`（必填，None 表示未知）。
+    BOXX 下限由進場籌資（`regime_allocation.fund_entry`）把關。
     基準組：體制 A 上限 60% NAV、體制 B（含通道 4）上限 25% NAV（擴張組 80%／35%）；
     體制 C／UNKNOWN 為 0.0。
-    HY OAS 實質減碼／遲滯鎖定時強制套用基準上限且不扣除核心指數以確保 BOXX ≥ 40%／75%；
+    HY OAS 實質減碼／遲滯鎖定時強制套用基準上限；
     系統性壓力時非 BOXX 上限收斂至 ≤ 25% NAV 並將新多單可用預算歸零。
     """
     if not (
@@ -454,22 +448,21 @@ def available_equity_budget(
                 profile.regime_a_max_equity_pct,
                 REGIME_PROFILE_CONSERVATIVE.regime_a_max_equity_pct,
             )
-            return max(0.0, nav * (cap_pct / 100.0) - current_non_boxx_equity)
-        if regime == "B":
+        elif regime == "B":
             cap_pct = min(
                 profile.regime_b_with_ch4_max_total_pct,
                 REGIME_PROFILE_CONSERVATIVE.regime_b_with_ch4_max_total_pct,
             )
-            return max(0.0, nav * (cap_pct / 100.0) - current_non_boxx_equity)
+        else:
+            return 0.0
+    elif regime == "A":
+        cap_pct = profile.regime_a_max_equity_pct
+    elif regime == "B":
+        cap_pct = profile.regime_b_with_ch4_max_total_pct
+    else:
         return 0.0
-    if regime == "A":
-        satellite_equity = max(0.0, current_non_boxx_equity - core_index_equity)
-        cap = nav * (profile.regime_a_max_equity_pct / 100.0)
-        return max(0.0, cap - satellite_equity)
-    if regime == "B":
-        cap = nav * (profile.regime_b_with_ch4_max_total_pct / 100.0)
-        return max(0.0, cap - current_non_boxx_equity)
-    return 0.0
+    satellite_equity = max(0.0, current_non_boxx_equity - core_index_equity)
+    return max(0.0, nav * (cap_pct / 100.0) - satellite_equity)
 
 
 def compute_ch4_shares(

@@ -2098,11 +2098,7 @@ class Ch1DryRunPhases:
                     sto_cap_records=snap.sto_cap_records,
                     ch4_active_ticker=ch4_active_ticker,
                     current_non_boxx_equity=account.non_boxx_equity,
-                    core_index_equity=(
-                        account.core_index_equity
-                        if account.core_index_equity is not None
-                        else 0.0
-                    ),
+                    core_index_equity=account.core_index_equity,
                     rolling_30d_mdd=rolling_30d_mdd,
                     mdd_level=mdd_level,
                     macro_events=tuple(macro_events),
@@ -2267,11 +2263,7 @@ class Ch1DryRunPhases:
             sto_cap_records=snap.sto_cap_records,
             ch4_active_ticker=ch4_active_ticker,
             current_non_boxx_equity=account.non_boxx_equity,
-            core_index_equity=(
-                account.core_index_equity
-                if account.core_index_equity is not None
-                else 0.0
-            ),
+            core_index_equity=account.core_index_equity,
             rolling_30d_mdd=rolling_30d_mdd,
             mdd_level=mdd_level,
             macro_events=tuple(macro_events),
@@ -2559,8 +2551,6 @@ class Ch1DryRunPhases:
             ),
             active_stage0=reg_b.active_stage0,
             rs_leader_pct=reg_b.rs_leader_pct,
-            boxx_shares=account.boxx_shares,
-            boxx_price=account.boxx_price,
             open_stop_loss_pcts=reg_b.open_stop_loss_pcts,
         )
         profile = await self.host._entry_profile(tick, user_id, regime)
@@ -2879,8 +2869,6 @@ class Ch1DryRunPhases:
                 ),
                 rs_leader_active_ticker=reg_b.rs_leader_active_ticker,
                 stage0_pcts=reg_b.stage0_pcts,
-                boxx_shares=account.boxx_shares,
-                boxx_price=account.boxx_price,
                 open_stop_loss_pcts=reg_b.open_stop_loss_pcts,
                 sto_cap_records=snap.sto_cap_records,
                 stock_gamma_flip=snap.stock_gamma_flip,

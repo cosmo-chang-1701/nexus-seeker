@@ -54,6 +54,7 @@ def base_ch4_inputs(**overrides: Any) -> Ch4Inputs:
         "sto_cap_records": (),
         "ch4_active_ticker": None,
         "current_non_boxx_equity": 0.0,
+        "core_index_equity": 0.0,
         "rolling_30d_mdd": -0.01,
         "mdd_level": "NORMAL",
         "has_monthly_bto_call_dte14": False,
