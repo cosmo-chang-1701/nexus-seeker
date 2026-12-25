@@ -14,8 +14,10 @@ import logging
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
+import config
 import database
 import discord
+from database.regime_close_daily import load_regime_closes
 from discord.ext import commands, tasks
 
 # ── Runner sub-modules ────────────────────────────────────────────────────────
@@ -37,23 +39,40 @@ from market_analysis.hy_oas_throttle import (
     format_hy_oas_status_line,
 )
 from market_analysis.option_expiry_calendar import get_special_settlement_info
+from market_analysis.regime_allocation import compute_spx_levels_from_flip
 from market_time import (
     get_last_completed_trading_date,
     get_next_market_target_time,
     get_sleep_seconds,
     ny_tz,
 )
-from services import escape_valve_service
+from services.core_rotation_service import UserAllocation
 from services.hy_oas_service import get_hy_oas_state
 from services.llm_service import generate_analyst_report, is_memory_safe
 from services.notification_dispatcher import notify, notify_many
 
 logger = logging.getLogger(__name__)
 
-# 逃生閥封鎖時取代「BOXX → 核心指數」建議的輪動行
-_ESCAPE_VALVE_ROTATION_LINE = "逃生閥啟動：暫停轉泊核心指數，維持 BOXX"
-# 體制切換的輪動方向與金額在新配置規則上線前不顯示（舊方向與新規則相反）
-_CORE_ROTATION_PENDING_LINE = "核心輪動：新配置規則上線前暫不建議"
+_REGIME_PENDING_TAG = "｜待收盤確認"
+_CLOSE_NOT_WRITTEN_LINE = "今日收盤體制尚未寫入，下一交易日 10:00 依最新收盤判定"
+
+
+def _format_allocation_line(allocation: UserAllocation) -> str:
+    """配置目標行；非 OK 一律只報資料不足，不得顯示任何下限。"""
+    target = allocation.target
+    if not allocation.ok or target is None:
+        reason = f"（{allocation.reasons[0]}）" if allocation.reasons else ""
+        return f"配置目標：資料不足{reason}"
+    floor = round(target.boxx_floor * 100)
+    if target.stock_first:
+        return f"配置目標：BOXX ≥ {floor}%、其餘個股優先、SPY／QQQ 出清"
+    if allocation.regime == "C":
+        line = f"配置目標：SPY／QQQ {100 - floor}%、BOXX {floor}%"
+    else:
+        line = f"配置目標：BOXX ≥ {floor}%、其餘 SPY／QQQ 各半"
+    if not target.allow_core_buy:
+        line += "（暫停買進 SPY／QQQ）"
+    return line
 
 
 class AnalystAgent(commands.Cog):
@@ -199,28 +218,77 @@ class AnalystAgent(commands.Cog):
             logger.warning(f"[AnalystAgent] 讀取 HY OAS 節流狀態失敗: {e}")
             return HY_OAS_UNAVAILABLE_STATE
 
+    async def _build_shared_target_lines(self, uid: int) -> list[str]:
+        """收盤確認體制、共用配置目標與輪動卡狀態（不含股數；永不拋例外）。"""
+        try:
+            from services import core_rotation_service
+
+            market = await core_rotation_service.load_live_market_context(
+                datetime.now(ny_tz)
+            )
+            allocation = await core_rotation_service.resolve_user_allocation(
+                uid, market=market
+            )
+
+            confirmed = market.confirmed
+            closed = (
+                confirmed.regime
+                if confirmed is not None and confirmed.fresh and confirmed.regime
+                else None
+            )
+            live = None if market.live_regime == "UNKNOWN" else market.live_regime
+            regime_line = f"收盤確認體制：{closed or '未知'}（盤中 {live or '未知'}）"
+            # 盤中 C 當天即行動，不屬於待確認
+            if live != "C" and (
+                allocation.pending
+                or (confirmed is not None and confirmed.pending is not None)
+                or (closed is not None and live is not None and closed != live)
+            ):
+                regime_line += _REGIME_PENDING_TAG
+            lines = [regime_line]
+
+            # 收盤後（最新應有資料日＝今日）但收盤任務尚未寫入當日紀錄
+            today = market.now.astimezone(ny_tz).date()
+            if market.latest_expected == today:
+                try:
+                    rows = await asyncio.to_thread(
+                        load_regime_closes, until=today, limit=1
+                    )
+                    if not rows or rows[-1].trade_date != today:
+                        lines.append(_CLOSE_NOT_WRITTEN_LINE)
+                except Exception as e:
+                    logger.warning(
+                        f"[AnalystAgent] uid={uid} 讀取收盤體制紀錄失敗: "
+                        f"{type(e).__name__}"
+                    )
+
+            lines.append(_format_allocation_line(allocation))
+            lines.append(
+                "輪動卡：由推播引擎發送"
+                if config.CORE_ROTATION_CARDS_ENABLED
+                else "輪動卡已暫停"
+            )
+            return lines
+        except Exception as e:
+            logger.warning(
+                f"[AnalystAgent] uid={uid} 組裝配置目標失敗: {type(e).__name__}"
+            )
+            return ["配置目標：資料不足"]
+
     async def _build_regime_status_field(
         self, uid: int, *, hy_state: HyOasState | None = None
     ) -> tuple[str, str, bool] | None:
-        """組裝 Beat-the-Market 雙模態、解鎖開關與核心基地輪動欄位（永不拋例外）。"""
+        """組裝 Beat-the-Market 雙模態、解鎖開關與共用配置目標欄位（永不拋例外）。"""
         field_name = "🧭 雙模態體制與核心輪動"
         try:
             from market_analysis import index_microstructure, trading_orchestration
-            from market_analysis.push_engine.capital_guard import (
-                SAFETY_RED_LINE_USD,
-                compute_core_parking_plan,
-                evaluate_core_rotation,
-            )
-            from market_analysis.push_engine.router import (
-                relabel_unavailable_hy,
-                route_regime,
-            )
+            from market_analysis.push_engine.router import route_regime
             from market_analysis.regime_profile import (
                 REGIME_PROFILE_CONSERVATIVE,
                 format_unlock_switches,
                 profile_mode_label,
             )
-            from services import account_snapshot, regime_profile_service
+            from services import regime_profile_service
 
             inputs: Any = None
             try:
@@ -237,14 +305,10 @@ class AnalystAgent(commands.Cog):
                 logger.warning(f"[AnalystAgent] uid={uid} 取得 CC 解鎖狀態失敗: {e}")
 
             guard_profile = REGIME_PROFILE_CONSERVATIVE
-            prev_regime: str | None = None
             # 體制設定只讀一次，守門與進場參數組共用
             profile_inputs: Any = None
             try:
                 profile_inputs = await regime_profile_service.load_effective_inputs(uid)
-                _, selector_state, read_ok = profile_inputs
-                if read_ok and selector_state is not None:
-                    prev_regime = selector_state.last_regime
                 loaded_guard = await regime_profile_service.get_guard_profile(
                     uid, inputs=profile_inputs
                 )
@@ -314,93 +378,6 @@ class AnalystAgent(commands.Cog):
                     decision.unlock_full_cc,
                 )
 
-            snap: account_snapshot.AccountSnapshot | None = None
-            try:
-                snap = await account_snapshot.load_account_snapshot(
-                    self.bot, uid, need_nav=True
-                )
-            except Exception as e:
-                logger.warning(f"[AnalystAgent] uid={uid} 讀取帳戶快照失敗: {e}")
-
-            red_line = (
-                max(SAFETY_RED_LINE_USD, float(snap.red_line))
-                if snap is not None and snap.red_line is not None
-                else SAFETY_RED_LINE_USD
-            )
-            red_line_note = (
-                f"安全提領紅線：保留 ${red_line:,.0f}（基準 $13,000 底線不動用）"
-                if red_line > SAFETY_RED_LINE_USD + 1e-9
-                else f"安全提領紅線：保留 ${SAFETY_RED_LINE_USD:,.0f}（不動用）"
-            )
-
-            boxx_value: float | None = None
-            if (
-                snap is not None
-                and snap.boxx_shares is not None
-                and snap.boxx_price is not None
-            ):
-                boxx_value = float(snap.boxx_shares) * float(snap.boxx_price)
-
-            cash_value = snap.cash if snap is not None else None
-            core_index_value = snap.core_index_equity if snap is not None else None
-            vts_ratio = inputs.vts_ratio if inputs is not None else None
-
-            if (
-                decision.regime == "UNKNOWN"
-                or snap is None
-                or boxx_value is None
-                or cash_value is None
-            ):
-                rotation_line = (
-                    "核心輪動（BOXX <-> SPY/QQQ）：市場或帳戶快照缺失，"
-                    "暫維持高水位 BOXX 與現金緩衝"
-                )
-            elif prev_regime in ("A", "B", "C") and prev_regime != decision.regime:
-                rotation = evaluate_core_rotation(
-                    prev_regime,
-                    decision.regime,
-                    decision.spx_buffer_pct,
-                    vts_ratio,
-                    boxx_value,
-                    cash_value,
-                    core_index_value,
-                    red_line=red_line,
-                    nav=snap.nav,
-                    hy_oas_tier=resolved_hy_state.effective_tier,
-                    hy_oas_hysteresis_locked=resolved_hy_state.hysteresis_locked,
-                )
-                rotation_line = _CORE_ROTATION_PENDING_LINE
-                if rotation.direction == "BOXX_TO_CORE" and (
-                    await escape_valve_service.get_escape_valve_entry_block(uid)
-                    is not None
-                ):
-                    rotation_line = _ESCAPE_VALVE_ROTATION_LINE
-            else:
-                parking = compute_core_parking_plan(
-                    decision.regime,
-                    decision.spx_buffer_pct,
-                    vts_ratio,
-                    boxx_value,
-                    cash_value,
-                    red_line=red_line,
-                    core_index_value=(
-                        0.0 if core_index_value is None else core_index_value
-                    ),
-                    nav=snap.nav,
-                    hy_oas_tier=resolved_hy_state.effective_tier,
-                    hy_oas_hysteresis_locked=resolved_hy_state.hysteresis_locked,
-                )
-                parking_reason = relabel_unavailable_hy(
-                    parking.reasons,
-                    hy_oas_available=resolved_hy_state.data_available,
-                )[0]
-                rotation_line = f"核心輪動（BOXX <-> SPY/QQQ）：{parking_reason}"
-                if parking.allowed and (
-                    await escape_valve_service.get_escape_valve_entry_block(uid)
-                    is not None
-                ):
-                    rotation_line = _ESCAPE_VALVE_ROTATION_LINE
-
             hy_lines = [
                 f"HY OAS 降速器：{format_hy_oas_status_line(resolved_hy_state)}"
             ]
@@ -408,14 +385,19 @@ class AnalystAgent(commands.Cog):
             if action_flags:
                 hy_lines.append(f"HY OAS 動作旗標：{'／'.join(action_flags)}")
 
+            buffer_line = "緩衝分區：< +0.50% 臨界｜+0.50%～+1.00% 保守｜> +1.00% 積極"
+            levels = compute_spx_levels_from_flip(inputs.gamma_flip if inputs else None)
+            if levels is not None:
+                buffer_line += f"（SPY 分界 ${levels[0]:,.2f}／${levels[1]:,.2f}）"
+
             value = "\n".join(
                 [
                     *hy_lines,
                     mode_line,
                     regime_line,
                     switches_line,
-                    rotation_line,
-                    red_line_note,
+                    *await self._build_shared_target_lines(uid),
+                    buffer_line,
                 ]
             )
             return field_name, value, False
