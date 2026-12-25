@@ -122,7 +122,6 @@ def t1_snapshot(
         boxx_shares,
         115.0,
         held_qty,
-        13000.0,
         (),
         cash=cash,
         rotation_legs=rotation_legs(115.0, boxx_shares),

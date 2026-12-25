@@ -81,7 +81,6 @@ def _snapshot(**kwargs: Any) -> Any:
         "boxx_shares": 200.0,
         "boxx_price": 100.0,
         "held_qty": {},
-        "red_line": 13_000.0,
         "unknown_reasons": (),
         "cash": 100_000.0,
         "core_index_equity": 45_000.0,

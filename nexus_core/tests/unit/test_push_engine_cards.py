@@ -23,7 +23,6 @@ from market_analysis.push_engine.card_payload import (
     ComplianceSnapshot,
     FundingInstruction,
     P1CardPayload,
-    boxx_shares_to_fund,
     CardRefused,
     build_cc_sell_card,
     build_p0_card,
@@ -103,22 +102,6 @@ def _p1(is_add_on: bool = False, **over: Any) -> P1CardPayload:
         nav=95_740.0,
         is_add_on=is_add_on,
     )
-
-
-def test_boxx_shares_ceil() -> None:
-    assert boxx_shares_to_fund(47 * 201.5, 118.5) == 80
-    assert boxx_shares_to_fund(100.0, 50.0) == 2
-    assert boxx_shares_to_fund(-1.0, 50.0) == 0
-    assert boxx_shares_to_fund(0.0, 50.0) == 0
-    for amount, price in [
-        (100.0, 0.0),
-        (100.0, -1.0),
-        (math.nan, 50.0),
-        (100.0, math.nan),
-        (math.inf, 50.0),
-    ]:
-        with pytest.raises(CardRefused):
-            boxx_shares_to_fund(amount, price)
 
 
 def test_p1_spec_examples_exact() -> None:

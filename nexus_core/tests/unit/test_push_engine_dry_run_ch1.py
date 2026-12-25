@@ -269,7 +269,6 @@ class Ch1Harness:
             boxx_shares=1000.0,
             boxx_price=self.boxx_price,
             held_qty={s: self.held for s in symbols},
-            red_line=13000.0,
             unknown_reasons=(),
             non_boxx_equity=self.non_boxx_equity if need_nav else None,
             core_index_equity=0.0 if need_nav else None,

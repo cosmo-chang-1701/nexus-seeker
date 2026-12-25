@@ -1,7 +1,7 @@
-"""推播引擎出場／避險／CC 純規則：−3x 無條件清倉、體制 C 下游分派、CC 賣出／平倉、BOXX 閒置現金歸倉。
+"""推播引擎出場／避險／CC 純規則：−3x 無條件清倉、體制 C 下游分派、CC 賣出／平倉。
 
-純函式模組：不做 I/O、不讀資料庫、不呼叫 `now()`、不呼叫 `get_safety_payout_threshold()`
-（保留金由呼叫端傳入）。所有輸入皆 fail-closed：NaN／None／inf／負值一律視為無效，
+純函式模組：不做 I/O、不讀資料庫、不呼叫 `now()`。
+所有輸入皆 fail-closed：NaN／None／inf／負值一律視為無效，
 不拋例外、不憑空觸發任何動作，並於 notes 註明哪項條件因資料無效而未判定。
 """
 
@@ -34,9 +34,6 @@ CC_CLOSE_MAX_DTE: int = 14
 CC_CLOSE_EARNINGS_HOURS: float = 48.0
 # CC 賣出：現價須落在 CallWall 下方此百分比內（計畫 Q26）
 CC_SELL_WALL_PROXIMITY_PCT: float = 1.5
-# BOXX 歸倉：最小超額現金
-BOXX_SWEEP_MIN_EXCESS: float = 500.0
-
 _MINUS3X_NEXT_DAY_NOTE: str = (
     "次日 09:55 ET（冬令 22:55／夏令 21:55 UTC+8）重推提醒，"
     "10:00 ET（冬令 23:00／夏令 22:00 UTC+8）開盤穩定後無條件全數清倉轉回 BOXX"
@@ -414,37 +411,3 @@ def evaluate_cc_close(
         notes=(_CC_CLOSE_NOTE, *notes),
         red_line=CC_STOP_RESTORE_WARNING,
     )
-
-
-# ── F4.5 BOXX 閒置現金歸倉 ───────────────────────────────────────────
-@dataclass(frozen=True)
-class BoxxSweep:
-    """BOXX 歸倉建議。"""
-
-    excess_cash: float
-    shares: int
-    limit_price: float
-
-
-def compute_boxx_sweep(
-    available_cash: Optional[float],
-    reserve: Optional[float],
-    boxx_price: Optional[float],
-    min_excess: float = BOXX_SWEEP_MIN_EXCESS,
-) -> Optional[BoxxSweep]:
-    """超額現金 = 可用現金 − 保留金；≥ min_excess 且可買 ≥ 1 股 BOXX 才歸倉，否則 None。"""
-    cash = _finite(available_cash)
-    reserve_f = _finite(reserve)
-    price = _finite(boxx_price)
-    threshold = _finite(min_excess)
-    if cash is None or reserve_f is None or price is None or threshold is None:
-        return None
-    if cash < 0.0 or reserve_f < 0.0 or price <= 0.0 or threshold < 0.0:
-        return None
-    excess = cash - reserve_f
-    if excess < threshold - _EPS or excess <= 0.0:
-        return None
-    shares = int(math.floor(excess / price + _EPS))
-    if shares < 1:
-        return None
-    return BoxxSweep(excess_cash=excess, shares=shares, limit_price=price)

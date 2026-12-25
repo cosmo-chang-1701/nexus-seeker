@@ -319,21 +319,6 @@ class ScheduleCardPayload:
         }
 
 
-def boxx_shares_to_fund(amount: float, boxx_price: float) -> int:
-    """籌措 amount 美元所需賣出的 BOXX 股數（無條件進位）。
-
-    amount ≤ 0 代表不需籌資，回 0；金額或 BOXX 價格非有限、或價格 ≤ 0 時
-    拋出 CardRefused（不可把缺值當成「不需賣出」）。
-    """
-    if not (math.isfinite(amount) and math.isfinite(boxx_price)):
-        raise CardRefused("籌資金額或 BOXX 價格無效，拒絕出卡")
-    if boxx_price <= 0:
-        raise CardRefused("BOXX 價格必須為正，拒絕出卡")
-    if amount <= 0:
-        return 0
-    return int(math.ceil(amount / boxx_price))
-
-
 def _compliance_line(
     compliance: ComplianceSnapshot,
     *,

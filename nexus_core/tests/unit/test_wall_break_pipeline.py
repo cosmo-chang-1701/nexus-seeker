@@ -218,7 +218,6 @@ def _account(**over: Any) -> AccountSnapshot:
         "boxx_shares": boxx_shares,
         "boxx_price": 115.0,
         "held_qty": {"NVDA": 0.0},
-        "red_line": 13000.0,
         "unknown_reasons": (),
         "cash": 0.0,
         "rotation_legs": rotation_legs(115.0, boxx_shares),

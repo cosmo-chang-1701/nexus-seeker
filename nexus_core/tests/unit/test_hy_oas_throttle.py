@@ -9,13 +9,7 @@ from typing import Any, Optional
 import pytest
 
 from market_analysis.hy_oas_throttle import (
-    CAUTION_CORE_INDEX_CAP_BAND_PCT,
-    CAUTION_CORE_INDEX_MAX_PCT,
     INITIAL_HY_OAS_STATE,
-    REDUCE_BOXX_MIN_REGIME_A_PCT,
-    REDUCE_BOXX_MIN_REGIME_B_PCT,
-    SYSTEMIC_NON_BOXX_CAP_BAND_PCT,
-    SYSTEMIC_NON_BOXX_MAX_PCT,
     THROTTLED_CH4_MAX_HOLD_DAYS,
     THROTTLED_CH4_MAX_LOSS_PCT_NAV,
     THROTTLED_CH4_MAX_NOMINAL_PCT,
@@ -334,8 +328,6 @@ def test_effective_tier_and_resolve_throttle_caps() -> None:
     assert caution.allow_aggressive_mode is False
     assert caution.lock_pure_1x_beta is True
     assert caution.plus2x_max_nav_pct == 0.0
-    assert caution.core_index_max_pct == CAUTION_CORE_INDEX_MAX_PCT
-    assert caution.core_index_cap_band_pct == CAUTION_CORE_INDEX_CAP_BAND_PCT
     assert caution.ch4_max_nominal_pct == THROTTLED_CH4_MAX_NOMINAL_PCT
     assert caution.ch4_max_loss_pct_nav == THROTTLED_CH4_MAX_LOSS_PCT_NAV
     assert caution.ch4_max_hold_trading_days == THROTTLED_CH4_MAX_HOLD_DAYS
@@ -345,14 +337,10 @@ def test_effective_tier_and_resolve_throttle_caps() -> None:
     reduce_caps = resolve_throttle_caps(tier=TIER_NORMAL, hysteresis_locked=True)
     assert reduce_caps.effective_tier == TIER_REDUCE
     assert reduce_caps.hysteresis_locked is True
-    assert reduce_caps.boxx_min_regime_a_pct == REDUCE_BOXX_MIN_REGIME_A_PCT
-    assert reduce_caps.boxx_min_regime_b_pct == REDUCE_BOXX_MIN_REGIME_B_PCT
     assert reduce_caps.flag_exit_plus2x is True
     assert reduce_caps.suspected_regime_c is False
 
     sys_caps = resolve_throttle_caps(tier=TIER_SYSTEMIC, hysteresis_locked=True)
-    assert sys_caps.non_boxx_max_exposure_pct == SYSTEMIC_NON_BOXX_MAX_PCT
-    assert sys_caps.non_boxx_cap_band_pct == SYSTEMIC_NON_BOXX_CAP_BAND_PCT
     assert sys_caps.allow_channel4 is False
     assert sys_caps.allow_any_new_long is False
     assert sys_caps.suspected_regime_c is True

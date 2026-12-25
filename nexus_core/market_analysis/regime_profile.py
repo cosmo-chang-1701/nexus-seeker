@@ -78,7 +78,6 @@ class RegimeRiskProfile:
     # 體制 A 通道 1
     ch1_max_slots: int
     ch1_yellow_slots: int
-    ch1_boxx_min_nav_pct: float
     ch1_stage_shares: tuple[int, int, int]
     ch1_yellow_stage1_shares: int
     regime_a_max_equity_pct: float
@@ -93,7 +92,6 @@ class RegimeRiskProfile:
     rs_max_loss_pct_nav: float
     # 體制 B 合併上限
     regime_b_max_total_pct: float
-    regime_b_boxx_min_nav_pct: float
     regime_b_max_stop_loss_pct_nav: float
     regime_b_with_ch4_max_total_pct: float
     # 通道 4 催化反彈
@@ -117,7 +115,6 @@ REGIME_PROFILE_CONSERVATIVE = RegimeRiskProfile(
     ch4_macro_keep_min_gain_pct=None,
     ch1_max_slots=2,
     ch1_yellow_slots=1,
-    ch1_boxx_min_nav_pct=40.0,
     ch1_stage_shares=(30, 40, 30),
     ch1_yellow_stage1_shares=15,
     regime_a_max_equity_pct=60.0,
@@ -129,7 +126,6 @@ REGIME_PROFILE_CONSERVATIVE = RegimeRiskProfile(
     rs_risk_max_pct=10.0,
     rs_max_loss_pct_nav=1.0,
     regime_b_max_total_pct=22.0,
-    regime_b_boxx_min_nav_pct=78.0,
     regime_b_max_stop_loss_pct_nav=1.4,
     regime_b_with_ch4_max_total_pct=25.0,
     ch4_max_nominal_pct=6.0,
@@ -151,7 +147,6 @@ REGIME_PROFILE_AGGRESSIVE = RegimeRiskProfile(
     ch4_macro_keep_min_gain_pct=1.5,
     ch1_max_slots=3,
     ch1_yellow_slots=2,
-    ch1_boxx_min_nav_pct=20.0,
     ch1_stage_shares=(40, 35, 25),
     ch1_yellow_stage1_shares=20,
     regime_a_max_equity_pct=80.0,
@@ -163,7 +158,6 @@ REGIME_PROFILE_AGGRESSIVE = RegimeRiskProfile(
     rs_risk_max_pct=7.5,
     rs_max_loss_pct_nav=1.1,
     regime_b_max_total_pct=22.0,
-    regime_b_boxx_min_nav_pct=78.0,
     regime_b_max_stop_loss_pct_nav=1.4,
     regime_b_with_ch4_max_total_pct=35.0,
     ch4_max_nominal_pct=10.0,
