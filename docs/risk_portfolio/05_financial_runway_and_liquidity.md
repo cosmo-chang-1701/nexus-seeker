@@ -133,17 +133,17 @@ flowchart TD
 - 賣出清單的持股取目前 `assets` 的現股多頭（排除 BOXX 與空頭），價格取最新 NAV 快照的收盤價；提領月份為該年第一個提領月時註明「兼作年度再平衡」。快照寫入失敗時不推播，避免推播與面板不一致。
 - 提領提醒是資訊性的：系統無法得知使用者是否真的提領，下一次計算直接以實際 NAV 反映。
 
-### 5.3a /dash 安全提領紅線與可動用現金（僅呈現）
-`get_safety_payout_threshold()` 是**現金底線**，/dash 以 `market_analysis/payout_coverage.py` 與實際可動用現金對照：
+### 5.3a /dash 可動用現金（僅呈現）
+/dash 顯示實際可動用現金，不再與任何固定現金底線比較（防守部位由體制 BOXX 下限決定，見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.26）：
 
-$$\text{可動用現金} = \text{現金儲備} + \text{現金等價物市值} - \text{Short Put 擔保金},\quad \text{餘裕} = \text{可動用現金} - \text{紅線}$$
+$$\text{可動用現金} = \text{現金儲備} + \text{現金等價物市值} - \text{Short Put 擔保金}$$
 
-- 現金等價物：BOXX／BIL／SHV／SGOV 多頭按市價的合計（`get_market_nav` 回傳的 `cash_equivalent_value`，已含於現貨市值、不改變 NAV；無報價者不計）。與提領跑道、體制避險一致，視為可動用資金。紅線金額（`get_safety_payout_threshold`）不變。
-- 擔保金（`short_put_collateral`）：每口未平倉 Short Put（`quantity < 0`）為 $K \times 100$；同標的、同到期、**較低履約價**的 Long Put 視為價差，被涵蓋的口只計 $(K_{short} - K_{long}) \times 100$。配對由高到低履約價貪婪進行，一口 Long 至多涵蓋一口 Short；Call、履約價或數量缺失／無效的列一律忽略。
-- 顯示：`安全提領紅線: $X｜可動用現金 $Y（現金儲備 $A＋現金等價物 $B − Short Put 擔保金 $Z）`（現金等價物為 0 時省略「＋現金等價物」）；餘裕 $<0$ 加一列「❌ 低於紅線 $N：擔保金解鎖前暫停新 CSP」，否則「✅ 高於紅線 $N」。現金儲備與現金等價物皆 $\le 0$（未設定）時顯示「可動用現金 --（未設定現金儲備）」且不輸出 ✅／❌。
+- 現金等價物：BOXX／BIL／SHV／SGOV 多頭按市價的合計（`get_market_nav` 回傳的 `cash_equivalent_value`，已含於現貨市值、不改變 NAV；無報價者不計）。與提領跑道、體制避險一致，視為可動用資金。
+- 擔保金（`short_put_collateral`，`market_analysis/payout_coverage.py`）：每口未平倉 Short Put（`quantity < 0`）為 $K \times 100$；同標的、同到期、**較低履約價**的 Long Put 視為價差，被涵蓋的口只計 $(K_{short} - K_{long}) \times 100$。配對由高到低履約價貪婪進行，一口 Long 至多涵蓋一口 Short；Call、履約價或數量缺失／無效的列一律忽略。
+- 顯示：`可動用現金 $Y（現金儲備 $A＋現金等價物 $B − Short Put 擔保金 $Z）`（現金等價物為 0 時省略「＋現金等價物」）；擔保金超過現金時加註「⚠️ 擔保金超過現金」。現金儲備與現金等價物皆 $\le 0$（未設定）時顯示「可動用現金 --（未設定現金儲備）」。
 - 假設：現金儲備為使用者輸入、已含 CSP 所收權利金，且 CSP 的擔保現金仍計在其中（NAV 同此處理，見 `reports.py`），故需扣除擔保金才是實際可動用額度。
 - CSP 擔保上限（`/x`、`market_analysis/risk_engine.py`）仍只計現金儲備：BOXX 是 ETF，無法直接作為 CSP 的擔保現金。
-- 純呈現：不阻擋、不閘控任何指令；「暫停新 CSP」是給使用者的建議字樣。
+- 純呈現：不阻擋、不閘控任何指令。
 
 ### 5.3b /dash 組合風險精算與體制避險列（僅呈現）
 - Beta-Delta：`Beta-Delta: +209.0 股 SPY ≈ $140,030（NAV 140%）`，名目 = Δ × SPY 現價，NAV 占比以按市價 NAV 計；NAV 未知或 $\le 0$ 省略占比，SPY 現價未知時只顯示股數並註明無法換算。

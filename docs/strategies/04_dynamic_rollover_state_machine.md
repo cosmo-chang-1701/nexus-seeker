@@ -15,7 +15,7 @@ Nexus Seeker 的**動態轉倉引擎**（`DynamicRolloverEngine`）以**買入�
 8. `TRANSITION_ENGINE`：動態調整狀態切換引擎，現僅發出一次性保本停損上移（`TRANSITION_RATCHET`），不再授權任何新開倉。
 9. `SHORT_ENTRY`：獨立的做空進場訊號（做空六重鐵律確認後，自帶進場／停損／目標與倉位）。
 10. `PYRAMID_ADD`：依擠壓規則對獲利多頭部位順勢金字塔加碼（strategies/10 §2.6；可重複觸發，是目前唯一的 `OPEN_PYRAMID` 觸發源）。
-11. `REGIME_HEDGE`：兩級體制避險（組合層級指令，`symbol="PORTFOLIO"`）；第一級／淺負 Gamma 區（$0\%$ 至 $-1.0\%$ 含）優先現股減碼 $\to$ `BOXX`（至多允許 $-1\times$ `PSQ`／`SH`）；第二級僅清倉結構無勝率持倉並轉入 `BOXX`；任何級別都不建議開立或加碼 `-3x`，既有 `-3x` 部位依退場紀律處理，見 §2.12。
+11. `REGIME_HEDGE`：兩級體制避險（組合層級指令，`symbol="PORTFOLIO"`）；第一級／淺負 Gamma 區（$0\%$ 至 $-1.0\%$ 含）個股不因大盤體制減碼（結構失效者除外，至多允許 $-1\times$ `PSQ`／`SH`）；第二級僅清倉結構無勝率持倉並轉入 `BOXX`；任何級別都不建議開立或加碼 `-3x`，既有 `-3x` 部位依退場紀律處理，見 §2.12。
 
 ⚠️ **做空確認與多頭進場分離**：做空確認只存在於 `short_side_entry.py`（`evaluate_short_entry` 回傳 `ShortEntryEvaluation`，`_confirm_short_entry_signal` 為其三元組包裝），情境流程中僅由 `SHORT_ENTRY`（`_find_best_short_target`）消費；`/x` 面板與 `entry_advisor` 也只把它當成明確的 SHORT 方向讀取。做空確認**永遠不會**進入任何買進候選流程。多頭進場來自擠壓規則（strategies/10）與左側進場閘門（`left_side_entry._confirm_left_entry_signal`）。
 
@@ -174,8 +174,8 @@ $$
 ### 2.12 情境十一：兩級體制避險 (`REGIME_HEDGE`)
 取代原 `MARGIN_DEFENSE` 的反向 ETF 路由。引擎每輪至多產生一筆**組合層級**指令（`symbol="PORTFOLIO"`，`action` 為 `HEDGE_TIER1`／`HEDGE_TIER2`），不對應單一標的，故不附一鍵執行按鈕。帳戶為現金帳戶、零融資：多頭現貨市值＋反向 ETF 市值＋現金等價物 $\le$ NAV；買反向 ETF 先用現金等價物，不足才賣多頭現貨。
 1. **觸發與分級（淺負 Gamma 區 vs 深跌破位三重硬鎖）**：
-   - **第一級與淺負 Gamma 區（$0\%$ 至 $-1.0\%$ 含）**：大盤 `NORMAL`（含處於淺負 Gamma 區，即 SPX／SPY 代理低於 Gamma Flip 介於 $0\%$ 至 $-1.0\%$ 含、尚未達成深跌破位三重硬鎖）且持股現價跌破 PutWall → **絕對禁止 `-3x` 反向 ETF**（`SQQQ`／`SPXU`／`SOXS` 全數封鎖）。執行優先序為「直接現股減碼 $\to$ `BOXX`（零時間損耗防禦）」，至多僅允許買入 $-1\times$ `PSQ`（或 `SH`）進行局部對沖，佔 NAV $10\% \sim 30\%$。第一級未經回測，`REGIME_HEDGE_TIER1_DRY_RUN` 預設 `true`，只寫去重鍵、log 與 `rollover_audit_log` 稽核列（與其他乾跑旗標同一派發路徑）、不推播，累積前向紀錄後由人工決定翻轉（尚無量化翻轉準則）。
-   - **第二級（深跌破位）**：大盤 `SHORT_GAMMA_CRITICAL` 或 `SYSTEMIC_LIQUIDITY_CRISIS` → 結構無勝率之 `SATELLITE` 持倉清倉，資金轉入 `BOXX`。政策上**不建議開立或加碼任何 `-3x` 反向 ETF**（`SQQQ`／`SPXU`／`SOXS`），與持倉股數、VIX／VTS／Gamma Flip 無關：引擎一律以政策原因（`MINUS3X_POLICY_FROZEN_REASON`）作為 `minus3x_frozen_reason` 呼叫 `build_tier2_plan()`，`-3x` 腿恆為零；沒有腿也沒有清倉標的時不產生指令。核心部位（$\ge 100$ 股）的防禦順位為「直接現股減碼 $\to$ `BOXX`」，其次「單腿個股保護性賣權（Single-leg Protective Put）」。通道 4／零股之 Covered Call 禁令（`channel="CH4"`／`allow_covered_call=False`／`< 100` 股）由 `push_engine/exits_hedge_cc.py`（`dispatch_regime_c()`、`evaluate_cc_sell()`）強制執行。第二級不受乾跑旗標影響。
+   - **第一級與淺負 Gamma 區（$0\%$ 至 $-1.0\%$ 含）**：大盤 `NORMAL`（含處於淺負 Gamma 區，即 SPX／SPY 代理低於 Gamma Flip 介於 $0\%$ 至 $-1.0\%$ 含、尚未達成深跌破位三重硬鎖）且持股現價跌破 PutWall → **絕對禁止 `-3x` 反向 ETF**（`SQQQ`／`SPXU`／`SOXS` 全數封鎖）。個股不因大盤體制減碼（結構失效者除外），資金依體制配置目標（[`11_push_engine_v22.md`](11_push_engine_v22.md) §2.26）；至多僅允許買入 $-1\times$ `PSQ`（或 `SH`）進行局部對沖，佔 NAV $10\% \sim 30\%$。第一級未經回測，`REGIME_HEDGE_TIER1_DRY_RUN` 預設 `true`，只寫去重鍵、log 與 `rollover_audit_log` 稽核列（與其他乾跑旗標同一派發路徑）、不推播，累積前向紀錄後由人工決定翻轉（尚無量化翻轉準則）。
+   - **第二級（深跌破位）**：大盤 `SHORT_GAMMA_CRITICAL` 或 `SYSTEMIC_LIQUIDITY_CRISIS` → 結構無勝率之 `SATELLITE` 持倉清倉，資金轉入 `BOXX`。政策上**不建議開立或加碼任何 `-3x` 反向 ETF**（`SQQQ`／`SPXU`／`SOXS`），與持倉股數、VIX／VTS／Gamma Flip 無關：引擎一律以政策原因（`MINUS3X_POLICY_FROZEN_REASON`）作為 `minus3x_frozen_reason` 呼叫 `build_tier2_plan()`，`-3x` 腿恆為零；沒有腿也沒有清倉標的時不產生指令。核心部位（$\ge 100$ 股）不因大盤體制減碼（結構失效者除外），可評估「單腿個股保護性賣權（Single-leg Protective Put）」。通道 4／零股之 Covered Call 禁令（`channel="CH4"`／`allow_covered_call=False`／`< 100` 股）由 `push_engine/exits_hedge_cc.py`（`dispatch_regime_c()`、`evaluate_cc_sell()`）強制執行。第二級不受乾跑旗標影響。
 2. **反向 ETF 範圍**：僅第一級／淺負 Gamma 區會建議買入，且只用 `PSQ` 或 `SH`（$-1\times$）。
 3. **第二級卡片**：標題為「清倉轉 BOXX（禁用 −3x）」，不顯示 `SQQQ`／`SPXU`／`SOXS` 上限；「🧊 −3x 凍結」欄位列出政策原因。`HedgePlan.mode` 仍為 `HEDGE`／`STOP_SHORT`（僅供去重鍵使用）。
 4. **等效淨 Delta**：乘數為個股 $+1$、`BOXX` $0$、`PSQ`／`SH` $-1$、`SQQQ`／`SPXU`／`SOXS` $-3$（既有 `-3x` 部位仍計入）；
@@ -281,7 +281,7 @@ flowchart TD
 
 ## 5. 邊界條件、風控熔斷與例外處理
 
-1. **反向 ETF 僅由兩級體制避險建議，且僅限 `-1x`**：`MARGIN_DEFENSE` 不再路由至反向 ETF；大盤處於 `NORMAL` 或淺負 Gamma 區（$0\%$ 至 $-1.0\%$ 含）時，優先評估直接現股減碼 $\to$ `BOXX`，至多允許 `-1x` `PSQ`（或 `SH`）。政策上**不建議開立或加碼任何 `-3x` 反向 ETF**（`SQQQ`／`SPXU`／`SOXS`）；第二級只清倉轉 `BOXX`。既有 `-3x` 部位受 `1–10` 交易日波段上限、`STOP MARKET` 硬停損與 `VTS < 1.00`／收復 `Gamma Flip` 次日無條件清倉約束（§2.12）。取不到參考價時股數待確認，不以備援估計值下單。
+1. **反向 ETF 僅由兩級體制避險建議，且僅限 `-1x`**：`MARGIN_DEFENSE` 不再路由至反向 ETF；大盤處於 `NORMAL` 或淺負 Gamma 區（$0\%$ 至 $-1.0\%$ 含）時，個股不因大盤體制減碼，至多允許 `-1x` `PSQ`（或 `SH`）。政策上**不建議開立或加碼任何 `-3x` 反向 ETF**（`SQQQ`／`SPXU`／`SOXS`）；第二級只清倉轉 `BOXX`。既有 `-3x` 部位受 `1–10` 交易日波段上限、`STOP MARKET` 硬停損與 `VTS < 1.00`／收復 `Gamma Flip` 次日無條件清倉約束（§2.12）。取不到參考價時股數待確認，不以備援估計值下單。
 2. **末日合約結算與轉倉窗口**：
    當期權部位 $\text{DTE} \le 1$ 時，系統直接短路所有常規指標計算，跳過 15m 實體收盤等待，直接發出 `EXPIRATION_SETTLEMENT_ALERT`，並指示次月合約尋找窗口設定在 $21 \sim 45$ DTE，避免連鎖陷入連續末日合約耗損。
 3. **做空確認的下游隔離**：做空確認（`short_side_entry.py` 的 `ShortEntryEvaluation`／`_confirm_short_entry_signal`）不得進入任何買進候選流程；情境流程中做空只走 `SHORT_ENTRY`（`_find_best_short_target`）。
