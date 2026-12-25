@@ -53,13 +53,9 @@ def _inp(**kw: object) -> Ch3Inputs:
         quality=GOOD_Q,
         rs_leader_active_ticker=None,
         stage0_pcts=(),
-        boxx_price=100.0,
         open_stop_loss_pcts=(),
     )
-    # 預設：BOXX 市值等於 NAV、現有部位停損虧損為 0，使合併檢核不干擾其他規則
-    nav = kw.get("nav", base.nav)
-    assert isinstance(nav, float)
-    kw.setdefault("boxx_shares", nav / 100.0)
+    # 預設：現有部位停損虧損為 0，使合併檢核不干擾其他規則
     held = kw.get("stage0_pcts") or ()
     assert isinstance(held, tuple)
     kw.setdefault("open_stop_loss_pcts", (0.0,) * len(held))
@@ -193,7 +189,7 @@ def test_window_edges() -> None:
         assert evaluate_channel3(_inp(), _regime(), now).status == exp
 
 
-# nav 100,000、spot 100 → 100 股（10%）；BOXX 880 股賣 100 股後恰 78%
+# nav 100,000、spot 100 → 100 股（10%）
 def _cap_inp(**kw: object) -> Ch3Inputs:
     args: dict[str, object] = {
         "spot": 100.0,
@@ -201,7 +197,6 @@ def _cap_inp(**kw: object) -> Ch3Inputs:
         "original_call_wall": 99.0,
         "new_call_wall": 110.0,
         "stage0_pcts": (6.0, 6.0),
-        "boxx_shares": 880.0,
     }
     args.update(kw)
     return _inp(**args)
@@ -218,8 +213,6 @@ def test_regime_b_cap_exact_22_entry() -> None:
     [
         ({"stage0_pcts": (6.0, 6.5)}, "超過 22%"),
         ({"stage0_pcts": None}, "曝險無法計算"),
-        ({"boxx_shares": 879.0}, "低於 78% 下限"),
-        ({"boxx_shares": None}, "BOXX 佔比未知"),
         ({"open_stop_loss_pcts": (1.2, 0.01)}, "超過 1.4% 上限"),
         ({"open_stop_loss_pcts": None}, "停損未知"),
     ],
@@ -232,7 +225,7 @@ def test_regime_b_cap_blocks(kw: dict[str, object], needle: str) -> None:
 
 def test_regime_b_inputs_default_to_unknown() -> None:
     fields = Ch3Inputs.__dataclass_fields__
-    for name in ("stage0_pcts", "boxx_shares", "boxx_price", "open_stop_loss_pcts"):
+    for name in ("stage0_pcts", "open_stop_loss_pcts"):
         assert fields[name].default is None
     assert fields["sto_cap_price"].default is None
     assert fields["sto_cap_records"].default == ()

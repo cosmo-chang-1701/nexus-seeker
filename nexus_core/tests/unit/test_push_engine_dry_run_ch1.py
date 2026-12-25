@@ -272,6 +272,7 @@ class Ch1Harness:
             red_line=13000.0,
             unknown_reasons=(),
             non_boxx_equity=self.non_boxx_equity if need_nav else None,
+            core_index_equity=0.0 if need_nav else None,
             cash=0.0,
             rotation_legs=(
                 rotation_legs(self.boxx_price) if need_rotation_legs else None

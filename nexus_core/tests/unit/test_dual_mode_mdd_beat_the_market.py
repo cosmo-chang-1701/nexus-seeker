@@ -237,6 +237,7 @@ def test_scenario_b_aggressive_mdd_9pct_10_2pct_14_1pct() -> None:
         quality=DataQuality(False, False, 5.0, True),
         catalyst=c4.CatalystEvidence(tier1_bank_upgrade=True),
         current_non_boxx_equity=10_000.0,
+        core_index_equity=0.0,
         rolling_30d_mdd=-0.102,
         mdd_level=t_yellow.state.state,
     )

@@ -75,6 +75,7 @@ def test_ch4_matches_evaluator(
                 micro_15m_available=True,
             ),
             catalyst=ch4.CatalystEvidence(),
+            core_index_equity=0.0,
             is_trading_day=lambda d: d.weekday() < 5,
         ),
         REGIME_A,

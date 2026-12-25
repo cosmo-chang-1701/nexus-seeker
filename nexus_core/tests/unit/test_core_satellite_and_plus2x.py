@@ -243,11 +243,11 @@ def test_scenario_c_core_spy_qqq_does_not_crowd_out_ch1_or_ch4() -> None:
     )
     assert tight_budget == pytest.approx(5_000.0)
 
-    # 體制 B 仍以全額非 BOXX 權益計入（維持 BOXX >= 75% 底線）
+    # 體制 B 同樣扣除核心指數，衛星僅 $2k
     budget_b = available_equity_budget(
         "B", 100_000.0, 22_000.0, core_index_equity=20_000.0
     )
-    assert budget_b == pytest.approx(3_000.0)
+    assert budget_b == pytest.approx(23_000.0)
 
     # evaluate_channel4 在體制 A 持有核心 SPY/QQQ 時不會被排擠否決
     ev_allowed = evaluate_channel4(

@@ -188,6 +188,7 @@ def test_ch4_never_allows_covered_call(
         quality=QUALITY,
         catalyst=c4.CatalystEvidence(tier1_bank_upgrade=catalyst),
         current_non_boxx_equity=0.0,
+        core_index_equity=0.0,
         rolling_30d_mdd=-0.01,
         mdd_level="NORMAL",
     )

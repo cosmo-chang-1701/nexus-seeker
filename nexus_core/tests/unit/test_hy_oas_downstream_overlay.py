@@ -126,6 +126,7 @@ def _path_c_inputs(**overrides: Any) -> Ch4PathCInputs:
         "has_new_uoa": False,
         "new_uoa_min_dte": None,
         "current_non_boxx_equity": 0.0,
+        "core_index_equity": 0.0,
         "rolling_30d_mdd": -0.01,
         "mdd_level": "NORMAL",
     }
@@ -316,13 +317,14 @@ def test_capital_guard_available_budget_and_ch4_shares_caps() -> None:
         core_index_equity=20_000.0,
         hy_oas_tier=TIER_REDUCE,
     )
-    assert b_a == pytest.approx(40_000.0)  # 60% - 20% = 40%
+    assert b_a == pytest.approx(60_000.0)  # 核心 20% 扣除後衛星為 0，餘 60%
 
     b_b = available_equity_budget(
         "B",
         100_000.0,
         10_000.0,
         profile=rp.REGIME_PROFILE_AGGRESSIVE,
+        core_index_equity=0.0,
         hy_oas_hysteresis_locked=True,
     )
     assert b_b == pytest.approx(15_000.0)  # 25% - 10% = 15%
@@ -334,11 +336,17 @@ def test_capital_guard_available_budget_and_ch4_shares_caps() -> None:
             100_000.0,
             0.0,
             profile=rp.REGIME_PROFILE_AGGRESSIVE,
+            core_index_equity=0.0,
             hy_oas_tier=TIER_SYSTEMIC,
         )
         == 0.0
     )
-    assert available_equity_budget("A", None, 0.0, hy_oas_tier=TIER_SYSTEMIC) is None
+    assert (
+        available_equity_budget(
+            "A", None, 0.0, core_index_equity=0.0, hy_oas_tier=TIER_SYSTEMIC
+        )
+        is None
+    )
 
     # compute_ch4_shares：CAUTION / REDUCE / hysteresis_locked 強制 <= 6.0% 名目 / 0.30% 風險
     for tier, locked in (
