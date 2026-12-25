@@ -52,6 +52,8 @@ CH4_PATHS = ("A", "B", "C")
 _ENTRY_CHANNELS = (CHANNEL_CH1, CHANNEL_STAGE0, CHANNEL_RS_LEADER, CHANNEL_CH4)
 _ENTRY_SOURCES = (SOURCE_ENGINE_P1, SOURCE_T1_P1)
 
+POSITION_TIER_CODES = ("TIER1_ATTACK", "TIER2_HTF_PROBE", "STAGE0_A", "STAGE0_B")
+
 ACTION_MINUS3X_LIQUIDATE = "MINUS3X_LIQUIDATE"
 ACTION_BREAKDOWN_EXECUTE = "BREAKDOWN_EXECUTE"
 ACTION_CC_CLOSE = "CC_CLOSE"
@@ -108,6 +110,7 @@ class EnginePosition:
     source: Optional[str] = None
     entry_card_id: Optional[int] = None
     breakeven_notified_date: Optional[str] = None  # 保本卡送出的 ET 交易日
+    position_tier: Optional[str] = None  # POSITION_TIER_CODES 之一
 
 
 @dataclass(frozen=True)
@@ -194,6 +197,7 @@ class EntryCard:
     entry_low: Optional[float] = None
     id: Optional[int] = None
     consumed_at: Optional[str] = None
+    position_tier: Optional[str] = None  # POSITION_TIER_CODES 之一
 
 
 @dataclass(frozen=True)
@@ -225,6 +229,12 @@ def _validate_ch4_path(ch4_path: Optional[str]) -> None:
         raise ValueError(f"未知的 ch4_path: {ch4_path}")
 
 
+def _validate_position_tier(position_tier: Optional[str]) -> None:
+    """部位層級僅接受缺值或 POSITION_TIER_CODES。"""
+    if position_tier is not None and position_tier not in POSITION_TIER_CODES:
+        raise ValueError(f"未知的 position_tier: {position_tier}")
+
+
 def _entry_card_params(user_id: int, mode: str, card: EntryCard) -> tuple[Any, ...]:
     """驗證進場卡並轉為寫入參數；任一規則不符即拋 ValueError。"""
     _validate_mode(mode)
@@ -244,6 +254,7 @@ def _entry_card_params(user_id: int, mode: str, card: EntryCard) -> tuple[Any, .
     if card.ch4_path is not None and card.channel != CHANNEL_CH4:
         raise ValueError("僅 CH4 可帶 ch4_path")
     _validate_ch4_path(card.ch4_path)
+    _validate_position_tier(card.position_tier)
     if card.source not in _ENTRY_SOURCES:
         raise ValueError(f"未知的 source: {card.source}")
     # 正規化為 YYYY-MM-DD，確保字串比較與排序正確
@@ -269,6 +280,7 @@ def _entry_card_params(user_id: int, mode: str, card: EntryCard) -> tuple[Any, .
         _finite_or_none(card.breakout_wall),
         _finite_or_none(card.entry_low),
         sent_trade_date,
+        card.position_tier,
     )
 
 
@@ -287,6 +299,11 @@ def _parse_utc(text: str) -> datetime:
 # ---------------------------------------------------------------------------
 # 純函式輔助
 # ---------------------------------------------------------------------------
+
+
+def default_position_tier(channel: str) -> str:
+    """未指定部位層級時，依通道給定預設值。"""
+    return "STAGE0_A" if channel == CHANNEL_STAGE0 else "TIER1_ATTACK"
 
 
 def stage0_active_tickers(positions: Sequence[EnginePosition]) -> list[str]:
@@ -369,7 +386,7 @@ def get_engine_positions(user_id: int, mode: str) -> list[EnginePosition]:
             SELECT symbol, channel, stage, shares, avg_cost, capital_pct,
                    breakout_wall, opened_trade_date, ch4_path, stop_price,
                    call_wall_at_entry, put_wall_at_entry, entry_low, source,
-                   entry_card_id, breakeven_notified_date
+                   entry_card_id, breakeven_notified_date, position_tier
             FROM push_engine_positions
             WHERE user_id = ? AND mode = ?
             ORDER BY symbol
@@ -396,6 +413,7 @@ def get_engine_positions(user_id: int, mode: str) -> list[EnginePosition]:
             source=r[13],
             entry_card_id=r[14],
             breakeven_notified_date=r[15],
+            position_tier=r[16],
         )
         for r in rows
     ]
@@ -877,14 +895,16 @@ async def upsert_engine_position(
 ) -> None:
     """新增或更新引擎持倉；更新時保留原 opened_at。非有限值一律存 NULL。"""
     _validate_ch4_path(position.ch4_path)
+    _validate_position_tier(position.position_tier)
     await execute_write_async(
         """
         INSERT INTO push_engine_positions
             (user_id, mode, symbol, channel, stage, shares, avg_cost, capital_pct,
              breakout_wall, opened_trade_date, ch4_path, stop_price,
              call_wall_at_entry, put_wall_at_entry, entry_low, source,
-             entry_card_id, breakeven_notified_date, opened_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+             entry_card_id, breakeven_notified_date, position_tier, opened_at,
+             updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                 CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
         ON CONFLICT(user_id, mode, symbol) DO UPDATE SET
             channel = excluded.channel,
@@ -902,6 +922,7 @@ async def upsert_engine_position(
             source = excluded.source,
             entry_card_id = excluded.entry_card_id,
             breakeven_notified_date = excluded.breakeven_notified_date,
+            position_tier = excluded.position_tier,
             updated_at = CURRENT_TIMESTAMP
         """,
         (
@@ -923,6 +944,7 @@ async def upsert_engine_position(
             position.source,
             position.entry_card_id,
             position.breakeven_notified_date,
+            position.position_tier,
         ),
     )
 
@@ -1282,8 +1304,8 @@ async def remove_ch4_meta(user_id: int, mode: str, symbol: str) -> int:
 _INSERT_ENTRY_CARD_COLUMNS = """
     (user_id, mode, symbol, channel, stage, ch4_path, source, entry_price,
      stop_price, target_shares, call_wall_at_entry, put_wall_at_entry,
-     breakout_wall, entry_low, sent_trade_date)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     breakout_wall, entry_low, sent_trade_date, position_tier)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
@@ -1305,6 +1327,7 @@ async def record_entry_card(user_id: int, mode: str, card: EntryCard) -> None:
             put_wall_at_entry = excluded.put_wall_at_entry,
             breakout_wall = excluded.breakout_wall,
             entry_low = excluded.entry_low,
+            position_tier = excluded.position_tier,
             updated_at = CURRENT_TIMESTAMP
         """,
         params,
@@ -1331,7 +1354,8 @@ def get_unconsumed_entry_cards(
             """
             SELECT symbol, channel, stage, sent_trade_date, source, ch4_path,
                    entry_price, stop_price, target_shares, call_wall_at_entry,
-                   put_wall_at_entry, breakout_wall, entry_low, id, consumed_at
+                   put_wall_at_entry, breakout_wall, entry_low, id, consumed_at,
+                   position_tier
             FROM push_engine_entry_cards
             WHERE user_id = ? AND mode = ? AND consumed_at IS NULL
                 AND sent_trade_date >= ?
@@ -1359,7 +1383,8 @@ def get_entry_cards_by_id(
                 """
                 SELECT symbol, channel, stage, sent_trade_date, source, ch4_path,
                        entry_price, stop_price, target_shares, call_wall_at_entry,
-                       put_wall_at_entry, breakout_wall, entry_low, id, consumed_at
+                       put_wall_at_entry, breakout_wall, entry_low, id, consumed_at,
+                   position_tier
                 FROM push_engine_entry_cards
                 WHERE user_id = ? AND mode = ? AND id = ?
                 """,

@@ -83,6 +83,7 @@ class Asset(BaseModel):
     entry_price: Optional[float] = None
     metadata: Dict[str, Any] = Field(default_factory=dict)
     tags: Optional[str] = None
+    buy_and_hold: bool = False  # 長期持有標記（assets.buy_and_hold 欄位）
     last_scan_id: Optional[str] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
