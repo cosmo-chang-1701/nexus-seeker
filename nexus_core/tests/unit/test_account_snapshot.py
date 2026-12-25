@@ -12,7 +12,6 @@ import pytest
 from database.connection import execute_write_async
 from database.holdings import get_holding_quantities_strict
 from database.user_settings import get_cash_reserve_strict
-from market_analysis.trading_orchestration import SAFETY_PAYOUT_LIQUIDITY_STRESS
 from services import account_snapshot as mod
 
 UID = 990001
@@ -128,8 +127,6 @@ def env() -> Iterator[_Env]:
             AsyncMock(return_value={"c": 115.0}),
         ),
         patch.object(mod, "TradingService") as service,
-        patch.object(mod, "get_kv_cache", return_value=1.0),
-        patch.object(mod, "get_safety_payout_threshold", return_value=13000.0),
     ):
         service.return_value.get_portfolio_pnl = state.pnl
         service.return_value.get_market_nav = state.nav
@@ -183,39 +180,6 @@ async def test_account_holdings_read_failure_all_unknown(env: _Env) -> None:
     assert "持倉讀取失敗" in snap.unknown_reasons
 
 
-@pytest.mark.parametrize(
-    "dynamic, expected",
-    [
-        (9000.0, 13000.0),
-        (20000.0, 20000.0),
-        (RuntimeError("boom"), SAFETY_PAYOUT_LIQUIDITY_STRESS),
-        (float("nan"), SAFETY_PAYOUT_LIQUIDITY_STRESS),
-    ],
-)
-async def test_account_red_line_never_below_13000(
-    env: _Env, dynamic: Any, expected: float
-) -> None:
-    kwargs = (
-        {"side_effect": dynamic}
-        if isinstance(dynamic, Exception)
-        else {"return_value": dynamic}
-    )
-    with patch.object(mod, "get_safety_payout_threshold", **kwargs):
-        snap = await mod.load_account_snapshot(None, UID, need_nav=False)
-    assert snap.red_line == expected
-
-
-@pytest.mark.parametrize("rrp", [None, "n/a", float("nan"), RuntimeError("boom")])
-async def test_account_red_line_stress_when_rrp_unknown(env: _Env, rrp: Any) -> None:
-    kwargs = (
-        {"side_effect": rrp} if isinstance(rrp, Exception) else {"return_value": rrp}
-    )
-    with patch.object(mod, "get_kv_cache", **kwargs):
-        snap = await mod.load_account_snapshot(None, UID, need_nav=False)
-    assert snap.red_line == SAFETY_PAYOUT_LIQUIDITY_STRESS
-    assert snap.unknown_reasons == ()
-
-
 async def test_account_need_nav_false_skips_pnl(env: _Env) -> None:
     snap = await mod.load_account_snapshot(None, UID, need_nav=False)
     assert snap.nav is None
@@ -254,8 +218,6 @@ async def test_account_nav_none_when_option_trade_missing_quantity() -> None:
         patch.object(
             mod.market_data_service, "get_quote", AsyncMock(return_value={"c": 115.0})
         ),
-        patch.object(mod, "get_kv_cache", return_value=1.0),
-        patch.object(mod, "get_safety_payout_threshold", return_value=13000.0),
     ):
         snap = await mod.load_account_snapshot(None, UID)
 
@@ -311,7 +273,6 @@ async def test_account_core_index_equity_zero_calls_when_not_held(env: _Env) -> 
     ) as mock_quote:
         snap = await mod.load_account_snapshot(None, UID)
     assert snap.core_index_equity == 0.0
-    assert snap.red_line >= 13_000.0
     assert mock_quote.await_count == 1
     mock_quote.assert_awaited_once_with("BOXX")
 
@@ -330,7 +291,6 @@ async def test_account_core_index_equity_computed_for_spy_qqq_and_fail_closed(
     with patch.object(mod.market_data_service, "get_quote", side_effect=_quote):
         snap = await mod.load_account_snapshot(None, UID)
     assert snap.core_index_equity == pytest.approx(40.0 * 500.0 + 20.0 * 450.0)
-    assert snap.red_line >= 13_000.0
 
     # SPY 報價缺失 → fail-closed None
     async def _missing_spy(sym: str) -> dict[str, float]:

@@ -61,15 +61,6 @@ RECOVERY_REQUIRED_DAYS = 5
 # 下游倉位上限常數（Stage 2 單一事實來源）
 # ---------------------------------------------------------------------------
 
-CAUTION_CORE_INDEX_CAP_BAND_PCT: tuple[float, float] = (50.0, 60.0)
-CAUTION_CORE_INDEX_MAX_PCT = 60.0
-
-REDUCE_BOXX_MIN_REGIME_A_PCT = 40.0
-REDUCE_BOXX_MIN_REGIME_B_PCT = 75.0
-
-SYSTEMIC_NON_BOXX_CAP_BAND_PCT: tuple[float, float] = (15.0, 25.0)
-SYSTEMIC_NON_BOXX_MAX_PCT = 25.0
-
 THROTTLED_CH4_MAX_NOMINAL_PCT = 6.0
 THROTTLED_CH4_MAX_LOSS_PCT_NAV = 0.30
 THROTTLED_CH4_MAX_HOLD_DAYS = 3
@@ -204,12 +195,6 @@ class HyOasThrottleCaps:
     allow_unlock_aggressive_equity: bool
     lock_pure_1x_beta: bool
     plus2x_max_nav_pct: Optional[float]
-    core_index_max_pct: Optional[float]
-    core_index_cap_band_pct: Optional[tuple[float, float]]
-    boxx_min_regime_a_pct: Optional[float]
-    boxx_min_regime_b_pct: Optional[float]
-    non_boxx_max_exposure_pct: Optional[float]
-    non_boxx_cap_band_pct: Optional[tuple[float, float]]
     ch4_max_nominal_pct: Optional[float]
     ch4_max_loss_pct_nav: Optional[float]
     ch4_max_hold_trading_days: Optional[int]
@@ -575,12 +560,6 @@ def resolve_throttle_caps(
             allow_unlock_aggressive_equity=True,
             lock_pure_1x_beta=False,
             plus2x_max_nav_pct=None,
-            core_index_max_pct=None,
-            core_index_cap_band_pct=None,
-            boxx_min_regime_a_pct=None,
-            boxx_min_regime_b_pct=None,
-            non_boxx_max_exposure_pct=None,
-            non_boxx_cap_band_pct=None,
             ch4_max_nominal_pct=None,
             ch4_max_loss_pct_nav=None,
             ch4_max_hold_trading_days=None,
@@ -599,12 +578,6 @@ def resolve_throttle_caps(
             allow_unlock_aggressive_equity=False,
             lock_pure_1x_beta=True,
             plus2x_max_nav_pct=0.0,
-            core_index_max_pct=CAUTION_CORE_INDEX_MAX_PCT,
-            core_index_cap_band_pct=CAUTION_CORE_INDEX_CAP_BAND_PCT,
-            boxx_min_regime_a_pct=None,
-            boxx_min_regime_b_pct=None,
-            non_boxx_max_exposure_pct=None,
-            non_boxx_cap_band_pct=None,
             ch4_max_nominal_pct=THROTTLED_CH4_MAX_NOMINAL_PCT,
             ch4_max_loss_pct_nav=THROTTLED_CH4_MAX_LOSS_PCT_NAV,
             ch4_max_hold_trading_days=THROTTLED_CH4_MAX_HOLD_DAYS,
@@ -623,12 +596,6 @@ def resolve_throttle_caps(
             allow_unlock_aggressive_equity=False,
             lock_pure_1x_beta=True,
             plus2x_max_nav_pct=0.0,
-            core_index_max_pct=CAUTION_CORE_INDEX_MAX_PCT,
-            core_index_cap_band_pct=CAUTION_CORE_INDEX_CAP_BAND_PCT,
-            boxx_min_regime_a_pct=REDUCE_BOXX_MIN_REGIME_A_PCT,
-            boxx_min_regime_b_pct=REDUCE_BOXX_MIN_REGIME_B_PCT,
-            non_boxx_max_exposure_pct=None,
-            non_boxx_cap_band_pct=None,
             ch4_max_nominal_pct=THROTTLED_CH4_MAX_NOMINAL_PCT,
             ch4_max_loss_pct_nav=THROTTLED_CH4_MAX_LOSS_PCT_NAV,
             ch4_max_hold_trading_days=THROTTLED_CH4_MAX_HOLD_DAYS,
@@ -646,12 +613,6 @@ def resolve_throttle_caps(
         allow_unlock_aggressive_equity=False,
         lock_pure_1x_beta=True,
         plus2x_max_nav_pct=0.0,
-        core_index_max_pct=SYSTEMIC_NON_BOXX_MAX_PCT,
-        core_index_cap_band_pct=SYSTEMIC_NON_BOXX_CAP_BAND_PCT,
-        boxx_min_regime_a_pct=100.0 - SYSTEMIC_NON_BOXX_MAX_PCT,
-        boxx_min_regime_b_pct=100.0 - SYSTEMIC_NON_BOXX_MAX_PCT,
-        non_boxx_max_exposure_pct=SYSTEMIC_NON_BOXX_MAX_PCT,
-        non_boxx_cap_band_pct=SYSTEMIC_NON_BOXX_CAP_BAND_PCT,
         ch4_max_nominal_pct=0.0,
         ch4_max_loss_pct_nav=0.0,
         ch4_max_hold_trading_days=THROTTLED_CH4_MAX_HOLD_DAYS,

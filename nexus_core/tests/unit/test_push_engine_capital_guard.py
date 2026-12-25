@@ -13,14 +13,12 @@ from market_analysis.push_engine.capital_guard import (
     CH4_MAX_NOMINAL_PCT,
     HIGH_PRICE_LEADER_USD,
     REGIME_A_MAX_EQUITY_PCT,
-    REGIME_B_WITH_CH4_BOXX_MIN_PCT,
     REGIME_B_WITH_CH4_MAX_TOTAL_PCT,
     Ch1Limits,
     Ch4SizingResult,
     RegimeACheck,
     RegimeBCapCheck,
     available_equity_budget,
-    boxx_after_buy_pct,
     can_merge_ch4_into_ch1,
     ch1_limits,
     check_regime_b_cap,
@@ -208,12 +206,6 @@ def test_count_slots() -> None:
         assert count_regime_a_slots({"AAPL": bad}) is None
 
 
-def test_boxx_after_unknown() -> None:
-    assert boxx_after_buy_pct(880.0, 100.0, 10_000.0, 100_000.0) == pytest.approx(78.0)
-    for bad in (None, NAN, True, -1.0):
-        assert boxx_after_buy_pct(bad, 100.0, 10_000.0, 100_000.0) is None
-
-
 def _b(
     stage0: Any = (6.0, 6.0), rs: Any = 0.0, cand: Any = 10.0, **kw: Any
 ) -> RegimeBCapCheck:
@@ -277,7 +269,6 @@ def test_regime_b_line() -> None:
 
 def test_ch4_capital_constants() -> None:
     assert REGIME_B_WITH_CH4_MAX_TOTAL_PCT == 25.0
-    assert REGIME_B_WITH_CH4_BOXX_MIN_PCT == 75.0
     assert REGIME_A_MAX_EQUITY_PCT == 60.0
     assert CH4_MAX_NOMINAL_PCT == 6.0
     assert CH4_MAX_LOSS_PCT_NAV == 0.30

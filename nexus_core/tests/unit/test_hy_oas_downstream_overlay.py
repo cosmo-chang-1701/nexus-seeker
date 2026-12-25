@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from datetime import date, datetime
 from typing import Any
 
@@ -27,8 +26,6 @@ from market_analysis.hy_oas_throttle import (
 from market_analysis.push_engine.capital_guard import (
     available_equity_budget,
     compute_ch4_shares,
-    compute_core_parking_plan,
-    evaluate_core_rotation,
 )
 from market_analysis.push_engine.channel4_catalyst_rebound import (
     Ch4PathCInputs,
@@ -392,127 +389,6 @@ def test_capital_guard_available_budget_and_ch4_shares_caps() -> None:
     assert sys_ch4.abandoned is True
     assert sys_ch4.shares == 0
     assert any("系統性壓力" in r for r in sys_ch4.reasons)
-
-
-def test_core_parking_and_rotation_under_caution_reduce_systemic() -> None:
-    # CAUTION 附 nav：core_index_value + parkable_amount 上限 <= 60% nav，餘額泊入 BOXX
-    caution_with_nav = compute_core_parking_plan(
-        "A",
-        spx_buffer_pct=1.0,
-        vts_ratio=0.90,
-        boxx_value=67_000.0,
-        cash=13_000.0,
-        core_index_value=20_000.0,
-        nav=100_000.0,
-        hy_oas_tier=TIER_CAUTION,
-    )
-    assert caution_with_nav.allowed is True
-    assert caution_with_nav.parkable_amount == pytest.approx(40_000.0)
-    assert caution_with_nav.remaining_cash_buffer == pytest.approx(40_000.0)
-    assert "50%–60%" in caution_with_nav.reasons[0]
-
-    # CAUTION 省略 nav：以 core_index_value + base_parkable 的 60% 為上限
-    caution_no_nav = compute_core_parking_plan(
-        "A",
-        spx_buffer_pct=1.0,
-        vts_ratio=0.90,
-        boxx_value=87_000.0,
-        cash=13_000.0,
-        core_index_value=0.0,
-        hy_oas_tier=TIER_CAUTION,
-    )
-    assert caution_no_nav.allowed is True
-    assert caution_no_nav.parkable_amount == pytest.approx(52_200.0)
-
-    # CAUTION 若既已滿 60% 上限，不得再加碼核心
-    caution_full = compute_core_parking_plan(
-        "A",
-        spx_buffer_pct=1.0,
-        vts_ratio=0.90,
-        boxx_value=30_000.0,
-        cash=10_000.0,
-        core_index_value=60_000.0,
-        nav=100_000.0,
-        hy_oas_tier=TIER_CAUTION,
-    )
-    assert caution_full.allowed is False
-    assert caution_full.parkable_amount == 0.0
-
-    # CAUTION 無效 nav fail-closed
-    assert (
-        compute_core_parking_plan(
-            "A",
-            spx_buffer_pct=1.0,
-            vts_ratio=0.90,
-            boxx_value=50_000.0,
-            cash=10_000.0,
-            nav=math.nan,
-            hy_oas_tier=TIER_CAUTION,
-        ).allowed
-        is False
-    )
-
-    # REDUCE / SYSTEMIC / hysteresis_locked 禁止泊入核心，且有核心部位時強制 CORE_TO_BOXX（即使維持體制 A）
-    for tier, locked in (
-        (TIER_REDUCE, False),
-        (TIER_SYSTEMIC, False),
-        (TIER_NORMAL, True),
-    ):
-        plan = compute_core_parking_plan(
-            "A",
-            spx_buffer_pct=1.5,
-            vts_ratio=0.90,
-            boxx_value=50_000.0,
-            cash=10_000.0,
-            hy_oas_tier=tier,
-            hy_oas_hysteresis_locked=locked,
-        )
-        assert plan.allowed is False and plan.parkable_amount == 0.0
-
-        rot_a_to_a = evaluate_core_rotation(
-            "A",
-            "A",
-            spx_buffer_pct=1.5,
-            vts_ratio=0.90,
-            boxx_value=50_000.0,
-            cash=10_000.0,
-            core_index_value=35_000.0,
-            hy_oas_tier=tier,
-            hy_oas_hysteresis_locked=locked,
-        )
-        assert rot_a_to_a.direction == "CORE_TO_BOXX"
-        assert rot_a_to_a.amount == pytest.approx(35_000.0)
-        assert rot_a_to_a.target_symbols == ("BOXX",)
-        assert "撤出 SPY／QQQ 轉回 BOXX" in rot_a_to_a.reasons[0]
-
-        # 即使 B -> A 也絕不發出 BOXX_TO_CORE
-        rot_b_to_a = evaluate_core_rotation(
-            "B",
-            "A",
-            spx_buffer_pct=1.5,
-            vts_ratio=0.90,
-            boxx_value=60_000.0,
-            cash=10_000.0,
-            core_index_value=0.0,
-            hy_oas_tier=tier,
-            hy_oas_hysteresis_locked=locked,
-        )
-        assert rot_b_to_a.direction == "NONE"
-
-    # CAUTION 下 B -> A 轉泊受 nav 60% 上限節流
-    rot_caution = evaluate_core_rotation(
-        "B",
-        "A",
-        spx_buffer_pct=1.5,
-        vts_ratio=0.90,
-        boxx_value=67_000.0,
-        cash=13_000.0,
-        core_index_value=20_000.0,
-        nav=100_000.0,
-        hy_oas_tier=TIER_CAUTION,
-    )
-    assert rot_caution.direction == "BOXX_TO_CORE"
-    assert rot_caution.amount == pytest.approx(40_000.0)
 
 
 # ── 4. regime_hedge_sizing.py ───────────────────────────────────────────

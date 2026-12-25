@@ -913,102 +913,6 @@ async def test_is_covered_call_unlock_allowed_logic() -> Any:
     assert loop_thread not in threads
 
 
-def test_safety_payout_threshold_logic() -> Any:
-    from market_analysis.trading_orchestration import get_safety_payout_threshold
-
-    with (
-        patch("database.get_kv_cache") as mock_kv,
-        # 不受共用 DB 的總經日曆影響（4 天內有 FOMC/CPI/PCE 會回 16,500）
-        patch("database.calendar_cache.read_macro_events_between", return_value=[]),
-    ):
-        # Case 1: Normal (+5.0%)
-        mock_kv.side_effect = lambda key: {"macro_rrp_change_30d": 5.0}.get(key)
-        assert get_safety_payout_threshold() == 13000.0
-
-        # Case 2: RRP increase > 20% (+25.0%)
-        mock_kv.side_effect = lambda key: {"macro_rrp_change_30d": 25.0}.get(key)
-        assert get_safety_payout_threshold() == 18000.0
-
-        # Case 3: 剛好 20.0% 不觸發（嚴格大於）
-        mock_kv.side_effect = lambda key: {"macro_rrp_change_30d": 20.0}.get(key)
-        assert get_safety_payout_threshold() == 13000.0
-
-
-@pytest.mark.parametrize("small_pct", [0.25, 0.5, 0.99, 1.0])
-def test_safety_payout_threshold_reads_rrp_change_as_percent_only(
-    small_pct: float,
-) -> None:
-    """edge 的 rrp_change_30d 一律是百分比：+0.5% 不得被當成比例 0.5（+50%）
-    而誤觸 $18,000（已刪除「小數比例相容」分支）。"""
-    from market_analysis.trading_orchestration import get_safety_payout_threshold
-
-    with (
-        patch(
-            "database.get_kv_cache",
-            side_effect=lambda key: {
-                "macro_rrp": 300.0,
-                "macro_rrp_change_30d": small_pct,
-            }.get(key),
-        ),
-        patch("database.calendar_cache.read_macro_events_between", return_value=[]),
-    ):
-        assert get_safety_payout_threshold() == 13000.0
-
-
-def test_safety_payout_threshold_event_week() -> None:
-    """4 天內有 FOMC／CPI／PCE 時回 $16,500；RRP 壓力優先於事件週。"""
-    from market_analysis.trading_orchestration import get_safety_payout_threshold
-
-    events = [{"event": "FOMC Rate Decision"}]
-    with (
-        patch(
-            "database.get_kv_cache",
-            side_effect=lambda key: {"macro_rrp_change_30d": 5.0}.get(key),
-        ),
-        patch("database.calendar_cache.read_macro_events_between", return_value=events),
-    ):
-        assert get_safety_payout_threshold() == 16500.0
-    with (
-        patch(
-            "database.get_kv_cache",
-            side_effect=lambda key: {
-                "macro_rrp": 300.0,
-                "macro_rrp_change_30d": 25.0,
-            }.get(key),
-        ),
-        patch("database.calendar_cache.read_macro_events_between", return_value=events),
-    ):
-        assert get_safety_payout_threshold() == 18000.0
-
-
-def test_safety_payout_threshold_fails_closed_on_macro_query_error(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """總經事件查詢失敗時須 fail-closed 回 $16,500（SAFETY_PAYOUT_EVENT_WEEK），不得放寬至 $13,000。"""
-    import logging
-    import sqlite3
-    from market_analysis.trading_orchestration import (
-        SAFETY_PAYOUT_EVENT_WEEK,
-        get_safety_payout_threshold,
-    )
-
-    with (
-        patch(
-            "database.get_kv_cache",
-            side_effect=lambda key: {"macro_rrp_change_30d": 5.0}.get(key),
-        ),
-        patch(
-            "database.calendar_cache.read_macro_events_between",
-            side_effect=sqlite3.OperationalError("database is locked"),
-        ),
-        caplog.at_level(
-            logging.WARNING, logger="market_analysis.trading_orchestration"
-        ),
-    ):
-        assert get_safety_payout_threshold() == SAFETY_PAYOUT_EVENT_WEEK
-    assert "動態閾值查詢總經事件失敗" in caplog.text
-
-
 @pytest.mark.asyncio
 @pytest.mark.slow
 async def test_get_macro_overview_data_logic() -> Any:
@@ -2846,40 +2750,6 @@ async def test_macro_overview_crash_keeps_far_above_flip() -> None:
     assert overview["short_gamma_critical"] is True
 
 
-def test_safety_payout_threshold_rrp_material_balance() -> None:
-    """測試 RRP 極低水位 (<$20B) 下，小基數除零引起的巨幅百分比變動不誤觸 $18,000。"""
-    from market_analysis.trading_orchestration import get_safety_payout_threshold
-
-    with (
-        patch("database.get_kv_cache") as mock_kv,
-        patch("database.calendar_cache.read_macro_events_between", return_value=[]),
-    ):
-        # Case 1: RRP = 1.0B (極低水位), 30d 變動 = +402.0% -> 不觸發 $18,000，回歸基準 $13,000
-        mock_kv.side_effect = lambda key: {
-            "macro_rrp": 1.0,
-            "macro_rrp_change_30d": 402.0,
-        }.get(key)
-        assert get_safety_payout_threshold() == 13000.0
-
-        # Case 2: RRP = 50.0B (實質規模 >= $20B), 30d 變動 = +25.0% -> 觸發最高戒備 $18,000
-        mock_kv.side_effect = lambda key: {
-            "macro_rrp": 50.0,
-            "macro_rrp_change_30d": 25.0,
-        }.get(key)
-        assert get_safety_payout_threshold() == 18000.0
-
-        # Case 3: RRP 剛好 $20B 視為實質規模
-        mock_kv.side_effect = lambda key: {
-            "macro_rrp": 20.0,
-            "macro_rrp_change_30d": 25.0,
-        }.get(key)
-        assert get_safety_payout_threshold() == 18000.0
-
-        # Case 4: RRP 餘額未知 -> 保守視為實質規模，不因缺值放寬紅線
-        mock_kv.side_effect = lambda key: {"macro_rrp_change_30d": 25.0}.get(key)
-        assert get_safety_payout_threshold() == 18000.0
-
-
 def test_market_embed_escape_window_ansi_coloring() -> None:
     """測試 build_market_macro_overview_embed 的流動性狀態 ANSI 色碼包裝。"""
     from cogs.embed_builders.market_embeds import build_market_macro_overview_embed
@@ -3026,36 +2896,6 @@ async def test_macro_overview_heal_ignores_fallback_flagged_payload() -> None:
 
     mock_symbol.assert_awaited_once()
     assert overview["spy_gamma_flip"] is None
-
-
-def test_safety_payout_threshold_rrp_string_type_safety() -> None:
-    """測試 RRP 變動率為字串型態 (如 '402.0' 或 '0') 及 spike 為字串時不會拋出 TypeError。"""
-    from market_analysis.trading_orchestration import get_safety_payout_threshold
-
-    with (
-        patch("database.get_kv_cache") as mock_kv,
-        patch("database.calendar_cache.read_macro_events_between", return_value=[]),
-    ):
-        # 字串型態 402.0，RRP 餘額 1.0 (極低水位) -> 不誤觸 $18,000
-        mock_kv.side_effect = lambda key: {
-            "macro_rrp": "1.0",
-            "macro_rrp_change_30d": "402.0",
-        }.get(key)
-        assert get_safety_payout_threshold() == 13000.0
-
-        # 字串型態 25.0，RRP 餘額 50.0 (實質水位) -> 觸發 $18,000
-        mock_kv.side_effect = lambda key: {
-            "macro_rrp": "50.0",
-            "macro_rrp_change_30d": "25.0",
-        }.get(key)
-        assert get_safety_payout_threshold() == 18000.0
-
-        # 無法解析的字串視為 0%，不拋例外
-        mock_kv.side_effect = lambda key: {
-            "macro_rrp": "abc",
-            "macro_rrp_change_30d": "n/a",
-        }.get(key)
-        assert get_safety_payout_threshold() == 13000.0
 
 
 @pytest.mark.parametrize(

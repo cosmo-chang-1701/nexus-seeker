@@ -93,7 +93,6 @@ def _snapshot(
         boxx_shares=None,
         boxx_price=None,
         held_qty={},
-        red_line=0.0,
         unknown_reasons=(),
         cash=cash,
         rotation_legs=_legs() if legs is None else legs,

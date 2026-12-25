@@ -214,7 +214,6 @@ async def test_scenario_c_core_index_equity_does_not_crowd_out_ch4_inputs(
         boxx_shares=250.0,
         boxx_price=115.0,
         held_qty={"NVDA": 0.0},
-        red_line=13_000.0,
         unknown_reasons=(),
         non_boxx_equity=55_000.0,
         cash=16_250.0,

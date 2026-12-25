@@ -13,9 +13,7 @@ from market_analysis.push_engine.card_payload import build_p0_card
 from market_analysis.push_engine.common import ExitDecision
 from market_analysis.push_engine.exits_hedge_cc import (
     CC_STOP_RESTORE_WARNING,
-    BoxxSweep,
     HoldingView,
-    compute_boxx_sweep,
     dispatch_regime_c,
     evaluate_cc_close,
     evaluate_cc_sell,
@@ -437,55 +435,6 @@ def test_cc_close_bad_dte() -> None:
         d = _close(dte=bad)
         assert not d.should_act
         assert any("DTE" in n for n in d.notes)
-
-
-# ── BOXX 歸倉 ────────────────────────────────────────────────────────
-def test_boxx_exact_threshold() -> None:
-    s = compute_boxx_sweep(1500.0, 1000.0, 100.0)
-    assert s == BoxxSweep(excess_cash=500.0, shares=5, limit_price=100.0)
-
-
-def test_boxx_just_below_threshold() -> None:
-    assert compute_boxx_sweep(1499.99, 1000.0, 100.0) is None
-    assert compute_boxx_sweep(499.99, 0.0, 10.0) is None
-
-
-def test_boxx_float_noise_at_threshold() -> None:
-    s = compute_boxx_sweep(1500.1, 1000.1, 100.0)
-    assert s is not None and s.shares == 5
-
-
-def test_boxx_price_exceeds_excess() -> None:
-    assert compute_boxx_sweep(2000.0, 1000.0, 1000.01, min_excess=500.0) is None
-    s = compute_boxx_sweep(2000.0, 1000.0, 1000.0, min_excess=500.0)
-    assert s is not None and s.shares == 1
-
-
-def test_boxx_floor_shares() -> None:
-    s = compute_boxx_sweep(1999.0, 1000.0, 110.0)
-    assert s is not None and s.shares == 9 and s.excess_cash == 999.0
-
-
-def test_boxx_custom_min_excess() -> None:
-    assert compute_boxx_sweep(1200.0, 1000.0, 100.0, min_excess=200.0) is not None
-    assert compute_boxx_sweep(1199.99, 1000.0, 100.0, min_excess=200.0) is None
-
-
-def test_boxx_negative_excess() -> None:
-    assert compute_boxx_sweep(500.0, 1000.0, 100.0) is None
-
-
-@pytest.mark.parametrize("bad", [None, NAN, INF, -INF, -1.0])
-def test_boxx_bad_inputs_fail_closed(bad: float | None) -> None:
-    assert compute_boxx_sweep(bad, 0.0, 100.0) is None
-    assert compute_boxx_sweep(5000.0, bad, 100.0) is None
-    assert compute_boxx_sweep(5000.0, 0.0, bad) is None
-
-
-def test_boxx_bad_price_zero_and_min_excess() -> None:
-    assert compute_boxx_sweep(5000.0, 0.0, 0.0) is None
-    assert compute_boxx_sweep(5000.0, 0.0, 100.0, min_excess=NAN) is None
-    assert compute_boxx_sweep(5000.0, 0.0, 100.0, min_excess=-1.0) is None
 
 
 def test_cc_close_carries_stop_restore_warning() -> None:
