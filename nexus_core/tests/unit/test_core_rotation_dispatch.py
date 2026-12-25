@@ -30,6 +30,7 @@ from market_analysis.regime_allocation import (
 )
 from services import core_rotation_target_tracker as tracker
 from services.core_rotation_service import CoreRotationDecision, DecisionAccount
+from services.notification_dispatcher import notify as real_notify
 
 from tests.unit.test_push_engine_dry_run import (
     WED,
@@ -239,13 +240,18 @@ async def test_claim_quota_notify_mark_order(env: Env) -> None:
 
 
 async def test_not_delivered_releases_row_and_quota(env: Env) -> None:
-    env.notify.return_value = False
-    env.h.bot._is_leader_instance = False
+    async def _lose_leader(*args: Any, **kwargs: Any) -> bool:
+        env.h.bot._is_leader_instance = False
+        return False
+
+    env.notify.side_effect = _lose_leader
     await env.run()
     assert _row() is None and await _ledger() == []
     env.release.assert_awaited_once()
     # 非 leader：下一輪重試；仍是 leader 則為終局
     env.h.bot._is_leader_instance = True
+    env.notify.side_effect = None
+    env.notify.return_value = False
     await env.run()
     await env.run()
     assert env.notify.await_count == 2 and _row() is None
@@ -669,3 +675,137 @@ async def test_target_tracker_flag_is_passed(env: Env) -> None:
     assert _awaited(env.decide).kwargs["target_changed_since"] is True
     stored = get_kv_cache_or_raise(f"core_rotation_target_{UID}")
     assert stored is not None and stored["key"] == "K1"
+
+
+# ── 逾時、失去 leader 與重試 ──────────────────────────────────────────
+async def _hang(*args: Any, **kwargs: Any) -> Any:
+    await asyncio.sleep(30)
+
+
+def _hang_for_first_user(env: Env) -> None:
+    async def _decide(bot: Any, user_id: int, **kwargs: Any) -> CoreRotationDecision:
+        if user_id == UID:
+            await asyncio.sleep(30)
+        return _decision()
+
+    env.decide.side_effect = _decide
+
+
+def _sent_users(env: Env) -> list[int]:
+    return [c.args[1] for c in env.notify.await_args_list]
+
+
+def _evaluated_users(env: Env) -> list[int]:
+    return [c.args[1] for c in env.decide.await_args_list]
+
+
+async def test_user_timeout_skips_only_that_user_and_retries(env: Env) -> None:
+    env.h.user_ids = [UID, OTHER]
+    _hang_for_first_user(env)
+    with patch.object(mod, "USER_TIMEOUT_SECONDS", 0.5):
+        await env.run()
+    assert _sent_users(env) == [OTHER]
+    assert _row() is None and await _ledger() == []
+    env.claim.assert_awaited_once()
+    assert env.claim.await_args is not None
+    assert env.claim.await_args.args[0] == OTHER
+
+    env.decide.side_effect = None
+    await env.run()
+    assert _sent_users(env) == [OTHER, UID]
+
+
+async def test_total_deadline_logs_unreached_users_and_retries(
+    env: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    env.h.user_ids = [UID, OTHER]
+    _hang_for_first_user(env)
+    with patch.object(mod, "TOTAL_TIMEOUT_SECONDS", 0.5):
+        await env.run()
+    assert _evaluated_users(env) == [UID]
+    assert f"未評估的使用者: [{OTHER}]" in caplog.text
+    env.notify.assert_not_awaited()
+
+    env.decide.side_effect = None
+    await env.run()
+    assert _sent_users(env) == [UID, OTHER]
+
+
+@pytest.mark.parametrize("failure", ["error", "timeout"])
+async def test_market_load_failure_sends_nothing_and_ch1_still_runs(
+    env: Env, failure: str
+) -> None:
+    env.market.side_effect = RuntimeError("boom") if failure == "error" else _hang
+    ch1 = AsyncMock()
+    with (
+        patch.object(env.cog._ch1, "phase_ch1", ch1),
+        patch.object(mod, "TOTAL_TIMEOUT_SECONDS", 0.5),
+    ):
+        await env.cog.run_tick(at(WED, 10, 2))
+        env.decide.assert_not_awaited()
+        env.notify.assert_not_awaited()
+        ch1.assert_awaited_once()
+
+        env.market.side_effect = None
+        await env.cog.run_tick(at(WED, 10, 7))
+    assert _sent_users(env) == [UID]
+
+
+async def test_unreadable_user_list_is_not_terminal(env: Env) -> None:
+    env.h.user_ids = []  # 空清單視為讀取失敗（`_all_user_ids` 回 None）
+    await env.run()
+    env.decide.assert_not_awaited()
+    env.h.user_ids = [UID]
+    await env.run()
+    assert _sent_users(env) == [UID]
+
+
+async def test_undelivered_sweep_is_sent_exactly_once_by_new_instance(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env.decide.return_value = _sweep()
+    env.notify.return_value = False
+    await env.run()
+    env.notify.assert_awaited_once()
+    assert await _ledger() == []
+
+    # 改用真實 notify()，由它寫入持久去重鍵
+    env.h.bot.queue_dm = AsyncMock()
+    monkeypatch.setattr(mod, "notify", real_notify)
+    await env.run(phase=CoreRotationPhase(env.h.new_cog()))
+    await env.run(phase=CoreRotationPhase(env.h.new_cog()))
+    env.h.bot.queue_dm.assert_awaited_once()
+    assert get_kv_cache_or_raise(BOXX_CARD)
+
+
+async def test_unreadable_sweep_key_holds_card_and_retries(env: Env) -> None:
+    env.decide.return_value = _sweep()
+
+    def _read(key: str) -> Any:
+        if key.startswith("push_live_boxx_"):
+            raise RuntimeError("db")
+        return get_kv_cache_or_raise(key)
+
+    with patch.object(mod, "get_kv_cache_or_raise", side_effect=_read):
+        await env.run()
+    env.notify.assert_not_awaited()
+    assert await _ledger() == []
+    await env.run()
+    env.notify.assert_awaited_once()
+
+
+async def test_lost_leadership_stops_remaining_users(env: Env) -> None:
+    env.h.user_ids = [UID, OTHER]
+
+    async def _notify(*args: Any, **kwargs: Any) -> bool:
+        env.h.bot._is_leader_instance = False
+        return True
+
+    env.notify.side_effect = _notify
+    await env.run()
+    assert _evaluated_users(env) == [UID] and _sent_users(env) == [UID]
+
+    env.h.bot._is_leader_instance = True
+    env.notify.side_effect = None
+    await env.run()
+    assert _sent_users(env) == [UID, OTHER]

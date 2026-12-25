@@ -221,6 +221,9 @@ class CoreRotationPhase:
             )
             return
         for index, user_id in enumerate(pending):
+            # 失去 leader 後不得再為其餘使用者認領或出卡
+            if not getattr(self.host.bot, "_is_leader_instance", False):
+                return
             if loop.time() >= deadline:
                 logger.warning(
                     "[CoreRotation] 整段逾時，未評估的使用者: %s", pending[index:]
@@ -237,6 +240,11 @@ class CoreRotationPhase:
                 )
             except Exception as exc:
                 _warn("輪動派發", user_id, exc)
+
+    async def drain(self) -> None:
+        """等待進行中的派發工作跑完（卸載用）；不取消任何工作。"""
+        if self._tasks:
+            await asyncio.wait(set(self._tasks))
 
     # ── 決策 ──────────────────────────────────────────────────────────
     async def _load_decision(
