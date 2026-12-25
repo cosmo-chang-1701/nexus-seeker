@@ -1,7 +1,11 @@
 """推播引擎 v2.2 排程與即時派發背景 Cog（只建議、永不下單）。
 
-每 5 分鐘（對齊每 5 分鐘邊界後 150 秒）輪詢大盤體制路由與 STOP 觸價；在美東排程節點（09:55 提醒、10:00 執行與
-BOXX 歸集、尾盤核心、收盤後 15 分驗證）評估 −3x 清倉、排程動作與體制 C 分派。
+每 5 分鐘（對齊每 5 分鐘邊界後 150 秒）輪詢大盤體制路由與 STOP 觸價；在美東排程節點（09:55 提醒、10:00
+執行、尾盤核心、收盤後 15 分驗證）評估 −3x 清倉、排程動作與體制 C 分派。
+核心輪動卡與 BOXX 歸集卡由 `cogs/trading/push_engine_core_rotation.py` 單一派發（每位使用者
+一次決策只出其中一張）：體制 A／B 在 10:00 執行視窗、體制 C 在正規盤任一輪；排在出場階段之後、
+進場掃描之前，讓 P0 出場先行、進場看得到當日輪動紀錄與資金指令帳本。同一階段先記錄盤中體制 C
+日期（寫入失敗不影響出卡；`CORE_ROTATION_CARDS_ENABLED` 關閉時仍照常記錄）。
 每個決策都經過靜默防火牆，即時私訊透過 `services.notification_dispatcher.notify()`
 依使用者 `/notif_settings` 頻道開關派發；決策連同卡片內容一律寫入
 `push_engine_dry_run_log`（保留 90 天）。日誌列只代表決策過，不代表已送達：出場類去重
@@ -32,7 +36,7 @@ BOXX 歸集、尾盤核心、收盤後 15 分驗證）評估 −3x 清倉、排�
   訊號（通道 1）因此 fail-closed。
 - 通道 1 評估與 OpEx 歸檔／重估見 `cogs/trading/push_engine_ch1.py`。
 - 當日乾跑日誌讀取失敗（或筆數達 `LOG_SCAN_LIMIT`，視為讀取不完整）時不當成「沒有紀錄」：
-  體制階段整輪中止（不分派、不寫 REGIME 列、不更新記憶體）、BOXX 歸集記為失敗；
+  體制階段整輪中止（不分派、不寫 REGIME 列、不更新記憶體）；
   只會多寫 INFO 列的去重（STATE／逾期／資料無效）則改為跳過寫入（寧可少寫、不重複）。
   失敗結果不快取，下一個 tick 重讀。已知限制：`log_dry_run` 自身寫入失敗會被
   `push_engine_state` 吞掉，之後回推時可能使用較舊的 REGIME 基準。
@@ -50,7 +54,7 @@ BOXX 歸集、尾盤核心、收盤後 15 分驗證）評估 −3x 清倉、排�
 - HY OAS 狀態不可用時，總經尾盤與時間停損改用持久化守門參數組（總經尾盤另併用基準組，
   任一保留即保留）；總經尾盤僅因此而保留的部位不標記節點完成，視窗內重試；今日已保留過
   的部位在讀取恢復前一律不出清倉卡。
-- 體制 A→B／C 的撤回核心卡暫停推播（新輪動卡上線前）；HY OAS 觸發的撤回卡照常。
+- HY OAS 升檔只另發 +2x ETF 退出警報；核心部位的撤回與回補一律由核心輪動卡處理。
 """
 
 from __future__ import annotations
@@ -82,6 +86,7 @@ from cogs.trading.push_engine_ch1 import (
     throttled_ch4_card_profile,
 )
 from cogs.trading.push_engine_cc_sell import CcSellPhase
+from cogs.trading.push_engine_core_rotation import CoreRotationPhase
 from database import push_engine_state as push_state
 from database.cache import (
     get_kv_cache,
@@ -95,7 +100,7 @@ from database.holdings import get_holding_quantities_strict, get_user_holdings
 from database.notification_channels import NotificationKey
 from database.orders import get_all_active_orders, get_user_active_orders
 from database.portfolio import get_user_portfolio
-from database.user_settings import get_all_user_ids, get_cash_reserve_strict
+from database.user_settings import get_all_user_ids
 from database.wall_break import get_wall_break_event
 from discord.ext import commands, tasks
 from market_analysis import vwap_utils
@@ -108,10 +113,7 @@ from market_analysis.dynamic_rollover.regime_hedge_sizing import (
 )
 from market_analysis.hy_oas_throttle import (
     HY_OAS_UNAVAILABLE_STATE,
-    TIER_CAUTION,
     TIER_NORMAL,
-    TIER_REDUCE,
-    TIER_SYSTEMIC,
     HyOasState,
     HyOasTier,
     resolve_throttle_caps,
@@ -125,10 +127,6 @@ from market_analysis.index_microstructure import (
     fetch_symbol_gex_metrics,
     get_market_regime_inputs,
 )
-from market_analysis.push_engine.capital_guard import (
-    compute_core_parking_plan,
-    evaluate_core_rotation,
-)
 from market_analysis.push_engine.card_payload import (
     CardRefused,
     P0CardPayload,
@@ -137,7 +135,6 @@ from market_analysis.push_engine.card_payload import (
     build_long_stopout_lock_card,
     build_p0_card,
     build_regime_c_card,
-    build_schedule_card,
 )
 from market_analysis.push_engine.clock import (
     ET_TZ,
@@ -156,10 +153,8 @@ from market_analysis.push_engine.common import (
     gap_shock_loss_pct_of_nav,
 )
 from market_analysis.push_engine.exits_hedge_cc import (
-    BOXX_SWEEP_MIN_EXCESS,
     MINUS3X_UNDERLYING,
     HoldingView,
-    compute_boxx_sweep,
     dispatch_regime_c,
     evaluate_minus3x_liquidation,
 )
@@ -183,7 +178,6 @@ from market_analysis.push_engine.exits_positions import (
 )
 from market_analysis.push_engine.router import (
     RegimeDecision,
-    relabel_unavailable_hy,
     route_regime,
 )
 from market_analysis.regime_profile import (
@@ -216,11 +210,7 @@ from market_analysis.push_engine.sto_cap import (
     verify_sto_cap_next_day_oi,
 )
 from market_analysis.squeeze_entry.timeframes import fetch_psq_matrix
-from market_analysis.trading_orchestration import (
-    SAFETY_PAYOUT_BASE,
-    get_safety_payout_threshold,
-    is_covered_call_unlock_allowed,
-)
+from market_analysis.trading_orchestration import is_covered_call_unlock_allowed
 from market_analysis.uoa_telemetry import UOATradeInput, classify_uoa_trade
 from services import (
     market_data_service,
@@ -231,12 +221,6 @@ from services import escape_valve_service
 from services import push_engine_position_sync as position_sync
 from services.account_snapshot import load_account_snapshot
 from services.bounded_cache import BoundedCache
-from services.core_rotation_service import (
-    CoreRotationDecision,
-    RotationMarketContext,
-    decide_core_rotation,
-    load_rotation_market_context,
-)
 from services.hy_oas_service import get_hy_oas_state
 from services.intraday_scanner_gate import filter_scanner_users
 from services.llm_service import is_memory_safe
@@ -270,16 +254,11 @@ NODE_CH4_VERIFY = "CH4_POST_CLOSE_VERIFY"
 NODE_STO_VERIFY = "STO_POST_CLOSE_VERIFY"
 NODE_POS_TAIL = "POS_TAIL_CONFIRM"
 NODE_POS_VERIFY = "POS_POST_CLOSE_VERIFY"
-NODE_ROTATION_SHADOW = "ROTATION_SHADOW"
 # 盤中體制 C 當日已寫入的記憶體記號
 NODE_REGIME_INTRADAY_C = "REGIME_INTRADAY_C"
 
-# 核心輪動影子紀錄的逾時（秒）：C 日寫入、單一使用者、整段評估、單檔報價年齡
-SHADOW_C_WRITE_TIMEOUT_SECONDS = 5.0
-SHADOW_USER_TIMEOUT_SECONDS = 15.0
-SHADOW_TOTAL_TIMEOUT_SECONDS = 60.0
-SHADOW_QUOTE_TIMEOUT_SECONDS = 2.0
-_SHADOW_QUOTE_SYMBOLS = ("BOXX", "SPY", "QQQ")
+# 盤中體制 C 日期寫入的逾時（秒）
+INTRADAY_C_WRITE_TIMEOUT_SECONDS = 5.0
 
 # 乾跑日誌列的 event_kind
 EVENT_REGIME = "REGIME"
@@ -287,27 +266,21 @@ EVENT_EXIT = "EXIT"
 EVENT_STATE = "STATE"
 EVENT_REMINDER = "REMINDER"
 EVENT_EXECUTION = "EXECUTION"
-EVENT_BOXX = "BOXX_SWEEP"
 # 每日計數讀取失敗時的逃生閥封鎖原因（fail-closed）
 ESCAPE_VALVE_UNKNOWN_REASON = "逃生閥狀態讀取失敗，暫停新倉"
 EVENT_OVERDUE = "OVERDUE_ACTION"
 EVENT_DATA_GAP = "EXIT_DATA_INVALID"
 EVENT_CH4_MACRO_KEEP = "CH4_MACRO_KEEP"
-EVENT_CORE_ROTATION = "CORE_ROTATION"
-# 僅供事後比對，刻意不列入 _CONTROL_EVENT_KINDS
-EVENT_ROTATION_SHADOW = "CORE_ROTATION_SHADOW"
 EVENT_CH4_TRAILING = "CH4_TRAILING_STOP"
 # 僅掃描控制面與日結去重所需的事件類別，避免高頻 CH1 / OPEX_REEVAL 列填滿 LOG_SCAN_LIMIT
 _CONTROL_EVENT_KINDS: tuple[str, ...] = (
     EVENT_REGIME,
     EVENT_EXIT,
-    EVENT_BOXX,
     EVENT_STATE,
     EVENT_DATA_GAP,
     EVENT_OVERDUE,
     EVENT_OPEX_ARCHIVE,
     EVENT_CH4_MACRO_KEEP,
-    EVENT_CORE_ROTATION,
     EVENT_CH4_TRAILING,
 )
 
@@ -366,8 +339,6 @@ CHANNEL_LONG_STOPOUT = "LONG_STOPOUT"
 # HY OAS 觸發退出 +2x ETF（QLD／SSO）的 channel 標記
 CHANNEL_PLUS2X_HY_OAS = "PLUS2X_HY_OAS"
 
-# B／C → A 延後核心輪動的待辦（單一列，跨重啟保留）
-PENDING_CORE_ROTATION_KV_KEY = "push_engine_core_rotation_pending"
 # 總經尾盤已保留部位（值為交易日），HY OAS 讀取失敗期間據此不改出清倉卡
 CH4_TAIL_KEPT_KV_PREFIX = "push_engine_ch4_tail_kept_"
 CC_UNLOCK_CACHE_MINUTES = 30
@@ -425,19 +396,6 @@ def _in_window(now_et: datetime, window: tuple[datetime, datetime]) -> bool:
 def _utc_text_to_et_time(text: str) -> time:
     parsed = datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
     return to_et(parsed).time().replace(microsecond=0)
-
-
-def _core_reentry_ready(
-    decision: RegimeDecision, inputs: Optional[MarketRegimeInputs]
-) -> bool:
-    """B／C → A 回補核心基地的條件：SPX 緩衝非負且 VTS <= 1.00（缺值視為不成立）。"""
-    vts_ratio = inputs.vts_ratio if inputs is not None else None
-    return (
-        decision.spx_buffer_pct is not None
-        and decision.spx_buffer_pct >= -1e-9
-        and vts_ratio is not None
-        and vts_ratio <= 1.00 + 1e-9
-    )
 
 
 def _month_keys(start: date, end: date) -> list[str]:
@@ -699,22 +657,11 @@ class PushEngineDryRunCog(commands.Cog):
         self._stopout_card_seen: BoundedCache = BoundedCache(max_size=1024)
         self._ch4_exit_seen: BoundedCache = BoundedCache(max_size=256)
         self._pos_exit_seen: BoundedCache = BoundedCache(max_size=256)
-        self._core_rotation_seen: BoundedCache = BoundedCache(max_size=256)
         self._ch4_trailing_seen: BoundedCache = BoundedCache(max_size=256)
         self._plus2x_exit_seen: BoundedCache = BoundedCache(max_size=256)
         self._regime_state: Optional[_RegimeMemory] = None
         # 本實例最後一次完成體制 C 分派的交易日
         self._regime_c_dispatched_date: Optional[str] = None
-        # B／C → A 尚未完成的核心輪動：(交易日, 原體制)；記憶體為準，另存一列 kv
-        self._pending_core_rotation_from: Optional[tuple[str, str]] = None
-        # 本次 B／C → A 轉入中「資料完整且無建議」的使用者去重鍵；新的轉入時清空
-        self._core_rotation_no_advice: BoundedCache = BoundedCache(max_size=256)
-        # 最後一次成功寫入（或讀到）的 kv 內容
-        self._persisted_core_rotation: Optional[tuple[str, str]] = None
-        # 推播未交付的使用者去重鍵：重試時不以日誌列視為已完成
-        self._core_rotation_undelivered: BoundedCache = BoundedCache(max_size=256)
-        # 帳戶快照缺資料已記過 warning 的 seen_key（含日期，故每日一次）
-        self._core_rotation_missing_warned: BoundedCache = BoundedCache(max_size=256)
         self._tick_lock = asyncio.Lock()
         self._leader_tick_seen = False
         self._leader_catchup_task: Optional[asyncio.Task[None]] = None
@@ -723,6 +670,8 @@ class PushEngineDryRunCog(commands.Cog):
         self._cc_unlock: Optional[tuple[datetime, Optional[bool]]] = None
         self._ch1 = Ch1DryRunPhases(self)
         self._cc_sell = CcSellPhase(self)
+        # 單一實例：當日標記存在記憶體內
+        self._core_rotation = CoreRotationPhase(self)
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -734,6 +683,8 @@ class PushEngineDryRunCog(commands.Cog):
         self.push_engine_task.cancel()
         if self._leader_catchup_task is not None:
             self._leader_catchup_task.cancel()
+        # 已認領當日紀錄的派發工作須跑完，不得取消
+        await self._core_rotation.drain()
 
     @tasks.loop(time=PUSH_ENGINE_TICK_TIMES)
     async def push_engine_task(self) -> None:
@@ -821,12 +772,12 @@ class PushEngineDryRunCog(commands.Cog):
                 self._phase_execution,
                 self._phase_tail,
                 self._phase_verify,
+                # 排在出場之後、進場之前：進場要看得到當日輪動紀錄與資金帳本
+                self._phase_core_rotation,
                 self._phase_ch1,
                 self._phase_cc_sell,
                 self._phase_opex_archive,
                 self._phase_opex_reeval,
-                # 必須排最後：影子紀錄不得延後任何卡片
-                self._phase_rotation_shadow,
             )
             for phase in phases:
                 try:
@@ -1396,8 +1347,6 @@ class PushEngineDryRunCog(commands.Cog):
         notif_channel: Optional[NotificationKey] = None,
         dedup_key: Optional[str] = None,
         on_sent: Optional[Callable[[], Awaitable[None]]] = None,
-        on_undelivered: Optional[Callable[[], None]] = None,
-        record_log: bool = True,
     ) -> GateDecision:
         has_live_dm = embed is not None and notif_channel is not None
         decision = await self._gate(
@@ -1427,18 +1376,17 @@ class PushEngineDryRunCog(commands.Cog):
         verdict = VERDICT_WOULD_PUSH if decision.allowed else VERDICT_SILENCED
         all_reasons = (*reasons, *decision.reasons)
         try:
-            if record_log:
-                await self._record(
-                    tick,
-                    user_id=user_id,
-                    event_kind=event_kind,
-                    verdict=verdict,
-                    reasons=all_reasons,
-                    symbol=request.symbol,
-                    priority=request.priority,
-                    channel=channel,
-                    payload=payload,
-                )
+            await self._record(
+                tick,
+                user_id=user_id,
+                event_kind=event_kind,
+                verdict=verdict,
+                reasons=all_reasons,
+                symbol=request.symbol,
+                priority=request.priority,
+                channel=channel,
+                payload=payload,
+            )
         except BaseException:
             # 尚未交給 notify：可安全退回認領
             if claimed:
@@ -1481,12 +1429,6 @@ class PushEngineDryRunCog(commands.Cog):
                 logger.warning(
                     f"[PushEngineDryRun] 使用者 {user_id} 即時推播失敗 ({notif_channel}): {exc}"
                 )
-            # 拋例外，或因已非 leader 而未入列：需要重試的呼叫端不得視為完成
-            if on_undelivered is not None and (
-                maybe_queued
-                or (not sent and not getattr(self.bot, "_is_leader_instance", False))
-            ):
-                on_undelivered()
             if claimed and not sent and not maybe_queued:
                 await self._release_trade(tick, user_id)
             if sent and decision.new_cooldown is not None and decision.cooldown_key:
@@ -1794,7 +1736,6 @@ class PushEngineDryRunCog(commands.Cog):
     async def _phase_regime(self, tick: _Tick) -> None:
         if not self._in_regular_session(tick):
             return
-        await self._load_pending_core_rotation(tick)
         inputs = await self._regime_inputs(tick)
         unlock = await self._unlock_allowed(tick.now_et)
         cc_open_blocked: Optional[bool] = None if unlock is None else (not unlock)
@@ -1826,9 +1767,6 @@ class PushEngineDryRunCog(commands.Cog):
         previous_logged = mem.logged if mem is not None else None
         previous_known = mem.known if mem is not None else None
         known_now = current if decision.regime != "UNKNOWN" else previous_known
-        prev_regime_for_hy = (
-            previous_known[0] if previous_known is not None else decision.regime
-        )
         # UNKNOWN 視為沒有觀測：以「上一個已知體制」判斷是否轉入 C。
         entered_c = decision.regime == "C" and (
             previous_known is None or previous_known[0] != "C"
@@ -1846,16 +1784,7 @@ class PushEngineDryRunCog(commands.Cog):
             self._regime_state = _RegimeMemory(tick.date_text, current, known_now)
             if decision.regime == "C":
                 await self._evaluate_rs_leader_regime_c_positions(tick, decision)
-            dispatched = await self._retry_pending_core_rotation(
-                tick, decision, inputs, hy
-            )
-            await self._dispatch_hy_oas_overlays(
-                tick,
-                prev_regime_for_hy,
-                decision,
-                inputs,
-                core_rotation_dispatched=dispatched,
-            )
+            await self._dispatch_hy_oas_overlays(tick, decision, inputs)
             return
 
         # 先分派、最後才寫 REGIME 列：中途崩潰時，重啟後仍會偵測到「尚未記錄的轉入」，
@@ -1878,177 +1807,19 @@ class PushEngineDryRunCog(commands.Cog):
             payload=self._regime_payload(decision, inputs, hy),
         )
         self._regime_state = _RegimeMemory(tick.date_text, current, known_now)
-        rotation_dispatched = False
-        if previous_known is not None and previous_known[0] != decision.regime:
-            reentry = previous_known[0] in ("B", "C") and decision.regime == "A"
-            if reentry:
-                # 新的轉入：上一次轉入判定無建議的使用者重新評估
-                self._core_rotation_no_advice.clear()
-                # 先記待辦再分派：中途重啟或部分使用者失敗時仍會重試
-                await self._set_pending_core_rotation(
-                    (tick.date_text, previous_known[0])
-                )
-            rotation_dispatched = True
-            done = await self._try_core_rotation(
-                tick, previous_known[0], decision, inputs
-            )
-            eff_tier = effective_throttle_tier(hy.effective_tier, hy.hysteresis_locked)
-            if reentry and done and eff_tier not in (TIER_REDUCE, TIER_SYSTEMIC):
-                await self._set_pending_core_rotation(None)
-        if not rotation_dispatched:
-            rotation_dispatched = await self._retry_pending_core_rotation(
-                tick, decision, inputs, hy
-            )
-        elif decision.regime not in ("A", "UNKNOWN"):
-            await self._set_pending_core_rotation(None)
-        await self._dispatch_hy_oas_overlays(
-            tick,
-            prev_regime_for_hy,
-            decision,
-            inputs,
-            core_rotation_dispatched=rotation_dispatched,
-        )
+        await self._dispatch_hy_oas_overlays(tick, decision, inputs)
         if decision.regime == "C":
             await self._evaluate_rs_leader_regime_c_positions(tick, decision)
-
-    async def _try_core_rotation(
-        self,
-        tick: _Tick,
-        prev_regime: str,
-        decision: RegimeDecision,
-        inputs: Optional[MarketRegimeInputs],
-    ) -> bool:
-        try:
-            return await self._dispatch_core_rotation_all(
-                tick, prev_regime, decision, inputs
-            )
-        except Exception as exc:
-            logger.warning(
-                f"[PushEngineDryRun] 核心基地輪動評估失敗（不阻擋體制階段）: {exc}"
-            )
-            return False
-
-    async def _set_pending_core_rotation(
-        self, value: Optional[tuple[str, str]]
-    ) -> None:
-        """更新待辦；有變動且仍為 leader 才寫入 kv，寫入失敗以記憶體為準。
-
-        清除前先讀 kv：內容已不是本實例最後寫入（或讀到）的值時（例如失去 leader
-        期間由其他實例更新）不覆寫，改由下一次讀取採用。
-        """
-        self._pending_core_rotation_from = value
-        if value == self._persisted_core_rotation:
-            return
-        if not getattr(self.bot, "_is_leader_instance", False):
-            return
-        payload = self._core_rotation_payload(value)
-        if value is None:
-            try:
-                stored = await asyncio.to_thread(
-                    get_kv_cache_or_raise, PENDING_CORE_ROTATION_KV_KEY
-                )
-            except Exception as exc:
-                logger.warning(f"[PushEngineDryRun] 清除前讀取核心輪動待辦失敗: {exc}")
-                return
-            if stored != self._core_rotation_payload(self._persisted_core_rotation):
-                self._persisted_core_rotation = None
-                return
-        try:
-            saved = await save_kv_cache(PENDING_CORE_ROTATION_KV_KEY, payload)
-        except Exception as exc:
-            logger.warning(f"[PushEngineDryRun] 寫入核心輪動待辦失敗: {exc}")
-            return
-        if not saved:
-            logger.warning("[PushEngineDryRun] 寫入核心輪動待辦失敗，僅保留於記憶體")
-            return
-        self._persisted_core_rotation = value
-
-    @staticmethod
-    def _core_rotation_payload(
-        value: Optional[tuple[str, str]],
-    ) -> Optional[dict[str, str]]:
-        return None if value is None else {"date": value[0], "prev_regime": value[1]}
-
-    async def _load_pending_core_rotation(self, tick: _Tick) -> None:
-        """記憶體無待辦時自 kv 讀回（重啟或重新取得 leader）；讀取失敗下一輪重試。"""
-        if self._pending_core_rotation_from is not None:
-            # 先前寫入失敗時補寫（無變動時 setter 直接返回）
-            await self._set_pending_core_rotation(self._pending_core_rotation_from)
-            return
-        persisted = self._persisted_core_rotation
-        if persisted is not None and persisted[0] == tick.date_text:
-            # 先前的清除沒寫成功：以記憶體為準、補寫，不讀回舊待辦
-            await self._set_pending_core_rotation(None)
-            if self._persisted_core_rotation is not None:
-                return
-        try:
-            raw = await asyncio.to_thread(
-                get_kv_cache_or_raise, PENDING_CORE_ROTATION_KV_KEY
-            )
-        except Exception as exc:
-            logger.warning(f"[PushEngineDryRun] 讀取核心輪動待辦失敗: {exc}")
-            return
-        if not isinstance(raw, dict) or raw.get("date") != tick.date_text:
-            return
-        prev_regime = raw.get("prev_regime")
-        if prev_regime not in ("B", "C"):
-            return
-        if self._pending_core_rotation_from is None:
-            self._pending_core_rotation_from = (tick.date_text, str(prev_regime))
-            self._persisted_core_rotation = self._pending_core_rotation_from
-
-    async def _retry_pending_core_rotation(
-        self,
-        tick: _Tick,
-        decision: RegimeDecision,
-        inputs: Optional[MarketRegimeInputs],
-        hy: HyOasState,
-    ) -> bool:
-        """B／C → A 未完成的核心輪動：同日仍在 A 且條件齊備時補派；回傳是否已呼叫分派。
-
-        全部使用者處理完畢才清除待辦；失敗者下一輪重試。
-        """
-        pending = self._pending_core_rotation_from
-        if pending is None:
-            return False
-        date_text, prev_regime = pending
-        # UNKNOWN 視為沒有觀測，保留待辦
-        if date_text != tick.date_text or decision.regime not in ("A", "UNKNOWN"):
-            await self._set_pending_core_rotation(None)
-            return False
-        # HY OAS 撤回期間不回補核心基地
-        eff_tier = effective_throttle_tier(hy.effective_tier, hy.hysteresis_locked)
-        if (
-            decision.regime != "A"
-            or eff_tier in (TIER_REDUCE, TIER_SYSTEMIC)
-            or not _core_reentry_ready(decision, inputs)
-        ):
-            return False
-        if await self._try_core_rotation(tick, prev_regime, decision, inputs):
-            await self._set_pending_core_rotation(None)
-        return True
 
     async def _dispatch_hy_oas_overlays(
         self,
         tick: _Tick,
-        prev_regime: str,
         decision: RegimeDecision,
         inputs: Optional[MarketRegimeInputs],
-        *,
-        core_rotation_dispatched: bool = False,
     ) -> None:
-        """獨立於大盤體制切換，派發 HY OAS 核心基地撤回（REDUCE／SYSTEMIC）與 +2x ETF 退出警報（CAUTION+）。"""
+        """獨立於大盤體制切換，派發 HY OAS（CAUTION 以上）的 +2x ETF 退出警報。"""
         hy = await self._hy_oas_state(tick)
         eff_tier = effective_throttle_tier(hy.effective_tier, hy.hysteresis_locked)
-        if eff_tier in (TIER_REDUCE, TIER_SYSTEMIC) and not core_rotation_dispatched:
-            try:
-                await self._dispatch_core_rotation_all(
-                    tick, prev_regime, decision, inputs
-                )
-            except Exception as exc:
-                logger.warning(
-                    f"[PushEngineDryRun] HY OAS 核心基地撤回評估失敗（不阻擋體制階段）: {exc}"
-                )
         if eff_tier != TIER_NORMAL:
             try:
                 await self._dispatch_plus2x_exit_all(tick, decision, inputs, hy)
@@ -2169,268 +1940,6 @@ class PushEngineDryRunCog(commands.Cog):
                     dedup_key=dedup_key,
                 )
                 self._plus2x_exit_seen[seen_key] = True
-
-    async def _dispatch_core_rotation_all(
-        self,
-        tick: _Tick,
-        prev_regime: str,
-        decision: RegimeDecision,
-        inputs: Optional[MarketRegimeInputs],
-    ) -> bool:
-        """派發核心輪動建議。
-
-        回傳 True：每位使用者皆已處理（已送出、先前已送或無建議），或本次無事可做。
-        回傳 False：回補條件未齊、使用者清單不可用、有使用者失敗或中途失去 leader。
-        """
-        vts_ratio = inputs.vts_ratio if inputs is not None else None
-        hy = await self._hy_oas_state(tick)
-        eff_tier = effective_throttle_tier(hy.effective_tier, hy.hysteresis_locked)
-        hy_withdraw = eff_tier in (TIER_REDUCE, TIER_SYSTEMIC)
-        if not hy_withdraw:
-            # 體制 A→B／C 的撤回核心卡已暫停（新輪動卡上線前）：不推播、不留待辦
-            if not (prev_regime in ("B", "C") and decision.regime == "A"):
-                return True
-            if not _core_reentry_ready(decision, inputs):
-                return False
-
-        users = await self._all_user_ids()
-        if users is None:
-            return False
-        if not users:
-            return True
-        rows = await self._log_rows(tick)
-        all_done = True
-        reentry = (
-            not hy_withdraw and prev_regime in ("B", "C") and decision.regime == "A"
-        )
-        for user_id in users:
-            if hy_withdraw:
-                seen_key = f"{tick.date_text}:{user_id}:HY_CORE_TO_BOXX"
-                already_logged = rows is not None and any(
-                    row.get("event_kind") == EVENT_CORE_ROTATION
-                    and row.get("user_id") == user_id
-                    and isinstance(row.get("payload"), dict)
-                    and row["payload"].get("direction") == "CORE_TO_BOXX"
-                    and row["payload"].get("hy_oas_triggered") is True
-                    for row in rows
-                )
-            else:
-                seen_key = f"{tick.date_text}:{user_id}:{prev_regime}:{decision.regime}"
-                already_logged = rows is not None and any(
-                    row.get("event_kind") == EVENT_CORE_ROTATION
-                    and row.get("user_id") == user_id
-                    and isinstance(row.get("payload"), dict)
-                    and row["payload"].get("prev_regime") == prev_regime
-                    and row["payload"].get("new_regime") == decision.regime
-                    and not row["payload"].get("hy_oas_triggered")
-                    for row in rows
-                )
-            if self._core_rotation_seen.get(
-                seen_key
-            ) or self._core_rotation_no_advice.get(seen_key):
-                continue
-            # B/C→A 回補：日誌列在 notify 之前寫入，不代表已送達（重啟或換 leader 後
-            # 仍須補送），重送由持久化的 notify 去重鍵阻擋；日誌列只用來避免重寫。
-            if (
-                already_logged
-                and not reentry
-                and seen_key not in self._core_rotation_undelivered
-            ):
-                # 走到這裡只會是 HY OAS 撤回：同樣要求持久去重鍵存在才視為已送出
-                try:
-                    delivered = await self._was_delivered(
-                        f"push_live_core_rotation_hy_{user_id}_{tick.date_text}"
-                    )
-                except _LogUnavailable:
-                    all_done = False
-                    continue
-                if delivered:
-                    self._core_rotation_seen[seen_key] = True
-                    continue
-            if not getattr(self.bot, "_is_leader_instance", False):
-                return False
-            try:
-                handled = await self._dispatch_core_rotation_user(
-                    tick,
-                    user_id,
-                    prev_regime,
-                    decision,
-                    vts_ratio,
-                    seen_key,
-                    hy=hy,
-                    hy_withdraw=hy_withdraw,
-                    record_log=not (reentry and already_logged),
-                )
-                if not handled:
-                    all_done = False
-            except Exception as exc:
-                all_done = False
-                logger.warning(
-                    f"[PushEngineDryRun] 使用者 {user_id} 核心基地輪動建議失敗（不阻擋體制階段）: {exc}"
-                )
-        if not getattr(self.bot, "_is_leader_instance", False):
-            return False
-        return all_done
-
-    async def _dispatch_core_rotation_user(
-        self,
-        tick: _Tick,
-        user_id: int,
-        prev_regime: str,
-        decision: RegimeDecision,
-        vts_ratio: Optional[float],
-        seen_key: str,
-        *,
-        hy: Optional[HyOasState] = None,
-        hy_withdraw: bool = False,
-        record_log: bool = True,
-    ) -> bool:
-        """回傳該使用者是否處理完畢；資料缺失或推播未交付回 False（待重試）。"""
-        hy_state = hy or await self._hy_oas_state(tick)
-        eff_tier = effective_throttle_tier(
-            hy_state.effective_tier, hy_state.hysteresis_locked
-        )
-        snap = await asyncio.wait_for(
-            load_account_snapshot(self.bot, user_id, need_nav=True),
-            timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
-        )
-        boxx_shares = _finite(getattr(snap, "boxx_shares", None))
-        boxx_price = _finite(getattr(snap, "boxx_price", None))
-        boxx_value: Optional[float]
-        if boxx_shares is not None and boxx_shares == 0.0:
-            boxx_value = 0.0
-        elif (
-            boxx_shares is not None
-            and boxx_shares > 0.0
-            and boxx_price is not None
-            and boxx_price > 0.0
-        ):
-            boxx_value = boxx_shares * boxx_price
-        else:
-            boxx_value = None
-        cash = _finite(getattr(snap, "cash", None))
-        core_index_equity = _finite(getattr(snap, "core_index_equity", None))
-        nav = _finite(getattr(snap, "nav", None))
-
-        advice = evaluate_core_rotation(
-            prev_regime,
-            decision.regime,
-            decision.spx_buffer_pct,
-            vts_ratio,
-            boxx_value,
-            cash,
-            core_index_equity,
-            red_line=SAFETY_PAYOUT_BASE,
-            nav=nav,
-            hy_oas_tier=hy_state.effective_tier,
-            hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
-        )
-        if advice.direction == "NONE" or advice.amount <= 0.0:
-            reentry = (
-                not hy_withdraw and prev_regime in ("B", "C") and decision.regime == "A"
-            )
-            required: list[Optional[float]] = [core_index_equity]
-            if reentry:
-                required += [boxx_value, cash]
-                # CAUTION 上限以 NAV 為基底，缺 NAV 時的「無建議」不可信
-                if eff_tier == TIER_CAUTION:
-                    required.append(nav)
-            if any(value is None or value < 0.0 for value in required):
-                # HY OAS 撤回每個 tick 都評估、回補每 5 分鐘重試：
-                # 只有回補路徑當日首次記 warning，其餘記 debug 以免洗版
-                warn = reentry and not self._core_rotation_missing_warned.get(seen_key)
-                if warn:
-                    self._core_rotation_missing_warned[seen_key] = True
-                logger.log(
-                    logging.WARNING if warn else logging.DEBUG,
-                    f"[PushEngineDryRun] 使用者 {user_id} 帳戶快照資料缺失，"
-                    f"核心輪動暫無法評估: {getattr(snap, 'unknown_reasons', ())}",
-                )
-                return False
-            if reentry:
-                # 資料完整且無建議：同一次轉入內不再重評，避免數小時後補送
-                self._core_rotation_no_advice[seen_key] = True
-            return True
-
-        if advice.direction == "BOXX_TO_CORE":
-            valve = await escape_valve_service.get_escape_valve_entry_block(user_id)
-            if valve is not None:
-                logger.info(
-                    f"[PushEngineDryRun] 使用者 {user_id} 不推播 BOXX→核心輪動："
-                    f"{valve.reason}"
-                )
-                # 讀取失敗回 False 走既有重試；風控封鎖視為本次轉入已處理
-                if valve.read_failed:
-                    return False
-                self._core_rotation_undelivered.pop(seen_key, None)
-                self._core_rotation_seen[seen_key] = True
-                return True
-            target_label = "／".join(advice.target_symbols)
-            title = f"[排程] 核心基地輪動｜BOXX → {target_label}"
-            action_line = (
-                f"體制 {prev_regime} → {decision.regime} 確認："
-                f"建議自 BOXX／超額現金輪動 ${advice.amount:,.0f} 至 {target_label}（Beta = 1.0）"
-            )
-            req_symbol = advice.target_symbols[0] if advice.target_symbols else "SPY"
-        elif hy_withdraw:
-            title = "[排程] 核心基地輪動｜SPY／QQQ → BOXX（HY OAS 節流）"
-            action_line = (
-                f"HY OAS {tier_badge(eff_tier)}（體制 {decision.regime}）："
-                f"建議將核心指數 SPY／QQQ ${advice.amount:,.0f} 撤回 BOXX 重建防禦水位"
-            )
-            req_symbol = BOXX_SYMBOL
-        else:
-            # 非 HY OAS 觸發的撤回一律不推播
-            return True
-
-        card = build_schedule_card(
-            title,
-            (
-                action_line,
-                f"嚴守安全提領紅線 ${advice.protected_red_line:,.0f} 不得動用",
-                *advice.reasons,
-            ),
-            tick.now_et,
-        )
-        payload = card.to_dict()
-        payload.update(
-            {
-                "action": advice.direction,
-                "direction": advice.direction,
-                "amount": _json_safe(advice.amount),
-                "protected_red_line": _json_safe(advice.protected_red_line),
-                "target_symbols": list(advice.target_symbols),
-                "prev_regime": prev_regime,
-                "new_regime": decision.regime,
-                "hy_oas_tier": eff_tier,
-                "hy_oas_triggered": hy_withdraw,
-            }
-        )
-        dedup_key = (
-            f"push_live_core_rotation_hy_{user_id}_{tick.date_text}"
-            if hy_withdraw
-            else f"push_live_core_rotation_{user_id}_{prev_regime}_to_{decision.regime}_{tick.date_text}"
-        )
-        undelivered: list[bool] = []
-        await self._gate_and_record(
-            tick,
-            user_id,
-            SignalRequest(priority="P2", kind="SCHEDULED_EXECUTION", symbol=req_symbol),
-            event_kind=EVENT_CORE_ROTATION,
-            reasons=advice.reasons,
-            payload=payload,
-            embed=build_push_schedule_embed(card),
-            notif_channel="push_engine_p2_watch",
-            dedup_key=dedup_key,
-            on_undelivered=lambda: undelivered.append(True),
-            record_log=record_log,
-        )
-        if undelivered:
-            self._core_rotation_undelivered[seen_key] = True
-            return False
-        self._core_rotation_undelivered.pop(seen_key, None)
-        self._core_rotation_seen[seen_key] = True
-        return True
 
     @staticmethod
     def _regime_payload(
@@ -2695,7 +2204,7 @@ class PushEngineDryRunCog(commands.Cog):
     ) -> dict[str, Any]:
         return cls._action_card_payload(tick, action, label).to_dict()
 
-    # ── 第 4 項：10:00 執行與 BOXX 歸集 ─────────────────────────────────
+    # ── 第 4 項：10:00 執行 ─────────────────────────────────────────────
     async def _phase_execution(self, tick: _Tick) -> None:
         window = _window(tick.trade_date, EXECUTION_ET, EXECUTION_WINDOW_END)
         if not _in_window(tick.now_et, window) or self._node_done(NODE_EXECUTION, tick):
@@ -2720,7 +2229,6 @@ class PushEngineDryRunCog(commands.Cog):
             except Exception:
                 failures += 1
                 logger.exception(f"[PushEngineDryRun] 排程動作 {action.id} 執行失敗")
-        failures += await self._boxx_sweep_all(tick)
         if failures == 0 and not skipped_disabled:
             self._mark_node(NODE_EXECUTION, tick)
 
@@ -2787,181 +2295,6 @@ class PushEngineDryRunCog(commands.Cog):
                 if is_minus3x
                 else f"push_live_action_execution_{action.user_id}_{action.id}_{tick.date_text}"
             ),
-        )
-
-    async def _boxx_sweep_all(self, tick: _Tick) -> int:
-        """對每位使用者評估 BOXX 歸集；回傳失敗人數。"""
-        users = await self._all_user_ids()
-        if users is None:
-            return 1
-        rows = await self._log_rows(tick)
-        if rows is None:
-            return 1  # 日誌未知：無法去重，視為失敗，EXECUTION 節點不標記完成
-        logged = {
-            int(r["user_id"])
-            for r in rows
-            if r.get("event_kind") == EVENT_BOXX and r.get("user_id") is not None
-        }
-        pending: list[int] = []
-        failures = 0
-        for user_id in users:
-            if user_id in logged:
-                try:
-                    if await self._was_delivered(
-                        f"push_live_boxx_{user_id}_{tick.date_text}"
-                    ):
-                        continue
-                except _LogUnavailable:
-                    failures += 1  # 是否送達未知：本輪不出卡，節點不標記完成
-                    continue
-            pending.append(user_id)
-        if not pending:
-            return failures
-        boxx_price = await self._last_price(tick, BOXX_SYMBOL)
-        dynamic_note = await self._dynamic_reserve_note()
-        for user_id in pending:
-            try:
-                await self._boxx_sweep_user(tick, user_id, boxx_price, dynamic_note)
-            except Exception:
-                failures += 1
-                logger.exception(
-                    f"[PushEngineDryRun] 使用者 {user_id} BOXX 歸集評估失敗"
-                )
-        return failures
-
-    async def _dynamic_reserve_note(self) -> Optional[str]:
-        """動態保留金僅供參考，寫入 payload 的 note，不作為門檻。"""
-        try:
-            value = _finite(await asyncio.to_thread(get_safety_payout_threshold))
-        except Exception as exc:
-            logger.warning(f"[PushEngineDryRun] 讀取動態保留金失敗: {exc}")
-            return None
-        if value is None:
-            return None
-        return f"動態保留金參考值 ${value:,.0f}（僅供參考，門檻固定為 ${SAFETY_PAYOUT_BASE:,.0f}）"
-
-    async def _boxx_sweep_user(
-        self,
-        tick: _Tick,
-        user_id: int,
-        boxx_price: Optional[float],
-        dynamic_note: Optional[str],
-    ) -> None:
-        # 嚴格讀取現金儲備：DB 例外往外拋讓 EXECUTION 節點重試，未設定（None）則乾淨略過
-        cash = _finite(await asyncio.to_thread(get_cash_reserve_strict, user_id))
-        if cash is None:
-            return
-        regime_decision = tick.regime_decision
-        parking_open = regime_decision is not None and regime_decision.regime == "A"
-        if parking_open:
-            # 逃生閥封鎖時不建議泊入 SPY／QQQ，仍照常評估 BOXX 歸集
-            valve = await escape_valve_service.get_escape_valve_entry_block(user_id)
-            if valve is not None:
-                parking_open = False
-                logger.info(
-                    f"[PushEngineDryRun] 使用者 {user_id} 不建議核心基地泊車："
-                    f"{valve.reason}"
-                )
-        if parking_open and regime_decision is not None:
-            vts_ratio = tick.inputs.vts_ratio if tick.inputs is not None else None
-            hy = await self._hy_oas_state(tick)
-            eff_tier = effective_throttle_tier(hy.effective_tier, hy.hysteresis_locked)
-            nav: Optional[float] = None
-            core_index_value: Optional[float] = 0.0
-            if eff_tier == TIER_CAUTION:
-                try:
-                    snap = await asyncio.wait_for(
-                        load_account_snapshot(self.bot, user_id, need_nav=True),
-                        timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
-                    )
-                    nav = _finite(getattr(snap, "nav", None))
-                    core_index_value = _finite(getattr(snap, "core_index_equity", None))
-                except Exception as exc:
-                    logger.warning(
-                        f"[PushEngineDryRun] 使用者 {user_id} 讀取核心指數與 NAV 快照失敗（fail-closed）: {exc}"
-                    )
-                    nav = None
-                    core_index_value = None
-            parking = compute_core_parking_plan(
-                regime_decision.regime,
-                regime_decision.spx_buffer_pct,
-                vts_ratio,
-                0.0,
-                cash,
-                red_line=SAFETY_PAYOUT_BASE,
-                core_index_value=core_index_value,
-                nav=nav,
-                hy_oas_tier=hy.effective_tier,
-                hy_oas_hysteresis_locked=hy.hysteresis_locked,
-            )
-            parking_reasons = relabel_unavailable_hy(
-                parking.reasons, hy_oas_available=hy.data_available
-            )
-            if parking.allowed and parking.parkable_amount >= BOXX_SWEEP_MIN_EXCESS:
-                target_label = "／".join(parking.target_symbols)
-                card = build_schedule_card(
-                    "[排程] 體制 A 核心基地泊車",
-                    (
-                        f"超額現金 ${parking.parkable_amount:,.2f}"
-                        f"（現金儲備扣除保留金 ${SAFETY_PAYOUT_BASE:,.0f}）",
-                        f"體制 A 已確認，建議將超額現金泊入 {target_label} 核心基地（Beta = 1.0），替代 BOXX",
-                        *parking_reasons,
-                    ),
-                    tick.now_et,
-                )
-                payload = card.to_dict()
-                if dynamic_note:
-                    payload["note"] = dynamic_note
-                payload["parking_plan"] = {
-                    "allowed": parking.allowed,
-                    "parkable_amount": _json_safe(parking.parkable_amount),
-                    "protected_red_line": _json_safe(parking.protected_red_line),
-                    "target_symbols": list(parking.target_symbols),
-                    "assumed_beta": _json_safe(parking.assumed_beta),
-                }
-                await self._gate_and_record(
-                    tick,
-                    user_id,
-                    SignalRequest(
-                        priority="P2",
-                        kind="BOXX_SWEEP",
-                        symbol=parking.target_symbols[0]
-                        if parking.target_symbols
-                        else "SPY",
-                    ),
-                    event_kind=EVENT_BOXX,
-                    reasons=parking_reasons,
-                    payload=payload,
-                    embed=build_push_schedule_embed(card),
-                    notif_channel="push_engine_p2_watch",
-                    dedup_key=f"push_live_boxx_{user_id}_{tick.date_text}",
-                )
-                return
-        sweep = compute_boxx_sweep(cash, SAFETY_PAYOUT_BASE, boxx_price)
-        if sweep is None:
-            return
-        card = build_schedule_card(
-            "[排程] BOXX 歸集",
-            (
-                f"超額現金 ${sweep.excess_cash:,.2f}"
-                f"（現金儲備扣除保留金 ${SAFETY_PAYOUT_BASE:,.0f}）",
-                f"限價買入 BOXX {sweep.shares} 股 @ ${sweep.limit_price:,.2f}",
-            ),
-            tick.now_et,
-        )
-        payload = card.to_dict()
-        if dynamic_note:
-            payload["note"] = dynamic_note
-        await self._gate_and_record(
-            tick,
-            user_id,
-            SignalRequest(priority="P2", kind="BOXX_SWEEP", symbol=BOXX_SYMBOL),
-            event_kind=EVENT_BOXX,
-            reasons=("閒置現金超過保留金，建議歸集至 BOXX",),
-            payload=payload,
-            embed=build_push_schedule_embed(card),
-            notif_channel="push_engine_p2_watch",
-            dedup_key=f"push_live_boxx_{user_id}_{tick.date_text}",
         )
 
     # ── 第 5 項：尾盤核心與收盤後驗證的 −3x／通道 4／STO 評估 ───────────────
@@ -4595,31 +3928,23 @@ class PushEngineDryRunCog(commands.Cog):
                 )
             self._overdue_seen[row_key] = True
 
-    # ── 核心輪動影子紀錄：只寫紀錄，不推播、不佔額度、不寫冷卻 ──────────
-    async def _phase_rotation_shadow(self, tick: _Tick) -> None:
-        """記錄盤中體制 C 日期；10:00 視窗內每程序每日記一次新輪動規則的建議。"""
-        await self._record_intraday_c(tick)
-        window = _window(tick.trade_date, EXECUTION_ET, EXECUTION_WINDOW_END)
-        if not _in_window(tick.now_et, window) or self._node_done(
-            NODE_ROTATION_SHADOW, tick
-        ):
+    # ── 核心輪動卡與 BOXX 歸集卡（實作在 push_engine_core_rotation）──────
+    async def _phase_core_rotation(self, tick: _Tick) -> None:
+        """先記錄盤中體制 C 日期，再派發當日唯一的輪動卡或歸集卡。"""
+        # 兩種卡都只在正規盤內派發（10:00 執行視窗亦在盤中）
+        if not self._in_regular_session(tick):
             return
-        pending: list[int] = []
-        try:
-            await asyncio.wait_for(
-                self._rotation_shadow_all(tick, pending),
-                timeout=SHADOW_TOTAL_TIMEOUT_SECONDS,
-            )
-        except asyncio.TimeoutError:
-            if pending:
-                logger.warning(
-                    f"[PushEngineDryRun] 輪動影子紀錄整段逾時，未評估的使用者: {pending}"
-                )
-            else:
-                # 清單未讀到（下一輪重試），或逾時時已無待評估者
-                logger.warning(
-                    "[PushEngineDryRun] 輪動影子紀錄整段逾時，無未評估使用者可列出"
-                )
+        if tick.regime_decision is None:
+            tick.regime_decision = await self._live_regime(tick)
+        await self._record_intraday_c(tick)
+        await self._core_rotation.run(
+            tick,
+            in_execution_window=_in_window(
+                tick.now_et,
+                _window(tick.trade_date, EXECUTION_ET, EXECUTION_WINDOW_END),
+            ),
+            in_regular_session=self._in_regular_session(tick),
+        )
 
     async def _record_intraday_c(self, tick: _Tick) -> None:
         decision = tick.regime_decision
@@ -4633,7 +3958,7 @@ class PushEngineDryRunCog(commands.Cog):
         try:
             await asyncio.wait_for(
                 save_regime_intraday_c(tick.trade_date),
-                timeout=SHADOW_C_WRITE_TIMEOUT_SECONDS,
+                timeout=INTRADAY_C_WRITE_TIMEOUT_SECONDS,
             )
         except Exception as exc:
             logger.warning(
@@ -4642,91 +3967,6 @@ class PushEngineDryRunCog(commands.Cog):
             )
             return
         self._mark_node(NODE_REGIME_INTRADAY_C, tick)
-
-    async def _rotation_shadow_all(self, tick: _Tick, pending: list[int]) -> None:
-        """`pending` 供呼叫端在整段逾時時得知尚未評估的使用者。"""
-        users = await self._all_user_ids()
-        if users is None:
-            return
-        pending.extend(users)
-        # 不論結果只嘗試一次
-        self._mark_node(NODE_ROTATION_SHADOW, tick)
-        regime = tick.regime_decision or await self._live_regime(tick)
-        market = await load_rotation_market_context(
-            live_regime=regime.regime,
-            spx_buffer_pct=regime.spx_buffer_pct,
-            now=tick.now_et,
-        )
-        for user_id in users:
-            try:
-                await asyncio.wait_for(
-                    self._rotation_shadow_user(tick, user_id, market),
-                    timeout=SHADOW_USER_TIMEOUT_SECONDS,
-                )
-            except Exception as exc:
-                # 只記例外類型：訊息可能含淨值、現金或股數
-                logger.warning(
-                    f"[PushEngineDryRun] 使用者 {user_id} 輪動影子紀錄失敗: "
-                    f"{type(exc).__name__}"
-                )
-            pending.remove(user_id)
-
-    async def _rotation_shadow_user(
-        self, tick: _Tick, user_id: int, market: RotationMarketContext
-    ) -> None:
-        decision: CoreRotationDecision = await decide_core_rotation(
-            self.bot, user_id, market=market
-        )
-        logger.info(
-            f"[PushEngineDryRun] 輪動影子紀錄 uid={user_id} "
-            f"status={decision.status} target={decision.target_key}"
-        )
-        plan = decision.plan
-        quote_ages = await self._shadow_quote_ages()
-        await self._record(
-            tick,
-            user_id=user_id,
-            event_kind=EVENT_ROTATION_SHADOW,
-            verdict=VERDICT_INFO,
-            reasons=decision.reasons,
-            payload={
-                "status": decision.status,
-                "regime": decision.regime,
-                "target_key": decision.target_key,
-                "boxx_floor": (
-                    None
-                    if decision.target is None
-                    else _json_safe(decision.target.boxx_floor)
-                ),
-                "orders": [
-                    {"symbol": o.symbol, "side": o.side, "shares": o.shares}
-                    for o in (plan.orders if plan is not None else ())
-                ],
-                "cc_blocked": [
-                    {"symbol": symbol, "shares": shares}
-                    for symbol, shares in (plan.cc_blocked if plan is not None else ())
-                ],
-                "quote_age_seconds": quote_ages,
-            },
-        )
-
-    async def _shadow_quote_ages(self) -> dict[str, Optional[int]]:
-        """紀錄當下三檔報價的年齡（秒，沿用報價快取）；讀不到為 None。"""
-        ages: dict[str, Optional[int]] = {}
-        for symbol in _SHADOW_QUOTE_SYMBOLS:
-            try:
-                quote = await asyncio.wait_for(
-                    get_quote(symbol), timeout=SHADOW_QUOTE_TIMEOUT_SECONDS
-                )
-                stamp = _finite(quote.get("t")) if quote else None
-            except Exception:
-                stamp = None
-            ages[symbol] = (
-                None
-                if stamp is None or stamp <= 0
-                else round(datetime.now(ET_TZ).timestamp() - stamp)
-            )
-        return ages
 
 
 async def _find_contract_row(

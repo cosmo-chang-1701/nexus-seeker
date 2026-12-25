@@ -25,7 +25,10 @@ from cogs.trading import push_engine_dry_run as mod
 from cogs.trading.push_engine_dry_run import PushEngineDryRunCog
 from database import push_engine_state as push_state
 from market_analysis.index_microstructure import MarketRegimeInputs
-from market_analysis.push_engine.card_payload import CardRefused
+from market_analysis.push_engine.card_payload import (
+    CardRefused,
+    build_schedule_card,
+)
 from market_analysis.push_engine.silence_gate import (
     CooldownRecord,
     SignalRequest,
@@ -40,6 +43,7 @@ from services.core_rotation_service import CoreRotationDecision
 ET = ZoneInfo("America/New_York")
 WED = date(2026, 12, 2)  # 一般交易日（冬令）
 M = "cogs.trading.push_engine_dry_run"
+CR = "cogs.trading.push_engine_core_rotation"
 
 
 def at(d: date, hour: int, minute: int, second: int = 0, tz: Any = ET) -> datetime:
@@ -84,7 +88,6 @@ class Harness:
         self.holdings: dict[int, Any] = {}
         self.portfolio: dict[int, Any] = {}
         self.user_ids: list[int] = [1]
-        self.cash: dict[int, Any] = {}
         self.prices: dict[str, float] = {}
         self.momentum: Optional[float] = -1.0
         self.stopout: Any = False
@@ -255,12 +258,6 @@ class Harness:
             raise value
         return value
 
-    def _cash_reserve(self, user_id: int) -> Any:
-        value = self.cash.get(user_id)
-        if isinstance(value, Exception):
-            raise value
-        return value
-
     async def _atr_1d(self, symbol: str) -> float:
         if isinstance(self.atr, Exception):
             raise self.atr
@@ -299,6 +296,7 @@ async def _noop_position_sync(self: Any, tick: Any) -> None:
 @pytest.fixture
 def h() -> Generator[Harness, None, None]:
     harness = Harness()
+    notify_mock = AsyncMock(return_value=True)
     patches: list[Any] = [
         patch(f"{M}.is_memory_safe", return_value=True),
         patch(f"{M}.get_market_regime_inputs", side_effect=harness._inputs),
@@ -307,12 +305,10 @@ def h() -> Generator[Harness, None, None]:
         patch(f"{M}.get_user_holdings", side_effect=harness._holdings),
         patch(f"{M}.get_user_portfolio", side_effect=harness._portfolio),
         patch(f"{M}.get_all_user_ids", side_effect=lambda: harness.user_ids),
-        patch(f"{M}.get_cash_reserve_strict", side_effect=harness._cash_reserve),
         patch(f"{M}.get_quote", side_effect=harness._quote),
         patch(f"{M}.fetch_psq_matrix", side_effect=harness._psq),
         patch(f"{M}.read_macro_events_between", return_value=[]),
         patch(f"{M}.get_macro_month_status", side_effect=harness._month_status),
-        patch(f"{M}.get_safety_payout_threshold", return_value=13000.0),
         patch(f"{M}._holding_trading_days", side_effect=harness._holding_days),
         patch.object(push_state, "get_daily_state", side_effect=harness._get_daily),
         patch.object(push_state, "get_cooldown", side_effect=harness._get_cooldown),
@@ -357,18 +353,20 @@ def h() -> Generator[Harness, None, None]:
             "services.escape_valve_service.get_escape_valve_entry_block",
             new=AsyncMock(return_value=None),
         ),
-        # 核心輪動影子紀錄：不得碰真實資料庫與帳戶快照
+        # 核心輪動階段：不得碰帳戶快照；與本 Cog 共用同一個 notify 替身
+        patch(f"{CR}.is_channel_enabled", new=AsyncMock(return_value=True)),
+        patch(f"{CR}.notify", new=notify_mock),
         patch(f"{M}.save_regime_intraday_c", new_callable=AsyncMock),
-        patch(f"{M}.load_rotation_market_context", new_callable=AsyncMock),
+        patch(f"{CR}.load_rotation_market_context", new_callable=AsyncMock),
         patch(
-            f"{M}.decide_core_rotation",
+            f"{CR}.decide_core_rotation",
             new=AsyncMock(
                 return_value=CoreRotationDecision(
                     "NO_ACTION", None, None, None, None, ()
                 )
             ),
         ),
-        patch(f"{M}.notify", new=AsyncMock(return_value=True)),
+        patch(f"{M}.notify", new=notify_mock),
     ]
     # 去重鍵讀取放在最後啟動（不影響上面的索引）
     kv_patch = patch(f"{M}.get_kv_cache_or_raise", side_effect=harness._kv_get)
@@ -390,13 +388,13 @@ def h() -> Generator[Harness, None, None]:
             "unlock": started[2],
             "orders": started[3],
             "holdings": started[4],
-            "quote": started[8],
-            "mark_stopout": started[21],
-            "claim": started[22],
-            "release": started[23],
-            "set_cooldown": started[24],
-            "schedule": started[20],
-            "update_status": started[19],
+            "quote": started[7],
+            "mark_stopout": started[19],
+            "claim": started[20],
+            "release": started[21],
+            "set_cooldown": started[22],
+            "schedule": started[18],
+            "update_status": started[17],
             "memory": started[0],
             "save_c": started[-4],
             "rotation_market": started[-3],
@@ -934,71 +932,6 @@ async def test_execution_silence_gate_applies_and_cooldown_written(h: Harness) -
     call = h.mocks["set_cooldown"].await_args_list[-1]
     assert call.args[2] == "SQQQ|"
     assert call.args[3] == 30  # P0 階級 = 3*10 + 0
-
-
-# ════════════════════════════════════════════════════════════════════
-# BOXX 歸集
-# ════════════════════════════════════════════════════════════════════
-async def test_boxx_sweep_threshold_exactly_equal_and_just_short(h: Harness) -> None:
-    """超額現金 = 現金儲備 − 13000：恰好 500 歸集、499.99 不歸集（皆由超額門檻決定）。"""
-    # 體制 A 會改為核心基地泊車；此處測 BOXX 歸集門檻故設體制 B
-    h.inputs = INPUTS_B
-    h.prices["BOXX"] = 100.0
-    h.user_ids = [1, 2]
-    h.cash = {1: 13500.0, 2: 13499.99}
-    await h.new_cog().run_tick(at(WED, 10, 0, 1))
-    rows = h.log_entries("BOXX_SWEEP")
-    assert [r["user_id"] for r in rows] == [1]
-    assert rows[0]["payload"]["title"] == "[排程] BOXX 歸集"
-    assert any("5 股" in line for line in rows[0]["payload"]["lines"])
-    assert "13,000" in rows[0]["payload"]["note"]
-
-
-async def test_boxx_sweep_dynamic_threshold_is_note_only(h: Harness) -> None:
-    """動態保留金（例如 20000）不得改變門檻：仍以固定 13000 計算。"""
-    h.inputs = INPUTS_B
-    h.prices["BOXX"] = 100.0
-    h.cash = {1: 14000.0}
-    with patch(f"{M}.get_safety_payout_threshold", return_value=20000.0):
-        await h.new_cog().run_tick(at(WED, 10, 0, 1))
-    row = h.log_entries("BOXX_SWEEP")[0]
-    assert "20,000" in row["payload"]["note"]
-    assert any("10 股" in line for line in row["payload"]["lines"])
-
-
-async def test_boxx_sweep_missing_inputs_fail_closed(h: Harness) -> None:
-    h.inputs = INPUTS_B
-    h.user_ids = [1, 2, 3]
-    h.cash = {1: float("nan"), 2: None, 3: 50000.0}
-    h.prices["BOXX"] = 0.0  # 無有效 BOXX 報價
-    await h.new_cog().run_tick(at(WED, 10, 0, 1))
-    assert h.log_entries("BOXX_SWEEP") == []
-
-
-async def test_boxx_sweep_skips_unset_cash_reserve_cleanly(h: Harness) -> None:
-    h.prices["BOXX"] = 100.0
-    h.cash = {1: None}
-    cog = h.new_cog()
-    await cog.run_tick(at(WED, 10, 0, 1))
-    assert h.log_entries("BOXX_SWEEP") == []
-    # 未設定（None）不算失敗：EXECUTION 節點應標記完成
-    assert cog._node_done(mod.NODE_EXECUTION, await _tick_at(cog, at(WED, 10, 5, 1)))
-
-
-async def test_boxx_sweep_not_repeated_after_restart(h: Harness) -> None:
-    h.prices["BOXX"] = 100.0
-    h.cash = {1: 20000.0}
-    await h.new_cog().run_tick(at(WED, 10, 0, 1))
-    await h.new_cog().run_tick(at(WED, 10, 5, 1))
-    assert len(h.log_entries("BOXX_SWEEP")) == 1
-
-
-async def test_boxx_sweep_one_user_error_does_not_stop_others(h: Harness) -> None:
-    h.prices["BOXX"] = 100.0
-    h.user_ids = [1, 2]
-    h.cash = {1: RuntimeError("壞資料"), 2: 20000.0}
-    await h.new_cog().run_tick(at(WED, 10, 0, 1))
-    assert [r["user_id"] for r in h.log_entries("BOXX_SWEEP")] == [2]
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -1634,7 +1567,7 @@ async def test_half_day_morning_nodes_still_run(h: Harness) -> None:
 
 def test_footer_is_utc8_display_only() -> None:
     """卡片頁尾顯示 UTC+8，但排程判斷仍以 ET（見上方各節點測試）。"""
-    card = mod.build_schedule_card("t", ("l",), at(WED, 10, 0))
+    card = build_schedule_card("t", ("l",), at(WED, 10, 0))
     assert (
         card.footer.endswith("UTC+8") and "23:00" in card.footer
     )  # 10:00 EST = 23:00 UTC+8
@@ -1917,20 +1850,6 @@ async def test_verify_node_empty_user_list_does_not_mark_node_done(
     assert h.mocks["schedule"].await_count == 1
 
 
-async def test_boxx_empty_user_list_does_not_mark_execution_node_done(
-    h: Harness,
-) -> None:
-    h.prices["BOXX"] = 100.0
-    h.cash = {1: 20000.0}
-    h.user_ids = []
-    cog = h.new_cog()
-    await cog.run_tick(at(WED, 10, 0, 1))
-    assert h.log_entries("BOXX_SWEEP") == []
-    h.user_ids = [1]
-    await cog.run_tick(at(WED, 10, 5, 1))
-    assert len(h.log_entries("BOXX_SWEEP")) == 1
-
-
 async def test_verify_window_end_boundary_regular_and_half_day(h: Harness) -> None:
     h.inputs = _fire_inputs()
     h.holdings[1] = [minus3x_row()]
@@ -2097,38 +2016,6 @@ async def test_log_scan_just_below_limit_is_readable(h: Harness) -> None:
     assert len(h.log_entries("EXIT")) == 1  # 讀得到 → 正確回推，不重發
 
 
-async def test_boxx_log_unreadable_fails_and_retries_next_tick(h: Harness) -> None:
-    h.prices["BOXX"] = 100.0
-    h.cash = {1: 20000.0}
-    cog = h.new_cog()
-    with _log_down():
-        await cog.run_tick(at(WED, 10, 0, 1))
-    assert h.log_entries("BOXX_SWEEP") == []
-    await cog.run_tick(at(WED, 10, 5, 1))
-    assert len(h.log_entries("BOXX_SWEEP")) == 1
-
-
-async def test_boxx_load_failed_user_counts_as_failure_and_retries(
-    h: Harness,
-) -> None:
-    h.prices["BOXX"] = 100.0
-    h.user_ids = [1, 2]
-    state = {"failed": True}
-
-    def cash(uid: int) -> Any:
-        if uid == 1 and state["failed"]:
-            raise RuntimeError("db cash error")
-        return 20000.0
-
-    cog = h.new_cog()
-    with patch(f"{M}.get_cash_reserve_strict", side_effect=cash):
-        await cog.run_tick(at(WED, 10, 0, 1))
-        assert [r["user_id"] for r in h.log_entries("BOXX_SWEEP")] == [2]
-        state["failed"] = False
-        await cog.run_tick(at(WED, 10, 5, 1))  # 節點未標記完成 → 重試
-    assert sorted(r["user_id"] for r in h.log_entries("BOXX_SWEEP")) == [1, 2]
-
-
 async def test_stopout_state_log_skipped_when_log_unreadable_then_written(
     h: Harness,
 ) -> None:
@@ -2206,7 +2093,7 @@ async def test_two_consecutive_c_days_dispatch_each_day(h: Harness) -> None:
 async def test_high_volume_ch1_rows_do_not_truncate_control_log_scan(
     h: Harness,
 ) -> None:
-    """同日 5000+ 筆 CH1_ENTRY / OPEX_REEVAL 不得塞滿 LOG_SCAN_LIMIT 或中止體制／BOXX。"""
+    """同日 5000+ 筆 CH1_ENTRY / OPEX_REEVAL 不得塞滿 LOG_SCAN_LIMIT 或中止體制階段。"""
     for idx in range(mod.LOG_SCAN_LIMIT + 50):
         kind = "OPEX_REEVAL" if idx % 10 == 0 else "CH1_ENTRY"
         h.db_rows.append(
@@ -2224,11 +2111,8 @@ async def test_high_volume_ch1_rows_do_not_truncate_control_log_scan(
                 "payload": None,
             }
         )
-    h.prices["BOXX"] = 100.0
-    h.cash = {1: 20000.0}
     h.inputs = INPUTS_C
     await h.new_cog().run_tick(at(WED, 10, 0, 1))
-    assert len(h.log_entries("BOXX_SWEEP")) == 1
     assert len(h.log_entries("REGIME")) == 1
     assert len(h.log_entries("EXIT")) == 1
 
@@ -3198,22 +3082,16 @@ async def test_ch4_macro_keep_lazy_load_skipped_when_locked_or_no_event(
 # ════════════════════════════════════════════════════════════════════
 # 即時 Discord DM 派發與 −3x 防重複推播
 # ════════════════════════════════════════════════════════════════════
-async def test_live_dispatch_regime_c_and_boxx_sweep(h: Harness) -> None:
+async def test_live_dispatch_regime_c(h: Harness) -> None:
     h.inputs = INPUTS_C
     h.holdings[1] = [stock_row("NVDA", 10.0)]
-    h.cash[1] = 20000.0
-    h.prices["BOXX"] = 100.0
     cog = h.new_cog()
 
     await cog.run_tick(at(WED, 10, 5))
     calls = h.mocks["notify"].await_args_list
-    assert len(calls) == 2
+    assert len(calls) == 1
 
-    reg_call, boxx_call = calls[0], calls[1]
-    assert boxx_call.args[1:] == (1, "push_engine_p2_watch")
-    assert isinstance(boxx_call.kwargs["embed"], NexusEmbed)
-    assert boxx_call.kwargs["dedup_key"] == "push_live_boxx_1_2026-12-02"
-
+    reg_call = calls[0]
     assert reg_call.args[1:] == (1, "push_engine_p0_risk")
     assert isinstance(reg_call.kwargs["embed"], NexusEmbed)
     assert reg_call.kwargs["dedup_key"] == "push_live_regime_c_1_2026-12-02"
