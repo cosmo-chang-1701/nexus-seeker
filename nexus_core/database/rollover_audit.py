@@ -28,7 +28,7 @@ DELIVERY_QUEUED = "QUEUED"
 # 被乾跑旗標攔下，未推播。
 DELIVERY_DRY_RUN = "DRY_RUN"
 # `notify()` 回傳 False、未入列：頻道於派發途中（通過預檢之後）被關閉、實例於
-# 派發途中已非 leader，或佇列寫入失敗。
+# 派發途中已非 leader，或佇列寫入失敗且暫存區已滿。
 DELIVERY_NOT_QUEUED = "NOT_QUEUED"
 
 

@@ -6,7 +6,10 @@ import asyncio
 import os
 import json
 import uuid
+from collections import deque
+from datetime import datetime
 from typing import Optional, Dict, cast
+from zoneinfo import ZoneInfo
 import database
 from cogs.app_command_errors import make_app_command_error_handler
 from services.loop_lag_monitor import run_loop_lag_monitor
@@ -29,6 +32,16 @@ DISCORD_CONTENT_LIMIT = 2000
 DISCORD_EMBED_DESCRIPTION_LIMIT = 4000
 # 待發送通知寫入失敗時的重試間隔（秒）
 DM_ENQUEUE_RETRY_DELAYS: tuple[float, ...] = (0.5, 2.0)
+# 立即重試仍失敗的通知暫存於記憶體，每隔此秒數補寫一次（只補寫到美東當日結束）
+DM_OUTBOX_RETRY_SECONDS = 30.0
+DM_OUTBOX_MAX_ITEMS = 200
+_ET = ZoneInfo("America/New_York")
+# (暫存時間, user_id, content, embed_dict)
+_OutboxItem = tuple[datetime, int, Optional[str], Optional[Dict[str, Any]]]
+
+
+def _et_now() -> datetime:
+    return datetime.now(_ET)
 
 
 def _split_plain_text(text: str, max_len: int) -> list[str]:
@@ -129,6 +142,9 @@ class NexusBot(commands.Bot):
 
         # 仍然保留一個訊號訊號量，用於喚醒工人
         self.message_signal = asyncio.Event()
+        self._dm_outbox: deque[_OutboxItem] = deque()
+        self._dm_outbox_lock = asyncio.Lock()
+        self._dm_outbox_task: asyncio.Task[None] | None = None
         self._has_notified_ready = False
         self._has_broadcast_startup_notice = False
         self._has_synced_commands = False
@@ -138,10 +154,11 @@ class NexusBot(commands.Bot):
     async def _enqueue_dm(
         self, user_id: int, content: str | None, embed_dict: Optional[Dict[str, Any]]
     ) -> bool:
-        """寫入一則待發送通知；確定沒寫進去回 False。
+        """寫入一則待發送通知；寫不進去就暫存，由背景當日持續補寫。
 
         寫入失敗代表交易未提交，可安全重試。`TimeoutError` 例外：寫入 worker 可能
         之後才提交，結果不明，不重試、直接往上拋（呼叫端視為「可能已入列」）。
+        只有暫存區已滿、通知確定被丟棄時回 False。
         """
         for delay in (*DM_ENQUEUE_RETRY_DELAYS, None):
             try:
@@ -152,12 +169,52 @@ class NexusBot(commands.Bot):
             except TimeoutError:
                 raise
             except Exception as exc:
-                if delay is None:
-                    logger.error(f"儲存待發送通知失敗 (uid={user_id}): {exc}")
-                    return False
-                logger.warning(f"儲存待發送通知失敗，重試 (uid={user_id}): {exc}")
-                await asyncio.sleep(delay)
-        return False
+                logger.warning(f"儲存待發送通知失敗 (uid={user_id}): {exc}")
+                if delay is not None:
+                    await asyncio.sleep(delay)
+        return self._defer_dm(user_id, content, embed_dict)
+
+    def _defer_dm(
+        self, user_id: int, content: str | None, embed_dict: Optional[Dict[str, Any]]
+    ) -> bool:
+        if len(self._dm_outbox) >= DM_OUTBOX_MAX_ITEMS:
+            logger.error(f"待補寫通知已達上限，丟棄 (uid={user_id})")
+            return False
+        self._dm_outbox.append((_et_now(), user_id, content, embed_dict))
+        logger.error(f"通知暫存於記憶體，稍後補寫 (uid={user_id})")
+        if self._dm_outbox_task is None or self._dm_outbox_task.done():
+            self._dm_outbox_task = asyncio.create_task(self._dm_outbox_loop())
+        return True
+
+    async def _dm_outbox_loop(self) -> None:
+        while self._dm_outbox:
+            await asyncio.sleep(DM_OUTBOX_RETRY_SECONDS)
+            await self._flush_dm_outbox()
+
+    async def _flush_dm_outbox(self) -> None:
+        """依序補寫暫存的通知；遇到寫入失敗即停，留待下一輪。"""
+        async with self._dm_outbox_lock:
+            while self._dm_outbox:
+                queued_at, user_id, content, embed_dict = self._dm_outbox[0]
+                if queued_at.date() != _et_now().date():
+                    self._dm_outbox.popleft()
+                    logger.error(f"通知跨日仍無法寫入，放棄 (uid={user_id})")
+                    continue
+                note = f"⚠️ 延遲補送：原訂 {queued_at:%H:%M} ET 發出"
+                try:
+                    await asyncio.to_thread(
+                        add_pending_notification,
+                        user_id,
+                        f"{note}\n{content}" if content else note,
+                        embed_dict,
+                    )
+                except TimeoutError:
+                    logger.error(f"補寫通知逾時，結果不明、不再重送 (uid={user_id})")
+                except Exception as exc:
+                    logger.warning(f"補寫通知失敗 (uid={user_id}): {exc}")
+                    return
+                self._dm_outbox.popleft()
+                self.message_signal.set()
 
     async def queue_dm(
         self,
@@ -168,7 +225,7 @@ class NexusBot(commands.Bot):
         """將私訊任務加入持久化佇列，並喚醒發送工人
 
         為了支援 Swarm start-first / 藍綠部署，本方法僅允許 leader instance 寫入列隊。
-        回傳是否整則入列；非 leader 或寫入失敗回 False（分段訊息任一段失敗即停止）。
+        回傳通知是否已接手（入列，或暫存待當日補寫）；非 leader 或暫存區已滿回 False。
         """
         if not self._is_leader_instance:
             return False
@@ -372,6 +429,9 @@ class NexusBot(commands.Bot):
         self._is_closing = True
 
         logger.info("🛑 Nexus Seeker 正在關閉...")
+
+        # 寫入佇列停止前，最後補寫一次暫存的通知
+        await self._flush_dm_outbox()
 
         # Stop database write queue background worker
         try:
