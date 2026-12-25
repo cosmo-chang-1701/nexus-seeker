@@ -2,6 +2,7 @@
 
 from typing import Any, Dict, Optional
 import asyncio
+import logging
 from datetime import datetime
 
 import discord
@@ -9,7 +10,92 @@ from discord import app_commands
 
 from services import market_data_service
 from cogs.embed_builder import create_error_embed, create_info_embed
+from database.holdings import (
+    HoldingSlotRow,
+    get_holding_slot_rows_strict,
+    set_buy_and_hold_flags,
+)
 from database.user_settings import get_full_user_context
+from market_analysis.push_engine.position_tiers import (
+    PositionTier,
+    StockHolding,
+    count_stock_slots,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _slot_count(rows: list[HoldingSlotRow], *, ignore_marker: bool = False) -> int:
+    counts = count_stock_slots(
+        [
+            StockHolding(
+                symbol=row.symbol,
+                tier=PositionTier.TIER1_ATTACK,
+                quantity=row.quantity,
+                market_value=None,
+                buy_and_hold=row.buy_and_hold and not ignore_marker,
+            )
+            for row in rows
+        ]
+    )
+    return counts.total if counts is not None else 0
+
+
+async def load_stock_slot_count(user_id: int) -> Optional[int]:
+    """目前占用的個股槽位數；持倉讀取失敗回傳 None（視為未知）。"""
+    try:
+        rows = await asyncio.to_thread(get_holding_slot_rows_strict, user_id)
+    except Exception:
+        logger.exception("讀取個股槽位持倉失敗")
+        return None
+    return _slot_count(rows)
+
+
+async def load_buy_and_hold_candidates(user_id: int) -> list[tuple[str, bool]]:
+    """未標記時會占個股槽位的持倉 (代號, 是否已標記)；DB 例外直接拋出。"""
+    rows = await asyncio.to_thread(get_holding_slot_rows_strict, user_id)
+    marked: dict[str, bool] = {}
+    for row in rows:
+        if _slot_count([row], ignore_marker=True):
+            marked[row.symbol] = marked.get(row.symbol, False) or row.buy_and_hold
+    return sorted(marked.items())
+
+
+async def _write_marker(user_id: int, symbol: str, value: bool) -> bool:
+    try:
+        return await set_buy_and_hold_flags(user_id, {symbol: value}) > 0
+    except Exception:
+        logger.exception("寫入長期持有標記失敗: %s", symbol)
+        return False
+
+
+async def _apply_marker(
+    user_id: int,
+    symbol: str,
+    requested: Optional[bool],
+    *,
+    closed: bool,
+    was_marked: bool,
+    reset: bool = False,
+) -> tuple[bool, str]:
+    """依標記規則寫入長期持有欄位。
+
+    回傳 (是否成功, 附加於回覆的說明)。closed：新數量為 0；reset：覆蓋已出清的舊列。
+    """
+    value = requested
+    if closed or (reset and requested is None):
+        value = False
+    if value is None:
+        return True, ""
+    if not await _write_marker(user_id, symbol, value):
+        return False, (
+            "\n⚠️ **長期持有標記寫入失敗**，請稍後以 `/edit_holding` 重新設定。"
+        )
+    if closed and (requested or was_marked):
+        return True, "\n🏷️ 長期持有標記已清除（持股數量為 0）"
+    if requested is None:
+        return True, "\n🏷️ 長期持有標記已清除（重新建倉）" if was_marked else ""
+    return True, f"\n🏷️ 長期持有標記: {'已標記' if value else '已取消'}"
 
 
 def _validate_holding_config_params(
@@ -57,6 +143,7 @@ async def add_holding_impl(
     target_allocation_pct: Optional[float] = None,
     acquired_at: Optional[str] = None,
     dynamic_entry_regime: Optional[app_commands.Choice[str]] = None,
+    buy_and_hold: Optional[bool] = None,
 ) -> Any:
     symbol = symbol.upper()
     user_id = interaction.user.id
@@ -100,7 +187,11 @@ async def add_holding_impl(
     # 🚀 檢查是否已存在，若存在則更新 (Upsert 邏輯)
     existing_asset = manager.get_asset_by_symbol(user_id, symbol, ContextType.HOLDING)
 
+    was_marked = False
+    reopened = False
     if existing_asset:
+        was_marked = existing_asset.buy_and_hold is True
+        reopened = existing_asset.metadata.get("quantity") == 0
         existing_asset.metadata["quantity"] = quantity
         existing_asset.metadata["avg_cost"] = avg_cost
         if asset_class is not None:
@@ -162,15 +253,24 @@ async def add_holding_impl(
     if success:
         from market_analysis.portfolio import refresh_portfolio_greeks
 
+        marker_ok, marker_note = await _apply_marker(
+            user_id,
+            symbol,
+            buy_and_hold,
+            closed=quantity == 0,
+            was_marked=was_marked,
+            reset=reopened,
+        )
         await refresh_portfolio_greeks(user_id)
         await interaction.followup.send(
             embed=create_info_embed(
-                title="操作成功",
+                title="操作成功" if marker_ok else "部分成功",
                 message=(
                     f"✅ **現貨持倉已{action_text}**: `{symbol}` | "
                     f"`{quantity:,.0f}` 股"
                     f"{' (🔻 空頭部位)' if quantity < 0 else ''} | "
                     f"成本 `${avg_cost:,.2f}`"
+                    f"{marker_note}"
                 ),
             ),
             ephemeral=True,
@@ -194,6 +294,7 @@ async def edit_holding_impl(
     target_allocation_pct: Optional[float] = None,
     acquired_at: Optional[str] = None,
     dynamic_entry_regime: Optional[app_commands.Choice[str]] = None,
+    buy_and_hold: Optional[bool] = None,
 ) -> Any:
     symbol = symbol.upper()
     if (
@@ -204,6 +305,7 @@ async def edit_holding_impl(
         and target_allocation_pct is None
         and acquired_at is None
         and dynamic_entry_regime is None
+        and buy_and_hold is None
     ):
         return await interaction.response.send_message(
             embed=create_info_embed(title="系統資訊", message=" 請提供要修改的參數。"),
@@ -248,6 +350,16 @@ async def edit_holding_impl(
             symbol, dynamic_entry_regime.value
         )
 
+    # 標記規則需要更新前的持倉列：數量歸零或重新建倉要清除、僅改標記時看現有數量
+    existing_asset = None
+    if quantity is not None or buy_and_hold is not None:
+        existing_asset = await asyncio.to_thread(
+            manager.get_asset_by_symbol,
+            interaction.user.id,
+            symbol,
+            ContextType.HOLDING,
+        )
+
     success = await asyncio.to_thread(
         manager.update_asset_metadata_by_symbol,
         interaction.user.id,
@@ -259,10 +371,24 @@ async def edit_holding_impl(
     if success:
         from market_analysis.portfolio import refresh_portfolio_greeks
 
+        old_quantity: Any = None
+        if existing_asset is not None:
+            old_quantity = existing_asset.metadata.get("quantity")
+        new_quantity: Any = old_quantity if quantity is None else quantity
+        marker_ok, marker_note = await _apply_marker(
+            interaction.user.id,
+            symbol,
+            buy_and_hold,
+            closed=new_quantity == 0,
+            was_marked=existing_asset is not None
+            and existing_asset.buy_and_hold is True,
+            reset=old_quantity == 0 and new_quantity != 0,
+        )
         await refresh_portfolio_greeks(interaction.user.id)
         await interaction.followup.send(
             embed=create_info_embed(
-                title="操作成功", message=f"✅ **現貨持倉已更新**: `{symbol}`"
+                title="操作成功" if marker_ok else "部分成功",
+                message=f"✅ **現貨持倉已更新**: `{symbol}`{marker_note}",
             ),
             ephemeral=True,
         )
@@ -326,6 +452,7 @@ async def build_holdings_display_rows(assets: list[Any]) -> list[dict[str, Any]]
             "max_allocation_pct": max_alloc,
             "target_allocation_pct": target_alloc,
             "acquired_at": a.metadata.get("acquired_at"),
+            "buy_and_hold": getattr(a, "buy_and_hold", False) is True,
         }
         if asset_class == "CORE" and target_alloc is None:
             if suggested_target_alloc is None:
@@ -376,7 +503,8 @@ async def list_holdings_impl(interaction: discord.Interaction) -> Any:
     ctx = get_full_user_context(user_id)
     from cogs.embed_builder import create_holdings_embed
 
-    embed = create_holdings_embed(holdings, ctx.capital)
+    slot_count = await load_stock_slot_count(user_id)
+    embed = create_holdings_embed(holdings, ctx.capital, slot_count)
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
