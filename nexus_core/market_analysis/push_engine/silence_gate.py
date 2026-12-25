@@ -187,21 +187,22 @@ class Ch4MacroGateResult:
 
 
 def classify_cash_scenario(
-    cash: Optional[float], red_line: Optional[float], nav: Optional[float]
+    cash: Optional[float], collateral: Optional[float], nav: Optional[float]
 ) -> CashScenario:
-    """情境 B：紅線以上現金 ≥ NAV 的 6%（通道 2 單檔上限）；其餘與任何缺值一律 A。"""
+    """情境 B：(現金 − 賣出 Put 擔保金) ≥ NAV 的 6%（通道 2 單檔上限）；其餘與任何缺值一律 A。"""
     if (
         cash is None
-        or red_line is None
+        or collateral is None
         or nav is None
         or not _finite_float(cash)
-        or not _finite_float(red_line)
+        or not _finite_float(collateral)
         or not _finite_float(nav)
         or nav <= 0
-        or red_line < 0
+        or collateral < 0
     ):
         return "A"
-    return "B" if cash - red_line >= nav * STAGE0_MAX_SINGLE_PCT / 100.0 - _EPS else "A"
+    free = cash - collateral
+    return "B" if free >= nav * STAGE0_MAX_SINGLE_PCT / 100.0 - _EPS else "A"
 
 
 def non_ch4_cap(scenario: Optional[str]) -> int:

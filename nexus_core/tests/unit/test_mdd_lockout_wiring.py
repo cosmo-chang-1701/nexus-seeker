@@ -18,6 +18,7 @@ from market_analysis.mdd_lockout_policy import RED_LOCKOUT_EXIT_NOTE
 from tests.unit import test_allocation_drift_service as drift
 from tests.unit import test_wall_break_pipeline as wall
 from tests.unit.test_user_context_load_failed import _ctx
+from tests.unit.test_wall_break_pipeline import _funding_sources  # noqa: F401
 
 _RED = "services.mdd_guard_service.is_red_lockout_active"
 

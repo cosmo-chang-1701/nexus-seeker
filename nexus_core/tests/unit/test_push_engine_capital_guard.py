@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import pytest
 
@@ -31,9 +31,37 @@ from market_analysis.push_engine.capital_guard import (
     is_mid_price,
     regime_b_line,
 )
+from market_analysis.regime_allocation import (
+    AllocationTarget,
+    EntryFundingPlan,
+    LegInput,
+    plan_entry_funding,
+)
 
 NAN = float("nan")
 INF = float("inf")
+
+
+def _fund(
+    boxx_shares: Any, boxx_price: Any, nav: Any, floor: float
+) -> Callable[[float], EntryFundingPlan]:
+    """以真實籌資規則組出 `fund`：無現金、只可動用 BOXX 下限以上部分。"""
+    target = AllocationTarget(True, floor, 0.0, True, True, False, ())
+
+    def fund(buy_usd: float) -> EntryFundingPlan:
+        return plan_entry_funding(
+            target,
+            nav=nav,
+            spendable_cash=0.0,
+            locked_cash=0.0,
+            collateral_gap_usd=0.0,
+            buy_usd=buy_usd,
+            boxx=LegInput("BOXX", boxx_shares, boxx_price, 0.0),
+            spy=LegInput("SPY", 0.0, 600.0, 0.0),
+            qqq=LegInput("QQQ", 0.0, 500.0, 0.0),
+        )
+
+    return fund
 
 
 def _a(**kw: Any) -> RegimeACheck:
@@ -47,13 +75,20 @@ def _a(**kw: Any) -> RegimeACheck:
         "buy_shares": 30,
     }
     args.update(kw)
+    args["fund"] = _fund(
+        args.pop("boxx_shares"), args.pop("boxx_price"), args["nav"], 0.40
+    )
     return evaluate_regime_a_capital(**args)
+
+
+def _after(r: RegimeACheck) -> Optional[float]:
+    return None if r.funding is None else r.funding.reserve_pct_after
 
 
 def test_second_slot_boxx_exact_floor() -> None:
     r = _a()
     assert r.allowed, r.reasons
-    assert r.boxx_after_pct == pytest.approx(40.0)
+    assert _after(r) == pytest.approx(40.0)
     assert r.stage1_shares == 30 and r.buy_shares == 30
     assert r.slots_used == 1 and r.slots_max == 2
     assert r.suggested_max_shares is None and r.mid_price
@@ -62,17 +97,14 @@ def test_second_slot_boxx_exact_floor() -> None:
 def test_boxx_below_floor_suggests_smaller_lot() -> None:
     r = _a(boxx_shares=459.0)
     assert not r.allowed
-    assert r.reasons == (
-        "買入後 BOXX 佔比 39.90% 低於 40% 下限",
-        "可改以 29 股建倉（維持 BOXX ≥ 40%）",
-    )
+    assert r.reasons == ("可動用資金不足，無法籌足整筆買進款", "可改以 29 股建倉")
     assert r.suggested_max_shares == 29
 
 
 def test_boxx_already_below_floor() -> None:
     r = _a(boxx_shares=400.0)
     assert r.suggested_max_shares == 0
-    assert "BOXX 已低於 40% 下限，無可建倉股數" in r.reasons
+    assert "無可建倉股數" in r.reasons
 
 
 def test_slots_full() -> None:
@@ -126,6 +158,14 @@ def test_unknown_level(level: Optional[str]) -> None:
 @pytest.mark.parametrize("field", ["spot", "nav", "boxx_shares", "boxx_price"])
 def test_invalid_values_blocked(field: str, bad: Any) -> None:
     assert not _a(**{field: bad}).allowed
+
+
+def test_no_funding_function_blocks() -> None:
+    r = evaluate_regime_a_capital(
+        spot=200.0, nav=100_000.0, fund=None, slots_used=0, mdd_level="NORMAL"
+    )
+    assert not r.allowed and r.funding is None
+    assert r.reasons == ("籌資方案無法計算（fail-closed）",)
 
 
 @pytest.mark.parametrize("bad", [None, True, -1])

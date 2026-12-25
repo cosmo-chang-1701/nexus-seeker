@@ -520,7 +520,7 @@ async def test_wall_break_entry_service_hy_oas_reduce_and_systemic() -> None:
             dec_err = await wall_break_entry_service._load_regime("NVDA")
         assert dec_err.regime == "A"
         assert dec_err.allow_channel1 is True
-        assert dec_err.unlock_aggressive_equity is True
+        assert dec_err.unlock_aggressive_equity is False
 
 
 # ---------------------------------------------------------------------------

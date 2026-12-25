@@ -18,6 +18,7 @@ from cogs.embed_builders.order_embeds.pre_market_briefing import (
     build_pre_market_briefing_embed,
 )
 from cogs.embed_builders.report_embeds import create_portfolio_report_embed
+from market_analysis.regime_allocation import EntryFundingPlan, RotationOrder
 from market_analysis.hy_oas_throttle import (
     TIER_CAUTION,
     TIER_NORMAL,
@@ -38,6 +39,12 @@ from market_analysis.report_formatter import format_macro_risk_report
 
 _OBS_DATE = date(2026, 12, 18)
 _NOW = datetime(2026, 12, 18, 15, 0, tzinfo=timezone.utc)
+
+
+def _plan(boxx_shares: int, price: float = 118.5) -> EntryFundingPlan:
+    """只賣 BOXX 的籌資方案。"""
+    sells = (RotationOrder("BOXX", "SELL", boxx_shares),) if boxx_shares else ()
+    return EntryFundingPlan(True, 0.0, sells, boxx_shares * price, None, None, (), ())
 
 
 def _state(
@@ -600,9 +607,7 @@ def test_push_engine_compliance_line_renders_hy_oas_state() -> None:
         notes=("測試",),
         risk_basis="2.0×ATR",
     )
-    funding = FundingInstruction(
-        boxx_shares_to_sell=34, boxx_price=118.0, buy_shares=20, limit_price=200.0
-    )
+    funding = FundingInstruction(plan=_plan(34), buy_shares=20, limit_price=200.0)
     p1 = build_p1_card(
         ev,
         generated_at=_NOW,

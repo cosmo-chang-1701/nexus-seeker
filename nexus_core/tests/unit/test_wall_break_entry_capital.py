@@ -15,14 +15,15 @@ from market_analysis.wall_break_entry import (
     evaluate_t1_entry_gates,
     plan_t1_funding,
 )
-from services.account_snapshot import AccountSnapshot
 from services.wall_break_entry_service import build_t1_user_card
 from tests.unit.test_wall_break_entry import (
     NOW,
     STRUCTURE,
     account,
     card_text,
+    funding_sources,
     inputs,
+    t1_snapshot,
 )
 
 _UID = 7
@@ -70,7 +71,7 @@ def test_normal_one_slot_used_p1() -> None:
     assert card.tier == "P1"
     assert "右側第一段 30%" in card.title
     assert "30 股" in card.body_lines[0]
-    for part in ("MDD 等級：正常", "通道 1 槽位 2/2", "BOXX 佔比"):
+    for part in ("MDD 等級：正常", "通道 1 槽位 2/2", "BOXX＋現金"):
         assert part in card.body_lines[4]
 
 
@@ -80,8 +81,8 @@ def test_slots_full_blocks() -> None:
 
 def test_boxx_floor_blocks_with_suggestion() -> None:
     card = _card(boxx_shares=540.0)
-    _blocked(card, "低於 40% 下限")
-    _blocked(card, "可改以 20 股建倉（維持 BOXX ≥ 40%）")
+    _blocked(card, "可動用資金不足")
+    _blocked(card, "可改以 20 股建倉")
 
 
 def test_full_lot_over_45pct_blocks() -> None:
@@ -129,6 +130,12 @@ def test_mid_price_tag() -> None:
 # ------------------------------------------------------------------ 服務接線
 
 
+@pytest.fixture(autouse=True)
+def _funding_sources() -> Any:
+    with funding_sources():
+        yield
+
+
 @pytest.fixture
 async def clean_db(db_conn: Any) -> Any:
     async def _clean() -> None:
@@ -172,7 +179,7 @@ async def _sent_p1(event_id: int, symbol: Optional[str]) -> None:
 
 async def _service_card() -> T1Card:
     decision = evaluate_t1_entry_gates(inputs())
-    snap = AccountSnapshot(150000.0, 1000.0, 115.0, {"ABC": 0.0}, 13000.0, ())
+    snap = t1_snapshot({"ABC": 0.0})
     metrics = T1StructureMetrics(1604.0, 1413.0, 106.0, 92.9, 10.0, 9.29, 100.0)
     return await build_t1_user_card(
         None,

@@ -10,13 +10,17 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Literal, Optional
+from typing import Callable, Literal, Optional
 
 from market_analysis.mdd_guard import MDD_LEVEL_LABELS, STATE_YELLOW
 from market_analysis.push_engine.capital_guard import (
     ch1_limits,
     evaluate_regime_a_capital,
     is_mid_price,
+)
+from market_analysis.push_engine.card_payload import (
+    entry_reserve_parts,
+    funding_sources_text,
 )
 from market_analysis.push_engine.channel1_right_side import (
     CH1_MIN_RR,
@@ -47,6 +51,7 @@ from market_analysis.push_engine.silence_gate import (
     ch4_reservation_reason,
     non_ch4_cap,
 )
+from market_analysis.regime_allocation import EntryFundingPlan
 from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
     RegimeRiskProfile,
@@ -131,11 +136,11 @@ class T1EntryDecision:
 @dataclass(frozen=True)
 class T1AccountInputs:
     nav: Optional[float]
-    boxx_shares: Optional[float]
-    boxx_price: Optional[float]
     symbol_held_qty: Optional[float]
-    red_line: float
     unknown_reasons: tuple[str, ...]
+    # 以買進金額回傳籌資方案；None = 無法計算（fail-closed）
+    fund: Optional[Callable[[float], EntryFundingPlan]] = None
+    boxx_floor_pct: Optional[float] = None
     mdd_level: Optional[str] = None  # None = 未知（fail-closed）
     ch1_slots_used: Optional[int] = None  # None = 未知（fail-closed）
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE
@@ -146,14 +151,11 @@ class T1Funding:
     target_shares: int
     limit_price: float
     buy_usd: float
-    sell_boxx_shares: int
-    sell_boxx_usd: float
-    remain_boxx_usd: float
-    red_line: float
+    plan: EntryFundingPlan
+    boxx_floor_pct: float
     alloc_pct: float
     max_loss_usd: float
     max_loss_pct: float
-    boxx_after_pct: Optional[float] = None
     slots_used_after: Optional[int] = None
     slots_max: Optional[int] = None
     mdd_level: Optional[str] = None
@@ -181,6 +183,7 @@ class T1Card:
     unlock_title: Optional[str]
     unlock_lines: tuple[str, ...]
     footer: str
+    funding: Optional[T1Funding] = None  # 僅 P1 有值
 
 
 # ---------------------------------------------------------------- 共用
@@ -467,16 +470,6 @@ def plan_t1_funding(
         reasons.append("持倉讀取失敗")
     elif abs(held) > _EPS:
         reasons.append(f"已持有 {held:g} 股，非第一段新倉")
-    shares = _finite(account.boxx_shares)
-    if shares is None:
-        reasons.append("BOXX 持股未知")
-    price = _positive(account.boxx_price)
-    if price is None:
-        reasons.append("BOXX 報價缺失")
-    red_line = _finite(account.red_line)
-    if red_line is None:
-        reasons.append("安全提領紅線未知（fail-closed）")
-
     profile = account.profile
     limits = ch1_limits(account.mdd_level, profile=profile)
     if limits is None:
@@ -491,51 +484,31 @@ def plan_t1_funding(
 
     limit = round(spot, 2)
     buy_usd = target * limit
-    sell = 0
-    sell_usd = 0.0
-    remain = 0.0
-    if price is not None:
-        sell = math.ceil(buy_usd / price - _EPS)
-        sell_usd = sell * price
-        if shares is not None:
-            if sell > shares:
-                reasons.append(f"BOXX 持股不足：需賣出 {sell} 股，僅持有 {shares:g} 股")
-            remain = (shares - sell) * price
-            if red_line is not None and remain < red_line - _MONEY_EPS:
-                reasons.append(
-                    f"資金紅線：賣出後剩餘 BOXX ${remain:,.2f} "
-                    f"低於安全提領紅線 ${red_line:,.0f}"
-                )
+    floor_pct = _finite(account.boxx_floor_pct)
 
-    boxx_after: Optional[float] = None
-    if (
-        nav is not None
-        and shares is not None
-        and price is not None
-        and limits is not None
-        and limits.max_slots > 0
-    ):
+    plan: Optional[EntryFundingPlan] = None
+    if nav is not None and limits is not None and limits.max_slots > 0:
         check = evaluate_regime_a_capital(
             spot=limit,
             nav=nav,
-            boxx_shares=shares,
-            boxx_price=price,
+            fund=account.fund,
             slots_used=account.ch1_slots_used,
             mdd_level=account.mdd_level,
             buy_shares=target,
             profile=profile,
         )
-        boxx_after = check.boxx_after_pct
+        plan = check.funding
         reasons.extend(r for r in check.reasons if r not in reasons)
 
     slots_used = account.ch1_slots_used
     if (
         reasons
         or nav is None
-        or red_line is None
         or limits is None
         or slots_used is None
-        or boxx_after is None
+        or plan is None
+        or not plan.ok
+        or floor_pct is None
     ):
         return None, tuple(reasons)
 
@@ -545,14 +518,11 @@ def plan_t1_funding(
             target_shares=target,
             limit_price=limit,
             buy_usd=buy_usd,
-            sell_boxx_shares=sell,
-            sell_boxx_usd=sell_usd,
-            remain_boxx_usd=remain,
-            red_line=red_line,
+            plan=plan,
+            boxx_floor_pct=floor_pct,
             alloc_pct=buy_usd / nav * 100.0,
             max_loss_usd=max_loss,
             max_loss_pct=max_loss / nav * 100.0,
-            boxx_after_pct=boxx_after,
             slots_used_after=slots_used + 1,
             slots_max=limits.max_slots,
             mdd_level=account.mdd_level,
@@ -650,8 +620,14 @@ def _p1_body(
         "｜同日停損鎖：無｜非總經淨空窗"
         f"｜MDD 等級：{mdd_label}"
         f"｜通道 1 槽位 {funding.slots_used_after}/{funding.slots_max}"
-        f"｜BOXX 佔比 {_num(funding.boxx_after_pct, '.1f', '%')}"
-        f"（下限 ≥ {profile.ch1_boxx_min_nav_pct:.0f}%）"
+    )
+    compliance += "".join(
+        f"｜{part}"
+        for part in entry_reserve_parts(
+            funding.plan.reserve_pct_after,
+            funding.boxx_floor_pct,
+            shared_trades_today,
+        )
     )
     if funding.mid_price:
         compliance += "｜中價位效率標的（$150–$265）"
@@ -678,11 +654,9 @@ def _p1_body(
     return (
         f"1. 標的與階段：{symbol}｜通道 1 右側第一段蓄力試單"
         f"（目標百股 {shares * 100 // T1_FULL_SHARES}% = {shares} 股）",
-        f"2. 資金調度指令：賣出 {funding.sell_boxx_shares} 股 BOXX"
-        f"（約 {_money(funding.sell_boxx_usd)}）→ 限價買入 {shares} 股 {symbol} "
-        f"@ {_money(funding.limit_price)}（佔總資金 {funding.alloc_pct:.2f}%；"
-        f"剩餘 BOXX {_money(funding.remain_boxx_usd)} "
-        f"覆蓋 ${funding.red_line:,.0f} 紅線）",
+        f"2. 資金調度指令：{funding_sources_text(funding.plan)}"
+        f" → 限價買入 {shares} 股 {symbol} @ {_money(funding.limit_price)}"
+        f"（佔總資金 {funding.alloc_pct:.2f}%）（下單後請先更新持股與現金）",
         "3. 硬停損單規格：成交後 30 秒內掛設單一張 STOP MARKET "
         f"@ {_money(decision.stop_price)}"
         f"（寬度 -{_num(decision.stop_pct, '.2f', '%')}，符合 {_STOP_RANGE} "
@@ -760,6 +734,7 @@ def build_t1_card(
             unlock_title=None,
             unlock_lines=(),
             footer=footer,
+            funding=funding,
         )
 
     blocks: list[str] = list(decision.structure_reasons)
@@ -830,7 +805,7 @@ def build_t1_card(
         title=f"🟡 [P2 結構確認・暫列觀察名單] {symbol}（T+1 確認突破・不追價）",
         header_lines=(
             time_line,
-            "🚦 判定：⏸ 觀察名單（維持 100% BOXX 生息防守，今日零下單）",
+            "🚦 判定：⏸ 觀察名單（今日零下單；資金依體制配置目標）",
         ),
         structure_title=f"{structure_title}（事實確認）",
         structure_lines=_structure_lines(structure, decision, False),
