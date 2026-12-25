@@ -1132,7 +1132,6 @@ def test_market_macro_overview_degradation_warning_wording() -> None:
         "rrp_change_30d": 5.0,
         "short_gamma_critical": False,
         "recession_warning": False,
-        "payout_threshold": 13000.0,
         "fedwatch_probability": None,
         "fedwatch_is_fallback": True,
         "fedwatch_details": {},
@@ -1220,7 +1219,6 @@ def test_fedwatch_market_overview_embed_formatting() -> None:
         "rrp_change_30d": 5.0,
         "short_gamma_critical": False,
         "recession_warning": False,
-        "payout_threshold": 13000.0,
         "fedwatch_probability": 0.7953,
         "fedwatch_is_fallback": False,
         "fedwatch_details": {
@@ -2893,7 +2891,6 @@ def test_market_embed_escape_window_ansi_coloring() -> None:
         "us10y": 4.5,
         "gamma_flip_line": 7750.0,
         "escape_win_status": "⚠️ 收縮 (高油價+結構承壓)",
-        "payout_threshold": 13000.0,
     }
     embed_contract = build_market_macro_overview_embed(macro_data_contract)
     risk_field = next(
@@ -2910,7 +2907,6 @@ def test_market_embed_escape_window_ansi_coloring() -> None:
         "us10y": 4.5,
         "gamma_flip_line": 7750.0,
         "escape_win_status": "🟢 寬鬆擴張 (流動性擴張)",
-        "payout_threshold": 13000.0,
     }
     embed_expand = build_market_macro_overview_embed(macro_data_expand)
     risk_field_expand = next(
@@ -3111,7 +3107,6 @@ def test_market_embed_escape_window_ansi_uses_real_regime_output(
             "us10y": 4.5,
             "gamma_flip_line": 7750.0,
             "escape_win_status": status,
-            "payout_threshold": 13000.0,
         }
     )
     risk_field = next(

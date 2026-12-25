@@ -143,7 +143,7 @@ class ReportsMixin:
           賣方權利金計入兩次 (2×entry − mid)。
         - 報價缺失的部位不計入，回傳 missing_* 供畫面標示。
         - cash_equivalent_value：現貨市值中 BOXX／BIL／SHV／SGOV 多頭的子合計
-          （已含於 spot_market_value，不影響 NAV），供安全提領紅線計入現金等價物。
+          （已含於 spot_market_value，不影響 NAV），供 /dash 可動用現金計入現金等價物。
         """
         from services.asset_manager import AssetManager
         from models.asset import ContextType

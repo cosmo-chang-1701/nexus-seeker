@@ -43,7 +43,7 @@ from market_analysis.gex_wall_depth import (
     is_wall_depth_sufficient,
     thin_wall_threshold,
 )
-from market_analysis.payout_coverage import payout_coverage, short_put_collateral
+from market_analysis.payout_coverage import short_put_collateral
 from market_analysis.squeeze_entry.evaluator import (
     SqueezeEvaluation,
     apply_channel_stop,
@@ -872,20 +872,13 @@ def create_strategic_dash_embed(
     nav_data: Optional[Dict[str, Any]] = None,
     spy_price: Optional[float] = None,
     market_regime: Optional[str] = None,
-    *,
-    payout_threshold: Optional[float] = None,
 ) -> discord.Embed:
     """
     建構戰略看板 (Strategic Dashboard) Embed（純呈現，不做網路 I/O）。
 
-    `payout_threshold`（安全提領紅線）應由 async 呼叫端以
-    `asyncio.to_thread(get_safety_payout_threshold)` 先行讀取後傳入；未傳入時才在
-    此同步讀取 SQLite（僅供既有測試與直接呼叫相容），event loop 上的呼叫端不得
-    依賴此後備路徑。
-
     欄位（共兩個）：
-    1. 🏁 提領跑道：NAV（按市價）、現金儲備、跑道、期權 Theta、安全提領紅線
-       （可動用現金 = 現金儲備 + 現金等價物市值 − Short Put 擔保金）。
+    1. 🏁 提領跑道：NAV（按市價）、現金儲備、跑道、期權 Theta、可動用現金
+       （= 現金儲備 + 現金等價物市值 − Short Put 擔保金）。
     2. 🛡️ 組合風險精算：Beta-Delta（名目與 NAV 占比）、Vanna 壓力、體制避險狀態。
     不提供 SPY 買賣建議：現金帳戶無法放空，避險以兩級體制避險推播為準。
     """
@@ -905,11 +898,6 @@ def create_strategic_dash_embed(
     daily_expense = monthly_expense / 30.0 if monthly_expense > 0 else 0.0
     coverage_pct = (daily_theta / daily_expense * 100) if daily_expense > 0 else 100.0
     cash_reserve = _safe_float(user_ctx.cash_reserve)
-
-    if payout_threshold is None:
-        from market_analysis.trading_orchestration import get_safety_payout_threshold
-
-        payout_threshold = get_safety_payout_threshold()
 
     # NAV 按市價：現金 + 現貨市值 + 期權市值 (賣方為負債)，見
     # ReportsMixin.get_market_nav。未提供 nav_data 時顯示 `--` (不再用成本
@@ -962,26 +950,17 @@ def create_strategic_dash_embed(
         else 0.0
     )
     if cash_reserve <= 0 and _cash_eq <= 0:
-        runway_rows.append(
-            f"安全提領紅線: {_w}${payout_threshold:,.0f}{_z}"
-            "｜可動用現金 --（未設定現金儲備）"
-        )
+        runway_rows.append("可動用現金 --（未設定現金儲備）")
     else:
-        _usable_cash, _payout_surplus = payout_coverage(
-            cash_reserve + _cash_eq, _put_collateral, payout_threshold
-        )
+        _usable_cash = cash_reserve + _cash_eq - _put_collateral
+        _usable_sign = "−" if _usable_cash < 0 else ""
         _eq_txt = f"＋現金等價物 ${_cash_eq:,.0f}" if _cash_eq > 0 else ""
         runway_rows.append(
-            f"安全提領紅線: {_w}${payout_threshold:,.0f}{_z}"
-            f"｜可動用現金 {_w}${_usable_cash:,.0f}{_z}"
+            f"可動用現金 {_w}{_usable_sign}${abs(_usable_cash):,.0f}{_z}"
             f"（現金儲備 ${cash_reserve:,.0f}{_eq_txt} − Short Put 擔保金 ${_put_collateral:,.0f}）"
         )
-        if _payout_surplus < 0:
-            runway_rows.append(
-                f"{_y}❌ 低於紅線 ${-_payout_surplus:,.0f}：擔保金解鎖前暫停新 CSP{_z}"
-            )
-        else:
-            runway_rows.append(f"✅ 高於紅線 ${_payout_surplus:,.0f}")
+        if _usable_cash < 0:
+            runway_rows.append(f"{_y}⚠️ 擔保金超過現金{_z}")
 
     _add_ansi_field_safely(
         embed, "🏁 提領跑道 (Withdrawal Runway)", _ansi_tree_lines(runway_rows)

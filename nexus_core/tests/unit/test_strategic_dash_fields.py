@@ -36,11 +36,7 @@ def _ctx(
 
 def _build(ctx: Any, **kw: Any) -> Any:
     kw.setdefault("vix_spot", 20.0)
-    with patch(
-        "market_analysis.trading_orchestration.get_safety_payout_threshold",
-        lambda: 13000.0,
-    ):
-        return create_strategic_dash_embed(ctx, {}, **kw)
+    return create_strategic_dash_embed(ctx, {}, **kw)
 
 
 def _field(embed: Any, name: str) -> str:
@@ -116,20 +112,21 @@ def _nav(ce: float) -> Dict[str, Any]:
     return {"nav": 50000.0, "cash_equivalent_value": ce}
 
 
-def test_payout_counts_cash_equivalents() -> None:
+def test_usable_cash_counts_cash_equivalents() -> None:
     text = _field(_build(_ctx(cash=5000.0), nav_data=_nav(20000.0)), _RUNWAY)
     assert "可動用現金 $25,000" in text
     assert "現金等價物 $20,000" in text
-    assert "✅ 高於紅線 $12,000" in text
+    assert "紅線" not in text
 
 
-def test_payout_no_cash_equivalent_omits_part() -> None:
+def test_usable_cash_no_cash_equivalent_omits_part() -> None:
     text = _field(_build(_ctx(cash=5000.0), nav_data=_nav(0.0)), _RUNWAY)
     assert "現金等價物" not in text
-    assert "❌ 低於紅線 $8,000" in text
+    assert "可動用現金 $5,000" in text
+    assert "紅線" not in text
 
 
-def test_payout_unset_rules() -> None:
+def test_usable_cash_unset_rules() -> None:
     unset = _field(_build(_ctx(cash=0.0), nav_data=_nav(0.0)), _RUNWAY)
     assert "可動用現金 --（未設定現金儲備）" in unset
     only_eq = _field(_build(_ctx(cash=0.0), nav_data=_nav(20000.0)), _RUNWAY)

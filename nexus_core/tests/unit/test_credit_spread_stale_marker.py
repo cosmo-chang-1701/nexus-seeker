@@ -50,7 +50,6 @@ def _macro(**over: Any) -> dict[str, Any]:
         "fear_greed": 48.0,
         "uer": 4.0,
         "sahm_rule": 0.1,
-        "payout_threshold": 13000.0,
         "short_gamma_critical": False,
         "recession_warning": False,
         "fedwatch_probability": 0.3,

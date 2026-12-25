@@ -48,7 +48,6 @@ def _macro(**over: Any) -> dict[str, Any]:
         "fear_greed": 48.0,
         "uer": 4.0,
         "sahm_rule": 0.1,
-        "payout_threshold": 13000.0,
         "short_gamma_critical": False,
         "recession_warning": False,
         "fedwatch_probability": 0.3,
@@ -228,10 +227,10 @@ def test_complacency_skips_fallback_fedwatch() -> None:
 
 def test_complacency_line_is_last_tree_node() -> None:
     text = _render(vix=15.4, us10y=5.23)
-    assert "├─ 安全提領紅線" in text
+    assert "├─ 曝險降速器" in text
     assert "└─ ⚠ 低波自滿" in text
-    assert "└─ 安全提領紅線" not in text
-    assert "└─ 安全提領紅線" in _render(vix=18.0)
+    assert "└─ 曝險降速器" not in text
+    assert "└─ 曝險降速器" in _render(vix=18.0)
 
 
 def test_spy_buffer_suffix_hidden_when_ratio_out_of_range() -> None:
