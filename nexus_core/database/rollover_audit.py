@@ -23,13 +23,12 @@ logger = logging.getLogger(__name__)
 _DEFAULT_QUERY_LIMIT = 20
 
 # `delivery_status` 取值。QUEUED 代表 `notify()` 回報已排入推播佇列，不保證 Discord
-# 送達；佇列寫入失敗（只記 log），或在 `notify()` 的 leader 檢查之後、`queue_dm`
-# 寫入之前失去 leader（`queue_dm` 略過）時仍記 QUEUED。
+# 送達。
 DELIVERY_QUEUED = "QUEUED"
 # 被乾跑旗標攔下，未推播。
 DELIVERY_DRY_RUN = "DRY_RUN"
-# `notify()` 回傳 False、未入列：頻道於派發途中（通過預檢之後）被關閉，或實例於
-# 派發途中已非 leader（派發任務開頭即略過非 leader，故僅限執行途中失去 leader）。
+# `notify()` 回傳 False、未入列：頻道於派發途中（通過預檢之後）被關閉、實例於
+# 派發途中已非 leader，或佇列寫入失敗且暫存區已滿。
 DELIVERY_NOT_QUEUED = "NOT_QUEUED"
 
 
