@@ -22,18 +22,19 @@ logger = logging.getLogger(__name__)
 def add_pending_notification(
     user_id: int, content: Optional[str] = None, embed_dict: Optional[dict] = None
 ) -> Any:
-    """將待發送通知存入資料庫"""
-    try:
-        embed_json = json.dumps(embed_dict) if embed_dict else None
-        execute_write(
-            """
-            INSERT INTO pending_notifications (user_id, content, embed_json)
-            VALUES (?, ?, ?)
-        """,
-            (user_id, content, embed_json),
-        )
-    except Exception as e:
-        logger.error(f"儲存待發送通知失敗: {e}")
+    """將待發送通知存入資料庫。
+
+    失敗直接拋例外：呼叫端（`bot.queue_dm`）必須知道這則通知沒有入列，
+    否則會寫下「今日已送」的去重旗標而永久遺失。
+    """
+    embed_json = json.dumps(embed_dict) if embed_dict else None
+    execute_write(
+        """
+        INSERT INTO pending_notifications (user_id, content, embed_json)
+        VALUES (?, ?, ?)
+    """,
+        (user_id, content, embed_json),
+    )
 
 
 def get_pending_notifications(

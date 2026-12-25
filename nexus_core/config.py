@@ -182,7 +182,7 @@ ENABLE_REGIME_EVALUATION_LOG = (
     get_env_or_secret("ENABLE_REGIME_EVALUATION_LOG", "true").lower() == "true"
 )
 
-# notify() 回報已入列（不保證佇列寫入成功或 Discord 送達）的可行動通知之前向蒐集
+# notify() 回報已入列（不保證 Discord 送達）的可行動通知之前向蒐集
 # (services/notification_dispatch_recorder.py)，只在 leader 實例記錄。
 # 評估各通知頻道「照做 vs 持有」對 Sortino / MDD / CVaR 的影響的唯一資料來源。
 ENABLE_NOTIFICATION_DISPATCH_LOG = (

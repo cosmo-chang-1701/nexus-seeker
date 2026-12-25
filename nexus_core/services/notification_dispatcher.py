@@ -78,9 +78,12 @@ async def notify(
         if already_sent:
             return False
     if message is None:
-        await bot.queue_dm(user_id, embed=embed)
+        queued = await bot.queue_dm(user_id, embed=embed)
     else:
-        await bot.queue_dm(user_id, message=message, embed=embed)
+        queued = await bot.queue_dm(user_id, message=message, embed=embed)
+    # 只有明確的 False 代表沒入列（CLI 與測試替身回傳 None／mock 視為成功）
+    if queued is False:
+        return False
     if dedup_key is not None:
         await database.save_kv_cache(dedup_key, True)
     if record is not None:
@@ -112,7 +115,8 @@ async def notify_many(
         if already_sent:
             return False
     for embed in embeds:
-        await bot.queue_dm(user_id, embed=embed)
+        if await bot.queue_dm(user_id, embed=embed) is False:
+            return False
     if dedup_key is not None:
         await database.save_kv_cache(dedup_key, True)
     if record is not None:

@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 
 DISCORD_CONTENT_LIMIT = 2000
 DISCORD_EMBED_DESCRIPTION_LIMIT = 4000
+# 待發送通知寫入失敗時的重試間隔（秒）
+DM_ENQUEUE_RETRY_DELAYS: tuple[float, ...] = (0.5, 2.0)
 
 
 def _split_plain_text(text: str, max_len: int) -> list[str]:
@@ -133,32 +135,55 @@ class NexusBot(commands.Bot):
         self._is_closing = False
         self._setup_done = False
 
+    async def _enqueue_dm(
+        self, user_id: int, content: str | None, embed_dict: Optional[Dict[str, Any]]
+    ) -> bool:
+        """寫入一則待發送通知；確定沒寫進去回 False。
+
+        寫入失敗代表交易未提交，可安全重試。`TimeoutError` 例外：寫入 worker 可能
+        之後才提交，結果不明，不重試、直接往上拋（呼叫端視為「可能已入列」）。
+        """
+        for delay in (*DM_ENQUEUE_RETRY_DELAYS, None):
+            try:
+                await asyncio.to_thread(
+                    add_pending_notification, user_id, content, embed_dict
+                )
+                return True
+            except TimeoutError:
+                raise
+            except Exception as exc:
+                if delay is None:
+                    logger.error(f"儲存待發送通知失敗 (uid={user_id}): {exc}")
+                    return False
+                logger.warning(f"儲存待發送通知失敗，重試 (uid={user_id}): {exc}")
+                await asyncio.sleep(delay)
+        return False
+
     async def queue_dm(
         self,
         user_id: int,
         message: str | None = None,
         embed: discord.Embed | None = None,
-    ) -> Any:
+    ) -> bool:
         """將私訊任務加入持久化佇列，並喚醒發送工人
 
         為了支援 Swarm start-first / 藍綠部署，本方法僅允許 leader instance 寫入列隊。
+        回傳是否整則入列；非 leader 或寫入失敗回 False（分段訊息任一段失敗即停止）。
         """
         if not self._is_leader_instance:
-            return
+            return False
         from cogs.embed_builder import create_info_embed
 
         # 如果只有訊息且沒有 Embed，則將其封裝進 Embed
         if message and not embed:
             for chunk in _split_discord_text(message, DISCORD_EMBED_DESCRIPTION_LIMIT):
                 chunk_embed = create_info_embed("Nexus Seeker 通知", chunk)
-                await asyncio.to_thread(
-                    add_pending_notification,
-                    user_id,
-                    None,
-                    cast(Any, chunk_embed.to_dict()),
-                )
-            self.message_signal.set()
-            return
+                if not await self._enqueue_dm(
+                    user_id, None, cast(Any, chunk_embed.to_dict())
+                ):
+                    return False
+                self.message_signal.set()
+            return True
 
         # 如果有 Embed 且超長，將其拆分後遞迴加入列隊
         if embed and _get_embed_length(embed) > 5500:
@@ -175,12 +200,13 @@ class NexusBot(commands.Bot):
                     if view_info is not None and idx == last_idx:
                         setattr(s_embed, "_view", view_info)
                     # 只有第一個 Split Embed 帶有原始訊息文字，避免重複發送
-                    await self.queue_dm(
+                    if not await self.queue_dm(
                         user_id,
                         message=message if idx == 0 else None,
                         embed=s_embed,
-                    )
-                return
+                    ):
+                        return False
+                return True
 
         embed_dict: Optional[Dict[str, Any]] = (
             cast(Any, embed.to_dict()) if embed else None
@@ -192,9 +218,11 @@ class NexusBot(commands.Bot):
         ):
             embed_dict["_view"] = getattr(embed, "_view")
         # 1. 存入資料庫 (持久化)
-        await asyncio.to_thread(add_pending_notification, user_id, message, embed_dict)
+        if not await self._enqueue_dm(user_id, message, embed_dict):
+            return False
         # 2. 喚醒發送工人
         self.message_signal.set()
+        return True
 
     async def setup_hook(self) -> None:
         if self._setup_done:
