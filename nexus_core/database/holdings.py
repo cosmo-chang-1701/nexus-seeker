@@ -1,10 +1,12 @@
-from typing import Any, Optional
+from dataclasses import dataclass
+from typing import Any, Mapping, Optional
 import math
 import sqlite3
 import json
 
 from database.connection import (
     execute_write,
+    execute_write_many_async,
     execute_write_rowcount,
     get_read_connection,
 )
@@ -125,6 +127,56 @@ def get_holding_quantities_strict(user_id: int) -> dict[str, Optional[float]]:
         total = previous + quantity
         result[key] = total if math.isfinite(total) else None
     return result
+
+
+@dataclass(frozen=True)
+class HoldingSlotRow:
+    """單一現貨持倉列的數量與長期持有標記；quantity 為 None 代表未知。"""
+
+    symbol: str
+    quantity: Optional[float]
+    buy_and_hold: bool
+
+
+def get_holding_slot_rows_strict(user_id: int) -> list[HoldingSlotRow]:
+    """嚴格讀取使用者的現貨持倉列；DB 例外直接拋出，由呼叫端視為未知。"""
+    conn = get_read_connection()
+    try:
+        rows = conn.execute(
+            "SELECT symbol, metadata, buy_and_hold FROM assets "
+            "WHERE user_id = ? AND context_type = 'HOLDING' ORDER BY symbol",
+            (user_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [
+        HoldingSlotRow(
+            symbol=str(symbol).upper(),
+            quantity=_strict_quantity(raw_metadata),
+            buy_and_hold=flag == 1,
+        )
+        for symbol, raw_metadata, flag in rows
+    ]
+
+
+async def set_buy_and_hold_flags(user_id: int, flags: Mapping[str, bool]) -> int:
+    """批次設定使用者現貨持倉的長期持有標記；回傳影響筆數。"""
+    if not flags:
+        return 0
+    params = [
+        (1 if flag else 0, user_id, symbol.upper()) for symbol, flag in flags.items()
+    ]
+    rowcounts = await execute_write_many_async(
+        [
+            (
+                "UPDATE assets SET buy_and_hold = ?, updated_at = CURRENT_TIMESTAMP "
+                "WHERE user_id = ? AND symbol = ? AND context_type = 'HOLDING'",
+                params,
+                True,
+            )
+        ]
+    )
+    return sum(rowcounts)
 
 
 def delete_holding(user_id: int, symbol: str) -> bool:
