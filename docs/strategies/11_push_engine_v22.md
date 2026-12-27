@@ -716,11 +716,27 @@ $$
 | 實推（LIVE） | 30D MDD 守門燈號、戰報欄位與黃／紅燈推播（守門組門檻；黃燈倉位文字取收盤持久化的進場組且模式為自動切換，不看即時體制）；T+1 准入卡的第一段股數、槽位與黃燈標籤；**通道 1 確認期自選評估與卡片**（§3.9，含動態評分、段位／槽位，惟因 UOA 掃單階梯未接線實際不出 `ENTRY`）；**通道 2（`STAGE0`）尾盤期與通道 3（`RS_LEADER`）確認期自選掃描與卡片**（§3.9，含體制 B 雙軌合併上限與跨通道預算守門；惟如前段所述，擴張組只在即時體制 A 生效，體制 B 與通道 2／3 擴張參數在現行切換規則下實際不可達）；**通道 4 短線雙週期反轉共振（`CH4_DUAL_RESONANCE`）新倉進場掃描與卡片**（§3.9，含跨通道權益預算與總經 48h→8h 縮窗豁免門檻）；**通道 1／2／3 追蹤持倉出場與通道 4 持倉守護**（§3.8：`evaluate_tail_confirmation`、`evaluate_rs_leader_regime_exit`、`evaluate_stage0_time_stop`、`evaluate_post_close_breakdown`／`ACTION_BREAKDOWN_EXECUTE`，以及通道 4 保本卡（基準／擴張 2.5%，基準組路徑 A 為 3.0%）、T+3／T+4 時間停損、總經尾盤例外、MDD 強平；決策同步寫入日誌） |
 | 僅純函式（無執行期呼叫端） | CC 開倉 Delta 區間（0.20–0.25 → 0.25–0.30；CC 平倉規則兩組相同） |
 
-### 2.25 個股倉位分級：5 檔硬頂、Tier 2 與升級（`position_tiers.py`，尚未接線）
+### 2.25 個股倉位分級：5 檔硬頂、Tier 2 與升級（`position_tiers.py`，僅 5 檔硬頂已接線）
 
-> **尚未接線**：以下為無 I/O 純函式，目前沒有任何呼叫端，不影響任何推播。
+> **接線狀態**：僅**全帳戶個股 5 檔硬頂**（`check_total_stock_slots`，經 `services/stock_slot_service.py::check_stock_slot`）已接線。**尚未接線**：Tier 2 進場、Tier 2 與第 0 段探針的子上限、升級 Tier 1；通道 2 另維持自身的 2 檔上限（§2.11）。
 
-- **5 檔硬頂**：計槽 = Tier 1（含留存舊 Tier 1）+ Tier 2 + 第 0 段探針，以標的去重（多層以 Tier 1 計），股數 $\neq 0$ 或缺值即計；不含 `SPY`、`QQQ`、`BOXX`。$\ge 5$ 一律阻擋新標的。子上限：Tier 2 最多 2 檔、探針共用 1 槽。
+#### 已接線：全帳戶個股 5 檔硬頂
+
+- **閘門路徑**：通道 1（新倉與加碼）、通道 2（`STAGE0`）、通道 3（`RS_LEADER`）、通道 4 的進場卡（`push_engine_ch1.py::_send_entry_card`），以及 T+1 進場卡（`wall_break_entry.py::plan_t1_funding`）。
+- **未閘門**：`SHORT_ENTRY`（做空進場訊號，目前由 `SHORT_ENTRY_DRY_RUN` 限為乾跑）未經本閘門，**關閉該旗標前必須先接上**。出場、停損、Covered Call 與核心輪動一律不受閘門限制。
+- **計入範圍**：已登記的現貨持倉（長期持有除外）、最近 4 個日曆日內尚未消化的推播引擎進場卡，以及同一期間尚未鏡像成卡的 T+1 P1 實推。未標記的持倉一律計入，含空頭與股數不明者。待評估標的自身的待登記卡片或實推紀錄不視為「已占槽位」，不能藉此繞過上限。
+- **不計入**：`SPY`、`QQQ`、現金等價物（如 `BOXX`）、槓桿／反向 ETF（`SLOT_EXCLUDED_SYMBOLS`；未列名的 ETF 一律當個股計），以及標記長期持有的持倉（`assets.buy_and_hold`，遷移 v115）。
+- **阻擋代碼**：`BLOCK_STOCK_SLOT_CAP`（已達 5 檔）、`BLOCK_BUY_AND_HOLD_SYMBOL`（長期持有標的不另開戰術倉，引擎不對其發新進場卡）、`BLOCK_HOLDINGS_UNKNOWN`（持倉、進場卡或 T+1 紀錄讀取失敗，不開新倉）。`BLOCK_TIER2_UPGRADE_REQUIRED`（既有 Tier 2 標的不得直接以 Tier 1 進場）僅由含子上限的 `check_new_stock_slot` 回傳，目前實盤路徑不會出現。
+- **阻擋後行為**：通道 1–4 只記 log、不發私訊；T+1 被擋的卡改發 P2 觀察卡並附原因。
+- **長期持有標記**：以 `/add_holding`、`/edit_holding` 或 `/dash` 的按鈕設定；股數歸零時清除。
+- **部位層級**：引擎持倉與進場卡記錄 `position_tier`；`STAGE0` 為 `STAGE0_A`（含遷移回填的既有列），其餘為 `TIER1_ATTACK`。
+- **保守面副作用**：買進後很快賣出的個股，仍可能占槽到 4 日回看期滿；已持有 4 檔時，兩個尚未成交的訊號會互相阻擋；任一筆對應不到事件的 T+1 紀錄會阻擋所有新倉，直到超出回看期。
+- **部署後確認**：`schema_versions` 的 `MAX(version)` 應為 115（遷移執行器遇鎖定錯誤只記 log 後繼續）。
+
+#### 分級規則（Tier 2 與升級尚未接線）
+
+
+- **5 檔硬頂**：計槽 = Tier 1（含留存舊 Tier 1）+ Tier 2 + 第 0 段探針，以標的去重（多層以 Tier 1 計），股數 $\neq 0$ 或缺值即計；不含上述不計入的標的與長期持有持倉。$\ge 5$ 一律阻擋新標的。子上限：Tier 2 最多 2 檔、探針共用 1 槽。
 - **Tier 2 上限**（佔 NAV）：單檔 `HIGH_COMPRESSION_BREAKOUT` 1.5%、`MTF_PS_PULLBACK` 3.0%；合計名目 5.0%；單筆風險 0.25%、兩檔合計 0.45%。股數：
 
 $$
@@ -1641,7 +1657,8 @@ flowchart TD
 ## 6. 核心程式碼檔案路徑關聯
 
 - `nexus_core/market_analysis/push_engine/router.py`：`route_regime()`、`compute_spx_buffer_pct()`、`is_channel4_force_liquidate()`、`RegimeDecision`（第二層體制路由，含體制 B 淺負／深負分區與通道 4 強平判定）。
-- `nexus_core/market_analysis/push_engine/position_tiers.py`：`check_new_stock_slot()`、`evaluate_tier2_gate()`、`size_tier2_order()`、`evaluate_tier2_upgrade()`、`rank_weakest_tier1()`（尚未接線，§2.25；測試 `nexus_core/tests/unit/test_position_tiers.py`）。
+- `nexus_core/market_analysis/push_engine/position_tiers.py`：`check_new_stock_slot()`、`evaluate_tier2_gate()`、`size_tier2_order()`、`evaluate_tier2_upgrade()`、`rank_weakest_tier1()`（僅總檔數硬頂已接線，Tier 2 與升級尚未接線，§2.25；測試 `nexus_core/tests/unit/test_position_tiers.py`）。
+- `nexus_core/services/stock_slot_service.py`：`check_stock_slot()`（實盤進場路徑共用的 5 檔硬頂檢查，§2.25）
 - `nexus_core/market_analysis/regime_allocation.py`：`confirm_regime()`、`confirm_critical_zone()`、`resolve_action_regime()`、`classify_spx_flip_buffer()`、`resolve_allocation_target()`、`plan_core_rotation()`、`plan_boxx_sweep()`、`rotation_plan_violations()`、`plan_entry_funding()`（§2.26、§2.16）
 - `nexus_core/services/core_rotation_service.py`：`load_rotation_market_context()`、`load_live_market_context()`、`resolve_user_allocation()`、`fund_entry()`、`decide_core_rotation()`（§2.26）
 - `nexus_core/services/core_rotation_target_tracker.py`：目標識別追蹤與同日資金指令帳本（§2.26）
