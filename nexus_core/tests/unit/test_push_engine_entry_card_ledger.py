@@ -102,6 +102,7 @@ async def test_ch1_stage1_sent_records_exact_card(c: Ch1Harness) -> None:
         put_wall_at_entry=90.0,
         breakout_wall=108.0,
         entry_low=97.5,
+        position_tier="TIER1_ATTACK",
     )
     c.base.mocks["notify"].assert_awaited_once()
 
@@ -298,6 +299,7 @@ async def test_stage0_sent_records_exact_card(c: Ch1Harness) -> None:
         put_wall_at_entry=88.0,
         breakout_wall=None,
         entry_low=92.0,
+        position_tier="STAGE0_A",
     )
 
 
@@ -334,6 +336,7 @@ async def test_rs_leader_sent_records_exact_card(c: Ch1Harness) -> None:
         put_wall_at_entry=90.0,
         breakout_wall=ev.breakout_wall,
         entry_low=101.0,
+        position_tier="TIER1_ATTACK",
     )
 
 
@@ -379,6 +382,7 @@ async def test_ch4_sent_records_exact_card(
         put_wall_at_entry=92.0,
         breakout_wall=ev.new_call_wall,
         entry_low=97.5,
+        position_tier="TIER1_ATTACK",
     )
 
 

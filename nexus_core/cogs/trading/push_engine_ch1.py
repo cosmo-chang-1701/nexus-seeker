@@ -35,6 +35,8 @@
   由宿主 Cog 判定並於單輪內快取）；影子評估使用同一組。
 - 進場卡籌資：BOXX 下限取自共用配置目標，依序動用現金、下限以上的 BOXX、未鎖定的
   SPY／QQQ；送卡前記同日資金帳本，未送達即撤銷。配置或籌資未知一律不出卡。
+- 個股槽位：四個通道送進場卡前（記資金帳本之前）一律經 `check_stock_slot`（全帳戶 5 檔硬頂、
+  長期持有標的不另開倉）；持倉讀取失敗即不出卡。出場卡不受此限。
 """
 
 from __future__ import annotations
@@ -180,6 +182,7 @@ from services.push_engine_ch1_inputs import (
     load_ch1_market_snapshot,
 )
 from services.push_engine_ch4_pathc_inputs import load_path_c_market_data
+from services.stock_slot_service import check_stock_slot
 from services.wall_break_entry_service import funding_orders, ledger_quantities
 
 if TYPE_CHECKING:
@@ -773,11 +776,15 @@ class Ch1DryRunPhases:
         dedup_key: str,
         on_sent: Callable[[], Awaitable[None]],
     ) -> Optional[GateDecision]:
-        """先記資金指令帳本再送卡；卡片未送達即撤銷。回傳 None 代表未送卡。"""
+        """過個股槽位檢查後先記資金指令帳本再送卡；卡片未送達即撤銷。回傳 None 代表未送卡。"""
         symbol = request.symbol
         assert symbol is not None  # 進場卡一定帶標的
         refusal: Optional[str] = None
-        if any(
+        # 新倉與加碼都檢查；已計入槽位的標的本就放行
+        slot = await check_stock_slot(user_id, symbol)
+        if not slot.allowed:
+            refusal = slot.reason
+        elif any(
             leg.card_id == dedup_key for leg in funding.allocation.funding_ledger.legs
         ):
             refusal = "本卡今日已發出資金指令，不重複出卡"
@@ -1843,6 +1850,7 @@ class Ch1DryRunPhases:
                 put_wall_at_entry=_pos(snap.put_wall),
                 breakout_wall=_pos(breakout_wall),
                 entry_low=_pos(snap.intraday_low),
+                position_tier=push_state.default_position_tier(channel),
             )
             await self._record_entry_card(tick, user_id, card)
 
