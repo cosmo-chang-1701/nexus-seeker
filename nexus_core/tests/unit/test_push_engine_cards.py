@@ -914,3 +914,11 @@ def test_p1_stage0_without_walls_renders_stop_and_rebound_target() -> None:
         card.items[5]
         == "現價 $100.00 / 停損價 $95.00 / 反彈目標 $110.00 / Session VWAP $99.50"
     )
+
+
+def test_p1_sizing_note_appended_to_item4_only() -> None:
+    plain = _p1()
+    noted = _p1(sizing_note="建議股數 47（瓶頸：原通道股數）")
+    assert noted.items[3] == f"{plain.items[3]} ｜ 建議股數 47（瓶頸：原通道股數）"
+    assert noted.items[:3] == plain.items[:3]
+    assert noted.items[4:] == plain.items[4:]

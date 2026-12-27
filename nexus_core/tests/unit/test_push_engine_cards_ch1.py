@@ -298,3 +298,34 @@ def test_ch1_p2_sto_provisional_cap_card() -> None:
     assert "通道 1" in text
     assert "PROVISIONAL_CAP_WARNING" in text
     assert "$112" in text
+
+
+def test_p1_slow_bull_uses_target_shares_when_sized() -> None:
+    over: dict[str, Any] = {
+        "entry_kind": "SLOW_BULL_EXEMPT",
+        "slow_bull_exempt": True,
+        "target_shares": 12,
+    }
+    funding = FundingInstruction(plan=_boxx_plan(11), buy_shares=12, limit_price=100.0)
+    compliance = ComplianceSnapshot(
+        is_odd_lot=True,
+        active_trades_today=0,
+        has_long_stopout_today=False,
+        stage0_count=0,
+        rs_leader_count=0,
+    )
+
+    def card(**extra: Any) -> P1CardPayload:
+        return build_p1_card(
+            _eval(**over, **extra),
+            generated_at=NOW,
+            funding=funding,
+            compliance=compliance,
+            nav=100_000.0,
+            is_add_on=False,
+        )
+
+    assert "慢牛豁免建倉（30 股）" in card().items[0]
+    sized = card(sizing_note="建議股數 12")
+    assert "慢牛豁免建倉（12 股）" in sized.items[0]
+    assert sized.items[3].endswith("｜ 建議股數 12")

@@ -482,3 +482,9 @@ def test_ch4_breakeven_trigger_pct(
 def test_catalyst_momentum_green_dot_requires_positive_d(d: Optional[float]) -> None:
     assert MomentumSnapshot(d=d, d_green_dot=True).d_catalyst_momentum_ok is False
     assert MomentumSnapshot(d=1.0, d_green_dot=True).d_catalyst_momentum_ok is True
+
+
+def test_entry_evaluation_sizing_note_is_last_and_defaults_none() -> None:
+    fields = dataclasses.fields(EntryEvaluation)
+    assert fields[-1].name == "sizing_note"
+    assert fields[-1].default is None
