@@ -197,7 +197,7 @@ async def test_t1_aggressive_state_regime_b_is_baseline() -> None:
     with selector():
         card = await _t1_card(spot=585.0)
     assert card.tier == "P2"
-    assert "30% 第一段（30 股）" in card.unlock_lines[0]
+    assert "30% 第一段（上限 30 股）" in card.unlock_lines[0]
 
 
 # ════════════════════════════════════════════════════════════════════

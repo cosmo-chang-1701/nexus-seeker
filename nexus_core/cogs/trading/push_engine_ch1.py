@@ -37,6 +37,9 @@
   SPY／QQQ；送卡前記同日資金帳本，未送達即撤銷。配置或籌資未知一律不出卡。
 - 個股槽位：四個通道送進場卡前（記資金帳本之前）一律經 `check_stock_slot`（全帳戶 5 檔硬頂、
   長期持有標的不另開倉）；持倉讀取失敗即不出卡。出場卡不受此限。
+- 進場股數與停損：四個通道在原有檢核與原股數籌資都通過後，一律經 `_size_entry_card`
+  （`entry_sizing.py` 三取小＋日線停損，通道 2 沿用自身停損）。股數不高於原通道股數、停損不低於
+  原通道停損；任一輸入缺值即不出卡。卡片、籌資帳本、進場卡帳本與同輪預留共用同一組數值。
 """
 
 from __future__ import annotations
@@ -46,9 +49,10 @@ import json
 import logging
 import math
 import numbers
+import re
 import time
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -132,13 +136,22 @@ from market_analysis.push_engine.common import (
     DataQuality,
     EntryEvaluation,
     max_loss_pct_of_nav,
+    risk_reward_ratio,
+)
+from market_analysis.push_engine.entry_sizing import (
+    EntrySizingInputs,
+    SizedEntry,
+    SizingLimits,
+    compute_daily_stop,
+    resolve_sizing_limits,
+    size_entry,
 )
 from market_analysis.hy_oas_throttle import (
     TIER_NORMAL,
     HyOasState,
     resolve_throttle_caps,
 )
-from market_analysis.mdd_guard import STATE_RED
+from market_analysis.mdd_guard import STATE_RED, STATE_YELLOW
 from market_analysis.regime_allocation import EntryFundingPlan
 from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
@@ -163,6 +176,7 @@ from market_analysis.push_engine.sto_cap import (
 from services import mdd_guard_service
 from services.account_snapshot import AccountSnapshot, load_account_snapshot
 from services.bounded_cache import BoundedCache
+from services.entry_sizing_service import load_entry_sizing_inputs
 from services.core_rotation_service import (
     RotationMarketContext,
     UserAllocation,
@@ -217,6 +231,14 @@ CH2_MAX_SYMBOLS_PER_TICK = 12
 _SUPPORT_TOUCH_MAX_DIST_PCT = 1.5
 CH1_SNAPSHOT_TIMEOUT_SECONDS = 30.0
 CH1_ACCOUNT_TIMEOUT_SECONDS = 15.0
+# 日線停損的最小寬度（%）：通道 1／3 與通道 4；通道 2 沿用自身停損
+SIZING_MIN_STOP_WIDTH_PCT = 2.0
+SIZING_CH4_MIN_STOP_WIDTH_PCT = 2.5
+# 評估器文字中的通道層級上限（本筆實際上限可能更緊）
+_CH4_LIMIT_TEXT = re.compile(r"名目.*≤|單筆風險\s*≤")
+_CH4_LIMIT_LABEL = "［通道層級上限］"
+# 評估器文字中提及股數者；股數或停損改變後即過期
+_SHARE_COUNT_TEXT = re.compile(r"股數|\d\s*股")
 OPEX_REEVAL_MAX_PER_TICK = 6
 OPEX_EXPIRE_DAYS = 14
 ARCHIVE_WINDOW = timedelta(minutes=15)
@@ -688,6 +710,185 @@ class _EntryFunding:
         return None if target is None else target.boxx_floor * 100.0
 
 
+@dataclass(frozen=True)
+class _Sizing:
+    """單筆進場的股數計算結果；evaluation 為 None 代表不出卡（原因見 reasons）。"""
+
+    limits: Optional[SizingLimits]
+    evaluation: Optional[EntryEvaluation]
+    reasons: tuple[str, ...]
+    # 三取小的各候選股數，僅供診斷紀錄（不上卡）
+    candidates: Mapping[str, int] = field(default_factory=dict)
+
+
+def _sizing_card_note(sized: SizedEntry, limits: SizingLimits) -> str:
+    """卡片股數說明：只寫建議股數與以 % NAV 表示的瓶頸，不列其他候選股數。"""
+    labels = {
+        "legacy": "原通道股數",
+        "risk": f"單筆風險 {limits.max_risk_pct:.2f}% NAV",
+        "batch": f"首批上限 {limits.batch_cap_pct:.1f}% NAV",
+        "single_name": f"單一個股上限 {limits.single_name_cap_pct:.1f}% NAV",
+    }
+    bottleneck = labels.get(sized.bottleneck or "", _MISSING)
+    note = f"建議股數 {sized.shares}（瓶頸：{bottleneck}）"
+    if limits.halved:
+        note += f"；半額：{'、'.join(limits.halve_reasons)}"
+    return note
+
+
+def _sized_diag(diag: dict[str, Any], sizing: _Sizing) -> dict[str, Any]:
+    """以定股後的數值改寫診斷；回踩即時 R/R 另保留評估器原值。"""
+    assert sizing.evaluation is not None
+    rr = _json_safe(sizing.evaluation.rr)
+    sized = {**diag, "rr": rr, "sizing_candidates": dict(sizing.candidates)}
+    retest = diag.get("retest")
+    if retest is not None and retest.get("live_rr") is not None:
+        sized["retest"] = {
+            **retest,
+            "live_rr": rr,
+            "evaluator_live_rr": retest["live_rr"],
+        }
+    return sized
+
+
+def _restate_texts(
+    texts: tuple[str, ...],
+    old_shares: int,
+    new_shares: int,
+    old_stop: float,
+    new_stop: float,
+) -> tuple[str, ...]:
+    """改寫「停損、股數」句；其餘提及原股數的句子移除（由股數說明取代）。"""
+    if old_shares == new_shares and old_stop == new_stop:
+        return texts
+    stale = f"停損 ${old_stop:.2f}、{old_shares} 股"
+    fresh = f"停損 ${new_stop:.2f}、{new_shares} 股"
+    restated: list[str] = []
+    for text in texts:
+        if stale in text:
+            restated.append(text.replace(stale, fresh))
+        elif _SHARE_COUNT_TEXT.search(text) is None:
+            restated.append(text)
+    return tuple(restated)
+
+
+def _sized_evaluation(
+    evaluation: EntryEvaluation,
+    legacy_shares: int,
+    spot: float,
+    account: AccountSnapshot,
+    limits: SizingLimits,
+    inputs: EntrySizingInputs,
+) -> _Sizing:
+    """以三取小股數與最終停損改寫評估結果；任一值缺漏即不出卡。"""
+
+    def _refuse(reason: str) -> _Sizing:
+        return _Sizing(limits, None, (reason,))
+
+    entry = evaluation.entry_price
+    channel_stop = evaluation.stop_price
+    if entry is None or not (math.isfinite(entry) and entry > 0):
+        return _refuse("進場價缺值或無效（fail-closed）")
+    if not (math.isfinite(spot) and spot > 0):
+        return _refuse("現價缺值或無效（fail-closed）")
+    if channel_stop is None or not (math.isfinite(channel_stop) and channel_stop > 0):
+        return _refuse("停損價缺值或無效（fail-closed）")
+    stop: Optional[float] = channel_stop
+    min_width = (
+        SIZING_CH4_MIN_STOP_WIDTH_PCT
+        if evaluation.channel == "CH4"
+        else SIZING_MIN_STOP_WIDTH_PCT
+    )
+    if evaluation.channel != "STAGE0":
+        stop = compute_daily_stop(
+            entry,
+            inputs.atr_1d,
+            inputs.structural_low,
+            channel_stop,
+            min_width_pct=min_width,
+        )
+    if stop is None or stop >= entry:
+        return _refuse(
+            "停損價無法計算（ATR(1D)／結構低點缺值或無效，或停損未低於進場價，fail-closed）"
+        )
+    nav = account.nav
+    price = max(spot, entry)
+    sized = size_entry(
+        legacy_shares=legacy_shares,
+        entry=price,
+        stop=stop,
+        nav=nav,
+        held_qty=account.held_qty.get(evaluation.symbol),
+        limits=limits,
+    )
+    if sized.shares < 1 or nav is None:
+        return _Sizing(
+            limits, None, sized.reasons or ("可買股數不足 1 股（fail-closed）",)
+        )
+
+    risk = evaluation.risk_per_share
+    rr = evaluation.rr
+    risk_basis = evaluation.risk_basis
+    if stop != channel_stop:
+        risk = entry - stop
+        reward = evaluation.reward_per_share
+        if rr is not None:
+            rr = None if reward is None else risk_reward_ratio(reward, risk)
+    # 高出原停損的進位值一分以上，才視為日線停損較緊
+    if stop > math.ceil(channel_stop * 100.0 - 1e-7) / 100.0 + 1e-9:
+        risk_basis = (
+            "日線停損 max(進場價−1.5×ATR(1D), 10 日結構低點, 進場價×0.915)"
+            f"，最小寬度 {min_width:.1f}%"
+        )
+    notes = _restate_texts(
+        evaluation.notes, evaluation.target_shares, sized.shares, channel_stop, stop
+    )
+    if evaluation.channel == "CH4":
+        notes = tuple(
+            f"{_CH4_LIMIT_LABEL}{t}" if _CH4_LIMIT_TEXT.search(t) else t for t in notes
+        )
+    card_note = _sizing_card_note(sized, limits)
+    return _Sizing(
+        limits,
+        replace(
+            evaluation,
+            target_shares=sized.shares,
+            target_capital_pct=sized.shares * price / nav * 100.0,
+            stop_price=stop,
+            risk_per_share=risk,
+            rr=rr,
+            max_loss_pct_nav=max_loss_pct_of_nav(sized.shares, entry, stop, nav),
+            risk_basis=risk_basis,
+            sizing_note=card_note,
+            reasons=_restate_texts(
+                evaluation.reasons,
+                evaluation.target_shares,
+                sized.shares,
+                channel_stop,
+                stop,
+            ),
+            notes=(*notes, card_note),
+        ),
+        (),
+        sized.candidates,
+    )
+
+
+def _sized_ch4_card_profile(
+    profile: RegimeRiskProfile, limits: SizingLimits
+) -> RegimeRiskProfile:
+    """僅供通道 4 卡片顯示：名目與風險上限收斂至本筆實際適用值。"""
+    nominal = min(
+        profile.ch4_max_nominal_pct, limits.batch_cap_pct, limits.single_name_cap_pct
+    )
+    loss = min(profile.ch4_max_loss_pct_nav, limits.max_risk_pct)
+    # 基準組的通道標籤是固定文字；上限被收緊時改用非基準名稱，讓標籤讀本副本的數值
+    name = "AGGRESSIVE" if nominal < profile.ch4_max_nominal_pct else profile.name
+    return replace(
+        profile, name=name, ch4_max_nominal_pct=nominal, ch4_max_loss_pct_nav=loss
+    )
+
+
 class Ch1DryRunPhases:
     """通道 1／2／3／4 盤中自選評估與 OpEx 重估的乾跑階段。"""
 
@@ -757,6 +958,51 @@ class Ch1DryRunPhases:
                 timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
             )
         return _EntryFunding(allocation, account)
+
+    async def _size_entry_card(
+        self,
+        tick: _Tick,
+        evaluation: EntryEvaluation,
+        legacy_shares: int,
+        spot: float,
+        account: AccountSnapshot,
+        profile: RegimeRiskProfile,
+    ) -> _Sizing:
+        """四個通道共用的股數與停損計算；載入逾時、失敗或體制未知一律不出卡。"""
+        symbol = evaluation.symbol
+        try:
+            inputs = await asyncio.wait_for(
+                load_entry_sizing_inputs(
+                    symbol,
+                    tick.trade_date,
+                    need_daily=evaluation.channel != "STAGE0",
+                ),
+                timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"[PushEngineDryRun] {symbol} 股數資料讀取逾時（fail-closed）"
+            )
+            return _Sizing(None, None, ("股數資料讀取逾時（fail-closed）",))
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] {symbol} 股數資料讀取失敗: {exc}")
+            return _Sizing(None, None, ("股數資料讀取失敗（fail-closed）",))
+        decision = tick.regime_decision
+        limits = (
+            None
+            if decision is None
+            else resolve_sizing_limits(
+                profile,
+                hy_oas_tier=decision.hy_oas_tier,
+                spx_buffer_pct=decision.spx_buffer_pct,
+                is_quad_witching=inputs.is_quad_witching,
+            )
+        )
+        if limits is None:
+            return _Sizing(None, None, ("部位上限無法解析（fail-closed）",))
+        return _sized_evaluation(
+            evaluation, legacy_shares, spot, account, limits, inputs
+        )
 
     async def _send_entry_card(
         self,
@@ -1907,6 +2153,13 @@ class Ch1DryRunPhases:
         target = evaluation.target_shares
         if stage == 1 and limits is not None:
             target = min(target, limits.stage1_shares)
+        sizing = await self._size_entry_card(
+            tick, evaluation, target, spot, account, profile
+        )
+        if sizing.limits is None:
+            await self._info(tick, user_id, symbol, sizing.reasons, diag)
+            return
+        sized = sizing.evaluation
         check = evaluate_regime_a_capital(
             spot=spot,
             nav=account.nav,
@@ -1915,6 +2168,8 @@ class Ch1DryRunPhases:
             mdd_level=mdd_level,
             buy_shares=target,
             profile=profile,
+            single_name_cap_pct=sizing.limits.single_name_cap_pct,
+            max_suggested_shares=0 if sized is None else sized.target_shares,
         )
         plan = check.funding
         # 槽位與百股上限只約束第 1 段；加碼段僅要求籌資成立
@@ -1927,10 +2182,16 @@ class Ch1DryRunPhases:
                 diag,
             )
             return
-        if target != evaluation.target_shares:
-            evaluation = replace(
-                evaluation, target_shares=target, max_loss_pct_nav=None
-            )
+        if sized is None:
+            await self._info(tick, user_id, symbol, sizing.reasons, diag)
+            return
+        evaluation = sized
+        target = sized.target_shares
+        diag = _sized_diag(diag, sizing)
+        plan = funding.plan(target * spot)
+        if not plan.ok:
+            await self._info(tick, user_id, symbol, plan.reasons, diag)
+            return
         shown_slots = slots_used
         if stage == 1 and slots_used is not None:
             shown_slots = slots_used + 1
@@ -1946,6 +2207,13 @@ class Ch1DryRunPhases:
             else 0
         )
         hy = await self.host._hy_oas_state(tick)
+        card_profile = profile
+        if mdd_level == STATE_YELLOW and target < profile.ch1_yellow_stage1_shares:
+            # 僅供卡片顯示：黃燈首段股數不得高於建議股數；基準組燈號為固定文字，
+            # 改用非基準名稱讓它讀本副本的數值
+            card_profile = replace(
+                profile, name="AGGRESSIVE", ch1_yellow_stage1_shares=target
+            )
         try:
             card = build_p1_card(
                 evaluation,
@@ -1971,7 +2239,7 @@ class Ch1DryRunPhases:
                 ),
                 nav=float("nan") if account.nav is None else account.nav,
                 is_add_on=stage >= 2,
-                profile=profile,
+                profile=card_profile,
             )
         except CardRefused as exc:
             await self._info(tick, user_id, symbol, (str(exc),), diag)
@@ -2291,9 +2559,25 @@ class Ch1DryRunPhases:
         if ch4_eval.status != "ENTRY":
             return
 
+        diag = _diagnostics(snap, pin, earnings=earnings, evaluation=ch4_eval)
+        held_qty = account.held_qty.get(symbol)
+        if held_qty is None or held_qty != 0:
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                (
+                    "實際持倉未知（fail-closed）"
+                    if held_qty is None
+                    else "已持有實際部位，通道 4 禁止重複建倉或攤平",
+                ),
+                diag,
+                event_kind=EVENT_CH4,
+                channel="CH4",
+            )
+            return
         scenario = _note_cash_scenario(tick, user_id, account)
         counters = await self.host._daily_counters(tick, user_id)
-        diag = _diagnostics(snap, pin, earnings=earnings, evaluation=ch4_eval)
         try:
             funding = await self._entry_funding(tick, user_id, symbol, account)
         except asyncio.TimeoutError:
@@ -2310,6 +2594,39 @@ class Ch1DryRunPhases:
                 channel="CH4",
             )
             return
+        plan = funding.plan(ch4_eval.target_shares * spot)
+        if not plan.ok:
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                plan.reasons,
+                diag,
+                event_kind=EVENT_CH4,
+                channel="CH4",
+            )
+            return
+        sizing = await self._size_entry_card(
+            tick,
+            ch4_eval,
+            ch4_eval.target_shares,
+            spot,
+            funding.account,
+            profile,
+        )
+        if sizing.evaluation is None or sizing.limits is None:
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                sizing.reasons,
+                diag,
+                event_kind=EVENT_CH4,
+                channel="CH4",
+            )
+            return
+        ch4_eval = sizing.evaluation
+        diag = _sized_diag(diag, sizing)
         plan = funding.plan(ch4_eval.target_shares * spot)
         if not plan.ok:
             await self._info_channel(
@@ -2349,7 +2666,9 @@ class Ch1DryRunPhases:
                 ),
                 nav=float("nan") if account.nav is None else account.nav,
                 is_add_on=False,
-                profile=throttled_ch4_card_profile(profile, hy),
+                profile=_sized_ch4_card_profile(
+                    throttled_ch4_card_profile(profile, hy), sizing.limits
+                ),
                 guard_profile=guard_profile,
             )
         except CardRefused as exc:
@@ -2594,6 +2913,39 @@ class Ch1DryRunPhases:
                 channel="STAGE0",
             )
             return
+        plan = funding.plan(evaluation.target_shares * spot)
+        if not plan.ok:
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                plan.reasons,
+                diag,
+                event_kind=EVENT_CH2,
+                channel="STAGE0",
+            )
+            return
+        sizing = await self._size_entry_card(
+            tick,
+            evaluation,
+            evaluation.target_shares,
+            spot,
+            funding.account,
+            profile,
+        )
+        if sizing.evaluation is None:
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                sizing.reasons,
+                diag,
+                event_kind=EVENT_CH2,
+                channel="STAGE0",
+            )
+            return
+        evaluation = sizing.evaluation
+        diag = _sized_diag(diag, sizing)
         plan = funding.plan(evaluation.target_shares * spot)
         if not plan.ok:
             await self._info_channel(
@@ -2958,6 +3310,39 @@ class Ch1DryRunPhases:
                 channel="RS_LEADER",
             )
             return
+        plan = funding.plan(evaluation.target_shares * spot)
+        if not plan.ok:
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                plan.reasons,
+                diag,
+                event_kind=EVENT_CH3,
+                channel="RS_LEADER",
+            )
+            return
+        sizing = await self._size_entry_card(
+            tick,
+            evaluation,
+            evaluation.target_shares,
+            spot,
+            funding.account,
+            profile,
+        )
+        if sizing.evaluation is None:
+            await self._info_channel(
+                tick,
+                user_id,
+                symbol,
+                sizing.reasons,
+                diag,
+                event_kind=EVENT_CH3,
+                channel="RS_LEADER",
+            )
+            return
+        evaluation = sizing.evaluation
+        diag = _sized_diag(diag, sizing)
         plan = funding.plan(evaluation.target_shares * spot)
         if not plan.ok:
             await self._info_channel(

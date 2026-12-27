@@ -3,6 +3,7 @@
 純函式模組：不做 I/O、不讀資料庫、不呼叫 `now()`。缺值一律 fail-closed，系統只做建議。
 本模組不得匯入通道 2／3 評估器（它們匯入本模組）。
 
+單一個股上限（佔 NAV %）一律由呼叫端取自 `entry_sizing.resolve_sizing_limits` 傳入。
 各函式的 `profile` 省略時為基準參數組；模組常數保留為基準值供既有匯入端使用。
 """
 
@@ -37,7 +38,6 @@ MAX_REGIME_A_SLOTS: int = 2
 YELLOW_REGIME_A_SLOTS: int = 1
 CORE_BASE_INDEX_SYMBOLS: frozenset[str] = frozenset({"SPY", "QQQ"})
 FULL_LOT_SHARES: int = 100
-FULL_LOT_MAX_NAV_PCT: float = 45.0
 NORMAL_STAGE1_SHARES: int = 30
 YELLOW_STAGE1_SHARES: int = 15
 REGIME_B_MAX_TOTAL_PCT: float = 22.0
@@ -169,10 +169,14 @@ def evaluate_regime_a_capital(
     mdd_level: Optional[str],
     buy_shares: Optional[int] = None,
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    single_name_cap_pct: Optional[float],
+    max_suggested_shares: Optional[int] = None,
 ) -> RegimeACheck:
     """體制 A 通道 1 建倉資金檢核；蒐集所有阻擋原因。
 
     `fund` 以買進金額（美元）回傳籌資方案；None 或方案被拒一律阻擋。
+    `single_name_cap_pct` 為單檔百股上限（佔 NAV %）；缺值或無效（非有限或 ≤ 0）即阻擋。
+    `max_suggested_shares` 為「可改以 N 股建倉」建議的股數上限。
     """
     reasons: list[str] = []
     limits = ch1_limits(mdd_level, profile=profile)
@@ -200,14 +204,22 @@ def evaluate_regime_a_capital(
         # slots_max == 0（紅燈）已由「禁止新倉」說明，不再重複報槽位已滿
         reasons.append(f"通道 1 槽位已滿 {used}/{slots_max}")
 
+    cap_ok = _positive(single_name_cap_pct)
+    if not cap_ok:
+        reasons.append("單一個股上限參數無效（fail-closed）")
+
     full_lot_pct: Optional[float] = None
     if spot is not None and nav is not None and spot_ok and nav_ok:
         full_lot_pct = FULL_LOT_SHARES * spot / nav * 100.0
-        if full_lot_pct > FULL_LOT_MAX_NAV_PCT + CAPITAL_EPS:
+        if (
+            single_name_cap_pct is not None
+            and cap_ok
+            and full_lot_pct > single_name_cap_pct + CAPITAL_EPS
+        ):
             # 超限時顯示值無條件進位，避免看起來等於上限
             shown_pct = math.ceil(full_lot_pct * 100) / 100
             reasons.append(
-                f"單檔百股 {shown_pct:.2f}% NAV 超過 {FULL_LOT_MAX_NAV_PCT:.0f}% 上限"
+                f"單檔百股 {shown_pct:.2f}% NAV 超過 {single_name_cap_pct:g}% 上限"
             )
 
     funding: Optional[EntryFundingPlan] = None
@@ -217,7 +229,10 @@ def evaluate_regime_a_capital(
         if not funding.ok:
             reasons.extend(funding.reasons or ("籌資方案被拒（fail-closed）",))
             suggested = 0
-            for n in range(buy - 1, 0, -1):
+            upper = buy - 1
+            if max_suggested_shares is not None:
+                upper = min(upper, max_suggested_shares)
+            for n in range(upper, 0, -1):
                 if fund(n * spot).ok:
                     suggested = n
                     break
@@ -333,13 +348,11 @@ def regime_b_line(
     )
 
 
-def is_high_price_leader(spot: Optional[float], nav: Optional[float]) -> bool:
-    """是否為高價龍頭股（百股 > 45% NAV 或股價 > $450）；無效輸入回傳 False。"""
-    if not (_positive(spot) and _positive(nav)):
+def is_high_price_leader(spot: Optional[float]) -> bool:
+    """是否為高價龍頭股（股價 > $450）；無效輸入回傳 False。"""
+    if not _positive(spot):
         return False
-    assert spot is not None and nav is not None
-    if FULL_LOT_SHARES * spot > nav * FULL_LOT_MAX_NAV_PCT / 100.0 + CAPITAL_EPS:
-        return True
+    assert spot is not None
     return spot > HIGH_PRICE_LEADER_USD + CAPITAL_EPS
 
 
@@ -351,10 +364,12 @@ def can_merge_ch4_into_ch1(
     w: Optional[float],
     d3: Optional[float],
     avg_cost: Optional[float],
+    single_name_cap_pct: Optional[float],
 ) -> tuple[bool, tuple[str, ...]]:
     """評估通道 4 部位是否允許轉正併入通道 1。
 
-    百股 > 45% NAV 的高價股嚴禁轉正；僅於體制 A、W > 0、3D > 0 且現價高於均價時放行。
+    百股超過單一個股上限（`single_name_cap_pct`，佔 NAV %）嚴禁轉正，上限缺值或無效亦禁止；
+    僅於體制 A、W > 0、3D > 0 且現價高於均價時放行。
     """
     reasons: list[str] = []
     spot_ok = _positive(spot)
@@ -363,8 +378,17 @@ def can_merge_ch4_into_ch1(
         reasons.append("現價或總資產（NAV）無效，禁止併入通道 1")
     else:
         assert spot is not None and nav is not None
-        if FULL_LOT_SHARES * spot > nav * FULL_LOT_MAX_NAV_PCT / 100.0 + CAPITAL_EPS:
-            reasons.append("單檔百股超過 45% NAV，高價龍頭股禁止轉正併入通道 1")
+        if (
+            single_name_cap_pct is not None
+            and _positive(single_name_cap_pct)
+            and FULL_LOT_SHARES * spot / nav * 100.0 > single_name_cap_pct + CAPITAL_EPS
+        ):
+            reasons.append(
+                f"單檔百股超過 {single_name_cap_pct:g}% NAV，禁止轉正併入通道 1"
+            )
+
+    if not _positive(single_name_cap_pct):
+        reasons.append("單一個股上限參數無效，禁止併入通道 1")
 
     if regime != "A":
         reasons.append(f"目前體制為 {regime}（需為體制 A），禁止併入通道 1")

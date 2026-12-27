@@ -575,7 +575,10 @@ def build_p1_card(
             evaluation.entry_kind,
             evaluation.stage,
             (
-                profile.ch1_yellow_stage1_shares
+                # 已套用股數上限時，慢牛豁免文字顯示實際建議股數
+                evaluation.target_shares
+                if evaluation.sizing_note is not None
+                else profile.ch1_yellow_stage1_shares
                 if compliance.mdd_level == STATE_YELLOW
                 else profile.ch1_stage_shares[0]
             ),
@@ -637,6 +640,9 @@ def build_p1_card(
         )
     else:
         item4 = f"{rr_text} ｜ 單筆最大止損 {_money(loss_usd)} ({pct_text})"
+
+    if evaluation.sizing_note is not None:
+        item4 += f" ｜ {_clean(evaluation.sizing_note)}"
 
     item5 = _compliance_line(
         compliance,

@@ -225,6 +225,7 @@ def test_baseline_capital_guard_strings() -> None:
             fund=_fund(boxx_shares, 100.0, 100_000.0, 0.40),
             slots_used=0,
             mdd_level="NORMAL",
+            single_name_cap_pct=15.0,
         ).reasons
 
     assert reasons(420.0) == (
@@ -376,6 +377,7 @@ def test_expanded_regime_a_capital_slots_and_boxx_floor() -> None:
             slots_used=used,
             mdd_level="NORMAL",
             profile=profile,
+            single_name_cap_pct=15.0,
         )
 
     ok = check(AGG, 300.0, 2)
