@@ -85,12 +85,12 @@ def test_boxx_floor_blocks_with_suggestion() -> None:
     _blocked(card, "可改以 20 股建倉")
 
 
-def test_full_lot_over_45pct_blocks() -> None:
-    _blocked(_card(spot=675.15), "超過 45% 上限")
+def test_full_lot_over_conservative_cap_blocks() -> None:
+    _blocked(_card(spot=225.15), "超過 15% 上限")
 
 
-def test_full_lot_exact_45pct_passes() -> None:
-    assert _card(spot=675.0).tier == "P1"
+def test_full_lot_exact_conservative_cap_passes() -> None:
+    assert _card(spot=225.0).tier == "P1"
 
 
 def test_yellow_downsizes() -> None:
@@ -105,7 +105,7 @@ def test_yellow_downsizes() -> None:
 def test_yellow_single_slot_full() -> None:
     card = _card(stage1=15, mdd_level="YELLOW_COOLDOWN", ch1_slots_used=1)
     _blocked(card, "通道 1 槽位已滿 1/1")
-    assert "右側 15% 第一段（15 股）" in card.unlock_lines[0]
+    assert "右側 15% 第一段（上限 15 股）" in card.unlock_lines[0]
 
 
 @pytest.mark.parametrize(
@@ -123,7 +123,7 @@ def test_mdd_and_slot_blocks(acc: dict[str, Any], expected: str) -> None:
 def test_mid_price_tag() -> None:
     tag = "中價位效率標的（$150–$265）"
     assert tag in card_text(_card(spot=200.0))
-    other = _card(spot=300.0)
+    other = _card(spot=300.0, nav=250000.0)
     assert other.tier == "P1" and tag not in card_text(other)
 
 

@@ -6,7 +6,9 @@ from typing import Any, Optional
 from unittest.mock import AsyncMock, patch
 
 from cogs.embed_builders.wall_break_embeds import create_wall_break_t1_entry_embed
+from market_analysis.hy_oas_throttle import TIER_NORMAL
 from market_analysis.push_engine.clock import ET_TZ
+from market_analysis.push_engine.entry_sizing import EntrySizingInputs
 from market_analysis.push_engine.position_tiers import GateDecision
 from market_analysis.regime_allocation import (
     AllocationTarget,
@@ -37,11 +39,23 @@ from tests.unit.test_push_engine_dry_run_ch1 import ok_allocation, rotation_legs
 
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=ET_TZ)
 SESSION = SessionContext(True, time(9, 30), time(16, 0))
+# 日線停損落在 91.5% 地板，不會比任何通過寬度閘門的 15 分 K 停損緊
+LOOSE_SIZING = EntrySizingInputs(1000.0, 0.01, False)
 
 
 def regime(name: Regime = "A", buffer: Optional[float] = 0.5) -> RegimeDecision:
     return RegimeDecision(
-        name, buffer, False, name == "A", False, False, False, False, None, ()
+        name,
+        buffer,
+        False,
+        name == "A",
+        False,
+        False,
+        False,
+        False,
+        None,
+        (),
+        hy_oas_tier=TIER_NORMAL,
     )
 
 
@@ -109,6 +123,7 @@ def account(
         mdd_level="NORMAL",
         ch1_slots_used=0,
         stock_slot=GateDecision(True, "OK", "槽位可用"),
+        sizing=LOOSE_SIZING,
     )
     return replace(base, **kw)
 
@@ -137,6 +152,10 @@ def funding_sources(floor: float = 0.40) -> Iterator[None]:
     wes = "services.wall_break_entry_service"
     tracker = "services.core_rotation_target_tracker"
     with (
+        patch(
+            f"{wes}.load_entry_sizing_inputs",
+            new=AsyncMock(return_value=LOOSE_SIZING),
+        ),
         patch(f"{wes}.load_live_market_context", new=AsyncMock()),
         patch(
             f"{wes}.resolve_user_allocation",

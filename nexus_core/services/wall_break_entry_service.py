@@ -37,6 +37,7 @@ from market_analysis.push_engine.clock import (
     utc8_window_label,
 )
 from market_analysis.push_engine.common import momentum_from_matrix
+from market_analysis.push_engine.entry_sizing import EntrySizingInputs
 from market_analysis.push_engine.router import (
     RegimeDecision,
     route_regime,
@@ -64,6 +65,7 @@ from market_analysis.wall_break_entry import (
     build_t1_card,
     evaluate_t1_entry_gates,
     plan_t1_funding,
+    t1_sized_shares,
 )
 from models.schemas import WatchlistEvaluation
 from services import mdd_guard_service, regime_profile_service
@@ -75,6 +77,7 @@ from services.core_rotation_service import (
     resolve_user_allocation,
 )
 from services.core_rotation_target_tracker import record_target_key
+from services.entry_sizing_service import load_entry_sizing_inputs
 from services.hy_oas_service import get_hy_oas_state
 from services.push_engine_ch1_inputs import load_ch1_market_snapshot
 from services.stock_slot_service import check_stock_slot
@@ -83,6 +86,8 @@ logger = logging.getLogger(__name__)
 
 _REGULAR_OPEN = time(9, 30)
 _REGULAR_CLOSE = time(16, 0)
+# 與推播引擎 `CH1_ACCOUNT_TIMEOUT_SECONDS` 相同（自 cog 匯入會形成循環）
+T1_SIZING_TIMEOUT_SECONDS = 15.0
 
 
 @dataclass(frozen=True)
@@ -427,6 +432,18 @@ async def _load_entry_profile(
     )
 
 
+async def _load_sizing(sym: str, trade_date: date) -> Optional[EntrySizingInputs]:
+    """股數資料；逾時或任何失敗回傳 None（fail-closed），取消照常往外拋。"""
+    try:
+        return await asyncio.wait_for(
+            load_entry_sizing_inputs(sym, trade_date),
+            timeout=T1_SIZING_TIMEOUT_SECONDS,
+        )
+    except Exception as e:
+        logger.warning(f"[{sym}] T+1 股數資料讀取失敗或逾時: {e!r}")
+        return None
+
+
 def funding_orders(
     symbol: str, plan: EntryFundingPlan, buy_shares: int
 ) -> tuple[RotationOrder, ...]:
@@ -494,6 +511,7 @@ async def build_t1_user_card_with_account(
     funding: Optional[T1Funding] = None
     funding_reasons: tuple[str, ...] = ()
     window_reason: Optional[str] = None
+    sized_shares: Optional[int] = None
     loaded_account = account
     mdd_level = await _load_mdd_level(user_id, to_et(now_et).date())
     profile = await _load_entry_profile(user_id, decision.regime)
@@ -508,20 +526,20 @@ async def build_t1_user_card_with_account(
             loaded_account, fund, floor_pct = await _load_funding(
                 bot, user_id, sym, now_et, loaded_account
             )
-            funding, funding_reasons = plan_t1_funding(
-                decision,
-                T1AccountInputs(
-                    nav=loaded_account.nav,
-                    symbol_held_qty=loaded_account.held_qty.get(sym.upper()),
-                    unknown_reasons=loaded_account.unknown_reasons,
-                    fund=fund,
-                    boxx_floor_pct=floor_pct,
-                    mdd_level=mdd_level,
-                    ch1_slots_used=await _load_ch1_slots(user_id, sym),
-                    profile=profile,
-                    stock_slot=await check_stock_slot(user_id, sym),
-                ),
+            inputs = T1AccountInputs(
+                nav=loaded_account.nav,
+                symbol_held_qty=loaded_account.held_qty.get(sym.upper()),
+                unknown_reasons=loaded_account.unknown_reasons,
+                fund=fund,
+                boxx_floor_pct=floor_pct,
+                mdd_level=mdd_level,
+                ch1_slots_used=await _load_ch1_slots(user_id, sym),
+                profile=profile,
+                stock_slot=await check_stock_slot(user_id, sym),
+                sizing=await _load_sizing(sym, to_et(now_et).date()),
             )
+            funding, funding_reasons = plan_t1_funding(decision, inputs)
+            sized_shares = t1_sized_shares(decision, inputs)
         else:
             # 純函式只限制到收盤；准入指令僅限確認期，期外一律不給資金試算
             window = utc8_window_label(CONFIRMATION_WINDOW_ET, to_et(now_et).date())
@@ -543,6 +561,7 @@ async def build_t1_user_card_with_account(
         window_reason=window_reason,
         stage1_shares=stage1_shares,
         shared_trades_today=shared_trades_today,
+        sized_shares=sized_shares,
         cash_scenario=(
             "A"
             if loaded_account is None
