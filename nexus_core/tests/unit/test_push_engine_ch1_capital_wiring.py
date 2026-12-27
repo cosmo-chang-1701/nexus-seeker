@@ -271,6 +271,8 @@ async def test_mid_price_tag(
     c: Ch1Harness, w: Wiring, spot: float, tagged: bool
 ) -> None:
     c.snapshot_fields = {"spot": spot}
+    # 基準組單一個股上限 15%：百股需 NAV 足夠
+    c.nav = 200000.0
     row = await one(c)
     assert ("中價位效率標的（$150–$265）" in item5(row)) is tagged
 
