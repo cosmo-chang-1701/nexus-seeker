@@ -42,6 +42,7 @@ from market_analysis.push_engine.clock import (
     utc8_window_label,
 )
 from market_analysis.push_engine.common import DataQuality, evaluate_common_vetoes
+from market_analysis.push_engine.position_tiers import GateDecision
 from market_analysis.push_engine.router import RegimeDecision
 from market_analysis.push_engine.silence_gate import (
     DAILY_CIRCUIT_BREAKER_MAX_TRADES,
@@ -144,6 +145,7 @@ class T1AccountInputs:
     mdd_level: Optional[str] = None  # None = 未知（fail-closed）
     ch1_slots_used: Optional[int] = None  # None = 未知（fail-closed）
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE
+    stock_slot: Optional[GateDecision] = None  # None = 未知（fail-closed）
 
 
 @dataclass(frozen=True)
@@ -470,6 +472,10 @@ def plan_t1_funding(
         reasons.append("持倉讀取失敗")
     elif abs(held) > _EPS:
         reasons.append(f"已持有 {held:g} 股，非第一段新倉")
+    if account.stock_slot is None:
+        reasons.append("全帳戶個股槽位未知(fail-closed)")
+    elif not account.stock_slot.allowed:
+        reasons.append(account.stock_slot.reason)
     profile = account.profile
     limits = ch1_limits(account.mdd_level, profile=profile)
     if limits is None:

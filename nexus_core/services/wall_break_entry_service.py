@@ -77,6 +77,7 @@ from services.core_rotation_service import (
 from services.core_rotation_target_tracker import record_target_key
 from services.hy_oas_service import get_hy_oas_state
 from services.push_engine_ch1_inputs import load_ch1_market_snapshot
+from services.stock_slot_service import check_stock_slot
 
 logger = logging.getLogger(__name__)
 
@@ -518,6 +519,7 @@ async def build_t1_user_card_with_account(
                     mdd_level=mdd_level,
                     ch1_slots_used=await _load_ch1_slots(user_id, sym),
                     profile=profile,
+                    stock_slot=await check_stock_slot(user_id, sym),
                 ),
             )
         else:

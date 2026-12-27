@@ -262,3 +262,27 @@ async def test_service_slot_read_failure_fail_closed(
     with patch(target, side_effect=RuntimeError("db")):
         card = await _service_card()
     _blocked(card, "通道 1 槽位數未知（fail-closed）")
+
+
+_FIVE = ("AAA", "BBB", "CCC", "DDD", "EEE")
+
+
+async def test_service_five_counted_holdings_is_p2(clean_db: None) -> None:
+    await _hold(*_FIVE)
+    card = await _service_card()
+    _blocked(card, "全帳戶個股已達 5/5 硬頂")
+    assert card.funding is None
+
+
+async def test_service_four_counted_holdings_is_p1(clean_db: None) -> None:
+    await _hold(*_FIVE[:4])
+    assert (await _service_card()).tier == "P1"
+
+
+async def test_service_buy_and_hold_holding_not_counted(clean_db: None) -> None:
+    await _hold(*_FIVE)
+    await execute_write_async(
+        "UPDATE assets SET buy_and_hold = 1 WHERE user_id = ? AND symbol = ?",
+        (_UID, "EEE"),
+    )
+    assert (await _service_card()).tier == "P1"
