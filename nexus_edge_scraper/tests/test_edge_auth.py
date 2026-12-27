@@ -1,4 +1,5 @@
 import logging
+import re
 from typing import Any, Iterable, List
 from unittest.mock import patch
 
@@ -7,21 +8,13 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from local_api import app
-from local_api.auth import log_auth_mode, require_edge_token
+from local_api.auth import log_auth_mode
 
 client = TestClient(app)
 
 TOKEN = "unit-test-secret-token-0123456789-abcdefXYZ"
 SHORT = "short-secret-xyz"
 HEALTH = "/api/v1/health/sys"
-
-
-def _collect_calls(dependant: object) -> List[object]:
-    calls: List[object] = []
-    for d in getattr(dependant, "dependencies", []):
-        calls.append(d.call)
-        calls.extend(_collect_calls(d))
-    return calls
 
 
 def test_unset_is_fail_open() -> None:
@@ -65,35 +58,36 @@ def test_docs_routes_disabled(path: str) -> None:
     assert client.get(path).status_code == 404
 
 
-def _is_api_route(r: Any) -> bool:
-    # 新版 FastAPI 的 _EffectiveRouteContext 不是 APIRoute 子類，但具有 dependant／dependencies
-    return isinstance(r, APIRoute) or (
-        hasattr(r, "dependencies") and hasattr(r, "endpoint") and hasattr(r, "methods")
-    )
-
-
-def _flatten_routes(routes: Iterable[Any]) -> List[Any]:
-    """展開 app.routes；新版 FastAPI 以 _IncludedRouter 延遲展開 include_router。"""
-    flat: List[Any] = []
+def _declared_routes(routes: Iterable[Any]) -> List[Any]:
+    """收集宣告的路由；新版 FastAPI 的 include_router 包裝需經 original_router 展開。"""
+    declared: List[Any] = []
     for r in routes:
-        if hasattr(r, "effective_candidates"):
-            for c in r.effective_candidates():
-                if hasattr(c, "effective_candidates"):
-                    flat.extend(_flatten_routes([c]))
-                else:
-                    flat.append(getattr(c, "starlette_route", None) or c)
+        router = getattr(r, "original_router", None)
+        if router is None:
+            declared.append(r)
         else:
-            flat.append(r)
-    return flat
+            declared.extend(_declared_routes(router.routes))
+    return declared
 
 
-def test_every_route_has_auth_dependency() -> None:
-    routes = [r for r in _flatten_routes(app.routes) if _is_api_route(r)]
-    assert len(routes) > 10
-    for route in routes:
-        calls = _collect_calls(route.dependant) if route.dependant else []
-        calls.extend(d.dependency for d in route.dependencies)
-        assert require_edge_token in calls, route.path
+def test_every_route_has_auth_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
+    """每個路由操作不帶 token 都必須回 401（以實際請求判定，不依賴框架內部型別）。"""
+    monkeypatch.setenv("EDGE_API_TOKEN", TOKEN)
+    operations = [
+        (method.upper(), path)
+        for path, item in app.openapi()["paths"].items()
+        for method in item
+    ]
+    assert len(operations) > 10
+
+    # websocket／mount／隱藏路由不會出現在 schema 裡，會漏驗，一律不允許
+    declared = _declared_routes(app.routes)
+    assert all(isinstance(r, APIRoute) and r.include_in_schema for r in declared)
+    assert sum(len(r.methods) for r in declared) == len(operations)
+
+    for method, path in operations:
+        url = re.sub(r"\{[^}]+\}", "AAPL", path)
+        assert client.request(method, url).status_code == 401, f"{method} {path}"
 
 
 def test_log_auth_mode_unset(caplog: pytest.LogCaptureFixture) -> None:
