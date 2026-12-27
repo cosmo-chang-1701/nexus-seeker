@@ -275,7 +275,7 @@ def test_acceptance_scenario_3_panw_net_vwap_bridge_and_merge_ban() -> None:
     assert res_net.allow_covered_call is False
     assert res_net.allow_inverse_3x is False
 
-    # PANW 高價龍頭 (> $450 / 百股 > 45% NAV) + 月選 BTO Call DTE >= 14 -> [高價龍頭跨通道銜接]
+    # PANW 高價龍頭 (> $450 / 百股超過單一個股上限) + 月選 BTO Call DTE >= 14 -> [高價龍頭跨通道銜接]
     panw_entry = _base_inputs(
         symbol="PANW",
         spot=460.0,
@@ -339,9 +339,10 @@ def test_acceptance_scenario_3_panw_net_vwap_bridge_and_merge_ban() -> None:
         w=2.0,
         d3=1.5,
         avg_cost=440.0,
+        single_name_cap_pct=25.0,
     )
     assert can_merge is False
-    assert any("45% NAV" in r for r in merge_reasons)
+    assert any("25% NAV" in r for r in merge_reasons)
 
 
 # ---------- 驗收情境 4：體制 B 深/淺、22% 壓縮至 <= 3%、體制 C 與 MDD 阻擋 ----------

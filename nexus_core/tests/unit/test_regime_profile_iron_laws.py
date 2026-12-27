@@ -114,6 +114,7 @@ def test_ch4_never_merges_into_ch1_without_gain(
         w=1.0,
         d3=1.0,
         avg_cost=100.0,
+        single_name_cap_pct=15.0,
     )
     assert allowed is False
     assert reasons == ("現價未高於持倉均價，禁止併入通道 1",)

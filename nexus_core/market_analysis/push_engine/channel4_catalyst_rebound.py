@@ -783,7 +783,7 @@ def evaluate_channel4(
             ch4_path=ch4_path,
         )
 
-    bridge = is_high_price_leader(inputs.spot, inputs.nav) and _has_bridge_bto_flow(
+    bridge = is_high_price_leader(inputs.spot) and _has_bridge_bto_flow(
         inputs.has_monthly_bto_call_dte14, inputs.monthly_bto_call_dte
     )
     if bridge:
@@ -1376,7 +1376,7 @@ def score_ch4_candidate(inp: Ch4ScoreInputs) -> Ch4Score:
                 _RVOL_BONUS_MAX,
             )
 
-    bridge = is_high_price_leader(inp.spot, inp.nav) and _has_bridge_bto_flow(
+    bridge = is_high_price_leader(inp.spot) and _has_bridge_bto_flow(
         inp.has_monthly_bto_call_dte14, inp.monthly_bto_call_dte
     )
     bonus = CH4_HIGH_PRICE_BRIDGE_BONUS if bridge else 0.0

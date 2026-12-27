@@ -71,6 +71,7 @@ def _a(**kw: Any) -> RegimeACheck:
         "slots_used": 1,
         "mdd_level": "NORMAL",
         "buy_shares": 30,
+        "single_name_cap_pct": 45.0,
     }
     args.update(kw)
     args["fund"] = _fund(
@@ -117,6 +118,56 @@ def test_full_lot_cap_edge() -> None:
     assert bad.reasons == ("單檔百股 45.01% NAV 超過 45% 上限",)
 
 
+@pytest.mark.parametrize(
+    ("cap", "at_cap", "above"),
+    [(25.0, 250.0, 250.01), (15.0, 150.0, 150.01), (6.0, 60.0, 60.01)],
+)
+def test_full_lot_uses_given_cap(cap: float, at_cap: float, above: float) -> None:
+    ok = _a(spot=at_cap, boxx_shares=600.0, single_name_cap_pct=cap)
+    assert ok.allowed, ok.reasons
+    bad = _a(spot=above, boxx_shares=600.0, single_name_cap_pct=cap)
+    assert bad.reasons == (f"單檔百股 {cap + 0.01:.2f}% NAV 超過 {cap:g}% 上限",)
+
+
+@pytest.mark.parametrize("bad", [None, NAN, INF, True, 0.0, -1.0])
+def test_invalid_cap_blocks_both_guards(bad: Any) -> None:
+    assert _a(single_name_cap_pct=bad).reasons == (
+        "單一個股上限參數無效（fail-closed）",
+    )
+    assert can_merge_ch4_into_ch1(
+        spot=200.0,
+        nav=100_000.0,
+        regime="A",
+        w=1.0,
+        d3=0.5,
+        avg_cost=190.0,
+        single_name_cap_pct=bad,
+    ) == (False, ("單一個股上限參數無效，禁止併入通道 1",))
+
+
+@pytest.mark.parametrize(
+    ("cap", "at_cap", "above"),
+    [(25.0, 250.0, 250.01), (15.0, 150.0, 150.01), (6.0, 60.0, 60.01)],
+)
+def test_merge_uses_given_cap(cap: float, at_cap: float, above: float) -> None:
+    def merge(spot: float) -> tuple[bool, tuple[str, ...]]:
+        return can_merge_ch4_into_ch1(
+            spot=spot,
+            nav=100_000.0,
+            regime="A",
+            w=1.0,
+            d3=0.5,
+            avg_cost=50.0,
+            single_name_cap_pct=cap,
+        )
+
+    assert merge(at_cap) == (True, ())
+    assert merge(above) == (
+        False,
+        (f"單檔百股超過 {cap:g}% NAV，禁止轉正併入通道 1",),
+    )
+
+
 def test_full_lot_over_limit_never_displays_as_limit() -> None:
     r = _a(spot=450.01, boxx_shares=600.0)
     assert r.full_lot_pct == pytest.approx(45.001)
@@ -160,7 +211,12 @@ def test_invalid_values_blocked(field: str, bad: Any) -> None:
 
 def test_no_funding_function_blocks() -> None:
     r = evaluate_regime_a_capital(
-        spot=200.0, nav=100_000.0, fund=None, slots_used=0, mdd_level="NORMAL"
+        spot=200.0,
+        nav=100_000.0,
+        fund=None,
+        slots_used=0,
+        mdd_level="NORMAL",
+        single_name_cap_pct=25.0,
     )
     assert not r.allowed and r.funding is None
     assert r.reasons == ("籌資方案無法計算（fail-closed）",)
@@ -278,58 +334,96 @@ def test_ch4_capital_constants() -> None:
 
 
 def test_is_high_price_leader_boundaries() -> None:
-    assert is_high_price_leader(450.0, 100_000.0) is False
-    assert is_high_price_leader(450.01, 100_000.0) is True
-    # 即使低於 45% NAV，只要股價 > $450 仍屬高價龍頭
-    assert is_high_price_leader(450.01, 200_000.0) is True
-    # 即使股價 < $450，只要百股 > 45% NAV 仍屬高價龍頭
-    assert is_high_price_leader(225.0, 50_000.0) is False
-    assert is_high_price_leader(225.01, 50_000.0) is True
+    assert is_high_price_leader(450.0) is False
+    assert is_high_price_leader(450.01) is True
+    # 僅看股價，與百股佔 NAV 比例無關
+    assert is_high_price_leader(449.99) is False
     for bad in (None, NAN, INF, True, 0.0, -10.0):
-        assert is_high_price_leader(bad, 100_000.0) is False
-        assert is_high_price_leader(200.0, bad) is False
+        assert is_high_price_leader(bad) is False
 
 
 def test_can_merge_ch4_into_ch1() -> None:
     ok, reasons = can_merge_ch4_into_ch1(
-        spot=200.0, nav=100_000.0, regime="A", w=1.0, d3=0.5, avg_cost=190.0
+        spot=200.0,
+        nav=100_000.0,
+        regime="A",
+        w=1.0,
+        d3=0.5,
+        avg_cost=190.0,
+        single_name_cap_pct=45.0,
     )
     assert ok is True and reasons == ()
 
-    # 百股 > 45% NAV 嚴禁併入
+    # 百股超過上限嚴禁併入
     high_ok, high_reasons = can_merge_ch4_into_ch1(
-        spot=450.01, nav=100_000.0, regime="A", w=1.0, d3=0.5, avg_cost=400.0
+        spot=450.01,
+        nav=100_000.0,
+        regime="A",
+        w=1.0,
+        d3=0.5,
+        avg_cost=400.0,
+        single_name_cap_pct=45.0,
     )
     assert high_ok is False and any("45% NAV" in r for r in high_reasons)
 
     # 非體制 A、動能未轉正、或未獲利（spot <= avg_cost）皆禁止
     assert (
         can_merge_ch4_into_ch1(
-            spot=200.0, nav=100_000.0, regime="B", w=1.0, d3=0.5, avg_cost=190.0
+            spot=200.0,
+            nav=100_000.0,
+            regime="B",
+            w=1.0,
+            d3=0.5,
+            avg_cost=190.0,
+            single_name_cap_pct=45.0,
         )[0]
         is False
     )
     assert (
         can_merge_ch4_into_ch1(
-            spot=200.0, nav=100_000.0, regime="A", w=0.0, d3=0.5, avg_cost=190.0
+            spot=200.0,
+            nav=100_000.0,
+            regime="A",
+            w=0.0,
+            d3=0.5,
+            avg_cost=190.0,
+            single_name_cap_pct=45.0,
         )[0]
         is False
     )
     assert (
         can_merge_ch4_into_ch1(
-            spot=200.0, nav=100_000.0, regime="A", w=1.0, d3=-0.1, avg_cost=190.0
+            spot=200.0,
+            nav=100_000.0,
+            regime="A",
+            w=1.0,
+            d3=-0.1,
+            avg_cost=190.0,
+            single_name_cap_pct=45.0,
         )[0]
         is False
     )
     assert (
         can_merge_ch4_into_ch1(
-            spot=190.0, nav=100_000.0, regime="A", w=1.0, d3=0.5, avg_cost=190.0
+            spot=190.0,
+            nav=100_000.0,
+            regime="A",
+            w=1.0,
+            d3=0.5,
+            avg_cost=190.0,
+            single_name_cap_pct=45.0,
         )[0]
         is False
     )
     assert (
         can_merge_ch4_into_ch1(
-            spot=200.0, nav=100_000.0, regime="A", w=None, d3=0.5, avg_cost=None
+            spot=200.0,
+            nav=100_000.0,
+            regime="A",
+            w=None,
+            d3=0.5,
+            avg_cost=None,
+            single_name_cap_pct=45.0,
         )[0]
         is False
     )
@@ -457,7 +551,6 @@ def test_compute_ch4_shares_reduced_sizing_caps() -> None:
 
 
 def test_single_name_cap_override() -> None:
-    assert _a(single_name_cap_pct=None) == _a()
     assert _a(single_name_cap_pct=45.0) == _a()
     # 百股 = 20% NAV
     assert _a(single_name_cap_pct=25.0).allowed
