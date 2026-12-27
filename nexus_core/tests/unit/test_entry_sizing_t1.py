@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 from collections.abc import Iterator
 from dataclasses import replace
 from typing import Any, Optional
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -15,7 +16,11 @@ from market_analysis.hy_oas_throttle import TIER_CAUTION, HyOasTier
 from market_analysis.push_engine.entry_sizing import EntrySizingInputs
 from market_analysis.push_engine.position_tiers import GateDecision
 from market_analysis.regime_allocation import EntryFundingPlan
-from market_analysis.regime_profile import REGIME_PROFILE_AGGRESSIVE
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_AGGRESSIVE,
+    REGIME_PROFILE_CONSERVATIVE,
+    RegimeRiskProfile,
+)
 from market_analysis.wall_break import T1StructureMetrics
 from market_analysis.wall_break_entry import (
     T1_DAILY_P1_CAP,
@@ -244,7 +249,9 @@ def test_never_more_shares_or_wider_stop(
 
 
 async def _service_card(
-    decision: Optional[T1EntryDecision] = None, sent: int = 0
+    decision: Optional[T1EntryDecision] = None,
+    sent: int = 0,
+    nav: float = 70000.0,
 ) -> T1Card:
     metrics = T1StructureMetrics(1604.0, 1413.0, 106.0, 92.9, 10.0, 9.29, 100.0)
     ok = AsyncMock(return_value=GateDecision(True, "OK", "槽位可用"))
@@ -263,7 +270,7 @@ async def _service_card(
             NOW,
             sent,
             has_long_stopout_today=False,
-            account=t1_snapshot({"ABC": 0.0}, nav=70000.0),
+            account=t1_snapshot({"ABC": 0.0}, nav=nav),
             shared_trades_today=0,
         )
 
@@ -317,3 +324,67 @@ async def test_pipeline_exposure_ratio_matches_sized_count() -> None:
     sent, _ = await _push(_settle(_at(11, 40)), _at(11, 40), _account(nav=70000.0))
     assert sent.await_count == 1
     assert _last(sent)[1]["record"].exposure_ratio == 0.28
+
+
+# ------------------------------------------------------------ 正式期單檔上限
+
+
+def _cap_case(
+    formal: bool,
+    profile: RegimeRiskProfile = REGIME_PROFILE_AGGRESSIVE,
+    tier: HyOasTier = "NORMAL",
+) -> T1Card:
+    """100 × 101.50 / 35,000 = 29% NAV。"""
+    decision = _decision(tier=tier, spot=101.5, new_call_wall=110.0)
+    acc = account(nav=35000.0, profile=profile, aggressive_formal=formal)
+    return _card(acc, decision)
+
+
+def test_formal_switch_off_refuses_at_25pct() -> None:
+    _refused(_cap_case(False), "超過 25% 上限")
+
+
+def test_formal_switch_on_passes_100_share_check_at_33pct() -> None:
+    card = _cap_case(True)
+    assert card.tier == "P1" and card.funding is not None, card.body_lines
+    assert card.funding.target_shares <= math.floor(0.08 * 35000.0 / 101.5) == 27
+
+
+@pytest.mark.parametrize(
+    "profile,tier,expected",
+    [
+        (REGIME_PROFILE_CONSERVATIVE, "NORMAL", "超過 15% 上限"),
+        (REGIME_PROFILE_AGGRESSIVE, TIER_CAUTION, "超過 6% 上限"),
+    ],
+    ids=["conservative", "hy_non_green"],
+)
+def test_formal_switch_does_not_relax_other_caps(
+    profile: RegimeRiskProfile, tier: HyOasTier, expected: str
+) -> None:
+    _refused(_cap_case(True, profile=profile, tier=tier), expected)
+
+
+async def _profile_card(read: Any) -> T1Card:
+    decision = _decision(spot=101.5, new_call_wall=110.0)
+    with (
+        patch(
+            f"{_S}._load_entry_profile",
+            new=AsyncMock(return_value=REGIME_PROFILE_AGGRESSIVE),
+        ),
+        patch(f"{_S}.get_formal_single_name_cap_strict", new=read),
+    ):
+        return await _service_card(decision, nav=35000.0)
+
+
+async def test_service_passes_formal_switch() -> None:
+    read = Mock(return_value=True)
+    card = await _profile_card(read)
+    assert card.tier == "P1", card.body_lines
+    read.assert_called_once_with(7)
+
+
+async def test_service_formal_switch_read_failure_equals_off() -> None:
+    off = await _profile_card(Mock(return_value=False))
+    failed = await _profile_card(Mock(side_effect=ValueError("bad")))
+    _refused(failed, "超過 25% 上限")
+    assert failed == off

@@ -164,6 +164,7 @@ def upsert_user_config(user_id: int, **kwargs) -> bool:  # type: ignore
             "target_equity_pct",
             "regime_profile_mode",
             "tactical_buffer",
+            "formal_single_name_cap",
         }
         update_pairs = []
         values = []
@@ -202,7 +203,7 @@ def upsert_user_config(user_id: int, **kwargs) -> bool:  # type: ignore
                     value = value if value in _VALID_RISK_APPETITES else "DEFENSIVE"
                 elif key == "regime_profile_mode":
                     value = _normalize_regime_profile_mode(value)
-                elif key == "tactical_buffer":
+                elif key in ("tactical_buffer", "formal_single_name_cap"):
                     # 僅接受 True/False/0/1；其他值略過此欄位、保留原值
                     if not isinstance(value, int) or value not in (0, 1):
                         continue
@@ -512,6 +513,30 @@ def get_tactical_buffer_strict(user_id: int) -> bool:
     if isinstance(value, int) and value in (0, 1):
         return bool(value)
     raise ValueError(f"tactical_buffer 值異常: {value!r}")
+
+
+def get_formal_single_name_cap_strict(user_id: int) -> bool:
+    """嚴格讀取正式期單檔上限開關。
+
+    查無設定列或 NULL 回 False；0／1 以外的值拋出 ValueError；DB 例外直接拋出。
+    """
+    conn = get_read_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT formal_single_name_cap FROM user_settings WHERE user_id = ?",
+            (user_id,),
+        )
+        row = cursor.fetchone()
+    finally:
+        conn.close()
+
+    if row is None or row[0] is None:
+        return False
+    value = row[0]
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise ValueError(f"formal_single_name_cap 值異常: {value!r}")
 
 
 def get_full_user_context(user_id: int) -> UserContext:
