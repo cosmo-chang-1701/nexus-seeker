@@ -16,6 +16,7 @@ from database.push_engine_state import (
     CHANNEL_CH4,
     CHANNEL_STAGE0,
     SOURCE_ENGINE_P1,
+    SOURCE_T1_P1,
     Ch4Meta,
     EnginePosition,
     EntryCard,
@@ -363,6 +364,27 @@ def test_ch1_add_on_raises_stage_and_consumes_card() -> None:
     assert result.upserts[0].stage == 2
     assert result.upserts[0].shares == 70.0
     assert result.consumed_card_ids == (7,)
+    assert result.upserts[0].breakeven_notified_date is None
+
+
+def test_ch1_share_increase_without_stage_advance_keeps_breakeven_date() -> None:
+    existing = position(channel=CHANNEL_CH1, stage=1, ch4_path=None)
+    result = plan([holding(qty=70.0)], [existing], cards=[])
+    assert result.upserts[0].stage == 1
+    assert result.upserts[0].breakeven_notified_date == "2026-12-03"
+
+
+@pytest.mark.parametrize(
+    ("source", "wall"), [(SOURCE_T1_P1, None), (SOURCE_ENGINE_P1, 60.0)]
+)
+def test_new_position_call_wall_depends_on_card_source(
+    source: str, wall: Optional[float]
+) -> None:
+    result = plan(
+        [holding()], cards=[card(channel=CHANNEL_CH1, stage=1, source=source)]
+    )
+    assert result.upserts[0].call_wall_at_entry == wall
+    assert result.upserts[0].stop_price == 48.5
 
 
 def test_ch1_add_on_ignores_non_higher_stage_and_unchanged_shares() -> None:
