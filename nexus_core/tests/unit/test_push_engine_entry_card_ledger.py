@@ -12,7 +12,6 @@ import pytest
 from cogs.trading import push_engine_ch1 as ch1
 from cogs.trading import push_engine_dry_run as mod
 from database import push_engine_state as push_state
-from market_analysis.push_engine.card_payload import build_p1_card as real_build_p1_card
 from market_analysis.push_engine.channel2_stage0 import (
     evaluate_channel2 as real_evaluate_channel2,
 )
@@ -107,7 +106,7 @@ async def test_ch1_stage1_sent_records_exact_card(c: Ch1Harness) -> None:
     c.base.mocks["notify"].assert_awaited_once()
 
 
-async def test_ch1_nan_entry_and_stop_fall_back(c: Ch1Harness) -> None:
+async def test_ch1_nan_entry_and_stop_blocks_card(c: Ch1Harness) -> None:
     c.result = evaluation(
         "ENTRY",
         entry_kind="SLOW_BULL_EXEMPT",
@@ -115,19 +114,12 @@ async def test_ch1_nan_entry_and_stop_fall_back(c: Ch1Harness) -> None:
         entry_price=float("nan"),
         stop_price=float("nan"),
     )
-
-    def _clean_card(ev: EntryEvaluation, **kwargs: Any) -> Any:
-        # 卡片建構本身會拒絕 NaN；此測試只隔離帳本欄位的 NaN 防護
-        return real_build_p1_card(
-            replace(ev, entry_price=100.0, stop_price=98.0), **kwargs
-        )
-
-    with patch(f"{N}.build_p1_card", side_effect=_clean_card):
-        await run(c, WED, 11, 45)
-    card = _ledger_card(c)
-    assert card.entry_price == 100.0  # 退回現價
-    assert card.stop_price is None
-    assert card.entry_low is None  # 缺值不得當 0
+    await run(c, WED, 11, 45)
+    c.base.mocks["notify"].assert_not_awaited()
+    c.record_entry_card.assert_not_awaited()
+    c.record_funding.assert_not_awaited()
+    rows = c.ch1_rows()
+    assert rows[0]["reasons"] == ["進場價缺值或無效（fail-closed）"]
 
 
 async def test_ch1_silenced_gate_does_not_record(c: Ch1Harness) -> None:
@@ -331,7 +323,7 @@ async def test_rs_leader_sent_records_exact_card(c: Ch1Harness) -> None:
         ch4_path=None,
         entry_price=ev.entry_price,
         stop_price=ev.stop_price,
-        target_shares=ev.target_shares,
+        target_shares=24,  # 2.5% × 100000 ÷ 104
         call_wall_at_entry=115.0,
         put_wall_at_entry=90.0,
         breakout_wall=ev.breakout_wall,
@@ -377,7 +369,7 @@ async def test_ch4_sent_records_exact_card(
         ch4_path=expected_path,
         entry_price=ev.entry_price,
         stop_price=ev.stop_price,
-        target_shares=ev.target_shares,
+        target_shares=40,  # 4% × 100000 ÷ 100
         call_wall_at_entry=108.0,
         put_wall_at_entry=92.0,
         breakout_wall=ev.new_call_wall,

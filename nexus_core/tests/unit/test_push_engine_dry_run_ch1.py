@@ -42,6 +42,7 @@ from market_analysis.push_engine.common import (
 )
 from market_analysis.push_engine.silence_gate import SessionContext
 from market_analysis.regime_allocation import AllocationTarget
+from market_analysis.push_engine.entry_sizing import EntrySizingInputs
 from market_analysis.push_engine.sto_cap import (
     StoCapRecord,
     create_intraday_sto_cap,
@@ -224,6 +225,23 @@ class Ch1Harness:
         self.record_funding: AsyncMock = AsyncMock(return_value=True)
         self.release_funding: AsyncMock = AsyncMock(return_value=True)
         self.archived_weeks: list[str] = []
+        self.nav: float = 100000.0
+        # 預設不收緊測試停損：ATR 極寬、結構低點極低、非四巫日
+        self.sizing_inputs = EntrySizingInputs(
+            atr_1d=1000.0, structural_low=0.01, is_quad_witching=False
+        )
+        self.sizing_error: Optional[BaseException] = None
+        self.sizing_calls: list[tuple[str, date, bool]] = []
+
+    async def _sizing(
+        self, symbol: str, trade_date: date, *, need_daily: bool = True
+    ) -> EntrySizingInputs:
+        self.sizing_calls.append((symbol, trade_date, need_daily))
+        if self.sizing_error is not None:
+            raise self.sizing_error
+        if need_daily:
+            return self.sizing_inputs
+        return replace(self.sizing_inputs, atr_1d=None, structural_low=None)
 
     def _watchlist(self) -> Any:
         if isinstance(self.watchlist, Exception):
@@ -265,7 +283,7 @@ class Ch1Harness:
         if need_nav:
             self.nav_calls += 1
         return AccountSnapshot(
-            nav=100000.0 if need_nav else None,
+            nav=self.nav if need_nav else None,
             boxx_shares=1000.0,
             boxx_price=self.boxx_price,
             held_qty={s: self.held for s in symbols},
@@ -389,6 +407,7 @@ def c(h: Harness) -> Generator[Ch1Harness, None, None]:
         patch(f"{N}.load_ch1_market_snapshot", side_effect=env._load),
         patch(f"{N}.evaluate_channel1", side_effect=env._evaluate),
         patch(f"{N}.load_account_snapshot", side_effect=env._account),
+        patch(f"{N}.load_entry_sizing_inputs", side_effect=env._sizing),
         patch(f"{N}.resolve_user_allocation", side_effect=env._resolve),
         patch(f"{N}.load_rotation_market_context", side_effect=env._market),
         patch(f"{N}.record_target_key", new_callable=AsyncMock),
@@ -1507,7 +1526,8 @@ async def test_ch4_runtime_dual_resonance_entry_regime_a_and_deep_b(
     assert len(ch4_rows_b) == 1
     card_b = ch4_rows_b[0]["payload"]["card"]
     assert "體制 B 深負減半額度" in card_b["items"][4]
-    assert "<= 4.0%" in card_b["items"][0]
+    # 通道標籤顯示本筆實際名目上限（基準組半額首批 2.5%）
+    assert "<= 2.5%" in card_b["items"][0]
     call_b = c.base.mocks["notify"].await_args
     assert call_b.args[1:] == (1, "push_engine_p1_entry")
     assert call_b.kwargs["dedup_key"] == "push_live_ch4_p1_1_MSFT_2026-12-02"

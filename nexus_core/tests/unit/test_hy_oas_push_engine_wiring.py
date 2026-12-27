@@ -546,6 +546,8 @@ async def test_p1_cards_render_hy_oas_status_in_ch1_ch2_ch3_ch4(
         "momentum": MomentumSnapshot(w=1.0, d3=1.0, d=1.0, m65=0.8, m15=0.5),
     }
     c.non_boxx_equity = 0.0
+    # CAUTION 單一個股上限 6%：百股 $20,000 需 NAV 40 萬
+    c.nav = 400000.0
     c.result = evaluation("ENTRY", symbol="NVDA", entry_price=200.0, stop_price=194.0)
 
     with (
@@ -591,6 +593,7 @@ async def test_p1_cards_render_hy_oas_status_in_ch1_ch2_ch3_ch4(
             False,
             hy_oas_tier=TIER_CAUTION,
         )
+        tick.regime_decision = regime_b
         acct = await c._account(cog.bot, 1, symbols=["AMD"], need_nav=True)
         reg_b_state = ch1._RegimeBPortfolioState((), (), None, None, ())
 
@@ -701,11 +704,11 @@ def test_throttled_ch4_card_profile_caps_limits_only_when_throttled() -> None:
 
 
 @pytest.mark.parametrize(
-    ("tier", "expected_channel_label", "expected_loss_cap", "expect_same_obj"),
+    ("tier", "expected_channel_label", "expected_loss_cap"),
     [
-        (TIER_NORMAL, "通道 4（<= 10.0%／T+4）", "上限 <= 0.60% NAV", True),
-        (TIER_CAUTION, "通道 4（<= 6.0%／T+3）", "上限 <= 0.30% NAV", False),
-        (TIER_REDUCE, "通道 4（<= 6.0%／T+3）", "上限 <= 0.30% NAV", False),
+        (TIER_NORMAL, "通道 4（<= 8.0%／T+4）", "上限 <= 0.60% NAV"),
+        (TIER_CAUTION, "通道 4（<= 4.0%／T+3）", "上限 <= 0.30% NAV"),
+        (TIER_REDUCE, "通道 4（<= 4.0%／T+3）", "上限 <= 0.30% NAV"),
     ],
 )
 async def test_ch4_p1_card_shows_throttled_limits_for_aggressive_profile(
@@ -713,7 +716,6 @@ async def test_ch4_p1_card_shows_throttled_limits_for_aggressive_profile(
     tier: HyOasTier,
     expected_channel_label: str,
     expected_loss_cap: str,
-    expect_same_obj: bool,
 ) -> None:
     hy = _hy_state(tier, hy_oas=435.0 if tier != TIER_NORMAL else 350.0)
     c.snapshot_fields = {
@@ -737,6 +739,8 @@ async def test_ch4_p1_card_shows_throttled_limits_for_aggressive_profile(
     )
     cog = c.base.new_cog()
     tick = _tick_at(11, 50)
+    # 直接呼叫通道 4 時須帶體制判定，否則部位上限無法解析
+    tick.regime_decision = regime_a
     snap = await c._load("NVDA", tick.now_et)
     pin = ch1._classify_pin(snap, tick, 200.0)
 
@@ -772,10 +776,8 @@ async def test_ch4_p1_card_shows_throttled_limits_for_aggressive_profile(
     assert expected_channel_label in card["items"][0]
     assert expected_loss_cap in card["items"][3]
     passed_profile = spy_build.call_args.kwargs["profile"]
-    if expect_same_obj:
-        assert passed_profile is REGIME_PROFILE_AGGRESSIVE
-    else:
-        assert passed_profile is not REGIME_PROFILE_AGGRESSIVE
+    # 卡片顯示用副本已收斂至本筆實際上限
+    assert passed_profile is not REGIME_PROFILE_AGGRESSIVE
 
 
 async def test_tail_node_retries_when_hy_unavailable(h: Harness) -> None:
