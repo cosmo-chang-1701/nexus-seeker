@@ -169,10 +169,14 @@ def evaluate_regime_a_capital(
     mdd_level: Optional[str],
     buy_shares: Optional[int] = None,
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    single_name_cap_pct: Optional[float] = None,
+    max_suggested_shares: Optional[int] = None,
 ) -> RegimeACheck:
     """體制 A 通道 1 建倉資金檢核；蒐集所有阻擋原因。
 
     `fund` 以買進金額（美元）回傳籌資方案；None 或方案被拒一律阻擋。
+    `single_name_cap_pct` 省略時單檔百股上限為 45% NAV；給定但無效（非有限或 ≤ 0）即阻擋。
+    `max_suggested_shares` 為「可改以 N 股建倉」建議的股數上限。
     """
     reasons: list[str] = []
     limits = ch1_limits(mdd_level, profile=profile)
@@ -200,15 +204,19 @@ def evaluate_regime_a_capital(
         # slots_max == 0（紅燈）已由「禁止新倉」說明，不再重複報槽位已滿
         reasons.append(f"通道 1 槽位已滿 {used}/{slots_max}")
 
+    cap_pct = FULL_LOT_MAX_NAV_PCT
+    if single_name_cap_pct is not None:
+        cap_pct = single_name_cap_pct
+        if not _positive(single_name_cap_pct):
+            reasons.append("單一個股上限參數無效（fail-closed）")
+
     full_lot_pct: Optional[float] = None
     if spot is not None and nav is not None and spot_ok and nav_ok:
         full_lot_pct = FULL_LOT_SHARES * spot / nav * 100.0
-        if full_lot_pct > FULL_LOT_MAX_NAV_PCT + CAPITAL_EPS:
+        if _positive(cap_pct) and full_lot_pct > cap_pct + CAPITAL_EPS:
             # 超限時顯示值無條件進位，避免看起來等於上限
             shown_pct = math.ceil(full_lot_pct * 100) / 100
-            reasons.append(
-                f"單檔百股 {shown_pct:.2f}% NAV 超過 {FULL_LOT_MAX_NAV_PCT:.0f}% 上限"
-            )
+            reasons.append(f"單檔百股 {shown_pct:.2f}% NAV 超過 {cap_pct:g}% 上限")
 
     funding: Optional[EntryFundingPlan] = None
     suggested: Optional[int] = None
@@ -217,7 +225,10 @@ def evaluate_regime_a_capital(
         if not funding.ok:
             reasons.extend(funding.reasons or ("籌資方案被拒（fail-closed）",))
             suggested = 0
-            for n in range(buy - 1, 0, -1):
+            upper = buy - 1
+            if max_suggested_shares is not None:
+                upper = min(upper, max_suggested_shares)
+            for n in range(upper, 0, -1):
                 if fund(n * spot).ok:
                     suggested = n
                     break

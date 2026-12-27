@@ -347,6 +347,7 @@ class EntryEvaluation:
     sto_cap_strike: Optional[float] = None
     macro_close_deadline_utc8: Optional[str] = None
     ch4_reduced_sizing: bool = False
+    sizing_note: Optional[str] = None
 
 
 @dataclass(frozen=True)

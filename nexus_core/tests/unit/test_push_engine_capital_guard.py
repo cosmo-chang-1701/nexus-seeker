@@ -454,3 +454,33 @@ def test_compute_ch4_shares_reduced_sizing_caps() -> None:
     r_full = compute_ch4_shares(100_000.0, 100.0, 98.0, 25_000.0, reduced_sizing=False)
     assert r_full.shares == 60
     assert r_full.nominal_pct_nav == pytest.approx(6.0)
+
+
+def test_single_name_cap_override() -> None:
+    assert _a(single_name_cap_pct=None) == _a()
+    assert _a(single_name_cap_pct=45.0) == _a()
+    # 百股 = 20% NAV
+    assert _a(single_name_cap_pct=25.0).allowed
+    r = _a(single_name_cap_pct=15.0)
+    assert not r.allowed
+    assert "單檔百股 20.00% NAV 超過 15% 上限" in r.reasons
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, NAN, INF])
+def test_single_name_cap_invalid_blocks(bad: float) -> None:
+    r = _a(single_name_cap_pct=bad)
+    assert not r.allowed
+    assert "單一個股上限參數無效（fail-closed）" in r.reasons
+
+
+def test_max_suggested_shares_limits_suggestion() -> None:
+    # BOXX 僅高出下限少量，30 股籌不足
+    base = _a(boxx_shares=430.0)
+    assert base.suggested_max_shares is not None and base.suggested_max_shares > 5
+    capped = _a(boxx_shares=430.0, max_suggested_shares=5)
+    assert capped.suggested_max_shares == 5
+    assert "可改以 5 股建倉" in capped.reasons
+    for cap in (0, -3):
+        none = _a(boxx_shares=430.0, max_suggested_shares=cap)
+        assert none.suggested_max_shares == 0
+        assert "無可建倉股數" in none.reasons
