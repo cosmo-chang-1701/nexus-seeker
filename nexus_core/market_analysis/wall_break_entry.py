@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Callable, Literal, Optional
 
@@ -42,6 +42,14 @@ from market_analysis.push_engine.clock import (
     utc8_window_label,
 )
 from market_analysis.push_engine.common import DataQuality, evaluate_common_vetoes
+from market_analysis.push_engine.entry_sizing import (
+    EntrySizingInputs,
+    SizedEntry,
+    SizingLimits,
+    compute_daily_stop,
+    resolve_sizing_limits,
+    size_entry,
+)
 from market_analysis.push_engine.position_tiers import GateDecision
 from market_analysis.push_engine.router import RegimeDecision
 from market_analysis.push_engine.silence_gate import (
@@ -70,6 +78,10 @@ _MONEY_EPS: float = 1e-6
 _MISSING = "缺值"
 _GATES_NOT_PASSED = "閘門未通過"
 _STOP_RANGE = f"{CH1_RISK_MIN_PCT:.1f}%~{CH1_RISK_MAX_PCT:.1f}%"
+_DAILY_STOP_BASIS = (
+    "日線停損 max(進場價−1.5×ATR(1D), 10 日結構低點, 進場價×0.915)"
+    f"，最小寬度 {CH1_RISK_MIN_PCT:.1f}%"
+)
 
 
 @dataclass(frozen=True)
@@ -146,11 +158,12 @@ class T1AccountInputs:
     ch1_slots_used: Optional[int] = None  # None = 未知（fail-closed）
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE
     stock_slot: Optional[GateDecision] = None  # None = 未知（fail-closed）
+    sizing: Optional[EntrySizingInputs] = None  # None = 股數資料缺值（fail-closed）
 
 
 @dataclass(frozen=True)
 class T1Funding:
-    target_shares: int
+    target_shares: int  # 定股後股數（固定第一段股數僅為上限）
     limit_price: float
     buy_usd: float
     plan: EntryFundingPlan
@@ -158,6 +171,11 @@ class T1Funding:
     alloc_pct: float
     max_loss_usd: float
     max_loss_pct: float
+    stop_price: float
+    stop_pct: float
+    rr: Optional[float]
+    sizing_note: str
+    daily_stop: bool = False  # 日線停損較 15 分 K 停損緊
     slots_used_after: Optional[int] = None
     slots_max: Optional[int] = None
     mdd_level: Optional[str] = None
@@ -456,6 +474,115 @@ def evaluate_t1_entry_gates(inp: T1MarketInputs) -> T1EntryDecision:
 # ---------------------------------------------------------------- 資金
 
 
+@dataclass(frozen=True)
+class _T1Sizing:
+    """T+1 定股結果；shares 為 None 代表無法定股。"""
+
+    single_name_cap_pct: Optional[float]
+    shares: Optional[int] = None
+    stop: Optional[float] = None
+    daily_stop: bool = False
+    note: str = ""
+    reasons: tuple[str, ...] = ()
+
+
+def _legacy_stage_shares(account: T1AccountInputs) -> int:
+    limits = ch1_limits(account.mdd_level, profile=account.profile)
+    if limits is not None and limits.stage1_shares > 0:
+        return limits.stage1_shares
+    return account.profile.ch1_stage_shares[0]
+
+
+def _sizing_note(sized: SizedEntry, limits: SizingLimits) -> str:
+    """卡片股數說明：只寫建議股數與以 % NAV 表示的瓶頸，不列其他候選股數。"""
+    labels = {
+        "legacy": "原通道股數",
+        "risk": f"單筆風險 {limits.max_risk_pct:.2f}% NAV",
+        "batch": f"首批上限 {limits.batch_cap_pct:.1f}% NAV",
+        "single_name": f"單一個股上限 {limits.single_name_cap_pct:.1f}% NAV",
+    }
+    note = f"建議股數 {sized.shares}（瓶頸：{labels.get(sized.bottleneck or '', _MISSING)}）"
+    if limits.halved:
+        note += f"；半額：{'、'.join(limits.halve_reasons)}"
+    return note
+
+
+def _size_t1(decision: T1EntryDecision, account: T1AccountInputs) -> _T1Sizing:
+    """日線停損與股數三取小；NAV／持股缺值的原因由呼叫端列示，不重複。"""
+    spot, channel_stop = decision.spot, decision.stop_price
+    regime = decision.regime
+    inputs = account.sizing
+    limits = (
+        None
+        if regime is None
+        else resolve_sizing_limits(
+            account.profile,
+            hy_oas_tier=regime.hy_oas_tier,
+            spx_buffer_pct=regime.spx_buffer_pct,
+            # 缺資料時僅取單一個股上限（不受半額影響）
+            is_quad_witching=inputs is None or inputs.is_quad_witching,
+        )
+    )
+    if limits is None:
+        return _T1Sizing(None, reasons=("部位上限無法解析（fail-closed）",))
+    cap = limits.single_name_cap_pct
+    if inputs is None:
+        return _T1Sizing(
+            cap,
+            reasons=(
+                "股數資料缺值（日線 ATR／結構低點／四巫日讀取失敗，fail-closed）",
+            ),
+        )
+    if spot is None or channel_stop is None:
+        return _T1Sizing(cap, reasons=("停損價無法計算（fail-closed）",))
+    entry = round(spot, 2)
+    stop = compute_daily_stop(
+        entry,
+        inputs.atr_1d,
+        inputs.structural_low,
+        channel_stop,
+        min_width_pct=CH1_RISK_MIN_PCT,
+    )
+    if stop is None:
+        return _T1Sizing(
+            cap,
+            reasons=(
+                "停損價無法計算（ATR(1D)／結構低點缺值或無效，"
+                "或停損未低於進場價，fail-closed）",
+            ),
+        )
+    nav = _positive(account.nav)
+    held = _finite(account.symbol_held_qty)
+    if nav is None or held is None:
+        return _T1Sizing(cap)
+    sized = size_entry(
+        legacy_shares=_legacy_stage_shares(account),
+        entry=entry,
+        stop=stop,
+        nav=nav,
+        held_qty=held,
+        limits=limits,
+    )
+    return _T1Sizing(
+        cap,
+        shares=sized.shares,
+        stop=stop,
+        # 高出 15 分 K 停損進位值一分以上，才視為日線停損較緊
+        daily_stop=stop > math.ceil(channel_stop * 100.0 - 1e-7) / 100.0 + _EPS,
+        note=_sizing_note(sized, limits),
+        reasons=sized.reasons if sized.shares < 1 else (),
+    )
+
+
+def t1_sized_shares(
+    decision: T1EntryDecision, account: T1AccountInputs
+) -> Optional[int]:
+    """本次定股股數（P2 卡文字的股數上限）；閘門未過或無法定股回傳 None。"""
+    if not decision.all_passed:
+        return None
+    return _size_t1(decision, account).shares
+
+
 def plan_t1_funding(
     decision: T1EntryDecision, account: T1AccountInputs
 ) -> tuple[Optional[T1Funding], tuple[str, ...]]:
@@ -482,14 +609,10 @@ def plan_t1_funding(
         reasons.append("MDD 狀態未知（fail-closed）")
     elif limits.max_slots == 0:
         reasons.append("MDD 紅燈鎖定：禁止新倉")
-    target = (
-        limits.stage1_shares
-        if limits is not None and limits.stage1_shares > 0
-        else profile.ch1_stage_shares[0]
-    )
+    target = _legacy_stage_shares(account)
+    sizing = _size_t1(decision, account)
 
     limit = round(spot, 2)
-    buy_usd = target * limit
     floor_pct = _finite(account.boxx_floor_pct)
 
     plan: Optional[EntryFundingPlan] = None
@@ -502,9 +625,12 @@ def plan_t1_funding(
             mdd_level=account.mdd_level,
             buy_shares=target,
             profile=profile,
+            single_name_cap_pct=sizing.single_name_cap_pct,
+            max_suggested_shares=sizing.shares or 0,
         )
         plan = check.funding
         reasons.extend(r for r in check.reasons if r not in reasons)
+    reasons.extend(r for r in sizing.reasons if r not in reasons)
 
     slots_used = account.ch1_slots_used
     if (
@@ -515,13 +641,26 @@ def plan_t1_funding(
         or plan is None
         or not plan.ok
         or floor_pct is None
+        or account.fund is None
+        or sizing.shares is None
+        or sizing.shares < 1
+        or sizing.stop is None
     ):
         return None, tuple(reasons)
 
-    max_loss = target * (limit - stop)
+    # 原股數已通過全部資金檢查，再以定股後股數重算籌資
+    shares, final_stop = sizing.shares, sizing.stop
+    buy_usd = shares * limit
+    plan = account.fund(buy_usd)
+    if not plan.ok:
+        return None, tuple(plan.reasons) or ("籌資方案被拒（fail-closed）",)
+
+    risk = limit - final_stop
+    wall = decision.new_call_wall
+    max_loss = shares * risk
     return (
         T1Funding(
-            target_shares=target,
+            target_shares=shares,
             limit_price=limit,
             buy_usd=buy_usd,
             plan=plan,
@@ -529,6 +668,11 @@ def plan_t1_funding(
             alloc_pct=buy_usd / nav * 100.0,
             max_loss_usd=max_loss,
             max_loss_pct=max_loss / nav * 100.0,
+            stop_price=final_stop,
+            stop_pct=risk / limit * 100.0,
+            rr=None if wall is None else (wall - limit) / risk,
+            sizing_note=sizing.note,
+            daily_stop=sizing.daily_stop,
             slots_used_after=slots_used + 1,
             slots_max=limits.max_slots,
             mdd_level=account.mdd_level,
@@ -615,7 +759,16 @@ def _p1_body(
     profile = funding.profile
     mdd_label = MDD_LEVEL_LABELS.get(funding.mdd_level or "", _MISSING)
     if funding.mdd_level == STATE_YELLOW:
-        mdd_label = yellow_level_label(profile)
+        label_profile = profile
+        if funding.target_shares < profile.ch1_yellow_stage1_shares:
+            # 僅供顯示：黃燈首段股數不得高於建議股數；基準組燈號為固定文字，
+            # 改用非基準名稱讓它讀本副本的數值
+            label_profile = replace(
+                profile,
+                name="AGGRESSIVE",
+                ch1_yellow_stage1_shares=funding.target_shares,
+            )
+        mdd_label = yellow_level_label(label_profile)
     compliance = (
         "5. 合規確認標籤：零股禁開 CC 與 -3x 對沖"
         f"｜當日准入推送 {p1_sent_today}/{T1_DAILY_P1_CAP}（實際成交筆數請自行確認）"
@@ -657,6 +810,11 @@ def _p1_body(
         micro += "｜即期釘住資料未知"
 
     shares = funding.target_shares
+    stop_basis = (
+        f"，採{_DAILY_STOP_BASIS}）"
+        if funding.daily_stop
+        else f"且 ≥ {CH1_RISK_ATR15_MULT:g}×ATR₁₅ₘ）"
+    )
     return (
         f"1. 標的與階段：{symbol}｜通道 1 右側第一段蓄力試單"
         f"（目標百股 {shares * 100 // T1_FULL_SHARES}% = {shares} 股）",
@@ -664,14 +822,14 @@ def _p1_body(
         f" → 限價買入 {shares} 股 {symbol} @ {_money(funding.limit_price)}"
         f"（佔總資金 {funding.alloc_pct:.2f}%）（下單後請先更新持股與現金）",
         "3. 硬停損單規格：成交後 30 秒內掛設單一張 STOP MARKET "
-        f"@ {_money(decision.stop_price)}"
-        f"（寬度 -{_num(decision.stop_pct, '.2f', '%')}，符合 {_STOP_RANGE} "
-        f"且 ≥ {CH1_RISK_ATR15_MULT:g}×ATR₁₅ₘ）",
-        f"4. 實算盈虧比與最大虧損：R/R = {_num(decision.rr, '.2f')}"
+        f"@ {_money(funding.stop_price)}"
+        f"（寬度 -{_num(funding.stop_pct, '.2f', '%')}，符合 {_STOP_RANGE} "
+        f"{stop_basis}",
+        f"4. 實算盈虧比與最大虧損：R/R = {_num(funding.rr, '.2f')}"
         f"（目標頂牆 {_money(decision.new_call_wall)}，"
         f"空間 +{_num(decision.headroom_pct, '.2f', '%')}）"
         f"｜單筆最大止損 {_money(funding.max_loss_usd)}"
-        f"（佔總資金 {funding.max_loss_pct:.2f}%）",
+        f"（佔總資金 {funding.max_loss_pct:.2f}%）｜{funding.sizing_note}",
         compliance,
         micro,
     )
@@ -689,10 +847,12 @@ def build_t1_card(
     stage1_shares: int = T1_STAGE1_SHARES,
     shared_trades_today: Optional[int] = None,
     cash_scenario: Optional[str] = None,
+    sized_shares: Optional[int] = None,
 ) -> T1Card:
     """`shared_trades_today` 為與推播引擎共用的當日換倉計數；None（未知）不發 P1。
 
     T+1 屬非通道 4：上限依現金情境（`cash_scenario` 缺值按 A）。
+    `sized_shares` 為定股股數（見 `t1_sized_shares`），P2 卡提及的股數不得高於它。
     """
     symbol = structure.symbol
     time_line = _header_time(decision, generated_at)
@@ -801,10 +961,16 @@ def build_t1_card(
     else:
         if window_reason and not unlocks:
             unlocks.append("進入 T+1 當日確認期")
+        cap = funding.target_shares if funding is not None else sized_shares
+        upper = stage1_shares if cap is None else min(stage1_shares, cap)
+        stage_text = (
+            f" {upper * 100 // T1_FULL_SHARES}% 第一段（上限 {upper} 股）"
+            if upper > 0
+            else "第一段（股數依重估結果）"
+        )
         unlock_line = (
-            f"└─ 待{'、'.join(unlocks)}，屆時再啟動右側 "
-            f"{stage1_shares * 100 // T1_FULL_SHARES}% 第一段"
-            f"（{stage1_shares} 股）建倉；本事件僅於 T+1 當日確認期 {window} 內自動重估。"
+            f"└─ 待{'、'.join(unlocks)}，屆時再啟動右側{stage_text}建倉；"
+            f"本事件僅於 T+1 當日確認期 {window} 內自動重估。"
         )
     return T1Card(
         tier="P2",
