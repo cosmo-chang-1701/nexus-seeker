@@ -745,3 +745,29 @@ async def test_t1_notify_exception_keeps_funding_ledger() -> None:
     record.assert_awaited_once()
     release.assert_not_awaited()
     assert _quota_used() == 1 and _sent_rows() == [(1, "P1")]
+
+
+async def test_upgrade_with_five_stock_holdings_is_p2_without_funding_record() -> None:
+    now = _at(12, 10)
+    clean = "DELETE FROM assets WHERE user_id = ?"
+    await execute_write_async(clean, (7,))
+    try:
+        for symbol in ("AAA", "BBB", "CCC", "DDD", "EEE"):
+            await execute_write_async(
+                "INSERT INTO assets (user_id, symbol, context_type, metadata) "
+                "VALUES (?, ?, 'HOLDING', ?)",
+                (7, symbol, '{"quantity": 30}'),
+            )
+        record = AsyncMock(return_value=True)
+        with patch(
+            "services.core_rotation_target_tracker.record_funding_instruction",
+            new=record,
+        ):
+            sent, _ = await _push(_upgrade(now), now)
+    finally:
+        await execute_write_async(clean, (7,))
+    assert sent.await_count == 1
+    assert _last(sent)[0][2] == "push_engine_p2_watch"
+    assert "全帳戶個股已達 5/5 硬頂" in _embed_text(sent)
+    record.assert_not_awaited()
+    assert all(tier != "P1" for _, tier in _sent_rows())

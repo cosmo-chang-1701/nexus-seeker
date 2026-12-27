@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from market_analysis.push_engine.clock import ET_TZ
+from market_analysis.push_engine.position_tiers import GateDecision
 from market_analysis.push_engine.router import route_regime
 from market_analysis.regime_profile import (
     PROFILE_MODE_AUTO,
@@ -339,3 +340,22 @@ async def test_entry_profile_reads_regime_state_once() -> None:
     ):
         assert await _load_entry_profile(1, regime_a) == REGIME_PROFILE_AGGRESSIVE
     assert reader.call_count == 1
+
+
+@pytest.mark.parametrize("hour,minute,calls", [(12, 0, 1), (15, 40, 0)])
+async def test_stock_slot_checked_only_inside_confirmation_window(
+    card_sources: None, hour: int, minute: int, calls: int
+) -> None:
+    now = datetime(2026, 12, 1, hour, minute, tzinfo=ET_TZ)
+    decision = await _decide(now=now)
+    metrics = T1StructureMetrics(1604.0, 1413.0, 106.0, 92.9, 10.0, 9.29, 100.0)
+    row = {"trade_date": "2026-11-30", "old_wall": 99.0}
+    check = AsyncMock(return_value=GateDecision(True, "OK", "槽位可用"))
+    snap = t1_snapshot({"ABC": 0.0})
+    with patch(f"{_M}.check_stock_slot", new=check), patch(
+        f"{_M}.load_account_snapshot", new=AsyncMock(return_value=snap)
+    ):
+        await build_t1_user_card(None, 7, "ABC", row, metrics, decision, now, 0)
+    assert check.await_count == calls
+    if calls:
+        check.assert_awaited_once_with(7, "ABC")
