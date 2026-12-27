@@ -172,6 +172,7 @@ def test_new_ch4_holding_maps_all_fields_and_meta() -> None:
             entry_low=49.0,
             source=SOURCE_ENGINE_P1,
             entry_card_id=1,
+            position_tier="TIER1_ATTACK",
         ),
     )
     assert result.new_ch4_meta == (
@@ -179,6 +180,17 @@ def test_new_ch4_holding_maps_all_fields_and_meta() -> None:
     )
     assert result.consumed_card_ids == (1,)
     assert result.unattributed == ()
+
+
+@pytest.mark.parametrize(
+    "card_tier,expected",
+    [("TIER2_HTF_PROBE", "TIER2_HTF_PROBE"), (None, "TIER1_ATTACK")],
+)
+def test_new_position_takes_card_tier_or_channel_default(
+    card_tier: Optional[str], expected: str
+) -> None:
+    result = plan([holding()], cards=[card(position_tier=card_tier)])
+    assert [p.position_tier for p in result.upserts] == [expected]
 
 
 def test_card_sent_previous_trading_day_is_attributed() -> None:
@@ -660,6 +672,7 @@ async def test_mirror_t1_sends_skips_existing_ledger_keys() -> None:
         )
     get_keys.assert_called_once_with(1, "DRY_RUN", "2026-12-02")
     assert [c.args[2].symbol for c in insert.await_args_list] == ["AMD"]
+    assert insert.await_args_list[0].args[2].position_tier == "TIER1_ATTACK"
 
 
 @pytest.mark.asyncio

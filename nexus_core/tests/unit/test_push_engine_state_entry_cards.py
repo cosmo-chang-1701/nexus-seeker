@@ -506,3 +506,52 @@ async def test_get_entry_card_keys_includes_consumed() -> None:
         ("AMD", CHANNEL_CH1, 1, "2026-12-03"),
     }
     assert get_entry_card_keys(1, MODE_LIVE, _SINCE) == set()
+
+
+@pytest.mark.asyncio
+async def test_position_tier_round_trips_on_positions_and_cards(db_conn: Any) -> None:
+    position = replace(_full_position(), position_tier="TIER2_HTF_PROBE")
+    await upsert_engine_position(1, MODE_DRY_RUN, position)
+    assert get_engine_positions(1, MODE_DRY_RUN) == [position]
+
+    await upsert_engine_position(
+        1, MODE_DRY_RUN, replace(position, position_tier="STAGE0_B")
+    )
+    assert get_engine_positions(1, MODE_DRY_RUN)[0].position_tier == "STAGE0_B"
+
+    await record_entry_card(1, MODE_DRY_RUN, _card(position_tier="STAGE0_A"))
+    assert _cards()[0].position_tier == "STAGE0_A"
+    await record_entry_card(1, MODE_DRY_RUN, _card(position_tier="STAGE0_B"))
+    card = _cards()[0]
+    assert card.position_tier == "STAGE0_B"
+    assert card.id is not None
+    by_id = get_entry_cards_by_id(1, MODE_DRY_RUN, [card.id])
+    assert by_id[card.id].position_tier == "STAGE0_B"
+
+
+@pytest.mark.asyncio
+async def test_missing_position_tier_is_stored_as_null(db_conn: Any) -> None:
+    await upsert_engine_position(1, MODE_DRY_RUN, _full_position())
+    await insert_entry_card_if_absent(1, MODE_DRY_RUN, _card())
+    assert get_engine_positions(1, MODE_DRY_RUN)[0].position_tier is None
+    assert _cards()[0].position_tier is None
+
+
+@pytest.mark.asyncio
+async def test_unknown_position_tier_is_rejected(db_conn: Any) -> None:
+    with pytest.raises(ValueError, match="position_tier"):
+        await upsert_engine_position(
+            1, MODE_DRY_RUN, replace(_full_position(), position_tier="X")
+        )
+    with pytest.raises(ValueError, match="position_tier"):
+        await record_entry_card(1, MODE_DRY_RUN, _card(position_tier="X"))
+    with pytest.raises(ValueError, match="position_tier"):
+        await insert_entry_card_if_absent(1, MODE_DRY_RUN, _card(position_tier="X"))
+    assert get_engine_positions(1, MODE_DRY_RUN) == []
+    assert _ledger_count(db_conn) == 0
+
+
+def test_default_position_tier_by_channel() -> None:
+    assert push_engine_state.default_position_tier(CHANNEL_STAGE0) == "STAGE0_A"
+    assert push_engine_state.default_position_tier(CHANNEL_CH1) == "TIER1_ATTACK"
+    assert push_engine_state.default_position_tier(CHANNEL_CH4) == "TIER1_ATTACK"

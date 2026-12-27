@@ -34,6 +34,7 @@ from database.push_engine_state import (
     EnginePosition,
     EntryCard,
     T1P1Send,
+    default_position_tier,
 )
 from market_analysis.push_engine.cc_close_schedule import next_trading_day
 from market_analysis.push_engine.clock import session_anchor_date
@@ -357,6 +358,7 @@ def plan_position_sync(
                 entry_low=card.entry_low,
                 source=card.source,
                 entry_card_id=card.id,
+                position_tier=card.position_tier or default_position_tier(card.channel),
             )
         )
         consumed.append(card.id)
@@ -449,6 +451,7 @@ async def mirror_t1_sends(user_id: int, mode: str, sends: Sequence[T1P1Send]) ->
                 source=SOURCE_T1_P1,
                 breakout_wall=send.old_wall,
                 entry_price=send.event_close,
+                position_tier=default_position_tier(CHANNEL_CH1),
             ),
         )
         existing.add(key)

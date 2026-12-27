@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 from cogs.embed_builders.wall_break_embeds import create_wall_break_t1_entry_embed
 from market_analysis.push_engine.clock import ET_TZ
+from market_analysis.push_engine.position_tiers import GateDecision
 from market_analysis.regime_allocation import (
     AllocationTarget,
     EntryFundingPlan,
@@ -107,6 +108,7 @@ def account(
         boxx_floor_pct=floor * 100.0,
         mdd_level="NORMAL",
         ch1_slots_used=0,
+        stock_slot=GateDecision(True, "OK", "槽位可用"),
     )
     return replace(base, **kw)
 
@@ -590,3 +592,15 @@ def test_post_1520_gate_fail_unlock_states_window_ended() -> None:
     assert "W 與 3D 動能皆翻正" in unlock
     assert "已結束" in unlock and "不再自動重估" in unlock
     assert "內自動重估" not in unlock
+
+
+def test_stock_slot_unknown_is_p2() -> None:
+    assert_funding_p2(account(stock_slot=None), "全帳戶個股槽位未知(fail-closed)")
+
+
+def test_stock_slot_blocked_is_p2_without_funding() -> None:
+    reason = "BLOCKED: 全帳戶個股已達 5/5 硬頂"
+    acc = account(stock_slot=GateDecision(False, "BLOCK_STOCK_SLOT_CAP", reason))
+    assert_funding_p2(acc, "全帳戶個股已達 5/5 硬頂")
+    funding, reasons = plan_t1_funding(evaluate_t1_entry_gates(inputs()), acc)
+    assert funding is None and reason in reasons

@@ -10,7 +10,10 @@ from typing import Any, Optional
 import pytest
 
 from market_analysis.push_engine.position_tiers import (
+    CODE_BUY_AND_HOLD_SYMBOL,
     CODE_NO_PYRAMID_REGIME_B,
+    CODE_SLOT_CAP,
+    CODE_TIER2_UPGRADE_REQUIRED,
     FLAG_TIER2_MACRO_EXEMPT,
     REASON_SLOT_CAP,
     PositionTier,
@@ -21,6 +24,7 @@ from market_analysis.push_engine.position_tiers import (
     Tier2UpgradeInputs,
     apply_tier2_upgrade,
     check_new_stock_slot,
+    check_total_stock_slots,
     compute_tier2_stop,
     count_stock_slots,
     evaluate_tier2_gate,
@@ -328,6 +332,8 @@ def test_upgrade_moves_slot() -> None:
         ({"aggressive_mode": False}, "BLOCK_NOT_AGGRESSIVE"),
         ({"pyramid_conditions_met": None}, "BLOCK_PYRAMID_CONDITIONS"),
         ({"hy_tier": "CAUTION"}, "BLOCK_HY_OAS"),
+        ({"hy_oas_locked": True}, "BLOCK_HY_OAS_LOCKED"),
+        ({"hy_oas_locked": None}, "BLOCK_HY_OAS_LOCKED"),
         ({"mdd_level": "YELLOW_COOLDOWN"}, "BLOCK_MDD"),
         ({"escape_valve_status": "ACTIVE_COOLDOWN"}, "BLOCK_ESCAPE_VALVE"),
         ({"has_long_stopout_today": True}, "BLOCK_LONG_STOPOUT"),
@@ -437,3 +443,82 @@ def test_upgrade_releases_tier2_slot_and_budget() -> None:
     assert count_stock_slots(after) == SlotCounts(tier1=2, tier2=1, probe=0)
     assert tier2_remaining_budget(holdings, NAV, "A") == pytest.approx(2_000.0)
     assert tier2_remaining_budget(after, NAV, "A") == pytest.approx(4_000.0)
+
+
+@pytest.mark.parametrize(
+    "symbol", ["TQQQ", "SQQQ", "SH", "QLD", "SGOV", "SRTY", "TECS", "FAZ", "NVD"]
+)
+def test_excluded_etfs_do_not_count(symbol: str) -> None:
+    assert count_stock_slots((holding(symbol),)) == SlotCounts(0, 0, 0)
+    full = tuple(holding(s) for s in "ABCDE")
+    assert check_total_stock_slots(full, symbol).allowed
+    assert check_new_stock_slot(full, symbol, T1).allowed
+
+
+@pytest.mark.parametrize("symbol", ["VOO", "ZZZZ"])
+def test_unlisted_symbols_count(symbol: str) -> None:
+    assert count_stock_slots((holding(symbol),)) == SlotCounts(1, 0, 0)
+
+
+def test_buy_and_hold_frees_a_slot() -> None:
+    five = tuple(holding(s) for s in "ABCDE")
+    assert check_total_stock_slots(five, "NEW").code == CODE_SLOT_CAP
+    assert check_total_stock_slots(five, " a ").allowed
+    marked = (holding("A", buy_and_hold=True), *five[1:])
+    assert check_total_stock_slots(marked, "NEW").allowed
+    assert check_new_stock_slot(marked, "NEW", T1).allowed
+    assert count_stock_slots(marked) == SlotCounts(4, 0, 0)
+    assert "A" not in rank_weakest_tier1(marked)
+    mixed = (*marked, holding("A"))
+    assert count_stock_slots(mixed) == SlotCounts(5, 0, 0)
+    assert check_total_stock_slots(mixed, "NEW").code == CODE_SLOT_CAP
+
+
+@pytest.mark.parametrize(
+    "quantity,counted", [(None, 1), (0.0, 0), (-5.0, 1)], ids=["none", "zero", "short"]
+)
+def test_slot_quantity_semantics(quantity: Optional[float], counted: int) -> None:
+    assert count_stock_slots((holding("A", quantity=quantity),)) == SlotCounts(
+        counted, 0, 0
+    )
+
+
+@pytest.mark.parametrize("quantity", [10.0, -5.0, None])
+def test_new_entry_on_buy_and_hold_symbol_is_blocked(
+    quantity: Optional[float],
+) -> None:
+    holdings = (holding("A", quantity=quantity, buy_and_hold=True),)
+    for tier in (T1, T2, PROBE):
+        decision = check_new_stock_slot(holdings, "a", tier)
+        assert decision.code == CODE_BUY_AND_HOLD_SYMBOL
+    assert check_total_stock_slots(holdings, "A").code == CODE_BUY_AND_HOLD_SYMBOL
+    closed = (holding("A", quantity=0.0, buy_and_hold=True),)
+    assert check_total_stock_slots(closed, "A").allowed
+
+
+def test_total_slot_check_unknown_holdings() -> None:
+    assert check_total_stock_slots(None, "SPY").code == "BLOCK_HOLDINGS_UNKNOWN"
+
+
+def test_held_tier2_requested_as_tier1_requires_upgrade() -> None:
+    held = (holding("A", T2),)
+    decision = check_new_stock_slot(held, "A", T1)
+    assert not decision.allowed
+    assert decision.code == CODE_TIER2_UPGRADE_REQUIRED
+    assert check_total_stock_slots(held, "A").allowed
+
+
+@pytest.mark.parametrize("tier", [T1, T2, PROBE])
+def test_buy_and_hold_lots_still_charge_tier2_budget(tier: PositionTier) -> None:
+    plain = (holding("A", tier, value=2_000.0),)
+    marked = (holding("A", tier, value=2_000.0, buy_and_hold=True),)
+    for regime in ("A", "B"):
+        assert tier2_remaining_budget(marked, NAV, regime) == pytest.approx(
+            tier2_remaining_budget(plain, NAV, regime)
+        )
+        assert evaluate_tier2_gate(
+            gate_inputs(holdings=marked, regime=regime)
+        ) == evaluate_tier2_gate(gate_inputs(holdings=plain, regime=regime))
+    assert tier2_remaining_risk(marked, NAV) == pytest.approx(
+        tier2_remaining_risk(plain, NAV)
+    )

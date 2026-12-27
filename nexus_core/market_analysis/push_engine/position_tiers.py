@@ -1,4 +1,6 @@
-"""個股倉位分級：5 檔硬頂、Tier 2 進場閘門與股數精算、升級 Tier 1（葉模組，尚未接線）。
+"""個股倉位分級：5 檔硬頂、Tier 2 進場閘門與股數精算、升級 Tier 1（葉模組）。
+
+接線狀態：總檔數上限經 `services/stock_slot_service.py` 接線；Tier 2 進場與升級尚未接線。
 
 純函式模組：不做 I/O、不讀資料庫、不讀系統時間、不含任何時間窗；日期與事件狀態由呼叫端傳入。
 比例一律用小數（`0.050` = 5%）。缺值、非有限值與布林一律 fail-closed，不當成 0；
@@ -15,6 +17,17 @@ from enum import Enum
 from typing import Optional, TypeGuard
 
 from market_analysis.breakeven_gate import BREAKEVEN_MIN_UNREALIZED_R
+from market_analysis.dynamic_rollover.constants import (
+    INDEX_INVERSE_MAP,
+    SECTOR_INVERSE_MAP,
+    SINGLE_STOCK_INVERSE_MAP,
+)
+from market_analysis.dynamic_rollover.regime_hedge_sizing import (
+    CASH_EQUIVALENT_SYMBOLS,
+    MINUS1X_ETF_SYMBOLS,
+    MINUS3X_ETF_SYMBOLS,
+    PLUS2X_ETF_SYMBOLS,
+)
 from market_analysis.escape_valve import STATUS_INACTIVE
 from market_analysis.hy_oas_throttle import TIER_NORMAL, HyOasTier
 from market_analysis.mdd_guard import STATE_NORMAL
@@ -27,7 +40,36 @@ MAX_STOCK_SLOTS: int = 5
 MAX_TIER1_SLOTS: int = 5
 MAX_TIER2_SLOTS: int = 2
 MAX_STAGE0_PROBE_SLOTS: int = 1
-SLOT_EXCLUDED_SYMBOLS: frozenset[str] = frozenset({"SPY", "QQQ", "BOXX"})
+# 槓桿／反向 ETF（含避險路由表所有商品）
+LEVERAGED_ETF_SYMBOLS: frozenset[str] = frozenset(
+    {
+        "TQQQ",
+        "SPXL",
+        "SPXS",
+        "UPRO",
+        "SDS",
+        "QID",
+        "TZA",
+        "TNA",
+        "SOXL",
+        "NUGT",
+        "DUST",
+        "LABU",
+        "LABD",
+        *INDEX_INVERSE_MAP.values(),
+        *SECTOR_INVERSE_MAP.values(),
+        *(etf for tiers in SINGLE_STOCK_INVERSE_MAP.values() for etf in tiers.values()),
+    }
+)
+# 不占個股槽位的標的；未列名的 ETF 一律當個股計（保守方向）
+SLOT_EXCLUDED_SYMBOLS: frozenset[str] = (
+    frozenset({"SPY", "QQQ"})
+    | CASH_EQUIVALENT_SYMBOLS
+    | MINUS1X_ETF_SYMBOLS
+    | MINUS3X_ETF_SYMBOLS
+    | PLUS2X_ETF_SYMBOLS
+    | LEVERAGED_ETF_SYMBOLS
+)
 
 # Tier 2 名目與風險上限（佔 NAV 小數）
 TIER2_BREAKOUT_SINGLE_PCT: float = 0.015
@@ -52,7 +94,13 @@ FLAG_TIER2_MACRO_EXEMPT = "TIER2_MACRO_EXEMPT"
 CODE_OK = "OK"
 CODE_SLOT_CAP = "BLOCK_STOCK_SLOT_CAP"
 CODE_NO_PYRAMID_REGIME_B = "BLOCK_TIER2_NO_PYRAMID_IN_REGIME_B"
+CODE_BUY_AND_HOLD_SYMBOL = "BLOCK_BUY_AND_HOLD_SYMBOL"
+CODE_TIER2_UPGRADE_REQUIRED = "BLOCK_TIER2_UPGRADE_REQUIRED"
 REASON_SLOT_CAP = "BLOCKED: 全帳戶個股已達 5/5 硬頂"
+REASON_BUY_AND_HOLD_SYMBOL = "BLOCKED: 標的已標記長期持有,不與戰術倉混計"
+REASON_TIER2_UPGRADE_REQUIRED = (
+    "BLOCKED: 標的為既有 Tier 2 持倉，轉 Tier 1 須走升級檢核"
+)
 
 _EPS: float = 1e-9
 
@@ -86,6 +134,7 @@ class StockHolding:
     unrealized_r: Optional[float] = None
     space_exhausted: Optional[bool] = None
     below_ema8_unreclaimed: Optional[bool] = None
+    buy_and_hold: bool = False
 
 
 @dataclass(frozen=True)
@@ -211,7 +260,12 @@ def _stock_lots(holdings: Sequence[StockHolding]) -> list[StockHolding]:
     ]
 
 
-def _effective_tiers(holdings: Sequence[StockHolding]) -> dict[str, PositionTier]:
+def _slot_lots(holdings: Sequence[StockHolding]) -> list[StockHolding]:
+    """占用槽位的批次：排除長期持有。Tier 2 額度與風險仍用 `_stock_lots`。"""
+    return [h for h in _stock_lots(holdings) if h.buy_and_hold is not True]
+
+
+def _effective_tiers(lots: Sequence[StockHolding]) -> dict[str, PositionTier]:
     """每標的一個層級；同標的出現在多層時 Tier 1 優先，其次 Tier 2。"""
     order = (
         PositionTier.TIER1_ATTACK,
@@ -219,7 +273,7 @@ def _effective_tiers(holdings: Sequence[StockHolding]) -> dict[str, PositionTier
         PositionTier.STAGE0_PROBE,
     )
     tiers: dict[str, PositionTier] = {}
-    for lot in _stock_lots(holdings):
+    for lot in lots:
         symbol = _norm(lot.symbol)
         current = tiers.get(symbol)
         if current is None or order.index(lot.tier) < order.index(current):
@@ -230,10 +284,10 @@ def _effective_tiers(holdings: Sequence[StockHolding]) -> dict[str, PositionTier
 def count_stock_slots(
     holdings: Optional[Sequence[StockHolding]],
 ) -> Optional[SlotCounts]:
-    """全帳戶個股槽位（以標的去重）；持倉讀取失敗回傳 None。"""
+    """全帳戶個股槽位（以標的去重，不含長期持有）；持倉讀取失敗回傳 None。"""
     if holdings is None:
         return None
-    values = list(_effective_tiers(holdings).values())
+    values = list(_effective_tiers(_slot_lots(holdings)).values())
     return SlotCounts(
         tier1=values.count(PositionTier.TIER1_ATTACK),
         tier2=values.count(PositionTier.TIER2_HTF_PROBE),
@@ -241,21 +295,50 @@ def count_stock_slots(
     )
 
 
+def check_total_stock_slots(
+    holdings: Optional[Sequence[StockHolding]],
+    symbol: str,
+) -> GateDecision:
+    """總檔數硬頂（不分層級）；長期持有標的不得另開戰術倉。"""
+    if holdings is None:
+        return GateDecision(False, "BLOCK_HOLDINGS_UNKNOWN", "持倉讀取失敗，不開新倉")
+    target = _norm(symbol)
+    if target in SLOT_EXCLUDED_SYMBOLS:
+        return GateDecision(True, CODE_OK, "不占用新槽位")
+    if any(
+        lot.buy_and_hold is True and _norm(lot.symbol) == target
+        for lot in _stock_lots(holdings)
+    ):
+        return GateDecision(False, CODE_BUY_AND_HOLD_SYMBOL, REASON_BUY_AND_HOLD_SYMBOL)
+    counted = _effective_tiers(_slot_lots(holdings))
+    if target in counted:
+        return GateDecision(True, CODE_OK, "不占用新槽位")
+    if len(counted) >= MAX_STOCK_SLOTS:
+        return GateDecision(False, CODE_SLOT_CAP, REASON_SLOT_CAP)
+    return GateDecision(True, CODE_OK, "槽位可用")
+
+
 def check_new_stock_slot(
     holdings: Optional[Sequence[StockHolding]],
     symbol: str,
     tier: PositionTier,
 ) -> GateDecision:
-    """槽位檢查；不計槽標的與同層級已持有者不受限，異層級已持有者仍受子上限。"""
+    """總檔數檢查後套用層級限制；同層級已持有者不受限，異層級已持有者仍受子上限。
+
+    既有 Tier 2 標的不得以 Tier 1 進場，須走 `evaluate_tier2_upgrade`。
+    """
+    total = check_total_stock_slots(holdings, symbol)
     counts = count_stock_slots(holdings)
-    if holdings is None or counts is None:
-        return GateDecision(False, "BLOCK_HOLDINGS_UNKNOWN", "持倉讀取失敗，不開新倉")
+    if not total.allowed or holdings is None or counts is None:
+        return total
     target = _norm(symbol)
-    held_tier = _effective_tiers(holdings).get(target)
+    held_tier = _effective_tiers(_slot_lots(holdings)).get(target)
     if target in SLOT_EXCLUDED_SYMBOLS or held_tier == tier:
         return GateDecision(True, CODE_OK, "不占用新槽位")
-    if held_tier is None and counts.total >= MAX_STOCK_SLOTS:
-        return GateDecision(False, CODE_SLOT_CAP, REASON_SLOT_CAP)
+    if held_tier == PositionTier.TIER2_HTF_PROBE and tier == PositionTier.TIER1_ATTACK:
+        return GateDecision(
+            False, CODE_TIER2_UPGRADE_REQUIRED, REASON_TIER2_UPGRADE_REQUIRED
+        )
     if tier == PositionTier.TIER2_HTF_PROBE and counts.tier2 >= MAX_TIER2_SLOTS:
         return GateDecision(
             False, "BLOCK_TIER2_SLOT_CAP", "BLOCKED: Tier 2 已達 2/2 檔上限"
@@ -270,8 +353,8 @@ def check_new_stock_slot(
 def _charged_lots(
     holdings: Sequence[StockHolding], tiers: tuple[PositionTier, ...]
 ) -> list[StockHolding]:
-    """批次自身層級或標的生效層級任一屬於 `tiers` 即計費。"""
-    effective = _effective_tiers(holdings)
+    """批次自身層級或標的生效層級任一屬於 `tiers` 即計費（含長期持有）。"""
+    effective = _effective_tiers(_stock_lots(holdings))
     return [
         lot
         for lot in _stock_lots(holdings)
@@ -425,7 +508,7 @@ def evaluate_tier2_gate(inputs: Tier2GateInputs) -> Tier2GateDecision:
     if state_block is not None:
         return block(*state_block)
 
-    held_tier = _effective_tiers(holdings).get(_norm(inputs.symbol))
+    held_tier = _effective_tiers(_stock_lots(holdings)).get(_norm(inputs.symbol))
     if held_tier == PositionTier.TIER2_HTF_PROBE and inputs.regime == "B":
         return block(CODE_NO_PYRAMID_REGIME_B, "體制 B 禁止對 Tier 2 加碼")
     if held_tier is not None:
@@ -556,12 +639,12 @@ def size_tier2_order(
 
 def rank_weakest_tier1(holdings: Sequence[StockHolding]) -> tuple[str, ...]:
     """汰弱優先序：空間耗盡 → 破 8 EMA 未站回 → 其餘；同層浮盈 R 由低到高（缺值最前）。"""
-    tiers = _effective_tiers(holdings)
+    tiers = _effective_tiers(_slot_lots(holdings))
     keys: list[tuple[int, int, float, str]] = []
     for symbol, tier in tiers.items():
         if tier != PositionTier.TIER1_ATTACK:
             continue
-        lots = [h for h in _stock_lots(holdings) if _norm(h.symbol) == symbol]
+        lots = [h for h in _slot_lots(holdings) if _norm(h.symbol) == symbol]
         if any(h.space_exhausted is True for h in lots):
             layer = 0
         elif any(h.below_ema8_unreclaimed is True for h in lots):
@@ -590,7 +673,8 @@ def evaluate_tier2_upgrade(inputs: Tier2UpgradeInputs) -> Tier2UpgradeDecision:
     holdings = inputs.holdings
     if holdings is None:
         return block("BLOCK_HOLDINGS_UNKNOWN", "持倉讀取失敗，不加碼")
-    if _effective_tiers(holdings).get(symbol) != PositionTier.TIER2_HTF_PROBE:
+    held_tier = _effective_tiers(_stock_lots(holdings)).get(symbol)
+    if held_tier != PositionTier.TIER2_HTF_PROBE:
         return block("BLOCK_NOT_TIER2", "標的非既有 Tier 2 持倉")
     if inputs.regime == "B":
         return block(CODE_NO_PYRAMID_REGIME_B, "體制 B 禁止對 Tier 2 加碼")
