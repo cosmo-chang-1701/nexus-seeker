@@ -261,7 +261,7 @@ def _stock_lots(holdings: Sequence[StockHolding]) -> list[StockHolding]:
 
 
 def _slot_lots(holdings: Sequence[StockHolding]) -> list[StockHolding]:
-    """占用槽位的批次：排除長期持有。Tier 2 額度與風險仍用 `_stock_lots`。"""
+    """占用槽位的批次：排除長期持有。Tier 2 名目額度與風險見 `_charged_lots`。"""
     return [h for h in _stock_lots(holdings) if h.buy_and_hold is not True]
 
 
@@ -350,14 +350,23 @@ def check_new_stock_slot(
     return GateDecision(True, CODE_OK, "槽位可用")
 
 
+def _notional_lots(holdings: Sequence[StockHolding]) -> list[StockHolding]:
+    """計入名目額度的批次：戰術批次，加上標記長期持有的 Tier 2 批次。"""
+    return [
+        h
+        for h in _stock_lots(holdings)
+        if h.buy_and_hold is not True or h.tier == PositionTier.TIER2_HTF_PROBE
+    ]
+
+
 def _charged_lots(
-    holdings: Sequence[StockHolding], tiers: tuple[PositionTier, ...]
+    lots: Sequence[StockHolding], tiers: tuple[PositionTier, ...]
 ) -> list[StockHolding]:
-    """批次自身層級或標的生效層級任一屬於 `tiers` 即計費（含長期持有）。"""
-    effective = _effective_tiers(_stock_lots(holdings))
+    """`lots` 中批次自身層級或標的生效層級任一屬於 `tiers` 者計費。"""
+    effective = _effective_tiers(lots)
     return [
         lot
-        for lot in _stock_lots(holdings)
+        for lot in lots
         if lot.tier in tiers or effective[_norm(lot.symbol)] in tiers
     ]
 
@@ -365,12 +374,12 @@ def _charged_lots(
 def _used_value(
     holdings: Sequence[StockHolding], tiers: tuple[PositionTier, ...]
 ) -> Optional[float]:
-    """指定層級的市值合計；任一個股市值缺值（含 0）即回傳 None。"""
-    values = [lot.market_value for lot in _stock_lots(holdings)]
-    if any(not _finite(value) or value == 0 for value in values):
+    """指定層級的市值合計（非 Tier 2 的長期持有批次不計）；任一計費範圍批次市值缺值（含 0）即回傳 None。"""
+    lots = _notional_lots(holdings)
+    if any(not _finite(lot.market_value) or lot.market_value == 0 for lot in lots):
         return None
     return sum(
-        (abs(lot.market_value or 0.0) for lot in _charged_lots(holdings, tiers)), 0.0
+        (abs(lot.market_value or 0.0) for lot in _charged_lots(lots, tiers)), 0.0
     )
 
 
@@ -397,7 +406,8 @@ def tier2_remaining_budget(
 
 def _tier2_open_risk(holdings: Sequence[StockHolding]) -> Optional[float]:
     total = 0.0
-    for lot in _charged_lots(holdings, (PositionTier.TIER2_HTF_PROBE,)):
+    # 風險採全部個股批次（含長期持有）
+    for lot in _charged_lots(_stock_lots(holdings), (PositionTier.TIER2_HTF_PROBE,)):
         risk = lot.open_risk
         if not _finite(risk) or risk < 0:
             return None
@@ -449,11 +459,93 @@ def _account_state_block(
     return None
 
 
-def _is_exempt_event(name: str) -> bool:
+def is_tier2_exempt_event(name: str) -> bool:
+    """事件名稱是否屬 Tier 2 可豁免黑窗（PCE／CPI）；利率決策類一律不豁免。"""
     upper = name.upper()
     if any(term in upper for term in TIER2_NEVER_EXEMPT_EVENT_TERMS):
         return False
     return any(term in upper for term in TIER2_EXEMPT_EVENT_TERMS)
+
+
+def evaluate_tier2_account(
+    *,
+    regime: Optional[str],
+    hy_tier: Optional[HyOasTier],
+    hy_oas_locked: Optional[bool],
+    mdd_level: Optional[str],
+    escape_valve_status: Optional[str],
+    has_long_stopout_today: Optional[bool],
+    daily_active_trades: Optional[int],
+) -> GateDecision:
+    """Tier 2 帳戶層閘門（與標的無關）；回傳第一個阻擋原因。"""
+    if regime not in ("A", "B"):
+        return GateDecision(False, "BLOCK_REGIME", "體制 C 或未知，Tier 2 關閉（0%）")
+    state_block = _account_state_block(
+        hy_tier=hy_tier,
+        hy_oas_locked=hy_oas_locked,
+        mdd_level=mdd_level,
+        escape_valve_status=escape_valve_status,
+        has_long_stopout_today=has_long_stopout_today,
+        daily_active_trades=daily_active_trades,
+    )
+    if state_block is not None:
+        return GateDecision(False, *state_block)
+    return GateDecision(True, CODE_OK, "Tier 2 開放")
+
+
+def _budget_block_reason(used: float, nav: float, regime: Optional[str]) -> str:
+    if regime == "B":
+        return (
+            f"BLOCKED: 體制 B 既有個股總市值 {used / nav * 100:.1f}% "
+            "已超 Tier 2 5.0% 上限，不新開 Tier 2"
+        )
+    return "BLOCKED: Tier 2 5.0% 名目額度已用罄"
+
+
+def format_tier2_account_line(
+    decision: GateDecision,
+    holdings: Optional[Sequence[StockHolding]],
+    nav: Optional[float],
+    regime: Optional[str],
+    *,
+    cards_enabled: bool,
+) -> str:
+    """帳戶層 Tier 2 狀態單行文字；閘門放行但持倉、NAV、名目／風險額度或槽位不足時仍顯示關閉。"""
+
+    def closed(reason: str) -> str:
+        return f"Tier 2：關閉（0%）｜{reason or 'N/A'}"
+
+    if not decision.allowed:
+        return closed(decision.reason)
+    counts = count_stock_slots(holdings)
+    if holdings is None or counts is None:
+        return closed("持倉讀取失敗，不開新倉")
+    if regime not in ("A", "B"):
+        return closed("體制 C 或未知，Tier 2 關閉（0%）")
+    if not _positive(nav):
+        return closed("NAV 缺失或無效")
+    if counts.total >= MAX_STOCK_SLOTS:
+        return closed(REASON_SLOT_CAP)
+    if counts.tier2 >= MAX_TIER2_SLOTS:
+        return closed("BLOCKED: Tier 2 已達 2/2 檔上限")
+    used = _used_value(holdings, _budget_tiers(regime))
+    if used is None:
+        return closed("持倉市值缺失，無法計算 Tier 2 額度")
+    remaining = tier2_remaining_budget(holdings, nav, regime)
+    if remaining <= 0:
+        return closed(_budget_block_reason(used, nav, regime))
+    if _tier2_open_risk(holdings) is None:
+        return closed("既有 Tier 2 風險缺值，無法計算風險額度")
+    if tier2_remaining_risk(holdings, nav) <= 0:
+        return closed(
+            f"BLOCKED: Tier 2 {TIER2_TOTAL_RISK_PCT * 100:.2f}% 風險額度已用罄"
+        )
+    line = (
+        f"Tier 2：開放 ≤ {TIER2_TOTAL_MAX_PCT * 100:g}%"
+        f"（已用 {used / nav * 100:.1f}%／剩餘 {remaining / nav * 100:.1f}%"
+        f"｜{counts.tier2}/{MAX_TIER2_SLOTS} 檔）"
+    )
+    return line if cards_enabled else f"{line}（只記錄，未發卡）"
 
 
 def htf_positive_periods(inputs: Tier2GateInputs) -> tuple[str, ...]:
@@ -495,9 +587,8 @@ def evaluate_tier2_gate(inputs: Tier2GateInputs) -> Tier2GateDecision:
     holdings = inputs.holdings
     if holdings is None:
         return block("BLOCK_HOLDINGS_UNKNOWN", "持倉讀取失敗，不開新倉")
-    if inputs.regime not in ("A", "B"):
-        return block("BLOCK_REGIME", "體制 C 或未知，Tier 2 關閉（0%）")
-    state_block = _account_state_block(
+    account = evaluate_tier2_account(
+        regime=inputs.regime,
         hy_tier=inputs.hy_tier,
         hy_oas_locked=inputs.hy_oas_locked,
         mdd_level=inputs.mdd_level,
@@ -505,8 +596,8 @@ def evaluate_tier2_gate(inputs: Tier2GateInputs) -> Tier2GateDecision:
         has_long_stopout_today=inputs.has_long_stopout_today,
         daily_active_trades=inputs.daily_active_trades,
     )
-    if state_block is not None:
-        return block(*state_block)
+    if not account.allowed:
+        return block(account.code, account.reason)
 
     held_tier = _effective_tiers(_stock_lots(holdings)).get(_norm(inputs.symbol))
     if held_tier == PositionTier.TIER2_HTF_PROBE and inputs.regime == "B":
@@ -526,19 +617,15 @@ def evaluate_tier2_gate(inputs: Tier2GateInputs) -> Tier2GateDecision:
     if used is None:
         return block("BLOCK_MARKET_VALUE_UNKNOWN", "持倉市值缺失，無法計算 Tier 2 額度")
     if tier2_remaining_budget(holdings, nav, inputs.regime) <= 0:
-        if inputs.regime == "B":
-            return block(
-                "BLOCK_TIER2_BUDGET",
-                f"BLOCKED: 體制 B 既有個股總市值 {used / nav * 100:.1f}% "
-                "已超 Tier 2 5.0% 上限，不新開 Tier 2",
-            )
-        return block("BLOCK_TIER2_BUDGET", "BLOCKED: Tier 2 5.0% 名目額度已用罄")
+        return block(
+            "BLOCK_TIER2_BUDGET", _budget_block_reason(used, nav, inputs.regime)
+        )
 
     events = inputs.active_blackout_events
     if events is None:
         return block("BLOCK_MACRO_UNKNOWN", "總經日曆未知")
     for name in events:
-        if not _is_exempt_event(name):
+        if not is_tier2_exempt_event(name):
             return block("BLOCK_MACRO_EVENT", f"總經黑窗：{name}")
     if events:
         flags.append(FLAG_TIER2_MACRO_EXEMPT)
@@ -578,8 +665,14 @@ def compute_tier2_stop(
     atr_1d: Optional[float],
     structural_low: Optional[float],
     ch1_stop: Optional[float] = None,
+    *,
+    min_width_pct: Optional[float] = None,
 ) -> Optional[float]:
-    """初始停損（封頂 -8.5%）；較緊的通道 1 停損優先。輸入缺值或無效回傳 None。"""
+    """初始停損（封頂 -8.5%）；較緊的通道 1 停損優先。輸入缺值或無效回傳 None。
+
+    `min_width_pct` 為日線停損的最小寬度（百分點，2.0 = 2%），不套用於通道 1 停損；
+    非正值或超過 -8.5% 封頂回傳 None。
+    """
     if not (_positive(entry_price) and _positive(atr_1d) and _positive(structural_low)):
         return None
     stop = max(
@@ -587,6 +680,12 @@ def compute_tier2_stop(
         structural_low,
         entry_price * TIER2_STOP_FLOOR_RATIO,
     )
+    if min_width_pct is not None:
+        if not _positive(min_width_pct) or min_width_pct > (
+            (1 - TIER2_STOP_FLOOR_RATIO) * 100 + _EPS
+        ):
+            return None
+        stop = min(stop, entry_price * (1 - min_width_pct / 100))
     if ch1_stop is None:
         return stop
     if not _positive(ch1_stop):
