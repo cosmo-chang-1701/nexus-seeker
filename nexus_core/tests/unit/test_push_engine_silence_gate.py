@@ -32,6 +32,8 @@ from market_analysis.push_engine.silence_gate import (
     SignalKind,
     SignalRequest,
     active_macro_blackout,
+    active_macro_event_names,
+    classify_cash_scenario,
     classify_macro_tier,
     cooldown_key,
     evaluate_ch4_macro_blackout,
@@ -644,3 +646,99 @@ def test_ch4_macro_keep_existing_holds_never_keep() -> None:
         assert d.should_act is False
         assert d.action == CH4_ACTION_MACRO_FLATTEN
         assert d.action != CH4_ACTION_MACRO_KEEP
+
+
+def _tier2_req(
+    exempt: frozenset[str] = frozenset({"CPI"}),
+    channel: str = "TIER2",
+    priority: Priority = "P1",
+    kind: SignalKind = "NEW_POSITION",
+) -> SignalRequest:
+    return SignalRequest(priority, kind, "NVDA", channel, exempt_events=exempt)
+
+
+def _event(name: str, hh: int = 14, mm: int = 0) -> MacroEvent:
+    return MacroEvent(name, _utc(_et(hh, mm)))
+
+
+def test_tier2_exemption_only_for_listed_event() -> None:
+    now = _et(12, 0)
+    cpi, rate = _event("美國CPI年率"), _event("Fed Interest Rate Decision")
+    assert _gate(_tier2_req(), now, events=(cpi,)).allowed
+    both = _gate(_tier2_req(), now, events=(cpi, rate))
+    assert both.reasons == ("總經 Tier-1 黑窗：Fed Interest Rate Decision",)
+    for request in (
+        _tier2_req(frozenset()),
+        _tier2_req(channel="CH1"),
+        _tier2_req(kind="ADD_POSITION"),
+        _tier2_req(priority="P2"),
+    ):
+        assert not _gate(request, now, events=(cpi,)).allowed
+    assert not _gate(_tier2_req(), now, events=(cpi,), known=False).allowed
+    assert not _gate(_tier2_req(), now, known=False).allowed
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "FOMC 會議 CPI",
+        "聯準會利率決策",
+        "Fed Interest Rate Decision",
+        "Nonfarm Payrolls",
+    ],
+)
+def test_tier2_exemption_never_covers_other_events(name: str) -> None:
+    exempt = frozenset({"CPI", "FOMC", "利率決策", "FED DECISION", "NONFARM", ""})
+    exempt |= frozenset({"INTEREST RATE DECISION"})
+    decision = _gate(_tier2_req(exempt), _et(12, 0), events=(_event(name),))
+    assert not decision.allowed
+
+
+def test_tier2_exemption_starts_at_t_minus_4h() -> None:
+    cpi = (_event("CPI", 16, 0),)
+    assert not _gate(_tier2_req(), _et(11, 59), events=cpi).allowed
+    assert _gate(_tier2_req(), _et(12, 0), events=cpi).allowed
+
+
+def test_active_macro_event_names() -> None:
+    now = _utc(_et(12, 0))
+    events = (_event("CPI"), _event("ISM PMI"), _event("GDP"))
+    assert active_macro_event_names(events, now, True) == ("CPI", "ISM PMI")
+    assert active_macro_event_names((), now, True) == ()
+    assert active_macro_event_names(events, now, False) is None
+
+
+def test_cash_scenario_boundary_is_6_pct() -> None:
+    assert classify_cash_scenario(6_000.0, 0.0, 100_000.0) == "B"
+    assert classify_cash_scenario(5_999.0, 0.0, 100_000.0) == "A"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "CPI / Nonfarm Payrolls",
+        "CPI 與非農就業",
+        "CPI, Non Farm Payrolls",
+        "CPI and ISM PMI",
+        "CPI and JOLTs",
+        "CPI and PCE",
+    ],
+)
+def test_tier2_exemption_rejects_combined_event_row(name: str) -> None:
+    decision = _gate(_tier2_req(), _et(12, 0), events=(_event(name),))
+    assert not decision.allowed
+
+
+def test_tier2_exemption_pce() -> None:
+    pce = (_event("Core PCE Price Index"),)
+    assert _gate(_tier2_req(frozenset({"PCE"})), _et(12, 0), events=pce).allowed
+    assert not _gate(_tier2_req(frozenset({"CPI"})), _et(12, 0), events=pce).allowed
+
+
+def test_tier2_exemption_ends_at_t_plus_30m() -> None:
+    cpi = (_event("CPI", 12, 0),)
+    plain = _tier2_req(frozenset())
+    assert _gate(_tier2_req(), _et(12, 29), events=cpi).allowed
+    assert not _gate(plain, _et(12, 29), events=cpi).allowed
+    assert _gate(plain, _et(12, 30), events=cpi).allowed
+    assert active_macro_event_names(cpi, _utc(_et(12, 30)), True) == ()
