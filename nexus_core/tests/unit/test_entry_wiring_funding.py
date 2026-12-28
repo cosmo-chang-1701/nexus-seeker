@@ -30,6 +30,7 @@ from services import core_rotation_target_tracker as tracker
 from services import wall_break_entry_service as wes
 from services.account_snapshot import AccountSnapshot, RotationLeg
 from services.core_rotation_service import UserAllocation
+from tests.unit.test_push_engine_ch1_add_on import AddOnEnv, add_on
 from tests.unit.test_push_engine_ch2_ch3_wiring import (
     INPUTS_B,
     _ch2_snapshot,
@@ -205,9 +206,16 @@ async def test_ch1_addon_stage_also_needs_funding(
     c: Ch1Harness, notify: AsyncMock, cash: float
 ) -> None:
     """加碼段不受槽位限制，但仍須籌資成立。"""
-    _entry(c, stage=2)
+    env = AddOnEnv()
+    original = c._account
+
+    async def load(*args: Any, **kwargs: Any) -> AccountSnapshot:
+        snap = await original(*args, **kwargs)
+        return replace(snap, cash=cash, rotation_legs=_legs())
+
     with (
-        _with_account(c, cash=cash, rotation_legs=_legs()),
+        add_on(c, env),
+        patch(f"{N}.load_account_snapshot", side_effect=load),
         patch(f"{N}._held_ch1_slots", return_value=2),
     ):
         await run(c, WED, 11, 45)

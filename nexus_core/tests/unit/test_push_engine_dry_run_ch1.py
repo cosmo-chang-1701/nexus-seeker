@@ -534,7 +534,7 @@ async def test_ch1_user_holds_symbol_fail_closed(c: Ch1Harness) -> None:
     c.held = 5.0
     await run(c, WED, 11, 45)
     assert only_row(c)["reasons"] == [
-        "已持有實際部位，通道 1 段位未接線（fail-closed）"
+        "已持有實際部位，但無引擎進場卡（可能為手動買入），不發加碼卡（fail-closed）"
     ]
     assert c.evaluated == []
 

@@ -244,6 +244,7 @@ $$
 - 每位使用者每個 ET 日最多 `T1_DAILY_P1_CAP` = 3 張 P1，上限判斷與寫入為同一條 SQL（T+1 自身的第二道防線）。
 - **與推播引擎共用換倉額度**：T+1 屬非通道 4。P1 須同時滿足共用計數（`push_engine_daily_state` 之 `DRY_RUN` 列）小於現金情境上限（A = 1、B = 2，缺值按 A；見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §5.2），否則降為 P2；共用計數讀取失敗同樣不發 P1。送出前以 `claim_active_trade` 原子認領，認領失敗或寫入例外即不推播；`notify()` 回傳 `False` 才以 `release_active_trade` 退回，`notify()` 拋例外時 DM 可能已入列，保留認領（寧可多算）。P1 卡第 5 項顯示 `熔斷 X/3`、情境與通道 4 保留額度。
 - P1 已發過的事件不再補發觀察卡。
+- **進場卡帳本**：P1 卡送達後寫一列 `push_engine_entry_cards`（`source = T1_P1`、通道 1 第 1 段），含進場限價、**停損價、股數**、突破當下的新 Call Wall 與原突破牆；寫入失敗只記警告。通道 1 的浮盈加碼判定讀取此列作為首批卡（[`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.27）；缺停損或股數的列（持倉同步自 `wall_break_t1_sent` 鏡像者）不會放行加碼。
 - 每日去重鍵：P1 為 `push_live_t1_p1_{uid}_{SYM}_{YYYYMMDD}`；`FUND` 觀察卡（升級、撞上限或確認期內全閘門通過結算）為 `push_live_t1_fund_{uid}_{SYM}_{YYYYMMDD}`；其餘結算 P2 為 `push_live_t1_p2_{uid}_{SYM}_{YYYYMMDD}`（日期皆為事件日；統一納管於 `database/cache.py` 之 `push_live_` 每日清理白名單）。
 - `DispatchRecord`：P1 為 `ENTRY`／`TRUE_BREAKOUT_T1_P1`／`WALL_BREAK_T1_P1`（`exposure_ratio` 取自標題的 N%／100）；P2 為 `INFO`／`TRUE_BREAKOUT_T1_P2`／`WALL_BREAK_T1_P2`。
 - `WALL_BREAK_ALERT_ENABLED` 關閉時只蒐集資料，不認領、不推播；使用者同時關閉 `push_engine_p1_entry` 與 `push_engine_p2_watch` 時同樣不認領（僅開啟其一者，對應等級才推送，另一等級在寫入前擋下且不認領）。

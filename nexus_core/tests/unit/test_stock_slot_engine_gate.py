@@ -16,6 +16,7 @@ from market_analysis.push_engine.position_tiers import (
     REASON_SLOT_CAP,
 )
 from services import stock_slot_service
+from tests.unit.test_push_engine_ch1_add_on import AddOnEnv, add_on
 from tests.unit.test_push_engine_ch2_ch3_wiring import _ch3_entry_snapshot
 from tests.unit.test_push_engine_dry_run import (
     INPUTS_B,
@@ -30,7 +31,6 @@ from tests.unit.test_push_engine_dry_run_ch1 import (
     Ch1Harness,
     N,
     c,
-    evaluation,
     run,
 )
 from tests.unit.test_push_engine_entry_card_ledger import _drive
@@ -168,8 +168,10 @@ async def test_add_position_also_calls_slot_check(
     c: Ch1Harness, db_conn: Any, held: tuple[str, ...], sent: bool
 ) -> None:
     _hold(db_conn, *held)
-    c.result = evaluation("ENTRY", stage=2)
-    with patch(f"{N}.check_stock_slot", wraps=ch1.check_stock_slot) as spy:
+    with (
+        add_on(c, AddOnEnv()),
+        patch(f"{N}.check_stock_slot", wraps=ch1.check_stock_slot) as spy,
+    ):
         await run(c, WED, 11, 45)
     spy.assert_awaited_once_with(1, "NVDA")
     if sent:
