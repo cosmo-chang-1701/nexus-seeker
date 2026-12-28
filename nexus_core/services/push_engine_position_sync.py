@@ -294,7 +294,8 @@ def plan_position_sync(
                 min_stage=pos.stage or 1,
             )
             if addon is not None and addon.id is not None:
-                new = replace(new, stage=addon.stage)
+                # 加碼推進段數後，保本卡需依新成本重新評估
+                new = replace(new, stage=addon.stage, breakeven_notified_date=None)
                 consumed.append(addon.id)
 
         protective = stops.get(symbol)
@@ -353,7 +354,10 @@ def plan_position_sync(
                 opened_trade_date=entry.isoformat(),
                 ch4_path=card.ch4_path,
                 stop_price=stop,
-                call_wall_at_entry=card.call_wall_at_entry,
+                # T+1 卡的牆只留在帳本；持倉帶牆會讓備兌卡多出備援牆
+                call_wall_at_entry=(
+                    None if card.source == SOURCE_T1_P1 else card.call_wall_at_entry
+                ),
                 put_wall_at_entry=card.put_wall_at_entry,
                 entry_low=card.entry_low,
                 source=card.source,
