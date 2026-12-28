@@ -15,11 +15,24 @@ from database import push_engine_state as push_state
 from database.connection import execute_write_async
 from market_analysis.push_engine.position_tiers import (
     CODE_BUY_AND_HOLD_SYMBOL,
+    CODE_TIER2_UPGRADE_REQUIRED,
     REASON_BUY_AND_HOLD_SYMBOL,
     REASON_SLOT_CAP,
+    PositionTier,
+    SlotCounts,
+    tier2_remaining_budget,
 )
 from services import stock_slot_service
-from services.stock_slot_service import check_stock_slot
+from services.stock_slot_service import (
+    check_stock_slot,
+    has_pending_card,
+    load_slot_counts,
+    load_valued_lots,
+)
+
+_TIER1 = PositionTier.TIER1_ATTACK
+_TIER2 = PositionTier.TIER2_HTF_PROBE
+_PROBE = PositionTier.STAGE0_PROBE
 
 _USER = 916001
 _OTHER = 916002
@@ -32,6 +45,10 @@ def clean_rows(db_conn: Any) -> Any:
         db_conn.execute("DELETE FROM assets WHERE user_id IN (?, ?)", (_USER, _OTHER))
         db_conn.execute(
             "DELETE FROM push_engine_entry_cards WHERE user_id IN (?, ?)",
+            (_USER, _OTHER),
+        )
+        db_conn.execute(
+            "DELETE FROM push_engine_positions WHERE user_id IN (?, ?)",
             (_USER, _OTHER),
         )
         db_conn.execute(
@@ -64,19 +81,63 @@ def _add(
     db_conn.commit()
 
 
-async def _card(symbol: str, days_ago: int = 1, user_id: int = _USER) -> None:
+async def _card(
+    symbol: str,
+    days_ago: int = 1,
+    user_id: int = _USER,
+    tier: str | None = None,
+    channel: str = push_state.CHANNEL_CH1,
+    entry_price: float | None = None,
+    stop_price: float | None = None,
+    target_shares: int | None = None,
+) -> None:
     today = datetime.now(market_time.ny_tz).date()
     await push_state.record_entry_card(
         user_id,
         push_state.MODE_DRY_RUN,
         push_state.EntryCard(
             symbol=symbol,
-            channel=push_state.CHANNEL_CH1,
-            stage=1,
+            channel=channel,
+            stage=1 if channel == push_state.CHANNEL_CH1 else 0,
             sent_trade_date=(today - timedelta(days=days_ago)).isoformat(),
             source=push_state.SOURCE_ENGINE_P1,
+            position_tier=tier,
+            entry_price=entry_price,
+            stop_price=stop_price,
+            target_shares=target_shares,
         ),
     )
+
+
+async def _position(
+    symbol: str,
+    tier: str | None = None,
+    channel: str = push_state.CHANNEL_CH1,
+    avg_cost: float | None = 100.0,
+    stop_price: float | None = None,
+    entry_card_id: int | None = None,
+) -> None:
+    await push_state.upsert_engine_position(
+        _USER,
+        push_state.MODE_DRY_RUN,
+        push_state.EnginePosition(
+            symbol=symbol,
+            channel=channel,
+            stage=1 if channel == push_state.CHANNEL_CH1 else 0,
+            shares=5,
+            avg_cost=avg_cost,
+            capital_pct=None,
+            breakout_wall=None,
+            opened_trade_date=None,
+            stop_price=stop_price,
+            entry_card_id=entry_card_id,
+            position_tier=tier,
+        ),
+    )
+
+
+async def _price(symbol: str) -> float | None:
+    return 110.0
 
 
 def _send(db_conn: Any, symbol: str | None, days_ago: int = 1) -> None:
@@ -258,3 +319,210 @@ async def test_cancellation_is_not_swallowed() -> None:
     ):
         with pytest.raises(asyncio.CancelledError):
             await check_stock_slot(_USER, "NVDA")
+
+
+@pytest.mark.parametrize("tier", [_TIER1, _TIER2, _PROBE])
+async def test_sixth_name_blocked_for_every_tier(
+    db_conn: Any, tier: PositionTier
+) -> None:
+    for symbol in _FIVE:
+        _add(db_conn, symbol)
+    await _position(_FIVE[3], tier="TIER2_HTF_PROBE")
+    await _position(_FIVE[4], tier="STAGE0_B")
+    assert await load_slot_counts(_USER) == SlotCounts(tier1=3, tier2=1, probe=1)
+    decision = await check_stock_slot(_USER, "NVDA", tier)
+    assert not decision.allowed
+    assert "5/5" in decision.reason
+
+
+@pytest.mark.parametrize("held", [True, False])
+async def test_single_probe_cap(db_conn: Any, held: bool) -> None:
+    if held:
+        _add(db_conn, "TSM")
+        await _position("TSM", channel=push_state.CHANNEL_STAGE0)
+    else:
+        await _card("TSM", channel=push_state.CHANNEL_STAGE0)
+    decision = await check_stock_slot(_USER, "NVDA", _PROBE)
+    assert not decision.allowed
+    assert "1/1" in decision.reason
+    assert (await check_stock_slot(_USER, "NVDA", _TIER1)).allowed
+
+
+async def test_held_symbol_without_position_uses_card_tier(db_conn: Any) -> None:
+    _add(db_conn, "TSM")
+    await _card("TSM", tier="STAGE0_A")
+    assert not (await check_stock_slot(_USER, "NVDA", _PROBE)).allowed
+    assert await load_slot_counts(_USER) == SlotCounts(tier1=0, tier2=0, probe=1)
+
+
+async def test_t1_send_does_not_free_pending_probe_slot(db_conn: Any) -> None:
+    await _card("TSM", tier="STAGE0_A", days_ago=2)
+    _send(db_conn, "TSM")
+    assert not (await check_stock_slot(_USER, "NVDA", _PROBE)).allowed
+
+
+def test_unknown_tier_code_is_tier1() -> None:
+    assert stock_slot_service._tier_from_code("???", "STAGE0") == _TIER1
+    assert stock_slot_service._tier_from_code(None, "STAGE0") == _PROBE
+
+
+async def test_held_tier2_requires_upgrade(db_conn: Any) -> None:
+    _add(db_conn, "TSM")
+    await _position("TSM", tier="TIER2_HTF_PROBE")
+    decision = await check_stock_slot(_USER, "TSM")
+    assert decision.code == CODE_TIER2_UPGRADE_REQUIRED
+    assert (await check_stock_slot(_USER, "TSM", is_upgrade=True)).allowed
+
+
+async def test_pending_tier2_card_requires_upgrade() -> None:
+    await _card("TSM", tier="TIER2_HTF_PROBE")
+    decision = await check_stock_slot(_USER, "TSM")
+    assert not decision.allowed
+    assert decision.code == CODE_TIER2_UPGRADE_REQUIRED
+    assert (await check_stock_slot(_USER, "TSM", _TIER2)).allowed
+    assert (await check_stock_slot(_USER, "TSM", is_upgrade=True)).allowed
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "services.stock_slot_service.push_state.get_engine_positions",
+        "services.stock_slot_service.get_holding_slot_rows_strict",
+    ],
+)
+async def test_tier_read_failure_is_unknown(target: str) -> None:
+    with patch(target, side_effect=sqlite3.OperationalError("boom")):
+        assert not (await check_stock_slot(_USER, "NVDA")).allowed
+        assert await load_valued_lots(_USER, _price) is None
+        assert await load_slot_counts(_USER) is None
+
+
+async def test_valued_held_lot_uses_entry_card_stop(db_conn: Any) -> None:
+    _add(db_conn, "TSM", metadata=json.dumps({"quantity": 10}))
+    await _card("TSM", stop_price=95.0)
+    card = push_state.get_unconsumed_entry_cards(
+        _USER, push_state.MODE_DRY_RUN, "2000-01-01"
+    )[0]
+    await _position("TSM", stop_price=95.0, entry_card_id=card.id)
+    lots = await load_valued_lots(_USER, _price)
+    assert lots is not None
+    (lot,) = lots
+    assert (lot.market_value, lot.open_risk, lot.unrealized_r) == (1100.0, 50.0, 2.0)
+
+    await _position("TSM", stop_price=105.0, entry_card_id=card.id)
+    raised = await load_valued_lots(_USER, _price)
+    assert raised is not None
+    assert (raised[0].open_risk, raised[0].unrealized_r) == (0.0, 2.0)
+
+
+async def test_valued_lots_missing_pieces(db_conn: Any) -> None:
+    _add(db_conn, "TSM")
+    _add(db_conn, "SPY")
+    _add(db_conn, "AAPL", buy_and_hold=1)
+    await _card("AMD", entry_price=50.0, stop_price=45.0, target_shares=4)
+    await _card("AMZN")
+    priced: list[str] = []
+
+    async def _no_price(symbol: str) -> float | None:
+        priced.append(symbol)
+        return float("nan")
+
+    lots = await load_valued_lots(_USER, _no_price)
+    assert lots is not None
+    assert priced == ["TSM"]
+    values = {
+        lot.symbol: (lot.market_value, lot.open_risk, lot.unrealized_r) for lot in lots
+    }
+    assert values["TSM"] == (None, None, None)
+    assert values["AMD"] == (200.0, 20.0, None)
+    assert values["AMZN"] == (None, None, None)
+
+
+async def test_price_failure_is_unknown(db_conn: Any) -> None:
+    _add(db_conn, "TSM")
+
+    async def _boom(symbol: str) -> float | None:
+        raise RuntimeError("boom")
+
+    assert await load_valued_lots(_USER, _boom) is None
+
+
+async def test_slot_counts_ignore_pending_records(db_conn: Any) -> None:
+    _add(db_conn, "TSM")
+    await _card("AMD")
+    _send(db_conn, "AMZN")
+    assert await load_slot_counts(_USER) == SlotCounts(tier1=1, tier2=0, probe=0)
+
+
+async def test_has_pending_card() -> None:
+    await _card("TSM")
+    await _card("AMD", days_ago=5)
+    assert await has_pending_card(_USER, " tsm ") is True
+    assert await has_pending_card(_USER, "AMD") is False
+    with patch.object(
+        push_state,
+        "get_unconsumed_entry_cards",
+        side_effect=sqlite3.OperationalError("boom"),
+    ):
+        assert await has_pending_card(_USER, "TSM") is None
+
+
+async def test_mixed_card_tiers_keep_own_tier_when_valued() -> None:
+    await _card(
+        "TSM",
+        channel=push_state.CHANNEL_STAGE0,
+        tier="STAGE0_A",
+        entry_price=10.0,
+        target_shares=10,
+    )
+    await _card("TSM", tier="TIER1_ATTACK", entry_price=100.0, target_shares=20)
+    lots = await load_valued_lots(_USER, _price)
+    assert lots is not None
+    assert {(lot.tier, lot.market_value) for lot in lots} == {
+        (_PROBE, 100.0),
+        (_TIER1, 2000.0),
+    }
+    assert tier2_remaining_budget(lots, 100_000.0, "B") == 100_000.0 * 0.05 - 2100.0
+    # 進場檢查仍取受限最多者：探針槽位視為已占用
+    assert not (await check_stock_slot(_USER, "NVDA", _PROBE)).allowed
+
+
+async def test_held_fallback_prefers_tier1_over_probe_when_valued(
+    db_conn: Any,
+) -> None:
+    _add(db_conn, "TSM")
+    await _card("TSM", channel=push_state.CHANNEL_STAGE0, tier="STAGE0_A")
+    await _card("TSM", tier="TIER1_ATTACK")
+    lots = await load_valued_lots(_USER, _price)
+    assert lots is not None
+    assert [lot.tier for lot in lots] == [_TIER1]
+    assert await load_slot_counts(_USER) == SlotCounts(tier1=1, tier2=0, probe=0)
+    assert not (await check_stock_slot(_USER, "NVDA", _PROBE)).allowed
+
+
+async def test_marked_tier2_lot_is_priced(db_conn: Any) -> None:
+    _add(db_conn, "TSM", metadata=json.dumps({"quantity": 10}), buy_and_hold=1)
+    await _position("TSM", tier="TIER2_HTF_PROBE", stop_price=95.0)
+    lots = await load_valued_lots(_USER, _price)
+    assert lots is not None
+    (lot,) = lots
+    assert lot.buy_and_hold
+    assert (lot.tier, lot.market_value, lot.open_risk) == (_TIER2, 1100.0, 50.0)
+
+
+async def test_unmirrored_t1_send_has_unknown_value(db_conn: Any) -> None:
+    _send(db_conn, "TSM")
+    lots = await load_valued_lots(_USER, _price)
+    assert lots is not None
+    (lot,) = lots
+    assert (lot.symbol, lot.tier) == ("TSM", _TIER1)
+    assert (lot.market_value, lot.open_risk, lot.unrealized_r) == (None, None, None)
+
+
+async def test_short_position_has_no_risk_or_r(db_conn: Any) -> None:
+    _add(db_conn, "TSM", metadata=json.dumps({"quantity": -5}))
+    await _position("TSM", stop_price=95.0)
+    lots = await load_valued_lots(_USER, _price)
+    assert lots is not None
+    (lot,) = lots
+    assert (lot.market_value, lot.open_risk, lot.unrealized_r) == (-550.0, None, None)
