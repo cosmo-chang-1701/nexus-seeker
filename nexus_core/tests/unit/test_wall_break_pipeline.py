@@ -22,7 +22,11 @@ from database.orders import add_active_order
 from database.push_engine_state import (
     MODE_DRY_RUN,
     MODE_LIVE,
+    SOURCE_T1_P1,
+    EntryCard,
+    T1P1Send,
     get_daily_state,
+    get_unconsumed_entry_cards,
     mark_long_stopout,
 )
 from database.wall_break import claim_t1_send, has_t1_sent
@@ -42,6 +46,7 @@ from market_analysis.wall_break_entry import (
     evaluate_t1_entry_gates,
 )
 from services.account_snapshot import AccountSnapshot
+from services.push_engine_position_sync import mirror_t1_sends
 from tests.unit.test_push_engine_dry_run_ch1 import rotation_legs
 from tests.unit.test_wall_break_entry import funding_sources
 from services.wall_break_service import WallBreakOutcome
@@ -186,10 +191,12 @@ async def _clean_sent(db_conn: Any) -> Any:
     await execute_write_async("DELETE FROM wall_break_t1_sent")
     await execute_write_async("DELETE FROM active_orders")
     await execute_write_async("DELETE FROM push_engine_daily_state")
+    await execute_write_async("DELETE FROM push_engine_entry_cards")
     yield
     await execute_write_async("DELETE FROM wall_break_t1_sent")
     await execute_write_async("DELETE FROM active_orders")
     await execute_write_async("DELETE FROM push_engine_daily_state")
+    await execute_write_async("DELETE FROM push_engine_entry_cards")
 
 
 def _at(hour: int, minute: int) -> datetime:
@@ -771,3 +778,106 @@ async def test_upgrade_with_five_stock_holdings_is_p2_without_funding_record() -
     assert "全帳戶個股已達 5/5 硬頂" in _embed_text(sent)
     record.assert_not_awaited()
     assert all(tier != "P1" for _, tier in _sent_rows())
+
+
+# ------------------------------------------------------------------ T+1 進場卡帳本
+
+
+def _ledger() -> list[EntryCard]:
+    return get_unconsumed_entry_cards(7, MODE_DRY_RUN, "2026-01-01")
+
+
+async def test_delivered_p1_records_full_card_and_mirror_keeps_it() -> None:
+    from services import wall_break_entry_service as entry_service
+
+    built: list[Any] = []
+    real = entry_service.build_t1_user_card_with_account
+
+    async def _spy(*args: Any, **kwargs: Any) -> Any:
+        result = await real(*args, **kwargs)
+        built.append(result[0])
+        return result
+
+    now = _at(11, 40)
+    with patch.object(entry_service, "build_t1_user_card_with_account", new=_spy):
+        await _push(_settle(now), now)
+    funding = built[-1].funding
+    (stored,) = _ledger()
+    assert (stored.symbol, stored.channel, stored.stage) == ("NVDA", "CH1", 1)
+    assert (stored.sent_trade_date, stored.source) == ("2026-12-01", SOURCE_T1_P1)
+    assert stored.entry_price == funding.limit_price
+    assert stored.stop_price == funding.stop_price
+    assert stored.target_shares == funding.target_shares
+    assert stored.call_wall_at_entry == _decision(now).new_call_wall
+    assert stored.breakout_wall == 99.0
+    assert stored.position_tier == "TIER1_ATTACK"
+
+    await mirror_t1_sends(7, MODE_DRY_RUN, [T1P1Send("NVDA", "2026-12-01", 98.0, 97.0)])
+    assert _ledger() == [stored]
+
+
+async def test_bare_mirrored_row_is_filled_not_duplicated() -> None:
+    await mirror_t1_sends(7, MODE_DRY_RUN, [T1P1Send("NVDA", "2026-12-01", 99.0, 97.0)])
+    (bare,) = _ledger()
+    assert bare.stop_price is None
+    await _push(_settle(_at(11, 40)), _at(11, 40))
+    (filled,) = _ledger()
+    assert filled.id == bare.id
+    assert filled.stop_price is not None and filled.target_shares is not None
+
+
+@pytest.mark.parametrize("hour", [10, 11])
+async def test_no_ledger_row_for_p2_or_undelivered_p1(hour: int) -> None:
+    now = _at(hour, 10 if hour == 10 else 40)
+    result = AsyncMock(return_value=hour == 10)
+    sent, _ = await _push(_settle(now), now, sent=result)
+    sent.assert_awaited_once()
+    assert _ledger() == []
+
+
+async def test_notify_raise_still_records_ledger_and_propagates() -> None:
+    now = _at(11, 40)
+    pipe, _ = _pipe(WallBreakOutcome())
+    boom = RuntimeError("dm boom")
+    with patch(
+        "services.notification_dispatcher.notify", new=AsyncMock(side_effect=boom)
+    ), patch(
+        "services.notification_dispatcher.is_channel_enabled",
+        new=AsyncMock(return_value=True),
+    ), patch("market_analysis.intraday_pipeline.pipeline.datetime") as clock, patch(
+        "services.wall_break_entry_service.load_account_snapshot",
+        new=AsyncMock(return_value=_account()),
+    ):
+        clock.now.return_value = now
+        with pytest.raises(RuntimeError) as raised:
+            await pipe._push_wall_break_t1_entry(
+                7, "NVDA", _row(), _METRICS, _decision(now), upgrade=False
+            )
+    assert raised.value is boom
+    (stored,) = _ledger()
+    assert stored.stop_price is not None
+
+
+@pytest.mark.parametrize("raises", [False, True])
+async def test_ledger_write_error_keeps_send_and_claims(
+    raises: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    write = AsyncMock(side_effect=RuntimeError("db down"))
+    release = AsyncMock(return_value=True)
+    notify_mock = (
+        AsyncMock(side_effect=RuntimeError("dm boom"))
+        if raises
+        else AsyncMock(return_value=True)
+    )
+    now = _at(11, 40)
+    with patch("database.push_engine_state.record_entry_card", new=write), patch(
+        f"{_TRACKER}.release_funding_instruction", new=release
+    ), caplog.at_level(logging.WARNING):
+        await _push(_settle(now), now, sent=notify_mock)
+    write.assert_awaited_once()
+    notify_mock.assert_awaited_once()
+    release.assert_not_awaited()
+    assert _quota_used() == 1 and _sent_rows() == [(1, "P1")]
+    assert "帳本寫入失敗" in caplog.text
+    if raises:
+        assert "dm boom" in caplog.text

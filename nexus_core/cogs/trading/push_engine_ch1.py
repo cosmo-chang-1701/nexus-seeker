@@ -20,8 +20,8 @@
 - 通道 1 槽位 = 曾對該使用者送出 T+1 P1 准入卡且目前仍持有的標的，另加本輪已放行
   的乾跑進場；任一讀取失敗或股數未知即阻擋。已知限制：T+1 推送紀錄與事件保留
   180 天，逾期後該部位不再佔槽。
-- 已知缺口：UOA 掃單階梯、STO 上限、CallWall 向上重錨定、段位均價沒有執行期
-  來源，一律以缺值或 False 交給評估器（fail-closed）。UOA 未接線前，第一段的
+- 已知缺口：UOA 掃單階梯、STO 上限、CallWall 向上重錨定沒有執行期來源，一律以缺值或
+  False 交給評估器（fail-closed）。UOA 未接線前，第一段的
   實際判定不可能是 ENTRY 或 WATCH。Skew 百分位取自 `calculate_skew`（降級值視為缺值）。
 - 影子評估：僅在實際判定為 VETOED 時，假設 UOA 掃單階梯通過再評估一次，結果只寫
   同一筆紀錄的 `diagnostics.shadow`；不出卡、不過靜默防火牆、不記為會推播、不改變
@@ -37,6 +37,12 @@
   SPY／QQQ；送卡前記同日資金帳本，未送達即撤銷。配置或籌資未知一律不出卡。
 - 個股槽位：四個通道送進場卡前（記資金帳本之前）一律經 `check_stock_slot`（全帳戶 5 檔硬頂、
   長期持有標的不另開倉）；持倉讀取失敗即不出卡。出場卡不受此限。
+- 浮盈加碼（第 2／3 段）：實際持股不為 0 時，僅引擎部位（有通道 1 首批進場卡）經
+  `pyramid_gate.evaluate_add_on_gate` 放行後才評估；閘門輸入任一讀取失敗或逾時即拒絕。
+  持股標的的非 ENTRY 結果只寫 INFO（不出 P2、不做影子評估、不評估通道 4）。送卡前再讀一次
+  MDD（須為正常）與持股數（須與閘門一致）；停損不低於已登記停損且距進場價至少 1%。
+- 保本停損提醒：加碼被拒但 `AddOnGate.breakeven_ready` 時出一張 P2 保護建議卡（每持倉每段一張，
+  送達才記錄）；只需帳本、委託讀取成功與日線 ATR，不依賴 MDD 或 65m；任一讀取失敗即不出卡。
 - 進場股數與停損：四個通道在原有檢核與原股數籌資都通過後，一律經 `_size_entry_card`
   （`entry_sizing.py` 三取小＋日線停損，通道 2 沿用自身停損）。股數不高於原通道股數、停損不低於
   原通道停損；任一輸入缺值即不出卡。卡片、籌資帳本、進場卡帳本與同輪預留共用同一組數值。
@@ -53,7 +59,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Optional
 
 import market_time
@@ -65,7 +71,9 @@ from database import push_engine_state as push_state
 from database.cache import get_kv_cache_fresh
 from database.connection import get_read_connection
 from database.holdings import get_holding_quantities_strict
-from database.orders import get_all_active_orders
+from database.orders import get_all_active_orders, get_user_active_orders
+from database.user_settings import get_formal_single_name_cap_strict
+from database.wall_break import get_wall_break_event
 from database.watchlist import get_all_watchlist
 from market_analysis.dynamic_rollover.regime_hedge_sizing import (
     MINUS1X_ETF_SYMBOLS,
@@ -77,6 +85,8 @@ from market_analysis.push_engine.card_payload import (
     CardRefused,
     ComplianceSnapshot,
     FundingInstruction,
+    StopOrderSummary,
+    build_breakeven_reminder_card,
     build_p1_card,
     build_p2_card,
     build_preflip_watch_card,
@@ -130,6 +140,7 @@ from market_analysis.push_engine.clock import (
     format_utc8,
     is_within,
     post_close_scan_time,
+    to_et,
 )
 from market_analysis.push_engine.common import (
     GEX_MAX_AGE_MINUTES,
@@ -151,11 +162,29 @@ from market_analysis.hy_oas_throttle import (
     HyOasState,
     resolve_throttle_caps,
 )
-from market_analysis.mdd_guard import STATE_RED, STATE_YELLOW
+from market_analysis.mdd_guard import (
+    STATE_NORMAL,
+    STATE_RED,
+    STATE_YELLOW,
+    trading_days_between,
+)
 from market_analysis.regime_allocation import EntryFundingPlan
 from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
     RegimeRiskProfile,
+)
+from market_analysis.push_engine.pyramid_gate import (
+    ADD_ON_CHANNEL,
+    ADD_ON_STAGES,
+    BREAKEVEN_STOP_MULTIPLIER,
+    MIN_STOP_DISTANCE_PCT,
+    WALL_TOLERANCE,
+    AddOnCard,
+    AddOnInputs,
+    breakeven_stop_price,
+    evaluate_add_on_gate,
+    is_max_positive_support,
+    resolve_original_wall,
 )
 from market_analysis.push_engine.entry_geometry import (
     ch4_momentum_paths,
@@ -193,9 +222,15 @@ from services.intraday_scanner_gate import filter_scanner_users
 from services.option_liquidity import load_option_liquidity
 from services.push_engine_ch1_inputs import (
     Ch1MarketSnapshot,
+    _retest_dates,
     load_ch1_market_snapshot,
 )
 from services.push_engine_ch4_pathc_inputs import load_path_c_market_data
+from services.push_engine_position_sync import (
+    mark_breakeven_notified,
+    next_trading_day,
+)
+from services.pyramid_add_service import load_m65_hold
 from services.stock_slot_service import check_stock_slot
 from services.wall_break_entry_service import funding_orders, ledger_quantities
 
@@ -231,6 +266,9 @@ CH2_MAX_SYMBOLS_PER_TICK = 12
 _SUPPORT_TOUCH_MAX_DIST_PCT = 1.5
 CH1_SNAPSHOT_TIMEOUT_SECONDS = 30.0
 CH1_ACCOUNT_TIMEOUT_SECONDS = 15.0
+# 加碼判定可接受的回撤讀值落後交易日數（同核心輪動），與日曆日硬上限
+MDD_MAX_LAG_TRADING_DAYS = 1
+MDD_STALE_CALENDAR_DAYS = 14
 # 日線停損的最小寬度（%）：通道 1／3 與通道 4；通道 2 沿用自身停損
 SIZING_MIN_STOP_WIDTH_PCT = 2.0
 SIZING_CH4_MIN_STOP_WIDTH_PCT = 2.5
@@ -721,18 +759,329 @@ class _Sizing:
     candidates: Mapping[str, int] = field(default_factory=dict)
 
 
-def _sizing_card_note(sized: SizedEntry, limits: SizingLimits) -> str:
-    """卡片股數說明：只寫建議股數與以 % NAV 表示的瓶頸，不列其他候選股數。"""
+@dataclass(frozen=True)
+class _AddOn:
+    """已通過加碼閘門的部位資料（送卡前再核對與定股共用）。"""
+
+    held_qty: float
+    avg_cost: float
+    registered_stop: float
+    original_wall: Optional[float]
+
+
+def _is_pending_card(card: push_state.EntryCard, trade_date: date) -> bool:
+    """未消化且今日仍在送出日或次一交易日內；送出日無法解析即拋出（同步）。"""
+    if card.consumed_at is not None:
+        return False
+    sent = date.fromisoformat(card.sent_trade_date)
+    return trade_date <= next_trading_day(sent, market_time.is_nyse_trading_day)
+
+
+def _mdd_eval_is_current(eval_day: date, now_et: datetime) -> bool:
+    """回撤評估日不在未來，且落後最近收盤交易日不超過上限（同步）。"""
+    latest = date.fromisoformat(market_time.get_last_completed_trading_date(now_et))
+    if eval_day > to_et(now_et).date():
+        return False
+    if (latest - eval_day).days > MDD_STALE_CALENDAR_DAYS:
+        return False
+    lag = trading_days_between(eval_day, latest, market_time.is_nyse_trading_day)
+    return lag <= MDD_MAX_LAG_TRADING_DAYS
+
+
+async def _confirmed_mdd_level(user_id: int, tick: _Tick) -> Optional[str]:
+    """加碼用 MDD 燈號：僅當出自近期的真實收盤讀值才回傳，否則 None。
+
+    從未評估時燈號預設為 NORMAL，收盤任務沒有讀值時也會沿用舊值，兩者都不得當成正常。
+    讀取失敗直接拋出。
+    """
+    view = await mdd_guard_service.get_effective_mdd_view(user_id, tick.trade_date)
+    eval_day = view.last_eval_trade_date
+    if view.last_dd is None or not math.isfinite(view.last_dd) or eval_day is None:
+        return None
+    if not await asyncio.to_thread(_mdd_eval_is_current, eval_day, tick.now_et):
+        return None
+    if not await mdd_guard_service.has_eod_reading(user_id, eval_day):
+        return None
+    return view.state
+
+
+def _breakout_since(symbol: str, today: date, since: date, old_wall: float) -> bool:
+    """`since`（含）之後的近期交易日是否有突破 `old_wall` 的放量收盤事件（同步）。
+
+    事件認定與快照的回踩舊牆相同；查無事件或讀取不到一律回 False。
+    """
+    for day in _retest_dates(today):
+        if day < since:
+            continue
+        event = get_wall_break_event(
+            symbol, day.isoformat(), "BREAKOUT", "CLOSE_BEYOND"
+        )
+        if event is None or event.get("t1_verdict") == "FAKE":
+            continue
+        if not (
+            event.get("verdict") == "CANDIDATE"
+            or event.get("t1_verdict") == "CONFIRMED"
+        ):
+            continue
+        wall = _parse_pos_float(event.get("old_wall"))
+        if wall is not None and abs(wall - old_wall) <= WALL_TOLERANCE:
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class _AddOnLedger:
+    """加碼判定所需的帳本、委託與突破事件資料。"""
+
+    first: Optional[push_state.EntryCard]
+    cards: tuple[AddOnCard, ...]
+    pending: bool
+    stop: Optional[float]
+    original_wall: Optional[float]
+    # `stop` 只認單張涵蓋全部持股的有效 STOP MARKET；以下供保本提醒使用
+    live_stops: tuple[tuple[float, float], ...]  # 有效 STOP MARKET 的（停損價, 股數）
+    order_summary: StopOrderSummary
+
+
+def _summarize_stop_orders(
+    orders: Sequence[Mapping[str, Any]], symbol: str
+) -> StopOrderSummary:
+    """彙整標的的停損類委託（不論效期與類型），最高停損價只取 SELL 方向。"""
+    sells: list[Mapping[str, Any]] = []
+    has_buy = False
+    for order in orders:
+        if (
+            str(order.get("symbol") or "").upper() != symbol
+            or "STOP" not in str(order.get("order_type") or "").upper()
+        ):
+            continue
+        side = str(order.get("side") or "").upper()
+        if side == "SELL":
+            sells.append(order)
+        elif side == "BUY":
+            has_buy = True
+    prices = [_parse_pos_float(order.get("stop_price")) for order in sells]
+    return StopOrderSummary(
+        has_sell_stop=bool(sells),
+        max_sell_stop=max((p for p in prices if p is not None), default=None),
+        has_sell_trailing=any(
+            "TRAILING" in str(order.get("order_type") or "").upper() for order in sells
+        ),
+        has_buy_stop=has_buy,
+    )
+
+
+def _read_add_on_ledger(
+    user_id: int,
+    symbol: str,
+    card_id: int,
+    held_qty: float,
+    now_utc: datetime,
+    trade_date: date,
+    retest_old_wall: Optional[float],
+) -> _AddOnLedger:
+    """讀取首批卡、加碼卡、已登記停損與首批卡之後的突破牆（同步，任一失敗即拋出）。"""
+    # 延遲匯入：宿主模組在載入時會匯入本模組
+    from cogs.trading.push_engine_dry_run import _protective_stop_price
+
+    first = push_state.get_entry_cards_by_id(user_id, MODE, [card_id]).get(card_id)
+    if first is not None and (
+        first.symbol.upper() != symbol or first.channel != push_state.CHANNEL_CH1
+    ):
+        first = None
+    cards = push_state.get_ch1_add_on_cards(user_id, MODE, symbol, card_id)
+    pending = any(_is_pending_card(card, trade_date) for card in cards)
+    consumed = tuple(
+        AddOnCard(
+            stage=card.stage,
+            shares=card.target_shares,
+            entry_price=card.entry_price,
+            sent_trade_date=date.fromisoformat(card.sent_trade_date),
+            card_id=card.id,
+        )
+        for card in cards
+        if card.consumed_at is not None
+    )
+    orders = get_user_active_orders(user_id)
+    stop = _protective_stop_price(orders, symbol, held_qty, now_utc=now_utc)
+    live_stops: list[tuple[float, float]] = []
+    for order in orders:
+        price = _protective_stop_price([order], symbol, 0.0, now_utc=now_utc)
+        qty = _parse_pos_float(order.get("quantity"))
+        if price is not None and qty is not None:
+            live_stops.append((price, qty))
+    wall: Optional[float] = None
+    if first is not None:
+        wall = resolve_original_wall(first.call_wall_at_entry, retest_old_wall)
+        if wall is not None and not _breakout_since(
+            symbol, trade_date, date.fromisoformat(first.sent_trade_date), wall
+        ):
+            wall = None
+    return _AddOnLedger(
+        first,
+        consumed,
+        pending,
+        stop,
+        wall,
+        tuple(live_stops),
+        _summarize_stop_orders(orders, symbol),
+    )
+
+
+async def _load_add_on_inputs(
+    tick: _Tick,
+    user_id: int,
+    symbol: str,
+    position: push_state.EnginePosition,
+    card_id: int,
+    held_qty: float,
+    snap: Ch1MarketSnapshot,
+    spot: float,
+    ledger_out: list[_AddOnLedger],
+) -> tuple[Optional[AddOnInputs], Optional[float], tuple[str, ...]]:
+    """組裝（閘門輸入, 原突破牆, 提前拒絕原因）；任一讀取失敗即拋出。
+
+    缺首批卡、未登記停損或有待消化卡時直接拒絕，不載入行情。帳本讀取成功即放入
+    `ledger_out` 供保本提醒使用（之後的行情讀取失敗不影響它）。
+    """
+    ledger = await asyncio.to_thread(
+        _read_add_on_ledger,
+        user_id,
+        symbol,
+        card_id,
+        held_qty,
+        tick.now_et.astimezone(timezone.utc),
+        tick.trade_date,
+        snap.retest_old_wall,
+    )
+    ledger_out.append(ledger)
+    first = ledger.first
+    early: list[str] = []
+    if first is None:
+        early.append("缺少首批（第 1 段）進場卡")
+    if ledger.stop is None:
+        early.append("未登記保護停損")
+    if ledger.pending:
+        early.append("有待消化的加碼卡")
+    if first is None or early:
+        return None, None, tuple(early)
+    mdd_level = await _confirmed_mdd_level(user_id, tick)
+    sizing = await load_entry_sizing_inputs(symbol, tick.trade_date)
+    m65 = await load_m65_hold(symbol, to_et(tick.now_et).replace(tzinfo=None))
+    inputs = AddOnInputs(
+        channel=position.channel,
+        stage=position.stage,
+        position_tier=position.position_tier,
+        first_card_stage=first.stage,
+        first_card_stop=first.stop_price,
+        first_card_shares=first.target_shares,
+        first_card_entry_price=first.entry_price,
+        add_on_cards=ledger.cards,
+        pending_add_on_card=ledger.pending,
+        trade_date=tick.trade_date,
+        held_qty=held_qty,
+        tracked_qty=position.shares,
+        avg_cost=position.avg_cost,
+        spot=spot,
+        atr_1d=sizing.atr_1d,
+        registered_stop=ledger.stop,
+        mdd_level=mdd_level,
+        d_momentum=snap.momentum.d,
+        d3_momentum=snap.momentum.d3,
+        m65_close=None if m65 is None else m65.close,
+        m65_ema8=None if m65 is None else m65.ema8,
+        session_vwap=snap.session_vwap,
+    )
+    return inputs, ledger.original_wall, ()
+
+
+async def _check_add_on(
+    tick: _Tick,
+    user_id: int,
+    symbol: str,
+    positions: Sequence[push_state.EnginePosition],
+    held_qty: float,
+    snap: Ch1MarketSnapshot,
+    spot: float,
+    ledger_out: list[_AddOnLedger],
+) -> tuple[Optional[_AddOn], tuple[str, ...]]:
+    """持股標的的加碼放行判定；回傳（放行資料, 拒絕原因）。"""
+    position = next((p for p in positions if p.symbol.upper() == symbol), None)
+    if position is None or position.entry_card_id is None:
+        return None, (
+            "已持有實際部位，但無引擎進場卡（可能為手動買入），不發加碼卡（fail-closed）",
+        )
+    if position.channel != ADD_ON_CHANNEL:
+        return None, ("非通道 1 部位，不發加碼卡",)
+    if position.stage not in ADD_ON_STAGES:
+        return None, ("目前段數不可加碼",)
+    try:
+        inputs, original_wall, early = await asyncio.wait_for(
+            _load_add_on_inputs(
+                tick,
+                user_id,
+                symbol,
+                position,
+                position.entry_card_id,
+                held_qty,
+                snap,
+                spot,
+                ledger_out,
+            ),
+            timeout=CH1_SNAPSHOT_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        logger.warning(
+            f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} 加碼資料讀取逾時（fail-closed）"
+        )
+        return None, ("加碼資料讀取逾時（fail-closed）",)
+    except Exception as exc:
+        logger.warning(
+            f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} 加碼資料讀取失敗: {exc}"
+        )
+        return None, ("加碼資料讀取失敗（fail-closed）",)
+    if inputs is None:
+        return None, early
+    gate = evaluate_add_on_gate(inputs)
+    stop = inputs.registered_stop
+    avg = inputs.avg_cost
+    if not gate.allowed or stop is None or avg is None:
+        return None, gate.reasons or ("加碼條件未成立（fail-closed）",)
+    return _AddOn(
+        held_qty=held_qty,
+        avg_cost=avg,
+        registered_stop=stop,
+        original_wall=original_wall,
+    ), ()
+
+
+def _sizing_card_note(
+    sized: SizedEntry,
+    limits: SizingLimits,
+    *,
+    add_on_total: Optional[float] = None,
+    stop: Optional[float] = None,
+) -> str:
+    """卡片股數說明：只寫建議股數與以 % NAV 表示的瓶頸，不列其他候選股數。
+
+    `add_on_total` 有值代表加碼卡：改用「單批上限」並附加碼後總股數與合併停損。
+    """
+    batch_label = "首批上限" if add_on_total is None else "單批上限"
     labels = {
         "legacy": "原通道股數",
         "risk": f"單筆風險 {limits.max_risk_pct:.2f}% NAV",
-        "batch": f"首批上限 {limits.batch_cap_pct:.1f}% NAV",
+        "batch": f"{batch_label} {limits.batch_cap_pct:.1f}% NAV",
         "single_name": f"單一個股上限 {limits.single_name_cap_pct:.1f}% NAV",
     }
     bottleneck = labels.get(sized.bottleneck or "", _MISSING)
     note = f"建議股數 {sized.shares}（瓶頸：{bottleneck}）"
     if limits.halved:
         note += f"；半額：{'、'.join(limits.halve_reasons)}"
+    if add_on_total is not None:
+        note += (
+            f"；加碼後共 {add_on_total:g} 股，合併停損 ${stop:.2f}"
+            "；成交後請於次一交易日前登記持股與均價，否則可能重複收到加碼卡"
+        )
     return note
 
 
@@ -779,8 +1128,12 @@ def _sized_evaluation(
     account: AccountSnapshot,
     limits: SizingLimits,
     inputs: EntrySizingInputs,
+    add_on: Optional[_AddOn] = None,
 ) -> _Sizing:
-    """以三取小股數與最終停損改寫評估結果；任一值缺漏即不出卡。"""
+    """以三取小股數與最終停損改寫評估結果；任一值缺漏即不出卡。
+
+    `add_on` 有值時，已登記停損是最終停損的下限，且停損距進場價至少 1%。
+    """
 
     def _refuse(reason: str) -> _Sizing:
         return _Sizing(limits, None, (reason,))
@@ -807,10 +1160,17 @@ def _sized_evaluation(
             channel_stop,
             min_width_pct=min_width,
         )
+    registered_wins = False
+    if add_on is not None and stop is not None:
+        floor_stop = math.ceil(add_on.registered_stop * 100.0 - 1e-7) / 100.0
+        registered_wins = floor_stop >= stop - 1e-9
+        stop = max(stop, floor_stop)
     if stop is None or stop >= entry:
         return _refuse(
             "停損價無法計算（ATR(1D)／結構低點缺值或無效，或停損未低於進場價，fail-closed）"
         )
+    if add_on is not None and stop > entry * (1.0 - MIN_STOP_DISTANCE_PCT) + 1e-9:
+        return _refuse("合併停損距進場價不足 1%（fail-closed）")
     nav = account.nav
     price = max(spot, entry)
     sized = size_entry(
@@ -840,6 +1200,8 @@ def _sized_evaluation(
             "日線停損 max(進場價−1.5×ATR(1D), 10 日結構低點, 進場價×0.915)"
             f"，最小寬度 {min_width:.1f}%"
         )
+    if registered_wins:
+        risk_basis = f"沿用已登記停損 ${stop:.2f}（停損不下移）"
     notes = _restate_texts(
         evaluation.notes, evaluation.target_shares, sized.shares, channel_stop, stop
     )
@@ -847,7 +1209,12 @@ def _sized_evaluation(
         notes = tuple(
             f"{_CH4_LIMIT_LABEL}{t}" if _CH4_LIMIT_TEXT.search(t) else t for t in notes
         )
-    card_note = _sizing_card_note(sized, limits)
+    card_note = _sizing_card_note(
+        sized,
+        limits,
+        add_on_total=None if add_on is None else add_on.held_qty + sized.shares,
+        stop=stop,
+    )
     return _Sizing(
         limits,
         replace(
@@ -962,11 +1329,14 @@ class Ch1DryRunPhases:
     async def _size_entry_card(
         self,
         tick: _Tick,
+        user_id: int,
         evaluation: EntryEvaluation,
         legacy_shares: int,
         spot: float,
         account: AccountSnapshot,
         profile: RegimeRiskProfile,
+        *,
+        add_on: Optional[_AddOn] = None,
     ) -> _Sizing:
         """四個通道共用的股數與停損計算；載入逾時、失敗或體制未知一律不出卡。"""
         symbol = evaluation.symbol
@@ -987,6 +1357,17 @@ class Ch1DryRunPhases:
         except Exception as exc:
             logger.warning(f"[PushEngineDryRun] {symbol} 股數資料讀取失敗: {exc}")
             return _Sizing(None, None, ("股數資料讀取失敗（fail-closed）",))
+        aggressive_formal = False
+        if profile.name == "AGGRESSIVE":
+            try:
+                aggressive_formal = await asyncio.to_thread(
+                    get_formal_single_name_cap_strict, user_id
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"[PushEngineDryRun] 使用者 {user_id} 正式單一個股上限開關讀取失敗"
+                    f"（沿用 25%）: {exc}"
+                )
         decision = tick.regime_decision
         limits = (
             None
@@ -996,12 +1377,13 @@ class Ch1DryRunPhases:
                 hy_oas_tier=decision.hy_oas_tier,
                 spx_buffer_pct=decision.spx_buffer_pct,
                 is_quad_witching=inputs.is_quad_witching,
+                aggressive_formal=aggressive_formal,
             )
         )
         if limits is None:
             return _Sizing(None, None, ("部位上限無法解析（fail-closed）",))
         return _sized_evaluation(
-            evaluation, legacy_shares, spot, account, limits, inputs
+            evaluation, legacy_shares, spot, account, limits, inputs, add_on
         )
 
     async def _send_entry_card(
@@ -1905,15 +2287,26 @@ class Ch1DryRunPhases:
                 tick, user_id, symbol, ("實際持倉未知（fail-closed）",), base
             )
             return
+        add_on: Optional[_AddOn] = None
         if held_qty != 0:
-            await self._info(
-                tick,
-                user_id,
-                symbol,
-                ("已持有實際部位，通道 1 段位未接線（fail-closed）",),
-                base,
+            ledgers: list[_AddOnLedger] = []
+            add_on, refusal = await _check_add_on(
+                tick, user_id, symbol, positions, held_qty, snap, spot, ledgers
             )
-            return
+            if add_on is None:
+                await self._info(tick, user_id, symbol, refusal, base)
+                if ledgers:
+                    await self._breakeven_reminder(
+                        tick,
+                        user_id,
+                        symbol,
+                        positions,
+                        ledgers[0],
+                        held_qty,
+                        spot,
+                        base,
+                    )
+                return
 
         inputs = Ch1Inputs(
             symbol=symbol,
@@ -1945,6 +2338,21 @@ class Ch1DryRunPhases:
             session_vwap=snap.session_vwap,
             has_heavy_put_bto=has_heavy_put_bto,
         )
+        if add_on is not None:
+            wall = add_on.original_wall
+            inputs = replace(
+                inputs,
+                held_shares=math.ceil(held_qty),
+                stage1_avg_cost=add_on.avg_cost,
+                total_avg_cost=add_on.avg_cost,
+                original_call_wall=wall,
+                new_call_wall=snap.call_wall,
+                volume_breakout=wall is not None,
+                old_wall_flipped_to_support=is_max_positive_support(
+                    snap.gex_profile, wall, spot
+                ),
+                merged_stop_price=add_on.registered_stop,
+            )
         profile = await self.host._entry_profile(tick, user_id, regime)
         evaluation = _evaluate_with_profile(inputs, regime, tick.now_et, profile)
         diag = _diagnostics(snap, pin, earnings=earnings, evaluation=evaluation)
@@ -1957,7 +2365,16 @@ class Ch1DryRunPhases:
         }
         if evaluation.status == "ENTRY":
             await self._ch1_entry(
-                tick, user_id, evaluation, snap, diag, profile, positions
+                tick, user_id, evaluation, snap, diag, profile, positions, add_on
+            )
+        elif add_on is not None:
+            # 持股標的的非 ENTRY 結果只記錄：不出 P2、不做影子評估、不評估通道 4
+            await self._info(
+                tick,
+                user_id,
+                symbol,
+                evaluation.reasons or evaluation.notes or ("加碼條件未成立",),
+                diag,
             )
         else:
             if evaluation.status == "WATCH":
@@ -2044,13 +2461,20 @@ class Ch1DryRunPhases:
     async def _record_entry_card(
         self, tick: _Tick, user_id: int, card: push_state.EntryCard
     ) -> None:
-        """把已送出的 P1 進場卡寫入帳本；失敗只記警告，絕不拋出（推播已送達）。"""
-        try:
-            await push_state.record_entry_card(user_id, MODE, card)
-        except Exception as exc:
-            logger.warning(
-                f"[PushEngineDryRun] 使用者 {user_id} 的 {card.symbol} 進場卡帳本寫入失敗: {exc}"
-            )
+        """把已送出的 P1 進場卡寫入帳本；失敗只記日誌，絕不拋出（推播已送達）。
+
+        加碼卡（第 2／3 段）缺帳本列會重複出卡，故重試一次，仍失敗記 ERROR。
+        """
+        add_on = card.stage >= 2
+        for attempt in range(2 if add_on else 1):
+            try:
+                await push_state.record_entry_card(user_id, MODE, card)
+                return
+            except Exception as exc:
+                log = logger.error if add_on and attempt == 1 else logger.warning
+                log(
+                    f"[PushEngineDryRun] 使用者 {user_id} 的 {card.symbol} 進場卡帳本寫入失敗: {exc}"
+                )
 
     def _entry_card_recorder(
         self,
@@ -2102,6 +2526,108 @@ class Ch1DryRunPhases:
 
         return _on_sent
 
+    async def _breakeven_reminder(
+        self,
+        tick: _Tick,
+        user_id: int,
+        symbol: str,
+        positions: Sequence[push_state.EnginePosition],
+        ledger: _AddOnLedger,
+        held_qty: float,
+        spot: float,
+        diag: dict[str, Any],
+    ) -> None:
+        """浮盈已達保本下限而停損未上移時，送一張 P2 保護建議卡（不下單、不計額度）。
+
+        呼叫端只在帳本與委託讀取成功時呼叫；缺首批卡、已通知過或 ATR 讀取失敗一律不出卡。
+        不低於保本價的有效 STOP MARKET（單張或合計）已涵蓋全部持股時不出卡、不標記。
+        """
+        position = next((p for p in positions if p.symbol.upper() == symbol), None)
+        first = ledger.first
+        if (
+            position is None
+            or first is None
+            or position.breakeven_notified_date is not None
+        ):
+            return
+        avg = position.avg_cost
+        if avg is not None and avg > 0:
+            covered = sum(
+                qty
+                for price, qty in ledger.live_stops
+                if price >= avg * BREAKEVEN_STOP_MULTIPLIER - 1e-9
+            )
+            if covered >= held_qty - 1e-9:
+                return
+        try:
+            sizing = await asyncio.wait_for(
+                load_entry_sizing_inputs(symbol, tick.trade_date),
+                timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} 保本提醒 ATR 讀取失敗: {exc!r}"
+            )
+            return
+        # 只取 `breakeven_ready`：它僅看部位與停損欄位，其餘欄位留空不影響
+        gate = evaluate_add_on_gate(
+            AddOnInputs(
+                channel=position.channel,
+                stage=position.stage,
+                position_tier=position.position_tier,
+                first_card_stage=first.stage,
+                first_card_stop=first.stop_price,
+                first_card_shares=first.target_shares,
+                first_card_entry_price=first.entry_price,
+                add_on_cards=ledger.cards,
+                held_qty=held_qty,
+                tracked_qty=position.shares,
+                avg_cost=position.avg_cost,
+                spot=spot,
+                atr_1d=sizing.atr_1d,
+                registered_stop=ledger.stop,
+            )
+        )
+        if not gate.breakeven_ready:
+            return
+        stop_price = breakeven_stop_price(position.avg_cost)
+        try:
+            card = build_breakeven_reminder_card(
+                symbol,
+                shares=held_qty,
+                avg_cost=position.avg_cost,
+                spot=spot,
+                stop_price=stop_price,
+                registered_stop=ledger.stop,
+                orders=ledger.order_summary,
+                pending_add_on=ledger.pending,
+                generated_at=tick.now_et,
+            )
+        except CardRefused as exc:
+            await self._info(tick, user_id, symbol, (str(exc),), diag)
+            return
+
+        async def _on_sent() -> None:
+            await mark_breakeven_notified(user_id, MODE, position, tick.date_text)
+
+        await self.host._gate_and_record(
+            tick,
+            user_id,
+            SignalRequest(
+                "P2", "EXIT", symbol, "CH1", position.stage, scope="BREAKEVEN"
+            ),
+            event_kind=EVENT_CH1,
+            reasons=("浮盈已達保本下限：提醒將停損上移至保本價",),
+            payload={"card": card.to_dict(), "diagnostics": diag},
+            channel="CH1",
+            embed=build_push_p2_embed(card),
+            notif_channel="push_engine_p2_watch",
+            dedup_key=(
+                f"push_live_ch1_be_{user_id}_{symbol}_{position.stage}_{tick.date_text}"
+            ),
+            on_sent=_on_sent,
+        )
+
     async def _ch1_entry(
         self,
         tick: _Tick,
@@ -2111,6 +2637,7 @@ class Ch1DryRunPhases:
         diag: dict[str, Any],
         profile: RegimeRiskProfile,
         positions: Sequence[push_state.EnginePosition] = (),
+        add_on: Optional[_AddOn] = None,
     ) -> None:
         symbol = evaluation.symbol
         stage = 1 if evaluation.stage is None else evaluation.stage
@@ -2129,10 +2656,14 @@ class Ch1DryRunPhases:
         counters = await self.host._daily_counters(tick, user_id)
         spot = float("nan") if snap.spot is None else snap.spot
         try:
-            view = await mdd_guard_service.get_effective_mdd_view(
-                user_id, tick.trade_date
-            )
-            mdd_level: Optional[str] = view.state
+            mdd_level: Optional[str]
+            if stage >= 2:
+                mdd_level = await _confirmed_mdd_level(user_id, tick)
+            else:
+                view = await mdd_guard_service.get_effective_mdd_view(
+                    user_id, tick.trade_date
+                )
+                mdd_level = view.state
         except Exception as exc:
             logger.warning(
                 f"[PushEngineDryRun] 使用者 {user_id} MDD 狀態讀取失敗: {exc}"
@@ -2140,6 +2671,26 @@ class Ch1DryRunPhases:
             mdd_level = None
         if mdd_level == STATE_RED:
             await self._info(tick, user_id, symbol, ("MDD 紅燈鎖定：禁止新倉",), diag)
+            return
+        refusal: Optional[str] = None
+        if stage >= 2:
+            current = account.held_qty.get(symbol)
+            if add_on is None:
+                refusal = "加碼段未經加碼閘門放行（fail-closed）"
+            elif mdd_level != STATE_NORMAL:
+                refusal = "帳戶回撤非正常狀態，不加碼（fail-closed）"
+            elif current is None or abs(current - add_on.held_qty) > 1e-9:
+                refusal = "持股數在加碼判定期間改變（fail-closed）"
+            elif stage == 2 and (
+                evaluation.entry_kind == "RETEST"
+                or add_on.original_wall is None
+                or not spot > add_on.original_wall
+            ):
+                refusal = "第二段僅限現價高於原突破牆，不適用回踩（fail-closed）"
+        elif add_on is not None:
+            refusal = "持股標的不得出首批卡（fail-closed）"
+        if refusal is not None:
+            await self._info(tick, user_id, symbol, (refusal,), diag)
             return
         try:
             held = await asyncio.to_thread(_held_ch1_slots, user_id, symbol)
@@ -2154,7 +2705,7 @@ class Ch1DryRunPhases:
         if stage == 1 and limits is not None:
             target = min(target, limits.stage1_shares)
         sizing = await self._size_entry_card(
-            tick, evaluation, target, spot, account, profile
+            tick, user_id, evaluation, target, spot, account, profile, add_on=add_on
         )
         if sizing.limits is None:
             await self._info(tick, user_id, symbol, sizing.reasons, diag)
@@ -2608,6 +3159,7 @@ class Ch1DryRunPhases:
             return
         sizing = await self._size_entry_card(
             tick,
+            user_id,
             ch4_eval,
             ch4_eval.target_shares,
             spot,
@@ -2927,6 +3479,7 @@ class Ch1DryRunPhases:
             return
         sizing = await self._size_entry_card(
             tick,
+            user_id,
             evaluation,
             evaluation.target_shares,
             spot,
@@ -3324,6 +3877,7 @@ class Ch1DryRunPhases:
             return
         sizing = await self._size_entry_card(
             tick,
+            user_id,
             evaluation,
             evaluation.target_shares,
             spot,

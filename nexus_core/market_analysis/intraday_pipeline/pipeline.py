@@ -392,10 +392,15 @@ class IntradayScanPipeline:
             create_wall_break_t1_entry_embed,
         )
         from database.push_engine_state import (
+            CHANNEL_CH1,
             MODE_DRY_RUN,
+            SOURCE_T1_P1,
+            EntryCard,
             claim_active_trade,
+            default_position_tier,
             get_daily_state,
             has_long_stopout_any_mode,
+            record_entry_card,
             release_active_trade,
         )
         from market_analysis.push_engine.silence_gate import (
@@ -609,6 +614,34 @@ class IntradayScanPipeline:
                     await release_active_trade(user_id, MODE_DRY_RUN, today)
                 return
 
+        async def _record_p1_ledger() -> None:
+            """把 T+1 P1 卡的停損、股數與牆寫入帳本；失敗只記警告。"""
+            funding = card.funding
+            if card.tier != "P1" or funding is None:
+                return
+            try:
+                await record_entry_card(
+                    user_id,
+                    MODE_DRY_RUN,
+                    EntryCard(
+                        symbol=sym,
+                        channel=CHANNEL_CH1,
+                        stage=1,
+                        sent_trade_date=today,
+                        source=SOURCE_T1_P1,
+                        entry_price=funding.limit_price,
+                        stop_price=funding.stop_price,
+                        target_shares=funding.target_shares,
+                        call_wall_at_entry=decision.new_call_wall,
+                        breakout_wall=row["old_wall"],
+                        position_tier=default_position_tier(CHANNEL_CH1),
+                    ),
+                )
+            except Exception as e:
+                logger.warning(
+                    f"[{sym}] T+1 進場卡帳本寫入失敗 (uid={user_id}): {type(e).__name__}"
+                )
+
         try:
             sent = await notify(
                 self.bot,
@@ -631,7 +664,8 @@ class IntradayScanPipeline:
                 },
                 exc_info=True,
             )
-            # DM 可能已入列：兩種認領都保留（換倉計數寧可多算）
+            # DM 可能已入列：兩種認領都保留（換倉計數寧可多算），帳本照記
+            await _record_p1_ledger()
             raise
         if not sent:
             logger.warning(
@@ -650,6 +684,8 @@ class IntradayScanPipeline:
                 await release_active_trade(user_id, MODE_DRY_RUN, today)
             if card.tier == "P1":
                 await release_funding_instruction(user_id, fund_day, dedup_key)
+            return
+        await _record_p1_ledger()
 
     async def _run_wall_break_fast_pass(self) -> None:
         """單輪快速偵測：用深度掃描快取的評估，僅重跑牆突破偵測（不新增期權鏈抓取）。

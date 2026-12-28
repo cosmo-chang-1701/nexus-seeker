@@ -1327,7 +1327,9 @@ async def record_entry_card(user_id: int, mode: str, card: EntryCard) -> None:
             put_wall_at_entry = excluded.put_wall_at_entry,
             breakout_wall = excluded.breakout_wall,
             entry_low = excluded.entry_low,
-            position_tier = excluded.position_tier,
+            position_tier = COALESCE(
+                excluded.position_tier, push_engine_entry_cards.position_tier
+            ),
             updated_at = CURRENT_TIMESTAMP
         """,
         params,
@@ -1362,6 +1364,33 @@ def get_unconsumed_entry_cards(
             ORDER BY sent_trade_date DESC, id DESC
             """,
             (user_id, mode, since_trade_date),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [EntryCard(*row) for row in rows]
+
+
+def get_ch1_add_on_cards(
+    user_id: int, mode: str, symbol: str, after_card_id: int
+) -> list[EntryCard]:
+    """讀取通道 1 加碼卡（stage >= 2 且 id > after_card_id，含已消化，新到舊）。
+
+    讀取失敗一律拋出。
+    """
+    conn = get_read_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT symbol, channel, stage, sent_trade_date, source, ch4_path,
+                   entry_price, stop_price, target_shares, call_wall_at_entry,
+                   put_wall_at_entry, breakout_wall, entry_low, id, consumed_at,
+                   position_tier
+            FROM push_engine_entry_cards
+            WHERE user_id = ? AND mode = ? AND symbol = ? AND channel = ?
+                AND stage >= 2 AND id > ?
+            ORDER BY sent_trade_date DESC, id DESC
+            """,
+            (user_id, mode, symbol.strip().upper(), CHANNEL_CH1, after_card_id),
         ).fetchall()
     finally:
         conn.close()
