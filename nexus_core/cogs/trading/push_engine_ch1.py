@@ -41,6 +41,8 @@
   `pyramid_gate.evaluate_add_on_gate` 放行後才評估；閘門輸入任一讀取失敗或逾時即拒絕。
   持股標的的非 ENTRY 結果只寫 INFO（不出 P2、不做影子評估、不評估通道 4）。送卡前再讀一次
   MDD（須為正常）與持股數（須與閘門一致）；停損不低於已登記停損且距進場價至少 1%。
+- 保本停損提醒：加碼被拒但 `AddOnGate.breakeven_ready` 時出一張 P2 保護建議卡（每持倉每段一張，
+  送達才記錄）；只需帳本、委託讀取成功與日線 ATR，不依賴 MDD 或 65m；任一讀取失敗即不出卡。
 - 進場股數與停損：四個通道在原有檢核與原股數籌資都通過後，一律經 `_size_entry_card`
   （`entry_sizing.py` 三取小＋日線停損，通道 2 沿用自身停損）。股數不高於原通道股數、停損不低於
   原通道停損；任一輸入缺值即不出卡。卡片、籌資帳本、進場卡帳本與同輪預留共用同一組數值。
@@ -83,6 +85,8 @@ from market_analysis.push_engine.card_payload import (
     CardRefused,
     ComplianceSnapshot,
     FundingInstruction,
+    StopOrderSummary,
+    build_breakeven_reminder_card,
     build_p1_card,
     build_p2_card,
     build_preflip_watch_card,
@@ -172,10 +176,12 @@ from market_analysis.regime_profile import (
 from market_analysis.push_engine.pyramid_gate import (
     ADD_ON_CHANNEL,
     ADD_ON_STAGES,
+    BREAKEVEN_STOP_MULTIPLIER,
     MIN_STOP_DISTANCE_PCT,
     WALL_TOLERANCE,
     AddOnCard,
     AddOnInputs,
+    breakeven_stop_price,
     evaluate_add_on_gate,
     is_max_positive_support,
     resolve_original_wall,
@@ -220,7 +226,10 @@ from services.push_engine_ch1_inputs import (
     load_ch1_market_snapshot,
 )
 from services.push_engine_ch4_pathc_inputs import load_path_c_market_data
-from services.push_engine_position_sync import next_trading_day
+from services.push_engine_position_sync import (
+    mark_breakeven_notified,
+    next_trading_day,
+)
 from services.pyramid_add_service import load_m65_hold
 from services.stock_slot_service import check_stock_slot
 from services.wall_break_entry_service import funding_orders, ledger_quantities
@@ -829,6 +838,37 @@ class _AddOnLedger:
     pending: bool
     stop: Optional[float]
     original_wall: Optional[float]
+    # `stop` 只認單張涵蓋全部持股的有效 STOP MARKET；以下供保本提醒使用
+    live_stops: tuple[tuple[float, float], ...]  # 有效 STOP MARKET 的（停損價, 股數）
+    order_summary: StopOrderSummary
+
+
+def _summarize_stop_orders(
+    orders: Sequence[Mapping[str, Any]], symbol: str
+) -> StopOrderSummary:
+    """彙整標的的停損類委託（不論效期與類型），最高停損價只取 SELL 方向。"""
+    sells: list[Mapping[str, Any]] = []
+    has_buy = False
+    for order in orders:
+        if (
+            str(order.get("symbol") or "").upper() != symbol
+            or "STOP" not in str(order.get("order_type") or "").upper()
+        ):
+            continue
+        side = str(order.get("side") or "").upper()
+        if side == "SELL":
+            sells.append(order)
+        elif side == "BUY":
+            has_buy = True
+    prices = [_parse_pos_float(order.get("stop_price")) for order in sells]
+    return StopOrderSummary(
+        has_sell_stop=bool(sells),
+        max_sell_stop=max((p for p in prices if p is not None), default=None),
+        has_sell_trailing=any(
+            "TRAILING" in str(order.get("order_type") or "").upper() for order in sells
+        ),
+        has_buy_stop=has_buy,
+    )
 
 
 def _read_add_on_ledger(
@@ -862,9 +902,14 @@ def _read_add_on_ledger(
         for card in cards
         if card.consumed_at is not None
     )
-    stop = _protective_stop_price(
-        get_user_active_orders(user_id), symbol, held_qty, now_utc=now_utc
-    )
+    orders = get_user_active_orders(user_id)
+    stop = _protective_stop_price(orders, symbol, held_qty, now_utc=now_utc)
+    live_stops: list[tuple[float, float]] = []
+    for order in orders:
+        price = _protective_stop_price([order], symbol, 0.0, now_utc=now_utc)
+        qty = _parse_pos_float(order.get("quantity"))
+        if price is not None and qty is not None:
+            live_stops.append((price, qty))
     wall: Optional[float] = None
     if first is not None:
         wall = resolve_original_wall(first.call_wall_at_entry, retest_old_wall)
@@ -872,7 +917,15 @@ def _read_add_on_ledger(
             symbol, trade_date, date.fromisoformat(first.sent_trade_date), wall
         ):
             wall = None
-    return _AddOnLedger(first, consumed, pending, stop, wall)
+    return _AddOnLedger(
+        first,
+        consumed,
+        pending,
+        stop,
+        wall,
+        tuple(live_stops),
+        _summarize_stop_orders(orders, symbol),
+    )
 
 
 async def _load_add_on_inputs(
@@ -884,10 +937,12 @@ async def _load_add_on_inputs(
     held_qty: float,
     snap: Ch1MarketSnapshot,
     spot: float,
+    ledger_out: list[_AddOnLedger],
 ) -> tuple[Optional[AddOnInputs], Optional[float], tuple[str, ...]]:
     """組裝（閘門輸入, 原突破牆, 提前拒絕原因）；任一讀取失敗即拋出。
 
-    缺首批卡、未登記停損或有待消化卡時直接拒絕，不載入行情。
+    缺首批卡、未登記停損或有待消化卡時直接拒絕，不載入行情。帳本讀取成功即放入
+    `ledger_out` 供保本提醒使用（之後的行情讀取失敗不影響它）。
     """
     ledger = await asyncio.to_thread(
         _read_add_on_ledger,
@@ -899,6 +954,7 @@ async def _load_add_on_inputs(
         tick.trade_date,
         snap.retest_old_wall,
     )
+    ledger_out.append(ledger)
     first = ledger.first
     early: list[str] = []
     if first is None:
@@ -947,6 +1003,7 @@ async def _check_add_on(
     held_qty: float,
     snap: Ch1MarketSnapshot,
     spot: float,
+    ledger_out: list[_AddOnLedger],
 ) -> tuple[Optional[_AddOn], tuple[str, ...]]:
     """持股標的的加碼放行判定；回傳（放行資料, 拒絕原因）。"""
     position = next((p for p in positions if p.symbol.upper() == symbol), None)
@@ -969,6 +1026,7 @@ async def _check_add_on(
                 held_qty,
                 snap,
                 spot,
+                ledger_out,
             ),
             timeout=CH1_SNAPSHOT_TIMEOUT_SECONDS,
         )
@@ -2231,11 +2289,23 @@ class Ch1DryRunPhases:
             return
         add_on: Optional[_AddOn] = None
         if held_qty != 0:
+            ledgers: list[_AddOnLedger] = []
             add_on, refusal = await _check_add_on(
-                tick, user_id, symbol, positions, held_qty, snap, spot
+                tick, user_id, symbol, positions, held_qty, snap, spot, ledgers
             )
             if add_on is None:
                 await self._info(tick, user_id, symbol, refusal, base)
+                if ledgers:
+                    await self._breakeven_reminder(
+                        tick,
+                        user_id,
+                        symbol,
+                        positions,
+                        ledgers[0],
+                        held_qty,
+                        spot,
+                        base,
+                    )
                 return
 
         inputs = Ch1Inputs(
@@ -2455,6 +2525,108 @@ class Ch1DryRunPhases:
             await self._record_entry_card(tick, user_id, card)
 
         return _on_sent
+
+    async def _breakeven_reminder(
+        self,
+        tick: _Tick,
+        user_id: int,
+        symbol: str,
+        positions: Sequence[push_state.EnginePosition],
+        ledger: _AddOnLedger,
+        held_qty: float,
+        spot: float,
+        diag: dict[str, Any],
+    ) -> None:
+        """浮盈已達保本下限而停損未上移時，送一張 P2 保護建議卡（不下單、不計額度）。
+
+        呼叫端只在帳本與委託讀取成功時呼叫；缺首批卡、已通知過或 ATR 讀取失敗一律不出卡。
+        不低於保本價的有效 STOP MARKET（單張或合計）已涵蓋全部持股時不出卡、不標記。
+        """
+        position = next((p for p in positions if p.symbol.upper() == symbol), None)
+        first = ledger.first
+        if (
+            position is None
+            or first is None
+            or position.breakeven_notified_date is not None
+        ):
+            return
+        avg = position.avg_cost
+        if avg is not None and avg > 0:
+            covered = sum(
+                qty
+                for price, qty in ledger.live_stops
+                if price >= avg * BREAKEVEN_STOP_MULTIPLIER - 1e-9
+            )
+            if covered >= held_qty - 1e-9:
+                return
+        try:
+            sizing = await asyncio.wait_for(
+                load_entry_sizing_inputs(symbol, tick.trade_date),
+                timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} 保本提醒 ATR 讀取失敗: {exc!r}"
+            )
+            return
+        # 只取 `breakeven_ready`：它僅看部位與停損欄位，其餘欄位留空不影響
+        gate = evaluate_add_on_gate(
+            AddOnInputs(
+                channel=position.channel,
+                stage=position.stage,
+                position_tier=position.position_tier,
+                first_card_stage=first.stage,
+                first_card_stop=first.stop_price,
+                first_card_shares=first.target_shares,
+                first_card_entry_price=first.entry_price,
+                add_on_cards=ledger.cards,
+                held_qty=held_qty,
+                tracked_qty=position.shares,
+                avg_cost=position.avg_cost,
+                spot=spot,
+                atr_1d=sizing.atr_1d,
+                registered_stop=ledger.stop,
+            )
+        )
+        if not gate.breakeven_ready:
+            return
+        stop_price = breakeven_stop_price(position.avg_cost)
+        try:
+            card = build_breakeven_reminder_card(
+                symbol,
+                shares=held_qty,
+                avg_cost=position.avg_cost,
+                spot=spot,
+                stop_price=stop_price,
+                registered_stop=ledger.stop,
+                orders=ledger.order_summary,
+                pending_add_on=ledger.pending,
+                generated_at=tick.now_et,
+            )
+        except CardRefused as exc:
+            await self._info(tick, user_id, symbol, (str(exc),), diag)
+            return
+
+        async def _on_sent() -> None:
+            await mark_breakeven_notified(user_id, MODE, position, tick.date_text)
+
+        await self.host._gate_and_record(
+            tick,
+            user_id,
+            SignalRequest(
+                "P2", "EXIT", symbol, "CH1", position.stage, scope="BREAKEVEN"
+            ),
+            event_kind=EVENT_CH1,
+            reasons=("浮盈已達保本下限：提醒將停損上移至保本價",),
+            payload={"card": card.to_dict(), "diagnostics": diag},
+            channel="CH1",
+            embed=build_push_p2_embed(card),
+            notif_channel="push_engine_p2_watch",
+            dedup_key=(
+                f"push_live_ch1_be_{user_id}_{symbol}_{position.stage}_{tick.date_text}"
+            ),
+            on_sent=_on_sent,
+        )
 
     async def _ch1_entry(
         self,

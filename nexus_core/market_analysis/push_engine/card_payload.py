@@ -1017,6 +1017,113 @@ def build_preflip_watch_card(
     )
 
 
+@dataclass(frozen=True)
+class StopOrderSummary:
+    """使用者對單一標的登記的停損類委託摘要（供保本提醒卡如實描述，不代表有效保護）。"""
+
+    has_sell_stop: bool = False
+    max_sell_stop: Optional[float] = None  # 僅 SELL 委託；追蹤停損無觸發價不計
+    has_sell_trailing: bool = False
+    has_buy_stop: bool = False
+
+
+def build_breakeven_reminder_card(
+    symbol: str,
+    *,
+    shares: Optional[float],
+    avg_cost: Optional[float],
+    spot: Optional[float],
+    stop_price: Optional[float],
+    registered_stop: Optional[float],
+    orders: StopOrderSummary,
+    pending_add_on: bool,
+    generated_at: datetime,
+) -> P2CardPayload:
+    """組裝「停損上移至保本價」P2 提醒卡（保護性建議、不下單）。
+
+    `registered_stop` 是涵蓋全部股數的有效 STOP MARKET；None 不代表沒有任何停損單，
+    其他委託由 `orders` 描述。有高於保本價的賣出停損或任一追蹤停損時，指示改為
+    只上移較低者，不得要求撤舊單（避免以較低停損取代較高停損）。
+
+    Raises:
+        CardRefused: 標的為空、股數／均價／現價／建議停損價缺失或非正值、沒有浮盈、
+            建議停損價不低於現價，或已登記停損價無效。
+    """
+    sym = symbol.strip().upper()
+    if not sym:
+        raise CardRefused("保本提醒卡要求標的代號")
+    if not (
+        _valid_positive_price(shares)
+        and _valid_positive_price(avg_cost)
+        and _valid_positive_price(spot)
+        and _valid_positive_price(stop_price)
+    ):
+        raise CardRefused("保本提醒卡的股數、均價、現價或停損價缺失，拒絕出卡")
+    if not (avg_cost < spot and stop_price < spot):
+        raise CardRefused("保本提醒卡要求現價高於均價與建議停損價，拒絕出卡")
+    if registered_stop is not None and not _valid_positive_price(registered_stop):
+        raise CardRefused("已登記停損價無效，拒絕出卡")
+
+    gain_usd = (spot - avg_cost) * shares
+    gain_pct = (spot - avg_cost) / avg_cost * 100.0
+    if registered_stop is not None:
+        status = (
+            f"目前涵蓋全部股數的 STOP MARKET {_money(registered_stop)} "
+            "低於保本價（均價 ×1.002）"
+        )
+    elif orders.has_sell_stop:
+        status = (
+            "已登記停損類委託，但沒有單張涵蓋全部股數且有效的 STOP MARKET（GTC_90）"
+            "（股數不足、分拆掛單、類型或效期不符）"
+        )
+    else:
+        status = "系統查無此標的的賣出停損類委託登記"
+        if orders.has_buy_stop:
+            status += "（另有停損類委託的登記方向為 BUY，不視為保護，請確認方向）"
+    higher = (
+        _valid_positive_price(orders.max_sell_stop)
+        and orders.max_sell_stop > stop_price + _EPS
+    )
+    lines = [
+        f"{sym}｜持股 {shares:g} 股｜均價 {_money(avg_cost)}",
+        f"現價 {_money(spot)}｜未實現獲利 {_money(gain_usd)}（{gain_pct:+.2f}%）",
+        status,
+    ]
+    if higher:
+        lines.append(
+            f"既有賣出停損最高停損價 {_money(orders.max_sell_stop)} 高於保本價："
+            "請勿下調既有保護"
+        )
+    if orders.has_sell_trailing:
+        lines.append(
+            "另有賣出追蹤停損委託，系統無法得知其目前停損價位，請勿以更低的停損取代"
+        )
+    if higher or orders.has_sell_trailing:
+        lines.extend(
+            (
+                f"低於 {_money(stop_price)} 的停損請上移至 {_money(stop_price)}"
+                "（均價 ×1.002 保本價）；已高於此價者維持原價",
+                f"全部股數以單張 STOP MARKET（GTC_90，不低於 {_money(stop_price)}，且不低於現有各停損）"
+                "登記於系統後，即符合浮盈金字塔加碼條件 1",
+            )
+        )
+    else:
+        lines.extend(
+            (
+                f"停損請上移至 {_money(stop_price)}（均價 ×1.002 保本價）",
+                "先撤舊單，再掛涵蓋全部股數的 STOP MARKET（GTC_90）並於系統登記",
+                "上移後即符合浮盈金字塔加碼條件 1",
+            )
+        )
+    if pending_add_on:
+        lines.append("若已依加碼卡掛單，請以加碼卡的股數與停損為準")
+    return P2CardPayload(
+        title=f"[P2 保本停損上移提醒] {sym}",
+        lines=tuple(lines),
+        footer=format_utc8(generated_at),
+    )
+
+
 def build_schedule_card(
     title: str,
     lines: Sequence[str],
