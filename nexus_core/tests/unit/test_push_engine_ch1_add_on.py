@@ -357,8 +357,17 @@ async def test_retest_cannot_add_below_broken_wall(c: Ch1Harness) -> None:
         ({"position": _position(entry_card_id=None)}, "無引擎進場卡"),
         ({"first_card": _first_card(stop_price=None)}, "首批停損缺失"),
         ({"first_card": None}, "缺少首批（第 1 段）進場卡"),
-        ({"orders": []}, "未登記保護停損"),
-        ({"orders": [_stop_order(100.20, 29.0)]}, "未登記保護停損"),
+        (
+            {"orders": [], "position": _position(breakeven_notified_date="2026-12-01")},
+            "未登記保護停損",
+        ),
+        (
+            {
+                "orders": [_stop_order(100.20, 29.0)],
+                "position": _position(breakeven_notified_date="2026-12-01"),
+            },
+            "未登記保護停損",
+        ),
         ({"mdd": STATE_YELLOW}, "帳戶回撤非正常狀態"),
         ({"mdd": None}, "帳戶回撤非正常狀態"),
         ({"mdd": RuntimeError("x")}, "加碼資料讀取失敗"),
@@ -560,7 +569,7 @@ async def test_mdd_unconfirmed_at_second_read(c: Ch1Harness) -> None:
     "change",
     [
         {"first_card": None},
-        {"orders": []},
+        {"orders": [], "position": _position(breakeven_notified_date="2026-12-01")},
         {"add_cards": [_add_card(sent_trade_date="2026-12-02", consumed_at=None)]},
     ],
 )
