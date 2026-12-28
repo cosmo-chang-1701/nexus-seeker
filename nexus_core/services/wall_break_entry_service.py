@@ -19,6 +19,7 @@ import market_time
 from database.calendar_cache import get_macro_month_status, read_macro_events_between
 from database.connection import get_read_connection
 from database.holdings import get_holding_quantities_strict
+from database.user_settings import get_formal_single_name_cap_strict
 from market_analysis import index_microstructure
 from market_analysis.hy_oas_throttle import HY_OAS_UNAVAILABLE_STATE, HyOasState
 from market_analysis.gex_pin_structure import find_pin_magnet
@@ -444,6 +445,15 @@ async def _load_sizing(sym: str, trade_date: date) -> Optional[EntrySizingInputs
         return None
 
 
+async def _load_aggressive_formal(user_id: int) -> bool:
+    """正式期單檔上限開關；讀取失敗一律視為關閉。"""
+    try:
+        return await asyncio.to_thread(get_formal_single_name_cap_strict, user_id)
+    except Exception as e:
+        logger.warning(f"T+1 正式期單檔上限設定讀取失敗 (UID: {user_id}): {e}")
+        return False
+
+
 def funding_orders(
     symbol: str, plan: EntryFundingPlan, buy_shares: int
 ) -> tuple[RotationOrder, ...]:
@@ -537,6 +547,7 @@ async def build_t1_user_card_with_account(
                 profile=profile,
                 stock_slot=await check_stock_slot(user_id, sym),
                 sizing=await _load_sizing(sym, to_et(now_et).date()),
+                aggressive_formal=await _load_aggressive_formal(user_id),
             )
             funding, funding_reasons = plan_t1_funding(decision, inputs)
             sized_shares = t1_sized_shares(decision, inputs)

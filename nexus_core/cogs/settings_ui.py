@@ -1,12 +1,16 @@
 import math
 import asyncio
+from collections.abc import Callable
 from typing import Any
 import discord
 import logging
 
 import database
 from database.intraday_scanner_registry import INTRADAY_SCANNERS
-from database.user_settings import get_tactical_buffer_strict
+from database.user_settings import (
+    get_formal_single_name_cap_strict,
+    get_tactical_buffer_strict,
+)
 from database.notification_channels import (
     CHANNELS,
     RISK_ROLE_TAGS,
@@ -439,6 +443,11 @@ SETTINGS_LABELS = {
         "手動保留 BOXX 至少 15%（體制 A 保守與體制 B 亦適用）",
         None,
     ),
+    "formal_single_name_cap": (
+        "🔓 正式期單檔上限 33%",
+        "僅積極模式且 HY OAS 綠燈時適用；開啟前請先確認回撤在 16% 以內",
+        None,
+    ),
 }
 
 # 交易策略模式 (trading_strategy) 中文顯示對照與說明 —— DB 內部一律儲存英文
@@ -656,15 +665,20 @@ class AccountSettingsModal(discord.ui.Modal):
 
 
 _SETTINGS_LOAD_FAILED_MESSAGE = "⚠️ 帳戶設定讀取失敗，請稍後再試"
-_TACTICAL_BUFFER_SAVE_FAILED_MESSAGE = "⚠️ 戰術緩衝設定未儲存，請稍後再試"
+# 不在 UserContext 上的開關：key -> (名稱, 嚴格讀取函式)
+_STRICT_SWITCHES: dict[str, tuple[str, Callable[[int], bool]]] = {
+    "tactical_buffer": ("戰術緩衝", get_tactical_buffer_strict),
+    "formal_single_name_cap": ("正式期單檔上限", get_formal_single_name_cap_strict),
+}
 
 
-def _tactical_buffer_display(user_id: int) -> str:
-    """戰術緩衝的顯示文字；讀取失敗或值異常時不可誤顯示為「關閉」。"""
+def _strict_switch_display(user_id: int, key: str) -> str:
+    """嚴格開關的顯示文字；讀取失敗或值異常時不可誤顯示為「關閉」。"""
+    name, read = _STRICT_SWITCHES[key]
     try:
-        enabled = get_tactical_buffer_strict(user_id)
+        enabled = read(user_id)
     except Exception as e:
-        logger.warning("戰術緩衝設定讀取失敗: %s", type(e).__name__)
+        logger.warning("%s設定讀取失敗: %s", name, type(e).__name__)
         return "讀取失敗"
     return "開啟" if enabled else "關閉"
 
@@ -686,9 +700,9 @@ class AccountSettingsView(discord.ui.View):
             raw_val = getattr(ctx, key, None)
 
             # 美化展示格式
-            if key == "tactical_buffer":
+            if key in _STRICT_SWITCHES:
                 # UserContext 無此欄位，一律走嚴格讀取
-                val_display = _tactical_buffer_display(self.user_id)
+                val_display = _strict_switch_display(self.user_id, key)
             elif isinstance(raw_val, bool):
                 val_display = "開啟" if raw_val else "關閉"
             elif key == "capital":
@@ -763,9 +777,9 @@ class AccountSettingsView(discord.ui.View):
             )
             return
 
-        # 戰術緩衝不在 UserContext 上，不可走下方通用布林切換（會永遠寫入 True）
-        if key == "tactical_buffer":
-            await self._toggle_tactical_buffer(interaction)
+        # 嚴格開關不在 UserContext 上，不可走下方通用布林切換（會永遠寫入 True）
+        if key in _STRICT_SWITCHES:
+            await self._toggle_strict_switch(interaction, key)
         # 針對布林值，直接切換狀態
         elif key in [
             "enable_vtr",
@@ -835,11 +849,15 @@ class AccountSettingsView(discord.ui.View):
             )
             await interaction.response.send_modal(modal)
 
-    async def _toggle_tactical_buffer(self, interaction: discord.Interaction) -> None:
+    async def _toggle_strict_switch(
+        self, interaction: discord.Interaction, key: str
+    ) -> None:
+        """嚴格讀取 -> 寫入 -> 重讀核對；任一步失敗即告知使用者。"""
+        name, read = _STRICT_SWITCHES[key]
         try:
-            current = await asyncio.to_thread(get_tactical_buffer_strict, self.user_id)
+            current = await asyncio.to_thread(read, self.user_id)
         except Exception as e:
-            logger.warning("戰術緩衝設定讀取失敗: %s", type(e).__name__)
+            logger.warning("%s設定讀取失敗: %s", name, type(e).__name__)
             await interaction.response.send_message(
                 _SETTINGS_LOAD_FAILED_MESSAGE, ephemeral=True
             )
@@ -850,18 +868,17 @@ class AccountSettingsView(discord.ui.View):
             success = await asyncio.to_thread(
                 database.upsert_user_config,
                 self.user_id,
-                tactical_buffer=int(new_val),
+                **{key: int(new_val)},
             )
             saved = bool(success) and (
-                await asyncio.to_thread(get_tactical_buffer_strict, self.user_id)
-                is new_val
+                await asyncio.to_thread(read, self.user_id) is new_val
             )
         except Exception as e:
-            logger.warning("戰術緩衝設定寫入失敗: %s", type(e).__name__)
+            logger.warning("%s設定寫入失敗: %s", name, type(e).__name__)
             saved = False
         if not saved:
             await interaction.response.send_message(
-                _TACTICAL_BUFFER_SAVE_FAILED_MESSAGE, ephemeral=True
+                f"⚠️ {name}設定未儲存，請稍後再試", ephemeral=True
             )
             return
 
@@ -884,8 +901,11 @@ class AccountSettingsView(discord.ui.View):
             f"📐 **交易策略**: `{TRADING_STRATEGY_DISPLAY.get(ctx.trading_strategy, ctx.trading_strategy)}`",
             f"⚖️ **風險偏好**: `{RISK_APPETITE_DISPLAY.get(ctx.risk_appetite, ctx.risk_appetite)}`",
             f"🧭 **體制風控模式**: {describe_for_settings(self.user_id)}",
-            f"🛟 **戰術緩衝**: `{_tactical_buffer_display(self.user_id)}`"
+            f"🛟 **戰術緩衝**: `{_strict_switch_display(self.user_id, 'tactical_buffer')}`"
             " *(手動保留 BOXX 至少 15%，體制 A 保守與體制 B 亦適用)*",
+            "🔓 **正式期單檔上限 33%**: "
+            f"`{_strict_switch_display(self.user_id, 'formal_single_name_cap')}`"
+            " *(僅積極模式＋HY OAS 綠燈；先確認回撤 ≤16%)*",
         ]
 
         runway_settings = [

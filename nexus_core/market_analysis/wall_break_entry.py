@@ -159,6 +159,7 @@ class T1AccountInputs:
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE
     stock_slot: Optional[GateDecision] = None  # None = 未知（fail-closed）
     sizing: Optional[EntrySizingInputs] = None  # None = 股數資料缺值（fail-closed）
+    aggressive_formal: bool = False  # 正式期單檔上限開關；讀取失敗亦為 False
 
 
 @dataclass(frozen=True)
@@ -521,6 +522,7 @@ def _size_t1(decision: T1EntryDecision, account: T1AccountInputs) -> _T1Sizing:
             spx_buffer_pct=regime.spx_buffer_pct,
             # 缺資料時僅取單一個股上限（不受半額影響）
             is_quad_witching=inputs is None or inputs.is_quad_witching,
+            aggressive_formal=account.aggressive_formal,
         )
     )
     if limits is None:
