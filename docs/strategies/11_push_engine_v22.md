@@ -232,7 +232,19 @@ $$
 - **中價位區間**：`MID_PRICE_MIN = 150.0` 至 `MID_PRICE_MAX = 265.0`（含容差 $\varepsilon = 10^{-9}$）。
 - **期權流動性定義（`is_high_option_liquidity`、`load_option_liquidity`）**：僅於現價落於中價位區間時查詢；取最近一筆 DTE 介於 `22–45` 天（`OPTION_LIQUIDITY_DTE_MIN/MAX`）的合約鏈（`prune_pct=0.1`），尋找履約價最接近 $S$ 的 ATM Call，若 `bid >= 0`、`ask > 0`、`ask >= bid` 且買賣價差相對中價 $\frac{\text{ask} - \text{bid}}{(\text{bid} + \text{ask}) / 2} \le 10\%$（`OPTION_LIQUIDITY_MAX_SPREAD_RATIO = 0.10`），即為高流動性（加 20 分 `MID_PRICE_BONUS`）；逾時（10 秒）或報價缺失回傳 `None`（不加分）。
 
-### 2.11 通道 2：第 0 段受控左側試單（僅 Regime B）
+### 2.11 通道 2：第 0 段 A 超跌反轉探針（軌道 2A，僅 Regime B）
+
+通道 2 是第 0 段 A 探針：全帳戶共用 1 槽、名目至多 2.5% NAV、實際停損寬度至多 3.5%。卡片與否決原因顯示的通道名稱為 `第 0 段 A（超跌反轉｜軌道 2A）`；程式代碼仍為 `STAGE0`。
+
+**紅線（任一成立即 `BLOCKED`，缺值一律視為成立）**：
+
+| 紅線 | 放行條件 | 來源 |
+| :--- | :--- | :--- |
+| VTS | 有限正值且 $\le 1.00$（`STAGE0_MAX_VTS_RATIO`） | 本輪 tick 的體制輸入 |
+| HY OAS | 生效層級（`effective_throttle_tier`）為 `NORMAL` 或 `CAUTION`；`REDUCE`、`SYSTEMIC`、綠燈但遲滯鎖定（視為 `REDUCE`）、資料不可用或尚無任何 FRED 觀測（`last_fred_date` 缺值）一律封鎖 | `_hy_oas_state` |
+| MDD | 燈號 `NORMAL`，且出自近期的真實收盤讀值（與加碼相同的 `_confirmed_mdd_level`） | `mdd_guard_service`；讀取失敗視為未知 |
+
+紅線只限制新探針，不改變既有第 0 段持倉的出場規則（§2.14）。
 
 令 $P_c$ 為前收、$P_o$ 為今開、$L$ 為盤中低點。殺幅（pin depth）以前收與今開中較高者起算：
 
@@ -240,21 +252,30 @@ $$
 \text{drop} = \max(P_c, P_o) - L, \qquad \text{drop} \ge 1.2 \times \text{ATR}_{1D} - \varepsilon
 $$
 
-停損以盤中低點再下移 2.0%（Q16）；20 日 LVN 下緣僅在為有限值且 $L_{\text{LVN}} \ge L \times (1 - 1.5\%)$（射程內，`STAGE0_LVN_MAX_BELOW_LOW_PCT`，PRE_CALIBRATION）時參與取低，射程外不採用並加註「20 日 LVN 低於盤中低點逾 1.5%（射程外），停損不採用」。注意：忽略遠端 LVN 會拉高停損價，R/R 與股數隨之上升，可能放行原本否決的訊號（股數仍受虧損與名目上限限制）：
+**停損分兩層**。先取基準低點（20 日 LVN 下緣僅在為有限值且 $L_{\text{LVN}} \ge L \times (1 - 1.5\%)$（射程內，`STAGE0_LVN_MAX_BELOW_LOW_PCT`，PRE_CALIBRATION）時參與取低，射程外不採用並加註「20 日 LVN 低於盤中低點逾 1.5%（射程外），停損不採用」）：
 
 $$
-\text{Stop} = \text{Base} \times (1 - 2.0\%), \quad \text{Base} = \begin{cases} \min(L,\ L_{\text{LVN}}), & L_{\text{LVN}} \ge L \times (1 - 1.5\%) \\ L, & \text{其他} \end{cases}, \qquad \text{Risk} = S - \text{Stop}, \qquad \text{R/R} = \frac{T_{\text{up}} - S}{\text{Risk}} \ge 1.50 - \varepsilon
+\text{Base} = \begin{cases} \min(L,\ L_{\text{LVN}}), & L_{\text{LVN}} \ge L \times (1 - 1.5\%) \\ L, & \text{其他} \end{cases}
 $$
 
-**殺幅門檻校準與停損寬度上限**：殺幅倍數為 `STAGE0_PIN_ATR1D_MULT = 1.2`（原 1.5），仍須同時觸及支撐（鎖 2 的支撐鎖不變）；停損寬度 $(S - \text{Stop}) / S$ 不得超過 `STAGE0_STOP_MAX_PCT = 8.0%`，嚴格大於 8.0% 即否決並放棄本筆訊號（剛好 8.0% 放行）。
-
-$T_{\text{up}}$ 為上方目標價，由呼叫端提供，計畫定義為 min(Gamma Flip, 首道 CallWall)（Q16）；缺失時 R/R 無法計算、視為不足；反彈 R/R 須 ≥ 1.50。股數取四個上限的最小值，再以虧損上限逐股回退校正：
+1. **否決用停損**（只用於否決，不出現在卡片上）：$\text{Stop}_v = \text{Base} \times (1 - 2.0\%)$，須同時滿足寬度 $(S - \text{Stop}_v)/S \le$ `STAGE0_STOP_MAX_PCT = 8.0%`（嚴格大於即否決，剛好 8.0% 放行）與 $(T_{\text{up}} - S)/(S - \text{Stop}_v) \ge 1.50 - \varepsilon$。
+2. **實際停損**（股數、風險、體制 B 合併檢核與卡片一律用它；卡片 R/R 由它重算）：
 
 $$
-n = \min\Big(15,\ \Big\lfloor \tfrac{6\% \cdot \text{NAV}}{S} \Big\rfloor,\ \Big\lfloor \tfrac{(12\% - u)^{+} \cdot \text{NAV}}{S} + \varepsilon \Big\rfloor,\ \Big\lfloor \tfrac{0.2\% \cdot \text{NAV}}{\text{Risk}} \Big\rfloor\Big)
+\text{Stop} = \max\big(\text{Base},\ S \times (1 - 3.5\%)\big), \qquad \text{Risk} = S - \text{Stop}, \qquad \text{R/R} = \frac{T_{\text{up}} - S}{\text{Risk}}
 $$
 
-$u$ 為現有第 0 段持倉合計佔 NAV 的百分比。若 $n \cdot (S - \text{Stop}) / \text{NAV} > 0.2\% + \varepsilon$，則逐股減一直到符合；$n < 1$ 即否決。資金佔比 $= n \cdot S / \text{NAV} \times 100\%$。上式 $n$ 為原通道股數，出卡股數再依 §2.27 縮減（停損沿用本節）。目標股數區間 10～15 股中，10 只是備註門檻：$n < 10$ 仍可進場，但附「受上限壓縮」備註。進場前並須通過 §2.12.1 體制 B 雙軌合併上限檢核。
+$3.5\%$ 為 `STAGE0_STOP_CAP_PCT`。$\text{Risk} \le 0$（現價不高於基準低點）即否決。否決一律看否決用停損，因此收緊實際停損不會讓原本因寬度或 R/R 否決的訊號通過。
+
+**殺幅門檻**：殺幅倍數為 `STAGE0_PIN_ATR1D_MULT = 1.2`（原 1.5），仍須同時觸及支撐（鎖 2 的支撐鎖不變）。
+
+$T_{\text{up}}$ 為上方目標價，由呼叫端提供，計畫定義為 min(Gamma Flip, 首道 CallWall)（Q16）；缺失時 R/R 無法計算、視為不足。股數取四個上限的最小值，再以虧損上限逐股回退校正：
+
+$$
+n = \min\Big(15,\ \Big\lfloor \tfrac{2.5\% \cdot \text{NAV}}{S} \Big\rfloor,\ \Big\lfloor \tfrac{(2.5\% - u)^{+} \cdot \text{NAV}}{S} + \varepsilon \Big\rfloor,\ \Big\lfloor \tfrac{0.2\% \cdot \text{NAV}}{\text{Risk}} \Big\rfloor\Big)
+$$
+
+$u$ 為現有第 0 段持倉合計佔 NAV 的百分比。若 $n \cdot (S - \text{Stop}) / \text{NAV} > 0.2\% + \varepsilon$，則逐股減一直到符合；$n < 1$ 即否決。資金佔比 $= n \cdot S / \text{NAV} \times 100\%$。上式 $n$ 為原通道股數，出卡股數再依 §2.27 縮減（停損沿用本節）。目標股數區間 10～15 股中，10 只是備註門檻：$n < 10$ 仍可進場，但附「受上限壓縮」備註。進場前並須通過 §2.12.1 體制 B 雙軌合併上限檢核與 §2.25 的探針槽位（1/1）。
 
 ### 2.12 通道 3：RS Leader 小倉突擊（僅 Regime B）
 
@@ -706,10 +727,10 @@ $$
 #### 不綁定的上限與前提更正
 
 - **通道 4 名目上限**（綁定分界＝風險上限 ÷ 名目上限）：擴張組 10% 在停損寬度 < 6.0% 時綁定，基準組 6% 的分界是 5.0%；寬度更大時由風險預算決定股數。
-- **通道 2**：單檔 6% × 最多 2 檔 = 12%，擴張組合計上限 15% 在進場時的比例下不綁定。通道 2 另有 **8.0% 停損寬度上限**（`STAGE0_STOP_MAX_PCT`，§2.11；兩組皆然，嚴格大於 8.0% 即否決）；停損本身仍由低點下移 2.0% 決定。
+- **通道 2（第 0 段 A 探針）**：兩組相同（1 檔、單檔與合計皆 2.5% NAV、停損虧損 0.20% NAV），擴張組不放大探針。否決用停損的 **8.0% 寬度上限**（`STAGE0_STOP_MAX_PCT`）與實際停損的 **3.5% 寬度上限**（`STAGE0_STOP_CAP_PCT`）兩組皆然（§2.11）。
 - **通道 3**：15% 資金 × 7.5% 寬度 = 1.125%，超過 1.1% 風險上限，故停損寬度 > 7.33% 時由風險上限綁定。
 - **體制 B**：雙軌 22%、停損合計 1.4% 兩組相同，會壓過通道 2／3 的放寬。22% + 通道 4 名目 10% = 32%，使擴張組的 35% 合計上限不綁定。
-- **體制 B 專屬參數不可達**：擴張組只在即時體制 A 時生效，所以通道 2、通道 3 與體制 B 合計上限的擴張值在現行切換規則下永遠不會生效。
+- **體制 B 專屬參數不可達**：擴張組只在即時體制 A 時生效，所以通道 3 與體制 B 合計上限的擴張值在現行切換規則下永遠不會生效（通道 2 兩組本就相同）。
 - **未實作**：體制 A 正向槓桿 ETF 上限（≤ 30%）與等效淨 Delta 上限 +160% 沒有對應程式，不在參數組內。
 - 五條底層限制（虧損不加碼、盤外禁新倉、體制 B 與零股禁 −3x、零股禁 CC、當日筆數熔斷與同日停損鎖）的判定函式不接受參數組；同日第一筆多單停損即鎖住所有通道新倉、加碼與 −3x 買入，「停損計入熔斷筆數」尚未實作（§5.5）。
 
@@ -717,12 +738,27 @@ $$
 
 | 範圍 | 隨參數組改變的內容 |
 | :--- | :--- |
-| 實推（LIVE） | 30D MDD 守門燈號、戰報欄位與黃／紅燈推播（守門組門檻；黃燈倉位文字取收盤持久化的進場組且模式為自動切換，不看即時體制）；T+1 准入卡的第一段股數、槽位與黃燈標籤；**通道 1 確認期自選評估與卡片**（§3.9，含動態評分、段位／槽位，惟因 UOA 掃單階梯未接線實際不出 `ENTRY`）；**通道 2（`STAGE0`）尾盤期與通道 3（`RS_LEADER`）確認期自選掃描與卡片**（§3.9，含體制 B 雙軌合併上限與跨通道預算守門；惟如前段所述，擴張組只在即時體制 A 生效，體制 B 與通道 2／3 擴張參數在現行切換規則下實際不可達）；**通道 4 短線雙週期反轉共振（`CH4_DUAL_RESONANCE`）新倉進場掃描與卡片**（§3.9，含跨通道權益預算與總經 48h→8h 縮窗豁免門檻）；**通道 1／2／3 追蹤持倉出場與通道 4 持倉守護**（§3.8：`evaluate_tail_confirmation`、`evaluate_rs_leader_regime_exit`、`evaluate_stage0_time_stop`、`evaluate_post_close_breakdown`／`ACTION_BREAKDOWN_EXECUTE`，以及通道 4 保本卡（基準／擴張 2.5%，基準組路徑 A 為 3.0%）、T+3／T+4 時間停損、總經尾盤例外、MDD 強平；決策同步寫入日誌） |
+| 實推（LIVE） | 30D MDD 守門燈號、戰報欄位與黃／紅燈推播（守門組門檻；黃燈倉位文字取收盤持久化的進場組且模式為自動切換，不看即時體制）；T+1 准入卡的第一段股數、槽位與黃燈標籤；**通道 1 確認期自選評估與卡片**（§3.9，含動態評分、段位／槽位，惟因 UOA 掃單階梯未接線實際不出 `ENTRY`）；**通道 2（`STAGE0`）尾盤期與通道 3（`RS_LEADER`）確認期自選掃描與卡片**（§3.9，含體制 B 雙軌合併上限與跨通道預算守門；惟如前段所述，擴張組只在即時體制 A 生效，通道 3 與體制 B 合計上限的擴張參數在現行切換規則下實際不可達；通道 2 兩組相同）；**通道 4 短線雙週期反轉共振（`CH4_DUAL_RESONANCE`）新倉進場掃描與卡片**（§3.9，含跨通道權益預算與總經 48h→8h 縮窗豁免門檻）；**通道 1／2／3 追蹤持倉出場與通道 4 持倉守護**（§3.8：`evaluate_tail_confirmation`、`evaluate_rs_leader_regime_exit`、`evaluate_stage0_time_stop`、`evaluate_post_close_breakdown`／`ACTION_BREAKDOWN_EXECUTE`，以及通道 4 保本卡（基準／擴張 2.5%，基準組路徑 A 為 3.0%）、T+3／T+4 時間停損、總經尾盤例外、MDD 強平；決策同步寫入日誌） |
 | 僅純函式（無執行期呼叫端） | CC 開倉 Delta 區間（0.20–0.25 → 0.25–0.30；CC 平倉規則兩組相同） |
 
-### 2.25 個股倉位分級：5 檔硬頂、Tier 2 與升級（`position_tiers.py`，僅 5 檔硬頂已接線）
+### 2.25 個股倉位分級：5 檔硬頂、Tier 2 與升級（`position_tiers.py`）
 
-> **接線狀態**：僅**全帳戶個股 5 檔硬頂**（`check_total_stock_slots`，經 `services/stock_slot_service.py::check_stock_slot`）已接線。**尚未接線**：Tier 2 進場、Tier 2 與第 0 段探針的子上限、升級 Tier 1；通道 2 另維持自身的 2 檔上限（§2.11）。
+> **接線狀態**：**全帳戶個股 5 檔硬頂**與 **Tier 2（2 檔）、第 0 段探針（1 槽）子上限**已接線（`services/stock_slot_service.py::check_stock_slot` → `check_new_stock_slot`）。**尚未接線**：Tier 2 進場卡與升級 Tier 1；Tier 2 事件豁免沒有任何實盤呼叫端（見下）。
+
+#### 層級閘門的呼叫方式
+
+- `check_stock_slot(user_id, symbol, tier, *, is_upgrade=False)`：`tier` 省略時為 Tier 1；`is_upgrade=True`（Tier 2 升級 Tier 1）只檢查總檔數。
+- 通道 2 以 `STAGE0_PROBE` 呼叫，因此探針槽位 1/1 生效（`BLOCK_PROBE_SLOT_CAP`）：第一筆探針不論已持有或僅有待登記進場卡，第二筆都被擋。其餘通道沿用 Tier 1。
+- `_send_entry_card` 對非 Tier 1 的請求另須再通過一次 Tier 1 檢查：既有 Tier 2 持倉或待登記 Tier 2 卡的標的不得改走探針。
+
+#### Tier 2 事件豁免與早晚報狀態行
+
+- **靜默防火牆豁免**：`SignalRequest.exempt_events` 僅對 `channel = "TIER2"` 的 P1 `NEW_POSITION` 生效，可豁免的事件詞限 `PCE`、`CPI`，且僅自事件前 4 小時（`TIER2_EXEMPT_PRE_HOURS`）起；利率決策類一律不豁免，同一事件名稱另含未豁免的總經詞（如非農）也不豁免。**目前沒有任何實盤呼叫端使用 `TIER2` 通道**。
+- **早晚報體制欄位**：在體制行之後列出帳戶層 Tier 2 狀態與 `個股槽位 X/5`。Tier 2 行的開放／關閉由 `format_tier2_account_line` 決定（閘門放行但持倉、NAV、名目或風險額度、槽位不足或缺值仍顯示 `關閉（0%）` 並附原因）；`TIER2_ENTRY_CARDS_ENABLED`（預設 `false`）關閉時，開放狀態附註 `（只記錄，未發卡）`。槽位讀取失敗顯示 `個股槽位 未知`，達 5 檔附 `（已滿，暫停新開個股）`。進場端另要求近期收盤 MDD 讀值，故此行顯示開放仍可能被拒。
+  - 體制 B 且 Tier 2 開放時，在大盤體制行之後、Tier 2 行之前另加一行 `體制 B｜SPY/QQQ 底倉（HY OAS 🟢 開放 Tier 2 ≤ 5%）`；大盤體制行不被取代。
+  - 兩行口徑不同：`個股槽位 X/5` 的 X 只計已登記持倉；Tier 2 行另計入待登記的進場卡。
+  - `Tier 2：關閉（0%）｜狀態讀取失敗` 僅在整個區塊建構失敗時出現；單一讀取失敗顯示各自的原因（如 `NAV 缺失或無效`）。
+  - HY OAS 尚無任何觀測資料時顯示關閉。
 
 #### 已接線：全帳戶個股 5 檔硬頂
 
@@ -730,18 +766,17 @@ $$
 - **未閘門**：`SHORT_ENTRY`（做空進場訊號，目前由 `SHORT_ENTRY_DRY_RUN` 限為乾跑）未經本閘門，**關閉該旗標前必須先接上**。出場、停損、Covered Call 與核心輪動一律不受閘門限制。
 - **計入範圍**：已登記的現貨持倉（長期持有除外）、最近 4 個日曆日內尚未消化的推播引擎進場卡，以及同一期間尚未鏡像成卡的 T+1 P1 實推。未標記的持倉一律計入，含空頭與股數不明者。待評估標的自身的待登記卡片或實推紀錄不視為「已占槽位」，不能藉此繞過上限。
 - **不計入**：`SPY`、`QQQ`、現金等價物（如 `BOXX`）、槓桿／反向 ETF（`SLOT_EXCLUDED_SYMBOLS`；未列名的 ETF 一律當個股計），以及標記長期持有的持倉（`assets.buy_and_hold`，遷移 v115）。
-- **阻擋代碼**：`BLOCK_STOCK_SLOT_CAP`（已達 5 檔）、`BLOCK_BUY_AND_HOLD_SYMBOL`（長期持有標的不另開戰術倉，引擎不對其發新進場卡）、`BLOCK_HOLDINGS_UNKNOWN`（持倉、進場卡或 T+1 紀錄讀取失敗，不開新倉）。`BLOCK_TIER2_UPGRADE_REQUIRED`（既有 Tier 2 標的不得直接以 Tier 1 進場）僅由含子上限的 `check_new_stock_slot` 回傳，目前實盤路徑不會出現。
+- **阻擋代碼**：`BLOCK_STOCK_SLOT_CAP`（已達 5 檔）、`BLOCK_BUY_AND_HOLD_SYMBOL`（長期持有標的不另開戰術倉，引擎不對其發新進場卡）、`BLOCK_HOLDINGS_UNKNOWN`（持倉、進場卡或 T+1 紀錄讀取失敗，不開新倉）、`BLOCK_PROBE_SLOT_CAP`（探針槽位 1/1 已占用）、`BLOCK_TIER2_SLOT_CAP`（Tier 2 已達 2/2）、`BLOCK_TIER2_UPGRADE_REQUIRED`（既有 Tier 2 持倉或待登記卡的標的不得直接以 Tier 1 進場）。後兩者在 Tier 2 進場卡接線前不會出現。
 - **阻擋後行為**：通道 1–4 只記 log、不發私訊；T+1 被擋的卡改發 P2 觀察卡並附原因。
 - **長期持有標記**：以 `/add_holding`、`/edit_holding` 或 `/dash` 的按鈕設定；股數歸零時清除。
-- **部位層級**：引擎持倉與進場卡記錄 `position_tier`；`STAGE0` 為 `STAGE0_A`（含遷移回填的既有列），其餘為 `TIER1_ATTACK`。
+- **部位層級**：引擎持倉與進場卡記錄 `position_tier`；`STAGE0` 為 `STAGE0_A`（含遷移回填的既有列），其餘為 `TIER1_ATTACK`。槽位判定依序取引擎持倉、未消化進場卡的層級，皆無者視為 Tier 1。
 - **保守面副作用**：買進後很快賣出的個股，仍可能占槽到 4 日回看期滿；已持有 4 檔時，兩個尚未成交的訊號會互相阻擋；任一筆對應不到事件的 T+1 紀錄會阻擋所有新倉，直到超出回看期。
 - **部署後確認**：`schema_versions` 的 `MAX(version)` 應為 115（遷移執行器遇鎖定錯誤只記 log 後繼續）。
 
-#### 分級規則（Tier 2 與升級尚未接線）
-
+#### 分級規則（Tier 2 進場與升級尚未接線）
 
 - **5 檔硬頂**：計槽 = Tier 1（含留存舊 Tier 1）+ Tier 2 + 第 0 段探針，以標的去重（多層以 Tier 1 計），股數 $\neq 0$ 或缺值即計；不含上述不計入的標的與長期持有持倉。$\ge 5$ 一律阻擋新標的。子上限：Tier 2 最多 2 檔、探針共用 1 槽。
-- **Tier 2 上限**（佔 NAV）：單檔 `HIGH_COMPRESSION_BREAKOUT` 1.5%、`MTF_PS_PULLBACK` 3.0%；合計名目 5.0%；單筆風險 0.25%、兩檔合計 0.45%。股數：
+- **Tier 2 上限**（佔 NAV）：單檔 `HIGH_COMPRESSION_BREAKOUT` 1.5%、`MTF_PS_PULLBACK` 3.0%；合計名目 5.0%（非 Tier 2 的長期持有持倉不計入名目；標記長期持有的 Tier 2 仍計入）；單筆風險 0.25%、兩檔合計 0.45%（風險含長期持有批次）。股數：
 
 $$
 N = \Big\lfloor \min\Big(\frac{\text{NAV} \times cap}{P},\ \frac{\text{剩餘名目}}{P},\ \frac{\min(0.0025 \times \text{NAV},\ \text{剩餘風險})}{P - Stop}\Big) \Big\rfloor
@@ -752,7 +787,7 @@ $$
 - **技術**：`W／3D／D` 至少 2 個正向且日收盤 $\ge$ `21 EMA`；VWAP 與 15m 動能不否決。
 - **事件**：黑窗內僅 `PCE`、`CPI` 豁免（`TIER2_MACRO_EXEMPT`）；財報距今 0–2 個美東日曆日阻擋，財報日未知放行並附註。
 - **`DTE <= 2` 佔比** $\ge 50\%$ 或缺值：`WARNING` 且停用末日牆停利／R/R，不阻擋。
-- **體制 B 雙門檻**：剩餘名目 $= \max(0,\ 5\% \times \text{NAV} - \text{舊 Tier 1 市值} - \text{Tier 2 市值})$，且總槽 $< 5$、Tier 2 $< 2$。體制 A 不扣 Tier 1。任一個股市值缺值則額度為 0。同標的跨層時，批次自身層級或標的生效層級任一屬計費層級即計入名目與風險。
+- **體制 B 雙門檻**：剩餘名目 $= \max(0,\ 5\% \times \text{NAV} - \text{舊 Tier 1 市值（不含長期持有）} - \text{Tier 2 市值})$，且總槽 $< 5$、Tier 2 $< 2$。體制 A 不扣 Tier 1。任一個股市值缺值則額度為 0。同標的跨層時，批次自身層級或標的生效層級任一屬計費層級即計入名目與風險。
 - **升級 Tier 1**：體制 B 回 `BLOCK_TIER2_NO_PYRAMID_IN_REGIME_B`；須浮盈 $\ge +1R$、體制 A 積極模式、金字塔三條件、該標的每筆股數 $> 0$，且通過上述帳戶層閘門。升級後 Tier 2 檔數與額度釋出、總檔數不變。Tier 1 已 5 檔則阻擋並列汰弱序：(1) 空間耗盡 (2) 日收破 `8 EMA` 未站回 (3) 浮盈最低（缺值排同層最前）。
 
 ### 2.26 收盤體制序列、2 收盤確認與核心輪動（`regime_allocation.py`）
@@ -1197,7 +1232,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    I2["evaluate_channel2(inputs, regime, now)"] --> C0{"15:20-15:40 ET<br/>且 allow_channel2<br/>且未持有同標的<br/>且持有標的 &lt; 2 檔?"}
+    I2["evaluate_channel2(inputs, regime, now)"] --> C0{"15:20-15:40 ET<br/>且 allow_channel2<br/>且未持有同標的<br/>且持有標的 &lt; 1 檔<br/>且 VTS ≤ 1.00、HY OAS 🟢／🟡、MDD NORMAL?"}
     C0 -- 否 --> X4["BLOCKED（原因一併列出）"]
     C0 -- 是 --> C1["共通否決 STAGE0<br/>Max Pain ≤ 15%"]
     C1 --> C2{"價格／NAV／ATR／持倉佔比有效<br/>且現價、NAV、ATR1D &gt; 0?"}
@@ -1205,8 +1240,8 @@ flowchart TD
     C2 -- 是 --> L1["鎖 1：W &gt; 0 或週線 RSI ≤ 30<br/>且非基本面爆雷"]
     L1 --> L2["鎖 2：殺幅 ≥ 1.2×ATR1D<br/>且觸及支撐"]
     L2 --> L3["鎖 3：尾盤反轉 K<br/>且現價 ≥ 當日 VWAP"]
-    L3 --> RR["停損 = min(低點, 射程內 LVN 下緣) × 0.98<br/>停損寬度 ≤ 8.0%；反彈 R/R ≥ 1.50"]
-    RR --> SZ["股數 = min(15, 單筆 6%, 總 12% 餘額, 虧損 0.2% NAV)<br/>零股允許；&lt; 1 股否決"]
+    L3 --> RR["否決用停損 = min(低點, 射程內 LVN 下緣) × 0.98<br/>寬度 ≤ 8.0%；反彈 R/R ≥ 1.50<br/>實際停損 = max(min(低點, 射程內 LVN 下緣), 現價 × 0.965)"]
+    RR --> SZ["股數 = min(15, 單筆 2.5%, 總 2.5% 餘額, 虧損 0.2% NAV)<br/>零股允許；&lt; 1 股否決"]
     SZ --> R2{"累積原因為空?"}
     R2 -- 否 --> VT2["VETOED"]
     R2 -- 是 --> EN2["ENTRY P1 第 0 段<br/>出卡股數見 §2.27（停損沿用）<br/>附「零股不得開 CC 或 −3x」"]
@@ -1313,7 +1348,7 @@ flowchart TD
 | P2 觀察 | `build_p2_card`、`build_preflip_watch_card` | 黃 | 僅提示、不下單。`build_preflip_watch_card` 為「[P2 蓄力強勢股觀察]」（§3.5）。`RETEST_AMBUSH` 為「[P2 回踩埋伏預熱]」（限價區、預估 R/R 與門檻、距新牆空間、失效線、升級條件）；`PIN_NOISE` 為「[P2 即期週選釘住觀察]」（當週 CallWall、DTE、OI／GEX 占比、剔除週選後月線 CallWall、下週重估）；`STO_PROVISIONAL_CAP` 為「[P2 盤中 STO 暫時壓制警示]」（顯示 `PROVISIONAL_CAP_WARNING` 履約價並註明待盤後 16:15 ET（冬令 05:15／夏令 04:15 UTC+8）與次日開盤前 OI 兩階段驗證；**盤中偵測到 DTE $\ge 5$ 的暫定封頂警示時現已實際推播**，見 §3.9）；其他為「[P2 逼近觀察]」，文字取自 `notes`，缺則退回 `reasons`，再缺則為「無補充說明」 |
 | 排程 | `build_schedule_card` | 資訊藍 | 例如「BOXX 資金歸集」「核心輪動指令」（Q22：中性色，不使用警示色） |
 
-**P1 進場卡六項**：① 標的、通道（通道 4 正常顯示 `通道 4（<= 6.0%／T+3）`（擴張組 `10.0%／T+4`），若為 `ch4_reduced_sizing = True` 減半額度則依 `min(profile.ch4_max_nominal_pct, CH4_DEEP_B_MAX_NOMINAL_PCT)` 顯示 `通道 4（<= 4.0%／T+3）`，括號內百分比為名目資金上限而非停損寬度，實際顯示值再與 §2.27 的首批、單一個股上限取小（第 ④ 項虧損上限同樣與單筆風險取小）；具高價龍頭跨通道銜接時加註 `[高價龍頭跨通道銜接]`；通道 3 `RS_LEADER` 且 `stage is None` 時簡潔呈現 `{symbol}｜{channel_label}｜{priority}｜買入 {target_shares} 股`）、段位（通道 3／4 無段位）、優先級與買入股數；② 資金調度（籌資來源：使用現金與各檔賣出股數，之後限價買入，並提示下單後先更新持股與現金；籌資順序見 §2.26）；③ 成交後 30 秒內（`STOP_PLACEMENT_SECONDS`）掛 STOP MARKET 的價位與距離現價的百分比（通道 4 加註 `停損寬度 <= 8.5%`）；④ R/R 與單筆最大止損金額與佔 NAV 百分比，末尾附 §2.27 股數說明（通道 4 正常加註 `上限 <= 0.30% NAV`（擴張組 `0.60% NAV`），若為 `ch4_reduced_sizing = True` 則依 `min(profile.ch4_max_loss_pct_nav, CH4_DEEP_B_MAX_LOSS_PCT_NAV)` 顯示 `上限 <= 0.20% NAV`，並均附 `−15% 跳空損失 {金額}（{pct}% NAV）`）；⑤ 合規標籤（零股禁開 CC／禁開 −3x 或整股可評估 CC、熔斷計數 `熔斷 n/3`（本卡送出前已用筆數）、`情境 A／B`、`通道 4 保留額度：可用／已用`（缺值顯示 `未知`）、同日停損鎖、第 0 段持有 `n/2`、通道 3 持有 `n/1`、Max Pain 乖離的 PASS／FAIL；**通道 1 另附** `MDD 等級：{標籤}`、`通道 1 槽位 {used}/{max}`、`BOXX＋現金 {pct}%（下限 ≥ {floor}%）`（下限為當下配置目標）與 `整組計 1 筆主動交易`（今日已有主動交易時加註先更新持股與現金），中價位標的附 `中價位效率標的（$150–$265）`；**通道 2／3 另附** `regime_b_line` 行：`體制 B 雙軌曝險 {total}% / 22%（通道2: {c2}/2・通道3: {c3}/1）`；**通道 4 另附** `通道 4 持有 {ch4_count}/1`、以現價為分母的 `Max Pain 偏離 {pct}% (≤18% PASS/FAIL)`、若為雙週期反轉共振（`entry_kind == "CH4_DUAL_RESONANCE"`）則附 `短線雙週期反轉共振`（`_ENTRY_KIND_TAG`）、若 `ch4_reduced_sizing = True` 則附 `體制 B 深負減半額度`、若具橋接則附 `[高價龍頭跨通道銜接]`、若經總經縮窗放行則附 `總經尾盤淨空截止 {deadline}`）；⑥ 現價、原突破牆（通道 4 改為 `Session VWAP`；通道 2 `STAGE0` 且雙牆皆無時改為 `現價`／`停損價`／`反彈目標`／`Session VWAP`）、新頂牆（通道 4 為 `上檔壓力牆`）與尾盤防守線，並於具有 STO 封頂紀錄時以 `_sto_cap_inline` 附加繁中狀態標籤（`_STO_CAP_STATUS_LABEL`）；加碼時附「先撤舊單再合併掛單一張最新總股數 STOP MARKET」。
+**P1 進場卡六項**：① 標的、通道（通道 4 正常顯示 `通道 4（<= 6.0%／T+3）`（擴張組 `10.0%／T+4`），若為 `ch4_reduced_sizing = True` 減半額度則依 `min(profile.ch4_max_nominal_pct, CH4_DEEP_B_MAX_NOMINAL_PCT)` 顯示 `通道 4（<= 4.0%／T+3）`，括號內百分比為名目資金上限而非停損寬度，實際顯示值再與 §2.27 的首批、單一個股上限取小（第 ④ 項虧損上限同樣與單筆風險取小）；具高價龍頭跨通道銜接時加註 `[高價龍頭跨通道銜接]`；通道 2 `STAGE0` 顯示 `第 0 段 A（超跌反轉｜軌道 2A）`；通道 3 `RS_LEADER` 且 `stage is None` 時簡潔呈現 `{symbol}｜{channel_label}｜{priority}｜買入 {target_shares} 股`）、段位（通道 2 的段位已含於通道名稱、通道 3／4 無段位，均不另列）、優先級與買入股數；② 資金調度（籌資來源：使用現金與各檔賣出股數，之後限價買入，並提示下單後先更新持股與現金；籌資順序見 §2.26）；③ 成交後 30 秒內（`STOP_PLACEMENT_SECONDS`）掛 STOP MARKET 的價位與距離現價的百分比（通道 4 加註 `停損寬度 <= 8.5%`）；④ R/R 與單筆最大止損金額與佔 NAV 百分比，末尾附 §2.27 股數說明（通道 4 正常加註 `上限 <= 0.30% NAV`（擴張組 `0.60% NAV`），若為 `ch4_reduced_sizing = True` 則依 `min(profile.ch4_max_loss_pct_nav, CH4_DEEP_B_MAX_LOSS_PCT_NAV)` 顯示 `上限 <= 0.20% NAV`，並均附 `−15% 跳空損失 {金額}（{pct}% NAV）`）；⑤ 合規標籤（零股禁開 CC／禁開 −3x 或整股可評估 CC、熔斷計數 `熔斷 n/3`（本卡送出前已用筆數）、`情境 A／B`、`通道 4 保留額度：可用／已用`（缺值顯示 `未知`）、同日停損鎖、第 0 段持有 `n/1`、通道 3 持有 `n/1`、Max Pain 乖離的 PASS／FAIL；**通道 1 另附** `MDD 等級：{標籤}`、`通道 1 槽位 {used}/{max}`、`BOXX＋現金 {pct}%（下限 ≥ {floor}%）`（下限為當下配置目標）與 `整組計 1 筆主動交易`（今日已有主動交易時加註先更新持股與現金），中價位標的附 `中價位效率標的（$150–$265）`；**通道 2／3 另附** `regime_b_line` 行：`體制 B 雙軌曝險 {total}% / 22%（通道2: {c2}/1・通道3: {c3}/1）`；**通道 4 另附** `通道 4 持有 {ch4_count}/1`、以現價為分母的 `Max Pain 偏離 {pct}% (≤18% PASS/FAIL)`、若為雙週期反轉共振（`entry_kind == "CH4_DUAL_RESONANCE"`）則附 `短線雙週期反轉共振`（`_ENTRY_KIND_TAG`）、若 `ch4_reduced_sizing = True` 則附 `體制 B 深負減半額度`、若具橋接則附 `[高價龍頭跨通道銜接]`、若經總經縮窗放行則附 `總經尾盤淨空截止 {deadline}`）；⑥ 現價、原突破牆（通道 4 改為 `Session VWAP`；通道 2 `STAGE0` 且雙牆皆無時改為 `現價`／`停損價`／`反彈目標`／`Session VWAP`）、新頂牆（通道 4 為 `上檔壓力牆`）與尾盤防守線，並於具有 STO 封頂紀錄時以 `_sto_cap_inline` 附加繁中狀態標籤（`_STO_CAP_STATUS_LABEL`）；加碼時附「先撤舊單再合併掛單一張最新總股數 STOP MARKET」。
 
 **通道 1 子型態**：慢牛豁免的 P1 第一項為「右側第一段慢牛豁免建倉（N 股）」（N 為 §2.27 定股股數）、回踩為「右側回踩舊 CallWall 限價切入（第 n 段）」，第五項附「慢牛豁免」／「回踩切入」；第六項在 `NOISE` 時附 Ex-Weekly 月線頂牆、`UNKNOWN` 時附「即期釘住資料未知」。
 
@@ -1362,7 +1397,7 @@ flowchart TD
 
 `push_engine_ch1.py`（`Ch1DryRunPhases.phase_ch1`）於正規交易時段先透過 `filter_scanner_users(..., "push_engine")` 過濾自選使用者（若無人啟用則在抓取任何快照與期權流動性前直接早停），再依市場時窗與體制路由器旗標分派四個通道的自選池評估：
 
-- **尾盤期 `TAIL_WINDOW_ET`（15:20–15:40 ET）— 通道 2（`STAGE0`）**：當 `regime.allow_channel2` 為真（Regime B）時，以 `_select_ch2_symbols` 輪轉（每檔至少間隔 `CH2_EVAL_INTERVAL` = 10 分鐘、每輪最多 `CH2_MAX_SYMBOLS_PER_TICK` = 12 檔，到期判斷容差 60 秒，`EVAL_DUE_SLACK`，與確認期一致）載入含通道 2 欄位的快照（`load_ch1_market_snapshot(..., include_skew=False, include_ch2_inputs=True)`），讀取 `uoa_{SYM}` 補充 STO PUT 牆觸及狀態並計入同輪 `tick.stage0_reserved`／`tick.regime_b_stop_loss_reserved` 體制 B 雙軌預約額度（避免單輪併發超限）。`ENTRY` 建構 P1 第 0 段試單卡並經靜默防火牆派發至 `push_engine_p1_entry`（去重鍵 `push_live_ch2_p1_{user_id}_{symbol}_{date}`）。
+- **尾盤期 `TAIL_WINDOW_ET`（15:20–15:40 ET）— 通道 2（`STAGE0`）**：當 `regime.allow_channel2` 為真（Regime B）時，以 `_select_ch2_symbols` 輪轉（每檔至少間隔 `CH2_EVAL_INTERVAL` = 10 分鐘、每輪最多 `CH2_MAX_SYMBOLS_PER_TICK` = 12 檔，到期判斷容差 60 秒，`EVAL_DUE_SLACK`，與確認期一致）載入含通道 2 欄位的快照（`load_ch1_market_snapshot(..., include_skew=False, include_ch2_inputs=True)`），讀取 `uoa_{SYM}` 補充 STO PUT 牆觸及狀態、帶入紅線輸入（VTS、HY OAS 層級、確認過的 MDD 燈號，§2.11）、以 `STAGE0_PROBE` 層級過槽位閘門（§2.25），並計入同輪 `tick.stage0_reserved`／`tick.regime_b_stop_loss_reserved` 體制 B 雙軌預約額度（避免單輪併發超限）。`ENTRY` 建構 P1 第 0 段試單卡並經靜默防火牆派發至 `push_engine_p1_entry`（去重鍵 `push_live_ch2_p1_{user_id}_{symbol}_{date}`）。
 - **確認期 `CONFIRMATION_WINDOW_ET`（11:30–15:20 ET，冬令 00:30–04:20／夏令 23:30–03:20 UTC+8，皆為隔日）— 通道 1／通道 3／通道 4（另含 CC 賣出卡階段，§2.15；以及 STO P2 警示與翻多前哨 P2 卡；STO P2 警示每個（使用者、標的、到期日、履約價）每日於程序內最多過閘一次，且其發送失敗不跳過該標的的通道 1 評估，見 §2.22）**：每檔至少間隔 15 分鐘（`CH1_EVAL_INTERVAL`）、每輪最多 12 檔（`CH1_MAX_SYMBOLS_PER_TICK`）。tick 對齊每 5 分鐘邊界後 150 秒（:02:30、:07:30…，`PUSH_ENGINE_TICK_TIMES`），到期判斷容差 60 秒（`EVAL_DUE_SLACK`）；啟動補跑以實際時間判斷時段與視窗（例外：09:30:00–09:32:29 沿用格點時間，首個排程 tick 前不執行盤中階段），僅節流時戳對齊 5 分鐘格點（:02:30、:07:30…）；啟動時尚非 leader（藍綠部署）者於晉升 leader 後補跑一輪，每個程序生命週期僅一次，之後失去又取回租約時由下一個排程 tick（最多 5 分鐘）接手。評估頻率提高後，盤中瞬間成立的訊號更容易被抓到，P1／P2 推播可能增加、每日 3 筆額度可能更早用完（額度、去重鍵、閘門不變）。本輪到期標的先全部載入快照（並透過 `_persist_intraday_sto_caps` 將 `uoa_{SYM}` 中單腳 Call STO 候選寫入 `push_engine_sto_caps` 狀態機；通道讀取 `uoa_{SYM}` 僅採用 1800 秒內的快取）並對中價位標的（$150–$265）呼叫 `load_option_liquidity`，再以 `rank_ch1_candidates` 依動態評分由高到低評估（評分寫入 `diag["ch1_score"]`）：
   - **通道 1（`regime.allow_channel1`，體制 A）**：逐使用者 fail-closed（引擎持倉讀取失敗、實際持倉未知、已持有實際部位但未通過加碼閘門（§2.27「浮盈加碼卡」）都只記 `INFO`；財報日嚴格查詢失敗則該標的本輪略過）。`ENTRY` 經 `evaluate_regime_a_capital` 檢核後建構 P1 卡，透過 `notify()` 派發至 `push_engine_p1_entry`（送達後寫入進場卡帳本，§3.8.1）（去重鍵 `push_live_ch1_p1_{user_id}_{symbol}_{stage}_{date}`）；`WATCH` 經 `build_p2_card` 派發至 `push_engine_p2_watch`（去重鍵 `push_live_ch1_p2_{user_id}_{symbol}_{watch_kind}_{date}`）。
   - **通道 3（`regime.allow_channel3`，體制 B）**：當 `allow_channel1` 為假且 `allow_channel3` 為真時，由 `_ch3_symbol`／`_ch3_user` 以 `Ch3Inputs`（含體制 B 雙軌狀態 `_regime_b_portfolio_state` 與同輪預約額度 `tick.rs_leader_reserved`／`tick.stage0_reserved`）呼叫 `_evaluate_ch3_with_profile`；`ENTRY` 建構 P1 卡派發至 `push_engine_p1_entry`（去重鍵 `push_live_ch3_p1_{user_id}_{symbol}_{date}`），`WATCH` 建構 P2 逼近觀察卡派發至 `push_engine_p2_watch`（去重鍵 `push_live_ch3_p2_{user_id}_{symbol}_{date}`）。
@@ -1461,17 +1496,22 @@ flowchart TD
 | `_SUPPORT_TOUCH_MAX_DIST_PCT` | `1.5` | 通道 2 支撐觸及判斷距離容差（%） | `nexus_core/cogs/trading/push_engine_ch1.py`、`nexus_core/services/push_engine_ch1_inputs.py` |
 | `OPEX_REEVAL_MAX_PER_TICK／OPEX_EXPIRE_DAYS` | 6／14 | 重估每輪上限與過期天數 | `nexus_core/cogs/trading/push_engine_ch1.py` |
 | `SHADOW_ASSUMPTION` | 「UOA_PASSED」 | 影子評估的假設名稱；寫入 `diagnostics.shadow.assumption` 與歸檔／重估的 `shadow_assumption` | `nexus_core/cogs/trading/push_engine_ch1.py` |
-| `STAGE0_MAX_TICKERS` | 2 | 第 0 段最多同時持有標的數；已達即 BLOCKED | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
-| `STAGE0_MAX_TOTAL_PCT` | 12.0 | 第 0 段合計資金上限（% NAV） | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
-| `STAGE0_MAX_SINGLE_PCT` | 6.0 | 第 0 段單筆資金上限（% NAV） | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
+| `STAGE0_MAX_TICKERS` | 1 | 第 0 段最多同時持有標的數；已達即 BLOCKED | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
+| `STAGE0_MAX_TOTAL_PCT` | 2.5 | 第 0 段合計資金上限（% NAV） | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
+| `STAGE0_MAX_SINGLE_PCT` | 2.5 | 第 0 段單筆資金上限（% NAV） | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
 | `STAGE0_TARGET_SHARES_MIN／STAGE0_TARGET_SHARES_MAX` | 10／15 | 目標股數區間；上限 15 為硬上限，下限 10 僅為備註門檻 | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
 | `STAGE0_PIN_ATR1D_MULT` | 1.2 | 殺幅門檻：max(前收, 今開) − 盤中低點 ≥ 1.2×ATR1D（原 1.5；仍須觸及支撐） | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
-| `STAGE0_STOP_MAX_PCT` | 8.0 | 通道 2 停損寬度上限（%）；嚴格大於即否決，剛好 8.0% 放行 | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
-| `STAGE0_LVN_MAX_BELOW_LOW_PCT` | 1.5 | PRE_CALIBRATION：LVN 低於盤中低點超過此幅度即不採用於停損；此規則可能提高停損、R/R 與股數（放寬方向） | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
-| `STAGE0_STOP_BUFFER_PCT` | 2.0 | 停損緩衝（Q16）：停損 = 低點 × (1 − 2.0%) | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
+| `STAGE0_STOP_MAX_PCT` | 8.0 | 通道 2 否決用停損的寬度上限（%）；嚴格大於即否決，剛好 8.0% 放行 | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
+| `STAGE0_LVN_MAX_BELOW_LOW_PCT` | 1.5 | PRE_CALIBRATION：LVN 低於盤中低點超過此幅度即不採用於停損；此規則可能提高否決用停損與 R/R（放寬方向） | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
+| `STAGE0_STOP_BUFFER_PCT` | 2.0 | 否決用停損緩衝（Q16）：低點 × (1 − 2.0%)；只用於寬度與 R/R 否決 | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
 | `STAGE0_STOP_BUFFER_MIN_PCT` | 1.5 | 僅記錄規格範圍下界，計算不使用 | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
 | `STAGE0_MAX_LOSS_PCT_NAV` | 0.2 | 單筆停損虧損上限（% NAV） | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
-| `STAGE0_MIN_REBOUND_RR` | 1.5 | 反彈 R/R 門檻（Q16；含容差，≥） | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
+| `STAGE0_MIN_REBOUND_RR` | 1.5 | 反彈 R/R 門檻（Q16；含容差，≥；以否決用停損計算） | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
+| `STAGE0_STOP_CAP_PCT` | 3.5 | 實際停損距現價的最大寬度（%）：停損 = max(低點, 現價 × (1 − 3.5%)) | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
+| `STAGE0_MAX_VTS_RATIO` | 1.0 | VTS 紅線；嚴格大於或未知即封鎖 | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
+| `CASH_SCENARIO_B_MIN_FREE_PCT` | 6.0 | 現金情境 B 所需可用現金（% NAV） | `nexus_core/market_analysis/push_engine/silence_gate.py` |
+| `TIER2_EXEMPT_PRE_HOURS` | 4.0 | Tier 2 PCE／CPI 豁免起點（事件前小時）；目前無實盤呼叫端 | `nexus_core/market_analysis/push_engine/silence_gate.py` |
+| `TIER2_ENTRY_CARDS_ENABLED` | `false` | Tier 2 進場卡開關 | `nexus_core/config.py` |
 | `_CMP_EPS`／`_LOSS_EPS`（通道 2） | 1e-9 | 通道 2 門檻比較與虧損上限容差 | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
 | `RS_MAX_ACTIVE` | 1 | 通道 3 最多同時持有檔數 | `nexus_core/market_analysis/push_engine/channel3_rs_leader.py` |
 | `RS_MAX_CAPITAL_PCT` | 10.0 | 通道 3 單檔資金上限（% NAV） | `nexus_core/market_analysis/push_engine/channel3_rs_leader.py` |
@@ -1591,9 +1631,9 @@ flowchart TD
 | `ch1_stage_shares` | (30, 40, 30) | (40, 35, 25) | 三段股數 |
 | `ch1_yellow_stage1_shares` | 15 | 20 | 黃燈第一段股數 |
 | `regime_a_max_equity_pct` | 60 | 80 | 體制 A 衛星權益上限（不含 BOXX 與 SPY／QQQ） |
-| `stage0_max_tickers`／`stage0_max_single_pct` | 2／6 | 2／6 | 通道 2 檔數與單檔上限 |
-| `stage0_max_total_pct` | 12 | 15 | 通道 2 合計上限 |
-| `stage0_max_loss_pct_nav` | 0.20 | 0.35 | 通道 2 單筆虧損上限 |
+| `stage0_max_tickers`／`stage0_max_single_pct` | 1／2.5 | 1／2.5 | 通道 2 檔數與單檔上限 |
+| `stage0_max_total_pct` | 2.5 | 2.5 | 通道 2 合計上限 |
+| `stage0_max_loss_pct_nav` | 0.20 | 0.20 | 通道 2 單筆虧損上限 |
 | `rs_max_capital_pct` | 10 | 15 | 通道 3 單檔資金上限 |
 | `rs_risk_max_pct` | 10 | 7.5 | 通道 3 停損寬度上限 |
 | `rs_max_loss_pct_nav` | 1.0 | 1.1 | 通道 3 單筆虧損上限 |
@@ -1649,7 +1689,7 @@ flowchart TD
 - **非正規時段**：不在 `[session_open_et, session_close_et)` 內者阻擋，且此時不再檢查三個禁止視窗（if／elif 鏈）。
 - **總經黑窗**：同一請求若落在多個事件的黑窗，只回報第一個命中的事件；日曆未知回報「總經日曆未知（fail-closed）」。
 - **每日熔斷**：`active_trades_today >= 3` 即阻擋非白名單請求（原因 `每日 3 筆熔斷`）。只有實際送出的 P1 進場卡（`NEW_POSITION`／`ADD_POSITION`，含 T+1）計入；P2 觀察卡、−3x 清倉、CC 平倉等出場與排程執行都不占額度。
-- **現金情境與第 3 筆通道 4 保留**：`classify_cash_scenario`：`現金 − Short Put 擔保金 ≥ 6.0% × NAV`（`STAGE0_MAX_SINGLE_PCT`）為情境 B，否則為情境 A；現金、擔保金或 NAV 任一缺值／非有限／NAV ≤ 0 一律按 A。核心輪動卡不受此保留限制（§2.26）。非通道 4 的 P1 新倉／加碼在已用筆數 ≥ 上限（A = 1、B = 2）時阻擋，原因 `第 3 筆額度保留給通道 4（情境 X：非通道 4 上限 n 筆）`；通道 4 只受 3 筆熔斷限制。此保留規則不影響 P2、P0 與出場。`ADD_POSITION` 同樣計入額度與非通道 4 上限（決策 D18）：同日第 2／3 段加碼可能因此被拒，隔日加碼不受影響。配比對照：情境 A 為 1（BOXX 換現＋通道 2／其他非通道 4）＋ 通道 4 保留；BOXX 賣出本身不另計數。
+- **現金情境與第 3 筆通道 4 保留**：`classify_cash_scenario`：`現金 − Short Put 擔保金 ≥ 6.0% × NAV`（`CASH_SCENARIO_B_MIN_FREE_PCT`）為情境 B，否則為情境 A；現金、擔保金或 NAV 任一缺值／非有限／NAV ≤ 0 一律按 A。核心輪動卡不受此保留限制（§2.26）。非通道 4 的 P1 新倉／加碼在已用筆數 ≥ 上限（A = 1、B = 2）時阻擋，原因 `第 3 筆額度保留給通道 4（情境 X：非通道 4 上限 n 筆）`；通道 4 只受 3 筆熔斷限制。此保留規則不影響 P2、P0 與出場。`ADD_POSITION` 同樣計入額度與非通道 4 上限（決策 D18）：同日第 2／3 段加碼可能因此被拒，隔日加碼不受影響。配比對照：情境 A 為 1（BOXX 換現＋通道 2／其他非通道 4）＋ 通道 4 保留；BOXX 賣出本身不另計數。
 - **額度認領（原子）**：靜默防火牆放行後、送出前以 `claim_active_trade(user_id, mode, session_date, cap)`（單一條件式 UPSERT；通道 4 的 `cap` 為 3，其餘依情境）認領；認領回傳 `False` 或寫入例外即不推播（fail-closed），該筆記為 `SILENCED`。`notify()` 回傳 `False`（頻道關閉、去重命中）或尚未交給 `notify()` 即失敗時以 `release_active_trade` 退回；`notify()` 拋例外時 DM 可能已入列（去重鍵寫入在入列之後），**保留**認領（寧可多算，不讓已送達的卡片漏計）。推播引擎與 T+1 共用 `DRY_RUN` 命名空間計數。
 - **單日理論保守止損上限**：`0.60%～0.90% NAV` 僅為理論值（只計通道 2 `0.20%` 與通道 4 `0.30%` 的單筆上限）；通道 1 沒有 %NAV 單筆上限，故此數字只作註記，並非系統強制限制。
 - **−3x 停損鎖、同日停損鎖與 MDD 紅燈鎖**：`MINUS3X_BUY` 且 `has_long_stopout_today` 為真時阻擋；`has_long_stopout_today is not False` 且 `kind ∈ LONG_STOPOUT_BLOCKED_KINDS`（`NEW_POSITION`、`ADD_POSITION`）時阻擋（與 `active_trades_today` 無關）；`daily.mdd_red_lockout is not False` 且 `kind ∈ MDD_RED_LOCKOUT_BLOCKED_KINDS` 時阻擋。**此三條對 P0 與白名單亦生效**。
@@ -1674,11 +1714,11 @@ flowchart TD
 
 **通道 2 邊界**
 
-- **BLOCKED**：不在 15:20–15:40 ET、體制不開放通道 2、已持有同標的（禁止攤平；代號不做大小寫正規化）、或持有標的已達 2 檔，原因一併列出。同標的已持有時不再檢查檔數。
+- **BLOCKED**：不在 15:20–15:40 ET、體制不開放通道 2、已持有同標的（禁止攤平；代號不做大小寫正規化）、持有標的已達 1 檔，或任一紅線成立（§2.11），原因一併列出。同標的已持有時不再檢查檔數。
 - **資料否決優先**：現價、NAV、前收、今開、盤中低點、ATR1D 非有限值，或現有第 0 段持倉佔比非有限／為負，或現價、NAV、ATR1D ≤ 0，立即回傳 VETOED，不再計算後續鎖。
 - **鎖 1**：W 動能 > 0 或週線 RSI ≤ 30（含 30，兩者擇一）；基本面爆雷另外否決。
-- **鎖 2／3**：殺幅剛好 1.2×ATR1D 放行；停損寬度剛好 8.0% 放行、超過即否決；現價 **≥** 當日 VWAP 放行（剛好等於不否決）；VWAP 缺失或 `≤ 0` 否決。
-- **部位**：總額度餘額為 $12\% - u$，已超過時以 0 計；單筆 6%、虧損 0.2% NAV 之外，最大 15 股。零股允許，股數 < 1 否決；股數 < 10 仍可進場但附備註。風險 ≤ 0（停損不低於現價）時否決並不回報風險。
+- **鎖 2／3**：殺幅剛好 1.2×ATR1D 放行；否決用停損寬度剛好 8.0% 放行、超過即否決；VTS 剛好 1.00 放行；現價 **≥** 當日 VWAP 放行（剛好等於不否決）；VWAP 缺失或 `≤ 0` 否決。
+- **部位**：總額度餘額為 $2.5\% - u$，已超過時以 0 計；單筆 2.5%、虧損 0.2% NAV 之外，最大 15 股。零股允許，股數 < 1 否決；股數 < 10 仍可進場但附備註。實際停損風險 ≤ 0（停損不低於現價）時否決；`VETOED` 回報的風險與 R/R 為否決用停損的值，`ENTRY` 回報實際停損的值。
 
 **通道 3 邊界**
 
@@ -1810,7 +1850,7 @@ flowchart TD
 - `nexus_core/cogs/trading/cc_close_scheduler.py`、`nexus_core/cogs/embed_builders/alert_embeds/cc_close_alerts.py`：LIVE CC 平倉次日排程 Cog 與預告／執行 Embed。
 - `nexus_core/cogs/trading/minus3x_live_scheduler.py`：−3x 清倉實推 Cog（由 `/notif_settings` `push_engine_p0_risk` 控制）；舊版出口抑制在 `nexus_core/market_analysis/dynamic_rollover/regime_hedge.py`，未結案排程查詢為 `database/push_engine_state.py::has_open_action()`，測試 `nexus_core/tests/unit/test_minus3x_live_scheduler.py`。
 - `nexus_core/market_analysis/mdd_guard.py`、`nexus_core/services/mdd_guard_service.py`、`nexus_core/market_analysis/mdd_lockout_policy.py`：30D 滾動回撤守門純邏輯、服務與紅燈攔截／出場轉 BOXX 原則。
-- `nexus_core/market_analysis/push_engine/channel2_stage0.py`：`evaluate_channel2()`、`Ch2Inputs`（通道 2 第 0 段受控左側試單，測試 `nexus_core/tests/unit/test_push_engine_channel2.py`）。
+- `nexus_core/market_analysis/push_engine/channel2_stage0.py`：`evaluate_channel2()`、`Ch2Inputs`（通道 2 第 0 段 A 超跌反轉探針｜軌道 2A，測試 `nexus_core/tests/unit/test_push_engine_channel2.py`）。
 - `nexus_core/market_analysis/push_engine/channel3_rs_leader.py`：`evaluate_channel3()`、`Ch3Inputs`（通道 3 RS Leader 小倉突擊，測試 `nexus_core/tests/unit/test_push_engine_channel3.py`）。
 - `nexus_core/market_analysis/push_engine/channel4_catalyst_rebound.py`：`evaluate_channel4()`、`evaluate_channel4_path_c()`、`score_ch4_candidate()`、`rank_ch4_candidates()`、`Ch4Inputs`、`Ch4PathCInputs`、`CatalystEvidence`（通道 4 戰術零股，路徑 A／B 與路徑 C，測試 `nexus_core/tests/unit/test_push_engine_channel4.py`）。
 - `nexus_core/market_analysis/push_engine/exits_positions.py`：`evaluate_tail_confirmation()`、`evaluate_rs_leader_regime_exit()`、`evaluate_stage0_time_stop()`、`evaluate_post_close_breakdown()`、`detect_long_stop_touches()`、`evaluate_ch4_breakeven_lock()`、`evaluate_ch4_time_stop()`、`evaluate_ch4_regime_or_mdd_exit()`、`StopOrderView`（第四層持倉出場，測試 `nexus_core/tests/unit/test_push_engine_exits_positions.py`）。

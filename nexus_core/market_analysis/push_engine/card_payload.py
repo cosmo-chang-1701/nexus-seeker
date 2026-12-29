@@ -81,7 +81,7 @@ CH4_MAX_STOP_WIDTH_PCT: float = CH4_STOP_MAX_PCT
 
 _CHANNEL_LABEL: dict[str, str] = {
     "CH1": "通道 1",
-    "STAGE0": "通道 2",
+    "STAGE0": "第 0 段 A（超跌反轉｜軌道 2A）",
     "RS_LEADER": "通道 3",
     "CH4": f"通道 4（<= {CH4_MAX_NOMINAL_PCT:.1f}%／T+3）",
 }
@@ -566,7 +566,10 @@ def build_p1_card(
             f"{symbol}｜{channel_label}｜{priority}｜"
             f"買入 {evaluation.target_shares} 股{bridge_suffix}"
         )
-    elif evaluation.channel == "RS_LEADER" and evaluation.stage is None:
+    elif evaluation.channel == "STAGE0" or (
+        evaluation.channel == "RS_LEADER" and evaluation.stage is None
+    ):
+        # 通道名稱已含段位（STAGE0）或無段位（RS Leader），不另列段位
         item1 = (
             f"{symbol}｜{channel_label}｜{priority}｜買入 {evaluation.target_shares} 股"
         )

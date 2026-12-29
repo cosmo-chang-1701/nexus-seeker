@@ -8,6 +8,12 @@ from typing import Any
 
 import pytest
 
+from market_analysis.hy_oas_throttle import (
+    TIER_CAUTION,
+    TIER_NORMAL,
+    TIER_REDUCE,
+    TIER_SYSTEMIC,
+)
 from market_analysis.push_engine.channel2_stage0 import (
     STAGE0_MAX_LOSS_PCT_NAV,
     Ch2Inputs,
@@ -16,6 +22,13 @@ from market_analysis.push_engine.channel2_stage0 import (
 from market_analysis.push_engine.clock import ET_TZ
 from market_analysis.push_engine.common import DataQuality, MomentumSnapshot
 from market_analysis.push_engine.router import Regime, RegimeDecision
+from market_analysis.regime_profile import (
+    REGIME_PROFILE_AGGRESSIVE,
+    REGIME_PROFILE_CONSERVATIVE,
+)
+
+# 合計上限與無效佔比的檢核在 1 檔上限下不可達，另放寬檔數以保留覆蓋
+_TWO_TICKERS = replace(REGIME_PROFILE_CONSERVATIVE, stage0_max_tickers=2)
 
 
 def _regime(name: Regime = "B", allow: bool = True) -> RegimeDecision:
@@ -66,6 +79,9 @@ def _inputs(**kw: Any) -> Ch2Inputs:
         active_stage0=(),
         rs_leader_pct=0.0,
         open_stop_loss_pcts=(),
+        vts_ratio=0.9,
+        hy_oas_tier=TIER_NORMAL,
+        mdd_level="NORMAL",
     )
     # 預設：現有部位停損虧損為 0，使合併檢核不干擾其他規則
     held = kw.get("active_stage0", ())
@@ -77,12 +93,12 @@ def test_happy_path_entry() -> None:
     r = evaluate_channel2(_inputs(), _regime(), _now())
     assert r.status == "ENTRY", r.reasons
     assert r.priority == "P1" and r.stage == 0
-    # stop = 96*0.98 = 94.08；risk 5.92；0.2% NAV=200 → 33 股；封頂 15
+    # stop = max(96, 100×0.965) = 96.5；2.5% NAV = 25 股；0.2% NAV=200/3.5 = 57 股；封頂 15
     assert r.target_shares == 15
-    assert r.stop_price == pytest.approx(94.08)
+    assert r.stop_price == pytest.approx(96.5)
     assert r.max_loss_pct_nav is not None
     assert r.max_loss_pct_nav <= STAGE0_MAX_LOSS_PCT_NAV
-    assert r.target_capital_pct is not None and r.target_capital_pct <= 6.0
+    assert r.target_capital_pct is not None and r.target_capital_pct <= 2.5
     assert any("零股" in n for n in r.notes)
 
 
@@ -110,49 +126,53 @@ def test_held_symbol_blocked_no_averaging() -> None:
     assert r.status == "BLOCKED"
 
 
-def test_third_ticker_blocked() -> None:
-    held = (("BBB", 1.0), ("CCC", 1.0))
-    assert (
-        evaluate_channel2(_inputs(active_stage0=held), _regime(), _now()).status
-        == "BLOCKED"
-    )
+def test_second_ticker_blocked() -> None:
+    r = evaluate_channel2(_inputs(active_stage0=(("BBB", 1.0),)), _regime(), _now())
+    assert r.status == "BLOCKED"
+    assert r.reasons == ("第 0 段持有標的已達 1 檔，自動靜音",)
+
+
+def _two(**kw: Any) -> Any:
+    return evaluate_channel2(_inputs(**kw), _regime(), _now(), profile=_TWO_TICKERS)
 
 
 def test_total_cap_limits_shares() -> None:
-    # 已用 11.9%，餘 0.1% NAV = 100 美元 → 1 股
-    r = evaluate_channel2(_inputs(active_stage0=(("BBB", 11.9),)), _regime(), _now())
+    # 已用 2.4%，餘 0.1% NAV = 100 美元 → 1 股
+    r = _two(active_stage0=(("BBB", 2.4),))
     assert r.status == "ENTRY"
     assert r.target_shares == 1
     assert any("低於目標下限" in n for n in r.notes)
 
 
 def test_total_cap_exhausted_vetoed() -> None:
-    r = evaluate_channel2(_inputs(active_stage0=(("BBB", 12.0),)), _regime(), _now())
+    r = _two(active_stage0=(("BBB", 2.5),))
     assert r.status == "VETOED"
 
 
 def test_single_cap() -> None:
-    # NAV 2000：6% = 120 → 1 股；虧損上限 4 美元 < risk 5.92 → 0 股 → VETOED
+    # NAV 2000：2.5% = 50 → 0 股 → VETOED
     r = evaluate_channel2(_inputs(nav=2000.0), _regime(), _now())
     assert r.status == "VETOED"
     r2 = evaluate_channel2(_inputs(nav=10_000.0), _regime(), _now())
-    # 6% = 600 → 6 股；0.2% = 20 → 3 股
-    assert r2.status == "ENTRY" and r2.target_shares == 3
+    # 2.5% = 250 → 2 股；0.2% = 20 / 3.5 → 5 股
+    assert r2.status == "ENTRY" and r2.target_shares == 2
 
 
-def test_loss_cap_binds() -> None:
+def test_single_cap_binds_before_loss_cap() -> None:
     r = evaluate_channel2(_inputs(nav=50_000.0), _regime(), _now())
-    # 0.2% = 100 / 5.92 = 16 → 受 15 封頂；單筆 6%=3000/100=30
-    assert r.target_shares == 15
+    # 0.2% = 100 / 3.5 = 28；單筆 2.5%=1250/100 = 12
+    assert r.target_shares == 12
     r = evaluate_channel2(_inputs(nav=20_000.0), _regime(), _now())
-    # 40/5.92 = 6 股
-    assert r.target_shares == 6
+    # 2.5% = 500/100 = 5 股
+    assert r.target_shares == 5
     assert r.max_loss_pct_nav is not None and r.max_loss_pct_nav <= 0.2
 
 
 def test_lvn_lower_edge_lowers_stop() -> None:
-    r = evaluate_channel2(_inputs(lvn_lower_edge=95.0), _regime(), _now())
-    assert r.stop_price == pytest.approx(95.0 * 0.98)
+    r = evaluate_channel2(
+        _inputs(intraday_low=98.0, lvn_lower_edge=97.0), _regime(), _now()
+    )
+    assert r.stop_price == pytest.approx(97.0)
 
 
 def test_lock1_requires_w_or_weekly_rsi() -> None:
@@ -234,22 +254,21 @@ def test_max_pain_premium_veto() -> None:
 def test_single_cap_decides_shares() -> None:
     r = evaluate_channel2(_inputs(nav=20_000.0, intraday_low=99.0), _regime(), _now())
     assert r.status == "ENTRY", r.reasons
-    assert r.target_shares == 12
-    assert r.target_capital_pct is not None and r.target_capital_pct <= 6.0
+    assert r.target_shares == 5
+    assert r.target_capital_pct is not None and r.target_capital_pct <= 2.5
 
 
 def test_total_cap_decides_shares() -> None:
-    # 已用 9.0%，餘 3.0% NAV = 3000 → 30 股？受 15 封頂；改用較小餘額
-    r = evaluate_channel2(_inputs(active_stage0=(("BBB", 11.0),)), _regime(), _now())
+    r = _two(active_stage0=(("BBB", 1.5),))
     assert r.status == "ENTRY"
     assert r.target_shares == 10  # 餘 1% = 1000 / 100
     assert r.target_capital_pct is not None
-    assert 11.0 + r.target_capital_pct <= 12.0 + 1e-9
+    assert 1.5 + r.target_capital_pct <= 2.5 + 1e-9
 
 
 @pytest.mark.parametrize("bad", [float("nan"), -5.0, float("inf")])
 def test_invalid_active_pct_vetoed(bad: float) -> None:
-    r = evaluate_channel2(_inputs(active_stage0=(("BBB", bad),)), _regime(), _now())
+    r = _two(active_stage0=(("BBB", bad),))
     assert r.status == "VETOED"
 
 
@@ -270,7 +289,7 @@ def test_exact_thresholds_pass() -> None:
         evaluate_channel2(_inputs(session_vwap=100.0), _regime(), _now()).status
         == "ENTRY"
     )
-    # risk 5.92 × 1.5 = 8.88 → upper_target 108.88
+    # 否決用 risk 5.92 × 1.5 = 8.88 → upper_target 108.88
     assert (
         evaluate_channel2(_inputs(upper_target=108.88), _regime(), _now()).status
         == "ENTRY"
@@ -297,15 +316,14 @@ def test_veto_has_no_position_notes() -> None:
     assert not any("零股" in n or "目標下限" in n for n in r.notes)
 
 
-# nav 25,000、spot 100 → 15 股（6%）
+# nav 25,000、spot 100 → 6 股（2.5% 上限，佔 2.4%）
 def _cap_inputs(**kw: Any) -> Ch2Inputs:
     args: dict[str, Any] = {
         "nav": 25_000.0,
         "intraday_low": 99.0,
         "prev_close": 106.0,
-        "active_stage0": (("AAB", 6.0),),
-        "rs_leader_pct": 10.0,
-        "open_stop_loss_pcts": (0.0, 0.0),  # 第 0 段一筆＋RS Leader 一筆
+        "rs_leader_pct": 19.6,
+        "open_stop_loss_pcts": (0.0,),  # RS Leader 一筆
     }
     args.update(kw)
     return _inputs(**args)
@@ -314,17 +332,17 @@ def _cap_inputs(**kw: Any) -> Ch2Inputs:
 def test_regime_b_cap_exact_22_entry() -> None:
     r = evaluate_channel2(_cap_inputs(), _regime(), _now())
     assert r.status == "ENTRY", r.reasons
-    assert r.target_shares == 15
+    assert r.target_shares == 6
 
 
 @pytest.mark.parametrize(
     ("kw", "needle"),
     [
-        ({"rs_leader_pct": 10.5}, "超過 22%"),
+        ({"rs_leader_pct": 20.1}, "超過 22%"),
         ({"rs_leader_pct": None}, "曝險無法計算"),
         ({"open_stop_loss_pcts": (1.4, 0.0)}, "超過 1.4% 上限"),
         ({"open_stop_loss_pcts": None}, "停損未知"),
-        ({"open_stop_loss_pcts": (0.1,)}, "停損未知"),
+        ({"open_stop_loss_pcts": ()}, "停損未知"),
         ({"open_stop_loss_pcts": (0.1, None)}, "停損未知"),
     ],
 )
@@ -388,7 +406,7 @@ def test_stage0_atr_1_2_nan_vetoed(kw: dict[str, Any]) -> None:
 
 
 def test_stage0_stop_width_exactly_8_entry() -> None:
-    # base_low 93.877551... × 0.98 = 92.0 → 寬度 8.0%
+    # base_low 93.877551... × 0.98 = 92.0 → 否決用寬度 8.0%
     low = 92.0 / 0.98
     r = evaluate_channel2(
         _inputs(
@@ -402,7 +420,7 @@ def test_stage0_stop_width_exactly_8_entry() -> None:
         _now(),
     )
     assert r.status == "ENTRY", r.reasons
-    assert r.stop_price == pytest.approx(92.0)
+    assert r.stop_price == pytest.approx(96.5)
 
 
 def test_stage0_stop_width_over_cap_vetoed_only_width_reason() -> None:
@@ -424,8 +442,6 @@ def test_stage0_stop_width_over_cap_vetoed_only_width_reason() -> None:
 
 
 def test_stage0_stop_width_aggressive_sizing_unchanged() -> None:
-    from market_analysis.regime_profile import REGIME_PROFILE_AGGRESSIVE
-
     r = evaluate_channel2(
         _inputs(), _regime(), _now(), profile=REGIME_PROFILE_AGGRESSIVE
     )
@@ -433,22 +449,118 @@ def test_stage0_stop_width_aggressive_sizing_unchanged() -> None:
     assert r.target_shares == 15
 
 
-def test_stage0_stop_width_aggressive_takes_min_of_three_limits() -> None:
-    from market_analysis.regime_profile import REGIME_PROFILE_AGGRESSIVE
+def test_aggressive_profile_does_not_enlarge_probe() -> None:
+    for nav in (10_000.0, 20_000.0, 50_000.0, 100_000.0):
+        base = evaluate_channel2(_inputs(nav=nav), _regime(), _now())
+        wide = evaluate_channel2(
+            _inputs(nav=nav), _regime(), _now(), profile=REGIME_PROFILE_AGGRESSIVE
+        )
+        assert wide == base
 
-    # 停損 94.08、風險 5.92；aggressive：單筆 6%、總 15%、虧損 0.35% NAV
-    # NAV 20000：虧損上限 floor(70 / 5.92) = 11 綁定（單筆 12、總 30、封頂 15 皆較大）
-    r = evaluate_channel2(
-        _inputs(nav=20_000.0), _regime(), _now(), profile=REGIME_PROFILE_AGGRESSIVE
-    )
+
+# ---------- 探針 A：上限、停損與紅線 ----------
+@pytest.mark.parametrize(
+    "profile",
+    [REGIME_PROFILE_CONSERVATIVE, REGIME_PROFILE_AGGRESSIVE],
+    ids=["conservative", "aggressive"],
+)
+def test_probe_limits_on_both_profiles(profile: Any) -> None:
+    assert (
+        profile.stage0_max_tickers,
+        profile.stage0_max_single_pct,
+        profile.stage0_max_total_pct,
+        profile.stage0_max_loss_pct_nav,
+    ) == (1, 2.5, 2.5, 0.20)
+
+
+@pytest.mark.parametrize(("low", "stop"), [(95.0, 96.5), (97.8, 97.8)])
+def test_final_stop_is_max_of_base_low_and_3_5_pct(low: float, stop: float) -> None:
+    r = evaluate_channel2(_inputs(intraday_low=low), _regime(), _now())
     assert r.status == "ENTRY", r.reasons
-    assert r.target_shares == 11
-    # 已用 14%：總上限 floor(1% × 100000 / 100) = 10 綁定（單筆 60、虧損 59、封頂 15 皆較大）
+    assert r.stop_price == pytest.approx(stop)
+    assert r.risk_per_share == pytest.approx(100.0 - stop)
+    assert r.rr == pytest.approx(15.0 / (100.0 - stop))
+    assert any(f"R/R {r.rr:.2f}" in reason for reason in r.reasons)
+
+
+def test_wide_base_low_still_vetoed_despite_tight_final_stop() -> None:
+    # 否決用停損 93×0.98 = 91.14 → 寬度 8.86%
+    r = evaluate_channel2(_inputs(intraday_low=93.0), _regime(), _now())
+    assert r.status == "VETOED"
+    assert len(r.reasons) == 1 and "停損寬度 8.86%" in r.reasons[0]
+
+
+def test_rr_veto_still_uses_old_stop() -> None:
+    # 否決用 risk 5.92 → R/R 1.01；收緊後 risk 3.5 → 1.71，仍須否決
+    r = evaluate_channel2(_inputs(upper_target=106.0), _regime(), _now())
+    assert r.status == "VETOED"
+    assert len(r.reasons) == 1 and "R/R 1.01 < 1.50" in r.reasons[0]
+
+
+def test_spot_at_low_has_no_risk_and_is_vetoed() -> None:
     r = evaluate_channel2(
-        _inputs(active_stage0=(("BBB", 14.0),)),
-        _regime(),
-        _now(),
-        profile=REGIME_PROFILE_AGGRESSIVE,
+        _inputs(spot=96.0, intraday_low=96.0, session_vwap=95.0), _regime(), _now()
     )
+    assert r.status == "VETOED"
+    assert any("停損價不低於現價" in x for x in r.reasons)
+
+
+def test_probe_shares_shrink_with_2_5_pct_cap() -> None:
+    low = 95.0 / 0.98  # 原停損 95
+    r = evaluate_channel2(_inputs(nav=20_000.0, intraday_low=low), _regime(), _now())
     assert r.status == "ENTRY", r.reasons
-    assert r.target_shares == 10
+    assert r.target_shares == 5  # 原為 8 股
+
+
+@pytest.mark.parametrize("nav", [2_000.0, 10_000.0, 20_000.0, 50_000.0, 500_000.0])
+@pytest.mark.parametrize("low", [94.0, 95.0, 96.0, 97.8, 99.5])
+def test_probe_shares_never_exceed_old_caps(nav: float, low: float) -> None:
+    old_risk = 100.0 - low * 0.98
+    # 舊上限（單檔 %、停損虧損 %）：基準組 6／0.2，擴張組 6／0.35
+    for profile, loss_pct in (
+        (REGIME_PROFILE_CONSERVATIVE, 0.20),
+        (REGIME_PROFILE_AGGRESSIVE, 0.35),
+    ):
+        old_shares = min(
+            15, int(nav * 6.0 / 100.0 // 100.0), int(nav * loss_pct / 100.0 // old_risk)
+        )
+        r = evaluate_channel2(
+            _inputs(nav=nav, intraday_low=low), _regime(), _now(), profile=profile
+        )
+        # NAV 2000 的 2.5% 買不到 1 股；其餘格點皆須成立，避免以全數否決蒙混過關
+        assert r.status == ("VETOED" if nav == 2_000.0 else "ENTRY"), r.reasons
+        assert r.target_shares <= old_shares
+
+
+@pytest.mark.parametrize(
+    ("kw", "needle"),
+    [
+        ({"vts_ratio": 1.01}, "VTS 1.01 > 1.00"),
+        ({"vts_ratio": None}, "VTS 未知"),
+        ({"vts_ratio": float("nan")}, "VTS 未知"),
+        ({"hy_oas_tier": TIER_REDUCE}, "減碼／系統性壓力"),
+        ({"hy_oas_tier": TIER_SYSTEMIC}, "減碼／系統性壓力"),
+        ({"hy_oas_tier": None}, "HY OAS 狀態未知"),
+        ({"mdd_level": "YELLOW_COOLDOWN"}, "帳戶回撤非正常狀態"),
+        ({"mdd_level": "RED_LOCKOUT"}, "帳戶回撤非正常狀態"),
+        ({"mdd_level": None}, "帳戶回撤燈號未知"),
+    ],
+)
+def test_red_lines_block(kw: dict[str, Any], needle: str) -> None:
+    r = evaluate_channel2(_inputs(**kw), _regime(), _now())
+    assert r.status == "BLOCKED"
+    assert len(r.reasons) == 1 and needle in r.reasons[0], r.reasons
+
+
+@pytest.mark.parametrize(
+    "kw", [{"vts_ratio": 1.0}, {"hy_oas_tier": TIER_CAUTION}], ids=["vts", "caution"]
+)
+def test_red_line_edges_allowed(kw: dict[str, Any]) -> None:
+    r = evaluate_channel2(_inputs(**kw), _regime(), _now())
+    assert r.status == "ENTRY", r.reasons
+
+
+def test_red_line_inputs_default_to_unknown() -> None:
+    fields = Ch2Inputs.__dataclass_fields__
+    for name in ("vts_ratio", "hy_oas_tier", "mdd_level"):
+        assert fields[name].default is None

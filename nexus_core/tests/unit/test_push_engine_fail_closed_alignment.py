@@ -102,19 +102,19 @@ def _ignored_note(res: EntryEvaluation) -> bool:
 def test_lvn_three_percent_below_low_is_ignored() -> None:
     res = _ch2(96.0 * 0.97)
     assert STAGE0_LVN_MAX_BELOW_LOW_PCT == 1.5
-    assert res.stop_price == pytest.approx(96.0 * 0.98)
+    assert res.stop_price == pytest.approx(96.5)
     assert "20 日 LVN 低於盤中低點逾 1.5%（射程外），停損不採用" in res.notes
 
 
 def test_lvn_one_percent_below_low_is_used() -> None:
-    res = _ch2(96.0 * 0.99)
-    assert res.stop_price == pytest.approx(96.0 * 0.99 * 0.98)
+    res = _ch2(99.0 * 0.99, intraday_low=99.0)
+    assert res.stop_price == pytest.approx(99.0 * 0.99)
     assert not _ignored_note(res)
 
 
 def test_lvn_exactly_on_range_edge_is_used() -> None:
-    res = _ch2(96.0 * 0.985)
-    assert res.stop_price == pytest.approx(96.0 * 0.985 * 0.98)
+    res = _ch2(99.0 * 0.985, intraday_low=99.0)
+    assert res.stop_price == pytest.approx(99.0 * 0.985)
     assert not _ignored_note(res)
 
 
@@ -129,13 +129,13 @@ def test_ignoring_far_lvn_raises_stop_rr_and_shares() -> None:
     assert res.stop_price is not None and res.rr is not None
     assert (old_stop, res.stop_price) == (
         pytest.approx(91.2576),
-        pytest.approx(94.08),
+        pytest.approx(96.5),
     )
     assert (old_rr, res.rr) == (
         pytest.approx(1.7158, abs=1e-4),
-        pytest.approx(2.5338, abs=1e-4),
+        pytest.approx(4.2857, abs=1e-4),
     )
-    assert (old_shares, res.target_shares) == (4, 6)
+    assert (old_shares, res.target_shares) == (4, 5)
 
 
 # ── (4) 同日停損鎖：靜默防火牆 ───────────────────────────────────────

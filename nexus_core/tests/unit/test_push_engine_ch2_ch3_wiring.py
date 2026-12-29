@@ -4,15 +4,22 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pandas as pd
+import pytest
 
 from cogs.embed_builders._core import NexusEmbed
 from cogs.trading import push_engine_ch1 as ch1
 from cogs.trading import push_engine_dry_run as mod
 from database import push_engine_state as push_state
+from market_analysis.hy_oas_throttle import (
+    HY_OAS_UNAVAILABLE_STATE,
+    INITIAL_HY_OAS_STATE,
+)
+from market_analysis.push_engine.channel2_stage0 import evaluate_channel2
 from market_analysis.push_engine.common import MomentumSnapshot
 from market_analysis.push_engine.router import route_regime
 from services.push_engine_ch1_inputs import Ch1MarketSnapshot
@@ -22,6 +29,7 @@ from tests.unit.test_push_engine_dry_run import (
     INPUTS_C,
     Harness,
     M,
+    _tick_at,
     at,
     h,
 )
@@ -181,11 +189,12 @@ async def test_ch2_regime_b_stop_loss_fail_closed_and_intra_tick_reservation(
     c: Ch1Harness,
 ) -> None:
     c.base.inputs = INPUTS_B
-    # 1. 既有第 0 段持倉缺少 SELL STOP 委託 -> fail-closed 阻擋
+    # 1. 既有體制 B 持倉缺少 SELL STOP 委託 -> fail-closed 阻擋
+    # （第 0 段上限 1 檔，故用 RS Leader 持倉驗證停損總額，才輪得到第 0 段進場）
     c.positions = [
         push_state.EnginePosition(
             symbol="AMD",
-            channel=push_state.CHANNEL_STAGE0,
+            channel=push_state.CHANNEL_RS_LEADER,
             stage=0,
             shares=10.0,
             avg_cost=100.0,
@@ -208,7 +217,7 @@ async def test_ch2_regime_b_stop_loss_fail_closed_and_intra_tick_reservation(
     assert any("停損未知或無效" in r for r in row["reasons"])
     c.base.mocks["notify"].assert_not_awaited()
 
-    # 2. 補上有效的 SELL STOP 委託，且同輪有三檔標的 -> 既有 1 + 本輪第 1 檔放行，第 2 檔達 2 檔上限被擋
+    # 2. 補上有效的 SELL STOP 委託，且同輪有兩檔標的 -> 本輪第 1 檔放行，第 2 檔達 1 檔上限被擋
     c.base.db_rows.clear()
     c.base.orders = [
         {
@@ -231,8 +240,150 @@ async def test_ch2_regime_b_stop_loss_fail_closed_and_intra_tick_reservation(
         await c.base.new_cog().run_tick(at(WED, 15, 25))
     rows = c.base.log_entries(ch1.EVENT_CH2)
     assert [r["verdict"] for r in rows] == ["WOULD_PUSH", "INFO"]
-    assert any("已達 2 檔" in r for r in rows[1]["reasons"])
+    assert any("已達 1 檔" in r for r in rows[1]["reasons"])
     assert c.base.mocks["notify"].await_count == 1
+
+
+# ── 通道 2：探針 A 紅線、停損與卡片文字 ─────────────────────────────────
+async def _run_ch2(c: Ch1Harness, **fields: Any) -> dict[str, Any]:
+    c.base.inputs = fields.pop("inputs", INPUTS_B)
+    c.watchlist = [(1, "NVDA", True)]
+    with patch(
+        f"{N}.load_ch1_market_snapshot",
+        new=AsyncMock(
+            side_effect=lambda sym, now, **kw: _ch2_snapshot(sym, now, **fields)
+        ),
+    ):
+        await c.base.new_cog().run_tick(at(WED, 15, 25))
+    (row,) = c.base.log_entries(ch1.EVENT_CH2)
+    return row
+
+
+def _assert_ch2_refused(c: Ch1Harness, row: dict[str, Any], needle: str) -> None:
+    assert row["verdict"] == "INFO"
+    assert any(needle in r for r in row["reasons"]), row["reasons"]
+    c.base.mocks["notify"].assert_not_awaited()
+
+
+async def test_ch2_card_uses_capped_stop_and_recomputed_rr(c: Ch1Harness) -> None:
+    # 否決用停損 88.20；實際停損 max(90, 94×0.965) = 90.71；R/R = 12 / 3.29
+    row = await _run_ch2(c, intraday_low=90.0)
+    assert row["verdict"] == "WOULD_PUSH", row["reasons"]
+    items = row["payload"]["card"]["items"]
+    assert items[0].startswith("NVDA｜第 0 段 A（超跌反轉｜軌道 2A）｜P1")
+    assert "STOP MARKET @ $90.71（距離 −3.50%" in items[2]
+    assert items[3].startswith("R/R = 3.65 : 1")
+    assert "停損價 $90.71" in items[5]
+    assert "第 0 段持有 0/1" in items[4]
+    assert "通道2: 1/1" in items[4]
+
+
+@pytest.mark.parametrize(
+    ("vts", "sent"), [(1.0, True), (1.01, False)], ids=["edge", "inverted"]
+)
+async def test_ch2_vts_from_tick_inputs(c: Ch1Harness, vts: float, sent: bool) -> None:
+    row = await _run_ch2(c, inputs=replace(INPUTS_B, vts_ratio=vts))
+    if sent:
+        assert row["verdict"] == "WOULD_PUSH", row["reasons"]
+    else:
+        _assert_ch2_refused(c, row, "VTS 1.01 > 1.00")
+
+
+@pytest.mark.parametrize(
+    ("view", "needle"),
+    [
+        ({"state": "YELLOW_COOLDOWN"}, "帳戶回撤非正常狀態"),
+        ({"last_dd": None}, "帳戶回撤燈號未知"),
+        (None, "帳戶回撤燈號未知"),
+    ],
+    ids=["yellow", "never_evaluated", "read_error"],
+)
+async def test_ch2_requires_confirmed_normal_mdd(
+    c: Ch1Harness, view: Any, needle: str
+) -> None:
+    async def _view(user_id: int, today: Any) -> Any:
+        if view is None:
+            raise RuntimeError("db down")
+        values = {
+            "state": "NORMAL",
+            "last_dd": -0.01,
+            "last_eval_trade_date": today - timedelta(days=1),
+        }
+        return SimpleNamespace(**{**values, **view})
+
+    with patch("services.mdd_guard_service.get_effective_mdd_view", new=_view):
+        row = await _run_ch2(c)
+    _assert_ch2_refused(c, row, needle)
+
+
+async def test_ch2_unavailable_hy_oas_is_passed_as_unknown(c: Ch1Harness) -> None:
+    cog = c.base.new_cog()
+    tick = await _tick_at(cog, at(WED, 15, 25))
+    c.base.inputs = INPUTS_B
+    snap = _ch2_snapshot("NVDA", tick.now_et)
+    regime = route_regime(
+        INPUTS_B.spy_spot, INPUTS_B.gamma_flip, INPUTS_B.vix, INPUTS_B.vts_ratio, False
+    )
+    with (
+        patch(
+            f"{M}.get_hy_oas_state", AsyncMock(return_value=HY_OAS_UNAVAILABLE_STATE)
+        ),
+        patch(f"{N}.evaluate_channel2", side_effect=evaluate_channel2) as spy,
+    ):
+        await cog._ch1._ch2_user(
+            tick,
+            1,
+            "NVDA",
+            snap,
+            ch1._classify_pin(snap, tick, 94.0),
+            None,
+            regime,
+            94.0,
+            touched_support=True,
+            support_label="20 日 LVN",
+        )
+    inputs = spy.call_args.args[0]
+    assert inputs.hy_oas_tier is None
+    assert (inputs.vts_ratio, inputs.mdd_level) == (INPUTS_B.vts_ratio, "NORMAL")
+    (row,) = c.base.log_entries(ch1.EVENT_CH2)
+    _assert_ch2_refused(c, row, "HY OAS 狀態未知")
+
+
+@pytest.mark.parametrize(
+    ("changes", "needle"),
+    [
+        ({}, "HY OAS 狀態未知"),
+        (
+            {"last_fred_date": WED, "hysteresis_locked": True},
+            "減碼／系統性壓力",
+        ),
+    ],
+    ids=["no_observation", "green_but_locked"],
+)
+async def test_ch2_refuses_undated_or_locked_green_hy(
+    c: Ch1Harness, changes: dict[str, Any], needle: str
+) -> None:
+    state = replace(INITIAL_HY_OAS_STATE, **changes)
+    with patch(f"{M}.get_hy_oas_state", AsyncMock(return_value=state)):
+        row = await _run_ch2(c)
+    _assert_ch2_refused(c, row, needle)
+
+
+async def test_ch2_held_probe_blocks_second_probe(c: Ch1Harness) -> None:
+    c.positions = [
+        push_state.EnginePosition(
+            symbol="AMD",
+            channel=push_state.CHANNEL_STAGE0,
+            stage=0,
+            shares=5.0,
+            avg_cost=100.0,
+            capital_pct=0.5,
+            breakout_wall=None,
+            opened_trade_date=WED.isoformat(),
+        )
+    ]
+    row = await _run_ch2(c)
+    _assert_ch2_refused(c, row, "第 0 段持有標的已達 1 檔")
 
 
 # ── 通道 3：確認期 11:30–15:20 ET 掃描（P1／P2／同輪預留）────────────────
