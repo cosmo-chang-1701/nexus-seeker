@@ -114,6 +114,8 @@ class Ch1MarketSnapshot:
     upper_target: Optional[float] = None
     tail_reversal_candle: bool = False
     is_fundamental_blowup: bool = False
+    # 動能抓取的完整多時間框架矩陣（Tier 2 訊號用）；抓取失敗為 None
+    psq_matrix: Optional[timeframes.PsqMatrix] = None
 
 
 # ── 基本轉換 ──────────────────────────────────────────────────────────
@@ -492,8 +494,10 @@ async def load_ch1_market_snapshot(
             _failed("放量突破事件", e)
 
     momentum = MomentumSnapshot()
+    psq_matrix: Optional[timeframes.PsqMatrix] = None
     try:
         matrix, _ = await timeframes.fetch_psq_matrix(symbol)
+        psq_matrix = matrix
         momentum = momentum_from_matrix(matrix)
         if None in (momentum.w, momentum.d3, momentum.d, momentum.m65):
             gaps.append("動能資料不完整")
@@ -690,6 +694,7 @@ async def load_ch1_market_snapshot(
         weekly_rsi=weekly_rsi,
         lvn_lower_edge=lvn_lower_edge,
         sma_60=sma_60,
+        psq_matrix=psq_matrix,
         touched_support=touched_support,
         support_label=support_label,
         upper_target=upper_target,
