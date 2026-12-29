@@ -41,6 +41,8 @@
   `pyramid_gate.evaluate_add_on_gate` 放行後才評估；閘門輸入任一讀取失敗或逾時即拒絕。
   持股標的的非 ENTRY 結果只寫 INFO（不出 P2、不做影子評估、不評估通道 4）。送卡前再讀一次
   MDD（須為正常）與持股數（須與閘門一致）；停損不低於已登記停損且距進場價至少 1%。
+- Tier 2 升級：Tier 2 持倉僅在其他加碼條件全部成立且通過 `check_tier2_upgrade` 時收到第 2 段
+  加碼卡，送卡前再判定一次；卡片帳本列為 Tier 1，登記成交後由持倉同步把部位轉為 Tier 1。
 - 保本停損提醒：加碼被拒但 `AddOnGate.breakeven_ready` 時出一張 P2 保護建議卡（每持倉每段一張，
   送達才記錄）；只需帳本、委託讀取成功與日線 ATR，不依賴 MDD 或 65m；任一讀取失敗即不出卡。
 - 進場股數與停損：四個通道在原有檢核與原股數籌資都通過後，一律經 `_size_entry_card`
@@ -244,6 +246,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MODE = push_state.MODE_DRY_RUN
+TIER2_UPGRADE_NOTE = "升級 Tier 2 → Tier 1"
 
 EVENT_CH1 = "CH1_ENTRY"
 EVENT_CH2 = "CH2_ENTRY"
@@ -779,6 +782,8 @@ class _AddOn:
     avg_cost: float
     registered_stop: float
     original_wall: Optional[float]
+    # True 代表本次加碼同時是 Tier 2 → Tier 1 升級
+    upgrade: bool = False
 
 
 def _is_pending_card(card: push_state.EntryCard, trade_date: date) -> bool:
@@ -1016,8 +1021,13 @@ async def _check_add_on(
     snap: Ch1MarketSnapshot,
     spot: float,
     ledger_out: list[_AddOnLedger],
+    host: PushEngineDryRunCog,
+    regime: RegimeDecision,
 ) -> tuple[Optional[_AddOn], tuple[str, ...]]:
-    """持股標的的加碼放行判定；回傳（放行資料, 拒絕原因）。"""
+    """持股標的的加碼放行判定；回傳（放行資料, 拒絕原因）。
+
+    Tier 2 部位在其他條件全部成立後，另須通過升級判定才放行（`upgrade=True`）。
+    """
     position = next((p for p in positions if p.symbol.upper() == symbol), None)
     if position is None or position.entry_card_id is None:
         return None, (
@@ -1057,13 +1067,22 @@ async def _check_add_on(
     gate = evaluate_add_on_gate(inputs)
     stop = inputs.registered_stop
     avg = inputs.avg_cost
-    if not gate.allowed or stop is None or avg is None:
+    upgrade = gate.tier2_conditions_met
+    if not (gate.allowed or upgrade) or stop is None or avg is None:
         return None, gate.reasons or ("加碼條件未成立（fail-closed）",)
+    if upgrade:
+        # 延遲匯入：Tier 2 模組在載入時會匯入本模組
+        from cogs.trading.push_engine_tier2 import check_tier2_upgrade
+
+        refusal = await check_tier2_upgrade(host, tick, user_id, symbol, regime)
+        if refusal is not None:
+            return None, (refusal,)
     return _AddOn(
         held_qty=held_qty,
         avg_cost=avg,
         registered_stop=stop,
         original_wall=original_wall,
+        upgrade=upgrade,
     ), ()
 
 
@@ -2327,7 +2346,16 @@ class Ch1DryRunPhases:
         if held_qty != 0:
             ledgers: list[_AddOnLedger] = []
             add_on, refusal = await _check_add_on(
-                tick, user_id, symbol, positions, held_qty, snap, spot, ledgers
+                tick,
+                user_id,
+                symbol,
+                positions,
+                held_qty,
+                snap,
+                spot,
+                ledgers,
+                self.host,
+                regime,
             )
             if add_on is None:
                 await self._info(tick, user_id, symbol, refusal, base)
@@ -2401,7 +2429,15 @@ class Ch1DryRunPhases:
         }
         if evaluation.status == "ENTRY":
             await self._ch1_entry(
-                tick, user_id, evaluation, snap, diag, profile, positions, add_on
+                tick,
+                user_id,
+                evaluation,
+                snap,
+                diag,
+                profile,
+                positions,
+                add_on,
+                regime=regime,
             )
         elif add_on is not None:
             # 持股標的的非 ENTRY 結果只記錄：不出 P2、不做影子評估、不評估通道 4
@@ -2680,6 +2716,8 @@ class Ch1DryRunPhases:
         profile: RegimeRiskProfile,
         positions: Sequence[push_state.EnginePosition] = (),
         add_on: Optional[_AddOn] = None,
+        *,
+        regime: Optional[RegimeDecision] = None,
     ) -> None:
         symbol = evaluation.symbol
         stage = 1 if evaluation.stage is None else evaluation.stage
@@ -2731,6 +2769,9 @@ class Ch1DryRunPhases:
                 refusal = "第二段僅限現價高於原突破牆，不適用回踩（fail-closed）"
         elif add_on is not None:
             refusal = "持股標的不得出首批卡（fail-closed）"
+        upgrade = add_on is not None and add_on.upgrade
+        if refusal is None and upgrade and stage != 2:
+            refusal = "Tier 2 升級僅限第二段加碼（fail-closed）"
         if refusal is not None:
             await self._info(tick, user_id, symbol, (refusal,), diag)
             return
@@ -2779,6 +2820,17 @@ class Ch1DryRunPhases:
             await self._info(tick, user_id, symbol, sizing.reasons, diag)
             return
         evaluation = sized
+        if upgrade:
+            note = evaluation.sizing_note
+            evaluation = replace(
+                evaluation,
+                sizing_note=(
+                    TIER2_UPGRADE_NOTE
+                    if note is None
+                    else f"{note}；{TIER2_UPGRADE_NOTE}"
+                ),
+                notes=(*evaluation.notes, TIER2_UPGRADE_NOTE),
+            )
         target = sized.target_shares
         diag = _sized_diag(diag, sizing)
         plan = funding.plan(target * spot)
@@ -2837,6 +2889,19 @@ class Ch1DryRunPhases:
         except CardRefused as exc:
             await self._info(tick, user_id, symbol, (str(exc),), diag)
             return
+        if upgrade:
+            # 延遲匯入：Tier 2 模組在載入時會匯入本模組
+            from cogs.trading.push_engine_tier2 import check_tier2_upgrade
+
+            # 送卡前再判定一次：評估與籌資期間帳戶或持倉狀態可能改變
+            late = (
+                "體制未知，不升級（fail-closed）"
+                if regime is None
+                else await check_tier2_upgrade(self.host, tick, user_id, symbol, regime)
+            )
+            if late is not None:
+                await self._info(tick, user_id, symbol, (late,), diag)
+                return
         decision = await self._send_entry_card(
             tick,
             user_id,
@@ -2866,6 +2931,7 @@ class Ch1DryRunPhases:
                 stage=stage,
                 breakout_wall=evaluation.breakout_wall,
             ),
+            is_upgrade=upgrade,
         )
         if decision is not None and decision.allowed and stage == 1:
             tick.ch1_slots_reserved[user_id] = (

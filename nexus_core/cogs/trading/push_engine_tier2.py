@@ -1,4 +1,4 @@
-"""推播引擎 v2.2：Tier 2（高時間框架探針）進場卡。
+"""推播引擎 v2.2：Tier 2（高時間框架探針）進場卡與升級判定。
 
 由 `Ch1DryRunPhases` 建立，在確認期（11:30–15:20 ET）通道 1／3／4 對本輪**全部**標的評估完
 之後，才以第二個迴圈逐檔評估；推播與寫入沿用通道 1 的籌資、槽位與帳本流程。
@@ -9,6 +9,8 @@
   （避免 DM 已送出卻沒寫帳本）。
 - 每位使用者每輪最多送出 1 張 Tier 2 卡；狀態留在本物件內。
 - `config.TIER2_ENTRY_CARDS_ENABLED` 為緊急關閉開關：關閉時不出卡、不記資金指令、不佔額度。
+- `check_tier2_upgrade`：既有 Tier 2 持倉走通道 1 第二段加碼前的升級鎖（浮盈 ≥ +1R、體制 A
+  積極模式、帳戶閘門、Tier 1 未滿、未排定清倉、最近收盤未破 8 EMA）；通道 1 只在體制 A 執行。
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ import config
 from cogs.embed_builders.push_engine_embeds import build_push_p1_embed
 from cogs.trading.push_engine_ch1 import (
     CH1_ACCOUNT_TIMEOUT_SECONDS,
+    MODE,
     _classify_pin,
     _confirmed_mdd_level,
     _diagnostics,
@@ -57,9 +60,11 @@ from market_analysis.push_engine.position_tiers import (
     Tier2GateDecision,
     Tier2GateInputs,
     Tier2Subtype,
+    Tier2UpgradeInputs,
     compute_tier2_stop,
     count_stock_slots,
     evaluate_tier2_gate,
+    evaluate_tier2_upgrade,
     htf_positive_periods,
     size_tier2_order,
     tier2_remaining_budget,
@@ -76,6 +81,7 @@ from market_analysis.push_engine.silence_gate import (
 from market_analysis.push_engine.tier2_signal import (
     Tier2DailyBars,
     Tier2Signal,
+    ema_series,
     evaluate_tier2_signal,
 )
 from market_analysis.regime_allocation import EntryFundingPlan
@@ -99,6 +105,8 @@ TIER2_MIN_STOP_WIDTH_PCT = 2.0
 # 近端到期佔比只看 DTE ≤ 2
 _NEAR_DTE_MAX = 2
 _CENT_EPS = 1e-7
+# 升級前最近收盤日線須不低於此 EMA
+_UPGRADE_EMA_SPAN = 8
 
 _ENTRY_KINDS: dict[Tier2Subtype, EntryKind] = {
     Tier2Subtype.HIGH_COMPRESSION_BREAKOUT: "TIER2_BREAKOUT",
@@ -159,6 +167,112 @@ async def load_tier2_account_state(
             f"[PushEngineTier2] 使用者 {user_id} 帳戶 Tier 2 狀態讀取失敗: {exc}"
         )
         return None
+
+
+async def _exit_refusal(tick: _Tick, user_id: int, symbol: str) -> Optional[str]:
+    """清倉排程擋下升級時回傳原因，否則 None。
+
+    最新一筆排程符合任一即拒絕：執行日為今日或之後且未取消；執行日已過但仍為
+    PENDING／REMINDED（出場從未執行）。讀取失敗同樣拒絕。
+    """
+    try:
+        action = await asyncio.to_thread(
+            push_state.get_latest_action,
+            user_id,
+            MODE,
+            symbol,
+            push_state.ACTION_BREAKDOWN_EXECUTE,
+        )
+    except Exception as exc:
+        logger.warning(
+            f"[PushEngineTier2] 使用者 {user_id} 的 {symbol} 出場排程讀取失敗: {exc}"
+        )
+        return "出場排程讀取失敗，不升級（fail-closed）"
+    if action is None or action.status == push_state.ACTION_STATUS_CANCELLED:
+        return None
+    if action.execute_trade_date >= tick.date_text:
+        return f"已排定 {action.execute_trade_date} 清倉出場，不升級"
+    if action.status in (
+        push_state.ACTION_STATUS_PENDING,
+        push_state.ACTION_STATUS_REMINDED,
+    ):
+        return f"{action.execute_trade_date} 清倉出場尚未執行，不升級"
+    return None
+
+
+async def _upgrade_refusal(
+    host: PushEngineDryRunCog,
+    tick: _Tick,
+    user_id: int,
+    symbol: str,
+    regime: RegimeDecision,
+) -> Optional[str]:
+    state = await load_tier2_account_state(host, tick, user_id)
+    if state is None:
+        return "帳戶 Tier 2 狀態讀取失敗（fail-closed）"
+    profile = await host._entry_profile(tick, user_id, regime)
+    decision = evaluate_tier2_upgrade(
+        Tier2UpgradeInputs(
+            symbol=symbol,
+            holdings=state.holdings,
+            regime=regime.regime,
+            aggressive_mode=profile.name == "AGGRESSIVE",
+            # 呼叫端僅在加碼閘門的其他條件全部成立時呼叫
+            pyramid_conditions_met=True,
+            hy_tier=state.hy_tier,
+            hy_oas_locked=state.hy_oas_locked,
+            mdd_level=state.mdd_level,
+            escape_valve_status=state.escape_valve_status,
+            has_long_stopout_today=state.has_long_stopout_today,
+            daily_active_trades=state.daily_active_trades,
+        )
+    )
+    if not decision.allowed:
+        if decision.code != "BLOCK_TIER1_FULL":
+            return decision.reason
+        ranking = "、".join(decision.weakest_tier1) or "無可排序標的"
+        logger.info(
+            f"[PushEngineTier2] 使用者 {user_id} 的 {symbol} 升級受阻，汰弱優先序: {ranking}"
+        )
+        return f"{decision.reason}；汰弱優先序: {ranking}"
+    exit_refusal = await _exit_refusal(tick, user_id, symbol)
+    if exit_refusal is not None:
+        return exit_refusal
+    bars = await load_tier2_daily_bars(symbol, tick.trade_date)
+    ema = None if bars is None else ema_series(bars.closes, _UPGRADE_EMA_SPAN)
+    if bars is None or not ema:
+        return "日線資料不可用，不升級（fail-closed）"
+    if bars.closes[-1] < ema[-1]:
+        return "最近收盤日線低於 8 EMA，不升級"
+    return None
+
+
+async def check_tier2_upgrade(
+    host: PushEngineDryRunCog,
+    tick: _Tick,
+    user_id: int,
+    symbol: str,
+    regime: RegimeDecision,
+) -> Optional[str]:
+    """Tier 2 → Tier 1 升級鎖；回傳拒絕原因，None 代表放行。
+
+    呼叫端須已確認加碼閘門除升級判定外的條件全部成立。缺值、逾時或讀取失敗一律拒絕。
+    """
+    try:
+        return await asyncio.wait_for(
+            _upgrade_refusal(host, tick, user_id, symbol, regime),
+            timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        logger.warning(
+            f"[PushEngineTier2] 使用者 {user_id} 的 {symbol} 升級判定逾時（fail-closed）"
+        )
+        return "Tier 2 升級判定逾時（fail-closed）"
+    except Exception as exc:
+        logger.warning(
+            f"[PushEngineTier2] 使用者 {user_id} 的 {symbol} 升級判定失敗: {exc}"
+        )
+        return "Tier 2 升級判定讀取失敗（fail-closed）"
 
 
 def _near_dte_share(pin: PinNoiseResult) -> Optional[float]:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import pathlib
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
@@ -365,6 +365,42 @@ def test_ch1_add_on_raises_stage_and_consumes_card() -> None:
     assert result.upserts[0].shares == 70.0
     assert result.consumed_card_ids == (7,)
     assert result.upserts[0].breakeven_notified_date is None
+
+
+@pytest.mark.parametrize(
+    ("tier", "expected"),
+    [
+        ("TIER2_HTF_PROBE", "TIER1_ATTACK"),
+        ("TIER1_ATTACK", "TIER1_ATTACK"),
+        ("STAGE0_A", "STAGE0_A"),
+    ],
+)
+def test_consumed_add_on_card_upgrades_only_tier2(tier: str, expected: str) -> None:
+    existing = position(channel=CHANNEL_CH1, stage=1, ch4_path=None, position_tier=tier)
+    stage2 = card(card_id=7, channel=CHANNEL_CH1, stage=2, sent=THU)
+    (updated,) = plan([holding(qty=70.0)], [existing], cards=[stage2]).upserts
+    assert (updated.stage, updated.position_tier) == (2, expected)
+
+
+@pytest.mark.parametrize(
+    "cards",
+    [
+        [],
+        [card(card_id=7, channel=CHANNEL_CH1, stage=1, sent=THU)],
+        [card(card_id=7, channel=CHANNEL_CH1, stage=2, sent=WED - timedelta(days=7))],
+    ],
+)
+def test_tier2_share_increase_without_add_on_card_stays_tier2(
+    cards: list[EntryCard],
+) -> None:
+    existing = position(
+        channel=CHANNEL_CH1, stage=1, ch4_path=None, position_tier="TIER2_HTF_PROBE"
+    )
+    result = plan([holding(qty=70.0)], [existing], cards=cards)
+    (updated,) = result.upserts
+    assert (updated.shares, updated.stage) == (70.0, 1)
+    assert updated.position_tier == "TIER2_HTF_PROBE"
+    assert result.consumed_card_ids == ()
 
 
 def test_ch1_share_increase_without_stage_advance_keeps_breakeven_date() -> None:
