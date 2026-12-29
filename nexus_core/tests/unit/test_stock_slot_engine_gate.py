@@ -56,6 +56,13 @@ _REAL_RECORD_CARD = push_state.record_entry_card
 
 
 @pytest.fixture(autouse=True)
+def ch3_enabled() -> Any:
+    """通道 3 新倉預設停用；本模組驗證出卡接線，一律開啟。"""
+    with patch.object(ch1, "CH3_NEW_ENTRIES_ENABLED", True):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def clean_rows(db_conn: Any) -> Any:
     def _clean() -> None:
         db_conn.execute("DELETE FROM assets WHERE user_id = 1")

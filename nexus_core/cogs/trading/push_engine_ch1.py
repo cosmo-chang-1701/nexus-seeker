@@ -251,6 +251,14 @@ EVENT_OPEX_ARCHIVE = "OPEX_REEVAL_ARCHIVE"
 EVENT_OPEX_REEVAL = "OPEX_REEVAL"
 VERDICT_INFO = "INFO"
 NODE_OPEX_ARCHIVE = "OPEX_ARCHIVE"
+CH3_NEW_ENTRIES_ENABLED = False
+"""通道 3（RS Leader）是否開新倉。
+
+2026-12-28 使用者決定：體制 B 下通道 3 不開新倉。關閉時評估器照跑，原本會是 ENTRY／WATCH 者只寫一列 INFO：不送 P1／P2
+卡、不寫進場卡帳本、不佔交易額度、不記籌資指令、不預約槽位。既有 RS_LEADER 持倉的
+出場與停損不受影響。
+"""
+_CH3_DISABLED_REASON = "通道 3 新倉已停用（使用者決定：體制 B 下通道 3 不開新倉）"
 
 CH1_EVAL_INTERVAL = timedelta(minutes=15)
 CH1_MAX_SYMBOLS_PER_TICK = 12
@@ -3824,12 +3832,26 @@ class Ch1DryRunPhases:
                 "mid_price": score.mid_price,
                 "option_liquidity_high": score.option_liquidity_high,
             }
-            if evaluation.status == "ENTRY":
+            if evaluation.status in ("ENTRY", "WATCH") and not CH3_NEW_ENTRIES_ENABLED:
+                await self._info_channel(
+                    tick,
+                    user_id,
+                    symbol,
+                    (_CH3_DISABLED_REASON, f"原評估結果：{evaluation.status}"),
+                    diag,
+                    event_kind=EVENT_CH3,
+                    channel="RS_LEADER",
+                )
+                # ENTRY 照舊不往下走。單一標的的流程與停用前相同；但因不再預約槽位，同輪
+                # 其他符合通道 3 的標的不再轉為 BLOCKED，故也不會往下評估通道 4
+                if evaluation.status == "ENTRY":
+                    return
+            elif evaluation.status == "ENTRY":
                 await self._ch3_entry(
                     tick, user_id, evaluation, snap, reg_b, account, diag, profile
                 )
                 return
-            if evaluation.status == "WATCH":
+            elif evaluation.status == "WATCH":
                 await self._ch3_watch(tick, user_id, evaluation, diag, profile)
             else:
                 await self._info_channel(
