@@ -339,7 +339,7 @@ CHANNELS: tuple[NotificationChannel, ...] = (
     NotificationChannel(
         "push_engine_p2_watch",
         "intel_intraday",
-        "🔭 推播引擎 P2 觀察與排程 (回踩／釘住／通道 3 逼近／T+1／BOXX)",
+        "🔭 推播引擎 P2 觀察與排程 (回踩／釘住／T+1／BOXX)",
         "INTEL",
         "INTRADAY",
         default=True,

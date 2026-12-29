@@ -44,6 +44,13 @@ from tests.unit.test_push_engine_dry_run_ch1 import (
 __all__ = ["c", "h"]
 
 
+@pytest.fixture
+def ch3_enabled() -> Any:
+    """通道 3 新倉預設停用；需要出卡的測試以此開啟。"""
+    with patch.object(ch1, "CH3_NEW_ENTRIES_ENABLED", True):
+        yield
+
+
 def _ch2_snapshot(symbol: str, now_et: Any, **overrides: Any) -> Ch1MarketSnapshot:
     base: dict[str, Any] = {
         "spot": 94.0,
@@ -387,6 +394,7 @@ async def test_ch2_held_probe_blocks_second_probe(c: Ch1Harness) -> None:
 
 
 # ── 通道 3：確認期 11:30–15:20 ET 掃描（P1／P2／同輪預留）────────────────
+@pytest.mark.usefixtures("ch3_enabled")
 async def test_ch3_entry_watch_and_intra_tick_reservation(c: Ch1Harness) -> None:
     c.base.inputs = INPUTS_B
     c.watchlist = [(1, "AAA", True), (1, "BBB", True)]
@@ -423,8 +431,140 @@ async def test_ch3_entry_watch_and_intra_tick_reservation(c: Ch1Harness) -> None
     assert p2_call.kwargs["dedup_key"] == "push_live_ch3_p2_1_TSM_2026-12-02"
 
 
+# ── 通道 3 新倉停用（預設）───────────────────────────────────────────
+def _allow_ch4_in_b() -> Any:
+    return replace(
+        route_regime(
+            INPUTS_B.spy_spot,
+            INPUTS_B.gamma_flip,
+            INPUTS_B.vix,
+            INPUTS_B.vts_ratio,
+            False,
+        ),
+        allow_channel4=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("build", "status"),
+    [(_ch3_entry_snapshot, "ENTRY"), (_ch3_watch_snapshot, "WATCH")],
+)
+async def test_ch3_disabled_only_records_info(
+    c: Ch1Harness, build: Any, status: str
+) -> None:
+    assert ch1.CH3_NEW_ENTRIES_ENABLED is False
+    c.base.inputs = INPUTS_B
+    c.watchlist = [(1, "NVDA", True)]
+    cog = c.base.new_cog()
+    reserved: list[Any] = []
+    real_ch4 = ch1.Ch1DryRunPhases._ch4_entry_eval
+
+    async def _spy_ch4(self: Any, tick: Any, *args: Any, **kwargs: Any) -> Any:
+        reserved.append(dict(tick.rs_leader_reserved))
+        return await real_ch4(self, tick, *args, **kwargs)
+
+    with (
+        patch(f"{M}.route_regime", return_value=_allow_ch4_in_b()),
+        patch(
+            f"{N}.load_ch1_market_snapshot",
+            new=AsyncMock(side_effect=lambda sym, now, **kw: build(sym, now)),
+        ),
+        patch.object(ch1.Ch1DryRunPhases, "_ch4_entry_eval", _spy_ch4),
+        patch.object(ch1.Ch1DryRunPhases, "_entry_funding", AsyncMock()) as funding,
+    ):
+        await cog.run_tick(at(WED, 12, 0))
+
+    (row,) = c.base.log_entries(ch1.EVENT_CH3)
+    assert row["verdict"] == "INFO"
+    assert row["reasons"] == [ch1._CH3_DISABLED_REASON, f"原評估結果：{status}"]
+    assert "card" not in row["payload"]
+    c.record_funding.assert_not_awaited()
+    c.record_entry_card.assert_not_awaited()
+    for call in c.base.mocks["notify"].await_args_list:
+        assert not str(call.kwargs.get("dedup_key")).startswith("push_live_ch3_")
+    # 單一標的：WATCH 往下評估通道 4、ENTRY 不往下（多標的見下方測試）
+    if status == "WATCH":
+        assert reserved == [{}]
+    else:
+        assert reserved == []
+        c.base.mocks["notify"].assert_not_awaited()
+        funding.assert_not_awaited()
+
+
+async def test_ch3_disabled_still_evaluates_ch4(c: Ch1Harness) -> None:
+    c.base.inputs = INPUTS_B
+    c.watchlist = [(1, "NVDA", True)]
+    with (
+        patch(f"{M}.route_regime", return_value=_allow_ch4_in_b()),
+        patch(
+            f"{N}.load_ch1_market_snapshot",
+            new=AsyncMock(
+                side_effect=lambda sym, now, **kw: _ch3_watch_snapshot(sym, now)
+            ),
+        ),
+        patch.object(ch1.Ch1DryRunPhases, "_ch4_entry_eval", AsyncMock()) as ch4,
+    ):
+        await c.base.new_cog().run_tick(at(WED, 12, 0))
+    ch4.assert_awaited_once()
+
+
+async def test_ch3_disabled_two_entries_neither_reaches_ch4(c: Ch1Harness) -> None:
+    """停用時不預約槽位：同輪第二檔仍是 ENTRY（非 BLOCKED），兩檔都不評估通道 4。"""
+    c.base.inputs = INPUTS_B
+    c.watchlist = [(1, "AAA", True), (1, "BBB", True)]
+    with (
+        patch(f"{M}.route_regime", return_value=_allow_ch4_in_b()),
+        patch(
+            f"{N}.load_ch1_market_snapshot",
+            new=AsyncMock(
+                side_effect=lambda sym, now, **kw: _ch3_entry_snapshot(sym, now)
+            ),
+        ),
+        patch.object(ch1.Ch1DryRunPhases, "_ch4_entry_eval", AsyncMock()) as ch4,
+    ):
+        await c.base.new_cog().run_tick(at(WED, 12, 0))
+    rows = c.base.log_entries(ch1.EVENT_CH3)
+    assert [r["reasons"] for r in rows] == [
+        [ch1._CH3_DISABLED_REASON, "原評估結果：ENTRY"]
+    ] * 2
+    ch4.assert_not_awaited()
+
+
+async def test_ch3_disabled_held_rs_leader_blocked_then_ch4(c: Ch1Harness) -> None:
+    c.positions = [
+        push_state.EnginePosition(
+            symbol="AMD",
+            channel=push_state.CHANNEL_RS_LEADER,
+            stage=None,
+            shares=20.0,
+            avg_cost=100.0,
+            capital_pct=4.0,
+            breakout_wall=98.0,
+            opened_trade_date=WED.isoformat(),
+        )
+    ]
+    c.base.inputs = INPUTS_B
+    c.watchlist = [(1, "NVDA", True)]
+    with (
+        patch(f"{M}.route_regime", return_value=_allow_ch4_in_b()),
+        patch(
+            f"{N}.load_ch1_market_snapshot",
+            new=AsyncMock(
+                side_effect=lambda sym, now, **kw: _ch3_entry_snapshot(sym, now)
+            ),
+        ),
+        patch.object(ch1.Ch1DryRunPhases, "_ch4_entry_eval", AsyncMock()) as ch4,
+    ):
+        await c.base.new_cog().run_tick(at(WED, 12, 0))
+    (row,) = c.base.log_entries(ch1.EVENT_CH3)
+    assert any("已持有 RS Leader" in r for r in row["reasons"])
+    assert ch1._CH3_DISABLED_REASON not in row["reasons"]
+    ch4.assert_awaited_once()
+
+
 # ── 出場規則接線（體制 C／15:30 尾盤／16:15 時間停損與盤後破底）──────────
 async def test_rs_leader_regime_c_exit_dispatches_p0(h: Harness) -> None:
+    assert ch1.CH3_NEW_ENTRIES_ENABLED is False  # 停用新倉不影響既有持倉出場
     await push_state.upsert_engine_position(
         1,
         push_state.MODE_DRY_RUN,
