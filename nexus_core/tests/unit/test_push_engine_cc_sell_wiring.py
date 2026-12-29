@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Generator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -253,6 +253,23 @@ async def test_single_failed_condition_sends_no_card(
     await run_at(cc, cc.base.new_cog())
     assert cc.notify_calls() == []
     assert cc.base.log_entries("CC_SELL") == []
+
+
+@pytest.mark.parametrize(
+    ("tier", "sent"),
+    [
+        ("TIER2_HTF_PROBE", False),
+        ("TIER1_ATTACK", True),
+        ("STAGE0_A", True),
+        (None, True),
+    ],
+)
+async def test_tier2_positions_are_not_cc_targets(
+    cc: CcEnv, tier: Optional[str], sent: bool
+) -> None:
+    cc.positions = [replace(position(), position_tier=tier)]
+    await run_at(cc, cc.base.new_cog())
+    assert len(cc.notify_calls()) == (1 if sent else 0)
 
 
 async def test_hold_does_not_fetch_chains(cc: CcEnv) -> None:
