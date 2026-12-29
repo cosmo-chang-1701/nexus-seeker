@@ -11,7 +11,9 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
+from enum import Enum
 from typing import Optional, TypeGuard
 
 from market_analysis.breakeven_gate import can_move_breakeven_stop
@@ -787,3 +789,224 @@ def evaluate_ch4_regime_or_mdd_exit(
         action,
         f"體制 {regime.regime} 未觸發體制 C 且 MDD 健康，通道 4 既有部位不強制清倉",
     )
+
+
+# ── Tier 2 日線 8／21 EMA 出場 ────────────────────────────────────────
+# 全數出清動作代碼（排程沿用 BREAKDOWN_EXECUTE）
+TIER2_EMA21_EXIT_ACTION: str = "TIER2_EMA21_EXIT"
+# 跌破 8 EMA 的觀察卡／處置卡動作代碼
+TIER2_EMA8_WATCH_ACTION: str = "TIER2_EMA8_WATCH"
+TIER2_EMA8_ACT_ACTION: str = "TIER2_EMA8_ACT"
+
+_TIER2_EXIT_NOTE = "次日 09:55 ET（冬令 22:55／夏令 21:55 UTC+8）重推提醒，10:00 ET（冬令 23:00／夏令 22:00 UTC+8）開盤穩定後全數出清"
+_TIER2_CC_ACTIVE = "先平倉 Covered Call 再賣股"
+_TIER2_CC_UNKNOWN = "若有賣出中的 Covered Call，請先平倉再賣股"
+_TIER2_UNKNOWN_STOP = "目前停損未知：請勿下調任何既有停損"
+
+
+class Tier2EmaKind(str, Enum):
+    NONE = "NONE"
+    EXIT_21 = "EXIT_21"  # 收盤跌破 21 EMA：次日全數出清
+    WATCH_8 = "WATCH_8"  # 第 1 日收盤低於 8 EMA：觀察
+    ACT_8 = "ACT_8"  # 第 2 日仍未站回：減半或上移停損
+    LOG_8 = "LOG_8"  # 第 3 日起：僅記錄
+    DATA_GAP = "DATA_GAP"
+
+
+@dataclass(frozen=True)
+class Tier2EmaResult:
+    """Tier 2 日線 EMA 出場判定。
+
+    `streak` 為開倉後連續收盤低於當日 8 EMA 的日數；`breakdown_low` 為其首日低點；
+    `new_stop` 僅在上移停損不會下調且低於今日收盤時給值。
+    """
+
+    kind: Tier2EmaKind
+    close: Optional[float] = None
+    ema_8: Optional[float] = None
+    ema_21: Optional[float] = None
+    streak: int = 0
+    breakdown_low: Optional[float] = None
+    shares: Optional[float] = None
+    halve_shares: Optional[int] = None
+    new_stop: Optional[float] = None
+    stop_known: bool = False
+
+
+def evaluate_tier2_ema_exit(
+    closes: Sequence[float],
+    ema_8: Optional[Sequence[float]],
+    ema_21: Optional[Sequence[float]],
+    dates: Sequence[date],
+    lows: Sequence[Optional[float]],
+    opened_date: Optional[date],
+    current_stop_price: Optional[float],
+    shares: Optional[float],
+) -> Tier2EmaResult:
+    """以含今日的日線判定 Tier 2 的 8／21 EMA 出場。
+
+    `closes`、`dates`、`lows` 由舊到新且等長；`ema_8`／`ema_21` 與 `closes` 尾端對齊。
+    「跌破」為嚴格低於（扣除容差）。`opened_date` 未知時以整段序列計算連續日數。
+    資料缺漏回 `DATA_GAP`（不得當成「不需出場」）。
+    """
+    if (
+        not closes
+        or len(dates) != len(closes)
+        or len(lows) != len(closes)
+        or not ema_8
+        or not ema_21
+        or len(ema_8) > len(closes)
+        or len(ema_21) > len(closes)
+    ):
+        return Tier2EmaResult(Tier2EmaKind.DATA_GAP)
+    close, fast, slow = closes[-1], ema_8[-1], ema_21[-1]
+    if not _valid_price(close) or not _valid_price(fast) or not _valid_price(slow):
+        return Tier2EmaResult(Tier2EmaKind.DATA_GAP)
+
+    streak = 0
+    for back in range(1, len(ema_8) + 1):
+        if opened_date is not None and dates[-back] < opened_date:
+            break
+        if not _below(closes[-back], ema_8[-back]):
+            break
+        streak += 1
+
+    if _below(close, slow):
+        kind = Tier2EmaKind.EXIT_21
+    elif streak == 0:
+        kind = Tier2EmaKind.NONE
+    elif streak == 1:
+        kind = Tier2EmaKind.WATCH_8
+    elif streak == 2:
+        kind = Tier2EmaKind.ACT_8
+    else:
+        kind = Tier2EmaKind.LOG_8
+
+    breakdown_low: Optional[float] = None
+    if streak:
+        low = lows[-streak]
+        breakdown_low = low if _valid_price(low) else None
+    stop_known = _valid_price(current_stop_price)
+    new_stop: Optional[float] = None
+    if (
+        breakdown_low is not None
+        and _below(breakdown_low, close)
+        and (
+            current_stop_price is None
+            or not stop_known
+            or _below(current_stop_price, breakdown_low)
+        )
+    ):
+        new_stop = breakdown_low
+
+    held = shares if _valid_price(shares) else None
+    halve = math.floor(held / 2) if held is not None else 0
+    return Tier2EmaResult(
+        kind=kind,
+        close=close,
+        ema_8=fast,
+        ema_21=slow,
+        streak=streak,
+        breakdown_low=breakdown_low,
+        shares=held,
+        halve_shares=halve if halve >= 1 else None,
+        new_stop=new_stop,
+        stop_known=stop_known,
+    )
+
+
+def tier2_cc_lines(cc_flag: Optional[bool]) -> tuple[str, ...]:
+    """賣股指示前置的備兌提醒；`None`（無紀錄或讀取失敗）視為可能持有。"""
+    if cc_flag is False:
+        return ()
+    return (_TIER2_CC_ACTIVE if cc_flag else _TIER2_CC_UNKNOWN,)
+
+
+def append_tier2_cc_reason(
+    reason: Optional[str], cc_flag: Optional[bool]
+) -> Optional[str]:
+    """在既有排程內容後補上備兌提醒；不需改寫回 None（可重複呼叫）。"""
+    lines = tier2_cc_lines(cc_flag)
+    if not lines:
+        return None
+    text = reason or ""
+    if lines[0] in text or _TIER2_CC_ACTIVE in text:
+        return None
+    return f"{text}；{lines[0]}" if text else lines[0]
+
+
+def build_tier2_ema21_exit_decision(
+    symbol: str, result: Tier2EmaResult, cc_flag: Optional[bool]
+) -> ExitDecision:
+    """`EXIT_21` → P0 全數出清決策（`reasons` 同時作為排程動作內容）。"""
+    if result.kind is not Tier2EmaKind.EXIT_21:
+        return _hold(symbol, TIER2_EMA21_EXIT_ACTION, "未跌破 21 EMA，不動作")
+    return ExitDecision(
+        symbol=symbol,
+        action=TIER2_EMA21_EXIT_ACTION,
+        priority="P0",
+        should_act=True,
+        reasons=(
+            f"Tier 2 收盤 {result.close:.2f} 跌破日線 21 EMA {result.ema_21:.2f}，"
+            "次一交易日首輪執行窗全數出清",
+            *tier2_cc_lines(cc_flag),
+            "出清後請撤銷該標的停損單",
+        ),
+        notes=(_TIER2_EXIT_NOTE,),
+        schedule_next_day=True,
+    )
+
+
+def tier2_ema8_card_lines(
+    result: Tier2EmaResult, cc_flag: Optional[bool]
+) -> tuple[str, ...]:
+    """`WATCH_8`／`ACT_8` 觀察卡內文；其他判定回空 tuple。"""
+    if result.kind not in (Tier2EmaKind.WATCH_8, Tier2EmaKind.ACT_8):
+        return ()
+    low_text = (
+        "缺值" if result.breakdown_low is None else f"${result.breakdown_low:,.2f}"
+    )
+    lines = [
+        f"收盤 {result.close:.2f} 連續 {result.streak} 日低於日線 8 EMA {result.ema_8:.2f}"
+        f"（仍未跌破 21 EMA {result.ema_21:.2f}）",
+        f"跌破日低點：{low_text}",
+        *tier2_cc_lines(cc_flag),
+    ]
+    if result.shares is None:
+        halve_text: Optional[str] = "減半（股數未知，依實際持股向下取整）"
+    elif result.halve_shares is None:
+        halve_text = None
+        lines.append(f"持股 {result.shares:g} 股，無法減半")
+    else:
+        halve_text = f"減半（賣出 {result.halve_shares} 股）"
+
+    options: list[str] = []
+    if halve_text is not None:
+        options.append(halve_text)
+    if result.new_stop is not None:
+        options.append(f"把停損移至跌破日低點 ${result.new_stop:,.2f}")
+    else:
+        lines.append("跌破日低點缺值、未高於現有停損或不低於收盤：不建議移動停損")
+
+    if result.kind is Tier2EmaKind.WATCH_8:
+        if options:
+            lines.append(f"若下一交易日收盤未站回 8 EMA，{'或'.join(options)}")
+        else:
+            lines.append(
+                "若下一交易日收盤未站回 8 EMA，請重新評估部位（維持現有停損，勿下調）"
+            )
+    elif options:
+        lines.append(f"未站回 8 EMA，請執行：{'或'.join(options)}")
+    else:
+        lines.append("未站回 8 EMA：無可執行的減量選項，維持現有停損，勿下調")
+
+    if halve_text is not None:
+        lines.append(
+            "減半後請撤銷舊停損單，為全部剩餘股數重掛一張 STOP MARKET（GTC_90），"
+            "停損價不得低於原停損"
+        )
+    if result.new_stop is not None:
+        lines.append("移動停損時先撤銷舊單，僅保留一張 STOP MARKET（GTC_90）")
+    if not result.stop_known:
+        lines.append(_TIER2_UNKNOWN_STOP)
+    return tuple(lines)
