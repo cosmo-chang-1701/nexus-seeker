@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from datetime import datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import market_time
 import pytest
 
 from cogs.trading import push_engine_ch1 as ch1
@@ -14,6 +16,8 @@ from database import push_engine_state as push_state
 from market_analysis.push_engine.position_tiers import (
     REASON_BUY_AND_HOLD_SYMBOL,
     REASON_SLOT_CAP,
+    REASON_TIER2_UPGRADE_REQUIRED,
+    PositionTier,
 )
 from services import stock_slot_service
 from tests.unit.test_push_engine_ch1_add_on import AddOnEnv, add_on
@@ -46,6 +50,9 @@ _EVENTS = {
     "CH4": ch1.EVENT_CH4,
 }
 _UNKNOWN_REASON = "持倉讀取失敗，不開新倉"
+_PROBE_CAP_REASON = "BLOCKED: 第 0 段探針槽位已占用（1/1）"
+# 於匯入期留存真實函式（Harness 會在測試中以假函式取代）
+_REAL_RECORD_CARD = push_state.record_entry_card
 
 
 @pytest.fixture(autouse=True)
@@ -173,7 +180,7 @@ async def test_add_position_also_calls_slot_check(
         patch(f"{N}.check_stock_slot", wraps=ch1.check_stock_slot) as spy,
     ):
         await run(c, WED, 11, 45)
-    spy.assert_awaited_once_with(1, "NVDA")
+    spy.assert_awaited_once_with(1, "NVDA", PositionTier.TIER1_ATTACK, is_upgrade=False)
     if sent:
         assert _sent_card(c).stage == 2
     else:
@@ -196,3 +203,45 @@ async def test_exit_card_not_gated_by_slot_cap(
     exits = h.log_entries("EXIT")
     assert [row["verdict"] for row in exits] == ["WOULD_PUSH"]
     h.mocks["notify"].assert_awaited()
+
+
+async def _pending_card(
+    symbol: str, channel: str, tier: str, *, stage: int = 0
+) -> None:
+    yesterday = datetime.now(market_time.ny_tz).date() - timedelta(days=1)
+    await _REAL_RECORD_CARD(
+        1,
+        push_state.MODE_DRY_RUN,
+        push_state.EntryCard(
+            symbol=symbol,
+            channel=channel,
+            stage=stage,
+            sent_trade_date=yesterday.isoformat(),
+            source=push_state.SOURCE_ENGINE_P1,
+            position_tier=tier,
+        ),
+    )
+
+
+async def test_second_probe_blocked_by_pending_probe_card(c: Ch1Harness) -> None:
+    await _pending_card("AAPL", push_state.CHANNEL_STAGE0, "STAGE0_A")
+    await _send(c, "STAGE0")
+    _assert_blocked(c, "STAGE0", _PROBE_CAP_REASON)
+
+
+async def test_pending_tier2_card_symbol_cannot_enter_as_probe(c: Ch1Harness) -> None:
+    await _pending_card("NVDA", push_state.CHANNEL_CH1, "TIER2_HTF_PROBE", stage=1)
+    await _send(c, "STAGE0")
+    _assert_blocked(c, "STAGE0", REASON_TIER2_UPGRADE_REQUIRED)
+
+
+@pytest.mark.parametrize("channel", _CHANNELS)
+async def test_only_stage0_passes_probe_tier(c: Ch1Harness, channel: str) -> None:
+    with patch(f"{N}.check_stock_slot", wraps=ch1.check_stock_slot) as spy:
+        await _send(c, channel)
+    _sent_card(c)
+    tiers = [call.args[2] for call in spy.await_args_list if len(call.args) > 2]
+    expected = (
+        PositionTier.STAGE0_PROBE if channel == "STAGE0" else PositionTier.TIER1_ATTACK
+    )
+    assert tiers == [expected]

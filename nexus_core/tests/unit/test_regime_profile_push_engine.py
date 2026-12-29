@@ -126,6 +126,9 @@ def _ch2(**kw: Any) -> c2.Ch2Inputs:
         quality=QUALITY,
         rs_leader_pct=0.0,
         open_stop_loss_pcts=(),
+        vts_ratio=0.9,
+        hy_oas_tier="NORMAL",
+        mdd_level="NORMAL",
     )
     return replace(base, **kw)
 
@@ -265,11 +268,11 @@ def test_baseline_router_and_channel_strings() -> None:
     )
     full = _ch2(active_stage0=(("X", 3.0), ("Y", 3.0)))
     assert c2.evaluate_channel2(full, REGIME_B, TAIL).reasons == (
-        "第 0 段持有標的已達 2 檔，自動靜音",
+        "第 0 段持有標的已達 1 檔，自動靜音",
     )
     small = _ch2(nav=1_000.0)
     assert c2.evaluate_channel2(small, REGIME_B, TAIL).reasons == (
-        "部位否決：受單筆 6%／總 12%／虧損 0.2% NAV 上限，可買股數 < 1",
+        "部位否決：受單筆 2.5%／總 2.5%／虧損 0.2% NAV 上限，可買股數 < 1",
     )
 
 
@@ -446,22 +449,21 @@ def test_any_profile_sequence_never_exceeds_one_lot() -> None:
 
 
 # ---------- 通道 2 ----------
-def test_expanded_stage0_loss_cap() -> None:
-    # 停損寬度 7.88%（≤ 8% 上限）；NAV 2 萬使各組虧損上限綁定
+def test_expanded_stage0_probe_is_not_enlarged() -> None:
+    # 否決用停損寬度 7.88%（≤ 8% 上限）；NAV 2 萬 → 單檔 2.5% = 5 股
     wide = _ch2(intraday_low=94.0, upper_target=140.0, nav=20_000.0)
     base = c2.evaluate_channel2(wide, REGIME_B, TAIL)
     expanded = c2.evaluate_channel2(wide, REGIME_B, TAIL, profile=AGG)
-    assert base.target_shares == 5
-    assert expanded.target_shares == 8
+    assert base.target_shares == expanded.target_shares == 5
     assert expanded.max_loss_pct_nav is not None
-    assert 0.20 < expanded.max_loss_pct_nav <= 0.35
+    assert expanded.max_loss_pct_nav <= 0.20
     small = _ch2(nav=1_000.0)
     assert c2.evaluate_channel2(small, REGIME_B, TAIL, profile=AGG).reasons == (
-        "部位否決：受單筆 6%／總 15%／虧損 0.35% NAV 上限，可買股數 < 1",
+        "部位否決：受單筆 2.5%／總 2.5%／虧損 0.2% NAV 上限，可買股數 < 1",
     )
 
 
-def test_expanded_stage0_total_cap_never_binds() -> None:
+def test_expanded_stage0_second_ticker_blocked() -> None:
     held = _ch2(
         nav=10_000.0,
         intraday_low=99.0,
@@ -469,9 +471,8 @@ def test_expanded_stage0_total_cap_never_binds() -> None:
         open_stop_loss_pcts=(0.0,),
     )
     r = c2.evaluate_channel2(held, REGIME_B, TAIL, profile=AGG)
-    assert r.status == "ENTRY", r.reasons
-    assert r.target_shares == 6  # 單檔 6% 綁定，剩餘合計額度 9% 未綁定
-    assert AGG.stage0_max_tickers * AGG.stage0_max_single_pct < 15.0
+    assert r.status == "BLOCKED"
+    assert r.reasons == ("第 0 段持有標的已達 1 檔，自動靜音",)
 
 
 # ---------- 通道 3 ----------
