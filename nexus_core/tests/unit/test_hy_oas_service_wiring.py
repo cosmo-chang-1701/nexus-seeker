@@ -549,19 +549,50 @@ def _make_agent() -> AnalystAgent:
         return AnalystAgent(MagicMock())
 
 
+@pytest.fixture
+def tier2_reads() -> Iterator[None]:
+    """Tier 2 狀態行的帳戶讀取替身：全部健康、空手。"""
+    with (
+        patch(
+            "services.mdd_guard_service.get_effective_mdd_view",
+            AsyncMock(
+                return_value=MddView("NORMAL", "NORMAL", True, None, 0, 0.0, _D1)
+            ),
+        ),
+        patch(
+            "services.escape_valve_service.get_escape_valve_entry_block",
+            AsyncMock(return_value=None),
+        ),
+        patch(
+            "services.stock_slot_service.load_valued_lots",
+            AsyncMock(return_value=()),
+        ),
+        patch(
+            "services.stock_slot_service.load_slot_counts",
+            AsyncMock(return_value=None),
+        ),
+        patch(
+            "services.account_snapshot.load_account_snapshot",
+            AsyncMock(return_value=SimpleNamespace(nav=100_000.0)),
+        ),
+    ):
+        yield
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("hy_state", "expected_snippets"),
     [
         (
             _hy_state(TIER_NORMAL),
-            ["HY OAS 降速器：🟢 常態區"],
+            ["HY OAS 降速器：🟢 常態區", "Tier 2：開放"],
         ),
         (
             _hy_state(TIER_CAUTION, hy_oas=430.0, hy_oas_1m=65.0),
             [
                 "HY OAS 降速器：🟡 警戒降速",
                 "HY OAS 動作旗標：退出 +2x ETF（QLD／SSO）",
+                "Tier 2：關閉（0%）",
             ],
         ),
         (
@@ -572,6 +603,7 @@ def _make_agent() -> AnalystAgent:
                 "HY OAS 降速器：🟠 實質減碼",
                 "非對稱恢復倒數 2/5 日",
                 "退出 +2x ETF（QLD／SSO）／維持 BOXX ≥ 20%",
+                "Tier 2：關閉（0%）",
             ],
         ),
         (
@@ -579,11 +611,13 @@ def _make_agent() -> AnalystAgent:
             [
                 "HY OAS 降速器：🔴 系統性壓力",
                 "禁止任何多頭加碼與新倉（高度疑似體制 C 風險）",
+                "Tier 2：關閉（0%）",
             ],
         ),
     ],
 )
 async def test_analyst_build_regime_status_field_hy_oas_tiers(
+    tier2_reads: None,
     hy_state: HyOasState,
     expected_snippets: list[str],
 ) -> None:

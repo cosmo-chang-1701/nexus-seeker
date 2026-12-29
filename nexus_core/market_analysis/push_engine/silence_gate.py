@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Callable, Literal, Optional, Sequence
 
-from market_analysis.push_engine.channel2_stage0 import STAGE0_MAX_SINGLE_PCT
 from market_analysis.push_engine.clock import (
     ET_TZ,
     FIRST_ROUND_EXECUTION_WINDOW_ET,
@@ -96,6 +95,19 @@ MACRO_TIER1_TERMS: tuple[str, ...] = (
 )
 MACRO_TIER2_TERMS: tuple[str, ...] = ("PCE", "ISM", "JOLT")
 
+# Tier 2 新倉可豁免的事件：僅 PCE／CPI、僅 T-4h～T+30m；利率決策類一律不豁免。
+TIER2_EXEMPT_CHANNEL = "TIER2"
+TIER2_EXEMPTABLE_TERMS: frozenset[str] = frozenset({"PCE", "CPI"})
+TIER2_NEVER_EXEMPT_TERMS: tuple[str, ...] = (
+    "FOMC",
+    "利率決策",
+    "FED DECISION",
+    "INTEREST RATE DECISION",
+)
+TIER2_EXEMPT_PRE_HOURS = 4.0
+# 現金情境 B 所需的最低可用現金（佔 NAV 百分點）
+CASH_SCENARIO_B_MIN_FREE_PCT = 6.0
+
 WHITELIST_KINDS: frozenset[str] = frozenset(
     {"PRE_EXECUTION_REMINDER", "SCHEDULED_EXECUTION", "BOXX_SWEEP", "EXIT", "CC_CLOSE"}
 )
@@ -147,6 +159,8 @@ class SignalRequest:
     stage: Optional[int] = None
     # 冷卻鍵附加範圍（如 STO 的「到期日|履約價」）；None 維持 SYM|CHANNEL
     scope: Optional[str] = None
+    # 僅 TIER2 通道 P1 新倉生效的總經事件豁免詞（限 PCE／CPI）
+    exempt_events: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -189,7 +203,7 @@ class Ch4MacroGateResult:
 def classify_cash_scenario(
     cash: Optional[float], collateral: Optional[float], nav: Optional[float]
 ) -> CashScenario:
-    """情境 B：(現金 − 賣出 Put 擔保金) ≥ NAV 的 6%（通道 2 單檔上限）；其餘與任何缺值一律 A。"""
+    """情境 B：(現金 − 賣出 Put 擔保金) ≥ NAV 的 6%；其餘與任何缺值一律 A。"""
     if (
         cash is None
         or collateral is None
@@ -202,7 +216,7 @@ def classify_cash_scenario(
     ):
         return "A"
     free = cash - collateral
-    return "B" if free >= nav * STAGE0_MAX_SINGLE_PCT / 100.0 - _EPS else "A"
+    return "B" if free >= nav * CASH_SCENARIO_B_MIN_FREE_PCT / 100.0 - _EPS else "A"
 
 
 def non_ch4_cap(scenario: Optional[str]) -> int:
@@ -256,6 +270,44 @@ def active_macro_blackout(
         if start <= now_utc < end:
             return f"總經 Tier-{tier} 黑窗：{ev.name}"
     return None
+
+
+def active_macro_event_names(
+    events: Sequence[MacroEvent], now_utc: datetime, calendar_known: bool
+) -> Optional[tuple[str, ...]]:
+    """目前落在黑窗內的全部事件名稱；日曆未知回傳 None（不等於無事件）。"""
+    if not calendar_known:
+        return None
+    return tuple(
+        ev.name
+        for ev in events
+        if active_macro_blackout((ev,), now_utc, calendar_known) is not None
+    )
+
+
+def _is_exempted_event(
+    request: SignalRequest, event: MacroEvent, now_utc: datetime
+) -> bool:
+    """此事件是否對本次請求豁免黑窗。"""
+    if (
+        request.channel != TIER2_EXEMPT_CHANNEL
+        or request.priority != "P1"
+        or request.kind != "NEW_POSITION"
+    ):
+        return False
+    upper = event.name.upper()
+    if any(term in upper for term in TIER2_NEVER_EXEMPT_TERMS):
+        return False
+    granted = request.exempt_events & TIER2_EXEMPTABLE_TERMS
+    if not any(term in upper for term in granted):
+        return False
+    # 同列另含未豁免的總經事件詞（如非農）一律不豁免
+    if any(
+        term.upper() in upper and term.upper() not in granted
+        for term in (*MACRO_TIER1_TERMS, *MACRO_TIER2_TERMS)
+    ):
+        return False
+    return now_utc >= event.event_time_utc - timedelta(hours=TIER2_EXEMPT_PRE_HOURS)
 
 
 def signal_rank(priority: Priority, stage: Optional[int]) -> int:
@@ -324,7 +376,8 @@ def evaluate_silence_gate(
             elif is_within(now, MOMENTUM_GAP_WINDOW_ET):
                 reasons.append("動能斷層期（10:15–11:30 ET）禁止新倉")
 
-        blackout = active_macro_blackout(events, now, calendar_known)
+        blocking = [ev for ev in events if not _is_exempted_event(request, ev, now)]
+        blackout = active_macro_blackout(blocking, now, calendar_known)
         if blackout is not None:
             reasons.append(blackout)
 

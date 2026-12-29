@@ -161,6 +161,7 @@ from market_analysis.hy_oas_throttle import (
     TIER_NORMAL,
     HyOasState,
     resolve_throttle_caps,
+    effective_throttle_tier,
 )
 from market_analysis.mdd_guard import (
     STATE_NORMAL,
@@ -190,6 +191,7 @@ from market_analysis.push_engine.entry_geometry import (
     ch4_momentum_paths,
     pre_flip_watch,
 )
+from market_analysis.push_engine.position_tiers import PositionTier
 from market_analysis.push_engine.router import RegimeDecision, route_regime
 from market_analysis.push_engine.silence_gate import (
     DAILY_CIRCUIT_BREAKER_MAX_TRADES,
@@ -249,6 +251,14 @@ EVENT_OPEX_ARCHIVE = "OPEX_REEVAL_ARCHIVE"
 EVENT_OPEX_REEVAL = "OPEX_REEVAL"
 VERDICT_INFO = "INFO"
 NODE_OPEX_ARCHIVE = "OPEX_ARCHIVE"
+CH3_NEW_ENTRIES_ENABLED = False
+"""通道 3（RS Leader）是否開新倉。
+
+2026-12-28 使用者決定：體制 B 下通道 3 不開新倉。關閉時評估器照跑，原本會是 ENTRY／WATCH 者只寫一列 INFO：不送 P1／P2
+卡、不寫進場卡帳本、不佔交易額度、不記籌資指令、不預約槽位。既有 RS_LEADER 持倉的
+出場與停損不受影響。
+"""
+_CH3_DISABLED_REASON = "通道 3 新倉已停用（使用者決定：體制 B 下通道 3 不開新倉）"
 
 CH1_EVAL_INTERVAL = timedelta(minutes=15)
 CH1_MAX_SYMBOLS_PER_TICK = 12
@@ -1403,13 +1413,18 @@ class Ch1DryRunPhases:
         embed: Any,
         dedup_key: str,
         on_sent: Callable[[], Awaitable[None]],
+        tier: PositionTier = PositionTier.TIER1_ATTACK,
+        is_upgrade: bool = False,
     ) -> Optional[GateDecision]:
         """過個股槽位檢查後先記資金指令帳本再送卡；卡片未送達即撤銷。回傳 None 代表未送卡。"""
         symbol = request.symbol
         assert symbol is not None  # 進場卡一定帶標的
         refusal: Optional[str] = None
         # 新倉與加碼都檢查；已計入槽位的標的本就放行
-        slot = await check_stock_slot(user_id, symbol)
+        slot = await check_stock_slot(user_id, symbol, tier, is_upgrade=is_upgrade)
+        if slot.allowed and tier != PositionTier.TIER1_ATTACK:
+            # 非 Tier 1 另須通過 Tier 1 檢查：既有 Tier 2 持倉或待登記卡的標的不得改走探針
+            slot = await check_stock_slot(user_id, symbol)
         if not slot.allowed:
             refusal = slot.reason
         elif any(
@@ -3401,6 +3416,15 @@ class Ch1DryRunPhases:
         reg_b = await self._regime_b_portfolio_state(
             tick, user_id, positions, account.nav
         )
+        market = await self.host._regime_inputs(tick)
+        hy = await self.host._hy_oas_state(tick)
+        try:
+            mdd_level = await _confirmed_mdd_level(user_id, tick)
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} MDD 狀態讀取失敗: {exc}"
+            )
+            mdd_level = None
         inputs = Ch2Inputs(
             symbol=symbol,
             spot=spot,
@@ -3431,6 +3455,15 @@ class Ch1DryRunPhases:
             active_stage0=reg_b.active_stage0,
             rs_leader_pct=reg_b.rs_leader_pct,
             open_stop_loss_pcts=reg_b.open_stop_loss_pcts,
+            vts_ratio=None if market is None else market.vts_ratio,
+            # 尚無任何 FRED 觀測（全新安裝的初始綠燈）與讀取失敗一律視為未知；
+            # 綠燈但遲滯鎖定依節流閥語意視為減碼
+            hy_oas_tier=(
+                effective_throttle_tier(hy.effective_tier, hy.hysteresis_locked)
+                if hy.data_available and hy.last_fred_date is not None
+                else None
+            ),
+            mdd_level=mdd_level,
         )
         profile = await self.host._entry_profile(tick, user_id, regime)
         evaluation = _evaluate_ch2_with_profile(inputs, regime, tick.now_et, profile)
@@ -3532,7 +3565,6 @@ class Ch1DryRunPhases:
             if evaluation.session_vwap is None and snap.session_vwap is not None
             else evaluation
         )
-        hy = await self.host._hy_oas_state(tick)
         try:
             card = build_p1_card(
                 card_eval,
@@ -3594,6 +3626,7 @@ class Ch1DryRunPhases:
                 stage=0,
                 breakout_wall=None,
             ),
+            tier=PositionTier.STAGE0_PROBE,
         )
         if decision is not None and decision.allowed:
             tick.stage0_reserved.setdefault(user_id, []).append((symbol, cand_pct))
@@ -3799,12 +3832,26 @@ class Ch1DryRunPhases:
                 "mid_price": score.mid_price,
                 "option_liquidity_high": score.option_liquidity_high,
             }
-            if evaluation.status == "ENTRY":
+            if evaluation.status in ("ENTRY", "WATCH") and not CH3_NEW_ENTRIES_ENABLED:
+                await self._info_channel(
+                    tick,
+                    user_id,
+                    symbol,
+                    (_CH3_DISABLED_REASON, f"原評估結果：{evaluation.status}"),
+                    diag,
+                    event_kind=EVENT_CH3,
+                    channel="RS_LEADER",
+                )
+                # ENTRY 照舊不往下走。單一標的的流程與停用前相同；但因不再預約槽位，同輪
+                # 其他符合通道 3 的標的不再轉為 BLOCKED，故也不會往下評估通道 4
+                if evaluation.status == "ENTRY":
+                    return
+            elif evaluation.status == "ENTRY":
                 await self._ch3_entry(
                     tick, user_id, evaluation, snap, reg_b, account, diag, profile
                 )
                 return
-            if evaluation.status == "WATCH":
+            elif evaluation.status == "WATCH":
                 await self._ch3_watch(tick, user_id, evaluation, diag, profile)
             else:
                 await self._info_channel(

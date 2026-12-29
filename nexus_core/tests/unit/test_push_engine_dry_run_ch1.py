@@ -19,12 +19,15 @@ from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import AsyncMock, patch
 
+import market_time
 import pytest
 from cogs.embed_builders._core import NexusEmbed
 from cogs.trading import push_engine_ch1 as ch1
 from cogs.trading import push_engine_dry_run as mod
 from database import push_engine_state as push_state
+from market_analysis.hy_oas_throttle import INITIAL_HY_OAS_STATE
 from market_analysis.index_microstructure import MarketRegimeInputs
+from market_analysis.mdd_guard import previous_trading_day
 from market_analysis.push_engine.card_payload import CardRefused
 from market_analysis.push_engine.ch1_mechanisms import (
     PinNoiseResult,
@@ -399,6 +402,20 @@ async def _blank_path_c(
     )
 
 
+_GREEN_HY = replace(INITIAL_HY_OAS_STATE, last_fred_date=date(2026, 12, 1))
+
+
+def _normal_mdd_view(user_id: int, today: date) -> SimpleNamespace:
+    """前一交易日收盤確認過的正常燈號（通道 2 紅線需要）。"""
+    return SimpleNamespace(
+        state="NORMAL",
+        last_dd=-0.01,
+        last_eval_trade_date=previous_trading_day(
+            today, market_time.is_nyse_trading_day
+        ),
+    )
+
+
 @pytest.fixture
 def c(h: Harness) -> Generator[Ch1Harness, None, None]:
     env = Ch1Harness(h)
@@ -429,8 +446,12 @@ def c(h: Harness) -> Generator[Ch1Harness, None, None]:
         patch.object(push_state, "record_entry_card", new=env.record_entry_card),
         patch(
             "services.mdd_guard_service.get_effective_mdd_view",
-            return_value=SimpleNamespace(state="NORMAL"),
+            side_effect=_normal_mdd_view,
         ),
+        patch("services.mdd_guard_service.has_eod_reading", return_value=True),
+        # 有觀測日期的真實綠燈；DB 無列時的初始狀態會被通道 2 紅線視為未知
+        # 換掉最底層的讀取，讓各測試自行模擬的讀取失敗仍能蓋過
+        patch("services.hy_oas_service.load_hy_oas_state", return_value=_GREEN_HY),
         patch(f"{N}._t1_p1_symbols", return_value=set()),
         patch(f"{N}.get_holding_quantities_strict", return_value={}),
         patch(f"{N}.load_option_liquidity", return_value=None),
@@ -1578,7 +1599,7 @@ async def test_ch1_entry_compliance_reports_real_stage0_and_rs_leader_counts(
     await run(c, WED, 11, 45)
     row = only_row(c)
     item5 = row["payload"]["card"]["items"][4]
-    assert "第 0 段持有 1/2" in item5
+    assert "第 0 段持有 1/1" in item5
     assert "通道 3 持有 1/1" in item5
 
 

@@ -35,6 +35,7 @@ from tests.unit.test_push_engine_ch2_ch3_wiring import (
     INPUTS_B,
     _ch2_snapshot,
     _ch3_entry_snapshot,
+    ch3_enabled,
 )
 from tests.unit.test_push_engine_dry_run import h
 from tests.unit.test_push_engine_dry_run_ch1 import (
@@ -56,7 +57,7 @@ from tests.unit.test_wall_break_entry import (
     t1_snapshot,
 )
 
-__all__ = ["c", "h"]
+__all__ = ["c", "ch3_enabled", "h"]
 
 _UID = 1
 # 保留原函式；`c` fixture 會 patch 掉模組屬性
@@ -259,6 +260,7 @@ async def test_ch4_entry_refused_without_funding(c: Ch1Harness) -> None:
     c.record_funding.assert_not_awaited()
 
 
+@pytest.mark.usefixtures("ch3_enabled")
 async def test_ch2_ch3_use_fund_entry(c: Ch1Harness, notify: AsyncMock) -> None:
     """通道 2／3：籌資被拒寫 INFO 不出卡；成立時卡片與帳本使用同一份方案。"""
     c.base.inputs = INPUTS_B
@@ -483,6 +485,7 @@ async def test_gate_failure_before_delivery_releases_funding(
         (ch1.EVENT_CH3, _ch3_entry_snapshot, 12, 0),
     ],
 )
+@pytest.mark.usefixtures("ch3_enabled")
 async def test_funding_snapshot_timeout_writes_info(
     c: Ch1Harness, event: str, build: Any, hour: int, minute: int
 ) -> None:

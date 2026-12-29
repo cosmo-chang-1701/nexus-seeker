@@ -280,10 +280,10 @@ async def test_mid_price_tag(
 @pytest.mark.parametrize("channel", ["STAGE0", "RS_LEADER"])
 def test_regime_b_line_on_channel_2_and_3(channel: str) -> None:
     compliance = ComplianceSnapshot(
-        True, 0, False, 2, 1, regime_b_total_pct=22.0, ch2_count=2, ch3_count=1
+        True, 0, False, 1, 1, regime_b_total_pct=22.0, ch2_count=1, ch3_count=1
     )
     text = _compliance_line(compliance, channel=channel, premium_pct=0.0)
-    assert "體制 B 雙軌曝險 22.0% / 22%（通道2: 2/2・通道3: 1/1）" in text
+    assert "體制 B 雙軌曝險 22.0% / 22%（通道2: 1/1・通道3: 1/1）" in text
 
 
 def test_t1_symbol_query_filters_user_and_tier_and_rejects_orphans() -> None:

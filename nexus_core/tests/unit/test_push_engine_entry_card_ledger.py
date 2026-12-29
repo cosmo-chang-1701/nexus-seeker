@@ -29,6 +29,7 @@ from market_analysis.push_engine.silence_gate import GateDecision
 from tests.unit.test_push_engine_ch2_ch3_wiring import (
     _ch2_snapshot,
     _ch3_entry_snapshot,
+    ch3_enabled,
 )
 from tests.unit.test_push_engine_dry_run import INPUTS_B, at, h
 from tests.unit.test_push_engine_dry_run_ch1 import (
@@ -42,7 +43,7 @@ from tests.unit.test_push_engine_dry_run_ch1 import (
     run,
 )
 
-__all__ = ["c", "h"]
+__all__ = ["c", "ch3_enabled", "h"]
 
 DATE_TEXT = "2026-12-02"
 
@@ -295,6 +296,7 @@ async def test_stage0_sent_records_exact_card(c: Ch1Harness) -> None:
     )
 
 
+@pytest.mark.usefixtures("ch3_enabled")
 async def test_rs_leader_sent_records_exact_card(c: Ch1Harness) -> None:
     c.base.inputs = INPUTS_B
     captured: list[EntryEvaluation] = []

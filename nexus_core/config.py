@@ -152,6 +152,11 @@ CORE_ROTATION_CARDS_ENABLED = (
     get_env_or_secret("CORE_ROTATION_CARDS_ENABLED", "true").lower() == "true"
 )
 
+# Tier 2 進場卡開關 (預設關閉)：關閉時帳戶層 Tier 2 狀態僅記錄，不發進場卡。
+TIER2_ENTRY_CARDS_ENABLED = (
+    get_env_or_secret("TIER2_ENTRY_CARDS_ENABLED", "false").lower() == "true"
+)
+
 # 基本面分析管線 (Fundamental Event Pipeline) 核心開關與前向乾跑標記
 ENABLE_FUNDAMENTAL_PIPELINE_LOG = (
     get_env_or_secret("ENABLE_FUNDAMENTAL_PIPELINE_LOG", "true").lower() == "true"

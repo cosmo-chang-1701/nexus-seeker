@@ -22,13 +22,16 @@ from market_analysis.push_engine.position_tiers import (
     Tier2GateInputs,
     Tier2Subtype,
     Tier2UpgradeInputs,
+    GateDecision,
     apply_tier2_upgrade,
     check_new_stock_slot,
     check_total_stock_slots,
     compute_tier2_stop,
     count_stock_slots,
+    evaluate_tier2_account,
     evaluate_tier2_gate,
     evaluate_tier2_upgrade,
+    format_tier2_account_line,
     format_tier2_status,
     rank_weakest_tier1,
     size_tier2_order,
@@ -509,16 +512,123 @@ def test_held_tier2_requested_as_tier1_requires_upgrade() -> None:
 
 
 @pytest.mark.parametrize("tier", [T1, T2, PROBE])
-def test_buy_and_hold_lots_still_charge_tier2_budget(tier: PositionTier) -> None:
+def test_only_tier2_buy_and_hold_lots_charge_tier2_budget(tier: PositionTier) -> None:
+    """僅 Tier 2 的長期持有批次仍計名目與風險；其他層級不計名目。"""
     plain = (holding("A", tier, value=2_000.0),)
     marked = (holding("A", tier, value=2_000.0, buy_and_hold=True),)
     for regime in ("A", "B"):
-        assert tier2_remaining_budget(marked, NAV, regime) == pytest.approx(
-            tier2_remaining_budget(plain, NAV, regime)
-        )
-        assert evaluate_tier2_gate(
-            gate_inputs(holdings=marked, regime=regime)
-        ) == evaluate_tier2_gate(gate_inputs(holdings=plain, regime=regime))
+        expected = tier2_remaining_budget(plain, NAV, regime) if tier == T2 else 5_000.0
+        assert tier2_remaining_budget(marked, NAV, regime) == pytest.approx(expected)
     assert tier2_remaining_risk(marked, NAV) == pytest.approx(
         tier2_remaining_risk(plain, NAV)
     )
+
+
+@pytest.mark.parametrize("value", [12_000.0, None])
+def test_buy_and_hold_does_not_zero_regime_b_budget(value: Optional[float]) -> None:
+    holdings = (
+        holding("HODL", value=value, buy_and_hold=True),
+        holding("A", value=2_000.0),
+    )
+    assert tier2_remaining_budget(holdings, NAV, "B") == pytest.approx(3_000.0)
+    assert evaluate_tier2_gate(gate_inputs(holdings=holdings)).allowed
+    own = evaluate_tier2_gate(gate_inputs(holdings=holdings, symbol="HODL"))
+    assert own.code == "BLOCK_ALREADY_HELD"
+
+
+def test_buy_and_hold_tier2_missing_value_still_blocks() -> None:
+    holdings = (holding("A", T2, value=None, buy_and_hold=True),)
+    assert tier2_remaining_budget(holdings, NAV, "A") == 0.0
+
+
+def account(**changes: Any) -> GateDecision:
+    args: dict[str, Any] = {
+        "regime": "B",
+        "hy_tier": "NORMAL",
+        "hy_oas_locked": False,
+        "mdd_level": "NORMAL",
+        "escape_valve_status": "INACTIVE",
+        "has_long_stopout_today": False,
+        "daily_active_trades": 0,
+    }
+    args.update(changes)
+    return evaluate_tier2_account(**args)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"hy_tier": "CAUTION"},
+        {"hy_tier": "REDUCE"},
+        {"hy_tier": "SYSTEMIC"},
+        {"hy_tier": None},
+        {"hy_oas_locked": True},
+        {"regime": None},
+    ],
+)
+def test_account_gate_closed_matches_symbol_gate(changes: dict[str, Any]) -> None:
+    decision = account(**changes)
+    assert not decision.allowed
+    full = evaluate_tier2_gate(gate_inputs(**changes))
+    assert (decision.code, decision.reason) == (full.code, full.reason)
+    line = format_tier2_account_line(decision, (), NAV, "B", cards_enabled=True)
+    assert line == f"Tier 2：關閉（0%）｜{decision.reason}"
+
+
+def test_account_line_open() -> None:
+    holdings = (holding("A", T2, value=2_000.0),)
+    text = "Tier 2：開放 ≤ 5%（已用 2.0%／剩餘 3.0%｜1/2 檔）"
+    args = (account(), holdings, NAV, "B")
+    assert format_tier2_account_line(*args, cards_enabled=True) == text
+    assert format_tier2_account_line(*args, cards_enabled=False) == (
+        f"{text}（只記錄，未發卡）"
+    )
+
+
+@pytest.mark.parametrize(
+    "holdings,nav,expected",
+    [
+        (None, NAV, "持倉讀取失敗"),
+        ((), None, "NAV 缺失"),
+        ((), math.nan, "NAV 缺失"),
+        ((holding("A", value=None),), NAV, "市值缺失"),
+        ((holding("A", value=5_000.0),), NAV, "總市值 5.0%"),
+        (tuple(holding(s) for s in "ABCDE"), NAV, "5/5"),
+        ((holding("A", T2), holding("B", T2)), NAV, "2/2"),
+        ((holding("A", T2, open_risk=None),), NAV, "風險缺值"),
+        ((holding("A", T2, open_risk=450.0),), NAV, "風險額度已用罄"),
+        ((holding("A", T2, open_risk=900.0),), NAV, "風險額度已用罄"),
+    ],
+    ids=[
+        "holdings",
+        "nav-none",
+        "nav-nan",
+        "value",
+        "budget",
+        "slots",
+        "tier2",
+        "risk-none",
+        "risk-zero",
+        "risk-over",
+    ],
+)
+def test_account_line_closed(
+    holdings: Optional[tuple[StockHolding, ...]],
+    nav: Optional[float],
+    expected: str,
+) -> None:
+    line = format_tier2_account_line(account(), holdings, nav, "B", cards_enabled=False)
+    assert line.startswith("Tier 2：關閉（0%）｜")
+    assert expected in line
+    assert "只記錄" not in line
+
+
+def test_stop_min_width() -> None:
+    assert compute_tier2_stop(100.0, 2.0, 99.5) == pytest.approx(99.5)
+    assert compute_tier2_stop(100.0, 2.0, 99.5, min_width_pct=2.0) == 98.0
+    assert compute_tier2_stop(100.0, 2.0, 90.0, min_width_pct=2.0) == 97.0
+    assert compute_tier2_stop(
+        100.0, 2.0, 99.5, ch1_stop=99.0, min_width_pct=2.0
+    ) == pytest.approx(99.0)
+    for bad in (math.nan, True, 0.0, -1.0, 9.0):
+        assert compute_tier2_stop(100.0, 2.0, 99.5, min_width_pct=bad) is None
