@@ -10,6 +10,7 @@ from typing import Any, Optional
 import pytest
 
 from market_analysis.push_engine.pyramid_gate import (
+    REASON_TIER2_UPGRADE_CHECK,
     AddOnCard,
     AddOnGate,
     AddOnInputs,
@@ -275,3 +276,48 @@ def test_is_max_positive_support() -> None:
     assert not is_max_positive_support({}, 100.0, 104.0)
     assert not is_max_positive_support(profile, None, 104.0)
     assert not is_max_positive_support(profile, 100.0, None)
+
+
+TIER2 = replace(BASE, position_tier="TIER2_HTF_PROBE")
+
+
+def test_tier2_meeting_conditions_is_flagged_but_never_allowed() -> None:
+    assert _gate(TIER2) == AddOnGate(False, False, (REASON_TIER2_UPGRADE_CHECK,), True)
+    # Tier 1 不帶旗標
+    assert not _gate().tier2_conditions_met
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {},
+        {"spot": 103.99},
+        {"registered_stop": None},
+        {"registered_stop": 100.19},
+        {"mdd_level": "YELLOW_COOLDOWN"},
+        {"d_momentum": -1.0},
+        {"m65_close": None},
+        {"pending_add_on_card": True},
+        {"add_on_cards": None},
+        {"stage": 3},
+        {"channel": "CH4"},
+    ],
+)
+def test_tier2_is_never_allowed(changes: dict[str, Any]) -> None:
+    got = _gate(TIER2, **changes)
+    assert not got.allowed
+    assert REASON_TIER2_UPGRADE_CHECK in got.reasons
+    assert got.tier2_conditions_met is (not changes)
+
+
+@pytest.mark.parametrize("stop", [100.19, None])
+def test_tier2_low_stop_is_breakeven_ready(stop: Optional[float]) -> None:
+    got = _gate(TIER2, registered_stop=stop)
+    assert got.breakeven_ready and not got.allowed and not got.tier2_conditions_met
+
+
+@pytest.mark.parametrize("tier", ["STAGE0_A", "STAGE0_B", None])
+def test_other_tiers_still_rejected(tier: Optional[str]) -> None:
+    got = _gate(position_tier=tier, registered_stop=None)
+    assert not got.breakeven_ready and not got.tier2_conditions_met
+    assert "非 Tier 1 進攻部位" in got.reasons

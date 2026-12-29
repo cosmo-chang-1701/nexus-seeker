@@ -39,6 +39,7 @@ from database.push_engine_state import (
 from market_analysis.push_engine.cc_close_schedule import next_trading_day
 from market_analysis.push_engine.clock import session_anchor_date
 from market_analysis.push_engine.exits_positions import CH4_BREAKEVEN_LOCK_MULT
+from market_analysis.push_engine.position_tiers import PositionTier
 
 logger = logging.getLogger(__name__)
 
@@ -296,6 +297,12 @@ def plan_position_sync(
             if addon is not None and addon.id is not None:
                 # 加碼推進段數後，保本卡需依新成本重新評估
                 new = replace(new, stage=addon.stage, breakeven_notified_date=None)
+                # Tier 2 的加碼卡只由升級鎖發出：登記成交後轉為 Tier 1
+                if (
+                    addon.stage >= 2
+                    and pos.position_tier == PositionTier.TIER2_HTF_PROBE.value
+                ):
+                    new = replace(new, position_tier=PositionTier.TIER1_ATTACK.value)
                 consumed.append(addon.id)
 
         protective = stops.get(symbol)
