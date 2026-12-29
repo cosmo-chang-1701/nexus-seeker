@@ -213,6 +213,28 @@ def _pending_lots(book: _Book, *, merge_tiers: bool) -> list[StockHolding]:
     return lots
 
 
+def _add_on_lots(book: _Book, held: Sequence[StockHolding]) -> list[StockHolding]:
+    """已持有標的的未消化加碼卡（stage >= 2），供市值與風險額度計入。
+
+    層級沿用持倉的生效層級（不取卡片層級，升級卡不得提早釋出 Tier 2 額度）。
+    """
+    open_lots = {_norm(lot.symbol): lot for lot in held if _is_open(lot.quantity)}
+    lots: list[StockHolding] = []
+    for card in book.cards:
+        base = open_lots.get(_norm(card.symbol))
+        if base is None or card.stage < 2:
+            continue
+        lot = _card_lot(card, base.tier)
+        entry = _positive(card.entry_price)
+        stop = _positive(card.stop_price)
+        # 停損高於進場價代表沒有虧損風險，非缺值
+        if lot.market_value is not None and entry is not None and stop is not None:
+            if stop > entry:
+                lot = replace(lot, open_risk=0.0)
+        lots.append(replace(lot, buy_and_hold=base.buy_and_hold, pending_add_on=True))
+    return lots
+
+
 async def check_stock_slot(
     user_id: int,
     symbol: str,
@@ -311,7 +333,8 @@ async def load_valued_lots(
         )
         prices: dict[str, Optional[float]] = {}
         lots: list[StockHolding] = []
-        for lot in _held_lots(book, _VALUATION_TIER_PRECEDENCE):
+        held = _held_lots(book, _VALUATION_TIER_PRECEDENCE)
+        for lot in held:
             symbol = _norm(lot.symbol)
             if (
                 (lot.buy_and_hold and lot.tier != PositionTier.TIER2_HTF_PROBE)
@@ -326,7 +349,11 @@ async def load_valued_lots(
             card_id = position.entry_card_id if position is not None else None
             entry_card = entry_cards.get(card_id) if card_id is not None else None
             lots.append(_value_lot(lot, prices[symbol], position, entry_card))
-        return (*lots, *_pending_lots(book, merge_tiers=False))
+        return (
+            *lots,
+            *_add_on_lots(book, held),
+            *_pending_lots(book, merge_tiers=False),
+        )
     except Exception:
         logger.warning(
             "個股持倉估值讀取失敗，視為未知 (user_id=%s)", user_id, exc_info=True
@@ -347,16 +374,13 @@ async def load_slot_counts(user_id: int) -> Optional[SlotCounts]:
 
 
 async def has_pending_card(user_id: int, symbol: str) -> Optional[bool]:
-    """回看期間內是否有 symbol 的未消化進場卡；讀取失敗回傳 None。"""
+    """回看期間內是否有 symbol 的未消化進場卡或未鏡像 T+1 實推；讀取失敗回傳 None。"""
     try:
-        cards = await asyncio.to_thread(
-            push_state.get_unconsumed_entry_cards,
-            user_id,
-            _ENTRY_CARD_MODE,
-            _since(_today()),
-        )
+        book = await asyncio.to_thread(_load_book, user_id, _today())
         target = _norm(symbol)
-        return any(_norm(card.symbol) == target for card in cards)
+        return target in book.unmirrored or any(
+            _norm(card.symbol) == target for card in book.cards
+        )
     except Exception:
         logger.warning(
             "進場卡讀取失敗，視為未知 (user_id=%s, symbol=%s)",

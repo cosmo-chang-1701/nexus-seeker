@@ -13,6 +13,10 @@ from market_analysis.push_engine.common import (
     CH4_ACTION_MACRO_KEEP,
     ExitDecision,
 )
+from market_analysis.push_engine.position_tiers import (
+    Tier2GateInputs,
+    evaluate_tier2_gate,
+)
 from market_analysis.push_engine.silence_gate import (
     CH4_EXEMPT_MIN_ADV_DOLLAR,
     CH4_EXEMPT_MIN_EARNINGS_HOURS,
@@ -40,6 +44,7 @@ from market_analysis.push_engine.silence_gate import (
     evaluate_ch4_macro_overnight_flatten,
     evaluate_silence_gate,
     signal_rank,
+    tier2_blackout,
 )
 
 SESSION = SessionContext(True, time(9, 30), time(16, 0))
@@ -742,3 +747,82 @@ def test_tier2_exemption_ends_at_t_plus_30m() -> None:
     assert not _gate(plain, _et(12, 29), events=cpi).allowed
     assert _gate(plain, _et(12, 30), events=cpi).allowed
     assert active_macro_event_names(cpi, _utc(_et(12, 30)), True) == ()
+
+
+def _tier2_gate_allows(
+    events: tuple[MacroEvent, ...], now: datetime, known: bool
+) -> bool:
+    inputs = Tier2GateInputs(
+        symbol="NVDA",
+        holdings=(),
+        nav=100_000.0,
+        regime="A",
+        hy_tier="NORMAL",
+        hy_oas_locked=False,
+        mdd_level="NORMAL",
+        escape_valve_status="INACTIVE",
+        has_long_stopout_today=False,
+        daily_active_trades=0,
+        w_positive=True,
+        d3_positive=True,
+        d_positive=True,
+        daily_close=101.0,
+        ema_21=100.0,
+        blackout=tier2_blackout(events, _utc(now), known),
+        today_et=now.date(),
+        earnings_date=None,
+        near_dte_share=0.1,
+    )
+    return evaluate_tier2_gate(inputs).allowed
+
+
+# 事件時間固定 16:00 ET
+_AGREEMENT_TIMES = {
+    "T-5h": _et(11, 0),
+    "T-4h": _et(12, 0),
+    "T": _et(16, 0),
+    "T+29m": _et(16, 29),
+    "T+30m": _et(16, 30),
+}
+
+
+@pytest.mark.parametrize("when", sorted(_AGREEMENT_TIMES))
+@pytest.mark.parametrize(
+    "name,known",
+    [
+        ("CPI", True),
+        ("Core PCE Price Index", True),
+        ("CPI and PCE", True),
+        ("FOMC 利率決策", True),
+        ("FOMC Minutes CPI", True),
+        ("CPI / Nonfarm Payrolls", True),
+        ("CPI", False),
+    ],
+)
+def test_tier2_gate_and_silence_gate_agree(name: str, known: bool, when: str) -> None:
+    now = _AGREEMENT_TIMES[when]
+    events = (_event(name, 16, 0),)
+    blackout = tier2_blackout(events, _utc(now), known)
+    terms = frozenset() if blackout is None else blackout.exempt_terms
+    blackout_reasons = [
+        r
+        for r in _gate(_tier2_req(terms), now, events=events, known=known).reasons
+        if "總經" in r
+    ]
+    assert _tier2_gate_allows(events, now, known) is (not blackout_reasons)
+
+
+def test_tier2_blackout_classifies_events() -> None:
+    events = (
+        _event("美國CPI年率", 14, 0),
+        _event("Core PCE Price Index", 14, 0),
+        _event("Nonfarm Payrolls", 14, 0),
+        _event("GDP", 14, 0),
+    )
+    blackout = tier2_blackout(events, _utc(_et(12, 0)), True)
+    assert blackout is not None
+    assert blackout.blocking == ("Nonfarm Payrolls",)
+    assert blackout.exempted == ("美國CPI年率", "Core PCE Price Index")
+    assert blackout.exempt_terms == frozenset({"CPI", "PCE"})
+    assert not blackout.exempt_terms & {ev.name for ev in events}
+    assert tier2_blackout(events, _utc(_et(12, 0)), False) is None
