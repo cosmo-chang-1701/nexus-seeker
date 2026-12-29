@@ -22,7 +22,13 @@ if TYPE_CHECKING:
 Channel = Literal["CH1", "STAGE0", "RS_LEADER", "CH4"]
 EntryStatus = Literal["ENTRY", "WATCH", "VETOED", "BLOCKED"]
 EntryKind = Literal[
-    "STANDARD", "SLOW_BULL_EXEMPT", "RETEST", "CH4_DUAL_RESONANCE", "CH4_PEAD"
+    "STANDARD",
+    "SLOW_BULL_EXEMPT",
+    "RETEST",
+    "CH4_DUAL_RESONANCE",
+    "CH4_PEAD",
+    "TIER2_BREAKOUT",
+    "TIER2_PULLBACK",
 ]
 Ch4Path = Literal["A", "B", "C"]
 WatchKind = Literal["RETEST_AMBUSH", "PIN_NOISE", "STO_PROVISIONAL_CAP"]
@@ -347,6 +353,8 @@ class EntryEvaluation:
     sto_cap_strike: Optional[float] = None
     macro_close_deadline_utc8: Optional[str] = None
     ch4_reduced_sizing: bool = False
+    # 日線 21 EMA（僅 Tier 2 進場卡顯示）
+    ema_21: Optional[float] = None
     sizing_note: Optional[str] = None
 
 

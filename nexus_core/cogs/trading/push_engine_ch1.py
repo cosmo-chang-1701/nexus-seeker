@@ -46,6 +46,8 @@
 - 進場股數與停損：四個通道在原有檢核與原股數籌資都通過後，一律經 `_size_entry_card`
   （`entry_sizing.py` 三取小＋日線停損，通道 2 沿用自身停損）。股數不高於原通道股數、停損不低於
   原通道停損；任一輸入缺值即不出卡。卡片、籌資帳本、進場卡帳本與同輪預留共用同一組數值。
+- Tier 2 進場卡（`push_engine_tier2.py`）：通道 1／3／4 對本輪全部標的評估完後，才以同一排序
+  再跑一輪；非 Tier 1 的進場卡在標的已有待登記進場卡時一律不送。
 """
 
 from __future__ import annotations
@@ -233,7 +235,7 @@ from services.push_engine_position_sync import (
     next_trading_day,
 )
 from services.pyramid_add_service import load_m65_hold
-from services.stock_slot_service import check_stock_slot
+from services.stock_slot_service import check_stock_slot, has_pending_card
 from services.wall_break_entry_service import funding_orders, ledger_quantities
 
 if TYPE_CHECKING:
@@ -1270,7 +1272,11 @@ class Ch1DryRunPhases:
     """通道 1／2／3／4 盤中自選評估與 OpEx 重估的乾跑階段。"""
 
     def __init__(self, host: PushEngineDryRunCog) -> None:
+        # 延遲匯入：Tier 2 模組在載入時會匯入本模組
+        from cogs.trading.push_engine_tier2 import Tier2EntryPhase
+
         self.host = host
+        self._tier2 = Tier2EntryPhase(host, self)
         self._last_eval: BoundedCache = BoundedCache(max_size=256)
         self._last_eval_ch2: BoundedCache = BoundedCache(max_size=256)
         self._first_trading_day_cache: BoundedCache = BoundedCache(max_size=16)
@@ -1427,6 +1433,11 @@ class Ch1DryRunPhases:
             slot = await check_stock_slot(user_id, symbol)
         if not slot.allowed:
             refusal = slot.reason
+        elif (
+            tier != PositionTier.TIER1_ATTACK
+            and await has_pending_card(user_id, symbol) is not False
+        ):
+            refusal = "已有待登記進場卡"
         elif any(
             leg.card_id == dedup_key for leg in funding.allocation.funding_ledger.legs
         ):
@@ -1607,7 +1618,8 @@ class Ch1DryRunPhases:
                 snapshots[symbol] = snap
             except Exception:
                 logger.exception(f"[PushEngineDryRun] {symbol} 確認期快照讀取失敗")
-        for score in rank_ch1_candidates(candidates):
+        ranked = rank_ch1_candidates(candidates)
+        for score in ranked:
             symbol = score.symbol
             try:
                 await self._emit_preflip_cards(
@@ -1636,6 +1648,15 @@ class Ch1DryRunPhases:
                     )
             except Exception:
                 logger.exception(f"[PushEngineDryRun] {symbol} 確認期評估失敗")
+        # Tier 2 排在通道 1／3／4 之後：全部標的評估完才開始，額度先給既有通道
+        for score in ranked:
+            symbol = score.symbol
+            try:
+                await self._tier2.evaluate_symbol(
+                    tick, symbol, sorted(watchers[symbol]), regime, snapshots[symbol]
+                )
+            except Exception:
+                logger.exception(f"[PushEngineDryRun] {symbol} Tier 2 評估失敗")
 
     def _reset_preflip(self, day: date) -> None:
         if day != self._preflip_day:
@@ -2478,15 +2499,18 @@ class Ch1DryRunPhases:
     ) -> None:
         """把已送出的 P1 進場卡寫入帳本；失敗只記日誌，絕不拋出（推播已送達）。
 
-        加碼卡（第 2／3 段）缺帳本列會重複出卡，故重試一次，仍失敗記 ERROR。
+        加碼卡（第 2／3 段）缺帳本列會重複出卡；Tier 2 卡缺帳本列則持股不會追蹤
+        8/21 EMA 退場並被當成 Tier 1。兩者皆重試一次，仍失敗記 ERROR。
         """
-        add_on = card.stage >= 2
-        for attempt in range(2 if add_on else 1):
+        must_record = (
+            card.stage >= 2 or card.position_tier == PositionTier.TIER2_HTF_PROBE.value
+        )
+        for attempt in range(2 if must_record else 1):
             try:
                 await push_state.record_entry_card(user_id, MODE, card)
                 return
             except Exception as exc:
-                log = logger.error if add_on and attempt == 1 else logger.warning
+                log = logger.error if must_record and attempt == 1 else logger.warning
                 log(
                     f"[PushEngineDryRun] 使用者 {user_id} 的 {card.symbol} 進場卡帳本寫入失敗: {exc}"
                 )
@@ -2502,6 +2526,7 @@ class Ch1DryRunPhases:
         stage: int,
         breakout_wall: Optional[float],
         ch4_path: Optional[str] = None,
+        position_tier: Optional[str] = None,
     ) -> Callable[[], Awaitable[None]]:
         """建立 `_gate_and_record(on_sent=...)` 用的回呼：僅在 DM 實際交付後寫帳本。"""
 
@@ -2535,7 +2560,9 @@ class Ch1DryRunPhases:
                 put_wall_at_entry=_pos(snap.put_wall),
                 breakout_wall=_pos(breakout_wall),
                 entry_low=_pos(snap.intraday_low),
-                position_tier=push_state.default_position_tier(channel),
+                position_tier=(
+                    position_tier or push_state.default_position_tier(channel)
+                ),
             )
             await self._record_entry_card(tick, user_id, card)
 
