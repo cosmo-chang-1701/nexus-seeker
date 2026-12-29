@@ -9,6 +9,7 @@ from typing import Any, Optional
 
 import pytest
 
+from market_analysis.push_engine.silence_gate import Tier2Blackout
 from market_analysis.push_engine.position_tiers import (
     CODE_BUY_AND_HOLD_SYMBOL,
     CODE_NO_PYRAMID_REGIME_B,
@@ -54,6 +55,12 @@ def holding(
     return StockHolding(symbol=symbol, tier=tier, market_value=value, **kw)
 
 
+def _blackout(
+    blocking: tuple[str, ...] = (), exempted: tuple[str, ...] = ()
+) -> Tier2Blackout:
+    return Tier2Blackout(blocking, exempted, frozenset())
+
+
 def gate_inputs(**changes: Any) -> Tier2GateInputs:
     base = Tier2GateInputs(
         symbol="NEW",
@@ -71,7 +78,7 @@ def gate_inputs(**changes: Any) -> Tier2GateInputs:
         d_positive=False,
         daily_close=101.0,
         ema_21=100.0,
-        active_blackout_events=(),
+        blackout=_blackout(),
         today_et=TODAY,
         earnings_date=TODAY + timedelta(days=30),
         near_dte_share=0.1,
@@ -201,9 +208,9 @@ def test_gate_baseline_allows() -> None:
         {"daily_close": 99.0},
         {"daily_close": math.nan},
         {"ema_21": None},
-        {"active_blackout_events": None},
-        {"active_blackout_events": ("FOMC 利率決策",)},
-        {"active_blackout_events": ("CPI", "Nonfarm Payrolls")},
+        {"blackout": None},
+        {"blackout": _blackout(blocking=("FOMC 利率決策",))},
+        {"blackout": _blackout(blocking=("Nonfarm Payrolls",), exempted=("CPI",))},
         {"earnings_date": TODAY + timedelta(days=2)},
     ],
 )
@@ -223,7 +230,7 @@ def test_vwap_m15_and_iv_do_not_veto() -> None:
 
 @pytest.mark.parametrize("name", ["Core PCE Price Index", "CPI MoM"])
 def test_pce_cpi_blackout_is_exempt(name: str) -> None:
-    decision = evaluate_tier2_gate(gate_inputs(active_blackout_events=(name,)))
+    decision = evaluate_tier2_gate(gate_inputs(blackout=_blackout(exempted=(name,))))
     assert decision.allowed
     assert FLAG_TIER2_MACRO_EXEMPT in decision.flags
 
@@ -632,3 +639,29 @@ def test_stop_min_width() -> None:
     ) == pytest.approx(99.0)
     for bad in (math.nan, True, 0.0, -1.0, 9.0):
         assert compute_tier2_stop(100.0, 2.0, 99.5, min_width_pct=bad) is None
+
+
+def _unfilled_add_on(symbol: str, tier: PositionTier) -> StockHolding:
+    """過期或未成交的加碼卡：股數、浮盈 R 皆未知。"""
+    return StockHolding(
+        symbol, tier, None, 1_000.0, open_risk=50.0, pending_add_on=True
+    )
+
+
+def test_upgrade_ignores_unfilled_add_on_card() -> None:
+    held = holding("UP", T2, unrealized_r=1.5)
+    holdings = (held, _unfilled_add_on("UP", T2))
+    assert evaluate_tier2_upgrade(upgrade_inputs(holdings=holdings)).allowed
+    only = (_unfilled_add_on("UP", T2),)
+    decision = evaluate_tier2_upgrade(upgrade_inputs(holdings=only))
+    assert decision.code == "BLOCK_NOT_TIER2"
+    # 仍計入名目與風險額度
+    assert tier2_remaining_budget(holdings, NAV, "A") == pytest.approx(3_500.0)
+    assert tier2_remaining_risk(holdings, NAV) == pytest.approx(350.0)
+
+
+def test_weakest_ranking_ignores_unfilled_add_on_card() -> None:
+    holdings = (holding("LOW", unrealized_r=-0.5), holding("HIGH", unrealized_r=1.0))
+    with_add_on = (*holdings, _unfilled_add_on("HIGH", T1))
+    assert rank_weakest_tier1(with_add_on) == ("LOW", "HIGH")
+    assert rank_weakest_tier1((_unfilled_add_on("GONE", T1),)) == ()

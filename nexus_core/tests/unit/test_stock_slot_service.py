@@ -90,6 +90,7 @@ async def _card(
     entry_price: float | None = None,
     stop_price: float | None = None,
     target_shares: int | None = None,
+    stage: int | None = None,
 ) -> None:
     today = datetime.now(market_time.ny_tz).date()
     await push_state.record_entry_card(
@@ -98,7 +99,13 @@ async def _card(
         push_state.EntryCard(
             symbol=symbol,
             channel=channel,
-            stage=1 if channel == push_state.CHANNEL_CH1 else 0,
+            stage=(
+                stage
+                if stage is not None
+                else 1
+                if channel == push_state.CHANNEL_CH1
+                else 0
+            ),
             sent_trade_date=(today - timedelta(days=days_ago)).isoformat(),
             source=push_state.SOURCE_ENGINE_P1,
             position_tier=tier,
@@ -526,3 +533,53 @@ async def test_short_position_has_no_risk_or_r(db_conn: Any) -> None:
     assert lots is not None
     (lot,) = lots
     assert (lot.market_value, lot.open_risk, lot.unrealized_r) == (-550.0, None, None)
+
+
+async def test_has_pending_card_sees_unmirrored_t1_send(db_conn: Any) -> None:
+    _send(db_conn, "TSM")
+    _send(db_conn, "AMD", days_ago=5)
+    assert await has_pending_card(_USER, "tsm") is True
+    assert await has_pending_card(_USER, "AMD") is False
+    with patch.object(
+        push_state, "get_t1_p1_sends", side_effect=sqlite3.OperationalError("boom")
+    ):
+        assert await has_pending_card(_USER, "TSM") is None
+
+
+async def test_pending_add_on_card_keeps_held_tier_and_counts_value(
+    db_conn: Any,
+) -> None:
+    _add(db_conn, "TSM", metadata=json.dumps({"quantity": 10}))
+    await _position("TSM", tier="TIER2_HTF_PROBE", stop_price=95.0)
+    await _card(
+        "TSM",
+        tier="TIER1_ATTACK",
+        stage=2,
+        entry_price=100.0,
+        stop_price=90.0,
+        target_shares=4,
+    )
+    lots = await load_valued_lots(_USER, _price)
+    assert lots is not None
+    held, add_on = lots
+    assert (held.tier, add_on.tier) == (_TIER2, _TIER2)
+    assert not held.pending_add_on
+    assert add_on.pending_add_on
+    assert (add_on.quantity, add_on.unrealized_r) == (None, None)
+    assert (add_on.market_value, add_on.open_risk) == (400.0, 40.0)
+    assert tier2_remaining_budget(lots, 100_000.0, "A") == pytest.approx(3_500.0)
+    assert await load_slot_counts(_USER) == SlotCounts(tier1=0, tier2=1, probe=0)
+
+
+async def test_pending_add_on_stop_above_entry_has_zero_risk(db_conn: Any) -> None:
+    _add(db_conn, "TSM", buy_and_hold=1)
+    await _card("TSM", stage=2, entry_price=100.0, stop_price=105.0, target_shares=4)
+    await _card("TSM", stage=3, days_ago=2)
+    lots = await load_valued_lots(_USER, _price)
+    assert lots is not None
+    add_ons = [lot for lot in lots if lot.pending_add_on]
+    assert [(a.market_value, a.open_risk) for a in add_ons] == [
+        (400.0, 0.0),
+        (None, None),
+    ]
+    assert all(a.buy_and_hold for a in add_ons)
