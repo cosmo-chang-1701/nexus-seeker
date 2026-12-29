@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable
 from datetime import date, datetime, timedelta, timezone
-from typing import Any
+from typing import Any, TypeVar
 
 import config
 import database
@@ -53,8 +54,15 @@ from services.notification_dispatcher import notify, notify_many
 
 logger = logging.getLogger(__name__)
 
+_T = TypeVar("_T")
+
 _REGIME_PENDING_TAG = "｜待收盤確認"
 _CLOSE_NOT_WRITTEN_LINE = "今日收盤體制尚未寫入，下一交易日 10:00 依最新收盤判定"
+
+# Tier 2 狀態行的讀取逾時；逾時視為未知（關閉）
+_TIER2_QUOTE_TIMEOUT_SECONDS = 10.0
+_TIER2_READ_TIMEOUT_SECONDS = 30.0
+_TIER2_REGIME_B_LINE = "體制 B｜SPY/QQQ 底倉（HY OAS 🟢 開放 Tier 2 ≤ 5%）"
 
 
 def _format_allocation_line(allocation: UserAllocation) -> str:
@@ -275,6 +283,129 @@ class AnalystAgent(commands.Cog):
             )
             return ["配置目標：資料不足"]
 
+    async def _build_tier2_status_lines(
+        self, uid: int, regime: str, hy_state: HyOasState
+    ) -> list[str]:
+        """組裝帳戶層 Tier 2 狀態與個股槽位行（永不拋例外；任一讀取失敗視為關閉）。
+
+        各項讀取併行、各自設逾時；HY OAS 尚無任何 FRED 資料日時視為未知。
+        體制 B 且 Tier 2 開放時，前面多一行底倉說明。
+        推播引擎另要求近期的收盤 MDD 讀值，故本行顯示開放時，實際進場仍可能被拒。
+        """
+        try:
+            from database import push_engine_state as push_state
+            from market_analysis.escape_valve import (
+                STATUS_ACTIVE_COOLDOWN,
+                STATUS_INACTIVE,
+                EscapeValveStatus,
+            )
+            from market_analysis.push_engine.position_tiers import (
+                MAX_STOCK_SLOTS,
+                evaluate_tier2_account,
+                format_tier2_account_line,
+            )
+            from services import (
+                escape_valve_service,
+                market_data_service,
+                mdd_guard_service,
+            )
+            from services.account_snapshot import load_account_snapshot
+            from services.stock_slot_service import load_slot_counts, load_valued_lots
+
+            today = datetime.now(ny_tz).date()
+            session_date = today.isoformat()
+
+            async def _or_none(what: str, read: Awaitable[_T]) -> _T | None:
+                try:
+                    return await asyncio.wait_for(
+                        read, timeout=_TIER2_READ_TIMEOUT_SECONDS
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"[AnalystAgent] uid={uid} {what}讀取失敗: {type(e).__name__}"
+                    )
+                    return None
+
+            async def _mdd_level() -> str | None:
+                view = await mdd_guard_service.get_effective_mdd_view(uid, today)
+                # 從未評估過回撤時，燈號預設值不可當成常態
+                if view.last_dd is None or view.last_eval_trade_date is None:
+                    return None
+                return view.state
+
+            async def _valve_status() -> EscapeValveStatus:
+                block = await escape_valve_service.get_escape_valve_entry_block(uid)
+                return STATUS_INACTIVE if block is None else STATUS_ACTIVE_COOLDOWN
+
+            async def _daily() -> tuple[bool, int]:
+                stopout = await asyncio.to_thread(
+                    push_state.has_long_stopout_any_mode, uid, session_date
+                )
+                state = await asyncio.to_thread(
+                    push_state.get_daily_state,
+                    uid,
+                    push_state.MODE_DRY_RUN,
+                    session_date,
+                )
+                return stopout, state.active_trades_today
+
+            async def _price_of(symbol: str) -> float | None:
+                quote = await asyncio.wait_for(
+                    market_data_service.get_quote(symbol),
+                    timeout=_TIER2_QUOTE_TIMEOUT_SECONDS,
+                )
+                return quote.get("c") if quote else None
+
+            (
+                mdd_level,
+                valve_status,
+                daily,
+                holdings,
+                account,
+                counts,
+            ) = await asyncio.gather(
+                _or_none("MDD 狀態", _mdd_level()),
+                _or_none("逃生閥", _valve_status()),
+                _or_none("當日交易紀錄", _daily()),
+                _or_none("持倉估值", load_valued_lots(uid, _price_of)),
+                _or_none("NAV ", load_account_snapshot(self.bot, uid, need_nav=True)),
+                _or_none("個股槽位", load_slot_counts(uid)),
+            )
+
+            # 尚無 FRED 資料日的初始狀態雖標示可用，仍視為未知
+            hy_known = hy_state.data_available and hy_state.last_fred_date is not None
+            account_decision = evaluate_tier2_account(
+                regime=regime,
+                hy_tier=hy_state.effective_tier if hy_known else None,
+                hy_oas_locked=hy_state.hysteresis_locked if hy_known else None,
+                mdd_level=mdd_level,
+                escape_valve_status=valve_status,
+                has_long_stopout_today=None if daily is None else daily[0],
+                daily_active_trades=None if daily is None else daily[1],
+            )
+            tier2_line = format_tier2_account_line(
+                account_decision,
+                holdings,
+                None if account is None else account.nav,
+                regime,
+                cards_enabled=config.TIER2_ENTRY_CARDS_ENABLED,
+            )
+            lines = [tier2_line]
+            if regime == "B" and tier2_line.startswith("Tier 2：開放"):
+                lines.insert(0, _TIER2_REGIME_B_LINE)
+
+            slot_line = "個股槽位 未知"
+            if counts is not None:
+                slot_line = f"個股槽位 {counts.total}/{MAX_STOCK_SLOTS}"
+                if counts.total >= MAX_STOCK_SLOTS:
+                    slot_line += "（已滿，暫停新開個股）"
+            return [*lines, slot_line]
+        except Exception as e:
+            logger.warning(
+                f"[AnalystAgent] uid={uid} 組裝 Tier 2 狀態失敗: {type(e).__name__}"
+            )
+            return ["Tier 2：關閉（0%）｜狀態讀取失敗", "個股槽位 未知"]
+
     async def _build_regime_status_field(
         self, uid: int, *, hy_state: HyOasState | None = None
     ) -> tuple[str, str, bool] | None:
@@ -395,6 +526,9 @@ class AnalystAgent(commands.Cog):
                     *hy_lines,
                     mode_line,
                     regime_line,
+                    *await self._build_tier2_status_lines(
+                        uid, decision.regime, resolved_hy_state
+                    ),
                     switches_line,
                     *await self._build_shared_target_lines(uid),
                     buffer_line,
