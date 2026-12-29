@@ -1679,6 +1679,7 @@ def test_module_writes_only_through_push_engine_state_writers() -> None:
         "set_cooldown",
         "schedule_action",
         "update_action_status",
+        "update_action_reason",
         "upsert_sto_cap",
         "unlock_weekly_sto_caps",
         "claim_active_trade",

@@ -135,6 +135,7 @@ from market_analysis.push_engine.card_payload import (
     build_long_stopout_lock_card,
     build_p0_card,
     build_regime_c_card,
+    build_schedule_card,
 )
 from market_analysis.push_engine.clock import (
     ET_TZ,
@@ -163,7 +164,13 @@ from market_analysis.push_engine.exits_positions import (
     BREAKDOWN_SWING_LOOKBACK_SESSIONS,
     CH4_ACTION_TRAILING_STOP,
     PRICE_EPS,
+    TIER2_EMA8_ACT_ACTION,
+    TIER2_EMA8_WATCH_ACTION,
+    TIER2_EMA21_EXIT_ACTION,
     StopOrderView,
+    Tier2EmaKind,
+    append_tier2_cc_reason,
+    build_tier2_ema21_exit_decision,
     compute_sma_10,
     detect_long_stop_touches,
     evaluate_ch4_breakeven_lock,
@@ -174,8 +181,11 @@ from market_analysis.push_engine.exits_positions import (
     evaluate_rs_leader_regime_exit,
     evaluate_stage0_time_stop,
     evaluate_tail_confirmation,
+    evaluate_tier2_ema_exit,
     is_ch4_profit_protected,
+    tier2_ema8_card_lines,
 )
+from market_analysis.push_engine.position_tiers import PositionTier
 from market_analysis.push_engine.router import (
     RegimeDecision,
     route_regime,
@@ -204,6 +214,7 @@ from market_analysis.push_engine.silence_gate import (
     evaluate_ch4_macro_overnight_flatten,
     evaluate_silence_gate,
 )
+from market_analysis.push_engine.tier2_signal import ema_series
 from market_analysis.push_engine.sto_cap import (
     StoCapRecord,
     review_sto_cap_post_market,
@@ -226,6 +237,7 @@ from services.intraday_scanner_gate import filter_scanner_users
 from services.llm_service import is_memory_safe
 from services.market_data_service.quote import get_quote
 from services.notification_dispatcher import notify
+from services.tier2_inputs_service import load_tier2_daily_bars
 
 logger = logging.getLogger(__name__)
 
@@ -272,6 +284,7 @@ EVENT_OVERDUE = "OVERDUE_ACTION"
 EVENT_DATA_GAP = "EXIT_DATA_INVALID"
 EVENT_CH4_MACRO_KEEP = "CH4_MACRO_KEEP"
 EVENT_CH4_TRAILING = "CH4_TRAILING_STOP"
+EVENT_TIER2_EMA8 = "TIER2_EMA8_WATCH"
 # 僅掃描控制面與日結去重所需的事件類別，避免高頻 CH1 / OPEX_REEVAL 列填滿 LOG_SCAN_LIMIT
 _CONTROL_EVENT_KINDS: tuple[str, ...] = (
     EVENT_REGIME,
@@ -282,6 +295,7 @@ _CONTROL_EVENT_KINDS: tuple[str, ...] = (
     EVENT_OPEX_ARCHIVE,
     EVENT_CH4_MACRO_KEEP,
     EVENT_CH4_TRAILING,
+    EVENT_TIER2_EMA8,
 )
 
 # ── tick 排程（美東 ET）────────────────────────────────────────────────
@@ -374,6 +388,17 @@ def _finite_number_or_str(value: object) -> Optional[float]:
             return None
         return result if math.isfinite(result) else None
     return _finite(value)
+
+
+def _quote_et_date(raw: object) -> Optional[date]:
+    """報價 `t`（epoch 秒）→ 美東日期；缺值、非正值或超出範圍回 None。"""
+    stamp = _finite(raw)
+    if stamp is None or stamp <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(stamp, tz=ET_TZ).date()
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _json_safe(value: object) -> Optional[float]:
@@ -595,6 +620,9 @@ class _Tick:
     log_failed: bool = False
     momentum: dict[str, Optional[float]] = field(default_factory=dict)
     quotes: dict[str, Optional[float]] = field(default_factory=dict)
+    # 當日最低價與報價時間的美東日期（與 quotes 同一次報價取得）
+    day_lows: dict[str, Optional[float]] = field(default_factory=dict)
+    quote_dates: dict[str, Optional[date]] = field(default_factory=dict)
     daily: dict[int, DailyCounters] = field(default_factory=dict)
     # 現金情境（A／B）：通道掃描載入帳戶後寫入；缺值一律按 A
     cash_scenarios: dict[int, CashScenario] = field(default_factory=dict)
@@ -1056,13 +1084,22 @@ class PushEngineDryRunCog(commands.Cog):
         key = symbol.upper()
         if key not in tick.quotes:
             price: Optional[float] = None
+            day_low: Optional[float] = None
+            quote_date: Optional[date] = None
             try:
                 quote = await get_quote(key)
                 value = _finite(quote.get("c")) if isinstance(quote, dict) else None
                 price = value if value is not None and value > 0 else None
+                low = _finite(quote.get("l")) if isinstance(quote, dict) else None
+                day_low = low if low is not None and low > 0 else None
+                quote_date = _quote_et_date(
+                    quote.get("t") if isinstance(quote, dict) else None
+                )
             except Exception as exc:
                 logger.warning(f"[PushEngineDryRun] 取得 {key} 報價失敗: {exc}")
             tick.quotes[key] = price
+            tick.day_lows[key] = day_low
+            tick.quote_dates[key] = quote_date
         return tick.quotes[key]
 
     async def _underlying_momentum(
@@ -3159,6 +3196,9 @@ class PushEngineDryRunCog(commands.Cog):
         swing_cache: dict[str, Optional[float]] = {}
         holdings_cache: dict[int, dict[str, Any]] = {}
         retry_needed = False
+        # 供後段 Tier 2 EMA 檢核使用：開倉日與本輪盤後破底觸發的部位
+        opened_raws: dict[tuple[int, str], Any] = {}
+        breakdown_triggered: set[tuple[int, str]] = set()
 
         for user_id, pos in user_positions:
             symbol = pos.symbol.upper()
@@ -3172,6 +3212,7 @@ class PushEngineDryRunCog(commands.Cog):
                             for r in rows
                         }
                     opened_raw = holdings_cache[user_id].get(symbol)
+                opened_raws[(user_id, symbol)] = opened_raw
                 days = await asyncio.to_thread(
                     _holding_trading_days, opened_raw, tick.trade_date
                 )
@@ -3289,6 +3330,7 @@ class PushEngineDryRunCog(commands.Cog):
                         swing_cache[symbol],
                     )
                     if bd_dec.should_act:
+                        breakdown_triggered.add((user_id, symbol))
                         extra_reasons: tuple[str, ...] = ()
                         if bd_dec.schedule_next_day:
                             try:
@@ -3331,8 +3373,268 @@ class PushEngineDryRunCog(commands.Cog):
                 logger.exception(
                     f"[PushEngineDryRun] 使用者 {user_id} {symbol} 盤後持倉檢核失敗"
                 )
+        # 另起一輪：上面破底分支的 continue 不得讓 Tier 2 的 EMA 出場被略過
+        for user_id, pos in user_positions:
+            if (
+                pos.channel != push_state.CHANNEL_CH1
+                or pos.position_tier != PositionTier.TIER2_HTF_PROBE.value
+            ):
+                continue
+            key = (user_id, pos.symbol.upper())
+            try:
+                if await self._evaluate_tier2_ema_post_close(
+                    tick,
+                    user_id,
+                    pos,
+                    opened_date=_parse_acquired_date(
+                        opened_raws.get(key, pos.opened_trade_date)
+                    ),
+                    next_date=next_date,
+                    breakdown_triggered=key in breakdown_triggered,
+                ):
+                    retry_needed = True
+            except Exception:
+                failures += 1
+                logger.exception(
+                    f"[PushEngineDryRun] 使用者 {user_id} {key[1]} Tier 2 EMA 出場檢核失敗"
+                )
         if failures == 0 and not retry_needed:
             self._mark_node(NODE_POS_VERIFY, tick)
+
+    # ── Tier 2 日線 8／21 EMA 出場 ──────────────────────────────────────
+    async def _tier2_cc_flag(self, user_id: int, symbol: str) -> Optional[bool]:
+        """備兌旗標；無紀錄或讀取失敗回 None（提醒文字走保守版本）。"""
+        try:
+            flags = await asyncio.to_thread(push_state.get_cc_flags, user_id, MODE)
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取使用者 {user_id} 備兌旗標失敗: {exc}"
+            )
+            return None
+        return flags.get(symbol)
+
+    async def _ensure_tier2_cc_reason(
+        self, user_id: int, symbol: str, next_date: date
+    ) -> bool:
+        """次日清倉排程列補上備兌提醒（破底先寫入的列沒有）；回傳 True 代表須重試。
+
+        只用於 Tier 2 部位：提醒卡與執行卡只印排程列的 `reason`。
+        """
+        flag = await self._tier2_cc_flag(user_id, symbol)
+        if flag is False:
+            return False
+        try:
+            actions = await asyncio.to_thread(
+                push_state.get_actions_for_date, MODE, next_date.isoformat()
+            )
+            for action in actions:
+                if (
+                    action.user_id != user_id
+                    or action.symbol.upper() != symbol
+                    or action.action_kind != push_state.ACTION_BREAKDOWN_EXECUTE
+                ):
+                    continue
+                reason = append_tier2_cc_reason(action.reason, flag)
+                if reason is None:
+                    continue
+                if await push_state.update_action_reason(action.id, reason) <= 0:
+                    return True
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} {symbol} 排程列補備兌提醒失敗: {exc}"
+            )
+            return True
+        return False
+
+    async def _evaluate_tier2_ema_post_close(
+        self,
+        tick: _Tick,
+        user_id: int,
+        pos: push_state.EnginePosition,
+        *,
+        opened_date: Optional[date],
+        next_date: date,
+        breakdown_triggered: bool,
+    ) -> bool:
+        """單一 Tier 2 部位的盤後 EMA 檢核；回傳 True 代表本節點須在視窗內重試。
+
+        盤後破底 P0 僅在「確認送達」後才取代 21 EMA 出場；觀察卡則在破底觸發時不出。
+        """
+        symbol = pos.symbol.upper()
+        breakdown_delivered = False
+        try:
+            breakdown_delivered = await self._was_delivered(
+                f"push_live_pos_exit_{user_id}_{symbol}_VERIFY_BREAKDOWN_EXECUTE_{tick.date_text}"
+            )
+        except _LogUnavailable:
+            pass  # 是否送達未知：不得因此略過出場
+        retry = False
+        if breakdown_triggered or breakdown_delivered:
+            retry = await self._ensure_tier2_cc_reason(user_id, symbol, next_date)
+        if breakdown_delivered:
+            return retry
+
+        bars = await load_tier2_daily_bars(symbol, tick.trade_date)
+        close_price = await self._last_price(tick, symbol)
+        quote_date = tick.quote_dates.get(symbol)
+        if quote_date is not None and quote_date != tick.trade_date:
+            logger.warning(
+                f"[PushEngineDryRun] {symbol} 報價日期 {quote_date} 非本交易日，Tier 2 視為缺值"
+            )
+            close_price = None
+        closes: list[float] = []
+        dates: list[date] = []
+        lows: list[Optional[float]] = []
+        if bars is not None and close_price is not None:
+            closes = [*bars.closes, close_price]
+            dates = [*bars.dates, tick.trade_date]
+            lows = [*bars.lows, tick.day_lows.get(symbol)]
+        result = evaluate_tier2_ema_exit(
+            closes,
+            ema_series(closes, 8),
+            ema_series(closes, 21),
+            dates,
+            lows,
+            opened_date,
+            pos.stop_price,
+            pos.shares,
+        )
+
+        if result.kind is Tier2EmaKind.DATA_GAP:
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} {symbol} Tier 2 EMA 出場檢核缺日線或收盤價，稍後重試"
+            )
+            await self._record_data_gap(
+                tick,
+                NODE_POS_VERIFY,
+                user_id,
+                symbol,
+                ExitDecision(
+                    symbol=symbol,
+                    action=TIER2_EMA21_EXIT_ACTION,
+                    priority="NONE",
+                    should_act=False,
+                    reasons=(),
+                    notes=(f"{symbol} Tier 2 日線／收盤價資料無效，無法評估 EMA 出場",),
+                ),
+            )
+            return True
+        if result.kind is Tier2EmaKind.EXIT_21:
+            retry_exit = await self._emit_tier2_ema21_exit(
+                tick,
+                user_id,
+                pos,
+                build_tier2_ema21_exit_decision(
+                    symbol, result, await self._tier2_cc_flag(user_id, symbol)
+                ),
+                next_date,
+            )
+            # 排程列可能由破底或前一輪（旗標不同）先寫入
+            retry_cc = await self._ensure_tier2_cc_reason(user_id, symbol, next_date)
+            return retry_exit or retry_cc
+        if result.kind is Tier2EmaKind.NONE or breakdown_triggered:
+            return retry
+        if result.kind is Tier2EmaKind.LOG_8:
+            logger.info(
+                f"[PushEngineDryRun] 使用者 {user_id} {symbol} 連續 {result.streak} 日低於 8 EMA（僅記錄）"
+            )
+            return False
+
+        # WATCH_8／ACT_8：以持久去重鍵確認送達，未送達須重試
+        dedup_key = f"push_live_tier2_ema8_{user_id}_{symbol}_{tick.date_text}"
+        if await self._log_rows(tick) is None:
+            return True
+        try:
+            if await self._was_delivered(dedup_key):
+                return False
+        except _LogUnavailable:
+            return True
+        is_act = result.kind is Tier2EmaKind.ACT_8
+        lines = tier2_ema8_card_lines(
+            result, await self._tier2_cc_flag(user_id, symbol)
+        )
+        card_obj = build_schedule_card(
+            f"[盤後掃描] Tier 2 8 EMA {'處置' if is_act else '觀察'}｜{symbol}",
+            lines,
+            tick.now_et,
+        )
+        card = card_obj.to_dict()
+        card["action"] = TIER2_EMA8_ACT_ACTION if is_act else TIER2_EMA8_WATCH_ACTION
+        await self._gate_and_record(
+            tick,
+            user_id,
+            SignalRequest(
+                priority="P2",
+                kind="SCHEDULED_EXECUTION",
+                symbol=symbol,
+                channel=pos.channel,
+            ),
+            event_kind=EVENT_TIER2_EMA8,
+            reasons=lines,
+            payload=card,
+            channel=pos.channel,
+            embed=build_push_schedule_embed(card_obj),
+            notif_channel="push_engine_p2_watch",
+            dedup_key=dedup_key,
+        )
+        try:
+            return not await self._was_delivered(dedup_key)
+        except _LogUnavailable:
+            return True
+
+    async def _emit_tier2_ema21_exit(
+        self,
+        tick: _Tick,
+        user_id: int,
+        pos: push_state.EnginePosition,
+        decision: ExitDecision,
+        next_date: date,
+    ) -> bool:
+        """排程次日全數出清並發 P0；回傳 True 代表尚未確認送達、須重試。"""
+        symbol = pos.symbol.upper()
+        try:
+            build_p0_card(decision, tick.now_et)
+        except CardRefused as exc:
+            logger.warning(
+                f"[PushEngineDryRun] Tier 2 21 EMA 出場卡被拒絕 ({symbol}): {exc}"
+            )
+            return True
+        if await self._log_rows(tick) is None:
+            return True
+        # 排程列已存在（前一輪已寫入或破底已排程）仍要發 P0：未送達不得沉默
+        await push_state.schedule_action(
+            user_id,
+            MODE,
+            symbol,
+            push_state.ACTION_BREAKDOWN_EXECUTE,
+            "；".join(decision.reasons),
+            tick.date_text,
+            next_date.isoformat(),
+        )
+        dedup_key = f"push_live_pos_exit_{user_id}_{symbol}_VERIFY_{decision.action}_{tick.date_text}"
+        outcome = await self._emit_pos_exit_p0_once(
+            tick,
+            user_id,
+            symbol,
+            pos.channel,
+            decision,
+            dedup_key=dedup_key,
+            extra_reasons=(f"排程於 {next_date.isoformat()} 全數出清",),
+        )
+        if outcome == "LOG_UNAVAILABLE":
+            return True
+        try:
+            if await self._was_delivered(dedup_key):
+                return False
+        except _LogUnavailable:
+            pass
+        # 清掉記憶體記號，下一個 tick 才會重送
+        seen_key = (
+            f"{tick.date_text}:{user_id}:{symbol}:{pos.channel}:{decision.action}"
+        )
+        if seen_key in self._pos_exit_seen:
+            del self._pos_exit_seen[seen_key]
+        return True
 
     async def _ch4_verify_node(self, tick: _Tick) -> None:
         if self._node_done(NODE_CH4_VERIFY, tick):
