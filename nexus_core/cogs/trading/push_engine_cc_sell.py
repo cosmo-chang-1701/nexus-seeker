@@ -183,6 +183,38 @@ class CcSellPhase:
         ]
         if not targets:
             return
+        # 今日排定全數出清（破底／時間停損）的標的不賣 CC；讀取失敗本輪略過該使用者
+        try:
+            actions = await asyncio.to_thread(
+                push_state.get_actions_for_date,
+                MODE,
+                tick.date_text,
+                (
+                    push_state.ACTION_STATUS_PENDING,
+                    push_state.ACTION_STATUS_REMINDED,
+                    push_state.ACTION_STATUS_EXECUTED,
+                ),
+            )
+        except Exception as exc:
+            self._log_failure(
+                f"{tick.date_text}:{user_id}:actions",
+                f"[PushEngineCcSell] 使用者 {user_id} 排程讀取失敗，略過本輪",
+                exc,
+            )
+            return
+        exiting = {
+            a.symbol.upper()
+            for a in actions
+            if a.user_id == user_id
+            and a.action_kind
+            in (
+                push_state.ACTION_BREAKDOWN_EXECUTE,
+                push_state.ACTION_CH4_TIME_STOP,
+            )
+        }
+        targets = [p for p in targets if p.symbol.upper() not in exiting]
+        if not targets:
+            return
         rows = await asyncio.to_thread(host_mod._read_holdings_strict, user_id)
         quantities: dict[str, float] = {}
         for row in rows:

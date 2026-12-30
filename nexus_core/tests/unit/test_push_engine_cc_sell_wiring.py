@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import AsyncMock, patch
@@ -485,3 +485,59 @@ async def test_phase_cc_sell_follows_phase_ch1(h: Harness) -> None:
     ):
         await h.new_cog().run_tick(at(date(2026, 12, 2), 12, 0))
     assert order == ["ch1", "cc_sell"]
+
+
+# ── 今日排定全數出清的標的不賣 CC ──────────────────────────────────────
+@pytest.mark.parametrize(
+    "kind", [push_state.ACTION_BREAKDOWN_EXECUTE, push_state.ACTION_CH4_TIME_STOP]
+)
+@pytest.mark.parametrize(
+    "status",
+    [
+        push_state.ACTION_STATUS_PENDING,
+        push_state.ACTION_STATUS_REMINDED,
+        push_state.ACTION_STATUS_EXECUTED,
+    ],
+)
+async def test_exit_scheduled_today_suppresses_cc_card(
+    cc: CcEnv, kind: str, status: str
+) -> None:
+    cc.base.add_action(1, symbol=SYMBOL, kind=kind, status=status)
+    await run_at(cc, cc.base.new_cog())
+    assert not cc.notify_calls()
+    assert not cc.expiry_calls
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"status": push_state.ACTION_STATUS_CANCELLED},
+        {"user_id": 2},
+        {"symbol": "AMD"},
+        {"kind": push_state.ACTION_CC_CLOSE},
+        {"execute": WED + timedelta(days=1)},
+    ],
+    ids=["cancelled", "other_user", "other_symbol", "other_kind", "tomorrow"],
+)
+async def test_unrelated_action_does_not_suppress_cc_card(
+    cc: CcEnv, overrides: dict[str, Any]
+) -> None:
+    action: dict[str, Any] = {
+        "symbol": SYMBOL,
+        "kind": push_state.ACTION_BREAKDOWN_EXECUTE,
+    }
+    action.update(overrides)
+    cc.base.add_action(1, **action)
+    await run_at(cc, cc.base.new_cog())
+    assert len(cc.notify_calls()) == 1
+
+
+async def test_unreadable_schedule_skips_the_user_this_round(cc: CcEnv) -> None:
+    cog = cc.base.new_cog()
+    with patch.object(
+        push_state, "get_actions_for_date", side_effect=RuntimeError("db")
+    ):
+        await run_at(cc, cog)
+    assert not cc.notify_calls()
+    await run_at(cc, cog, 12, 5)
+    assert len(cc.notify_calls()) == 1

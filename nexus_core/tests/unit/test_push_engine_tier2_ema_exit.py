@@ -227,6 +227,11 @@ def _calls(h: Harness, key: str) -> list[Any]:
     ]
 
 
+def _short_call(h: Harness) -> None:
+    """登記部位裡有一口進行中的 NVDA 賣出買權（備兌提醒依此判定）。"""
+    h.portfolio[1] = [(1, "NVDA", "call", "2026-12-31", 120.0, 0.0, -1.0)]
+
+
 async def _node_done(cog: Any) -> bool:
     tick = await _tick_at(cog, at(WED, 16, 27))
     return bool(cog._node_done(mod.NODE_POS_VERIFY, tick))
@@ -268,7 +273,7 @@ async def test_ema21_break_schedules_sends_p0_and_execution_card_has_cc(
     h: Harness,
 ) -> None:
     await _position()
-    await push_state.set_cc_flag(1, push_state.MODE_DRY_RUN, "NVDA", True)
+    _short_call(h)
     _market(h, 80.0)
 
     cog = h.new_cog()
@@ -360,7 +365,7 @@ async def test_undelivered_breakdown_does_not_suppress_ema21_exit(h: Harness) ->
         return True
 
     notify.side_effect = _deliver
-    await push_state.set_cc_flag(1, push_state.MODE_DRY_RUN, "NVDA", True)
+    _short_call(h)
     with _stored_actions(h), _loader(_bars()), _breakdown_history():
         await h.new_cog().run_tick(at(WED, 16, 17, 30))
         await h.new_cog().run_tick(at(WED, 16, 22, 30))
@@ -371,7 +376,7 @@ async def test_undelivered_breakdown_does_not_suppress_ema21_exit(h: Harness) ->
 
 async def test_delivered_breakdown_execution_still_warns_about_cc(h: Harness) -> None:
     await _position()
-    await push_state.set_cc_flag(1, push_state.MODE_DRY_RUN, "NVDA", True)
+    _short_call(h)
     _market(h, 80.0)
     h.holding_days = 2
     with _stored_actions(h), _loader(_bars()), _breakdown_history():
@@ -386,6 +391,14 @@ async def test_cc_append_failure_keeps_p0_and_retries(h: Harness) -> None:
     await _position()
     _market(h, 80.0)
     h.holding_days = 2
+    h.portfolio[1] = RuntimeError("db")  # 部位讀不到：提醒走條件句
+    # 排程列已由先前版本寫入、內容沒有備兌提醒
+    h.add_action(
+        1, symbol="NVDA", kind=push_state.ACTION_BREAKDOWN_EXECUTE, execute=THU
+    )
+    h.scheduled_keys.add(
+        (1, "NVDA", push_state.ACTION_BREAKDOWN_EXECUTE, THU.isoformat())
+    )
     cog = h.new_cog()
     with _stored_actions(h), _loader(_bars()), _breakdown_history():
         with patch.object(
@@ -433,6 +446,7 @@ async def test_ema8_streak_cards(
 ) -> None:
     await _position()
     _market(h, close)
+    h.portfolio[1] = RuntimeError("db")  # 部位讀不到：提醒走條件句
     cog = h.new_cog()
     with _loader(_bars(tail)):
         await cog.run_tick(at(WED, 16, 17, 30))

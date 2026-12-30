@@ -389,8 +389,25 @@ $$
 
 - **停損建議**：只有跌破日（連續段首日）低點有效、低於本日收盤且高於現有停損（或現有停損未知）時才建議移動；停損未知時卡片註明「請勿下調任何既有停損」。8 EMA 卡走 `push_engine_p2_watch`，去重鍵 `push_live_tier2_ema8_{user_id}_{symbol}_{date}`，確認送達前視窗內重試。
 - **破底優先**：本日盤後破底 P0 **已確認送達**時不再評估 21 EMA 出場；只是觸發而未確認送達時，21 EMA 出場照常評估。破底觸發的部位不出 8 EMA 卡。
-- **CC 先平倉**：CC 旗標為「有」時，卡片指示「先平倉 Covered Call 再賣股」；旗標未知（無紀錄或讀取失敗）時寫「若有賣出中的 Covered Call，請先平倉再賣股」；明確為沒有則不加。Tier 2 部位同一文字另補寫到次日出清排程的 `reason`（破底先寫入的排程列也補），因提醒卡與執行卡只印該欄位。
+- **CC 先平倉**：依本節末「賣股卡的 Covered Call 提醒」規則（以登記部位現況判定，不讀持久化旗標），8 EMA 觀察／處置卡亦同。
 - **資料缺漏重試**：日線不可用、取不到現價、報價日期早於（或不等於）本交易日，一律為 `DATA_GAP`：記錄資料缺漏、節點不標記完成，於視窗內重試；不視為「不需出場」。報價日期未知時仍採用該報價。
+
+**賣股卡的 Covered Call 提醒**：適用於尾盤確認（`CH1`／`STAGE0`／`RS_LEADER`）、體制 C 的 RS 龍頭零股清倉、第 0 段時間停損、盤後破底、Tier 2 日線 EMA 出場、通道 4 體制 C／MDD 強平、總經前夕尾盤平倉、T+3 時間停損，以及 `BREAKDOWN_EXECUTE`／`CH4_TIME_STOP` 的提醒卡與執行卡。通道 4 保本卡與移動止盈卡不是賣股指示，不加；−3x 卡不變。
+
+- **判定來源**是出卡當下的登記部位（`get_user_portfolio` → `_cc_flags_from_portfolio`），**不讀** `push_engine_cc_flags`（CC 平倉後該旗標仍停在「有」）。有 short call 時寫「先平倉 Covered Call 再賣股」；沒有則不加；部位讀取失敗、任一列無法解析或該標的 call 列股數無效時寫「若有賣出中的 Covered Call，請先平倉再賣股」。
+- 提醒置於卡片原因的第一行。次日出清排程的 `reason` 於寫入時即帶提醒；先前寫入而缺提醒的 `PENDING` 列以 `update_action_reason` 補寫（失敗則節點在視窗內重試）。
+- 提醒卡與執行卡在出卡當下重新判定：先移除 `reason` 內的舊提醒，再依現況加在第一行，因此排程後才平倉 CC 不會繼續出現提醒，讀取失敗則一定出條件句。
+
+**出場卡的送達確認與重試**（`push_engine_dry_run.py`；時間窗與輪詢週期未改）：適用範圍同上一段的出場卡，另含通道 4 保本卡與非 −3x 的排程提醒／執行卡。
+
+- **已交付**＝持久去重鍵 `push_live_*` 存在，**或**本實例記得該鍵已交給 `notify()`（`on_sent`：確定入列，或 `notify()` 拋例外而可能已入列）。後者缺持久鍵時，之後的 tick 只補寫鍵、不重送。只有 `notify()` 明確回 `False` 才重送。
+- 送出後分類：**已交付** → 結案；**未交付且頻道關閉** → 結案並記 WARNING；**未交付且頻道開啟**、或**去重鍵不可讀** → 不結案（盤中卡回 `NOT_DELIVERED`、下一 tick 重送；節點卡不標記節點完成、視窗內重試）。被靜默防火牆擋下者結案並記 WARNING。
+- 保本卡只有在結案後才寫入 `breakeven_notified_date`。
+- 提醒／執行卡**送出後才改排程狀態**（`REMINDED`／`EXECUTED`）；送出前先查去重鍵，已交付者只改狀態。未交付時狀態不變、該節點於既有視窗內重試；視窗結束後該列停在 `PENDING`／`REMINDED`，之後只由 `_phase_overdue` 記錄逾期（`OVERDUE_ACTION` 與 WARNING），**不再補送**。
+- 排程列已存在不再代表「已通知」：盤後破底與通道 4 時間停損照樣送卡，是否送過只看上述判定。
+- **不重複全數出清**：Tier 2 持倉當日 21 EMA 出場卡已交付後，不再重送破底 P0。
+- **例外**：Tier 2 日線 21 EMA 出場卡在頻道關閉時不結案，視窗內重試，期間重新開啟即補送。
+- **已知限制**：「已交付」記號只在記憶體內；持久鍵未寫成功就重啟時可能重送一次。`notify()` 在入列前就拋例外時同樣視為可能已交付，同一實例不再重送。超過節點視窗仍未交付的卡不補送。
 
 **停損觸價偵測**：多單停損單 $(u, s, P_{\text{stop}})$ 與最新價 $P_{\text{last}}$ 滿足 $P_{\text{last}} \le P_{\text{stop}} + \varepsilon$（恰好等於即觸及）時回傳 $(u, s)$；停損價或最新價缺失、非有限或 ≤ 0 者略過；同一 $(u, s)$ 只回傳一次，保留輸入順序。
 
@@ -418,6 +435,7 @@ $$
 
 - 啟動條件：正規交易時段內、落在確認期 `CONFIRMATION_WINDOW_ET`（11:30–15:20 ET，冬令 00:30–04:20／夏令 23:30–03:20 UTC+8，皆為換算後的隔日時間；時間窗未改）、即時 `regime.unlock_full_cc is True`。
 - 對象：使用者引擎持倉中**非通道 4、且非 Tier 2**（`position_tier != TIER2_HTF_PROBE`）的標的；Tier 2 探針部位不出 CC 賣出卡。嚴格讀取登記持股須 $\ge 100$ 股；CC 旗標必須明確為「沒有 short call」才評估——旗標為 `True`（已有）、`None`（未知）或選擇權登記無法解析一律略過；選擇權登記中沒有該標的的 call 列視為沒有 short call（讀取的是投資組合的選擇權登記，不是 `push_engine_cc_flags` 表）。
+- 排除今日出清標的：執行日為今日、狀態 `PENDING`／`REMINDED`／`EXECUTED` 的 `BREAKDOWN_EXECUTE` 或 `CH4_TIME_STOP` 排程所屬標的不評估；排程讀取失敗時本輪略過該使用者。
 - 觸發：沿用上述 `evaluate_cc_sell`，**保留「現價在 CallWall 下方 1.5% 以內」的 CallWall 距離條件**（`CC_SELL_WALL_PROXIMITY_PCT = 1.5`；CallWall 取該標的當下值，缺值時退用進場時記錄的 `call_wall_at_entry`）。通過後取 DTE 25–35 的期權鏈，由既有 `select_cc_contract` 篩選合約（IV 下限依 VIX、Delta 依進場參數組）；無合格合約或期權鏈不可用只寫 INFO、不出卡。
 - 頻率：同一（使用者、標的）每 30 分鐘最多評估一次（`CC_SELL_EVAL_INTERVAL`，容差 60 秒）；當日經靜默防火牆放行後不再評估，每人每標的每日最多一張卡。
 - 卡片：`[P1 CC 賣出] 標的`（`build_cc_sell_card`，經 `_gate_and_record`、頻道 `push_engine_p1_entry`、去重鍵 `push_live_cc_sell_{user_id}_{symbol}_{date}`），備註含建議口數、到期日、履約價、Δ 與 IV；**紅字為先撤銷該批百股 STOP MARKET 之警語**。本階段不下單、不寫入任何狀態。
@@ -616,7 +634,7 @@ $$
 4. **持倉出場與管理紀律（`exits_positions.py` + `silence_gate.py`）**：
    - **保本鎖定（`evaluate_ch4_breakeven_lock` → `CH4_ACTION_BREAKEVEN_LOCK`, P0）**：觸發浮盈依進場路徑而定（`common.ch4_breakeven_trigger_pct(path, profile)`）：**路徑 A 且當下進場參數組為基準組（`CONSERVATIVE`）為 `+3.0%`（`CH4_PATH_A_CONSERVATIVE_BREAKEVEN_PCT`）**；路徑 B、路徑 C（`CH4_PATH_C_BREAKEVEN_PCT = 2.5`）、擴張組各路徑，以及**路徑未知（舊持倉或缺 `ch4_path`）一律 `+2.5%`**（`CH4_BREAKEVEN_TRIGGER_GAIN_PCT = 2.5`，與兩組 `ch4_breakeven_trigger_gain_pct = 2.5` 一致）。出場規則採**檢核當下**的參數組，而非進場當時的參數組，因此模式切換後，日後出場判定的門檻可能與進場時不同。P1 進場私訊**不顯示**保本百分比；路徑 A 的評估診斷備註（`notes`）寫為「浮盈 +X% 且達 +1R 或 1.0×ATR(1D) 後才上移保本鎖（保本門檻依出場檢查當下的模式判定）」，其中 X 取自進場當下的參數組。進場當下的門檻不入庫（若要存入需遷移，待使用者決定）。帳面浮盈達標或現價觸及第一道 CallWall（且現價嚴格高於保本目標）時，建議將 `STOP MARKET` 上移至 $\text{round}(\text{Entry} \times 1.002, 2)$（`CH4_BREAKEVEN_LOCK_MULT = 1.002`，即 `+0.2%`）；既有停損已達標則不重複觸發。**必要條件（`breakeven_gate.can_move_breakeven_stop`）**：上述觸發（百分比或 CallWall）成立後，另須浮盈 $\ge 1R$（$R = \text{avg\_cost} - $ **進場卡的初始停損**，不取之後上移過的登記停損）**或** $\ge 1.0 \times \text{ATR(1D)}$，任一可用項達標即可；兩項皆缺（無進場卡、讀取失敗、無停損、$R \le 0$、ATR 抓取逾時或失敗）一律不提示，維持初始停損且不寫 `breakeven_notified_date`，下一輪再判定。本條件只會讓提示比原觸發更晚；允許時卡片原因列附達標依據，備註「上移後即符合浮盈金字塔加碼條件 1」。進場卡與 ATR 僅在浮盈為正且尚未通知時讀取。**保本卡每個持倉只送一張**（`breakeven_notified_date`）。**鎖定狀態不再由送卡決定**：持倉同步（§3.8.1）只在使用者已登記一張有效的保護性 STOP 委託，且停損價 $\ge \text{round}(\text{avg\_cost} \times 1.002, 2)$ 時才把 `breakeven_locked` 設為真；沒有登記 STOP 委託則持倉不算保本鎖定（T+3／T+4 時間停損與總經前夕清倉規則仍適用），保本卡照送一次但不鎖定。P0 卡使用 `CH4_ACTION_BREAKEVEN_LOCK` 專屬中繼資料（`_CH4_P0_ACTION_META`，標題「通道 4 保本鎖定」，預設紅字提示浮盈達標且達 +1R 或 1.0×ATR(1D) 後將 `STOP MARKET` 上移至 `+0.2%` 保本鎖定價）。
    - **T+3 時間停損（`evaluate_ch4_time_stop` → `CH4_ACTION_TIME_STOP`, P0）**：持有交易日數 $\ge 3$（`CH4_MAX_HOLD_TRADING_DAYS = 3`），且未突破上方阻力（`broke_resistance = False`）且未鎖定保本停損（`breakeven_locked = False`）時，盤後寫入 `ACTION_CH4_TIME_STOP`（`schedule_next_day = True`），於次交易日 `09:55 ET` 提醒、`10:00–10:15 ET`（冬令 `23:00–23:15`／夏令 `22:00–22:15 UTC+8`）清倉轉泊 BOXX。
-   - **體制 C / MDD 強制清倉（`evaluate_ch4_regime_or_mdd_exit` → `LIQUIDATE_CH4`, P0）**：體制 C、MDD 黃／紅燈或 30 日 MDD $\le -6.5\%$ 立即觸發 P0 清倉轉泊 BOXX；體制 B 深負且 MDD 健康時免強平。
+   - **體制 C / MDD 強制清倉（`evaluate_ch4_regime_or_mdd_exit` → `LIQUIDATE_CH4`, P0）**：體制 C、MDD 黃／紅燈或 30 日 MDD $\le -6.5\%$ 立即觸發 P0 清倉轉泊 BOXX；體制 B 深負且 MDD 健康時免強平。強平、T+3 時間停損與總經尾盤平倉卡的「先平倉 Covered Call」提醒、送達確認與重試見 §2.14。
    - **總經前夕可執行尾盤平倉（`evaluate_ch4_macro_overnight_flatten` → `CH4_MACRO_FLATTEN`, P0）**：見 §2.6。
 
 5. **高價龍頭跨通道銜接、轉正邊界與動態排序（`capital_guard.py`, `channel4_catalyst_rebound.py`）**：
@@ -746,6 +764,7 @@ $$
 
 - 保本鎖浮盈門檻與時間停損天數取**當下生效**的進場參數組，不固定在進場時點。體制離開 A 或解鎖失效後，既有部位立即改用基準組規則（保本觸發 +2.5%、路徑 A 為 +3.0%；T+3）。兩組皆另須達 +1R 或 1.0×ATR(1D)（§2.23 第 4 點）。基準與擴張的 `ch4_breakeven_trigger_gain_pct` 兩組現均為 +2.5%，路徑 A 在基準組另有 +3.0% 的路徑覆寫（§2.23）。
 - MDD 強平門檻取守門參數組（基準 −6.5%、擴張 −10.0%）；黃／紅燈與體制 C 照舊強平。
+- 上述出場卡與保本卡的送達確認、重試（含賣股卡的 Covered Call 提醒）見 §2.14，與參數組無關。
 - 總經前夕尾盤平倉的例外（依序）：(1) 停損已上移至保本（兩組相同）；(2) 低風險例外，基準 MDD > −2.0% 且 −15% 跳空損失 < 0.50% NAV，擴張 > −3.5% 且 < 0.75%；(3) **僅擴張組**：浮盈 ≥ +1.5% 且有 STOP MARKET 保護。
 - 「有 STOP MARKET 保護」以**使用者自填的 `active_orders`** 判定：同標的、`SELL`、`STOP`、`GTC_90`、`stop_price` > 0 且單一委託數量涵蓋全部引擎持股。這**不是券商確認**；委託建立時間 `created_at` 超過 90 天、缺值或無法解析者，視為已失效、不算隔夜保護；讀取失敗或缺值亦視為沒有保護。
 - 低風險例外的跳空條件以檢核當下的股數 × 現價計算，門檻取檢核當下的參數組。通道 4 進場卡受 §2.27 首批上限限制（以下各組以同一組的卡片與門檻對照）：半額時名目至多 2.5%（基準）／4.0%（擴張）NAV，−15% 跳空損失約 0.375%／0.60% NAV，低於 0.50%／0.75%，除非其後價格上漲，跳空條件通常成立，由 MDD 條件決定；未半額時首批上限為 4.0%／8.0% NAV，只有實際名目 < 3.33%／< 5.0% NAV 時跳空條件才成立。
@@ -1366,6 +1385,8 @@ flowchart TD
 
 Tier 2 引擎持倉在下列出場之外另有日線 8／21 EMA 出場（`evaluate_tier2_ema_exit`，盤後驗證節點，判定、優先序與重試見 §2.14），且不出 CC 賣出卡（§2.15）。
 
+出場卡的送達確認、重試與「先平倉 Covered Call」提醒是接線層行為，規則見 §2.14；`prepend_cc_line`／`strip_cc_reason`（`exits_positions.py`）只做文字組裝。
+
 第四層全部為純函式，回傳 `ExitDecision`（欄位：`symbol`、`action`、`priority`、`should_act`、`reasons`、`notes`、`red_line`、`schedule_next_day`）或專屬結果型別。**不動作的決定一律 `should_act = False`、`priority = "NONE"`**（不是 P0／P1／P2），因此不能出卡（見 §3.7）。各規則的公式與門檻見 §2.13～§2.17，本節只描述流程。
 
 **尾盤確認與其他持倉出場**：
@@ -1434,7 +1455,7 @@ flowchart TD
 排程執行層（`cogs/trading/push_engine_dry_run.py`）負責於背景以固定週期輪詢（每輪第一階段為持倉同步，§3.8.1）體制與停損觸價、在盤中守護通道 4 持倉（`_phase_ch4`：體制 C／MDD $\le -6.5\%$ 強平與保本卡（依路徑 +3.0%／+2.5% 或首道 CallWall；每持倉只送一次，不鎖定，鎖定僅來自持倉同步依已登記 STOP 寫入 `push_engine_ch4_meta`）檢核）、於轉入體制 C 時評估通道 3 `RS_LEADER` 持倉強制退出（`_evaluate_rs_leader_regime_c_positions`）、在 ET 排程節點呼叫第四層規則（含 `NODE_POS_TAIL` 尾盤確認持倉出場檢核 `_pos_tail_node`、`NODE_CH4_TAIL_MACRO` 總經前夕可執行尾盤平倉、`NODE_POS_VERIFY` 盤後第 0 段時間停損與開倉 $\le 5$ 日破底並排程次日 `ACTION_BREAKDOWN_EXECUTE`、`NODE_CH4_VERIFY` 盤後 T+3 時間停損排程、`NODE_STO_VERIFY` 階段 2a 盤後 STO 複核與週五短週期解鎖），並在盤前 `08:45 ET`（`pre_market_risk_monitor`）無條件於交易日且 `is_memory_safe()` 時呼叫 `run_preopen_sto_oi_verification` 執行階段 2b OI 驗證。
 
 - **即時私訊派發語意與送達後冷卻**：凡通過靜默防火牆之決策與卡片（非 −3x 排程提醒／執行，後者由 `Minus3xLiveSchedulerCog` 專責），皆透過 `_gate_and_record()` 呼叫 `services/notification_dispatcher.notify()`，以 `push_live_*` 去重鍵派發至使用者於 `/notif_settings` 啟用之頻道——P0 風控與排程提醒／執行走 `push_engine_p0_risk`（`push_live_regime_c_`、`push_live_pos_exit_`、`push_live_ch4_p0_`、`push_live_ch4_timestop_`、`push_live_action_reminder_`、`push_live_action_execution_`）、P1 進場卡走 `push_engine_p1_entry`（`push_live_ch1_p1_`、`push_live_ch2_p1_`、`push_live_ch3_p1_`、`push_live_ch4_p1_`；以及由 `IntradayScanPipeline` 收斂派發之 `push_live_t1_p1_`）、P2 觀察、BOXX 歸集與非防守的核心輪動卡走 `push_engine_p2_watch`（`push_live_core_rotation_`、`push_live_ch1_p2_`、`push_live_ch3_p2_`、`push_live_boxx_`；以及由 `IntradayScanPipeline` 收斂派發之 `push_live_t1_p2_`／`push_live_t1_fund_`）。當 `_gate_and_record()` 附帶即時私訊（`embed` 與 `notif_channel` 皆非 `None`）時，`_gate()` 以 `commit_cooldown=False` 執行，直到 `notify()` 明確回傳 `True`（確定入列）後才呼叫 `push_state.set_cooldown()` 寫入冷卻，避免使用者關閉頻道、去重命中或入列失敗時消耗冷卻窗。
-- **決策日誌**：稽核紀錄一律寫入 `push_engine_dry_run_log`，沒有開關；每日 03:00 ET 清理刪除交易日早於 90 天前的列。寫入失敗不阻擋即時私訊派發。重啟後由當日日誌回推體制；日誌列在 `notify()` 之前寫入，不代表已送達，故通道 4／追蹤持倉 P0 出場卡、體制 C 分派卡、HY OAS +2x ETF 退出卡與通道 4 移動止盈卡，須日誌列與對應的 `push_live_*` 去重鍵同時存在才視為已送出（重啟或換 leader 後體制仍為 C 時補派一次未送達者；去重鍵讀取失敗時本輪不出卡）。寫入範圍如下：會動作的決策（經靜默防火牆後為 `WOULD_PUSH`／`SILENCED`）；`REGIME` 列於 (regime, `unlock_full_cc`) 變動時寫入（每個交易日第一個 tick 視為新觀測，連續處於 C 的日子每日分派一次；UNKNOWN 列會寫入但不算觀測，故 C→UNKNOWN→C 不會再次分派）；同一使用者、標的、日一列 `STATE`（停損觸價）；以及 INFO 列：`OVERDUE_ACTION`、`EXIT_DATA_INVALID`、`CH4_MACRO_KEEP`、排程取消之 `EXECUTION` 列。**不寫入**：因規則條件未達的 HOLD、未變動的體制輪詢、未達門檻的 BOXX 歸集。核心輪動與歸集卡另寫 `CORE_ROTATION`／`BOXX_SWEEP` 列，送達判定依 `core_rotation_daily` 與去重鍵（§2.26）。執行期守門為本實例為 leader、`is_memory_safe()` 通過、當日為 NYSE 交易日（體制輪詢與停損觸價另須在正規交易時段內）。
+- **決策日誌**：稽核紀錄一律寫入 `push_engine_dry_run_log`，沒有開關；每日 03:00 ET 清理刪除交易日早於 90 天前的列。寫入失敗不阻擋即時私訊派發。重啟後由當日日誌回推體制；日誌列在 `notify()` 之前寫入，不代表已送達，故通道 4／追蹤持倉 P0 出場卡、體制 C 分派卡、HY OAS +2x ETF 退出卡與通道 4 移動止盈卡，須日誌列與對應的 `push_live_*` 去重鍵（或本實例的已交付記號，§2.14）同時成立才視為已送出（重啟或換 leader 後體制仍為 C 時補派一次未送達者；去重鍵讀取失敗時本輪不出卡）。寫入範圍如下：會動作的決策（經靜默防火牆後為 `WOULD_PUSH`／`SILENCED`）；`REGIME` 列於 (regime, `unlock_full_cc`) 變動時寫入（每個交易日第一個 tick 視為新觀測，連續處於 C 的日子每日分派一次；UNKNOWN 列會寫入但不算觀測，故 C→UNKNOWN→C 不會再次分派）；同一使用者、標的、日一列 `STATE`（停損觸價）；以及 INFO 列：`OVERDUE_ACTION`、`EXIT_DATA_INVALID`、`CH4_MACRO_KEEP`、排程取消之 `EXECUTION` 列。**不寫入**：因規則條件未達的 HOLD、未變動的體制輪詢、未達門檻的 BOXX 歸集。核心輪動與歸集卡另寫 `CORE_ROTATION`／`BOXX_SWEEP` 列，送達判定依 `core_rotation_daily` 與去重鍵（§2.26）。執行期守門為本實例為 leader、`is_memory_safe()` 通過、當日為 NYSE 交易日（體制輪詢與停損觸價另須在正規交易時段內）。
 - **盤中背景掃描排程開關門控（`push_engine`／`cc_close_scheduler`／`minus3x_live_scheduler`，預設皆為開啟 `True`）**：
   - `PushEngineDryRunCog`（含 `CcSellPhase` 經由 `host._all_user_ids()`）及 `Ch1DryRunPhases` 皆遵循使用者於 `/settings` 設定的 `push_engine` 盤中掃描開關：`_all_user_ids()` 透過 `services/intraday_scanner_gate.py::filter_scanner_users(ids, "push_engine")` 過濾使用者——若資料庫讀取失敗或註冊使用者清單本身為空，仍回傳 `None` 以維持 fail-closed 下一輪重試語意；僅當存在註冊使用者且全體皆已關閉 `push_engine` 時才回傳空清單 `[]` 進行早停，不觸及體制、報價或快取寫入。`_phase_stop_touches`、`_phase_reminder`、`_phase_execution` 與 `_phase_overdue` 亦會先以 `filter_scanner_users(..., "push_engine")` 過濾，對已關閉 `push_engine` 的使用者於該輪跳過且不誤標節點完成（`skipped_disabled`）。
   - 同理，`CcCloseSchedulerCog`（`cc_close_scheduler`）於 `_scan()` 抓價前以 `filter_scanner_users(..., "cc_close_scheduler")` 過濾並在 `_send_one()` 以 `is_scanner_enabled(..., "cc_close_scheduler")` 確認；`Minus3xLiveSchedulerCog`（`minus3x_live_scheduler`）於 `_all_user_ids()` 以 `filter_scanner_users(ids, "minus3x_live_scheduler")` 過濾（DB 讀取失敗回 `None` 重試，全員關閉回 `[]` 早停）並在 `_handle_one()` 確認 `is_scanner_enabled(..., "minus3x_live_scheduler")`。
