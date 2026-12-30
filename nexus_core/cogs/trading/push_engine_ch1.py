@@ -41,6 +41,8 @@
   `pyramid_gate.evaluate_add_on_gate` 放行後才評估；閘門輸入任一讀取失敗或逾時即拒絕。
   持股標的的非 ENTRY 結果只寫 INFO（不出 P2、不做影子評估、不評估通道 4）。送卡前再讀一次
   MDD（須為正常）與持股數（須與閘門一致）；停損不低於已登記停損且距進場價至少 1%。
+- 任何浮盈加碼卡（含 Tier 1）：該標的有待執行的清倉排程（判定同 Tier 2 升級鎖）或排程讀取
+  失敗、逾時即拒絕，閘門放行時與送卡前各判定一次。
 - Tier 2 升級：Tier 2 持倉僅在其他加碼條件全部成立且通過 `check_tier2_upgrade` 時收到第 2 段
   加碼卡，送卡前再判定一次；卡片帳本列為 Tier 1，登記成交後由持倉同步把部位轉為 Tier 1。
 - 保本停損提醒：加碼被拒但 `AddOnGate.breakeven_ready` 時出一張 P2 保護建議卡（每持倉每段一張，
@@ -1012,6 +1014,24 @@ async def _load_add_on_inputs(
     return inputs, ledger.original_wall, ()
 
 
+async def _add_on_exit_refusal(tick: _Tick, user_id: int, symbol: str) -> Optional[str]:
+    """有待執行的清倉排程（或讀不到）時回傳不加碼原因，語意同 Tier 2 升級鎖。"""
+    # 延遲匯入：Tier 2 模組在載入時會匯入本模組
+    from cogs.trading.push_engine_tier2 import _exit_refusal
+
+    try:
+        refusal = await asyncio.wait_for(
+            _exit_refusal(tick, user_id, symbol),
+            timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        logger.warning(
+            f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} 出場排程讀取逾時（fail-closed）"
+        )
+        return "出場排程讀取逾時，不加碼（fail-closed）"
+    return None if refusal is None else refusal.replace("不升級", "不加碼")
+
+
 async def _check_add_on(
     tick: _Tick,
     user_id: int,
@@ -1026,7 +1046,8 @@ async def _check_add_on(
 ) -> tuple[Optional[_AddOn], tuple[str, ...]]:
     """持股標的的加碼放行判定；回傳（放行資料, 拒絕原因）。
 
-    Tier 2 部位在其他條件全部成立後，另須通過升級判定才放行（`upgrade=True`）。
+    任何加碼在該標的有待執行清倉排程或排程讀取失敗時一律拒絕。Tier 2 部位在其他條件
+    全部成立後，另須通過升級判定才放行（`upgrade=True`，其中已含清倉排程檢查）。
     """
     position = next((p for p in positions if p.symbol.upper() == symbol), None)
     if position is None or position.entry_card_id is None:
@@ -1075,8 +1096,10 @@ async def _check_add_on(
         from cogs.trading.push_engine_tier2 import check_tier2_upgrade
 
         refusal = await check_tier2_upgrade(host, tick, user_id, symbol, regime)
-        if refusal is not None:
-            return None, (refusal,)
+    else:
+        refusal = await _add_on_exit_refusal(tick, user_id, symbol)
+    if refusal is not None:
+        return None, (refusal,)
     return _AddOn(
         held_qty=held_qty,
         avg_cost=avg,
@@ -2899,6 +2922,12 @@ class Ch1DryRunPhases:
                 if regime is None
                 else await check_tier2_upgrade(self.host, tick, user_id, symbol, regime)
             )
+            if late is not None:
+                await self._info(tick, user_id, symbol, (late,), diag)
+                return
+        elif add_on is not None:
+            # 送卡前再判定一次：評估與籌資期間可能剛排定清倉
+            late = await _add_on_exit_refusal(tick, user_id, symbol)
             if late is not None:
                 await self._info(tick, user_id, symbol, (late,), diag)
                 return

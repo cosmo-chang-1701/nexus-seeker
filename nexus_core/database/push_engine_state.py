@@ -64,6 +64,9 @@ ACTION_STATUS_REMINDED = "REMINDED"
 ACTION_STATUS_EXECUTED = "EXECUTED"
 ACTION_STATUS_CANCELLED = "CANCELLED"
 
+# push_engine_rule_activation.rule_key
+RULE_TIER1_EMA_EXIT = "TIER1_EMA_EXIT"
+
 OPEX_REEVAL_STATUSES = ("PENDING", "ARCHIVED", "DONE", "EXPIRED")
 
 _STO_DTE_BUCKETS: frozenset[str] = frozenset(
@@ -111,6 +114,11 @@ class EnginePosition:
     entry_card_id: Optional[int] = None
     breakeven_notified_date: Optional[str] = None  # 保本卡送出的 ET 交易日
     position_tier: Optional[str] = None  # POSITION_TIER_CODES 之一
+    # 已送出 21 EMA 提醒的跌破段起始日；只由 set_ema21_reminder 寫入
+    ema21_reminder_streak_start: Optional[str] = None
+    # 本引擎最後一次親見豁免跌破段仍在 21 EMA 下方的交易日；
+    # 只由 set_ema21_exempt_through 寫入
+    ema21_exempt_through: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -386,7 +394,8 @@ def get_engine_positions(user_id: int, mode: str) -> list[EnginePosition]:
             SELECT symbol, channel, stage, shares, avg_cost, capital_pct,
                    breakout_wall, opened_trade_date, ch4_path, stop_price,
                    call_wall_at_entry, put_wall_at_entry, entry_low, source,
-                   entry_card_id, breakeven_notified_date, position_tier
+                   entry_card_id, breakeven_notified_date, position_tier,
+                   ema21_reminder_streak_start, ema21_exempt_through
             FROM push_engine_positions
             WHERE user_id = ? AND mode = ?
             ORDER BY symbol
@@ -414,9 +423,27 @@ def get_engine_positions(user_id: int, mode: str) -> list[EnginePosition]:
             entry_card_id=r[14],
             breakeven_notified_date=r[15],
             position_tier=r[16],
+            ema21_reminder_streak_start=r[17],
+            ema21_exempt_through=r[18],
         )
         for r in rows
     ]
+
+
+def get_rule_activation(mode: str, rule_key: str) -> Optional[str]:
+    """讀取規則啟用的交易日；尚未記錄回 None，讀取失敗拋例外。"""
+    conn = get_read_connection()
+    try:
+        row = conn.execute(
+            """
+            SELECT activated_trade_date FROM push_engine_rule_activation
+            WHERE mode = ? AND rule_key = ?
+            """,
+            (mode, rule_key),
+        ).fetchone()
+    finally:
+        conn.close()
+    return None if row is None else str(row[0])
 
 
 def get_cc_flags(user_id: int, mode: str) -> dict[str, bool]:
@@ -946,6 +973,47 @@ async def upsert_engine_position(
             position.breakeven_notified_date,
             position.position_tier,
         ),
+    )
+
+
+async def record_rule_activation(mode: str, rule_key: str, trade_date: str) -> None:
+    """記錄規則啟用的交易日；首次寫入為準，之後不覆寫。"""
+    _validate_mode(mode)
+    await execute_write_async(
+        """
+        INSERT OR IGNORE INTO push_engine_rule_activation
+            (mode, rule_key, activated_trade_date)
+        VALUES (?, ?, ?)
+        """,
+        (mode, rule_key, trade_date),
+    )
+
+
+async def set_ema21_reminder(
+    user_id: int, mode: str, symbol: str, streak_start: str
+) -> int:
+    """記錄已送達 21 EMA 提醒的跌破段起始日（只改這一欄），回傳受影響筆數。"""
+    return await execute_write_rowcount_async(
+        """
+        UPDATE push_engine_positions
+        SET ema21_reminder_streak_start = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = ? AND mode = ? AND symbol = ?
+        """,
+        (streak_start, user_id, mode, symbol.upper()),
+    )
+
+
+async def set_ema21_exempt_through(
+    user_id: int, mode: str, symbol: str, trade_date: str
+) -> int:
+    """記錄豁免跌破段最後確認仍在 21 EMA 下方的交易日（只改這一欄），回傳受影響筆數。"""
+    return await execute_write_rowcount_async(
+        """
+        UPDATE push_engine_positions
+        SET ema21_exempt_through = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = ? AND mode = ? AND symbol = ?
+        """,
+        (trade_date, user_id, mode, symbol.upper()),
     )
 
 

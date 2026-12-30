@@ -368,7 +368,7 @@ $$
 
 $k = 5$ 仍適用，$k > 5$ 不適用（不動作）；$k$ 缺失或為負、價格無效亦不動作。通道（CH1／STAGE0／RS_LEADER）只出現在原因文字，不影響判定。觸發時 `schedule_next_day = True`，notes 為「次日 09:55 ET（冬令 22:55／夏令 21:55 UTC+8）重推提醒，10:00 ET 開盤穩定後無條件砍倉」。
 
-**Tier 2 日線 8／21 EMA 出場**（`evaluate_tier2_ema_exit`；僅 `CH1` 且 `position_tier = TIER2_HTF_PROBE` 的引擎持倉，升級為 Tier 1 後不再適用）：在既有盤後驗證節點（`POS_POST_CLOSE_VERIFY`，節點時間未改）內，破底等檢核跑完後另起一輪。序列＝本交易日之前的已收盤日線，加上本日報價（收盤取現價、低點取當日最低價）。令 $C_t$ 為本日收盤、$E^{8}_t$／$E^{21}_t$ 為含本日的日線 EMA（SMA 起算），連續日數 $s$ 為自本日往回、開倉日（含）以後連續滿足下式的天數（開倉日未知則看整段序列）：
+**Tier 2 日線 8／21 EMA 出場**（`evaluate_tier2_ema_exit`；僅 `CH1` 且 `position_tier = TIER2_HTF_PROBE` 的引擎持倉，升級為 Tier 1 後改依下述 Tier 1 規則）：在既有盤後驗證節點（`POS_POST_CLOSE_VERIFY`，節點時間未改）內，破底等檢核跑完後另起一輪。序列＝本交易日之前的已收盤日線，加上本日報價（收盤取現價、低點取當日最低價）。令 $C_t$ 為本日收盤、$E^{8}_t$／$E^{21}_t$ 為含本日的日線 EMA（SMA 起算），連續日數 $s$ 為自本日往回、開倉日（含）以後連續滿足下式的天數（開倉日未知則看整段序列）：
 
 $$
 \text{Below}_8(i) \iff C_i < E^{8}_i - \varepsilon
@@ -392,7 +392,37 @@ $$
 - **CC 先平倉**：依本節末「賣股卡的 Covered Call 提醒」規則（以登記部位現況判定，不讀持久化旗標），8 EMA 觀察／處置卡亦同。
 - **資料缺漏重試**：日線不可用、取不到現價、報價日期早於（或不等於）本交易日，一律為 `DATA_GAP`：記錄資料缺漏、節點不標記完成，於視窗內重試；不視為「不需出場」。報價日期未知時仍採用該報價。
 
-**賣股卡的 Covered Call 提醒**：適用於尾盤確認（`CH1`／`STAGE0`／`RS_LEADER`）、體制 C 的 RS 龍頭零股清倉、第 0 段時間停損、盤後破底、Tier 2 日線 EMA 出場、通道 4 體制 C／MDD 強平、總經前夕尾盤平倉、T+3 時間停損、HY OAS +2x ETF（QLD／SSO）退出卡、體制 C 分派卡的通道 4 清倉行，以及 `BREAKDOWN_EXECUTE`／`CH4_TIME_STOP` 的提醒卡與執行卡。通道 4 保本卡與移動止盈卡不是賣股指示，不加；−3x 卡不變。
+**Tier 1 日線 8／21 EMA 出場**：同一盤後節點、同一組判定（`evaluate_tier2_ema_exit`），適用 `CH1`／`RS_LEADER`／`CH4` 且生效層級為 `TIER1_ATTACK`（`position_tier` 為空時取 `default_position_tier(channel)`）、股數不為 0 的引擎持倉；`STAGE0` 一律不適用。CH4 持倉另列清單，不進第 0 段時間停損／盤後破底迴圈。
+
+**啟用日**：盤後節點每次執行在任何提早返回之前，以 `record_rule_activation(mode, "TIER1_EMA_EXIT", trade_date)`（`INSERT OR IGNORE`，首次寫入為準）記錄並讀回啟用日 $A$（資料表 `push_engine_rule_activation`，不用設定檔、環境變數或 kv 鍵）。寫入或讀取失敗時本輪**不評估任何 Tier 1 部位**、節點不標記完成；Tier 2 照常。
+
+**跌破段起始日** $d_s$（`below_ema21_streak_start`）：到本日為止連續 $C_i < E^{21}_i - \varepsilon$ 那一段的第一個交易日；可取得的 21 EMA 全部都在跌破中時起始日未知，一律視為早於 $A$。令 $o$ 為開倉日（未知則不判）：
+
+$$
+\text{FullExit} \iff \text{Exit}_{21} \;\wedge\; d_s \ge \max(A, o) \;\wedge\; \neg\,\text{BuyAndHold} \;\wedge\; \neg\,\text{Carried}
+$$
+
+停機期間錯過的跌破在下一次盤後掃描仍會全數出清；上線前已在 21 EMA 下方的部位在該段內永遠不出全數出清卡（站回後再跌破才適用）。\n\n**豁免的持久化**：歷史日線每天重抓，除息調整或資料修正可能把段內某日改到 21 EMA 上方、使 $d_s$ 後移。因此只要因跌破段本身不出清（早於啟用日、早於開倉日、起始日未知或下述延續豁免），就把本交易日寫入 `push_engine_positions.ema21_exempt_through`（$x$）；寫入在賣出指示判斷之前、與提醒是否送達無關，寫入失敗即重試，僅因長期持有而不出清時不寫。令 $d_{ok}$ 為 $d_s$ 的前一根日線日期（起始日未知時無值）：\n\n$$\n\\text{Carried} \\iff x \\text{ 有值} \\wedge (d_{ok} \\text{ 無值} \\vee d_{ok} \\le x)\n$$\n\n$\\text{Carried}$ 成立時一律不全數出清；只有日期晚於 $x$ 的日線站回 21 EMA（含停機日）才解除。僅因延續豁免而不出清、且先前已送過提醒者不再送。
+
+| 情境（依序判定） | 動作 |
+| :--- | :--- |
+| 本日盤後破底 P0 已確認送達 | 不評估（同 Tier 2） |
+| CH4 且次一交易日已有 `CH4_TIME_STOP` 排程、其 P0 今日已送達 | 不評估 EMA |
+| 缺日線、缺現價或報價日期非本交易日 | `DATA_GAP`：不出卡、重試；視窗最後一輪仍缺則提醒一次 |
+| 收盤跌破 21 EMA、`buy_and_hold` 讀不到（含登記持股查無該標的） | 兩張卡都不出、重試 |
+| 收盤跌破 21 EMA、$d_s \ge \max(A, o)$、非長期持有且未延續豁免 | P0 全數出清（`TIER1_EMA21_EXIT`，去重鍵 `push_live_pos_exit_{user_id}_{symbol}_VERIFY_TIER1_EMA21_EXIT_{date}`），排 `BREAKDOWN_EXECUTE`；CH4 已有未送達的時間停損排程時只送 P0、不新增第二列 |
+| 收盤跌破 21 EMA、其餘 | P2 提醒（`push_engine_p2_watch`，去重鍵 `push_live_ema21_reminder_{user_id}_{symbol}_{date}`），每個跌破段一次 |
+| 未跌破 21 EMA、$s = 1$ | P2 8 EMA 觀察卡（`TIER1_EMA8_WATCH`） |
+| 未跌破 21 EMA、$s = 2$ | P2 8 EMA 處置卡（`TIER1_EMA8_ACT`） |
+| 未跌破 21 EMA、$s \ge 3$ | 只寫 log |
+
+- **P0 內容**：備兌提醒在第一行；卡片註明本卡優先於同日任何移動停損卡（含通道 4 10MA 移動止盈線更新卡，該卡本身不變），出清前保留既有停損、不得下調。送達確認、重試與次日 09:55／10:00 流程沿用 Tier 2。
+- **提醒卡**：列出不出清的原因（長期持有／跌破段始於啟用日之前／始於建倉日之前／起始日早於可取得資料）、備兌提醒、「本卡不是賣出指示」、維持既有停損不得下調。確認送達後才以 `set_ema21_reminder` 寫入 `push_engine_positions.ema21_reminder_streak_start`；與目前 $d_s$ 相同就不再送（重啟、kv 鍵清除後亦同）。頻道關閉時不落庫，下一個交易日再試。
+- **8 EMA 卡**：連續日數自 $\max(o, A)$ 起算，因此啟用日一律從第 1 日開始；去重鍵 `push_live_tier1_ema8_{user_id}_{symbol}_{date}`。長期持有部位只提醒，不給減半或移動停損指示，也不附備兌賣股提醒；其他部位有停損建議時另註明「停損只可上移」。
+- **賣出指示並存時**：盤後破底已觸發、CH4 次日時間停損已排程，或本日乾跑日誌已有該使用者該標的放行的出場卡（`EXIT` 事件且判定 `WOULD_PUSH`，例如尾盤確認、通道 4 強制清倉、停損觸價；保本卡除外）時，不出 21 EMA 提醒與 8 EMA 卡；21 EMA 全數出清 P0 照送。\n- **與通道 4 時間停損**：同日 `TIER1_EMA21_EXIT` 已交付時，盤後通道 4 節點不再送 T+3 時間停損卡、不新增第二列排程。
+- **資料缺漏提醒**（兩個層級皆適用）：節點視窗最後一輪（`now + 5 分 >= 視窗結束`）仍為 `DATA_GAP` 時，每人每標的每日送一張 P2「今日無法評估 8/21 EMA，請人工檢查」（去重鍵 `push_live_ema_data_gap_{user_id}_{symbol}_{date}`），不是賣出指示。
+
+**賣股卡的 Covered Call 提醒**：適用於尾盤確認（`CH1`／`STAGE0`／`RS_LEADER`）、體制 C 的 RS 龍頭零股清倉、第 0 段時間停損、盤後破底、Tier 1／Tier 2 日線 EMA 出場（含提醒卡與 8 EMA 卡；長期持有部位的 Tier 1 8 EMA 提醒除外）、通道 4 體制 C／MDD 強平、總經前夕尾盤平倉、T+3 時間停損、HY OAS +2x ETF（QLD／SSO）退出卡、體制 C 分派卡的通道 4 清倉行，以及 `BREAKDOWN_EXECUTE`／`CH4_TIME_STOP` 的提醒卡與執行卡。通道 4 保本卡與移動止盈卡不是賣股指示，不加；−3x 卡不變。
 
 - **判定來源**是出卡當下的登記部位（`get_user_portfolio` → `_cc_flags_from_portfolio`），**不讀** `push_engine_cc_flags`（CC 平倉後該旗標仍停在「有」）。有 short call 時寫「先平倉 Covered Call 再賣股」；沒有則不加；部位讀取失敗、任一列無法解析或該標的 call 列股數無效時寫「若有賣出中的 Covered Call，請先平倉再賣股」。
 - 體制 C 分派卡只有通道 4 零股清倉行是賣股指示：逐檔依上述規則判定，以「`{symbol}`：」開頭置於內文最前；沒有通道 4 持倉者不加（核心持倉沿用 §3.6 的 CC 紅字）。
@@ -409,8 +439,8 @@ $$
 - **通道 4 移動止盈卡**：未結案時盤後節點 `CH4_POST_CLOSE_VERIFY` 不標記完成、於既有視窗內重試（當日日誌不可用、或重試時資料暫缺亦同）。
 - 提醒／執行卡**送出後才改排程狀態**（`REMINDED`／`EXECUTED`）；送出前先查去重鍵，已交付者只改狀態。未交付時狀態不變、該節點於既有視窗內重試；視窗結束後該列停在 `PENDING`／`REMINDED`，之後只由 `_phase_overdue` 記錄逾期（`OVERDUE_ACTION` 與 WARNING），**不再補送**。
 - 排程列已存在不再代表「已通知」：盤後破底與通道 4 時間停損照樣送卡，是否送過只看上述判定。
-- **不重複全數出清**：Tier 2 持倉當日 21 EMA 出場卡已交付後，不再重送破底 P0。
-- **例外**：Tier 2 日線 21 EMA 出場卡在頻道關閉時不結案，視窗內重試，期間重新開啟即補送。
+- **不重複全數出清**：持倉當日 21 EMA 出場卡（Tier 1 或 Tier 2）已交付後，不再重送破底 P0。
+- **例外**：日線 21 EMA 出場卡（Tier 1 與 Tier 2）在頻道關閉時不結案，視窗內重試，期間重新開啟即補送。
 - **已知限制**：「已交付」記號只在記憶體內；持久鍵未寫成功就重啟時可能重送一次。`notify()` 在入列前就拋例外時同樣視為可能已交付，同一實例不再重送。超過節點視窗仍未交付的卡不補送。
 
 **停損觸價偵測**：多單停損單 $(u, s, P_{\text{stop}})$ 與最新價 $P_{\text{last}}$ 滿足 $P_{\text{last}} \le P_{\text{stop}} + \varepsilon$（恰好等於即觸及）時回傳 $(u, s)$；停損價或最新價缺失、非有限或 ≤ 0 者略過；同一 $(u, s)$ 只回傳一次，保留輸入順序。
@@ -690,6 +720,8 @@ $$
      - 排除週選之 CallWall：快照的 `pin.ex_weekly_call_wall`。
    - **一律 fail-closed 的輸入限制**：(1) 沒有新鮮的 `uoa_{SYM}` 快取則 `has_new_uoa = None`，路徑 C 被否決；(2) `ivr` 目前**恆為 `None`**，因此 IV crush 一腿必須通過；(3) `iv_now` 需要 `historical_iv` 有日期 $\ge$ T0 的列，若該表在收盤後才寫入，$T+0$ 可能因缺值被否決；(4) 總經閘門不傳入縮窗豁免所需的輸入（`exemption = None`），因此 Tier-1 事件 T-48h～T-8h 的縮窗豁免不會成立，該區間視同封鎖（T-8h～T+30m 本即絕對封鎖）；(5) 路徑 C 的否決原因**只寫入 log**（含資料缺口），不產生卡片、不進診斷 payload；同一（交易日、標的、狀態、否決原因集合、資料缺口）在同一程序內只記一次 INFO，重複者降為 DEBUG（因此「新 UOA 快取缺失」等缺口仍可觀察）。T0 未知或逾 T+3 時略過日線、15 分 K 與 RVOL 的外部抓取。
 
+**與日線 8／21 EMA 出場的關係**：CH4 持倉（生效層級 `TIER1_ATTACK`）另適用 §2.14 的 Tier 1 EMA 出場。盤後節點先跑通道 4 檢核（T+3／10MA）再跑 EMA 檢核：次日 `CH4_TIME_STOP` 的 P0 已送達時不再出 EMA 卡；排程存在但 P0 未送達時送 EMA P0、不新增第二列排程。10MA 移動止盈卡維持不變，同日若另有 Tier 1 21 EMA 全數出清卡，以出清卡為準。
+
 ### 2.24 雙模式 regime profile（基準／擴張）
 
 `market_analysis/regime_profile.py` 把一部分風控與倉位參數整理成兩組：**基準**（`CONSERVATIVE`）與**擴張**（`AGGRESSIVE`）。本文其他章節、模組常數與 §4 常數表列的數值都是**基準組**；只有本節列出的欄位會隨參數組改變。兩組逐欄數值見 §4 的「體制參數組欄位」表。
@@ -865,7 +897,7 @@ $$
 
 **送卡與帳本**：
 - 每位使用者每輪最多 1 張 Tier 2 卡；P1 `NEW_POSITION` 占用當日主動交易額度（非通道 4 上限）與資金指令帳本，經靜默防火牆（冷卻鍵通道 `TIER2`）派發至 `push_engine_p1_entry`，去重鍵 `push_live_tier2_p1_{user_id}_{symbol}_{date}`。
-- 進場卡帳本與日誌沿用通道 `CH1`、第 1 段，層級 `TIER2_HTF_PROBE`（不新增通道值）；帳本寫入失敗重試一次，仍失敗記 ERROR（缺帳本列會使持股不追蹤 8／21 EMA 退場並被當成 Tier 1）。
+- 進場卡帳本與日誌沿用通道 `CH1`、第 1 段，層級 `TIER2_HTF_PROBE`（不新增通道值）；帳本寫入失敗重試一次，仍失敗記 ERROR（缺帳本列會使持股不套用 Tier 2 的 8／21 EMA 退場並被當成 Tier 1）。
 - 卡片標題 `[P1 准入買點]`，不以末日牆計停利、R/R 標示不適用；列停損、21 EMA、Tier 2 已用／剩餘名目、檔數與開放風險、正向週期、`DTE <= 2`／VWAP／15m 註記、「Tier 2 禁開 CC / 禁開 -3x」與「體制 B 禁止加碼」，並要求次一交易日前登記持股。體制 B 的已用額度標示為「含既有 Tier 1」。
 - `TIER2_ENTRY_CARDS_ENABLED`（預設 `true`）為緊急開關：關閉時只記 `INFO`，不出卡、不記資金指令、不占額度。此開關**只管進場卡**，不影響升級加碼卡。
 
@@ -875,7 +907,7 @@ Tier 2 持倉走通道 1 第 2 段浮盈加碼（§2.27），除升級判定外�
 
 - **放行條件**：浮盈 $\ge +1R$、體制 A 積極模式、金字塔加碼三條件（§2.27 閘門與評估器 `ENTRY`）、上述帳戶層閘門、該標的每筆股數 $> 0$、Tier 1 未滿 5 檔、最近一根已收盤日線收盤 $\ge$ 8 EMA（日線不可用即拒絕）。
 - **拒絕**：體制 B（`BLOCK_TIER2_NO_PYRAMID_IN_REGIME_B`）；清倉已排程——最新一筆 `BREAKDOWN_EXECUTE` 執行日為今日或之後且未取消，或執行日已過但仍為 `PENDING`／`REMINDED`；排程讀取失敗同樣拒絕。Tier 1 已滿時阻擋，汰弱優先序僅寫 log：(1) 空間耗盡 (2) 日收破 `8 EMA` 未站回 (3) 浮盈最低（缺值排同層最前）。讀取失敗或逾時一律拒絕。
-- **層級轉換**：加碼卡在帳本列為 `TIER1_ATTACK`；持倉同步**消化該卡時**才把持倉由 `TIER2_HTF_PROBE` 改為 `TIER1_ATTACK`（總檔數不變）。轉換後不再適用 8／21 EMA 出場。
+- **層級轉換**：加碼卡在帳本列為 `TIER1_ATTACK`；持倉同步**消化該卡時**才把持倉由 `TIER2_HTF_PROBE` 改為 `TIER1_ATTACK`（總檔數不變）。轉換後不再適用 Tier 2 的 8／21 EMA 出場，改依 §2.14 的 Tier 1 EMA 規則（含啟用日條件）。
 
 ### 2.26 收盤體制序列、2 收盤確認與核心輪動（`regime_allocation.py`）
 
@@ -1080,7 +1112,7 @@ $$
 實際持股不為 0 的標的只有下列條件全部成立才會出卡；其他持股（含手動買入、其他通道部位）一律只寫 `INFO`。
 
 - **引擎部位**：`push_engine_positions` 有該標的的通道 1 部位、段位 1 或 2、層級 `TIER1_ATTACK` 或 `TIER2_HTF_PROBE`（Tier 2 另須通過升級判定，§2.25；`pyramid_gate` 對 Tier 2 永遠不回 `allowed`，只回 `tier2_conditions_met`），且 `entry_card_id` 對得到通道 1 第 1 段進場卡。
-- **放行閘門**（`pyramid_gate.evaluate_add_on_gate`）：首批卡有停損（低於均價）、股數與進場價；持股數等於追蹤股數且不超過引擎出卡總股數（首批卡加上各段最新一張已消化加碼卡的 `target_shares`）；均價與進場卡相符；現價高於均價且浮盈達 +1R 或 1.0×ATR(1D)；**已登記停損**（涵蓋全部持股的 GTC_90 STOP MARKET，取法同 §3.8.1）不低於均價 ×1.002 且距現價至少 1%；MDD 狀態為已確認的正常（`last_dd` 有限、`last_eval_trade_date` 落後最近收盤交易日不超過 1 個交易日，且該日算得出收盤回撤讀值；從未評估、過期或無讀值一律視為未知）；日線 D、3D 動能 > 0；最後一根已收盤 65m 收盤站上當日 VWAP 或 65m EMA8；沒有待消化的加碼卡；第 3 段另要求第 2 段卡在前一交易日以前送出。
+- **待執行清倉一律不加碼**（`push_engine_ch1.py::_add_on_exit_refusal`，判定同 Tier 2 升級鎖 `_exit_refusal`）：任何浮盈加碼卡（Tier 1 與 Tier 2 升級）在最新一筆 `BREAKDOWN_EXECUTE` 執行日為今日或之後且未取消、或執行日已過但仍為 `PENDING`／`REMINDED` 時拒絕；排程讀取失敗或逾時同樣拒絕。閘門放行時與送卡前各判定一次。\n- **放行閘門**（`pyramid_gate.evaluate_add_on_gate`）：首批卡有停損（低於均價）、股數與進場價；持股數等於追蹤股數且不超過引擎出卡總股數（首批卡加上各段最新一張已消化加碼卡的 `target_shares`）；均價與進場卡相符；現價高於均價且浮盈達 +1R 或 1.0×ATR(1D)；**已登記停損**（涵蓋全部持股的 GTC_90 STOP MARKET，取法同 §3.8.1）不低於均價 ×1.002 且距現價至少 1%；MDD 狀態為已確認的正常（`last_dd` 有限、`last_eval_trade_date` 落後最近收盤交易日不超過 1 個交易日，且該日算得出收盤回撤讀值；從未評估、過期或無讀值一律視為未知）；日線 D、3D 動能 > 0；最後一根已收盤 65m 收盤站上當日 VWAP 或 65m EMA8；沒有待消化的加碼卡；第 3 段另要求第 2 段卡在前一交易日以前送出。
 - **待消化**：加碼卡未被持倉同步消化，且今日為其送出日或次一交易日。窗口過後可再出新卡。
 - **提前拒絕**：缺首批卡、未登記停損或有待消化的加碼卡時直接拒絕，不載入行情。
 - **帳本寫入**：加碼卡送達後寫帳本失敗會重試一次，仍失敗記 ERROR。
@@ -1226,12 +1258,13 @@ flowchart TD
 
 ### 3.3 附錄 A：狀態表（`push_engine_state.py`）
 
-十張表中，九張帶 `mode`（`DRY_RUN`｜`LIVE`），排程執行層（`push_engine_dry_run.py`）之狀態寫入維持既有 `DRY_RUN` 命名空間（並同步以 `push_live_*` 去重鍵派發即時私訊）；另 `CcCloseSchedulerCog`、T+1 同日停損鎖與 `Minus3xLiveSchedulerCog` 寫入 `LIVE`（`ACTION_CC_CLOSE`／`ACTION_MINUS3X_LIQUIDATE` 排程與 `daily_state`）。同日停損旗標是例外：寫入各自命名空間，但推播引擎每日計數與 T+1 一律以 `has_long_stopout_any_mode(user_id, session_date)` 跨 `DRY_RUN`／`LIVE` 讀取（任一列有旗標即視為已停損；讀取失敗拋出，呼叫端 fail-closed）；`push_engine_dry_run_log` 沒有 `mode` 欄（每一列都是診斷稽核紀錄）：
+十一張表中，十張帶 `mode`（`DRY_RUN`｜`LIVE`），排程執行層（`push_engine_dry_run.py`）之狀態寫入維持既有 `DRY_RUN` 命名空間（並同步以 `push_live_*` 去重鍵派發即時私訊）；另 `CcCloseSchedulerCog`、T+1 同日停損鎖與 `Minus3xLiveSchedulerCog` 寫入 `LIVE`（`ACTION_CC_CLOSE`／`ACTION_MINUS3X_LIQUIDATE` 排程與 `daily_state`）。同日停損旗標是例外：寫入各自命名空間，但推播引擎每日計數與 T+1 一律以 `has_long_stopout_any_mode(user_id, session_date)` 跨 `DRY_RUN`／`LIVE` 讀取（任一列有旗標即視為已停損；讀取失敗拋出，呼叫端 fail-closed）；`push_engine_dry_run_log` 沒有 `mode` 欄（每一列都是診斷稽核紀錄）：
 
 | 表 | 主鍵／唯一鍵 | 用途 |
 | :--- | :--- | :--- |
 | `push_engine_daily_state` | (user_id, mode) | 每日計數：`active_trades_today`、`has_long_stopout_today` |
-| `push_engine_positions` | (user_id, mode, symbol) | 引擎持倉與所屬通道（CH1／STAGE0／RS_LEADER／CH4）、階段、突破牆；遷移 v107 起另有 `ch4_path`、`stop_price`、`call_wall_at_entry`、`put_wall_at_entry`、`entry_low`、`source`、`entry_card_id`、`breakeven_notified_date`（§3.8.1） |
+| `push_engine_positions` | (user_id, mode, symbol) | 引擎持倉與所屬通道（CH1／STAGE0／RS_LEADER／CH4）、階段、突破牆；遷移 v107 起另有 `ch4_path`、`stop_price`、`call_wall_at_entry`、`put_wall_at_entry`、`entry_low`、`source`、`entry_card_id`、`breakeven_notified_date`（§3.8.1）；遷移 v117 起另有 `ema21_reminder_streak_start`（只由 `set_ema21_reminder` 寫入）與 `ema21_exempt_through`（只由 `set_ema21_exempt_through` 寫入），持倉同步皆不覆寫 |
+| `push_engine_rule_activation` | (mode, rule_key) | 規則啟用的交易日（`TIER1_EMA_EXIT`），首次寫入為準（遷移 v117，§2.14） |
 | `push_engine_cc_flags` | (user_id, mode, symbol) | 各標的是否有進行中的備兌買權 |
 | `push_engine_cooldown` | (user_id, mode, cooldown_key) | 冷卻階級與到期時間（UTC） |
 | `push_engine_scheduled_actions` | UNIQUE (user_id, mode, symbol, action_kind, execute_trade_date) | 排程動作佇列（含 `MINUS3X_LIQUIDATE`、`BREAKDOWN_EXECUTE`、`CC_CLOSE`、`CH4_TIME_STOP`），狀態 PENDING／REMINDED／EXECUTED／CANCELLED |
@@ -1243,7 +1276,7 @@ flowchart TD
 
 **惰性每日重置**：呼叫端傳入 ET 的 `session_date`。讀取時若存列的 `trade_date` 與 `session_date` 不同，回傳 0／False；寫入以 UPSERT 同步重置另一欄位（`claim_active_trade`／`increment_active_trades` 跨日重置計數為 1 並清除停損旗標；`release_active_trade` 只扣當日列且不低於 0；`mark_long_stopout` 跨日重置計數為 0）。沒有定時重置工作。
 
-時間欄位為 UTC `YYYY-MM-DD HH:MM:SS`，交易日為 ET `YYYY-MM-DD`，標的一律大寫儲存。寫入一律經 `database.connection` 的單一寫入者；讀取使用 `get_read_connection()`。乾跑日誌寫入失敗只記錄 log、不中斷主流程。前六張表的遷移為 v100（`v100_add_push_engine_state.py`），重估清單表為 v101（`v101_add_t1_metrics_and_opex_reeval.py`），STO 物理封頂與通道 4 中繼資料表為 v103（`v103_add_sto_cap_and_ch4_state.py`），進場卡帳本與 `push_engine_positions` 新欄位為 v107（`v107_push_engine_position_sync.py`；建表用 `CREATE TABLE IF NOT EXISTS`，`ALTER TABLE ADD COLUMN` 在 `migrate_data` 內逐欄檢查後執行，可重複執行）。
+時間欄位為 UTC `YYYY-MM-DD HH:MM:SS`，交易日為 ET `YYYY-MM-DD`，標的一律大寫儲存。寫入一律經 `database.connection` 的單一寫入者；讀取使用 `get_read_connection()`。乾跑日誌寫入失敗只記錄 log、不中斷主流程。前六張表的遷移為 v100（`v100_add_push_engine_state.py`），重估清單表為 v101（`v101_add_t1_metrics_and_opex_reeval.py`），STO 物理封頂與通道 4 中繼資料表為 v103（`v103_add_sto_cap_and_ch4_state.py`），進場卡帳本與 `push_engine_positions` 新欄位為 v107（`v107_push_engine_position_sync.py`；建表用 `CREATE TABLE IF NOT EXISTS`，`ALTER TABLE ADD COLUMN` 在 `migrate_data` 內逐欄檢查後執行，可重複執行）；啟用日表、提醒段落與豁免確認日欄位為 v117（`v117_add_tier1_ema_exit_state.py`，同樣逐欄檢查、可重複執行）。
 
 **核心輪動狀態**（遷移 v114，不屬上表、無 `mode` 欄，讀寫於 `database/core_rotation_state.py`）：`regime_intraday_c`（主鍵交易日，盤中出現體制 C 的日期）、`core_rotation_daily`（主鍵 (user_id, trade_date)，狀態 `CLAIMED`／`SENT`、目標識別、是否受阻、計畫 JSON）。`trade_date` 必須是純 `date`（傳入 `datetime` 會拋 `TypeError`，避免帶時間的字串繞過每日一筆）。兩張表由推播引擎的核心輪動階段寫入（§2.26）。計畫 JSON（`plan_json`）格式為 `{"v": 2, "quantities": {"BOXX", "SPY", "QQQ"}, "sellable": {同三檔，可賣股數或 null}, "blocked": [因 CC 鎖定受阻的代號], "orders": [{"symbol", "side", "shares"}]}`：`quantities` 是出卡當時的持股（空頭為負），不含淨值、現金與價格；舊版 `v: 1`（無 `sellable`／`blocked`）仍可讀。另有欄位 `user_settings.tactical_buffer`（手動戰術緩衝，NULL 即關閉，預設關閉，於 `/settings` 的「🛟 戰術緩衝」切換）。相關 `kv_cache` 鍵（目標追蹤、資金帳本、歸集紀錄）見 §2.26 與 §2.16。
 
@@ -1265,7 +1298,7 @@ flowchart TD
 | 尾盤核心（常規日） | 15:30 | 04:30（+1） | 03:30（+1） | `TAIL_CORE_ET`；等於收盤前 30 分 |
 | CC 平倉預掃（常規日） | 15:50 | 04:50（+1） | 03:50（+1） | `CcCloseSchedulerCog` 收盤前 10 分預掃 |
 | 收盤 | 16:00 | 05:00（+1） | 04:00（+1） | `REGULAR_CLOSE_ET` |
-| 盤後掃描（常規日） | 16:15 | 05:15（+1） | 04:15（+1） | `POST_CLOSE_SCAN_ET`；等於收盤後 15 分（含 MDD 收盤判定、CC 盤後掃描、`NODE_CH4_VERIFY` T+3 排程與 `NODE_STO_VERIFY` 階段 2a 複核及週五解鎖） |
+| 盤後掃描（常規日） | 16:15 | 05:15（+1） | 04:15（+1） | `POST_CLOSE_SCAN_ET`；等於收盤後 15 分（含 MDD 收盤判定、CC 盤後掃描、`NODE_CH4_VERIFY` T+3 排程、`NODE_POS_VERIFY` 追蹤持倉檢核與 Tier 1／Tier 2 日線 8／21 EMA 出場（視窗 15 分鐘，最後一輪送資料缺漏提醒）與 `NODE_STO_VERIFY` 階段 2a 複核及週五解鎖） |
 | CC 盤後掃描截止 | 20:00 | 09:00（+1） | 08:00（+1） | `CcCloseSchedulerCog._SCAN_DEADLINE_ET`；缺報價重試上限 |
 | 半日市交易時段 | 09:30–13:00 | 22:30–02:00（+1） | 21:30–01:00（+1） | 收盤 < 16:00 ET；全日禁止新倉 |
 | 半日市尾盤期／尾盤核心 | 12:20–12:40／12:30 | 01:20–01:40（+1）／01:30（+1） | 00:20–00:40（+1）／00:30（+1） | 收盤 13:00 − 40～20 分（通道 4 總經尾盤視窗）／收盤 − 30 分 |
@@ -1387,7 +1420,7 @@ flowchart TD
 
 ### 3.6 第四層：出場、避險、CC 與 BOXX
 
-Tier 2 引擎持倉在下列出場之外另有日線 8／21 EMA 出場（`evaluate_tier2_ema_exit`，盤後驗證節點，判定、優先序與重試見 §2.14），且不出 CC 賣出卡（§2.15）。
+Tier 2 引擎持倉與 Tier 1 引擎持倉（`CH1`／`RS_LEADER`／`CH4`）在下列出場之外另有日線 8／21 EMA 出場（`evaluate_tier2_ema_exit`，盤後驗證節點，啟用日、分流、優先序與重試見 §2.14）；Tier 2 另不出 CC 賣出卡（§2.15）。
 
 出場卡的送達確認、重試與「先平倉 Covered Call」提醒是接線層行為，規則見 §2.14；`prepend_cc_line`／`strip_cc_reason`（`exits_positions.py`）只做文字組裝。
 
@@ -1614,6 +1647,9 @@ flowchart TD
 | `MAX_D_CLOSE_DEVIATION` | 0.001 | D 擠壓收盤與日線收盤最大相對差 | `nexus_core/market_analysis/push_engine/tier2_signal.py` |
 | `_UPGRADE_EMA_SPAN` | 8 | 升級前收盤須不低於的日線 EMA | `nexus_core/cogs/trading/push_engine_tier2.py` |
 | `TIER2_EMA21_EXIT_ACTION`／`TIER2_EMA8_WATCH_ACTION`／`TIER2_EMA8_ACT_ACTION` | `TIER2_EMA21_EXIT`／`TIER2_EMA8_WATCH`／`TIER2_EMA8_ACT` | Tier 2 EMA 出場動作代碼 | `nexus_core/market_analysis/push_engine/exits_positions.py` |
+| `TIER1_EMA21_EXIT_ACTION`／`TIER1_EMA8_WATCH_ACTION`／`TIER1_EMA8_ACT_ACTION` | `TIER1_EMA21_EXIT`／`TIER1_EMA8_WATCH`／`TIER1_EMA8_ACT` | Tier 1 EMA 出場動作代碼 | `nexus_core/market_analysis/push_engine/exits_positions.py` |
+| `RULE_TIER1_EMA_EXIT` | `TIER1_EMA_EXIT` | Tier 1 EMA 出場啟用日的規則鍵 | `nexus_core/database/push_engine_state.py` |
+| `_TIER1_EMA_CHANNELS` | `CH1`／`RS_LEADER`／`CH4` | Tier 1 EMA 出場適用通道 | `nexus_core/cogs/trading/push_engine_dry_run.py` |\n| `push_engine_positions.ema21_reminder_streak_start`／`ema21_exempt_through` | ISO 日期或 NULL | 已送達提醒的跌破段起始日／豁免段最後確認仍在 21 EMA 下方的交易日 | `nexus_core/database/push_engine_state.py` |
 | `_CMP_EPS`／`_LOSS_EPS`（通道 2） | 1e-9 | 通道 2 門檻比較與虧損上限容差 | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
 | `CH3_NEW_ENTRIES_ENABLED` | `False` | 通道 3 是否開新倉（§2.12） | `nexus_core/cogs/trading/push_engine_ch1.py` |
 | `RS_MAX_ACTIVE` | 1 | 通道 3 最多同時持有檔數 | `nexus_core/market_analysis/push_engine/channel3_rs_leader.py` |
@@ -1845,7 +1881,7 @@ flowchart TD
 - **第 0 段時間停損**：$n = 5$ 觸發；$n = 3$ 或 4 才可能提前了結，且須「觸及 Flip／第一 CallWall」為真、`volume_breakout` 不是 `True`；收復 Flip 的註記只在「帶量收復且帳面獲利 > 0」時附加。
 - **盤後破底**：$k = 5$ 適用、$k = 6$ 不適用；收盤剛好等於波段低點不觸發。
 - **停損觸價**：最新價剛好等於停損價即觸及。
-- **Tier 2 EMA 出場**：收盤剛好等於 8／21 EMA 不觸發；缺日線、缺現價或報價日期非本交易日為資料缺漏並重試（報價日期未知時仍採用該報價）；持股 1 股無法減半。
+- **Tier 1／Tier 2 EMA 出場**：收盤剛好等於 8／21 EMA 不觸發；缺日線、缺現價或報價日期非本交易日為資料缺漏並重試（報價日期未知時仍採用該報價）；持股 1 股無法減半。
 - **Tier 2 進場**：日線快取到期或 D 收盤與日線相差 $> 0.1\%$ 無訊號；停損寬度不足 2.0% 時下移至 $0.98P$；同一標的已有待登記卡不出卡。
 - **Tier 2 升級**：清倉排程未過期、或逾期仍 `PENDING`／`REMINDED`，以及 Tier 1 已滿，皆不升級。
 - **Regime C 分派**：`has_long_stopout_today` 只有明確為 `False` 才往下判斷；任何分支都不建議 `-3x`；任一持倉股數無效（NaN、負值、小數）視為資料未知（§3.6）。
@@ -1885,9 +1921,9 @@ flowchart TD
 ### 5.4 後續階段補齊事項
 
 - **已上線實推（LIVE）之項目**（移除僅乾跑／雙旗標限制，由 `/notif_settings` 三大頻道獨立控制，並採送達後寫入冷卻）：
-  1. **`push_engine_p0_risk`**（`LEFT_TAIL`、`preset_immune`）：體制 C 分派（`push_live_regime_c_`）、追蹤持倉（`CH1`／`STAGE0`／`RS_LEADER`）尾盤確認與體制 C／第 0 段時間停損／破底出場及 Tier 2 日線 21 EMA 全數出清（`push_live_pos_exit_`）、通道 4 盤中強平／保本卡（`CH4_ACTION_BREAKEVEN_LOCK`，依路徑 +2.5%／+3.0%，不鎖定）、多頭停損觸價卡與通用停損鎖卡（`push_live_stopout_`／`push_live_stopout_any_`，§2.14）／總經尾盤平倉（`push_live_ch4_p0_`）與 T+3 時間停損（`push_live_ch4_timestop_`）、排程預執行提醒與執行（`push_live_action_reminder_`、`push_live_action_execution_`，含 `ACTION_BREAKDOWN_EXECUTE`）、以及 `Minus3xLiveSchedulerCog` −3x 無條件清倉 P0／提醒／執行／逾期／資料缺失卡（`push_live_minus3x_*`）。
+  1. **`push_engine_p0_risk`**（`LEFT_TAIL`、`preset_immune`）：體制 C 分派（`push_live_regime_c_`）、追蹤持倉（`CH1`／`STAGE0`／`RS_LEADER`）尾盤確認與體制 C／第 0 段時間停損／破底出場及 Tier 1／Tier 2 日線 21 EMA 全數出清（`push_live_pos_exit_`，Tier 1 含 `CH4` 持倉）、通道 4 盤中強平／保本卡（`CH4_ACTION_BREAKEVEN_LOCK`，依路徑 +2.5%／+3.0%，不鎖定）、多頭停損觸價卡與通用停損鎖卡（`push_live_stopout_`／`push_live_stopout_any_`，§2.14）／總經尾盤平倉（`push_live_ch4_p0_`）與 T+3 時間停損（`push_live_ch4_timestop_`）、排程預執行提醒與執行（`push_live_action_reminder_`、`push_live_action_execution_`，含 `ACTION_BREAKDOWN_EXECUTE`）、以及 `Minus3xLiveSchedulerCog` −3x 無條件清倉 P0／提醒／執行／逾期／資料缺失卡（`push_live_minus3x_*`）。
   2. **`push_engine_p1_entry`**（`UPSIDE_CAPTURE`）：通道 1 右側准入買點（`push_live_ch1_p1_`，含引擎部位第 2／3 段加碼卡與 Tier 2 升級 Tier 1 加碼卡）、**Tier 2 進場卡**（`push_live_tier2_p1_`，§2.25）、**通道 2（`STAGE0`）尾盤試單**（`push_live_ch2_p1_`）、**通道 3（`RS_LEADER`）體制 B 小倉突擊**（`push_live_ch3_p1_`，新倉停用中、不發送，§2.12）、**通道 4 路徑 A／B（`CH4_DUAL_RESONANCE`）與路徑 C（`CH4_PEAD`）**進場卡（`push_live_ch4_p1_`；含體制 B 深負 `VTS <= 1.00` 減半零股 `4.0% / 0.20% NAV`）、**CC 賣出卡**（`push_live_cc_sell_`，§2.15），以及自 `IntradayScanPipeline` 收斂而來之 **T+1 確認突破進場卡**（`push_live_t1_p1_`）。
-  3. **`push_engine_p2_watch`**（`INTEL`）：通道 1 回踩埋伏與即期週選釘住觀察（`push_live_ch1_p2_`）、**Tier 2 日線 8 EMA 觀察／處置卡**（`push_live_tier2_ema8_`，§2.14）、**通道 3 逼近觀察**（`push_live_ch3_p2_`，新倉停用中、不發送，§2.12）、**T+1 確認突破觀察／升級觀察卡**（`push_live_t1_p2_`／`push_live_t1_fund_`）、**STO 盤中暫定封頂警示卡**（`push_live_sto_p2_`）、**翻多前哨「蓄力強勢股觀察」卡**（`push_live_preflip_p2_`）、BOXX 歸集卡（`push_live_boxx_`）及核心輪動卡（`push_live_core_rotation_`；體制 C 防守走 `push_engine_p0_risk`）。
+  3. **`push_engine_p2_watch`**（`INTEL`）：通道 1 回踩埋伏與即期週選釘住觀察（`push_live_ch1_p2_`）、**Tier 2 日線 8 EMA 觀察／處置卡**（`push_live_tier2_ema8_`，§2.14）、**Tier 1 日線 8 EMA 卡與 21 EMA 提醒卡**（`push_live_tier1_ema8_`／`push_live_ema21_reminder_`）、**8/21 EMA 資料缺漏提醒**（`push_live_ema_data_gap_`）、**通道 3 逼近觀察**（`push_live_ch3_p2_`，新倉停用中、不發送，§2.12）、**T+1 確認突破觀察／升級觀察卡**（`push_live_t1_p2_`／`push_live_t1_fund_`）、**STO 盤中暫定封頂警示卡**（`push_live_sto_p2_`）、**翻多前哨「蓄力強勢股觀察」卡**（`push_live_preflip_p2_`）、BOXX 歸集卡（`push_live_boxx_`）及核心輪動卡（`push_live_core_rotation_`；體制 C 防守走 `push_engine_p0_risk`）。
   4. **其他既有實推項目**：30D 滾動回撤守門（`mdd_guard_service.py` 與 `risk_portfolio_downside`）、T+1 實推卡體制 A 資金／槽位規則（`wall_break_entry.py`）、Covered Call 次交易日平倉排程（`CcCloseSchedulerCog`，經 `trim_covered_call` 推播）、以及 `08:45 ET` 盤前 STO 階段 2b OI 驗證（於 NYSE 交易日且 `is_memory_safe()` 時無條件執行）。
 - **仍待後續階段補齊之項目**：
   1. **通道 1 缺少之真實資料來源**：通道 1 的 UOA 掃單階梯（目前僅以影子評估蒐集「假設 UOA 通過」樣本，§3.9）、CallWall 向上重錨定仍無來源（段位持倉均價只在加碼路徑由引擎部位提供，§3.9）。
@@ -1926,7 +1962,7 @@ flowchart TD
 - `nexus_core/market_analysis/push_engine/position_tiers.py`：`check_new_stock_slot()`、`evaluate_tier2_gate()`、`size_tier2_order()`、`evaluate_tier2_upgrade()`、`rank_weakest_tier1()`（§2.25；測試 `nexus_core/tests/unit/test_position_tiers.py`）。
 - `nexus_core/market_analysis/push_engine/tier2_signal.py`：`evaluate_tier2_signal()`、`is_tier2_positive()`、`ema_series()`（§2.25，測試 `nexus_core/tests/unit/test_tier2_signal.py`）。
 - `nexus_core/services/tier2_inputs_service.py`：`load_tier2_daily_bars()`（已收盤日線，測試 `nexus_core/tests/unit/test_tier2_inputs_service.py`）。
-- `nexus_core/cogs/trading/push_engine_tier2.py`：`Tier2EntryPhase`、`check_tier2_upgrade()`（測試 `nexus_core/tests/unit/test_push_engine_tier2_entry.py`、`test_push_engine_tier2_card.py`、`test_push_engine_tier2_upgrade.py`；EMA 出場接線在 `push_engine_dry_run.py`，測試 `test_push_engine_tier2_ema_exit.py`）。
+- `nexus_core/cogs/trading/push_engine_tier2.py`：`Tier2EntryPhase`、`check_tier2_upgrade()`（測試 `nexus_core/tests/unit/test_push_engine_tier2_entry.py`、`test_push_engine_tier2_card.py`、`test_push_engine_tier2_upgrade.py`；EMA 出場接線在 `push_engine_dry_run.py`，測試 `test_push_engine_tier2_ema_exit.py`、`test_push_engine_tier1_ema_exit.py`、`test_migration_v117_tier1_ema_exit_state.py`）。
 - `nexus_core/services/stock_slot_service.py`：`check_stock_slot()`（實盤進場路徑共用的 5 檔硬頂檢查，§2.25）
 - `nexus_core/market_analysis/regime_allocation.py`：`confirm_regime()`、`confirm_critical_zone()`、`resolve_action_regime()`、`classify_spx_flip_buffer()`、`resolve_allocation_target()`、`plan_core_rotation()`、`plan_boxx_sweep()`、`rotation_plan_violations()`、`plan_entry_funding()`（§2.26、§2.16）
 - `nexus_core/services/core_rotation_service.py`：`load_rotation_market_context()`、`load_live_market_context()`、`resolve_user_allocation()`、`fund_entry()`、`decide_core_rotation()`（§2.26）

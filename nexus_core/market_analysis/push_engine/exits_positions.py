@@ -797,11 +797,21 @@ TIER2_EMA21_EXIT_ACTION: str = "TIER2_EMA21_EXIT"
 # 跌破 8 EMA 的觀察卡／處置卡動作代碼
 TIER2_EMA8_WATCH_ACTION: str = "TIER2_EMA8_WATCH"
 TIER2_EMA8_ACT_ACTION: str = "TIER2_EMA8_ACT"
+# Tier 1 沿用同一組判定，動作代碼與去重鍵分開
+TIER1_EMA21_EXIT_ACTION: str = "TIER1_EMA21_EXIT"
+TIER1_EMA8_WATCH_ACTION: str = "TIER1_EMA8_WATCH"
+TIER1_EMA8_ACT_ACTION: str = "TIER1_EMA8_ACT"
 
 _TIER2_EXIT_NOTE = "次日 09:55 ET（冬令 22:55／夏令 21:55 UTC+8）重推提醒，10:00 ET（冬令 23:00／夏令 22:00 UTC+8）開盤穩定後全數出清"
 _TIER2_CC_ACTIVE = "先平倉 Covered Call 再賣股"
 _TIER2_CC_UNKNOWN = "若有賣出中的 Covered Call，請先平倉再賣股"
 _TIER2_UNKNOWN_STOP = "目前停損未知：請勿下調任何既有停損"
+_TIER1_OVERRIDE = (
+    "本卡優先於同日任何移動停損卡（含通道 4 10MA 移動止盈線更新）："
+    "依本卡全數出清，出清前保留既有停損單，不得下調"
+)
+_NOT_A_SELL = "本卡不是賣出指示：維持既有停損，不得下調"
+_RAISE_ONLY_STOP = "停損只可上移：若券商既有停損已高於本卡價位，維持既有停損"
 
 
 class Tier2EmaKind(str, Enum):
@@ -952,18 +962,23 @@ def strip_cc_reason(reason: Optional[str]) -> str:
 
 
 def build_tier2_ema21_exit_decision(
-    symbol: str, result: Tier2EmaResult, cc_flag: Optional[bool]
+    symbol: str,
+    result: Tier2EmaResult,
+    cc_flag: Optional[bool],
+    *,
+    tier_label: str = "Tier 2",
+    action: str = TIER2_EMA21_EXIT_ACTION,
 ) -> ExitDecision:
     """`EXIT_21` → P0 全數出清決策（`reasons` 同時作為排程動作內容）。"""
     if result.kind is not Tier2EmaKind.EXIT_21:
-        return _hold(symbol, TIER2_EMA21_EXIT_ACTION, "未跌破 21 EMA，不動作")
+        return _hold(symbol, action, "未跌破 21 EMA，不動作")
     return ExitDecision(
         symbol=symbol,
-        action=TIER2_EMA21_EXIT_ACTION,
+        action=action,
         priority="P0",
         should_act=True,
         reasons=(
-            f"Tier 2 收盤 {result.close:.2f} 跌破日線 21 EMA {result.ema_21:.2f}，"
+            f"{tier_label} 收盤 {result.close:.2f} 跌破日線 21 EMA {result.ema_21:.2f}，"
             "次一交易日首輪執行窗全數出清",
             *tier2_cc_lines(cc_flag),
             "出清後請撤銷該標的停損單",
@@ -1026,3 +1041,148 @@ def tier2_ema8_card_lines(
     if not result.stop_known:
         lines.append(_TIER2_UNKNOWN_STOP)
     return tuple(lines)
+
+
+# ── Tier 1 日線 8／21 EMA 出場 ────────────────────────────────────────
+def below_ema21_streak_start(
+    closes: Sequence[float],
+    ema_21: Optional[Sequence[float]],
+    dates: Sequence[date],
+) -> Optional[date]:
+    """到今日為止連續收盤嚴格低於 21 EMA 的那一段的起始日。
+
+    `closes`、`dates` 由舊到新且等長；`ema_21` 與 `closes` 尾端對齊。
+    今日未跌破或資料不符回 None。可取得的均線全部都在跌破中時起始日未知，回
+    `date.min`（一律視為早於規則啟用日，不得據此全數出清）。
+    """
+    if not closes or len(dates) != len(closes) or not ema_21:
+        return None
+    if len(ema_21) > len(closes):
+        return None
+    start: Optional[date] = None
+    for back in range(1, len(ema_21) + 1):
+        if not _below(closes[-back], ema_21[-back]):
+            return start
+        start = dates[-back]
+    return date.min
+
+
+def tier1_ema21_hold_reasons(
+    streak_start: Optional[date],
+    activated_date: date,
+    opened_date: Optional[date],
+    buy_and_hold: bool,
+) -> tuple[str, ...]:
+    """Tier 1 跌破 21 EMA 時不出全數出清卡的原因；空 tuple 代表應全數出清。
+
+    開倉日未知時不以它判定。
+    """
+    reasons: list[str] = []
+    if buy_and_hold:
+        reasons.append("已標記為長期持有")
+    if streak_start is None or streak_start == date.min:
+        reasons.append("本段跌破的起始日早於可取得的日線資料")
+    else:
+        if streak_start < activated_date:
+            reasons.append(
+                f"本段跌破始於 Tier 1 EMA 出場規則啟用日 {activated_date.isoformat()} 之前"
+            )
+        if opened_date is not None and streak_start < opened_date:
+            reasons.append(f"本段跌破始於建倉日 {opened_date.isoformat()} 之前")
+    return tuple(reasons)
+
+
+def below_ema21_last_ok(
+    dates: Sequence[date], streak_start: Optional[date]
+) -> Optional[date]:
+    """跌破段起始日的前一根日線日期（最後一次收在 21 EMA 上方）；起始日未知回 None。"""
+    if streak_start is None or streak_start == date.min:
+        return None
+    earlier = [d for d in dates if d < streak_start]
+    return earlier[-1] if earlier else None
+
+
+def tier1_ema21_carried_reasons(
+    last_ok: Optional[date], exempt_through: Optional[str]
+) -> tuple[str, ...]:
+    """延續既有豁免的原因；空 tuple 代表沒有可延續的豁免。
+
+    `exempt_through` 是本引擎最後一次親見豁免段仍在跌破中的交易日（ISO 日期）。
+    只有日期晚於它的日線站回 21 EMA 才解除豁免；歷史日線事後修正不解除。
+    """
+    if exempt_through is None:
+        return ()
+    if last_ok is not None and last_ok.isoformat() > exempt_through:
+        return ()
+    return (
+        f"系統最後於 {exempt_through} 確認本標的處於不出清的跌破段，"
+        "其後未見站回 21 EMA",
+    )
+
+
+def build_tier1_ema21_exit_decision(
+    symbol: str, result: Tier2EmaResult, cc_flag: Optional[bool]
+) -> ExitDecision:
+    """Tier 1 的 `EXIT_21` → P0 全數出清決策；備兌提醒置於第一行。"""
+    decision = build_tier2_ema21_exit_decision(
+        symbol,
+        result,
+        False,
+        tier_label="Tier 1",
+        action=TIER1_EMA21_EXIT_ACTION,
+    )
+    if not decision.should_act:
+        return decision
+    return prepend_cc_line(
+        replace(decision, reasons=(*decision.reasons, _TIER1_OVERRIDE)), cc_flag
+    )
+
+
+def tier1_ema21_reminder_lines(
+    result: Tier2EmaResult,
+    streak_start: Optional[date],
+    hold_reasons: Sequence[str],
+    cc_flag: Optional[bool],
+) -> tuple[str, ...]:
+    """跌破 21 EMA 但不出清時的提醒卡內文。"""
+    since = (
+        ""
+        if streak_start is None or streak_start == date.min
+        else f"（本段自 {streak_start.isoformat()} 起）"
+    )
+    lines = [
+        f"收盤 {result.close:.2f} 低於日線 21 EMA {result.ema_21:.2f}{since}",
+        f"不出全數出清卡：{'、'.join(hold_reasons)}",
+        *tier2_cc_lines(cc_flag),
+        _NOT_A_SELL,
+    ]
+    if not result.stop_known:
+        lines.append(_TIER2_UNKNOWN_STOP)
+    return tuple(lines)
+
+
+def tier1_ema8_card_lines(
+    result: Tier2EmaResult, cc_flag: Optional[bool], *, buy_and_hold: bool
+) -> tuple[str, ...]:
+    """Tier 1 的 8 EMA 卡內文；長期持有只提醒、不給減量或移動停損指示。"""
+    if result.kind not in (Tier2EmaKind.WATCH_8, Tier2EmaKind.ACT_8):
+        return ()
+    if not buy_and_hold:
+        lines = tier2_ema8_card_lines(result, cc_flag)
+        if result.new_stop is None:
+            return lines
+        return (*lines, _RAISE_ONLY_STOP)
+    reminder = [
+        f"收盤 {result.close:.2f} 連續 {result.streak} 日低於日線 8 EMA {result.ema_8:.2f}"
+        f"（仍未跌破 21 EMA {result.ema_21:.2f}）",
+        "已標記為長期持有：僅提醒，不建議減量",
+        _NOT_A_SELL,
+    ]
+    if not result.stop_known:
+        reminder.append(_TIER2_UNKNOWN_STOP)
+    return tuple(reminder)
+
+
+def ema_data_gap_card_lines() -> tuple[str, ...]:
+    """盤後視窗結束前仍無法評估 8／21 EMA 時的提醒內文。"""
+    return ("今日無法評估 8/21 EMA，請人工檢查", _NOT_A_SELL)

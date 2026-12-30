@@ -24,6 +24,7 @@ from cogs.embed_builders._core import NexusEmbed
 from cogs.trading import push_engine_dry_run as mod
 from cogs.trading.push_engine_dry_run import PushEngineDryRunCog
 from database import push_engine_state as push_state
+from market_analysis.push_engine.tier2_signal import Tier2DailyBars
 from market_analysis.index_microstructure import MarketRegimeInputs
 from market_analysis.push_engine.card_payload import (
     CardRefused,
@@ -288,6 +289,13 @@ class Harness:
 
 _REAL_POSITION_SYNC = PushEngineDryRunCog._phase_position_sync
 
+# 遠低於各測試現價的平盤日線：日線 EMA 出場一律「未跌破」
+QUIET_DAILY_BARS = Tier2DailyBars(
+    dates=tuple(WED - timedelta(days=i) for i in range(80, 0, -1)),
+    closes=(1.0,) * 80,
+    lows=(1.0,) * 80,
+)
+
 
 async def _noop_position_sync(self: Any, tick: Any) -> None:
     return None
@@ -352,6 +360,10 @@ def h() -> Generator[Harness, None, None]:
         patch(
             "services.escape_valve_service.get_escape_valve_entry_block",
             new=AsyncMock(return_value=None),
+        ),
+        patch(
+            f"{M}.load_tier2_daily_bars",
+            new=AsyncMock(return_value=QUIET_DAILY_BARS),
         ),
         # 核心輪動階段：不得碰帳戶快照；與本 Cog 共用同一個 notify 替身
         patch(f"{CR}.is_channel_enabled", new=AsyncMock(return_value=True)),
@@ -1684,8 +1696,13 @@ def test_module_writes_only_through_push_engine_state_writers() -> None:
         "unlock_weekly_sto_caps",
         "claim_active_trade",
         "release_active_trade",
+        "record_rule_activation",
+        "set_ema21_reminder",
+        "set_ema21_exempt_through",
     }
     readers = {
+        "default_position_tier",
+        "get_rule_activation",
         "get_daily_state",
         "has_long_stopout_any_mode",
         "get_cooldown",

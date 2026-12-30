@@ -205,7 +205,6 @@ async def test_tier1_add_on_skips_upgrade_check(c: Ch1Harness, db_conn: Any) -> 
     env.add_on.position = _position()
     # 只影響升級鎖的條件不得波及 Tier 1 加碼
     env.bars = None
-    env.exit_action = RuntimeError("db")
     env.price = 100.0
     with patch(f"{T}.check_tier2_upgrade", new_callable=AsyncMock) as check:
         (row,) = await _drive(c, env)
