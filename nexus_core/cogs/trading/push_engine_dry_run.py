@@ -1317,21 +1317,33 @@ class PushEngineDryRunCog(commands.Cog):
         self, user_id: int, dedup_key: str, decision: GateDecision
     ) -> bool:
         """P0 出場卡送出後是否可結案；False 代表未確認送達、須重送。"""
+        return await self._settle_send(
+            user_id, dedup_key, decision, "push_engine_p0_risk", "P0"
+        )
+
+    async def _settle_send(
+        self,
+        user_id: int,
+        dedup_key: str,
+        decision: GateDecision,
+        channel: NotificationKey,
+        label: str,
+    ) -> bool:
         if not decision.allowed:
             logger.warning(
-                f"[PushEngineDryRun] 使用者 {user_id} P0 卡被靜默防火牆擋下 "
+                f"[PushEngineDryRun] 使用者 {user_id} {label} 卡被靜默防火牆擋下 "
                 f"({dedup_key}): {'；'.join(decision.reasons)}"
             )
             return True
-        state = await self._delivery_state(user_id, dedup_key, "push_engine_p0_risk")
+        state = await self._delivery_state(user_id, dedup_key, channel)
         if state == "CHANNEL_OFF":
             logger.warning(
-                f"[PushEngineDryRun] 使用者 {user_id} 已關閉 P0 頻道，"
+                f"[PushEngineDryRun] 使用者 {user_id} 已關閉 {label} 頻道，"
                 f"本卡不送出 ({dedup_key})"
             )
         elif state != "DELIVERED":
             logger.warning(
-                f"[PushEngineDryRun] 使用者 {user_id} P0 卡未確認送達 "
+                f"[PushEngineDryRun] 使用者 {user_id} {label} 卡未確認送達 "
                 f"({dedup_key}: {state})"
             )
             return False
@@ -1932,7 +1944,7 @@ class PushEngineDryRunCog(commands.Cog):
             and not entered_c
             and self._regime_c_dispatched_date != tick.date_text
         ):
-            if await self._dispatch_regime_c_all(tick) == 0:
+            if await self._dispatch_regime_c_all(tick) == (0, 0):
                 self._regime_c_dispatched_date = tick.date_text
         if previous_logged == current:
             self._regime_state = _RegimeMemory(tick.date_text, current, known_now)
@@ -1944,13 +1956,14 @@ class PushEngineDryRunCog(commands.Cog):
         # 先分派、最後才寫 REGIME 列：中途崩潰時，重啟後仍會偵測到「尚未記錄的轉入」，
         # 並以「晚於基準 REGIME 列的分派列」略過已送達的使用者。
         if entered_c:
-            failures = await self._dispatch_regime_c_all(tick)
+            failures, undelivered = await self._dispatch_regime_c_all(tick)
             if failures:
                 logger.warning(
                     f"[PushEngineDryRun] 體制 C 分派有 {failures} 位使用者失敗，下一輪重試"
                 )
                 return
-            self._regime_c_dispatched_date = tick.date_text
+            # 未確認送達不擋 REGIME 列與其他出場；不記完成，之後的 tick 由上面的補派重試
+            self._regime_c_dispatched_date = None if undelivered else tick.date_text
         await self._record(
             tick,
             user_id=None,
@@ -2026,13 +2039,14 @@ class PushEngineDryRunCog(commands.Cog):
                 if self._plus2x_exit_seen.get(seen_key):
                     continue
                 dedup_key = f"push_live_plus2x_exit_{user_id}_{sym}_{tick.date_text}"
-                if any(
+                already = any(
                     row.get("event_kind") == EVENT_EXIT
                     and row.get("user_id") == user_id
                     and row.get("symbol") == sym
                     and row.get("channel") == CHANNEL_PLUS2X_HY_OAS
                     for row in rows
-                ):
+                )
+                if already or dedup_key in self._handed_off:
                     try:
                         delivered = await self._was_delivered(dedup_key)
                     except _LogUnavailable:
@@ -2066,6 +2080,7 @@ class PushEngineDryRunCog(commands.Cog):
                         f"全數清倉 {sym} 轉入 BOXX（鎖定純 1.0x Beta）"
                     ),
                 )
+                exit_dec = await self._with_cc_line(user_id, sym, exit_dec)
                 try:
                     card = build_p0_card(exit_dec, tick.now_et)
                 except CardRefused as exc:
@@ -2081,7 +2096,7 @@ class PushEngineDryRunCog(commands.Cog):
                         "hy_oas_hysteresis_locked": hy.hysteresis_locked,
                     }
                 )
-                await self._gate_and_record(
+                gate = await self._gate_and_record(
                     tick,
                     user_id,
                     SignalRequest(priority="P0", kind="EXIT", symbol=sym),
@@ -2092,8 +2107,11 @@ class PushEngineDryRunCog(commands.Cog):
                     embed=build_push_p0_embed(card),
                     notif_channel="push_engine_p0_risk",
                     dedup_key=dedup_key,
+                    on_sent=self._mark_handed_off(dedup_key),
                 )
-                self._plus2x_exit_seen[seen_key] = True
+                # 未確認送達不記已送：下一個盤中 tick 重送
+                if await self._settle_p0_send(user_id, dedup_key, gate):
+                    self._plus2x_exit_seen[seen_key] = True
 
     @staticmethod
     def _regime_payload(
@@ -2159,28 +2177,33 @@ class PushEngineDryRunCog(commands.Cog):
             )
         }
 
-    async def _dispatch_regime_c_all(self, tick: _Tick) -> int:
-        """對所有使用者派發體制 C；回傳失敗數（使用者清單讀取失敗也算失敗）。"""
+    async def _dispatch_regime_c_all(self, tick: _Tick) -> tuple[int, int]:
+        """對所有使用者派發體制 C；回傳（失敗數, 未確認送達數）。
+
+        使用者清單或日誌讀取失敗也算失敗。
+        """
         users = await self._all_user_ids()
         if users is None:
-            return 1
+            return 1, 0
         try:
             done = await self._users_already_dispatched(tick)
         except _LogUnavailable:
             logger.warning(
                 "[PushEngineDryRun] 日誌不可用，無法確認已分派名單，本輪不分派"
             )
-            return 1
+            return 1, 0
         failures = 0
+        undelivered = 0
         for user_id in users:
             if user_id in done:
                 continue
             try:
-                await self._dispatch_regime_c_user(tick, user_id)
+                if not await self._dispatch_regime_c_user(tick, user_id):
+                    undelivered += 1
             except Exception:
                 failures += 1
                 logger.exception(f"[PushEngineDryRun] 使用者 {user_id} 體制 C 分派失敗")
-        return failures
+        return failures, undelivered
 
     async def _holding_views(self, user_id: int) -> list[HoldingView]:
         """現貨持倉檢視；讀不到時回一筆「未知」持倉，讓分派走保守分支。"""
@@ -2242,7 +2265,25 @@ class PushEngineDryRunCog(commands.Cog):
             )
         return views
 
-    async def _dispatch_regime_c_user(self, tick: _Tick, user_id: int) -> None:
+    async def _regime_c_cc_lines(
+        self, user_id: int, views: list[HoldingView]
+    ) -> tuple[str, ...]:
+        """體制 C 卡的通道 4 清倉行是賣股指示：依登記部位現況逐檔加備兌提醒。"""
+        symbols = sorted(
+            {
+                v.symbol
+                for v in views
+                if v.channel == push_state.CHANNEL_CH4 and v.shares != 0
+            }
+        )
+        lines: list[str] = []
+        for symbol in symbols:
+            flag = await self._live_cc_flag(user_id, symbol)
+            lines.extend(f"{symbol}：{line}" for line in tier2_cc_lines(flag))
+        return tuple(lines)
+
+    async def _dispatch_regime_c_user(self, tick: _Tick, user_id: int) -> bool:
+        """派發一位使用者的體制 C 卡；回傳 False 代表未確認送達、須重送。"""
         views = await self._holding_views(user_id)
         try:
             # 跨命名空間讀取：LIVE（T+1）記錄的停損同樣生效
@@ -2256,9 +2297,17 @@ class PushEngineDryRunCog(commands.Cog):
             stopout = None  # 未知視同已停損（dispatch_regime_c 只放行明確 False）
         dispatch = dispatch_regime_c(views, stopout)
         card = build_regime_c_card(
-            dispatch.branch, dispatch.lines, dispatch.red_line, tick.now_et
+            dispatch.branch,
+            (*await self._regime_c_cc_lines(user_id, views), *dispatch.lines),
+            dispatch.red_line,
+            tick.now_et,
         )
-        await self._gate_and_record(
+        dedup_key = f"push_live_regime_c_{user_id}_{tick.date_text}"
+        # 已交付（持久鍵可能沒寫成功）時只寫稽核列、不重送
+        handed_off = dedup_key in self._handed_off
+        if handed_off:
+            await self._restore_dedup_key(dedup_key)
+        gate = await self._gate_and_record(
             tick,
             user_id,
             SignalRequest(priority="P0", kind="EXIT"),
@@ -2266,10 +2315,12 @@ class PushEngineDryRunCog(commands.Cog):
             reasons=(f"體制 C 轉入，分派分支：{dispatch.branch}",),
             payload=card.to_dict(),
             channel=CHANNEL_REGIME_C,
-            embed=build_push_p0_embed(card),
-            notif_channel="push_engine_p0_risk",
-            dedup_key=f"push_live_regime_c_{user_id}_{tick.date_text}",
+            embed=None if handed_off else build_push_p0_embed(card),
+            notif_channel=None if handed_off else "push_engine_p0_risk",
+            dedup_key=dedup_key,
+            on_sent=self._mark_handed_off(dedup_key),
         )
+        return handed_off or await self._settle_p0_send(user_id, dedup_key, gate)
 
     # ── 節點共通 ─────────────────────────────────────────────────────
     def _node_done(self, node: str, tick: _Tick) -> bool:
@@ -3960,7 +4011,7 @@ class PushEngineDryRunCog(commands.Cog):
             current_stop_price=current_stop_price,
             profile=profile,
         ):
-            await self._evaluate_ch4_trailing_stop_post_close(
+            return await self._evaluate_ch4_trailing_stop_post_close(
                 tick,
                 user_id,
                 ch4_pos,
@@ -3968,7 +4019,6 @@ class PushEngineDryRunCog(commands.Cog):
                 current_stop_price=current_stop_price,
                 profile=card_profile,
             )
-            return False
         if not decision.should_act:
             return False
         dedup_key = f"push_live_ch4_timestop_{user_id}_{symbol}_{tick.date_text}"
@@ -4031,25 +4081,27 @@ class PushEngineDryRunCog(commands.Cog):
         breakeven_locked: bool,
         current_stop_price: Optional[float],
         profile: RegimeRiskProfile,
-    ) -> None:
+    ) -> bool:
+        """回傳 True 代表移動止盈卡未確認送達（或日誌不可用）、節點須重試。"""
         symbol = ch4_pos.symbol.upper()
         seen_key = f"{tick.date_text}:{user_id}:{symbol}"
         if self._ch4_trailing_seen.get(seen_key):
-            return
+            return False
         rows = await self._log_rows(tick)
         if rows is None:
-            return
+            return True
         dedup_key = f"push_live_ch4_trailing_{user_id}_{symbol}_{tick.date_text}"
-        if any(
+        already = any(
             row.get("event_kind") == EVENT_CH4_TRAILING
             and row.get("user_id") == user_id
             and row.get("symbol") == symbol
             for row in rows
-        ):
+        )
+        if already or dedup_key in self._handed_off:
             # 讀取失敗往外拋：盤後節點不標記完成，視窗內重試
             if await self._was_delivered(dedup_key):
                 self._ch4_trailing_seen[seen_key] = True
-                return
+                return False
 
         sma_10: Optional[float] = None
         try:
@@ -4095,7 +4147,8 @@ class PushEngineDryRunCog(commands.Cog):
             profile=profile,
         )
         if not result.decision.should_act:
-            return
+            # 先前出過卡但未送達：重試時資料暫缺不得讓節點結案
+            return already
         try:
             card_obj = build_ch4_trailing_stop_card(
                 result,
@@ -4108,12 +4161,12 @@ class PushEngineDryRunCog(commands.Cog):
             logger.warning(
                 f"[PushEngineDryRun] 通道 4 移動止盈更新卡被拒絕 ({symbol}): {exc}"
             )
-            return
+            return False
         card["action"] = CH4_ACTION_TRAILING_STOP
         card["suggested_stop_price"] = _json_safe(result.suggested_stop_price)
         card["sma_10"] = _json_safe(result.sma_10)
         card["session_vwap"] = _json_safe(result.session_vwap)
-        await self._gate_and_record(
+        gate = await self._gate_and_record(
             tick,
             user_id,
             SignalRequest(
@@ -4129,8 +4182,14 @@ class PushEngineDryRunCog(commands.Cog):
             embed=build_push_schedule_embed(card_obj),
             notif_channel="push_engine_p2_watch",
             dedup_key=dedup_key,
+            on_sent=self._mark_handed_off(dedup_key),
         )
+        if not await self._settle_send(
+            user_id, dedup_key, gate, "push_engine_p2_watch", "P2"
+        ):
+            return True
         self._ch4_trailing_seen[seen_key] = True
+        return False
 
     async def _resolve_post_market_sto_flag(
         self,
