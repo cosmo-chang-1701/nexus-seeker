@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum
@@ -933,6 +933,22 @@ def append_tier2_cc_reason(
     if lines[0] in text or _TIER2_CC_ACTIVE in text:
         return None
     return f"{text}；{lines[0]}" if text else lines[0]
+
+
+_CC_LINES = (_TIER2_CC_ACTIVE, _TIER2_CC_UNKNOWN)
+
+
+def prepend_cc_line(decision: ExitDecision, cc_flag: Optional[bool]) -> ExitDecision:
+    """賣股決策的第一條原因補上備兌提醒；已有提醒或明確沒有 CC 時原樣回傳。"""
+    lines = tier2_cc_lines(cc_flag)
+    if not lines or any(r in _CC_LINES for r in decision.reasons):
+        return decision
+    return replace(decision, reasons=(*lines, *decision.reasons))
+
+
+def strip_cc_reason(reason: Optional[str]) -> str:
+    """移除排程內容裡的備兌提醒（出卡當下另以登記現況重新判定）。"""
+    return "；".join(p for p in (reason or "").split("；") if p and p not in _CC_LINES)
 
 
 def build_tier2_ema21_exit_decision(

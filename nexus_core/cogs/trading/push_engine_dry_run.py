@@ -147,6 +147,7 @@ from market_analysis.push_engine.clock import (
     to_et,
 )
 from market_analysis.push_engine.common import (
+    CH4_ACTION_BREAKEVEN_LOCK,
     CH4_ACTION_MACRO_KEEP,
     Channel,
     ExitDecision,
@@ -183,6 +184,9 @@ from market_analysis.push_engine.exits_positions import (
     evaluate_tail_confirmation,
     evaluate_tier2_ema_exit,
     is_ch4_profit_protected,
+    prepend_cc_line,
+    strip_cc_reason,
+    tier2_cc_lines,
     tier2_ema8_card_lines,
 )
 from market_analysis.push_engine.position_tiers import PositionTier
@@ -236,7 +240,7 @@ from services.hy_oas_service import get_hy_oas_state
 from services.intraday_scanner_gate import filter_scanner_users
 from services.llm_service import is_memory_safe
 from services.market_data_service.quote import get_quote
-from services.notification_dispatcher import notify
+from services.notification_dispatcher import is_channel_enabled, notify
 from services.tier2_inputs_service import load_tier2_daily_bars
 
 logger = logging.getLogger(__name__)
@@ -655,7 +659,18 @@ class _Tick:
         return _snap_to_tick_grid(self.now_et)
 
 
-_Ch4EmitStatus = Literal["EMITTED", "ALREADY_EMITTED", "LOG_UNAVAILABLE", "REFUSED"]
+_Ch4EmitStatus = Literal[
+    "EMITTED", "ALREADY_EMITTED", "LOG_UNAVAILABLE", "REFUSED", "NOT_DELIVERED"
+]
+# 送出後的分類：已入列／頻道關閉／頻道開啟但未入列／去重鍵不可讀
+_DeliveryState = Literal["DELIVERED", "CHANNEL_OFF", "PENDING", "UNKNOWN"]
+# 排程動作兩種卡的訊號類型
+_ActionCardKind = Literal["PRE_EXECUTION_REMINDER", "SCHEDULED_EXECUTION"]
+# 次日全數出清（非 −3x）的排程動作：提醒與執行卡須帶備兌提醒
+_CC_ACTION_KINDS: tuple[str, ...] = (
+    push_state.ACTION_BREAKDOWN_EXECUTE,
+    push_state.ACTION_CH4_TIME_STOP,
+)
 
 
 def _live_ch4_positions(
@@ -687,6 +702,8 @@ class PushEngineDryRunCog(commands.Cog):
         self._pos_exit_seen: BoundedCache = BoundedCache(max_size=256)
         self._ch4_trailing_seen: BoundedCache = BoundedCache(max_size=256)
         self._plus2x_exit_seen: BoundedCache = BoundedCache(max_size=256)
+        # 已交給 notify（已入列或可能已入列）的去重鍵；值為持久鍵是否確認寫入
+        self._handed_off: BoundedCache = BoundedCache(max_size=1024)
         self._regime_state: Optional[_RegimeMemory] = None
         # 本實例最後一次完成體制 C 分派的交易日
         self._regime_c_dispatched_date: Optional[str] = None
@@ -790,6 +807,7 @@ class PushEngineDryRunCog(commands.Cog):
                 and self._regime_state.date_text == tick.date_text
             ):
                 tick.regime = self._regime_state.logged[0]
+            await self._repair_dedup_keys()
             phases = (
                 self._phase_position_sync,
                 self._phase_overdue,
@@ -1231,10 +1249,15 @@ class PushEngineDryRunCog(commands.Cog):
         return rows
 
     async def _was_delivered(self, dedup_key: str) -> bool:
-        """持久去重鍵存在才代表 DM 已入列；日誌列在 notify 之前寫入，不能單獨當作已送出。
+        """DM 是否已入列：記憶體的交付記號或持久去重鍵任一成立。
 
+        日誌列在 notify 之前寫入，不能單獨當作已送出。持久鍵寫入可能失敗、`notify()`
+        也可能在入列後拋例外，因此另以 `_handed_off` 記號判定（只在本實例內有效）。
         讀取失敗拋 `_LogUnavailable`：是否送達未知，呼叫端本輪不出卡、不視為完成。
         """
+        if dedup_key in self._handed_off:
+            await self._restore_dedup_key(dedup_key)
+            return True
         try:
             return bool(await asyncio.to_thread(get_kv_cache_or_raise, dedup_key))
         except Exception as exc:
@@ -1242,6 +1265,100 @@ class PushEngineDryRunCog(commands.Cog):
                 f"[PushEngineDryRun] 讀取推播去重鍵失敗: {type(exc).__name__}"
             )
             raise _LogUnavailable("推播去重鍵不可讀") from exc
+
+    def _mark_handed_off(self, dedup_key: str) -> Callable[[], Awaitable[None]]:
+        """`_gate_and_record` 的 `on_sent` 回呼：已入列或可能已入列時留下記號。"""
+
+        async def _mark() -> None:
+            self._handed_off[dedup_key] = False
+
+        return _mark
+
+    async def _restore_dedup_key(self, dedup_key: str) -> None:
+        """已交付但持久鍵不存在時只補寫鍵，不重送 DM；失敗留待下一輪。"""
+        if self._handed_off.get(dedup_key):
+            return
+        try:
+            stored = await asyncio.to_thread(get_kv_cache_or_raise, dedup_key)
+            if not stored and not await save_kv_cache(dedup_key, True):
+                logger.warning(f"[PushEngineDryRun] 補寫推播去重鍵 {dedup_key} 未成功")
+                return
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 補寫推播去重鍵失敗: {type(exc).__name__}"
+            )
+            return
+        self._handed_off[dedup_key] = True
+
+    async def _repair_dedup_keys(self) -> None:
+        for dedup_key in list(self._handed_off):
+            await self._restore_dedup_key(dedup_key)
+
+    async def _delivery_state(
+        self, user_id: int, dedup_key: str, channel: NotificationKey
+    ) -> _DeliveryState:
+        """送出後分類；只有未送達時才查頻道開關。"""
+        try:
+            if await self._was_delivered(dedup_key):
+                return "DELIVERED"
+        except _LogUnavailable:
+            return "UNKNOWN"
+        try:
+            enabled = await is_channel_enabled(user_id, channel)
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取使用者 {user_id} 頻道開關失敗: "
+                f"{type(exc).__name__}"
+            )
+            return "UNKNOWN"
+        return "PENDING" if enabled else "CHANNEL_OFF"
+
+    async def _settle_p0_send(
+        self, user_id: int, dedup_key: str, decision: GateDecision
+    ) -> bool:
+        """P0 出場卡送出後是否可結案；False 代表未確認送達、須重送。"""
+        if not decision.allowed:
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} P0 卡被靜默防火牆擋下 "
+                f"({dedup_key}): {'；'.join(decision.reasons)}"
+            )
+            return True
+        state = await self._delivery_state(user_id, dedup_key, "push_engine_p0_risk")
+        if state == "CHANNEL_OFF":
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} 已關閉 P0 頻道，"
+                f"本卡不送出 ({dedup_key})"
+            )
+        elif state != "DELIVERED":
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} P0 卡未確認送達 "
+                f"({dedup_key}: {state})"
+            )
+            return False
+        return True
+
+    async def _live_cc_flag(self, user_id: int, symbol: str) -> Optional[bool]:
+        """依登記部位現況判斷是否有 short call；讀取或解析失敗回 None（走條件句）。
+
+        不用持久化旗標：CC 平倉後它仍停在 True。
+        """
+        try:
+            rows = await asyncio.to_thread(get_user_portfolio, user_id)
+            flags, parse_error = _cc_flags_from_portfolio(rows)
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取使用者 {user_id} 期權部位失敗: {exc}"
+            )
+            return None
+        flag = flags.get(symbol.upper(), False)
+        if parse_error and flag is not True:
+            return None
+        return flag
+
+    async def _with_cc_line(
+        self, user_id: int, symbol: str, decision: ExitDecision
+    ) -> ExitDecision:
+        return prepend_cc_line(decision, await self._live_cc_flag(user_id, symbol))
 
     async def _all_user_ids(self) -> Optional[list[int]]:
         """使用者清單；讀取失敗或為空回 None（fail-closed，呼叫端須視為失敗並重試）。
@@ -2184,47 +2301,126 @@ class PushEngineDryRunCog(commands.Cog):
                 skipped_disabled = True
                 continue
             try:
-                updated = await push_state.update_action_status(
-                    action.id, push_state.ACTION_STATUS_REMINDED
-                )
-                if updated <= 0:
-                    continue
-                card_obj = self._action_card_payload(tick, action, "預執行提醒")
-                is_minus3x = action.action_kind == push_state.ACTION_MINUS3X_LIQUIDATE
-                await self._gate_and_record(
+                if action.action_kind == push_state.ACTION_MINUS3X_LIQUIDATE:
+                    # −3x 由專屬排程推播：此處只改狀態與寫稽核
+                    updated = await push_state.update_action_status(
+                        action.id, push_state.ACTION_STATUS_REMINDED
+                    )
+                    if updated > 0:
+                        await self._send_action_card(
+                            tick,
+                            action,
+                            card_obj=await self._action_card_for(
+                                tick, action, "預執行提醒"
+                            ),
+                            kind="PRE_EXECUTION_REMINDER",
+                            event_kind=EVENT_REMINDER,
+                            reason=f"排程動作 {action.action_kind} 預執行提醒",
+                            dedup_key=None,
+                        )
+                elif not await self._deliver_action_card(
                     tick,
-                    action.user_id,
-                    SignalRequest(
-                        priority="P0",
-                        kind="PRE_EXECUTION_REMINDER",
-                        symbol=action.symbol,
-                    ),
+                    action,
+                    label="預執行提醒",
+                    kind="PRE_EXECUTION_REMINDER",
                     event_kind=EVENT_REMINDER,
-                    reasons=(f"排程動作 {action.action_kind} 預執行提醒",),
-                    payload=card_obj.to_dict(),
-                    embed=None if is_minus3x else build_push_p0_embed(card_obj),
-                    notif_channel=None if is_minus3x else "push_engine_p0_risk",
-                    dedup_key=(
-                        None
-                        if is_minus3x
-                        else f"push_live_action_reminder_{action.user_id}_{action.id}_{tick.date_text}"
-                    ),
-                )
+                    reason=f"排程動作 {action.action_kind} 預執行提醒",
+                    dedup_key=f"push_live_action_reminder_{action.user_id}_{action.id}_{tick.date_text}",
+                    done_status=push_state.ACTION_STATUS_REMINDED,
+                ):
+                    failures += 1
             except Exception:
                 failures += 1
                 logger.exception(f"[PushEngineDryRun] 排程動作 {action.id} 提醒失敗")
         if failures == 0 and not skipped_disabled:
             self._mark_node(NODE_REMINDER, tick)
 
+    async def _send_action_card(
+        self,
+        tick: _Tick,
+        action: push_state.ScheduledAction,
+        *,
+        card_obj: P0CardPayload,
+        kind: _ActionCardKind,
+        event_kind: str,
+        reason: str,
+        dedup_key: Optional[str],
+    ) -> GateDecision:
+        """排程動作的提醒／執行卡；`dedup_key` 為 None 代表只寫稽核、不推播。"""
+        live = dedup_key is not None
+        return await self._gate_and_record(
+            tick,
+            action.user_id,
+            SignalRequest(priority="P0", kind=kind, symbol=action.symbol),
+            event_kind=event_kind,
+            reasons=(reason,),
+            payload=card_obj.to_dict(),
+            embed=build_push_p0_embed(card_obj) if live else None,
+            notif_channel="push_engine_p0_risk" if live else None,
+            dedup_key=dedup_key,
+            on_sent=None if dedup_key is None else self._mark_handed_off(dedup_key),
+        )
+
+    async def _deliver_action_card(
+        self,
+        tick: _Tick,
+        action: push_state.ScheduledAction,
+        *,
+        label: str,
+        kind: _ActionCardKind,
+        event_kind: str,
+        reason: str,
+        dedup_key: str,
+        done_status: str,
+    ) -> bool:
+        """送出後才改排程狀態；回傳 False 代表未確認送達、視窗內須重試。"""
+        try:
+            delivered = await self._was_delivered(dedup_key)
+        except _LogUnavailable:
+            return False  # 是否送過未知：本輪不出卡、狀態不動
+        if not delivered:
+            decision = await self._send_action_card(
+                tick,
+                action,
+                card_obj=await self._action_card_for(tick, action, label),
+                kind=kind,
+                event_kind=event_kind,
+                reason=reason,
+                dedup_key=dedup_key,
+            )
+            if not await self._settle_p0_send(action.user_id, dedup_key, decision):
+                return False
+        await push_state.update_action_status(action.id, done_status)
+        return True
+
+    async def _action_card_for(
+        self, tick: _Tick, action: push_state.ScheduledAction, label: str
+    ) -> P0CardPayload:
+        cc_flag: Optional[bool] = None
+        if action.action_kind in _CC_ACTION_KINDS:
+            cc_flag = await self._live_cc_flag(action.user_id, action.symbol)
+        return self._action_card_payload(tick, action, label, cc_flag=cc_flag)
+
     @staticmethod
     def _action_card_payload(
-        tick: _Tick, action: push_state.ScheduledAction, label: str
+        tick: _Tick,
+        action: push_state.ScheduledAction,
+        label: str,
+        *,
+        cc_flag: Optional[bool] = None,
     ) -> P0CardPayload:
+        """全數出清類動作依 `cc_flag`（登記現況；None 走條件句）重組備兌提醒。"""
+        stored = action.reason
+        cc_lines: tuple[str, ...] = ()
+        if action.action_kind in _CC_ACTION_KINDS:
+            stored = strip_cc_reason(stored)
+            cc_lines = tier2_cc_lines(cc_flag)
         reasons = [
-            f"排程動作 {action.action_kind}（建立於 {action.created_trade_date}）"
+            *cc_lines,
+            f"排程動作 {action.action_kind}（建立於 {action.created_trade_date}）",
         ]
-        if action.reason:
-            reasons.append(action.reason)
+        if stored:
+            reasons.append(stored)
         decision = ExitDecision(
             symbol=action.symbol,
             action=f"{action.action_kind}｜{label}",
@@ -2262,7 +2458,8 @@ class PushEngineDryRunCog(commands.Cog):
                 skipped_disabled = True
                 continue
             try:
-                await self._execute_action(tick, action)
+                if not await self._execute_action(tick, action):
+                    failures += 1
             except Exception:
                 failures += 1
                 logger.exception(f"[PushEngineDryRun] 排程動作 {action.id} 執行失敗")
@@ -2284,7 +2481,8 @@ class PushEngineDryRunCog(commands.Cog):
 
     async def _execute_action(
         self, tick: _Tick, action: push_state.ScheduledAction
-    ) -> None:
+    ) -> bool:
+        """執行一筆排程動作；回傳 False 代表卡片未確認送達、視窗內須重試。"""
         if action.action_kind in (
             push_state.ACTION_MINUS3X_LIQUIDATE,
             push_state.ACTION_CH4_TIME_STOP,
@@ -2308,31 +2506,33 @@ class PushEngineDryRunCog(commands.Cog):
                     symbol=action.symbol,
                     priority="P0",
                 )
-                return
+                return True
+        reason = f"排程動作 {action.action_kind} 執行"
+        if action.action_kind != push_state.ACTION_MINUS3X_LIQUIDATE:
+            return await self._deliver_action_card(
+                tick,
+                action,
+                label="排程執行",
+                kind="SCHEDULED_EXECUTION",
+                event_kind=EVENT_EXECUTION,
+                reason=reason,
+                dedup_key=f"push_live_action_execution_{action.user_id}_{action.id}_{tick.date_text}",
+                done_status=push_state.ACTION_STATUS_EXECUTED,
+            )
         updated = await push_state.update_action_status(
             action.id, push_state.ACTION_STATUS_EXECUTED
         )
-        if updated <= 0:
-            return
-        card_obj = self._action_card_payload(tick, action, "排程執行")
-        is_minus3x = action.action_kind == push_state.ACTION_MINUS3X_LIQUIDATE
-        await self._gate_and_record(
-            tick,
-            action.user_id,
-            SignalRequest(
-                priority="P0", kind="SCHEDULED_EXECUTION", symbol=action.symbol
-            ),
-            event_kind=EVENT_EXECUTION,
-            reasons=(f"排程動作 {action.action_kind} 執行",),
-            payload=card_obj.to_dict(),
-            embed=None if is_minus3x else build_push_p0_embed(card_obj),
-            notif_channel=None if is_minus3x else "push_engine_p0_risk",
-            dedup_key=(
-                None
-                if is_minus3x
-                else f"push_live_action_execution_{action.user_id}_{action.id}_{tick.date_text}"
-            ),
-        )
+        if updated > 0:
+            await self._send_action_card(
+                tick,
+                action,
+                card_obj=await self._action_card_for(tick, action, "排程執行"),
+                kind="SCHEDULED_EXECUTION",
+                event_kind=EVENT_EXECUTION,
+                reason=reason,
+                dedup_key=None,
+            )
+        return True
 
     # ── 第 5 項：尾盤核心與收盤後驗證的 −3x／通道 4／STO 評估 ───────────────
     async def _symbol_call_wall(
@@ -2383,7 +2583,7 @@ class PushEngineDryRunCog(commands.Cog):
         dedup_key = (
             f"push_live_ch4_p0_{user_id}_{symbol}_{decision.action}_{tick.date_text}"
         )
-        if already:
+        if already or dedup_key in self._handed_off:
             try:
                 delivered = await self._was_delivered(dedup_key)
             except _LogUnavailable:
@@ -2391,6 +2591,9 @@ class PushEngineDryRunCog(commands.Cog):
             if delivered:
                 self._ch4_exit_seen[seen_key] = True
                 return "ALREADY_EMITTED"
+        # 保本鎖不是賣股指示，不加備兌提醒
+        if decision.action != CH4_ACTION_BREAKEVEN_LOCK:
+            decision = await self._with_cc_line(user_id, symbol, decision)
         try:
             card_obj = build_p0_card(
                 decision,
@@ -2405,7 +2608,7 @@ class PushEngineDryRunCog(commands.Cog):
             )
             return "REFUSED"
         card["action"] = decision.action
-        await self._gate_and_record(
+        gate = await self._gate_and_record(
             tick,
             user_id,
             SignalRequest(
@@ -2421,7 +2624,10 @@ class PushEngineDryRunCog(commands.Cog):
             embed=build_push_p0_embed(card_obj),
             notif_channel="push_engine_p0_risk",
             dedup_key=dedup_key,
+            on_sent=self._mark_handed_off(dedup_key),
         )
+        if not await self._settle_p0_send(user_id, dedup_key, gate):
+            return "NOT_DELIVERED"
         self._ch4_exit_seen[seen_key] = True
         return "EMITTED"
 
@@ -2517,6 +2723,7 @@ class PushEngineDryRunCog(commands.Cog):
                     current_stop_price=current_stop_price,
                 )
         if liq_decision.should_act:
+            # NOT_DELIVERED 不需另外處理：未設已送記號，下一個盤中 tick 即重送
             await self._emit_ch4_p0_once(
                 tick, user_id, symbol, liq_decision, guard_profile=guard
             )
@@ -2888,7 +3095,7 @@ class PushEngineDryRunCog(commands.Cog):
                             outcome = await self._emit_ch4_p0_once(
                                 tick, user_id, symbol, decision, profile=profile
                             )
-                            if outcome == "LOG_UNAVAILABLE":
+                            if outcome in ("LOG_UNAVAILABLE", "NOT_DELIVERED"):
                                 retry_needed = True
                     except Exception:
                         failures += 1
@@ -2940,7 +3147,7 @@ class PushEngineDryRunCog(commands.Cog):
             and row["payload"].get("action") == decision.action
             for row in rows
         )
-        if already:
+        if already or dedup_key in self._handed_off:
             try:
                 delivered = await self._was_delivered(dedup_key)
             except _LogUnavailable:
@@ -2948,6 +3155,7 @@ class PushEngineDryRunCog(commands.Cog):
             if delivered:
                 self._pos_exit_seen[seen_key] = True
                 return "ALREADY_EMITTED"
+        decision = await self._with_cc_line(user_id, symbol, decision)
         try:
             card_obj = build_p0_card(decision, tick.now_et)
             card = card_obj.to_dict()
@@ -2957,7 +3165,7 @@ class PushEngineDryRunCog(commands.Cog):
             )
             return "REFUSED"
         card["action"] = decision.action
-        await self._gate_and_record(
+        gate = await self._gate_and_record(
             tick,
             user_id,
             SignalRequest(
@@ -2973,7 +3181,10 @@ class PushEngineDryRunCog(commands.Cog):
             embed=build_push_p0_embed(card_obj),
             notif_channel="push_engine_p0_risk",
             dedup_key=dedup_key,
+            on_sent=self._mark_handed_off(dedup_key),
         )
+        if not await self._settle_p0_send(user_id, dedup_key, gate):
+            return "NOT_DELIVERED"
         self._pos_exit_seen[seen_key] = True
         return "EMITTED"
 
@@ -3006,6 +3217,7 @@ class PushEngineDryRunCog(commands.Cog):
                 )
                 if not exit_dec.should_act:
                     continue
+                # NOT_DELIVERED 不需另外處理：體制仍為 C 時下一個盤中 tick 即重送
                 await self._emit_pos_exit_p0_once(
                     tick,
                     user_id,
@@ -3142,7 +3354,7 @@ class PushEngineDryRunCog(commands.Cog):
                         decision,
                         dedup_key=f"push_live_pos_exit_{user_id}_{symbol}_TAIL_{tick.date_text}",
                     )
-                    if outcome == "LOG_UNAVAILABLE":
+                    if outcome in ("LOG_UNAVAILABLE", "NOT_DELIVERED"):
                         retry_needed = True
             except Exception:
                 failures += 1
@@ -3302,7 +3514,7 @@ class PushEngineDryRunCog(commands.Cog):
                             s0_dec,
                             dedup_key=f"push_live_pos_exit_{user_id}_{symbol}_VERIFY_{s0_dec.action}_{tick.date_text}",
                         )
-                        if outcome == "LOG_UNAVAILABLE":
+                        if outcome in ("LOG_UNAVAILABLE", "NOT_DELIVERED"):
                             retry_needed = True
 
                 if (
@@ -3333,6 +3545,8 @@ class PushEngineDryRunCog(commands.Cog):
                         breakdown_triggered.add((user_id, symbol))
                         extra_reasons: tuple[str, ...] = ()
                         if bd_dec.schedule_next_day:
+                            # 排程列的內容須含備兌提醒
+                            bd_dec = await self._with_cc_line(user_id, symbol, bd_dec)
                             try:
                                 build_p0_card(bd_dec, tick.now_et)
                             except CardRefused as exc:
@@ -3354,9 +3568,26 @@ class PushEngineDryRunCog(commands.Cog):
                                 tick.date_text,
                                 next_date.isoformat(),
                             )
-                            if not scheduled:
-                                continue
+                            # 列已存在（前一輪寫入）仍要往下送：是否送過由去重鍵判定
+                            if not scheduled and await self._ensure_cc_reason(
+                                user_id, symbol, next_date
+                            ):
+                                retry_needed = True
                             extra_reasons = (f"排程於 {next_date.isoformat()} 砍倉",)
+                        # 同日 Tier 2 21 EMA 全數出清卡已送達時，不再送第二張全出 P0
+                        if (
+                            pos.channel == push_state.CHANNEL_CH1
+                            and pos.position_tier == PositionTier.TIER2_HTF_PROBE.value
+                        ):
+                            try:
+                                ema_sent = await self._was_delivered(
+                                    f"push_live_pos_exit_{user_id}_{symbol}_VERIFY_{TIER2_EMA21_EXIT_ACTION}_{tick.date_text}"
+                                )
+                            except _LogUnavailable:
+                                retry_needed = True
+                                continue
+                            if ema_sent:
+                                continue
                         outcome = await self._emit_pos_exit_p0_once(
                             tick,
                             user_id,
@@ -3366,7 +3597,7 @@ class PushEngineDryRunCog(commands.Cog):
                             dedup_key=f"push_live_pos_exit_{user_id}_{symbol}_VERIFY_{bd_dec.action}_{tick.date_text}",
                             extra_reasons=extra_reasons,
                         )
-                        if outcome == "LOG_UNAVAILABLE":
+                        if outcome in ("LOG_UNAVAILABLE", "NOT_DELIVERED"):
                             retry_needed = True
             except Exception:
                 failures += 1
@@ -3402,25 +3633,11 @@ class PushEngineDryRunCog(commands.Cog):
             self._mark_node(NODE_POS_VERIFY, tick)
 
     # ── Tier 2 日線 8／21 EMA 出場 ──────────────────────────────────────
-    async def _tier2_cc_flag(self, user_id: int, symbol: str) -> Optional[bool]:
-        """備兌旗標；無紀錄或讀取失敗回 None（提醒文字走保守版本）。"""
-        try:
-            flags = await asyncio.to_thread(push_state.get_cc_flags, user_id, MODE)
-        except Exception as exc:
-            logger.warning(
-                f"[PushEngineDryRun] 讀取使用者 {user_id} 備兌旗標失敗: {exc}"
-            )
-            return None
-        return flags.get(symbol)
-
-    async def _ensure_tier2_cc_reason(
+    async def _ensure_cc_reason(
         self, user_id: int, symbol: str, next_date: date
     ) -> bool:
-        """次日清倉排程列補上備兌提醒（破底先寫入的列沒有）；回傳 True 代表須重試。
-
-        只用於 Tier 2 部位：提醒卡與執行卡只印排程列的 `reason`。
-        """
-        flag = await self._tier2_cc_flag(user_id, symbol)
+        """次日清倉排程列補上備兌提醒（先寫入的列可能沒有）；回傳 True 代表須重試。"""
+        flag = await self._live_cc_flag(user_id, symbol)
         if flag is False:
             return False
         try:
@@ -3431,7 +3648,7 @@ class PushEngineDryRunCog(commands.Cog):
                 if (
                     action.user_id != user_id
                     or action.symbol.upper() != symbol
-                    or action.action_kind != push_state.ACTION_BREAKDOWN_EXECUTE
+                    or action.action_kind not in _CC_ACTION_KINDS
                 ):
                     continue
                 reason = append_tier2_cc_reason(action.reason, flag)
@@ -3470,7 +3687,7 @@ class PushEngineDryRunCog(commands.Cog):
             pass  # 是否送達未知：不得因此略過出場
         retry = False
         if breakdown_triggered or breakdown_delivered:
-            retry = await self._ensure_tier2_cc_reason(user_id, symbol, next_date)
+            retry = await self._ensure_cc_reason(user_id, symbol, next_date)
         if breakdown_delivered:
             return retry
 
@@ -3525,12 +3742,12 @@ class PushEngineDryRunCog(commands.Cog):
                 user_id,
                 pos,
                 build_tier2_ema21_exit_decision(
-                    symbol, result, await self._tier2_cc_flag(user_id, symbol)
+                    symbol, result, await self._live_cc_flag(user_id, symbol)
                 ),
                 next_date,
             )
             # 排程列可能由破底或前一輪（旗標不同）先寫入
-            retry_cc = await self._ensure_tier2_cc_reason(user_id, symbol, next_date)
+            retry_cc = await self._ensure_cc_reason(user_id, symbol, next_date)
             return retry_exit or retry_cc
         if result.kind is Tier2EmaKind.NONE or breakdown_triggered:
             return retry
@@ -3550,9 +3767,7 @@ class PushEngineDryRunCog(commands.Cog):
         except _LogUnavailable:
             return True
         is_act = result.kind is Tier2EmaKind.ACT_8
-        lines = tier2_ema8_card_lines(
-            result, await self._tier2_cc_flag(user_id, symbol)
-        )
+        lines = tier2_ema8_card_lines(result, await self._live_cc_flag(user_id, symbol))
         card_obj = build_schedule_card(
             f"[盤後掃描] Tier 2 8 EMA {'處置' if is_act else '觀察'}｜{symbol}",
             lines,
@@ -3576,6 +3791,7 @@ class PushEngineDryRunCog(commands.Cog):
             embed=build_push_schedule_embed(card_obj),
             notif_channel="push_engine_p2_watch",
             dedup_key=dedup_key,
+            on_sent=self._mark_handed_off(dedup_key),
         )
         try:
             return not await self._was_delivered(dedup_key)
@@ -3621,14 +3837,14 @@ class PushEngineDryRunCog(commands.Cog):
             dedup_key=dedup_key,
             extra_reasons=(f"排程於 {next_date.isoformat()} 全數出清",),
         )
-        if outcome == "LOG_UNAVAILABLE":
+        if outcome in ("LOG_UNAVAILABLE", "NOT_DELIVERED"):
             return True
         try:
             if await self._was_delivered(dedup_key):
                 return False
         except _LogUnavailable:
             pass
-        # 清掉記憶體記號，下一個 tick 才會重送
+        # 走到這裡只剩頻道關閉：本規則沿用視窗內重試，重新開啟即補送
         seen_key = (
             f"{tick.date_text}:{user_id}:{symbol}:{pos.channel}:{decision.action}"
         )
@@ -3649,27 +3865,32 @@ class PushEngineDryRunCog(commands.Cog):
         if users is None:
             return
         failures = 0
+        retry_needed = False
         for user_id in users:
             try:
-                await self._ch4_verify_user(tick, user_id, next_date)
+                if await self._ch4_verify_user(tick, user_id, next_date):
+                    retry_needed = True
             except Exception:
                 failures += 1
                 logger.exception(
                     f"[PushEngineDryRun] 使用者 {user_id} 通道 4 盤後 T+3 檢核失敗"
                 )
-        if failures == 0:
+        if failures == 0 and not retry_needed:
             self._mark_node(NODE_CH4_VERIFY, tick)
 
     async def _ch4_verify_user(
         self, tick: _Tick, user_id: int, next_date: date
-    ) -> None:
+    ) -> bool:
+        """回傳 True 代表有時間停損卡未確認送達、節點須重試。"""
         positions = await asyncio.to_thread(
             push_state.get_engine_positions, user_id, MODE
         )
         failed: list[str] = []
+        retry_needed = False
         for ch4_pos in _live_ch4_positions(positions):
             try:
-                await self._ch4_verify_position(tick, user_id, next_date, ch4_pos)
+                if await self._ch4_verify_position(tick, user_id, next_date, ch4_pos):
+                    retry_needed = True
             except Exception:
                 failed.append(ch4_pos.symbol)
                 logger.exception(
@@ -3678,6 +3899,7 @@ class PushEngineDryRunCog(commands.Cog):
         if failed:
             # 全部持倉都評估過後再拋出，讓節點不被標記完成而於視窗內重試
             raise RuntimeError(f"通道 4 T+3 檢核失敗: {', '.join(failed)}")
+        return retry_needed
 
     async def _ch4_verify_position(
         self,
@@ -3685,7 +3907,8 @@ class PushEngineDryRunCog(commands.Cog):
         user_id: int,
         next_date: date,
         ch4_pos: push_state.EnginePosition,
-    ) -> None:
+    ) -> bool:
+        """回傳 True 代表時間停損卡未確認送達、節點須重試。"""
         symbol = ch4_pos.symbol.upper()
         opened_raw: Any = ch4_pos.opened_trade_date
         if opened_raw is None:
@@ -3745,9 +3968,17 @@ class PushEngineDryRunCog(commands.Cog):
                 current_stop_price=current_stop_price,
                 profile=card_profile,
             )
-            return
+            return False
         if not decision.should_act:
-            return
+            return False
+        dedup_key = f"push_live_ch4_timestop_{user_id}_{symbol}_{tick.date_text}"
+        try:
+            if await self._was_delivered(dedup_key):
+                # 卡已送過；排程列的備兌提醒若前一輪沒補成功，仍須重試
+                return await self._ensure_cc_reason(user_id, symbol, next_date)
+        except _LogUnavailable:
+            return True
+        decision = await self._with_cc_line(user_id, symbol, decision)
         try:
             card_obj = build_p0_card(decision, tick.now_et, profile=card_profile)
             card = card_obj.to_dict()
@@ -3755,7 +3986,7 @@ class PushEngineDryRunCog(commands.Cog):
             logger.warning(
                 f"[PushEngineDryRun] 通道 4 T+3 時間停損卡被拒絕 ({symbol}): {exc}"
             )
-            return
+            return False
         card["action"] = decision.action
         scheduled = await push_state.schedule_action(
             user_id,
@@ -3766,9 +3997,11 @@ class PushEngineDryRunCog(commands.Cog):
             tick.date_text,
             next_date.isoformat(),
         )
+        # 列已存在（前一輪寫入）仍要往下送：是否送過已由去重鍵判定
+        retry_cc = False
         if not scheduled:
-            return
-        await self._gate_and_record(
+            retry_cc = await self._ensure_cc_reason(user_id, symbol, next_date)
+        gate = await self._gate_and_record(
             tick,
             user_id,
             SignalRequest(
@@ -3783,8 +4016,11 @@ class PushEngineDryRunCog(commands.Cog):
             channel=push_state.CHANNEL_CH4,
             embed=build_push_p0_embed(card_obj),
             notif_channel="push_engine_p0_risk",
-            dedup_key=f"push_live_ch4_timestop_{user_id}_{symbol}_{tick.date_text}",
+            dedup_key=dedup_key,
+            on_sent=self._mark_handed_off(dedup_key),
         )
+        sent = await self._settle_p0_send(user_id, dedup_key, gate)
+        return retry_cc or not sent
 
     async def _evaluate_ch4_trailing_stop_post_close(
         self,
