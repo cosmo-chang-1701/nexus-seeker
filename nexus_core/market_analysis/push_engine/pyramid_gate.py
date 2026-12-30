@@ -29,6 +29,13 @@ ADDED_AVG_COST_TOLERANCE: float = 0.005
 MIN_STOP_DISTANCE_PCT: float = 0.01
 # 牆價比對容差（美元）
 WALL_TOLERANCE: float = 0.01
+# Tier 2 部位一律不由本閘門放行，須另過升級鎖（`evaluate_tier2_upgrade`）
+REASON_TIER2_UPGRADE_CHECK: str = "Tier 2 須先通過升級判定"
+# 可評估加碼條件的部位層級
+_ADD_ON_TIERS: tuple[str, ...] = (
+    PositionTier.TIER1_ATTACK.value,
+    PositionTier.TIER2_HTF_PROBE.value,
+)
 
 _QTY_EPS: float = 1e-9
 _EPS: float = 1e-9
@@ -88,11 +95,14 @@ class AddOnGate:
 
     `breakeven_ready` 代表部位其他條件已達標、只差把停損上移到保本價；
     `reasons` 為全部拒絕原因，`allowed` 為 True 時為空。
+    `tier2_conditions_met` 僅在部位為 Tier 2 且除升級判定外沒有其他拒絕原因時為 True；
+    此時 `allowed` 仍為 False。
     """
 
     allowed: bool
     breakeven_ready: bool
     reasons: tuple[str, ...]
+    tier2_conditions_met: bool = False
 
 
 def _finite(value: Optional[float]) -> TypeGuard[float]:
@@ -178,7 +188,7 @@ def _position_reasons(inputs: AddOnInputs) -> list[str]:
     stage = inputs.stage
     if not _is_stage(stage, ADD_ON_STAGES):
         reasons.append("目前段數不可加碼")
-    if inputs.position_tier != PositionTier.TIER1_ATTACK.value:
+    if inputs.position_tier not in _ADD_ON_TIERS:
         reasons.append("非 Tier 1 進攻部位")
 
     avg = inputs.avg_cost
@@ -333,4 +343,8 @@ def evaluate_add_on_gate(inputs: AddOnInputs) -> AddOnGate:
         + _timing_reasons(inputs)
         + _momentum_reasons(inputs)
     )
-    return AddOnGate(not reasons, breakeven_ready, tuple(reasons))
+    tier2_conditions_met = False
+    if inputs.position_tier == PositionTier.TIER2_HTF_PROBE.value:
+        tier2_conditions_met = not reasons
+        reasons.append(REASON_TIER2_UPGRADE_CHECK)
+    return AddOnGate(not reasons, breakeven_ready, tuple(reasons), tier2_conditions_met)

@@ -1,6 +1,6 @@
 """個股倉位分級：5 檔硬頂、Tier 2 進場閘門與股數精算、升級 Tier 1（葉模組）。
 
-接線狀態：總檔數上限經 `services/stock_slot_service.py` 接線；Tier 2 進場與升級尚未接線。
+接線狀態：總檔數上限經 `services/stock_slot_service.py` 接線；Tier 2 接線位於 `cogs/trading/push_engine_tier2.py`。
 
 純函式模組：不做 I/O、不讀資料庫、不讀系統時間、不含任何時間窗；日期與事件狀態由呼叫端傳入。
 比例一律用小數（`0.050` = 5%）。缺值、非有限值與布林一律 fail-closed，不當成 0；
@@ -33,7 +33,10 @@ from market_analysis.hy_oas_throttle import TIER_NORMAL, HyOasTier
 from market_analysis.mdd_guard import STATE_NORMAL
 from market_analysis.push_engine.ch1_mechanisms import WEEKLY_PIN_NOISE_THRESHOLD
 from market_analysis.push_engine.common import EARNINGS_LOCK_DAYS
-from market_analysis.push_engine.silence_gate import DAILY_CIRCUIT_BREAKER_MAX_TRADES
+from market_analysis.push_engine.silence_gate import (
+    DAILY_CIRCUIT_BREAKER_MAX_TRADES,
+    Tier2Blackout,
+)
 
 # 槽位
 MAX_STOCK_SLOTS: int = 5
@@ -82,13 +85,6 @@ TIER2_TOTAL_RISK_PCT: float = 0.0045
 TIER2_STOP_ATR_MULTIPLE: float = 1.5
 TIER2_STOP_FLOOR_RATIO: float = 0.915
 TIER2_MIN_HTF_POSITIVE: int = 2
-TIER2_EXEMPT_EVENT_TERMS: tuple[str, ...] = ("PCE", "CPI")
-TIER2_NEVER_EXEMPT_EVENT_TERMS: tuple[str, ...] = (
-    "FOMC",
-    "利率決策",
-    "FED DECISION",
-    "INTEREST RATE DECISION",
-)
 
 FLAG_TIER2_MACRO_EXEMPT = "TIER2_MACRO_EXEMPT"
 CODE_OK = "OK"
@@ -135,6 +131,8 @@ class StockHolding:
     space_exhausted: Optional[bool] = None
     below_ema8_unreclaimed: Optional[bool] = None
     buy_and_hold: bool = False
+    # 未消化加碼卡的預估部位：只計入市值與風險額度，不參與升級檢核與汰弱排序
+    pending_add_on: bool = False
 
 
 @dataclass(frozen=True)
@@ -171,7 +169,7 @@ class Tier2GateDecision(GateDecision):
 class Tier2GateInputs:
     """Tier 2 進場閘門輸入。
 
-    `active_blackout_events` 是呼叫端判定「目前落在黑窗內」的事件名稱；`None` 代表總經日曆未知。
+    `blackout` 由 `silence_gate.tier2_blackout` 產生；`None` 代表總經日曆未知。
     `below_vwap`／`m15_momentum` 僅作註記，不否決 Tier 2；`iv_fetch_failed` 不影響現股。
     """
 
@@ -190,7 +188,7 @@ class Tier2GateInputs:
     d_positive: Optional[bool]
     daily_close: Optional[float]
     ema_21: Optional[float]
-    active_blackout_events: Optional[Sequence[str]]
+    blackout: Optional[Tier2Blackout]
     today_et: date
     earnings_date: Optional[date]
     near_dte_share: Optional[float]
@@ -459,14 +457,6 @@ def _account_state_block(
     return None
 
 
-def is_tier2_exempt_event(name: str) -> bool:
-    """事件名稱是否屬 Tier 2 可豁免黑窗（PCE／CPI）；利率決策類一律不豁免。"""
-    upper = name.upper()
-    if any(term in upper for term in TIER2_NEVER_EXEMPT_EVENT_TERMS):
-        return False
-    return any(term in upper for term in TIER2_EXEMPT_EVENT_TERMS)
-
-
 def evaluate_tier2_account(
     *,
     regime: Optional[str],
@@ -621,13 +611,12 @@ def evaluate_tier2_gate(inputs: Tier2GateInputs) -> Tier2GateDecision:
             "BLOCK_TIER2_BUDGET", _budget_block_reason(used, nav, inputs.regime)
         )
 
-    events = inputs.active_blackout_events
-    if events is None:
+    blackout = inputs.blackout
+    if blackout is None:
         return block("BLOCK_MACRO_UNKNOWN", "總經日曆未知")
-    for name in events:
-        if not is_tier2_exempt_event(name):
-            return block("BLOCK_MACRO_EVENT", f"總經黑窗：{name}")
-    if events:
+    if blackout.blocking:
+        return block("BLOCK_MACRO_EVENT", f"總經黑窗：{blackout.blocking[0]}")
+    if blackout.exempted:
         flags.append(FLAG_TIER2_MACRO_EXEMPT)
 
     if inputs.earnings_date is None:
@@ -738,12 +727,13 @@ def size_tier2_order(
 
 def rank_weakest_tier1(holdings: Sequence[StockHolding]) -> tuple[str, ...]:
     """汰弱優先序：空間耗盡 → 破 8 EMA 未站回 → 其餘；同層浮盈 R 由低到高（缺值最前）。"""
-    tiers = _effective_tiers(_slot_lots(holdings))
+    real = [h for h in _slot_lots(holdings) if not h.pending_add_on]
+    tiers = _effective_tiers(real)
     keys: list[tuple[int, int, float, str]] = []
     for symbol, tier in tiers.items():
         if tier != PositionTier.TIER1_ATTACK:
             continue
-        lots = [h for h in _slot_lots(holdings) if _norm(h.symbol) == symbol]
+        lots = [h for h in real if _norm(h.symbol) == symbol]
         if any(h.space_exhausted is True for h in lots):
             layer = 0
         elif any(h.below_ema8_unreclaimed is True for h in lots):
@@ -772,7 +762,9 @@ def evaluate_tier2_upgrade(inputs: Tier2UpgradeInputs) -> Tier2UpgradeDecision:
     holdings = inputs.holdings
     if holdings is None:
         return block("BLOCK_HOLDINGS_UNKNOWN", "持倉讀取失敗，不加碼")
-    held_tier = _effective_tiers(_stock_lots(holdings)).get(symbol)
+    # 未成交的加碼卡不得影響股數與浮盈檢核
+    real = [h for h in _stock_lots(holdings) if not h.pending_add_on]
+    held_tier = _effective_tiers(real).get(symbol)
     if held_tier != PositionTier.TIER2_HTF_PROBE:
         return block("BLOCK_NOT_TIER2", "標的非既有 Tier 2 持倉")
     if inputs.regime == "B":
@@ -789,7 +781,7 @@ def evaluate_tier2_upgrade(inputs: Tier2UpgradeInputs) -> Tier2UpgradeDecision:
     )
     if state_block is not None:
         return block(*state_block)
-    lots = [h for h in _stock_lots(holdings) if _norm(h.symbol) == symbol]
+    lots = [h for h in real if _norm(h.symbol) == symbol]
     if not all(_positive(h.quantity) for h in lots):
         return block("BLOCK_INVALID_QUANTITY", "持股數缺失、無效或非多頭部位，不加碼")
     if not all(

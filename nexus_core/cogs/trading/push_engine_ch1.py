@@ -41,11 +41,15 @@
   `pyramid_gate.evaluate_add_on_gate` 放行後才評估；閘門輸入任一讀取失敗或逾時即拒絕。
   持股標的的非 ENTRY 結果只寫 INFO（不出 P2、不做影子評估、不評估通道 4）。送卡前再讀一次
   MDD（須為正常）與持股數（須與閘門一致）；停損不低於已登記停損且距進場價至少 1%。
+- Tier 2 升級：Tier 2 持倉僅在其他加碼條件全部成立且通過 `check_tier2_upgrade` 時收到第 2 段
+  加碼卡，送卡前再判定一次；卡片帳本列為 Tier 1，登記成交後由持倉同步把部位轉為 Tier 1。
 - 保本停損提醒：加碼被拒但 `AddOnGate.breakeven_ready` 時出一張 P2 保護建議卡（每持倉每段一張，
   送達才記錄）；只需帳本、委託讀取成功與日線 ATR，不依賴 MDD 或 65m；任一讀取失敗即不出卡。
 - 進場股數與停損：四個通道在原有檢核與原股數籌資都通過後，一律經 `_size_entry_card`
   （`entry_sizing.py` 三取小＋日線停損，通道 2 沿用自身停損）。股數不高於原通道股數、停損不低於
   原通道停損；任一輸入缺值即不出卡。卡片、籌資帳本、進場卡帳本與同輪預留共用同一組數值。
+- Tier 2 進場卡（`push_engine_tier2.py`）：通道 1／3／4 對本輪全部標的評估完後，才以同一排序
+  再跑一輪；非 Tier 1 的進場卡在標的已有待登記進場卡時一律不送。
 """
 
 from __future__ import annotations
@@ -233,7 +237,7 @@ from services.push_engine_position_sync import (
     next_trading_day,
 )
 from services.pyramid_add_service import load_m65_hold
-from services.stock_slot_service import check_stock_slot
+from services.stock_slot_service import check_stock_slot, has_pending_card
 from services.wall_break_entry_service import funding_orders, ledger_quantities
 
 if TYPE_CHECKING:
@@ -242,6 +246,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MODE = push_state.MODE_DRY_RUN
+TIER2_UPGRADE_NOTE = "升級 Tier 2 → Tier 1"
 
 EVENT_CH1 = "CH1_ENTRY"
 EVENT_CH2 = "CH2_ENTRY"
@@ -777,6 +782,8 @@ class _AddOn:
     avg_cost: float
     registered_stop: float
     original_wall: Optional[float]
+    # True 代表本次加碼同時是 Tier 2 → Tier 1 升級
+    upgrade: bool = False
 
 
 def _is_pending_card(card: push_state.EntryCard, trade_date: date) -> bool:
@@ -1014,8 +1021,13 @@ async def _check_add_on(
     snap: Ch1MarketSnapshot,
     spot: float,
     ledger_out: list[_AddOnLedger],
+    host: PushEngineDryRunCog,
+    regime: RegimeDecision,
 ) -> tuple[Optional[_AddOn], tuple[str, ...]]:
-    """持股標的的加碼放行判定；回傳（放行資料, 拒絕原因）。"""
+    """持股標的的加碼放行判定；回傳（放行資料, 拒絕原因）。
+
+    Tier 2 部位在其他條件全部成立後，另須通過升級判定才放行（`upgrade=True`）。
+    """
     position = next((p for p in positions if p.symbol.upper() == symbol), None)
     if position is None or position.entry_card_id is None:
         return None, (
@@ -1055,13 +1067,22 @@ async def _check_add_on(
     gate = evaluate_add_on_gate(inputs)
     stop = inputs.registered_stop
     avg = inputs.avg_cost
-    if not gate.allowed or stop is None or avg is None:
+    upgrade = gate.tier2_conditions_met
+    if not (gate.allowed or upgrade) or stop is None or avg is None:
         return None, gate.reasons or ("加碼條件未成立（fail-closed）",)
+    if upgrade:
+        # 延遲匯入：Tier 2 模組在載入時會匯入本模組
+        from cogs.trading.push_engine_tier2 import check_tier2_upgrade
+
+        refusal = await check_tier2_upgrade(host, tick, user_id, symbol, regime)
+        if refusal is not None:
+            return None, (refusal,)
     return _AddOn(
         held_qty=held_qty,
         avg_cost=avg,
         registered_stop=stop,
         original_wall=original_wall,
+        upgrade=upgrade,
     ), ()
 
 
@@ -1270,7 +1291,11 @@ class Ch1DryRunPhases:
     """通道 1／2／3／4 盤中自選評估與 OpEx 重估的乾跑階段。"""
 
     def __init__(self, host: PushEngineDryRunCog) -> None:
+        # 延遲匯入：Tier 2 模組在載入時會匯入本模組
+        from cogs.trading.push_engine_tier2 import Tier2EntryPhase
+
         self.host = host
+        self._tier2 = Tier2EntryPhase(host, self)
         self._last_eval: BoundedCache = BoundedCache(max_size=256)
         self._last_eval_ch2: BoundedCache = BoundedCache(max_size=256)
         self._first_trading_day_cache: BoundedCache = BoundedCache(max_size=16)
@@ -1427,6 +1452,11 @@ class Ch1DryRunPhases:
             slot = await check_stock_slot(user_id, symbol)
         if not slot.allowed:
             refusal = slot.reason
+        elif (
+            tier != PositionTier.TIER1_ATTACK
+            and await has_pending_card(user_id, symbol) is not False
+        ):
+            refusal = "已有待登記進場卡"
         elif any(
             leg.card_id == dedup_key for leg in funding.allocation.funding_ledger.legs
         ):
@@ -1607,7 +1637,8 @@ class Ch1DryRunPhases:
                 snapshots[symbol] = snap
             except Exception:
                 logger.exception(f"[PushEngineDryRun] {symbol} 確認期快照讀取失敗")
-        for score in rank_ch1_candidates(candidates):
+        ranked = rank_ch1_candidates(candidates)
+        for score in ranked:
             symbol = score.symbol
             try:
                 await self._emit_preflip_cards(
@@ -1636,6 +1667,15 @@ class Ch1DryRunPhases:
                     )
             except Exception:
                 logger.exception(f"[PushEngineDryRun] {symbol} 確認期評估失敗")
+        # Tier 2 排在通道 1／3／4 之後：全部標的評估完才開始，額度先給既有通道
+        for score in ranked:
+            symbol = score.symbol
+            try:
+                await self._tier2.evaluate_symbol(
+                    tick, symbol, sorted(watchers[symbol]), regime, snapshots[symbol]
+                )
+            except Exception:
+                logger.exception(f"[PushEngineDryRun] {symbol} Tier 2 評估失敗")
 
     def _reset_preflip(self, day: date) -> None:
         if day != self._preflip_day:
@@ -2306,7 +2346,16 @@ class Ch1DryRunPhases:
         if held_qty != 0:
             ledgers: list[_AddOnLedger] = []
             add_on, refusal = await _check_add_on(
-                tick, user_id, symbol, positions, held_qty, snap, spot, ledgers
+                tick,
+                user_id,
+                symbol,
+                positions,
+                held_qty,
+                snap,
+                spot,
+                ledgers,
+                self.host,
+                regime,
             )
             if add_on is None:
                 await self._info(tick, user_id, symbol, refusal, base)
@@ -2380,7 +2429,15 @@ class Ch1DryRunPhases:
         }
         if evaluation.status == "ENTRY":
             await self._ch1_entry(
-                tick, user_id, evaluation, snap, diag, profile, positions, add_on
+                tick,
+                user_id,
+                evaluation,
+                snap,
+                diag,
+                profile,
+                positions,
+                add_on,
+                regime=regime,
             )
         elif add_on is not None:
             # 持股標的的非 ENTRY 結果只記錄：不出 P2、不做影子評估、不評估通道 4
@@ -2478,15 +2535,18 @@ class Ch1DryRunPhases:
     ) -> None:
         """把已送出的 P1 進場卡寫入帳本；失敗只記日誌，絕不拋出（推播已送達）。
 
-        加碼卡（第 2／3 段）缺帳本列會重複出卡，故重試一次，仍失敗記 ERROR。
+        加碼卡（第 2／3 段）缺帳本列會重複出卡；Tier 2 卡缺帳本列則持股不會追蹤
+        8/21 EMA 退場並被當成 Tier 1。兩者皆重試一次，仍失敗記 ERROR。
         """
-        add_on = card.stage >= 2
-        for attempt in range(2 if add_on else 1):
+        must_record = (
+            card.stage >= 2 or card.position_tier == PositionTier.TIER2_HTF_PROBE.value
+        )
+        for attempt in range(2 if must_record else 1):
             try:
                 await push_state.record_entry_card(user_id, MODE, card)
                 return
             except Exception as exc:
-                log = logger.error if add_on and attempt == 1 else logger.warning
+                log = logger.error if must_record and attempt == 1 else logger.warning
                 log(
                     f"[PushEngineDryRun] 使用者 {user_id} 的 {card.symbol} 進場卡帳本寫入失敗: {exc}"
                 )
@@ -2502,6 +2562,7 @@ class Ch1DryRunPhases:
         stage: int,
         breakout_wall: Optional[float],
         ch4_path: Optional[str] = None,
+        position_tier: Optional[str] = None,
     ) -> Callable[[], Awaitable[None]]:
         """建立 `_gate_and_record(on_sent=...)` 用的回呼：僅在 DM 實際交付後寫帳本。"""
 
@@ -2535,7 +2596,9 @@ class Ch1DryRunPhases:
                 put_wall_at_entry=_pos(snap.put_wall),
                 breakout_wall=_pos(breakout_wall),
                 entry_low=_pos(snap.intraday_low),
-                position_tier=push_state.default_position_tier(channel),
+                position_tier=(
+                    position_tier or push_state.default_position_tier(channel)
+                ),
             )
             await self._record_entry_card(tick, user_id, card)
 
@@ -2653,6 +2716,8 @@ class Ch1DryRunPhases:
         profile: RegimeRiskProfile,
         positions: Sequence[push_state.EnginePosition] = (),
         add_on: Optional[_AddOn] = None,
+        *,
+        regime: Optional[RegimeDecision] = None,
     ) -> None:
         symbol = evaluation.symbol
         stage = 1 if evaluation.stage is None else evaluation.stage
@@ -2704,6 +2769,9 @@ class Ch1DryRunPhases:
                 refusal = "第二段僅限現價高於原突破牆，不適用回踩（fail-closed）"
         elif add_on is not None:
             refusal = "持股標的不得出首批卡（fail-closed）"
+        upgrade = add_on is not None and add_on.upgrade
+        if refusal is None and upgrade and stage != 2:
+            refusal = "Tier 2 升級僅限第二段加碼（fail-closed）"
         if refusal is not None:
             await self._info(tick, user_id, symbol, (refusal,), diag)
             return
@@ -2752,6 +2820,17 @@ class Ch1DryRunPhases:
             await self._info(tick, user_id, symbol, sizing.reasons, diag)
             return
         evaluation = sized
+        if upgrade:
+            note = evaluation.sizing_note
+            evaluation = replace(
+                evaluation,
+                sizing_note=(
+                    TIER2_UPGRADE_NOTE
+                    if note is None
+                    else f"{note}；{TIER2_UPGRADE_NOTE}"
+                ),
+                notes=(*evaluation.notes, TIER2_UPGRADE_NOTE),
+            )
         target = sized.target_shares
         diag = _sized_diag(diag, sizing)
         plan = funding.plan(target * spot)
@@ -2810,6 +2889,19 @@ class Ch1DryRunPhases:
         except CardRefused as exc:
             await self._info(tick, user_id, symbol, (str(exc),), diag)
             return
+        if upgrade:
+            # 延遲匯入：Tier 2 模組在載入時會匯入本模組
+            from cogs.trading.push_engine_tier2 import check_tier2_upgrade
+
+            # 送卡前再判定一次：評估與籌資期間帳戶或持倉狀態可能改變
+            late = (
+                "體制未知，不升級（fail-closed）"
+                if regime is None
+                else await check_tier2_upgrade(self.host, tick, user_id, symbol, regime)
+            )
+            if late is not None:
+                await self._info(tick, user_id, symbol, (late,), diag)
+                return
         decision = await self._send_entry_card(
             tick,
             user_id,
@@ -2839,6 +2931,7 @@ class Ch1DryRunPhases:
                 stage=stage,
                 breakout_wall=evaluation.breakout_wall,
             ),
+            is_upgrade=upgrade,
         )
         if decision is not None and decision.allowed and stage == 1:
             tick.ch1_slots_reserved[user_id] = (

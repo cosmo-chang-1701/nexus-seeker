@@ -6,7 +6,7 @@
 行為說明：
 - 只在正規交易時段內的確認期（`CONFIRMATION_WINDOW_ET`，11:30–15:20 ET）執行，
   且完整 CC 已解鎖（`unlock_full_cc is True`）；時間窗常數由 `clock.py` 讀取、不在此修改。
-- 對每位使用者的非通道 4 引擎持倉，持股（嚴格讀取）≥ 100 股、且確認無進行中的 short call
+- 對每位使用者的非通道 4、非 Tier 2 引擎持倉，持股（嚴格讀取）≥ 100 股、且確認無進行中的 short call
   才評估；旗標為 None（未知）或登記資料無法解析一律略過，不當成「沒有 CC」。
 - 同一（使用者、標的）每 30 分鐘最多評估一次；當日送出後不再評估。
 - 合約由既有篩選器挑選（IV 下限依 VIX、DTE 25–35、Delta 依參數組）；無合格合約只寫 INFO。
@@ -39,6 +39,7 @@ from market_analysis.push_engine.cc_contract_screen import (
 )
 from market_analysis.push_engine.clock import CONFIRMATION_WINDOW_ET, is_within
 from market_analysis.push_engine.exits_hedge_cc import evaluate_cc_sell
+from market_analysis.push_engine.position_tiers import PositionTier
 from market_analysis.push_engine.silence_gate import SignalRequest
 from market_analysis.regime_profile import REGIME_PROFILE_CONSERVATIVE
 from services import market_data_service
@@ -173,7 +174,13 @@ class CcSellPhase:
         positions = await asyncio.to_thread(
             push_state.get_engine_positions, user_id, MODE
         )
-        targets = [p for p in positions if p.channel != push_state.CHANNEL_CH4]
+        # Tier 2 探針部位不賣 Covered Call
+        targets = [
+            p
+            for p in positions
+            if p.channel != push_state.CHANNEL_CH4
+            and p.position_tier != PositionTier.TIER2_HTF_PROBE.value
+        ]
         if not targets:
             return
         rows = await asyncio.to_thread(host_mod._read_holdings_strict, user_id)

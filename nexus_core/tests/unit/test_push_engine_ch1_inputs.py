@@ -268,6 +268,20 @@ async def test_snapshot_momentum_from_real_tuple_return(env: _Env) -> None:
     assert snap.momentum.w is None
 
 
+async def test_snapshot_keeps_psq_matrix_from_single_fetch(env: _Env) -> None:
+    state = MagicMock(momentum_value=1.5, momentum_color="LightBlue")
+    env.matrix.return_value = ({"D": state}, pd.DataFrame())
+    snap = await _load()
+    assert snap.psq_matrix == {"D": state}
+    assert env.matrix.await_count == 1
+
+
+async def test_snapshot_psq_matrix_none_on_fetch_failure(env: _Env) -> None:
+    env.matrix.side_effect = RuntimeError("boom")
+    snap = await _load()
+    assert snap.psq_matrix is None
+
+
 async def test_snapshot_max_pain_exception_degraded(env: _Env) -> None:
     env.max_pain.side_effect = RuntimeError("boom")
     snap = await _load()

@@ -136,6 +136,18 @@ class MacroEvent:
 
 
 @dataclass(frozen=True)
+class Tier2Blackout:
+    """目前黑窗內事件對 Tier 2 新倉的分類。
+
+    `exempt_terms` 為豁免事件命中的字面詞（CPI／PCE），可直接填入 `SignalRequest.exempt_events`。
+    """
+
+    blocking: tuple[str, ...]
+    exempted: tuple[str, ...]
+    exempt_terms: frozenset[str]
+
+
+@dataclass(frozen=True)
 class DailyCounters:
     active_trades_today: int
     has_long_stopout_today: bool
@@ -285,6 +297,49 @@ def active_macro_event_names(
     )
 
 
+def _tier2_matched_terms(
+    event: MacroEvent, granted_terms: frozenset[str], now_utc: datetime
+) -> frozenset[str]:
+    """Tier 2 事件豁免規則：回傳使此事件豁免的字面詞；空集合代表不豁免。"""
+    upper = event.name.upper()
+    if any(term in upper for term in TIER2_NEVER_EXEMPT_TERMS):
+        return frozenset()
+    granted = granted_terms & TIER2_EXEMPTABLE_TERMS
+    matched = frozenset(term for term in granted if term in upper)
+    if not matched:
+        return frozenset()
+    # 同列另含未豁免的總經事件詞（如非農）一律不豁免
+    if any(
+        term.upper() in upper and term.upper() not in granted
+        for term in (*MACRO_TIER1_TERMS, *MACRO_TIER2_TERMS)
+    ):
+        return frozenset()
+    if now_utc < event.event_time_utc - timedelta(hours=TIER2_EXEMPT_PRE_HOURS):
+        return frozenset()
+    return matched
+
+
+def tier2_blackout(
+    events: Sequence[MacroEvent], now_utc: datetime, calendar_known: bool
+) -> Optional[Tier2Blackout]:
+    """分類目前黑窗內的事件（阻擋／Tier 2 豁免）；日曆未知回傳 None。"""
+    if not calendar_known:
+        return None
+    blocking: list[str] = []
+    exempted: list[str] = []
+    exempt_terms: frozenset[str] = frozenset()
+    for ev in events:
+        if active_macro_blackout((ev,), now_utc, calendar_known) is None:
+            continue
+        matched = _tier2_matched_terms(ev, TIER2_EXEMPTABLE_TERMS, now_utc)
+        if matched:
+            exempted.append(ev.name)
+            exempt_terms |= matched
+        else:
+            blocking.append(ev.name)
+    return Tier2Blackout(tuple(blocking), tuple(exempted), exempt_terms)
+
+
 def _is_exempted_event(
     request: SignalRequest, event: MacroEvent, now_utc: datetime
 ) -> bool:
@@ -295,19 +350,7 @@ def _is_exempted_event(
         or request.kind != "NEW_POSITION"
     ):
         return False
-    upper = event.name.upper()
-    if any(term in upper for term in TIER2_NEVER_EXEMPT_TERMS):
-        return False
-    granted = request.exempt_events & TIER2_EXEMPTABLE_TERMS
-    if not any(term in upper for term in granted):
-        return False
-    # 同列另含未豁免的總經事件詞（如非農）一律不豁免
-    if any(
-        term.upper() in upper and term.upper() not in granted
-        for term in (*MACRO_TIER1_TERMS, *MACRO_TIER2_TERMS)
-    ):
-        return False
-    return now_utc >= event.event_time_utc - timedelta(hours=TIER2_EXEMPT_PRE_HOURS)
+    return bool(_tier2_matched_terms(event, request.exempt_events, now_utc))
 
 
 def signal_rank(priority: Priority, stage: Optional[int]) -> int:

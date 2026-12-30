@@ -73,6 +73,15 @@ P1_ITEM_COUNT: int = 6
 
 CC_CANCEL_STOP_LINE: str = "先撤該批百股 STOP MARKET"
 ADD_ON_STOP_NOTE: str = "先撤舊單再合併掛單一張最新總股數 STOP MARKET"
+TIER2_REGISTRATION_NOTE: str = (
+    "成交後請於次一交易日前登記持股與均價；逾期登記不會追蹤 8/21 EMA 退場"
+)
+TIER2_NO_PYRAMID_NOTE: str = "體制 B 禁止加碼"
+# Tier 2 進場子型態的首行標籤
+_TIER2_KIND_LABEL: dict[str, str] = {
+    "TIER2_BREAKOUT": "Tier 2 高壓縮突破（單檔 ≤ 1.5%）",
+    "TIER2_PULLBACK": "Tier 2 多週期回檔（單檔 ≤ 3.0%）",
+}
 MISSING_TEXT: str = "缺值"
 _EPS: float = 1e-9
 
@@ -214,6 +223,23 @@ class FundingInstruction:
 
 
 @dataclass(frozen=True)
+class Tier2Compliance:
+    """Tier 2 進場卡的額度與閘門附註；百分比皆為佔 NAV 百分點，不含本單。"""
+
+    used_pct: float
+    remaining_pct: float
+    names: int
+    max_names: int
+    open_risk_pct: float
+    max_risk_pct: float
+    positive_periods: tuple[str, ...]
+    warnings: tuple[str, ...] = ()
+    flags: tuple[str, ...] = ()
+    # 體制 B 的已用額度另含既有 Tier 1 市值，標籤須註明
+    used_includes_tier1: bool = False
+
+
+@dataclass(frozen=True)
 class ComplianceSnapshot:
     """合規檢核所需的帳戶現況。"""
 
@@ -235,6 +261,24 @@ class ComplianceSnapshot:
     cash_scenario: Optional[str] = None
     ch4_reserve_available: Optional[bool] = None
     hy_oas_state: Optional[HyOasState] = None
+    # 有值代表 Tier 2 進場卡（附「體制 B 禁止加碼」，不列第 0 段與通道 3 持有數）
+    tier2: Optional[Tier2Compliance] = None
+
+
+def _tier2_parts(tier2: Tier2Compliance) -> list[str]:
+    used_label = (
+        "額度已用（含既有 Tier 1）" if tier2.used_includes_tier1 else "名目已用"
+    )
+    parts = [
+        f"Tier 2 {used_label} {tier2.used_pct:.1f}%／剩餘 {tier2.remaining_pct:.1f}%"
+        "（不含本單）",
+        f"Tier 2 現有 {tier2.names}/{tier2.max_names} 檔",
+        f"Tier 2 開放風險 {tier2.open_risk_pct:.2f}%／{tier2.max_risk_pct:.2f}%",
+        f"正向週期 {'／'.join(tier2.positive_periods) or MISSING_TEXT}",
+    ]
+    parts.extend(_clean(text) for text in (*tier2.warnings, *tier2.flags))
+    parts.append(TIER2_NO_PYRAMID_NOTE)
+    return parts
 
 
 @dataclass(frozen=True)
@@ -327,7 +371,10 @@ def _compliance_line(
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> str:
     parts: list[str] = []
-    if channel == "CH4" or compliance.is_odd_lot:
+    tier2 = compliance.tier2
+    if tier2 is not None:
+        parts.append("Tier 2 禁開 CC / 禁開 -3x")
+    elif channel == "CH4" or compliance.is_odd_lot:
         parts.append("零股禁開 CC / 禁開 -3x")
     else:
         parts.append("整股：可評估 CC")
@@ -339,8 +386,13 @@ def _compliance_line(
     reserve_text = "未知" if reserve is None else ("可用" if reserve else "已用")
     parts.append(f"通道 4 保留額度：{reserve_text}")
     parts.append(f"同日停損鎖：{compliance.has_long_stopout_today}")
-    parts.append(f"第 0 段持有 {compliance.stage0_count}/{profile.stage0_max_tickers}")
-    parts.append(f"通道 3 持有 {compliance.rs_leader_count}/{RS_MAX_ACTIVE}")
+    if tier2 is None:
+        parts.append(
+            f"第 0 段持有 {compliance.stage0_count}/{profile.stage0_max_tickers}"
+        )
+        parts.append(f"通道 3 持有 {compliance.rs_leader_count}/{RS_MAX_ACTIVE}")
+    else:
+        parts.extend(_tier2_parts(tier2))
     if channel == "CH4":
         parts.append(f"通道 4 持有 {compliance.ch4_count}/{CH4_MAX_ACTIVE}")
         limit = CH4_MAX_PAIN_MAX_DEVIATION_PCT
@@ -510,6 +562,49 @@ def _funding_line(funding: FundingInstruction, symbol: str) -> str:
     )
 
 
+def _build_tier2_card(
+    evaluation: EntryEvaluation,
+    *,
+    kind_label: str,
+    entry: float,
+    stop: float,
+    generated_at: datetime,
+    funding: FundingInstruction,
+    compliance: ComplianceSnapshot,
+    nav: float,
+) -> P1CardPayload:
+    """Tier 2 版面：不以末日牆計停利、不列 Max Pain 與通道 1 槽位。"""
+    ema_21 = evaluation.ema_21
+    if compliance.tier2 is None or not _valid_positive_price(ema_21):
+        raise CardRefused("Tier 2 額度資訊或 21 EMA 缺失，拒絕出卡")
+    symbol = evaluation.symbol
+    shares = evaluation.target_shares
+    dist_pct = (entry - stop) / entry * 100.0
+    basis = f"／{_clean(evaluation.risk_basis)}" if evaluation.risk_basis else ""
+    loss_usd = (entry - stop) * shares
+    loss_pct = evaluation.max_loss_pct_nav
+    if loss_pct is None or not math.isfinite(loss_pct):
+        if not (math.isfinite(nav) and nav > 0):
+            raise CardRefused("總資產未知，無法計算最大止損佔比，拒絕出卡")
+        loss_pct = max_loss_pct_of_nav(shares, entry, stop, nav)
+    items = (
+        f"{symbol}｜{kind_label}｜{evaluation.priority}｜買入 {shares} 股",
+        _funding_line(funding, symbol),
+        f"成交後 {STOP_PLACEMENT_SECONDS} 秒內掛 STOP MARKET（GTC_90） @ {_money(stop)}"
+        f"（距離 −{dist_pct:.2f}%{basis}） ｜ {TIER2_REGISTRATION_NOTE}",
+        "R/R 不適用（不以末日牆計停利）"
+        f" ｜ 單筆最大止損 {_money(loss_usd)} ({loss_pct:.2f}%)",
+        _compliance_line(compliance, channel=None, premium_pct=None),
+        f"現價 {_money(entry)} / 停損價 {_money(stop)} / 21 EMA {_money(ema_21)}",
+    )
+    return P1CardPayload(
+        title=f"[P1 准入買點] {symbol}",
+        items=items,
+        red_line=None,
+        footer=format_utc8(generated_at),
+    )
+
+
 def build_p1_card(
     evaluation: EntryEvaluation,
     *,
@@ -560,6 +655,18 @@ def build_p1_card(
             f"{evaluation.target_shares} 不一致，拒絕出卡"
         )
     priority = evaluation.priority
+    tier2_label = _TIER2_KIND_LABEL.get(evaluation.entry_kind or "")
+    if tier2_label is not None:
+        return _build_tier2_card(
+            evaluation,
+            kind_label=tier2_label,
+            entry=entry,
+            stop=stop,
+            generated_at=generated_at,
+            funding=funding,
+            compliance=compliance,
+            nav=nav,
+        )
     if is_ch4:
         bridge_suffix = "｜[高價龍頭跨通道銜接]" if evaluation.high_price_bridge else ""
         item1 = (
