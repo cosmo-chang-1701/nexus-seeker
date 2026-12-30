@@ -87,6 +87,7 @@ from cogs.trading.push_engine_ch1 import (
 )
 from cogs.trading.push_engine_cc_sell import CcSellPhase
 from cogs.trading.push_engine_core_rotation import CoreRotationPhase
+from cogs.trading.push_engine_profit_space import ProfitSpacePhase
 from database import push_engine_state as push_state
 from database.cache import (
     get_kv_cache,
@@ -319,6 +320,7 @@ _CONTROL_EVENT_KINDS: tuple[str, ...] = (
     EVENT_CH4_MACRO_KEEP,
     EVENT_CH4_TRAILING,
     EVENT_TIER2_EMA8,
+    EVENT_TIER1_EMA8,
 )
 
 # ── tick 排程（美東 ET）────────────────────────────────────────────────
@@ -755,6 +757,11 @@ class PushEngineDryRunCog(commands.Cog):
         self._cc_unlock: Optional[tuple[datetime, Optional[bool]]] = None
         self._ch1 = Ch1DryRunPhases(self)
         self._cc_sell = CcSellPhase(self)
+        self._profit_space = ProfitSpacePhase(self)
+        # (日期, 使用者, 標的) → 本日出場檢核結論：True＝已評估且不出場；False＝出場或處置。
+        # 未寫入＝尚未評估完成，部分停利建議須等待
+        self._tier1_ema_clear: BoundedCache = BoundedCache(max_size=1024)
+        self._ch4_stop_clear: BoundedCache = BoundedCache(max_size=1024)
         # 單一實例：當日標記存在記憶體內
         self._core_rotation = CoreRotationPhase(self)
         try:
@@ -3210,6 +3217,8 @@ class PushEngineDryRunCog(commands.Cog):
             await self._ch4_verify_node(tick)
             await self._pos_verify_node(tick)
             await self._sto_post_close_node(tick)
+            # 排在所有出場檢核之後
+            await self._profit_space.run(tick)
 
     # ── 追蹤持倉（CH1 / STAGE0 / RS_LEADER）出場規則接線 ───────────────────
     async def _emit_pos_exit_p0_once(
@@ -3508,6 +3517,7 @@ class PushEngineDryRunCog(commands.Cog):
         # 供後段 EMA 檢核使用：開倉日與本輪盤後破底觸發的部位
         opened_raws: dict[tuple[int, str], Any] = {}
         breakdown_triggered: set[tuple[int, str]] = set()
+        breakdown_failed: set[tuple[int, str]] = set()
 
         for user_id, pos in user_positions:
             symbol = pos.symbol.upper()
@@ -3696,6 +3706,7 @@ class PushEngineDryRunCog(commands.Cog):
                             retry_needed = True
             except Exception:
                 failures += 1
+                breakdown_failed.add((user_id, symbol))
                 logger.exception(
                     f"[PushEngineDryRun] 使用者 {user_id} {symbol} 盤後持倉檢核失敗"
                 )
@@ -3748,6 +3759,11 @@ class PushEngineDryRunCog(commands.Cog):
                     logger.exception(
                         f"[PushEngineDryRun] 使用者 {user_id} {key[1]} Tier 1 EMA 出場檢核失敗"
                     )
+        # 盤後破底觸發（即使卡片未能送出）或檢核失敗者，覆寫上面的 EMA 結論
+        for user_id, symbol in breakdown_triggered:
+            self._tier1_ema_clear[(tick.date_text, user_id, symbol)] = False
+        for user_id, symbol in breakdown_failed:
+            self._tier1_ema_clear[(tick.date_text, user_id, symbol)] = None
         if failures == 0 and not retry_needed:
             self._mark_node(NODE_POS_VERIFY, tick)
 
@@ -4085,6 +4101,7 @@ class PushEngineDryRunCog(commands.Cog):
         日線修正不解除豁免。
         """
         symbol = pos.symbol.upper()
+        check_key = (tick.date_text, user_id, symbol)
         breakdown_delivered = False
         try:
             breakdown_delivered = await self._was_delivered(
@@ -4096,6 +4113,7 @@ class PushEngineDryRunCog(commands.Cog):
         if breakdown_triggered or breakdown_delivered:
             retry = await self._ensure_cc_reason(user_id, symbol, next_date)
         if breakdown_delivered:
+            self._tier1_ema_clear[check_key] = False
             return retry
         time_stop_scheduled = False
         if pos.channel == push_state.CHANNEL_CH4:
@@ -4103,6 +4121,7 @@ class PushEngineDryRunCog(commands.Cog):
                 tick, user_id, symbol, next_date
             )
             if time_stop_sent:
+                self._tier1_ema_clear[check_key] = False
                 return await self._ensure_cc_reason(user_id, symbol, next_date)
 
         closes, dates, lows = await self._load_ema_series(tick, symbol)
@@ -4148,6 +4167,7 @@ class PushEngineDryRunCog(commands.Cog):
             )
             if not stretch_reasons:
                 hold_reasons = (*hold_reasons, *carried)
+            self._tier1_ema_clear[check_key] = bool(hold_reasons)
             if not hold_reasons:
                 retry_exit = await self._emit_tier2_ema21_exit(
                     tick,
@@ -4187,6 +4207,7 @@ class PushEngineDryRunCog(commands.Cog):
             )
             return retry or retry_reminder
 
+        self._tier1_ema_clear[check_key] = result.kind is not Tier2EmaKind.ACT_8
         if result.kind is Tier2EmaKind.NONE or sell_pending:
             return retry
         if result.kind is Tier2EmaKind.LOG_8:
@@ -4444,6 +4465,7 @@ class PushEngineDryRunCog(commands.Cog):
             current_stop_price=current_stop_price,
             profile=profile,
         ):
+            self._ch4_stop_clear[(tick.date_text, user_id, symbol)] = True
             return await self._evaluate_ch4_trailing_stop_post_close(
                 tick,
                 user_id,
@@ -4452,6 +4474,9 @@ class PushEngineDryRunCog(commands.Cog):
                 current_stop_price=current_stop_price,
                 profile=card_profile,
             )
+        self._ch4_stop_clear[
+            (tick.date_text, user_id, symbol)
+        ] = not decision.should_act
         if not decision.should_act:
             return False
         # 同日 Tier 1 21 EMA 全數出清卡已送達：不再送時間停損卡、不新增第二列排程

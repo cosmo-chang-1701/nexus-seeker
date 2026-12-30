@@ -1168,6 +1168,61 @@ $$
 - 體制 B 的 SPX 緩衝為負值，必然低於 +0.50%，因此永遠半額。
 - T+1 的 P1 推送紀錄表（`wall_break_t1_sent`）不含停損價與股數；這兩欄記在進場卡帳本（§3.8.1），只靠推送紀錄鏡像出的帳本列沒有它們，因此不能加碼。
 
+### 2.28 Tier 1 盤後部分停利建議（`partial_profit.py`、`push_engine_profit_space.py`）
+
+收盤後，對「停損已保護本金」的 Tier 1 部位在出現上方壓力時，建議賣出固定 1/3。只建議、永不下單，不建立任何排程動作；每段部位生命週期一張卡。
+
+**對象**：引擎持倉通道為 `CH1`／`RS_LEADER`／`CH4`、生效層級 `TIER1_ATTACK`、股數不為 0、非 `buy_and_hold`、`partial_profit_notified_date` 為空。`STAGE0` 與 Tier 2 一律不適用。
+
+**前提與股數**：令 $Q$ 為登記持股、$E$ 為成本、$S$ 為**登記中**涵蓋全部持股的 `STOP MARKET`（`GTC_90`、未逾 90 天）賣單最高停損價（`_protective_stop_price`；不以引擎持倉的 `stop_price` 回退）：
+
+$$
+\text{Protected} \iff S \ge \mathrm{round}(E \times 1.002,\ 2)
+$$
+
+$$
+k = \left\lfloor \frac{Q}{3} + 0.5 \right\rfloor, \qquad \text{可拆分} \iff 0.25 \le \frac{k}{Q} \le 0.40
+$$
+
+1、2 股不拆分。兩項任一不成立即不抓任何期權資料。另外要求本交易日的收盤報價（報價時間缺值或非本日一律拒用），且收盤價須高於 $S$。
+
+**四項觸發**（任一成立即出卡），令 $C$ 為收盤價：
+
+| 觸發 | 條件 | 資料源 | 缺值（`MISSING`）條件 |
+| :--- | :--- | :--- | :--- |
+| 貼近 CallWall | $(W - C) / C < 1.5\%$（嚴格） | `load_dte5_call_wall`（DTE 5–45 前 4 個到期日） | 載入失敗、鏈過期或品質不足；20 日平均成交額取不到（不退回 \$500K 絕對下限）；`is_gex_wall_effective` 不成立的紙牆（門檻 $\max(500{,}000,\ 10^{-5} \times ADV \times 100)$） |
+| 遠離 Max Pain | $(C - MP) / C \ge 15\%$ | `get_unified_max_pain`，到期日＝`select_dte5_expiries` 第一個（DTE ≥ 5），`max_cache_age_s` = 4 小時 | 降級、斷路（偏離超過 30%）、過期、`data_as_of` 缺值或非本交易日、回傳到期日不符 |
+| Skew 高分位 | 百分位 $\ge 90$ | `calculate_skew` | `is_fallback`、`error`、百分位缺值或越界、百分位母體為 `INTRADAY_FALLBACK` |
+| 重倉 PUT BTO | 既有重倉條件（≥ 5,000 口、排除避險／跨式／翻向／已穿越）且 DTE ≥ 14 | kv `uoa_{SYM}` | 快取不存在或非清單、寫入時間不是本交易日收盤前 60 分鐘之後、僅有的合格列缺可用 `dte` |
+
+UOA 快取不沿用盤中進場的 30 分鐘年齡上限：掃描在收盤後停止，該上限在盤後節點必然過期。
+
+**結果**：任一觸發 → 出卡（缺漏的資料源列在卡片末行）；無觸發且任一缺值 → `DATA_GAP`（絕不視為安全），每人每標的每日寫一筆 `EXIT_DATA_INVALID` 日誌（`node = PARTIAL_PROFIT`），視窗內重試；四項皆取得且未觸發 → 本日結案。市場資料每標的依序抓取，有觸發或四項齊全時當日沿用。
+
+**載入時限**：本階段與 P0 出場重試共用序列化的 tick，故載入有上限：單一標的四個資料源合計 30 秒、每個 tick 合計 90 秒。逾時或預算用盡的資料源視為 `MISSING`（已載入者保留）；下一輪嘗試次數少的標的優先。
+
+**出場優先**：本階段排在盤後驗證節點所有出場檢核之後，並要求該標的本日 Tier 1 EMA 檢核已有結論（CH4 另須 T+3 時間停損檢核有結論）；資料缺漏、檢核失敗或啟用日讀寫失敗一律等下一輪。下列任一成立時不出卡：
+
+- 本日 8 EMA 處置卡（`TIER1_EMA8_ACT`）或 21 EMA 全數出清；
+- 次一交易日已有 `BREAKDOWN_EXECUTE`／`CH4_TIME_STOP` 排程（`PENDING`／`REMINDED`），或本日有同類排程（`PENDING`／`REMINDED`／`EXECUTED`，收盤站回均線也不例外）；任一讀取失敗則重試；
+- 本日已放行任何出場卡（保本鎖除外）。
+
+**卡片與送達**：P2、`SCHEDULED_EXECUTION`、頻道 `push_engine_p2_watch`、去重鍵 `push_live_partial_profit_{user_id}_{symbol}_{date}`。內容依序為備兌提醒（規則同 §2.14；本日已送達賣出 CC 建議而登記顯示無 CC、或該去重鍵不可讀時，改列條件式平倉提醒）、觸發項目（含數字與到期日基準）、賣出 $k$／$Q$ 股、次一交易日首個執行時段（10:00 ET）、取消舊停損並為剩餘股數改掛單一 `STOP MARKET`（`GTC_90`，停損價不低於現有）、缺漏資料源。**確認送達後**才寫入 `partial_profit_notified_date`；未送達於視窗內重試；頻道關閉不落庫，下一交易日再評估。送出前另查**前一交易日**的去重鍵，已送達即補記、不再出卡（部位的 `opened_trade_date` 晚於前一交易日者除外）。
+
+**部位生命週期**（旗標存在引擎持倉列上）：
+
+- 加碼、Tier 2 升級與部分賣出保留旗標，不再建議；
+- 全數賣出、持股同步移除該列後再買回，是新的生命週期，可再建議；兩次同步之間賣光又買回則該列未移除，沿用舊旗標；
+- 前一交易日卡片送達後、當日內賣光並重新買回的部位，會依前一日去重鍵視為已建議；
+- 防重只回看一個交易日：連續兩個交易日落庫失敗，或長週末後去重鍵已被 3 日清理，仍可能出第二張卡。
+
+**已知限制**：
+
+- `calculate_skew` 不回傳資料時間戳，無法檢查 Skew 是否為本交易日資料（僅能排除備援與錯誤結果）；
+- UOA 常為 `MISSING`：盤中掃描只刷新非綠燈標的的快取（另僅 `/x` 終端查詢時刷新），`detect_uoa` 也只涵蓋最近 4 個到期日、取前 5 筆，因此「未觸發」不代表市場上沒有重倉 PUT。
+
+---
+
 ## 3. 決策邏輯與狀態機 / 流程圖
 
 ### 3.1 第二層：體制路由器
@@ -1263,7 +1318,7 @@ flowchart TD
 | 表 | 主鍵／唯一鍵 | 用途 |
 | :--- | :--- | :--- |
 | `push_engine_daily_state` | (user_id, mode) | 每日計數：`active_trades_today`、`has_long_stopout_today` |
-| `push_engine_positions` | (user_id, mode, symbol) | 引擎持倉與所屬通道（CH1／STAGE0／RS_LEADER／CH4）、階段、突破牆；遷移 v107 起另有 `ch4_path`、`stop_price`、`call_wall_at_entry`、`put_wall_at_entry`、`entry_low`、`source`、`entry_card_id`、`breakeven_notified_date`（§3.8.1）；遷移 v117 起另有 `ema21_reminder_streak_start`（只由 `set_ema21_reminder` 寫入）與 `ema21_exempt_through`（只由 `set_ema21_exempt_through` 寫入），持倉同步皆不覆寫 |
+| `push_engine_positions` | (user_id, mode, symbol) | 引擎持倉與所屬通道（CH1／STAGE0／RS_LEADER／CH4）、階段、突破牆；遷移 v107 起另有 `ch4_path`、`stop_price`、`call_wall_at_entry`、`put_wall_at_entry`、`entry_low`、`source`、`entry_card_id`、`breakeven_notified_date`（§3.8.1）；遷移 v117 起另有 `ema21_reminder_streak_start`（只由 `set_ema21_reminder` 寫入）與 `ema21_exempt_through`（只由 `set_ema21_exempt_through` 寫入）；遷移 v118 起另有 `partial_profit_notified_date`（只由 `mark_partial_profit_notified` 寫入，§2.28），持倉同步皆不覆寫 |
 | `push_engine_rule_activation` | (mode, rule_key) | 規則啟用的交易日（`TIER1_EMA_EXIT`），首次寫入為準（遷移 v117，§2.14） |
 | `push_engine_cc_flags` | (user_id, mode, symbol) | 各標的是否有進行中的備兌買權 |
 | `push_engine_cooldown` | (user_id, mode, cooldown_key) | 冷卻階級與到期時間（UTC） |
@@ -1276,7 +1331,7 @@ flowchart TD
 
 **惰性每日重置**：呼叫端傳入 ET 的 `session_date`。讀取時若存列的 `trade_date` 與 `session_date` 不同，回傳 0／False；寫入以 UPSERT 同步重置另一欄位（`claim_active_trade`／`increment_active_trades` 跨日重置計數為 1 並清除停損旗標；`release_active_trade` 只扣當日列且不低於 0；`mark_long_stopout` 跨日重置計數為 0）。沒有定時重置工作。
 
-時間欄位為 UTC `YYYY-MM-DD HH:MM:SS`，交易日為 ET `YYYY-MM-DD`，標的一律大寫儲存。寫入一律經 `database.connection` 的單一寫入者；讀取使用 `get_read_connection()`。乾跑日誌寫入失敗只記錄 log、不中斷主流程。前六張表的遷移為 v100（`v100_add_push_engine_state.py`），重估清單表為 v101（`v101_add_t1_metrics_and_opex_reeval.py`），STO 物理封頂與通道 4 中繼資料表為 v103（`v103_add_sto_cap_and_ch4_state.py`），進場卡帳本與 `push_engine_positions` 新欄位為 v107（`v107_push_engine_position_sync.py`；建表用 `CREATE TABLE IF NOT EXISTS`，`ALTER TABLE ADD COLUMN` 在 `migrate_data` 內逐欄檢查後執行，可重複執行）；啟用日表、提醒段落與豁免確認日欄位為 v117（`v117_add_tier1_ema_exit_state.py`，同樣逐欄檢查、可重複執行）。
+時間欄位為 UTC `YYYY-MM-DD HH:MM:SS`，交易日為 ET `YYYY-MM-DD`，標的一律大寫儲存。寫入一律經 `database.connection` 的單一寫入者；讀取使用 `get_read_connection()`。乾跑日誌寫入失敗只記錄 log、不中斷主流程。前六張表的遷移為 v100（`v100_add_push_engine_state.py`），重估清單表為 v101（`v101_add_t1_metrics_and_opex_reeval.py`），STO 物理封頂與通道 4 中繼資料表為 v103（`v103_add_sto_cap_and_ch4_state.py`），進場卡帳本與 `push_engine_positions` 新欄位為 v107（`v107_push_engine_position_sync.py`；建表用 `CREATE TABLE IF NOT EXISTS`，`ALTER TABLE ADD COLUMN` 在 `migrate_data` 內逐欄檢查後執行，可重複執行）；啟用日表、提醒段落與豁免確認日欄位為 v117（`v117_add_tier1_ema_exit_state.py`，同樣逐欄檢查、可重複執行）；部分停利已通知日欄位為 v118（`v118_add_partial_profit_state.py`）。
 
 **核心輪動狀態**（遷移 v114，不屬上表、無 `mode` 欄，讀寫於 `database/core_rotation_state.py`）：`regime_intraday_c`（主鍵交易日，盤中出現體制 C 的日期）、`core_rotation_daily`（主鍵 (user_id, trade_date)，狀態 `CLAIMED`／`SENT`、目標識別、是否受阻、計畫 JSON）。`trade_date` 必須是純 `date`（傳入 `datetime` 會拋 `TypeError`，避免帶時間的字串繞過每日一筆）。兩張表由推播引擎的核心輪動階段寫入（§2.26）。計畫 JSON（`plan_json`）格式為 `{"v": 2, "quantities": {"BOXX", "SPY", "QQQ"}, "sellable": {同三檔，可賣股數或 null}, "blocked": [因 CC 鎖定受阻的代號], "orders": [{"symbol", "side", "shares"}]}`：`quantities` 是出卡當時的持股（空頭為負），不含淨值、現金與價格；舊版 `v: 1`（無 `sellable`／`blocked`）仍可讀。另有欄位 `user_settings.tactical_buffer`（手動戰術緩衝，NULL 即關閉，預設關閉，於 `/settings` 的「🛟 戰術緩衝」切換）。相關 `kv_cache` 鍵（目標追蹤、資金帳本、歸集紀錄）見 §2.26 與 §2.16。
 
@@ -1421,6 +1476,8 @@ flowchart TD
 ### 3.6 第四層：出場、避險、CC 與 BOXX
 
 Tier 2 引擎持倉與 Tier 1 引擎持倉（`CH1`／`RS_LEADER`／`CH4`）在下列出場之外另有日線 8／21 EMA 出場（`evaluate_tier2_ema_exit`，盤後驗證節點，啟用日、分流、優先序與重試見 §2.14）；Tier 2 另不出 CC 賣出卡（§2.15）。
+
+停損已保護本金的 Tier 1 部位另有盤後部分停利建議（建議賣出 1/3，不是出場指示、不排程），排在所有出場檢核之後且出場一律優先，見 §2.28。
 
 出場卡的送達確認、重試與「先平倉 Covered Call」提醒是接線層行為，規則見 §2.14；`prepend_cc_line`／`strip_cc_reason`（`exits_positions.py`）只做文字組裝。
 
@@ -1733,6 +1790,11 @@ flowchart TD
 | `CC_OPEN_IV_MIN_PCT_LOW_VIX`／`CC_OPEN_IV_VIX_THRESHOLD` | `35.0`／`20.0` | VIX < 20.0 時 IV 下限放寬為 35%（`cc_open_iv_floor_pct(vix)`；VIX 缺值或無效取 45%） | `nexus_core/market_analysis/push_engine/cc_contract_screen.py` |
 | `CC_CLOSE_REMINDER_WINDOW_ET`／`CC_CLOSE_EXECUTION_WINDOW_ET` | `09:55–10:00`／`10:00–10:15` | CC 平倉次交易日提醒與執行 ET 視窗 | `nexus_core/market_analysis/push_engine/cc_close_schedule.py` |
 | `CC_STOP_RESTORE_WARNING` | 「平倉釋放現貨後，立即重新掛回該批 100 股之 `STOP MARKET` 硬停損單」 | CC 平倉卡首行紅字警示 | `nexus_core/market_analysis/push_engine/exits_hedge_cc.py` |
+| `PARTIAL_PROFIT_FRACTION`／`PARTIAL_PROFIT_MIN_RATIO`／`PARTIAL_PROFIT_MAX_RATIO` | 1/3／0.25／0.40 | 部分停利比例與整股取整後的容許範圍（§2.28） | `nexus_core/market_analysis/push_engine/partial_profit.py` |
+| `WALL_ROOM_PCT`／`MAX_PAIN_DEVIATION_PCT`／`PUT_BTO_MIN_DTE` | 1.5／15.0／14 | 部分停利觸發：CallWall 空間（嚴格小於）、高於 Max Pain 幅度（含）、PUT BTO 最小 DTE（含）（§2.28） | `nexus_core/market_analysis/push_engine/partial_profit.py` |
+| `PROTECTED_STOP_MULT` | 1.002 | 停損保護本金的倍數（含），與通道 4 保本鎖定價一致（§2.28） | `nexus_core/market_analysis/push_engine/partial_profit.py` |
+| `SYMBOL_LOAD_TIMEOUT_SECONDS`／`TICK_LOAD_BUDGET_SECONDS` | 30 秒／90 秒 | 部分停利資料載入的單一標的時限與每 tick 總時限（§2.28） | `nexus_core/services/partial_profit_inputs_service.py`、`nexus_core/cogs/trading/push_engine_profit_space.py` |
+| `MAX_PAIN_MAX_AGE_SECONDS`／`UOA_SESSION_LOOKBACK` | 4 小時／60 分鐘 | 部分停利的 Max Pain 年齡上限、UOA 快取最早可接受寫入時點（收盤前）（§2.28） | `nexus_core/services/partial_profit_inputs_service.py` |
 | 決策日誌保留期 | 90 天 | `push_engine_dry_run_log` 一律寫入；每日 03:00 ET 刪除交易日早於 90 天前的列（§3.8） | `nexus_core/database/push_engine_state.py` |
 | `UPGRADE_DEBOUNCE_EOD_COUNT` | 3 | 升檔需連續成立的交易日收盤數 | `nexus_core/market_analysis/regime_profile.py` |
 | `UNLOCK_MIN_BUFFER_PCT` | 1.0 | 選擇器的 SPX 緩衝門檻（嚴格大於；與 `UNLOCK_AGGRESSIVE_EQUITY_MIN_BUFFER_PCT` 相等） | `nexus_core/market_analysis/regime_profile.py` |
@@ -1983,6 +2045,7 @@ flowchart TD
 - `nexus_core/database/migrations/v107_push_engine_position_sync.py`：v107 遷移，建立 `push_engine_entry_cards` 進場卡帳本與索引，並為 `push_engine_positions` 補齊 `ch4_path`、`stop_price`、`call_wall_at_entry`、`put_wall_at_entry`、`entry_low`、`source`、`entry_card_id`、`breakeven_notified_date`（測試 `nexus_core/tests/unit/test_migration_v107.py`）。
 - `nexus_core/services/push_engine_position_sync.py`：持倉同步純規劃器 `plan_position_sync()`、`anchor_entry_trade_date()`、`breakeven_locked()` 與寫入／鏡像輔助（`apply_position_sync()`、`mirror_t1_sends()`、`mirror_cc_flags()`、`mark_breakeven_notified()`；§3.8.1，測試 `test_push_engine_position_sync.py`、`test_push_engine_position_sync_phase.py`）。
 - `nexus_core/services/push_engine_ch4_pathc_inputs.py`：通道 4 路徑 C 市場輸入載入層 `load_path_c_market_data()`（財報 T0、跳空、ORB60、IV crush、RVOL、新 UOA 與排除週選 CallWall；唯讀、缺值為 `None`，測試 `test_push_engine_ch4_pathc_inputs.py`）。
+- `nexus_core/market_analysis/push_engine/partial_profit.py`、`nexus_core/services/partial_profit_inputs_service.py`、`nexus_core/cogs/trading/push_engine_profit_space.py`、`nexus_core/database/migrations/v118_add_partial_profit_state.py`：盤後部分停利建議（§2.28，測試 `test_partial_profit.py`、`test_push_engine_partial_profit.py`）。
 - `nexus_core/cogs/trading/push_engine_cc_sell.py`：CC 賣出卡盤中階段 `CcSellPhase`（§2.15，測試 `test_push_engine_cc_sell_wiring.py`）。
 - `nexus_core/services/intraday_scanner_gate.py`、`nexus_core/database/intraday_scanner_registry.py`、`nexus_core/database/intraday_scanners.py`：盤中背景掃描排程開關註冊表、快取 CRUD 與統一非同步門控輔助（`push_engine`、`cc_close_scheduler`、`minus3x_live_scheduler` 等 10 項）。
 - `nexus_core/market_analysis/push_engine/capital_guard.py`：`ch1_limits()`、`count_regime_a_slots()`、`evaluate_regime_a_capital()`、`check_regime_b_cap()`、`is_high_price_leader()`、`can_merge_ch4_into_ch1()`、`available_equity_budget()`、`compute_ch4_shares()`、`is_mid_price()`、`regime_b_line()`（體制 A／B 資金與槽位守門及跨通道預算／通道 4 零股計算，測試 `nexus_core/tests/unit/test_push_engine_capital_guard.py`）。

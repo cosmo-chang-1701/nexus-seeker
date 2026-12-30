@@ -557,8 +557,11 @@ async def _load_uoa_cache(symbol: str) -> Any:
         return None
 
 
-def _has_heavy_put_bto(raw_uoa: Any) -> bool:
-    """檢查 `uoa_{SYM}` 快取是否含未突破、非避險之重倉（>= 5000 口）PUT BTO。"""
+def _has_heavy_put_bto(raw_uoa: Any, min_dte: Optional[int] = None) -> bool:
+    """檢查 `uoa_{SYM}` 快取是否含未突破、非避險之重倉（>= 5000 口）PUT BTO。
+
+    給定 `min_dte` 時，只計 `dte` 可用且不小於該值的列；預設不看 DTE。
+    """
     for entry in _extract_sto_candidates(raw_uoa):
         if is_uoa_direction_flipped(entry):
             continue
@@ -574,6 +577,10 @@ def _has_heavy_put_bto(raw_uoa: Any) -> bool:
             continue
         if entry.get("structure") == "STRADDLE":
             continue
+        if min_dte is not None:
+            dte = _parse_nonneg_int(entry.get("dte"))
+            if dte is None or dte < min_dte:
+                continue
         vol = _parse_nonneg_int(entry.get("volume"))
         if vol is not None and vol >= _HEAVY_PUT_BTO_MIN_VOLUME:
             return True
