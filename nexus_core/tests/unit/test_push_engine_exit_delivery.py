@@ -23,6 +23,7 @@ from database import push_engine_state as push_state
 from market_analysis.push_engine.tier2_signal import Tier2DailyBars
 from tests.unit.test_push_engine_dry_run import (
     INPUTS_C,
+    QUIET_DAILY_BARS,
     WED,
     Harness,
     M,
@@ -251,6 +252,10 @@ def _environment(h: Harness) -> Generator[None, None, None]:
         }
     ]
     patches: list[Any] = [
+        patch(
+            f"{M}.load_tier2_daily_bars",
+            new=AsyncMock(return_value=QUIET_DAILY_BARS),
+        ),
         patch(
             f"{M}.market_data_service.get_history_df",
             new=AsyncMock(return_value=frame),

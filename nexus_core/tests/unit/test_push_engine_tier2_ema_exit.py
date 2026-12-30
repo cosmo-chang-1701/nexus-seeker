@@ -311,8 +311,9 @@ async def test_undelivered_p0_is_resent_once(h: Harness) -> None:
 @pytest.mark.parametrize(
     "channel,tier,stage",
     [
-        (push_state.CHANNEL_CH1, "TIER1_ATTACK", 1),
-        (push_state.CHANNEL_CH1, None, 1),
+        (push_state.CHANNEL_CH1, "STAGE0_A", 1),
+        (push_state.CHANNEL_STAGE0, None, 0),
+        (push_state.CHANNEL_STAGE0, "TIER1_ATTACK", 0),
         (push_state.CHANNEL_STAGE0, TIER2, 0),
         (push_state.CHANNEL_RS_LEADER, TIER2, None),
         (push_state.CHANNEL_CH4, TIER2, None),

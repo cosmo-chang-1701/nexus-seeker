@@ -681,3 +681,69 @@ async def test_completed_stage3_position_is_covered_call_eligible(
     ):
         await phase._run_user(tick, 1, 18.0)
     run_symbol.assert_awaited_once()
+
+
+# ── 待執行清倉排程 ───────────────────────────────────────────────────
+def _exit_action(execute: date, status: str) -> push_state.ScheduledAction:
+    return push_state.ScheduledAction(
+        id=1,
+        user_id=1,
+        symbol="NVDA",
+        action_kind=push_state.ACTION_BREAKDOWN_EXECUTE,
+        reason="21 EMA 出場",
+        created_trade_date="2026-12-01",
+        execute_trade_date=execute.isoformat(),
+        status=status,
+    )
+
+
+@pytest.mark.parametrize(
+    ("execute", "status", "reason"),
+    [
+        (date(2026, 12, 3), push_state.ACTION_STATUS_PENDING, "清倉出場，不加碼"),
+        (WED, push_state.ACTION_STATUS_EXECUTED, "清倉出場，不加碼"),
+        (date(2026, 12, 1), push_state.ACTION_STATUS_REMINDED, "尚未執行，不加碼"),
+    ],
+)
+async def test_pending_exit_blocks_tier1_add_on(
+    c: Ch1Harness, execute: date, status: str, reason: str
+) -> None:
+    with patch.object(
+        push_state, "get_latest_action", return_value=_exit_action(execute, status)
+    ):
+        _no_card(c, await _drive(c, AddOnEnv()), reason)
+
+
+@pytest.mark.parametrize(
+    ("execute", "status"),
+    [
+        (date(2026, 12, 3), push_state.ACTION_STATUS_CANCELLED),
+        (date(2026, 12, 1), push_state.ACTION_STATUS_EXECUTED),
+    ],
+)
+async def test_finished_exit_does_not_block_tier1_add_on(
+    c: Ch1Harness, execute: date, status: str
+) -> None:
+    with patch.object(
+        push_state, "get_latest_action", return_value=_exit_action(execute, status)
+    ):
+        _sent(c, await _drive(c, AddOnEnv()))
+
+
+async def test_exit_schedule_read_failure_blocks_tier1_add_on(c: Ch1Harness) -> None:
+    with patch.object(push_state, "get_latest_action", side_effect=RuntimeError("db")):
+        _no_card(c, await _drive(c, AddOnEnv()), "出場排程讀取失敗，不加碼")
+
+
+async def test_exit_scheduled_before_send_blocks_tier1_add_on(c: Ch1Harness) -> None:
+    calls: list[int] = []
+
+    def _latest(*args: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 1:
+            return None
+        return _exit_action(date(2026, 12, 3), push_state.ACTION_STATUS_PENDING)
+
+    with patch.object(push_state, "get_latest_action", side_effect=_latest):
+        _no_card(c, await _drive(c, AddOnEnv()), "清倉出場，不加碼")
+    assert len(calls) == 2
