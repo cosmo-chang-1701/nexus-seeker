@@ -991,25 +991,10 @@ def _add_liquidity_fields(embed: Any, data: Any):  # type: ignore
 
 
 def _add_strategy_upgrade_fields(embed: Any, data: Any, strategy: Any):  # type: ignore
-    """添加策略升級提示欄位"""
-    if strategy in ["BTO_CALL", "BTO_PUT"]:
-        hedge_strike = data.get("suggested_hedge_strike")
-        if hedge_strike:
-            spread_type = (
-                "多頭價差 (Bull Call Spread)"
-                if strategy == "BTO_CALL"
-                else "空頭價差 (Bear Put Spread)"
-            )
-            hedge_type = "Call" if strategy == "BTO_CALL" else "Put"
+    """原「策略升級」欄位只建議多腿結構，已停用（不新增任何欄位）。
 
-            upgrade_text = (
-                f"為抵銷 Theta (時間價值) 衰減並降低建倉成本，\n"
-                f"建議在買入本合約的同時，賣出更價外的 **${hedge_strike:.0f} {hedge_type}**\n"
-                f"👉 組合為: **{spread_type}**\n\u200b"
-            )
-            embed.add_field(
-                name="💡 經理人策略升級建議", value=upgrade_text, inline=False
-            )
+    名稱仍由 `cogs.embed_builders` 套件匯出，故保留空實作。
+    """
 
 
 def _add_risk_optimization_fields(embed: Any, data: Any, user_capital: Any = None):  # type: ignore

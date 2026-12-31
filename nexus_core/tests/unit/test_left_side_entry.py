@@ -595,7 +595,7 @@ class TestCondition6:
         assert directive == "輕度 ITM/ATM Call 買進"
 
     @pytest.mark.asyncio
-    async def test_condition6_high_ivr_suggests_spread(self) -> None:
+    async def test_condition6_high_ivr_options_stand_aside(self) -> None:
         reasons: list = []
         with patch(
             "services.market_data_service.get_all_option_expiries",
@@ -607,7 +607,7 @@ class TestCondition6:
             )
         assert passed is True
         assert directive is not None
-        assert "Bull Call Spread" in directive
+        assert directive == "期權觀望 (IVR 過高，不買單腿 Call)"
 
     @pytest.mark.asyncio
     async def test_condition6_near_expiry_fails(self) -> None:

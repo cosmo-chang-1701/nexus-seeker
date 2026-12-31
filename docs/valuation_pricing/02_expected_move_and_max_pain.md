@@ -209,7 +209,7 @@ $$F_{\text{split}} = \prod_{i:\ t_i \ge t_{\text{now}} - 30\text{d}} r_i$$
 
 ### 5.x 負 Gamma 否決 Max Pain 磁吸（雷達與即時洞察）
 
-Max Pain 向上磁吸只在做市商處於正 Gamma 時成立。批次雷達（`build_radar_scan_embed`）在 `is_neg_gamma` 為真時（以下磁吸字句僅在有合格磁吸痛點時出現，見 §5.2a）不印「多頭磁吸引力／限價捕獵／坑底捕獸夾」；若已有限價買單，改提示「負 Gamma 環境 Max Pain 磁吸不成立，建議重新評估」。`compute_realtime_insights` 的非危機路徑遇 `gex_status` 含 NEG 且現價低於 Max Pain 時，不稱磁吸效應、不推薦 CSP／Long Call／Bull Put Spread／逢低吸納，改為禁賣 Put 與左側接刀、持股可賣 Covered Call 防禦。負 Gamma 否決一律優先於 Max Pain 偏離度。
+Max Pain 向上磁吸只在做市商處於正 Gamma 時成立。批次雷達（`build_radar_scan_embed`）在 `is_neg_gamma` 為真時（以下磁吸字句僅在有合格磁吸痛點時出現，見 §5.2a）不印「多頭磁吸引力／限價捕獵／坑底捕獸夾」；若已有限價買單，改提示「負 Gamma 環境 Max Pain 磁吸不成立，建議重新評估」。`compute_realtime_insights` 的非危機路徑遇 `gex_status` 含 NEG 且現價低於 Max Pain 時，不稱磁吸效應、不推薦 CSP／Long Call／逢低吸納，改為禁賣 Put 與左側接刀、持股可賣 Covered Call 防禦。負 Gamma 否決一律優先於 Max Pain 偏離度。
 
 ### 5.x Max Pain 磁吸僅在正 Gamma 成立（/x 雷達，2026-10-17）
 

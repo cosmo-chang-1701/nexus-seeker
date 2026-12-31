@@ -27,7 +27,7 @@ from models.schemas import (
 _SKEW_PCR_DIVERGENCE_WARNING = (
     "[⚠️ 警告：結構性情緒背離] Skew 分位極端且 PCR 指向相反極端，"
     "代表市場結構分裂（常見為機構對沖 vs 散戶追逐買權）。"
-    "此情境不宜解讀為『同步』，建議降槓桿、避免追價單腿，優先採用定義風險的價差/保護性結構。"
+    "此情境不宜解讀為『同步』，建議降槓桿、避免追價，持股僅考慮單腿保護性 Put，否則觀望。"
 )
 
 # Direction badge taxonomy: (ansi_prefix, emoji, label, bias)
@@ -310,7 +310,7 @@ def build_watchlist_skew_rule_commentary(
                 )
             return _format_skew_commentary(
                 _SKEW_BADGE_PREMIUM_HARVEST,
-                "[IV 火山爆發 ── 收租主動路由] 市場呈現左尾極端避險，建議優先收租/定義風險的 Premium Extraction。",
+                "[IV 火山爆發 ── 收租主動路由] 市場呈現左尾極端避險，收租僅限持股者的 Covered Call，未持股者觀望。",
                 metrics,
                 tactical,
             )

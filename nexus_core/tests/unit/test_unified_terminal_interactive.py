@@ -88,7 +88,7 @@ async def test_symbol_hub_hedge_uses_builder(mock_interaction: Any, mock_bot: An
         await view.btn_hedge.callback(mock_interaction)
 
         mock_builder.assert_called_once_with(
-            "AAPL", 55.0, "Bull Put Spread (賣出認沽價差策略)"
+            "AAPL", 55.0, "Protective Put (買入保護性賣權)"
         )
         _, last_kwargs = mock_interaction.edit_original_response.call_args
         assert last_kwargs["embed"] is mock_builder.return_value
@@ -110,7 +110,7 @@ async def test_symbol_hub_hedge_tolerates_string_iv_rank(  # type: ignore
 
         # 非數值 IVR 視為未知 (None)，不再捏造 50.0
         mock_builder.assert_called_once_with(
-            "AAPL", None, "Bear Debits / Put Protection (買入保護性認沽)"
+            "AAPL", None, "Protective Put (買入保護性賣權)"
         )
         _, last_kwargs = mock_interaction.edit_original_response.call_args
         assert last_kwargs["embed"] is mock_builder.return_value

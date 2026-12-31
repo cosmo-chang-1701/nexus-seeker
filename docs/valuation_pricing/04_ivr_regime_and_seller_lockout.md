@@ -18,8 +18,9 @@
 ### 1.3 低 IVR 賣方硬鎖與買方優勢空間
 當標的處於低波動環境時（$\text{IVR} < 10\%$ 底層硬鎖 / $\text{IVR} < 15\%$ 前端警示），期權權利金極度廉價。賣方承擔著完整的尾部風險與方向性風險，但潛在收益極低，風險報酬比嚴重惡化。此時是買方的黃金窗口，系統硬鎖所有賣方策略，引導資金轉向：
 - **現貨直接買入 (SPOT_BUY)**；
-- **深度價內買權替代現股 (BTO ITM Call, $\Delta \ge 0.70$)**；
-- **借方價差策略 (Debit Spread)**。
+- **深度價內買權替代現股 (BTO ITM Call, $\Delta \ge 0.70$)**。
+
+系統的建議僅限單腿（見 §5.5），不建議任何多腿結構。
 
 ---
 
@@ -83,7 +84,7 @@ flowchart TD
     GammaCheck -- 是 (做市商順向追殺) --> LockoutSeller["🔴 禁賣 Put<br/>做市商負 Gamma 泥淖<br/>禁止 CSP／裸賣 Put／Put 信用價差<br/>持股 Covered Call 允許"]
     GammaCheck -- 否 (做市商自穩定) --> IVRHardLock{"IV Rank < 10.0%?<br/>底層硬鎖閘門"}
 
-    IVRHardLock -- 是 --> HardLockAllowed["🔴 絕對禁止賣方<br/>僅允許: SPOT_BUY / BTO ITM Call (Delta>=0.70) / Debit Spread"]
+    IVRHardLock -- 是 --> HardLockAllowed["🔴 絕對禁止賣方<br/>僅允許: SPOT_BUY / BTO ITM Call (Delta>=0.70)"]
     IVRHardLock -- 否 --> IVRCSPGate{"IV Rank < 15.0%?<br/>前端雷達閘門"}
 
     IVRCSPGate -- 是 --> LockCSP["🔴 CSP 禁售<br/>權利金價值過低，不符風險報酬比"]
@@ -92,8 +93,8 @@ flowchart TD
     EarnWallCheck -- 牆助跌 --> WallLabel["⚠️ 牆助跌"]
     EarnWallCheck -- 皆否 --> IVRRangeCheck{IV Rank 區間劃分}
 
-    IVRRangeCheck -->|15% <= IVR <= 80%| NormalSeller["🟢 適宜賣方<br/>推薦: CSP / Covered Call / Iron Condor"]
-    IVRRangeCheck -->|80% < IVR <= 90%| BubbleDefense["⚠️ 高 IV 泡沫防禦<br/>嚴禁單腿買方 / 僅限寬幅 Credit Spread 或 Collar"]
+    IVRRangeCheck -->|15% <= IVR <= 80%| NormalSeller["🟢 適宜賣方<br/>推薦: CSP / Covered Call"]
+    IVRRangeCheck -->|80% < IVR <= 90%| BubbleDefense["⚠️ 高 IV 泡沫防禦<br/>嚴禁單腿買方 / 持股僅限 Covered Call，未持股觀望"]
     IVRRangeCheck -->|IVR > 90%| ExtremePanic["🟥 極端恐慌階梯<br/>啟動 VIX 重砲/All-in 戰情階梯審計"]
 ```
 
@@ -164,7 +165,7 @@ migration v088（v1.14.1）清空 `historical_iv` 後，IVR 需累積 `min_histo
 
 - **IVR 未知／非 LIVE_IV 即 fail-closed**：`iv_rank is None`、`current_iv` 為 `None` 或 $\le 0$、或 `iv_source != "LIVE_IV"` 時直接回傳 `None`，且在 EMA／GEX／到期日等昂貴呼叫之前返回；母體重建期（見 5.1）偵測器保持沉默而不是猜測。
 - **機會定義**：$\text{IVR} < 25\%$、$\text{IV} < \text{HV}_{20}$（`hv_20`）且具備動能；`iv_rank` 與 `iv_p` 皆為正典 IV Rank，另回報 `iv_source`、`iv_history_count`。
-- **IV Crush 警示**：僅在 $\text{IVR} > 80\%$ 且財報「尚未公布且 24 小時內」（`is_imminent and not is_released`）時成立；已公布（`tte_hours` 為負）不警示。策略文字順序：高風險事件（防禦）優先，其次財報 7 天內的牛市價差，其餘為單邊 Call。
+- **IV Crush 警示**：僅在 $\text{IVR} > 80\%$ 且財報「尚未公布且 24 小時內」（`is_imminent and not is_released`）時成立；已公布（`tte_hours` 為負）不警示。策略文字順序：高風險事件（防禦）優先，其次財報 7 天內觀望，其餘為單邊 Call。
 - **Theta**：以 30DTE、ATM（履約價等於現價）Call 的 Black-Scholes Theta（`calculate_greeks`，$q=0$）乘以 100 為每口每日損耗，取正值幅度；基準 $S=K=100$、$T=30/365$、$\sigma=0.30$ 約為 \$6.27。DTE 以美東日期計算。
 
 ### 5.4 /x 不再顯示 ×1.4 事件乘數，改示還原後的原始 IV（2026-12，僅呈現）
@@ -174,6 +175,32 @@ migration v088（v1.14.1）清空 `historical_iv` 後，IVR 需累積 `min_histo
 **/x 呈現層**：`event_loading_applied` 為真時，「市場 IV」一律顯示 $\text{current\_iv} / 1.4$ 的還原值，括號內以「不額外加載事件乘數」說明；面板**不得出現「×1.4」字樣**。例：快照 `current_iv = 1.02738`（`event_loading_applied = true`）顯示 $73.4\%$，與市場實際報價一致。有跨式與 HV20 時括號列「跨式 IV/HV20 = r.rrx」（沒有跨式只有 HV20 則以顯示用 IV（事件加載時為 ÷1.4 還原值）列「IV/HV20」——事件加載且無跨式時照常印出；只有 `HV_PROXY` 且無跨式時不印比值）。7 日 1σ 區間在沒有跨式時 EM 與 IV 成正比，同樣 ÷1.4 還原（見 [`02_expected_move_and_max_pain.md`](02_expected_move_and_max_pain.md) §5.7）。
 
 **Kelly 不再受 ×1.4 間接影響**：/x 的 Kelly 改為純 β 計算（`optimize_position_risk(iv_ratio_adjust=False)`），不再以放大後的 `stock_iv` 計算 IV÷VIX 比，因此 ×1.4 不會再間接壓低 /x 建議口數；terminal/analysis 仍沿用 IV 比，**逐位元不變**（見 [`../risk_portfolio/02_vix_battle_ladder_and_kelly.md`](../risk_portfolio/02_vix_battle_ladder_and_kelly.md) §5.8）。若要全域移除 ×1.4（含 IVR 與推播），屬引擎變更，需另案評估。
+
+### 5.5 建議結構僅限單腿
+
+使用者面向的策略建議只能是**現股、單腿期權或觀望**。原本的價差、領口（Collar）建議改為單腿替代或直接移除；替代方案的風險不得高於原結構（不建議裸賣買權），沒有安全的單腿替代時寫「觀望」。
+
+| 路徑 | 建議內容 |
+| :--- | :--- |
+| `/x` 一鍵對沖（`symbol_view.py`） | 固定建議 Protective Put（買入保護性賣權）；IVR 僅呈現，不因 IVR 或 Gamma 環境改建議賣方結構 |
+| `derive_watchlist_option_guidance()` | IVR < 15%：單腿 Long Call；IVR／IVP > 80%：已持股 Covered Call、未持股觀望 |
+| `build_watchlist_option_plan()` | 未持股且 IVR／IVP > 80%（含 IVR > 90%）：0 口 `WAIT` 計畫、無合約腿，與文字指引的「觀望」一致 |
+| 雷達背離閘門（`intraday_pipeline/evaluation.py`） | 結構性情緒背離：僅限持股者小倉位 Covered Call 或保護性 Put，未持股者觀望；IV 壓抑背離：觀望、暫不收租 |
+| Skew 評語（`skew_commentary.py`） | 保護性 Put 或觀望；收租僅限持股者的 Covered Call，未持股者觀望 |
+| 左側鐵律條件六 | IVR ≤ 50：輕度 ITM／ATM Call；IVR > 50 或未知：期權觀望（不以賣出 Put 替代） |
+| 做空鐵律條件六 | IVR ≤ 50：Long Put；IVR > 50 或未知：期權觀望（嚴禁裸賣 Call） |
+| 波動率偵測（`volatility_inspector.py`） | 低 IV 但財報 7 天內：觀望 |
+| 批次雷達建議（`market_embeds.py`） | 跌破 PutWall 且 IVR ≥ 80%（無護航網）：暫泊 VOO 或僅以持股 Covered Call 防禦 |
+| 事件風險文案（`intraday_pipeline/events.py`、`event_monitor.py`） | 單腿保護性 Put 或觀望 |
+| `compute_realtime_insights()` | 低 IVR 僅單腿 Long Call／Long Put；多頭籌碼共振僅分批逢低吸納 |
+| `ExecutionRouter` 超買強勢路由 | 僅限已持股者考慮價外 Covered Call，未持股者觀望 |
+| 輿情共振指引（`sentiment_feeds.py`） | 做多僅考慮平值單腿 Call，否則觀望 |
+| 分析師 LLM 報告（`llm_service.py`） | 系統提示強制單腿規則；「價差」用語僅能描述觀察到的市場流量或既有持倉 |
+| `get_ivr_lockout_allowed_strategies()` | `SPOT_BUY`、`BTO_CALL_ITM` |
+
+期權掃描通知不再附「策略升級」價差建議欄位。
+
+不在此規則內：UOA 對他人成交的價差辨識（[`../microstructure/04_uoa_notional_and_paced_ratio.md`](../microstructure/04_uoa_notional_and_paced_ratio.md)）與風控引擎對既有多腿持倉的計算。
 
 ## 6. 核心程式碼檔案路徑關聯
 

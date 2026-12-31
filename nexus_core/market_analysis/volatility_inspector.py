@@ -124,14 +124,14 @@ class VolatilityInspector:
         if not is_opportunity and not is_high_risk_vol:
             return None
 
-        # 建議策略（高風險事件優先，其次財報在即的價差，最後單邊 Call）
+        # 建議策略（高風險事件優先，其次財報在即則觀望，最後單邊 Call）
         days_to_earnings = tte_hours / 24.0
         if is_high_risk_vol:
             strategy = "風險中性 (Risk Neutral / Defensive)"
             trigger_logic = f"⚠️ **高風險波動率事件**：IV Rank ({ivr:.1f}%) 極高且財報將於 {tte_hours:.1f} 小時內發布。建議進入防禦模式，嚴防 IV Crush 導致的權利金暴跌。"
         elif 0 <= days_to_earnings <= 7:
-            strategy = "牛市價差 (Bull Call Spread)"
-            trigger_logic = f"IV 處於歷史極低位且具備看漲動能，但因財報在即 ({days_to_earnings:.1f}天內)，建議使用價差以規避潛在的 IV Crush 並降低成本。"
+            strategy = "觀望 (財報在即)"
+            trigger_logic = f"IV 處於歷史極低位且具備看漲動能，但因財報在即 ({days_to_earnings:.1f}天內)，單腿買方仍有 IV Crush 風險，建議觀望至財報公布後。"
         else:
             strategy = "單邊 Call (BTO)"
             trigger_logic = "IV 處於歷史極低位且低於歷史波動率 (IV < HV)，同時價格呈現看漲突破，適合利用廉價權利金建立槓桿部位。"

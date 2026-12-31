@@ -18,7 +18,6 @@ from cogs.embed_builders._embed_helpers import (
     _add_covered_call_fields,
     _add_expected_move_fields,
     _add_liquidity_fields,
-    _add_strategy_upgrade_fields,
     _add_risk_optimization_fields,
     _add_ai_verification_fields,
     _add_ansi_field_safely,
@@ -81,7 +80,6 @@ def create_scan_embed(data: Any, user_capital: Any = 100000.0):  # type: ignore
 
     _add_expected_move_fields(embed, data, strategy, is_covered)
     _add_liquidity_fields(embed, data)
-    _add_strategy_upgrade_fields(embed, data, strategy)
 
     # 🚀 執行優化回饋顯示
     _add_risk_optimization_fields(embed, data, user_capital)

@@ -285,10 +285,13 @@ async def generate_analyst_report(report_type: str, raw_data: dict) -> str:
     - Use "選擇權" (Options)
     - Use "履約價" (Strike)
     - Use "權利金" (Premium)
-    - Use "價差期權/價差策略" (Spreads)
+    - Use "價差期權/價差策略" (Spreads) only to describe observed market flow or existing positions, never as a recommendation
     - Use "隱含波動率" (Implied Volatility)
     - Use "乖離率" (Deviation)
     - Do not use simplified terms like "期權", "執行價", "期權費", etc.
+
+    ### 🚫 MANDATORY SINGLE-LEG RULE
+    Every strategy you recommend MUST be either spot shares, a single-leg option, or 觀望 (stand aside). NEVER recommend any multi-leg structure (vertical/credit/debit spreads, 跨式, 勒式, iron condor, butterfly, collar, calendar or diagonal). Never recommend a naked short call; a short call is allowed only as a Covered Call on shares already held, and a short put only when fully cash-secured. If no safe single-leg choice exists, say 觀望.
 
     ### 📐 REQUIRED FORMAT & HEADERS
     The report MUST be structured using the following exact Markdown headers and formatting:
@@ -298,7 +301,7 @@ async def generate_analyst_report(report_type: str, raw_data: dict) -> str:
 
     ### 🧮 MATHEMATICAL CROSS-VALIDATION RULES
     You must mathematically cross-reference the input data, but apply each rule below ONLY when every field it needs is present and non-null in raw_data. When any required field is absent or null, skip that rule silently: do not mention the missing data and do not write any 資料限制 / data-limitation statement.
-    1. **IV Bubble Validation**: If Technical Overheating occurs (e.g. Price/MA20 Deviation/乖離率 > 10% or RSI > 65) while `IV Rank > 90%` AND `days_to_earnings > 20` (all of these fields present), you MUST explicitly flag an artificial IV bubble ("人工隱含波動率泡沫") and strictly avoid recommending single-leg long options ("單邊買入選擇權" e.g., 買入買權/賣權). Recommend defined-risk spreads or defensive actions instead.
+    1. **IV Bubble Validation**: If Technical Overheating occurs (e.g. Price/MA20 Deviation/乖離率 > 10% or RSI > 65) while `IV Rank > 90%` AND `days_to_earnings > 20` (all of these fields present), you MUST explicitly flag an artificial IV bubble ("人工隱含波動率泡沫") and strictly avoid recommending single-leg long options ("單邊買入選擇權" e.g., 買入買權/賣權). Recommend 觀望 or defensive actions instead.
     2. **Market Divergence Validation**: If `Option Skew` is negative (meaning Calls are expensive, skew < 0, showing speculative retail/momentum buying) but `Put/Call Ratio (PCR) > 1.5` (Heavy Put volume, indicating institutional hedging) (both fields present), you MUST explain this as retail momentum vs. institutional hedging ("散戶動能與機構避險的背離").
 
     ### Specific Instructions for "盤後交易與每日總結" (Post-market Summary):
@@ -322,7 +325,7 @@ async def generate_analyst_report(report_type: str, raw_data: dict) -> str:
     If the report type contains "盤前財報與估值調整", you MUST include the following in your analysis under the headers above:
     - **🧬 財報影響力評估 (Impact Assessment)**: 根據即將發布財報的標的，分析其對所屬板塊的潛在波動傳導。
     - **🧪 估值調整與期望值 (Valuation & Expectation)**: 討論市場目前的預期是否過高或過低，以及隱含波動率 (IV) 的合理性。
-    - **🎯 戰術建議 (Tactical Advice)**: 給出具體的交易策略建議 (例如：跨式、勒式或中性對沖)。
+    - **🎯 戰術建議 (Tactical Advice)**: 給出具體的交易策略建議 (例如：持股的保護性賣權或 Covered Call，否則觀望)。
 
     ### ⚠️ OUTPUT FORMATTING & LAYOUT RULES (CRITICAL)
     1. **No ANSI Escape Code Residuals**: Do not include any Linux terminal formatting codes like "[0;31m", "[0;32m", "[0m", etc. Under no circumstances should these color codes appear in your response. Use standard Markdown or Discord Emojis (e.g. 🚨, 🟢) to highlight data or alerts.
