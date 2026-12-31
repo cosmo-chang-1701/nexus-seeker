@@ -1,6 +1,8 @@
 # 雙自選標的心跳管線架構與排程隔離規格書
 
 > **現況（v1.14.0 → v1.20.5 演進）**：原「15 分鐘雷達批次心跳」的**推播已移除**——`cogs/trading/heartbeat.py`（`heartbeat_watchlist` 雷達 DM）與它衍生的市場情境事件（`market_analysis/scenario_classifier.py`，`intel_market_scenario`）皆已下線，兩個通知頻道由遷移 `v087` 清除。15 分鐘盤中巡邏本身仍在，但只負責總經快取、VIX 黑天鵝警報、edge 自選同步與 **DDP 掃描**（`alpha_market_signals`；自選高 IV 自動推播、NRO 期權掃描、廉價期權與 Re-hedge 推播已移除；見 [`../platform/08_scheduled_jobs_and_background_pipelines.md`](../platform/08_scheduled_jobs_and_background_pipelines.md)）。**30 分鐘盤中掃描管線（`IntradayScanPipeline`）**現僅負責刷新 UOA 快取與執行 GEX 牆突破／跌破資料攝取及 T+1 結算——個股深度心跳推播（`v104`）、進場顧問獨立推播（`advisory_entry_signal`，`v106`）與盤中／跌破牆突破 DM（`alpha_wall_break`，`v106`）均已退役；T+1 確認突破進場／觀察卡收斂派發至統一推播引擎頻道（`push_engine_p1_entry`／`push_engine_p2_watch`），而自選標的進出場主動推播統一由**推播引擎 v2.2（`push_engine_ch1.py`／`push_engine_dry_run.py`）**負責（見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md)）。雷達面板與進場檢核仍可於 `/x` 按需手動查詢。檔名沿用舊稱以維持連結穩定。
+>
+> **賣 Put 禁令**：`/x` 個股面板的「賣 Put (16Δ)」列與 `/scan` 的 `STO_PUT` 卡片，在負 Gamma、GEX 未知、IVR 未知或 > 80、財報 14 日內時一律禁賣且不給合約／口數（見 [`../valuation_pricing/04_ivr_regime_and_seller_lockout.md`](../valuation_pricing/04_ivr_regime_and_seller_lockout.md) §5.6）。
 
 ---
 

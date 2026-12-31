@@ -215,7 +215,12 @@ def test_main_panel_iv_failed_halts_sell_put(iv_source: str) -> None:
     assert "賣 Put (16Δ): ✅ 3 口" in _panel("LIVE_IV")
 
 
-def test_main_panel_iv_failed_drops_option_seller_advice() -> None:
+def test_main_panel_iv_failed_drops_option_seller_advice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # IVR 95 本身即觸發賣 Put 禁令；先驗禁令下不建議賣方，再放行驗 IV 失敗文案
+    assert "期權賣方策略保護" not in _panel("LIVE_IV", ivr=95.0)
+    monkeypatch.setattr(pe, "evaluate_sell_put_block", lambda **_k: [])
     assert "期權賣方策略保護" in _panel("LIVE_IV", ivr=95.0)
     failed = _panel("HV_PROXY", ivr=95.0)
     assert "期權賣方策略保護" not in failed
@@ -232,18 +237,23 @@ def _media(poly: str, skew: float, iv_failed: bool) -> str:
 @pytest.mark.parametrize(
     "poly, skew, spot_text, option_text",
     [
-        ("🔴 偏空", 5.0, "可評估逢低分批接刀", "或賣出 Put"),
+        ("🔴 偏空", 5.0, "可評估逢低分批接刀", None),
         ("🟢 看多", 50.0, "現貨續抱", "平值單腿 Call"),
     ],
 )
 def test_media_tab_iv_failed_halts_option_clause_only(
-    poly: str, skew: float, spot_text: str, option_text: str
+    poly: str, skew: float, spot_text: str, option_text: str | None
 ) -> None:
     normal = _media(poly, skew, False)
-    assert option_text in normal and TEXT_IV_OPTION_HALT not in normal
+    assert spot_text in normal and TEXT_IV_OPTION_HALT not in normal
+    assert "賣出 Put" not in normal
+    if option_text:
+        assert option_text in normal
     failed = _media(poly, skew, True)
     assert spot_text in failed and TEXT_IV_OPTION_HALT in failed
-    assert option_text not in failed
+    assert "賣出 Put" not in failed
+    if option_text:
+        assert option_text not in failed
 
 
 @pytest.mark.parametrize(

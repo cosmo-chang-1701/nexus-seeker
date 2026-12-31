@@ -43,7 +43,12 @@ from market_analysis.gex_wall_depth import (
     is_wall_depth_sufficient,
     thin_wall_threshold,
 )
+from database.user_settings import USER_CONTEXT_LOAD_FAILED_WARNING
 from market_analysis.payout_coverage import short_put_collateral
+from market_analysis.sell_put_guard import (
+    evaluate_sell_put_block,
+    format_sell_put_block,
+)
 from market_analysis.squeeze_entry.evaluator import (
     SqueezeEvaluation,
     apply_channel_stop,
@@ -1949,6 +1954,15 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
 
     catalysts = _clean_catalysts(data.get("catalysts"))
 
+    # 賣 Put 禁令（#387）：讀原始 GEX（不用重錨後的 PutWall），缺值 fail-closed
+    put_block = evaluate_sell_put_block(
+        gex=data.get("gex_profile_data"),
+        spot=spot,
+        ivr=ivr_num,
+        earnings_within_window=_iv_has_earnings_event(iv_data)
+        or _cached_earnings_within_14d(symbol),
+    )
+
     # 盤前／盤後 Vol PCR 視為封盤（None）；0 亦視為缺失
     vol_pcr_raw = _to_float_or_none(pcr_dict.get("volume_pcr"))
     vol_pcr_valid: Optional[float] = (
@@ -2352,6 +2366,8 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
                 advice = "財報跳空風險，縮小部位勿賣方收租"
             elif verdict.iv_failed:
                 advice = "建議縮小部位（停開新單腿期權）"
+            elif put_block:
+                advice = "建議縮小部位"
             else:
                 advice = "建議縮小部位或使用期權賣方策略保護"
             unknown = "（IVR 累積中，無歷史分位）" if ivr_num is None else ""
@@ -2553,7 +2569,19 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
 
     # 賣 Put (16Δ)
     kelly = data.get("kelly_sizing")
-    if not kelly:
+    if put_block:
+        # 禁令優先於全局判定與口數；僅保留帳戶讀取失敗警示
+        risk_rows.append(
+            (
+                f"賣 Put (16Δ): {format_sell_put_block(put_block)}",
+                [
+                    str(w)
+                    for w in (getattr(kelly, "warnings", None) or [])
+                    if str(w) == USER_CONTEXT_LOAD_FAILED_WARNING
+                ],
+            )
+        )
+    elif not kelly:
         risk_rows.append(("賣 Put (16Δ): — 資料不足", []))
     else:
         contracts = int(kelly.suggested_contracts)

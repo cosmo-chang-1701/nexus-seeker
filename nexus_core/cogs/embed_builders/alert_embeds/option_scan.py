@@ -31,12 +31,14 @@ def create_scan_embed(data: Any, user_capital: Any = 100000.0):  # type: ignore
     stock_cost = data.get("stock_cost", 0.0)
 
     embed, is_covered = _build_embed_base(data, strategy, stock_cost)
+    # 賣 Put 禁令：下列任何合約／口數／下單建議欄位一律不輸出
+    put_blocked = strategy == "STO_PUT" and bool(data.get("sell_put_block_reasons"))
 
     # VIX tier color override
     vix_color = data.get("vix_tier_color") or (
         data.get("vix_battle_status", {}).get("color_hex")
     )
-    if vix_color:
+    if vix_color and not put_blocked:
         embed.color = discord.Color(vix_color)
 
     # Render UI fields (VIX Battle Status first)
@@ -69,23 +71,27 @@ def create_scan_embed(data: Any, user_capital: Any = 100000.0):  # type: ignore
         )
 
     _add_market_overview_fields(embed, data)
-    _add_volatility_fields(embed, data, strategy)
+    _add_volatility_fields(embed, data, "" if put_blocked else strategy)
     _add_sentiment_fields(embed, data)
     _add_trend_and_support_fields(embed, data)
-    _add_performance_and_kelly_fields(embed, data, user_capital)
-    _add_earnings_fields(embed, data, strategy)
+    if not put_blocked:
+        _add_performance_and_kelly_fields(embed, data, user_capital)
+        _add_earnings_fields(embed, data, strategy)
 
     if is_covered:
         _add_covered_call_fields(embed, data, stock_cost)
 
-    _add_expected_move_fields(embed, data, strategy, is_covered)
-    _add_liquidity_fields(embed, data)
+    if not put_blocked:
+        _add_expected_move_fields(embed, data, strategy, is_covered)
+        _add_liquidity_fields(embed, data)
 
     # 🚀 執行優化回饋顯示
     _add_risk_optimization_fields(embed, data, user_capital)
 
     add_news_field(embed, data.get("news_text"))
-    _add_ai_verification_fields(embed, data)
+    # 禁賣時不顯示 AI「交易批准」；否決仍照常揭露
+    if not put_blocked or data.get("ai_decision") == "VETO":
+        _add_ai_verification_fields(embed, data)
 
     # 🚀 AlertFilter 推播理由 (僅在條件式過濾觸發時顯示)
     alert_reason = data.get("alert_reason")

@@ -101,7 +101,7 @@ def create_media_sentiment_embed(
         resonance_rating = (
             "\u001b[1;32m💡 預測市場偏空但機構偏斜低廉 (Skew < 20%)\u001b[0m"
         )
-        option_clause = f"；{TEXT_IV_OPTION_HALT}" if iv_failed else "或賣出 Put"
+        option_clause = f"；{TEXT_IV_OPTION_HALT}" if iv_failed else ""
         resonance_guide = (
             f"勿盲目殺跌；具左側反彈潛力，可評估逢低分批接刀{option_clause}"
         )

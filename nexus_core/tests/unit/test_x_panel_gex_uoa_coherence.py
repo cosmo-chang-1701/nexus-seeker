@@ -17,6 +17,16 @@ from cogs.embed_builders.portfolio_embeds import (
 from market_time import ny_tz
 from tests.unit.test_x_panel_embed_budget import _mrvl_data
 
+
+@pytest.fixture(autouse=True)
+def _sell_put_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """本檔驗證禁令放行時的賣 Put 文案；禁令由 test_sell_put_guard 覆蓋。"""
+    monkeypatch.setattr(
+        "cogs.embed_builders.portfolio_embeds.evaluate_sell_put_block",
+        lambda **_k: [],
+    )
+
+
 _NOW = datetime(2026, 10, 7, 21, 14, tzinfo=ny_tz)
 
 

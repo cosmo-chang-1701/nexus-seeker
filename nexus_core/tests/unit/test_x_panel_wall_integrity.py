@@ -13,6 +13,16 @@ import pandas as pd
 from cogs.embed_builders.portfolio_embeds import create_tactical_symbol_embed
 from market_analysis.gex_wall_depth import compute_adv_dollar_20d, with_adv_dollar_20d
 
+
+@pytest.fixture(autouse=True)
+def _sell_put_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """本檔驗證禁令放行時的賣 Put 文案；禁令由 test_sell_put_guard 覆蓋。"""
+    monkeypatch.setattr(
+        "cogs.embed_builders.portfolio_embeds.evaluate_sell_put_block",
+        lambda **_k: [],
+    )
+
+
 GEX_FIELD = "🧲 GEX 結構與體制"
 
 

@@ -96,7 +96,12 @@ async def test_xpanel_load_failed_sizes_zero_with_warning() -> None:
 
 
 # ---------------------------------------------------------------- analysis
-async def _run_manual_scan(failed: bool) -> tuple[MagicMock, dict[str, Any]]:
+async def _run_manual_scan(
+    failed: bool,
+    strategy: str = "STO_PUT",
+    spy_missing: bool = False,
+    extra: dict[str, Any] | None = None,
+) -> tuple[MagicMock, dict[str, Any]]:
     import pandas as pd
     from cogs.terminal import analysis
 
@@ -118,9 +123,10 @@ async def _run_manual_scan(failed: bool) -> tuple[MagicMock, dict[str, Any]]:
         "symbol": "AAA",
         "price": 100.0,
         "strike": 95.0,
-        "strategy": "STO_PUT",
+        "strategy": strategy,
         "weighted_delta": -3.0,
         "iv": 0.3,
+        **(extra or {}),
     }
     with (
         patch.object(analysis, "create_scan_embed", _scan_embed),
@@ -137,7 +143,9 @@ async def _run_manual_scan(failed: bool) -> tuple[MagicMock, dict[str, Any]]:
         patch("services.asset_manager.AssetManager.get_assets", return_value=[]),
         patch(
             "services.market_data_service.get_spy_history_df",
-            new=AsyncMock(return_value=pd.DataFrame({"Close": [500.0]})),
+            new=AsyncMock(
+                return_value=pd.DataFrame({"Close": [] if spy_missing else [500.0]})
+            ),
         ),
         patch(
             "services.market_data_service.get_macro_environment",
@@ -176,7 +184,13 @@ async def _run_manual_scan(failed: bool) -> tuple[MagicMock, dict[str, Any]]:
 
 
 @pytest.mark.asyncio
-async def test_analysis_zero_contracts_when_context_failed() -> None:
+async def test_analysis_zero_contracts_when_context_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cogs.terminal import analysis
+
+    # 本測試只看帳戶 fail-closed；賣 Put 禁令另由 test_sell_put_guard 覆蓋
+    monkeypatch.setattr(analysis, "_sell_put_block_reasons", AsyncMock(return_value=[]))
     opt, data = await _run_manual_scan(False)
     assert opt.call_count == 1
     assert data["safe_qty"] == 3 and data["_capital"] == 50_000.0

@@ -1,5 +1,6 @@
 """量化掃描、部位轉換模擬與 VTR（虛擬交易室）績效查詢指令邏輯。"""
 
+from datetime import datetime
 from typing import Any, Optional
 import asyncio
 import logging
@@ -8,6 +9,7 @@ import discord
 
 import database
 import market_math
+from market_time import ny_tz
 from services import market_data_service
 from cogs.embed_builder import (
     create_error_embed,
@@ -17,6 +19,66 @@ from cogs.embed_builder import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+async def _sell_put_block_reasons(symbol: str, result: dict[str, Any]) -> list[str]:
+    """`/scan` 的 STO_PUT 賣 Put 禁令：IVR／GEX 走 /x 同一組服務，讀取失敗視為未知。
+
+    讀到的 IVR 寫回 `result["iv_rank"]`，讓情緒指標欄位與禁令原因一致。
+    """
+    from cogs.embed_builders.market_embeds import _radar_earnings_within_window
+    from cogs.embed_builders.portfolio_embeds import (
+        _cached_earnings_within_14d,
+        _session_phase,
+    )
+    from market_analysis.index_microstructure import fetch_symbol_gex_metrics
+    from market_analysis.sell_put_guard import evaluate_sell_put_block
+    from market_analysis.sentiment_engine import SentimentEngine
+
+    iv_metrics: Any = None
+    try:
+        iv_metrics = await SentimentEngine.fetch_and_calculate_iv_metrics(
+            symbol, force_refresh=True
+        )
+    except Exception as e:
+        logger.warning(f"手動掃描 IVR 抓取失敗，視為未知 ({symbol}): {e}")
+    gex: Any = None
+    try:
+        gex = await fetch_symbol_gex_metrics(symbol, force_live=True)
+    except Exception as e:
+        logger.warning(f"手動掃描 GEX 抓取失敗，視為未知 ({symbol}): {e}")
+
+    ivr = getattr(iv_metrics, "iv_rank", None)
+    # IV 抓取失敗時 IVR 視為未知（語意同 `_x_track_gate._iv_failed`，#386）
+    iv_source = getattr(iv_metrics, "iv_source", None)
+    if iv_source in ("UNAVAILABLE", "HV_PROXY", None) or (
+        iv_source == "STORED_IV" and _session_phase(datetime.now(ny_tz)) == "盤中"
+    ):
+        ivr = None
+    if ivr is not None:
+        result["iv_rank"] = ivr
+    days = result.get("earnings_days")
+    dte_er = days if days is not None and days >= 0 else None
+    earnings = (
+        _radar_earnings_within_window({"dte_er": dte_er}, iv_metrics)
+        or bool(getattr(iv_metrics, "has_earnings_event", False))
+        or await asyncio.to_thread(_cached_earnings_within_14d, symbol)
+    )
+    # 現價取標的分析價與 GEX 快照價的較低者（跌破牆／Flip 從嚴認定）
+    spots: list[float] = []
+    for raw in (result.get("price"), (gex or {}).get("spot")):
+        try:
+            value = float(raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            spots.append(value)
+    return evaluate_sell_put_block(
+        gex=gex,
+        spot=min(spots) if spots else None,
+        ivr=ivr,
+        earnings_within_window=earnings,
+    )
 
 
 async def manual_scan_impl(interaction: discord.Interaction, symbol: str) -> Any:
@@ -185,6 +247,35 @@ async def manual_scan_impl(interaction: discord.Interaction, symbol: str) -> Any
             if opt_res.warnings:
                 result["nro_warnings"] = opt_res.warnings
 
+        # 賣 Put 禁令：僅 STO_PUT；成立時一律 0 口，曝險回到既有部位。
+        exposure_unknown = False
+        if result.get("strategy") == "STO_PUT":
+            block_reasons = await _sell_put_block_reasons(symbol, result)
+            if block_reasons:
+                from database.user_settings import USER_CONTEXT_LOAD_FAILED_WARNING
+                from models.quant import OptimizationResult
+
+                load_failed = getattr(user_context, "load_failed", False) is True
+                capital = float(getattr(user_context, "capital", 0.0) or 0.0)
+                exposure = 0.0
+                if not load_failed and spy_price is not None and capital > 0:
+                    delta = abs(user_context.total_weighted_delta)
+                    exposure = delta * spy_price / capital * 100
+                else:
+                    exposure_unknown = True
+                block_warnings = (
+                    [USER_CONTEXT_LOAD_FAILED_WARNING] if load_failed else []
+                )
+                if spy_price is None:
+                    block_warnings.append("SPY 現價資料不足：不提供建議口數")
+                opt_res = OptimizationResult(
+                    suggested_contracts=0,
+                    exposure_pct=exposure,
+                    warnings=block_warnings,
+                )
+                result["sell_put_block_reasons"] = block_reasons
+                result["nro_warnings"] = opt_res.warnings
+
         # 兩個分支共用：以 opt_res 寫回倉位欄位並產生 scan embed。
         result.update(
             {
@@ -195,6 +286,8 @@ async def manual_scan_impl(interaction: discord.Interaction, symbol: str) -> Any
                 "risk_limit": user_context.risk_limit,
             }
         )
+        if exposure_unknown:
+            result["projected_exposure_pct"] = None  # 未知不得以 0.0% 呈現
         embeds_to_send.append(create_scan_embed(result, user_context.capital))
 
     if psq_result:
