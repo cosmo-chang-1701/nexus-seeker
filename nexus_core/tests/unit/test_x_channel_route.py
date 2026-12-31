@@ -353,9 +353,10 @@ def test_ignore_flag_off_keeps_option_cache_reason() -> None:
     assert "ℹ️" not in desc
 
 
-def test_intraday_stored_iv_still_blocks() -> None:
+def test_intraday_stored_iv_badges_without_blocking_reason() -> None:
     desc = _render(_data(), intraday=True).description or ""
-    assert "IV 抓取失敗（沿用上次記錄值）" in desc
+    assert desc.endswith("｜ℹ️ IV 抓取失敗：僅停開新單腿期權，現貨不受影響")
+    assert "沿用上次記錄值" not in desc
     assert "ℹ️ 期權快取" not in desc
 
 
