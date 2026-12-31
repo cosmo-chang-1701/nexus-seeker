@@ -13,6 +13,8 @@ import time
 from datetime import date
 from typing import Any, Optional
 
+import pandas as pd
+
 import market_time
 from market_analysis.mdd_guard import previous_trading_day
 from market_analysis.push_engine.tier2_signal import (
@@ -50,8 +52,10 @@ def _is_history_cache_expired(symbol: str) -> bool:
     return bool(time.time() >= expiry)
 
 
-def _to_bars(df_daily: Any, trade_date: date, prev_day: date) -> Tier2DailyBars | str:
-    """回傳日線資料；不可用時回傳原因字串。"""
+def _validate_frame(
+    df_daily: Any, trade_date: date, prev_day: date
+) -> pd.DataFrame | str:
+    """回傳 `trade_date` 之前的日線；不可用時回傳原因字串。"""
     if df_daily is None or df_daily.empty:
         return "日線資料為空"
     prior = df_daily[df_daily.index.date < trade_date].sort_index()
@@ -62,23 +66,30 @@ def _to_bars(df_daily: Any, trade_date: date, prev_day: date) -> Tier2DailyBars 
         return f"最後一根日線 {dates[-1]} 非前一交易日 {prev_day}"
     if len(set(dates)) != len(dates):
         return "日線日期重複"
-    closes: list[float] = []
     for raw in prior["Close"]:
-        close = _price(raw)
-        if close is None:
+        if _price(raw) is None:
             return "日線收盤價異常"
-        closes.append(close)
+    return prior
+
+
+def _to_bars(prior: pd.DataFrame) -> Tier2DailyBars:
+    """已驗證的日線 frame → Tier 2 日線資料。"""
+    dates = tuple(ts.date() for ts in prior.index)
+    closes = tuple(float(raw) for raw in prior["Close"])
     if "Low" in prior.columns:
         lows = tuple(_price(raw) for raw in prior["Low"])
     else:
         lows = (None,) * len(dates)
-    return Tier2DailyBars(dates=dates, closes=tuple(closes), lows=lows)
+    return Tier2DailyBars(dates=dates, closes=closes, lows=lows)
 
 
-async def load_tier2_daily_bars(
+async def load_validated_daily_frame(
     symbol: str, trade_date: date
-) -> Optional[Tier2DailyBars]:
-    """載入 `trade_date` 之前的日線；不可用時記錄 WARNING 並回傳 None。"""
+) -> Optional[pd.DataFrame]:
+    """載入通過檢核的日線（僅 `trade_date` 之前）；不可用時記錄 WARNING 並回傳 None。
+
+    只保證日期與收盤價有效；開高低需由呼叫端自行檢核。
+    """
     try:
         prev_day = await asyncio.to_thread(
             previous_trading_day, trade_date, market_time.is_nyse_trading_day
@@ -87,9 +98,9 @@ async def load_tier2_daily_bars(
             symbol, period="1y", interval="1d"
         )
         if _is_history_cache_expired(symbol):
-            result: Tier2DailyBars | str = "日線快取已到期（抓取失敗沿用舊資料）"
+            result: pd.DataFrame | str = "日線快取已到期（抓取失敗沿用舊資料）"
         else:
-            result = _to_bars(df_daily, trade_date, prev_day)
+            result = _validate_frame(df_daily, trade_date, prev_day)
     except Exception as e:
         logger.warning(f"[{symbol}] Tier 2 日線資料載入失敗: {e}")
         return None
@@ -97,3 +108,17 @@ async def load_tier2_daily_bars(
         logger.warning(f"[{symbol}] Tier 2 日線資料不可用: {result}")
         return None
     return result
+
+
+async def load_tier2_daily_bars(
+    symbol: str, trade_date: date
+) -> Optional[Tier2DailyBars]:
+    """載入 `trade_date` 之前的日線；不可用時記錄 WARNING 並回傳 None。"""
+    frame = await load_validated_daily_frame(symbol, trade_date)
+    if frame is None:
+        return None
+    try:
+        return _to_bars(frame)
+    except Exception as e:
+        logger.warning(f"[{symbol}] Tier 2 日線資料載入失敗: {e}")
+        return None

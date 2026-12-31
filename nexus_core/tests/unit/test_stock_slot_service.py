@@ -20,6 +20,7 @@ from market_analysis.push_engine.position_tiers import (
     REASON_SLOT_CAP,
     PositionTier,
     SlotCounts,
+    rank_weakest_tier1,
     tier2_remaining_budget,
 )
 from services import stock_slot_service
@@ -583,3 +584,51 @@ async def test_pending_add_on_stop_above_entry_has_zero_risk(db_conn: Any) -> No
         (None, None),
     ]
     assert all(a.buy_and_hold for a in add_ons)
+
+
+async def test_weakness_flags_require_latest_completed_eval(db_conn: Any) -> None:
+    """汰弱旗標只在評估日為最近已收盤交易日時給值。"""
+    for symbol in ("AAPL", "AMD", "META"):
+        _add(db_conn, symbol)
+        await push_state.upsert_engine_position(
+            _USER,
+            push_state.MODE_DRY_RUN,
+            push_state.EnginePosition(
+                symbol=symbol,
+                channel=push_state.CHANNEL_CH1,
+                stage=1,
+                shares=5.0,
+                avg_cost=10.0,
+                capital_pct=1.0,
+                breakout_wall=None,
+                opened_trade_date="2026-11-02",
+            ),
+        )
+    db_conn.commit()
+    mode = push_state.MODE_DRY_RUN
+    await push_state.set_space_evaluation(_USER, mode, "META", 2, "2026-12-02")
+    await push_state.set_ema8_below_streak(_USER, mode, "AMD", 2, "2026-12-02")
+    await push_state.set_space_evaluation(_USER, mode, "AAPL", 5, "2026-12-01")
+
+    async def _price(_symbol: str) -> float:
+        return 12.0
+
+    latest = "market_time.get_last_completed_trading_date"
+    with patch(latest, return_value="2026-12-02"):
+        lots = await load_valued_lots(_USER, _price)
+    assert lots is not None
+    flags = {
+        lot.symbol: (lot.space_exhausted, lot.below_ema8_unreclaimed) for lot in lots
+    }
+    assert flags == {
+        "AAPL": (None, None),
+        "AMD": (None, True),
+        "META": (True, None),
+    }
+    assert rank_weakest_tier1(lots) == ("META", "AMD", "AAPL")
+
+    with patch(latest, side_effect=RuntimeError("calendar")):
+        lots = await load_valued_lots(_USER, _price)
+        decision = await check_stock_slot(_USER, "NVDA")
+    assert lots is not None and decision.allowed
+    assert all(lot.space_exhausted is None for lot in lots)

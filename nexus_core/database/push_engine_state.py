@@ -121,6 +121,15 @@ class EnginePosition:
     ema21_exempt_through: Optional[str] = None
     # 部分停利建議卡確認送達的 ET 交易日；只由 mark_partial_profit_notified 寫入
     partial_profit_notified_date: Optional[str] = None
+    # 空間耗盡連續交易日數與最後評估日；只由 set_space_evaluation 寫入
+    space_exhausted_streak: Optional[int] = None
+    space_last_eval_date: Optional[str] = None
+    # 本段（連續成立期）優先輪動候選通知確認送達日；只由 mark_space_notified 寫入，
+    # 重新起算或歸零時由 set_space_evaluation 清除
+    space_notified_date: Optional[str] = None
+    # 日線收盤連續低於 8 EMA 的交易日數與評估日；只由 set_ema8_below_streak 寫入
+    ema8_below_streak: Optional[int] = None
+    ema8_eval_date: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -398,7 +407,9 @@ def get_engine_positions(user_id: int, mode: str) -> list[EnginePosition]:
                    call_wall_at_entry, put_wall_at_entry, entry_low, source,
                    entry_card_id, breakeven_notified_date, position_tier,
                    ema21_reminder_streak_start, ema21_exempt_through,
-                   partial_profit_notified_date
+                   partial_profit_notified_date, space_exhausted_streak,
+                   space_last_eval_date, space_notified_date, ema8_below_streak,
+                   ema8_eval_date
             FROM push_engine_positions
             WHERE user_id = ? AND mode = ?
             ORDER BY symbol
@@ -429,6 +440,11 @@ def get_engine_positions(user_id: int, mode: str) -> list[EnginePosition]:
             ema21_reminder_streak_start=r[17],
             ema21_exempt_through=r[18],
             partial_profit_notified_date=r[19],
+            space_exhausted_streak=r[20],
+            space_last_eval_date=r[21],
+            space_notified_date=r[22],
+            ema8_below_streak=r[23],
+            ema8_eval_date=r[24],
         )
         for r in rows
     ]
@@ -1033,6 +1049,57 @@ async def mark_partial_profit_notified(
           AND partial_profit_notified_date IS NULL
         """,
         (trade_date, user_id, mode, symbol.upper()),
+    )
+
+
+async def set_space_evaluation(
+    user_id: int, mode: str, symbol: str, streak: int, trade_date: str
+) -> int:
+    """寫入本交易日的空間耗盡天數（同一交易日首次寫入為準），回傳受影響筆數。
+
+    天數 <= 1 代表重新起算或歸零，一併清除通知日。
+    """
+    return await execute_write_rowcount_async(
+        """
+        UPDATE push_engine_positions
+        SET space_exhausted_streak = ?,
+            space_last_eval_date = ?,
+            space_notified_date = CASE WHEN ? <= 1 THEN NULL
+                                       ELSE space_notified_date END,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = ? AND mode = ? AND symbol = ?
+          AND space_last_eval_date IS NOT ?
+        """,
+        (streak, trade_date, streak, user_id, mode, symbol.upper(), trade_date),
+    )
+
+
+async def mark_space_notified(
+    user_id: int, mode: str, symbol: str, trade_date: str
+) -> int:
+    """記錄優先輪動候選通知已送達（只改這一欄），回傳受影響筆數。"""
+    return await execute_write_rowcount_async(
+        """
+        UPDATE push_engine_positions
+        SET space_notified_date = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = ? AND mode = ? AND symbol = ?
+        """,
+        (trade_date, user_id, mode, symbol.upper()),
+    )
+
+
+async def set_ema8_below_streak(
+    user_id: int, mode: str, symbol: str, streak: int, trade_date: str
+) -> int:
+    """寫入本交易日的 8 EMA 連續跌破天數（同一交易日首次寫入為準）。"""
+    return await execute_write_rowcount_async(
+        """
+        UPDATE push_engine_positions
+        SET ema8_below_streak = ?, ema8_eval_date = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = ? AND mode = ? AND symbol = ?
+          AND ema8_eval_date IS NOT ?
+        """,
+        (streak, trade_date, user_id, mode, symbol.upper(), trade_date),
     )
 
 

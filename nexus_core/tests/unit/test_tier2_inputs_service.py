@@ -156,3 +156,12 @@ async def test_partial_bar_matrix_and_loader_agree(history: AsyncMock) -> None:
         matrix, bars=bars, atr_1d=4.0, spot=bars.closes[-1]
     )
     assert signal is not None, reason
+
+
+async def test_validated_frame_public(history: AsyncMock) -> None:
+    history.return_value = _frame(71, end=TRADE_DATE)
+    frame = await mod.load_validated_daily_frame("NVDA", TRADE_DATE)
+    assert frame is not None
+    assert frame.index[-1].date() == PREV_DAY and len(frame) == 70
+    history.return_value = _frame(70, end=date(2026, 12, 24))
+    assert await mod.load_validated_daily_frame("NVDA", TRADE_DATE) is None
