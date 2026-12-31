@@ -7,7 +7,12 @@ from typing import Optional
 
 import pytest
 
-from market_analysis.push_engine.clock import ET_TZ, TW_TZ
+from market_analysis.push_engine.clock import (
+    ET_TZ,
+    LONG_CALL_ENTRY_ET_WINDOW,
+    MOMENTUM_GAP_WINDOW_ET,
+    TW_TZ,
+)
 from market_analysis.push_engine.common import (
     CH4_ACTION_MACRO_FLATTEN,
     CH4_ACTION_MACRO_KEEP,
@@ -25,6 +30,7 @@ from market_analysis.push_engine.silence_gate import (
     CH4_MACRO_KEEP_MAX_GAP_LOSS_PCT_NAV,
     CH4_MACRO_KEEP_MIN_ROLLING_30D_MDD,
     CH4_MACRO_NEXT_OPEN_WINDOW_HOURS,
+    LONG_CALL_CHANNEL,
     MACRO_TIER1_EXTENDED_PRE_HOURS,
     Ch4MacroExemptionInputs,
     CooldownRecord,
@@ -826,3 +832,112 @@ def test_tier2_blackout_classifies_events() -> None:
     assert blackout.exempt_terms == frozenset({"CPI", "PCE"})
     assert not blackout.exempt_terms & {ev.name for ev in events}
     assert tier2_blackout(events, _utc(_et(12, 0)), False) is None
+
+
+# ── Long Call 進場窗例外 ─────────────────────────────────────────────────
+_GAP_REASON = "動能斷層期（10:15–11:30 ET）禁止新倉"
+_LC_OUTSIDE_REASON = "Long Call 新倉僅限進場窗（10:45–11:15 ET）"
+
+
+def _lc_req(
+    priority: Priority = "P1", kind: SignalKind = "NEW_POSITION"
+) -> SignalRequest:
+    return _req(priority, kind, channel=LONG_CALL_CHANNEL)
+
+
+def test_long_call_window_constants_pinned() -> None:
+    assert (MOMENTUM_GAP_WINDOW_ET.start, MOMENTUM_GAP_WINDOW_ET.end) == (
+        time(10, 15),
+        time(11, 30),
+    )
+    assert (LONG_CALL_ENTRY_ET_WINDOW.start, LONG_CALL_ENTRY_ET_WINDOW.end) == (
+        time(10, 45),
+        time(11, 15),
+    )
+
+
+@pytest.mark.parametrize(
+    ("hms", "allowed"),
+    [
+        ((10, 44, 59), False),
+        ((10, 45, 0), True),
+        ((11, 14, 59), True),
+        ((11, 15, 0), False),
+    ],
+)
+def test_long_call_window_edges(hms: tuple[int, int, int], allowed: bool) -> None:
+    hh, mm, ss = hms
+    d = _gate(_lc_req(), datetime(2026, 12, 1, hh, mm, ss, tzinfo=ET_TZ))
+    assert d.allowed is allowed
+    assert d.reasons == (() if allowed else (_LC_OUTSIDE_REASON, _GAP_REASON))
+
+
+@pytest.mark.parametrize(
+    "now",
+    [
+        datetime(2026, 12, 2, 23, 45, tzinfo=TW_TZ),  # 冬令
+        datetime(2026, 7, 8, 22, 45, tzinfo=TW_TZ),  # 夏令
+    ],
+)
+def test_long_call_window_winter_and_summer(now: datetime) -> None:
+    assert _gate(_lc_req(), now).allowed
+    before = _gate(_lc_req(), now - timedelta(seconds=1))
+    assert not before.allowed
+    assert _GAP_REASON in before.reasons
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        _req(channel="CH1"),
+        _req(channel="TIER2"),
+        _lc_req(kind="ADD_POSITION"),
+        _lc_req(priority="P2"),
+    ],
+)
+def test_long_call_exemption_is_narrow(request_: SignalRequest) -> None:
+    d = _gate(request_, _et(11, 0))
+    assert not d.allowed
+    assert d.reasons == (_GAP_REASON,)
+
+
+@pytest.mark.parametrize("priority", ["P0", "P1", "P2"])
+def test_long_call_new_position_blocked_outside_window(priority: Priority) -> None:
+    d = _gate(_lc_req(priority), _et(13, 0))
+    assert not d.allowed
+    assert d.reasons == (_LC_OUTSIDE_REASON,)
+
+
+@pytest.mark.parametrize(
+    ("daily", "expected"),
+    [
+        (DailyCounters(0, True), "今日多單已停損"),
+        (DailyCounters(0, False, mdd_red_lockout=True), "MDD 紅燈鎖定"),
+        (DailyCounters(0, False, escape_valve_block="逃生閥封鎖"), "逃生閥封鎖"),
+        (DailyCounters(3, False, cash_scenario="B"), "筆熔斷"),
+        (DailyCounters(1, False, cash_scenario="A"), "額度保留給通道 4"),
+    ],
+)
+def test_long_call_window_keeps_daily_locks(
+    daily: DailyCounters, expected: str
+) -> None:
+    d = _gate(_lc_req(), _et(11, 0), daily=daily)
+    assert not d.allowed
+    assert any(expected in r for r in d.reasons)
+
+
+def test_long_call_window_keeps_macro_half_day_and_cooldown() -> None:
+    now = _et(11, 0)
+    events = (MacroEvent("ISM 製造業", _utc(_et(11, 0)), "US"),)
+    macro = _gate(_lc_req(), now, events=events)
+    assert not macro.allowed
+    assert any("黑窗" in r for r in macro.reasons)
+
+    half = _gate(_lc_req(), now, session=HALF)
+    assert not half.allowed
+    assert any("半日市" in r for r in half.reasons)
+
+    cd = CooldownRecord(rank=signal_rank("P1", None), until_utc=now + timedelta(1))
+    cooled = _gate(_lc_req(), now, cooldown=cd)
+    assert not cooled.allowed
+    assert any("冷卻期內" in r for r in cooled.reasons)

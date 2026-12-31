@@ -16,6 +16,7 @@ from market_analysis.hy_oas_throttle import (
 )
 from market_analysis.push_engine import long_call_gate as g
 from market_analysis.push_engine import router
+from market_analysis.push_engine.clock import LONG_CALL_ENTRY_ET_WINDOW
 from market_analysis.regime_profile import (
     REGIME_PROFILE_AGGRESSIVE,
     REGIME_PROFILE_CONSERVATIVE,
@@ -700,3 +701,14 @@ def test_gap_wall_room_float_noise_excluded() -> None:
     assert not g.evaluate_long_call_symbol_filters(
         _gap(price=100.0, call_wall=101.5 + 1e-12)
     ).passed
+
+
+def test_entry_window_derived_from_clock() -> None:
+    assert g.LONG_CALL_ENTRY_WINDOW_ET == (
+        LONG_CALL_ENTRY_ET_WINDOW.start,
+        LONG_CALL_ENTRY_ET_WINDOW.end,
+    )
+    assert [t.isoformat() for t in g.LONG_CALL_ENTRY_WINDOW_ET] == [
+        "10:45:00",
+        "11:15:00",
+    ]
