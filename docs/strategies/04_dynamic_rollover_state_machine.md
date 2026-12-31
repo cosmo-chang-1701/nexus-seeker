@@ -190,6 +190,32 @@ $$
 10. **未回測聲明**：兩級體制避險的比例、區間與停損距離皆未經回測校準；具體公式以 `regime_hedge_sizing.py` 實作為準。
 11. **−3x 啟動三重硬鎖（僅保留計算函式）**：`minus3x_activation_block_reason()`（$\text{VIX} \ge 22.0$、$\text{VTS} > 1.00$、SPY 跌破 Gamma Flip 嚴格 $> 1.0\%$）仍存在於 `regime_hedge_sizing.py`，但 `REGIME_HEDGE` 不再呼叫它：條件全部成立時也不建議 `-3x`。同一組三重硬鎖仍是推播引擎體制 C 的分類條件（見 [`11_push_engine_v22.md`](11_push_engine_v22.md) §2.2），分類本身不受影響。
 
+### 2.13 `+2x` ETF（`QLD`／`SSO`）波段出場（推播引擎）
+`QLD`／`SSO` 僅限擴張模式下的體制 A 順勢波段。出場由推播引擎（`push_engine_dry_run.py`）在每個正規盤 tick 評估持有中的部位，**不以 HY OAS 燈號為前提**；判定式為 `evaluate_plus2x_exit()`，每位使用者每檔每日至多一張 P0 出場卡（頻道 `push_engine_p0_risk`，去重鍵 `push_live_plus2x_exit_{user}_{sym}_{date}`），多個條件同時成立時合併列於同一張卡；賣股前須先平倉的 Covered Call 提醒置於原因首行，未確認送達時下一個 tick 重送。
+
+1. **出場條件（任一成立）**：
+   - 體制為 B 或 C；
+   - `VTS > 1.00`；
+   - SPX（SPY 代理）相對 Gamma Flip 的緩衝 $< 0\%$；
+   - 生效風控模式為保守；
+   - HY OAS 節流黃燈以上（含遲滯鎖定）。
+   10 交易日持有上限**未啟用**（引擎不傳入持有天數）。
+2. **未知不觸發**：體制 `UNKNOWN`、`VTS` 或緩衝缺值、模式讀取失敗、HY OAS 狀態讀取失敗一律不構成出場理由；HY OAS 讀取失敗時其餘條件照常評估。
+3. **「生效風控模式為保守」的定義**：以持久化、含降檔遲滯的守門參數組（`regime_profile_state.guard_profile`）判定，不使用進場參數組（讀取失敗與 HY OAS 回退時也回保守版，不代表模式切換）。
+   - 守門為擴張版 → 否（降檔遲滯期間不以模式出場）。
+   - 設定為固定保守 → 是（含尚無狀態列）。
+   - 自動切換 → 狀態列的守門為保守版，且**最近一次收盤本身**呈現已知的真實降檔原因（觀測體制須為 A／B／C），才算是。允許清單如下（`reason_code`）：
+     - `REGIME_NOT_A`：體制 B／C；
+     - `BUFFER_LOW`：緩衝未超過解鎖門檻；
+     - `UNLOCK_FALSE`：`regime_close_daily` 有該收盤日且 VTS 非空值的列；
+     - `MDD_RED_OR_UNKNOWN`：MDD 狀態確認為紅燈（`RED_LOCKOUT`）；
+     - `HY_OAS_LOCKED`：黃燈以上或遲滯鎖定（該收盤日的紀錄若 VTS 缺值則不算）。
+     其餘一律視為未知：升檔確認中（`DEBOUNCING`）、回撤未恢復（`MDD_NOT_RECOVERED`）、剛由固定保守改回而尚未重新評估（`MODE_LOCKED`）、空白或未知原因碼、尚無狀態列。缺資料收盤寫入的保守版會在下一次正常收盤轉為 `DEBOUNCING`，因此不能只看守門參數組。
+4. **寬限（HY OAS 以外的條件）**：部位在本系統**首次檢核**即違規時，當日只發一則提醒卡（不含任何賣出指示，去重鍵 `push_live_plus2x_grace_{user}_{sym}_{date}`）；下一個交易日起仍違規才發出場卡。首次檢核未違規的部位，之後一旦違規直接發出場卡；首次檢核未違規須四項資料（體制、VTS、緩衝、模式）皆已知才記錄。
+   - 首次檢核紀錄存於 kv `push_engine_plus2x_seen_{user}_{sym}`（無需遷移、重啟後仍有效），**刻意不在** `_KV_CACHE_DEDUP_KEY_PREFIXES` 清理白名單內；持倉讀取成功且部位已出清時覆寫為空值，下一筆部位重新起算。紀錄讀寫失敗時本輪不動作。
+   - HY OAS 觸發的出場**不受寬限**：即使當日已發過提醒仍立即發出場卡，並結束該部位的寬限。
+5. 出場卡附 `STOP MARKET`（$-5.0\%$）提示，禁用窄價差 `STOP_LIMIT`。
+
 ---
 
 ## 3. 決策邏輯與狀態機 / 流程圖
@@ -257,6 +283,8 @@ flowchart TD
 | `_EV_SPREAD_MIN_THRESHOLD` | `0.05` ($5\%$) | 多空候選挑選最低期望值差距 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `TIER1_PSQ_MIN_PCT` / `TIER1_PSQ_MAX_PCT` | `10.0` / `30.0` (% NAV) | 第一級／淺負 Gamma 區（$0\%$ 至 $-1.0\%$ 含）優先現股減碼 $\to$ `BOXX`，至多採用 `-1x` `PSQ`（或 `SH`）佔 NAV 區間 | `nexus_core/market_analysis/dynamic_rollover/regime_hedge_sizing.py` |
 | `NET_DELTA_FLOOR_PCT` / `NET_DELTA_CEILING_PCT` | `-120.0` / `160.0` (% NAV) | 等效淨 Delta 守門區間（超出僅於卡片警示） | `nexus_core/market_analysis/dynamic_rollover/regime_hedge_sizing.py` |
+| `PLUS2X_ETF_SYMBOLS` | `QLD`／`SSO` | `+2x` ETF 波段出場適用標的（§2.13） | `nexus_core/market_analysis/dynamic_rollover/regime_hedge_sizing.py` |
+| `PLUS2X_STOP_MARKET_PCT` | `5.0` (%) | `+2x` ETF `STOP MARKET` 硬停損距離 | `nexus_core/market_analysis/dynamic_rollover/regime_hedge_sizing.py` |
 | `MINUS3X_ACTIVATION_MIN_VIX` | `22.0` | −3x 啟動紅線：VIX 瞬時值下限（含）；未回測 | `nexus_core/market_analysis/dynamic_rollover/regime_hedge_sizing.py` |
 | `MINUS3X_ACTIVATION_MIN_VTS` | `1.0` | −3x 啟動紅線：VTS 比率須嚴格大於此值；未回測 | `nexus_core/market_analysis/dynamic_rollover/regime_hedge_sizing.py` |
 | `MINUS3X_ACTIVATION_MIN_FLIP_BREACH_PCT` | `1.0` (%) | −3x 啟動三重硬鎖：`SPX`／`SPY` 代理跌破 Gamma Flip 須**嚴格大於**此幅度（$> 1.0\%$；$0\% \sim -1.0\%$ 含屬淺負 Gamma 區嚴禁 `-3x`）；未回測 | `nexus_core/market_analysis/dynamic_rollover/regime_hedge_sizing.py` |
@@ -317,7 +345,8 @@ flowchart TD
 - `nexus_core/market_analysis/dynamic_rollover/fundamental_thesis.py`：`analyze_fundamental_thesis()`
 - `nexus_core/market_analysis/dynamic_rollover/transition_engine.py`：`evaluate_transition_for_position()`
 - `nexus_core/market_analysis/dynamic_rollover/regime_hedge.py`：`evaluate_regime_hedge_impl()`（情境十一，兩級體制避險）
-- `nexus_core/market_analysis/dynamic_rollover/regime_hedge_sizing.py`：避險部位求解（純計算，等效淨 Delta、守門區間、STOP MARKET）
+- `nexus_core/market_analysis/dynamic_rollover/regime_hedge_sizing.py`：避險部位求解（純計算，等效淨 Delta、守門區間、STOP MARKET）與 `evaluate_plus2x_exit()`（§2.13）
+- `nexus_core/cogs/trading/push_engine_dry_run.py`：`+2x` ETF 出場評估、模式判定與寬限（§2.13）
 - `nexus_core/market_analysis/dynamic_rollover/regime_hedge_timing.py`：開盤預警窗口、財報日與總經事件凍結
 - `nexus_core/cogs/embed_builders/regime_hedge_embeds.py`：`create_regime_hedge_embed()`
 - `nexus_core/market_analysis/dynamic_rollover/structural_signals.py`：`evaluate_option_dte_tier()`

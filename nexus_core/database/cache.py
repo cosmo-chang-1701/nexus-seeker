@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 # 刻意採用白名單前綴（而非依 updated_at 全域清除），避免誤刪任何具持久意義的
 # 快取（如 last-known-good 備援快照、使用者設定、月度/年度資料）。
 # 例外：push_engine_ch4_tail_kept_ 的值是交易日，但只在當日有效，清除無害。
+# push_engine_plus2x_seen_（+2x ETF 出場寬限的首次檢核紀錄）不得列入：清掉後同一
+# 部位會重新取得寬限、出場卡被一再延後。部位出清時由推播引擎自行覆寫為空值。
 _KV_CACHE_DEDUP_KEY_PREFIXES: tuple[str, ...] = (
     "rollover_alert_",
     "cc_unlock_",
