@@ -101,7 +101,7 @@ def _build_watchlist_event_summary(
     if risk_mode == "event-lock" and earnings_tte_hours is not None:
         base_summary = (
             f"{symbol} 財報倒數 {_hours_to_days_text(earnings_tte_hours)} ｜ "
-            "禁做賣方、僅保留保護性 / Debit Spread 類型。"
+            "禁做賣方、僅保留單腿保護性 Put，否則觀望。"
         )
         if has_macro_guard and macro_event and macro_tte_hours is not None:
             macro_info = (
@@ -125,7 +125,7 @@ def _build_watchlist_event_summary(
         else:
             macro_summary = (
                 f"{macro_event} 倒數 {_hours_to_days_text(macro_tte_hours)} ｜ "
-                "先縮口數，優先定義風險的 Debit Spread / 保護性部位。"
+                "先縮口數，僅考慮單腿保護性 Put，否則觀望。"
             )
         if has_earnings_guard and earnings_tte_hours is not None:
             macro_summary = (
@@ -245,7 +245,7 @@ async def build_watchlist_event_context(
                     summary = (
                         f"{symbol} 今日{timing_str}財報已公布；"
                         f"惟 {macro_name} 倒數 {_hours_to_days_text(macro_tte_hours)}，"
-                        "先縮口數，優先定義風險的 Debit Spread / 保護性部位。"
+                        "先縮口數，僅考慮單腿保護性 Put，否則觀望。"
                     )
             else:
                 summary = (

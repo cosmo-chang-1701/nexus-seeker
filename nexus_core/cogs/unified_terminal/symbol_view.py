@@ -39,41 +39,8 @@ def _to_float_or_none(value: Any) -> Optional[float]:
     return None if math.isnan(f) else f
 
 
-_HEDGE_SELL_PUT_SPREAD = "Bull Put Spread (賣出認沽價差策略)"
-_HEDGE_BUY_PROTECTION = "Bear Debits / Put Protection (買入保護性認沽)"
-
-
-def _is_negative_gamma_zone(base_data: Dict[str, Any]) -> bool:
-    """做市商負 Gamma 泥淖：Net GEX < 0 或現價跌穿 Put Wall。
-
-    定義與批次雷達 (`market_embeds.build_radar_scan_embed` 的 `is_neg_gamma`) 一致，
-    對應 docs/valuation_pricing/04 §1.2 的賣方一票否決條件。
-    """
-    gex = base_data.get("gex_profile_data")
-    if not isinstance(gex, dict):
-        return False
-    net_gex = _to_float_or_none(gex.get("net_gex"))
-    if net_gex is not None and net_gex < 0:
-        return True
-    put_wall = _to_float_or_none(gex.get("put_wall")) or 0.0
-    quote = base_data.get("quote")
-    spot_raw = quote.get("c") if isinstance(quote, dict) else None
-    spot = _to_float_or_none(spot_raw)
-    if spot is None or spot <= 0:
-        spot = _to_float_or_none(base_data.get("price")) or 0.0
-    return put_wall > 0 and spot > 0 and spot < put_wall
-
-
-def _recommend_hedge_strategy(ivr: Optional[float], negative_gamma: bool) -> str:
-    """一鍵對沖的策略引導。
-
-    賣方信用價差（做空波動率）只在 IVR 已知且 > 50% 並且不在負 Gamma 泥淖時
-    才推薦；負 Gamma 環境依 docs/valuation_pricing/04 §1.2「無論 IVR 多高一律
-    禁賣 Put」（持股 Covered Call 允許，但不屬於價差推薦），IVR 未知時亦保守地退回買方保護。
-    """
-    if ivr is not None and ivr > 50.0 and not negative_gamma:
-        return _HEDGE_SELL_PUT_SPREAD
-    return _HEDGE_BUY_PROTECTION
+# 一鍵對沖只建議單腿保護性賣權：不建議任何多腿結構，也不以風險更高的賣方單腿替代。
+_HEDGE_BUY_PROTECTION = "Protective Put (買入保護性賣權)"
 
 
 class SymbolHubView(discord.ui.View):
@@ -270,15 +237,11 @@ class SymbolHubView(discord.ui.View):
         await self._set_loading(interaction)
         embed = None
         try:
-            # 根據目前波動率與做市商 Gamma 環境引導對沖操作。
-            # IVR 未知（樣本不足/非數值）時維持 None：舊實作補 50.0 會在畫面上
-            # 捏造一個 IVR 讀數。
+            # IVR 僅供呈現，不改變建議結構。IVR 未知（樣本不足/非數值）時維持 None：
+            # 舊實作補 50.0 會在畫面上捏造一個 IVR 讀數。
             ivr = _to_float_or_none(self.base_data.get("iv_rank"))
-            rec_strategy = _recommend_hedge_strategy(
-                ivr, _is_negative_gamma_zone(self.base_data)
-            )
 
-            embed = create_tactical_hedge_embed(self.symbol, ivr, rec_strategy)
+            embed = create_tactical_hedge_embed(self.symbol, ivr, _HEDGE_BUY_PROTECTION)
         except Exception as e:
             logger.exception(f"[{self.symbol}] Hedge tab failed: {e}")
             await interaction.followup.send(

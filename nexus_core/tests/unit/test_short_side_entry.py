@@ -21,6 +21,7 @@ from market_analysis.dynamic_rollover.short_side_entry import (
     _confirm_short_entry_signal,
     _find_next_negative_gex_peak,
 )
+from market_analysis.risk_engine import classify_trade_intent
 
 _FAR_EXPIRY = (datetime.now().date() + timedelta(days=25)).strftime("%Y-%m-%d")
 
@@ -417,7 +418,7 @@ class TestCondition6:
         assert directive == "Long Put (輕度 OTM)"
 
     @pytest.mark.asyncio
-    async def test_high_ivr_switches_to_bear_call_spread(self) -> None:
+    async def test_high_ivr_options_stand_aside(self) -> None:
         reasons: list = []
         with patch(
             "services.market_data_service.get_all_option_expiries",
@@ -428,7 +429,9 @@ class TestCondition6:
                 "TEST", True, 80.0, reasons
             )
         assert passed is True
-        assert directive is not None and "Bear Call Spread" in directive
+        assert directive is not None and directive.startswith("期權觀望")
+        assert "Spread" not in directive
+        assert classify_trade_intent(directive) == "DIRECTIONAL_SHORT"
 
     @pytest.mark.asyncio
     async def test_short_dte_fails(self) -> None:

@@ -3,7 +3,7 @@
 ⚠️ **本模組是本系統唯一的空頭方向進場路徑。** 在此之前 `trading_strategy` 的
 三個值 (RIGHT_SIDE / LEFT_SIDE / DYNAMIC) 全部是做多——左側儘管技術定義與右側
 相反，本質仍是逆勢均值回歸、做市商 Put Wall 底牆**接刀**（條件三算的是「向上」
-回歸空間，條件六在高 IVR 時建議 Bull Call Spread / Short Put）。把左側誤讀為
+回歸空間，條件六在高 IVR 時期權觀望）。把左側誤讀為
 做空是導入本模組時最容易犯的錯。
 
 檔案結構比照 `left_side_entry.py` 的六重鐵律組裝（原右側六重鐵律已退役）
@@ -514,8 +514,9 @@ async def _confirm_short_entry_condition6_candidate_dte_ivr(
 
     IVR 分流方向與左側一致——高隱波下不當單腳買方：
       * IVR <= 50：Long Put（輕度 OTM）
-      * IVR >  50：Bear Call Spread，改當賣方收取恐慌溢價，避免破位當下買進
-        已被灌滿恐慌溢價的 Put，事後隨反抽遭 IV Crush 的 Vega 崩塌。
+      * IVR >  50 或未知：期權觀望。避免破位當下買進已被灌滿恐慌溢價的 Put；
+        裸賣 Call 風險無上限，亦不建議。
+    字串須保留 "Long Put"，`risk_engine.classify_trade_intent()` 以此判定為做空。
     """
     if not prior_conditions_passed:
         reasons.append("做空條件六⏭️：前五項未全數通過，略過 candidate 效期檢查")
@@ -548,14 +549,12 @@ async def _confirm_short_entry_condition6_candidate_dte_ivr(
         return False, None
 
     if target_ivr is None:
-        # IVR 未知：不宣稱低 IV 而建議單腳買方，改建議有限風險價差。
-        structure_directive = "Bear Put Spread (IVR 資料不足，以價差控制 Vega 風險)"
+        # IVR 未知：不宣稱低 IV 而建議單腳買方，期權一律觀望。
+        structure_directive = "期權觀望 (IVR 資料不足，不買 Long Put；嚴禁裸賣 Call)"
     elif target_ivr <= _SHORT_ENTRY_IVR_SPREAD_THRESHOLD:
         structure_directive = "Long Put (輕度 OTM)"
     else:
-        structure_directive = (
-            "Bear Call Spread (IVR 過高，改當賣方收取恐慌溢價，避免 Vega 崩塌)"
-        )
+        structure_directive = "期權觀望 (IVR 過高，不買 Long Put；嚴禁裸賣 Call)"
 
     reasons.append(
         f"做空條件六✅：標的最近效期 {expiries[0]} DTE={dte_nearest}，"

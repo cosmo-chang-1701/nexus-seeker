@@ -4,7 +4,7 @@
 
 左側逆勢均值回歸交易（Left-Side Mean-Reversion Catching）的哲學在於「在市場陷入非理性極度恐慌、空頭能量耗竭的瞬間，借助做市商底牆的強大被動防護與主力護盤印花，以極高盈虧比（Risk-to-Reward Ratio）建立具有結構防護的部位」。
 
-左側交易最大的致命陷阱在於「接在無底深淵的半空中」。若盲目依靠技術面超賣指標（如純 RSI 或布林通道下軌）抄底，極易遭受做市商在負 Gamma 區間順向砸盤的毀滅性打擊。Nexus Seeker 構建的**左側六重鐵律**（`_confirm_left_entry_signal`）實行嚴格的做市商微觀結構驗證，唯有在空頭拋壓確認衰竭、價格密著龐大 Put Wall、下檔無追空踩踏、主力大額護盤進場、且總經流動性未倒掛時，才獲準以長天期或價差結構進場。
+左側交易最大的致命陷阱在於「接在無底深淵的半空中」。若盲目依靠技術面超賣指標（如純 RSI 或布林通道下軌）抄底，極易遭受做市商在負 Gamma 區間順向砸盤的毀滅性打擊。Nexus Seeker 構建的**左側六重鐵律**（`_confirm_left_entry_signal`）實行嚴格的做市商微觀結構驗證，唯有在空頭拋壓確認衰竭、價格密著龐大 Put Wall、下檔無追空踩踏、主力大額護盤進場、且總經流動性未倒掛時，才獲準以長天期單腿結構進場。
 
 ---
 
@@ -115,7 +115,8 @@ $$
    - **若 $\text{IVR} \le \text{\_LEFT\_ENTRY\_IVR\_SPREAD_THRESHOLD} = 50.0\%$**：
      波動率處於合理區間，輸出策略指示：`輕度 ITM/ATM Call 買進`。
    - **若 $\text{IVR} > 50.0\%$**：
-     標的恐慌拋售導致 IV 劇烈飆升，為防範進場後行情止跌引發的 Vega 崩塌（IV Crush），強制分流輸出：`Bull Call Spread 或 Short Put`，禁止單腳 Call 買方。
+     標的恐慌拋售導致 IV 劇烈飆升，為防範進場後行情止跌引發的 Vega 崩塌（IV Crush），強制分流輸出：`期權觀望 (IVR 過高，不買單腿 Call)`，禁止單腳 Call 買方，亦不以賣出 Put 替代。
+   - **若 IVR 未知**：不宣稱低 IV，輸出 `期權觀望 (IVR 資料不足，不買單腿 Call)`。
 
 ---
 
@@ -146,7 +147,7 @@ flowchart TD
     L6 -- 通過 --> CheckIVR{標的 IVR 位階評估}
 
     CheckIVR -- "IVR <= 50.0%" --> PassBuyCall(["六重鐵律全數通過 ✅<br/>策略指令: 輕度 ITM/ATM Call 買進"])
-    CheckIVR -- "IVR > 50.0%" --> PassSpread(["六重鐵律全數通過 ✅<br/>策略指令: Bull Call Spread / Short Put"])
+    CheckIVR -- "IVR > 50.0%" --> PassSpread(["六重鐵律全數通過 ✅<br/>策略指令: 期權觀望"])
 
     %% 短路註記
     StopFail -. 前四項失敗時 .-> SkipL5L6[標記: 左側條件五/六 ⏭️ 略過]
@@ -181,7 +182,7 @@ flowchart TD
 | `_LEFT_ENTRY_CALL_BTO_MIN_NOTIONAL_USD` | `$200,000.0` | 機構底層潛伏 CALL BTO 最低名目金額 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_LEFT_ENTRY_VTS_BACKWARDATION_RATIO` | `1.10` | 左側 VIX 期限結構倒掛防禦門檻 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_LEFT_ENTRY_CANDIDATE_MIN_DTE` | `21` | 左側接刀合約最低 DTE（嚴禁 0–7 DTE 承受磨底） | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
-| `_LEFT_ENTRY_IVR_SPREAD_THRESHOLD` | `50.0` ($50\%$) | 強制改用 Bull Call Spread / Short Put 之 IVR 門檻 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
+| `_LEFT_ENTRY_IVR_SPREAD_THRESHOLD` | `50.0` ($50\%$) | 超過即停止建議買方 Call、期權觀望之 IVR 門檻 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 
 ---
 
@@ -200,7 +201,7 @@ flowchart TD
 4. **UOA 逐筆成交時間戳之代碼代理性揭露**：
    由於市場選擇權爬蟲提供的是當日累積的 Volume 與前日 OI 快照，而非即時 Tick Tape，因此代碼未對條件四的主力單進行「4 小時時間戳」過濾，而是仰賴時段正規化指標 `paced_ratio` 確保異常度的統計穩定性。
 5. **IV 泡沫下的賣方保護**：
-   若標的 IVR 飆升至極端水準，條件六強制拒絕單純的買方開倉，自動分流為垂直價差或賣方策略，杜絕在隱波頂點接刀後遭遇雙殺。
+   若標的 IVR 飆升至極端水準，條件六強制拒絕單純的買方開倉，改分流為期權觀望，杜絕在隱波頂點接刀後遭遇雙殺。
 
 ---
 

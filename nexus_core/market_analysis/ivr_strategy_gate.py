@@ -51,10 +51,8 @@ def get_ivr_lockout_allowed_strategies() -> list[str]:
         允許策略的字串列表：
         - SPOT_BUY: 現貨買入
         - BTO_CALL_ITM: 價內買方看漲期權 (Delta >= 0.70)
-        - DEBIT_SPREAD: 借方價差 (net debit，非賣方策略)
     """
     return [
         "SPOT_BUY",
         "BTO_CALL_ITM",
-        "DEBIT_SPREAD",
     ]

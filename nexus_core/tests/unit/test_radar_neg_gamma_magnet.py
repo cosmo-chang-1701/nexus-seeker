@@ -71,6 +71,15 @@ def _render(price: float, net_gex: float) -> str:
     return "\n".join(parts)
 
 
+def test_below_put_wall_high_ivr_advice_is_single_leg() -> None:
+    data = _scan(price=45.0, net_gex=-5e8)  # 現價 < PutWall=50，無護航網
+    data[0]["iv_metrics"]["iv_rank"] = 85.0
+    with patch(f"{__name__}._scan", return_value=data):
+        text = _render(price=45.0, net_gex=-5e8)
+    assert "暫泊 VOO 或僅以持股 Covered Call 防禦" in text
+    assert "Spread" not in text
+
+
 def test_neg_gamma_deep_oversold_no_magnet_label() -> None:
     text = _render(price=90.0, net_gex=-5e8)  # dist -10%，現價 > PutWall
     assert "超跌磁吸" not in text

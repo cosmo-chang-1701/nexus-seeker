@@ -21,7 +21,7 @@ from models.schemas import (
     WatchlistTacticalPlan,
 )
 
-OLD_INCOME = "僅允許小倉位收租"
+OLD_INCOME = "小倉位 Covered Call"
 
 
 def _event(tte: Optional[float]) -> WatchlistEventContext:
@@ -173,7 +173,7 @@ async def test_structural_divergence_gate_blocks_income_before_earnings() -> Non
 
     free = await _evaluate(m, _event(None), dp=0.0)
     assert (
-        "建議停止追價單腿，僅允許小倉位收租並搭配保護性 Put/Collar 或使用價差結構。"
+        "建議停止追價單腿，僅限持股者小倉位 Covered Call 或單腿保護性 Put，未持股者觀望。"
         in free.tactical.action_guideline
     )
 
@@ -187,4 +187,4 @@ async def test_iv_suppression_gate_blocks_income_before_earnings() -> None:
     assert "財報鎖定窗口內嚴禁賣方收租" in locked.tactical.action_guideline
 
     free = await _evaluate(m, _event(None), dp=-5.0)
-    assert "僅允許小倉位收租並搭配保護性結構。" in free.tactical.action_guideline
+    assert "建議觀望，暫不收租。" in free.tactical.action_guideline

@@ -1,6 +1,8 @@
 # 右側動能進場六重鐵律技術規格書
 
 > ⚠️ **已退役（2026-10）**：多頭建倉（進場顧問、`/x` 進場檢核）與 `PYRAMID_ADD` 條件二～四改由 [`10_multi_timeframe_squeeze_entry.md`](10_multi_timeframe_squeeze_entry.md) 的多時間框架擠壓規則判定，`_confirm_entry_signal` 與條件一～四、六已自程式碼刪除。不適用 B&H 的理由見該文件 §1.1。本文件保留作歷史紀錄；**條件五（財報／總經安全閥）**仍由左側、做空鐵律與擠壓規則的否決條件共用。
+>
+> 本文件中的 `Bull Call Spread`／垂直價差屬退役規格的歷史內容；現行系統的建議僅限單腿（見 [`../valuation_pricing/04_ivr_regime_and_seller_lockout.md`](../valuation_pricing/04_ivr_regime_and_seller_lockout.md) §5.5）。
 
 ## 1. 核心哲學與適用市場環境
 

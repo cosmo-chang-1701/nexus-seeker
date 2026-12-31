@@ -2687,7 +2687,7 @@ def build_radar_scan_embed(
                 ):
                     tactical_adv = f"🟡 護航網支撐，現貨續抱，防守退至 ${anti_washout_stop:.2f} (嚴守15分K收盤)"
                 elif iv_rank_val is not None and iv_rank_val >= 80.0:
-                    tactical_adv = f"🟡 跌破底牆，善用 {iv_rank_val:.0f}% IVR 做 Spread 防禦或暫泊 VOO"
+                    tactical_adv = "🟡 跌破底牆，暫泊 VOO 或僅以持股 Covered Call 防禦"
                 elif anti_washout_stop > 0 and price_val >= anti_washout_stop:
                     tactical_adv = f"🔴 跌破底牆 ${put_wall:.1f}，負 Gamma Delta 拋售風險，嚴守 ${anti_washout_stop:.2f} (15分K收盤)"
                 else:

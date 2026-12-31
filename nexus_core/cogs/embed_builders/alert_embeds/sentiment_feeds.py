@@ -91,7 +91,7 @@ def create_media_sentiment_embed(
         resonance_guide = "勿盲目殺跌；具左側反彈潛力，可評估逢低分批接刀或賣出 Put"
     elif is_whale_bullish and not is_skew_high:
         resonance_rating = "\u001b[1;32m💎 巨鯨看多且期權微結構健康\u001b[0m"
-        resonance_guide = "現貨續抱；做多期權優先選擇平值或順勢牛市價差策略"
+        resonance_guide = "現貨續抱；做多期權僅考慮平值單腿 Call，否則觀望"
     elif is_whale_bearish and (is_skew_high or (pcr_val is not None and pcr_val > 1.2)):
         resonance_rating = "\u001b[1;31m💀 多重共振偏空，期權沽購比升溫\u001b[0m"
         resonance_guide = "防守為上；降低多頭曝險，嚴守支撐位並配置保護性頭寸"
