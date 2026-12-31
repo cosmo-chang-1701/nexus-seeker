@@ -41,7 +41,7 @@ CH4_EARNINGS_LOCK_DAYS: int = 3
 GEX_MAX_AGE_MINUTES: float = 30.0
 # 乖離比較容差：避免浮點誤差把剛好等於上限的價位誤否決
 MAX_PAIN_PREMIUM_EPS: float = 1e-9
-# Max Pain 正乖離上限（%）：高於此值否決
+# Max Pain 正乖離上限（%）：高於此值否決。CH1／STAGE0 以現價為分母，RS_LEADER 以 Max Pain 為分母
 MAX_PAIN_MAX_PREMIUM_PCT: dict[str, float] = {
     "CH1": 15.0,
     "STAGE0": 15.0,
@@ -51,6 +51,10 @@ MAX_PAIN_MAX_PREMIUM_PCT: dict[str, float] = {
 # 通道 4 規範常數（與第二層評估器及推播卡片共用單一來源）
 CH4_MAX_ACTIVE: int = 1
 CH4_MAX_PAIN_MAX_DEVIATION_PCT: float = 18.0
+# 通道 4 路徑 A／B：現價貼近 20 日低點（≤ 低點 × 1.12）時的 Max Pain 偏離上限（%）
+CH4_MAX_PAIN_NEAR_LOW_DEVIATION_PCT: float = 22.0
+CH4_MAX_PAIN_NEAR_LOW_MULT: float = 1.12
+CH4_LOW_LOOKBACK_SESSIONS: int = 20
 CH4_ACTION_BREAKEVEN_LOCK: str = "CH4_BREAKEVEN_LOCK"
 CH4_ACTION_TIME_STOP: str = "CH4_TIME_STOP"
 CH4_ACTION_LIQUIDATE: str = "LIQUIDATE_CH4"
@@ -166,6 +170,22 @@ class VetoResult:
     reasons: tuple[str, ...]
     max_pain_premium_pct: Optional[float]
     notes: tuple[str, ...] = ()
+    # 本次套用的 Max Pain 上限（%）
+    max_pain_limit_pct: Optional[float] = None
+
+
+def ch4_max_pain_limit_pct(spot: float, low_20d: Optional[float]) -> float:
+    """通道 4 路徑 A／B 的 Max Pain 偏離上限（%）。
+
+    現價 ≤ 20 日低點 × 1.12 時為 22.0，其餘為 18.0；低點或現價缺失、無效一律 18.0。
+    """
+    if low_20d is None or not math.isfinite(low_20d) or low_20d <= 0:
+        return CH4_MAX_PAIN_MAX_DEVIATION_PCT
+    if not math.isfinite(spot) or spot <= 0:
+        return CH4_MAX_PAIN_MAX_DEVIATION_PCT
+    if spot <= low_20d * CH4_MAX_PAIN_NEAR_LOW_MULT + MAX_PAIN_PREMIUM_EPS:
+        return CH4_MAX_PAIN_NEAR_LOW_DEVIATION_PCT
+    return CH4_MAX_PAIN_MAX_DEVIATION_PCT
 
 
 def max_pain_premium_pct(spot: float, max_pain: Optional[float]) -> Optional[float]:
@@ -205,11 +225,15 @@ def evaluate_common_vetoes(
     earnings_date: Optional[date],
     today_et: date,
     quality: DataQuality,
+    ch4_limit_pct: float = CH4_MAX_PAIN_MAX_DEVIATION_PCT,
 ) -> VetoResult:
     """套用財報、資料新鮮度與 Max Pain 三組共通否決，回傳所有失敗原因。
 
     財報日未知時放行，並在 notes 附「財報日未知」備註（不列入否決原因）；差距為 0–EARNINGS_LOCK_DAYS 個美東
     日曆日（通道 4 為 0–CH4_EARNINGS_LOCK_DAYS）者否決，已過去的財報日不影響。
+
+    Max Pain：RS_LEADER 以 Max Pain 為分母；CH1／STAGE0／CH4 以現價為分母。
+    `ch4_limit_pct` 僅通道 4 使用（見 `ch4_max_pain_limit_pct`）。
     """
     reasons: list[str] = []
     notes: list[str] = []
@@ -242,14 +266,13 @@ def evaluate_common_vetoes(
     if not quality.micro_15m_available:
         reasons.append("資料否決：15 分 K 微觀資料不可用")
 
-    if channel == "CH4":
-        premium = max_pain_deviation_from_price_pct(spot, max_pain)
-        limit = CH4_MAX_PAIN_MAX_DEVIATION_PCT
-        spot_invalid = not math.isfinite(spot) or spot <= 0
-    else:
+    if channel == "RS_LEADER":
         premium = max_pain_premium_pct(spot, max_pain)
-        limit = MAX_PAIN_MAX_PREMIUM_PCT[channel]
         spot_invalid = not math.isfinite(spot)
+    else:
+        premium = max_pain_deviation_from_price_pct(spot, max_pain)
+        spot_invalid = not math.isfinite(spot) or spot <= 0
+    limit = ch4_limit_pct if channel == "CH4" else MAX_PAIN_MAX_PREMIUM_PCT[channel]
 
     if spot_invalid:
         reasons.append("資料否決：現價無效")
@@ -267,6 +290,7 @@ def evaluate_common_vetoes(
         reasons=tuple(reasons),
         max_pain_premium_pct=premium,
         notes=tuple(notes),
+        max_pain_limit_pct=limit,
     )
 
 
@@ -353,6 +377,8 @@ class EntryEvaluation:
     sto_cap_strike: Optional[float] = None
     macro_close_deadline_utc8: Optional[str] = None
     ch4_reduced_sizing: bool = False
+    # 本次套用的 Max Pain 上限（%），卡片據此顯示；None 代表沿用通道固定值
+    max_pain_limit_pct: Optional[float] = None
     # 日線 21 EMA（僅 Tier 2 進場卡顯示）
     ema_21: Optional[float] = None
     sizing_note: Optional[str] = None

@@ -275,6 +275,9 @@ def test_breaker_reason_worst_case_within_cap(extreme: bool) -> None:
         max_pain=0.0,
         max_pain_breaker=True,
         max_pain_breaker_pct=-270.2,
+        entry_max_pain=0.0,
+        entry_max_pain_breaker=True,
+        entry_max_pain_breaker_pct=-270.2,
     )
     embed = _render_embed(data, datetime(2026, 10, 7, 12, 0, tzinfo=ny_tz))
     assert data["x_channel_route"] is not None

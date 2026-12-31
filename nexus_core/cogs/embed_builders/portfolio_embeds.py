@@ -2004,11 +2004,13 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
         matrix=matrix,
         session_vwap=route_vwap,
         pin_noise=data.get("pin_noise"),
-        # 深度分析缺值時為 0.0，由路由端視為缺失
-        max_pain=_to_float_or_none(data.get("max_pain")),
-        max_pain_degraded=bool(data.get("max_pain_degraded")),
-        max_pain_breaker=bool(data.get("max_pain_breaker")),
-        max_pain_breaker_pct=_to_float_or_none(data.get("max_pain_breaker_pct")),
+        # 通道閘門只讀進場到期日（DTE ≥ 5）的痛點，不讀面板頭條；缺值由路由端視為缺失
+        max_pain=_to_float_or_none(data.get("entry_max_pain")),
+        max_pain_degraded=bool(data.get("entry_max_pain_degraded")),
+        max_pain_breaker=bool(data.get("entry_max_pain_breaker")),
+        max_pain_breaker_pct=_to_float_or_none(data.get("entry_max_pain_breaker_pct")),
+        max_pain_expiry=data.get("entry_max_pain_expiry"),
+        low_20d=_to_float_or_none(data.get("low_20d")),
         ch4_active_ticker=data.get("ch4_active_ticker"),
     )
     data["x_channel_route"] = channel_route

@@ -5,6 +5,7 @@ import logging
 import math
 import re
 import time
+from datetime import date
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -23,6 +24,10 @@ from services import market_data_service
 from services.macro_state_service import get_shared_macro_state
 from services.market_data_service import _sanitize_ticker
 from services.market_data_service.options import x_scope_chain_sharing
+from services.push_engine_ch1_inputs import (
+    entry_max_pain_expiry,
+    low_20d_from_daily_df,
+)
 from market_analysis.sentiment_engine import SentimentEngine
 from market_analysis.sentiment.uoa_detector import last_chain_oi_missing
 from market_analysis.psq_engine import analyze_psq
@@ -89,6 +94,27 @@ def _snapshot_age_s(data_as_of: Any) -> Optional[float]:
     if not math.isfinite(data_as_of):
         return None
     return max(0.0, time.time() - float(data_as_of))
+
+
+def _entry_max_pain_fields(rows: Any, expiry: Optional[date]) -> dict[str, Any]:
+    """自月內痛點列取進場到期日（與推播引擎同一選法）的值；查無列時留空（閘門視為缺失）。"""
+    row: dict[str, Any] = {}
+    if expiry is not None:
+        row = next(
+            (
+                r
+                for r in rows or []
+                if isinstance(r, dict) and r.get("expiry") == expiry.isoformat()
+            ),
+            {},
+        )
+    return {
+        "entry_max_pain": row.get("max_pain"),
+        "entry_max_pain_degraded": bool(row.get("is_degraded") or row.get("is_stale")),
+        "entry_max_pain_breaker": bool(row.get("circuit_breaker_triggered")),
+        "entry_max_pain_breaker_pct": row.get("breaker_deviation_pct"),
+        "entry_max_pain_expiry": expiry,
+    }
 
 
 def _is_gap_value(value: Any, token: str = "") -> bool:
@@ -606,6 +632,12 @@ class SymbolDeepDiveMixin:
                         "is_degraded": bool(res.get("is_degraded", 0)),
                         "calculation_mode": res.get("calculation_mode", "OI"),
                     }
+                    # 通道閘門需要的旗標；僅在成立時帶上
+                    for key in ("is_stale", "circuit_breaker_triggered"):
+                        if res.get(key):
+                            row[key] = True
+                    if res.get("breaker_deviation_pct") is not None:
+                        row["breaker_deviation_pct"] = res["breaker_deviation_pct"]
                     if exp != live_exp:
                         age = _snapshot_age_s(res.get("data_as_of"))
                         # 年齡未知＝None（面板顯示「(快照)」）；< 60 秒視同即時，省略該鍵。
@@ -1121,6 +1153,14 @@ class SymbolDeepDiveMixin:
         )
         result["month_max_pains"] = data.get("month_max_pains", [])
         result["option_expiries"] = data.get("option_expiries", [])
+        # 通道閘門的 Max Pain 與推播引擎同一到期日與 20 日低點；面板頭條痛點不變
+        result.update(
+            _entry_max_pain_fields(
+                result["month_max_pains"],
+                entry_max_pain_expiry(result["option_expiries"], now_ny.date()),
+            )
+        )
+        result["low_20d"] = low_20d_from_daily_df(df_hist_1d, now_ny.date())
         # 與雷達同源注入 20 日平均成交額（淺拷貝，不改共用快取；見 with_adv_dollar_20d）。
         gex_profile_data = with_adv_dollar_20d(
             gex_profile_data, df_hist_1d, _safe_float(result.get("price"), 0.0)

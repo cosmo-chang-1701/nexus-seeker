@@ -160,10 +160,13 @@ $$
 - 財報隔離：財報日與 ET 今日相差 $0 \sim 2$ 個日曆日（≈ 48 小時）否決；**僅通道 4** 放寬為 $0 \sim 3$ 個美東日曆日（`CH4_EARNINGS_LOCK_DAYS = 3`，≈ 72 小時）；通道 1／2／3 維持 0–2 日。財報日未知放行並附「財報日未知」備註；已過去的財報日不影響。
 - 資料新鮮度：使用快取資料、GEX 資料年齡未知、GEX 年齡超過 30 分鐘、15 分 K 微觀資料不可用，皆否決。
 - Max Pain 正乖離／偏離：
-  - `CH1`／`STAGE0`／`RS_LEADER` 採 Max Pain 為分母之正乖離 `max_pain_premium_pct` $= (S - \text{MP}) / \text{MP} \times 100\%$（上限：`CH1` 與 `STAGE0` 為 `15.0%`，`RS_LEADER` 為 `25.0%`）。
-  - `CH4` 採**現價為分母**之偏離 `max_pain_deviation_from_price_pct` $= (S - \text{MP}) / S \times 100\%$，上限為 `CH4_MAX_PAIN_MAX_DEVIATION_PCT` = **`18.0%`**。
+  - 到期日：進場快照取 `select_dte5_expiries` 的第一個到期日（DTE ≥ 5，上限 45 天），不取本週五（週一至週四僅剩 DTE 1–4）。沒有合格到期日、或該到期日算不出痛點時視為缺失並否決，不退回更近的到期日。選定到期日超過 30 天時，`get_unified_max_pain` 不計算痛點，同樣否決（見 [`../valuation_pricing/02_expected_move_and_max_pain.md`](../valuation_pricing/02_expected_move_and_max_pain.md) §5.8）。
+  - `CH1`／`STAGE0`／`CH4` 採**現價為分母**之偏離 `max_pain_deviation_from_price_pct` $= (S - \text{MP}) / S \times 100\%$。`CH1` 與 `STAGE0` 上限為 `15.0%`。
+  - `CH4` 路徑 A／B 上限由 `ch4_max_pain_limit_pct(S, L_{20})` 決定：$S \le L_{20} \times 1.12$（`CH4_MAX_PAIN_NEAR_LOW_MULT`）時為 **`22.0%`**（`CH4_MAX_PAIN_NEAR_LOW_DEVIATION_PCT`），其餘為 **`18.0%`**（`CH4_MAX_PAIN_MAX_DEVIATION_PCT`）。$L_{20}$ 為交易日之前 20 個已收盤交易日的最低價（`low_20d_from_daily_df`，取自既有日線快取，只為通道 4 候選讀取）；不足 20 根、含無效值、最新一根距今超過 7 天或讀取失敗時固定 `18.0%`。路徑 C 的上限見 §2.23。
+  - `RS_LEADER` 採 Max Pain 為分母之正乖離 `max_pain_premium_pct` $= (S - \text{MP}) / \text{MP} \times 100\%$，上限為 `25.0%`。
   - Max Pain 缺失或降級也否決。
-- 資料有效性：現價非有限值（或通道 4 現價 $\le 0$）時否決（「現價無效」）；Max Pain 降級與 Max Pain 缺失是兩條獨立原因，且依序只回報其一（降級優先）。
+  - 本次套用的上限寫在 `VetoResult.max_pain_limit_pct`，通道 1／2／4 的評估結果以 `EntryEvaluation.max_pain_limit_pct` 帶到進場卡；卡片的 PASS／FAIL 與閘門用同一個上限。
+- 資料有效性：現價非有限值（`CH1`／`STAGE0`／`CH4` 另含現價 $\le 0$）時否決（「現價無效」）；Max Pain 降級與 Max Pain 缺失是兩條獨立原因，且依序只回報其一（降級優先）。
 
 通道本體的進場評估見 §2.10～§2.12 與 §2.23。原因的累積方式各通道不同：通道 1 累積全部原因；通道 2 在資料否決（價格、NAV、ATR 或持倉佔比無效）時立即回傳，否則累積；通道 3 遇到第一個失敗即回傳（共通否決的多條原因一次回傳；見 §3.5）；通道 4 在前置封鎖（體制／MDD／已持倉／總經黑窗）通過後累積所有鎖與共通否決原因。
 
@@ -638,7 +641,7 @@ $$
    - **鎖 3（有效天花板空間與價基 Max Pain 偏離）**：有效天花板 $W_{\text{ceil}} = \min(\text{CallWall},\ \text{CONFIRMED\_HARD\_CAP})$，要求：
      $$\text{room\%} = \frac{W_{\text{ceil}} - S}{S} \times 100\% \ge 2.0\% - \varepsilon \quad (\texttt{CH4\_MIN\_ROOM\_PCT})$$
      並由 `evaluate_common_vetoes("CH4", ...)` 檢核財報 **0–3 個美東日曆日（≈ 72 小時，`CH4_EARNINGS_LOCK_DAYS = 3`；僅通道 4，通道 1／2／3 維持 0–2 日）**隔離、資料新鮮度（GEX 年齡 $\le 30$ 分、非快取、15m 可用）與**以現價為分母**之 Max Pain 偏離上限：
-     $$\frac{S - \text{MP}}{S} \times 100\% \le 18.0\% + \varepsilon \quad (\texttt{CH4\_MAX\_PAIN\_MAX\_DEVIATION\_PCT})$$
+     $$\frac{S - \text{MP}}{S} \times 100\% \le \text{Limit}_{\text{MP}} + \varepsilon, \qquad \text{Limit}_{\text{MP}} = \begin{cases} 22.0\% & S \le 1.12 \times L_{20} \\ 18.0\% & \text{其他（含 } L_{20} \text{ 缺值）} \end{cases}$$
      路徑 A／B／C 皆另須通過上述 $\text{R/R} \ge 1.00\text{x}$ 檢核。
    - **鎖 4（零股紀律禁令）**：通道 4 評估結果固定輸出 `allow_covered_call = False`、`allow_inverse_3x = False`，嚴禁開立 Covered Call（`exits_hedge_cc.evaluate_cc_sell`）或買入 −3x 反向槓桿 ETF（`dispatch_regime_c`、`margin_defense`、`regime_hedge_sizing`）。
 
@@ -699,7 +702,7 @@ $$
 | 量能 | 15 分鐘 RVOL $\ge 1.3$ | `CH4_PATH_C_MIN_RVOL_15M = 1.3` |
 | 空間與 R/R | 有效天花板＝排除週選之 CallWall（須高於現價）與確認的 STO 硬封頂取小；空間 $\ge 2.5\%$；至天花板 R/R $\ge 1.00$ | `CH4_PATH_C_MIN_ROOM_PCT = 2.5`／`CH4_PATH_C_MIN_RR = 1.0` |
 | 資料品質 | 非快取、GEX 年齡 $\le 30$ 分、15m 微觀資料可用；**財報隔離不適用於路徑 C** | — |
-| Max Pain | 價基偏離：$d \le 1$ 上限 20.0%，$d \ge 2$ 沿用 18.0% | `CH4_PATH_C_MAX_PAIN_EARLY_PCT = 20.0`／`CH4_MAX_PAIN_MAX_DEVIATION_PCT = 18.0` |
+| Max Pain | 價基偏離：$d \le 1$ 上限 20.0%，$d \ge 2$ 為 18.0%（不套用 20 日低點放寬）；進場卡顯示實際套用值 | `CH4_PATH_C_MAX_PAIN_EARLY_PCT = 20.0`／`CH4_MAX_PAIN_MAX_DEVIATION_PCT = 18.0` |
 
    - **停損公式**：先算路徑 A／B 的一般停損 $\text{Stop}_{\text{norm}} = S - \text{round}_{0.01}\big(\max(1.5\,\text{ATR}_{15m},\ 2.5\%\,S,\ S - L_{\text{inv}})\big)$，再取較緊者：
 
@@ -1471,7 +1474,7 @@ flowchart TD
 - 通道 1：BLOCKED 檢查通過後，**累積所有**否決原因（共通否決、偽突破鎖、牆距鎖、風險鎖與各段專屬鎖）。無原因為 `ENTRY`；原因全屬幾何類（第一、二段）時依 §2.19／§2.20 可能改判回踩 `ENTRY` 或 `WATCH`；其餘 `VETOED`。第一段可套用慢牛豁免（§2.18）。
 - 通道 2：先累積 BLOCKED 原因；資料有效性失敗（價格、NAV、ATR 無效或持倉佔比無效）時**立即回傳** VETOED；其後的鎖 1、2、3 與 R/R、部位大小累積後統一判定。
 - 通道 3：依序判斷、**遇到第一個失敗即回傳**（只有共通否決會一次回傳多條原因）。
-- 通道 4：先檢查體制（僅體制 A 與體制 B 淺負）、MDD 清倉門檻與已持倉上限（最多 1 檔），再檢查總經縮窗黑窗（任一失敗皆 `BLOCKED`）；通過後檢查現價／NAV 並累積共通否決（價基 Max Pain 偏離 $\le 18\%$）、准入路徑（路徑 B 雙週期共振優先、否則路徑 A 日線動能；催化劑僅標註；路徑 C 見 §2.23 第 6 點）、鎖 2（Flip、15m $> 0$、VWAP）、鎖 3（空間 $\ge 2.0\%$ vs 確認 STO 硬封頂）與停損寬度（$\le 8.5\%$）；全部通過後計算 3-min 零股數（$< 1$ 股即 `VETOED`）。
+- 通道 4：先檢查體制（僅體制 A 與體制 B 淺負）、MDD 清倉門檻與已持倉上限（最多 1 檔），再檢查總經縮窗黑窗（任一失敗皆 `BLOCKED`）；通過後檢查現價／NAV 並累積共通否決（價基 Max Pain 偏離 $\le 18\%$；路徑 A／B 在現價 $\le$ 20 日低點 $\times 1.12$ 時 $\le 22\%$，見 §2.9）、准入路徑（路徑 B 雙週期共振優先、否則路徑 A 日線動能；催化劑僅標註；路徑 C 見 §2.23 第 6 點）、鎖 2（Flip、15m $> 0$、VWAP）、鎖 3（空間 $\ge 2.0\%$ vs 確認 STO 硬封頂）與停損寬度（$\le 8.5\%$）；全部通過後計算 3-min 零股數（$< 1$ 股即 `VETOED`）。
 
 #### 通道 1 流程
 
@@ -1483,7 +1486,7 @@ flowchart TD
     B2 -- 否 --> X2["BLOCKED：不在進場時窗"]
     B2 -- 是 --> B3{"held_stage ∈ {None, 0, 1, 2}?"}
     B3 -- 否 --> X3["BLOCKED：已滿倉或段位無效"]
-    B3 -- 是 --> V0["共通否決 CH1<br/>財報／資料新鮮度／Max Pain ≤ 15%"]
+    B3 -- 是 --> V0["共通否決 CH1<br/>財報／資料新鮮度／價基 Max Pain 偏離 ≤ 15%"]
     V0 --> V1["偽突破鎖<br/>現價 ≤ 鎖定牆 且 Skew 百分位 &gt; 90<br/>（第三段不套用；豁免見 §5.2）"]
     V1 --> V2["牆距鎖：到牆或 STO 上限空間 ≥ 1.5%<br/>(慢牛豁免 1.0%) 且報酬 &gt; 0"]
     V2 --> V3["風險：ATR15 與結構失效線須存在、風險 ≤ 8% 現價<br/>全三段：現價 &gt; 個股 Flip；現價 ≥ VWAP（缺失即否決）；選填 15m &gt; 0／無重倉 Put BTO"]
@@ -1512,7 +1515,7 @@ flowchart TD
 flowchart TD
     I2["evaluate_channel2(inputs, regime, now)"] --> C0{"15:20-15:40 ET<br/>且 allow_channel2<br/>且未持有同標的<br/>且持有標的 &lt; 1 檔<br/>且 VTS ≤ 1.00、HY OAS 🟢／🟡、MDD NORMAL?"}
     C0 -- 否 --> X4["BLOCKED（原因一併列出）"]
-    C0 -- 是 --> C1["共通否決 STAGE0<br/>Max Pain ≤ 15%"]
+    C0 -- 是 --> C1["共通否決 STAGE0<br/>價基 Max Pain 偏離 ≤ 15%"]
     C1 --> C2{"價格／NAV／ATR／持倉佔比有效<br/>且現價、NAV、ATR1D &gt; 0?"}
     C2 -- 否 --> X5["VETOED（立即回傳）"]
     C2 -- 是 --> L1["鎖 1：W &gt; 0 或週線 RSI ≤ 30<br/>且非基本面爆雷"]
@@ -1556,7 +1559,7 @@ flowchart TD
     G0 -- 否 --> XB["BLOCKED（含深負 B／VTS &gt; 1.00／MDD 強平提示）"]
     G0 -- 是 --> G1{"總經黑窗檢查<br/>Tier-1 T-8h 封鎖；T-48h~T-8h 須 4 項豁免"}
     G1 -- 否 --> XB
-    G1 -- 是 --> G2["共通否決 CH4：財報 0–3 日（≈72h，僅通道 4）／GEX 新鮮／價基 Max Pain 偏離 ≤ 18%"]
+    G1 -- 是 --> G2["共通否決 CH4：財報 0–3 日（≈72h，僅通道 4）／GEX 新鮮／價基 Max Pain 偏離 ≤ 18%（近 20 日低點 ≤ 22%）"]
     G2 --> P4{"准入路徑判定"}
     P4 -- "路徑 B（優先）：短線雙週期反轉共振<br/>65m &gt; 0 &amp; 15m &gt; 0<br/>(CH4_DUAL_RESONANCE)" --> L42["鎖 2：現價 &gt; Flip &amp; 15m &gt; 0 &amp; 現價 ≥ Session VWAP"]
     P4 -- "路徑 A：日線動能<br/>D &gt; 0（或 D &lt; 0 且 Golden／收斂）&amp; 15m &gt; 0 &amp; 現價 ≥ VWAP<br/>(免催化劑；催化劑僅標註)" --> L42
@@ -1688,7 +1691,7 @@ flowchart TD
   - **通道 4 短線雙週期反轉共振（`_ch4_entry_eval`）**：作為當輪既未發出通道 1 `ENTRY`（體制 A）亦未發出通道 3 `ENTRY`（體制 B，`_ch3_user` 中若通道 3 回傳 `ENTRY` 會直接 `return` 不進通道 4，通道 3 新倉停用時亦同）時之同一 tick 回退評估；凡 `regime.allow_channel4` 為真（體制 A、淺負 B、或深負 B 且 `VTS <= 1.00`）、`spot > stock_gamma_flip`、`ch4_momentum_paths` 判定路徑 B（`m65 > 0` 且 `m15 > 0`）或路徑 A（日線動能合格且 `m15 > 0`，含 $D < 0$ 的 `Golden` 色）成立、`spot >= session_vwap - eps`、且使用者目前未持有通道 4 部位（`ch4_active_ticker is None`），則先在現價 $> \$450$ 時評估路徑 C（`evaluate_channel4_path_c`，§2.23 第 6 點；`ENTRY` 即取代 A／B，P1 卡標示財報後 PEAD 零股，評估與帳本帶 `ch4_path = "C"`），否則組裝 `Ch4Inputs` 呼叫 `evaluate_channel4()` 進行路徑 B 或路徑 A 評估（`CH4_DUAL_RESONANCE`，帳本帶 `ch4_path` 為 `B`／`A`；`/x` 面板的 `_x_channel_route.py` 仍用舊的路徑 A 簽章，見 §5.4；通道 1 的遠端 PutWall 備援失效線不傳入通道 4）；通過（`ENTRY`）者建構 P1 卡，經靜默防火牆後透過 `notify()` 派發至 `push_engine_p1_entry`（去重鍵 `push_live_ch4_p1_{user_id}_{symbol}_{date}`），送達後寫入進場卡帳本（§3.8.1）。
   - **Tier 2（第二個迴圈，體制 A／B）**：上述通道對本輪全部標的評估完後，才由 `Tier2EntryPhase` 以同一排序逐檔評估（§2.25「Tier 2 進場卡」）；`load_ch1_market_snapshot` 於快照保留完整多時間框架矩陣（`psq_matrix`）供其使用。
 
-**轉接層（`services/push_engine_ch1_inputs.py`）可產出**：現價、昨收（`prev_close`）、今開（`today_open`）、盤中低點（`intraday_low`）、ATR15、CallWall／PutWall、GEX profile、淨 GEX、GEX 年齡與是否過期、個股 Gamma Flip、結構失效線（現價下方距離 < 2% 的最高正 GEX 履約價 − 0.5×ATR15；無此支撐時退用距現價 > 3.0% 的負 GEX PutWall − 0.25×ATR1D 並設 `invalidation_from_put_wall`，僅供通道 1）、前次 CallWall（3 個交易日內最近一筆與目前不同者）、回踩舊牆與放量突破旗標（今日與前 2 個交易日的 `CLOSE_BEYOND` 突破事件，須盤中 `CANDIDATE` 或 T+1 `CONFIRMED` 且非 T+1 `FAKE`，舊牆低於目前 CallWall）、W／3D／D／65m 動能、Max Pain、財報日、`pin_noise`、目標月線、Skew 百分位、`session_vwap`（`vwap_utils.fetch_session_vwap`）與 `sto_cap_records`（`push_state.get_active_sto_caps`；讀取失敗設 `sto_cap_records_ok = False` 並跳過盤中初檢寫入以保持 fail-closed）；當 `include_ch2_inputs=True` 時另載入日線 1 年 K 棒計算 `atr_1d`（`atr_utils.compute_atr_14_from_daily_df`）、`weekly_rsi`（`rsi_reentry.compute_rsi_reentry`）、`lvn_lower_edge`（`volume_profile.calculate_volume_profile_from_df(..., days=20)`）、`sma_60`、支撐觸及旗標（`touched_support`／`support_label`）、`upper_target`（`min(flip, call_wall)`）、15m 尾盤下影線反轉 K（`tail_reversal_candle`，`_is_tail_reversal_15m`）與 `is_fundamental_blowup`（`get_active_governance_flags` 之 `CRITICAL` 旗標，讀取失敗 fail-closed 為 `True`）。缺值一律為 `None`，原因記於 `data_gaps`。
+**轉接層（`services/push_engine_ch1_inputs.py`）可產出**：現價、昨收（`prev_close`）、今開（`today_open`）、盤中低點（`intraday_low`）、ATR15、CallWall／PutWall、GEX profile、淨 GEX、GEX 年齡與是否過期、個股 Gamma Flip、結構失效線（現價下方距離 < 2% 的最高正 GEX 履約價 − 0.5×ATR15；無此支撐時退用距現價 > 3.0% 的負 GEX PutWall − 0.25×ATR1D 並設 `invalidation_from_put_wall`，僅供通道 1）、前次 CallWall（3 個交易日內最近一筆與目前不同者）、回踩舊牆與放量突破旗標（今日與前 2 個交易日的 `CLOSE_BEYOND` 突破事件，須盤中 `CANDIDATE` 或 T+1 `CONFIRMED` 且非 T+1 `FAKE`，舊牆低於目前 CallWall）、W／3D／D／65m 動能、Max Pain（`entry_max_pain_expiry`：DTE ≥ 5 第一個到期日）、財報日、`pin_noise`、目標月線、Skew 百分位、`session_vwap`（`vwap_utils.fetch_session_vwap`）與 `sto_cap_records`（`push_state.get_active_sto_caps`；讀取失敗設 `sto_cap_records_ok = False` 並跳過盤中初檢寫入以保持 fail-closed）；當 `include_ch2_inputs=True` 時另載入日線 1 年 K 棒計算 `atr_1d`（`atr_utils.compute_atr_14_from_daily_df`）、`weekly_rsi`（`rsi_reentry.compute_rsi_reentry`）、`lvn_lower_edge`（`volume_profile.calculate_volume_profile_from_df(..., days=20)`）、`sma_60`、支撐觸及旗標（`touched_support`／`support_label`）、`upper_target`（`min(flip, call_wall)`）、15m 尾盤下影線反轉 K（`tail_reversal_candle`，`_is_tail_reversal_15m`）與 `is_fundamental_blowup`（`get_active_governance_flags` 之 `CRITICAL` 旗標，讀取失敗 fail-closed 為 `True`）。缺值一律為 `None`，原因記於 `data_gaps`。通道 4 的 20 日低點不在快照內，由 `load_low_20d` 只在評估通道 4 候選時讀取。
 
 **Skew 百分位**取自 `SentimentEngine.calculate_skew`：降級值（`is_fallback`）、缺值、非有限值、超出 0–100 或呼叫拋例外時為 `None` 並記入 `data_gaps`，不影響其他欄位。只有通道 1 乾跑評估以 `include_skew=True` 要求抓取；預設不呼叫 `calculate_skew`，此時百分位為 `None` 且不記 `data_gaps`。`calculate_skew` 即時計算成功時會寫入一筆 Skew 歷史樣本，因此抓取 Skew 時轉接層並非完全唯讀。
 
@@ -1746,8 +1749,9 @@ flowchart TD
 | `EARNINGS_LOCK_DAYS` | 2 | 財報隔離天數（ET 日曆日 0～2 ≈ 48 小時）；等於既有 `EARNINGS_ISOLATION_DAYS`；通道 1／2／3 適用 | `nexus_core/market_analysis/push_engine/common.py` |
 | `CH4_EARNINGS_LOCK_DAYS` | 3 | **僅通道 4** 的財報隔離天數（ET 日曆日 0～3 ≈ 72 小時） | `nexus_core/market_analysis/push_engine/common.py` |
 | `GEX_MAX_AGE_MINUTES` | 30.0 | GEX 資料年齡上限（分鐘） | `nexus_core/market_analysis/push_engine/common.py` |
-| `MAX_PAIN_MAX_PREMIUM_PCT` | CH1 15.0、STAGE0 15.0、RS_LEADER 25.0 | Max Pain 正乖離上限（%） | `nexus_core/market_analysis/push_engine/common.py` |
+| `MAX_PAIN_MAX_PREMIUM_PCT` | CH1 15.0、STAGE0 15.0、RS_LEADER 25.0 | Max Pain 上限（%）；CH1／STAGE0 為現價分母、RS_LEADER 為 Max Pain 分母 | `nexus_core/market_analysis/push_engine/common.py` |
 | `CH4_MAX_ACTIVE`／`CH4_MAX_PAIN_MAX_DEVIATION_PCT` | `1`／`18.0` | 通道 4 同時最多持有檔數／現價分母 Max Pain 偏離上限（%） | `nexus_core/market_analysis/push_engine/common.py` |
+| `CH4_MAX_PAIN_NEAR_LOW_DEVIATION_PCT`／`CH4_MAX_PAIN_NEAR_LOW_MULT`／`CH4_LOW_LOOKBACK_SESSIONS` | `22.0`／`1.12`／`20` | 通道 4 路徑 A／B：現價 ≤ 20 日低點 × 1.12 時的放寬上限（%）、倍數與回看交易日數 | 同上 |
 | `CH4_ACTION_BREAKEVEN_LOCK`／`CH4_ACTION_TIME_STOP`／`CH4_ACTION_LIQUIDATE`／`CH4_ACTION_MACRO_FLATTEN` | `CH4_BREAKEVEN_LOCK`／`CH4_TIME_STOP`／`LIQUIDATE_CH4`／`CH4_MACRO_FLATTEN` | 通道 4 P0 出場動作代碼 | `nexus_core/market_analysis/push_engine/common.py` |
 | `STO_WEEKLY_PIN_MAX_DTE`／`STO_INTRAWEEK_MIN_DTE`／`STO_INTRAWEEK_MAX_DTE`／`STO_MIDTERM_MIN_DTE` | `2`／`3`／`4`／`5` | STO Call DTE 三分桶界線：`WEEKLY_PIN_NOISE`（0–2）、`INTRAWEEK_PRESSURE`（3–4）、`MIDTERM_TWO_STAGE`（≥ 5） | `nexus_core/market_analysis/push_engine/sto_cap.py` |
 | `STO_CAP_MIN_OI_DELTA`／`STO_CAP_MIN_OI_RATIO` | `500`／`0.25` | 階段 2b 升級為 `CONFIRMED_HARD_CAP` 之次日 OI 增量門檻：`max(500, 0.25 × sto_volume)` | `nexus_core/market_analysis/push_engine/sto_cap.py` |
@@ -2080,7 +2084,7 @@ flowchart TD
 | 擠壓進場部位 | 擠壓 T1／T2／T3 為 1%／1.5%／2.5%（[`10_multi_timeframe_squeeze_entry.md`](10_multi_timeframe_squeeze_entry.md) §4） | 通道 1 三段為 30／40／30 股（合計 100 股） | 前者是 NAV 比例，後者是股數；兩者並存、互不取代 |
 | 左側超跌判定 | 現價 ≤ VWAP − 1.5×ATR15（`_LEFT_ENTRY_VWAP_ATR_MULT`，[`03_left_side_mean_reversion_ironclad.md`](03_left_side_mean_reversion_ironclad.md)） | 通道 2：max(前收, 今開) − 盤中低點 ≥ 1.2×ATR_1D（仍須觸及支撐） | 前者量測現價相對當日（session）VWAP 的負乖離（以 15 分 ATR 為單位），後者量測當日殺幅（以日線 ATR 為單位）；不同規則集 |
 | Skew 門檻 | 擠壓影子旗標 `sv_f_skew`：Skew 百分位 ≥ 80（`SHADOW_SKEW_PCTL`，僅紀錄、不參與判定） | 通道 1 偽突破鎖：Skew 百分位 > 90 否決（可被豁免） | 影子旗標是前向觀察、通道鎖是進場閘門，門檻刻意不同 |
-| Max Pain 門檻 | 擠壓影子旗標 `sv_f_mp`：到期 ≤ 2 日、淨 GEX 為正且現價高於 Max Pain 逾 3%（僅紀錄） | 共通否決：正乖離 > 15%（通道 1／2）或 > 25%（通道 3）；通道 4 為現價分母偏離 > 18.0% | 影子旗標較敏感；通道的 15%／25%／18% 為硬否決 |
+| Max Pain 門檻 | 擠壓影子旗標 `sv_f_mp`：到期 ≤ 2 日、淨 GEX 為正且現價高於 Max Pain 逾 3%（僅紀錄） | 共通否決：現價分母偏離 > 15%（通道 1／2）；通道 3 為 Max Pain 分母正乖離 > 25%；通道 4 為現價分母偏離 > 18.0%（近 20 日低點 > 22.0%） | 影子旗標較敏感；通道的 15%／25%／18%／22% 為硬否決 |
 | VTS 倒掛否決 | VTS ≥ 1.10 否決（[`10_multi_timeframe_squeeze_entry.md`](10_multi_timeframe_squeeze_entry.md)） | Regime C 以 VTS > 1.00 為其中一鎖 | 兩者用途不同：前者否決擠壓進場，後者為體制分界 |
 
 再次強調：既有閘門（`SHORT_GAMMA_CRITICAL`、財報 3 天、擠壓進場的 VTS ≥ 1.10 否決等）**一概不變**；v2.2 新引擎的即時推播已上線並受 `/notif_settings` 三大推播引擎頻道控制（`push_engine_p0_risk`、`push_engine_p1_entry`、`push_engine_p2_watch`）。目前執行期已接線通道 1／2／3／4 自選掃描（§3.9）、Tier 2 進場、8／21 EMA 出場與升級 Tier 1（§2.14、§2.25）、追蹤持倉（`CH1`／`STAGE0`／`RS_LEADER`）體制 C 與尾盤／盤後出場規則（`evaluate_tail_confirmation`、`evaluate_rs_leader_regime_exit`、`evaluate_stage0_time_stop`、`evaluate_post_close_breakdown` 與次日 `ACTION_BREAKDOWN_EXECUTE` 執行）、通道 4 盤中持倉守護（依路徑 +3.0%／+2.5% 的保本卡、體制 C／MDD 強平）、總經尾盤平倉、T+3 排程、體制 C 分派、BOXX 歸集、−3x 實推排程（`Minus3xLiveSchedulerCog`）、CC 平倉排程（`CcCloseSchedulerCog`）、STO 階段 1–2b 驗證（§3.8）及 T+1 突破進場／觀察卡收斂（`push_live_t1_*`）；僅通道 1 部分輸入來源與體制 C 核心 −3x 分支仍待後續補齊（§5.4、§5.5）。
@@ -2139,7 +2143,7 @@ flowchart TD
 - `nexus_core/database/regime_close_daily.py`、`nexus_core/database/migrations/v113_add_regime_close_daily.py`：收盤體制序列讀寫 `save_regime_close()`／`load_regime_closes()` 與資料表（由 `nexus_core/services/mdd_guard_service.py::run_mdd_eod_job` 寫入，§2.26；測試 `nexus_core/tests/unit/test_regime_close_recorder.py`、`nexus_core/tests/unit/test_migration_v113_regime_close_daily.py`）。
 - `nexus_core/market_analysis/push_engine/silence_gate.py`：`evaluate_silence_gate()`、`active_macro_blackout()`、`evaluate_ch4_macro_blackout()`、`evaluate_ch4_macro_overnight_flatten()`、`classify_macro_tier()`、`signal_rank()`、`cooldown_key()`（第一層靜默防火牆，含通道 4 Tier-1 48h→8h 縮窗豁免與可執行尾盤平倉）。
 - `nexus_core/market_analysis/push_engine/clock.py`：ET 視窗常數、`is_within()`、`is_half_day()`、`tail_core_time()`、`post_close_scan_time()`、`tail_confirm_window_for_date()`、`tail_confirm_window_utc8_label()`、`last_regular_session_before()`、`utc8_window_label()`、`session_anchor_date()`。
-- `nexus_core/market_analysis/push_engine/common.py`：`evaluate_common_vetoes()`、`max_pain_premium_pct()`、`max_pain_deviation_from_price_pct()`、`risk_reward_ratio()`、`MomentumSnapshot`、`EntryEvaluation`、`ExitDecision`（第三層共用積木，含 `d_catalyst_momentum_ok` 與 CH4 價基 Max Pain 偏離 18%）。
+- `nexus_core/market_analysis/push_engine/common.py`：`evaluate_common_vetoes()`、`max_pain_premium_pct()`、`max_pain_deviation_from_price_pct()`、`risk_reward_ratio()`、`MomentumSnapshot`、`EntryEvaluation`、`ExitDecision`（第三層共用積木，含 `d_catalyst_momentum_ok`、價基 Max Pain 偏離與 `ch4_max_pain_limit_pct` 的 18%／22% 上限）。
 - `nexus_core/market_analysis/push_engine/sto_cap.py`：`classify_sto_dte_bucket()`、`create_intraday_sto_cap()`、`review_sto_cap_post_market()`、`verify_sto_cap_next_day_oi()`、`unlock_if_friday_close()`、`effective_confirmed_sto_cap()`、`StoCapRecord`（STO Call DTE 三分桶與兩階段 OI 驗證狀態機，測試 `nexus_core/tests/unit/test_push_engine_sto_cap.py`）。
 - `nexus_core/market_analysis/push_engine/channel1_right_side.py`：`evaluate_channel1()`、`Ch1Inputs`（通道 1 右側三段式建倉，測試 `nexus_core/tests/unit/test_push_engine_channel1.py`）。
 - `nexus_core/market_analysis/push_engine/ch1_mechanisms.py`：`slow_bull_stage1_exempt()`、`compute_retest()`、`classify_pin_noise()`、`spot_geometry()`（通道 1 附加機制）。

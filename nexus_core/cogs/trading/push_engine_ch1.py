@@ -232,6 +232,7 @@ from services.push_engine_ch1_inputs import (
     Ch1MarketSnapshot,
     _retest_dates,
     load_ch1_market_snapshot,
+    load_low_20d,
 )
 from services.push_engine_ch4_pathc_inputs import load_path_c_market_data
 from services.push_engine_position_sync import (
@@ -3243,6 +3244,16 @@ class Ch1DryRunPhases:
         )
         hy = await self.host._hy_oas_state(tick)
         if ch4_eval is None:
+            # 僅通道 4 候選才讀日線；讀不到時 Max Pain 上限維持 18%
+            try:
+                low_20d = await asyncio.wait_for(
+                    load_low_20d(symbol, tick.trade_date),
+                    timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(f"[PushEngineDryRun] {symbol} 20 日低點讀取逾時")
+                low_20d = None
+            ch4_inputs = replace(ch4_inputs, low_20d=low_20d)
             ch4_eval = _evaluate_ch4_with_hy_oas(
                 ch4_inputs,
                 regime,

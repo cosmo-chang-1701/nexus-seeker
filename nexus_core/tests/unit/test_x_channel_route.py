@@ -180,6 +180,8 @@ def _data(**over: Any) -> dict[str, Any]:
         "pin_noise": _pin(),
         "max_pain": 148.0,
         "max_pain_degraded": False,
+        "entry_max_pain": 148.0,
+        "entry_max_pain_degraded": False,
         "catalysts": [],
     }
     d.update(over)
@@ -649,7 +651,7 @@ def test_max_pain_missing_blocks(value: Optional[float]) -> None:
 
 
 def test_max_pain_missing_in_panel() -> None:
-    desc = _render(_data(max_pain=0.0)).description or ""
+    desc = _render(_data(entry_max_pain=None)).description or ""
     assert "資料否決：Max Pain 缺失" in desc
 
 

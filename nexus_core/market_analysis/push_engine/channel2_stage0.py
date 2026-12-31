@@ -24,6 +24,7 @@ from market_analysis.push_engine.capital_guard import (
 )
 from market_analysis.push_engine.clock import TAIL_WINDOW_ET, is_within, to_et
 from market_analysis.push_engine.common import (
+    MAX_PAIN_MAX_PREMIUM_PCT,
     DataQuality,
     EntryEvaluation,
     EntryStatus,
@@ -151,6 +152,7 @@ def _result(
         rr=rr,
         max_loss_pct_nav=max_loss if entry else None,
         max_pain_premium_pct=premium,
+        max_pain_limit_pct=MAX_PAIN_MAX_PREMIUM_PCT["STAGE0"],
         breakout_wall=None,
         new_call_wall=None,
         reasons=tuple(reasons),

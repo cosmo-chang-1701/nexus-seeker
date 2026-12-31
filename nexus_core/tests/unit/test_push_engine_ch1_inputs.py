@@ -64,6 +64,7 @@ class _Env:
         self.anchors: dict[str, Optional[float]] = {"2026-12-03": 105.0}
         self.events: dict[str, dict[str, Any]] = {}
         self.matrix = AsyncMock(return_value=({}, None))
+        self.expiries = AsyncMock(return_value=["2026-12-11", "2026-12-18"])
         self.max_pain = AsyncMock(
             return_value={"max_pain": 100.0, "is_degraded": False, "is_stale": False}
         )
@@ -94,6 +95,9 @@ def env() -> Iterator[_Env]:
     state = _Env()
     with (
         patch.object(mod.market_data_service, "get_quote", state.quote),
+        patch.object(
+            mod.market_data_service, "get_all_option_expiries", state.expiries
+        ),
         patch.object(mod.atr_utils, "fetch_atr_15m", state.atr),
         patch.object(mod.atr_utils, "fetch_atr_1d", state.atr_1d),
         patch.object(mod.index_microstructure, "fetch_symbol_gex_metrics", state.gex),
