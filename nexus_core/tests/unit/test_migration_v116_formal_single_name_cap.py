@@ -34,7 +34,7 @@ def test_upgrade_from_v115_keeps_rows_as_off(tmp_path: Path) -> None:
 
             assert conn.execute(
                 "SELECT MAX(version) FROM schema_versions"
-            ).fetchone() == (120,)
+            ).fetchone() == (121,)
             assert conn.execute(
                 "SELECT user_id, formal_single_name_cap FROM user_settings"
             ).fetchall() == [(1, None)]

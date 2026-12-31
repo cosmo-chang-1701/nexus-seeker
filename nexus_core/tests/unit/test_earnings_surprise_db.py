@@ -11,6 +11,7 @@ from database.fundamental_pipeline import (
     get_guidance_extraction,
     get_latest_earnings_surprise,
     get_latest_guidance_extraction,
+    get_recent_processed_earnings_surprises,
     save_earnings_surprise,
     save_earnings_surprises,
     save_eps_estimate_snapshots,
@@ -249,3 +250,22 @@ async def test_get_pending_earnings_surprise_keys_only_recent_pending() -> None:
     assert ("ZZPEND", "2026-Q3") not in get_pending_earnings_surprise_keys(
         now + timedelta(days=1)
     )
+
+
+@pytest.mark.asyncio
+async def test_recent_processed_earnings_surprises() -> None:
+    """只取 PROCESSED、財季新→舊，並受 limit 限制。"""
+    await save_earnings_surprises(
+        [
+            EarningsSurpriseDTO(symbol="RCNT", fiscal_period="2026-Q1"),
+            EarningsSurpriseDTO(symbol="RCNT", fiscal_period="2026-Q2"),
+            EarningsSurpriseDTO(
+                symbol="RCNT", fiscal_period="2026-Q3", status="PENDING"
+            ),
+            EarningsSurpriseDTO(symbol="OTHER", fiscal_period="2026-Q4"),
+        ]
+    )
+    records = get_recent_processed_earnings_surprises("rcnt", 2)
+    assert [r.fiscal_period for r in records] == ["2026-Q2", "2026-Q1"]
+    assert len(get_recent_processed_earnings_surprises("RCNT", 1)) == 1
+    assert get_recent_processed_earnings_surprises("NONE", 2) == []

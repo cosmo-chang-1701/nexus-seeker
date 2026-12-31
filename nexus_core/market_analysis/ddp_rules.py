@@ -343,6 +343,21 @@ def evaluate_technicals(
     )
 
 
+# --- 週期見頂 ---
+def is_cycle_peak(
+    strong_cyclical: bool, fwd_pe: Optional[float], eps_yoy: Optional[float]
+) -> bool:
+    """強週期股且 0 < Forward P/E < 10 且 EPS YoY > 150%；缺值回 False。"""
+    fwd, yoy = _finite(fwd_pe), _finite(eps_yoy)
+    return (
+        strong_cyclical
+        and fwd is not None
+        and 0 < fwd < CYCLE_PEAK_FWD_PE
+        and yoy is not None
+        and yoy > CYCLE_PEAK_EPS_YOY
+    )
+
+
 # --- 評分 ---
 def _above(value: Optional[float], reference: Optional[float]) -> bool:
     return value is not None and reference is not None and value > reference
@@ -403,15 +418,8 @@ def score_ddp(
     fwd = _finite(fwd_pe)
     growth = _finite(forward_growth)
     revision = _finite(revision_score_30d)
-    yoy = _finite(eps_yoy)
     high_pe = fwd is not None and fwd > HIGH_FWD_PE
-    cycle_peak = (
-        strong_cyclical
-        and fwd is not None
-        and 0 < fwd < CYCLE_PEAK_FWD_PE
-        and yoy is not None
-        and yoy > CYCLE_PEAK_EPS_YOY
-    )
+    cycle_peak = is_cycle_peak(strong_cyclical, fwd, eps_yoy)
 
     valuation = 0.0
     if not high_pe:
@@ -499,12 +507,13 @@ def score_ddp(
 
 
 # --- 分級 ---
-def classify_tier(technicals: DdpTechnicals, score: float) -> Tier:
+def classify_tier(technicals: DdpTechnicals, score: float, *, cycle_peak: bool) -> Tier:
     """ACTIONABLE 須趨勢、量能、相對強弱與分數全部成立。
 
+    週期見頂（is_cycle_peak）一律 WATCHLIST，不論分數。
     無 SPY 資料時略過相對強弱（以 tier_notes 註記）。
     """
-    if not technicals.ok:
+    if cycle_peak or not technicals.ok:
         return WATCHLIST
     trend_ok = (
         _above(technicals.close, technicals.ma20) and bool(technicals.ma20_rising)
