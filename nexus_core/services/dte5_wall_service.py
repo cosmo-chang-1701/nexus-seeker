@@ -245,6 +245,14 @@ async def load_dte5_call_wall(
     )
 
 
+def is_dte5_wall_effective(wall: Dte5Wall, adv_dollar_20d: float) -> bool:
+    """CallWall 是否非紙牆；`wall_gex` 以每 1% 計，須先還原成薄牆門檻的原始尺度。
+
+    所有消費 `Dte5Wall.wall_gex` 的薄牆判定都應經由本函式。
+    """
+    return wall.wall_gex / _PER_ONE_PCT >= thin_wall_threshold(adv_dollar_20d)
+
+
 async def _load_entry_wall(symbol: str, spot: float, trade_date: date) -> EntryWall:
     wall = await load_dte5_call_wall(symbol, spot, trade_date)
     if wall is None:
@@ -257,7 +265,7 @@ async def _load_entry_wall(symbol: str, spot: float, trade_date: date) -> EntryW
     if adv is None:
         _unavailable(symbol, "缺日均成交額，無法判定牆體深度")
         return EntryWall("MISSING")
-    if wall.wall_gex / _PER_ONE_PCT < thin_wall_threshold(adv):
+    if not is_dte5_wall_effective(wall, adv):
         _unavailable(symbol, f"CallWall {wall.call_wall} GEX 深度不足（紙牆）")
         return EntryWall("THIN")
     return EntryWall("OK", wall.call_wall, wall.expiries)

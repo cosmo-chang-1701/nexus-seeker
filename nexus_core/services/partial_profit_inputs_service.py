@@ -16,7 +16,6 @@ from typing import Any, Optional, TypeVar
 
 from database.cache import get_kv_cache_with_updated_at
 from market_analysis.gex_wall_depth import compute_adv_dollar_20d
-from market_analysis.index_microstructure import is_gex_wall_effective
 from market_analysis.push_engine.dte5_wall import select_dte5_expiries
 from market_analysis.push_engine.partial_profit import (
     PUT_BTO_MIN_DTE,
@@ -30,7 +29,7 @@ from market_analysis.sentiment.max_pain import get_unified_max_pain
 from market_analysis.sentiment.options_flow import calculate_skew
 from market_time import ny_tz
 from services import market_data_service
-from services.dte5_wall_service import load_dte5_call_wall
+from services.dte5_wall_service import is_dte5_wall_effective, load_dte5_call_wall
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +73,7 @@ async def _load_wall(symbol: str, spot: float, trade_date: date) -> Optional[Wal
         logger.info(f"[PartialProfit] {symbol} 缺日均成交額，CallWall 視為缺值")
         return None
     # 紙牆不具壓制力，也不能證明上方無牆：視為缺值
-    if not is_gex_wall_effective(wall.wall_gex, adv_dollar_20d=adv):
+    if not is_dte5_wall_effective(wall, adv):
         logger.info(
             f"[PartialProfit] {symbol} CallWall {wall.call_wall} GEX 深度不足，視為缺值"
         )

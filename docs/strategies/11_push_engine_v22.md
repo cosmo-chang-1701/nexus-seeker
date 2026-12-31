@@ -182,7 +182,7 @@ edge 的 CallWall 實際上只涵蓋最近一檔到期日（見 [`../microstruct
 | 突破偵測：`wall_break_events`、`prev_call_wall`、`original_call_wall`／`new_call_wall` 的段位條件與偽突破鎖、慢牛豁免的牆位上移、即期釘住一致性檢核、T+1 結構再核對 | edge（不變） |
 
 - **惰性載入**：只有牆位以外的閘門全部通過（或僅剩牆位幾何類否決）的標的才載入期權鏈（`ch1_needs_room_wall`、`ch4_needs_room_wall`、`ch4_path_c_needs_room_wall`、`t1_needs_room_wall` 以極遠牆試算）。未載入的列以近月牆記錄（通道 1）或不帶牆位（通道 4、T+1），兩者都不會因此出進場卡。
-- **缺值與紙牆（fail-closed）**：載入失敗、逾時、鏈過期或品質不足、20 日平均成交額取不到，視為缺值；牆的 Call GEX 低於 `thin_wall_threshold(ADV)` 視為紙牆。進場與 CC 賣出一律不出卡並記錄缺口原因，**不退回近月牆或進場時牆位**；T+1 只發 P2 觀察卡並列出缺口。`load_dte5_call_wall` 的 `wall_gex` 以每 1% 價格變動計，比較前除以 0.01 還原為薄牆門檻的原始尺度。
+- **缺值與紙牆（fail-closed）**：載入失敗、逾時、鏈過期或品質不足、20 日平均成交額取不到，視為缺值；牆的 Call GEX 低於 `thin_wall_threshold(ADV)` 視為紙牆。進場與 CC 賣出一律不出卡並記錄缺口原因，**不退回近月牆或進場時牆位**；T+1 只發 P2 觀察卡並列出缺口。`load_dte5_call_wall` 的 `wall_gex` 以每 1% 價格變動計，比較前除以 0.01 還原為薄牆門檻的原始尺度（`is_dte5_wall_effective()`，§2.28／§2.29 的紙牆檢核共用）。
 - **快取與時限**：同一（標的、交易日）快取 240 秒（`ENTRY_WALL_CACHE_TTL_SECONDS`）；牆位僅在現價不高於牆且較載入時下跌不超過 0.5% 時沿用，缺值／紙牆結果只沿用於相近的參考價。單一標的載入時限 20 秒（`ENTRY_WALL_LOAD_TIMEOUT_SECONDS`）。每次實際載入記錄累計的成功／缺值／紙牆次數。
 - **卡片**：進場卡第四項、CC 賣出卡第六項附「DTE≥5 CallWall $X（彙總到期日 …）」，通道 1 進場卡第六項的近月牆改標「近月新頂牆」；通道 1 P2 卡加一行目標牆基準。
 - **已知限制**：`/x` 仍顯示近月牆；通道 1 排序分數、影子評估、OpEx 重估與停用中的通道 3 仍用近月牆；通道 1 進場卡帳本的 `call_wall_at_entry` 照舊記近月牆（通道 4 的 `breakout_wall` 則記 DTE ≥ 5 天花板）。
@@ -1220,7 +1220,7 @@ $$
 
 | 觸發 | 條件 | 資料源 | 缺值（`MISSING`）條件 |
 | :--- | :--- | :--- | :--- |
-| 貼近 CallWall | $(W - C) / C < 1.5\%$（嚴格） | `load_dte5_call_wall`（DTE 5–45 前 4 個到期日） | 載入失敗、鏈過期或品質不足；20 日平均成交額取不到（不退回 \$500K 絕對下限）；`is_gex_wall_effective` 不成立的紙牆（門檻 $\max(500{,}000,\ 10^{-5} \times ADV \times 100)$） |
+| 貼近 CallWall | $(W - C) / C < 1.5\%$（嚴格） | `load_dte5_call_wall`（DTE 5–45 前 4 個到期日） | 載入失敗、鏈過期或品質不足；20 日平均成交額取不到（不退回 \$500K 絕對下限）；`is_dte5_wall_effective` 不成立的紙牆（`wall_gex` 除以 0.01 還原原始尺度後，低於門檻 $\max(500{,}000,\ 10^{-5} \times ADV \times 100)$；與 §2.9.1 同一份換算） |
 | 遠離 Max Pain | $(C - MP) / C \ge 15\%$ | `get_unified_max_pain`，到期日＝`select_dte5_expiries` 第一個（DTE ≥ 5），`max_cache_age_s` = 4 小時 | 降級、斷路（偏離超過 30%）、過期、`data_as_of` 缺值或非本交易日、回傳到期日不符 |
 | Skew 高分位 | 百分位 $\ge 90$ | `calculate_skew` | `is_fallback`、`error`、百分位缺值或越界、百分位母體為 `INTRADAY_FALLBACK` |
 | 重倉 PUT BTO | 既有重倉條件（≥ 5,000 口、排除避險／跨式／翻向／已穿越）且 DTE ≥ 14 | kv `uoa_{SYM}` | 快取不存在或非清單、寫入時間不是本交易日收盤前 60 分鐘之後、僅有的合格列缺可用 `dte` |

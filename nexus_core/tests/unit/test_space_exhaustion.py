@@ -16,7 +16,9 @@ import pytest
 from database import push_engine_state as push_state
 from database.core import get_migrations
 from market_analysis.push_engine import space_exhaustion as se
+from market_analysis.push_engine.dte5_wall import Dte5Wall
 from market_analysis.push_engine.sto_cap import StoCapRecord
+from services import partial_profit_inputs_service as wall_inputs
 from services import space_exhaustion_inputs_service as inputs
 
 MODE = push_state.MODE_DRY_RUN
@@ -278,6 +280,30 @@ async def test_snapshot_gap(frame_loader: AsyncMock) -> None:
     assert await inputs.load_daily_snapshot("NVDA", TODAY, bar, 5.0) is None
     frame_loader.side_effect = RuntimeError("boom")
     assert await inputs.load_daily_snapshot("NVDA", TODAY, bar, 5.0) is None
+
+
+# ── CallWall 紙牆檢核 ────────────────────────────────────────────────
+
+
+# `wall_gex` 以每 1% 計；20 日成交額 20 億 → 門檻 200 萬（原始尺度）＝每 1% 2 萬
+@pytest.mark.parametrize("gex,usable", [(19_999.0, False), (20_001.0, True)])
+async def test_load_wall_thin_threshold_restores_raw_units(
+    gex: float, usable: bool
+) -> None:
+    wall = Dte5Wall("NVDA", 110.0, gex, 100.0, TODAY, (date(2026, 12, 11),))
+    history = pd.DataFrame({"Close": [100.0] * 30, "Volume": [2e7] * 30})
+    with (
+        patch.object(
+            wall_inputs, "load_dte5_call_wall", new=AsyncMock(return_value=wall)
+        ),
+        patch.object(
+            wall_inputs.market_data_service,
+            "get_history_df",
+            new=AsyncMock(return_value=history),
+        ),
+    ):
+        loaded = await inputs.load_wall("NVDA", 100.0, TODAY, 5.0)
+    assert (loaded is not None) is usable
 
 
 # ── v119 與落庫 ──────────────────────────────────────────────────────

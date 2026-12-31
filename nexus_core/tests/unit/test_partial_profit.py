@@ -228,7 +228,8 @@ def _skew_result(**kwargs: Any) -> dict[str, Any]:
     return result
 
 
-def _wall(gex: float = 5e7) -> Dte5Wall:
+def _wall(gex: float = 50_000.0) -> Dte5Wall:
+    """`gex` 為 `load_dte5_call_wall` 的尺度（每 1% 價格變動）。"""
     return Dte5Wall("NVDA", 110.0, gex, SPOT, TODAY, (FAR,))
 
 
@@ -308,7 +309,8 @@ async def test_exception_is_missing_and_isolated(
     assert sum(v is None for v in values) == 1
 
 
-@pytest.mark.parametrize("gex,usable", [(499_999.0, False), (500_000.0, True)])
+# 絕對下限 500K 為原始尺度（每 100%），換成每 1% 即 5,000
+@pytest.mark.parametrize("gex,usable", [(4_999.0, False), (5_000.0, True)])
 async def test_paper_thin_wall_is_missing(
     sources: dict[str, Any], gex: float, usable: bool
 ) -> None:
@@ -316,11 +318,11 @@ async def test_paper_thin_wall_is_missing(
     assert ((await _load()).wall is not None) is usable
 
 
-@pytest.mark.parametrize("gex,usable", [(1_900_000.0, False), (2_100_000.0, True)])
+@pytest.mark.parametrize("gex,usable", [(19_999.0, False), (20_001.0, True)])
 async def test_wall_threshold_scales_with_adv(
     sources: dict[str, Any], gex: float, usable: bool
 ) -> None:
-    # 20 日成交額 20 億 → 門檻 1e-5 x ADV x 100 = 200 萬
+    # 20 日成交額 20 億 → 門檻 1e-5 x ADV x 100 = 200 萬（原始尺度）＝每 1% 2 萬
     sources["market"].get_history_df.return_value = _history(2e9 / SPOT)
     sources["wall"].return_value = _wall(gex)
     assert ((await _load()).wall is not None) is usable
