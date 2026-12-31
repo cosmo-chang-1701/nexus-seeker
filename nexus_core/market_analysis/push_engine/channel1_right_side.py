@@ -26,6 +26,7 @@ from market_analysis.push_engine.ch1_mechanisms import (
 )
 from market_analysis.push_engine.clock import CONFIRMATION_WINDOW_ET, is_within, to_et
 from market_analysis.push_engine.common import (
+    MAX_PAIN_MAX_PREMIUM_PCT,
     DataQuality,
     EntryEvaluation,
     EntryKind,
@@ -209,6 +210,7 @@ def _result(
         rr=rr,
         max_loss_pct_nav=None,
         max_pain_premium_pct=premium,
+        max_pain_limit_pct=MAX_PAIN_MAX_PREMIUM_PCT["CH1"],
         breakout_wall=inputs.original_call_wall if stage == 2 else None,
         new_call_wall=new_cw,
         reasons=tuple(reasons),

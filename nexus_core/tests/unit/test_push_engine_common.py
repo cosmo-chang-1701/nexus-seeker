@@ -173,7 +173,7 @@ def test_known_earnings_no_note() -> None:
 
 @pytest.mark.parametrize(
     "channel,spot,mp",
-    [("CH1", 4.37, 3.8), ("STAGE0", 4.37, 3.8), ("RS_LEADER", 1.60, 1.28)],
+    [("CH1", 20.8, 17.68), ("STAGE0", 22.0, 18.7), ("RS_LEADER", 1.60, 1.28)],
 )
 def test_exact_boundary_float_noise_passes(
     channel: Channel, spot: float, mp: float
@@ -200,15 +200,18 @@ def test_invalid_spot_reason() -> None:
     ],
 )
 def test_max_pain_thresholds(channel: Channel, mp_pct: float, vetoed: bool) -> None:
-    spot = 100.0 + mp_pct
-    passed, reasons = _veto(channel, spot=spot)
+    # RS_LEADER 以 Max Pain（100）為分母，其餘以現價（100）為分母
+    if channel == "RS_LEADER":
+        passed, reasons = _veto(channel, spot=100.0 + mp_pct)
+    else:
+        passed, reasons = _veto(channel, spot=100.0, max_pain=100.0 - mp_pct)
     assert passed is (not vetoed)
     if vetoed:
         assert "Max Pain 正乖離" in reasons[0]
 
 
 def test_max_pain_reason_text() -> None:
-    _, reasons = _veto("CH1", spot=119.4)
+    _, reasons = _veto("CH1", spot=100.0, max_pain=80.6)
     assert reasons == ("Max Pain 正乖離 +19.4%（通道 1 上限 15.0%）",)
 
 
@@ -254,7 +257,8 @@ def test_premium_in_result() -> None:
         today_et=TODAY,
         quality=GOOD,
     )
-    assert r.max_pain_premium_pct == pytest.approx(10.0)
+    assert r.max_pain_premium_pct == pytest.approx(100.0 / 11.0)
+    assert r.max_pain_limit_pct == 15.0
     assert max_pain_premium_pct(100.0, None) is None
     assert max_pain_premium_pct(90.0, 100.0) == pytest.approx(-10.0)
 

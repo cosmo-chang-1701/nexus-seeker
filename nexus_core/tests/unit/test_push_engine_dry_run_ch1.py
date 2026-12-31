@@ -1554,6 +1554,60 @@ async def test_ch4_runtime_dual_resonance_entry_regime_a_and_deep_b(
     assert call_b.kwargs["dedup_key"] == "push_live_ch4_p1_1_MSFT_2026-12-02"
 
 
+@pytest.mark.parametrize("hang", [False, True])
+async def test_ch4_runtime_scan_wires_low_20d_and_timeout_keeps_18pct(
+    c: Ch1Harness, hang: bool
+) -> None:
+    """實盤掃描把 20 日低點傳進 Ch4Inputs；讀取逾時時 Max Pain 上限維持 18%。"""
+    c.non_boxx_equity = 0.0
+    c.snapshot_fields = {
+        "spot": 100.0,
+        "atr_15m": 1.0,
+        "call_wall": 108.0,
+        "stock_gamma_flip": 95.0,
+        "structure_invalidation": 97.0,
+        "session_vwap": 99.0,
+        "momentum": MomentumSnapshot(w=-1.0, d3=-0.5, d=1.0, m65=0.8, m15=0.3),
+        "max_pain": 80.0,  # 偏離 20%：僅 22% 上限可放行
+    }
+
+    async def _low(symbol: str, trade_date: date) -> float:
+        if hang:
+            await asyncio.sleep(30)
+        return 95.0
+
+    seen: list[tuple[Any, Any]] = []
+    real_ch4 = ch1.evaluate_channel4
+
+    def _spy(inputs: Any, *args: Any, **kwargs: Any) -> Any:
+        result = real_ch4(inputs, *args, **kwargs)
+        seen.append((inputs, result))
+        return result
+
+    # 只在逾時情境縮短逾時，避免正常情境受機器速度影響
+    timeout = 0.2 if hang else ch1.CH1_ACCOUNT_TIMEOUT_SECONDS
+    with (
+        patch(f"{N}.load_low_20d", side_effect=_low) as load,
+        patch(f"{N}.CH1_ACCOUNT_TIMEOUT_SECONDS", timeout),
+        patch(f"{N}.evaluate_channel4", side_effect=_spy),
+        patch(f"{N}.evaluate_channel1", side_effect=real_evaluate_channel1),
+    ):
+        await run(c, WED, 11, 45)
+
+    load.assert_awaited_once_with("NVDA", WED)
+    assert len(seen) == 1
+    inputs, result = seen[0]
+    assert inputs.low_20d == (None if hang else 95.0)
+    assert result.max_pain_limit_pct == (18.0 if hang else 22.0)
+    rows = c.base.log_entries(ch1.EVENT_CH4)
+    if hang:
+        assert result.status == "VETOED"
+        assert rows == []
+    else:
+        assert result.status == "ENTRY"
+        assert "(≤22% PASS)" in rows[0]["payload"]["card"]["items"][4]
+
+
 async def test_ch4_runtime_scan_skips_nav_when_prechecks_fail(c: Ch1Harness) -> None:
     """動能預檢未通過（m65 <= 0 且 D <= 0）時，不得額外呼叫 need_nav=True。"""
     c.non_boxx_equity = 0.0

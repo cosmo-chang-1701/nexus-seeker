@@ -369,6 +369,7 @@ def _compliance_line(
     channel: Optional[str],
     premium_pct: Optional[float],
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    limit_pct: Optional[float] = None,
 ) -> str:
     parts: list[str] = []
     tier2 = compliance.tier2
@@ -395,14 +396,14 @@ def _compliance_line(
         parts.extend(_tier2_parts(tier2))
     if channel == "CH4":
         parts.append(f"通道 4 持有 {compliance.ch4_count}/{CH4_MAX_ACTIVE}")
-        limit = CH4_MAX_PAIN_MAX_DEVIATION_PCT
+        limit = CH4_MAX_PAIN_MAX_DEVIATION_PCT if limit_pct is None else limit_pct
         if premium_pct is None or not math.isfinite(premium_pct):
             parts.append(f"Max Pain 偏離 {MISSING_TEXT}（≤{limit:.0f}% 無法判定）")
         else:
             verdict = "PASS" if premium_pct <= limit + MAX_PAIN_PREMIUM_EPS else "FAIL"
             parts.append(f"Max Pain 偏離 {premium_pct:+.1f}% (≤{limit:.0f}% {verdict})")
     elif channel is not None and channel in MAX_PAIN_MAX_PREMIUM_PCT:
-        limit = MAX_PAIN_MAX_PREMIUM_PCT[channel]
+        limit = MAX_PAIN_MAX_PREMIUM_PCT[channel] if limit_pct is None else limit_pct
         if premium_pct is None or not math.isfinite(premium_pct):
             parts.append(f"Max Pain 乖離 {MISSING_TEXT}（≤{limit:.0f}% 無法判定）")
         else:
@@ -759,6 +760,7 @@ def build_p1_card(
         channel=evaluation.channel,
         premium_pct=evaluation.max_pain_premium_pct,
         profile=profile,
+        limit_pct=evaluation.max_pain_limit_pct,
     )
     tag = _ENTRY_KIND_TAG.get(evaluation.entry_kind or "")
     if isinstance(evaluation, Ch4Evaluation) and evaluation.momentum_path_a:

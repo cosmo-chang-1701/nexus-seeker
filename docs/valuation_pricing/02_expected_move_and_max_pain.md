@@ -235,6 +235,15 @@ $$\text{Spread\%} = \frac{\text{target} - \text{spot}}{\text{spot}} \times 100$$
 6. **7 日 1σ 區間與 $\sqrt{7/\text{DTE}}$ 近似值註記**：面板欄位為 `7日 1σ 區間: $lo ~ $hi (±$em…)`。跨式 EM 以 $\sqrt{7/\text{DTE}}$ 由 DTE $\in [2,14]$ 的到期日外推為 7 日（§5.2），本質是近似；7 天內（`events_within(catalysts, 168)`）有關鍵事件（非農、CPI、FOMC、ISM、PCE、財報）時，後綴加 `，近似值，含 {A/B…} 集中波動風險`（名稱以「/」連接），提醒事件日集中波動使平方根時間縮放失真。區間以 `expected_move_context.reference_price`（沒有則用面板 spot）為中心；中心價與面板 spot 相差超過 $\$0.005$ 時加 `，基準 {盤前現價|現價|前日收盤價} $x`：`reference_label` 為「現價」時依時段標 `盤前現價`（盤前）或 `現價`（其他時段），否則標 `前日收盤價`。IV 有值但週度 EM 缺值或 $\le 0$ 時整行不印，改在 ℹ️ 折疊列加 `7日 1σ 區間`（IV 本身缺值時只加 `市場 IV`）。事件加載（`event_loading_applied`）且沒有 `straddle_implied_iv` 時，EM 由 IV 推得（$\text{EM} \propto \text{IV}$），/x 將 EM 除以引擎的事件加載倍數（1.4，見 `iv_metrics._should_apply_event_loading()`）還原（見 [`04_ivr_regime_and_seller_lockout.md`](04_ivr_regime_and_seller_lockout.md) §5.4）；有跨式反推 IV 時 EM 不受 ×1.4 影響。引擎端的 ×1.4 行為與 IVR／推播的使用**不變**。
 7. **遠月痛點快照年齡後綴（僅呈現）**：📌 句中的週選／月線痛點若來自快照（`month_max_pains` 項目帶 `snapshot_age_s` 鍵），標籤後無空格追加後綴：值為 `None` → `(快照)`；小於 3600 秒 → `(快照{max(1, round(age/60))}m)`；其餘 → `(快照{max(1, round(age/3600))}h)`，例如 `月線 OpEx 10-16(快照13m)`。沒有該鍵（即時列）與頭條 fallback 不加後綴。資料來源：`/x` 深度分析對 30 天內到期日，除「最近一個未結算」到期日（`dte == 0` 且美東時間已達 `_EXPIRY_SETTLE_HOUR_ET` 者視為已結算，與 `nearest_weekly_and_monthly` 同規則）仍即時計算外，其餘到期日改走 edge 快照（`max_cache_age_s = 1800` 秒）；`snapshot_age_s` 由 `time.time() - data_as_of` 計算，小於 60 秒視同即時而省略該鍵，`data_as_of` 缺失（年齡未知）為 `None`。同理 `fetch_gaps`（欄位代號 → `cooldown`／`timeout`／`queue_full`／`busy`）會在 ℹ️ 折疊列最前面標示「排隊逾時：IV·UOA」等缺欄原因；僅呈現，不進 `data_fail_closed_reasons`、進場閘門或 Kelly。
 
+### 5.8 進場閘門的 Max Pain 到期日與偏離口徑（推播引擎與 /x）
+
+進場閘門看的痛點與面板頭條痛點是兩個不同的值。
+
+1. **到期日**：`entry_max_pain_expiry()` 取 `select_dte5_expiries` 的第一個到期日（日曆 DTE $\in [5, 45]$）。週一至週五都不使用只剩 DTE $< 5$ 的本週到期日。
+2. **缺值**：沒有合格到期日、該到期日算不出痛點、或 30% 斷路時一律否決，不退回更近的到期日。`_calculate_max_pain_raw` 對超過 30 天的到期日不計算痛點，因此只有月選的標的在下一個月選超過 30 天的那幾天會被否決。
+3. **偏離口徑**：通道 1、第 0 段與通道 4 用現價分母 $(S - MP) / S$；通道 1／第 0 段上限 15%，通道 4 路徑 A／B 上限 18%，現價 $\le$ 20 日低點 $\times 1.12$ 時為 22%（低點缺值用 18%）；通道 3 仍用 $(S - MP) / MP \le 25\%$。完整定義見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.9。
+4. **/x**：通道路由的 Max Pain 否決自月內痛點列（`month_max_pains`）取同一到期日，套用同一 20 日低點上限，列降級（`is_degraded` 或 `is_stale`）即否決；路由明細顯示該值與到期日。面板頭條 Max Pain、月內痛點列與磁吸判讀（§1.3、§5.2a）的到期日規則不變。
+
 ## 6. 核心程式碼檔案路徑關聯
 
 - **預期波幅雙軌計算引擎**:

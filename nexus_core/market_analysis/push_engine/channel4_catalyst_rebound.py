@@ -6,7 +6,7 @@
   體制 B 深負（< -1.0%，未達體制 C）在 VTS ≤ 1.00 且 MDD 健康時開放減半零股額度
   （名目 ≤ 4.0% NAV、單筆風險 ≤ 0.20% NAV）；VTS > 1.00（期限倒掛）或體制 C 一律封鎖。
 - 兩條准入路徑（皆須 (+) LONG_GAMMA、15m > 0、站上當日 VWAP、有效天花板空間 ≥ 2.0%、
-  至第一道目標牆 R/R ≥ 1.00x、Max Pain 偏離 ≤ 18.0%；兩者皆成立時取 B）：
+  至第一道目標牆 R/R ≥ 1.00x、Max Pain 偏離 ≤ 18.0%（現價 ≤ 20 日低點 × 1.12 時 ≤ 22.0%）；兩者皆成立時取 B）：
   - B 短線雙週期反轉共振：65m > 0 且 15m > 0（豁免 W／3D 負值）。
   - A 日線動能：D > 0、綠點或由負收斂轉強，且 15m > 0（不要求 65m）。
   進場型態皆為 `CH4_DUAL_RESONANCE`。可驗證催化劑僅作標註，不作准入條件。
@@ -62,6 +62,7 @@ from market_analysis.push_engine.common import (
     EntryStatus,
     MomentumSnapshot,
     ch4_breakeven_trigger_pct,
+    ch4_max_pain_limit_pct,
     evaluate_common_vetoes,
     gap_shock_loss_pct_of_nav,
     max_pain_deviation_from_price_pct,
@@ -223,6 +224,8 @@ class Ch4Inputs:
     macro_events: tuple[MacroEvent, ...] = ()
     calendar_known: bool = True
     is_trading_day: Optional[Callable[[date], bool]] = None
+    # 近 20 個已收盤交易日最低價；缺值時 Max Pain 上限固定 18%
+    low_20d: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -398,6 +401,7 @@ def _result(
     ch4_reduced_sizing: bool = False,
     momentum_path_a: bool = False,
     ch4_path: Optional[Ch4Path] = None,
+    max_pain_limit: Optional[float] = None,
 ) -> EntryEvaluation:
     entry = status == "ENTRY"
     vwap_val = (
@@ -422,6 +426,7 @@ def _result(
         rr=rr,
         max_loss_pct_nav=max_loss if entry else None,
         max_pain_premium_pct=premium,
+        max_pain_limit_pct=max_pain_limit,
         breakout_wall=breakout_wall,
         new_call_wall=new_call_wall,
         reasons=tuple(reasons),
@@ -568,6 +573,7 @@ def evaluate_channel4(
         earnings_date=inputs.earnings_date,
         today_et=today_et,
         quality=inputs.quality,
+        ch4_limit_pct=ch4_max_pain_limit_pct(inputs.spot, inputs.low_20d),
     )
     reasons: list[str] = list(veto.reasons)
     notes: list[str] = [*macro_notes, *veto.notes]
@@ -734,6 +740,7 @@ def evaluate_channel4(
             reward=reward,
             rr=rr,
             premium=veto.max_pain_premium_pct,
+            max_pain_limit=veto.max_pain_limit_pct,
             new_call_wall=ceiling,
             sto_cap_status=sto_status,
             sto_cap_strike=sto_strike,
@@ -775,6 +782,7 @@ def evaluate_channel4(
             reward=reward,
             rr=rr,
             premium=veto.max_pain_premium_pct,
+            max_pain_limit=veto.max_pain_limit_pct,
             new_call_wall=ceiling,
             sto_cap_status=sto_status,
             sto_cap_strike=sto_strike,
@@ -852,6 +860,7 @@ def evaluate_channel4(
         rr=rr,
         max_loss=sizing.risk_pct_nav,
         premium=veto.max_pain_premium_pct,
+        max_pain_limit=veto.max_pain_limit_pct,
         new_call_wall=ceiling,
         high_price_bridge=bridge,
         sto_cap_status=sto_status,
@@ -879,6 +888,7 @@ def _path_c_result(
     rr: Optional[float] = None,
     max_loss: Optional[float] = None,
     premium: Optional[float] = None,
+    max_pain_limit: Optional[float] = None,
     new_call_wall: Optional[float] = None,
     sto_cap_status: Optional[str] = None,
     sto_cap_strike: Optional[float] = None,
@@ -903,6 +913,7 @@ def _path_c_result(
         rr=rr,
         max_loss_pct_nav=max_loss if entry else None,
         max_pain_premium_pct=premium,
+        max_pain_limit_pct=max_pain_limit,
         breakout_wall=None,
         new_call_wall=new_call_wall,
         reasons=tuple(reasons),
@@ -1155,18 +1166,18 @@ def evaluate_channel4_path_c(
 
     # 14 Max Pain
     dev = max_pain_deviation_from_price_pct(spot, inputs.max_pain)
+    # 路徑 C 上限只看距 T0 天數，不套用 20 日低點放寬
+    mp_limit = (
+        CH4_PATH_C_MAX_PAIN_EARLY_PCT
+        if day is not None and day <= 1
+        else CH4_MAX_PAIN_MAX_DEVIATION_PCT
+    )
     if q.max_pain_degraded:
         reasons.append("資料否決：Max Pain 資料降級")
     elif dev is None:
         reasons.append("資料否決：Max Pain 缺失")
-    else:
-        limit = (
-            CH4_PATH_C_MAX_PAIN_EARLY_PCT
-            if day is not None and day <= 1
-            else CH4_MAX_PAIN_MAX_DEVIATION_PCT
-        )
-        if dev > limit + MAX_PAIN_PREMIUM_EPS:
-            reasons.append(f"Max Pain 正乖離 {dev:+.1f}%（路徑 C 上限 {limit:.1f}%）")
+    elif dev > mp_limit + MAX_PAIN_PREMIUM_EPS:
+        reasons.append(f"Max Pain 正乖離 {dev:+.1f}%（路徑 C 上限 {mp_limit:.1f}%）")
 
     # 15 停損：max(一般停損, VWAP − 0.5×ATR15)
     stop_price: Optional[float] = None
@@ -1227,6 +1238,7 @@ def evaluate_channel4_path_c(
             reward=reward,
             rr=rr,
             premium=dev,
+            max_pain_limit=mp_limit,
             new_call_wall=ceiling,
             sto_cap_status=sto_status,
             sto_cap_strike=sto_strike,
@@ -1266,6 +1278,7 @@ def evaluate_channel4_path_c(
             reward=reward,
             rr=rr,
             premium=dev,
+            max_pain_limit=mp_limit,
             new_call_wall=ceiling,
             sto_cap_status=sto_status,
             sto_cap_strike=sto_strike,
@@ -1322,6 +1335,7 @@ def evaluate_channel4_path_c(
         rr=rr,
         max_loss=sizing.risk_pct_nav,
         premium=dev,
+        max_pain_limit=mp_limit,
         new_call_wall=ceiling,
         sto_cap_status=sto_status,
         sto_cap_strike=sto_strike,

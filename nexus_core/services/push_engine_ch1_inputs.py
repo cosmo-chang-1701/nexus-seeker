@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
@@ -33,7 +34,12 @@ from market_analysis import (
 )
 from market_analysis.option_expiry_calendar import monthly_opex_date
 from market_analysis.push_engine.clock import to_et
-from market_analysis.push_engine.common import MomentumSnapshot, momentum_from_matrix
+from market_analysis.push_engine.common import (
+    CH4_LOW_LOOKBACK_SESSIONS,
+    MomentumSnapshot,
+    momentum_from_matrix,
+)
+from market_analysis.push_engine.dte5_wall import select_dte5_expiries
 from market_analysis.push_engine.entry_geometry import ch1_structure_invalidation
 from market_analysis.push_engine.sto_cap import StoCapRecord
 from market_analysis.sentiment import max_pain as max_pain_module
@@ -53,6 +59,8 @@ _FUTURE_TS_TOLERANCE_SECONDS = 60.0
 _SUPPORT_TOUCH_MAX_DIST_PCT = 1.5
 _SMA60_WINDOW = 60
 _LOWER_WICK_BODY_MULT = 1.5
+# 20 日低點：最新已收盤 K 棒距交易日超過此日曆天數視為過期
+_LOW_MAX_BAR_AGE_DAYS = 7
 
 
 @dataclass(frozen=True)
@@ -208,6 +216,46 @@ def next_monthly_target(today_et: date) -> Optional[date]:
     except Exception as e:
         logger.warning(f"月選到期日計算失敗: {e}")
     return None
+
+
+# ── Max Pain 到期日與 20 日低點 ─────────────────────────────────────────
+def entry_max_pain_expiry(expiries: Iterable[str], trade_date: date) -> Optional[date]:
+    """進場閘門的 Max Pain 到期日：`select_dte5_expiries` 的第一個；沒有時 None。"""
+    selected = select_dte5_expiries(expiries, trade_date)
+    return selected[0] if selected else None
+
+
+def low_20d_from_daily_df(df_daily: Any, trade_date: date) -> Optional[float]:
+    """交易日之前 20 個已收盤交易日的最低價；樣本不足、過期或含無效值時 None。"""
+    try:
+        if df_daily is None or df_daily.empty:
+            return None
+        prior = df_daily[df_daily.index.date < trade_date].sort_index()
+        if prior.empty:
+            return None
+        if (trade_date - prior.index[-1].date()).days > _LOW_MAX_BAR_AGE_DAYS:
+            return None
+        lows = prior["Low"].tail(CH4_LOW_LOOKBACK_SESSIONS)
+        if len(lows) < CH4_LOW_LOOKBACK_SESSIONS:
+            return None
+        values = [float(v) for v in lows]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) and v > 0 for v in values):
+        return None
+    return min(values)
+
+
+async def load_low_20d(symbol: str, trade_date: date) -> Optional[float]:
+    """自既有日線快取取 20 日低點（只供通道 4 候選使用）；失敗為 None。"""
+    try:
+        df_daily = await market_data_service.get_history_df(
+            symbol, period="1y", interval="1d"
+        )
+    except Exception as e:
+        logger.warning(f"[{symbol}] 20 日低點日線讀取失敗: {e}")
+        return None
+    return low_20d_from_daily_df(df_daily, trade_date)
 
 
 # ── GEX ───────────────────────────────────────────────────────────────
@@ -507,16 +555,25 @@ async def load_ch1_market_snapshot(
     max_pain: Optional[float] = None
     max_pain_degraded = True
     try:
-        result = await max_pain_module.get_unified_max_pain(symbol)
-        max_pain = _positive(result.get("max_pain"))
-        max_pain_degraded = bool(result.get("is_degraded")) or bool(
-            result.get("is_stale")
-        )
-        if max_pain is None:
-            if result.get("circuit_breaker_triggered"):
-                gaps.append("痛點嚴重過熱（偏離超出 30% 斷路器）")
-            else:
-                gaps.append("Max Pain 缺失")
+        expiries = await market_data_service.get_all_option_expiries(symbol)
+        expiry = entry_max_pain_expiry(expiries or [], today)
+        if expiry is None:
+            # 不得退回本週到期日：沒有 DTE ≥ 5 的痛點即視為缺失
+            max_pain_degraded = False
+            gaps.append("Max Pain 缺失")
+        else:
+            result = await max_pain_module.get_unified_max_pain(
+                symbol, expiry=expiry.isoformat()
+            )
+            max_pain = _positive(result.get("max_pain"))
+            max_pain_degraded = bool(result.get("is_degraded")) or bool(
+                result.get("is_stale")
+            )
+            if max_pain is None:
+                if result.get("circuit_breaker_triggered"):
+                    gaps.append("痛點嚴重過熱（偏離超出 30% 斷路器）")
+                else:
+                    gaps.append("Max Pain 缺失")
     except Exception as e:
         max_pain, max_pain_degraded = None, True
         _failed("Max Pain ", e)

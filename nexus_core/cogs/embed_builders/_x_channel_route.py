@@ -16,8 +16,8 @@ from typing import Any, Optional
 from cogs.embed_builders._x_track_gate import ChannelRouteGate
 from market_analysis.push_engine.common import (
     CH4_MAX_ACTIVE,
-    CH4_MAX_PAIN_MAX_DEVIATION_PCT,
     MAX_PAIN_PREMIUM_EPS,
+    ch4_max_pain_limit_pct,
     max_pain_deviation_from_price_pct,
 )
 from market_analysis.push_engine.entry_geometry import (
@@ -134,9 +134,11 @@ def _ch4_max_pain(
     degraded: bool,
     breaker: bool = False,
     breaker_pct: Optional[float] = None,
+    low_20d: Optional[float] = None,
+    expiry: Optional[date] = None,
 ) -> tuple[Optional[str], str]:
     """通道 4 Max Pain 否決（與實盤共同否決同一公式）：(阻擋原因, 🔐 明細行)。"""
-    limit = CH4_MAX_PAIN_MAX_DEVIATION_PCT
+    limit = ch4_max_pain_limit_pct(spot, _finite(low_20d))
     level = _positive(max_pain)
     premium = max_pain_deviation_from_price_pct(spot, level)
     reason: Optional[str] = None
@@ -156,8 +158,9 @@ def _ch4_max_pain(
         reason = f"Max Pain 正乖離 {premium:+.1f}%（通道 4 上限 {limit:.1f}%）"
     if reason is not None:
         return reason, f"Max Pain: ⛔ {reason}"
+    due = "" if expiry is None else f"（{expiry:%m-%d} 到期）"
     return None, (
-        f"Max Pain: {_money(level)}｜偏離 {premium:+.1f}%（上限 +{limit:.1f}%）通過"
+        f"Max Pain: {_money(level)}{due}｜偏離 {premium:+.1f}%（上限 +{limit:.1f}%）通過"
     )
 
 
@@ -296,10 +299,13 @@ def build_channel_route(
     max_pain_breaker: bool = False,
     max_pain_breaker_pct: Optional[float] = None,
     ch4_active_ticker: Optional[str] = None,
+    low_20d: Optional[float] = None,
+    max_pain_expiry: Optional[date] = None,
 ) -> Optional[XChannelRoute]:
     """回傳路由結果；負 Gamma、未站上 Flip 或體制不放行時回 None。
 
     `atr_15m` 僅接受真實 15m ATR（不得傳入由日線折算的備援值）。
+    `max_pain*` 須為進場閘門到期日（DTE ≥ 5 第一個）的值，不是面板頭條痛點。
     """
     s = _positive(spot)
     net = _finite(net_gex)
@@ -381,7 +387,13 @@ def build_channel_route(
     mp_line: Optional[str] = None
     if channel == "CH4":
         mp_reason, mp_line = _ch4_max_pain(
-            s, max_pain, max_pain_degraded, max_pain_breaker, max_pain_breaker_pct
+            s,
+            max_pain,
+            max_pain_degraded,
+            max_pain_breaker,
+            max_pain_breaker_pct,
+            low_20d=low_20d,
+            expiry=max_pain_expiry,
         )
     exempt = paths is not None and (paths.path_a or paths.path_b)
     # 通道 4 單一部位：任何持有中的 CH4（含本標的）皆阻擋，與實盤否決一致
