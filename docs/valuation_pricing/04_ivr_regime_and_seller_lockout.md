@@ -68,7 +68,9 @@ $$\text{Strategy Routing} \leftarrow \text{"🔴禁賣Put"}$$
 
 此標示僅禁止賣 Put（CSP／裸賣 Put／Put 信用價差）；對已持有現股賣出的 Covered Call 允許。
 
-**雷達賣方標籤的完整順序（呈現層，第一個符合者勝出）**：① 倒掛（財報 $\le$ 14 天 → `⚠️財報事件期`，否則 `⚠️總經事件防禦期`）；② `is_neg_gamma` → `🔴禁賣Put`；③ IVR $< 15\%$ → `🔴CSP 禁售`；④ IVR 缺值 → `⚪IVR 資料不足`；⑤ 財報 $\le$ 14 天 → `⚠️財報事件期`；⑥ PutWall 淨 GEX $< 0$（助跌區）→ `⚠️牆助跌`；⑦ 其餘 → `🟢適宜賣方`。⑤⑥ 兩個標籤只改呈現，不接任何閘門：賣 Put 在財報前是對跳空的押注，PutWall 在助跌區時並非承接。
+**雷達賣方標籤的完整順序（呈現層，第一個符合者勝出）**：① 倒掛（財報 $\le$ 14 天 → `⚠️財報事件期`，否則 `⚠️總經事件防禦期`）；② `is_neg_gamma` → `🔴禁賣Put`；③ IVR $< 15\%$ → `🔴CSP 禁售`；④ IVR 缺值 → `⚪IVR 資料不足`；⑤ 財報 $\le$ 14 天 → `⚠️財報事件期`；⑥ GEX 缺值（`gex_missing`、原始 `net_gex` 缺值，或無有效 PutWall）→ `⚪GEX 資料不足`；⑦ IVR $> 80\%$ → `⚠️高IV禁賣Put`（持股 Covered Call 不在禁止之列）；⑧ PutWall 淨 GEX $< 0$（助跌區）→ `⚠️牆助跌`；⑨ 其餘 → `🟢適宜賣方`。這些標籤只改呈現，不接任何閘門：賣 Put 在財報前是對跳空的押注，PutWall 在助跌區時並非承接。
+
+**觸及 Call Wall 的雷達文句**：只有在賣 Put 禁令未成立時才寫「Sell Put 獲利落袋」；禁令成立（`is_neg_gamma`、GEX 缺值、IVR 未知或 $> 80\%$、財報 $\le$ 14 天）時只寫「獲利落袋」。
 
 ---
 
@@ -90,12 +92,14 @@ flowchart TD
     IVRCSPGate -- 是 --> LockCSP["🔴 CSP 禁售<br/>權利金價值過低，不符風險報酬比"]
     IVRCSPGate -- 否 --> EarnWallCheck{"財報 14 天內?<br/>PutWall 淨 GEX < 0?<br/>（任何 IVR >= 15% 皆適用）"}
     EarnWallCheck -- 財報 --> EarnLabel["⚠️ 財報事件期"]
-    EarnWallCheck -- 牆助跌 --> WallLabel["⚠️ 牆助跌"]
-    EarnWallCheck -- 皆否 --> IVRRangeCheck{IV Rank 區間劃分}
+    EarnWallCheck -- 牆助跌且 GEX 完整、IVR <= 80% --> WallLabel["⚠️ 牆助跌"]
+    EarnWallCheck -- 皆否 --> GexKnownCheck{"GEX 資料完整?"}
+    GexKnownCheck -- 否 --> GexUnknownLabel["⚪ GEX 資料不足"]
+    GexKnownCheck -- 是 --> IVRRangeCheck{IV Rank 區間劃分}
 
     IVRRangeCheck -->|15% <= IVR <= 80%| NormalSeller["🟢 適宜賣方<br/>推薦: CSP / Covered Call"]
-    IVRRangeCheck -->|80% < IVR <= 90%| BubbleDefense["⚠️ 高 IV 泡沫防禦<br/>嚴禁單腿買方 / 持股僅限 Covered Call，未持股觀望"]
-    IVRRangeCheck -->|IVR > 90%| ExtremePanic["🟥 極端恐慌階梯<br/>啟動 VIX 重砲/All-in 戰情階梯審計"]
+    IVRRangeCheck -->|80% < IVR <= 90%| BubbleDefense["⚠️ 高IV禁賣Put<br/>高 IV 泡沫防禦<br/>嚴禁單腿買方 / 持股僅限 Covered Call，未持股觀望"]
+    IVRRangeCheck -->|IVR > 90%| ExtremePanic["⚠️ 高IV禁賣Put<br/>🟥 極端恐慌階梯<br/>啟動 VIX 重砲/All-in 戰情階梯審計"]
 ```
 
 ---
@@ -142,6 +146,10 @@ elif iv_rank_val is None:
     iv_strategy_str = "⚪IVR 資料不足"
 elif earnings_soon:
     iv_strategy_str = "⚠️財報事件期"
+elif gex_unknown:
+    iv_strategy_str = "⚪GEX 資料不足"
+elif iv_rank_val > 80.0:
+    iv_strategy_str = "⚠️高IV禁賣Put"
 elif pw_class == "助跌":
     iv_strategy_str = "⚠️牆助跌"
 else:
@@ -192,7 +200,10 @@ migration v088（v1.14.1）清空 `historical_iv` 後，IVR 需累積 `min_histo
 | 波動率偵測（`volatility_inspector.py`） | 低 IV 但財報 7 天內：觀望 |
 | 批次雷達建議（`market_embeds.py`） | 跌破 PutWall 且 IVR ≥ 80%（無護航網）：暫泊 VOO 或僅以持股 Covered Call 防禦 |
 | 事件風險文案（`intraday_pipeline/events.py`、`event_monitor.py`） | 單腿保護性 Put 或觀望 |
-| `compute_realtime_insights()` | 低 IVR 僅單腿 Long Call／Long Put；多頭籌碼共振僅分批逢低吸納 |
+| `WatchlistRiskController.process_metrics()`（`risk_engine/nro.py`） | 現價 ≤ Phase 1 時：$65\% < \text{IVR} \le 80\%$ 才建議 CSP；IVR > 80% 改為觀望（未持股觀望，已持股僅考慮 Covered Call），警示仍為黃燈（倒掛時照舊升為紅燈觀望） |
+| 雷達賣 Put 禁令（`intraday_pipeline/evaluation.py`，位於背離閘門之前） | 已給出 CSP 但 Net GEX < 0、現價 < PutWall、GEX 缺值或評估例外、或財報 14 日內：CSP 句子換成「禁賣 Put，觀望」加原因、清除對沖指引、路由改觀望；不覆蓋護城河清算與系統性流動性危機路由，不降低紅燈。GEX 缺值看原始回應（`net_gex` 非有限數值，或 `put_wall` 缺值／不大於 0）；BOXX／BIL 不抓 GEX，一律視為缺值 |
+| `compute_realtime_insights()` | 低 IVR 僅單腿 Long Call／Long Put；多頭籌碼共振僅分批逢低吸納；偏離 Max Pain 且高 Skew 時，IVR 已知且 ≤ 80%、Net GEX 已知且 ≥ 0、且非財報 14 日內才建議 CSP，否則觀望、持股者僅考慮 Covered Call |
+| 批次雷達呼叫 `compute_realtime_insights()`（`market_embeds.py`） | GEX 缺值（`gex_missing`、原始 `net_gex` 缺值，或無有效 PutWall）時 `net_gex` 傳 `None`，不得傳 0.0；財報窗（`dte_er` 0–14 天，缺值退回 `has_earnings_event`）以 `earnings_lockout` 傳入 |
 | `ExecutionRouter` 超買強勢路由 | 僅限已持股者考慮價外 Covered Call，未持股者觀望 |
 | 輿情共振指引（`sentiment_feeds.py`） | 做多僅考慮平值單腿 Call，否則觀望。`/x` 判定 IV 抓取失敗時：開倉期權子句（單腿 Call、賣出 Put）改為 `⏸ 停開新單腿期權（IV 抓取失敗）`，現貨建議保留；保護性賣權／保護性頭寸豁免，加註 `IV 資料缺失，權利金可能偏貴` |
 | 分析師 LLM 報告（`llm_service.py`） | 系統提示強制單腿規則；「價差」用語僅能描述觀察到的市場流量或既有持倉 |
@@ -213,4 +224,5 @@ migration v088（v1.14.1）清空 `historical_iv` 後，IVR 需累積 `min_histo
 - **雷達終端視覺化與負 Gamma 賣方禁售渲染**:
   - `nexus_core/cogs/embed_builders/market_embeds.py`: lines 703–705 (is_neg_gamma 定義), lines 1140–1150 (IV 策略匹配)
 - **風控優化器 NRO 整合**:
-  - `nexus_core/risk_engine/nro.py`: lines 61–82
+  - `nexus_core/risk_engine/nro.py`: `WatchlistRiskController.process_metrics()`（CSP 僅限 $65\% < \text{IVR} \le 80\%$；IVR > 80% 觀望；期限結構倒掛時降級為觀望）
+  - `nexus_core/market_analysis/intraday_pipeline/evaluation.py`: `evaluate_watchlist_symbol()` 賣 Put 禁令（負 Gamma／跌破 PutWall／GEX 未知／財報 14 日內）
