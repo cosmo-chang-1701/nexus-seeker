@@ -12,6 +12,8 @@
   數字的原因字串）未新增，且距前次已送達排程未滿 5 個交易日，不再排程；
   前次已取消、前次過期仍未送達或內容無法解析則放行。
 - EXPIRY（執行日 DTE ≤ 2）不受重推窗限制，每日都排。
+- Pin Risk（執行日 DTE ≤ 2、現價距履約價 ≤ 1.0%、殘值 > 20%）只在既有平倉卡附加
+  原因與強調，不另排卡；缺現價或報價時標註「Pin Risk 未評估」。
 - 頻道關閉時排程標記 CANCELLED、不推播；`notify` 回 False（已送過）仍推進狀態。
 - 送出前與更新狀態前皆重新確認 leader，非 leader 不改狀態。
 - 部位讀取失敗不視為「沒有部位」：不排程、不取消，下一分鐘重試。
@@ -64,6 +66,12 @@ from market_analysis.push_engine.cc_close_schedule import (
     should_schedule_cc_close,
 )
 from market_analysis.push_engine.clock import ET_TZ, post_close_scan_time, to_et
+from market_analysis.push_engine.exits_hedge_cc import (
+    CC_PIN_RISK_LABEL,
+    CC_PIN_RISK_MAX_DTE,
+    CcPinRisk,
+    evaluate_cc_pin_risk,
+)
 from market_analysis.regime_profile import profile_mode_label
 from services import regime_profile_service
 from services.intraday_scanner_gate import filter_scanner_users, is_scanner_enabled
@@ -87,7 +95,7 @@ _PRESCAN_LEAD = timedelta(minutes=10)
 _STRIKE_TOLERANCE = 1e-6
 # 卡片原因行的顯示順序（以首個空白前的條件名稱分類）
 _PROFIT_FAMILY = "獲利"
-_REASON_FAMILY_ORDER = (_PROFIT_FAMILY, "DTE", "距財報")
+_REASON_FAMILY_ORDER = (_PROFIT_FAMILY, "DTE", "距財報", CC_PIN_RISK_LABEL)
 
 SendKind = Literal["REMINDER", "EXECUTION"]
 
@@ -149,6 +157,17 @@ class _Candidate:
     close_mid: Optional[float]
     reasons: tuple[str, ...]
     kinds: tuple[str, ...]
+    pin: CcPinRisk
+    pin_unevaluated: bool = False
+
+    def add_pin(self, pin: CcPinRisk) -> None:
+        """併入另一批次的 Pin Risk 判定：殘值最高者為準，任一批次無法判定即記錄。"""
+        self.pin_unevaluated = self.pin_unevaluated or not pin.evaluated
+        if pin.reason is not None and (
+            self.pin.reason is None
+            or (pin.residual_pct or 0.0) > (self.pin.residual_pct or 0.0)
+        ):
+            self.pin = pin
 
 
 @dataclass(frozen=True)
@@ -161,6 +180,7 @@ class _Payload:
     contracts: float
     profit_pct: Optional[float]
     reasons: tuple[str, ...]
+    pin_unevaluated: bool
 
 
 def _parse_payload(raw: Optional[str]) -> Optional[_Payload]:
@@ -193,6 +213,7 @@ def _parse_payload(raw: Optional[str]) -> Optional[_Payload]:
         contracts=contracts,
         profit_pct=_finite(data.get("profit_pct")),
         reasons=tuple(reasons),
+        pin_unevaluated=data.get("pin_unevaluated") is True,
     )
 
 
@@ -209,6 +230,9 @@ def _previous_kinds(raw: Optional[str]) -> Optional[tuple[str, ...]]:
 
 
 def _reason_family(reason: str) -> str:
+    # 「Pin Risk」本身含空白，不能以首個空白切分
+    if reason.startswith(CC_PIN_RISK_LABEL):
+        return CC_PIN_RISK_LABEL
     return reason.split(" ", 1)[0]
 
 
@@ -224,6 +248,7 @@ def _merge_payload(raw: Optional[str], item: _Candidate) -> Optional[str]:
     原因字串內嵌數字（兩次掃描不同），故每類條件只留一行：本次有則取本次，
     否則沿用既有。`profit_pct`／`close_mid` 必須與獲利行出自同一次掃描：沿用
     既有獲利行時兩者一併沿用；其餘情況本次已知取本次，否則沿用既有。
+    「Pin Risk 未評估」僅在兩次掃描皆無法判定且沒有 Pin Risk 原因行時保留。
     """
     stored = _parse_payload(raw)
     stored_kinds = _previous_kinds(raw)
@@ -234,6 +259,11 @@ def _merge_payload(raw: Optional[str], item: _Candidate) -> Optional[str]:
     data["reasons"] = [lines[family] for family in sorted(lines, key=_family_rank)]
     data["reason_kinds"] = list(dict.fromkeys((*stored_kinds, *item.kinds)))
     data["contracts"] = item.contracts
+    data["pin_unevaluated"] = (
+        stored.pin_unevaluated
+        and item.pin_unevaluated
+        and CC_PIN_RISK_LABEL not in lines
+    )
     keeps_stored_profit_line = any(
         _reason_family(r) == _PROFIT_FAMILY for r in stored.reasons
     ) and not any(_reason_family(r) == _PROFIT_FAMILY for r in item.reasons)
@@ -281,6 +311,19 @@ async def _hours_to_earnings(symbol: str) -> Optional[float]:
     except Exception as exc:
         logger.warning(f"[CcClose] {symbol} 財報日查詢失敗，略過財報條件: {exc}")
         return None
+
+
+async def _spot_price(symbol: str) -> Optional[float]:
+    """標的現價；缺值、非正數或查詢失敗回傳 None。"""
+    try:
+        from services import market_data_service
+
+        quote = await market_data_service.get_quote(symbol)
+        spot = _finite(quote.get("c"))
+    except Exception as exc:
+        logger.warning(f"[CcClose] {symbol} 現價查詢失敗，Pin Risk 無法判定: {exc}")
+        return None
+    return spot if spot is not None and spot > 0 else None
 
 
 async def _quote_mid(
@@ -421,6 +464,7 @@ class CcCloseSchedulerCog(commands.Cog):
 
         quotes: dict[tuple[str, str, float], Optional[float]] = {}
         earnings: dict[str, Optional[float]] = {}
+        spots: dict[str, Optional[float]] = {}
         unquoted: list[str] = []
         candidates: dict[tuple[int, str], _Candidate] = {}
         for row in rows:
@@ -468,19 +512,38 @@ class CcCloseSchedulerCog(commands.Cog):
             if not should_schedule_cc_close(symbol, profit, dte, hours):
                 continue
             reasons = cc_close_trigger_reasons(symbol, profit, dte, hours)
-            kinds = cc_close_reason_kinds(
-                symbol, profit, dte, hours, (expiry - nxt).days
+            execution_dte = (expiry - nxt).days
+            kinds = cc_close_reason_kinds(symbol, profit, dte, hours, execution_dte)
+            # Pin Risk 僅在執行日臨近到期時需要現價
+            if execution_dte <= CC_PIN_RISK_MAX_DTE and symbol not in spots:
+                spots[symbol] = await _spot_price(symbol)
+            pin = evaluate_cc_pin_risk(
+                execution_dte,
+                spots.get(symbol),
+                strike,
+                mid,
+                _finite(row.get("entry_price")),
             )
 
             key = (row_uid, action_symbol)
             found = candidates.get(key)
             if found is None:
                 candidates[key] = _Candidate(
-                    symbol, expiry, strike, contracts, profit, mid, reasons, kinds
+                    symbol,
+                    expiry,
+                    strike,
+                    contracts,
+                    profit,
+                    mid,
+                    reasons,
+                    kinds,
+                    pin,
+                    not pin.evaluated,
                 )
                 continue
             # 同合約多批次：口數只加總符合條件者，獲利取較低的已知值
             found.contracts += contracts
+            found.add_pin(pin)
             # 觸發種類取聯集（刻意：任一批次的觸發都算，與取最低獲利批次的原因文字無關）
             found.kinds = tuple(dict.fromkeys((*found.kinds, *kinds)))
             if profit is not None and (
@@ -488,6 +551,11 @@ class CcCloseSchedulerCog(commands.Cog):
             ):
                 found.profit_pct = profit
                 found.reasons = reasons
+
+        for item in candidates.values():
+            if item.pin.reason is not None:
+                item.reasons = (*item.reasons, item.pin.reason)
+                item.pin_unevaluated = False
 
         # 先全部判定再寫入：任一前次紀錄讀取失敗即整輪略過（不當成「無前次」）
         to_schedule: list[tuple[int, str, _Candidate]] = []
@@ -539,6 +607,7 @@ class CcCloseSchedulerCog(commands.Cog):
                     "close_mid": item.close_mid,
                     "reasons": list(item.reasons),
                     "reason_kinds": list(item.kinds),
+                    "pin_unevaluated": item.pin_unevaluated,
                 },
                 ensure_ascii=False,
             )
@@ -673,6 +742,7 @@ class CcCloseSchedulerCog(commands.Cog):
                 contracts=contracts,
                 profit_pct=payload.profit_pct,
                 reasons=payload.reasons,
+                pin_unevaluated=payload.pin_unevaluated,
                 reminder_label=reminder_label(today),
                 execution_label=execution_label(today),
             )
@@ -686,6 +756,7 @@ class CcCloseSchedulerCog(commands.Cog):
                 contracts=contracts,
                 profit_pct=payload.profit_pct,
                 reasons=payload.reasons,
+                pin_unevaluated=payload.pin_unevaluated,
                 execution_label=execution_label(today),
             )
             dedup_key = f"cc_close_exec_{action.user_id}_{action.id}"

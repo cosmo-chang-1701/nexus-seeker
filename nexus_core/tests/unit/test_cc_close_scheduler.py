@@ -37,6 +37,7 @@ class Env:
     quote: AsyncMock
     notify: AsyncMock
     earnings: AsyncMock
+    spot: AsyncMock
 
     def add(self, **overrides: Any) -> None:
         """寫入一筆 TRADE 部位；值為 `...` 的鍵整個不存在於 metadata。"""
@@ -73,12 +74,14 @@ def env(db_conn: Any) -> Generator[Env, None, None]:
     quote = AsyncMock(return_value={"mid": 1.0, "source": "MID"})
     notify = AsyncMock(return_value=True)
     earnings = AsyncMock(return_value=None)
+    spot = AsyncMock(return_value={"c": 100.0})
     with (
+        patch("services.market_data_service.get_quote", spot),
         patch("market_analysis.portfolio.get_option_chain_quote", quote),
         patch(f"{M}.notify", notify),
         patch.object(calendar_service, "lookup_next_earnings_date_strict", earnings),
     ):
-        yield Env(CcCloseSchedulerCog(bot), db_conn, quote, notify, earnings)
+        yield Env(CcCloseSchedulerCog(bot), db_conn, quote, notify, earnings, spot)
 
 
 async def test_schedules_at_exactly_50_percent_once(env: Env) -> None:
@@ -872,3 +875,99 @@ async def test_all_disabled_users_skip_strict_position_read(env: Env) -> None:
     strict.assert_not_called()
     env.notify.assert_not_awaited()
     assert env.statuses() == ["PENDING"]
+
+
+# ── Pin Risk ──────────────────────────────────────────────────────────
+PIN_EXPIRY = "2026-12-06"  # 掃描日 12/03，執行日 12/04 DTE 2
+
+
+async def _cards_after_scan(env: Env) -> list[Any]:
+    await env.cog.run_tick(at(THU, 16, 15))
+    await env.cog.run_tick(at(FRI, 9, 55))
+    await env.cog.run_tick(at(FRI, 10, 0))
+    return [c.kwargs["embed"] for c in env.notify.await_args_list]
+
+
+async def test_pin_risk_is_added_to_existing_cards_only(env: Env) -> None:
+    env.add(expiry=PIN_EXPIRY)
+    env.spot.return_value = {"c": 150.6}
+
+    cards = await _cards_after_scan(env)
+
+    assert len(cards) == 2  # 只有原本的預告與執行卡
+    for card in cards:
+        assert "Pin Risk 執行日 DTE 2" in card.title
+        assert "務必於本次執行時窗內買回平倉" in card.description
+        assert "未評估" not in card.description
+
+
+async def test_pin_risk_not_evaluated_outside_execution_dte(env: Env) -> None:
+    env.add(expiry="2026-12-07")  # 執行日 DTE 3
+    env.spot.return_value = {"c": 150.0}
+
+    cards = await _cards_after_scan(env)
+
+    env.spot.assert_not_awaited()
+    assert all("Pin Risk" not in c.title + c.description for c in cards)
+
+
+@pytest.mark.parametrize("missing", ["spot", "spot_error", "quote"])
+async def test_pin_risk_unevaluated_keeps_existing_reasons(
+    env: Env, missing: str
+) -> None:
+    env.add(expiry=PIN_EXPIRY)
+    env.spot.return_value = {"c": 150.0}
+    if missing == "spot":
+        env.spot.return_value = {}
+    elif missing == "spot_error":
+        env.spot.side_effect = RuntimeError("x")
+    else:
+        env.set_mid(0.0, "MISSING")
+
+    cards = await _cards_after_scan(env)
+
+    assert len(cards) == 2
+    for card in cards:
+        assert "DTE 3 ≤ 14" in card.title
+        assert "Pin Risk" not in card.title
+        assert "Pin Risk 未評估" in card.description
+
+
+async def test_pin_risk_rescan_replaces_unevaluated_note(env: Env) -> None:
+    env.add(expiry=PIN_EXPIRY)
+    env.spot.return_value = {}
+    await env.cog.run_tick(at(THU, 15, 50))
+    assert payload_of(env.actions()[0])["pin_unevaluated"] is True
+
+    env.spot.return_value = {"c": 150.0}
+    await env.cog.run_tick(at(THU, 16, 15))
+
+    payload = payload_of(env.actions()[0])
+    assert payload["pin_unevaluated"] is False
+    assert [r.split(" ")[0] for r in payload["reasons"]] == ["獲利", "DTE", "Pin"]
+
+
+async def test_pin_risk_survives_merge_with_missing_data(env: Env) -> None:
+    env.add(expiry=PIN_EXPIRY)
+    env.spot.return_value = {"c": 150.0}
+    await env.cog.run_tick(at(THU, 15, 50))
+
+    env.spot.return_value = {}
+    await env.cog.run_tick(at(THU, 16, 15))
+
+    payload = payload_of(env.actions()[0])
+    assert payload["pin_unevaluated"] is False
+    assert payload["reasons"][-1].startswith("Pin Risk ")
+
+
+async def test_pin_risk_multiple_lots_uses_highest_residual(env: Env) -> None:
+    env.add(expiry=PIN_EXPIRY, entry_price=4.0)  # 殘值 25%
+    env.add(expiry=PIN_EXPIRY, entry_price=2.0)  # 殘值 50%
+    env.spot.return_value = {"c": 150.0}
+
+    await env.cog.run_tick(at(THU, 16, 15))
+
+    reasons = payload_of(env.actions()[0])["reasons"]
+    assert [r for r in reasons if r.startswith("Pin Risk")] == [
+        "Pin Risk 執行日 DTE 2，價距 0.00%，殘值 50.0%"
+    ]

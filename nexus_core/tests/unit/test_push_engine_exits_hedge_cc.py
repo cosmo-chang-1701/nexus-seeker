@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import Optional
 from unittest.mock import patch
 
 import pytest
@@ -16,6 +17,7 @@ from market_analysis.push_engine.exits_hedge_cc import (
     HoldingView,
     dispatch_regime_c,
     evaluate_cc_close,
+    evaluate_cc_pin_risk,
     evaluate_cc_sell,
     evaluate_minus3x_liquidation,
 )
@@ -512,3 +514,51 @@ def test_evaluate_cc_sell_rejects_channel4_and_allow_covered_call_false() -> Non
 
     # 既有呼叫（未帶關鍵字參數）維持相容
     assert evaluate_cc_sell("NVDA", True, 100, 199.0, WALL).should_act
+
+
+# ── CC Pin Risk 邊界 ──────────────────────────────────────────────────
+@pytest.mark.parametrize(
+    "dte,spot,mid,fires",
+    [
+        (2, 150.0, 1.0, True),
+        (0, 150.0, 1.0, True),
+        (3, 150.0, 1.0, False),
+        (-1, 150.0, 1.0, False),
+        (2, 151.5, 1.0, True),  # 價距恰 +1.0%
+        (2, 148.5, 1.0, True),  # 價距恰 −1.0%
+        (2, 151.52, 1.0, False),
+        (2, 148.48, 1.0, False),
+        (2, 150.0, 0.4, False),  # 殘值恰 20%
+        (2, 150.0, 0.41, True),
+    ],
+)
+def test_cc_pin_risk_boundaries(dte: int, spot: float, mid: float, fires: bool) -> None:
+    result = evaluate_cc_pin_risk(dte, spot, 150.0, mid, 2.0)
+
+    assert (result.reason is not None) is fires
+    assert result.evaluated
+
+
+@pytest.mark.parametrize(
+    "spot,mid,entry",
+    [
+        (None, 1.0, 2.0),
+        (float("nan"), 1.0, 2.0),
+        (0.0, 1.0, 2.0),
+        (150.0, None, 2.0),
+        (150.0, -0.1, 2.0),
+        (150.0, 1.0, None),
+        (150.0, 1.0, 0.0),
+    ],
+)
+def test_cc_pin_risk_missing_data_is_unevaluated(
+    spot: Optional[float], mid: Optional[float], entry: Optional[float]
+) -> None:
+    result = evaluate_cc_pin_risk(2, spot, 150.0, mid, entry)
+
+    assert result.reason is None
+    assert not result.evaluated
+
+
+def test_cc_pin_risk_outside_dte_ignores_missing_data() -> None:
+    assert evaluate_cc_pin_risk(5, None, 150.0, None, None).evaluated
