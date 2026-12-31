@@ -96,6 +96,7 @@ from cogs.trading.push_engine_gap_stop import (
     GapStopPhase,
     freeze_washout_protection,
 )
+from cogs.trading.push_engine_long_call import LongCallPhase
 from cogs.trading.push_engine_profit_space import ProfitSpacePhase
 from database import gap_stop_state
 from database import push_engine_state as push_state
@@ -787,6 +788,7 @@ class PushEngineDryRunCog(commands.Cog):
         self._cc_sell = CcSellPhase(self)
         self._profit_space = ProfitSpacePhase(self)
         self._gap_stop = GapStopPhase(self)
+        self._long_call = LongCallPhase(self)
         # (日期, 使用者, 標的) → 本日出場檢核結論：True＝已評估且不出場；False＝出場或處置。
         # 未寫入＝尚未評估完成，部分停利建議須等待
         self._tier1_ema_clear: BoundedCache = BoundedCache(max_size=1024)
@@ -896,6 +898,7 @@ class PushEngineDryRunCog(commands.Cog):
                 self._phase_ch4,
                 self._phase_reminder,
                 self._phase_execution,
+                self._phase_long_call_exits,
                 self._phase_tail,
                 self._phase_verify,
                 # 排在出場之後、進場之前：進場要看得到當日輪動紀錄與資金帳本
@@ -1041,6 +1044,10 @@ class PushEngineDryRunCog(commands.Cog):
 
     async def _phase_cc_sell(self, tick: _Tick) -> None:
         await self._cc_sell.run(tick)
+
+    # ── Long Call 出場（實作在 push_engine_long_call）────────────────
+    async def _phase_long_call_exits(self, tick: _Tick) -> None:
+        await self._long_call.run_exits(tick)
 
     async def _phase_opex_archive(self, tick: _Tick) -> None:
         await self._ch1.phase_opex_archive(tick)
@@ -2647,6 +2654,11 @@ class PushEngineDryRunCog(commands.Cog):
                             reason=f"排程動作 {action.action_kind} 預執行提醒",
                             dedup_key=None,
                         )
+                elif action.action_kind == push_state.ACTION_LONG_CALL_CLOSE:
+                    if not await self._long_call.deliver_action(
+                        tick, action, "REMINDER"
+                    ):
+                        failures += 1
                 elif not await self._deliver_action_card(
                     tick,
                     action,
@@ -2812,6 +2824,8 @@ class PushEngineDryRunCog(commands.Cog):
         self, tick: _Tick, action: push_state.ScheduledAction
     ) -> bool:
         """執行一筆排程動作；回傳 False 代表卡片未確認送達、視窗內須重試。"""
+        if action.action_kind == push_state.ACTION_LONG_CALL_CLOSE:
+            return await self._long_call.deliver_action(tick, action, "EXECUTE")
         if action.action_kind in (
             push_state.ACTION_MINUS3X_LIQUIDATE,
             push_state.ACTION_CH4_TIME_STOP,
@@ -3476,6 +3490,7 @@ class PushEngineDryRunCog(commands.Cog):
             await self._ch4_verify_node(tick)
             await self._pos_verify_node(tick)
             await self._sto_post_close_node(tick)
+            await self._long_call.run_verify(tick)
             # 排在所有出場檢核之後
             await self._profit_space.run(tick)
 
