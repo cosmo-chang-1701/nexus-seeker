@@ -1,5 +1,7 @@
 import asyncio
+import json
 import logging
+import math
 from datetime import date, datetime, time, timedelta
 from typing import List, Optional, Union, Tuple, Any
 from zoneinfo import ZoneInfo
@@ -109,6 +111,31 @@ SET fedwatch_probability = CASE WHEN rowid IN (
     ) THEN ? ELSE NULL END
 WHERE event_time >= date('now')
 """
+
+
+_CLEAR_FUTURE_FEDWATCH_SQL = """
+UPDATE economic_calendar_events
+SET fedwatch_probability = NULL
+WHERE event_time >= date('now')
+"""
+
+
+def _is_static_fedwatch_fallback(raw_details: Any) -> bool:
+    """kv `macro_fedwatch_details` 是否為 edge 的靜態備援（寫死的 50/50，不是市場定價）。
+
+    舊版把 `source="fallback"` 的回應當成功寫入，資料庫可能仍殘留這份假資料。
+    """
+    if not raw_details:
+        return False
+    try:
+        data = (
+            raw_details
+            if isinstance(raw_details, dict)
+            else json.loads(str(raw_details))
+        )
+        return str(data.get("source", "")) == "fallback"
+    except Exception:
+        return False
 
 
 class CalendarService:
@@ -660,13 +687,27 @@ class CalendarService:
         combined = sorted(all_events, key=lambda x: x.tte_hours)
         return combined
 
+    async def _mark_fedwatch_update_failed(self) -> None:
+        """標記 FedWatch 更新失敗。保留上次的真實定價（逾齡後自然失效），
+        但若 kv 殘留的是靜態備援值，連同決議事件列的定價一併清除，避免進場閘門
+        與 /calendar 把它當成資料。"""
+        from database.cache import get_kv_cache, save_kv_cache
+        from database.connection import execute_write_async
+
+        if _is_static_fedwatch_fallback(get_kv_cache("macro_fedwatch_details")):
+            # 先清事件列：失敗時明細仍在，下一輪會再清一次
+            await execute_write_async(_CLEAR_FUTURE_FEDWATCH_SQL, ())
+            await save_kv_cache("macro_fedwatch_probability", None)
+            await save_kv_cache("macro_fedwatch_details", None)
+        await save_kv_cache("macro_fedwatch_is_fallback", 1)
+
     async def update_fedwatch_probability(self) -> bool:
         """從 edge scraper 獲取下週 FOMC 最新利率定價機率，並寫入資料庫。
 
         失敗時不拋例外（僅記錄 log 並將 macro_fedwatch_is_fallback 設為 1），
         因此以回傳值表示結果：成功寫入最新定價回傳 True；未配置 TUNNEL_URL、
-        爬取失敗或數據未通過合理性閘門回傳 False。既有排程呼叫端忽略回傳值
-        不受影響。"""
+        爬取失敗、edge 回傳靜態備援 (`source="fallback"`) 或數據未通過合理性
+        閘門回傳 False。既有排程呼叫端忽略回傳值不受影響。"""
         import json
         import httpx
         import config
@@ -675,7 +716,7 @@ class CalendarService:
 
         if not getattr(config, "TUNNEL_URL", ""):
             logger.info("未配置 TUNNEL_URL，跳過 FedWatch 爬取。")
-            await save_kv_cache("macro_fedwatch_is_fallback", 1)
+            await self._mark_fedwatch_update_failed()
             return False
 
         try:
@@ -689,11 +730,29 @@ class CalendarService:
                     payload = res.json()
                     if payload.get("status") == "success":
                         data = payload.get("data", {})
-                        prob = float(data.get("probability", 0.50))
+                        try:
+                            prob = float(data["probability"])
+                        except (KeyError, TypeError, ValueError):
+                            prob = math.nan
                         prob_hike = float(data.get("prob_hike", 0.0))
                         prob_cut = float(data.get("prob_cut", 0.0))
                         source = str(data.get("source", ""))
                         ladder_saturated = bool(data.get("ladder_saturated", False))
+
+                        # edge 抓不到期貨時回傳寫死的 50/50，不是市場定價：不得寫入
+                        if source == "fallback":
+                            logger.warning(
+                                "FedWatch edge 端回傳靜態備援資料 (source=fallback)，視為更新失敗。"
+                            )
+                            await self._mark_fedwatch_update_failed()
+                            return False
+
+                        if not math.isfinite(prob):
+                            logger.warning(
+                                f"FedWatch 回應缺少有效的 probability (source={source})，視為更新失敗。"
+                            )
+                            await self._mark_fedwatch_update_failed()
+                            return False
 
                         # 數值合理性閘門 (Sanity Gating)：阻斷歷史污染或極端異常值。
                         # 注意：壓縮後的純量 `prob` 在降息情境下會被夾在 [0.05, 0.95]
@@ -713,7 +772,7 @@ class CalendarService:
                             logger.warning(
                                 f"FedWatch 返回疑似異常/污染數據 (prob={prob}, prob_hike={prob_hike}%, prob_cut={prob_cut}%, source={source})，觸發防禦阻斷並轉為備援模式。"
                             )
-                            await save_kv_cache("macro_fedwatch_is_fallback", 1)
+                            await self._mark_fedwatch_update_failed()
                             return False
 
                         await execute_write_async(
@@ -729,7 +788,7 @@ class CalendarService:
         except Exception as e:
             logger.error(f"更新 FedWatch 概率失敗: {e}")
 
-        await save_kv_cache("macro_fedwatch_is_fallback", 1)
+        await self._mark_fedwatch_update_failed()
         return False
 
     # CPI YoY 事件在行事曆快取中的中文標準名稱，須與 TRANSLATIONS 字典的輸出保持一致
@@ -826,6 +885,10 @@ class CalendarService:
 
         fallback_val = get_kv_cache("macro_fedwatch_is_fallback")
         is_fallback = fallback_val is None or int(fallback_val) == 1
+
+        # 舊版誤存的靜態備援 50/50 不是資料：視同查無資料
+        if _is_static_fedwatch_fallback(get_kv_cache("macro_fedwatch_details")):
+            return None, True, False
 
         cached_prob, prob_is_stale = get_fedwatch_probability_fresh()
         if should_warn_fedwatch_stale("briefing", prob_is_stale):

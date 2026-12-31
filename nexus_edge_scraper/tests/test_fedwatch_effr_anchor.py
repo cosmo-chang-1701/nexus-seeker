@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 
 from local_api import app
@@ -141,3 +142,126 @@ def test_today_et_and_fedwatch_today_use_new_york_date_across_utc_midnight() -> 
         with patch("local_api.macro.datetime", _FakeDatetime):
             assert _today_et() == expected_et_date
             assert _fedwatch_today() == expected_et_date
+
+
+def _history_factory(frames: dict[str, "pd.DataFrame"], periods: list[str]) -> Any:
+    def mock_ticker(sym: str) -> MagicMock:
+        t = MagicMock()
+
+        def history(period: str) -> "pd.DataFrame":
+            periods.append(period)
+            # 實況：CBOT 期貨的 range=5d 回傳 0 根 K 棒
+            if period == "5d":
+                return pd.DataFrame()
+            return frames.get(sym, pd.DataFrame())
+
+        t.history.side_effect = history
+        return t
+
+    return mock_ticker
+
+
+def _bars(rows: list[tuple[str, float]]) -> "pd.DataFrame":
+    return pd.DataFrame(
+        {"Close": [price for _, price in rows]},
+        index=pd.DatetimeIndex([day for day, _ in rows], tz="America/Chicago"),
+    )
+
+
+def _get_fedwatch_from_frames(
+    frames: dict[str, "pd.DataFrame"],
+    periods: list[str],
+    today: date = date(2026, 10, 16),
+    requested: list[str] | None = None,
+) -> dict[str, Any]:
+    factory = _history_factory(frames, periods)
+
+    def mock_ticker(sym: str) -> MagicMock:
+        if requested is not None:
+            requested.append(sym)
+        ticker: MagicMock = factory(sym)
+        return ticker
+
+    with (
+        patch("yfinance.Ticker", side_effect=mock_ticker),
+        patch("local_api.macro._fetch_effr", return_value=(3.88, 3.75, 4.00)),
+        patch("local_api.macro._fedwatch_today", return_value=today),
+    ):
+        response = client.get("/api/v1/scrape/macro/fedwatch")
+    data: dict[str, Any] = response.json()["data"]
+    return data
+
+
+def test_zq_history_uses_1mo_and_takes_last_close() -> None:
+    periods: list[str] = []
+    frames = {
+        "ZQV26.CBT": _bars([("2026-09-20", 90.0), ("2026-10-15", 96.115)]),
+        # NaN 尾根不得被當成收盤價
+        "ZQX26.CBT": _bars([("2026-10-15", 96.055), ("2026-10-16", float("nan"))]),
+    }
+    data = _get_fedwatch_from_frames(frames, periods)
+    assert data["source"] == _ZQ_SOURCE
+    assert data["futures_price"] == 96.115
+    assert data["prob_hike"] == 26.6
+    assert set(periods) == {"1mo"}
+
+
+def test_zq_bar_older_than_7_days_is_treated_as_missing() -> None:
+    frames = {"ZQV26.CBT": _bars([("2026-10-08", 96.115)])}  # 距 10/16 共 8 天
+    assert _get_fedwatch_from_frames(frames, [])["source"] == "fallback"
+
+    frames = {"ZQV26.CBT": _bars([("2026-10-09", 96.115)])}  # 剛好 7 天仍可用
+    assert _get_fedwatch_from_frames(frames, [])["source"] == _ZQ_SOURCE
+
+
+@pytest.mark.parametrize(
+    "meeting_bars", [None, [("2026-12-15", 95.835)]], ids=["missing", "stale"]
+)
+def test_zq_unusable_meeting_contract_never_uses_continuous_symbol(
+    meeting_bars: list[tuple[str, float]] | None,
+) -> None:
+    frames = {
+        "ZQ=F": _bars([("2026-12-30", 95.645)]),
+        "ZQG27.CBT": _bars([("2026-12-30", 95.645)]),
+    }
+    if meeting_bars is not None:
+        frames["ZQF27.CBT"] = _bars(meeting_bars)
+    requested: list[str] = []
+    data = _get_fedwatch_from_frames(
+        frames, [], today=date(2026, 12, 30), requested=requested
+    )
+    assert data["source"] == "fallback"
+    assert "ZQ=F" not in requested
+
+
+@pytest.mark.parametrize(
+    "today,meeting_day,adjacent_day,expected",
+    [
+        # 10/28 會議的相鄰腳是 11 月合約
+        ("2026-10-16", "2026-10-15", "2026-10-14", _ZQ_SOURCE),  # 差 1 營業日
+        ("2026-10-19", "2026-10-19", "2026-10-16", _ZQ_SOURCE),  # 週五→週一
+        ("2026-10-19", "2026-10-19", "2026-10-15", "fallback"),  # 週四→週一
+        ("2026-10-16", "2026-10-13", "2026-10-15", "fallback"),  # 會議腳較舊
+    ],
+)
+def test_zq_legs_must_be_within_one_business_day(
+    today: str, meeting_day: str, adjacent_day: str, expected: str
+) -> None:
+    frames = {
+        "ZQV26.CBT": _bars([(meeting_day, 96.115)]),
+        "ZQX26.CBT": _bars([(adjacent_day, 96.055)]),
+    }
+    data = _get_fedwatch_from_frames(frames, [], today=date.fromisoformat(today))
+    assert data["source"] == expected
+
+
+def test_zq_expired_adjacent_contract_skips_leg_sync_check() -> None:
+    # 3/17 會議的前月 2 月合約已到期，最後一根停在 2/26（最終結算價）
+    frames = {
+        "ZQG27.CBT": _bars([("2027-02-26", 95.86)]),
+        "ZQH27.CBT": _bars([("2027-03-03", 95.82)]),
+    }
+    data = _get_fedwatch_from_frames(frames, [], today=date(2027, 3, 3))
+    assert data["source"] == _ZQ_SOURCE
+    # r1 取自 2 月結算價 4.14（對 EFFR 3.88 差 26bp），不是退回 EFFR
+    assert data["anchor_gap_bp"] == 26.0

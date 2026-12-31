@@ -226,7 +226,7 @@ flowchart TD
     Start([排程觸發: 04:00/08:45/15m 巡邏]) --> FetchMacro[抓取 CME ZQ 期貨, CPI, WTI, VTS, Net GEX]
     FetchMacro --> SanityCheck{"數值合理性閘門<br/>Sanity Gating"}
 
-    SanityCheck -- 異常/未解釋飽和 --> FallbackState["啟動 0.50 靜態備援<br/>macro_fedwatch_is_fallback=1"]
+    SanityCheck -- 靜態備援/異常/未解釋飽和 --> FallbackState["不寫入本次定價<br/>macro_fedwatch_is_fallback=1"]
     SanityCheck -- 數值正常 --> CalculateProb[反推 R2 並計算緊縮分數 prob]
 
     FallbackState --> EscapeRegime["評估四因子流動性矩陣<br/>evaluate_escape_window_regime"]
@@ -302,7 +302,8 @@ flowchart TD
 ## 5. 邊界條件、風控熔斷與例外處理
 
 ### 5.1 CME 期貨休市與數據源異常阻斷（Sanity Gating）
-- **假日與休市保護**：當交易所週末或國定假日休市時，`ZQ` 期貨報價為空，系統自動 fallback 讀取次選 `ZQ=F`，若均不可用，回傳靜態預設中性 50% 基準值，並標記 `macro_fedwatch_is_fallback = 1`。
+- **ZQ 報價抓取與新鮮度**：edge 端所有 `ZQ` 查詢一律抓 `period="1mo"` 取最後一個非 NaN 收盤（Yahoo 對 CME／CBOT 期貨的 `range=5d` 回傳 0 根 K 棒，2026-12-30 實測）；最後一根距美東今日超過 7 個日曆天（`_FEDWATCH_MAX_BAR_AGE_DAYS`）視為缺值。會議月合約缺值時**不以 `ZQ=F` 頂替**（近月連續合約未必是本次會議月），直接回傳靜態備援（`source="fallback"`，寫死 50/50）。相鄰月合約與會議月合約的最後一根日期相差超過 1 個營業日（`_FEDWATCH_MAX_LEG_GAP_BUSDAYS`，僅排除週末）時，兩腳價差不可信，同樣回傳靜態備援（例外：相鄰月早於本月者合約已到期，最後一根即最終結算價，不做此同步檢查）；相鄰月合約缺值則依錨定法退回 EFFR。
+- **靜態備援視為更新失敗**：`update_fedwatch_probability()` 收到 `source="fallback"`，或 `probability` 缺漏／非有限值時不寫入機率、明細與決議事件列，僅設 `macro_fedwatch_is_fallback = 1` 並回傳 `False`。上次的真實值保留，於 12 小時上限內以反推明細呈現（標示「備援」），逾齡顯示「資料過期」；從未成功過則顯示「暫無數據」。kv 中舊版誤存的靜態備援明細一律視為查無資料（簡報端立即生效；下次更新失敗時清除機率、明細與未來事件列的定價，進場閘門與避險端同步視為缺值）。
 - **異常數值攔截（Sanity Gating）**：
   在 `services/calendar_service.py` 寫入 SQLite 快取前，強制執行合理性檢查：
   若滿足下列任一條件：
