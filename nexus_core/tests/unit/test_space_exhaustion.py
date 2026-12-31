@@ -287,7 +287,7 @@ def test_v119_registered_and_rerunnable(tmp_path: Path) -> None:
     from database.migrations import v119_add_space_exhaustion_state as mig
 
     assert mig.version == 119
-    assert max(m["version"] for m in get_migrations()) == 119
+    assert max(m["version"] for m in get_migrations()) == 120
     conn = sqlite3.connect(tmp_path / "v119.db")
     try:
         conn.execute("CREATE TABLE push_engine_positions (symbol TEXT)")

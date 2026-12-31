@@ -1273,6 +1273,57 @@ $$
 
 ---
 
+### 2.30 盤前跳空洗盤與隔夜停損單稽核（`gap_stop.py`、`push_engine_gap_stop.py`）
+
+盤前跳空可能讓既有 STOP MARKET 在開盤瞬間以惡劣價格成交。本節只給建議：**不下單、不修改或刪除使用者登記的委託單**。作業原則為「在線暫撤、15 分鐘實體 K 線確認、00:30 前必重掛最新總股數 STOP MARKET (GTC_90)」。全部掛在既有 tick 上，沒有新增排程、也沒有改動任何時間窗。
+
+#### 判定規則（`market_analysis/push_engine/gap_stop.py`，純函式）
+
+| 函式 | 規則 |
+| :--- | :--- |
+| `detect_gap_washout` | 盤前價 $P_{\text{pre}}$ **嚴格低於**觸發價 $T$ 才回 `WITHDRAW_ALLOWED`；任一缺值回 `DATA_MISSING` |
+| `confirm_first_15m_body` | 首根 15 分 K（09:30–09:45）收盤 $C < T$ 回 `EXIT_MANUAL`，否則 `HOLD_PENDING_REHANG`；只看實體收盤、不看影線；缺值回 `DATA_MISSING` |
+| `audit_overnight_stop` | 應保護股數 $=\lfloor \text{持股} - 100 \times \text{賣出 Call 口數} \rfloor$（口數讀取失敗或非整數口即為 `UNKNOWN`）；須恰有一張股數相符、未逾 90 天的 GTC_90 賣出 STOP MARKET |
+| `rehang_price_floor` | 停損價下限 $=\max(T, \text{引擎持倉停損價})$，不建議下調停損 |
+
+#### 接線與時點
+
+| 步驟 | 時點 | 行為 |
+| :--- | :--- | :--- |
+| 盤前判定 | 開盤前 10 分鐘內的 tick（`GAP_DETECT_LEAD`：09:22:30、09:27:30 ET；冬令 22:22／22:27、夏令 21:22／21:27 UTC+8） | 對象為持股 > 0 且有未逾期 GTC_90 賣出 STOP 的標的（排除 BOXX、SQQQ／SPXU／SOXS 與當日排定出清者），$T$ 取最高觸發價。另要求**實際時鐘**仍在盤前、報價時間戳為當日盤前且不舊於 15 分鐘（啟動補跑的格點時間可能落後於實際時間）。`WITHDRAW_ALLOWED` 先寫入 `DETECTED` 再推 P0；缺資料於下一個 tick 重試，最後一輪仍缺即合併推一張 P2（保留原停損、人工確認） |
+| 首根 K 確認 | 既有 09:55 提醒視窗（首根 K 已定案） | 只看當日追蹤列。`EXIT_MANUAL` → `EXIT_ADVISED` 與 P0（首行為備兌提醒；僅適用已暫撤且仍持有者；當日該標的已記錄停損觸價則不推）。`HOLD_PENDING_REHANG` → `PENDING_REHANG` 與 P2「待重掛」（首行固定為：僅適用於已暫撤且仍持有者、先向券商確認、切勿下第二張；當日已觸價且未重新掛單時改為要求確認成交並更新持股、仍有持股才掛回，不寫「續抱」也不列股數）。缺 K 棒於視窗內重試，最後一輪推保守警示，列保持開啟 |
+| 隔夜稽核 | 既有 10:00 執行視窗，每位使用者每日一次 | 對象為持有中的個股（不含 `SLOT_EXCLUDED_SYMBOLS`）加上未結案追蹤列，排除當日排定出清者。未達 `PROTECTED`／`NOT_REQUIRED` 者合併為**一張 P0**（追蹤中標的排最前，逐檔列應保護股數與停損價下限；無法判定列「無法確認」，不省略）；`buy_and_hold` 部位（非追蹤中）改列一張 P2。持股或委託讀取失敗於視窗內重試，最後一輪推「無法讀取停損單，請人工確認」（不算稽核完成） |
+| 收盤後複查 | 既有盤後驗證節點 | 複查未結案追蹤列與當日排定出清的標的；該使用者的 10:00 稽核未完成（未送達、讀取失敗或未執行）時改稽核完整持股（長期持有仍列 P2）。仍未受保護者推一張 P0；仍持有的 −3x 部位一律要求先完成出清，不建議掛停損取代 |
+
+**當日排定出清清單讀取失敗**：盤前不給暫撤指引（重試，最後一輪改推缺資料 P2）；首根 K 確認重試，最後一輪推缺資料警示；10:00 稽核不排除任何標的；收盤後複查重試，最後一輪推讀取失敗卡。
+
+盤前判定只產生停損暫撤指引：新建倉、加碼與 BOXX 買賣在盤前的禁令不變。
+
+#### 狀態轉移（`push_engine_gap_washout`，遷移 v120）
+
+主鍵 (user_id, mode, symbol)，重啟後延續。
+
+| 目前狀態 | 事件 | 下一狀態 |
+| :--- | :--- | :--- |
+| （無） | 盤前 `WITHDRAW_ALLOWED` | `DETECTED` |
+| `DETECTED` | 首根 K 實體跌破 $T$ 且當日無停損觸價 | `EXIT_ADVISED` |
+| `DETECTED` | 首根 K 實體守住 $T$ | `PENDING_REHANG` |
+| 任一未結案 | 稽核為 `PROTECTED` 或持股歸零 | `RESOLVED` |
+| 任一（含 `RESOLVED`） | 之後交易日再次跳空 | `DETECTED`（未結案時 $T$ 取新舊較高者） |
+
+- 先前交易日未結案的列持續納入稽核，直到結案。當日的確認卡尚未結案時，確認視窗結束前不以稽核結果結案。
+- 任一稽核標的若當日已記錄停損觸價、且沒有開盤後重新登記的 STOP 委託，即使登記單相符也列為「今日已記錄停損觸價，停損保護狀態待確認」（要求先確認成交並更新持股、仍有持股才掛回），追蹤列不結案。
+- **保護狀態凍結**：列未結案期間，持倉同步不得下調或清空 `stop_price`，`breakeven_locked` 為真者維持為真（`freeze_washout_protection`）；上調停損與股數、成本照常同步。
+- 盤前未用 `/remove_order` 刪除的登記單，開盤後觸價仍走 §2.14 的停損觸價路徑（同日停損鎖不變）。
+
+#### 送達與去重
+
+卡片沿用送達確認：未確認送達於同一視窗內重試，頻道關閉即結案。去重鍵為 `push_live_gap_washout_{uid}_{sym}_{date}`、`push_live_gap_data_{uid}_{date}`、`push_live_gap_confirm_{uid}_{sym}_{date}`、`push_live_overnight_stop_{uid}_{date}`、`push_live_overnight_stop_hold_{uid}_{date}`、`push_live_overnight_stop_unreadable_{uid}_{date}`、`push_live_overnight_stop_verify_{uid}_{date}`。P0 走 `push_engine_p0_risk`，P2 走 `push_engine_p2_watch`；皆不占每日交易額度。
+
+**已知限制**：停損單狀態取自使用者自填的 `active_orders`，不是券商確認；只在券商端撤單而未更新系統者，稽核仍會判為有效。個股以外的部位（SPY／QQQ、反向與槓桿 ETF）只在暫撤追蹤中才稽核。
+
+---
+
 ## 3. 決策邏輯與狀態機 / 流程圖
 
 ### 3.1 第二層：體制路由器
@@ -1363,7 +1414,7 @@ flowchart TD
 
 ### 3.3 附錄 A：狀態表（`push_engine_state.py`）
 
-十一張表中，十張帶 `mode`（`DRY_RUN`｜`LIVE`），排程執行層（`push_engine_dry_run.py`）之狀態寫入維持既有 `DRY_RUN` 命名空間（並同步以 `push_live_*` 去重鍵派發即時私訊）；另 `CcCloseSchedulerCog`、T+1 同日停損鎖與 `Minus3xLiveSchedulerCog` 寫入 `LIVE`（`ACTION_CC_CLOSE`／`ACTION_MINUS3X_LIQUIDATE` 排程與 `daily_state`）。同日停損旗標是例外：寫入各自命名空間，但推播引擎每日計數與 T+1 一律以 `has_long_stopout_any_mode(user_id, session_date)` 跨 `DRY_RUN`／`LIVE` 讀取（任一列有旗標即視為已停損；讀取失敗拋出，呼叫端 fail-closed）；`push_engine_dry_run_log` 沒有 `mode` 欄（每一列都是診斷稽核紀錄）：
+十二張表中，十一張帶 `mode`（`DRY_RUN`｜`LIVE`），排程執行層（`push_engine_dry_run.py`）之狀態寫入維持既有 `DRY_RUN` 命名空間（並同步以 `push_live_*` 去重鍵派發即時私訊）；另 `CcCloseSchedulerCog`、T+1 同日停損鎖與 `Minus3xLiveSchedulerCog` 寫入 `LIVE`（`ACTION_CC_CLOSE`／`ACTION_MINUS3X_LIQUIDATE` 排程與 `daily_state`）。同日停損旗標是例外：寫入各自命名空間，但推播引擎每日計數與 T+1 一律以 `has_long_stopout_any_mode(user_id, session_date)` 跨 `DRY_RUN`／`LIVE` 讀取（任一列有旗標即視為已停損；讀取失敗拋出，呼叫端 fail-closed）；`push_engine_dry_run_log` 沒有 `mode` 欄（每一列都是診斷稽核紀錄）：
 
 | 表 | 主鍵／唯一鍵 | 用途 |
 | :--- | :--- | :--- |
@@ -1378,6 +1429,7 @@ flowchart TD
 | `push_engine_sto_caps` | (mode, symbol, expiry, strike, opt_type) | STO 物理封頂 DTE 三分桶與兩階段驗證狀態（`WEEKLY_PIN_NOISE`／`INTRAWEEK_PRESSURE`／`PROVISIONAL_CAP_WARNING`／`PENDING_NEXT_DAY_OI`／`CONFIRMED_HARD_CAP`／`CLEARED`；遷移 v103，§2.22） |
 | `push_engine_ch4_meta` | (user_id, mode, symbol) | 通道 4 持倉中繼資料：`stop_price`、`breakeven_locked`、`high_price_bridge`、`catalyst_summary`（遷移 v103，§2.23） |
 | `push_engine_entry_cards` | UNIQUE (user_id, mode, symbol, channel, stage, sent_trade_date) | P1 進場卡帳本：`channel`（CH1／STAGE0／RS_LEADER／CH4）、`stage`、`ch4_path`、`source`（`ENGINE_P1`｜`T1_P1`）、進場價、停損價、股數、進場時 Call／Put 牆、突破牆、進場低點、`consumed_at`（遷移 v107，§3.8.1）；加碼判定以 `entry_card_id` 讀首批卡、以 `get_ch1_add_on_cards` 讀其後的第 2／3 段卡（§2.27） |
+| `push_engine_gap_washout` | (user_id, mode, symbol) | 盤前跳空洗盤追蹤：`trade_date`、`trigger_price`、`premarket_price`、`state`（`DETECTED`／`EXIT_ADVISED`／`PENDING_REHANG`／`RESOLVED`）、`updated_at`（遷移 v120，讀寫於 `database/gap_stop_state.py`，§2.30） |
 
 **惰性每日重置**：呼叫端傳入 ET 的 `session_date`。讀取時若存列的 `trade_date` 與 `session_date` 不同，回傳 0／False；寫入以 UPSERT 同步重置另一欄位（`claim_active_trade`／`increment_active_trades` 跨日重置計數為 1 並清除停損旗標；`release_active_trade` 只扣當日列且不低於 0；`mark_long_stopout` 跨日重置計數為 0）。沒有定時重置工作。
 
@@ -1392,9 +1444,10 @@ flowchart TD
 | 節點 | ET（固定） | UTC+8 冬令 | UTC+8 夏令 | 說明 |
 | :--- | :--- | :--- | :--- | :--- |
 | 盤前 STO OI 驗證 | 08:45 | 21:45 | 20:45 | `pre_market_risk_monitor` 呼叫 `run_preopen_sto_oi_verification`（階段 2b：驗證 `PENDING_NEXT_DAY_OI`；避開 03:00–04:00 ET 維護窗） |
+| 盤前跳空判定 | 09:22:30、09:27:30 | 22:22、22:27 | 21:22、21:27 | 既有 5 分鐘 tick 上的條件（開盤前 10 分鐘內）；暫撤停損指引與資料缺失提醒（§2.30） |
 | 開盤 | 09:30 | 22:30 | 21:30 | `SESSION_OPEN_ET`，開盤價差期起點 |
-| 執行前提醒 / CC 平倉預告 | 09:55（CC 09:55–10:00） | 22:55（22:55–23:00） | 21:55（21:55–22:00） | `PRE_EXECUTION_REMINDER_ET` / `CC_CLOSE_REMINDER_WINDOW_ET`（含通道 4 T+3 預備提醒） |
-| 執行 / CC 平倉執行 | 10:00（CC 10:00–10:15） | 23:00（23:00–23:15） | 22:00（22:00–22:15） | `EXECUTION_ET` / `CC_CLOSE_EXECUTION_WINDOW_ET`（含 `ACTION_CH4_TIME_STOP` 執行）；開盤價差期終點、首輪例行限價執行期起點 |
+| 執行前提醒 / CC 平倉預告 | 09:55（CC 09:55–10:00） | 22:55（22:55–23:00） | 21:55（21:55–22:00） | `PRE_EXECUTION_REMINDER_ET` / `CC_CLOSE_REMINDER_WINDOW_ET`（含通道 4 T+3 預備提醒、跳空洗盤首根 15 分 K 確認，§2.30） |
+| 執行 / CC 平倉執行 | 10:00（CC 10:00–10:15） | 23:00（23:00–23:15） | 22:00（22:00–22:15） | `EXECUTION_ET` / `CC_CLOSE_EXECUTION_WINDOW_ET`（含 `ACTION_CH4_TIME_STOP` 執行與隔夜停損單稽核，§2.30）；開盤價差期終點、首輪例行限價執行期起點 |
 | 開盤價差期 | 09:30–10:00 | 22:30–23:00 | 21:30–22:00 | `OPEN_SPREAD_WINDOW_ET`，禁止新倉 |
 | 首輪例行限價執行期 | 10:00–10:15 | 23:00–23:15 | 22:00–22:15 | `FIRST_ROUND_EXECUTION_WINDOW_ET`，僅放行白名單排程執行，禁止新倉 |
 | 動能缺口期 | 10:15–11:30 | 23:15–00:30（+1） | 22:15–23:30 | `MOMENTUM_GAP_WINDOW_ET`，禁止新倉 |
@@ -1403,7 +1456,7 @@ flowchart TD
 | 尾盤核心（常規日） | 15:30 | 04:30（+1） | 03:30（+1） | `TAIL_CORE_ET`；等於收盤前 30 分 |
 | CC 平倉預掃（常規日） | 15:50 | 04:50（+1） | 03:50（+1） | `CcCloseSchedulerCog` 收盤前 10 分預掃 |
 | 收盤 | 16:00 | 05:00（+1） | 04:00（+1） | `REGULAR_CLOSE_ET` |
-| 盤後掃描（常規日） | 16:15 | 05:15（+1） | 04:15（+1） | `POST_CLOSE_SCAN_ET`；等於收盤後 15 分（含 MDD 收盤判定、CC 盤後掃描、`NODE_CH4_VERIFY` T+3 排程、`NODE_POS_VERIFY` 追蹤持倉檢核與 Tier 1／Tier 2 日線 8／21 EMA 出場（視窗 15 分鐘，最後一輪送資料缺漏提醒）與 `NODE_STO_VERIFY` 階段 2a 複核及週五解鎖） |
+| 盤後掃描（常規日） | 16:15 | 05:15（+1） | 04:15（+1） | `POST_CLOSE_SCAN_ET`；等於收盤後 15 分（含 MDD 收盤判定、CC 盤後掃描、`NODE_CH4_VERIFY` T+3 排程、`NODE_POS_VERIFY` 追蹤持倉檢核與 Tier 1／Tier 2 日線 8／21 EMA 出場（視窗 15 分鐘，最後一輪送資料缺漏提醒）與 `NODE_STO_VERIFY` 階段 2a 複核及週五解鎖；另含停損單收盤後複查，§2.30） |
 | CC 盤後掃描截止 | 20:00 | 09:00（+1） | 08:00（+1） | `CcCloseSchedulerCog._SCAN_DEADLINE_ET`；缺報價重試上限 |
 | 半日市交易時段 | 09:30–13:00 | 22:30–02:00（+1） | 21:30–01:00（+1） | 收盤 < 16:00 ET；全日禁止新倉 |
 | 半日市尾盤期／尾盤核心 | 12:20–12:40／12:30 | 01:20–01:40（+1）／01:30（+1） | 00:20–00:40（+1）／00:30（+1） | 收盤 13:00 − 40～20 分（通道 4 總經尾盤視窗）／收盤 − 30 分 |
@@ -2099,6 +2152,7 @@ flowchart TD
 - `nexus_core/services/push_engine_ch4_pathc_inputs.py`：通道 4 路徑 C 市場輸入載入層 `load_path_c_market_data()`（財報 T0、跳空、ORB60、IV crush、RVOL、新 UOA 與排除週選 CallWall；唯讀、缺值為 `None`，測試 `test_push_engine_ch4_pathc_inputs.py`）。
 - `nexus_core/market_analysis/push_engine/partial_profit.py`、`nexus_core/services/partial_profit_inputs_service.py`、`nexus_core/cogs/trading/push_engine_profit_space.py`、`nexus_core/database/migrations/v118_add_partial_profit_state.py`：盤後部分停利建議（§2.28，測試 `test_partial_profit.py`、`test_push_engine_partial_profit.py`）。
 - `nexus_core/market_analysis/push_engine/space_exhaustion.py`、`nexus_core/services/space_exhaustion_inputs_service.py`、`nexus_core/cogs/trading/push_engine_profit_space.py`、`nexus_core/database/migrations/v119_add_space_exhaustion_state.py`：空間耗盡、8 EMA 連續天數與優先輪動候選通知（§2.29，測試 `test_space_exhaustion.py`、`test_push_engine_space_exhaustion.py`）。
+- `nexus_core/market_analysis/push_engine/gap_stop.py`、`nexus_core/cogs/trading/push_engine_gap_stop.py`、`nexus_core/database/gap_stop_state.py`、`nexus_core/database/migrations/v120_add_push_engine_gap_washout.py`：盤前跳空洗盤與隔夜停損單稽核（§2.30，測試 `nexus_core/tests/unit/test_push_gap_stop_rules.py`、`test_push_gap_stop_wiring.py`）。
 - `nexus_core/cogs/trading/push_engine_cc_sell.py`：CC 賣出卡盤中階段 `CcSellPhase`（§2.15，測試 `test_push_engine_cc_sell_wiring.py`）。
 - `nexus_core/services/intraday_scanner_gate.py`、`nexus_core/database/intraday_scanner_registry.py`、`nexus_core/database/intraday_scanners.py`：盤中背景掃描排程開關註冊表、快取 CRUD 與統一非同步門控輔助（`push_engine`、`cc_close_scheduler`、`minus3x_live_scheduler` 等 10 項）。
 - `nexus_core/market_analysis/push_engine/capital_guard.py`：`ch1_limits()`、`count_regime_a_slots()`、`evaluate_regime_a_capital()`、`check_regime_b_cap()`、`is_high_price_leader()`、`can_merge_ch4_into_ch1()`、`available_equity_budget()`、`compute_ch4_shares()`、`is_mid_price()`、`regime_b_line()`（體制 A／B 資金與槽位守門及跨通道預算／通道 4 零股計算，測試 `nexus_core/tests/unit/test_push_engine_capital_guard.py`）。

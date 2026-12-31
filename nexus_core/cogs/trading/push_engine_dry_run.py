@@ -87,7 +87,12 @@ from cogs.trading.push_engine_ch1 import (
 )
 from cogs.trading.push_engine_cc_sell import CcSellPhase
 from cogs.trading.push_engine_core_rotation import CoreRotationPhase
+from cogs.trading.push_engine_gap_stop import (
+    GapStopPhase,
+    freeze_washout_protection,
+)
 from cogs.trading.push_engine_profit_space import ProfitSpacePhase
+from database import gap_stop_state
 from database import push_engine_state as push_state
 from database.cache import (
     get_kv_cache,
@@ -760,6 +765,7 @@ class PushEngineDryRunCog(commands.Cog):
         self._ch1 = Ch1DryRunPhases(self)
         self._cc_sell = CcSellPhase(self)
         self._profit_space = ProfitSpacePhase(self)
+        self._gap_stop = GapStopPhase(self)
         # (日期, 使用者, 標的) → 本日出場檢核結論：True＝已評估且不出場；False＝出場或處置。
         # 未寫入＝尚未評估完成，部分停利建議須等待
         self._tier1_ema_clear: BoundedCache = BoundedCache(max_size=1024)
@@ -862,6 +868,8 @@ class PushEngineDryRunCog(commands.Cog):
             phases = (
                 self._phase_position_sync,
                 self._phase_overdue,
+                # 排在停損觸價之前：盤前判定與 09:55／10:00 稽核
+                self._phase_gap_stop,
                 self._phase_stop_touches,
                 self._phase_regime,
                 self._phase_ch4,
@@ -967,6 +975,17 @@ class PushEngineDryRunCog(commands.Cog):
             known_cards=known_cards,
             ch4_meta_by_symbol=meta_by_symbol,
         )
+        # 洗盤追蹤中使用者會暫撤委託：保本鎖定與停損價維持暫撤前的值
+        washouts = await asyncio.to_thread(
+            gap_stop_state.get_open_washouts, user_id, MODE
+        )
+        if washouts:
+            plan = freeze_washout_protection(
+                plan,
+                positions,
+                meta_by_symbol,
+                frozenset(w.symbol for w in washouts),
+            )
         await position_sync.apply_position_sync(user_id, MODE, plan)
         for symbol in plan.unattributed:
             key = f"{tick.date_text}:{user_id}:{symbol}"
@@ -990,6 +1009,10 @@ class PushEngineDryRunCog(commands.Cog):
             )
         except Exception:
             logger.exception(f"[PushEngineDryRun] 使用者 {user_id} CC 旗標鏡像失敗")
+
+    # ── 跳空洗盤與隔夜停損稽核（實作在 push_engine_gap_stop）──────────
+    async def _phase_gap_stop(self, tick: _Tick) -> None:
+        await self._gap_stop.run(tick)
 
     # ── 通道 1 與 OpEx（實作在 push_engine_ch1）──────────────────────
     async def _phase_ch1(self, tick: _Tick) -> None:
@@ -3223,6 +3246,8 @@ class PushEngineDryRunCog(commands.Cog):
         start = post_close_scan_time(tick.session.session_close_et)
         window = _window(tick.trade_date, start, VERIFY_WINDOW)
         if _in_window(tick.now_et, window):
+            # 停損複查先行：不受後續節點例外影響
+            await self._gap_stop.run_verify(tick)
             await self._minus3x_node(tick, NODE_VERIFY)
             await self._ch4_verify_node(tick)
             await self._pos_verify_node(tick)

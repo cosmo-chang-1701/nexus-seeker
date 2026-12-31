@@ -3107,6 +3107,10 @@ async def test_live_dispatch_regime_c(h: Harness) -> None:
 
     await cog.run_tick(at(WED, 10, 5))
     calls = h.mocks["notify"].await_args_list
+    # 同一輪另有隔夜停損稽核卡（該持股沒有停損單）
+    audit_key = "push_live_overnight_stop_1_2026-12-02"
+    assert [c.kwargs["dedup_key"] for c in calls].count(audit_key) == 1
+    calls = [c for c in calls if c.kwargs["dedup_key"] != audit_key]
     assert len(calls) == 1
 
     reg_call = calls[0]
