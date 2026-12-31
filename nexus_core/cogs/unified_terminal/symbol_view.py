@@ -56,6 +56,13 @@ class SymbolHubView(discord.ui.View):
         self.bot = bot
         self.base_data: Dict[str, Any] = {}
 
+    def _iv_failed_kwargs(self) -> Dict[str, Any]:
+        """主面板判定為 IV 抓取失敗時回傳 `iv_failed=True`，其餘維持原參數。"""
+        gate = self.base_data.get("track_gate_verdict")
+        if isinstance(gate, TrackGateVerdict) and gate.iv_failed:
+            return {"iv_failed": True}
+        return {}
+
     async def _set_loading(self, interaction: discord.Interaction) -> Any:
         """將所有按鈕設為禁用狀態以表示讀取中"""
         for child in self.children:
@@ -142,6 +149,7 @@ class SymbolHubView(discord.ui.View):
                 skew_val=skew_val,
                 skew_percentile=skew_percentile,
                 pcr_val=pcr_val,
+                **self._iv_failed_kwargs(),
             )
         except Exception as e:
             logger.exception(f"[{self.symbol}] Media tab failed: {e}")
@@ -241,7 +249,9 @@ class SymbolHubView(discord.ui.View):
             # 舊實作補 50.0 會在畫面上捏造一個 IVR 讀數。
             ivr = _to_float_or_none(self.base_data.get("iv_rank"))
 
-            embed = create_tactical_hedge_embed(self.symbol, ivr, _HEDGE_BUY_PROTECTION)
+            embed = create_tactical_hedge_embed(
+                self.symbol, ivr, _HEDGE_BUY_PROTECTION, **self._iv_failed_kwargs()
+            )
         except Exception as e:
             logger.exception(f"[{self.symbol}] Hedge tab failed: {e}")
             await interaction.followup.send(
@@ -429,6 +439,7 @@ class SymbolHubView(discord.ui.View):
                 if isinstance(gate, TrackGateVerdict) and gate.blocked
                 else None
             )
+            iv_kwargs = self._iv_failed_kwargs()
 
             if squeeze_advice is not None:
                 embed = create_squeeze_entry_embed(
@@ -441,6 +452,7 @@ class SymbolHubView(discord.ui.View):
                     trading_strategy=trading_strategy,
                     dynamic_regime=squeeze_advice.regime,
                     gate_note=gate_note,
+                    **iv_kwargs,
                     **embed_kwargs,
                 )
                 return
@@ -458,6 +470,7 @@ class SymbolHubView(discord.ui.View):
                 dynamic_regime_reason=dynamic_regime_reason,
                 structure_directive=structure_directive,
                 gate_note=gate_note,
+                **iv_kwargs,
             )
         except Exception as e:
             logger.exception(f"[{self.symbol}] Entry rules check failed: {e}")

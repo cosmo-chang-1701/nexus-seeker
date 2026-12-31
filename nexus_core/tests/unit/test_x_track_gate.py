@@ -3,6 +3,8 @@
 from types import SimpleNamespace as N
 from typing import Any, Optional
 
+import pytest
+
 from cogs.embed_builders._x_track_gate import (
     KeyEvent,
     TrackGateInput,
@@ -17,6 +19,8 @@ from market_analysis.x_guards import (
     LABEL_CACHE_STALE,
     LABEL_DATA_DEGRADED,
 )
+
+IV_BADGE = "IV 抓取失敗：僅停開新單腿期權，現貨不受影響"
 
 
 def _m(w: float, d3: float, d: float = 10.0) -> dict[str, Any]:
@@ -134,8 +138,7 @@ def test_three_fixtures_vary_with_data() -> None:
         f1.line() == "🚦 判定: ⏸ 觀察名單（阻擋：W 動能轉弱｜CPI 0.4d｜GEX 沿用舊快照）"
     )
     assert (
-        f2.line()
-        == "🚦 判定: ⏸ 觀察名單（阻擋：3D 動能轉弱｜PCE 1.2d｜IV 退化為 HV 代理）"
+        f2.line() == f"🚦 判定: ⏸ 觀察名單（阻擋：3D 動能轉弱｜PCE 1.2d）｜ℹ️ {IV_BADGE}"
     )
     assert f3.line() == "🚦 判定: ⏸ 觀察名單（阻擋：關鍵欄位缺失（Vol PCR））"
 
@@ -190,28 +193,54 @@ def test_ivr_accumulation_not_blocking() -> None:
         _inp(iv_rank=None, iv_history_count=37, iv_history_required=60)
     )
     assert not v.blocked
+    assert v.info_badges == ()
 
 
-def test_ivr_missing_without_history_blocks() -> None:
+def test_ivr_missing_without_history_badges_only() -> None:
     v = evaluate_track_gate(_inp(iv_rank=None, iv_history_count=0))
-    assert v.reasons == ("關鍵欄位缺失（IVR）",)
+    assert not v.blocked
+    assert v.info_badges == (IV_BADGE,)
 
 
 def test_missing_both_fields() -> None:
     v = evaluate_track_gate(_inp(iv_rank=None, iv_history_count=0, volume_pcr=None))
-    assert v.reasons == ("關鍵欄位缺失（IVR／Vol PCR）",)
+    assert v.reasons == ("關鍵欄位缺失（Vol PCR）",)
+    assert v.info_badges == (IV_BADGE,)
     v2 = evaluate_track_gate(_inp(volume_pcr=None))
     assert v2.reasons == ("關鍵欄位缺失（Vol PCR）",)
+    assert v2.info_badges == ()
 
 
-def test_stale_iv_source_variants() -> None:
-    for src, expected in (
-        ("STORED_IV", "期權快取（上次盤中 IV）"),
-        ("HV_PROXY", "IV 退化為 HV 代理"),
-        ("UNAVAILABLE", "期權 IV 缺失"),
-        (None, "期權 IV 缺失"),
-    ):
-        assert evaluate_track_gate(_inp(iv_source=src)).reasons == (expected,)
+@pytest.mark.parametrize(
+    ("src", "intraday"),
+    [
+        ("STORED_IV", True),
+        ("HV_PROXY", False),
+        ("HV_PROXY", True),
+        ("UNAVAILABLE", True),
+        (None, False),
+    ],
+)
+def test_iv_failure_does_not_block_spot(src: Optional[str], intraday: bool) -> None:
+    v = evaluate_track_gate(_inp(iv_source=src, intraday=intraday, priority_basis="A"))
+    assert not v.blocked and v.reasons == ()
+    assert v.line() == f"🚦 判定: 🥇 優先追蹤（A）｜ℹ️ {IV_BADGE}"
+
+
+def test_iv_failure_keeps_stale_gex_and_vol_pcr_blocking() -> None:
+    stale = evaluate_track_gate(_inp(iv_source="UNAVAILABLE", gex_stale=True))
+    assert stale.reasons == ("GEX 沿用舊快照",)
+    pcr = evaluate_track_gate(_inp(iv_source="HV_PROXY", volume_pcr=None))
+    assert pcr.reasons == ("關鍵欄位缺失（Vol PCR）",)
+    for v in (stale, pcr):
+        assert v.blocked
+        assert v.line().endswith(f"）｜ℹ️ {IV_BADGE}")
+
+
+def test_off_hours_option_cache_still_blocks_without_iv_badge() -> None:
+    v = evaluate_track_gate(_inp(iv_source="STORED_IV"))
+    assert v.reasons == ("期權快取（上次盤中 IV）",)
+    assert v.info_badges == ()
 
 
 def test_format_and_dedupe() -> None:
@@ -341,18 +370,6 @@ def test_crwd_wide_squeeze_stop_blocks() -> None:
     assert v.blocked
     assert v.label == "⏸ 觀察名單"
     assert "停損過寬 27.0% > 8.0%" in v.reasons
-
-
-def test_iv_source_scenario_wording() -> None:
-    def reasons(**kw: Any) -> tuple[str, ...]:
-        return evaluate_track_gate(_inp(**kw)).reasons
-
-    assert reasons(iv_source="STORED_IV", intraday=True) == (
-        "IV 抓取失敗（沿用上次記錄值）",
-    )
-    assert reasons(iv_source="STORED_IV") == ("期權快取（上次盤中 IV）",)
-    assert reasons(iv_source="HV_PROXY", intraday=True) == ("IV 退化為 HV 代理",)
-    assert reasons(iv_source="UNAVAILABLE", intraday=True) == ("期權 IV 缺失",)
 
 
 def test_gex_reason_deduplicated_against_degraded_reasons() -> None:

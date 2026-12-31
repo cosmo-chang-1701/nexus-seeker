@@ -43,13 +43,16 @@ _BULL_PREMISE_FAILED_PREFIX: str = "⏸️ 多頭前提不成立"
 _LABEL_WATCH: str = "⏸ 觀察名單"
 _LABEL_TRACK: str = "✅ 追蹤名單"
 _REASON_BULL_PREMISE: str = "現貨多頭前提不成立"
-_REASON_IV_MISSING: str = "期權 IV 缺失"
-_REASON_IV_HV_PROXY: str = "IV 退化為 HV 代理"
-_REASON_IV_FETCH_FAILED: str = "IV 抓取失敗（沿用上次記錄值）"
 _REASON_IV_OFF_HOURS: str = "期權快取（上次盤中 IV）"
 _REASON_GEX_STALE: str = "GEX 沿用舊快照"
 _NAME_EARNINGS: str = "財報"
 _BADGE_OPTION_CACHE: str = "期權快取"
+_BADGE_IV_FAILED: str = "IV 抓取失敗：僅停開新單腿期權，現貨不受影響"
+# 進場檢核頁籤未被阻擋時的獨立提示，以及取代開倉建議的文字
+IV_FAILED_NOTE: str = f"ℹ️ {_BADGE_IV_FAILED}"
+TEXT_IV_OPTION_HALT: str = "⏸ 停開新單腿期權（IV 抓取失敗）"
+# 保護性對沖豁免停開，僅加註權利金風險
+TEXT_IV_HEDGE_WARNING: str = "IV 資料缺失，權利金可能偏貴"
 _STOP_CAP_EPS: float = 1e-9
 
 
@@ -213,6 +216,8 @@ class TrackGateVerdict:
     momentum_reason: Optional[str]
     # 僅資訊提示，不影響 blocked／label
     info_badges: tuple[str, ...] = ()
+    # IV 抓取失敗：不影響 blocked／現貨判定，只停開新單腿期權
+    iv_failed: bool = False
 
     def line(self) -> str:
         text = f"🚦 判定: {self.label}"
@@ -391,32 +396,37 @@ def _sto_reason(inp: TrackGateInput) -> Optional[str]:
     return f"{TEXT_STO_HARD_CAP} ${cap:g}"
 
 
+def _ivr_missing(inp: TrackGateInput) -> bool:
+    """IVR 缺失；樣本累積期不算缺失（除非 IVR_ACCUMULATION_BLOCKS）。"""
+    accumulating = (
+        inp.iv_rank is None and 0 < inp.iv_history_count < inp.iv_history_required
+    )
+    return inp.iv_rank is None and (not accumulating or IVR_ACCUMULATION_BLOCKS)
+
+
+def _iv_failed(inp: TrackGateInput) -> bool:
+    """IV 抓取失敗：只停開新單腿期權，不阻擋現貨追蹤判定。"""
+    if inp.iv_source in ("UNAVAILABLE", "HV_PROXY", None):
+        return True
+    if inp.iv_source == "STORED_IV" and inp.intraday:
+        return True
+    return _ivr_missing(inp)
+
+
 def _data_reason(inp: TrackGateInput) -> Optional[str]:
-    if inp.iv_source in ("UNAVAILABLE", None):
-        return _REASON_IV_MISSING
-    if inp.iv_source == "HV_PROXY":
-        return _REASON_IV_HV_PROXY
-    if inp.iv_source == "STORED_IV":
-        # 盤中代表抓取失敗，一律阻擋；盤外忽略快取時續查 GEX／欄位缺失
-        if inp.intraday:
-            return _REASON_IV_FETCH_FAILED
-        if not inp.ignore_option_cache:
-            return _REASON_IV_OFF_HOURS
+    if (
+        inp.iv_source == "STORED_IV"
+        and not inp.intraday
+        and not inp.ignore_option_cache
+    ):
+        return _REASON_IV_OFF_HOURS
     # 數據降級原因已列出 GEX 時不重複揭露
     if inp.gex_stale and not any(
         r.startswith("GEX ") for r in inp.data_degraded_reasons
     ):
         return _REASON_GEX_STALE
-    missing: list[str] = []
-    accumulating = (
-        inp.iv_rank is None and 0 < inp.iv_history_count < inp.iv_history_required
-    )
-    if inp.iv_rank is None and (not accumulating or IVR_ACCUMULATION_BLOCKS):
-        missing.append("IVR")
     if inp.volume_pcr is None:
-        missing.append("Vol PCR")
-    if missing:
-        return f"關鍵欄位缺失（{'／'.join(missing)}）"
+        return "關鍵欄位缺失（Vol PCR）"
     return None
 
 
@@ -456,16 +466,17 @@ def evaluate_track_gate(inp: TrackGateInput) -> TrackGateVerdict:
         label = f"🥇 優先追蹤（{inp.priority_basis}）"
     else:
         label = _LABEL_TRACK
+    badges: list[str] = []
+    iv_failed = _iv_failed(inp)
+    if iv_failed:
+        badges.append(_BADGE_IV_FAILED)
+    if inp.ignore_option_cache and inp.iv_source == "STORED_IV" and not inp.intraday:
+        badges.append(_BADGE_OPTION_CACHE)
     return TrackGateVerdict(
         blocked=bool(reasons),
         reasons=reasons,
         label=label,
         momentum_reason=momentum,
-        info_badges=(
-            (_BADGE_OPTION_CACHE,)
-            if inp.ignore_option_cache
-            and inp.iv_source == "STORED_IV"
-            and not inp.intraday
-            else ()
-        ),
+        info_badges=tuple(badges),
+        iv_failed=iv_failed,
     )

@@ -7,6 +7,10 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from cogs.embed_builders._core import NexusEmbed
+from cogs.embed_builders._x_track_gate import (
+    TEXT_IV_HEDGE_WARNING,
+    TEXT_IV_OPTION_HALT,
+)
 from cogs.embed_builders._embed_helpers import (
     add_news_field,
     _add_ansi_field_safely,
@@ -35,8 +39,13 @@ def create_media_sentiment_embed(
     skew_val: Optional[float] = None,
     skew_percentile: Optional[float] = None,
     pcr_val: Optional[float] = None,
+    iv_failed: bool = False,
 ) -> discord.Embed:
-    """建構輿情與社群 (Media & Social) 掃描結果的統一 Embed"""
+    """建構輿情與社群 (Media & Social) 掃描結果的統一 Embed
+
+    `iv_failed`：IV 抓取失敗時，指引中的開倉期權子句改為停開（現貨建議保留）；
+    保護性對沖豁免，僅加註權利金可能偏貴。
+    """
     embed = NexusEmbed(
         title=f"🎭 {symbol} 輿情與社群大盤掃描 (Media & Social)",
         color=discord.Color.blue(),
@@ -79,22 +88,36 @@ def create_media_sentiment_embed(
     is_whale_bullish = "🟢" in str(poly_summary_raw) or "看多" in str(poly_summary_raw)
     is_whale_bearish = "🔴" in str(poly_summary_raw) or "偏空" in str(poly_summary_raw)
 
+    hedge_note = f"（{TEXT_IV_HEDGE_WARNING}）" if iv_failed else ""
+
     if is_whale_bullish and is_skew_high:
         resonance_rating = (
             "\u001b[1;31m⚠️ 預測市場看多但機構買 Put 避險 (Skew > 80%)\u001b[0m"
         )
-        resonance_guide = "短線嚴禁追高買權；現貨建議逢高落袋或建立保護性賣權"
+        resonance_guide = (
+            f"短線嚴禁追高買權；現貨建議逢高落袋或建立保護性賣權{hedge_note}"
+        )
     elif is_whale_bearish and is_skew_low:
         resonance_rating = (
             "\u001b[1;32m💡 預測市場偏空但機構偏斜低廉 (Skew < 20%)\u001b[0m"
         )
-        resonance_guide = "勿盲目殺跌；具左側反彈潛力，可評估逢低分批接刀或賣出 Put"
+        option_clause = f"；{TEXT_IV_OPTION_HALT}" if iv_failed else "或賣出 Put"
+        resonance_guide = (
+            f"勿盲目殺跌；具左側反彈潛力，可評估逢低分批接刀{option_clause}"
+        )
     elif is_whale_bullish and not is_skew_high:
         resonance_rating = "\u001b[1;32m💎 巨鯨看多且期權微結構健康\u001b[0m"
-        resonance_guide = "現貨續抱；做多期權僅考慮平值單腿 Call，否則觀望"
+        option_clause = (
+            TEXT_IV_OPTION_HALT
+            if iv_failed
+            else "做多期權僅考慮平值單腿 Call，否則觀望"
+        )
+        resonance_guide = f"現貨續抱；{option_clause}"
     elif is_whale_bearish and (is_skew_high or (pcr_val is not None and pcr_val > 1.2)):
         resonance_rating = "\u001b[1;31m💀 多重共振偏空，期權沽購比升溫\u001b[0m"
-        resonance_guide = "防守為上；降低多頭曝險，嚴守支撐位並配置保護性頭寸"
+        resonance_guide = (
+            f"防守為上；降低多頭曝險，嚴守支撐位並配置保護性頭寸{hedge_note}"
+        )
     else:
         resonance_rating = "\u001b[1;33m⚖️ 輿情多空分歧，期權籌碼處於平衡區間\u001b[0m"
         resonance_guide = "保持觀察；等待催化事件或方向性共振突破"
