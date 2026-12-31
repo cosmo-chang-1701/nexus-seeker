@@ -905,6 +905,7 @@ class PushEngineDryRunCog(commands.Cog):
                 self._phase_core_rotation,
                 self._phase_ch1,
                 self._phase_cc_sell,
+                self._phase_long_call_entry,
                 self._phase_opex_archive,
                 self._phase_opex_reeval,
             )
@@ -1045,9 +1046,12 @@ class PushEngineDryRunCog(commands.Cog):
     async def _phase_cc_sell(self, tick: _Tick) -> None:
         await self._cc_sell.run(tick)
 
-    # ── Long Call 出場（實作在 push_engine_long_call）────────────────
+    # ── Long Call 進出場（實作在 push_engine_long_call）──────────────
     async def _phase_long_call_exits(self, tick: _Tick) -> None:
         await self._long_call.run_exits(tick)
+
+    async def _phase_long_call_entry(self, tick: _Tick) -> None:
+        await self._long_call.run_entry(tick)
 
     async def _phase_opex_archive(self, tick: _Tick) -> None:
         await self._ch1.phase_opex_archive(tick)
