@@ -32,6 +32,12 @@ MINUS3X_EXIT_MIN_BUFFER_PCT: float = -1.0
 CC_CLOSE_PROFIT_PCT: float = 50.0
 CC_CLOSE_MAX_DTE: int = 14
 CC_CLOSE_EARNINGS_HOURS: float = 48.0
+# CC Pin Risk：執行日 DTE 上限、現價距履約價帶寬（%）、殘值（mid／entry）下限（%，嚴格大於）
+CC_PIN_RISK_MAX_DTE: int = 2
+CC_PIN_RISK_SPOT_BAND_PCT: float = 1.0
+CC_PIN_RISK_RESIDUAL_PCT: float = 20.0
+# 原因行的條件名稱（排程併入與卡片強調以此前綴辨識）
+CC_PIN_RISK_LABEL: str = "Pin Risk"
 # CC 賣出：現價須落在 CallWall 下方此百分比內（計畫 Q26）
 CC_SELL_WALL_PROXIMITY_PCT: float = 1.5
 _MINUS3X_NEXT_DAY_NOTE: str = (
@@ -410,4 +416,63 @@ def evaluate_cc_close(
         reasons=tuple(reasons),
         notes=(_CC_CLOSE_NOTE, *notes),
         red_line=CC_STOP_RESTORE_WARNING,
+    )
+
+
+@dataclass(frozen=True)
+class CcPinRisk:
+    """CC Pin Risk 判定結果。
+
+    `reason` 僅在三條件全部成立時有值；`evaluated` 為假代表落在執行日 DTE 範圍內
+    但缺現價、期權中價或進場權利金，無法判定。
+    """
+
+    reason: Optional[str] = None
+    evaluated: bool = True
+    residual_pct: Optional[float] = None
+
+
+def evaluate_cc_pin_risk(
+    execution_dte: Optional[int],
+    spot: Optional[float],
+    strike: Optional[float],
+    mid: Optional[float],
+    entry_premium: Optional[float],
+) -> CcPinRisk:
+    """執行日 DTE ≤ 2、|現價／履約價 − 1| ≤ 1.0%、殘值 > 20% 三者同時成立。
+
+    只作為既有平倉卡的附加原因與強調，本身不觸發平倉。執行日 DTE 不在範圍內時
+    視為不適用（已判定、不成立）。
+    """
+    dte_value = _valid_int(execution_dte)
+    if dte_value is None or not 0 <= dte_value <= CC_PIN_RISK_MAX_DTE:
+        return CcPinRisk()
+    spot_f = _finite(spot)
+    strike_f = _finite(strike)
+    mid_f = _finite(mid)
+    entry_f = _finite(entry_premium)
+    if (
+        spot_f is None
+        or strike_f is None
+        or mid_f is None
+        or entry_f is None
+        or spot_f <= 0.0
+        or strike_f <= 0.0
+        or mid_f < 0.0
+        or entry_f <= 0.0
+    ):
+        return CcPinRisk(evaluated=False)
+    distance_pct = abs(spot_f / strike_f - 1.0) * 100.0
+    residual_pct = mid_f / entry_f * 100.0
+    if (
+        distance_pct > CC_PIN_RISK_SPOT_BAND_PCT + _EPS
+        or residual_pct <= CC_PIN_RISK_RESIDUAL_PCT + _EPS
+    ):
+        return CcPinRisk()
+    return CcPinRisk(
+        reason=(
+            f"{CC_PIN_RISK_LABEL} 執行日 DTE {dte_value}，"
+            f"價距 {distance_pct:.2f}%，殘值 {residual_pct:.1f}%"
+        ),
+        residual_pct=residual_pct,
     )

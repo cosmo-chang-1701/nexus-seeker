@@ -60,3 +60,26 @@ def test_card_shows_actual_reason_and_missing_profit(index: int) -> None:
     assert "缺值" in text
     assert "0.0%" not in text
     assert "50%" not in text + (card.title or "")
+
+
+@pytest.mark.parametrize("unevaluated", [False, True])
+def test_pin_risk_note_only_when_unevaluated(unevaluated: bool) -> None:
+    card = create_cc_close_execution_embed(
+        underlying="NVDA",
+        expiry="2027-01-15",
+        strike=1500.0,
+        contracts=1.0,
+        profit_pct=None,
+        reasons=("DTE 2 ≤ 14",),
+        execution_label="23:00–23:15 UTC+8（冬令）",
+        pin_unevaluated=unevaluated,
+    )
+
+    assert ("Pin Risk 未評估" in (card.description or "")) is unevaluated
+
+
+def test_pin_risk_reason_is_emphasised_on_both_cards() -> None:
+    for card in _cards(50.0, ("DTE 3 ≤ 14", "Pin Risk 執行日 DTE 2，價距 0.10%")):
+        text = card.description or ""
+        assert "Pin Risk" in (card.title or "")
+        assert text.splitlines()[1].startswith("⚠️ **Pin Risk")
