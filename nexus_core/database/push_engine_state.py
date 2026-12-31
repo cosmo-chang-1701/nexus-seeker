@@ -119,6 +119,8 @@ class EnginePosition:
     # 本引擎最後一次親見豁免跌破段仍在 21 EMA 下方的交易日；
     # 只由 set_ema21_exempt_through 寫入
     ema21_exempt_through: Optional[str] = None
+    # 部分停利建議卡確認送達的 ET 交易日；只由 mark_partial_profit_notified 寫入
+    partial_profit_notified_date: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -395,7 +397,8 @@ def get_engine_positions(user_id: int, mode: str) -> list[EnginePosition]:
                    breakout_wall, opened_trade_date, ch4_path, stop_price,
                    call_wall_at_entry, put_wall_at_entry, entry_low, source,
                    entry_card_id, breakeven_notified_date, position_tier,
-                   ema21_reminder_streak_start, ema21_exempt_through
+                   ema21_reminder_streak_start, ema21_exempt_through,
+                   partial_profit_notified_date
             FROM push_engine_positions
             WHERE user_id = ? AND mode = ?
             ORDER BY symbol
@@ -425,6 +428,7 @@ def get_engine_positions(user_id: int, mode: str) -> list[EnginePosition]:
             position_tier=r[16],
             ema21_reminder_streak_start=r[17],
             ema21_exempt_through=r[18],
+            partial_profit_notified_date=r[19],
         )
         for r in rows
     ]
@@ -1012,6 +1016,21 @@ async def set_ema21_exempt_through(
         UPDATE push_engine_positions
         SET ema21_exempt_through = ?, updated_at = CURRENT_TIMESTAMP
         WHERE user_id = ? AND mode = ? AND symbol = ?
+        """,
+        (trade_date, user_id, mode, symbol.upper()),
+    )
+
+
+async def mark_partial_profit_notified(
+    user_id: int, mode: str, symbol: str, trade_date: str
+) -> int:
+    """記錄部分停利建議卡已送達（只改這一欄、首次寫入為準），回傳受影響筆數。"""
+    return await execute_write_rowcount_async(
+        """
+        UPDATE push_engine_positions
+        SET partial_profit_notified_date = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = ? AND mode = ? AND symbol = ?
+          AND partial_profit_notified_date IS NULL
         """,
         (trade_date, user_id, mode, symbol.upper()),
     )
