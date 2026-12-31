@@ -19,7 +19,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Callable, Iterable, Optional
@@ -263,6 +263,9 @@ class Ch4PathCInputs:
     macro_events: tuple[MacroEvent, ...] = ()
     calendar_known: bool = True
     is_trading_day: Optional[Callable[[date], bool]] = None
+    # True：天花板改用 `room_call_wall`（DTE>=5 CallWall），不用月線牆
+    use_room_wall: bool = False
+    room_call_wall: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -1138,9 +1141,12 @@ def evaluate_channel4_path_c(
 
     # 12 天花板
     ceiling: Optional[float] = None
-    wall = inputs.ex_weekly_call_wall
+    if inputs.use_room_wall:
+        wall, wall_label = inputs.room_call_wall, "DTE≥5"
+    else:
+        wall, wall_label = inputs.ex_weekly_call_wall, "排除週選之"
     if not (_positive(wall) and wall is not None and wall > spot):
-        reasons.append("資料否決：排除週選之 Call Wall 缺失、無效或不高於現價")
+        reasons.append(f"資料否決：{wall_label} Call Wall 缺失、無效或不高於現價")
     else:
         ceiling = wall
         if confirmed_cap is not None:
@@ -1411,3 +1417,61 @@ def rank_ch4_candidates(items: Iterable[Ch4ScoreInputs]) -> list[Ch4Score]:
         (score_ch4_candidate(item) for item in items),
         key=lambda s: (-s.score, s.symbol),
     )
+
+
+# 探測「牆位以外閘門」用的極遠牆倍數
+_PROBE_WALL_MULT: float = 1000.0
+
+
+def ch4_needs_room_wall(
+    inputs: Ch4Inputs,
+    regime: RegimeDecision,
+    now: datetime,
+    *,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    hy_oas_tier: Optional[HyOasTier] = None,
+    hy_oas_hysteresis_locked: bool = False,
+    hy_oas_available: bool = True,
+) -> bool:
+    """路徑 A/B 牆位以外的閘門是否全過（僅此時才值得載入 DTE>=5 CallWall）。"""
+    probe = replace(inputs, call_wall=inputs.spot * _PROBE_WALL_MULT)
+    result = evaluate_channel4(
+        probe,
+        regime,
+        now,
+        profile=profile,
+        guard_profile=guard_profile,
+        hy_oas_tier=hy_oas_tier,
+        hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
+        hy_oas_available=hy_oas_available,
+    )
+    return result.status == "ENTRY"
+
+
+def ch4_path_c_needs_room_wall(
+    inputs: Ch4PathCInputs,
+    regime: RegimeDecision,
+    now: datetime,
+    *,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+    hy_oas_tier: Optional[HyOasTier] = None,
+    hy_oas_hysteresis_locked: bool = False,
+    hy_oas_available: bool = True,
+) -> bool:
+    """路徑 C 牆位以外的閘門是否全過（僅此時才值得載入 DTE>=5 CallWall）。"""
+    probe = replace(
+        inputs, use_room_wall=True, room_call_wall=inputs.spot * _PROBE_WALL_MULT
+    )
+    result = evaluate_channel4_path_c(
+        probe,
+        regime,
+        now,
+        profile=profile,
+        guard_profile=guard_profile,
+        hy_oas_tier=hy_oas_tier,
+        hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
+        hy_oas_available=hy_oas_available,
+    )
+    return result.status == "ENTRY"

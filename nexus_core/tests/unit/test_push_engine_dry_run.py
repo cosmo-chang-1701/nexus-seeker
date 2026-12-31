@@ -40,6 +40,7 @@ from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
 )
 from services.core_rotation_service import CoreRotationDecision
+from services.dte5_wall_service import EntryWall
 
 ET = ZoneInfo("America/New_York")
 WED = date(2026, 12, 2)  # 一般交易日（冬令）
@@ -357,6 +358,11 @@ def h() -> Generator[Harness, None, None]:
         # 持倉同步另有專屬測試；此處不讓它依登記持股清掉直接植入的引擎持倉
         patch.object(PushEngineDryRunCog, "_phase_position_sync", _noop_position_sync),
         patch(f"{M}.fetch_atr_1d", side_effect=harness._atr_1d),
+        # 保本鎖的 DTE>=5 牆位預設缺值：沿用既有牆位行為，且不讀期權鏈
+        patch(
+            f"{M}.load_entry_call_wall",
+            new=AsyncMock(return_value=EntryWall("MISSING")),
+        ),
         patch(
             "services.escape_valve_service.get_escape_valve_entry_block",
             new=AsyncMock(return_value=None),

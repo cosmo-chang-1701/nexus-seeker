@@ -26,11 +26,11 @@ from market_analysis.regime_profile import (
     RegimeRiskProfile,
 )
 from services import market_data_service
+from services.dte5_wall_service import EntryWall
 from tests.unit.test_push_engine_dry_run import (
     INPUTS_A_WIDE,
     WED,
     Harness,
-    M,
     at,
     h,
     regime_inputs,
@@ -94,6 +94,7 @@ class CcEnv:
     wall: Optional[float] = CALL_WALL
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE
     expiry_calls: list[str] = field(default_factory=list)
+    wall_calls: list[tuple[str, float]] = field(default_factory=list)
 
     async def get_expiries(self, symbol: str) -> list[str]:
         self.expiry_calls.append(symbol)
@@ -111,8 +112,12 @@ class CcEnv:
     def get_positions(self, user_id: int, mode: str) -> list[Any]:
         return list(self.positions)
 
-    async def get_gex(self, symbol: str) -> dict[str, Any]:
-        return {"call_wall": self.wall}
+    async def entry_wall(self, symbol: str, spot: float, trade_date: date) -> EntryWall:
+        """DTE>=5 牆位替身：`wall` 為 None 時視為缺值。"""
+        self.wall_calls.append((symbol, spot))
+        if self.wall is None:
+            return EntryWall("MISSING")
+        return EntryWall("OK", self.wall)
 
     async def entry_profile(self, *args: Any, **kwargs: Any) -> RegimeRiskProfile:
         return self.profile
@@ -131,7 +136,10 @@ def cc(h: Harness) -> Generator[CcEnv, None, None]:
     h.prices[SYMBOL] = SPOT
     patches: list[Any] = [
         patch.object(push_state, "get_engine_positions", side_effect=env.get_positions),
-        patch(f"{M}.fetch_symbol_gex_metrics", side_effect=env.get_gex),
+        patch(
+            "cogs.trading.push_engine_cc_sell.load_entry_call_wall",
+            side_effect=env.entry_wall,
+        ),
         patch.object(
             market_data_service, "get_all_option_expiries", side_effect=env.get_expiries
         ),

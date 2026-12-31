@@ -118,6 +118,12 @@ class T1MarketInputs:
     pin_status: str  # NOT_APPLICABLE | NOISE | CLEAN | UNKNOWN
     ex_weekly_call_wall: Optional[float]
     monthly_expiry: Optional[date]
+    # True：空間與 R/R 改用 `room_wall`（DTE>=5 CallWall）；
+    # `new_call_wall` 仍供結構核對（突破偵測）
+    use_room_wall: bool = False
+    room_wall: Optional[float] = None
+    room_wall_gap: str = ""  # `room_wall` 缺值時的閘門文字
+    room_wall_basis: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -144,6 +150,14 @@ class T1EntryDecision:
     earnings_known: bool
     session: SessionContext
     regime: Optional[RegimeDecision] = None  # 供呼叫端判定生效參數組
+    use_room_wall: bool = False
+    room_wall: Optional[float] = None
+    room_wall_basis: Optional[str] = None
+
+    @property
+    def target_wall(self) -> Optional[float]:
+        """空間與 R/R 使用的目標牆。"""
+        return self.room_wall if self.use_room_wall else self.new_call_wall
 
 
 @dataclass(frozen=True)
@@ -370,9 +384,27 @@ def _structure_check(
     return tuple(reasons)
 
 
+# 探測「僅差牆位幾何」用的極遠牆倍數
+_PROBE_WALL_MULT: float = 1000.0
+_ROOM_WALL_MISSING = "DTE≥5 CallWall 缺值（fail-closed）"
+
+
+def t1_needs_room_wall(inp: T1MarketInputs) -> bool:
+    """牆位以外的閘門與結構核對是否全過（僅此時才值得載入 DTE>=5 CallWall）。"""
+    spot = _positive(inp.spot)
+    if spot is None:
+        return False
+    probe = evaluate_t1_entry_gates(
+        replace(inp, use_room_wall=True, room_wall=spot * _PROBE_WALL_MULT)
+    )
+    return probe.all_passed and probe.structure_ok
+
+
 def evaluate_t1_entry_gates(inp: T1MarketInputs) -> T1EntryDecision:
     spot = _positive(inp.spot)
-    wall = _finite(inp.new_call_wall)
+    edge_wall = _finite(inp.new_call_wall)
+    wall = _finite(inp.room_wall) if inp.use_room_wall else edge_wall
+    wall_label = "DTE≥5 頂牆" if inp.use_room_wall else "新牆"
     atr = _positive(inp.atr_15m)
     wall_above = wall is not None and spot is not None and wall > spot
 
@@ -398,8 +430,10 @@ def evaluate_t1_entry_gates(inp: T1MarketInputs) -> T1EntryDecision:
     room_lines: list[str] = []
     if spot is None:
         room_lines.append("現價缺值，無法計算盈虧比")
-    if not wall_above:
-        room_lines.append("新頂牆不在現價上方或缺值")
+    if inp.use_room_wall and wall is None:
+        room_lines.append(inp.room_wall_gap or _ROOM_WALL_MISSING)
+    elif not wall_above:
+        room_lines.append(f"{wall_label}不在現價上方或缺值")
     if atr is None:
         room_lines.append("ATR₁₅ₘ 缺值，無法計算停損")
     if (
@@ -414,7 +448,7 @@ def evaluate_t1_entry_gates(inp: T1MarketInputs) -> T1EntryDecision:
             else f"{CH1_RISK_MIN_PCT:.1f}% 下限 "
         )
         room_lines.append(
-            f"盈虧比未達門檻：現價 {_money(spot)} 距新牆 {_money(wall)} "
+            f"盈虧比未達門檻：現價 {_money(spot)} 距{wall_label} {_money(wall)} "
             f"空間 +{headroom:.2f}%，{basis_text}停損需 {_money(risk)}"
             f"（{_num(stop_pct, '.2f', '%')}），實算 R/R = {rr:.2f}"
             f"（低於 {CH1_MIN_RR:.2f}）"
@@ -435,8 +469,12 @@ def evaluate_t1_entry_gates(inp: T1MarketInputs) -> T1EntryDecision:
             "room_rr",
             "新牆空間與 R/R",
             room_lines,
-            f"帶量突破 {_money(wall)} 打開新牆空間"
-            f"（空間 ≥ {CH1_WALL_MIN_ROOM_PCT:g}% 且 R/R ≥ {CH1_MIN_RR:.2f}）",
+            (
+                f"DTE≥5 頂牆{'' if wall is None else f' {_money(wall)} '}對現價留出空間"
+                if inp.use_room_wall
+                else f"帶量突破 {_money(wall)} 打開新牆空間"
+            )
+            + f"（空間 ≥ {CH1_WALL_MIN_ROOM_PCT:g}% 且 R/R ≥ {CH1_MIN_RR:.2f}）",
         ),
         _gate("stop_width", "停損寬度", stop_lines, f"停損寬度回到 {_STOP_RANGE}"),
     )
@@ -450,7 +488,7 @@ def evaluate_t1_entry_gates(inp: T1MarketInputs) -> T1EntryDecision:
         gates=gates,
         all_passed=all(g.passed for g in gates),
         spot=spot,
-        new_call_wall=wall,
+        new_call_wall=edge_wall,
         headroom_pct=headroom,
         risk_per_share=risk,
         stop_price=stop,
@@ -469,6 +507,9 @@ def evaluate_t1_entry_gates(inp: T1MarketInputs) -> T1EntryDecision:
         earnings_known=inp.earnings_date is not None,
         session=inp.session,
         regime=inp.regime,
+        use_room_wall=inp.use_room_wall,
+        room_wall=wall if inp.use_room_wall else None,
+        room_wall_basis=inp.room_wall_basis,
     )
 
 
@@ -658,7 +699,7 @@ def plan_t1_funding(
         return None, tuple(plan.reasons) or ("籌資方案被拒（fail-closed）",)
 
     risk = limit - final_stop
-    wall = decision.new_call_wall
+    wall = decision.target_wall
     max_loss = shares * risk
     return (
         T1Funding(
@@ -802,6 +843,8 @@ def _p1_body(
         f"｜Pin Magnet {_money(decision.pin_magnet)}"
         f"｜新頂牆 {_money(decision.new_call_wall)}"
     )
+    if decision.use_room_wall:
+        micro += f"（近月）｜牆位基準 {decision.room_wall_basis or _MISSING}"
     if decision.pin_status == "NOISE":
         monthly = decision.monthly_expiry
         micro += (
@@ -828,7 +871,8 @@ def _p1_body(
         f"（寬度 -{_num(funding.stop_pct, '.2f', '%')}，符合 {_STOP_RANGE} "
         f"{stop_basis}",
         f"4. 實算盈虧比與最大虧損：R/R = {_num(funding.rr, '.2f')}"
-        f"（目標頂牆 {_money(decision.new_call_wall)}，"
+        f"（目標{'DTE≥5 ' if decision.use_room_wall else ''}頂牆 "
+        f"{_money(decision.target_wall)}，"
         f"空間 +{_num(decision.headroom_pct, '.2f', '%')}）"
         f"｜單筆最大止損 {_money(funding.max_loss_usd)}"
         f"（佔總資金 {funding.max_loss_pct:.2f}%）｜{funding.sizing_note}",

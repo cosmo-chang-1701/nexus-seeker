@@ -66,7 +66,8 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Optional
+from functools import partial
+from typing import Any, TYPE_CHECKING, Optional
 
 import market_time
 from cogs.embed_builders.push_engine_embeds import (
@@ -96,6 +97,8 @@ from market_analysis.push_engine.card_payload import (
     build_p1_card,
     build_p2_card,
     build_preflip_watch_card,
+    label_p1_wall_basis,
+    label_p2_wall_basis,
 )
 from market_analysis.push_engine.capital_guard import (
     ch1_limits,
@@ -120,6 +123,7 @@ from market_analysis.push_engine.channel1_right_side import (
     CH1_RISK_MIN_PCT,
     CH1_WALL_MIN_ROOM_PCT,
     Ch1Inputs,
+    ch1_needs_room_wall,
     evaluate_channel1,
 )
 from market_analysis.push_engine.channel2_stage0 import (
@@ -137,6 +141,8 @@ from market_analysis.push_engine.channel4_catalyst_rebound import (
     Ch4PathCInputs,
     CH4_PATH_C_MIN_PRICE,
     evaluate_channel4,
+    ch4_needs_room_wall,
+    ch4_path_c_needs_room_wall,
     evaluate_channel4_path_c,
 )
 from market_analysis.push_engine.clock import (
@@ -213,6 +219,7 @@ from market_analysis.push_engine.sto_cap import (
 from services import mdd_guard_service
 from services.account_snapshot import AccountSnapshot, load_account_snapshot
 from services.bounded_cache import BoundedCache
+from services.dte5_wall_service import EntryWall, load_entry_call_wall
 from services.entry_sizing_service import load_entry_sizing_inputs
 from services.core_rotation_service import (
     RotationMarketContext,
@@ -370,6 +377,26 @@ def _retest_dict(evaluation: Optional[EntryEvaluation]) -> Optional[dict[str, An
         "in_zone": plan.in_zone,
         "live_rr": _json_safe(plan.live_rr),
     }
+
+
+def _wall_diag(entry_wall: Optional[EntryWall]) -> dict[str, Any]:
+    """牆位基準的診斷欄位：`rr` 以哪一道牆計算。"""
+    if entry_wall is None:
+        return {"wall_basis": "NEAR"}
+    return {
+        "wall_basis": "DTE5",
+        "dte5_call_wall": entry_wall.call_wall,
+        "dte5_wall_status": entry_wall.status,
+    }
+
+
+def _wall_needed(symbol: str, probe: Callable[[], bool]) -> bool:
+    """執行牆位試算；失敗時不載入牆位，正式評估因缺牆而不出卡（fail-closed）。"""
+    try:
+        return probe()
+    except Exception as exc:
+        logger.warning(f"[PushEngineDryRun] {symbol} 牆位試算失敗，不載入牆位: {exc}")
+        return False
 
 
 def _diagnostics(
@@ -2449,8 +2476,20 @@ class Ch1DryRunPhases:
                 merged_stop_price=add_on.registered_stop,
             )
         profile = await self.host._entry_profile(tick, user_id, regime)
+        # 牆位以外的閘門全過時才載入 DTE>=5 CallWall；否則必定否決，沿用近月牆記錄
+        entry_wall: Optional[EntryWall] = None
+        if ch1_needs_room_wall(inputs, regime, tick.now_et, profile=profile):
+            entry_wall = await load_entry_call_wall(symbol, spot, tick.trade_date)
+            inputs = replace(
+                inputs,
+                use_room_wall=True,
+                room_wall=entry_wall.call_wall,
+                room_wall_gap=entry_wall.gap,
+            )
         evaluation = _evaluate_with_profile(inputs, regime, tick.now_et, profile)
         diag = _diagnostics(snap, pin, earnings=earnings, evaluation=evaluation)
+        diag.update(_wall_diag(entry_wall))
+        wall_basis = None if entry_wall is None else entry_wall.basis
         diag["ch1_score"] = {
             "score": score.score,
             "base_score": score.base_score,
@@ -2469,6 +2508,7 @@ class Ch1DryRunPhases:
                 positions,
                 add_on,
                 regime=regime,
+                wall_basis=wall_basis,
             )
         elif add_on is not None:
             # 持股標的的非 ENTRY 結果只記錄：不出 P2、不做影子評估、不評估通道 4
@@ -2481,7 +2521,9 @@ class Ch1DryRunPhases:
             )
         else:
             if evaluation.status == "WATCH":
-                await self._ch1_watch(tick, user_id, evaluation, pin, diag, profile)
+                await self._ch1_watch(
+                    tick, user_id, evaluation, pin, diag, profile, wall_basis
+                )
             else:
                 shadow: Optional[dict[str, Any]] = None
                 if evaluation.status == "VETOED":
@@ -2534,6 +2576,8 @@ class Ch1DryRunPhases:
             )
             return {
                 "assumption": SHADOW_ASSUMPTION,
+                # 影子評估不另外載入期權鏈：未載入時以近月牆計算，供分析時區分
+                "wall_basis": "DTE5" if inputs.use_room_wall else "NEAR",
                 "status": result.status,
                 "stage": result.stage,
                 "entry_kind": result.entry_kind,
@@ -2749,6 +2793,7 @@ class Ch1DryRunPhases:
         add_on: Optional[_AddOn] = None,
         *,
         regime: Optional[RegimeDecision] = None,
+        wall_basis: Optional[str] = None,
     ) -> None:
         symbol = evaluation.symbol
         stage = 1 if evaluation.stage is None else evaluation.stage
@@ -2917,6 +2962,7 @@ class Ch1DryRunPhases:
                 is_add_on=stage >= 2,
                 profile=card_profile,
             )
+            card = label_p1_wall_basis(card, wall_basis)
         except CardRefused as exc:
             await self._info(tick, user_id, symbol, (str(exc),), diag)
             return
@@ -2983,10 +3029,13 @@ class Ch1DryRunPhases:
         pin: PinNoiseResult,
         diag: dict[str, Any],
         profile: RegimeRiskProfile,
+        wall_basis: Optional[str] = None,
     ) -> None:
         symbol = evaluation.symbol
         try:
-            card = build_p2_card(evaluation, tick.now_et, profile=profile)
+            card = label_p2_wall_basis(
+                build_p2_card(evaluation, tick.now_et, profile=profile), wall_basis
+            )
         except CardRefused as exc:
             await self._info(tick, user_id, symbol, (str(exc),), diag)
             return
@@ -3028,55 +3077,83 @@ class Ch1DryRunPhases:
         calendar_known: bool,
         profile: RegimeRiskProfile,
         guard_profile: RegimeRiskProfile,
+        loaded_wall: list[EntryWall],
     ) -> Optional[Ch4Evaluation]:
-        """評估通道 4 路徑 C；僅 ENTRY 時回傳評估結果，其餘（含載入失敗）回傳 None 讓 A/B 繼續。"""
+        """評估通道 4 路徑 C；僅 ENTRY 時回傳評估結果，其餘（含載入失敗）回傳 None 讓 A/B 繼續。
+
+        其他閘門全過時載入 DTE>=5 CallWall 作天花板，並放入 `loaded_wall`。
+        """
         try:
             hy = await self.host._hy_oas_state(tick)
             raw_uoa = await _load_uoa_cache(symbol)
             data = await load_path_c_market_data(symbol, snap, tick.now_et, raw_uoa)
-            result = _evaluate_ch4_path_c_with_hy_oas(
-                Ch4PathCInputs(
-                    symbol=symbol,
-                    spot=spot,
-                    nav=float("nan") if account.nav is None else account.nav,
-                    atr_15m=snap.atr_15m,
-                    session_vwap=snap.session_vwap,
-                    stock_gamma_flip=snap.stock_gamma_flip,
-                    near_pos_gex_invalidation_line=(
-                        None
-                        if snap.invalidation_from_put_wall
-                        else snap.structure_invalidation
-                    ),
-                    momentum=snap.momentum,
-                    max_pain=snap.max_pain,
-                    quality=DataQuality(
-                        max_pain_degraded=snap.max_pain_degraded,
-                        using_cached_data=snap.gex_is_stale,
-                        gex_age_minutes=snap.gex_age_minutes,
-                        micro_15m_available=snap.atr_15m is not None,
-                    ),
-                    ex_weekly_call_wall=data.ex_weekly_call_wall,
-                    days_since_t0=data.days_since_t0,
-                    t0_gap_pct=data.t0_gap_pct,
-                    double_beat=data.double_beat,
-                    guidance_raised=data.guidance_raised,
-                    iv_crush_pct=data.iv_crush_pct,
-                    ivr=data.ivr,
-                    orb60_high=data.orb60_high,
-                    t0_body_mid=data.t0_body_mid,
-                    rvol_15m=data.rvol_15m,
-                    has_new_uoa=data.has_new_uoa,
-                    new_uoa_min_dte=data.new_uoa_min_dte,
-                    sto_cap_records=snap.sto_cap_records,
-                    ch4_active_ticker=ch4_active_ticker,
-                    current_non_boxx_equity=account.non_boxx_equity,
-                    core_index_equity=account.core_index_equity,
-                    rolling_30d_mdd=rolling_30d_mdd,
-                    mdd_level=mdd_level,
-                    macro_events=tuple(macro_events),
-                    calendar_known=calendar_known,
-                    is_trading_day=market_time.is_nyse_trading_day,
+            inputs = Ch4PathCInputs(
+                symbol=symbol,
+                spot=spot,
+                nav=float("nan") if account.nav is None else account.nav,
+                atr_15m=snap.atr_15m,
+                session_vwap=snap.session_vwap,
+                stock_gamma_flip=snap.stock_gamma_flip,
+                near_pos_gex_invalidation_line=(
+                    None
+                    if snap.invalidation_from_put_wall
+                    else snap.structure_invalidation
                 ),
+                momentum=snap.momentum,
+                max_pain=snap.max_pain,
+                quality=DataQuality(
+                    max_pain_degraded=snap.max_pain_degraded,
+                    using_cached_data=snap.gex_is_stale,
+                    gex_age_minutes=snap.gex_age_minutes,
+                    micro_15m_available=snap.atr_15m is not None,
+                ),
+                ex_weekly_call_wall=data.ex_weekly_call_wall,
+                days_since_t0=data.days_since_t0,
+                t0_gap_pct=data.t0_gap_pct,
+                double_beat=data.double_beat,
+                guidance_raised=data.guidance_raised,
+                iv_crush_pct=data.iv_crush_pct,
+                ivr=data.ivr,
+                orb60_high=data.orb60_high,
+                t0_body_mid=data.t0_body_mid,
+                rvol_15m=data.rvol_15m,
+                has_new_uoa=data.has_new_uoa,
+                new_uoa_min_dte=data.new_uoa_min_dte,
+                sto_cap_records=snap.sto_cap_records,
+                ch4_active_ticker=ch4_active_ticker,
+                current_non_boxx_equity=account.non_boxx_equity,
+                core_index_equity=account.core_index_equity,
+                rolling_30d_mdd=rolling_30d_mdd,
+                mdd_level=mdd_level,
+                macro_events=tuple(macro_events),
+                calendar_known=calendar_known,
+                is_trading_day=market_time.is_nyse_trading_day,
+                use_room_wall=True,
+            )
+            # 牆位以外的閘門全過才載入期權鏈；未載入時不帶任何牆位（必定不出卡）
+            if _wall_needed(
+                symbol,
+                partial(
+                    ch4_path_c_needs_room_wall,
+                    inputs,
+                    regime,
+                    tick.now_et,
+                    profile=profile,
+                    guard_profile=guard_profile,
+                    hy_oas_tier=hy.effective_tier,
+                    hy_oas_hysteresis_locked=hy.hysteresis_locked,
+                    hy_oas_available=hy.data_available,
+                ),
+            ):
+                entry_wall = await load_entry_call_wall(symbol, spot, tick.trade_date)
+                loaded_wall.append(entry_wall)
+                inputs = replace(inputs, room_call_wall=entry_wall.call_wall)
+                if entry_wall.gap:
+                    logger.info(
+                        f"[PushEngineDryRun] {symbol} CH4 路徑 C 不出卡：{entry_wall.gap}"
+                    )
+            result = _evaluate_ch4_path_c_with_hy_oas(
+                inputs,
                 regime,
                 tick.now_et,
                 profile=profile,
@@ -3194,6 +3271,8 @@ class Ch1DryRunPhases:
         macro_events, calendar_known = await self.host._macro_context(tick)
 
         ch4_eval: Optional[EntryEvaluation] = None
+        path_c_walls: list[EntryWall] = []
+        entry_wall: Optional[EntryWall] = None
         if spot > CH4_PATH_C_MIN_PRICE:
             ch4_eval = await self._ch4_path_c_eval(
                 tick,
@@ -3209,7 +3288,10 @@ class Ch1DryRunPhases:
                 calendar_known,
                 profile,
                 guard_profile,
+                path_c_walls,
             )
+            if ch4_eval is not None and path_c_walls:
+                entry_wall = path_c_walls[0]
         ch4_inputs = Ch4Inputs(
             symbol=symbol,
             spot=spot,
@@ -3217,7 +3299,8 @@ class Ch1DryRunPhases:
             atr_15m=snap.atr_15m,
             session_vwap=snap.session_vwap,
             stock_gamma_flip=snap.stock_gamma_flip,
-            call_wall=snap.call_wall,
+            # 牆位以外的閘門全過才填入 DTE>=5 CallWall（不用近月牆）
+            call_wall=None,
             # 遠端 PutWall 備援僅屬通道 1，通道 4 只認近端正 GEX 失效線
             near_pos_gex_invalidation_line=(
                 None if snap.invalidation_from_put_wall else snap.structure_invalidation
@@ -3254,6 +3337,19 @@ class Ch1DryRunPhases:
                 logger.warning(f"[PushEngineDryRun] {symbol} 20 日低點讀取逾時")
                 low_20d = None
             ch4_inputs = replace(ch4_inputs, low_20d=low_20d)
+
+            if ch4_needs_room_wall(
+                ch4_inputs,
+                regime,
+                tick.now_et,
+                profile=profile,
+                guard_profile=guard_profile,
+                hy_oas_tier=hy.effective_tier,
+                hy_oas_hysteresis_locked=hy.hysteresis_locked,
+                hy_oas_available=hy.data_available,
+            ):
+                entry_wall = await load_entry_call_wall(symbol, spot, tick.trade_date)
+                ch4_inputs = replace(ch4_inputs, call_wall=entry_wall.call_wall)
             ch4_eval = _evaluate_ch4_with_hy_oas(
                 ch4_inputs,
                 regime,
@@ -3262,10 +3358,26 @@ class Ch1DryRunPhases:
                 guard_profile=guard_profile,
                 hy=hy,
             )
+            if entry_wall is not None and entry_wall.gap:
+                await self._info_channel(
+                    tick,
+                    user_id,
+                    symbol,
+                    (entry_wall.gap,),
+                    {
+                        **_diagnostics(
+                            snap, pin, earnings=earnings, evaluation=ch4_eval
+                        ),
+                        **_wall_diag(entry_wall),
+                    },
+                    event_kind=EVENT_CH4,
+                    channel="CH4",
+                )
         if ch4_eval.status != "ENTRY":
             return
 
         diag = _diagnostics(snap, pin, earnings=earnings, evaluation=ch4_eval)
+        diag.update(_wall_diag(entry_wall))
         held_qty = account.held_qty.get(symbol)
         if held_qty is None or held_qty != 0:
             await self._info_channel(
@@ -3377,6 +3489,9 @@ class Ch1DryRunPhases:
                     throttled_ch4_card_profile(profile, hy), sizing.limits
                 ),
                 guard_profile=guard_profile,
+            )
+            card = label_p1_wall_basis(
+                card, None if entry_wall is None else entry_wall.basis
             )
         except CardRefused as exc:
             logger.warning(
