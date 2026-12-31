@@ -648,6 +648,8 @@ class _Tick:
     # 當日最低價與報價時間的美東日期（與 quotes 同一次報價取得）
     day_lows: dict[str, Optional[float]] = field(default_factory=dict)
     quote_dates: dict[str, Optional[date]] = field(default_factory=dict)
+    day_opens: dict[str, Optional[float]] = field(default_factory=dict)
+    day_highs: dict[str, Optional[float]] = field(default_factory=dict)
     daily: dict[int, DailyCounters] = field(default_factory=dict)
     # 現金情境（A／B）：通道掃描載入帳戶後寫入；缺值一律按 A
     cash_scenarios: dict[int, CashScenario] = field(default_factory=dict)
@@ -762,6 +764,8 @@ class PushEngineDryRunCog(commands.Cog):
         # 未寫入＝尚未評估完成，部分停利建議須等待
         self._tier1_ema_clear: BoundedCache = BoundedCache(max_size=1024)
         self._ch4_stop_clear: BoundedCache = BoundedCache(max_size=1024)
+        # (日期, 使用者, 標的) → 本日已決定出場（不含 8 EMA 處置），供輪動候選通知略過
+        self._exit_decided: BoundedCache = BoundedCache(max_size=1024)
         # 單一實例：當日標記存在記憶體內
         self._core_rotation = CoreRotationPhase(self)
         try:
@@ -1150,6 +1154,8 @@ class PushEngineDryRunCog(commands.Cog):
         if key not in tick.quotes:
             price: Optional[float] = None
             day_low: Optional[float] = None
+            day_open: Optional[float] = None
+            day_high: Optional[float] = None
             quote_date: Optional[date] = None
             try:
                 quote = await get_quote(key)
@@ -1157,6 +1163,8 @@ class PushEngineDryRunCog(commands.Cog):
                 price = value if value is not None and value > 0 else None
                 low = _finite(quote.get("l")) if isinstance(quote, dict) else None
                 day_low = low if low is not None and low > 0 else None
+                day_open = _finite(quote.get("o")) if isinstance(quote, dict) else None
+                day_high = _finite(quote.get("h")) if isinstance(quote, dict) else None
                 quote_date = _quote_et_date(
                     quote.get("t") if isinstance(quote, dict) else None
                 )
@@ -1164,6 +1172,8 @@ class PushEngineDryRunCog(commands.Cog):
                 logger.warning(f"[PushEngineDryRun] 取得 {key} 報價失敗: {exc}")
             tick.quotes[key] = price
             tick.day_lows[key] = day_low
+            tick.day_opens[key] = day_open
+            tick.day_highs[key] = day_high
             tick.quote_dates[key] = quote_date
         return tick.quotes[key]
 
@@ -3762,6 +3772,7 @@ class PushEngineDryRunCog(commands.Cog):
         # 盤後破底觸發（即使卡片未能送出）或檢核失敗者，覆寫上面的 EMA 結論
         for user_id, symbol in breakdown_triggered:
             self._tier1_ema_clear[(tick.date_text, user_id, symbol)] = False
+            self._exit_decided[(tick.date_text, user_id, symbol)] = True
         for user_id, symbol in breakdown_failed:
             self._tier1_ema_clear[(tick.date_text, user_id, symbol)] = None
         if failures == 0 and not retry_needed:
@@ -4114,6 +4125,7 @@ class PushEngineDryRunCog(commands.Cog):
             retry = await self._ensure_cc_reason(user_id, symbol, next_date)
         if breakdown_delivered:
             self._tier1_ema_clear[check_key] = False
+            self._exit_decided[check_key] = True
             return retry
         time_stop_scheduled = False
         if pos.channel == push_state.CHANNEL_CH4:
@@ -4122,6 +4134,7 @@ class PushEngineDryRunCog(commands.Cog):
             )
             if time_stop_sent:
                 self._tier1_ema_clear[check_key] = False
+                self._exit_decided[check_key] = True
                 return await self._ensure_cc_reason(user_id, symbol, next_date)
 
         closes, dates, lows = await self._load_ema_series(tick, symbol)
@@ -4169,6 +4182,7 @@ class PushEngineDryRunCog(commands.Cog):
                 hold_reasons = (*hold_reasons, *carried)
             self._tier1_ema_clear[check_key] = bool(hold_reasons)
             if not hold_reasons:
+                self._exit_decided[check_key] = True
                 retry_exit = await self._emit_tier2_ema21_exit(
                     tick,
                     user_id,
@@ -4477,6 +4491,8 @@ class PushEngineDryRunCog(commands.Cog):
         self._ch4_stop_clear[
             (tick.date_text, user_id, symbol)
         ] = not decision.should_act
+        if decision.should_act:
+            self._exit_decided[(tick.date_text, user_id, symbol)] = True
         if not decision.should_act:
             return False
         # 同日 Tier 1 21 EMA 全數出清卡已送達：不再送時間停損卡、不新增第二列排程

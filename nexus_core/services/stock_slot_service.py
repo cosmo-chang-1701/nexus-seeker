@@ -28,6 +28,11 @@ from market_analysis.push_engine.position_tiers import (
     check_total_stock_slots,
     count_stock_slots,
 )
+from market_analysis.push_engine.space_exhaustion import (
+    EMA8_STREAK_MIN,
+    SPACE_STREAK_MIN,
+    fresh_flag,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +70,8 @@ class _Book:
     cards: list[push_state.EntryCard]
     unmirrored: frozenset[str]
     positions: dict[str, push_state.EnginePosition]
+    # 最近一個已收盤交易日；None（讀取失敗）時汰弱旗標一律未知
+    latest_completed: Optional[str] = None
 
 
 def _norm(symbol: str) -> str:
@@ -134,7 +141,45 @@ def _load_book(user_id: int, trade_date: date) -> _Book:
         cards=cards,
         unmirrored=frozenset(unmirrored),
         positions={_norm(p.symbol): p for p in positions},
+        latest_completed=_latest_completed_date(),
     )
+
+
+def _latest_completed_date() -> Optional[str]:
+    """只供汰弱旗標的新鮮度判定；失敗不得影響槽位檢查。"""
+    try:
+        return market_time.get_last_completed_trading_date()
+    except Exception:
+        logger.warning("取得最近已收盤交易日失敗，汰弱旗標視為未知", exc_info=True)
+        return None
+
+
+def _weakness_flags(
+    position: Optional[push_state.EnginePosition], latest_completed: Optional[str]
+) -> tuple[Optional[bool], Optional[bool]]:
+    """(空間耗盡, 破 8 EMA 未站回)；狀態過期、缺值或無法解讀回 None。"""
+    if position is None:
+        return None, None
+    try:
+        return (
+            fresh_flag(
+                position.space_exhausted_streak,
+                position.space_last_eval_date,
+                latest_completed,
+                SPACE_STREAK_MIN,
+            ),
+            fresh_flag(
+                position.ema8_below_streak,
+                position.ema8_eval_date,
+                latest_completed,
+                EMA8_STREAK_MIN,
+            ),
+        )
+    except Exception:
+        logger.warning(
+            "汰弱旗標解讀失敗，視為未知 (symbol=%s)", position.symbol, exc_info=True
+        )
+        return None, None
 
 
 def _held_lots(book: _Book, precedence: tuple[PositionTier, ...]) -> list[StockHolding]:
@@ -149,6 +194,7 @@ def _held_lots(book: _Book, precedence: tuple[PositionTier, ...]) -> list[StockH
             if position is not None
             else card_tiers.get(symbol, PositionTier.TIER1_ATTACK)
         )
+        exhausted, below_ema8 = _weakness_flags(position, book.latest_completed)
         lots.append(
             StockHolding(
                 symbol=row.symbol,
@@ -156,6 +202,8 @@ def _held_lots(book: _Book, precedence: tuple[PositionTier, ...]) -> list[StockH
                 quantity=row.quantity,
                 market_value=None,
                 buy_and_hold=row.buy_and_hold,
+                space_exhausted=exhausted,
+                below_ema8_unreclaimed=below_ema8,
             )
         )
     return lots
