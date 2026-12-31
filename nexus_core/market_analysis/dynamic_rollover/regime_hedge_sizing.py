@@ -512,8 +512,14 @@ def evaluate_plus2x_exit(
     vts_ratio: Optional[float],
     hy_oas_tier: Optional[HyOasTier] = None,
     hy_oas_hysteresis_locked: bool = False,
+    conservative_mode: bool = False,
 ) -> Plus2xExitDecision:
-    """檢查已持有的 +2x 槓桿 ETF（QLD／SSO）是否達 1–10 日波段上限、體制／VTS 轉弱或 HY OAS 節流出場。"""
+    """檢查已持有的 +2x 槓桿 ETF（QLD／SSO）是否須出場。
+
+    條件：1–10 日波段上限、體制 B／C、VTS 逆價差、SPX 緩衝跌破 0、HY OAS 節流、
+    生效風控模式為保守。缺值與未知（體制 UNKNOWN、VTS／緩衝缺值）一律不觸發；
+    `conservative_mode` 僅在呼叫端確認模式為保守時傳 True。
+    """
     sym = symbol.upper()
     if sym not in PLUS2X_ETF_SYMBOLS:
         return Plus2xExitDecision(
@@ -535,7 +541,7 @@ def evaluate_plus2x_exit(
             f"已持有 {holding_trading_days} 個交易日 ≥ 上限 {PLUS2X_MAX_SWING_TRADING_DAYS} 日"
             f"（+2x 僅限 {PLUS2X_MIN_SWING_TRADING_DAYS}–{PLUS2X_MAX_SWING_TRADING_DAYS} 交易日波段，須於次日平倉）"
         )
-    if regime != "A":
+    if regime in ("B", "C"):
         reasons.append(f"體制轉為 {regime}（非體制 A），觸發 +2x 槓桿 ETF 平倉轉回防禦")
     if (
         vts_ratio is not None
@@ -554,6 +560,10 @@ def evaluate_plus2x_exit(
     ):
         reasons.append(
             f"SPX 緩衝 {spx_buffer_pct:.2f}% < 0.00%（跌破關鍵支撐），觸發 +2x 槓桿 ETF 平倉"
+        )
+    if conservative_mode:
+        reasons.append(
+            "生效風控模式為保守（基準參數組）：+2x ETF（QLD／SSO）僅限擴張模式持有，觸發平倉"
         )
 
     stop_market_note = (

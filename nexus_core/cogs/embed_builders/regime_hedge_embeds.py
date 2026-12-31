@@ -5,7 +5,7 @@
 """
 
 import discord
-from typing import List
+from typing import List, Sequence
 
 from cogs.embed_builders._core import NexusEmbed
 from market_analysis.dynamic_rollover.regime_hedge_sizing import (
@@ -218,4 +218,30 @@ def create_regime_hedge_embed(
         )
     else:
         embed.set_footer(text="顧問建議，需手動下單")
+    return embed
+
+
+def create_plus2x_grace_embed(symbol: str, reasons: Sequence[str]) -> NexusEmbed:
+    """+2x ETF 出場條件的上線寬限提醒卡：只告知已觸發的條件，不下任何賣出指示。"""
+    embed = NexusEmbed(
+        title=f"⏳ +2x ETF 出場條件提醒｜{symbol}", color=discord.Color.orange()
+    )
+    embed.description = (
+        f"{symbol} 在本系統首次檢核時已符合 +2x ETF 出場條件。"
+        "今日僅提醒，**不需下單**。"
+    )
+    embed.add_field(
+        name="已觸發條件",
+        value=_safe("\n".join(f"• {r}" for r in reasons)),
+        inline=False,
+    )
+    embed.add_field(
+        name="後續處理",
+        value=(
+            "下一個交易日若仍符合任一條件，才會推播出場指示卡。\n"
+            "期間若 HY OAS 節流升至警戒以上，仍會立即推播出場卡。"
+        ),
+        inline=False,
+    )
+    embed.set_footer(text="顧問提醒，本卡不含任何下單指示")
     return embed

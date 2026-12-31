@@ -55,6 +55,10 @@
   任一保留即保留）；總經尾盤僅因此而保留的部位不標記節點完成，視窗內重試；今日已保留過
   的部位在讀取恢復前一律不出清倉卡。
 - HY OAS 升檔只另發 +2x ETF 退出警報；核心部位的撤回與回補一律由核心輪動卡處理。
+- +2x ETF（QLD／SSO）出場卡每個正規盤 tick 評估，不以 HY OAS 燈號為前提：體制 B／C、
+  VTS > 1.00、SPX 緩衝 < 0、生效風控模式為保守，或 HY OAS 黃燈以上。資料未知一律不觸發。
+  HY 以外的條件有一次性寬限：部位首次檢核即違規時當日只發提醒（不含賣出指示），下一個
+  交易日仍違規才出清倉卡；首次檢核紀錄以 kv `push_engine_plus2x_seen_` 跨日保存。
 """
 
 from __future__ import annotations
@@ -72,6 +76,7 @@ import pandas as pd
 
 import market_time
 from cogs.embed_builders._core import NexusEmbed
+from cogs.embed_builders.regime_hedge_embeds import create_plus2x_grace_embed
 from cogs.embed_builders.push_engine_embeds import (
     apply_mode_label,
     build_push_p0_embed,
@@ -109,7 +114,9 @@ from database.holdings import (
 )
 from database.notification_channels import NotificationKey
 from database.orders import get_all_active_orders, get_user_active_orders
+from database.mdd_guard_state import load_mdd_state
 from database.portfolio import get_user_portfolio
+from database.regime_close_daily import load_regime_closes
 from database.user_settings import get_all_user_ids
 from database.wall_break import get_wall_break_event
 from discord.ext import commands, tasks
@@ -131,6 +138,7 @@ from market_analysis.hy_oas_throttle import (
     format_hy_oas_summary_lines,
     tier_badge,
 )
+from market_analysis.mdd_guard import STATE_RED
 from market_analysis.index_microstructure import (
     MarketRegimeInputs,
     estimate_symbol_gamma_flip,
@@ -218,7 +226,13 @@ from market_analysis.push_engine.router import (
 )
 from market_analysis.regime_profile import (
     PROFILE_MODE_AUTO,
+    REASON_BUFFER_LOW,
+    REASON_HY_OAS_LOCKED,
+    REASON_MDD_RED_OR_UNKNOWN,
+    REASON_REGIME_NOT_A,
+    REASON_UNLOCK_FALSE,
     REGIME_PROFILE_CONSERVATIVE,
+    ProfileSelectorState,
     RegimeRiskProfile,
     effective_entry_profile,
     format_unlock_switches,
@@ -380,8 +394,12 @@ VERDICT_INFO = "INFO"
 CHANNEL_REGIME_C = "REGIME_C"
 # 多頭停損鎖 P0 卡的 channel 標記
 CHANNEL_LONG_STOPOUT = "LONG_STOPOUT"
-# HY OAS 觸發退出 +2x ETF（QLD／SSO）的 channel 標記
+# 退出 +2x ETF（QLD／SSO）出場卡的 channel 標記（各觸發條件共用；沿用舊名以銜接既有日誌列）
 CHANNEL_PLUS2X_HY_OAS = "PLUS2X_HY_OAS"
+# +2x ETF 出場寬限提醒卡的 channel 標記
+CHANNEL_PLUS2X_GRACE = "PLUS2X_GRACE"
+# +2x ETF 出場寬限：每部位的首次檢核紀錄（跨日保存，不在每日去重清理白名單內）
+PLUS2X_SEEN_KV_PREFIX = "push_engine_plus2x_seen_"
 
 # 總經尾盤已保留部位（值為交易日），HY OAS 讀取失敗期間據此不改出清倉卡
 CH4_TAIL_KEPT_KV_PREFIX = "push_engine_ch4_tail_kept_"
@@ -690,6 +708,8 @@ class _Tick:
 _Ch4EmitStatus = Literal[
     "EMITTED", "ALREADY_EMITTED", "LOG_UNAVAILABLE", "REFUSED", "NOT_DELIVERED"
 ]
+# +2x ETF 出場寬限判定：出清倉卡／只提醒／本輪不動作
+_Plus2xStep = Literal["EXIT", "REMIND", "NONE"]
 # 送出後的分類：已入列／頻道關閉／頻道開啟但未入列／去重鍵不可讀
 _DeliveryState = Literal["DELIVERED", "CHANNEL_OFF", "PENDING", "UNKNOWN"]
 # 排程動作兩種卡的訊號類型
@@ -2030,7 +2050,7 @@ class PushEngineDryRunCog(commands.Cog):
             self._regime_state = _RegimeMemory(tick.date_text, current, known_now)
             if decision.regime == "C":
                 await self._evaluate_rs_leader_regime_c_positions(tick, decision)
-            await self._dispatch_hy_oas_overlays(tick, decision, inputs)
+            await self._dispatch_plus2x_exit_safe(tick, decision, inputs)
             return
 
         # 先分派、最後才寫 REGIME 列：中途崩潰時，重啟後仍會偵測到「尚未記錄的轉入」，
@@ -2041,6 +2061,7 @@ class PushEngineDryRunCog(commands.Cog):
                 logger.warning(
                     f"[PushEngineDryRun] 體制 C 分派有 {failures} 位使用者失敗，下一輪重試"
                 )
+                await self._dispatch_plus2x_exit_safe(tick, decision, inputs)
                 return
             # 未確認送達不擋 REGIME 列與其他出場；不記完成，之後的 tick 由上面的補派重試
             self._regime_c_dispatched_date = None if undelivered else tick.date_text
@@ -2054,26 +2075,167 @@ class PushEngineDryRunCog(commands.Cog):
             payload=self._regime_payload(decision, inputs, hy),
         )
         self._regime_state = _RegimeMemory(tick.date_text, current, known_now)
-        await self._dispatch_hy_oas_overlays(tick, decision, inputs)
+        await self._dispatch_plus2x_exit_safe(tick, decision, inputs)
         if decision.regime == "C":
             await self._evaluate_rs_leader_regime_c_positions(tick, decision)
 
-    async def _dispatch_hy_oas_overlays(
+    async def _dispatch_plus2x_exit_safe(
         self,
         tick: _Tick,
         decision: RegimeDecision,
         inputs: Optional[MarketRegimeInputs],
     ) -> None:
-        """獨立於大盤體制切換，派發 HY OAS（CAUTION 以上）的 +2x ETF 退出警報。"""
+        """每個正規盤 tick 評估 +2x ETF 出場（與 HY OAS 燈號無關）；例外不阻擋體制階段。"""
         hy = await self._hy_oas_state(tick)
-        eff_tier = effective_throttle_tier(hy.effective_tier, hy.hysteresis_locked)
-        if eff_tier != TIER_NORMAL:
-            try:
-                await self._dispatch_plus2x_exit_all(tick, decision, inputs, hy)
-            except Exception as exc:
-                logger.warning(
-                    f"[PushEngineDryRun] HY OAS +2x ETF 退出警報評估失敗（不阻擋體制階段）: {exc}"
-                )
+        try:
+            await self._dispatch_plus2x_exit_all(tick, decision, inputs, hy)
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] +2x ETF 退出警報評估失敗（不阻擋體制階段）: {exc}"
+            )
+
+    async def _plus2x_conservative_mode(self, user_id: int) -> Optional[bool]:
+        """持久化（含降檔遲滯）的生效風控模式是否為保守；無法確認回 None。
+
+        不使用 `_entry_profile`／`_guard_profile`：兩者在讀取失敗與 HY OAS 回退時也回
+        保守版，不得視為模式切換。自動模式下只有最近一次收盤本身呈現已知的真實降檔
+        原因才回 True：缺資料收盤寫入的保守版會在下一次正常收盤轉為升檔確認中，不能
+        只看守門參數組。
+        """
+        try:
+            mode, state, read_ok = await regime_profile_service.load_effective_inputs(
+                user_id
+            )
+            if not read_ok:
+                return None
+            if state is not None and state.guard_profile == "AGGRESSIVE":
+                return False
+            if mode != PROFILE_MODE_AUTO:
+                return True
+            if state is None or not await self._plus2x_close_downgraded(user_id, state):
+                return None
+            return True
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取使用者 {user_id} 風控模式失敗，視為未知: {exc}"
+            )
+            return None
+
+    async def _plus2x_close_downgraded(
+        self, user_id: int, state: ProfileSelectorState
+    ) -> bool:
+        """最近一次收盤的原因碼是否為已知的真實降檔（允許清單；其餘一律否）。"""
+        if state.last_regime not in ("A", "B", "C"):
+            return False
+        reason = state.reason_code
+        if reason == REASON_REGIME_NOT_A:
+            return state.last_regime in ("B", "C")
+        if reason == REASON_BUFFER_LOW:
+            return True
+        if reason == REASON_MDD_RED_OR_UNKNOWN:
+            mdd = await asyncio.to_thread(load_mdd_state, user_id)
+            return mdd is not None and mdd.state == STATE_RED
+        if reason not in (REASON_UNLOCK_FALSE, REASON_HY_OAS_LOCKED):
+            return False
+        observed = state.last_observed_trade_date
+        if observed is None:
+            return False
+        closes = await asyncio.to_thread(load_regime_closes, until=observed, limit=1)
+        close = closes[-1] if closes and closes[-1].trade_date == observed else None
+        if reason == REASON_UNLOCK_FALSE:
+            return close is not None and close.vts_ratio is not None
+        # HY 鎖定會蓋掉市場面原因：當日 VTS 缺值時守門可能是缺資料所致
+        return close is None or close.vts_ratio is not None
+
+    async def _plus2x_grace_step(
+        self,
+        tick: _Tick,
+        user_id: int,
+        symbol: str,
+        *,
+        violating: bool,
+        complete: bool,
+    ) -> _Plus2xStep:
+        """HY 以外條件的上線寬限：首次檢核即違規者當日只提醒，下一個交易日起才出清倉卡。
+
+        資料不齊且未違規時不算「已檢核」；紀錄讀寫失敗本輪不動作（下一輪重試）。
+        """
+        if not violating and not complete:
+            return "NONE"
+        key = f"{PLUS2X_SEEN_KV_PREFIX}{user_id}_{symbol}"
+        try:
+            marker = await asyncio.to_thread(get_kv_cache_or_raise, key)
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取 +2x 首次檢核紀錄失敗: {type(exc).__name__}"
+            )
+            return "NONE"
+        if not isinstance(marker, dict):
+            record = {"first_seen": tick.date_text, "grace": violating}
+            if not await save_kv_cache(key, record):
+                return "NONE"
+            return "REMIND" if violating else "NONE"
+        if not violating:
+            return "NONE"
+        if marker.get("grace") is True and marker.get("first_seen") == tick.date_text:
+            return "REMIND"
+        return "EXIT"
+
+    async def _end_plus2x_grace(self, tick: _Tick, user_id: int, symbol: str) -> None:
+        """HY OAS 出場不受寬限；同時結束該部位的寬限，之後的條件直接出清倉卡。"""
+        key = f"{PLUS2X_SEEN_KV_PREFIX}{user_id}_{symbol}"
+        try:
+            marker = await asyncio.to_thread(get_kv_cache_or_raise, key)
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取 +2x 首次檢核紀錄失敗: {type(exc).__name__}"
+            )
+            return
+        if not isinstance(marker, dict) or marker.get("grace") is True:
+            await save_kv_cache(key, {"first_seen": tick.date_text, "grace": False})
+
+    async def _clear_plus2x_seen(self, user_id: int, symbol: str) -> None:
+        """部位已出清：清掉首次檢核紀錄，下一筆部位重新起算。"""
+        key = f"{PLUS2X_SEEN_KV_PREFIX}{user_id}_{symbol}"
+        try:
+            marker = await asyncio.to_thread(get_kv_cache_or_raise, key)
+        except Exception as exc:
+            logger.warning(
+                f"[PushEngineDryRun] 讀取 +2x 首次檢核紀錄失敗: {type(exc).__name__}"
+            )
+            return
+        if marker is not None:
+            await save_kv_cache(key, None)
+
+    async def _send_plus2x_grace_reminder(
+        self, tick: _Tick, user_id: int, symbol: str, reasons: tuple[str, ...]
+    ) -> None:
+        """寬限日的提醒卡（不含賣出指示）；未確認送達時下一輪重送。"""
+        seen_key = f"grace:{tick.date_text}:{user_id}:{symbol}"
+        if self._plus2x_exit_seen.get(seen_key):
+            return
+        dedup_key = f"push_live_plus2x_grace_{user_id}_{symbol}_{tick.date_text}"
+        try:
+            if await self._was_delivered(dedup_key):
+                self._plus2x_exit_seen[seen_key] = True
+                return
+        except _LogUnavailable:
+            return
+        gate = await self._gate_and_record(
+            tick,
+            user_id,
+            SignalRequest(priority="P0", kind="EXIT", symbol=symbol),
+            event_kind=EVENT_REMINDER,
+            reasons=reasons,
+            payload={"action": "PLUS2X_EXIT_GRACE", "lines": list(reasons)},
+            channel=CHANNEL_PLUS2X_GRACE,
+            embed=create_plus2x_grace_embed(symbol, reasons),
+            notif_channel="push_engine_p0_risk",
+            dedup_key=dedup_key,
+            on_sent=self._mark_handed_off(dedup_key),
+        )
+        if await self._settle_p0_send(user_id, dedup_key, gate):
+            self._plus2x_exit_seen[seen_key] = True
 
     async def _dispatch_plus2x_exit_all(
         self,
@@ -2082,18 +2244,17 @@ class PushEngineDryRunCog(commands.Cog):
         inputs: Optional[MarketRegimeInputs],
         hy: HyOasState,
     ) -> None:
-        """HY OAS 警戒降速以上且持有 +2x ETF（QLD／SSO）時，對每位使用者每日派發一次 P0 退出警報。"""
+        """持有 +2x ETF（QLD／SSO）且任一出場條件成立時，每位使用者每檔每日派發一次 P0 出場卡。"""
         eff_tier = effective_throttle_tier(hy.effective_tier, hy.hysteresis_locked)
-        if eff_tier == TIER_NORMAL:
-            return
+        # HY OAS 讀取失敗不得作為賣出理由；其餘條件照常評估
+        hy_active = hy.data_available and eff_tier != TIER_NORMAL
         if not hy.data_available:
             warn_key = f"{tick.date_text}:HY_OAS_UNAVAILABLE"
             if not self._plus2x_exit_seen.get(warn_key):
                 self._plus2x_exit_seen[warn_key] = True
                 logger.warning(
-                    "[PushEngineDryRun] HY OAS 狀態不可用，略過 +2x ETF 退出警報"
+                    "[PushEngineDryRun] HY OAS 狀態不可用，+2x ETF 出場略過 HY 條件"
                 )
-            return
         users = await self._all_user_ids()
         if not users:
             return
@@ -2101,6 +2262,11 @@ class PushEngineDryRunCog(commands.Cog):
         if rows is None:
             return
         vts_ratio = inputs.vts_ratio if inputs is not None else None
+        market_known = (
+            decision.regime in ("A", "B", "C")
+            and _finite(vts_ratio) is not None
+            and _finite(decision.spx_buffer_pct) is not None
+        )
         for user_id in users:
             try:
                 quantities = await asyncio.to_thread(
@@ -2111,9 +2277,17 @@ class PushEngineDryRunCog(commands.Cog):
                     f"[PushEngineDryRun] 讀取使用者 {user_id} +2x ETF 持倉失敗: {exc}"
                 )
                 continue
+            conservative: Optional[bool] = None
+            mode_loaded = False
             for sym in sorted(PLUS2X_ETF_SYMBOLS):
+                if sym not in quantities:
+                    await self._clear_plus2x_seen(user_id, sym)
+                    continue
                 qty = _finite(quantities.get(sym))
-                if qty is None or qty <= 0.0:
+                if qty is None:
+                    continue
+                if qty <= 0.0:
+                    await self._clear_plus2x_seen(user_id, sym)
                     continue
                 seen_key = f"{tick.date_text}:{user_id}:{sym}"
                 if self._plus2x_exit_seen.get(seen_key):
@@ -2134,17 +2308,38 @@ class PushEngineDryRunCog(commands.Cog):
                     if delivered:
                         self._plus2x_exit_seen[seen_key] = True
                         continue
+                if not mode_loaded:
+                    mode_loaded = True
+                    conservative = await self._plus2x_conservative_mode(user_id)
                 plus2x_dec = evaluate_plus2x_exit(
                     sym,
                     None,
                     regime=decision.regime,
                     spx_buffer_pct=decision.spx_buffer_pct,
                     vts_ratio=vts_ratio,
-                    hy_oas_tier=hy.effective_tier,
-                    hy_oas_hysteresis_locked=hy.hysteresis_locked,
+                    hy_oas_tier=hy.effective_tier if hy_active else None,
+                    hy_oas_hysteresis_locked=hy_active and hy.hysteresis_locked,
+                    conservative_mode=conservative is True,
                 )
+                if hy_active:
+                    await self._end_plus2x_grace(tick, user_id, sym)
+                else:
+                    step = await self._plus2x_grace_step(
+                        tick,
+                        user_id,
+                        sym,
+                        violating=plus2x_dec.should_exit,
+                        complete=market_known and conservative is not None,
+                    )
+                    if step == "REMIND":
+                        await self._send_plus2x_grace_reminder(
+                            tick, user_id, sym, plus2x_dec.reasons
+                        )
+                    if step != "EXIT":
+                        continue
                 if not plus2x_dec.should_exit:
                     continue
+                trigger = f"HY OAS {tier_badge(eff_tier)}：" if hy_active else ""
                 exit_dec = ExitDecision(
                     symbol=sym,
                     action="退出 +2x ETF（QLD／SSO）",
@@ -2153,10 +2348,10 @@ class PushEngineDryRunCog(commands.Cog):
                     reasons=plus2x_dec.reasons,
                     notes=(
                         plus2x_dec.stop_market_note,
-                        *format_hy_oas_summary_lines(hy),
+                        *(format_hy_oas_summary_lines(hy) if hy_active else ()),
                     ),
                     red_line=(
-                        f"HY OAS {tier_badge(eff_tier)}：立即退出 +2x ETF（QLD／SSO），"
+                        f"{trigger}立即退出 +2x ETF（QLD／SSO），"
                         f"全數清倉 {sym} 轉入 BOXX（鎖定純 1.0x Beta）"
                     ),
                 )
@@ -2171,7 +2366,9 @@ class PushEngineDryRunCog(commands.Cog):
                 payload = card.to_dict()
                 payload.update(
                     {
-                        "action": "PLUS2X_HY_OAS_EXIT",
+                        "action": (
+                            "PLUS2X_HY_OAS_EXIT" if hy_active else "PLUS2X_EXIT"
+                        ),
                         "hy_oas_tier": eff_tier,
                         "hy_oas_hysteresis_locked": hy.hysteresis_locked,
                     }

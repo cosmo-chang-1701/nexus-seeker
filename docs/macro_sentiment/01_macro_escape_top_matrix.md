@@ -205,7 +205,7 @@ MDD 燈號與清倉判定使用**持久化的** `guard_profile`；`get_guard_pro
 | 積極股票解鎖、新進場參數組 | 關閉解鎖、基準版 |
 | 通道 4 新倉 | 套用 🟡 上限（名目 6%） |
 | 通道 4 既有部位時間停損／移動止盈 | 用持久化的 `guard_profile`（擴張版維持 T+4），不套 🟡 持有上限 |
-| 退出 +2x ETF（指令與 P0 警報） | 不發出 |
+| 以 HY OAS 為理由的退出 +2x ETF（指令與 P0 警報） | 不發出；推播引擎的體制／VTS／緩衝／風控模式條件照常評估（[`04_dynamic_rollover_state_machine.md`](../strategies/04_dynamic_rollover_state_machine.md) §2.13） |
 | 核心輪動卡與進場籌資 | 資料不足，不給指令 |
 | 收盤參數組選擇器 | 不更新 |
 | `get_guard_profile`（僅供出場與燈號） | 回持久化的 `guard_profile` |
