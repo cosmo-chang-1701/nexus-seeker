@@ -157,6 +157,11 @@ TIER2_ENTRY_CARDS_ENABLED = (
     get_env_or_secret("TIER2_ENTRY_CARDS_ENABLED", "true").lower() == "true"
 )
 
+# Long Call 進場卡開關 (預設開啟)：只管進場卡，關閉時不影響既有部位的出場通知。
+LONG_CALL_ENTRY_CARDS_ENABLED = (
+    get_env_or_secret("LONG_CALL_ENTRY_CARDS_ENABLED", "true").lower() == "true"
+)
+
 # 基本面分析管線 (Fundamental Event Pipeline) 核心開關與前向乾跑標記
 ENABLE_FUNDAMENTAL_PIPELINE_LOG = (
     get_env_or_secret("ENABLE_FUNDAMENTAL_PIPELINE_LOG", "true").lower() == "true"

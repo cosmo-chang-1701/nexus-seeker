@@ -2,7 +2,8 @@
 
 規則：開盤點差期（09:30–10:00）／首輪例行限價執行期（10:00–10:15）／動能斷層期（10:15–11:30）、半日市、總經 Tier-1/Tier-2 黑窗、每日 3 筆熔斷、
 第 3 筆通道 4 保留額度（依現金情境限制非通道 4 的 P1 新倉／加碼）、
-多單 −3x 停損鎖、60 分鐘可被升級覆寫的冷卻、逃生閥新倉封鎖，以及 P0／排程白名單。
+多單 −3x 停損鎖、Long Call 進場窗（僅該通道 P1 新倉於 10:45–11:15 通過動能斷層期，窗外一律禁止新倉）、
+60 分鐘可被升級覆寫的冷卻、逃生閥新倉封鎖，以及 P0／排程白名單。
 不做 I/O、不讀系統時間；`now` 由呼叫端傳入。
 僅通道 4 的總經例外讀取 `profile`；`evaluate_silence_gate` 的規則與參數組無關。
 """
@@ -17,6 +18,7 @@ from typing import Callable, Literal, Optional, Sequence
 from market_analysis.push_engine.clock import (
     ET_TZ,
     FIRST_ROUND_EXECUTION_WINDOW_ET,
+    LONG_CALL_ENTRY_ET_WINDOW,
     MOMENTUM_GAP_WINDOW_ET,
     OPEN_SPREAD_WINDOW_ET,
     SESSION_OPEN_ET,
@@ -105,6 +107,8 @@ TIER2_NEVER_EXEMPT_TERMS: tuple[str, ...] = (
     "INTEREST RATE DECISION",
 )
 TIER2_EXEMPT_PRE_HOURS = 4.0
+# Long Call 通道：新倉僅限進場窗；窗內 P1 新倉為動能斷層期的唯一例外
+LONG_CALL_CHANNEL = "LONG_CALL"
 # 現金情境 B 所需的最低可用現金（佔 NAV 百分點）
 CASH_SCENARIO_B_MIN_FREE_PCT = 6.0
 
@@ -353,6 +357,16 @@ def _is_exempted_event(
     return bool(_tier2_matched_terms(event, request.exempt_events, now_utc))
 
 
+def _is_long_call_gap_exempt(request: SignalRequest, now: datetime) -> bool:
+    """通道、P1、新倉、進場窗四項同時成立，才略過動能斷層期理由。"""
+    return (
+        request.channel == LONG_CALL_CHANNEL
+        and request.priority == "P1"
+        and request.kind == "NEW_POSITION"
+        and is_within(now, LONG_CALL_ENTRY_ET_WINDOW)
+    )
+
+
 def signal_rank(priority: Priority, stage: Optional[int]) -> int:
     """冷卻階級 = priority_order*10 + stage（P2=1、P1=2、P0=3）。"""
     return _PRIORITY_ORDER[priority] * 10 + (stage or 0)
@@ -382,7 +396,7 @@ def evaluate_silence_gate(
     reasons: list[str] = []
     whitelisted = request.priority == "P0" or request.kind in WHITELIST_KINDS
 
-    # −3x 鎖、同日停損鎖、MDD 紅燈鎖與逃生閥：僅此四條連 P0 與白名單類型也適用
+    # −3x 鎖、同日停損鎖、MDD 紅燈鎖與逃生閥：僅這四條鎖（與下方 Long Call 進場窗限制）連 P0 與白名單類型也適用
     if request.kind == "MINUS3X_BUY" and daily.has_long_stopout_today is not False:
         reasons.append("今日多單已停損，−3x 買入鎖定")
     if (
@@ -401,6 +415,14 @@ def evaluate_silence_gate(
     ):
         reasons.append(daily.escape_valve_block)
 
+    # Long Call 新倉的進場窗限制：任何優先級（含 P0）一律適用
+    if (
+        request.channel == LONG_CALL_CHANNEL
+        and request.kind == "NEW_POSITION"
+        and not is_within(now, LONG_CALL_ENTRY_ET_WINDOW)
+    ):
+        reasons.append("Long Call 新倉僅限進場窗（10:45–11:15 ET）")
+
     if not whitelisted:
         if not session.is_trading_day:
             reasons.append("非交易日")
@@ -416,7 +438,9 @@ def evaluate_silence_gate(
                 reasons.append(
                     "首輪例行限價執行期（10:00–10:15 ET）僅放行白名單排程執行，禁止新倉"
                 )
-            elif is_within(now, MOMENTUM_GAP_WINDOW_ET):
+            elif is_within(
+                now, MOMENTUM_GAP_WINDOW_ET
+            ) and not _is_long_call_gap_exempt(request, now):
                 reasons.append("動能斷層期（10:15–11:30 ET）禁止新倉")
 
         blocking = [ev for ev in events if not _is_exempted_event(request, ev, now)]
