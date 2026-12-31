@@ -120,6 +120,33 @@ RVOL 標籤：< 0.70 量縮觀望、< 1.20 量能平穩、< 2.00 溫和放量、
 
 缺值欄位以中文列於 `degraded_fields`。
 
+#### 7. 進場狀態鎖與推播卡片
+
+**狀態鎖**（`services/ddp_lock_service.py`，唯讀、永不拋例外）只讀風控狀態，不以持倉 BOXX 比例推論：
+
+| 來源 | 鎖定欄位 | 讀取失敗 |
+|---|---|---|
+| `mdd_guard_service.is_red_lockout_active`（MDD 紅燈清倉靜默期） | `account_blocked` | 視為封鎖並標 `unknown` |
+| `escape_valve_service.get_escape_valve_entry_block`（極端防禦逃生閥） | `account_blocked` | 視為封鎖並標 `unknown` |
+| `macro_state_service.get_shared_macro_state().regime`（每輪掃描只查一次） | 體制 C 為 `regime_c` | 體制 `UNKNOWN` 或例外標 `unknown` |
+
+任一欄位成立即為鎖定。
+
+**卡片標題**（分級只讀 `report["tier"]`，缺值視為 `WATCHLIST`）：
+
+| 條件 | 標題 |
+|---|---|
+| `ACTIONABLE` 且狀態鎖未鎖定 | `🚀 警報：Nexus 戴維斯雙擊啟動 (DDP) \| {SYMBOL}` |
+| `ACTIONABLE` 且鎖定，或未傳入狀態鎖 | `🔒 [系統封鎖中・僅供紀錄] 戴維斯雙擊啟動 (DDP) \| {SYMBOL}` |
+| `WATCHLIST` | `👀 觀察：Nexus 戴維斯雙擊觀察池 (DDP) \| {SYMBOL}` |
+
+🔒 卡列出封鎖原因（讀取失敗或體制未知另註「風控狀態未知」）。指標表分列估值口徑、當前 P/E、3 年中位數、分位 `P{rank}`、P/E Bar（`pe_bar_position`，與分位門檻同源）、PEG、歷史 EPS YoY、前瞻 EPS 成長率與信心評分（保留一位小數）；週期股另列 P/B 與 EV/Sales；缺值顯示「資料不足」。有警語、扣分或降級欄位時附「⚠️ 風險提示」。下游指引：
+
+- 觀察級：`後續路由：交估值框架做 Reverse DCF 錯殺檢驗（對應第 0 段 A），禁直接追價。`
+- 啟動級：`後續路由：下單前須通過微觀硬鎖（DTE >= 5 牆體／遠期 Max Pain／財報鎖）。`；🔒 卡先寫「封鎖期間不得進場」。
+
+**自動掃描分流**（`cogs/trading/scan.py`）：`technicals_ok = False` 的報表不記錄、不推播。觀察級只送帳戶未封鎖（`account_blocked = False`）者，無人可收時不消耗名額。啟動級先處理鎖定者（占 `ACTIONABLE_LOCKED` 名額、送 🔒 卡），再處理未鎖定者（占 `ACTIONABLE` 名額、送 🚀 卡），因此解除封鎖後訊號仍成立時可補送啟動卡。若同一財季已有其他使用者收到啟動卡，當時被鎖定者解除後不會再補送。名額以標的計、不分使用者：同一財季啟動卡已送出後，不再送封鎖卡。
+
 ### 2.3 TDP 三重折價共振量化定義
 設 $P_{\text{spot}}$ 為標的最新市場成交價。TDP 折價體系評估三大核心籌碼水位：
 1. **技術均線支撐**：$P_{\text{spot}} < \text{EMA}_{21}$（或日線 $\text{MA}_{20}$）
@@ -219,9 +246,9 @@ Finnhub 季度 TTM P/E 有效季數不足 8 季（約不足 3 年）時判「資
 
 **掃描記憶**：排程路徑的記憶鍵為「美東日期＋最近完成交易日」，收盤後技術面換日即重新評估。日線缺失或過期、或缺 SPY 資料的降級結果不寫入記憶。
 
-**推播去重**：DDP 以 `ddp_signals(symbol, fiscal_period, tier)` 唯一索引（v121）限制每標的每財季每等級只推播一次，`fiscal_period` 為最新已公布季報日期。等級高低為 `WATCHLIST < ACTIONABLE_LOCKED < ACTIONABLE`；同一財季已有同級或更高級的紀錄時 `record_signal()` 回傳 `False`，因此先推過觀察的標的仍可在轉為可行動時再推一次，反向則不推。`tier` 欄預設 `WATCHLIST`，v121 之前的舊資料視為觀察等級。`/ddp_scan` 與管理員強制掃描只回覆呼叫者，不寫入 `ddp_signals`、不消耗該財季的推播名額。
+**推播去重**：DDP 以 `ddp_signals(symbol, fiscal_period, tier)` 唯一索引（v121）限制每標的每財季每等級只推播一次，`fiscal_period` 為最新已公布季報日期。等級高低為 `WATCHLIST < ACTIONABLE_LOCKED < ACTIONABLE`；同一財季已有同級或更高級的紀錄時 `record_signal()` 回傳 `False`，因此先推過觀察的標的仍可在轉為可行動時再推一次，反向則不推。`tier` 欄預設 `WATCHLIST`，v121 之前的舊資料視為觀察等級。`/ddp_scan` 與管理員強制掃描只回覆呼叫者，依呼叫者帳戶的狀態鎖降標（§2.2 第 7 節），不寫入 `ddp_signals`、不消耗該財季的推播名額。
 
-**DDP 是 15 分鐘巡邏（`MarketScanCog`）唯一仍會推播的基本面訊號**（另一類是高 IV 事件風險警告）：廉價期權、NRO 期權掃描執行決策與 Re-hedge 推播已移除。自動掃描先篩出實際可接收者——開啟 `alpha_market_signals`、帳戶資料讀取成功、未處於 MDD 紅燈鎖定、且符合個人警報模式（`option_alert_mode`：關閉／全部／僅持倉）——**沒有任何可接收者時不寫入 `ddp_signals`**，名額不會被消耗，之後有人符合條件時仍可推播；有可接收者時才以 `record_signal()` 搶占該財季該等級名額（回傳 `True` 才推），再對每位接收者依 `ddp_alert_{uid}_{SYMBOL}_{YYYYMMDD}` 每日去重推送。
+**DDP 是 15 分鐘巡邏（`MarketScanCog`）唯一仍會推播的基本面訊號**（另一類是高 IV 事件風險警告）：廉價期權、NRO 期權掃描執行決策與 Re-hedge 推播已移除。自動掃描先篩出實際可接收者——開啟 `alpha_market_signals`、帳戶資料讀取成功、且符合個人警報模式（`option_alert_mode`：關閉／全部／僅持倉）——再依等級與狀態鎖分流（§2.2 第 7 節）。**某等級沒有任何可接收者時不寫入 `ddp_signals`**，名額不會被消耗，之後有人符合條件時仍可推播；有可接收者時才以 `record_signal()` 搶占該財季該等級名額（回傳 `True` 才推），再對每位接收者依 `ddp_alert_{uid}_{SYMBOL}_{level}_{YYYYMMDD}` 每日去重推送。
 
 ---
 
@@ -245,6 +272,10 @@ if ma20 is None and max_pain is None and volume_poc is None:
   - `nexus_core/market_analysis/ddp_inspector.py`: `DDPInspector.inspect_symbol()`, `DDPInspector.run_scan()`, `DDPInspector.record_signal()`
   - `nexus_core/market_analysis/ddp_rules.py`: `score_ddp()`, `classify_tier()`, `evaluate_technicals()`, `pe_percentile_rank()`
   - `nexus_core/database/migrations/v121_ddp_signal_tier.py`: `ddp_signals.tier` 與唯一索引
+- **DDP 狀態鎖、卡片與分級推播**:
+  - `nexus_core/services/ddp_lock_service.py`: `get_ddp_entry_lock()`, `get_account_entry_lock()`
+  - `nexus_core/cogs/embed_builders/report_embeds.py`: `create_ddp_embed()`
+  - `nexus_core/cogs/trading/scan.py`: `MarketScanCog._push_auto_ddp()`
 - **TDP 籌碼折價與雷達過濾器**:
   - `nexus_core/market_analysis/intraday_pipeline/skew_commentary.py`: `build_watchlist_skew_rule_commentary()` (lines 319–344)
 - **個股深度分析面板整合與 TDPQ 狀態機**:

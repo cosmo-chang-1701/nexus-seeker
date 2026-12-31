@@ -4,7 +4,7 @@ cogs/trading/scanner_commands.py
 DDP 掃描與 IV 優勢掃描的 Discord slash commands。
 """
 
-from typing import Any
+from typing import Any, Optional
 import logging
 
 import discord
@@ -13,6 +13,8 @@ from discord import app_commands
 
 import database
 from cogs.embed_builder import create_info_embed
+from market_analysis import ddp_rules
+from services import ddp_lock_service
 
 logger = logging.getLogger(__name__)
 
@@ -52,11 +54,14 @@ class ScannerCommandsCog(commands.Cog):
             )
             return
 
-        for report in results:
-            from cogs.embed_builder import create_ddp_embed
+        from cogs.embed_builder import create_ddp_embed
 
-            embed = create_ddp_embed(report)
-            await interaction.followup.send(embed=embed)
+        lock: Optional[ddp_rules.DdpEntryLock] = None
+        for report in results:
+            # 狀態鎖以呼叫者帳戶查詢，僅啟動級需要；本指令不寫入 ddp_signals
+            if lock is None and report.get("tier") == ddp_rules.ACTIONABLE:
+                lock = await ddp_lock_service.get_ddp_entry_lock(interaction.user.id)
+            await interaction.followup.send(embed=create_ddp_embed(report, lock))
 
     @app_commands.command(
         name="iv_scan",
