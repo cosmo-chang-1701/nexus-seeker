@@ -583,8 +583,14 @@ def _worst_case_data(extreme: bool = False) -> dict[str, Any]:
     return d
 
 
-def test_worst_case_all_new_lines_within_budget() -> None:
+def test_worst_case_all_new_lines_within_budget(monkeypatch: Any) -> None:
     from market_time import ny_tz
+
+    # 放行賣 Put 禁令，保留最長的口數／前提列
+    monkeypatch.setattr(
+        "cogs.embed_builders.portfolio_embeds.evaluate_sell_put_block",
+        lambda **_k: [],
+    )
 
     d = _worst_case_data()
     embed = _render_embed(d, datetime(2026, 10, 7, 12, 0, tzinfo=ny_tz))
@@ -599,6 +605,22 @@ def test_worst_case_all_new_lines_within_budget() -> None:
     ):  # fmt: skip
         assert needle in text, needle
     assert _total_chars(embed) <= 5330, _total_chars(embed)
+
+
+def test_worst_case_sell_put_blocked_within_budget(monkeypatch: Any) -> None:
+    from market_time import ny_tz
+
+    monkeypatch.setattr(
+        "cogs.embed_builders.portfolio_embeds.evaluate_sell_put_block",
+        lambda **_k: ["負Gamma", "GEX未知", "IVR>80", "財報14日內"],
+    )
+    d = _worst_case_data()
+    embed = _render_embed(d, datetime(2026, 10, 7, 12, 0, tzinfo=ny_tz))
+    text = "\n".join(f"{f.name}\n{f.value}" for f in embed.fields)
+    assert "⛔ 禁賣 Put（負Gamma｜GEX未知｜IVR>80｜財報14日內）" in text
+    assert len(embed.to_dict()["fields"]) == len(embed.fields)
+    assert _total_chars(embed) <= 5330, _total_chars(embed)
+    assert all(len(f.value or "") <= 1024 for f in embed.fields)
 
 
 def test_embed_overflow_logs_warning_with_trimmed_field_names(

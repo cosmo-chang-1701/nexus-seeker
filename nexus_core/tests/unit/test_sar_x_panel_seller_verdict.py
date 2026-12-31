@@ -17,6 +17,16 @@ from tests.unit.test_x_panel_gex_uoa_coherence import _render
 from tests.unit.test_x_panel_timeframe_coherence import _render as _render_sq
 from tests.unit.test_x_panel_timeframe_coherence import _spcx
 
+
+@pytest.fixture(autouse=True)
+def _sell_put_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """本檔驗證禁令放行時的賣 Put 文案；禁令由 test_sell_put_guard 覆蓋。"""
+    monkeypatch.setattr(
+        "cogs.embed_builders.portfolio_embeds.evaluate_sell_put_block",
+        lambda **_k: [],
+    )
+
+
 _OLD_HEADER = " 賣 Put 曝險上限 (Kelly·16Δ，非現貨進場許可)"
 _OLD_LIMIT_TAIL = "(β 加權 Delta 佔總資金 100.0%)"
 _OLD_HIGH_IV_ADVICE = "建議縮小部位或使用期權賣方策略保護"

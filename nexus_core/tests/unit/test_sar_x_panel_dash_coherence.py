@@ -19,6 +19,15 @@ from market_analysis.risk_engine import optimize_position_risk
 from models.quant import IVMetrics, OptimizationResult
 
 
+@pytest.fixture(autouse=True)
+def _sell_put_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """本檔驗證禁令放行時的賣 Put 文案；禁令由 test_sell_put_guard 覆蓋。"""
+    monkeypatch.setattr(
+        "cogs.embed_builders.portfolio_embeds.evaluate_sell_put_block",
+        lambda **_k: [],
+    )
+
+
 def _embed_text(data: dict[str, Any]) -> str:
     embed = create_tactical_symbol_embed(data)
     parts = [str(embed.description or "")]

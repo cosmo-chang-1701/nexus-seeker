@@ -81,7 +81,7 @@ Polymarket 合約問句鮮少直接使用 Ticker 代號，多使用高管姓名�
 2. **情境 2：預測市場偏空 vs 機構偏斜低廉 (Skew < 20%)**
    - 條件：$Whale = \text{Bearish} \land SkewPercentile < 20.0\%$
    - 評級：`💡 預測市場偏空但機構偏斜低廉 (Skew < 20%)`
-   - 指引：勿盲目殺跌；具左側反彈潛力，可評估逢低分批接刀或賣出 Put。
+   - 指引：勿盲目殺跌；具左側反彈潛力，可評估逢低分批接刀（不建議賣出 Put）。
 3. **情境 3：巨鯨看多且期權微結構健康**
    - 條件：$Whale = \text{Bullish} \land \neg(SkewPercentile > 80.0\%)$（含 $SkewPercentile \le 80.0\%$ 或 Skew 缺值）
    - 評級：`💎 巨鯨看多且期權微結構健康`

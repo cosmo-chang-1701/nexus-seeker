@@ -716,10 +716,20 @@ def _build_embed_base(data: Any, strategy: Any, stock_cost: Any):  # type: ignor
         titles["STO_CALL"] = "🛡️ 掩護性買權 (Covered Call)"
         colors["STO_CALL"] = discord.Color.teal()
 
+    title = titles.get(strategy, strategy)
+    description = f"📅 **到期日:** `{data.get('target_date', 'UNKNOWN')}` ｜ 🎯 **履約價:** `${data.get('strike', 'UNKNOWN')}`\n\u200b"
+    color = colors.get(strategy, discord.Color.default())
+    block_reasons = data.get("sell_put_block_reasons")
+    if strategy == "STO_PUT" and block_reasons:
+        # 禁賣時不得出現合約（到期日／履約價）
+        title = f"⛔ 禁賣 Put，觀望（{'｜'.join(block_reasons)}）"
+        description = "不提供合約與口數建議。\n\u200b"
+        color = discord.Color.dark_grey()
+
     embed = NexusEmbed(
-        title=f"{titles.get(strategy, strategy)} | {data.get('symbol', 'UNKNOWN')}",
-        description=f"📅 **到期日:** `{data.get('target_date', 'UNKNOWN')}` ｜ 🎯 **履約價:** `${data.get('strike', 'UNKNOWN')}`\n\u200b",
-        color=colors.get(strategy, discord.Color.default()),
+        title=f"{title} | {data.get('symbol', 'UNKNOWN')}",
+        description=description,
+        color=color,
     )
     return embed, is_covered
 
@@ -797,7 +807,9 @@ def _add_volatility_fields(embed: Any, data: Any, strategy: Any):  # type: ignor
             )
             else "⚠️"
         )
-        vrp_text = f"{_ANSI_W}{vrp_pct:+.2f}%{_ANSI_0} {vrp_icon}"
+        if not strategy:
+            vrp_icon = ""  # 無策略（如禁賣 Put）不評優劣
+        vrp_text = f"{_ANSI_W}{vrp_pct:+.2f}%{_ANSI_0} {vrp_icon}".rstrip()
     ts_ratio_str = f"{_ANSI_W}{data['ts_ratio']:.2f}{_ANSI_0} {data['ts_state']}"
     v_skew_str = (
         f"{_ANSI_W}{data['v_skew']:.2f}{_ANSI_0} {data.get('v_skew_state', '')}"
@@ -997,12 +1009,44 @@ def _add_strategy_upgrade_fields(embed: Any, data: Any, strategy: Any):  # type:
     """
 
 
+def _add_blocked_exposure_fields(embed: Any, data: Any, current_pct: Any) -> None:
+    """禁賣卡片：沒有成交，只揭露既有部位曝險與風控警示；曝險未知不給綠燈。"""
+    from database.user_settings import USER_CONTEXT_LOAD_FAILED_WARNING
+
+    warnings = data.get("nro_warnings") or []
+    if USER_CONTEXT_LOAD_FAILED_WARNING not in warnings:
+        limit = data.get("risk_limit", 15.0)
+        if current_pct is None:
+            status = "⚪ 未知"
+            line = "現有部位曝險: -- (資料不足)"
+        elif abs(current_pct) > limit:
+            status = "🚨 曝險過載"
+            line = (
+                f"{_ANSI_R}現有部位曝險: {current_pct:+.1f}%（超過 {limit}%）{_ANSI_0}"
+            )
+        else:
+            status = "✅ 風險受控"
+            line = f"{_ANSI_G}現有部位曝險: {current_pct:+.1f}%{_ANSI_0}"
+        _add_ansi_field_safely(
+            embed, f"🛡️ 現有曝險 | {status}", _ansi_tree_lines([line])
+        )
+    if warnings:
+        embed.add_field(
+            name="⚠️ 風控警示",
+            value="\n".join(f"• {w}" for w in warnings)[:1000] + "\n\u200b",
+            inline=False,
+        )
+
+
 def _add_risk_optimization_fields(embed: Any, data: Any, user_capital: Any = None):  # type: ignore
     """
     添加事前曝險模擬與自動風控優化建議
     🚀 強化版：增加閾值動態化與基準價校驗
     """
     projected_pct = data.get("projected_exposure_pct")
+    if data.get("sell_put_block_reasons"):
+        _add_blocked_exposure_fields(embed, data, projected_pct)
+        return
     # 若無數據則不顯示 (注意：不要用 if projected_pct == 0)
     if projected_pct is None:
         return

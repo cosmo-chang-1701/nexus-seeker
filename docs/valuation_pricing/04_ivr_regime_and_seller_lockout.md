@@ -205,11 +205,26 @@ migration v088（v1.14.1）清空 `historical_iv` 後，IVR 需累積 `min_histo
 | `compute_realtime_insights()` | 低 IVR 僅單腿 Long Call／Long Put；多頭籌碼共振僅分批逢低吸納；偏離 Max Pain 且高 Skew 時，IVR 已知且 ≤ 80%、Net GEX 已知且 ≥ 0、且非財報 14 日內才建議 CSP，否則觀望、持股者僅考慮 Covered Call |
 | 批次雷達呼叫 `compute_realtime_insights()`（`market_embeds.py`） | GEX 缺值（`gex_missing`、原始 `net_gex` 缺值，或無有效 PutWall）時 `net_gex` 傳 `None`，不得傳 0.0；財報窗（`dte_er` 0–14 天，缺值退回 `has_earnings_event`）以 `earnings_lockout` 傳入 |
 | `ExecutionRouter` 超買強勢路由 | 僅限已持股者考慮價外 Covered Call，未持股者觀望 |
-| 輿情共振指引（`sentiment_feeds.py`） | 做多僅考慮平值單腿 Call，否則觀望。`/x` 判定 IV 抓取失敗時：開倉期權子句（單腿 Call、賣出 Put）改為 `⏸ 停開新單腿期權（IV 抓取失敗）`，現貨建議保留；保護性賣權／保護性頭寸豁免，加註 `IV 資料缺失，權利金可能偏貴` |
+| 輿情共振指引（`sentiment_feeds.py`） | 做多僅考慮平值單腿 Call，否則觀望；左側反彈指引只建議現貨分批，不建議賣出 Put。`/x` 判定 IV 抓取失敗時：開倉期權子句（單腿 Call）改為 `⏸ 停開新單腿期權（IV 抓取失敗）`，現貨建議保留；保護性賣權／保護性頭寸豁免，加註 `IV 資料缺失，權利金可能偏貴` |
 | 分析師 LLM 報告（`llm_service.py`） | 系統提示強制單腿規則；「價差」用語僅能描述觀察到的市場流量或既有持倉 |
 | `get_ivr_lockout_allowed_strategies()` | `SPOT_BUY`、`BTO_CALL_ITM` |
 
 期權掃描通知不再附「策略升級」價差建議欄位。
+
+### 5.6 `/scan` 與 `/x` 的賣 Put 禁令（單一純函式）
+
+`market_analysis/sell_put_guard.py` 的 `evaluate_sell_put_block()` 回傳禁賣原因清單（空清單＝放行），任一成立即不建議賣 Put、不提供合約與口數：
+
+| 原因 | 條件 |
+| :--- | :--- |
+| `負Gamma` | Net GEX < 0，或現價低於 Gamma Flip／PutWall |
+| `GEX未知` | GEX 讀取失敗或略過、`net_gex` 缺值或非有限數值（布林值不算數值）、無有效正值 PutWall、現價不明，或回應帶 `_is_stale_cache`（降級舊快照）。僅帶 `_rth_locked`（最近 RTH 快照）不算。缺值不得當 0.0 |
+| `IVR未知` | IVR 為 `None`、非有限值、負值或仍在累積 |
+| `IVR>80` | IVR > 80（80 本身放行） |
+| `財報14日內` | 財報落在 14 個日曆天內（含），沿用雷達與 `/x` 既有的財報快取與 `has_earnings_event` 語意 |
+
+- **`/scan`**：僅作用於 `STO_PUT` 結果。以 `/x` 同一組服務即時讀取 IVR 與 GEX，任何例外視為未知；IV 來源為 `UNAVAILABLE`、`HV_PROXY` 或盤中 `STORED_IV` 時 IVR 視為未知（同 `_x_track_gate._iv_failed`；盤外 `STORED_IV` 放行）。禁賣時卡片標題改為「⛔ 禁賣 Put，觀望（原因）」，不顯示到期日／履約價、部位與凱利、財報 MMM、預期波動兩平點、掛單建議、風控降規口數與 AI「交易批准」；建議口數 0、SPY 對沖 0，只揭露「現有部位曝險」（不寫成交後預期）；SPY 現價缺值或帳戶資料讀取失敗時曝險顯示未知（不得呈現綠燈 0.0%）並保留對應警示。其他策略不變。
+- **`/x`**：「賣 Put (16Δ)」列改為「⛔ 禁賣 Put（原因）」且不帶口數，優先於全局判定與 IV 抓取失敗文案；「時框建議」同時不再建議賣方策略。放行時維持原呈現。
 
 不在此規則內：UOA 對他人成交的價差辨識（[`../microstructure/04_uoa_notional_and_paced_ratio.md`](../microstructure/04_uoa_notional_and_paced_ratio.md)）與風控引擎對既有多腿持倉的計算。
 
@@ -219,6 +234,8 @@ migration v088（v1.14.1）清空 `historical_iv` 後，IVR 需累積 `min_histo
   - `nexus_core/market_analysis/sentiment/iv_metrics.py`: `fetch_and_calculate_iv_metrics()`, `_calculate_iv_term_structure()`
 - **IVR 策略硬鎖閘門模組**:
   - `nexus_core/market_analysis/ivr_strategy_gate.py`: `is_selling_locked_by_ivr()`, `get_ivr_lockout_allowed_strategies()`
+- **`/scan`、`/x` 賣 Put 禁令**:
+  - `nexus_core/market_analysis/sell_put_guard.py`: `evaluate_sell_put_block()`
 - **期權操作指引與策略匹配**:
   - `nexus_core/market_analysis/option_guidance.py`: `derive_watchlist_option_guidance()` (lines 33–121)
 - **雷達終端視覺化與負 Gamma 賣方禁售渲染**:
