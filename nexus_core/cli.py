@@ -348,9 +348,18 @@ def market_ddp(ctx: Any) -> None:
             rprint("[bold blue]🔎 未發現符合 DDP 條件的標的。[/bold blue]")
             return
         for res in results:
+            pe = res.get("current_pe")
+            growth = res.get("eps_growth")
+            score = res.get("confidence_score")
+            tier = "啟動" if res.get("tier") == "ACTIONABLE" else "觀察"
             rprint(
                 Panel(
-                    f"標的: {res['symbol']}\nP/E: {res.get('pe', 'N/A')}\nEPS Growth: {res.get('eps_growth', 'N/A')}%",
+                    f"標的: {res['symbol']}\n"
+                    f"P/E: {'資料不足' if pe is None else f'{pe:.2f}'}\n"
+                    "歷史 EPS YoY: "
+                    f"{'資料不足' if growth is None else f'{growth * 100:+.1f}%'}\n"
+                    f"分級: {tier}\n"
+                    f"信心評分: {'資料不足' if score is None else f'{score:g}/100'}",
                     title="🎯 DDP 訊號",
                 )
             )

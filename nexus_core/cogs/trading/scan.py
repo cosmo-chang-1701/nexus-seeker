@@ -7,13 +7,14 @@ cogs/trading/scan.py
 
 import logging
 from datetime import datetime
-from typing import Any
+from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from discord.ext import commands
 
 import database
-from services import escape_valve_service, mdd_guard_service
+from market_analysis import ddp_rules
+from services import ddp_lock_service
 from services.intraday_scanner_gate import is_scanner_enabled
 from services.notification_dispatcher import is_channel_enabled, notify
 from services.trading_service import TradingService
@@ -42,6 +43,104 @@ class MarketScanCog(commands.Cog):
             return database.is_symbol_in_portfolio(uid, symbol)
         return True
 
+    async def _push_ddp(
+        self,
+        report: dict[str, Any],
+        recipients: list[tuple[int, ddp_rules.DdpEntryLock]],
+        level: str,
+        today_str: str,
+    ) -> None:
+        """同一標的同一財季每等級只推一次（record_signal 回 True 才推）。"""
+        if not recipients:
+            return
+        if not await self.trading_service.ddp_inspector.record_signal(report, level):
+            return
+
+        from cogs.embed_builder import create_ddp_embed
+
+        sym = report["symbol"]
+        for uid, lock in recipients:
+            await notify(
+                self.bot,
+                uid,
+                "alpha_market_signals",
+                embed=create_ddp_embed(report, lock),
+                dedup_key=f"ddp_alert_{uid}_{sym}_{level}_{today_str}",
+            )
+
+    async def _push_auto_ddp(
+        self,
+        ddp_results: list[dict[str, Any]],
+        recipients_by_symbol: dict[str, list[int]],
+        today_str: str,
+    ) -> None:
+        """依等級與進場狀態鎖分流推播。
+
+        觀察級只給帳戶未封鎖者（無人可收則不消耗名額）；啟動級先送封鎖卡、再送啟動卡，
+        兩者各占一個名額，解除封鎖後訊號仍成立時可補送啟動卡。
+        """
+        # 帳戶鎖每輪每人、大盤體制每輪只查一次
+        account_locks: dict[int, ddp_rules.DdpEntryLock] = {}
+        regime: Optional[str] = None
+
+        for report in ddp_results:
+            # 日線缺失或過期的降級結果不記錄、不推播
+            if report.get("technicals_ok") is False:
+                continue
+            recipients = recipients_by_symbol.get(report["symbol"], [])
+            if not recipients:
+                continue
+
+            for uid in recipients:
+                if uid not in account_locks:
+                    account_locks[uid] = await ddp_lock_service.get_account_entry_lock(
+                        uid
+                    )
+
+            if report.get("tier") != ddp_rules.ACTIONABLE:
+                await self._push_ddp(
+                    report,
+                    [
+                        (uid, account_locks[uid])
+                        for uid in recipients
+                        if not account_locks[uid].account_blocked
+                    ],
+                    ddp_rules.WATCHLIST,
+                    today_str,
+                )
+                continue
+
+            if regime is None:
+                regime = await ddp_lock_service.get_ddp_regime()
+            locks = [
+                (uid, ddp_lock_service.apply_regime(account_locks[uid], regime))
+                for uid in recipients
+            ]
+            await self._push_ddp(
+                report,
+                [item for item in locks if item[1].locked],
+                ddp_rules.ACTIONABLE_LOCKED,
+                today_str,
+            )
+            await self._push_ddp(
+                report,
+                [item for item in locks if not item[1].locked],
+                ddp_rules.ACTIONABLE,
+                today_str,
+            )
+
+    async def _reply_forced_ddp(
+        self, ddp_results: list[dict[str, Any]], triggered_by: Any
+    ) -> None:
+        """強制掃描結果只回覆呼叫者，狀態鎖以呼叫者帳戶查詢。"""
+        from cogs.embed_builder import create_ddp_embed
+
+        lock: Optional[ddp_rules.DdpEntryLock] = None
+        for report in ddp_results:
+            if lock is None and report.get("tier") == ddp_rules.ACTIONABLE:
+                lock = await ddp_lock_service.get_ddp_entry_lock(triggered_by.id)
+            await triggered_by.send(embed=create_ddp_embed(report, lock))
+
     async def _run_market_scan_logic(
         self, is_auto: Any = True, triggered_by: Any = None
     ) -> None:
@@ -55,18 +154,6 @@ class MarketScanCog(commands.Cog):
             today_str = datetime.now(ny_tz).strftime("%Y%m%d")
             replied = False
 
-            # MDD 紅燈鎖定或逃生閥封鎖中的使用者不收開倉類推播（每輪每人只讀一次）
-            locked: dict[int, bool] = {}
-
-            async def _locked(uid: int) -> bool:
-                if uid not in locked:
-                    locked[uid] = (
-                        await mdd_guard_service.is_red_lockout_active(uid)
-                        or await escape_valve_service.get_escape_valve_entry_block(uid)
-                        is not None
-                    )
-                return locked[uid]
-
             # 🚀 1. 執行 DDP 掃描 (Davis Double Play)
             all_watchlists = database.get_all_watchlist()
             if not is_auto:
@@ -74,13 +161,9 @@ class MarketScanCog(commands.Cog):
                 symbols_all = sorted({row[1] for row in all_watchlists})
                 if symbols_all:
                     ddp_results = await self.trading_service.run_ddp_scan(symbols_all)
-                    for report in ddp_results:
-                        from cogs.embed_builder import create_ddp_embed
-
-                        embed = create_ddp_embed(report)
-                        if triggered_by:
-                            await triggered_by.send(embed=embed)
-                            replied = True
+                    if ddp_results and triggered_by:
+                        await self._reply_forced_ddp(ddp_results, triggered_by)
+                        replied = True
             else:
                 # 自動掃描：先篩選出實際符合資格的收件人與標的，無人可收的標的直接略過掃描
                 user_context_cache: dict[int, Any] = {}
@@ -100,9 +183,6 @@ class MarketScanCog(commands.Cog):
                             logger.error(
                                 f"[Scan] 使用者 {uid} 帳戶資料讀取失敗，略過 DDP 警報"
                             )
-                            user_eligible_cache[uid] = False
-                            continue
-                        if await _locked(uid):
                             user_eligible_cache[uid] = False
                             continue
                         user_context_cache[uid] = ctx
@@ -125,29 +205,9 @@ class MarketScanCog(commands.Cog):
                     ddp_results = await self.trading_service.run_ddp_scan(
                         sorted(eligible_recipients_by_symbol)
                     )
-                    for report in ddp_results:
-                        from cogs.embed_builder import create_ddp_embed
-
-                        sym = report["symbol"]
-                        recipients = eligible_recipients_by_symbol.get(sym, [])
-                        if not recipients:
-                            continue
-
-                        # 自動掃描：同一標的同一財季只推一次（record_signal 回 True 才推）
-                        if not await self.trading_service.ddp_inspector.record_signal(
-                            report
-                        ):
-                            continue
-
-                        embed = create_ddp_embed(report)
-                        for uid in recipients:
-                            await notify(
-                                self.bot,
-                                uid,
-                                "alpha_market_signals",
-                                embed=embed,
-                                dedup_key=f"ddp_alert_{uid}_{sym}_{today_str}",
-                            )
+                    await self._push_auto_ddp(
+                        ddp_results, eligible_recipients_by_symbol, today_str
+                    )
 
             if not is_auto and triggered_by and not replied:
                 await triggered_by.send(

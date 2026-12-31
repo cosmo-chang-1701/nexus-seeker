@@ -555,14 +555,16 @@ def test_create_ddp_embed() -> None:
         "forward_pe": 16.0,
     }
     embed = create_ddp_embed(report)
-    assert "警報：Nexus 戴維斯雙擊 (DDP) | AAPL" in embed.title  # type: ignore
+    # 無 tier 的舊格式報告視為觀察級
+    assert embed.title == "👀 觀察：Nexus 戴維斯雙擊觀察池 (DDP) | AAPL"
 
     ddp_val = embed.fields[0].value
     assert "DDP 量化指標" in ddp_val  # type: ignore
-    assert "目前本益比 (TTM P/E)" in ddp_val  # type: ignore
+    assert "當前 P/E" in ddp_val  # type: ignore
     assert "18.50" in ddp_val  # type: ignore
     assert "+29.7%" in ddp_val  # type: ignore
     assert "85/100" in ddp_val  # type: ignore
+    assert "資料不足" in ddp_val  # type: ignore
 
 
 def test_create_volatility_embed() -> None:
