@@ -336,7 +336,17 @@ def compute_realtime_insights(
     else:
         guidance = "；操作上建議於支撐區間分批逢低吸納，降低建倉成本。"
         if dist_pct < -10.0 and sp_hi:
-            guidance = "；雖有磁吸引力但避險情緒仍重，建議透過賣出 CSP（備兌看跌）分批建倉，避免單腿買入。"
+            # 僅在 IVR 已知且 <= 80、Net GEX 已知且非負、且不在財報鎖定窗口時才可建議賣 Put
+            if (
+                not data.get("earnings_lockout")
+                and math.isfinite(iv_rank)
+                and iv_rank <= 80.0
+                and net_gex_val is not None
+                and net_gex_val >= 0.0
+            ):
+                guidance = "；雖有磁吸引力但避險情緒仍重，建議透過賣出 CSP（備兌看跌）分批建倉，避免單腿買入。"
+            else:
+                guidance = "；雖有磁吸引力但避險情緒仍重，建議觀望；持股者僅考慮 Covered Call。"
         elif dist_pct < -10.0 and sp_lo:
             guidance = "；此時散戶搶購情緒極端，防範主力拉回殺多，嚴禁盲目單腿裸買 Call，建議逢高分批鎖定利潤。"
         elif dist_pct < -10.0 and uoa_calls_vol > uoa_puts_vol * 1.5:
