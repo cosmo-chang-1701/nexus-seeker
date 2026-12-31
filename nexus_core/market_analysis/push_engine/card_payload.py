@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Literal, Optional, TypeGuard
 
@@ -823,6 +823,37 @@ def build_p1_card(
         red_line=None,
         footer=format_utc8(generated_at),
     )
+
+
+def label_p1_wall_basis(
+    card: P1CardPayload, wall_basis: Optional[str]
+) -> P1CardPayload:
+    """在 P1／CC 賣出卡註明 R/R 與牆距所用的牆位基準（DTE>=5 CallWall）。
+
+    進場卡同時把微結構行的近月牆改標「近月新頂牆」，避免與目標牆混淆。
+    `wall_basis` 為 None 時原樣回傳。
+    """
+    if wall_basis is None:
+        return card
+    items = list(card.items)
+    if card.kind == "P1_CC":
+        items[5] += f" ｜ 牆位基準：{_clean(wall_basis)}"
+    else:
+        items[3] += f" ｜ 目標牆基準：{_clean(wall_basis)}"
+        items[5] = items[5].replace("新頂牆 ", "近月新頂牆 ")
+    return replace(card, items=tuple(items))
+
+
+def label_p2_wall_basis(
+    card: P2CardPayload, wall_basis: Optional[str]
+) -> P2CardPayload:
+    """在通道 1 P2 觀察卡註明目標牆基準；回踩埋伏的「新 CallWall」改標 DTE≥5。"""
+    if wall_basis is None:
+        return card
+    lines = tuple(
+        line.replace("距新 CallWall ", "距 DTE≥5 CallWall ") for line in card.lines
+    )
+    return replace(card, lines=(*lines, f"目標牆基準：{_clean(wall_basis)}"))
 
 
 def build_cc_sell_card(

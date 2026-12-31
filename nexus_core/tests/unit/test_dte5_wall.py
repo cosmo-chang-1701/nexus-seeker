@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -14,12 +15,17 @@ import pandas as pd
 import pytest
 
 from market_analysis.push_engine.dte5_wall import (
+    Dte5Wall,
     call_wall_from_gex,
     select_dte5_expiries,
 )
 from market_time import ny_tz
 from services import market_data_service
-from services.dte5_wall_service import load_dte5_call_wall
+from services.dte5_wall_service import (
+    load_dte5_call_wall,
+    load_entry_call_wall,
+    reset_entry_wall_cache,
+)
 
 TRADE_DATE = date(2026, 12, 14)
 LOGGER_NAME = "services.dte5_wall_service"
@@ -251,3 +257,130 @@ async def test_snapshot_must_be_from_trade_date(
         wall = await load_dte5_call_wall("ABC", 100.0, TRADE_DATE)
 
     assert (wall is not None) is available
+
+
+# ── 進場／CC 用載入器（薄牆判定、短快取、缺值 fail-closed）────────────
+
+# ADV = 1,000 萬股 × $100 = 10 億 → 門檻 1,000,000（原始尺度）＝每 1% 尺度 10,000
+ADV_HISTORY = pd.DataFrame({"Close": [100.0] * 20, "Volume": [10_000_000.0] * 20})
+THIN_EDGE_PER_ONE_PCT = 10_000.0
+
+
+@pytest.fixture(autouse=True)
+def _clear_entry_cache() -> Iterator[None]:
+    reset_entry_wall_cache()
+    yield
+    reset_entry_wall_cache()
+
+
+def _wall(call_wall: float = 110.0, wall_gex: float = 50_000.0) -> Dte5Wall:
+    return Dte5Wall(
+        "ABC", call_wall, wall_gex, 100.0, TRADE_DATE, (TRADE_DATE + timedelta(11),)
+    )
+
+
+@contextmanager
+def _entry_sources(
+    wall: Any, history: Any = ADV_HISTORY
+) -> Iterator[tuple[AsyncMock, AsyncMock]]:
+    if isinstance(wall, Exception):
+        loader = AsyncMock(side_effect=wall)
+    else:
+        loader = AsyncMock(return_value=wall)
+    daily = AsyncMock(return_value=history)
+    with (
+        patch("services.dte5_wall_service.load_dte5_call_wall", new=loader),
+        patch.object(market_data_service, "get_history_df", new=daily),
+    ):
+        yield loader, daily
+
+
+async def test_entry_wall_ok_names_basis() -> None:
+    with _entry_sources(_wall()):
+        entry = await load_entry_call_wall("abc", 100.0, TRADE_DATE)
+    assert entry.status == "OK" and entry.call_wall == 110.0 and entry.gap == ""
+    assert entry.basis == "DTE≥5 CallWall $110.00（彙總到期日 2026-12-25）"
+
+
+@pytest.mark.parametrize(
+    ("wall_gex", "status"),
+    [(THIN_EDGE_PER_ONE_PCT, "OK"), (THIN_EDGE_PER_ONE_PCT - 1.0, "THIN")],
+)
+async def test_entry_wall_thin_threshold_uses_raw_units(
+    wall_gex: float, status: str
+) -> None:
+    """模組 GEX 以每 1% 計，須還原成原始尺度後才與薄牆門檻比較。"""
+    with _entry_sources(_wall(wall_gex=wall_gex)):
+        entry = await load_entry_call_wall("ABC", 100.0, TRADE_DATE)
+    assert entry.status == status
+    if status == "THIN":
+        assert entry.call_wall is None and entry.basis is None
+        assert "紙牆" in entry.gap
+
+
+@pytest.mark.parametrize(
+    ("wall", "history"),
+    [
+        (None, ADV_HISTORY),
+        (RuntimeError("chain"), ADV_HISTORY),
+        (_wall(), pd.DataFrame()),  # ADV 未知
+    ],
+)
+async def test_entry_wall_missing_fails_closed(wall: Any, history: Any) -> None:
+    with _entry_sources(wall, history):
+        entry = await load_entry_call_wall("ABC", 100.0, TRADE_DATE)
+    assert entry.status == "MISSING" and entry.call_wall is None
+    assert "缺值" in entry.gap
+
+
+async def test_entry_wall_invalid_spot_makes_no_request() -> None:
+    with _entry_sources(_wall()) as (loader, _):
+        entry = await load_entry_call_wall("ABC", float("nan"), TRADE_DATE)
+    assert entry.status == "MISSING"
+    loader.assert_not_awaited()
+
+
+async def test_entry_wall_timeout_is_missing() -> None:
+    async def _slow(*args: Any) -> None:
+        await asyncio.sleep(1)
+
+    with (
+        patch("services.dte5_wall_service.load_dte5_call_wall", new=_slow),
+        patch("services.dte5_wall_service.ENTRY_WALL_LOAD_TIMEOUT_SECONDS", 0.01),
+    ):
+        entry = await load_entry_call_wall("ABC", 100.0, TRADE_DATE)
+    assert entry.status == "MISSING"
+
+
+async def test_entry_wall_cache_reuse_and_invalidation() -> None:
+    with _entry_sources(_wall()) as (loader, _):
+        await load_entry_call_wall("ABC", 100.0, TRADE_DATE)
+        await load_entry_call_wall("ABC", 101.0, TRADE_DATE)
+        assert loader.await_count == 1
+        await load_entry_call_wall("ABC", 110.5, TRADE_DATE)  # 站上快取牆
+        assert loader.await_count == 2
+        await load_entry_call_wall("ABC", 105.0, TRADE_DATE)  # 較快取現價下跌
+        assert loader.await_count == 3
+        with patch("services.dte5_wall_service.ENTRY_WALL_CACHE_TTL_SECONDS", 0.0):
+            await load_entry_call_wall("ABC", 105.0, TRADE_DATE)
+    assert loader.await_count == 4
+
+
+async def test_entry_wall_logs_success_and_failure_counts(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger=LOGGER_NAME)
+    with _entry_sources(_wall()):
+        await load_entry_call_wall("ABC", 100.0, TRADE_DATE)
+    with _entry_sources(None):
+        await load_entry_call_wall("XYZ", 100.0, TRADE_DATE)
+    assert "累計 成功 1／缺值 1／紙牆 0" in caplog.text
+
+
+async def test_entry_wall_failure_is_not_shared_across_reference_prices() -> None:
+    with _entry_sources(None) as (loader, _):
+        await load_entry_call_wall("ABC", 100.0, TRADE_DATE)
+        await load_entry_call_wall("ABC", 100.2, TRADE_DATE)
+        assert loader.await_count == 1
+        await load_entry_call_wall("ABC", 104.0, TRADE_DATE)
+    assert loader.await_count == 2

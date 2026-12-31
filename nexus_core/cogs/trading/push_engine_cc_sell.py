@@ -10,6 +10,8 @@
   才評估；旗標為 None（未知）或登記資料無法解析一律略過，不當成「沒有 CC」。
 - 同一（使用者、標的）每 30 分鐘最多評估一次；當日送出後不再評估。
 - 合約由既有篩選器挑選（IV 下限依 VIX、DTE 25–35、Delta 依參數組）；無合格合約只寫 INFO。
+- 牆位一律用 DTE>=5 CallWall（`load_entry_call_wall`），缺值或紙牆不出卡，不退回近月牆
+  或進場時牆位。
 - 任何讀取失敗只略過該使用者或該標的，不視為空值。
 """
 
@@ -30,6 +32,7 @@ from market_analysis.push_engine.card_payload import (
     CardRefused,
     ComplianceSnapshot,
     build_cc_sell_card,
+    label_p1_wall_basis,
 )
 from market_analysis.push_engine.cc_contract_screen import (
     CC_OPEN_DTE_MAX,
@@ -44,6 +47,7 @@ from market_analysis.push_engine.silence_gate import SignalRequest
 from market_analysis.regime_profile import REGIME_PROFILE_CONSERVATIVE
 from services import market_data_service
 from services.bounded_cache import BoundedCache
+from services.dte5_wall_service import load_entry_call_wall
 
 if TYPE_CHECKING:
     from cogs.trading.push_engine_dry_run import PushEngineDryRunCog, _Tick
@@ -301,10 +305,17 @@ class CcSellPhase:
         self._last_eval[key] = tick.grid_et
 
         spot = await host._last_price(tick, sym)
-        call_wall = await host._symbol_call_wall(
-            tick, sym, fallback=pos.call_wall_at_entry
-        )
         if spot is None:
+            return
+        # 以現價當牆試算：牆位以外的條件全過才載入 DTE>=5 CallWall
+        if not evaluate_cc_sell(
+            sym, True, qty, spot, spot, channel=pos.channel
+        ).should_act:
+            return
+        entry_wall = await load_entry_call_wall(sym, spot, tick.trade_date)
+        call_wall = entry_wall.call_wall
+        if call_wall is None:
+            logger.info(f"[PushEngineCcSell] {sym} 不出 CC 賣出卡：{entry_wall.gap}")
             return
         decision = evaluate_cc_sell(
             sym, True, qty, spot, call_wall, channel=pos.channel
@@ -369,6 +380,7 @@ class CcSellPhase:
                 profile=profile,
                 guard_profile=guard,
             )
+            card = label_p1_wall_basis(card, entry_wall.basis)
         except CardRefused as exc:
             logger.info(f"[PushEngineCcSell] {sym} CC 賣出卡被拒: {exc}")
             return

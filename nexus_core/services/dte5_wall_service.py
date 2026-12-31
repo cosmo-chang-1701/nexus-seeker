@@ -1,6 +1,7 @@
 """DTE >= 5 近月 CallWall 的載入器。
 
 呼叫端只應依賴 `load_dte5_call_wall`，日後可改接 edge 計算的牆位而不影響呼叫端。
+進場、T+1、CC 賣出與保本鎖改用 `load_entry_call_wall`（加上薄牆判定與短快取）。
 任何資料不完整或過期一律回傳 None（fail-closed），不向外拋出例外。
 """
 
@@ -9,9 +10,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import time
+from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
+from market_analysis.gex_wall_depth import (
+    compute_adv_dollar_20d,
+    thin_wall_threshold,
+)
 from market_analysis.greeks import MIN_IV_THRESHOLD, calculate_greeks
 from market_analysis.push_engine.dte5_wall import (
     Dte5Wall,
@@ -20,6 +27,7 @@ from market_analysis.push_engine.dte5_wall import (
 )
 from market_time import ny_tz
 from services import market_data_service
+from services.bounded_cache import BoundedCache
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +36,50 @@ _CHAIN_PRUNE_PCT: float = 0.35
 _REQUIRED_COLUMNS: tuple[str, ...] = ("strike", "openInterest", "impliedVolatility")
 # 現價以上 OI 中 IV 無效者超過此比例，代表主要部位缺漏，算出的牆位不可信
 _MAX_INVALID_IV_OI_RATIO: float = 0.20
+# 本模組的 GEX 以「每 1% 價格變動」計；薄牆門檻為 edge 原始尺度（每 100%），比較前須還原
+_PER_ONE_PCT: float = 0.01
+# 進場／CC 賣出牆位的短快取秒數（短於 5 分鐘 tick：同一輪共用、跨輪重抓）
+ENTRY_WALL_CACHE_TTL_SECONDS: float = 240.0
+# 現價較快取時下跌超過此比例即重抓（下方可能出現更近的牆）
+_CACHE_SPOT_TOLERANCE: float = 0.005
+# 單一標的載入時限（至多 4 條期權鏈＋日線），短於快照的 30 秒預算
+ENTRY_WALL_LOAD_TIMEOUT_SECONDS: float = 20.0
+
+EntryWallStatus = Literal["OK", "MISSING", "THIN"]
+_ENTRY_WALL_GAPS: dict[str, str] = {
+    "MISSING": "DTE≥5 CallWall 缺值（fail-closed）",
+    "THIN": "DTE≥5 CallWall 為紙牆（GEX 深度不足，fail-closed）",
+}
+
+
+@dataclass(frozen=True)
+class EntryWall:
+    """進場／CC 賣出可用的 DTE>=5 CallWall；僅 `OK` 帶牆位。"""
+
+    status: EntryWallStatus
+    call_wall: Optional[float] = None
+    expiries: tuple[date, ...] = ()
+
+    @property
+    def gap(self) -> str:
+        """牆位不可用的原因；可用時為空字串。"""
+        return _ENTRY_WALL_GAPS.get(self.status, "")
+
+    @property
+    def basis(self) -> Optional[str]:
+        """卡片顯示的牆位基準；無牆位時為 None。"""
+        if self.call_wall is None:
+            return None
+        text = f"DTE≥5 CallWall ${self.call_wall:,.2f}"
+        if self.expiries:
+            dates = "、".join(expiry.isoformat() for expiry in self.expiries)
+            text += f"（彙總到期日 {dates}）"
+        return text
+
+
+# (標的, 交易日) → (載入時刻, 載入時現價, 結果)
+_entry_cache: BoundedCache = BoundedCache(max_size=256)
+_load_counts: dict[str, int] = {"OK": 0, "MISSING": 0, "THIN": 0}
 
 
 def _positive(value: Any) -> Optional[float]:
@@ -124,7 +176,7 @@ def _expiry_gex(calls: Any, spot: float, dte: int) -> dict[float, float] | str:
         )
         if gamma is None:
             continue
-        gex = gamma * oi * 100.0 * spot**2 * 0.01
+        gex = gamma * oi * 100.0 * spot**2 * _PER_ONE_PCT
         profile[strike] = profile.get(strike, 0.0) + gex
     return profile or "沒有 OI 與 IV 有效的 Call 合約"
 
@@ -191,3 +243,85 @@ async def load_dte5_call_wall(
         trade_date=trade_date,
         expiries=expiries,
     )
+
+
+def is_dte5_wall_effective(wall: Dte5Wall, adv_dollar_20d: float) -> bool:
+    """CallWall 是否非紙牆；`wall_gex` 以每 1% 計，須先還原成薄牆門檻的原始尺度。
+
+    所有消費 `Dte5Wall.wall_gex` 的薄牆判定都應經由本函式。
+    """
+    return wall.wall_gex / _PER_ONE_PCT >= thin_wall_threshold(adv_dollar_20d)
+
+
+async def _load_entry_wall(symbol: str, spot: float, trade_date: date) -> EntryWall:
+    wall = await load_dte5_call_wall(symbol, spot, trade_date)
+    if wall is None:
+        return EntryWall("MISSING")
+    history = await market_data_service.get_history_df(
+        symbol, period="1y", interval="1d"
+    )
+    adv = compute_adv_dollar_20d(history, spot)
+    # 成交額未知就無法判定牆體深度：不退回絕對下限門檻
+    if adv is None:
+        _unavailable(symbol, "缺日均成交額，無法判定牆體深度")
+        return EntryWall("MISSING")
+    if not is_dte5_wall_effective(wall, adv):
+        _unavailable(symbol, f"CallWall {wall.call_wall} GEX 深度不足（紙牆）")
+        return EntryWall("THIN")
+    return EntryWall("OK", wall.call_wall, wall.expiries)
+
+
+def _cache_usable(result: EntryWall, loaded_spot: float, spot: float) -> bool:
+    """牆位僅在現價仍不高於牆、且未明顯下跌時沿用；失敗結果僅沿用於相近的參考價。
+
+    保本鎖以進場價查詢、進場與 CC 以現價查詢，參考價不同時不得共用失敗結果。
+    """
+    floor = loaded_spot * (1 - _CACHE_SPOT_TOLERANCE)
+    if result.call_wall is None:
+        return floor <= spot <= loaded_spot * (1 + _CACHE_SPOT_TOLERANCE)
+    return floor <= spot <= result.call_wall
+
+
+def reset_entry_wall_cache() -> None:
+    """清空快取與計數（測試用）。"""
+    _entry_cache.clear()
+    for status in _load_counts:
+        _load_counts[status] = 0
+
+
+async def load_entry_call_wall(symbol: str, spot: float, trade_date: date) -> EntryWall:
+    """進場／CC 賣出用的 DTE>=5 CallWall：缺值、逾時與紙牆皆不帶牆位（fail-closed）。
+
+    結果短快取；每次實際載入記錄累計的成功／缺值／紙牆次數。不向外拋出例外。
+    """
+    symbol = symbol.upper()
+    valid_spot = _positive(spot)
+    if valid_spot is None:
+        _unavailable(symbol, f"現價無效 ({spot!r})")
+        return EntryWall("MISSING")
+    key = (symbol, trade_date)
+    cached: Optional[tuple[float, float, EntryWall]] = _entry_cache.get(key)
+    if cached is not None:
+        loaded_at, loaded_spot, result = cached
+        if time.monotonic() - loaded_at < ENTRY_WALL_CACHE_TTL_SECONDS and (
+            _cache_usable(result, loaded_spot, valid_spot)
+        ):
+            return result
+    try:
+        result = await asyncio.wait_for(
+            _load_entry_wall(symbol, valid_spot, trade_date),
+            timeout=ENTRY_WALL_LOAD_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        _unavailable(symbol, f"載入逾時（{ENTRY_WALL_LOAD_TIMEOUT_SECONDS:.0f} 秒）")
+        result = EntryWall("MISSING")
+    except Exception as exc:
+        _unavailable(symbol, f"載入發生例外: {exc}")
+        result = EntryWall("MISSING")
+    _entry_cache[key] = (time.monotonic(), valid_spot, result)
+    _load_counts[result.status] += 1
+    logger.info(
+        f"[Dte5Wall] {symbol} 牆位載入 {result.status}｜累計 成功 {_load_counts['OK']}"
+        f"／缺值 {_load_counts['MISSING']}／紙牆 {_load_counts['THIN']}"
+    )
+    return result
