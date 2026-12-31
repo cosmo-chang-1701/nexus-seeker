@@ -69,7 +69,7 @@ def test_upgrade_from_v114_keeps_rows_backfills_and_reruns(tmp_path: Path) -> No
 
             assert conn.execute(
                 "SELECT MAX(version) FROM schema_versions"
-            ).fetchone() == (121,)
+            ).fetchone() == (122,)
             assert conn.execute(
                 "SELECT symbol, metadata, buy_and_hold FROM assets"
             ).fetchall() == [("NVDA", '{"quantity": 3}', 0)]

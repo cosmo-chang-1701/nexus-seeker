@@ -37,7 +37,7 @@ def test_upgrade_from_v116_keeps_rows_and_reruns(tmp_path: Path) -> None:
 
             assert conn.execute(
                 "SELECT MAX(version) FROM schema_versions"
-            ).fetchone() == (121,)
+            ).fetchone() == (122,)
             conn.executescript(mig.sql)
             mig.migrate_data(conn)
             conn.commit()
