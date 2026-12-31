@@ -51,6 +51,8 @@ _BADGE_IV_FAILED: str = "IV 抓取失敗：僅停開新單腿期權，現貨不�
 # 進場檢核頁籤未被阻擋時的獨立提示，以及取代開倉建議的文字
 IV_FAILED_NOTE: str = f"ℹ️ {_BADGE_IV_FAILED}"
 TEXT_IV_OPTION_HALT: str = "⏸ 停開新單腿期權（IV 抓取失敗）"
+# 保護性對沖豁免停開，僅加註權利金風險
+TEXT_IV_HEDGE_WARNING: str = "IV 資料缺失，權利金可能偏貴"
 _STOP_CAP_EPS: float = 1e-9
 
 

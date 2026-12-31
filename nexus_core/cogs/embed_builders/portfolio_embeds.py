@@ -89,6 +89,7 @@ from market_analysis.x_guards import (
 )
 from cogs.embed_builders._x_track_gate import (
     IV_FAILED_NOTE,
+    TEXT_IV_HEDGE_WARNING,
     TEXT_IV_OPTION_HALT,
     TrackGateInput,
     evaluate_track_gate,
@@ -2751,7 +2752,7 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
 
 
 def create_tactical_hedge_embed(
-    symbol: str, ivr: Optional[float], rec_strategy: str
+    symbol: str, ivr: Optional[float], rec_strategy: str, iv_failed: bool = False
 ) -> discord.Embed:
     """建構標的對沖防禦中心的 Embed（ivr 為 None 代表樣本不足/未知，不捏造數值）"""
     embed = NexusEmbed(
@@ -2767,6 +2768,8 @@ def create_tactical_hedge_embed(
             [
                 f"IV Rank: \u001b[1;37m{ivr_str}\u001b[0m",
                 f"推薦防禦策略: \u001b[1;37m{rec_strategy}\u001b[0m",
+                # 保護性對沖不因 IV 抓取失敗停開，只提示權利金風險
+                *([f"⚠️ {TEXT_IV_HEDGE_WARNING}"] if iv_failed else []),
             ]
         ),
     )

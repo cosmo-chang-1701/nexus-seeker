@@ -10,8 +10,10 @@ import discord
 import pytest
 
 from cogs.embed_builders import portfolio_embeds as pe
+from cogs.embed_builders.alert_embeds import create_media_sentiment_embed
 from cogs.embed_builders._x_track_gate import (
     IV_FAILED_NOTE,
+    TEXT_IV_HEDGE_WARNING,
     TEXT_IV_OPTION_HALT,
     TrackGateVerdict,
 )
@@ -218,3 +220,80 @@ def test_main_panel_iv_failed_drops_option_seller_advice() -> None:
     failed = _panel("HV_PROXY", ivr=95.0)
     assert "期權賣方策略保護" not in failed
     assert "建議縮小部位（停開新單腿期權）" in failed
+
+
+def _media(poly: str, skew: float, iv_failed: bool) -> str:
+    embed = create_media_sentiment_embed(
+        "NET", polymarket_summary=poly, skew_percentile=skew, iv_failed=iv_failed
+    )
+    return _text(embed)
+
+
+@pytest.mark.parametrize(
+    "poly, skew, spot_text, option_text",
+    [
+        ("🔴 偏空", 5.0, "可評估逢低分批接刀", "或賣出 Put"),
+        ("🟢 看多", 50.0, "現貨續抱", "平值單腿 Call"),
+    ],
+)
+def test_media_tab_iv_failed_halts_option_clause_only(
+    poly: str, skew: float, spot_text: str, option_text: str
+) -> None:
+    normal = _media(poly, skew, False)
+    assert option_text in normal and TEXT_IV_OPTION_HALT not in normal
+    failed = _media(poly, skew, True)
+    assert spot_text in failed and TEXT_IV_OPTION_HALT in failed
+    assert option_text not in failed
+
+
+@pytest.mark.parametrize(
+    "poly, skew, hedge_text",
+    [
+        ("🟢 看多", 95.0, "建立保護性賣權"),
+        ("🔴 偏空", 95.0, "配置保護性頭寸"),
+    ],
+)
+def test_media_tab_iv_failed_keeps_hedge_with_warning(
+    poly: str, skew: float, hedge_text: str
+) -> None:
+    assert TEXT_IV_HEDGE_WARNING not in _media(poly, skew, False)
+    failed = _media(poly, skew, True)
+    assert f"{hedge_text}（{TEXT_IV_HEDGE_WARNING}）" in failed
+    assert TEXT_IV_OPTION_HALT not in failed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("iv_failed", [True, False])
+@pytest.mark.parametrize("button", ["btn_hedge", "btn_media"])
+async def test_hedge_and_media_tabs_follow_stored_verdict(
+    button: str, iv_failed: bool
+) -> None:
+    view = SymbolHubView(symbol="NET", user_id=123, bot=MagicMock())
+    view.base_data = {
+        "symbol": "NET",
+        "polymarket_summary": "🟢 看多",
+        "track_gate_verdict": TrackGateVerdict(
+            blocked=False,
+            reasons=(),
+            label="✅ 追蹤名單",
+            momentum_reason=None,
+            iv_failed=iv_failed,
+        ),
+    }
+    interaction = MagicMock()
+    interaction.response.defer = AsyncMock()
+    interaction.edit_original_response = AsyncMock()
+    interaction.followup.send = AsyncMock()
+
+    with patch(
+        "cogs.unified_terminal.symbol_view.news_service.fetch_recent_news_structured",
+        new=AsyncMock(return_value=[]),
+    ):
+        await getattr(view, button).callback(interaction)
+
+    text = _text(interaction.edit_original_response.call_args.kwargs["embed"])
+    if button == "btn_hedge":
+        assert "Protective Put" in text
+        assert (TEXT_IV_HEDGE_WARNING in text) is iv_failed
+    else:
+        assert (TEXT_IV_OPTION_HALT in text) is iv_failed

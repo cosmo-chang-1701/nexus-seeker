@@ -182,7 +182,7 @@ migration v088（v1.14.1）清空 `historical_iv` 後，IVR 需累積 `min_histo
 
 | 路徑 | 建議內容 |
 | :--- | :--- |
-| `/x` 一鍵對沖（`symbol_view.py`） | 固定建議 Protective Put（買入保護性賣權）；IVR 僅呈現，不因 IVR 或 Gamma 環境改建議賣方結構 |
+| `/x` 一鍵對沖（`symbol_view.py`） | 固定建議 Protective Put（買入保護性賣權）；IVR 僅呈現，不因 IVR 或 Gamma 環境改建議賣方結構；保護性對沖豁免 IV 抓取失敗停開：照常建議，另附 `⚠️ IV 資料缺失，權利金可能偏貴` |
 | `derive_watchlist_option_guidance()` | IVR < 15%：單腿 Long Call；IVR／IVP > 80%：已持股 Covered Call、未持股觀望 |
 | `build_watchlist_option_plan()` | 未持股且 IVR／IVP > 80%（含 IVR > 90%）：0 口 `WAIT` 計畫、無合約腿，與文字指引的「觀望」一致 |
 | 雷達背離閘門（`intraday_pipeline/evaluation.py`） | 結構性情緒背離：僅限持股者小倉位 Covered Call 或保護性 Put，未持股者觀望；IV 壓抑背離：觀望、暫不收租 |
@@ -194,7 +194,7 @@ migration v088（v1.14.1）清空 `historical_iv` 後，IVR 需累積 `min_histo
 | 事件風險文案（`intraday_pipeline/events.py`、`event_monitor.py`） | 單腿保護性 Put 或觀望 |
 | `compute_realtime_insights()` | 低 IVR 僅單腿 Long Call／Long Put；多頭籌碼共振僅分批逢低吸納 |
 | `ExecutionRouter` 超買強勢路由 | 僅限已持股者考慮價外 Covered Call，未持股者觀望 |
-| 輿情共振指引（`sentiment_feeds.py`） | 做多僅考慮平值單腿 Call，否則觀望 |
+| 輿情共振指引（`sentiment_feeds.py`） | 做多僅考慮平值單腿 Call，否則觀望。`/x` 判定 IV 抓取失敗時：開倉期權子句（單腿 Call、賣出 Put）改為 `⏸ 停開新單腿期權（IV 抓取失敗）`，現貨建議保留；保護性賣權／保護性頭寸豁免，加註 `IV 資料缺失，權利金可能偏貴` |
 | 分析師 LLM 報告（`llm_service.py`） | 系統提示強制單腿規則；「價差」用語僅能描述觀察到的市場流量或既有持倉 |
 | `get_ivr_lockout_allowed_strategies()` | `SPOT_BUY`、`BTO_CALL_ITM` |
 
