@@ -1,9 +1,13 @@
-"""推播引擎 v2.2：已登記 Long Call 的出場接線。
+"""推播引擎 v2.2：Long Call 的出場與第 1 批進場接線。
 
 由 `PushEngineDryRunCog` 建立並呼叫；只建議、永不下單。即時私訊一律經宿主 Cog 的
-`_gate_and_record`，出場類不受進場卡旗標控制。
+`_gate_and_record`，是否推播只由使用者的 `/notif_settings` 頻道開關控制。
 
-行為說明：
+進場（`run_entry`）：只在進場窗 [10:45, 11:15) ET 對自選標的評估，任何輸入缺值、過期或
+讀取失敗一律不出卡；現金情境 A 或未知不出卡。先寫 `PENDING` 列（凍結失效線）再送卡，
+確定未送出才刪除該列。
+
+出場行為說明：
 - 部位以 `get_trade_positions_strict` ＋ `group_long_calls` 取得（避險部位不算）。任一
   讀取失敗都視為「未知」：不結案、不取消排程，下一輪重試；盤後最後一輪仍失敗時通知
   狀態表或記憶體中已知有部位的使用者。
@@ -33,16 +37,30 @@ import market_time
 from cogs.embed_builders._core import NexusEmbed
 from cogs.embed_builders.push_engine_embeds import (
     build_push_p0_embed,
+    build_push_p1_embed,
     build_push_p2_embed,
     build_push_schedule_embed,
+)
+from cogs.trading.push_engine_ch1 import (
+    _EXCLUDED,
+    _classify_pin,
+    _confirmed_mdd_level,
+    _earnings_date,
+    _note_cash_scenario,
 )
 from database import long_call_state
 from database import push_engine_state as push_state
 from database.long_call_state import LongCallState
 from database.notification_channels import NotificationKey
 from database.portfolio import get_trade_positions_strict
+from database.watchlist import get_all_watchlist
 from market_analysis.index_microstructure import fetch_symbol_gex_metrics
-from market_analysis.push_engine.card_payload import P0CardPayload, P2CardPayload
+from market_analysis.push_engine.card_payload import (
+    CardRefused,
+    P0CardPayload,
+    P1CardPayload,
+    P2CardPayload,
+)
 from market_analysis.push_engine.cc_close_schedule import (
     cc_action_symbol,
     next_trading_day,
@@ -50,14 +68,22 @@ from market_analysis.push_engine.cc_close_schedule import (
 from market_analysis.push_engine.clock import (
     ET_TZ,
     EXECUTION_ET,
+    is_half_day,
     post_close_scan_time,
 )
+from market_analysis.push_engine.common import GEX_MAX_AGE_MINUTES
 from market_analysis.push_engine.dte5_wall import select_dte5_expiries
 from market_analysis.push_engine.long_call_cards import (
     LongCallActionStage,
     build_long_call_action_card,
+    build_long_call_entry_card,
     build_long_call_exit_card,
     build_long_call_notice_card,
+)
+from market_analysis.push_engine.long_call_contract_screen import (
+    LongCallCandidate,
+    LongCallPick,
+    screen_long_call_candidates,
 )
 from market_analysis.push_engine.long_call_exits import (
     LONG_CALL_TIME_STOP_HARD_DTE,
@@ -67,27 +93,47 @@ from market_analysis.push_engine.long_call_exits import (
     evaluate_long_call_exit,
     next_first_round_window,
 )
+from market_analysis.push_engine.long_call_gate import (
+    LONG_CALL_EARNINGS_BLOCK_DAYS,
+    LONG_CALL_SKEW_MAX_PERCENTILE,
+    LongCallCaps,
+    LongCallMarketInputs,
+    LongCallSymbolInputs,
+    evaluate_long_call_budget,
+    evaluate_long_call_market_gate,
+    evaluate_long_call_symbol_filters,
+    is_within_long_call_entry_window,
+)
 from market_analysis.push_engine.silence_gate import (
     LONG_CALL_CHANNEL,
     Priority,
     SignalKind,
     SignalRequest,
+    active_macro_blackout,
 )
 from market_analysis.sentiment.max_pain import get_unified_max_pain
-from services import market_data_service
+from services import market_data_service, mdd_guard_service
+from services.account_snapshot import load_account_snapshot
 from services.bounded_cache import BoundedCache
+from services.core_rotation_target_tracker import load_funding_ledger, unreflected_legs
+from services.dte5_wall_service import load_entry_call_wall
 from services.intraday_scanner_gate import filter_scanner_users
 from services.long_call_inputs_service import (
     LongCallBook,
     LongCallGrouping,
     LongCallPosition,
+    classify_overhead_swamp,
     group_long_calls,
     load_contract_mark,
     load_daily_momentum_pair,
+    load_entry_candidates,
+    load_ivr,
+    resolve_invalidation,
 )
 
 if TYPE_CHECKING:
     from cogs.trading.push_engine_dry_run import PushEngineDryRunCog, _Tick
+    from services.push_engine_ch1_inputs import Ch1MarketSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +156,21 @@ MAX_PAIN_MAX_AGE_SECONDS: float = 4 * 3600
 OVERDUE_LOOKBACK_DAYS = 30
 # 連續幾次成功同步確認部位不存在才結案
 ABSENT_SYNCS_TO_CLOSE = 2
+EVENT_LONG_CALL_ENTRY = "LONG_CALL_ENTRY"
+# 進場：每輪最多評估的標的數、整階段時限、單一快照時限（不短於快照自身的預算）
+ENTRY_MAX_SYMBOLS_PER_TICK = 8
+ENTRY_PHASE_BUDGET_SECONDS: float = 90.0
+ENTRY_SNAPSHOT_TIMEOUT_SECONDS: float = 35.0
+_SHARES_PER_CONTRACT = 100
+# asyncio 計時器可能提早一個時脈解析度觸發
+_DEADLINE_SLACK_SECONDS = 0.05
+_TIME_BUDGET_REASON = "本輪進場時限用盡，下一輪再評估"
+# 只用來向額度函式取得單筆上限的試探權利金
+_BUDGET_PROBE_PREMIUM = 0.01
+_LINE_SOURCE_LABEL: dict[str, str] = {
+    "FLIP": "個股 Gamma Flip",
+    "STRUCTURE": "結構失效線",
+}
 
 _CLOSE_SEVERITY: dict[str, int] = {"CLOSE_HALF": 1, "CLOSE_ALL": 2}
 # 送卡結果：已結案／未確認送達須保留重送／今日排程尚未走完、本輪不處理
@@ -196,7 +257,7 @@ def _schedule_window(now: datetime) -> Optional[tuple[datetime, datetime]]:
 
 
 class LongCallPhase:
-    """Long Call 出場階段（持有宿主 Cog 以共用閘門、報價與送達判定）。"""
+    """Long Call 進出場階段（持有宿主 Cog 以共用閘門、報價與送達判定）。"""
 
     def __init__(self, host: PushEngineDryRunCog) -> None:
         self.host = host
@@ -215,8 +276,13 @@ class LongCallPhase:
         self._held_absent: dict[tuple[int, str], int] = {}
         # 逾期排程：(使用者, 合約) → 連續確認部位不存在的次數
         self._overdue_absent: dict[tuple[int, str], int] = {}
+        self._entry = _LongCallEntry(self)
 
     # ── 公開入口 ─────────────────────────────────────────────────────
+    async def run_entry(self, tick: _Tick) -> None:
+        """第 1 批進場卡；進場窗外直接返回。"""
+        await self._entry.run(tick)
+
     async def run_exits(self, tick: _Tick) -> None:
         """正規交易時段的出場評估與逾期排程補發。"""
         if not self.host._in_regular_session(tick):
@@ -515,13 +581,17 @@ class LongCallPhase:
         label: str,
         loader: Callable[[], Awaitable[Optional[T]]],
         deadline: float,
+        timeout: Optional[float] = None,
     ) -> Optional[T]:
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
             return None
         try:
             return await asyncio.wait_for(
-                loader(), timeout=min(remaining, LOAD_TIMEOUT_SECONDS)
+                loader(),
+                timeout=min(
+                    remaining, LOAD_TIMEOUT_SECONDS if timeout is None else timeout
+                ),
             )
         except asyncio.TimeoutError:
             logger.warning(f"[LongCall] 取得 {label} 逾時")
@@ -1297,3 +1367,750 @@ class LongCallPhase:
         except Exception as exc:
             logger.warning(f"[LongCall] 讀取掃描開關失敗，不排除任何使用者: {exc}")
             return set(user_ids)
+
+
+# ── 進場（第 1 批）────────────────────────────────────────────────────
+
+
+class _NoCard(Exception):
+    """不出卡；retry 為 True 代表資料缺漏或讀取失敗，本日稍後可再評估。"""
+
+    def __init__(self, *reasons: str, retry: bool = False) -> None:
+        super().__init__(*reasons)
+        self.reasons = reasons
+        self.retry = retry
+
+
+@dataclass(frozen=True)
+class _EntryUser:
+    """單一使用者本輪的額度；只在市況閘門放行且所有帳務資料皆已知時建立。"""
+
+    caps: LongCallCaps
+    nav: float
+    cash: float  # 可用現金＝現金 − 賣出 Put 擔保
+    open_premium: float  # 已登記＋待登記卡
+    open_count: int
+    per_trade_cap: float
+    # 已有 Long Call、待登記卡、狀態列或賣出 Call 的標的
+    held: frozenset[str]
+
+
+@dataclass(frozen=True)
+class _EntryMarket:
+    """單一標的本輪的市場資料（全體使用者共用）。"""
+
+    spot: float
+    line: float
+    line_source: str
+    exit_wall: float  # 出場規則使用的 CallWall
+    entry_wall: float  # DTE≥5 CallWall
+    wall_basis: str
+    has_swamp: bool
+    swamp_strike: Optional[float]
+    candidates: tuple[LongCallCandidate, ...]
+    max_pain: float
+    filter_basis: str
+
+
+def _clock_now() -> datetime:
+    """實際時鐘（送卡前確認仍在進場窗內）。"""
+    return datetime.now(ET_TZ)
+
+
+def _out_of_time(deadline: float) -> bool:
+    return asyncio.get_running_loop().time() >= deadline - _DEADLINE_SLACK_SECONDS
+
+
+def _load_failure(reason: str, deadline: float) -> _NoCard:
+    """載入失敗的拒絕原因；因整階段時限用盡而中斷者另行標示。"""
+    return _NoCard(
+        _TIME_BUDGET_REASON if _out_of_time(deadline) else reason, retry=True
+    )
+
+
+def _finite_number(value: object) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+class _LongCallEntry:
+    """Long Call 第 1 批進場卡：任何缺值一律不出卡。"""
+
+    def __init__(self, phase: LongCallPhase) -> None:
+        self.phase = phase
+        self.host = phase.host
+        # (日期, 使用者, 標的) → 本日已有確定結論
+        self._done: BoundedCache = BoundedCache(max_size=4096)
+        # 本日已寫過的不出卡原因鍵（見 `_note`）
+        self._logged: BoundedCache = BoundedCache(max_size=4096)
+        # 標的 → 上次嘗試時刻（輪轉用）
+        self._attempted: BoundedCache = BoundedCache(max_size=1024)
+
+    async def run(self, tick: _Tick) -> None:
+        host = self.host
+        if not host._in_regular_session(tick):
+            return
+        if not is_within_long_call_entry_window(tick.now_et):
+            return
+        if is_half_day(tick.session.session_close_et):
+            await self._note(tick, None, LONG_CALL_CHANNEL, ("半日市：全日禁止新倉",))
+            return
+        events, known = await host._macro_context(tick)
+        blackout = active_macro_blackout(events, tick.now_et, known)
+        if blackout is not None:
+            await self._note(tick, None, LONG_CALL_CHANNEL, (blackout,))
+            return
+        deadline = asyncio.get_running_loop().time() + ENTRY_PHASE_BUDGET_SECONDS
+        try:
+            pending = await self._pending_symbols(tick)
+            if not pending:
+                return
+            rows = await asyncio.to_thread(get_trade_positions_strict)
+            grouping = group_long_calls(rows)
+            states = await asyncio.to_thread(
+                long_call_state.get_open_long_calls, None, MODE
+            )
+        except Exception as exc:
+            logger.warning(
+                f"[LongCall] 讀取自選、部位或狀態表失敗，本輪不出進場卡: "
+                f"{type(exc).__name__}"
+            )
+            await self._note(
+                tick,
+                None,
+                LONG_CALL_CHANNEL,
+                ("讀取自選、部位或狀態表失敗，持倉未知",),
+            )
+            return
+        if grouping.orphan_rows:
+            await self._note(
+                tick,
+                None,
+                LONG_CALL_CHANNEL,
+                ("有無法辨識使用者的部位列，持倉未知",),
+            )
+            return
+
+        users: dict[int, _EntryUser] = {}
+        for user_id in sorted(pending):
+            if _out_of_time(deadline):
+                await self._note_time_budget(tick)
+                break
+            try:
+                users[user_id] = await self._user(
+                    tick, user_id, grouping, states, deadline
+                )
+            except _NoCard as refusal:
+                await self._note(
+                    tick,
+                    user_id,
+                    LONG_CALL_CHANNEL,
+                    refusal.reasons,
+                    retry=refusal.retry,
+                )
+            except Exception:
+                logger.exception(f"[LongCall] 使用者 {user_id} 進場條件讀取失敗")
+        if not users:
+            return
+
+        # 已持有或待登記的標的直接定案，不載入市場資料
+        for user_id, user in users.items():
+            for symbol in sorted(pending[user_id] & user.held):
+                await self._settle(
+                    tick,
+                    user_id,
+                    symbol,
+                    _NoCard("同標的已有 Long Call、待登記卡或賣出 Call"),
+                )
+                pending[user_id].discard(symbol)
+
+        oldest = datetime.min.replace(tzinfo=ET_TZ)
+        queue = sorted(
+            {s for user_id in users for s in pending[user_id]},
+            key=lambda s: (self._attempted.get(s) or oldest, s),
+        )
+        # 每人每輪最多一張
+        sent: set[int] = set()
+        for symbol in queue[:ENTRY_MAX_SYMBOLS_PER_TICK]:
+            targets = [u for u in users if symbol in pending[u] and u not in sent]
+            if not targets:
+                continue
+            # 剩餘時間不足以完整讀完快照就不開始：中斷的讀取會影響通道 1 的 Skew 快取
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining < ENTRY_SNAPSHOT_TIMEOUT_SECONDS:
+                await self._note_time_budget(tick)
+                break
+            self._attempted[symbol] = tick.now_et
+            try:
+                await self._symbol(tick, symbol, targets, users, sent, deadline)
+            except Exception:
+                logger.exception(f"[LongCall] {symbol} 進場評估失敗")
+
+    async def _pending_symbols(self, tick: _Tick) -> dict[int, set[str]]:
+        """使用者 → 本日尚未定案的自選標的；讀取失敗直接拋出。"""
+        rows = await asyncio.to_thread(get_all_watchlist)
+        watched: dict[int, set[str]] = {}
+        for user_id, raw, _ in rows:
+            symbol = str(raw or "").strip().upper()
+            if symbol and symbol not in _EXCLUDED:
+                watched.setdefault(int(user_id), set()).add(symbol)
+        enabled = await filter_scanner_users(sorted(watched), "push_engine")
+        result: dict[int, set[str]] = {}
+        for user_id in enabled:
+            symbols = {
+                s
+                for s in watched[user_id]
+                if (tick.date_text, user_id, s) not in self._done
+            }
+            if symbols:
+                result[user_id] = symbols
+        return result
+
+    async def _note(
+        self,
+        tick: _Tick,
+        user_id: Optional[int],
+        symbol: str,
+        reasons: tuple[str, ...],
+        *,
+        retry: bool = False,
+    ) -> None:
+        """不出卡原因寫入乾跑日誌。
+
+        標的層每日最多兩列：可重試（缺資料）與定案各一，前者不得蓋掉後者；使用者層與
+        市況層（標的為 `LONG_CALL`）則相同原因每日一列。
+        """
+        scope: object = reasons if symbol == LONG_CALL_CHANNEL else retry
+        key = (tick.date_text, user_id, symbol, scope)
+        if key in self._logged:
+            return
+        if await self.host._record(
+            tick,
+            user_id=user_id,
+            event_kind=EVENT_LONG_CALL_ENTRY,
+            verdict="INFO",
+            reasons=reasons,
+            symbol=symbol,
+            channel=LONG_CALL_CHANNEL,
+        ):
+            self._logged[key] = True
+
+    async def _note_time_budget(self, tick: _Tick) -> None:
+        logger.warning(f"[LongCall] {_TIME_BUDGET_REASON}")
+        await self._note(
+            tick, None, LONG_CALL_CHANNEL, (_TIME_BUDGET_REASON,), retry=True
+        )
+
+    async def _settle(
+        self, tick: _Tick, user_id: int, symbol: str, refusal: _NoCard
+    ) -> None:
+        if not refusal.retry:
+            self._done[(tick.date_text, user_id, symbol)] = True
+        await self._note(tick, user_id, symbol, refusal.reasons, retry=refusal.retry)
+
+    # ── 使用者層 ─────────────────────────────────────────────────────
+    async def _user(
+        self,
+        tick: _Tick,
+        user_id: int,
+        grouping: LongCallGrouping,
+        states: list[LongCallState],
+        deadline: float,
+    ) -> _EntryUser:
+        """市況閘門＋額度；不放行或任何帳務資料未知即拋 `_NoCard`。"""
+        host = self.host
+        ledger = await load_funding_ledger(user_id, tick.trade_date)
+        if ledger.read_failed:
+            raise _NoCard("資金帳本讀取失敗", retry=True)
+        account = await self.phase._guarded(
+            "帳戶快照",
+            lambda: load_account_snapshot(
+                host.bot,
+                user_id,
+                symbols=list(ledger.symbols),
+                need_nav=True,
+                need_rotation_legs=True,
+            ),
+            deadline,
+        )
+        if account is None:
+            raise _load_failure("帳戶快照讀取失敗", deadline)
+        if unreflected_legs(ledger, account.held_qty):
+            raise _NoCard("當日有未反映的資金指令", retry=True)
+
+        nav = _positive(account.nav)
+        cash = _finite_number(account.cash)
+        collateral = _finite_number(account.short_put_collateral)
+        scenario: Optional[str] = None
+        if nav is not None and cash is not None and collateral is not None:
+            if collateral >= 0:
+                scenario = _note_cash_scenario(tick, user_id, account)
+
+        mdd_level: Optional[str] = None
+        rolling: Optional[float] = None
+        try:
+            mdd_level = await _confirmed_mdd_level(user_id, tick)
+            if mdd_level is not None:
+                view = await mdd_guard_service.get_effective_mdd_view(
+                    user_id, tick.trade_date
+                )
+                rolling = _finite_number(view.last_dd)
+        except Exception as exc:
+            logger.warning(f"[LongCall] 讀取 MDD 狀態失敗: {type(exc).__name__}")
+            mdd_level = None
+
+        guard = await host._guard_profile(tick, user_id)
+        if guard is None:
+            raise _NoCard("守門參數組讀取失敗", retry=True)
+        regime = tick.regime_decision or await host._live_regime(tick)
+        inputs = await host._regime_inputs(tick)
+        counters = await host._daily_counters(tick, user_id)
+        gate = evaluate_long_call_market_gate(
+            LongCallMarketInputs(
+                regime=regime.regime,
+                vts_ratio=None if inputs is None else inputs.vts_ratio,
+                hy_state=await host._hy_oas_state(tick),
+                mdd_level=mdd_level,
+                rolling_30d_mdd=rolling,
+                has_long_stopout_today=counters.has_long_stopout_today,
+                today=tick.trade_date,
+                active_trades_today=counters.active_trades_today,
+                cash_scenario=scenario,
+                escape_valve_active=counters.escape_valve_block is not None,
+            ),
+            guard_profile=guard,
+        )
+        if gate.caps is None:
+            raise _NoCard(*gate.reasons)
+        if scenario != "B" or nav is None or cash is None or collateral is None:
+            raise _NoCard("現金情境為 A 或未知，不出 Long Call 卡")
+
+        book = grouping.books.get(user_id)
+        premium = 0.0
+        count = 0
+        held: set[str] = set()
+        if book is not None:
+            if book.total_premium_usd is None or book.contract_count is None:
+                raise _NoCard("登記部位有無法解析的列，持倉未知", retry=True)
+            premium = book.total_premium_usd
+            count = book.contract_count
+            held.update(p.symbol for p in book.positions)
+            held.update(book.short_call_symbols)
+        for row in states:
+            if row.user_id != user_id:
+                continue
+            held.add(row.underlying)
+            if row.status != long_call_state.STATUS_PENDING:
+                continue
+            if row.sent_trade_date is None:
+                raise _NoCard("待登記卡缺送出日，額度未知", retry=True)
+            if not self.phase._within_registration_window(row, tick.trade_date):
+                continue
+            contracts = row.card_contracts
+            price = _positive(row.card_premium)
+            if contracts is None or contracts <= 0 or price is None:
+                raise _NoCard("待登記卡資料不完整，額度未知", retry=True)
+            premium += contracts * price * _SHARES_PER_CONTRACT
+            count += 1
+
+        available = cash - collateral
+        probe = evaluate_long_call_budget(
+            gate.caps, nav, available, premium, count, _BUDGET_PROBE_PREMIUM
+        )
+        if not probe.allowed or probe.max_premium_usd is None:
+            raise _NoCard("Long Call 額度已用盡（可用現金、總權利金或檔數）")
+        return _EntryUser(
+            caps=gate.caps,
+            nav=nav,
+            cash=available,
+            open_premium=premium,
+            open_count=count,
+            per_trade_cap=probe.max_premium_usd,
+            held=frozenset(held),
+        )
+
+    # ── 標的層 ───────────────────────────────────────────────────────
+    async def _symbol(
+        self,
+        tick: _Tick,
+        symbol: str,
+        targets: list[int],
+        users: dict[int, _EntryUser],
+        sent: set[int],
+        deadline: float,
+    ) -> None:
+        try:
+            market = await self._market(tick, symbol, deadline)
+        except _NoCard as refusal:
+            for user_id in targets:
+                await self._settle(tick, user_id, symbol, refusal)
+            return
+        for user_id in targets:
+            try:
+                await self._user_symbol(
+                    tick, user_id, users[user_id], symbol, market, sent
+                )
+            except _NoCard as refusal:
+                await self._settle(tick, user_id, symbol, refusal)
+            except Exception:
+                logger.exception(f"[LongCall] 使用者 {user_id} {symbol} 進場評估失敗")
+
+    async def _market(self, tick: _Tick, symbol: str, deadline: float) -> _EntryMarket:
+        """先跑便宜條件，再載入 IVR、牆位與期權鏈；不成立即拋 `_NoCard`。"""
+        # 模組層匯入會踩到既有匯入環，故延遲匯入
+        from services.calendar_service import calendar_service
+
+        host = self.host
+        guarded = self.phase._guarded
+        snap: Optional[Ch1MarketSnapshot]
+        try:
+            snap = await guarded(
+                f"{symbol} 市場快照",
+                lambda: host._ch1._load_snapshot(tick, symbol),
+                deadline,
+                ENTRY_SNAPSHOT_TIMEOUT_SECONDS,
+            )
+        finally:
+            self._drop_empty_skew(symbol)
+        if snap is None:
+            raise _load_failure("市場快照讀取失敗", deadline)
+        spot = _positive(snap.spot)
+        quote = await guarded(
+            f"{symbol} 現價", lambda: host._last_price(tick, symbol), deadline
+        )
+        if (
+            spot is None
+            or _positive(quote) is None
+            or tick.quote_dates.get(symbol) != tick.trade_date
+        ):
+            raise _load_failure("現價缺值或非本交易日報價", deadline)
+        age = _finite_number(snap.gex_age_minutes)
+        if (
+            snap.gex_is_stale is not False
+            or age is None
+            or not 0 <= age <= GEX_MAX_AGE_MINUTES
+        ):
+            raise _NoCard("GEX 資料過期或時間未知", retry=True)
+        prev_close = _positive(snap.prev_close)
+        if prev_close is None:
+            raise _NoCard("前收缺值，當日漲幅未知", retry=True)
+        skew = _finite_number(snap.skew_percentile)
+        if skew is None:
+            raise _NoCard("Skew 百分位缺值", retry=True)
+        if skew > LONG_CALL_SKEW_MAX_PERCENTILE:
+            raise _NoCard(
+                f"Skew 百分位 {skew:.0f} > {LONG_CALL_SKEW_MAX_PERCENTILE:.0f}"
+            )
+
+        try:
+            strict = await asyncio.wait_for(
+                calendar_service.lookup_next_earnings_date_strict(symbol),
+                timeout=max(
+                    0.0,
+                    min(
+                        LOAD_TIMEOUT_SECONDS,
+                        deadline - asyncio.get_running_loop().time(),
+                    ),
+                ),
+            )
+        except Exception as exc:
+            logger.warning(f"[LongCall] {symbol} 財報日查詢失敗: {type(exc).__name__}")
+            raise _load_failure("財報日查詢失敗", deadline) from exc
+        earnings = _earnings_date(strict, snap.earnings_date, tick.trade_date)
+        if earnings is None:
+            raise _NoCard("財報日未知")
+        days_to_earnings = (earnings - tick.trade_date).days
+        if days_to_earnings <= LONG_CALL_EARNINGS_BLOCK_DAYS:
+            raise _NoCard(f"距財報 {days_to_earnings} 日，封鎖")
+
+        # 遠端 PutWall 備援失效線僅供通道 1，這裡不沿用
+        line, source = resolve_invalidation(
+            snap.stock_gamma_flip,
+            None if snap.invalidation_from_put_wall else snap.structure_invalidation,
+            spot,
+        )
+        if line is None or source is None:
+            raise _NoCard("無低於現價的失效線", retry=True)
+        exit_wall = _positive(snap.call_wall)
+        if exit_wall is None:
+            raise _NoCard("CallWall 缺值", retry=True)
+
+        ivr = await guarded(f"{symbol} IVR", lambda: load_ivr(symbol), deadline)
+        if _finite_number(ivr) is None:
+            raise _load_failure("IVR 缺值", deadline)
+        net_gex = _finite_number(snap.net_gex)
+        if net_gex is None:
+            raise _NoCard("淨 GEX 缺值", retry=True)
+        m65: Optional[float] = None
+        momentum_d: Optional[float] = None
+        momentum_prev: Optional[float] = None
+        if net_gex <= 0:
+            # 淨 GEX 非正時只剩跌深反轉一途，才需要動能
+            pair = await guarded(
+                f"{symbol} 日線動能",
+                lambda: load_daily_momentum_pair(symbol, tick.trade_date),
+                deadline,
+            )
+            m65 = _finite_number(snap.momentum.m65)
+            if pair is not None:
+                momentum_d = _finite_number(pair.d)
+                momentum_prev = _finite_number(pair.d_prev)
+            if m65 is None or momentum_d is None or momentum_prev is None:
+                raise _load_failure("動能資料缺值", deadline)
+
+        wall = await guarded(
+            f"{symbol} DTE≥5 CallWall",
+            lambda: load_entry_call_wall(symbol, spot, tick.trade_date),
+            deadline,
+        )
+        if wall is None or wall.status == "MISSING":
+            raise _load_failure("DTE≥5 CallWall 缺值", deadline)
+        entry_wall = _positive(wall.call_wall)
+        if wall.status != "OK" or entry_wall is None:
+            raise _NoCard(wall.gap or "DTE≥5 CallWall 不可用")
+        pin = _classify_pin(snap, tick, spot)
+        verdict = evaluate_long_call_symbol_filters(
+            LongCallSymbolInputs(
+                ivr=ivr,
+                skew_percentile=skew,
+                days_to_earnings=days_to_earnings,
+                net_gex=net_gex,
+                momentum_65m=m65,
+                momentum_d=momentum_d,
+                momentum_d_prev=momentum_prev,
+                price=spot,
+                day_change_pct=(spot - prev_close) / prev_close * 100.0,
+                call_wall=entry_wall,
+                weekly_pin_noise=(
+                    None if pin.status == "UNKNOWN" else pin.is_weekly_pin_noise
+                ),
+                # 已持有者在載入市場資料前就已排除
+                has_open_long_call=False,
+                open_long_call_pnl=None,
+            )
+        )
+        if not verdict.passed or verdict.basis is None:
+            raise _NoCard(*verdict.reasons)
+        has_swamp, swamp_strike = classify_overhead_swamp(snap.gex_profile, spot, True)
+        if has_swamp is None:
+            raise _NoCard("現價上方負 Gamma 泥淖有無未知", retry=True)
+
+        candidates = await guarded(
+            f"{symbol} Long Call 候選合約",
+            lambda: load_entry_candidates(symbol, spot, tick.trade_date),
+            deadline,
+        )
+        if candidates is None:
+            raise _load_failure("期權鏈讀取失敗", deadline)
+        if not candidates:
+            raise _NoCard("沒有 DTE 60–120 的 Call 合約")
+        pain = await guarded(
+            f"{symbol} Max Pain",
+            lambda: self.phase._load_max_pain(symbol, tick.trade_date),
+            deadline,
+        )
+        if pain is None:
+            raise _load_failure("Max Pain 缺值、降級或斷路器觸發", deadline)
+        return _EntryMarket(
+            spot=spot,
+            line=line,
+            line_source=source,
+            exit_wall=exit_wall,
+            entry_wall=entry_wall,
+            wall_basis=wall.basis or "DTE≥5 CallWall",
+            has_swamp=has_swamp,
+            swamp_strike=swamp_strike,
+            candidates=candidates,
+            max_pain=pain,
+            filter_basis=verdict.basis,
+        )
+
+    def _drop_empty_skew(self, symbol: str) -> None:
+        """移除缺值的 Skew 快取，避免本階段讓通道 1 或下一輪重試沿用缺值。"""
+        cache = self.host._ch1._skew_cache
+        entry = cache.get(symbol)
+        if entry is not None and entry[1] is None:
+            del cache[symbol]
+
+    # ── 使用者 × 標的 ────────────────────────────────────────────────
+    async def _user_symbol(
+        self,
+        tick: _Tick,
+        user_id: int,
+        user: _EntryUser,
+        symbol: str,
+        market: _EntryMarket,
+        sent: set[int],
+    ) -> None:
+        screen = screen_long_call_candidates(
+            market.candidates,
+            tick.trade_date,
+            user.per_trade_cap,
+            nav=user.nav,
+            allow_deep_otm_exception=False,
+            dte5_call_wall=market.entry_wall,
+            has_overhead_neg_gamma_swamp=market.has_swamp,
+            neg_gamma_swamp_strike=market.swamp_strike,
+        )
+        pick = screen.best
+        if pick is None:
+            raise _NoCard("無合格合約（DTE、Delta、履約價上限、報價或單筆上限）")
+        budget = evaluate_long_call_budget(
+            user.caps,
+            user.nav,
+            user.cash,
+            user.open_premium,
+            user.open_count,
+            pick.premium_total_usd,
+        )
+        if not budget.allowed:
+            raise _NoCard("合約權利金超出剩餘的 Long Call 額度")
+        self._simulate_exit(market, pick)
+
+        if market.swamp_strike is not None and market.swamp_strike < market.entry_wall:
+            ceiling, ceiling_basis = market.swamp_strike, "現價上方負 Gamma 泥淖"
+        else:
+            ceiling, ceiling_basis = market.entry_wall, market.wall_basis
+        try:
+            card = build_long_call_entry_card(
+                pick,
+                symbol=symbol,
+                generated_at=tick.now_et,
+                nav=user.nav,
+                invalidation_line=market.line,
+                line_source=_LINE_SOURCE_LABEL[market.line_source],
+                ceiling=ceiling,
+                ceiling_basis=ceiling_basis,
+            )
+        except CardRefused as exc:
+            raise _NoCard(f"進場卡拒絕組裝：{exc}") from exc
+        await self._send_entry(tick, user_id, symbol, market, pick, card, sent)
+
+    def _simulate_exit(self, market: _EntryMarket, pick: LongCallPick) -> None:
+        """以候選合約模擬持倉跑出場規則；不是 HOLD（含 CLOSE_*）即不出卡。"""
+        ask = _positive(pick.candidate.ask)
+        bid = _positive(pick.candidate.bid)
+        if ask is None or bid is None:
+            raise _NoCard("候選合約報價缺值", retry=True)
+        decision = evaluate_long_call_exit(
+            LongCallPositionInputs(
+                entry_premium=ask,
+                mark_premium=(bid + ask) / 2.0,
+                contracts=pick.contracts,
+                dte=pick.dte,
+                rth_close=market.spot,
+                invalidation_line=market.line,
+                call_wall=market.exit_wall,
+                spot=market.spot,
+                max_pain=market.max_pain,
+                d_momentum=None,
+                partial_taken=False,
+            )
+        )
+        if decision.action == "UNKNOWN":
+            raise _NoCard("模擬持倉的出場規則無法判定，不出卡", retry=True)
+        if decision.action != "HOLD":
+            raise _NoCard("模擬持倉即觸發出場規則，不出卡")
+
+    async def _send_entry(
+        self,
+        tick: _Tick,
+        user_id: int,
+        symbol: str,
+        market: _EntryMarket,
+        pick: LongCallPick,
+        card: P1CardPayload,
+        sent: set[int],
+    ) -> None:
+        """寫 `PENDING` 列後送卡；確定未送出才刪列，是否送出未知則保留。"""
+        host = self.host
+        done_key = (tick.date_text, user_id, symbol)
+        key = f"push_live_long_call_entry_{user_id}_{symbol}_{tick.date_text}"
+        try:
+            if await host._was_delivered(key):
+                self._done[done_key] = True
+                return
+        except Exception as exc:
+            raise _NoCard("推播去重鍵不可讀", retry=True) from exc
+        now = _clock_now()
+        if now.date() != tick.trade_date or not is_within_long_call_entry_window(now):
+            raise _NoCard("送出前已超過進場窗", retry=True)
+        contract = cc_action_symbol(
+            symbol, pick.candidate.expiry, pick.candidate.strike
+        )
+        ask = pick.candidate.ask
+        assert ask is not None  # 進場卡已驗證限價
+        try:
+            added = await long_call_state.add_pending_card(
+                user_id,
+                MODE,
+                contract,
+                symbol,
+                pick.candidate.expiry.isoformat(),
+                pick.candidate.strike,
+                sent_trade_date=tick.date_text,
+                card_contracts=pick.contracts,
+                card_premium=ask,
+                invalidation_line=market.line,
+                line_source=market.line_source,
+            )
+        except Exception as exc:
+            logger.warning(f"[LongCall] 寫入待登記卡失敗: {type(exc).__name__}")
+            raise _NoCard("待登記卡寫入失敗", retry=True) from exc
+        if not added:
+            raise _NoCard("該合約已有未結案紀錄")
+
+        sent.add(user_id)
+        handed_off = False
+        mark = host._mark_handed_off(key)
+
+        async def _on_sent() -> None:
+            nonlocal handed_off
+            handed_off = True
+            await mark()
+
+        try:
+            gate = await host._gate_and_record(
+                tick,
+                user_id,
+                SignalRequest(
+                    priority="P1",
+                    kind="NEW_POSITION",
+                    symbol=symbol,
+                    channel=LONG_CALL_CHANNEL,
+                ),
+                event_kind=EVENT_LONG_CALL_ENTRY,
+                reasons=(f"Long Call 第 1 批進場條件成立（{market.filter_basis}）",),
+                payload=card.to_dict(),
+                channel=LONG_CALL_CHANNEL,
+                embed=build_push_p1_embed(card),
+                notif_channel="push_engine_p1_entry",
+                dedup_key=key,
+                on_sent=_on_sent,
+            )
+        except Exception:
+            # notify 的例外在閘門內攔下；傳到這裡且未交付即確定沒有送出
+            if not handed_off:
+                await self._discard(user_id, contract)
+            raise
+        if not gate.allowed:
+            await self._discard(user_id, contract)
+            self._done[done_key] = True
+            return
+        state = await host._delivery_state(user_id, key, "push_engine_p1_entry")
+        if state in ("CHANNEL_OFF", "PENDING"):
+            await self._discard(user_id, contract)
+            if state == "CHANNEL_OFF":
+                self._done[done_key] = True
+            return
+        self._done[done_key] = True
+
+    async def _discard(self, user_id: int, contract: str) -> None:
+        """刪除本輪新增且確定未送出的待登記卡。"""
+        try:
+            await long_call_state.delete_pending_card(user_id, MODE, contract)
+        except Exception as exc:
+            # 刪除失敗時該列保留並占額度（保守方向）
+            logger.warning(f"[LongCall] 刪除未送出的待登記卡失敗: {type(exc).__name__}")
