@@ -355,7 +355,14 @@ def get_trade_positions_strict() -> list[dict[str, Any]]:
         if not isinstance(meta, dict):
             meta = {}
         row: dict[str, Any] = {"id": record_id, "user_id": user_id, "symbol": symbol}
-        for key in ("opt_type", "strike", "expiry", "entry_price", "quantity"):
+        for key in (
+            "opt_type",
+            "strike",
+            "expiry",
+            "entry_price",
+            "quantity",
+            "category",
+        ):
             row[key] = meta.get(key)
         rows.append(row)
     return rows
