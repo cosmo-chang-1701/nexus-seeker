@@ -2874,7 +2874,7 @@ _ENTRY_RULES_DETAIL_LEFT = _treeify_rule_detail(
         "•前五項須全數通過才會真正發動，否則列「⏭️ 略過」",
         "•最近效期 DTE ≥ 21：左側須承受底部震盪整理期，嚴禁 0~7 DTE 合約",
         "•IVR ≤ 50 建議輕度 ITM/ATM Call 買進",
-        "•IVR > 50 強制改以 Bull Call Spread 或 Short Put (避免恐慌插針時高買隱波)",
+        "•IVR > 50 或資料不足：期權觀望，不買單腿 Call",
         "```",
     ]
 )
@@ -2931,7 +2931,7 @@ _ENTRY_RULES_DETAIL_SHORT: List[str] = _treeify_rule_detail(
         "•Candidate 自身效期防禦與 IVR 結構分流",
         "•最近效期 DTE ≥ 14：破位後常有劇烈反抽回測，短天期會被 Theta/Vega 雙殺",
         "•IVR ≤ 50 建議 Long Put (輕度 OTM)",
-        "•IVR > 50 強制改 Bear Call Spread (改當賣方收取恐慌溢價，避免 Vega 崩塌)",
+        "•IVR > 50 或資料不足：期權觀望，不買 Long Put、嚴禁裸賣 Call",
         "```",
     ]
 )

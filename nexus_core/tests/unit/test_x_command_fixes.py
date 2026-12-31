@@ -1,7 +1,7 @@
 """/x 標的分析中心修正的回歸測試。
 
 涵蓋：代號正規化、symbol/scan_type 二擇一、tag 正規化與非 WATCHLIST 忽略、
-例外細節不外洩、一鍵對沖 IVR 未知與負 Gamma 禁售、標籤下拉選單 25 上限、
+例外細節不外洩、一鍵對沖 IVR 未知與僅限保護性賣權、標籤下拉選單 25 上限、
 報價失敗時 Max Pain 偏離的假 -100%、雷達洞察 IVR 單位。
 """
 
@@ -20,9 +20,6 @@ from cogs.unified_terminal.radar_view import UnifiedRadarView
 from cogs.unified_terminal.symbol_view import (
     SymbolHubView,
     _HEDGE_BUY_PROTECTION,
-    _HEDGE_SELL_PUT_SPREAD,
-    _is_negative_gamma_zone,
-    _recommend_hedge_strategy,
 )
 
 
@@ -234,58 +231,8 @@ async def test_symbol_view_error_does_not_leak_exception(interaction: Any) -> No
 
 
 # ---------------------------------------------------------------------------
-# 4. 一鍵對沖：IVR 未知不捏造、負 Gamma 禁賣 Put
+# 4. 一鍵對沖：IVR 未知不捏造、一律僅建議保護性賣權
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "ivr,neg_gamma,expected",
-    [
-        (70.0, False, _HEDGE_SELL_PUT_SPREAD),
-        (70.0, True, _HEDGE_BUY_PROTECTION),
-        (50.0, False, _HEDGE_BUY_PROTECTION),
-        (5.0, False, _HEDGE_BUY_PROTECTION),
-        (None, False, _HEDGE_BUY_PROTECTION),
-    ],
-)
-def test_recommend_hedge_strategy(
-    ivr: float | None, neg_gamma: bool, expected: str
-) -> None:
-    assert _recommend_hedge_strategy(ivr, neg_gamma) == expected
-
-
-@pytest.mark.parametrize(
-    "base_data,expected",
-    [
-        ({"gex_profile_data": {"net_gex": -1_000_000.0, "put_wall": 90.0}}, True),
-        (
-            {
-                "gex_profile_data": {"net_gex": 5_000_000.0, "put_wall": 100.0},
-                "quote": {"c": 95.0},
-            },
-            True,
-        ),
-        (
-            {
-                "gex_profile_data": {"net_gex": 5_000_000.0, "put_wall": 100.0},
-                "quote": {},
-                "price": 95.0,
-            },
-            True,
-        ),
-        (
-            {
-                "gex_profile_data": {"net_gex": 5_000_000.0, "put_wall": 100.0},
-                "quote": {"c": 105.0},
-            },
-            False,
-        ),
-        ({"gex_profile_data": None}, False),
-        ({}, False),
-    ],
-)
-def test_is_negative_gamma_zone(base_data: dict, expected: bool) -> None:
-    assert _is_negative_gamma_zone(base_data) is expected
 
 
 @pytest.mark.asyncio
@@ -301,7 +248,7 @@ async def test_btn_hedge_unknown_ivr_passes_none(interaction: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_btn_hedge_negative_gamma_blocks_credit_spread(interaction: Any) -> None:
+async def test_btn_hedge_high_ivr_still_protective_put(interaction: Any) -> None:
     view = SymbolHubView(symbol="NVDA", user_id=4242, bot=MagicMock())
     view.base_data = {
         "symbol": "NVDA",
@@ -323,7 +270,7 @@ def test_tactical_hedge_embed_unknown_ivr() -> None:
     assert "--% (資料不足)" in value
     assert "50.0%" not in value
 
-    embed_known = create_tactical_hedge_embed("NVDA", 62.34, _HEDGE_SELL_PUT_SPREAD)
+    embed_known = create_tactical_hedge_embed("NVDA", 62.34, _HEDGE_BUY_PROTECTION)
     assert "62.3%" in (embed_known.fields[0].value or "")
 
 

@@ -85,7 +85,7 @@ Polymarket 合約問句鮮少直接使用 Ticker 代號，多使用高管姓名�
 3. **情境 3：巨鯨看多且期權微結構健康**
    - 條件：$Whale = \text{Bullish} \land \neg(SkewPercentile > 80.0\%)$（含 $SkewPercentile \le 80.0\%$ 或 Skew 缺值）
    - 評級：`💎 巨鯨看多且期權微結構健康`
-   - 指引：現貨續抱；做多期權優先選擇平值或順勢牛市價差策略。
+   - 指引：現貨續抱；做多期權僅考慮平值單腿 Call，否則觀望。
 4. **情境 4：多重共振偏空，期權沽購比升溫**
    - 條件：$Whale = \text{Bearish} \land (SkewPercentile > 80.0\% \lor PCR_{\text{volume}} > 1.2)$
    - 評級：`💀 多重共振偏空，期權沽購比升溫`

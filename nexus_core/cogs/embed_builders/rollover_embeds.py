@@ -260,7 +260,7 @@ class RolloverActionView(discord.ui.View):
 
 class ManualOverrideView(discord.ui.View):
     """
-    緊急裁決互動選單 (Bear Call Spread 防滑價機制)
+    緊急裁決互動選單 (防滑價機制)
     提供 [確認平倉 (強制滑價授權)] 與 [忽略] 兩個按鈕。
     """
 
@@ -983,8 +983,9 @@ def create_short_entry_embed(
         f"約束來源：{_SHORT_ENTRY_BINDING_LABELS.get(binding, binding or 'N/A')}",
         f"VIX {_ANSI_W}{vix_text}{_ANSI_0}｜{plan.get('vix_tier_name') or 'N/A'}｜"
         f"做空倉位乘數 {_ANSI_W}{fmt_or_dash(plan.get('short_vix_multiplier'), '.2f', suffix='x', placeholder='N/A')}{_ANSI_0}",
-        "以期權表達時：Long Put 權利金總額、或 Bear Call Spread 最大虧損"
-        "（價差寬度 − 收入）皆不應超過上方風險預算",
+        "期權觀望，僅以現股表達"
+        if (structure_directive or "").startswith("期權觀望")
+        else "以期權表達時僅限單腿 Long Put，權利金總額不應超過上方風險預算",
     ]
     _add_ansi_field_safely(embed, "⚖️ 倉位", _ansi_tree_lines(sizing_rows))
 

@@ -584,12 +584,12 @@ async def _confirm_left_entry_condition6_candidate_dte_ivr(
         return False, None
 
     if target_ivr is None:
-        # IVR 未知：不宣稱低 IV 而建議單腳買方，改建議有限風險價差。
-        structure_directive = "Bull Call Spread (IVR 資料不足，以價差控制 Vega 風險)"
+        # IVR 未知：不宣稱低 IV 而建議單腳買方，期權一律觀望。
+        structure_directive = "期權觀望 (IVR 資料不足，不買單腿 Call)"
     elif target_ivr <= _LEFT_ENTRY_IVR_SPREAD_THRESHOLD:
         structure_directive = "輕度 ITM/ATM Call 買進"
     else:
-        structure_directive = "Bull Call Spread 或 Short Put (IVR 過高，避免單腳買方)"
+        structure_directive = "期權觀望 (IVR 過高，不買單腿 Call)"
 
     reasons.append(
         f"左側條件六✅：標的最近效期 {expiries[0]} DTE={dte_nearest}，"

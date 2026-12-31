@@ -155,7 +155,7 @@ class ExecutionRouter:
                         f"標的價格與20MA乖離率 ({(condition.asset_price - condition.ma20) / condition.ma20 * 100:.1f}%) "
                         f"達超買區且 RSI ({condition.rsi_14:.1f}) > 65，但其相對行業板塊強度 RS "
                         f"({condition.relative_strength:.2f}) > 1.2 呈極端強勢，戰術路由至 SPEAR 模式"
-                        f"（建議以賣權價差/Bull Put Spread或價外看漲備兌/OTM Covered Call進行操作，取代直接放空）。"
+                        f"（僅限已持股者考慮價外 Covered Call，未持股者觀望；勿直接放空或裸賣 Call）。"
                     ),
                     grid_params=None,
                     position_sizing=self._calculate_kelly_size(condition),

@@ -152,7 +152,7 @@ def test_derive_watchlist_option_guidance_prioritizes_event_guard() -> None:
         earnings_date="2026-05-24",
         earnings_tte_hours=36.0,
         risk_mode="event-lock",
-        summary="NVDA 財報倒數 36.0 小時 ｜ 禁做賣方、僅保留保護性 / Debit Spread 類型。",
+        summary="NVDA 財報倒數 36.0 小時 ｜ 禁做賣方、僅保留單腿保護性 Put，否則觀望。",
     )
 
     guidance = derive_watchlist_option_guidance(
@@ -171,7 +171,7 @@ def test_derive_watchlist_option_guidance_uses_position_copy_during_event_guard(
         earnings_date="2026-05-24",
         earnings_tte_hours=36.0,
         risk_mode="event-lock",
-        summary="NVDA 財報倒數 36.0 小時 ｜ 禁做賣方、僅保留保護性 / Debit Spread 類型。",
+        summary="NVDA 財報倒數 36.0 小時 ｜ 禁做賣方、僅保留單腿保護性 Put，否則觀望。",
     )
 
     guidance = derive_watchlist_option_guidance(
@@ -244,7 +244,7 @@ async def test_build_watchlist_option_plan_blocks_credit_before_earnings() -> No
         earnings_date="2026-05-24",
         earnings_tte_hours=36.0,
         risk_mode="event-lock",
-        summary="NVDA 財報倒數 36.0 小時 ｜ 禁做賣方、僅保留保護性 / Debit Spread 類型。",
+        summary="NVDA 財報倒數 36.0 小時 ｜ 禁做賣方、僅保留單腿保護性 Put，否則觀望。",
     )
     chain = type(
         "Chain",
@@ -299,7 +299,7 @@ async def test_build_watchlist_option_plan_reduces_size_before_macro_event() -> 
         macro_event_time="2026-05-22T12:30:00Z",
         macro_tte_hours=12.0,
         risk_mode="macro-guard",
-        summary="CPI 倒數 12.0 小時 ｜ 先縮口數，優先定義風險的 Debit Spread / 保護性部位。",
+        summary="CPI 倒數 12.0 小時 ｜ 先縮口數，僅考慮單腿保護性 Put，否則觀望。",
     )
     chain = type(
         "Chain",

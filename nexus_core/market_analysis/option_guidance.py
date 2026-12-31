@@ -30,6 +30,10 @@ from market_analysis.signal_calculator import (
 
 logger = logging.getLogger(__name__)
 
+# IV Rank (%) 低於此值：禁止賣方收租；IV Rank／Percentile 高於高門檻：高位泡沫防禦。
+_LOW_IVR_THRESHOLD = 15.0
+_HIGH_IVR_THRESHOLD = 80.0
+
 
 def _watchlist_event_risk_multiplier(
     event_context: WatchlistEventContext | None,
@@ -92,16 +96,15 @@ def derive_watchlist_option_guidance(
     iv_rank = float(getattr(metrics, "iv_rank", 0.0) or 0.0)
     iv_percentile = float(getattr(metrics, "iv_percentile", 0.0) or 0.0)
 
-    _LOW_IVR_THRESHOLD = 15.0
     if iv_rank > 0.0 and iv_rank < _LOW_IVR_THRESHOLD:
         return (
             f"IVR 處於絕對低位 ({iv_rank:.1f}%)，具備高盈虧比的買方建倉條件。"
-            "建議透過買入看漲期權 (Long Call) 或構建借方價差 (Debit Spread)，"
-            "避免 Vega 擴張風險。嚴禁部署任何賣方收租策略 (CSP / Credit Spread)。"
+            "建議僅以單腿買入看漲期權 (Long Call) 參與，"
+            "避免 Vega 擴張風險。嚴禁部署任何賣方收租策略 (含 CSP)。"
         )
 
     # High IV Bubble Defense: IV Rank/Percentile > 80% 時禁止單腿買方策略
-    if iv_rank > 80.0 or iv_percentile > 80.0:
+    if iv_rank > _HIGH_IVR_THRESHOLD or iv_percentile > _HIGH_IVR_THRESHOLD:
         iv_warning = (
             f"⚠️ IV 泡沫警告 (IV Rank: {iv_rank:.1f}% / IV Pctl: {iv_percentile:.1f}%)："
             f"當前隱含波動率已進入歷史高位泡沫區，波動率收縮 (IV Crush) 風險極高。"
@@ -110,13 +113,13 @@ def derive_watchlist_option_guidance(
         if has_position:
             return (
                 f"{iv_warning} "
-                f"已持倉：建議以 Covered Call 高位收租，或以 Collar (保護性領口) 鎖住利潤，"
+                f"已持倉：建議以 Covered Call 高位收租，"
                 f"嚴格執行 1.00x 純現貨無槓桿防守。"
             )
         else:
             return (
                 f"{iv_warning} "
-                f"未持倉：建議觀望等待 IV 回落，或僅以 Credit Spread (賣方價差) 小倉位收租。"
+                f"未持倉：建議觀望等待 IV 回落。"
                 f"禁止裸買任何單腿期權合約。"
             )
 
@@ -235,16 +238,33 @@ async def build_watchlist_option_plan(
     iv_percentile = float(getattr(metrics, "iv_percentile", 0.0) or 0.0)
 
     # Low IVR block: IVR < 15% 時禁止路由任何賣方收租合約 (CSP / Credit Spread)
-    # 此時應使用買方策略 (Long Call / Debit Spread)，但此函式不負責買方選約。
-    _LOW_IVR_THRESHOLD = 15.0
+    # 此時應使用買方策略 (單腿 Long Call)，但此函式不負責買方選約。
     if iv_rank_raw > 0.0 and iv_rank_raw < _LOW_IVR_THRESHOLD:
         return None
 
-    iv_bubble = iv_percentile > 90.0
+    # 未持股且 IV 高位泡沫：stock_action 已寫「觀望」，計畫必須一致為 0 口 WAIT，
+    # 不得改以曝險更高的裸賣／CSP 取代。
+    if not has_position and (
+        iv_rank_raw > _HIGH_IVR_THRESHOLD or iv_percentile > _HIGH_IVR_THRESHOLD
+    ):
+        wait_reason = (
+            f"⚠️ IV 高位泡沫 (IV Rank: {iv_rank_raw:.1f}% / IV Pctl: {iv_percentile:.1f}%)："
+            "未持股建議觀望等待 IV 回落，本輪不輸出可執行合約。"
+        )
+        if event_context is not None and event_context.risk_mode != "normal":
+            wait_reason = f"{wait_reason} {event_context.summary}"
+        return WatchlistOptionPlan(
+            strategy_name="WAIT (IV 高位泡沫，未持股觀望)",
+            premium_type="credit",
+            estimated_net_premium=0.0,
+            suggested_contracts=0,
+            max_risk_amount=0.0,
+            rationale=wait_reason,
+            stock_action=stock_action,
+            legs=[],
+        )
 
-    # 單腿裸賣防禦：當 IV Rank 極端 (> 90%) 時，提示 assignment 風險
-    iv_rank_val = iv_rank_raw
-    naked_sell_warning = iv_rank_val > 90.0 and not has_position
+    iv_bubble = iv_percentile > 90.0
 
     # 本函式目前只路由兩種單腿信用結構（Covered Call / Cash-Secured Put），
     # 因此 premium_type 恆為 "credit"、legs 恆為 1 腿。過去這裡另外維護了
@@ -414,25 +434,20 @@ async def build_watchlist_option_plan(
     if event_context is not None and event_context.risk_mode != "normal":
         rationale = f"{rationale} {event_context.summary}"
 
-    if naked_sell_warning:
-        rationale = (
-            "⚠️ IV Rank 極端高位 (>90%)：裸賣 CSP 面臨 Assignment 風險。"
-            "建議改用 Bull Put Spread 定義最大虧損。 " + rationale
-        )
     if iv_bubble:
         rationale = (
             "🚨 當前隱含波動率已高度泡沫化，強烈預警造市商波動率扼殺 (IV Crush) 陷阱，全面關閉買方路由。 "
             + rationale
         )
     # 財報 72 小時內 (event-lock) 一律不輸出信用（賣方）結構——event_context 的
-    # 文案本身就寫明「禁做賣方、僅保留保護性 / Debit Spread 類型」。
+    # 文案本身就寫明「禁做賣方、僅保留單腿保護性 Put」。
     # 過去這裡比對的是 `"Credit" in strategy_name`，但 strategy_name 只會是
     # "Covered Call (拋補看漲期權 / 高位收租)" 或 "Cash-Secured Put"，永遠不含
     # "Credit"，導致這道風控從未生效、財報前仍會建議裸賣 CSP。改判 premium_type。
     #
     # 回傳一個 0 口的 WAIT 計畫而非 None：讓使用者看得到「為什麼這三天沒有可執行
     # 合約」，而不是期權區塊無聲消失。本函式目前只路由賣方結構，沒有可替代的
-    # 買方/價差選約邏輯，因此這裡不嘗試自行降級成其他結構。
+    # 買方選約邏輯，因此這裡不嘗試自行降級成其他結構。
     if event_lock and premium_type == "credit":
         lock_reason = (
             f"⛔ 財報事件鎖定 (event-lock)：{metrics.symbol} 距財報 72 小時內，"

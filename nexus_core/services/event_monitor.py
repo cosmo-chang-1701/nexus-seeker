@@ -126,8 +126,8 @@ def _build_event_nro_instruction(event: Any, risk_snapshot: dict[str, Any]) -> s
             )
         if imminent and seller_bias:
             return (
-                f"【{subject}】數據前 8 小時內先縮減賣方曝險，保留定義風險結構，"
-                "必要時用保護性 Put / Debit Spread 緩衝。"
+                f"【{subject}】數據前 8 小時內先縮減賣方曝險，"
+                "必要時用單腿保護性 Put 緩衝。"
             )
         if near_term and vanna_sensitive:
             return (
@@ -146,17 +146,17 @@ def _build_event_nro_instruction(event: Any, risk_snapshot: dict[str, Any]) -> s
         )
     if imminent and short_gamma:
         return (
-            f"【{subject}】財報前短 Gamma 風險偏高；先降倉並改用定義風險結構，"
+            f"【{subject}】財報前短 Gamma 風險偏高；先降倉，必要時僅用單腿保護性 Put，"
             "避免跳空放大損益。"
         )
     if near_term and tier == "high":
         return (
             f"【{subject}】啟動 Earnings Guard：降低總曝險與集中度，"
-            "若保留方向判斷優先保護性 Put 或 Debit Spread。"
+            "若保留方向判斷僅考慮單腿保護性 Put，否則觀望。"
         )
     return (
         f"【{subject}】財報窗口已開啟；控制口數、避免堆疊裸賣方，"
-        "若要保留方向觀點優先使用定義風險結構。"
+        "若要保留方向觀點僅用單腿保護性 Put，否則觀望。"
     )
 
 

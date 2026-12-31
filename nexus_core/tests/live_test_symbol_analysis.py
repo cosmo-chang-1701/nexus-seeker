@@ -190,11 +190,7 @@ async def run_live_test_for_symbol(
 
         # 6. Generate & Validate Tactical Hedge Embed (Hedge Tab)
         ivr = float(result.get("iv_rank") or 50.0)
-        rec_strategy = (
-            "Bull Put Spread (賣出認沽價差策略)"
-            if ivr > 50.0
-            else "Bear Debits / Put Protection (買入保護性認沽)"
-        )
+        rec_strategy = "Protective Put (買入保護性賣權)"
         hedge_embed = create_tactical_hedge_embed(symbol, ivr, rec_strategy)
         hedge_issues = validate_embed(hedge_embed, symbol)
         res_summary["hedge_embed_issues"] = hedge_issues

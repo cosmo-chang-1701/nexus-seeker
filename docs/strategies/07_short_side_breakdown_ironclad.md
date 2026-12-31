@@ -2,7 +2,7 @@
 
 ## 1. 核心哲學與適用市場環境
 
-**本規格書描述的是本系統唯一的空頭方向進場路徑。** 在此之前 `trading_strategy` 的三個值（`RIGHT_SIDE` / `LEFT_SIDE` / `DYNAMIC`）全部是做多——左側交易儘管技術定義與右側相反，本質仍是逆勢均值回歸、做市商 Put Wall 底牆**接刀**：它的條件三算的是「**向上**」回歸空間，條件六在高 IVR 時建議的是 Bull Call Spread / Short Put。把左側誤讀為做空，是理解本系統時最容易犯的錯。
+**本規格書描述的是本系統唯一的空頭方向進場路徑。** 在此之前 `trading_strategy` 的三個值（`RIGHT_SIDE` / `LEFT_SIDE` / `DYNAMIC`）全部是做多——左側交易儘管技術定義與右側相反，本質仍是逆勢均值回歸、做市商 Put Wall 底牆**接刀**：它的條件三算的是「**向上**」回歸空間，條件六在高 IVR 時建議期權觀望。把左側誤讀為做空，是理解本系統時最容易犯的錯。
 
 做空的核心哲學是**利用做市商在負 Gamma 區的順勢助跌拋壓**。當現價跌破 Gamma Flip 使做市商翻入負 Gamma，他們的 Delta 對沖行為由「買跌賣漲吸收波動」反轉為「跌則加賣」，形成自我強化的下行螺旋。做空系統的任務是在這個螺旋啟動的當下切入，而不是在任何一根紅 K 上摸頂。
 
@@ -105,8 +105,10 @@ $$
 
 $$\text{Structure} = \begin{cases}
 \text{Long Put（輕度 OTM）} & \text{IVR} \le 50\\
-\text{Bear Call Spread} & \text{IVR} > 50
+\text{期權觀望} & \text{IVR} > 50 \text{ 或未知}
 \end{cases}$$
+
+期權觀望時不買 Long Put（避免 IV Crush），亦嚴禁裸賣 Call（風險無上限）。三種指令字串都保留 `Long Put` 字樣，使 `risk_engine.classify_trade_intent()` 一律判定為 `DIRECTIONAL_SHORT`。
 
 條件五在大盤鎖定時的文案依方向分流：做空顯示「宏觀鎖定期間嚴禁開立個股新空單（軋空與流動性斷層風險同樣極端）」，封鎖行為與做多相同。
 
@@ -139,7 +141,7 @@ $$
 
 $b$ 取 $\min$：永遠不信任高於先驗的賠率。$f_{\text{kelly}} \le 0$（R:R 太差）時不出訊號——凱利本身就是一道天然閘門；以 $p = 0.45$ 計，$\text{R:R} < 1.22$ 即無邊際。$m_{\text{VIX}}^{\text{short}}$ 與做空勝率先驗見 [`02_vix_battle_ladder_and_kelly.md`](../risk_portfolio/02_vix_battle_ladder_and_kelly.md)。
 
-**以期權表達時**，Long Put 權利金總額、或 Bear Call Spread 最大虧損（價差寬度 − 收入）皆不應超過 $\text{RiskUSD}$。
+**以期權表達時**僅限單腿 Long Put，權利金總額不應超過 $\text{RiskUSD}$；條件六指令為期權觀望時，倉位欄改示「期權觀望，僅以現股表達」。
 
 ### 2.7 做空候選來源
 
@@ -180,8 +182,8 @@ flowchart TD
     S5 -- 未通過 --> Fail5["❌ 事件風險超限"]
     S5 -- 通過 --> S6{"條件六: DTE >= 14?"}
     S6 -- 未通過 --> Fail6["❌ 效期過短，反抽期會被雙殺"]
-    S6 -- 通過 --> IVR{"IVR > 50?"}
-    IVR -- 是 --> Bear["✅ 全數通過<br/>建議 Bear Call Spread"]
+    S6 -- 通過 --> IVR{"IVR > 50 或未知?"}
+    IVR -- 是 --> Bear["✅ 全數通過<br/>期權觀望（嚴禁裸賣 Call）"]
     IVR -- 否 --> LongPut["✅ 全數通過<br/>建議 Long Put (輕度 OTM)"]
 ```
 
@@ -220,7 +222,7 @@ flowchart TD
 | `_SHORT_ENTRY_UOA_MIN_RATIO` | `0.8` | 條件四最低 ratio (Volume/OI) 要求 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_SHORT_ENTRY_UOA_MIN_NOTIONAL_USD` | `200,000.0` | 條件四最低權利金名目金額要求 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_SHORT_ENTRY_CANDIDATE_MIN_DTE` | `14` | 條件六：破位後反抽期需要的最低效期 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
-| `_SHORT_ENTRY_IVR_SPREAD_THRESHOLD` | `50.0` | 條件六：IVR 超過即改 Bear Call Spread | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
+| `_SHORT_ENTRY_IVR_SPREAD_THRESHOLD` | `50.0` | 條件六：IVR 超過即期權觀望（不買 Long Put） | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_REGIME_V_RSI_MAX` | `45.0` | Regime V 路由層的 15m RSI 上限（未經回測校準） | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_REGIME_V_VOLUME_SURGE_MULT` | `1.5` | Regime V 路由層的放量倍數門檻 | `nexus_core/market_analysis/dynamic_rollover/constants.py` |
 | `_SHORT_CANDIDATE_MAX_PSQ` | `30.0` | 做空候選的 PowerSqueeze 上限（動能須弱於中性） | `nexus_core/market_analysis/dynamic_rollover/constants.py` |

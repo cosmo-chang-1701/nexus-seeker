@@ -290,3 +290,15 @@ def test_volatility_embed_first_column_labels_fit() -> None:
         for row in rows:
             label = row.split(" | ")[0].rstrip()
             assert _visual_len(label) <= w, label
+
+
+@pytest.mark.asyncio
+async def test_low_iv_near_earnings_says_stand_aside_not_spread() -> None:
+    """財報 7 天內：單腿買方有 IV Crush 風險，建議觀望而非價差。"""
+    with ExitStack() as st:
+        _patches(st, _metrics(), _earnings(96.0))
+        r = await VolatilityInspector().inspect_symbol("AAPL", _ctx())
+        assert r is not None
+        assert r["strategy"] == "觀望 (財報在即)"
+        assert "建議觀望" in r["trigger_logic"]
+        assert "價差" not in r["trigger_logic"]

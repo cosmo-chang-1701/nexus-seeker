@@ -383,7 +383,7 @@ async def evaluate_watchlist_symbol(
                     "財報鎖定窗口內嚴禁追價買權與賣方收租，僅限現貨防守減碼。"
                     if earnings_lockout
                     else "建議停止追價單腿，"
-                    "僅允許小倉位收租並搭配保護性 Put/Collar 或使用價差結構。"
+                    "僅限持股者小倉位 Covered Call 或單腿保護性 Put，未持股者觀望。"
                 )
             ),
         )
@@ -462,7 +462,7 @@ async def evaluate_watchlist_symbol(
                     + (
                         "財報鎖定窗口內嚴禁賣方收租。"
                         if earnings_lockout
-                        else "僅允許小倉位收租並搭配保護性結構。"
+                        else "建議觀望，暫不收租。"
                     )
                 ),
             )

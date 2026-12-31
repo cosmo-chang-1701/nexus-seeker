@@ -138,11 +138,11 @@ def test_lockout_constant_is_10() -> None:
 
 
 def test_allowed_strategies_in_lockout() -> None:
-    """鎖死狀態下的允許策略列表應包含現貨、ITM Call BTO、Debit Spread"""
+    """鎖死狀態下的允許策略列表應包含現貨、ITM Call BTO（不含任何多腿結構）"""
     allowed = get_ivr_lockout_allowed_strategies()
     assert "SPOT_BUY" in allowed
     assert "BTO_CALL_ITM" in allowed
-    assert "DEBIT_SPREAD" in allowed
+    assert "DEBIT_SPREAD" not in allowed
     # 不應包含任何賣方策略
     for strategy in allowed:
         assert "STO" not in strategy

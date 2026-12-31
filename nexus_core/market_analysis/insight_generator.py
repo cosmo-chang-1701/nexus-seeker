@@ -327,9 +327,9 @@ def compute_realtime_insights(
         if not magnet_available:
             guidance = "；IVR 處於絕對低位，避免賣出期權的 Vega 擴張風險。"
         elif dist_pct < 0:
-            guidance = "；IVR 處於絕對低位，具備高盈虧比的買方建倉條件。建議透過買入看漲期權 (Long Call) 或構建借方價差 (Debit Spread) 捕捉磁吸效應，避免 Vega 擴張風險。"
+            guidance = "；IVR 處於絕對低位，具備高盈虧比的買方建倉條件。建議僅以單腿買入看漲期權 (Long Call) 捕捉磁吸效應，避免 Vega 擴張風險。"
         else:
-            guidance = "；IVR 處於絕對低位，建議以買入看跌期權 (Long Put) 或借方價差 (Debit Spread) 防禦，避免賣出期權的 Vega 擴張風險。"
+            guidance = "；IVR 處於絕對低位，建議僅以單腿買入看跌期權 (Long Put) 防禦，避免賣出期權的 Vega 擴張風險。"
     elif not magnet_available and dist_pct < -10.0 and not sp_lo:
         # 下行偏離的建倉建議以磁吸回升為理由，磁吸不可用時改為防禦
         guidance = "；操作上建議保持現貨防禦，嚴禁單腿操作。"
@@ -340,7 +340,7 @@ def compute_realtime_insights(
         elif dist_pct < -10.0 and sp_lo:
             guidance = "；此時散戶搶購情緒極端，防範主力拉回殺多，嚴禁盲目單腿裸買 Call，建議逢高分批鎖定利潤。"
         elif dist_pct < -10.0 and uoa_calls_vol > uoa_puts_vol * 1.5:
-            guidance = "；量化磁吸與多頭籌碼共振，可於波動下緣分批逢低吸納，或部署 Bull Put Spread 策略。"
+            guidance = "；量化磁吸與多頭籌碼共振，可於波動下緣分批逢低吸納。"
         elif dist_pct < -10.0:
             guidance = "；操作上建議保持現貨防禦，嚴禁單腿操作。"
         elif dist_pct > 10.0 and sp_hi:

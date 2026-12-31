@@ -705,7 +705,7 @@ def test_create_watchlist_overview_embed() -> None:
                 "alert_level": "yellow",
                 "skew_state": "+6.20% ｜ ⚠️ 預警性對沖 (Put 昂貴)",
                 "scenario": "premium-harvest",
-                "event_risk_summary": "CPI 倒數 12.0 小時 ｜ 先縮口數，優先定義風險的 Debit Spread / 保護性部位。",
+                "event_risk_summary": "CPI 倒數 12.0 小時 ｜ 先縮口數，僅考慮單腿保護性 Put，否則觀望。",
                 "holding_pnl_pct": 0.15,  # type: ignore
             },
             {

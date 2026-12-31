@@ -234,3 +234,36 @@ class TestTradeIntentClassification:
     )
     def test_intent_table(self, strategy: str, intent: str) -> None:
         assert classify_trade_intent(strategy) == intent
+
+
+class TestSingleLegDirectiveDirection:
+    """進場鐵律條件六的單腿／觀望字串，方向判定須與改寫前一致。"""
+
+    @pytest.mark.parametrize(
+        "directive",
+        [
+            "Long Put (輕度 OTM)",
+            "期權觀望 (IVR 資料不足，不買 Long Put；嚴禁裸賣 Call)",
+            "期權觀望 (IVR 過高，不買 Long Put；嚴禁裸賣 Call)",
+        ],
+    )
+    def test_short_side_directives_stay_short(self, directive: str) -> None:
+        assert classify_trade_intent(directive) == "DIRECTIONAL_SHORT"
+        assert is_short_exposure_strategy(directive) is True
+        # Put 合約 Delta 本身為負，投影乘數為 +1
+        assert position_delta_sign(directive) == 1
+
+    @pytest.mark.parametrize(
+        "directive,intent,sign",
+        [
+            ("輕度 ITM/ATM Call 買進", "DIRECTIONAL_LONG", 1),
+            ("期權觀望 (IVR 資料不足，不買單腿 Call)", "DIRECTIONAL_LONG", 1),
+            ("期權觀望 (IVR 過高，不買單腿 Call)", "DIRECTIONAL_LONG", 1),
+        ],
+    )
+    def test_left_side_directives_stay_long(
+        self, directive: str, intent: str, sign: int
+    ) -> None:
+        assert classify_trade_intent(directive) == intent
+        assert is_short_exposure_strategy(directive) is False
+        assert position_delta_sign(directive) == sign
