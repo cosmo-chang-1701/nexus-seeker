@@ -222,6 +222,25 @@ async def _direct_yf_history(
     return df
 
 
+# Yahoo 對期貨（`=F`，CME／CBOT／NYMEX）的短 range（1d／2d／5d）回傳 0 根 K 棒
+# （2026-12-30 實測 CL=F、ES=F、ZQ=F），改抓 1mo 再裁回最後 N 個「日曆日期」的
+# K 棒。日線即最後 N 根；日內 K 棒的日期不等於交易日（Globex 週日晚間開盤自成
+# 一個日期），因此跨週末時涵蓋的完整交易日會少於 N。
+_FUTURES_SHORT_PERIOD_SESSIONS: dict[str, int] = {"1d": 1, "2d": 2, "5d": 5}
+_FUTURES_FETCH_PERIOD = "1mo"
+
+
+def _trim_to_last_sessions(
+    df: Optional[pd.DataFrame], sessions: int
+) -> Optional[pd.DataFrame]:
+    """僅保留最後 `sessions` 個日曆日期（非交易日）的 K 棒。"""
+    if df is None or df.empty or not isinstance(df.index, pd.DatetimeIndex):
+        return df
+    dates = df.index.date
+    first_kept = sorted(set(dates))[-sessions:][0]
+    return df.loc[dates >= first_kept]
+
+
 async def _safe_yf_history(
     ticker: yf.Ticker,
     *,
@@ -232,7 +251,37 @@ async def _safe_yf_history(
 ) -> Optional[pd.DataFrame]:
     """安全包裝 yfinance history：優先透過 Edge 節點抓取，
     nexus_core 直連 yfinance（含 repair 容錯）僅作為 Edge 不可用時的降級方案。
+
+    期貨的短 `period` 以 `1mo` 抓取後裁回；呼叫端的 `period`（快取鍵與到期
+    規則）不變。
     """
+
+    symbol = getattr(ticker, "ticker", "")
+    sessions = (
+        _FUTURES_SHORT_PERIOD_SESSIONS.get(period)
+        if isinstance(symbol, str) and symbol.endswith("=F")
+        else None
+    )
+    fetch_period = period if sessions is None else _FUTURES_FETCH_PERIOD
+    df = await _fetch_yf_history_frame(
+        ticker,
+        period=fetch_period,
+        interval=interval,
+        auto_adjust=auto_adjust,
+        prepost=prepost,
+    )
+    return df if sessions is None else _trim_to_last_sessions(df, sessions)
+
+
+async def _fetch_yf_history_frame(
+    ticker: yf.Ticker,
+    *,
+    period: str,
+    interval: Optional[str],
+    auto_adjust: bool,
+    prepost: bool,
+) -> Optional[pd.DataFrame]:
+    """`_safe_yf_history` 的抓取本體（Edge 優先、直連降級），照傳入的 `period` 抓取。"""
 
     symbol = getattr(ticker, "ticker", "")
     if symbol:

@@ -238,6 +238,20 @@ def _fetch_effr() -> tuple[float, float, float] | None:
     return effr, low, high
 
 
+# ZQ 最後一根日線距今超過此日曆天數即視為缺值（涵蓋週末與連假）。
+_FEDWATCH_MAX_BAR_AGE_DAYS = 7
+# 會議月與相鄰月兩腳 ZQ 最後一根的日期最多可差的營業日數。
+_FEDWATCH_MAX_LEG_GAP_BUSDAYS = 1
+
+
+def _weekdays_between(first: date, last: date) -> int:
+    """`[first, last)` 之間的週一至週五天數（不扣除假日）。"""
+    return sum(
+        (first + timedelta(days=offset)).weekday() < 5
+        for offset in range((last - first).days)
+    )
+
+
 def _fedwatch_today() -> date:
     """FedWatch 判定「下一次 FOMC 會議」所用的今天日期。
 
@@ -786,14 +800,27 @@ async def scrape_fedwatch() -> dict[str, Any]:
         def _zq_symbol(year: int, month: int) -> str:
             return f"ZQ{month_codes[month]}{str(year)[-2:]}.CBT"
 
-        def _latest_close(symbol: str) -> float | None:
+        def _latest_close(symbol: str) -> tuple[float, date] | None:
+            # Yahoo 對 CME/CBOT 期貨的 range=5d 回傳 0 根 K 棒（2026-12-30 實測），
+            # 因此一律抓 1mo 取最後收盤；區間變長後須擋掉過舊的最後一根。
             try:
-                hist_df = yf.Ticker(symbol).history(period="5d")
-                if not hist_df.empty:
-                    return float(hist_df["Close"].iloc[-1])
+                hist_df = yf.Ticker(symbol).history(period="1mo")
+                if hist_df.empty:
+                    return None
+                closes = hist_df["Close"].dropna()
+                if closes.empty:
+                    return None
+                bar_date: date = closes.index[-1].date()
+                bar_age_days = (today - bar_date).days
+                if bar_age_days > _FEDWATCH_MAX_BAR_AGE_DAYS:
+                    logger.warning(
+                        f"FedWatch {symbol} last bar is {bar_age_days} days old; "
+                        "treated as missing"
+                    )
+                    return None
+                return float(closes.iloc[-1]), bar_date
             except Exception:
-                pass
-            return None
+                return None
 
         ticker_symbol = _zq_symbol(next_meeting.year, next_meeting.month)
 
@@ -806,15 +833,28 @@ async def scrape_fedwatch() -> dict[str, Any]:
             next_meeting.year + 1 if next_meeting.month == 12 else next_meeting.year
         )
 
-        ticker = yf.Ticker(ticker_symbol)
-        hist = ticker.history(period="5d")
-        if hist.empty:
-            ticker = yf.Ticker("ZQ=F")
-            hist = ticker.history(period="5d")
-        if hist.empty:
+        # 不以 `ZQ=F` 頂替：它是近月連續合約，未必是本次會議月，算出的機率是錯的。
+        meeting_leg = _latest_close(ticker_symbol)
+        if meeting_leg is None:
             raise ValueError(f"Unable to fetch futures data for {ticker_symbol}")
+        latest_price, meeting_bar_date = meeting_leg
 
-        latest_price = float(hist["Close"].iloc[-1])
+        def _adjacent_close(year: int, month: int) -> float | None:
+            symbol = _zq_symbol(year, month)
+            leg = _latest_close(symbol)
+            if leg is None:
+                return None
+            price, bar_date = leg
+            # 兩腳必須是同一時點的價格，否則價差反映的是時間差而非利率預期。
+            # 例外：合約月早於本月者已到期，最後一根即最終結算價，日期本來就較舊。
+            if (year, month) >= (today.year, today.month):
+                first, last = sorted((bar_date, meeting_bar_date))
+                if _weekdays_between(first, last) > _FEDWATCH_MAX_LEG_GAP_BUSDAYS:
+                    raise ValueError(
+                        f"ZQ legs out of sync: {ticker_symbol} {meeting_bar_date} "
+                        f"vs {symbol} {bar_date}"
+                    )
+            return price
 
         # 會前利率 r1 的預設錨 = NY Fed 實際 EFFR（相鄰合約可用時會被覆蓋）；
         # 目標區間同樣取自 NY Fed，抓不到就留空，不以國庫券推算。
@@ -841,9 +881,9 @@ async def scrape_fedwatch() -> dict[str, Any]:
         prior_price: float | None = None
         post_price: float | None = None
         if (prior_year, prior_month) not in meeting_months:
-            prior_price = _latest_close(_zq_symbol(prior_year, prior_month))
+            prior_price = _adjacent_close(prior_year, prior_month)
         elif (post_year, post_month) not in meeting_months:
-            post_price = _latest_close(_zq_symbol(post_year, post_month))
+            post_price = _adjacent_close(post_year, post_month)
 
         if post_price is not None:
             r2 = 100.0 - post_price
