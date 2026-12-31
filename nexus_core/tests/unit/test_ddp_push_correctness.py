@@ -43,6 +43,10 @@ def _q_inc(
     )
 
 
+def _q_cash(ocf: float = 50.0) -> pd.DataFrame:
+    return pd.DataFrame({_COLS[0]: [ocf]}, index=["Operating Cash Flow"])
+
+
 async def _inspect(
     q_inc: pd.DataFrame,
     info: Optional[Dict[str, Any]] = None,
@@ -50,10 +54,16 @@ async def _inspect(
 ) -> tuple[DDPInspector, Optional[Dict[str, Any]]]:
     insp = DDPInspector()
     info = info if info is not None else {"trailingPE": 15.0, "forwardPE": 10.0}
+
+    async def fake_call_yf(*_args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("_endpoint") == "quarterly_cashflow":
+            return _q_cash()
+        return info, q_inc
+
     with patch(
         "market_analysis.ddp_inspector.market_data_service.call_yf",
         new_callable=AsyncMock,
-        return_value=(info, q_inc),
+        side_effect=fake_call_yf,
     ), patch(
         "market_analysis.ddp_inspector.market_data_service.get_history_df",
         new_callable=AsyncMock,

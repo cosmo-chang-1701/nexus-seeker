@@ -317,7 +317,7 @@ async def test_market_scan_scans_only_eligible_symbols_and_keeps_manual() -> Non
         ),
         patch("cogs.trading.scan.database.get_full_user_context", return_value=ctx),
         patch(
-            "cogs.trading.scan.mdd_guard_service.is_red_lockout_active",
+            "services.mdd_guard_service.is_red_lockout_active",
             new=AsyncMock(return_value=False),
         ),
         patch("cogs.embed_builder.create_ddp_embed", return_value=MagicMock()),

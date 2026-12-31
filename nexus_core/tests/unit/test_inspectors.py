@@ -58,6 +58,9 @@ async def test_ddp_inspector_pass() -> None:
     ):
         mock_ticker_instance = MagicMock()
         mock_ticker_instance.quarterly_income_stmt = df_q_inc
+        mock_ticker_instance.quarterly_cashflow = pd.DataFrame(
+            {cols[0]: [50.0]}, index=["Operating Cash Flow"]
+        )
         mock_ticker_instance.info = mock_info
         m_ticker.return_value = mock_ticker_instance
 
@@ -76,6 +79,8 @@ async def test_ddp_inspector_pass() -> None:
         assert report["pe_mean_3y"] == 20.0
         assert report["pe_history_quarters"] == 12
         assert report["fiscal_period"] == "2026-07-26"
+        assert report["pe_basis"] == "TTM"
+        assert report["forward_pe"] == 10.0
 
 
 @pytest.mark.asyncio
@@ -97,13 +102,21 @@ async def test_ddp_inspector_dispatches_yfinance_via_call_yf() -> None:
         5: [90.0, 400.0],
     }
     df_q_inc = pd.DataFrame(q_inc_data, index=["Net Income", "Total Revenue"])
-    # forwardPE 缺失，強迫觸發 quarterly_cashflow 的第二次 call_yf 分派路徑
-    mock_info = {"trailingPE": 15.0, "trailingEps": 10.0}
+    # 通過初篩後才會以第二次 call_yf 抓 quarterly_cashflow
+    mock_info = {"trailingPE": 15.0, "forwardPE": 10.0, "trailingEps": 10.0}
     df_q_cash = pd.DataFrame({0: [50.0]}, index=["Operating Cash Flow"])
 
     with patch("yfinance.Ticker") as m_ticker, patch(
         "services.market_data_service.call_yf", new_callable=AsyncMock
-    ) as m_call_yf:
+    ) as m_call_yf, patch(
+        "services.market_data_service.get_history_df",
+        new_callable=AsyncMock,
+        return_value=pd.DataFrame(),
+    ), patch(
+        "services.market_data_service.fundamentals.get_pe_ttm_profile",
+        new_callable=AsyncMock,
+        return_value=(15.0, [20.0] * 12),
+    ):
         mock_ticker_instance = MagicMock()
         mock_ticker_instance.quarterly_income_stmt = df_q_inc
         mock_ticker_instance.quarterly_cashflow = df_q_cash

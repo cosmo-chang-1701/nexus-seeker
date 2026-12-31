@@ -192,7 +192,7 @@ def test_ddp_logic_field_ansi() -> None:
     _assert_layout(embed)
     logic = _fields(embed)["🧐 量化篩選邏輯"]
     assert "25.0%" in logic and "15.50" in logic and "1.80x" in logic
-    assert "(+營業利益率升)" in logic and "(動能點火)" in logic
+    assert "(+營業利益率升)" in logic and "(溫和放量)" in logic
 
 
 def test_hedge_analysis_field_ansi_and_placeholders() -> None:

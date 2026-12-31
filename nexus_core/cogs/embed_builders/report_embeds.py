@@ -23,6 +23,7 @@ import re
 from datetime import date, datetime, timezone
 from typing import List, Dict, Optional, Tuple
 
+from market_analysis import ddp_rules
 from market_analysis.hy_oas_throttle import (
     HyOasState,
     format_hy_oas_action_flags,
@@ -536,113 +537,266 @@ def build_scan_report(result: Dict[str, Any]) -> Any:
     return embed
 
 
-def _draw_ascii_progress_bar(
-    current: float, min_val: float, max_val: float, length: int = 12
-) -> str:
-    """繪製 ASCII 進度條，並處理超出邊界的防呆機制"""
-    if max_val <= min_val:
-        return f"Low [{'=' * length}] High"
-
-    clamped_curr = max(min_val, min(current, max_val))
-    ratio = (clamped_curr - min_val) / (max_val - min_val)
-    pos = int(ratio * length)
-    pos = max(0, min(pos, length - 1))
-
-    bar = ["-"] * length
-    bar[pos] = "o"
-    for i in range(pos):
-        bar[i] = "="
-
-    return f"Low [{''.join(bar)}] High"
+_DDP_MISSING = "資料不足"
+_DDP_BAR_WIDTH = 12
+_DDP_WIDTHS = (24, 20)
+_DDP_RISK_UNKNOWN = "風控狀態未知"
+_DDP_LOCKED_NOTICE = "封鎖期間不得進場。"
+_DDP_GUIDANCE_WATCHLIST = (
+    "後續路由：交估值框架做 Reverse DCF 錯殺檢驗（對應第 0 段 A），禁直接追價。"
+)
+_DDP_GUIDANCE_ACTIONABLE = (
+    "後續路由：下單前須通過微觀硬鎖（DTE >= 5 牆體／遠期 Max Pain／財報鎖）。"
+)
 
 
-def create_ddp_embed(report: Dict[str, Any]) -> discord.Embed:
-    """建構 Davis Double Play (DDP) 預警 Embed"""
-    sym = report["symbol"]
-    curr_pe = report["current_pe"]
-    pe_mean = report["pe_mean_3y"]
-    eps_growth = report["eps_growth"] * 100
-    rev_accel = "加速 (Accelerating)" if report["rev_accel"] else "穩定 (Stable)"
-    score = report["confidence_score"]
+def _draw_pe_rank_bar(rank: float) -> str:
+    """P/E 分位長條；格位與分位門檻同源（pe_bar_position）。"""
+    pos = ddp_rules.pe_bar_position(rank, _DDP_BAR_WIDTH)
+    bar = "=" * pos + "o" + "-" * (_DDP_BAR_WIDTH - 1 - pos)
+    return f"Low [{bar}] High"
 
-    # 計算 P/E 均值回歸空間 (預期漲幅)
-    pe_upside: float | None = (
-        (pe_mean / curr_pe - 1) * 100 if curr_pe and curr_pe > 0 else None
+
+def _ddp_signed_pct(ratio: Optional[float]) -> str:
+    """小數比率轉帶正負號的百分比；缺值顯示資料不足。"""
+    if ratio is None:
+        return _DDP_MISSING
+    return fmt_or_dash(ratio * 100, "+.1f", suffix="%", placeholder=_DDP_MISSING)
+
+
+def _ddp_row(label: str, value: str, color: str = "") -> str:
+    cell = _pad_string(value, _DDP_WIDTHS[1])
+    if color:
+        cell = cell.replace(value, f"{color}{value}\033[0m")
+    return f"{_pad_string(label, _DDP_WIDTHS[0])} | {cell}"
+
+
+def _ddp_lock_reasons(lock: Optional[ddp_rules.DdpEntryLock]) -> List[str]:
+    if lock is None:
+        return [_DDP_RISK_UNKNOWN]
+    reasons = list(lock.reasons)
+    if not reasons:
+        if lock.account_blocked:
+            reasons.append("帳戶風控封鎖")
+        if lock.regime_c:
+            reasons.append("大盤體制 C")
+    if lock.unknown:
+        reasons.append(_DDP_RISK_UNKNOWN)
+    return reasons
+
+
+def _ddp_metric_table(report: Dict[str, Any]) -> str:
+    curr_pe = _to_float_or_none(report.get("current_pe"))
+    pe_mean = _to_float_or_none(report.get("pe_mean_3y"))
+    rank = _to_float_or_none(report.get("pe_percentile_rank"))
+    growth = _to_float_or_none(report.get("eps_growth"))
+    fwd_growth = _to_float_or_none(report.get("forward_eps_growth"))
+    fwd_pe = _to_float_or_none(report.get("forward_pe"))
+    peg = _to_float_or_none(report.get("peg"))
+    score = _to_float_or_none(report.get("confidence_score"))
+
+    lines = ["```ansi"]
+    lines.append(_ddp_row("DDP 量化指標", "數據值"))
+    lines.append("-" * (sum(_DDP_WIDTHS) + 3))
+
+    lines.append(_ddp_row("估值口徑", str(report.get("pe_basis") or _DDP_MISSING)))
+    lines.append(
+        _ddp_row("當前 P/E", fmt_or_dash(curr_pe, ".2f", placeholder=_DDP_MISSING))
+    )
+    lines.append(
+        _ddp_row(
+            "3 年 P/E 中位數 (3Y)",
+            fmt_or_dash(pe_mean, ".2f", placeholder=_DDP_MISSING),
+        )
+    )
+    lines.append(
+        _ddp_row(
+            "3 年 P/E 分位",
+            fmt_or_dash(rank, ".0f", prefix="P", placeholder=_DDP_MISSING),
+        )
     )
 
+    # 本益比 <= 0（虧損）或中位數缺值時回歸空間無意義，不上色
+    if curr_pe is None or pe_mean is None or curr_pe <= 0:
+        lines.append(_ddp_row("本益比估值回歸空間", "N/A", "\033[1;30m"))
+    else:
+        upside = (pe_mean / curr_pe - 1) * 100
+        upside_str = f"+{upside:.1f}%" if upside >= 0 else f"{upside:.1f}%"
+        color = "\033[0;32m" if upside >= 0 else "\033[0;31m"
+        lines.append(_ddp_row("本益比估值回歸空間", upside_str, color))
+
+    lines.append(
+        _ddp_row(
+            "估值壓縮位階 (P/E Bar)",
+            _DDP_MISSING if rank is None else _draw_pe_rank_bar(rank),
+        )
+    )
+
+    peg_str = fmt_or_dash(peg, ".2f", placeholder=_DDP_MISSING)
+    peg_result = ddp_rules.compute_peg(fwd_pe, fwd_growth)
+    if peg is not None and peg_result is not None:
+        peg_str = f"{peg_str}（{peg_result.label}）"
+    lines.append(_ddp_row("PEG", peg_str))
+
+    growth_str = _ddp_signed_pct(growth)
+    basis = str(report.get("eps_yoy_basis") or "")
+    if growth is not None and basis.startswith("淨利"):
+        growth_str += "（淨利口徑）"
+    elif growth is not None and basis.startswith("基本"):
+        growth_str += "（基本 EPS）"
+    growth_color = ""
+    if growth is not None:
+        growth_color = "\033[0;32m" if growth >= 0 else "\033[0;31m"
+    lines.append(_ddp_row("歷史 EPS YoY", growth_str, growth_color))
+    lines.append(_ddp_row("前瞻 EPS 成長率", _ddp_signed_pct(fwd_growth)))
+
+    if score is None:
+        lines.append(_ddp_row("DDP 信心評分", _DDP_MISSING))
+    else:
+        # 與 ACTIONABLE 門檻比較的是一位小數分數，不可四捨五入成整數
+        color = (
+            "\033[0;32m"
+            if score >= 70
+            else ("\033[0;33m" if score >= 50 else "\033[0;31m")
+        )
+        lines.append(_ddp_row("DDP 信心評分", f"{score:g}/100", color))
+
+    if report.get("is_cyclical"):
+        pb = fmt_or_dash(report.get("price_to_book"), ".2f", placeholder=_DDP_MISSING)
+        pb_rank = _to_float_or_none(report.get("price_to_book_rank"))
+        if pb_rank is not None:
+            pb = f"{pb}（P{pb_rank:.0f}）"
+        lines.append(_ddp_row("P/B（歷史位階）", pb))
+        lines.append(
+            _ddp_row(
+                "EV/Sales（現值）",
+                fmt_or_dash(report.get("ev_to_sales"), ".2f", placeholder=_DDP_MISSING),
+            )
+        )
+
+    lines.append("```")
+    return "\n".join(lines)
+
+
+def _ddp_score_rows(report: Dict[str, Any]) -> List[str]:
+    components: Dict[str, float] = report.get("score_components") or {}
+    penalties: Dict[str, float] = report.get("penalties") or {}
+    if not components:
+        return []
+    gains = "｜".join(
+        f"{name} {round(value, 1):g}" for name, value in components.items()
+    )
+    if "結構" not in components:
+        gains += "（前四項 ×100/85）"
+    total = round(sum(penalties.values()), 1)
+    deduction = f"{total:g}（明細見風險提示）" if penalties else "無"
+    return [f"主要加分: {gains}", f"扣分合計: {deduction}"]
+
+
+def _ddp_risk_rows(report: Dict[str, Any]) -> List[str]:
+    rows = [str(warning) for warning in report.get("warnings") or []]
+    penalties: Dict[str, float] = report.get("penalties") or {}
+    rows += [f"扣分: {name} {value:g}" for name, value in penalties.items()]
+    degraded = report.get("degraded_fields") or []
+    if degraded:
+        rows.append(f"資料降級: {'、'.join(str(item) for item in degraded)}")
+    return rows
+
+
+def _ddp_logic_rows(report: Dict[str, Any]) -> List[str]:
+    growth = _to_float_or_none(report.get("eps_growth"))
+    rank = _to_float_or_none(report.get("pe_percentile_rank"))
+    rvol = _to_float_or_none(report.get("rvol"))
+    growth_str = fmt_or_dash(
+        None if growth is None else growth * 100,
+        ".1f",
+        suffix="%",
+        placeholder=_DDP_MISSING,
+    )
+    rank_str = fmt_or_dash(rank, ".0f", prefix="P", placeholder=_DDP_MISSING)
+    fwd_str = fmt_or_dash(report.get("forward_pe"), ".2f", placeholder=_DDP_MISSING)
+    rvol_str = fmt_or_dash(rvol, ".2f", suffix="x", placeholder="")
+    label = ddp_rules.rvol_label(rvol)
+    return [
+        f"1. 盈餘動能: 歷史 EPS YoY {_ANSI_W}{growth_str}{_ANSI_0}（門檻 >= 15%）。",
+        f"2. 估值壓縮: TTM P/E 分位 {rank_str}（門檻 <= 25 分位）。",
+        f"3. 前瞻預期: Forward P/E {_ANSI_W}{fwd_str}{_ANSI_0} > 0 且 < TTM P/E。",
+        "4. 盈餘品質: 最新一季營業現金流 > 0。",
+        "5. 動能確認: 營收成長加速"
+        + (
+            f" {_ANSI_G}(+營業利益率升){_ANSI_0}"
+            if report.get("has_margin_bonus")
+            else ""
+        )
+        + "。",
+        "6. 市場資金: RVOL "
+        + (f"{_ANSI_W}{rvol_str}{_ANSI_0} ({label})" if rvol_str else label)
+        + "。",
+    ]
+
+
+def create_ddp_embed(
+    report: Dict[str, Any], lock: Optional[ddp_rules.DdpEntryLock] = None
+) -> discord.Embed:
+    """建構 Davis Double Play (DDP) v2.0 Embed。
+
+    分級只讀 report["tier"]（缺值視為觀察）。啟動卡僅在有傳入未鎖定的 lock 時出現，
+    其餘 ACTIONABLE 一律為封鎖卡。
+    """
+    sym = report["symbol"]
+    actionable = report.get("tier") == ddp_rules.ACTIONABLE
+    locked = actionable and (lock is None or lock.locked)
+
+    if locked:
+        title = f"🔒 [系統封鎖中・僅供紀錄] 戴維斯雙擊啟動 (DDP) | {sym}"
+        description = "訊號達 **啟動 (ACTIONABLE)** 等級，但進場狀態鎖生效，僅供紀錄。"
+        color = discord.Color.orange()
+    elif actionable:
+        title = f"🚀 警報：Nexus 戴維斯雙擊啟動 (DDP) | {sym}"
+        description = (
+            "偵測到標的符合 **Davis Double Play (DDP)** 啟動條件："
+            "基本面、估值壓縮與右側趨勢、量能、相對強弱同步成立。"
+        )
+        color = discord.Color.green()
+    else:
+        title = f"👀 觀察：Nexus 戴維斯雙擊觀察池 (DDP) | {sym}"
+        description = "基本面與估值壓縮達標，尚未符合啟動條件，僅列入觀察。"
+        color = discord.Color.blue()
+
     embed = NexusEmbed(
-        title=f"🚨 警報：Nexus 戴維斯雙擊 (DDP) | {sym}",
-        description="偵測到標的符合 **Davis Double Play (DDP)** 條件：盈餘增長與估值擴張的雙重共振。",
-        color=discord.Color.green(),
+        title=title,
+        description=description,
+        color=color,
         timestamp=datetime.now(timezone.utc),
     )
 
-    ddp_lines = ["```ansi"]
-    headers = ["DDP 量化指標", "數據值"]
-    widths = [24, 20]
-    ddp_lines.append(" | ".join(_pad_string(h, w) for h, w in zip(headers, widths)))
-    ddp_lines.append("-" * (sum(widths) + 3))
+    if locked:
+        _add_ansi_field_safely(
+            embed, "🔒 封鎖原因", _ansi_tree_lines(_ddp_lock_reasons(lock))
+        )
 
-    ddp_lines.append(
-        f"{_pad_string('目前本益比 (TTM P/E)', widths[0])} | {_pad_string(f'{curr_pe:.2f}', widths[1])}"
-    )
-    ddp_lines.append(
-        f"{_pad_string('3 年 P/E 中位數 (3Y)', widths[0])} | {_pad_string(f'{pe_mean:.2f}', widths[1])}"
+    embed.add_field(
+        name="📊 DDP 量化指標", value=_ddp_metric_table(report), inline=False
     )
 
-    if pe_upside is None:
-        # 本益比 <= 0（虧損）時回歸空間無意義，不上色
-        upside_str = "N/A"
-        upside_color = "\033[1;30m"
-    else:
-        upside_str = f"+{pe_upside:.1f}%" if pe_upside >= 0 else f"{pe_upside:.1f}%"
-        upside_color = "\033[0;32m" if pe_upside >= 0 else "\033[0;31m"
-    ddp_lines.append(
-        f"{_pad_string('本益比估值回歸空間', widths[0])} | {_pad_string(upside_str, widths[1]).replace(upside_str, f'{upside_color}{upside_str}\033[0m')}"
+    score_rows = _ddp_score_rows(report)
+    if score_rows:
+        _add_ansi_field_safely(embed, "🧮 評分摘要", _ansi_tree_lines(score_rows))
+
+    risk_rows = _ddp_risk_rows(report)
+    if risk_rows:
+        _add_ansi_field_safely(embed, "⚠️ 風險提示", _ansi_tree_lines(risk_rows))
+
+    _add_ansi_field_safely(
+        embed, "🧐 量化篩選邏輯", _ansi_tree_lines(_ddp_logic_rows(report))
     )
 
-    # ASCII 進度條
-    pe_min = pe_mean * 0.3 if pe_mean > 0 else 0
-    pe_max = pe_mean * 1.3 if pe_mean > 0 else curr_pe * 1.5
-    bar_str = _draw_ascii_progress_bar(curr_pe, pe_min, pe_max, 12)
-    ddp_lines.append(
-        f"{_pad_string('估值壓縮位階 (P/E Bar)', widths[0])} | {_pad_string(bar_str, widths[1])}"
-    )
+    guidance = _DDP_GUIDANCE_ACTIONABLE if actionable else _DDP_GUIDANCE_WATCHLIST
+    if locked:
+        guidance = f"{_DDP_LOCKED_NOTICE}\n{guidance}"
+    embed.add_field(name="🧭 下游指引", value=guidance, inline=False)
 
-    growth_str = f"{eps_growth:+.1f}%"
-    ddp_lines.append(
-        f"{_pad_string('預估 EPS 成長率', widths[0])} | {_pad_string(growth_str, widths[1]).replace(growth_str, f'\033[0;32m{growth_str}\033[0m' if eps_growth >= 0 else f'\033[0;31m{growth_str}\033[0m')}"
-    )
-
-    ddp_lines.append(
-        f"{_pad_string('營收加速狀態', widths[0])} | {_pad_string(rev_accel, widths[1])}"
-    )
-
-    score_str = f"{score:.0f}/100"
-    ddp_lines.append(
-        f"{_pad_string('DDP 信心評分', widths[0])} | {_pad_string(score_str, widths[1]).replace(score_str, f'\033[0;32m{score_str}\033[0m' if score >= 70 else (f'\033[0;33m{score_str}\033[0m' if score >= 50 else f'\033[0;31m{score_str}\033[0m'))}"
-    )
-    ddp_lines.append("```")
-
-    embed.add_field(name="📊 DDP 量化指標", value="\n".join(ddp_lines), inline=False)
-
-    # 邏輯解釋
-    has_margin = report.get("has_margin_bonus", False)
-    rvol = report.get("rvol", 0.0)
-    logic_rows = [
-        f"1. 盈餘動能: 稀釋 EPS YoY 成長 {_ANSI_W}{eps_growth:.1f}%{_ANSI_0} > 15%。",
-        "2. 估值壓縮: 當前 TTM P/E ≤ 近 12 季 TTM P/E 的 25 分位。",
-        f"3. 前瞻預期: Forward P/E {_ANSI_W}{report['forward_pe']:.2f}{_ANSI_0} > 0 且 < TTM P/E (或 OCF>0)。",
-        "4. 動能確認: 營收成長加速"
-        + (f" {_ANSI_G}(+營業利益率升){_ANSI_0}" if has_margin else "")
-        + "。",
-        f"5. 市場資金: RVOL {_ANSI_W}{rvol:.2f}x{_ANSI_0}"
-        + (f" {_ANSI_G}(動能點火){_ANSI_0}" if rvol > 1.5 else " (量能平穩)")
-        + "。",
-    ]
-    _add_ansi_field_safely(embed, "🧐 量化篩選邏輯", _ansi_tree_lines(logic_rows))
-
-    embed.set_footer(text="Quantitative Research | 戴維斯雙擊引擎 v1.0")
+    embed.set_footer(text="Quantitative Research | 戴維斯雙擊引擎 v2.0")
     return embed
 
 

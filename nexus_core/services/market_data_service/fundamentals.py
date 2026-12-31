@@ -140,6 +140,32 @@ async def get_dividend_yield_strict(symbol: str) -> Optional[float]:
 _PE_PROFILE_CACHE_TTL: float = 24 * 3600.0
 _PE_PROFILE_NEGATIVE_CACHE_TTL: float = 30 * 60.0
 _pe_profile_cache: Any = BoundedCache(max_size=500)
+# 季度 P/B 歷史：只由 get_pe_ttm_profile 順手寫入，讀取端不得另打 Finnhub
+_pb_history_cache: Any = BoundedCache(max_size=500)
+
+
+def _positive_series(rows: Any) -> List[float]:
+    """Finnhub 季度序列 [{"v": ...}] → 有限且 > 0 的數值（維持原順序）。"""
+    values: List[float] = []
+    if isinstance(rows, list):
+        for row in rows:
+            try:
+                v = float(row["v"])
+            except (TypeError, ValueError, KeyError):
+                continue
+            if math.isfinite(v) and v > 0:
+                values.append(v)
+    return values
+
+
+def get_pb_history(symbol: str) -> List[float]:
+    """季度 P/B 歷史 [新→舊]；只讀快取，沒有或已過期回傳空清單。"""
+    symbol = _sanitize_ticker(symbol)
+    if symbol in _pb_history_cache:
+        history, expiry = _pb_history_cache[symbol]
+        if time.time() < expiry:
+            return list(cast(List[float], history))
+    return []
 
 
 async def get_pe_ttm_profile(
@@ -150,6 +176,7 @@ async def get_pe_ttm_profile(
     只保留有限且 > 0 的數值。Finnhub 呼叫失敗回傳 None（暫時性失敗）；
     呼叫成功但沒有資料回傳 (None, [])。成功快取 24 小時，空值／失敗 30 分鐘。
     不改動 get_basic_financials（該函式只保留 metric）。
+    同一回應的季度 P/B 序列順手寫入快取，供 get_pb_history 讀取。
     """
     symbol = _sanitize_ticker(symbol)
     now = time.time()
@@ -176,16 +203,12 @@ async def get_pe_ttm_profile(
         series = data.get("series") if isinstance(data, dict) else None
         quarterly = series.get("quarterly") if isinstance(series, dict) else None
         rows = quarterly.get("peTTM") if isinstance(quarterly, dict) else None
-        history: List[float] = []
-        if isinstance(rows, list):
-            for row in rows:
-                try:
-                    v = float(row["v"])
-                except (TypeError, ValueError, KeyError):
-                    continue
-                if math.isfinite(v) and v > 0:
-                    history.append(v)
-        result = (current, history)
+        result = (current, _positive_series(rows))
+        pb_history = _positive_series(
+            quarterly.get("pb") if isinstance(quarterly, dict) else None
+        )
+        if pb_history:
+            _pb_history_cache[symbol] = (pb_history, now + _PE_PROFILE_CACHE_TTL)
     except Exception as e:
         logger.warning(f"[{symbol}] Finnhub 本益比歷史失敗: {e}")
         result = None
