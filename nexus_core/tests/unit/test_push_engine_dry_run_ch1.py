@@ -55,6 +55,7 @@ from market_analysis.push_engine.sto_cap import (
 from services.account_snapshot import AccountSnapshot, RotationLeg
 from services.core_rotation_service import RotationMarketContext, UserAllocation
 from services.core_rotation_target_tracker import FundingLedger
+from services.dte5_wall_service import EntryWall
 from services.push_engine_ch1_inputs import Ch1MarketSnapshot, EdgePinNoise
 from services.push_engine_ch4_pathc_inputs import PathCMarketData
 from tests.unit.test_push_engine_dry_run import Harness, M, at, h
@@ -235,6 +236,10 @@ class Ch1Harness:
         )
         self.sizing_error: Optional[BaseException] = None
         self.sizing_calls: list[tuple[str, date, bool]] = []
+        # DTE>=5 牆位替身：預設與快照的 call_wall 相同；測缺牆／紙牆時覆寫
+        self.entry_wall: Optional[EntryWall] = None
+        self.entry_wall_calls: list[tuple[str, float]] = []
+        self.snapshot_walls: dict[str, Optional[float]] = {}
 
     async def _sizing(
         self, symbol: str, trade_date: date, *, need_daily: bool = True
@@ -256,7 +261,20 @@ class Ch1Harness:
     ) -> Ch1MarketSnapshot:
         self.loaded.append(symbol)
         self.include_skew.append(include_skew)
-        return snapshot(symbol, now_et, **self.snapshot_fields)
+        snap = snapshot(symbol, now_et, **self.snapshot_fields)
+        self.snapshot_walls[symbol] = snap.call_wall
+        return snap
+
+    async def _entry_wall(
+        self, symbol: str, spot: float, trade_date: date
+    ) -> EntryWall:
+        self.entry_wall_calls.append((symbol, spot))
+        if self.entry_wall is not None:
+            return self.entry_wall
+        wall = self.snapshot_walls.get(
+            symbol, self.snapshot_fields.get("call_wall", 110.0)
+        )
+        return EntryWall("MISSING") if wall is None else EntryWall("OK", wall)
 
     def _evaluate(
         self, inputs: Ch1Inputs, regime: Any, now: datetime
@@ -422,6 +440,7 @@ def c(h: Harness) -> Generator[Ch1Harness, None, None]:
     patches: list[Any] = [
         patch(f"{N}.get_all_watchlist", side_effect=env._watchlist),
         patch(f"{N}.load_ch1_market_snapshot", side_effect=env._load),
+        patch(f"{N}.load_entry_call_wall", side_effect=env._entry_wall),
         patch(f"{N}.evaluate_channel1", side_effect=env._evaluate),
         patch(f"{N}.load_account_snapshot", side_effect=env._account),
         patch(f"{N}.load_entry_sizing_inputs", side_effect=env._sizing),
@@ -669,6 +688,7 @@ async def test_shadow_entry_recorded_in_diagnostics_only(c: Ch1Harness) -> None:
     assert diag["status"] == "VETOED"
     assert diag["skew_percentile"] == 42.5
     assert diag["shadow"] == {
+        "wall_basis": "NEAR",
         "assumption": "UOA_PASSED",
         "status": "ENTRY",
         "stage": 1,

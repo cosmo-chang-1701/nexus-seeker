@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Optional
 
@@ -59,6 +59,9 @@ CH1_SKEW_PCTL_MAX: float = 90.0
 CH1_ADD_MIN_GAIN_RATIO: float = 1.01
 CH1_ADD_ATR15_MULT: float = 0.5
 CH1_STAGE3_WALL_BUFFER_PCT: float = 0.5
+# 探測「僅差牆位幾何」用的極遠牆倍數
+_PROBE_WALL_MULT: float = 1000.0
+_ROOM_WALL_MISSING = "DTE≥5 CallWall 缺值（fail-closed）"
 _EPS: float = 1e-9
 _INFO_STO_LABELS: dict[str, tuple[int, str]] = {
     "PENDING_NEXT_DAY_OI": (0, "STO 待次日 OI 驗證"),
@@ -104,6 +107,11 @@ class Ch1Inputs:
     sto_cap_records: tuple[StoCapRecord, ...] = ()
     session_vwap: Optional[float] = None
     has_heavy_put_bto: bool = False
+    # True：空間／上限／R/R 與回踩目標改用 `room_wall`（DTE>=5 CallWall）；
+    # `call_wall`／`new_call_wall` 仍供突破偵測（偽突破鎖、慢牛、段位條件）。
+    use_room_wall: bool = False
+    room_wall: Optional[float] = None
+    room_wall_gap: str = ""  # `room_wall` 缺值時的否決原因
 
 
 def _resolve_sto_cap(
@@ -356,29 +364,68 @@ def evaluate_channel1(
 
     回傳 BLOCKED（體制／時窗）、VETOED（鎖）、WATCH（回踩預熱／釘住雜訊）或 ENTRY。
     """
+    return _evaluate(inputs, regime, now, strict_mode=strict_mode, profile=profile)[0]
+
+
+def ch1_needs_room_wall(
+    inputs: Ch1Inputs,
+    regime: RegimeDecision,
+    now: datetime,
+    *,
+    strict_mode: bool = False,
+    profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+) -> bool:
+    """牆位以外的閘門是否全過（僅此時才值得載入 DTE>=5 CallWall）。
+
+    以極遠牆試算；False 時任何牆位都不可能得到 ENTRY／WATCH。
+    """
+    probe = replace(
+        inputs, use_room_wall=True, room_wall=inputs.spot * _PROBE_WALL_MULT
+    )
+    return _evaluate(probe, regime, now, strict_mode=strict_mode, profile=profile)[1]
+
+
+def _evaluate(
+    inputs: Ch1Inputs,
+    regime: RegimeDecision,
+    now: datetime,
+    *,
+    strict_mode: bool,
+    profile: RegimeRiskProfile,
+) -> tuple[EntryEvaluation, bool]:
+    """回傳（評估結果, 否決原因是否只剩幾何類）。"""
     i = inputs
     pin = _resolve_pin(i, now)
     if regime.regime != "A" or not regime.allow_channel1:
-        return _result(
-            i,
-            "BLOCKED",
-            [f"通道 1 僅限體制 A（目前 {regime.regime}）"],
-            [],
-            pin_noise=pin,
+        return (
+            _result(
+                i,
+                "BLOCKED",
+                [f"通道 1 僅限體制 A（目前 {regime.regime}）"],
+                [],
+                pin_noise=pin,
+            ),
+            False,
         )
     if not is_within(now, CONFIRMATION_WINDOW_ET):
-        return _result(
-            i,
-            "BLOCKED",
-            ["不在通道 1 進場時窗（11:30–15:20 ET）"],
-            [],
-            pin_noise=pin,
+        return (
+            _result(
+                i,
+                "BLOCKED",
+                ["不在通道 1 進場時窗（11:30–15:20 ET）"],
+                [],
+                pin_noise=pin,
+            ),
+            False,
         )
 
     stage = _stage_of(i.held_stage)
     if stage is None:
-        return _result(
-            i, "BLOCKED", ["已滿倉／段位無效，通道 1 不再加碼"], [], pin_noise=pin
+        return (
+            _result(
+                i, "BLOCKED", ["已滿倉／段位無效，通道 1 不再加碼"], [], pin_noise=pin
+            ),
+            False,
         )
     reasons: list[str] = []
     notes: list[str] = []
@@ -448,11 +495,13 @@ def evaluate_channel1(
     # 段位對應的目標牆：第二、三段以新 CallWall 計算空間與報酬。
     # 註：貼牆無空間鎖為前置否決，原文未排除第三段，故第三段維持套用。
     # 第三段的 0.5% 牆緩衝恆被 1.5% 牆距鎖涵蓋（冗餘但保留，對應 spec 兩條文字）。
-    wall = i.new_call_wall if stage >= 2 else i.call_wall
+    edge_wall = i.new_call_wall if stage >= 2 else i.call_wall
+    wall = i.room_wall if i.use_room_wall else edge_wall
     caps: list[float] = [
         v for v in (wall, hard_sto_cap) if v is not None and math.isfinite(v)
     ]
-    target_px = min(caps) if caps and _ok(wall) else None
+    # 近月牆缺值時偽突破鎖無法判定，故兩道牆都須有值
+    target_px = min(caps) if caps and _ok(wall) and _ok(edge_wall) else None
 
     # 偽突破鎖：尚未站上 CallWall 前，Skew 百分位 > 90 否決。
     lock_wall = (
@@ -478,9 +527,11 @@ def evaluate_channel1(
     risk: Optional[float] = None
     rr: Optional[float] = None
     stop: Optional[float] = None
-    if target_px is None or not math.isfinite(i.spot) or i.spot <= 0:
+    if i.use_room_wall and not _ok(i.room_wall):
+        reasons.append(i.room_wall_gap or _ROOM_WALL_MISSING)
+    elif target_px is None or not math.isfinite(i.spot) or i.spot <= 0:
         reasons.append("CallWall／現價缺失，無法計算空間")
-    else:
+    if target_px is not None and math.isfinite(i.spot) and i.spot > 0:
         reward = target_px - i.spot
         room_pct = reward / i.spot * 100.0
         if room_pct < min_room_pct - _EPS:
@@ -577,7 +628,7 @@ def evaluate_channel1(
             notes.append("strict 模式不適用回踩路徑")
         else:
             # 回踩目標同樣受已確認 STO 硬封頂上限約束（暫定警示／短週期不封頂）。
-            retest_wall = i.call_wall if stage == 1 else i.new_call_wall
+            retest_wall = wall
             if (
                 retest_wall is not None
                 and hard_sto_cap is not None
@@ -609,7 +660,7 @@ def evaluate_channel1(
                 status, watch_kind = "WATCH", "RETEST_AMBUSH"
             else:
                 notes.extend(retest.reasons)
-    return _result(
+    result = _result(
         i,
         status,
         reasons,
@@ -630,3 +681,4 @@ def evaluate_channel1(
         sto_cap_status=sto_cap_status,
         sto_cap_strike=sto_cap_strike,
     )
+    return result, not other

@@ -272,6 +272,7 @@ from services import escape_valve_service
 from services import push_engine_position_sync as position_sync
 from services.account_snapshot import load_account_snapshot
 from services.bounded_cache import BoundedCache
+from services.dte5_wall_service import load_entry_call_wall
 from services.hy_oas_service import get_hy_oas_state
 from services.intraday_scanner_gate import filter_scanner_users
 from services.llm_service import is_memory_safe
@@ -3075,17 +3076,43 @@ class PushEngineDryRunCog(commands.Cog):
         if spot is not None and entry_price is not None and spot > entry_price:
             initial_stop = await self._ch4_initial_stop(user_id, ch4_pos)
             atr_1d = await self._ch4_atr_1d(symbol)
-        be_decision = evaluate_ch4_breakeven_lock(
-            symbol,
-            entry_price,
-            spot,
-            meta.stop_price,
-            first_call_wall,
-            profile=profile,
-            trigger_gain_pct=ch4_breakeven_trigger_pct(ch4_pos.ch4_path, profile),
-            initial_stop_price=initial_stop,
-            atr_1d=atr_1d,
-        )
+
+        def _lock(wall: Optional[float]) -> ExitDecision:
+            return evaluate_ch4_breakeven_lock(
+                symbol,
+                entry_price,
+                spot,
+                meta.stop_price,
+                wall,
+                profile=profile,
+                trigger_gain_pct=ch4_breakeven_trigger_pct(ch4_pos.ch4_path, profile),
+                initial_stop_price=initial_stop,
+                atr_1d=atr_1d,
+            )
+
+        be_decision = _lock(first_call_wall)
+        # DTE>=5 第一道牆（進場價上方）：僅在「觸牆即會上移」時載入，且只在比現行牆位
+        # 更近時採用；缺值沿用現行牆位，保護只增不減
+        if (
+            not be_decision.should_act
+            and spot is not None
+            and entry_price is not None
+            and spot > entry_price
+            and _lock(spot).should_act
+        ):
+            entry_wall = await load_entry_call_wall(
+                symbol, entry_price, tick.trade_date
+            )
+            wall = entry_wall.call_wall
+            if wall is not None and (first_call_wall is None or wall < first_call_wall):
+                be_decision = _lock(wall)
+                be_decision = replace(
+                    be_decision,
+                    notes=(
+                        *be_decision.notes,
+                        f"第一 CallWall 基準：{entry_wall.basis}",
+                    ),
+                )
         if not be_decision.should_act or entry_price is None:
             return
         outcome = await self._emit_ch4_p0_once(

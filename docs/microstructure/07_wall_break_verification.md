@@ -156,7 +156,7 @@ T+1 定案為 CONFIRMED 的突破事件統一派發為「進場卡」：以 5 �
 
 #### 3.3.1 五道閘門（缺值與非有限值一律 fail-closed）
 
-$S$ 為評估快照現價，$W$ 為即時 CallWall，$A$ 為 $\text{ATR}_{15m}$。每股風險與停損：
+$S$ 為評估快照現價，$W$ 為 DTE ≥ 5 CallWall（`load_entry_call_wall`，見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.9.1；不是突破偵測用的 edge 即時 CallWall），$A$ 為 $\text{ATR}_{15m}$。每股風險與停損：
 $$
 R = \max(2.5\,A,\ 2.0\% \times S),\qquad \text{Stop} = S - R,\qquad s = R/S
 $$
@@ -172,6 +172,8 @@ $$
 | ④ | 新牆空間與 R/R | $W > S$、$A$ 可用、headroom $\ge 1.5\%$ 且 RR $\ge 1.50$ |
 | ⑤ | 停損寬度 | $s$ 可計算且落在 2.0%–8.0% |
 
+$W$ 只在閘門①②③⑤與 §3.3.2 結構核對全部通過時載入（`t1_needs_room_wall`）；未載入時閘門④記「未評估（其他閘門或結構核對未通過）」。載入後缺值或為紙牆時閘門④不通過（列出缺口原因並寫 log），只發 P2，不退回 edge 牆。
+
 併入閘門②的公共否決鎖：距財報 0–2 個美東日曆日；GEX 使用快取、年齡未知或超過 30 分鐘；$A$ 不可用；Max Pain 降級或缺失；現價相對 Max Pain 的偏離（以現價為分母，$(S-MP)/S$）超過 15%，痛點取 DTE ≥ 5 的第一個到期日（見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.9）；現價無效。
 
 數學註記：因 $R \ge 2.0\% \times S$ 恆成立，$s$ 的 2.0% 下限不可能被觸發，閘門⑤只有 8.0% 上限有實際作用。同理，RR $\ge 1.50$ 隱含 headroom $\ge 3.0\%$，閘門④的 1.5% 空間下限實際上不會單獨擋下任何案例。
@@ -183,7 +185,7 @@ $$
 
 #### 3.3.2 結構再核對
 
-閘門之外另行核對（不計入 5 道閘門，但未通過即不得發 P1）：現價 $\ge$ 舊牆，且即時 CallWall $>$ 舊牆；任一數值缺失視為無法核對。結算時的結構數值快照整體缺失（結算時計算失敗，或升級時 `t1_metrics_json` 缺漏、無法解析、schema 不符）時不發 P1；快照內個別欄位（舊牆 OI、GEX 比等）缺值不擋 P1，卡上顯示「缺值」。
+閘門之外另行核對（不計入 5 道閘門，但未通過即不得發 P1）：現價 $\ge$ 舊牆，且 edge 即時 CallWall $>$ 舊牆（突破偵測用牆，非 DTE ≥ 5 牆）；任一數值缺失視為無法核對。結算時的結構數值快照整體缺失（結算時計算失敗，或升級時 `t1_metrics_json` 缺漏、無法解析、schema 不符）時不發 P1；快照內個別欄位（舊牆 OI、GEX 比等）缺值不擋 P1，卡上顯示「缺值」。
 
 #### 3.3.3 資金試算、MDD 降檔、槽位與配置下限
 
@@ -219,13 +221,13 @@ $$
   1. 標的與階段：`{SYM}｜通道 1 右側第一段蓄力試單（目標百股 N% = N 股）`。
   2. 資金調度指令：籌資來源（使用現金與各檔賣出股數） → 限價買入 $q$ 股（佔總資金比例；提示下單後先更新持股與現金）。
   3. 硬停損單規格：成交後 30 秒內掛設單一張 STOP MARKET @ $\text{Stop}_{\text{final}}$（日線停損較緊時註明依據）。
-  4. 實算盈虧比與最大虧損：R/R、目標頂牆、空間、單筆最大止損與佔總資金比例、股數說明（建議股數與以 % NAV 表示的瓶頸）。
+  4. 實算盈虧比與最大虧損：R/R、目標 DTE≥5 頂牆、空間、單筆最大止損與佔總資金比例、股數說明（建議股數與以 % NAV 表示的瓶頸）。
   5. 合規確認標籤：零股禁開 CC 與 -3x 對沖｜當日准入推送計數（實際成交筆數請自行確認）｜`熔斷 X/3`｜現金情境｜通道 4 保留額度｜「同日停損鎖：無」｜非總經淨空窗｜**MDD 等級**（`正常`／`黃燈降檔 首段 15 股・單槽`／…）｜**通道 1 槽位**（`used/max`）｜**BOXX＋現金**（`xx.x%（下限 ≥ y%）`，下限為配置目標）｜整組計 1 筆主動交易；若限價落於 `$150–$265` 加註「**中價位效率標的（$150–$265）**」；無財報日加註「財報日未知（請自行確認）」。
-  6. 微觀結構與委託單：現價、Gamma Flip 與緩衝、Pin Magnet、新頂牆。
+  6. 微觀結構與委託單：現價、Gamma Flip 與緩衝、Pin Magnet、edge 新頂牆（標「近月」）與 DTE≥5 牆位基準（含彙總到期日）。
 - **P2（金色）**：標題「🟡 [P2 結構確認・暫列觀察名單] SYM（T+1 確認突破・不追價）」。判定為維持 100% BOXX、今日零下單。欄位為「🧪 T+1 結構定案（事實確認）」、「⛔ 阻擋進場硬鎖（命中 N 項否決條件）」與「📌 後續追蹤解鎖條件」（解鎖字樣為啟動右側第一段「上限 N 股」，N 不超過 MDD 等級股數與定股股數；閘門未過或無法定股時顯示 MDD 等級股數上限，定股為 0 股時改寫「股數依重估結果」）。
 
 **同日停損鎖與未接線欄位**：同日停損鎖已接線 `MODE_LIVE`（盤中偵測多單停損觸價即寫入日狀態，卡片評估時讀取；當日已觸發或狀態讀寫失敗皆 fail-closed 降為 P2）。實際成交筆數系統仍不追蹤，卡片請使用者自行確認；熔斷只依系統已認領的 P1 張數計算。
-**即期釘住標註（週四／週五）**：以 edge 的 `pin_noise`（契約見 [`../architecture/03_dual_service_and_proxy.md`](../architecture/03_dual_service_and_proxy.md) §2.6）呼叫 `classify_pin_noise`，比對對象為評估當下的即時 CallWall；判定規則見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.20（其與 STO Call DTE 0–2 桶 `WEEKLY_PIN_NOISE`／DTE 3–4 桶 `INTRAWEEK_PRESSURE`／DTE ≥ 5 `CONFIRMED_HARD_CAP` 之連動見同文件 §2.22）。四種狀態都**不影響閘門與 P1／P2 分級**：
+**即期釘住標註（週四／週五）**：以 edge 的 `pin_noise`（契約見 [`../architecture/03_dual_service_and_proxy.md`](../architecture/03_dual_service_and_proxy.md) §2.6）呼叫 `classify_pin_noise`，比對對象為評估當下的 edge 即時 CallWall；判定規則見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.20（其與 STO Call DTE 0–2 桶 `WEEKLY_PIN_NOISE`／DTE 3–4 桶 `INTRAWEEK_PRESSURE`／DTE ≥ 5 `CONFIRMED_HARD_CAP` 之連動見同文件 §2.22）。四種狀態都**不影響閘門與 P1／P2 分級**：
 - `NOISE`：P1 第 6 項附「Ex-Weekly 月線頂牆」與目標月線日期；P2 的結構定案欄多一行「即期釘住：當週 CallWall …｜剔除週選後月線 CallWall …」。
 - `UNKNOWN`：僅 P1 第 6 項附「即期釘住資料未知」（P2 不顯示）。缺 `pin_noise`、資料過期或不完整等都屬此類；微觀結構輸入整體讀取失敗時，週四／週五同樣視為 `UNKNOWN`。
 - `CLEAN`、`NOT_APPLICABLE`：不加任何文字。
@@ -244,7 +246,7 @@ $$
 - 每位使用者每個 ET 日最多 `T1_DAILY_P1_CAP` = 3 張 P1，上限判斷與寫入為同一條 SQL（T+1 自身的第二道防線）。
 - **與推播引擎共用換倉額度**：T+1 屬非通道 4。P1 須同時滿足共用計數（`push_engine_daily_state` 之 `DRY_RUN` 列）小於現金情境上限（A = 1、B = 2，缺值按 A；見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §5.2），否則降為 P2；共用計數讀取失敗同樣不發 P1。送出前以 `claim_active_trade` 原子認領，認領失敗或寫入例外即不推播；`notify()` 回傳 `False` 才以 `release_active_trade` 退回，`notify()` 拋例外時 DM 可能已入列，保留認領（寧可多算）。P1 卡第 5 項顯示 `熔斷 X/3`、情境與通道 4 保留額度。
 - P1 已發過的事件不再補發觀察卡。
-- **進場卡帳本**：P1 卡送達後寫一列 `push_engine_entry_cards`（`source = T1_P1`、通道 1 第 1 段），含進場限價、**停損價、股數**、突破當下的新 Call Wall 與原突破牆；寫入失敗只記警告。通道 1 的浮盈加碼判定讀取此列作為首批卡（[`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.27）；缺停損或股數的列（持倉同步自 `wall_break_t1_sent` 鏡像者）不會放行加碼。
+- **進場卡帳本**：P1 卡送達後寫一列 `push_engine_entry_cards`（`source = T1_P1`、通道 1 第 1 段），含進場限價、**停損價、股數**、突破當下的 edge 新 Call Wall 與原突破牆；寫入失敗只記警告。通道 1 的浮盈加碼判定讀取此列作為首批卡（[`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.27）；缺停損或股數的列（持倉同步自 `wall_break_t1_sent` 鏡像者）不會放行加碼。
 - 每日去重鍵：P1 為 `push_live_t1_p1_{uid}_{SYM}_{YYYYMMDD}`；`FUND` 觀察卡（升級、撞上限或確認期內全閘門通過結算）為 `push_live_t1_fund_{uid}_{SYM}_{YYYYMMDD}`；其餘結算 P2 為 `push_live_t1_p2_{uid}_{SYM}_{YYYYMMDD}`（日期皆為事件日；統一納管於 `database/cache.py` 之 `push_live_` 每日清理白名單）。
 - `DispatchRecord`：P1 為 `ENTRY`／`TRUE_BREAKOUT_T1_P1`／`WALL_BREAK_T1_P1`（`exposure_ratio` 取自標題的 N%／100）；P2 為 `INFO`／`TRUE_BREAKOUT_T1_P2`／`WALL_BREAK_T1_P2`。
 - `WALL_BREAK_ALERT_ENABLED` 關閉時只蒐集資料，不認領、不推播；使用者同時關閉 `push_engine_p1_entry` 與 `push_engine_p2_watch` 時同樣不認領（僅開啟其一者，對應等級才推送，另一等級在寫入前擋下且不認領）。

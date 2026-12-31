@@ -11,7 +11,7 @@ import logging
 import math
 import time as time_module
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Optional
 
@@ -66,6 +66,7 @@ from market_analysis.wall_break_entry import (
     build_t1_card,
     evaluate_t1_entry_gates,
     plan_t1_funding,
+    t1_needs_room_wall,
     t1_sized_shares,
 )
 from models.schemas import WatchlistEvaluation
@@ -78,6 +79,7 @@ from services.core_rotation_service import (
     resolve_user_allocation,
 )
 from services.core_rotation_target_tracker import record_target_key
+from services.dte5_wall_service import load_entry_call_wall
 from services.entry_sizing_service import load_entry_sizing_inputs
 from services.hy_oas_service import get_hy_oas_state
 from services.push_engine_ch1_inputs import load_ch1_market_snapshot
@@ -327,7 +329,7 @@ async def evaluate_t1_market(
     micro = await _load_micro(sym, now_et, spot, call_wall)
     flip, magnet = _flip_and_magnet(sym, evaluation, symbol_gex, spot)
     earnings_date, earnings_failed = await _load_earnings(sym, evaluation, today)
-    return evaluate_t1_entry_gates(
+    return await _decide_with_room_wall(
         T1MarketInputs(
             symbol=sym,
             now=now_et,
@@ -352,8 +354,29 @@ async def evaluate_t1_market(
             pin_status=micro.pin_status,
             ex_weekly_call_wall=micro.ex_weekly_call_wall,
             monthly_expiry=micro.monthly_expiry,
-        )
+        ),
+        today,
     )
+
+
+_ROOM_WALL_NOT_LOADED = "DTE≥5 頂牆空間與 R/R 未評估（其他閘門或結構核對未通過）"
+
+
+async def _decide_with_room_wall(inp: T1MarketInputs, today: date) -> T1EntryDecision:
+    """空間與 R/R 以 DTE>=5 CallWall 判定；僅在其他閘門全過時載入期權鏈。"""
+    inp = replace(inp, use_room_wall=True, room_wall_gap=_ROOM_WALL_NOT_LOADED)
+    spot = inp.spot
+    if spot is not None and t1_needs_room_wall(inp):
+        entry = await load_entry_call_wall(inp.symbol, spot, today)
+        if entry.gap:
+            logger.info(f"[{inp.symbol}] T+1 不出准入卡：{entry.gap}")
+        inp = replace(
+            inp,
+            room_wall=entry.call_wall,
+            room_wall_gap=entry.gap,
+            room_wall_basis=entry.basis,
+        )
+    return evaluate_t1_entry_gates(inp)
 
 
 async def _load_mdd_level(user_id: int, today: date) -> Optional[str]:

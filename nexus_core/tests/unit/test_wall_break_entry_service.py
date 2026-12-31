@@ -26,6 +26,7 @@ from market_analysis.regime_profile import (
 from market_analysis.wall_break import T1StructureMetrics
 from market_analysis.wall_break_entry import T1EntryDecision
 from tests.unit.test_wall_break_entry import funding_sources, t1_snapshot
+from services.dte5_wall_service import EntryWall
 from services.wall_break_entry_service import (
     _load_entry_profile,
     build_t1_user_card,
@@ -77,6 +78,8 @@ def sources(**over: Any) -> Iterator[None]:
         _LOOKUP: AsyncMock(return_value=date(2027, 2, 1)),
         _MDD: AsyncMock(return_value=SimpleNamespace(state="NORMAL")),
         f"{_M}._read_p1_symbols": lambda user_id: [],
+        # DTE>=5 牆位預設與 `_decide` 的 edge 牆相同
+        f"{_M}.load_entry_call_wall": AsyncMock(return_value=EntryWall("OK", 106.0)),
     }
     mocks.update(over)
     with ExitStack() as stack:

@@ -156,6 +156,14 @@ flowchart TD
 
 ---
 
+### 5.1 推播引擎使用的兩種 CallWall
+
+edge 的 CallWall 供突破偵測與牆位追蹤；推播引擎的進場空間、R/R、CC 賣出與保本鎖另用 core 自算的 DTE ≥ 5 CallWall（`services/dte5_wall_service.py`），缺值或紙牆時不出卡。兩者的分工、缺值處理與限制見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.9.1。`/x` 與雷達仍顯示最近到期日的牆。
+
+core 端 DTE ≥ 5 的 GEX 以每 1% 價格變動計（$\Gamma \times \text{OI} \times 100 \times S^2 \times 0.01$）；與 `thin_wall_threshold` 比較前須除以 $0.01$ 還原為本文件 §2 的原始尺度。
+
+---
+
 ## 6. 核心程式碼檔案路徑關聯
 
 - `nexus_core/market_analysis/index_microstructure.py`：
