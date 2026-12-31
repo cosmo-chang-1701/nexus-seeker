@@ -18,33 +18,32 @@ Long Call 衛星模組是建立於 [推播引擎 v2.2](11_push_engine_v22.md) �
 
 ### 1.2 適用市場環境與雙軌額度分級
 
-本模組複用推播引擎第二層體制路由器（`router.py`）的體制定義（`A`／`B`／`C`／`UNKNOWN`），但加上信用利差（HY OAS）與日內額度防火牆，並依 `guard_profile`（`regime_profile.py`）連動額度檔位與 MDD 黃燈門檻：
+本模組複用推播引擎第二層體制路由器（`router.py`）的體制定義（`A`／`B`／`C`／`UNKNOWN`），但加上信用利差（HY OAS）節流閥層級、極端防禦逃生閥與日內額度防火牆，並依 `guard_profile`（`regime_profile.py`）連動額度檔位與 MDD 黃燈門檻：
 
 | 體制狀態 | `guard_profile` 模式 | 閘門檔位（`Tier`） | 單筆上限（% NAV） | 總槽位上限（% NAV） | 最多同時持有檔數 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Regime A**（現貨 $\ge$ Gamma Flip） | 擴張版（跑贏大盤積極模式，`AGGRESSIVE`） | `FULL` | `2.0%` | `3.0%` | `2` 檔 |
 | **Regime A**（現貨 $\ge$ Gamma Flip） | 基準版（保守模式，`CONSERVATIVE` 或未知） | `FULL` | `1.0%` | `1.5%` | `1` 檔 |
 | **Regime B**（現貨 $<$ Gamma Flip，未達體制 C） | 基準版或擴張版 | `HALF` | `1.0%` | `1.5%` | `1` 檔 |
+| **Regime A／B** 且 HY OAS 🟡 `CAUTION` | 任意 | `HALF` | `1.0%` | `1.5%` | `1` 檔 |
+| HY OAS 🟠 `REDUCE`／🔴 `SYSTEMIC`／不可用，或逃生閥啟動／未知 | 任意 | `CLOSED` | `0%`（無額度） | `0%`（無額度） | `0` 檔 |
 | **Regime C**（深層破位三重硬鎖）或 **UNKNOWN** | 任意 | `CLOSED` | `0%`（無額度） | `0%`（無額度） | `0` 檔 |
 
 ---
 
 ## 2. 數學模型與量化推導
 
-### 2.1 市況閘門與 HY OAS 分級
+### 2.1 市況閘門、HY OAS 層級與逃生閥
 
-令觀測日為 $d_{\text{obs}}$、當日美東日期為 $d_{\text{today}}$，資料年齡為 $\Delta d = (d_{\text{today}} - d_{\text{obs}}).\text{days}$。高收益債利差（HY OAS，單位 bps）分級函式 `classify_hy_oas` 定義為：
+HY OAS 不另設 bps 級距，一律沿用 [節流閥狀態機](../macro_sentiment/01_macro_escape_top_matrix.md) 的生效層級 `effective_throttle_tier(effective_tier, hysteresis_locked)`（`hy_oas_throttle.py`；🟢 卻遲滯鎖定視為 `REDUCE`）。`resolve_long_call_hy_tier` 在下列情形回傳不可用（`None`）：狀態缺值、`data_available = False`、層級或鎖定旗標非法、從未觀測，或觀測日 $d_{\text{obs}}$（`last_fred_date`）相對當日美東日期的年齡 $\Delta d < 0 \;\lor\; \Delta d > 5$。
 
-$$
-\text{HyLevel} = \begin{cases}
-\text{UNKNOWN}, & \text{bps} \le 0 \;\lor\; \text{bps 無效} \;\lor\; d_{\text{obs}} \text{ 無效} \;\lor\; \Delta d < 0 \;\lor\; \Delta d > 5 \\
-\text{RED}\ (\text{🔴}), & \text{bps} \ge 500.0 \\
-\text{ORANGE}\ (\text{🟠}), & 400.0 \le \text{bps} < 500.0 \\
-\text{GREEN}\ (\text{🟢}), & 0 < \text{bps} < 400.0
-\end{cases}
-$$
+| 生效層級 | 閘門結果 |
+| :--- | :--- |
+| 🟢 `NORMAL` | 依體制：A → `FULL`、B → `HALF` |
+| 🟡 `CAUTION` | 一律 `HALF`（單筆 1.0%／總 1.5%／1 檔） |
+| 🟠 `REDUCE`、🔴 `SYSTEMIC`、不可用 | `CLOSED` |
 
-僅當 $\text{HyLevel} = \text{GREEN}$ 時 HY OAS 閘門放行；`ORANGE`、`RED` 與 `UNKNOWN` 一律封鎖。
+逃生閥輸入 `escape_valve_active` 僅在為 `False` 時放行；`True` 或未知一律 `CLOSED`。呼叫端由 `get_escape_valve_entry_block` 換算（`None` → `False`，其餘含讀取失敗 → `True`）。
 
 MDD 紅線判定（`_mdd_blocks`）以容差 $\varepsilon = 10^{-9}$ 檢核：
 
@@ -78,6 +77,20 @@ $$
 6. **禁止攤平（開倉過濾）**：若同標的已持有 Long Call（`has_open_long_call = True`），必須已知既有部位權利金損益且 $\text{PnL}_{\text{open}} \ge 0$；虧損中（$< 0$）或損益未知禁止加碼／攤平。
 
 ### 2.3 權利金額度與選約口數計算
+
+**到期日硬下限**：$\text{DTE} < 45$ 一律淘汰並回報代碼 `BLOCKED_DTE_UNDER_45`（`LongCallScreenResult.blocked_codes`），不得降級為破例；不影響 CC（`25–35 DTE`）與既有 Long Call 舊倉的出場規則。
+
+**履約價上限**：令 $W_5$ 為 DTE $\ge 5$ CallWall（`dte5_wall.py`），$M_{\text{neg}}$ 為現價上方負 Gamma 泥淖價位（存在時）。合約須滿足
+
+$$
+K \le \begin{cases} \min(W_5,\; M_{\text{neg}}) + \varepsilon, & \text{現價上方有泥淖} \\ W_5 + \varepsilon, & \text{無泥淖} \end{cases}
+$$
+
+$W_5$ 缺值或 $\le 0$、泥淖有無未知、有泥淖但價位無效、或標示無泥淖卻帶有價位，一律淘汰。三者由呼叫端傳入（`dte5_call_wall`、`has_overhead_neg_gamma_swamp`、`neg_gamma_swamp_strike`），未傳入即視為未知。
+
+> **解讀待使用者確認**：原文規格寫「履約價 `<=` 負 Gamma 泥淖 / `DTE >= 5 CallWall`」，本實作取兩者較低者 $\min(W_5,\; M_{\text{neg}})$；此為實作解讀，尚未經使用者確認。
+>
+> **接線注意**：`index_microstructure.find_overhead_negative_gex_swamp` 對「沒有泥淖」與「缺資料」（空的 GEX 分布或現價 $\le 0$）都回傳 `(0.0, 0.0)`。呼叫端必須自行區分：缺資料傳 `has_overhead_neg_gamma_swamp = None`；確定沒有泥淖傳 `False` 且 `neg_gamma_swamp_strike = None`。另外該函式回傳的是現價上方負 GEX **最深**（絕對值最大）的履約價，不是距現價最近的一個。
 
 給定閘門回傳的 `caps`（單筆上限百分比 $p_{\text{trade}}$、總槽位上限百分比 $p_{\text{total}}$、最大檔數 $M$）、帳戶淨值 $\text{NAV}$、帳上純現金 $C_{\text{cash}}$、已持有 Long Call 權利金總額 $P_{\text{used}}$、已持有檔數 $K_{\text{open}}$ 與候選權利金 $P_{\text{cand}}$：
 
@@ -135,17 +148,17 @@ $$
 flowchart TD
     Start(["盤中評估觸發（尚未接線）"]) --> EntryWin{"is_within_long_call_entry_window<br/>10:45–11:15 ET？<br/>（D-S6-4 待決策衝突）"}
     EntryWin -- 否 --> EndSkip(["不評估進場"])
-    EntryWin -- 是 --> MktGate["evaluate_long_call_market_gate<br/>體制／VTS≤1.00／HY OAS<400／MDD正常／無同日停損／單日額度"]
+    EntryWin -- 是 --> MktGate["evaluate_long_call_market_gate<br/>體制／VTS≤1.00／HY OAS 🟢🟡／逃生閥未啟動／MDD正常／無同日停損／單日額度"]
 
     MktGate -- "紅線任一成立 → CLOSED" --> EndClosed(["封鎖新倉並回報全部理由"])
-    MktGate -- "Regime B → HALF (1.0%/1.5%/1檔)" --> SymFilter
-    MktGate -- "Regime A → FULL<br/>(積極 2.0%/3.0%/2檔；保守 1.0%/1.5%/1檔)" --> SymFilter
+    MktGate -- "Regime B 或 HY 🟡 → HALF (1.0%/1.5%/1檔)" --> SymFilter
+    MktGate -- "Regime A 且 HY 🟢 → FULL<br/>(積極 2.0%/3.0%/2檔；保守 1.0%/1.5%/1檔)" --> SymFilter
 
     SymFilter["evaluate_long_call_symbol_filters<br/>IVR<60、Skew≤85、財報>14d、<br/>淨GEX>0或跌深反轉、排除+8%貼牆/釘住、禁攤平"]
     SymFilter -- "任一不符 → passed=False" --> EndVeto(["標的濾網否決"])
     SymFilter -- "通過 → LONG_GAMMA / REVERSAL" --> Screen
 
-    Screen["screen_long_call_candidates<br/>單腿Call、DTE 60–120（<45淘汰）、<br/>Delta 0.45–0.65（<0.30破例≤0.25% NAV）"]
+    Screen["screen_long_call_candidates<br/>單腿Call、DTE 60–120（<45淘汰）、<br/>履約價≤DTE≥5牆／負Gamma泥淖、<br/>Delta 0.45–0.65（<0.30破例≤0.25% NAV）"]
     Screen -- "無合格合約" --> EndNoOpt(["無推薦合約"])
     Screen -- "排序取 best" --> Budget
 
@@ -185,9 +198,7 @@ flowchart TD
 | 常數名稱 | 數值 / 門檻 | 單位 / 型別 | 決策代號與物理意涵 | 程式碼檔案路徑 |
 | :--- | :--- | :--- | :--- | :--- |
 | `LONG_CALL_VTS_MAX` | `1.0`（引用 `REGIME_C_MIN_VTS_EXCLUSIVE`） | `float`（比率） | `D-S6-2`：VTS $\le 1.00$ 才可開倉（$> 1.00$ 期限倒掛封鎖） | `nexus_core/market_analysis/push_engine/long_call_gate.py` |
-| `LONG_CALL_HY_OAS_ORANGE_BPS` | `400.0` | `float`（bps） | `D-S6-1`：HY OAS 🟠 下限（$400\text{–}499$ bps 封鎖） | `nexus_core/market_analysis/push_engine/long_call_gate.py` |
-| `LONG_CALL_HY_OAS_RED_BPS` | `500.0` | `float`（bps） | `D-S6-1`：HY OAS 🔴 下限（$\ge 500$ bps 封鎖） | `nexus_core/market_analysis/push_engine/long_call_gate.py` |
-| `LONG_CALL_HY_STALE_DAYS` | `5` | `int`（日曆天） | `D-S6-1`：HY OAS 觀測日逾 5 天視為缺值（`UNKNOWN`） | `nexus_core/market_analysis/push_engine/long_call_gate.py` |
+| `LONG_CALL_HY_STALE_DAYS` | `5` | `int`（日曆天） | `D-S6-1`：HY OAS 節流閥 `last_fred_date` 逾 5 天視為不可用 | `nexus_core/market_analysis/push_engine/long_call_gate.py` |
 | `LONG_CALL_MDD_YELLOW_STATES` | `{"YELLOW_COOLDOWN", "RED_LOCKOUT"}` | `frozenset[str]` | `D-S6-12`：MDD 黃／紅燈封鎖狀態集（僅 `NORMAL` 放行） | `nexus_core/market_analysis/push_engine/long_call_gate.py` |
 | `LONG_CALL_FULL_PER_TRADE_PCT_NAV` | `2.0` | `float`（% NAV） | `D-S6-2`：FULL＋擴張版（積極模式）單筆權利金上限 | `nexus_core/market_analysis/push_engine/long_call_gate.py` |
 | `LONG_CALL_FULL_TOTAL_PCT_NAV` | `3.0` | `float`（% NAV） | `D-S6-2`：FULL＋擴張版（積極模式）總槽位上限 | `nexus_core/market_analysis/push_engine/long_call_gate.py` |
@@ -206,6 +217,7 @@ flowchart TD
 | `LONG_CALL_DTE_MAX` | `120` | `int`（日曆天） | `D-S6-9`：推薦新倉最大 DTE（含端點） | `nexus_core/market_analysis/push_engine/long_call_contract_screen.py` |
 | `LONG_CALL_DTE_HARD_MIN` | `45` | `int`（日曆天） | `D-S6-9`：低於此 DTE 一律淘汰（45–59 不推薦新倉） | `nexus_core/market_analysis/push_engine/long_call_contract_screen.py` |
 | `LONG_CALL_DTE_TARGET` | `90` | `int`（日曆天） | `D-S6-9`：選約排序目標 DTE（次要鍵 $|\text{DTE} - 90|$） | `nexus_core/market_analysis/push_engine/long_call_contract_screen.py` |
+| `LONG_CALL_BLOCKED_DTE_UNDER_45` | `"BLOCKED_DTE_UNDER_45"` | `str` | DTE $< 45$ 淘汰代碼 | `nexus_core/market_analysis/push_engine/long_call_contract_screen.py` |
 | `LONG_CALL_DELTA_MIN` | `0.45` | `float`（Delta） | `D-S6-9`：一般選約最小 Delta（含端點，容差 $10^{-9}$） | `nexus_core/market_analysis/push_engine/long_call_contract_screen.py` |
 | `LONG_CALL_DELTA_MAX` | `0.65` | `float`（Delta） | `D-S6-9`：一般選約最大 Delta（含端點，容差 $10^{-9}$） | `nexus_core/market_analysis/push_engine/long_call_contract_screen.py` |
 | `LONG_CALL_DELTA_FLOOR` | `0.30` | `float`（Delta） | `D-S6-9`：低於此值為深價外（0.30–0.45 不推薦） | `nexus_core/market_analysis/push_engine/long_call_contract_screen.py` |
@@ -241,9 +253,9 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | 1 | **定位與單腿限制** | 僅單腿 `CALL`／`C`，排除 Put 與多腿；`long_call_contract_screen.py::_evaluate()` | **已實作（leaf）**；排程／推播**待接線** |
 | 2 | **開放體制** | 僅 Regime A（`FULL`）與 Regime B（`HALF`）開放；`C`／`UNKNOWN` 關閉；`long_call_gate.py::evaluate_long_call_market_gate()` | **已實作（leaf）**；`D-S6-2`（`PRE_CALIBRATION`） |
-| 3 | **關閉紅線** | 體制 `C`／`UNKNOWN`、VTS $> 1.00$、HY OAS $\ge 400$ bps／逾期 $> 5$ 日／缺值、MDD 黃／紅燈或回撤 $\le$ 守門黃燈線、同日長倉停損（或未知）；`long_call_gate.py` | **已實作（leaf）**；HY 門檻與過期天數**待決策 `D-S6-1`** |
+| 3 | **關閉紅線** | 體制 `C`／`UNKNOWN`、VTS $> 1.00$、HY OAS 🟠／🔴／不可用、逃生閥啟動或未知、MDD 黃／紅燈或回撤 $\le$ 守門黃燈線、同日長倉停損（或未知）；`long_call_gate.py` | **已實作（leaf）**；排程／推播**待接線** |
 | 4 | **時間與額度防火牆** | 單日 3 筆熔斷與非通道 4 上限（情境 A=1／B=2）**已在 `long_call_gate.py::_daily_quota_blocks()` 實作**；進場窗 `is_within_long_call_entry_window` 已實作 `[10:45, 11:15)` ET | 額度**已實作（leaf）**；進場窗與 `MOMENTUM_GAP_WINDOW_ET` 衝突**待接線／待決策 `D-S6-4`** |
-| 5 | **DTE** | `60–120` 推薦；`< 45` 一律淘汰；`45–59` 與 `> 120` 不推薦；排序貼近 `90`；`long_call_contract_screen.py` | **已實作（leaf）**；**待決策 `D-S6-9`**（`PRE_CALIBRATION`） |
+| 5 | **DTE** | `60–120` 推薦；`< 45` 一律淘汰（`BLOCKED_DTE_UNDER_45`）；`45–59` 與 `> 120` 不推薦；排序貼近 `90`；`long_call_contract_screen.py` | **已實作（leaf）**；**待決策 `D-S6-9`**（`PRE_CALIBRATION`） |
 | 6 | **Delta** | `0.45–0.65` 推薦；`0.30–0.45` 與 `> 0.65` 不推薦；`< 0.30` 深價外預設淘汰，破例須 `allow_deep_otm_exception=True` 且權利金 $\le 0.25\%$ NAV 並排在一般合約之後；排序貼近 `0.55` | **已實作（leaf）**；**待決策 `D-S6-9`**（`PRE_CALIBRATION`） |
 | 7 | **波動率與情緒濾網** | `IVR < 60`、Skew 百分位 $\le 85$（$> 90$ 結構背離）、距財報 `0–14` 日曆天封鎖；`long_call_gate.py::evaluate_long_call_symbol_filters()` | **已實作（leaf）**；**待決策 `D-S6-6`／`D-S6-7`／`D-S6-8`** |
 | 8 | **微觀結構濾網** | 淨 GEX $> 0$（`LONG_GAMMA`）或跌深反轉（`m65 > 0` 且 `momentum_d > momentum_d_prev` 且 `momentum_d <= 0`，`REVERSAL`）；排除當日漲幅 $> +8.0\%$ 且貼近 CallWall（$\le 1.5\%$）或週選釘住雜訊者 | **已實作（leaf）**；**待決策 `D-S6-6`／`D-S6-7`／`D-S6-8`** |
@@ -257,7 +269,7 @@ flowchart TD
 
 ### 5.2 邊界條件與 Fail-Closed 原則
 
-1. **全輸入清洗**：`None`、`bool`（在 Python 中為 `int` 子類別）、`NaN`、`+inf`、`-inf` 在三個模組皆被 `_valid_num`／`_finite`／`_valid` 嚴格拒絕，不當 `0` 也不放行。`obs_date` 若傳入 `datetime`（為 `date` 子類別）會被顯式拒絕，避免與 `date` 混淆。
+1. **全輸入清洗**：`None`、`bool`（在 Python 中為 `int` 子類別）、`NaN`、`+inf`、`-inf` 在三個模組皆被 `_valid_num`／`_finite`／`_valid` 嚴格拒絕，不當 `0` 也不放行。`HyOasState.last_fred_date` 若為 `datetime`（為 `date` 子類別）會被顯式拒絕，避免與 `date` 混淆。
 2. **不短路收集理由**：`evaluate_long_call_market_gate`、`evaluate_long_call_symbol_filters` 與 `evaluate_long_call_exit` 皆跑完所有檢核並彙整全部理由，便於後續乾跑稽核診斷。
 3. **出場規則的不可判定隔離**：在 `evaluate_long_call_exit` 中，若單一規則所需輸入缺失（例如 `max_pain` 為 `None` 或 `mark_premium` 缺失），該規則回傳 `fired = None`（「不可判定」），**不會壓制其他已確定觸發的規則**（例如若硬停損或 CallWall 已確定觸發 `CLOSE_ALL`，整體仍採 `CLOSE_ALL`）；僅當沒有任何規則確定觸發、而至少有一條規則不可判定時，整體動作回傳 `UNKNOWN`。
 4. **深價外破例的雙重約束**：`screen_long_call_candidates` 在 `allow_deep_otm_exception=True` 下，若 `nav` 缺值或 $\le 0$，破例不成立；若單口權利金大於 $0.25\% \times \text{NAV}$，亦不成立。即使破例入選，排序鍵首項為 `1`（一般合約為 `0`），保證永遠排在所有一般合格合約之後。
@@ -268,7 +280,8 @@ flowchart TD
 | 項目 | 衝突／待決內容與差異說明 | 證據檔案路徑 |
 | :--- | :--- | :--- |
 | **進場窗與動能缺口期衝突（`D-S6-4`）** | `LONG_CALL_ENTRY_WINDOW_ET`（`10:45–11:15 ET`，冬令 `23:45–00:15`／夏令 `22:45–23:15 UTC+8`）完全落在 `silence_gate.py` 所封鎖的 `MOMENTUM_GAP_WINDOW_ET`（`10:15–11:30 ET`）之內。未來接線時須由使用者決策 `D-S6-4`：是為 Long Call 在靜默防火牆新增進場窗例外，或是將進場窗延後至 `11:30 ET` 確認期。出場排程窗則直接沿用 `FIRST_ROUND_EXECUTION_WINDOW_ET`（`10:00–10:15 ET`），屬靜默防火牆白名單（`SCHEDULED_EXECUTION`／`EXIT`）。 | `nexus_core/market_analysis/push_engine/long_call_gate.py`、`clock.py`、`silence_gate.py` |
-| **HY OAS 閘門與 `01` 宏觀文件並存** | [`01_macro_escape_top_matrix.md`](../macro_sentiment/01_macro_escape_top_matrix.md) §2.7 規範 `/market` 面板上的高收益債利差（FRED `BAMLH0A0HYM2`，由 `services/credit_spread_service.py` 抓取）「僅呈現，不接任何閘門」。本規格**首次將 HY OAS 接為僅限 Long Call 衛星模組的專屬閘門**（`GREEN < 400`／`ORANGE 400–499`／`RED ≥ 500` bps），不影響 `01` 文件所描述之 `/market` 面板、`recession_warning`、`short_gamma_critical` 與現貨通道 1／2／3／4；兩者並存。 | `docs/macro_sentiment/01_macro_escape_top_matrix.md`、`nexus_core/services/credit_spread_service.py`、`long_call_gate.py` |
+| **HY OAS 閘門沿用節流閥層級** | Long Call 不再使用自有的 400／500 bps 級距，改用 [`01_macro_escape_top_matrix.md`](../macro_sentiment/01_macro_escape_top_matrix.md) 節流閥的生效層級（見 §2.1）；`/market` 面板的顯示色階不影響本閘門。 | `nexus_core/market_analysis/hy_oas_throttle.py`、`long_call_gate.py` |
+| **第 2 批進場規則（未決，未實作）** | 原文規格要求分兩批進場（積極模式各 $\le 1.0\%$、保守／體制 B／HY 🟡 各 $\le 0.5\%$），第 2 批禁攤平，須回測正 GEX `PutWall`／`HVN` 後重站 `Session VWAP` 且無 IV 倒掛／紅線。目前只有單筆與總槽位上限及虧損中禁止加碼；分批上限與回測條件**尚未定義實作方式**。 | `nexus_core/market_analysis/push_engine/long_call_gate.py` |
 | **現金情境非通道 4 上限差異** | `long_call_gate.py` 共用 `silence_gate.py` 之 `CASH_SCENARIO_NON_CH4_CAP`（`A: 1`、`B: 2`）與 `DAILY_CIRCUIT_BREAKER_MAX_TRADES = 3`（**已在 gate leaf 實作**）。差別在於 `silence_gate.py` 對 `cash_scenario=None` 按情境 A 放行，而 Long Call 閘門對 `cash_scenario` 缺值採 fail-closed 直接封鎖。 | `nexus_core/market_analysis/push_engine/silence_gate.py`、`long_call_gate.py` |
 | **MDD 門檻與額度隨 `guard_profile` 連動** | `long_call_gate.py` 依 `guard_profile` 決定兩件事：(1) `_mdd_blocks` 採用 `guard_profile.mdd_yellow_dd`（基準版 `-6.5%`／擴張版 `-10.0%`）；(2) `caps_for_tier` 僅在 `FULL` 且為擴張版（跑贏大盤積極模式）時給予 `2.0% / 3.0% / 2 檔`，保守模式或 `HALF` 一律為 `1.0% / 1.5% / 1 檔`。 | `nexus_core/market_analysis/regime_profile.py`、`long_call_gate.py` |
 | **Max Pain 30% 斷路與「痛點嚴重過熱」** | 當 Max Pain 偏離現價 $> 30\%$ 觸發斷路器時，`max_pain.py` 將 `max_pain` 設為 `None` 並寫入 `circuit_breaker_triggered=True`（S3 UI 與乾跑 `data_gaps` 呈現為「痛點嚴重過熱」，見 [預期波幅與最大痛點規格](../valuation_pricing/02_expected_move_and_max_pain.md) §5.1.1）。因 `max_pain` 為 `None`，`long_call_exits.py::_full_tp()` 目前會將 Max Pain 過熱規則判為「不可判定」（有其他規則觸發則不壓制，無其他觸發則整體回 `UNKNOWN`）；第二波接線時須把斷路器旗標與偏離符號納入轉接層設計。 | `nexus_core/market_analysis/sentiment/max_pain.py`、`docs/valuation_pricing/02_expected_move_and_max_pain.md`、`long_call_exits.py` |
@@ -285,7 +298,7 @@ flowchart TD
 
 ## 6. 核心程式碼檔案路徑關聯
 
-- `nexus_core/market_analysis/push_engine/long_call_gate.py`：`classify_hy_oas()`、`caps_for_tier()`、`evaluate_long_call_market_gate()`、`evaluate_long_call_budget()`、`evaluate_long_call_symbol_filters()`、`is_within_long_call_entry_window()`（市況閘門、額度、標的濾網與進場窗純函式 leaf）。
+- `nexus_core/market_analysis/push_engine/long_call_gate.py`：`resolve_long_call_hy_tier()`、`caps_for_tier()`、`evaluate_long_call_market_gate()`、`evaluate_long_call_budget()`、`evaluate_long_call_symbol_filters()`、`is_within_long_call_entry_window()`（市況閘門、額度、標的濾網與進場窗純函式 leaf）。
 - `nexus_core/market_analysis/push_engine/long_call_contract_screen.py`：`screen_long_call_candidates()`、`LongCallCandidate`、`LongCallPick`、`LongCallScreenResult`（單腿 Call 選約篩選、深價外破例、排序與口數計算純函式 leaf）。
 - `nexus_core/market_analysis/push_engine/long_call_exits.py`：`premium_pnl_pct()`、`is_add_or_roll_down_allowed()`、`evaluate_long_call_exit()`、`next_first_round_window()`、`LongCallPositionInputs`、`LongCallExitDecision`（持倉出場規則與次日首輪執行窗計算純函式 leaf）。
 - `nexus_core/market_analysis/push_engine/clock.py`：`MOMENTUM_GAP_WINDOW_ET`、`FIRST_ROUND_EXECUTION_WINDOW_ET`、`to_et()`。
@@ -295,6 +308,7 @@ flowchart TD
 - `nexus_core/market_analysis/mdd_guard.py`：`STATE_NORMAL`、`STATE_YELLOW`、`STATE_RED`。
 - `nexus_core/market_analysis/sentiment/skew_taxonomy.py`：`SKEW_DIVERGENCE_HIGH_PERCENTILE`、`SKEW_HIGH_DEFENSE_PERCENTILE`。
 - `nexus_core/market_analysis/sentiment/max_pain.py`：`get_unified_max_pain()`（30% 斷路器、`circuit_breaker_triggered`、`breaker_deviation_pct`）。
-- `nexus_core/services/credit_spread_service.py`：FRED `BAMLH0A0HYM2`（HY OAS）抓取與快取。
+- `nexus_core/market_analysis/hy_oas_throttle.py`：`HyOasState`、`effective_throttle_tier()`（HY OAS 節流閥層級）。
+- `nexus_core/market_analysis/push_engine/dte5_wall.py`：DTE $\ge 5$ CallWall 純函式（呼叫端取得後傳入選約篩選）。
 - `nexus_core/database/portfolio.py`：`get_user_portfolio()`、`get_all_portfolio()`（第二波擬讀取之既有期權持倉來源）。
 - `nexus_core/tests/unit/test_long_call_gate.py`、`nexus_core/tests/unit/test_long_call_contract_screen.py`、`nexus_core/tests/unit/test_long_call_exits.py`：三個 leaf 模組的單元測試。

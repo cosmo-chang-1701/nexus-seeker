@@ -9,6 +9,11 @@ from typing import Any
 import pytest
 
 from cogs.embed_builders import market_embeds
+from market_analysis.hy_oas_throttle import (
+    HY_OAS_UNAVAILABLE_STATE,
+    INITIAL_HY_OAS_STATE,
+    HyOasState,
+)
 from market_analysis.push_engine import long_call_gate as g
 from market_analysis.push_engine import router
 from market_analysis.regime_profile import (
@@ -23,12 +28,18 @@ NAN = float("nan")
 INF = float("inf")
 
 
+def hy_state(**kw: Any) -> HyOasState:
+    base: dict[str, Any] = dict(last_fred_date=OBS)
+    base.update(kw)
+    return dataclasses.replace(INITIAL_HY_OAS_STATE, **base)
+
+
 def mkt(**kw: Any) -> g.LongCallMarketInputs:
     base: dict[str, Any] = dict(
         regime="A",
         vts_ratio=0.9,
-        hy_oas_bps=350.0,
-        hy_oas_obs_date=OBS,
+        hy_state=hy_state(),
+        escape_valve_active=False,
         mdd_level="NORMAL",
         rolling_30d_mdd=-0.01,
         has_long_stopout_today=False,
@@ -72,8 +83,6 @@ def test_is_aggressive_compares_profile_equality() -> None:
 
 # ── 常數釘住 ─────────────────────────────────────────────────────────────
 def test_constants_pinned() -> None:
-    assert g.LONG_CALL_HY_OAS_ORANGE_BPS == market_embeds._HY_OAS_YELLOW_BPS
-    assert g.LONG_CALL_HY_OAS_RED_BPS == market_embeds._HY_OAS_RED_BPS
     assert g.LONG_CALL_HY_STALE_DAYS == market_embeds._CREDIT_SPREAD_STALE_DAYS
     assert g.LONG_CALL_VTS_MAX == router.REGIME_C_MIN_VTS_EXCLUSIVE == 1.0
     assert (
@@ -94,49 +103,13 @@ def test_wall_room_constant_pinned() -> None:
     assert g.LONG_CALL_WALL_MIN_ROOM_PCT == CH1_WALL_MIN_ROOM_PCT
 
 
-# ── HY 分級 ──────────────────────────────────────────────────────────────
-@pytest.mark.parametrize(
-    "bps,expected",
-    [
-        (399.9, "GREEN"),
-        (400.0, "ORANGE"),
-        (499.9, "ORANGE"),
-        (500.0, "RED"),
-        (700.0, "RED"),
-    ],
-)
-def test_classify_hy_boundaries(bps: float, expected: str) -> None:
-    assert g.classify_hy_oas(bps, OBS, TODAY) == expected
-
-
-@pytest.mark.parametrize("bad", [None, NAN, INF, -INF, True])
-def test_classify_hy_invalid_bps(bad: Any) -> None:
-    assert g.classify_hy_oas(bad, OBS, TODAY) == "UNKNOWN"
-
-
-def test_classify_hy_missing_obs_date() -> None:
-    assert g.classify_hy_oas(350.0, None, TODAY) == "UNKNOWN"
-
-
-def test_classify_hy_stale_6_days() -> None:
-    assert g.classify_hy_oas(350.0, TODAY - timedelta(days=6), TODAY) == "UNKNOWN"
-
-
-def test_classify_hy_5_days_ok() -> None:
-    assert g.classify_hy_oas(350.0, TODAY - timedelta(days=5), TODAY) == "GREEN"
-
-
-def test_classify_hy_future_obs_unknown() -> None:
-    assert g.classify_hy_oas(350.0, TODAY + timedelta(days=1), TODAY) == "UNKNOWN"
-
-
 # ── 市況閘門：tier ───────────────────────────────────────────────────────
 AGG = REGIME_PROFILE_AGGRESSIVE
 
 
 def test_full_tier() -> None:
     r = g.evaluate_long_call_market_gate(mkt(), guard_profile=AGG)
-    assert r.tier == "FULL" and r.reasons == () and r.hy_level == "GREEN"
+    assert r.tier == "FULL" and r.reasons == () and r.hy_tier == "NORMAL"
     assert r.caps == g.LongCallCaps(2.0, 3.0, 2) and r.profile == "AGGRESSIVE"
 
 
@@ -275,26 +248,58 @@ def test_regime_unknown_closed(bad: Any) -> None:
     assert r.tier == "CLOSED" and any("體制未知" in x for x in r.reasons)
 
 
-def test_hy_orange_closed() -> None:
-    r = g.evaluate_long_call_market_gate(mkt(hy_oas_bps=412.0))
-    assert r.tier == "CLOSED" and r.hy_level == "ORANGE"
-    assert any("HY OAS 412 bps（🟠 400–499）" in x for x in r.reasons)
+@pytest.mark.parametrize("regime", ["A", "B"])
+@pytest.mark.parametrize("locked", [True, False])
+def test_hy_caution_half_caps(regime: str, locked: bool) -> None:
+    state = hy_state(effective_tier="CAUTION", hysteresis_locked=locked)
+    r = g.evaluate_long_call_market_gate(
+        mkt(regime=regime, hy_state=state), guard_profile=AGG
+    )
+    assert r.tier == "HALF" and r.caps == HALF_CAPS and r.hy_tier == "CAUTION"
 
 
-def test_hy_red_closed() -> None:
-    r = g.evaluate_long_call_market_gate(mkt(hy_oas_bps=520.0))
-    assert r.tier == "CLOSED" and r.hy_level == "RED"
+@pytest.mark.parametrize("tier", ["REDUCE", "SYSTEMIC"])
+def test_hy_reduce_systemic_closed(tier: str) -> None:
+    r = g.evaluate_long_call_market_gate(mkt(hy_state=hy_state(effective_tier=tier)))
+    assert r.tier == "CLOSED" and r.caps is None and r.hy_tier == tier
+    assert any("HY OAS" in x for x in r.reasons)
 
 
-@pytest.mark.parametrize("bad", [None, NAN, True])
-def test_hy_missing_closed(bad: Any) -> None:
-    r = g.evaluate_long_call_market_gate(mkt(hy_oas_bps=bad))
-    assert r.tier == "CLOSED" and r.hy_level == "UNKNOWN"
+def test_hy_normal_but_locked_is_reduce() -> None:
+    r = g.evaluate_long_call_market_gate(mkt(hy_state=hy_state(hysteresis_locked=True)))
+    assert r.tier == "CLOSED" and r.hy_tier == "REDUCE"
 
 
-def test_hy_stale_closed() -> None:
-    r = g.evaluate_long_call_market_gate(mkt(hy_oas_obs_date=TODAY - timedelta(days=6)))
-    assert r.tier == "CLOSED" and r.hy_level == "UNKNOWN"
+@pytest.mark.parametrize(
+    "state",
+    [
+        None,
+        HY_OAS_UNAVAILABLE_STATE,
+        INITIAL_HY_OAS_STATE,
+        hy_state(data_available=False),
+        hy_state(effective_tier="garbage"),
+        hy_state(hysteresis_locked=None),
+        hy_state(last_fred_date=TODAY - timedelta(days=6)),
+        hy_state(last_fred_date=TODAY + timedelta(days=1)),
+        hy_state(last_fred_date=datetime(2026, 12, 16)),
+    ],
+)
+def test_hy_unavailable_closed(state: Any) -> None:
+    r = g.evaluate_long_call_market_gate(mkt(hy_state=state))
+    assert r.tier == "CLOSED" and r.hy_tier is None
+    assert any("HY OAS 狀態不可用" in x for x in r.reasons)
+
+
+def test_hy_5_days_old_still_available() -> None:
+    state = hy_state(last_fred_date=TODAY - timedelta(days=5))
+    assert g.evaluate_long_call_market_gate(mkt(hy_state=state)).tier == "FULL"
+
+
+@pytest.mark.parametrize("value,text", [(True, "啟動中"), (None, "未知"), (0, "未知")])
+def test_escape_valve_closed(value: Any, text: str) -> None:
+    r = g.evaluate_long_call_market_gate(mkt(escape_valve_active=value))
+    assert r.tier == "CLOSED" and r.caps is None
+    assert any("逃生閥" in x and text in x for x in r.reasons)
 
 
 @pytest.mark.parametrize("lvl", ["YELLOW_COOLDOWN", "RED_LOCKOUT"])
@@ -368,9 +373,7 @@ def test_stopout_none_closed() -> None:
 
 
 def test_reasons_collected_not_short_circuited() -> None:
-    r = g.evaluate_long_call_market_gate(
-        mkt(regime="C", vts_ratio=1.5, hy_oas_bps=600.0)
-    )
+    r = g.evaluate_long_call_market_gate(mkt(regime="C", vts_ratio=1.5, hy_state=None))
     assert len(r.reasons) >= 3
 
 
@@ -679,15 +682,6 @@ def test_module_has_no_io_imports() -> None:
         "date.today",
     ):
         assert banned not in src
-
-
-def test_hy_datetime_obs_unknown() -> None:
-    assert g.classify_hy_oas(350.0, datetime(2026, 12, 16, 0, 0), TODAY) == "UNKNOWN"
-
-
-@pytest.mark.parametrize("bps", [0.0, -5.0])
-def test_hy_nonpositive_unknown(bps: float) -> None:
-    assert g.classify_hy_oas(bps, OBS, TODAY) == "UNKNOWN"
 
 
 @pytest.mark.parametrize("bad", [1, "yes"])
