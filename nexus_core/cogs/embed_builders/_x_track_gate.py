@@ -48,6 +48,9 @@ _REASON_GEX_STALE: str = "GEX 沿用舊快照"
 _NAME_EARNINGS: str = "財報"
 _BADGE_OPTION_CACHE: str = "期權快取"
 _BADGE_IV_FAILED: str = "IV 抓取失敗：僅停開新單腿期權，現貨不受影響"
+# 進場檢核頁籤未被阻擋時的獨立提示，以及取代開倉建議的文字
+IV_FAILED_NOTE: str = f"ℹ️ {_BADGE_IV_FAILED}"
+TEXT_IV_OPTION_HALT: str = "⏸ 停開新單腿期權（IV 抓取失敗）"
 _STOP_CAP_EPS: float = 1e-9
 
 
@@ -211,6 +214,8 @@ class TrackGateVerdict:
     momentum_reason: Optional[str]
     # 僅資訊提示，不影響 blocked／label
     info_badges: tuple[str, ...] = ()
+    # IV 抓取失敗：不影響 blocked／現貨判定，只停開新單腿期權
+    iv_failed: bool = False
 
     def line(self) -> str:
         text = f"🚦 判定: {self.label}"
@@ -460,7 +465,8 @@ def evaluate_track_gate(inp: TrackGateInput) -> TrackGateVerdict:
     else:
         label = _LABEL_TRACK
     badges: list[str] = []
-    if _iv_failed(inp):
+    iv_failed = _iv_failed(inp)
+    if iv_failed:
         badges.append(_BADGE_IV_FAILED)
     if inp.ignore_option_cache and inp.iv_source == "STORED_IV" and not inp.intraday:
         badges.append(_BADGE_OPTION_CACHE)
@@ -470,4 +476,5 @@ def evaluate_track_gate(inp: TrackGateInput) -> TrackGateVerdict:
         label=label,
         momentum_reason=momentum,
         info_badges=tuple(badges),
+        iv_failed=iv_failed,
     )

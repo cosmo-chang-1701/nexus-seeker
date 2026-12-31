@@ -9,7 +9,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 import pytest
 
-from cogs.embed_builders._x_track_gate import TrackGateVerdict
+from cogs.embed_builders import portfolio_embeds as pe
+from cogs.embed_builders._x_track_gate import (
+    IV_FAILED_NOTE,
+    TEXT_IV_OPTION_HALT,
+    TrackGateVerdict,
+)
 from cogs.embed_builders.portfolio_embeds import create_entry_rules_embed
 from cogs.embed_builders.squeeze_entry_embeds import create_squeeze_entry_embed
 from cogs.unified_terminal.symbol_view import SymbolHubView
@@ -27,7 +32,9 @@ def _text(embed: discord.Embed) -> str:
     return "\n".join([embed.description or ""] + [str(f.value) for f in embed.fields])
 
 
-def _squeeze(status: str, gate_note: Optional[str]) -> discord.Embed:
+def _squeeze(
+    status: str, gate_note: Optional[str], iv_failed: bool = False
+) -> discord.Embed:
     result = SimpleNamespace(
         status=status,
         tier=2,
@@ -44,6 +51,7 @@ def _squeeze(status: str, gate_note: Optional[str]) -> discord.Embed:
         entry_price=101.0,
         stop_loss=95.0,
         gate_note=gate_note,
+        iv_failed=iv_failed,
     )
 
 
@@ -109,12 +117,16 @@ def test_main_panel_stores_its_verdict(over: dict[str, Any], blocked: bool) -> N
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("blocked", [True, False])
-async def test_tab_callback_passes_note_only_when_blocked(blocked: bool) -> None:
+@pytest.mark.parametrize("iv_failed", [True, False])
+async def test_tab_callback_passes_note_only_when_blocked(
+    blocked: bool, iv_failed: bool
+) -> None:
     verdict = TrackGateVerdict(
         blocked=blocked,
         reasons=("非農 1.7d",) if blocked else (),
         label="⏸ 觀察名單" if blocked else "✅ 追蹤名單",
         momentum_reason=None,
+        iv_failed=iv_failed,
     )
     view = SymbolHubView(symbol="NET", user_id=123, bot=MagicMock())
     view.base_data = {"symbol": "NET", "price": 101.0, "track_gate_verdict": verdict}
@@ -145,3 +157,64 @@ async def test_tab_callback_passes_note_only_when_blocked(blocked: bool) -> None
     assert builder.call_args.kwargs["gate_note"] == (
         verdict.line() if blocked else None
     )
+    assert builder.call_args.kwargs.get("iv_failed", False) is iv_failed
+
+
+def test_squeeze_tab_iv_failed_keeps_spot_verdict() -> None:
+    plain = _squeeze("ENTRY", None)
+    embed = _squeeze("ENTRY", None, iv_failed=True)
+    assert embed.description == IV_FAILED_NOTE
+    assert embed.color == plain.color == discord.Color.green()
+    assert [f.value for f in embed.fields] == [f.value for f in plain.fields]
+    # 阻擋時判定行本身已含徽章，不重複
+    assert _squeeze("ENTRY", _NOTE, iv_failed=True).description == _NOTE
+
+
+@pytest.mark.parametrize(
+    "strategy, directive",
+    [("LEFT_SIDE", "輕度 ITM/ATM Call 買進"), ("SHORT_SIDE", "Long Put (輕度 OTM)")],
+)
+def test_entry_rules_tab_iv_failed_halts_option_suggestion(
+    strategy: str, directive: str
+) -> None:
+    embed = create_entry_rules_embed(
+        "NET",
+        True,
+        [f"條件六✅：IVR=20.0% -> {directive}"],
+        trading_strategy=strategy,
+        structure_directive=directive,
+        iv_failed=True,
+    )
+    # 📖 欄位是靜態規則定義，不算當下建議
+    text = "\n".join(
+        str(f.value) for f in embed.fields if str(f.name).startswith(("🔐", "🎯"))
+    )
+    assert embed.description == IV_FAILED_NOTE
+    assert directive not in text
+    assert text.count(TEXT_IV_OPTION_HALT) == 2
+    assert "✅ 全數通過" in text
+
+
+def _panel(iv_source: str, ivr: float = 45.0) -> str:
+    data = _live_data(iv_rank=ivr)
+    data["iv_data"].iv_source = iv_source
+    data["iv_data"].iv_rank = ivr
+    with patch.object(pe, "_cached_earnings_within_14d", return_value=False):
+        return _text(_render(data, INTRADAY, True))
+
+
+@pytest.mark.parametrize("iv_source", ["STORED_IV", "HV_PROXY"])
+def test_main_panel_iv_failed_halts_sell_put(iv_source: str) -> None:
+    text = _panel(iv_source)
+    assert f"賣 Put (16Δ): {TEXT_IV_OPTION_HALT}" in text
+    assert "賣 Put (16Δ): ✅" not in text
+    # 現貨擠壓判定不受影響
+    assert "🟢 可進場 T2" in text
+    assert "賣 Put (16Δ): ✅ 3 口" in _panel("LIVE_IV")
+
+
+def test_main_panel_iv_failed_drops_option_seller_advice() -> None:
+    assert "期權賣方策略保護" in _panel("LIVE_IV", ivr=95.0)
+    failed = _panel("HV_PROXY", ivr=95.0)
+    assert "期權賣方策略保護" not in failed
+    assert "建議縮小部位（停開新單腿期權）" in failed

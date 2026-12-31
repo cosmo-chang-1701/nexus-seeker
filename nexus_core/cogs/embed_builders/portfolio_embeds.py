@@ -88,6 +88,8 @@ from market_analysis.x_guards import (
     sto_tracking_note,
 )
 from cogs.embed_builders._x_track_gate import (
+    IV_FAILED_NOTE,
+    TEXT_IV_OPTION_HALT,
     TrackGateInput,
     evaluate_track_gate,
     events_within,
@@ -2347,6 +2349,8 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
             ):
                 # 財報前高 IV 是跳空風險而非可收租的權利金
                 advice = "財報跳空風險，縮小部位勿賣方收租"
+            elif verdict.iv_failed:
+                advice = "建議縮小部位（停開新單腿期權）"
             else:
                 advice = "建議縮小部位或使用期權賣方策略保護"
             unknown = "（IVR 累積中，無歷史分位）" if ivr_num is None else ""
@@ -2636,7 +2640,9 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
             detail = f"{notional}βΔ佔資金 {exposure}%"
             # 🚦 判定是唯一決策出口：閘門阻擋時口數照給，但不打綠勾
             head = (
-                f"⏸ 上限 {contracts} 口（全局判定：觀察名單｜{detail}）"
+                TEXT_IV_OPTION_HALT
+                if verdict.iv_failed
+                else f"⏸ 上限 {contracts} 口（全局判定：觀察名單｜{detail}）"
                 if verdict.blocked
                 else f"✅ {contracts} 口（{detail}）"
             )
@@ -2950,6 +2956,7 @@ def create_entry_rules_embed(
     target: Optional[float] = None,
     rr_ratio: Optional[float] = None,
     gate_note: Optional[str] = None,
+    iv_failed: bool = False,
 ) -> discord.Embed:
     """
     建構標的深度分析中心「🔐 進場鐵律檢核」頁籤 Embed。
@@ -2973,10 +2980,12 @@ def create_entry_rules_embed(
         缺值者顯示 N/A。`rr_ratio` 為 None 代表分母 <= 0 或缺資料，不代表 0。
     :param gate_note: 僅 `/x` 頁籤在全局 `🚦 判定` 阻擋時傳入（主面板同一行文字）：
         加註觀察名單、全數通過時拿掉綠勾。推播不傳，輸出不變。
+    :param iv_failed: 僅 `/x` 頁籤傳入。IV 抓取失敗時開倉建議改為停開新單腿期權；
+        未被阻擋時另附獨立提示。不影響綜合判定。
     """
     embed = NexusEmbed(
         title=f"🔐 {symbol} 進場鐵律檢核 (Entry Ironclad Rules)",
-        description=gate_note,
+        description=gate_note or (IV_FAILED_NOTE if iv_failed else None),
         color=discord.Color.dark_magenta(),
         timestamp=datetime.now(timezone.utc),
     )
@@ -3013,6 +3022,13 @@ def create_entry_rules_embed(
         _add_ansi_field_safely(
             embed, "🔀 當前 Regime (交易策略：動態調整)", regime_lines
         )
+
+    if iv_failed and structure_directive:
+        six_rule_reasons = [
+            r.replace(structure_directive, TEXT_IV_OPTION_HALT)
+            for r in six_rule_reasons or []
+        ]
+        structure_directive = TEXT_IV_OPTION_HALT
 
     six_lines = ["```ansi"]
     if six_rule_reasons:

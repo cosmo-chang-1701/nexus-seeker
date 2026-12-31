@@ -12,6 +12,7 @@ import discord
 from cogs.embed_builders._core import NexusEmbed
 from cogs.embed_builders._ansi_utils import _render_aligned_table
 from cogs.embed_builders._embed_helpers import _add_ansi_field_safely
+from cogs.embed_builders._x_track_gate import IV_FAILED_NOTE
 from market_analysis.squeeze_entry.rules import MAX_STOP_WIDTH_PCT
 
 _TF_ORDER = ("W", "3D", "D", "65m", "15m", "5m")
@@ -122,6 +123,7 @@ def create_squeeze_entry_embed(
     route_lines: Optional[List[str]] = None,
     route_label: Optional[str] = None,
     max_stop_width_pct: float = MAX_STOP_WIDTH_PCT,
+    iv_failed: bool = False,
 ) -> discord.Embed:
     """`evaluation` 為 `squeeze_entry.SqueezeEvaluation`（duck typing 讀取）。
 
@@ -130,6 +132,8 @@ def create_squeeze_entry_embed(
 
     `route_label`（如「通道 4」）非 None 代表停損與寬度上限來自通道路由；否則標示
     為日線結構參考停損。`route_lines` 為通道路由檢核明細。
+
+    `iv_failed` 僅 `/x` 傳入：未被阻擋時附 IV 抓取失敗提示，現貨判定不變。
     """
     result = getattr(evaluation, "result", None)
     matrix = getattr(evaluation, "matrix", None) or {}
@@ -151,7 +155,7 @@ def create_squeeze_entry_embed(
     embed = NexusEmbed(
         title=f"🗜️ {symbol} 多時間框架擠壓進場檢核"
         + (" [資料不足/降級模式]" if no_data else ""),
-        description=gate_note,
+        description=gate_note or (IV_FAILED_NOTE if iv_failed else None),
         color=(
             discord.Color.green()
             if passed and not gate_note and not wide_stop

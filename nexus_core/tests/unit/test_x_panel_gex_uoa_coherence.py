@@ -76,7 +76,9 @@ def test_resolve_gex_expiry_expiry_day_after_settle_is_unknown() -> None:
 
 
 def test_kelly_header_and_seller_prerequisites() -> None:
-    text, names = _render(_mrvl_data())
+    d = _mrvl_data()
+    d["iv_data"].iv_source = "LIVE_IV"  # IV 抓取失敗會停開賣 Put
+    text, names = _render(d)
     assert _gex_present(names)
     # 盤後情境全局閘門阻擋：口數照給、不打綠勾
     assert "賣 Put (16Δ): ⏸ 上限 1 口（全局判定：觀察名單" in text

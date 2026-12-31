@@ -47,6 +47,7 @@ def test_negative_wall_gex_header_blocked() -> None:
 
 def test_event_only_header_pending() -> None:
     d = _mrvl_data()
+    d["iv_data"].iv_source = "LIVE_IV"
     d["catalysts"] = [
         SimpleNamespace(time="2026-10-09T12:30:00Z", event="CPI", tte_hours=20.0)
     ]
@@ -92,6 +93,7 @@ def test_compact_notional() -> None:
 
 def test_notional_on_limit_line() -> None:
     d = _mrvl_data()
+    d["iv_data"].iv_source = "LIVE_IV"
     d["price"] = 116.8
     d["quote"] = {"c": 116.8, "d": 0.0, "dp": 0.0, "pc": 116.8}
     d["kelly_sizing"] = OptimizationResult(
@@ -152,7 +154,8 @@ def test_high_iv_ivr60_earnings_no_seller_advice() -> None:
 
 
 def test_high_iv_without_earnings_old_text() -> None:
-    text = _high_iv(False)
+    # IVR 累積中不算 IV 抓取失敗；IVR 缺失會停開新單腿期權
+    text = _high_iv(False, iv_source="LIVE_IV", iv_history_count=1)
     assert _OLD_HIGH_IV_ADVICE in text and "勿賣方收租" not in text
 
 
