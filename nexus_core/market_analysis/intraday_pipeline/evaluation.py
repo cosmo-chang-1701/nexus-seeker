@@ -138,6 +138,12 @@ async def evaluate_watchlist_symbol(
         metrics.oi_pcr = None
 
     tactical = WatchlistRiskController.process_metrics(metrics)
+    # 風控路由給出的 CSP 句子；後續閘門只會追加警語，故須在背離閘門前移除
+    csp_guideline = (
+        tactical.action_guideline if tactical.scenario == "premium-harvest" else None
+    )
+    csp_route = tactical.sddm_route
+    gex_unknown = False
     symbol_gex = None
     # 更高優先級的鎖定指令是否已成立（基本面破滅強制清算 / 系統性流動性危機凍結）。
     # 後續的 Skew / 動能 / IV 背離閘門只能追加警語，不得整包覆寫。
@@ -207,6 +213,7 @@ async def evaluate_watchlist_symbol(
         # 個股 Net GEX 與牆位解析
         if is_hedging:
             symbol_gex = {}
+            gex_unknown = True
             net_gex = 0.0
             call_wall = 0.0
             put_wall = 0.0
@@ -216,6 +223,14 @@ async def evaluate_watchlist_symbol(
             net_gex = float(gex_dict.get("net_gex") or 0.0)
             call_wall = float(gex_dict.get("call_wall") or 0.0)
             put_wall = float(gex_dict.get("put_wall") or 0.0)
+            # 缺值須看原始回應：`or 0.0` 之後無法分辨「缺值」與「0」
+            raw_net_gex = gex_dict.get("net_gex")
+            gex_unknown = (
+                isinstance(raw_net_gex, bool)
+                or not isinstance(raw_net_gex, (int, float))
+                or not math.isfinite(raw_net_gex)
+                or _safe_positive_float(gex_dict.get("put_wall")) is None
+            )
             raw_prev_cw = _safe_positive_float(gex_dict.get("previous_call_wall"))
             if raw_prev_cw is None:
                 raw_prev_cw = _safe_positive_float(
@@ -341,7 +356,30 @@ async def evaluate_watchlist_symbol(
                     tactical.sddm_route = "SHIELD 網格防禦 (負 Gamma 踩踏)"
 
     except Exception as e:
+        gex_unknown = True
         logger.warning(f"評估市場 Regime 與 GEX 時發生錯誤: {e}")
+
+    # 賣 Put 禁令：負 Gamma、跌破 Put Wall、GEX 未知或財報鎖定窗口內一律不建議 CSP。
+    # 僅在 CSP 句子仍存在時替換；護城河清算／系統性流動性危機已整段覆寫者不動。
+    if csp_guideline and csp_guideline in tactical.action_guideline:
+        ban_reasons: list[str] = []
+        if gex_unknown:
+            ban_reasons.append("GEX 資料缺失")
+        else:
+            if net_gex < 0:
+                ban_reasons.append("負 Gamma，Net GEX < 0")
+            if put_wall > 0 and metrics.current_price < put_wall:
+                ban_reasons.append("現價低於 Put Wall")
+        if earnings_lockout:
+            ban_reasons.append("財報 14 日內")
+        if ban_reasons:
+            tactical.action_guideline = tactical.action_guideline.replace(
+                csp_guideline, f"⛔ 禁賣 Put，觀望（{'、'.join(ban_reasons)}）。"
+            )
+            tactical.scenario = "wait"
+            tactical.hedge_instruction = None
+            if tactical.sddm_route == csp_route:
+                tactical.sddm_route = "WAIT (禁賣 Put - 觀望)"
 
     is_skew_exempt = is_long_gamma_sqz_callwall_exempt(
         symbol_gex.get("net_gex") if isinstance(symbol_gex, dict) else None,
@@ -428,7 +466,7 @@ async def evaluate_watchlist_symbol(
     # Momentum Vector Gate (SQZ MOM + Negative Gamma)
     if (
         symbol_gex
-        and symbol_gex.get("net_gex", 0.0) < 0
+        and (symbol_gex.get("net_gex") or 0.0) < 0
         and metrics.squeeze_momentum is not None
         and metrics.squeeze_momentum < 0
     ):

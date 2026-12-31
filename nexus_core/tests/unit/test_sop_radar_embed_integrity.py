@@ -115,7 +115,7 @@ def test_proxy_put_wall_displays_star_and_does_not_pollute_strategies() -> None:
     assert "(+) $120.0 / $90.0* (N/A)" in table
 
     # 3. IV 策略為適宜賣方，不得誤判為 🔴禁賣Put
-    assert "🟢適宜賣方" in table
+    assert "⚪GEX 資料不足" in table
     assert "🔴禁賣Put" not in table
 
     # 4. 戰術建議不得觸發跌破底牆、破位順向殺盤

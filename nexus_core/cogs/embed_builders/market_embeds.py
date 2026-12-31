@@ -388,6 +388,21 @@ def _extract_radar_gex_and_callwall_meta(
     return net_gex, call_wall, prev_call_wall, put_wall, reanchored_up
 
 
+def _radar_gex_unknown(r: Dict[str, Any]) -> bool:
+    """雷達列的 GEX 是否未知：標記缺值、原始 net_gex 缺值，或沒有有效的 PutWall。
+
+    不可用 `_extract_radar_gex_and_callwall_meta` 的 net_gex 判斷：缺值已被折成 0.0。
+    """
+    if r.get("gex_missing"):
+        return True
+    has_net_gex = any(
+        isinstance(src, dict) and _to_float_or_none(src.get("net_gex")) is not None
+        for src in (r.get("gex_profile_data"), r.get("gex_metrics"), r)
+    )
+    put_wall = _extract_radar_gex_and_callwall_meta(r)[3]
+    return not has_net_gex or put_wall <= 0.0
+
+
 def _extract_tf_state(
     psq_matrix: Any, tf: str
 ) -> tuple[Optional[float], Optional[str]]:
@@ -1783,6 +1798,15 @@ def build_radar_scan_embed(
                 or (put_wall > 0 and price_val > 0 and price_val < put_wall)
                 or (gamma_flip > 0 and price_val > 0 and price_val < gamma_flip)
             )
+            # 賣 Put 禁令：負 Gamma／GEX 未知／IVR 未知或 > 80／財報窗內
+            gex_unknown = _radar_gex_unknown(r)
+            put_sell_blocked = (
+                is_neg_gamma
+                or gex_unknown
+                or iv_rank_val is None
+                or iv_rank_val > 80.0
+                or _radar_earnings_within_window(r, r.get("iv_metrics"))
+            )
             raw_radar_cache_early = r.get("radar_cache")
             raw_radar_cache_dp = (
                 raw_radar_cache_early.get("dp")
@@ -2051,7 +2075,11 @@ def build_radar_scan_embed(
                     "call_wall_reanchored_up": (
                         False if weekly_dominated else reanchored_up_meta
                     ),
-                    "net_gex": net_gex_meta,
+                    # 缺值傳 None（不得以 0.0 冒充），建議函式才擋得住賣 Put
+                    "net_gex": None if gex_unknown else net_gex_meta,
+                    "earnings_lockout": _radar_earnings_within_window(
+                        r, r.get("iv_metrics")
+                    ),
                     "sqz_momentum": sqz_mom if not sqz_missing else None,
                     "is_sqz_expanding": is_sqz_expanding,
                     "market_regime": (
@@ -2327,7 +2355,7 @@ def build_radar_scan_embed(
                 )
             elif cw_capped:
                 cw_action = (
-                    "建議 Sell Put 獲利落袋"
+                    ("建議獲利落袋" if put_sell_blocked else "建議 Sell Put 獲利落袋")
                     if rule1_no_sto_veto
                     else "且偵測到 STO 物理封頂，禁止進場"
                 )
@@ -2565,6 +2593,10 @@ def build_radar_scan_embed(
                 iv_strategy_str = "⚪IVR 資料不足"
             elif earnings_soon:
                 iv_strategy_str = "⚠️財報事件期"
+            elif gex_unknown:
+                iv_strategy_str = "⚪GEX 資料不足"
+            elif iv_rank_val > 80.0:
+                iv_strategy_str = "⚠️高IV禁賣Put"
             elif pw_class == "助跌":
                 iv_strategy_str = "⚠️牆助跌"
             else:
@@ -2677,7 +2709,10 @@ def build_radar_scan_embed(
                 if not rule1_no_sto_veto:
                     tactical_adv = "⛔ 禁止進場：偵測到 STO 物理封頂，機構鎖死上方空間"
                 else:
-                    tactical_adv = f"🔴 ${call_wall:.1f} 物理封頂，Sell Put 獲利落袋"
+                    take_profit = (
+                        "獲利落袋" if put_sell_blocked else "Sell Put 獲利落袋"
+                    )
+                    tactical_adv = f"🔴 ${call_wall:.1f} 物理封頂，{take_profit}"
             elif put_wall > 0 and price_val < put_wall:
                 # 「護航網」必須有實質支撐：正 Gamma 深度或 DTE≥7 機構買盤。
                 # 過去另含「有 GEX profile」(幾乎恆真) 與「IVR<60 且期限結構正常」

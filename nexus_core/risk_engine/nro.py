@@ -10,6 +10,7 @@ class WatchlistRiskController:
     def process_metrics(metrics: EnhancedWatchlistMetrics) -> WatchlistTacticalPlan:
         dynamic_grid_step = round(metrics.atr_14 * 0.5, 2)
         plan = None
+        high_ivr_put_ban = False
 
         if metrics.current_price <= metrics.buy_price_phase2:
             plan = WatchlistTacticalPlan(
@@ -28,7 +29,7 @@ class WatchlistRiskController:
         elif (
             metrics.current_price <= metrics.buy_price_phase1
             and metrics.iv_rank is not None
-            and metrics.iv_rank > 65.0
+            and 65.0 < metrics.iv_rank <= 80.0
         ):
             plan = WatchlistTacticalPlan(
                 scenario="premium-harvest",
@@ -42,6 +43,26 @@ class WatchlistRiskController:
                 hidden_delta_risk=0.0,
                 hedge_instruction="觀察權利金擴張，等待更深支撐再決定是否轉現股。",
                 hedge_allocation_shares=0,
+                alert_level="yellow",
+            )
+        elif (
+            metrics.current_price <= metrics.buy_price_phase1
+            and metrics.iv_rank is not None
+            and metrics.iv_rank > 80.0
+        ):
+            high_ivr_put_ban = True
+            plan = WatchlistTacticalPlan(
+                scenario="wait",
+                sddm_route="WAIT (IV 高位 - 禁賣 Put)",
+                action_guideline=(
+                    f"IV Rank {metrics.iv_rank:.1f}% 超過 80%，禁賣 Put："
+                    "未持股觀望；已持股僅考慮 Covered Call。"
+                ),
+                dynamic_grid_step=dynamic_grid_step,
+                hidden_delta_risk=0.0,
+                hedge_instruction=None,
+                hedge_allocation_shares=0,
+                # 維持 yellow：alert_level 決定 UOA 是否刷新
                 alert_level="yellow",
             )
         else:
@@ -60,7 +81,7 @@ class WatchlistRiskController:
 
         if getattr(metrics, "iv_term_structure_status", None) == "Backwardation":
             backwardation_warning = " ⚠️ [IV Crush 警告] 期限結構呈現 Backwardation (倒掛)，短天期波動率定價極端昂貴，強烈建議避開單腿買方策略 (Long Call/Put) 避免開牌後遭波動率潰縮重擊。"
-            if plan.scenario == "premium-harvest":
+            if plan.scenario == "premium-harvest" or high_ivr_put_ban:
                 plan = WatchlistTacticalPlan(
                     scenario="wait",
                     sddm_route="WAIT (⚠️ 總經事件防禦期 - IV Backwardation)",
