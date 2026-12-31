@@ -37,6 +37,8 @@ def _dte(days: int) -> LongCallCandidate:
 def _run(
     *cands: LongCallCandidate, cap: Any = 1000.0, **kw: Any
 ) -> LongCallScreenResult:
+    kw.setdefault("dte5_call_wall", 120.0)
+    kw.setdefault("has_overhead_neg_gamma_swamp", False)
     return screen_long_call_candidates(cands or (BASE,), TODAY, cap, **kw)
 
 
@@ -209,3 +211,60 @@ def test_deep_otm_ranked_after_normal(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(lcs, "LONG_CALL_DELTA_TARGET", 0.29)
     r = _run(DEEP, _c(delta=0.65, strike=80.0), nav=1e9, allow_deep_otm_exception=True)
     assert [p.deep_otm_exception for p in r.ranked] == [False, True]
+
+
+# --- DTE 代碼與履約價上限 ---
+def test_blocked_dte_under_45_code() -> None:
+    r = _run(_dte(44))
+    assert r.blocked_codes == ("BLOCKED_DTE_UNDER_45",)
+    assert "BLOCKED_DTE_UNDER_45" in r.rejected_reasons[0]
+    assert _run(_dte(45)).blocked_codes == ()
+    mixed = _run(_dte(44), BASE)
+    assert mixed.best is not None and mixed.blocked_codes == ("BLOCKED_DTE_UNDER_45",)
+
+
+@pytest.mark.parametrize("wall,ok", [(100.0, True), (99.99, False), (101.0, True)])
+def test_strike_against_dte5_call_wall(wall: float, ok: bool) -> None:
+    r = _run(dte5_call_wall=wall)
+    assert (r.best is not None) is ok
+    if not ok:
+        assert "履約價高於DTE≥5 CallWall" in r.rejected_reasons[0]
+
+
+@pytest.mark.parametrize("swamp,ok", [(99.0, False), (100.0, True), (130.0, True)])
+def test_strike_against_neg_gamma_swamp(swamp: float, ok: bool) -> None:
+    r = _run(has_overhead_neg_gamma_swamp=True, neg_gamma_swamp_strike=swamp)
+    assert (r.best is not None) is ok
+    if not ok:
+        assert "負 Gamma 泥淖" in r.rejected_reasons[0]
+
+
+def test_swamp_does_not_relax_call_wall() -> None:
+    r = _run(
+        dte5_call_wall=99.0,
+        has_overhead_neg_gamma_swamp=True,
+        neg_gamma_swamp_strike=130.0,
+    )
+    assert r.best is None
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"dte5_call_wall": None},
+        {"dte5_call_wall": float("nan")},
+        {"dte5_call_wall": 0.0},
+        {"dte5_call_wall": True},
+        {"has_overhead_neg_gamma_swamp": None},
+        {"has_overhead_neg_gamma_swamp": True},
+        {"has_overhead_neg_gamma_swamp": True, "neg_gamma_swamp_strike": 0.0},
+        {"neg_gamma_swamp_strike": 99.0},
+    ],
+)
+def test_wall_inputs_fail_closed(kw: dict[str, Any]) -> None:
+    r = _run(**kw)
+    assert r.best is None and "fail-closed" in r.rejected_reasons[0]
+
+
+def test_wall_inputs_default_to_unknown() -> None:
+    assert screen_long_call_candidates((BASE,), TODAY, 1000.0).best is None

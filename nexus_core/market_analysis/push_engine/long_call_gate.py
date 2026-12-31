@@ -5,8 +5,9 @@
 無效，缺值永遠不當 0、未知永遠不放行。
 
 狀態：尚未接線（不推播、不改任何既有行為）。單日主動換倉額度（現金情境 A／B、
-總筆數（含通道 4））與 `has_long_stopout_today` 皆在市況閘門內判定；額度檔位由
-guard_profile 決定（擴張版＝跑贏大盤積極模式、基準版＝保守模式）。
+總筆數（含通道 4））、`has_long_stopout_today` 與逃生閥皆在市況閘門內判定；額度
+檔位由 guard_profile 決定（擴張版＝跑贏大盤積極模式、基準版＝保守模式），HY OAS
+一律沿用 `hy_oas_throttle.effective_throttle_tier` 的生效層級（不另設 bps 級距）。
 
 所有常數皆為 PRE_CALIBRATION，並對應使用者決策 D-S6-x 的建議預設（使用者可能在
 checkpoint 改值）。
@@ -19,6 +20,15 @@ from dataclasses import dataclass
 from datetime import date, datetime, time
 from typing import Literal, Optional
 
+from market_analysis.hy_oas_throttle import (
+    HY_OAS_TIERS,
+    TIER_CAUTION,
+    TIER_NORMAL,
+    HyOasState,
+    HyOasTier,
+    effective_throttle_tier,
+    tier_badge,
+)
 from market_analysis.push_engine.clock import to_et
 from market_analysis.push_engine.silence_gate import (
     CASH_SCENARIO_NON_CH4_CAP,
@@ -44,8 +54,6 @@ from market_analysis.sentiment.skew_taxonomy import (
 LONG_CALL_VTS_MAX: float = (
     REGIME_C_MIN_VTS_EXCLUSIVE  # PRE_CALIBRATION D-S6-2：VTS ≤ 1.00 才可開
 )
-LONG_CALL_HY_OAS_ORANGE_BPS: float = 400.0  # PRE_CALIBRATION D-S6-1：HY 🟠 下限
-LONG_CALL_HY_OAS_RED_BPS: float = 500.0  # PRE_CALIBRATION D-S6-1：HY 🔴 下限
 LONG_CALL_HY_STALE_DAYS: int = 5  # PRE_CALIBRATION D-S6-1：觀測日逾此日曆天視為缺值
 LONG_CALL_MDD_YELLOW_STATES: frozenset[str] = frozenset({STATE_YELLOW, STATE_RED})
 _MDD_NORMAL_STATE: str = STATE_NORMAL
@@ -79,7 +87,6 @@ LONG_CALL_WALL_MIN_ROOM_PCT: float = (
 # 與 clock.MOMENTUM_GAP_WINDOW_ET（10:15–11:30）重疊；靜默防火牆不在本 leaf 處理。
 LONG_CALL_ENTRY_WINDOW_ET: tuple[time, time] = (time(10, 45), time(11, 15))
 
-HyLevel = Literal["GREEN", "ORANGE", "RED", "UNKNOWN"]
 Tier = Literal["FULL", "HALF", "CLOSED"]
 
 
@@ -89,26 +96,27 @@ def _valid_num(x: object) -> bool:
 
 
 # ── HY OAS ───────────────────────────────────────────────────────────────
-def classify_hy_oas(
-    bps: Optional[float], obs_date: Optional[date], today: date
-) -> HyLevel:
-    """HY OAS 分級；缺值、非有限、觀測日缺／未來／逾期一律 UNKNOWN。"""
-    if not _valid_num(bps) or bps is None or bps <= 0:
-        return "UNKNOWN"
-    if (
-        obs_date is None
-        or isinstance(obs_date, datetime)
-        or not isinstance(obs_date, date)
-    ):
-        return "UNKNOWN"
+def resolve_long_call_hy_tier(
+    state: Optional[HyOasState], today: date
+) -> Optional[HyOasTier]:
+    """回傳 HY OAS 生效層級；None 代表不可用。
+
+    不可用：狀態缺值、讀取失敗（data_available=False）、層級或鎖定旗標非法、
+    從未觀測、觀測日為未來或逾 LONG_CALL_HY_STALE_DAYS 日曆天。
+    """
+    if not isinstance(state, HyOasState) or state.data_available is not True:
+        return None
+    if state.effective_tier not in HY_OAS_TIERS:
+        return None
+    if not isinstance(state.hysteresis_locked, bool):
+        return None
+    obs_date = state.last_fred_date
+    if isinstance(obs_date, datetime) or not isinstance(obs_date, date):
+        return None
     age = (today - obs_date).days
     if age < 0 or age > LONG_CALL_HY_STALE_DAYS:
-        return "UNKNOWN"
-    if bps >= LONG_CALL_HY_OAS_RED_BPS:
-        return "RED"
-    if bps >= LONG_CALL_HY_OAS_ORANGE_BPS:
-        return "ORANGE"
-    return "GREEN"
+        return None
+    return effective_throttle_tier(state.effective_tier, state.hysteresis_locked)
 
 
 # ── 市況閘門 ─────────────────────────────────────────────────────────────
@@ -153,25 +161,29 @@ class LongCallMarketInputs:
     silence_gate.DailyCounters.active_trades_today 相同；cash_scenario 缺值
     fail-closed（比 silence_gate 的「None 當 A」更嚴）。Long Call 開倉歸非通道 4
     額度，判定比照 silence_gate（熔斷與 non_ch4_cap 兩道）。
+
+    hy_state：HY OAS 節流閥狀態快照。escape_valve_active：極端防禦逃生閥是否限制
+    新倉（呼叫端由 `get_escape_valve_entry_block` 換算：None → False，其餘含讀取
+    失敗 → True）；僅 False 放行。
     """
 
     regime: Optional[Regime]
     vts_ratio: Optional[float]
-    hy_oas_bps: Optional[float]
-    hy_oas_obs_date: Optional[date]
+    hy_state: Optional[HyOasState]
     mdd_level: Optional[str]
     rolling_30d_mdd: Optional[float]
     has_long_stopout_today: Optional[bool]
     today: date
     active_trades_today: Optional[int] = None
     cash_scenario: Optional[str] = None  # "A" | "B"
+    escape_valve_active: Optional[bool] = None
 
 
 @dataclass(frozen=True)
 class LongCallGateResult:
     tier: Tier
     reasons: tuple[str, ...]
-    hy_level: HyLevel
+    hy_tier: Optional[HyOasTier]  # None 代表 HY OAS 不可用
     caps: Optional[LongCallCaps]
     profile: str
 
@@ -231,7 +243,10 @@ def evaluate_long_call_market_gate(
     *,
     guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> LongCallGateResult:
-    """市況閘門：收集所有紅線理由（不短路）。無任何理由才依體制給 FULL／HALF。"""
+    """市況閘門：收集所有紅線理由（不短路）。
+
+    無任何理由才給額度：HY OAS 🟢 依體制給 FULL／HALF；🟡 一律 HALF。
+    """
     reasons: list[str] = []
     regime = inputs.regime
 
@@ -251,16 +266,21 @@ def evaluate_long_call_market_gate(
         )
 
     # HY OAS
-    hy = classify_hy_oas(inputs.hy_oas_bps, inputs.hy_oas_obs_date, inputs.today)
-    bps = inputs.hy_oas_bps
-    if hy == "UNKNOWN":
+    hy = resolve_long_call_hy_tier(inputs.hy_state, inputs.today)
+    if hy is None:
         reasons.append(
-            f"HY OAS 缺值、無效或觀測日逾 {LONG_CALL_HY_STALE_DAYS} 日，視為未知，禁止新開 Long Call"
+            f"HY OAS 狀態不可用（缺值、讀取失敗或觀測日逾 {LONG_CALL_HY_STALE_DAYS} 日），"
+            "禁止新開 Long Call"
         )
-    elif hy == "ORANGE" and bps is not None:
-        reasons.append(f"HY OAS {bps:.0f} bps（🟠 400–499），禁止新開 Long Call")
-    elif hy == "RED" and bps is not None:
-        reasons.append(f"HY OAS {bps:.0f} bps（🔴 ≥500），禁止新開 Long Call")
+    elif hy not in (TIER_NORMAL, TIER_CAUTION):
+        reasons.append(f"HY OAS {tier_badge(hy)}，禁止新開 Long Call")
+
+    # 極端防禦逃生閥
+    if inputs.escape_valve_active is not False:
+        if inputs.escape_valve_active is True:
+            reasons.append("極端防禦逃生閥啟動中，禁止新開 Long Call")
+        else:
+            reasons.append("極端防禦逃生閥狀態未知，禁止新開 Long Call")
 
     # MDD
     reasons.extend(_mdd_blocks(inputs.rolling_30d_mdd, inputs.mdd_level, guard_profile))
@@ -286,7 +306,7 @@ def evaluate_long_call_market_gate(
         pname = REGIME_PROFILE_CONSERVATIVE.name
     if reasons:
         return LongCallGateResult("CLOSED", tuple(reasons), hy, None, pname)
-    tier: Tier = "FULL" if regime == "A" else "HALF"
+    tier: Tier = "FULL" if regime == "A" and hy == TIER_NORMAL else "HALF"
     return LongCallGateResult(tier, (), hy, caps_for_tier(tier, guard_profile), pname)
 
 

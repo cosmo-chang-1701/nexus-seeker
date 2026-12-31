@@ -5,7 +5,10 @@
 本模組不匯入 long_call_gate／long_call_exits；單筆上限由呼叫端傳入。
 
 規格（D-S6-9，均為 PRE_CALIBRATION）：
-- DTE 60–120（含端點）才推薦新倉；< 45 一律淘汰；45–59 與 > 120 不推薦新倉。
+- DTE 60–120（含端點）才推薦新倉；< 45 一律淘汰（代碼 BLOCKED_DTE_UNDER_45，
+  禁降級）；45–59 與 > 120 不推薦新倉。
+- 履約價須 ≤ DTE≥5 CallWall；現價上方有負 Gamma 泥淖時取兩者較低者為上限。
+  CallWall 缺值、泥淖有無未知或泥淖價位無效一律淘汰。牆位由呼叫端傳入。
 - Delta 0.45–0.65（含端點）才推薦；0.30–0.45 與 > 0.65 不推薦。
 - Delta < 0.30 為深價外，預設淘汰；僅在 allow_deep_otm_exception=True 且
   該筆權利金 ≤ NAV 的 0.25%（NAV 須為有限正數，否則破例不成立）時破例入選，且排在一般合約之後。
@@ -33,6 +36,7 @@ LONG_CALL_DELTA_FLOOR: float = 0.30
 LONG_CALL_DELTA_TARGET: float = 0.55
 LONG_CALL_DTE_TARGET: int = 90
 LONG_CALL_DEEP_OTM_EXCEPTION_MAX_PCT_NAV: float = 0.25
+LONG_CALL_BLOCKED_DTE_UNDER_45: str = "BLOCKED_DTE_UNDER_45"
 _EPS: float = 1e-9
 _SHARES_PER_CONTRACT: int = 100
 _CALL_TYPES: frozenset[str] = frozenset({"CALL", "C"})
@@ -67,6 +71,7 @@ class LongCallScreenResult:
     best: Optional[LongCallPick]
     ranked: tuple[LongCallPick, ...]
     rejected_reasons: tuple[str, ...]
+    blocked_codes: tuple[str, ...] = ()
 
 
 def _finite(value: object) -> Optional[float]:
@@ -85,12 +90,37 @@ def _label(c: LongCallCandidate) -> str:
     return f"{c.expiry.isoformat()} {s}"
 
 
+def _strike_ceiling(
+    dte5_call_wall: Optional[float],
+    has_swamp: Optional[bool],
+    swamp_strike: Optional[float],
+) -> tuple[Optional[float], str]:
+    """回傳 (履約價上限, 上限名稱)；上限不可判定時為 (None, 淘汰理由)。"""
+    wall = _finite(dte5_call_wall)
+    if wall is None or wall <= 0.0:
+        return None, "DTE≥5 CallWall 缺值或無效（fail-closed）"
+    if not isinstance(has_swamp, bool):
+        return None, "現價上方有無負 Gamma 泥淖未知（fail-closed）"
+    if not has_swamp:
+        if swamp_strike is not None:
+            return None, "負 Gamma 泥淖資料自相矛盾（fail-closed）"
+        return wall, "DTE≥5 CallWall"
+    swamp = _finite(swamp_strike)
+    if swamp is None or swamp <= 0.0:
+        return None, "負 Gamma 泥淖價位缺值或無效（fail-closed）"
+    if swamp < wall:
+        return swamp, "負 Gamma 泥淖"
+    return wall, "DTE≥5 CallWall"
+
+
 def _evaluate(
     c: LongCallCandidate,
     today: date,
     cap: float,
     nav: Optional[float],
     allow_exception: bool,
+    ceiling: Optional[float],
+    ceiling_name: str,
 ) -> tuple[Optional[LongCallPick], Optional[str]]:
     """回傳 (入選, None) 或 (None, 淘汰理由)。"""
     label = _label(c)
@@ -101,7 +131,10 @@ def _evaluate(
         return None, f"{label}：履約價缺值或無效"
     dte = (c.expiry - today).days
     if dte < LONG_CALL_DTE_HARD_MIN:
-        return None, f"{label}：DTE {dte} < {LONG_CALL_DTE_HARD_MIN}，一律淘汰"
+        return None, (
+            f"{label}：DTE {dte} < {LONG_CALL_DTE_HARD_MIN}，一律淘汰"
+            f"（{LONG_CALL_BLOCKED_DTE_UNDER_45}）"
+        )
     if dte < LONG_CALL_DTE_MIN:
         return None, (
             f"{label}：DTE {dte} 介於 {LONG_CALL_DTE_HARD_MIN}–"
@@ -109,6 +142,10 @@ def _evaluate(
         )
     if dte > LONG_CALL_DTE_MAX:
         return None, f"{label}：DTE {dte} > {LONG_CALL_DTE_MAX}，不推薦新倉"
+    if ceiling is None:
+        return None, f"{label}：{ceiling_name}"
+    if strike > ceiling + _EPS:
+        return None, f"{label}：履約價高於{ceiling_name} ${ceiling:.2f}"
     delta = _finite(c.delta)
     if delta is None:
         return None, f"{label}：Delta 缺值或無效（fail-closed）"
@@ -170,8 +207,14 @@ def screen_long_call_candidates(
     *,
     nav: Optional[float] = None,
     allow_deep_otm_exception: bool = False,
+    dte5_call_wall: Optional[float] = None,
+    has_overhead_neg_gamma_swamp: Optional[bool] = None,
+    neg_gamma_swamp_strike: Optional[float] = None,
 ) -> LongCallScreenResult:
-    """篩選並排序 Long Call 候選；單筆上限缺值／無效／≤0 時全部不推薦。"""
+    """篩選並排序 Long Call 候選；單筆上限缺值／無效／≤0 時全部不推薦。
+
+    dte5_call_wall 與泥淖參數的預設值為未知，未傳入即全部不推薦。
+    """
     cap = _finite(per_trade_cap_usd)
     if cap is None or cap <= 0.0:
         return LongCallScreenResult(
@@ -179,8 +222,22 @@ def screen_long_call_candidates(
         )
     picks: list[LongCallPick] = []
     rejected: list[str] = []
+    codes: set[str] = set()
+    ceiling, ceiling_name = _strike_ceiling(
+        dte5_call_wall, has_overhead_neg_gamma_swamp, neg_gamma_swamp_strike
+    )
     for c in candidates:
-        pick, why = _evaluate(c, today, cap, nav, allow_deep_otm_exception is True)
+        pick, why = _evaluate(
+            c,
+            today,
+            cap,
+            nav,
+            allow_deep_otm_exception is True,
+            ceiling,
+            ceiling_name,
+        )
+        if why is not None and LONG_CALL_BLOCKED_DTE_UNDER_45 in why:
+            codes.add(LONG_CALL_BLOCKED_DTE_UNDER_45)
         if pick is not None:
             picks.append(pick)
         elif why is not None:
@@ -197,4 +254,6 @@ def screen_long_call_candidates(
         )
 
     ranked = tuple(sorted(picks, key=_key))
-    return LongCallScreenResult(ranked[0] if ranked else None, ranked, tuple(rejected))
+    return LongCallScreenResult(
+        ranked[0] if ranked else None, ranked, tuple(rejected), tuple(sorted(codes))
+    )
