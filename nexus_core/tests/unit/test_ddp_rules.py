@@ -314,7 +314,7 @@ def test_numpy_bools_and_non_finite_rank() -> None:
     assert result.components["品質"] == 15.0
     tech = replace(_strong_technicals(), ma50=130.0, ma20_rising=yes, rvol=1.0)
     tech = replace(tech, price_volume_up_5d=yes)
-    assert rules.classify_tier(tech, 90.0) == rules.ACTIONABLE
+    assert rules.classify_tier(tech, 90.0, cycle_peak=False) == rules.ACTIONABLE
     missing = rules.score_ddp(**_inputs(pe_rank=float("nan"), peg=None))
     assert missing.components["估值"] == 0.0
 
@@ -346,11 +346,33 @@ def test_software_without_high_pe_has_no_warning() -> None:
     assert result.penalties == {}
 
 
+@pytest.mark.parametrize(
+    ("cyclical", "fwd_pe", "eps_yoy", "expected"),
+    [
+        (True, 9.9, 1.51, True),
+        (False, 9.9, 1.51, False),
+        (True, 10.0, 1.51, False),
+        (True, 0.0, 1.51, False),
+        (True, 9.9, 1.5, False),
+        (True, None, 1.51, False),
+        (True, 9.9, None, False),
+    ],
+)
+def test_is_cycle_peak(
+    cyclical: bool,
+    fwd_pe: Optional[float],
+    eps_yoy: Optional[float],
+    expected: bool,
+) -> None:
+    assert rules.is_cycle_peak(cyclical, fwd_pe, eps_yoy) is expected
+
+
 # --- 分級與狀態鎖 ---
 def test_classify_tier() -> None:
     tech = _strong_technicals()
-    assert rules.classify_tier(tech, 75.0) == rules.ACTIONABLE
-    assert rules.classify_tier(tech, 74.9) == rules.WATCHLIST
+    assert rules.classify_tier(tech, 75.0, cycle_peak=False) == rules.ACTIONABLE
+    assert rules.classify_tier(tech, 74.9, cycle_peak=False) == rules.WATCHLIST
+    assert rules.classify_tier(tech, 100.0, cycle_peak=True) == rules.WATCHLIST
     failures = [
         replace(tech, ok=False),
         replace(tech, ma20_rising=False, ma50=130.0),
@@ -359,12 +381,18 @@ def test_classify_tier() -> None:
         replace(tech, ret_20d=None),
     ]
     for failed in failures:
-        assert rules.classify_tier(failed, 90.0) == rules.WATCHLIST
-    assert rules.classify_tier(replace(tech, ma20_rising=False), 90.0) == "ACTIONABLE"
-    assert rules.classify_tier(replace(tech, rvol=None), 90.0) == "ACTIONABLE"
+        assert rules.classify_tier(failed, 90.0, cycle_peak=False) == rules.WATCHLIST
+    assert (
+        rules.classify_tier(replace(tech, ma20_rising=False), 90.0, cycle_peak=False)
+        == "ACTIONABLE"
+    )
+    assert (
+        rules.classify_tier(replace(tech, rvol=None), 90.0, cycle_peak=False)
+        == "ACTIONABLE"
+    )
 
     no_spy = replace(tech, spy_ret_20d=None)
-    assert rules.classify_tier(no_spy, 90.0) == rules.ACTIONABLE
+    assert rules.classify_tier(no_spy, 90.0, cycle_peak=False) == rules.ACTIONABLE
     assert rules.tier_notes(no_spy) == (rules.NOTE_NO_SPY,)
     assert rules.tier_notes(tech) == ()
 
@@ -387,7 +415,13 @@ def _run(
 ) -> tuple[rules.DdpScoreResult, rules.Tier]:
     inputs = _inputs(**overrides)
     result = rules.score_ddp(**inputs)
-    return result, rules.classify_tier(inputs["technicals"], result.score)
+    cycle_peak = rules.is_cycle_peak(
+        inputs["strong_cyclical"], inputs["fwd_pe"], inputs["eps_yoy"]
+    )
+    tier = rules.classify_tier(
+        inputs["technicals"], result.score, cycle_peak=cycle_peak
+    )
+    return result, tier
 
 
 def test_case_msft_volume_decides_tier() -> None:
@@ -412,14 +446,16 @@ def test_case_msft_volume_decides_tier() -> None:
 
 
 def test_case_mu_cycle_peak() -> None:
-    result, _ = _run(
+    result, tier = _run(
         fwd_pe=3.88,
         eps_yoy=7.954,
         strong_cyclical=rules.is_strong_cyclical("MU", "Technology", "Semiconductors"),
     )
     assert result.penalties == {"週期見頂風險": -25.0}
     assert result.warnings == (rules.WARNING_CYCLE_PEAK,)
+    # 分數達 ACTIONABLE 下限仍只進觀察池
     assert result.score == 75.0
+    assert tier == rules.WATCHLIST
 
 
 def test_case_pltr_high_valuation() -> None:

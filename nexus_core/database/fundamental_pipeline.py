@@ -923,6 +923,49 @@ def get_latest_processed_earnings_surprise(
         conn.close()
 
 
+def get_recent_processed_earnings_surprises(
+    symbol: str, limit: int = 2
+) -> list[EarningsSurpriseDTO]:
+    """讀取最近數筆 PROCESSED 財務預期差（財季新→舊），供連續雙 Beat 判定。"""
+    conn = get_read_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT symbol, fiscal_period, actual_eps, consensus_eps,
+                   eps_surprise_pct, actual_revenue, consensus_revenue,
+                   revenue_surprise_pct, whisper_eps, composite_score,
+                   session, eps_basis, status, created_at, announced_on
+            FROM earnings_surprise
+            WHERE symbol = ? AND status = 'PROCESSED'
+            ORDER BY fiscal_period DESC, created_at DESC
+            LIMIT ?
+            """,
+            (symbol.upper(), limit),
+        ).fetchall()
+        return [
+            EarningsSurpriseDTO(
+                symbol=row[0],
+                fiscal_period=row[1],
+                actual_eps=row[2],
+                consensus_eps=row[3],
+                eps_surprise_pct=row[4],
+                actual_revenue=row[5],
+                consensus_revenue=row[6],
+                revenue_surprise_pct=row[7],
+                whisper_eps=row[8],
+                composite_score=row[9],
+                session=row[10],
+                eps_basis=cast(EpsBasis, row[11]),
+                status=cast(EarningsSurpriseStatus, row[12]),
+                created_at=row[13] if row[13] else "",
+                announced_on=row[14] if row[14] else None,
+            )
+            for row in rows
+        ]
+    finally:
+        conn.close()
+
+
 def get_pending_earnings_surprise_keys(since_utc: datetime) -> list[tuple[str, str]]:
     """讀取 `created_at` 不早於 since_utc、狀態仍為 PENDING 之 (symbol, fiscal_period)。
 
