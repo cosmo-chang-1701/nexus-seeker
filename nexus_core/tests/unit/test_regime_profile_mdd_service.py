@@ -269,7 +269,7 @@ async def test_aggressive_yellow_text(db_conn: Any, env: Env) -> None:
     assert (
         "核心底倉（SPY／QQQ）減半轉泊 BOXX，通道 4 既有部位立即清倉轉泊 BOXX。" in text
     )
-    assert "由 40 股降為 20 股" in text and "槽位由 3 降為 2" in text
+    assert "由 40 股降為 20 股" in text and "槽位由 8 降為 2" in text
     field = str(env.embed().fields[0].value)
     assert "距 -10.0% 黃燈" in field and "距 -14.0% 紅燈" in field
     assert "黃燈降檔 首段 20 股・2 槽" in field

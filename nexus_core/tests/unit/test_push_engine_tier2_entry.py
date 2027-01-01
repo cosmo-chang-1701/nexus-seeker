@@ -191,7 +191,7 @@ async def test_tier2_card_sent_in_regime_a_and_b(t: T2, regime: str) -> None:
     ("regime", "expected"),
     [
         ("A", "Tier 2 名目已用 0.0%／剩餘 5.0%"),
-        ("B", "Tier 2 額度已用（含既有 Tier 1） 4.0%／剩餘 1.0%"),
+        ("B", "Tier 2 額度已用（含既有 Tier 1） 0.0%／剩餘 5.0%"),
     ],
 )
 async def test_used_budget_label_follows_regime(
@@ -564,13 +564,16 @@ async def test_any_timeout_blocks(t: T2, target: str) -> None:
 
 
 # ── 體制 B 與額度上限 ─────────────────────────────────────────────────
-@pytest.mark.parametrize(("regime", "sent"), [("A", True), ("B", False)])
-async def test_existing_tier1_value_only_counts_in_regime_b(
-    t: T2, regime: str, sent: bool
+@pytest.mark.parametrize(
+    ("regime", "value", "sent"),
+    [("A", 45000.0, True), ("B", 45000.0, False), ("B", 40000.0, True)],
+)
+async def test_legacy_tier1_value_cap_applies_in_regime_b(
+    t: T2, regime: str, value: float, sent: bool
 ) -> None:
     if regime == "B":
         t.c.base.inputs = INPUTS_B
-    t.holdings = (_lot("AAPL", PositionTier.TIER1_ATTACK, value=6000.0),)
+    t.holdings = (_lot("AAPL", PositionTier.TIER1_ATTACK, value=value),)
     await _tick(t)
     assert t.sends() == ([_key()] if sent else [])
 

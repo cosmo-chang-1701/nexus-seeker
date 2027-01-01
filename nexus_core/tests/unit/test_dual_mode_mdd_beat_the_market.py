@@ -271,7 +271,7 @@ def test_scenario_b_aggressive_mdd_9pct_10_2pct_14_1pct() -> None:
         "核心底倉（SPY／QQQ）減半轉泊 BOXX，通道 4 既有部位立即清倉轉泊 BOXX。"
         in y_desc
     )
-    assert "由 40 股降為 20 股" in y_desc and "槽位由 3 降為 2" in y_desc
+    assert "由 40 股降為 20 股" in y_desc and "槽位由 8 降為 2" in y_desc
 
     # (b3) -14.1%：觸發 RED_LOCKOUT（3 個交易日），選擇器退回 CONSERVATIVE，紅燈 embed 含退回保守＋100% BOXX 指引
     t_red = g.evaluate_mdd(

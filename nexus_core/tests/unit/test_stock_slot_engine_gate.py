@@ -1,4 +1,4 @@
-"""單元測試：推播引擎四個通道的進場卡受全帳戶個股 5 檔硬頂限制。"""
+"""單元測試：推播引擎四個通道的進場卡受全帳戶個股 8 檔硬頂限制。"""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ from tests.unit.test_push_engine_entry_card_ledger import _drive
 
 __all__ = ["c", "h"]
 
-_FIVE = ("AAPL", "AMD", "AMZN", "GOOG", "META")
+_FULL = ("AAPL", "AMD", "AMZN", "GOOG", "META", "MSFT", "CRM", "ORCL")
 _CHANNELS = ["CH1", "STAGE0", "RS_LEADER", "CH4"]
 _EVENTS = {
     "CH1": ch1.EVENT_CH1,
@@ -136,12 +136,12 @@ def _sent_card(c: Ch1Harness) -> push_state.EntryCard:
 
 
 @pytest.mark.parametrize("channel", _CHANNELS)
-async def test_five_counted_holdings_block_card(
+async def test_eight_counted_holdings_block_card(
     c: Ch1Harness, db_conn: Any, channel: str
 ) -> None:
-    _hold(db_conn, *_FIVE)
+    _hold(db_conn, *_FULL)
     await _send(c, channel)
-    assert REASON_SLOT_CAP == "BLOCKED: 全帳戶個股已達 5/5 硬頂"
+    assert REASON_SLOT_CAP == "BLOCKED: 全帳戶個股已達 8/8 硬頂"
     _assert_blocked(c, channel, REASON_SLOT_CAP)
 
 
@@ -149,8 +149,8 @@ async def test_five_counted_holdings_block_card(
 async def test_buy_and_hold_holding_frees_a_slot(
     c: Ch1Harness, db_conn: Any, channel: str
 ) -> None:
-    _hold(db_conn, *_FIVE[:4])
-    _hold(db_conn, _FIVE[4], buy_and_hold=True)
+    _hold(db_conn, *_FULL[:7])
+    _hold(db_conn, _FULL[7], buy_and_hold=True)
     await _send(c, channel)
     card = _sent_card(c)
     assert card.channel == channel
@@ -176,7 +176,7 @@ async def test_ch4_buy_and_hold_candidate_is_blocked(
 
 @pytest.mark.parametrize(
     ("held", "sent"),
-    [(_FIVE, False), ((*_FIVE[:4], "NVDA"), True)],
+    [(_FULL, False), ((*_FULL[:7], "NVDA"), True)],
 )
 async def test_add_position_also_calls_slot_check(
     c: Ch1Harness, db_conn: Any, held: tuple[str, ...], sent: bool
@@ -198,7 +198,7 @@ async def test_add_position_also_calls_slot_check(
 async def test_exit_card_not_gated_by_slot_cap(
     h: Harness, db_conn: Any, slot_check_fails: bool
 ) -> None:
-    _hold(db_conn, *_FIVE)
+    _hold(db_conn, *_FULL)
     h.holdings[1] = [stock_row("AAPL", 150.0)]
     h.portfolio[1] = []
     h.inputs = INPUTS_C

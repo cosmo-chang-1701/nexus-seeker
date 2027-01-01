@@ -163,7 +163,7 @@ async def test_t1_aggressive_state_regime_a_unlocked() -> None:
     assert card.tier == "P1"
     assert "目標百股 40% = 40 股" in card.body_lines[0]
     line = _compliance(card)
-    assert "通道 1 槽位 1/3" in line
+    assert "通道 1 槽位 1/8" in line
     assert "下限 ≥ 20%" in line
 
 
@@ -239,7 +239,7 @@ async def test_ch1_aggressive_profile_reaches_evaluator_and_card(
     sel.load_state.assert_called_once_with(1)
     card = c.ch1_rows()[0]["payload"]["card"]
     assert "買入 40 股" in card["items"][0]
-    assert "通道 1 槽位 1/3" in card["items"][4]
+    assert "通道 1 槽位 1/8" in card["items"][4]
     # 下限取自配置目標，與參數組無關
     assert "下限 ≥ 0%" in card["items"][4]
 

@@ -15,6 +15,7 @@ from cogs.unified_terminal.buy_and_hold_view import (
 )
 from cogs.unified_terminal.portfolio_view import PortfolioHubView
 from database.holdings import get_holding_slot_rows_strict, set_buy_and_hold_flags
+from market_analysis.push_engine.position_tiers import MAX_STOCK_SLOTS
 from market_analysis.portfolio import refresh_portfolio_greeks
 
 _USER = 916001
@@ -84,7 +85,7 @@ def test_command_option_is_last() -> None:
     for command in (TerminalCog.add_holding, TerminalCog.edit_holding):
         parameters = command.parameters
         assert parameters[-1].name == "buy_and_hold"
-        assert "5 檔上限" in parameters[-1].description
+        assert f"{MAX_STOCK_SLOTS} 檔上限" in parameters[-1].description
         assert len(parameters) <= 25
 
 
@@ -177,13 +178,13 @@ async def test_embed_slot_count_with_marked_excluded_short_and_missing(
     count = await load_stock_slot_count(_USER)
     assert count == 3
     text = _summary([_row("AAA"), _row("HELD", True)], count)
-    assert "3/5" in text
+    assert "3/8" in text
     assert "已滿" not in text
     assert "長期持有" in text and "HELD" in text
 
 
 def test_embed_full_unknown_and_long_marked_list() -> None:
-    assert "(已滿,暫停新開個股)" in _summary([_row("AAA")], 5)
+    assert "(已滿,暫停新開個股)" in _summary([_row("AAA")], MAX_STOCK_SLOTS)
     assert "未知" in _summary([_row("AAA")], None)
     text = _summary([_row(f"SY{i:03d}", True) for i in range(200)], 0)
     assert "200" in text and "…另" in text

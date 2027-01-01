@@ -830,7 +830,7 @@ async def test_tier2_lines_follow_regime_line() -> None:
     index = next(i for i, line in enumerate(lines) if line.startswith("大盤體制："))
     assert lines[index + 1].startswith("Tier 2：開放 ≤ 5%")
     assert "只記錄" not in lines[index + 1]
-    assert lines[index + 2] == "個股槽位 0/5"
+    assert lines[index + 2] == "個股槽位 0/8"
     assert _REGIME_B_NOTE not in lines
 
 
@@ -923,7 +923,7 @@ async def test_tier2_single_read_failure_closes_and_keeps_field(
     getattr(tier2_reads, source).side_effect = RuntimeError("boom")
     lines = await _tier2_lines()
     assert _tier2_line(lines).startswith("Tier 2：關閉（0%）｜")
-    assert "個股槽位 0/5" in lines
+    assert "個股槽位 0/8" in lines
     assert any(line.startswith("緩衝分區") for line in lines)
     assert any(line.startswith("配置目標") for line in lines)
 
@@ -969,8 +969,8 @@ async def test_tier2_unpriced_holding_closes(tier2_reads: SimpleNamespace) -> No
 
 @pytest.mark.asyncio
 async def test_slot_line_full(tier2_reads: SimpleNamespace) -> None:
-    tier2_reads.slots.return_value = SlotCounts(3, 2, 0)
-    assert "個股槽位 5/5（已滿，暫停新開個股）" in await _tier2_lines()
+    tier2_reads.slots.return_value = SlotCounts(6, 2, 0)
+    assert "個股槽位 8/8（已滿，暫停新開個股）" in await _tier2_lines()
 
 
 @pytest.mark.asyncio
@@ -1004,7 +1004,7 @@ async def test_tier2_longest_field_within_1024(
     tier2_reads: SimpleNamespace,
     hy_state: HyOasState,
 ) -> None:
-    tier2_reads.slots.return_value = SlotCounts(3, 2, 0)
+    tier2_reads.slots.return_value = SlotCounts(6, 2, 0)
     shared_target.market.return_value = _market(
         confirmed="A", live="B", now=_POST_MARKET, latest_expected=_TODAY
     )
@@ -1014,5 +1014,5 @@ async def test_tier2_longest_field_within_1024(
     with patch("cogs.analyst_agent.load_regime_closes", return_value=[]):
         lines = await _tier2_lines(regime="B", hy_state=hy_state)
     assert _NOT_WRITTEN_LINE in lines
-    assert "個股槽位 5/5（已滿，暫停新開個股）" in lines
+    assert "個股槽位 8/8（已滿，暫停新開個股）" in lines
     assert lines[-1].startswith("緩衝分區")

@@ -88,7 +88,7 @@ def test_aggressive_yellow_and_red_embeds_include_dual_mode_guidance() -> None:
         "核心底倉（SPY／QQQ）減半轉泊 BOXX，通道 4 既有部位立即清倉轉泊 BOXX。"
         in y_text
     )
-    assert "由 40 股降為 20 股" in y_text and "槽位由 3 降為 2" in y_text
+    assert "由 40 股降為 20 股" in y_text and "槽位由 8 降為 2" in y_text
 
     red = create_mdd_red_embed(
         _reading(-0.141),
