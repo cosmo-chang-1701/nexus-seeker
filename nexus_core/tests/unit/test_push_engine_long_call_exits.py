@@ -1083,3 +1083,98 @@ async def test_single_absent_read_keeps_undelivered_card(m: Market) -> None:
         m.rows = [row()]
         await m.tick(cog, WED, 11, 10)
     assert notify.await_count == 2
+
+
+# ── 排程執行：單次讀不到部位不取消 ───────────────────────────────────
+async def scheduled_today(m: Market) -> PushEngineDryRunCog:
+    await seed_card()
+    m.mark = 5.0
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    m.mark = 10.0
+    return cog
+
+
+def executions(m: Market) -> list[str]:
+    return cards(m, "排程執行")
+
+
+async def test_one_absent_read_does_not_cancel_then_reappears_and_sends(
+    m: Market,
+) -> None:
+    cog = await scheduled_today(m)
+    m.rows = []
+    await m.tick(cog, THU, 10, 2)
+    assert m.h.actions[1].status == "PENDING" and executions(m) == []
+    m.rows = [row()]
+    await m.tick(cog, THU, 10, 7)
+    assert m.h.actions[1].status == "EXECUTED" and len(executions(m)) == 1
+
+
+async def test_retries_within_one_tick_count_once(m: Market) -> None:
+    cog = await scheduled_today(m)
+    m.rows = []
+    deliver = cog._long_call.deliver_action
+    tick = SimpleNamespace(now_et=at(THU, 10, 2), date_text=THU.isoformat())
+    for _ in range(3):
+        assert not await deliver(tick, m.h.actions[1], "EXECUTE")  # type: ignore[arg-type]
+    assert m.h.actions[1].status == "PENDING"
+
+
+async def test_two_absent_syncs_cancel_at_execution(m: Market) -> None:
+    cog = await scheduled_today(m)
+    m.rows = []
+    with patch.object(cog._long_call, "run_exits", new=AsyncMock()):
+        await m.tick(cog, THU, 10, 2)
+        assert m.h.actions[1].status == "PENDING"
+        await m.tick(cog, THU, 10, 7)
+    assert m.h.actions[1].status == "CANCELLED" and executions(m) == []
+
+
+async def test_present_read_breaks_the_absent_streak(m: Market) -> None:
+    cog = await scheduled_today(m)
+    with channel(False), patch.object(cog._long_call, "run_exits", new=AsyncMock()):
+        for minute, rows in ((2, []), (7, [row()]), (12, [])):
+            m.rows = rows
+            await m.tick(cog, THU, 10, minute)
+    assert m.h.actions[1].status == "PENDING"
+
+
+async def test_read_failure_is_not_absence(m: Market) -> None:
+    cog = await scheduled_today(m)
+    with patch.object(cog._long_call, "run_exits", new=AsyncMock()):
+        m.rows = []
+        await m.tick(cog, THU, 10, 2)
+        m.rows = RuntimeError("db")
+        await m.tick(cog, THU, 10, 7)
+    assert m.h.actions[1].status == "PENDING"
+
+
+async def test_absent_across_window_end_is_handled_by_overdue(m: Market) -> None:
+    cog = await scheduled_today(m)
+    m.rows = []
+    await m.tick(cog, THU, 10, 14)  # 窗內僅讀到一次
+    m.rows = [row()]
+    await m.tick(cog, THU, 10, 30)
+    assert m.h.actions[1].status == "PENDING" and executions(m) == []
+    await m.tick(cog, FRI, 11, 0)
+    await m.tick(cog, FRI, 11, 5)
+    assert len(cards(m, "逾期未處理")) == 1 and executions(m) == []
+    assert m.h.actions[1].status == "EXECUTED"
+
+
+async def test_single_reduced_read_keeps_undelivered_half(m: Market) -> None:
+    await seed_card()
+    m.mark = 16.0
+    notify = m.h.mocks["notify"]
+    notify.return_value = False
+    cog = m.h.new_cog()
+    with channel_on():
+        await m.tick(cog, WED, 11, 0)
+        m.rows, m.mark = [row(qty=1)], 10.0
+        notify.return_value = True
+        await m.tick(cog, WED, 11, 5)
+        assert notify.await_count == 1
+        m.rows = [row()]
+        await m.tick(cog, WED, 11, 10)
+    assert notify.await_count == 2

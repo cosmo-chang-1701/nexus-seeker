@@ -11,7 +11,7 @@
   股數為負（空頭部位）不是多頭持有：靜默略過，與已知為 0 相同；缺值、NaN、非數值才是未知。
 - 次一交易日 09:55 推預執行提醒（PENDING → REMINDED）；10:00 起重新嚴格確認仍持有後推執行卡
   （→ EXECUTED；清倉屬出場，不占每日熔斷額度）；持倉讀取失敗或股數未知不動狀態、
-  寬限內每分鐘重試；確定已不持有則 CANCELLED（只記 log，不推播）。
+  寬限內每分鐘重試；不同輪次連續 2 次確認不持有才 CANCELLED（只記 log，不推播）。
 - 寬限（10:20）後仍未處理、且執行日在回看窗（7 個日曆日）內的排程，於 09:55 ET 之後推一張
   逾期 P0 卡後標 EXECUTED；確定已不持有者標 CANCELLED。逾期時持倉未知不當成未持有，照推。
   執行日早於回看窗的殘留列不再推播：逐筆標 CANCELLED 並記 log，確保每一筆未結案列
@@ -54,6 +54,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Final, Literal, Optional
 
 import market_time
+from cogs.trading.push_engine_long_call import ABSENT_SYNCS_TO_CLOSE
 from cogs.embed_builders.push_engine_embeds import (
     apply_mode_label,
     build_push_p0_embed,
@@ -394,6 +395,8 @@ class Minus3xLiveSchedulerCog(commands.Cog):
     def __init__(self, bot: Any) -> None:
         self.bot = bot
         self._done: BoundedCache = BoundedCache(max_size=64)
+        # 排程 id → (連續確認不持有的次數, 上次計數的 tick 時刻)
+        self._absent: dict[int, tuple[int, datetime]] = {}
         self.minus3x_live_task.start()
 
     async def cog_unload(self) -> None:
@@ -582,6 +585,8 @@ class Minus3xLiveSchedulerCog(commands.Cog):
         quantity: Optional[float] = None
         if phase in ("EXECUTION", "OVERDUE"):
             held, qty = await self._held_state(action.user_id, action.symbol)
+            if held != "NOT_HELD":
+                self._absent.pop(action.id, None)
             if held == "UNKNOWN" and phase == "EXECUTION":
                 # 持倉未知：不動狀態，寬限內下一分鐘重試（不當成未持有）
                 logger.warning(
@@ -590,6 +595,14 @@ class Minus3xLiveSchedulerCog(commands.Cog):
                 )
                 return
             if held == "NOT_HELD":
+                # 單次讀不到不取消（可能正在刪除後重新登記）
+                count, counted_at = self._absent.get(action.id, (0, None))
+                if counted_at != now_et:
+                    count += 1
+                    self._absent[action.id] = (count, now_et)
+                if count < ABSENT_SYNCS_TO_CLOSE:
+                    return
+                self._absent.pop(action.id, None)
                 logger.info(
                     f"[Minus3xLive] 使用者 {action.user_id} 已不持有 {action.symbol}，"
                     f"取消排程 {action.id}（不推播）"

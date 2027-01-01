@@ -929,7 +929,10 @@ async def test_breakdown_execute_action_checks_still_held_and_cancels_when_exite
         execute=WED,
         kind=push_state.ACTION_BREAKDOWN_EXECUTE,
     )
-    await h.new_cog().run_tick(at(WED, 10, 0))
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 10, 0))
+    assert h.actions[1].status != push_state.ACTION_STATUS_CANCELLED  # 單次不取消
+    await cog.run_tick(at(WED, 10, 5))
     assert h.actions[1].status == push_state.ACTION_STATUS_CANCELLED
     exec_rows = h.log_entries(mod.EVENT_EXECUTION)
     assert len(exec_rows) == 1
