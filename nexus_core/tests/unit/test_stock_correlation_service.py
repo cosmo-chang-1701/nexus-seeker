@@ -36,8 +36,11 @@ _CLASSES: dict[str, tuple[Optional[str], Optional[str]]] = {
 @pytest.fixture(autouse=True)
 def clean_rows(db_conn: Any) -> Iterator[None]:
     def _clean() -> None:
-        for table in ("assets", "push_engine_entry_cards", "push_engine_positions"):
-            db_conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (_USER,))
+        db_conn.execute("DELETE FROM assets WHERE user_id = ?", (_USER,))
+        db_conn.execute(
+            "DELETE FROM push_engine_entry_cards WHERE user_id = ?", (_USER,)
+        )
+        db_conn.execute("DELETE FROM push_engine_positions WHERE user_id = ?", (_USER,))
         db_conn.commit()
 
     _clean()
