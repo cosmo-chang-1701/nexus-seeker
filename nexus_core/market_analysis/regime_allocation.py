@@ -70,13 +70,14 @@ _EPS = 1e-9
 
 @dataclass(frozen=True)
 class RegimeClose:
-    """單一收盤的體制紀錄。"""
+    """單一收盤的體制紀錄。`hy_oas_tier` 為當日生效的 HY OAS 層級（未知為 None）。"""
 
     trade_date: date
     regime: RegimeName
     spx_buffer_pct: Optional[float]
     vix: Optional[float]
     vts_ratio: Optional[float]
+    hy_oas_tier: Optional[str] = None
 
 
 @dataclass(frozen=True)
