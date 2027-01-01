@@ -22,6 +22,9 @@ logger = logging.getLogger(__name__)
 # 比照 services/market_data_service/caches.py 的 _EDGE_SNAPSHOT_MAX_AGE_SECONDS 設計精神。
 _MARKET_CACHE_MAX_AGE_SECONDS = 6 * 3600
 
+# Max Pain 到期日上限（含）：預設到期日的最遠回退範圍，也是指定到期日的阻斷線。
+_MAX_EXPIRY_DTE = 30
+
 
 def _current_week_friday(now_dt: Optional[datetime] = None) -> date:
     """取得結算痛點之目標週五日期。
@@ -64,7 +67,8 @@ def _pick_default_expiry(
     """預設到期日規則本體。
 
     回傳 (到期日, 是否回退)：第二個值為 True 表示清單中沒有本週到期合約，
-    改用 14 天內最近一檔。
+    改用 14 天內最近一檔；14 天內也沒有（只有月選的標的）則改用
+    `_MAX_EXPIRY_DTE` 天內（含）最近一檔。
     """
     # 嚴格到期日過濾：鎖定本週五即期到期合約，物理剔除 LEAPs
     target_friday = _current_week_friday(datetime.combine(today, datetime.min.time()))
@@ -85,11 +89,14 @@ def _pick_default_expiry(
 
     weekly_expiries: list[str] = []
     near_term_expiries: list[str] = []
+    monthly_expiries: list[str] = []
     for exp_dt, exp in sorted(parsed):
         if exp_dt in acceptable_dates:
             weekly_expiries.append(exp)
         elif (exp_dt - today).days <= 14:
             near_term_expiries.append(exp)
+        elif (exp_dt - today).days <= _MAX_EXPIRY_DTE:
+            monthly_expiries.append(exp)
 
     if weekly_expiries:
         # 優先選擇本週五
@@ -99,6 +106,8 @@ def _pick_default_expiry(
         return weekly_expiries[0], False
     if near_term_expiries:
         return near_term_expiries[0], True
+    if monthly_expiries:
+        return monthly_expiries[0], True
     return None, False
 
 
@@ -106,7 +115,8 @@ def select_default_expiry(expiries: Iterable[str], today: date) -> Optional[str]
     """未指定到期日時的預設到期日（Max Pain 計算端與快取讀取端共用）。
 
     目標週五（見 `_current_week_friday`）與其前 2、4 天視為週到期，優先週五、
-    否則最早的週到期；沒有週到期則取 14 天內最近一檔；仍沒有回傳 None。
+    否則最早的週到期；沒有週到期則取 14 天內最近一檔；再沒有則取 30 天內（含）
+    最近一檔；仍沒有回傳 None。
     已過期與無法解析的到期日一律跳過。
     """
     return _pick_default_expiry(expiries, today)[0]
@@ -424,10 +434,18 @@ async def get_unified_max_pain(
     if is_cache_valid and cache_data:
         max_pain_val = cache_data.get("max_pain")
         cb_triggered = bool(cache_data.get("circuit_breaker_triggered", 0))
-        max_pain = None if cb_triggered else max_pain_val
+        # 失敗紀錄列存 0.0 佔位值，冷卻期命中時不得當作痛點回傳
+        max_pain = (
+            max_pain_val
+            if not cb_triggered
+            and isinstance(max_pain_val, (int, float))
+            and math.isfinite(max_pain_val)
+            and max_pain_val > 0
+            else None
+        )
 
         dist_pct = 0.0
-        if max_pain is not None and max_pain > 0 and spot_price > 0:
+        if max_pain is not None and spot_price > 0:
             dist_pct = (spot_price - max_pain) / max_pain * 100
 
         return {
@@ -486,6 +504,8 @@ async def get_unified_max_pain(
         is_stale = 0
         fallback_source = None
         data_as_of: Optional[float] = None
+        # 回退列屬於其他到期日時只回傳、不寫回，避免污染該列
+        persist = True
 
         if mp_res and isinstance(mp_res, dict) and "error" not in mp_res:
             data_as_of = mp_res.get("data_as_of")
@@ -500,8 +520,20 @@ async def get_unified_max_pain(
         else:
             if mp_res and isinstance(mp_res, dict):
                 is_degraded = int(mp_res.get("is_degraded", 0))
-            if cache_data and cache_data.get("max_pain") is not None:
-                max_pain = cache_data.get("max_pain")
+            # 本次目標到期日：呼叫端指定，或計算端已選出但取不到資料者
+            target_expiry = expiry or (
+                mp_res.get("expiry") if isinstance(mp_res, dict) else None
+            )
+            expiry = target_expiry
+            cached_mp = cache_data.get("max_pain") if cache_data else None
+            # 失敗紀錄列存 0.0，不得當作後備痛點
+            if (
+                cache_data
+                and isinstance(cached_mp, (int, float))
+                and math.isfinite(cached_mp)
+                and cached_mp > 0
+            ):
+                max_pain = cached_mp
                 calculation_mode = cache_data.get("calculation_mode", "OI")
                 is_degraded = 1
                 circuit_breaker_triggered = int(
@@ -510,8 +542,10 @@ async def get_unified_max_pain(
                 is_stale = 1
                 fallback_source = "SQLite"
                 data_as_of = _utc_str_to_epoch(cache_data.get("updated_at"))
-                if cache_data.get("expiry"):
-                    expiry = cache_data.get("expiry")
+                row_expiry = cache_data.get("expiry")
+                persist = target_expiry is not None and row_expiry == target_expiry
+                if row_expiry:
+                    expiry = row_expiry
                 logger.info(
                     f"[{symbol}] 即時計算失敗，降級回退至 SQLite 舊快取最大痛點: ${max_pain}"
                 )
@@ -537,7 +571,7 @@ async def get_unified_max_pain(
                     breaker_deviation_pct = _raw_deviation_pct(spot_price, max_pain)
                 max_pain = None
                 circuit_breaker_triggered = 1
-                if not force_refresh:
+                if not force_refresh and persist:
                     _trigger_background_cache_clear(symbol, expiry)
 
         # 6. 計算本週預期區間
@@ -558,18 +592,19 @@ async def get_unified_max_pain(
             is_stale = 1
 
         # 7. 寫回 SQLite 快取
-        await save_market_cache(
-            symbol,
-            max_pain if max_pain is not None else 0.0,
-            em_lower,
-            em_upper,
-            spot_price,
-            is_stale,
-            calculation_mode,
-            is_degraded,
-            circuit_breaker_triggered,
-            expiry,
-        )
+        if persist:
+            await save_market_cache(
+                symbol,
+                max_pain if max_pain is not None else 0.0,
+                em_lower,
+                em_upper,
+                spot_price,
+                is_stale,
+                calculation_mode,
+                is_degraded,
+                circuit_breaker_triggered,
+                expiry,
+            )
 
         dist_pct = 0.0
         if max_pain is not None and max_pain > 0 and spot_price > 0:
@@ -688,9 +723,9 @@ async def _calculate_max_pain_raw(
         if expiry:
             try:
                 exp_dt = datetime.strptime(expiry, "%Y-%m-%d").date()
-                if (exp_dt - today).days > 30:
+                if (exp_dt - today).days > _MAX_EXPIRY_DTE:
                     logger.warning(
-                        f"[{symbol}] 指定到期日 {expiry} 超過 30 天，物理阻斷"
+                        f"[{symbol}] 指定到期日 {expiry} 超過 {_MAX_EXPIRY_DTE} 天，物理阻斷"
                     )
                     return {
                         "symbol": symbol,
@@ -713,7 +748,7 @@ async def _calculate_max_pain_raw(
 
             if expiry is None:
                 logger.warning(
-                    f"[{symbol}] 無本週及 14 天內到期合約，物理性阻斷並標記為 Data_Missing"
+                    f"[{symbol}] {_MAX_EXPIRY_DTE} 天內無到期合約，物理性阻斷並標記為 Data_Missing"
                 )
                 return {
                     "symbol": symbol,
@@ -741,6 +776,7 @@ async def _calculate_max_pain_raw(
                 "is_converging": False,
                 "data_status": "Data_Missing",
                 "error": "No chain data",
+                "expiry": expiry,
             }
 
         snap_ts = getattr(chain, "snapshot_ts", None)
@@ -779,6 +815,7 @@ async def _calculate_max_pain_raw(
                 "is_converging": False,
                 "data_status": "Data_Missing",
                 "error": "Data_Missing",
+                "expiry": expiry,
             }
 
         # 取得即時股價
@@ -898,6 +935,7 @@ async def _calculate_max_pain_raw(
                 "is_converging": False,
                 "data_status": "Insufficient_OI",
                 "error": "Insufficient OI for Max Pain calculation",
+                "expiry": expiry,
                 "calculation_mode": "OI",
                 "is_degraded": 1,
             }
@@ -1001,6 +1039,8 @@ async def _calculate_max_pain_raw(
         return result
     except Exception as e:
         logger.error(f"[{symbol}] Max Pain 計算失敗: {e}")
+        if expiry:
+            return {"error": str(e), "expiry": expiry}
         return {"error": str(e)}
 
 
