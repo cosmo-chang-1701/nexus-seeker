@@ -5,7 +5,7 @@ import logging
 import math
 import re
 import time
-from datetime import date
+from datetime import date, datetime
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -22,6 +22,7 @@ import discord
 from database import push_engine_state
 from services import market_data_service
 from services.macro_state_service import get_shared_macro_state
+from services.dte5_wall_service import load_entry_call_wall
 from services.market_data_service import _sanitize_ticker
 from services.market_data_service.options import x_scope_chain_sharing
 from services.push_engine_ch1_inputs import (
@@ -44,6 +45,9 @@ from services.rate_gate import GateFailureRecorder, get_gate, record_gate_failur
 import market_math
 
 from cogs.embed_builder import create_error_embed, create_tactical_symbol_embed
+from cogs.embed_builders._x_channel_route import Stage0bContext
+from market_analysis.mdd_guard import STATE_NORMAL
+from market_analysis.x_guards import MacroState
 from .symbol_view import SymbolBatchHubView, SymbolHubPage, SymbolHubView
 
 logger = logging.getLogger(__name__)
@@ -357,6 +361,63 @@ async def _is_mdd_known(user_id: int) -> Optional[bool]:
     except Exception as e:
         logger.warning(f"/x 讀取 MDD 狀態失敗 (uid={user_id}): {e}")
         return False
+
+
+async def _load_valve_blocked(user_id: int) -> Optional[bool]:
+    """逃生閥是否封鎖新倉；讀取失敗回 None。"""
+    try:
+        from services.escape_valve_service import get_escape_valve_entry_block
+
+        block = await get_escape_valve_entry_block(user_id)
+    except Exception as e:
+        logger.warning(f"/x 讀取逃生閥狀態失敗 (uid={user_id}): {e}")
+        return None
+    if block is None:
+        return False
+    return None if block.read_failed else True
+
+
+async def _load_mdd_level(user_id: int, now_et: datetime) -> Optional[str]:
+    """MDD 燈號；非正常燈號直接回傳，正常燈號須出自近期的真實收盤讀值。
+
+    判定條件同推播引擎的加碼燈號；未知（含讀取失敗）回 None。
+    """
+    try:
+        from cogs.trading.push_engine_ch1 import _mdd_eval_is_current
+        from services import mdd_guard_service
+
+        view = await mdd_guard_service.get_effective_mdd_view(user_id, now_et.date())
+        if view.state != STATE_NORMAL:
+            return view.state
+        eval_day = view.last_eval_trade_date
+        if view.last_dd is None or not math.isfinite(view.last_dd) or eval_day is None:
+            return None
+        if not await asyncio.to_thread(_mdd_eval_is_current, eval_day, now_et):
+            return None
+        if not await mdd_guard_service.has_eod_reading(user_id, eval_day):
+            return None
+    except Exception as e:
+        logger.warning(f"/x 讀取 MDD 燈號失敗 (uid={user_id}): {e}")
+        return None
+    return view.state
+
+
+async def _load_stage0b_context(
+    user_id: int, symbol: str, spot: float, now_et: datetime, macro: Any
+) -> Optional[Stage0bContext]:
+    """第 0 段 B 提示資料；體制不放行通道 4 時不抓取。"""
+    if not isinstance(macro, MacroState) or not macro.allow_channel4:
+        return None
+    wall, valve_blocked, mdd_level = await asyncio.gather(
+        load_entry_call_wall(symbol, spot, now_et.date()),
+        _load_valve_blocked(user_id),
+        _load_mdd_level(user_id, now_et),
+    )
+    return Stage0bContext(
+        entry_call_wall=wall.call_wall,
+        valve_blocked=valve_blocked,
+        mdd_level=mdd_level,
+    )
 
 
 async def _load_ch4_active_ticker(user_id: int) -> Optional[str]:
@@ -1238,9 +1299,23 @@ class SymbolDeepDiveMixin:
                 market_regime_val = None
         result["market_regime"] = market_regime_val
         result["macro_state"] = await get_shared_macro_state(user_id)
-        result["macro_mdd_known"] = await _is_mdd_known(user_id)
-        result["pin_noise"] = await _load_pin_noise(symbol, gex_profile_data)
-        result["ch4_active_ticker"] = await _load_ch4_active_ticker(user_id)
+        (
+            result["macro_mdd_known"],
+            result["pin_noise"],
+            result["stage0b_context"],
+            result["ch4_active_ticker"],
+        ) = await asyncio.gather(
+            _is_mdd_known(user_id),
+            _load_pin_noise(symbol, gex_profile_data),
+            _load_stage0b_context(
+                user_id,
+                symbol,
+                _safe_float(result.get("price"), 0.0),
+                now_ny,
+                result["macro_state"],
+            ),
+            _load_ch4_active_ticker(user_id),
+        )
 
         # STO 封頂追蹤恆為啟用（讀取失敗仍不等於沒有封頂）
         result["sto_tracking_enabled"] = True

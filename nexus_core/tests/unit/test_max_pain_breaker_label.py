@@ -294,7 +294,6 @@ def _cell(cb: bool, fixed_income: bool = False) -> str:
     return _format_event_max_pain_cell(
         {"earnings_tte_hours": None, "dte_er": None},
         100.0,
-        0.0,
         {},
         [],
         cb,

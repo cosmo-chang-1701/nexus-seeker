@@ -193,7 +193,7 @@ def _row(
         "skew": 0.0,
         "skew_percentile": 50.0,
         "volume_pcr": vol_pcr,
-        "max_pain": {"max_pain": max_pain},
+        "max_pain": {"max_pain": max_pain, "expiry": "2099-01-02"},
         "uoa": [],
         "gex_metrics": {"put_wall": put_wall, "call_wall": 0.0, "net_gex": -3e6},
         "gex_profile_data": {

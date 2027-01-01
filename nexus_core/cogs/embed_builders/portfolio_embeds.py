@@ -37,8 +37,7 @@ from market_analysis.room_threshold import (
 from market_analysis.ivr_strategy_gate import is_selling_locked_by_ivr
 from market_analysis.sentiment.history_storage import _MIN_PERCENTILE_SAMPLES
 from market_analysis.sentiment.max_pain import (
-    _EXPIRY_SETTLE_HOUR_ET,
-    SETTLEMENT_GRAVITY_MAX_DTE,
+    select_magnet_pain,
 )
 from market_analysis.gex_wall_depth import (
     is_wall_depth_sufficient,
@@ -745,7 +744,7 @@ def create_holdings_embed(
 
     # 動態欄寬：依 _visual_len 計算，5 碼代號（GOOGL）與 CJK 欄位都不會錯位。
     header_line, divider, *data_lines = _render_aligned_table(
-        ["標的", "數量", "平均成本", "現價", "當前損益", "配置", "建倉日"],
+        ["標的", "數量", "平均成本", "現價", "當前損益", "配置", "建倉日 (ET)"],
         table_rows,
         ["left", "right", "right", "right", "right", "right", "right"],
         sep=" | ",
@@ -1088,36 +1087,24 @@ _PCR_BULLISH_NEUTRAL: float = 0.90
 
 
 def _settlement_shift_overlay(month_mps: Any, price: float) -> Optional[str]:
-    """第一檔未結算痛點（DTE<=SETTLEMENT_GRAVITY_MAX_DTE）與次檔痛點差距 >= _MP_SHIFT_MIN_PCT 時回傳提示。
-
-    未結算判定：DTE<0 跳過；DTE=0 且已過 16:00 ET 視為已結算。
-    """
+    """前兩檔磁吸合格（DTE>=MAGNET_MIN_DTE）痛點差距 >= _MP_SHIFT_MIN_PCT 時回傳提示。"""
     if not isinstance(month_mps, list) or price <= 0:
         return None
     from market_time import ny_tz as _shift_tz
 
-    now_ny = datetime.now(_shift_tz)
-    rows: list[tuple[int, str, float]] = []
-    for item in sorted(
-        (i for i in month_mps if isinstance(i, dict)),
-        key=lambda x: str(x.get("expiry", "")),
-    ):
-        try:
-            exp = str(item.get("expiry", ""))
-            dte = (datetime.strptime(exp, "%Y-%m-%d").date() - now_ny.date()).days
-            mp = float(item.get("max_pain") or 0.0)
-        except (TypeError, ValueError):
-            continue
-        if dte < 0 or (dte == 0 and now_ny.hour >= _EXPIRY_SETTLE_HOUR_ET):
-            continue
-        if not (math.isfinite(mp) and mp > 0):
-            continue  # 無效痛點先濾掉，避免 [285/None/250] 時以中間缺值擋掉後兩檔
-        rows.append((dte, exp, mp))
+    today = datetime.now(_shift_tz).date()
+    rows = sorted(
+        (
+            c
+            for c in (select_magnet_pain(i, None, today) for i in month_mps)
+            if c is not None
+        ),
+        key=lambda c: c["expiry"],
+    )
     if len(rows) < 2:
         return None
-    (f_dte, f_exp, f_mp), (_, n_exp, n_mp) = rows[0], rows[1]
-    if f_dte > SETTLEMENT_GRAVITY_MAX_DTE:
-        return None
+    f_exp, f_mp = rows[0]["expiry"], rows[0]["max_pain"]
+    n_exp, n_mp = rows[1]["expiry"], rows[1]["max_pain"]
     shift_pct = (n_mp - f_mp) / price * 100
     if abs(shift_pct) < _MP_SHIFT_MIN_PCT:
         return None
@@ -1419,15 +1406,25 @@ def _snapshot_age_suffix(item: Mapping[str, Any]) -> str:
 
 
 def _pain_items(data: Dict[str, Any], now_ny: datetime) -> List[tuple[str, float]]:
-    """(標籤, 痛點價)：最近一檔週選＋最近一檔月線；清單缺席時退回頭條 Max Pain。"""
-    mps = data.get("month_max_pains")
-    if not isinstance(mps, list) or not mps:
-        headline = _to_float_or_none(data.get("max_pain"))
-        expiry = data.get("max_pain_expiry")
-        if headline is not None and headline > 0 and expiry:
-            mps = [{"expiry": str(expiry), "max_pain": headline}]
-        else:
+    """(標籤, 痛點價)：磁吸合格的最近一檔週選＋月線；清單無合格列時退回頭條。
+
+    DTE < MAGNET_MIN_DTE 的痛點一律不列。
+    """
+    today = now_ny.date()
+    raw = data.get("month_max_pains")
+    mps = [
+        item
+        for item in (raw if isinstance(raw, list) else [])
+        if select_magnet_pain(item, None, today) is not None
+    ]
+    if not mps:
+        headline = {
+            "expiry": str(data.get("max_pain_expiry")),
+            "max_pain": _to_float_or_none(data.get("max_pain")),
+        }
+        if select_magnet_pain(headline, None, today) is None:
             return []
+        mps = [headline]
     weekly, monthly = nearest_weekly_and_monthly(mps, now_ny)
     out: List[tuple[str, float]] = []
     for item in (weekly, monthly):
@@ -2030,6 +2027,8 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
         max_pain_expiry=data.get("entry_max_pain_expiry"),
         low_20d=_to_float_or_none(data.get("low_20d")),
         ch4_active_ticker=data.get("ch4_active_ticker"),
+        rvol_15m=_to_float_or_none(data.get("rvol_15m")),
+        stage0b=data.get("stage0b_context"),
     )
     data["x_channel_route"] = channel_route
     if channel_route is not None:

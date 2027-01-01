@@ -121,7 +121,7 @@ def _build(
 
 
 def test_radar_table_strictly_10_columns_and_renders_new_columns() -> None:
-    near_exp = (date.today() + timedelta(days=3)).isoformat()
+    near_exp = (date.today() + timedelta(days=7)).isoformat()
     row = _base_row(
         "NVDA",
         quote={"c": 100.0, "dp": 2.0},
@@ -256,16 +256,16 @@ def test_event_max_pain_tiers_and_far_expiry_handling() -> None:
     row_far = _base_row(
         "FAR",
         dte_er=14,
-        max_pain={"max_pain": 98.0},
+        max_pain={"max_pain": 98.0, "expiry": far_exp},
         quote={"c": 100.0, "dp": 0.0},
     )
     embeds = _build([row_warn, row_far])
     lines = _table_lines(embeds[0])
     warn_cols = [c.strip() for c in lines[2].strip("|").split("|")]
     far_cols = [c.strip() for c in lines[3].strip("|").split("|")]
-    # WARN: 120h -> E:5d⚠️; only far_exp (>7 DTE) -> MP:--
-    assert warn_cols[6] == "E:5d⚠️ / MP:--"
-    # FAR: dte_er=14 -> E:14d; max_pain without far expiry falls back -> MP+2.0%
+    # WARN: 120h -> E:5d⚠️; far_exp 痛點 DTE 合格 -> MP+11.1%
+    assert warn_cols[6] == "E:5d⚠️ / MP+11.1%"
+    # FAR: dte_er=14 -> E:14d; 頭條痛點 DTE 合格 -> MP+2.0%
     assert far_cols[6] == "E:14d / MP+2.0%"
 
 
