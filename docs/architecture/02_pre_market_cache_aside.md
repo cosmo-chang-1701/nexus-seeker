@@ -264,3 +264,18 @@ Finnhub 免費方案有 60 次/分的全域上限，且部分端點為付費（`
 | ETF 判斷 `is_etf` | `services/market_data_service/fundamentals.py` | 記憶體 24 小時 → kv `etf_flag_{SYM}`（30 天，僅持久化 True，避免新上市 ETF 誤判被鎖）→ `symbol_lookup`（`type == "ETP"`，經 `SingleFlightManager`） | 改用免費端點，移除 403 的 `etfs_profile`；查詢例外時記憶體負向快取 1 小時並記 warning；限流類例外（429／冷卻中熔斷，以 `_core.is_finnhub_rate_limit_error` 判斷）不寫負向快取 |
 | 財報日曆 `get_earnings_calendar` | 同上 | `(SYMBOL, from, to)` 同日記憶化（`BoundedCache` 600 筆，每檔至少 3 種窗口），非空結果到期為當日 23:59:59 ET | 只快取未拋例外的結果；空 list 最多 1 小時；含「上一個已完成交易日～今天」條目（以 `market_time.get_last_completed_trading_date` 判斷，週一讀到週五盤後條目亦算）且 `epsActual` 尚未公布時僅 10 分鐘（避免 17:30 retry 命中無實際值的舊資料）；API 抓取經 `SingleFlightManager`（key 尾綴區分互動 `_i`／背景 `_b`，不共乘，避免背景繼承互動的 429 快速熔斷）、回傳逐筆複製；合併 17:30／19:00／20:00 ClockJob 與日曆服務的同日重複查詢 |
 | 公司 Profile `get_company_profile` | 同上 | 記憶體 24 小時 → kv `company_profile_{SYM}`（24 小時；kv 命中時記憶體到期 = now + (24h − kv 年齡)，總資料年齡不超過 24 小時，Gate 1 市值不會過舊）→ `company_profile2`（kv 讀取與 API 皆在 `SingleFlightManager` 共享函式內，同 key 併發只讀一次 SQLite；互動／背景不共乘） | 重啟後第一輪 Intraday Pipeline 不再對整份 watchlist 重打；回 `{}` 時僅記憶體負向快取（不寫 kv）：同 symbol 已知為 ETF（記憶體或 kv `etf_flag_`，不額外打 API）24 小時，否則 1 小時；kv 殘留列由 03:00 維護清除 30 天未更新的 `company_profile_`／`etf_flag_` |
+
+### 7.3 雷達掃描的背景重抓、退避與資料品質摘要
+
+批次雷達快速路徑（`cogs/unified_terminal/radar_data.py`）先回快取值，過期資料以下列方式補新：
+
+| 常數名稱 | 數值 | 意涵 |
+| :--- | :--- | :--- |
+| `_GEX_EDGE_PEEK_MIN_KV_AGE_SECONDS` | `600` 秒 | kv GEX 超過此年齡即探看 edge 快照（[`../microstructure/01_gex_topology_and_walls.md`](../microstructure/01_gex_topology_and_walls.md) §5 第 7 點） |
+| `_GEX_EDGE_PEEK_TIMEOUT_SECONDS`／`_GEX_EDGE_PEEK_SLOW_SECONDS` | `2`／`1` 秒 | 探看逾時上限與偏慢判定（兩者皆觸發全域暫停） |
+| `_GEX_EDGE_PEEK_COOLDOWN_SECONDS`／`_GEX_EDGE_PEEK_PAUSE_SECONDS` | `120`／`60` 秒 | 單一標的探看冷卻與全域暫停 |
+| `_UOA_OVERDUE_COOLDOWN_SECONDS`／`_UOA_OVERDUE_MAX_IN_FLIGHT` | `300` 秒／`6` 檔 | 逾期 UOA 重抓的冷卻與在途上限（[`../microstructure/04_uoa_notional_and_paced_ratio.md`](../microstructure/04_uoa_notional_and_paced_ratio.md) §5 第 13 點） |
+| `_MP_REVALIDATE_BACKOFF_SECONDS` | `1200` 秒 | Max Pain 背景重算失敗後的退避 |
+
+- **Max Pain 重算退避**：背景重算拋例外，或回傳結果為舊值（`is_stale`）、沒有可用痛點且未觸發斷路器時視為失敗，該標的 20 分鐘內快速與慢速路徑都不再排程；成功即清除紀錄。快取列已超過 6 小時 TTL 且標的處於退避中時，快速路徑回傳的 `max_pain.is_stale` 為 True（只改回傳值，不寫資料庫）。
+- **掃描資料品質摘要**：每次批次掃描在過濾前記一行 INFO：scope、總數、抓取失敗數、`gex_stale`（GEX 過期且非缺值）、`uoa_stale`（年齡超過 1800 秒且非抓取失敗）、`iv_premarket_in_rth`（盤中列仍帶盤前 IV 旗標）、`gex_missing`、`uoa_failed`。

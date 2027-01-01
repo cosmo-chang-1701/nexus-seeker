@@ -902,6 +902,17 @@ _GEX_STALE_FALLBACK_MAX_AGE_SECONDS: float = 4 * 86400
 # 避免同一快照被重複寫入。
 _GEX_SWR_WRITEBACK_MIN_ADVANCE_SECONDS: float = 60.0
 
+# 未過期 kv 的 edge 快照探看（`peek_newer_edge_gex`）：只讀 edge 的 SQLite。
+# kv 資料年齡達此值才值得探看。
+_GEX_EDGE_PEEK_MIN_KV_AGE_SECONDS: float = 600.0
+_GEX_EDGE_PEEK_TIMEOUT_SECONDS: float = 2.0
+# 單次回應超過此秒數視為 edge 偏慢，與逾時一樣觸發全域暫停，避免拖慢整輪掃描。
+_GEX_EDGE_PEEK_SLOW_SECONDS: float = 1.0
+_GEX_EDGE_PEEK_COOLDOWN_SECONDS: float = 120.0
+_GEX_EDGE_PEEK_PAUSE_SECONDS: float = 60.0
+_gex_edge_peek_last_attempt: BoundedCache = BoundedCache(max_size=300)
+_gex_edge_peek_paused_until: float = 0.0
+
 
 # PRE_CALIBRATION：GEX profile 有效性門檻。夜間 Yahoo OI 未就緒時，edge 只會留下
 # 少數遠離現價的履約價，不足以代表近端曝險分布，須視為無效並改用完整快照。
@@ -1252,6 +1263,72 @@ async def _rth_locked_gex(
     }
 
 
+async def peek_newer_edge_gex(
+    symbol: str, kv_data_ts: float
+) -> Optional[tuple[dict, float]]:
+    """盤中讀取 edge 背景快照（不觸發即時爬取），比 kv 新才採用。
+
+    回傳 (資料副本, 資料產生時間)，採用時以真實資料時間寫回 kv；非盤中、冷卻／
+    暫停中、快照不合格或任何失敗一律回 None，不拋例外。"""
+    global _gex_edge_peek_paused_until
+    import asyncio
+
+    if not _gex_session_is_regular():
+        return None
+    key = symbol.upper()
+    started = time.monotonic()
+    if started < _gex_edge_peek_paused_until:
+        return None
+    last_attempt = _gex_edge_peek_last_attempt.get(key)
+    if (
+        last_attempt is not None
+        and started - last_attempt < _GEX_EDGE_PEEK_COOLDOWN_SECONDS
+    ):
+        return None
+    _gex_edge_peek_last_attempt[key] = started
+
+    try:
+        from services import edge_cache_client
+
+        try:
+            edge_cached = await asyncio.wait_for(
+                edge_cache_client.get_cached_gex(symbol),
+                _GEX_EDGE_PEEK_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            _gex_edge_peek_paused_until = (
+                time.monotonic() + _GEX_EDGE_PEEK_PAUSE_SECONDS
+            )
+            logger.info(f"[{symbol}] 探看 edge GEX 快照逾時，暫停探看")
+            return None
+        finished = time.monotonic()
+        if finished - started > _GEX_EDGE_PEEK_SLOW_SECONDS:
+            _gex_edge_peek_paused_until = finished + _GEX_EDGE_PEEK_PAUSE_SECONDS
+            logger.info(f"[{symbol}] 探看 edge GEX 快照回應偏慢，暫停探看")
+
+        now_ts = time.time()
+        candidate = _edge_gex_candidate(edge_cached, now_ts)
+        if candidate is None:
+            return None
+        data, data_ts = candidate
+        if not (
+            _has_valid_gex_profile(data)
+            and data_ts - kv_data_ts > _GEX_SWR_WRITEBACK_MIN_ADVANCE_SECONDS
+            and now_ts - data_ts <= _GEX_STALE_FALLBACK_MAX_AGE_SECONDS
+        ):
+            return None
+        snapshot = {
+            k: v
+            for k, v in data.items()
+            if k not in ("_is_stale_cache", "_data_ts", "_rth_locked")
+        }
+        await _write_back_edge_gex(symbol, snapshot, now_ts, data_ts)
+        return snapshot, data_ts
+    except Exception as e:
+        logger.info(f"[{symbol}] 探看 edge GEX 快照失敗: {e}")
+        return None
+
+
 async def fetch_symbol_gex_metrics(symbol: str, force_live: bool = False) -> dict:
     """呼叫邊緣爬蟲獲取個股的 Net GEX, Call Wall, Put Wall 與 GEX Profile。
 
@@ -1296,6 +1373,14 @@ async def fetch_symbol_gex_metrics(symbol: str, force_live: bool = False) -> dic
                     and time.time() - cached_data_ts < _EDGE_SNAPSHOT_MAX_AGE_SECONDS
                     and _has_valid_gex_profile(data)
                 ):
+                    # 未過期但已有一段時間：探看 edge 是否已有更新的背景快照
+                    if (
+                        time.time() - cached_data_ts
+                        >= _GEX_EDGE_PEEK_MIN_KV_AGE_SECONDS
+                    ):
+                        newer = await peek_newer_edge_gex(symbol, cached_data_ts)
+                        if newer is not None:
+                            return newer[0]
                     return data
                 # 快取已過期（或 force_live 要求略過），保留作為降級備援，並記住其真實資料時間
                 stale_cached_data = data

@@ -64,6 +64,19 @@ def mark_interactive_request() -> Iterator[None]:
         _is_interactive_request.reset(token)
 
 
+@contextmanager
+def mark_background_request() -> Iterator[None]:
+    """標記目前 context 內的下游 API 呼叫走背景通道。
+
+    供互動指令內衍生、使用者不需等待結果的背景任務使用，避免沿用呼叫端的
+    互動通道。"""
+    token = _is_interactive_request.set(False)
+    try:
+        yield
+    finally:
+        _is_interactive_request.reset(token)
+
+
 # ---------------------------------------------------------------------------
 # 閘門失敗記錄器（Context-local，純觀測）
 # ---------------------------------------------------------------------------

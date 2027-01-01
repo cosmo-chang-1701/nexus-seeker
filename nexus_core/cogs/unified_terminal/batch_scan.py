@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Optional
 import discord
 
 from market_analysis.sentiment.max_pain import select_magnet_pain
-from market_analysis.x_guards import MacroState
+from market_analysis.x_guards import UOA_MAX_AGE_SECONDS, MacroState
 from market_time import ny_tz
 from services import macro_state_service, market_data_service
 
@@ -21,6 +21,60 @@ logger = logging.getLogger(__name__)
 
 # 限制 /x 批次雷達掃描的併發標的數，適度提高至 15 以加速大清單處理
 _RADAR_SCAN_SEM = asyncio.Semaphore(15)
+
+
+def _summarize_scan_quality(results: list[dict]) -> dict[str, int]:
+    """統計掃描列的資料品質計數（純函式）；缺鍵或型別異常的欄位不計數。"""
+    counts = dict.fromkeys(
+        (
+            "gex_stale",
+            "uoa_stale",
+            "iv_premarket_in_rth",
+            "gex_missing",
+            "uoa_failed",
+        ),
+        0,
+    )
+    for r in results:
+        gex_missing = bool(r.get("gex_missing"))
+        uoa_failed = bool(r.get("uoa_fetch_failed"))
+        counts["gex_missing"] += gex_missing
+        counts["uoa_failed"] += uoa_failed
+
+        gex = r.get("gex_metrics")
+        if not gex_missing and isinstance(gex, dict) and gex.get("_is_stale_cache"):
+            counts["gex_stale"] += 1
+
+        age = r.get("uoa_age_seconds")
+        if (
+            not uoa_failed
+            and isinstance(age, (int, float))
+            and age > UOA_MAX_AGE_SECONDS
+        ):
+            counts["uoa_stale"] += 1
+
+        iv: Any = r.get("iv_metrics")
+        is_premarket = (
+            iv.get("is_premarket")
+            if isinstance(iv, dict)
+            else getattr(iv, "is_premarket", False)
+        )
+        if r.get("is_rth") is True and is_premarket:
+            counts["iv_premarket_in_rth"] += 1
+    return counts
+
+
+def _log_scan_quality(scope: str, total: int, failed: int, results: list[dict]) -> None:
+    """每次批次掃描記一行資料品質摘要；統計失敗不得影響掃描。"""
+    try:
+        counts = " ".join(
+            f"{k}={v}" for k, v in _summarize_scan_quality(results).items()
+        )
+        logger.info(
+            f"雷達掃描資料品質 scope={scope} 總數={total} 抓取失敗={failed} {counts}"
+        )
+    except Exception as e:
+        logger.warning(f"雷達掃描資料品質統計失敗: {e}")
 
 
 @dataclass
@@ -193,6 +247,9 @@ class BatchScanMixin:
             for sym, r in zip(unique_symbols, scan_results)
             if not isinstance(r, dict)
         ]
+        _log_scan_quality(
+            scan_value, len(unique_symbols), len(failed_symbols), valid_results
+        )
 
         # 根據 Unified Radar Panel 的量化過濾條件進行篩選
         filtered_results = []
