@@ -32,6 +32,15 @@ def _isolated_swr_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "cogs.unified_terminal.radar_data._gex_revalidate_last_attempt", {}
     )
+    # 逾期 UOA 重抓、Max Pain 退避與 edge GEX 探看的狀態同樣逐測試重置。
+    mod = "cogs.unified_terminal.radar_data."
+    monkeypatch.setattr(mod + "_active_uoa_overdue", set())
+    monkeypatch.setattr(mod + "_uoa_overdue_last_attempt", {})
+    monkeypatch.setattr(mod + "_UOA_OVERDUE_SEM", asyncio.Semaphore(1))
+    monkeypatch.setattr(mod + "_mp_revalidate_failed_at", {})
+    mi = "market_analysis.index_microstructure."
+    monkeypatch.setattr(mi + "_gex_edge_peek_last_attempt", {})
+    monkeypatch.setattr(mi + "_gex_edge_peek_paused_until", 0.0)
 
 
 def _rows(

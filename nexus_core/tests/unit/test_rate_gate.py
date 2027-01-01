@@ -532,3 +532,11 @@ def test_failure_log_level_downgrades_gate_errors_only() -> None:
     ):
         assert failure_log_level(exc_cls("sec", "x")) == logging.WARNING
     assert failure_log_level(RuntimeError("boom")) == logging.ERROR
+
+
+def test_mark_background_request_overrides_interactive_lane() -> None:
+    with mark_interactive_request():
+        with rate_gate.mark_background_request():
+            assert rate_gate.current_lane() == "background"
+        assert rate_gate.current_lane() == "interactive"
+    assert rate_gate.current_lane() == "background"

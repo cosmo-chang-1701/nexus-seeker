@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import math
+import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 from market_analysis.push_engine.sto_cap import is_weekly_pin_noise_sto
@@ -14,6 +15,7 @@ from market_analysis.sentiment.skew_taxonomy import (
 from market_analysis.x_guards import UOA_MAX_AGE_SECONDS
 from services.background_tasks import spawn_background
 from services.bounded_cache import BoundedCache
+from services.rate_gate import mark_background_request
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +24,78 @@ _active_swr_tasks: set[str] = set()
 # 各標的上次發動 GEX 背景自癒的時間（monotonic）；無期權的標的每次開雷達都會缺值，
 # 需冷卻以免反覆即時抓取。
 _gex_revalidate_last_attempt: BoundedCache = BoundedCache(max_size=300)
+
+# 逾期 UOA 重抓與冷快取自癒分開限流：一次只跑一檔、在途（含排隊）有上限，
+# 且走背景通道，不擠占互動指令的額度。
+_UOA_OVERDUE_SEM = asyncio.Semaphore(1)
+_UOA_OVERDUE_MAX_IN_FLIGHT = 6
+_UOA_OVERDUE_COOLDOWN_SECONDS = 300.0
+_active_uoa_overdue: set[str] = set()
+_uoa_overdue_last_attempt: BoundedCache = BoundedCache(max_size=300)
+
+# Max Pain 重算失敗的退避：各標的上次失敗時間（monotonic）。
+_MP_REVALIDATE_BACKOFF_SECONDS = 1200.0
+_mp_revalidate_failed_at: BoundedCache = BoundedCache(max_size=300)
+
+
+def _mp_revalidation_backing_off(sym: str) -> bool:
+    """該標的 Max Pain 重算是否仍在失敗退避期內。"""
+    failed_at = _mp_revalidate_failed_at.get(sym.upper())
+    return (
+        failed_at is not None
+        and time.monotonic() - failed_at < _MP_REVALIDATE_BACKOFF_SECONDS
+    )
+
+
+async def _revalidate_uoa(sym: str) -> None:
+    """重抓 UOA 並寫回 kv；抓取失敗時略過寫入、保留舊快照。"""
+    try:
+        from database.cache import save_kv_cache
+        from market_analysis.sentiment_engine import SentimentEngine
+
+        # 抓取失敗拋 UoaFetchError
+        uoa_res = await SentimentEngine.detect_uoa(sym, strict=True)
+        await save_kv_cache(f"uoa_{sym.upper()}", list(uoa_res) if uoa_res else [])
+    except Exception as ex:
+        logger.warning(f"[{sym}] Async SWR UOA 快取自癒失敗: {ex}")
+
+
+def _schedule_uoa_revalidation(sym: str, *, overdue: bool) -> None:
+    """排程 UOA 背景重抓（同一標的在途時不重複）。
+
+    overdue=False 為冷快取自癒；overdue=True 為逾期重抓，另受冷卻與在途上限約束，
+    超過上限時本次略過且不記冷卻。"""
+    key = f"uoa_{sym.upper()}"
+    if key in _active_swr_tasks:
+        return
+    if overdue:
+        if len(_active_uoa_overdue) >= _UOA_OVERDUE_MAX_IN_FLIGHT:
+            return
+        last_attempt = _uoa_overdue_last_attempt.get(key)
+        if (
+            last_attempt is not None
+            and time.monotonic() - last_attempt < _UOA_OVERDUE_COOLDOWN_SECONDS
+        ):
+            return
+        # 以嘗試時間起算冷卻，失敗也算
+        _uoa_overdue_last_attempt[key] = time.monotonic()
+        _active_uoa_overdue.add(key)
+    _active_swr_tasks.add(key)
+
+    async def _run() -> None:
+        try:
+            if overdue:
+                with mark_background_request():
+                    async with _UOA_OVERDUE_SEM:
+                        await _revalidate_uoa(sym)
+            else:
+                async with _SWR_REVALIDATE_SEM:
+                    await _revalidate_uoa(sym)
+        finally:
+            _active_swr_tasks.discard(key)
+            _active_uoa_overdue.discard(key)
+
+    spawn_background(_run())
 
 
 def _compute_rvol(current_volume: Any, avg_vol_20d: Any) -> Optional[float]:
@@ -368,32 +442,48 @@ async def _fetch_sto_caps_state(sym: str) -> tuple[bool, tuple[Any, ...], bool]:
 
 
 class RadarDataMixin:
-    async def _async_revalidate_market_cache(self, sym: str, price: float) -> Any:
+    async def _async_revalidate_market_cache(self, sym: str, price: float) -> bool:
+        """重算 Max Pain；拋例外、只拿到舊值或沒有可用痛點時回傳 False。"""
         try:
             from market_analysis.sentiment_engine import SentimentEngine
 
             logger.info(f"🔄 [SWR] Background revalidating market cache for {sym}...")
             # This calls the unified method, calculates, saves to SQLite cache, and handles CB/degradation:
-            await SentimentEngine.get_unified_max_pain(sym, force_refresh=True)
+            result = await SentimentEngine.get_unified_max_pain(sym, force_refresh=True)
+            if isinstance(result, dict) and (
+                result.get("is_stale")
+                or (
+                    _positive_number(result.get("max_pain")) is None
+                    and not result.get("circuit_breaker_triggered")
+                )
+            ):
+                logger.warning(f"[{sym}] Max Pain 背景重算未取得新值，暫停重試")
+                return False
             logger.info(f"✅ [SWR] Background revalidation complete for {sym}")
+            return True
         except Exception as e:
             logger.error(f"❌ [SWR] Background revalidation failed for {sym}: {e}")
+            return False
 
     def _schedule_market_cache_revalidation(self, sym: str, price: float) -> bool:
-        """排程 Market Cache 背景重算；同一標的已在重算時回傳 False，不重複發動。
+        """排程 Market Cache 背景重算；同一標的已在重算或失敗退避中時回傳 False。
 
         快速與慢速路徑共用：以模組層級 `_active_swr_tasks`（鍵 `mc_{SYM}`）去重，
         並受 `_SWR_REVALIDATE_SEM` 併發上限約束。
         """
         mc_key = f"mc_{sym.upper()}"
-        if mc_key in _active_swr_tasks:
+        if mc_key in _active_swr_tasks or _mp_revalidation_backing_off(sym):
             return False
         _active_swr_tasks.add(mc_key)
 
         async def _revalidate_mc(s: str, p: float, k: str) -> None:
             try:
                 async with _SWR_REVALIDATE_SEM:
-                    await self._async_revalidate_market_cache(s, p)
+                    ok = await self._async_revalidate_market_cache(s, p)
+                if ok is False:
+                    _mp_revalidate_failed_at[s.upper()] = time.monotonic()
+                else:
+                    _mp_revalidate_failed_at.pop(s.upper(), None)
             finally:
                 _active_swr_tasks.discard(k)
 
@@ -428,7 +518,6 @@ class RadarDataMixin:
         """
         Fast Track 讀取：抓取即時報價並從多個 SQLite 快取 (radar, market, kv, squeeze) 縫合數據。
         """
-        import time
         from services import market_data_service
         from services.market_data_service import _EDGE_SNAPSHOT_MAX_AGE_SECONDS
         from datetime import datetime
@@ -546,6 +635,22 @@ class RadarDataMixin:
             ) and index_microstructure.is_last_rth_snapshot_ts(gex_ts)
             gex_is_stale = not gex_rth_snapshot_ok
         else:
+            if gex_data:
+                # 降級殘留的信封時間不可信，只認 `_data_ts`（缺則視為未知）
+                kv_data_ts = (
+                    _positive_number(gex_data.get("_data_ts")) or 0.0
+                    if gex_data.get("_is_stale_cache")
+                    else gex_ts
+                )
+                if (
+                    time.time() - kv_data_ts
+                    > index_microstructure._GEX_EDGE_PEEK_MIN_KV_AGE_SECONDS
+                ):
+                    newer = await index_microstructure.peek_newer_edge_gex(
+                        sym, kv_data_ts
+                    )
+                    if newer is not None:
+                        gex_data, gex_ts = newer
             gex_is_stale = (
                 bool(gex_cached)
                 and (time.time() - gex_ts > _EDGE_SNAPSHOT_MAX_AGE_SECONDS)
@@ -569,29 +674,25 @@ class RadarDataMixin:
         else:
             uoa_unpolled = True
             # UOA 快取未命中：不阻塞主流程，啟動非同步 SWR 自癒任務寫回快取（去重與節流）
-            uoa_key = f"uoa_{sym.upper()}"
-            if uoa_key not in _active_swr_tasks:
-                _active_swr_tasks.add(uoa_key)
+            _schedule_uoa_revalidation(sym, overdue=False)
 
-                async def _revalidate_uoa(s: str, k: str) -> None:
-                    try:
-                        async with _SWR_REVALIDATE_SEM:
-                            from market_analysis.sentiment_engine import (
-                                SentimentEngine,
-                            )
-                            from database.cache import save_kv_cache
+        # 盤中快取／快照逾期：仍先回舊資料與真實年齡，背景重抓供下次掃描使用
+        if (
+            is_rth
+            and not uoa_unpolled
+            and (
+                uoa_age_seconds > UOA_MAX_AGE_SECONDS
+                if uoa_age_seconds is not None
+                else uoa_from_radar
+            )
+        ):
+            from cogs.embed_builders._radar_freshness import FIXED_INCOME_SYMBOLS
 
-                            # 抓取失敗拋 UoaFetchError，略過寫入、保留舊快照。
-                            uoa_res = await SentimentEngine.detect_uoa(s, strict=True)
-                            await save_kv_cache(
-                                f"uoa_{s.upper()}", list(uoa_res) if uoa_res else []
-                            )
-                    except Exception as ex:
-                        logger.warning(f"[{s}] Async SWR UOA 快取自癒失敗: {ex}")
-                    finally:
-                        _active_swr_tasks.discard(k)
-
-                spawn_background(_revalidate_uoa(sym, uoa_key))
+            if (
+                sym.upper() not in FIXED_INCOME_SYMBOLS
+                and market_data_service.is_confirmed_no_options(sym) is not True
+            ):
+                _schedule_uoa_revalidation(sym, overdue=True)
 
         # Squeeze Cache 自癒檢查：若完全未命中或已過期且無歷史數值
         if (
@@ -899,6 +1000,17 @@ class RadarDataMixin:
                 ).total_seconds()
             except Exception:
                 pass
+        mp_is_stale = bool(market_cache.get("is_stale", 0))
+        if not mp_is_stale and _mc_age is not None:
+            from market_analysis.sentiment.max_pain import (
+                _MARKET_CACHE_MAX_AGE_SECONDS,
+            )
+
+            # 快取已逾 TTL 又重算不出新值時，呈現端需知道這是舊值（不寫 DB）
+            mp_is_stale = (
+                _mc_age >= _MARKET_CACHE_MAX_AGE_SECONDS
+                and _mp_revalidation_backing_off(sym)
+            )
         _f_ages = [
             a for a in [_mc_age, uoa_age_seconds, radar_age_seconds] if a is not None
         ]
@@ -1023,9 +1135,7 @@ class RadarDataMixin:
                 "radar_age_seconds": radar_age_seconds,
                 "gex_age_seconds": gex_age_seconds,
                 "oldest_age_seconds": max(_f_ages) if _f_ages else None,
-                "is_any_stale": bool(market_cache.get("is_stale", 0))
-                or gex_is_stale
-                or uoa_is_stale,
+                "is_any_stale": mp_is_stale or gex_is_stale or uoa_is_stale,
             },
             "symbol": sym,
             "quote": quote,
@@ -1048,7 +1158,7 @@ class RadarDataMixin:
                 "distance_pct": ((price - mp_near) / mp_near) * 100
                 if mp_near and mp_near > 0 and price and price > 0
                 else 0.0,
-                "is_stale": bool(market_cache.get("is_stale", 0)),
+                "is_stale": mp_is_stale,
                 "calculation_mode": market_cache.get("calculation_mode", "OI"),
                 "is_degraded": bool(market_cache.get("is_degraded", 0)),
                 "circuit_breaker_triggered": bool(
@@ -1147,7 +1257,6 @@ class RadarDataMixin:
         呼叫端 opt-in）會強制重算 Max Pain、IV 指標與 PSQ（不沿用 squeeze 快取並
         重新寫回）；GEX 仍走 Edge Snapshot。預設 False 行為與上述完全一致。
         """
-        import time
         import market_time
         from market_analysis import index_microstructure
         from market_analysis.sentiment_engine import SentimentEngine
