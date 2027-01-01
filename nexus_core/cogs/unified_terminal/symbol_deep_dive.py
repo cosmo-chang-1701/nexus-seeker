@@ -487,7 +487,8 @@ class SymbolDeepDiveMixin:
         4. 缺欄標示：Yahoo 相依欄位因閘門逾時、佇列已滿、冷卻或 edge 忙碌而缺失時，
            以 `fetch_gaps`（欄位代號 → 失敗類型）記錄，僅供面板呈現。
         5. 自動補抓：佇列排空後對可補抓的缺欄（逾時／佇列已滿／忙碌）補抓一次；
-           冷卻中不補；沒有缺欄時零額外等待。
+           VIX 未知時於同一流程再抓一次總經（僅以非 None 的新值合併，不列入
+           `fetch_gaps`）；冷卻中不補；沒有缺欄且 VIX 正常時零額外等待。
         """
         with x_scope_chain_sharing(), record_gate_failures() as symbol_rec:
             return await self._fetch_symbol_raw_in_scope(symbol, symbol_rec)
@@ -824,20 +825,34 @@ class SymbolDeepDiveMixin:
                     if kind is not None:
                         fetch_gaps[token] = kind
 
-            # 4. 佇列排空後自動補抓一次（冷卻中不補；沒有缺欄時零額外等待）
+            # 4. 佇列排空後自動補抓一次（冷卻中不補；沒有缺欄且 VIX 正常時零額外等待）
             retry_tokens = [
                 t for t, k in fetch_gaps.items() if k in _GAP_RETRYABLE_KINDS
             ]
-            if retry_tokens and not market_data_service.is_yahoo_rate_limited():
+            retry_macro = macro_raw is None or macro_raw.get("vix") is None
+            if (
+                retry_tokens or retry_macro
+            ) and not market_data_service.is_yahoo_rate_limited():
                 gate = get_gate("yahoo")
                 drain_deadline = loop.time() + _GAP_RETRY_DRAIN_MAX_WAIT_S
                 while gate.queue_depth("interactive") != 0:
                     if loop.time() >= drain_deadline:
                         retry_tokens = []
+                        retry_macro = False
                         break
                     await asyncio.sleep(_GAP_RETRY_POLL_S)
                 if market_data_service.is_yahoo_rate_limited():
                     retry_tokens = []
+                    retry_macro = False
+            else:
+                retry_macro = False
+
+            macro_retry_task = None
+            if retry_macro:
+                # 首輪失敗結果仍在報價快取中；佇列已排空，清掉才是真的重抓
+                # （不受共用層的重試冷卻限制）。
+                market_data_service.invalidate_quote_cache("^VIX")
+                macro_retry_task = _spawn(market_data_service.get_macro_environment())
 
             if retry_tokens:
 
@@ -898,6 +913,19 @@ class SymbolDeepDiveMixin:
                             fetch_gaps.pop(token, None)
                     else:
                         fetch_gaps.pop(token, None)
+
+            if macro_retry_task is not None:
+                try:
+                    macro_res = await macro_retry_task
+                except Exception as e:
+                    logger.warning(f"[{symbol}] /x 總經 (VIX) 補抓失敗: {e!r}")
+                else:
+                    # 只以非 None 的新值合併，不得蓋掉首輪已取得的油價。
+                    fresh = {
+                        k: v for k, v in (macro_res or {}).items() if v is not None
+                    }
+                    if fresh:
+                        macro_raw = {**(macro_raw or {}), **fresh}
         except BaseException:
             await _cancel_and_reap(owned)
             raise

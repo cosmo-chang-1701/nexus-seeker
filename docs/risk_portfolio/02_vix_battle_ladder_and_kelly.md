@@ -243,6 +243,12 @@ VIX 一律取即時報價（`get_vix_spot_strict()`），抓不到時回傳 `Non
 - **方向性做空**：套用 `SHORT_VIX_UNKNOWN_MULTIPLIER`（$0.5$，見 §2.6）。
 - **做多買方**：風險額度維持 `risk_limit` 基準，不套用任何 $> 1$ 的 VIX 放大乘數。
 
+**重試規則**（`services/market_data_service/fundamentals.py` 的 `_vix_quote_snapshot`，`get_vix_spot_strict()` 與 `get_macro_environment()` 共用）：
+- 第一次抓不到時，先清掉 `^VIX` 的報價快取（失敗結果會快取 15 秒）再重抓一次。
+- 全程序每 15 秒最多重試一次；重試冷卻中或 Yahoo 429 冷卻中，不清快取、不重試。
+- `/x` 另在首輪總經 VIX 未知時，等 Yahoo 互動佇列排空後再呼叫一次 `get_macro_environment()`（呼叫前先清 `^VIX` 報價快取，確保是真的重抓、不受上述 15 秒重試冷卻限制；只以非 `None` 的新值合併，Yahoo 冷卻中或排空逾時則不清快取、不補）。
+- **仍失敗即 fail-closed**：回傳 `None`，不以過期值、日線收盤或常數代替，上列各方向規則照常套用。
+
 embed 一律標示「VIX 資料不足」（倉位不放大、賣方新倉暫停），大盤 Regime 判定同樣無法確認波動環境時暫停進攻（見 [`../strategies/01_regime_routing_matrix.md`](../strategies/01_regime_routing_matrix.md)）。
 
 ### 5.1b 期權決策數據降級時的倉位縮減 (Options Data Degradation Guard)
