@@ -21,6 +21,11 @@ from market_analysis.push_engine.position_tiers import (
     StockHolding,
     count_stock_slots,
 )
+from market_time import ny_tz
+from services.stop_reconciliation_service import (
+    format_stop_reconciliation,
+    load_stop_reconciliation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +64,13 @@ async def load_buy_and_hold_candidates(user_id: int) -> list[tuple[str, bool]]:
         if _slot_count([row], ignore_marker=True):
             marked[row.symbol] = marked.get(row.symbol, False) or row.buy_and_hold
     return sorted(marked.items())
+
+
+async def attach_stop_reconciliation(embed: discord.Embed, user_id: int) -> None:
+    """停損單股數異常（或核對失敗）置於清單第一欄；無異常不加欄位。"""
+    text = format_stop_reconciliation(await load_stop_reconciliation(user_id))
+    if text:
+        embed.insert_field_at(0, name="🚨 停損單核對", value=text, inline=False)
 
 
 async def _write_marker(user_id: int, symbol: str, value: bool) -> bool:
@@ -218,12 +230,12 @@ async def add_holding_impl(
         action_text = "更新"
     else:
         # 首次登錄時記錄建倉日期，供動態轉倉引擎粗估長/短期資本利得稅率區間；
-        # 使用者可直接透過 acquired_at 參數指定實際開倉日，未提供時預設為今天。
+        # 使用者可直接透過 acquired_at 參數指定實際開倉日，未提供時預設為美東今日。
         # /edit_holding 的 acquired_at 參數仍可用於事後回填校正。
         metadata: Dict[str, Any] = {
             "quantity": quantity,
             "avg_cost": avg_cost,
-            "acquired_at": acquired_at or datetime.now().strftime("%Y-%m-%d"),
+            "acquired_at": acquired_at or datetime.now(ny_tz).strftime("%Y-%m-%d"),
         }
         if asset_class is not None:
             metadata["asset_class"] = asset_class.value
@@ -490,13 +502,13 @@ async def list_holdings_impl(interaction: discord.Interaction) -> Any:
     assets = manager.get_assets(user_id, ContextType.HOLDING)
 
     if not assets:
-        return await interaction.followup.send(
-            embed=create_info_embed(
-                title="查無資料",
-                message="📭 您目前無現貨持倉紀錄。請使用 `/add_holding` 進行登錄。",
-            ),
-            ephemeral=True,
+        empty = create_info_embed(
+            title="查無資料",
+            message="📭 您目前無現貨持倉紀錄。請使用 `/add_holding` 進行登錄。",
         )
+        # 無持倉仍可能有殘留停損單
+        await attach_stop_reconciliation(empty, user_id)
+        return await interaction.followup.send(embed=empty, ephemeral=True)
 
     holdings = await build_holdings_display_rows(assets)
 
@@ -505,6 +517,7 @@ async def list_holdings_impl(interaction: discord.Interaction) -> Any:
 
     slot_count = await load_stock_slot_count(user_id)
     embed = create_holdings_embed(holdings, ctx.capital, slot_count)
+    await attach_stop_reconciliation(embed, user_id)
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 

@@ -101,7 +101,7 @@ class BuyAndHoldSelectView(discord.ui.View):
             else f"{self.slot_count}/{MAX_STOCK_SLOTS}"
         )
         lines = [
-            "勾選 = 長期持有（不計入全帳戶個股 5 檔上限）。",
+            f"勾選 = 長期持有（不計入全帳戶個股 {MAX_STOCK_SLOTS} 檔上限）。",
             "變更選單後立即儲存，只影響本頁標的。",
             f"個股槽位 {slots}｜第 {self.page + 1}/{self.page_count} 頁",
         ]

@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Sequence
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, TypeVar
 
 import database
 import discord
+from cogs.embed_builders.market_embeds import pin_field_to_front
 from database.regime_close_daily import load_regime_closes
 from discord.ext import commands, tasks
 
@@ -38,18 +39,37 @@ from market_analysis.hy_oas_throttle import (
     format_hy_oas_action_flags,
     format_hy_oas_status_line,
 )
+from market_analysis.push_engine.correlation_caps import (
+    MAX_SUBSECTOR_STOCKS,
+    UNCLASSIFIED_NAME,
+    GroupWeight,
+    display_name,
+)
+from market_analysis.push_engine.position_tiers import (
+    CROSS_TIER_OPEN_RISK_MAX_PCT,
+    LEGACY_TIER1_MV_MAX_PCT,
+    CrossTierRisk,
+)
+from market_analysis.push_engine.router import RegimeDecision
 from market_analysis.option_expiry_calendar import get_special_settlement_info
-from market_analysis.regime_allocation import compute_spx_levels_from_flip
+from market_analysis.regime_allocation import (
+    compute_spx_levels_from_flip,
+    format_allocation_target,
+)
+from market_analysis.regime_hysteresis import RegimeStateSnapshot
+from market_analysis.spx_flip_buffer import format_buffer_note
 from market_time import (
     get_last_completed_trading_date,
     get_next_market_target_time,
     get_sleep_seconds,
     ny_tz,
 )
+from services.account_snapshot import AccountSnapshot
 from services.core_rotation_service import UserAllocation
 from services.hy_oas_service import get_hy_oas_state
 from services.llm_service import generate_analyst_report, is_memory_safe
 from services.notification_dispatcher import notify, notify_many
+from services.regime_state_service import apply_live_regime_state, load_regime_state
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +81,16 @@ _CLOSE_NOT_WRITTEN_LINE = "今日收盤體制尚未寫入，下一交易日 10:0
 # Tier 2 狀態行的讀取逾時；逾時視為未知（關閉）
 _TIER2_QUOTE_TIMEOUT_SECONDS = 10.0
 _TIER2_READ_TIMEOUT_SECONDS = 30.0
-_TIER2_REGIME_B_LINE = "體制 B｜SPY/QQQ 底倉（HY OAS 🟢 開放 Tier 2 ≤ 5%）"
+
+_STOP_FIELD_NAME = "🚨 停損單核對"
+_STOP_UNCONFIRMED_NAME = "🚨 停損單核對（無法確認）"
+_GROUPS_UNAVAILABLE_LINE = "主題／板塊資料暫不可用"
+_UNKNOWN_BLOCKED = "未知（暫停新開 Tier 2）"
+# 主題／板塊行各顯示的權重前段數
+_TOP_THEMES = 3
+_TOP_SECTORS = 2
+# `_safe_embed_field_value` 另加 2 字尾端間距
+_STATUS_VALUE_MAX_CHARS = 1022
 
 
 def _format_allocation_line(allocation: UserAllocation) -> str:
@@ -70,16 +99,84 @@ def _format_allocation_line(allocation: UserAllocation) -> str:
     if not allocation.ok or target is None:
         reason = f"（{allocation.reasons[0]}）" if allocation.reasons else ""
         return f"配置目標：資料不足{reason}"
-    floor = round(target.boxx_floor * 100)
-    if target.stock_first:
-        return f"配置目標：BOXX ≥ {floor}%、其餘個股優先、SPY／QQQ 出清"
-    if allocation.regime == "C":
-        line = f"配置目標：SPY／QQQ {100 - floor}%、BOXX {floor}%"
-    else:
-        line = f"配置目標：BOXX ≥ {floor}%、其餘 SPY／QQQ 各半"
+    line = f"配置目標：{format_allocation_target(target.zone, target)}"
     if not target.allow_core_buy:
         line += "（暫停買進 SPY／QQQ）"
     return line
+
+
+def _format_regime_line(decision: RegimeDecision, state: RegimeStateSnapshot) -> str:
+    """體制與遲滯狀態行；`decision` 須已套用收盤體制狀態。"""
+    from market_analysis.x_guards import MacroState
+
+    head = MacroState(
+        regime=decision.regime,
+        spx_buffer_pct=None,
+        b_zone=decision.regime_b_zone,
+        phase=decision.phase,
+    )._detail_head()
+    if not head.startswith("體制"):
+        head = f"體制 {head}"
+    buffer = (
+        "--" if decision.spx_buffer_pct is None else f"{decision.spx_buffer_pct:+.2f}%"
+    )
+    streak = f"{state.below_flip_streak} 日" if state.status == "FRESH" else "未知"
+    return f"大盤體制：{head}｜有效緩衝 {buffer}｜連續收在 Flip 下方 {streak}"
+
+
+def _format_cross_tier_lines(risk: CrossTierRisk) -> list[str]:
+    total = (
+        _UNKNOWN_BLOCKED
+        if risk.total_pct is None
+        else f"{risk.total_pct * 100:.2f}%／{CROSS_TIER_OPEN_RISK_MAX_PCT * 100:.2f}%"
+    )
+    legacy = (
+        _UNKNOWN_BLOCKED
+        if risk.legacy_tier1_mv_pct is None
+        else f"{risk.legacy_tier1_mv_pct * 100:.1f}%"
+        f"（上限 {LEGACY_TIER1_MV_MAX_PCT * 100:g}%）"
+    )
+    return [f"跨層 Open Risk {total}", f"留存舊 Tier 1 市值 {legacy}"]
+
+
+def _format_group_line(group: GroupWeight) -> str:
+    label = "板塊" if group.kind == "SECTOR" else "主題"
+    count = f"{group.count} 檔"
+    if group.kind == "THEME" and group.name != UNCLASSIFIED_NAME:
+        count = f"{group.count}/{MAX_SUBSECTOR_STOCKS} 檔"
+    weight = (
+        "權重未知" if group.weight_pct is None else f"{group.weight_pct * 100:.1f}%"
+    )
+    line = f"{label} {display_name(group.name)} {count} {weight}"
+    if group.drifted:
+        line += "（漂移超限，鎖定新開與加碼，不需減碼）"
+    elif group.locked:
+        line += "（鎖定新開與加碼）"
+    return line
+
+
+def _format_group_lines(groups: Sequence[GroupWeight] | None) -> list[str]:
+    """權重前幾大的主題與板塊；權重未知者排在最前。讀取失敗回暫不可用。"""
+    if groups is None:
+        return [_GROUPS_UNAVAILABLE_LINE]
+    lines: list[str] = []
+    for kind, limit in (("THEME", _TOP_THEMES), ("SECTOR", _TOP_SECTORS)):
+        rows = sorted(
+            (g for g in groups if g.kind == kind),
+            key=lambda g: (g.weight_pct is not None, -(g.weight_pct or 0.0)),
+        )
+        lines.extend(_format_group_line(g) for g in rows[:limit])
+    return lines
+
+
+def _join_within_budget(lines: list[str], trimmable: list[str]) -> str:
+    """超出欄位上限時只由尾端捨棄 `trimmable`（主題／板塊行）。"""
+    kept = list(trimmable)
+    value = "\n".join([*lines, *kept])
+    while kept and len(value) > _STATUS_VALUE_MAX_CHARS:
+        kept.pop()
+        value = "\n".join([*lines, *kept])
+    return value
 
 
 class AnalystAgent(commands.Cog):
@@ -278,13 +375,44 @@ class AnalystAgent(commands.Cog):
             )
             return ["配置目標：資料不足"]
 
+    async def _build_stop_field(self, uid: int) -> tuple[str, str, bool] | None:
+        """停損單核對欄位；無異常回 None，讀取失敗或逾時顯示無法確認（永不拋例外）。"""
+        try:
+            from services.stop_reconciliation_service import (
+                StopReconciliation,
+                format_stop_reconciliation,
+                load_stop_reconciliation,
+            )
+
+            try:
+                result = await asyncio.wait_for(
+                    load_stop_reconciliation(uid), timeout=_TIER2_READ_TIMEOUT_SECONDS
+                )
+            except Exception as e:
+                logger.warning(
+                    f"[AnalystAgent] uid={uid} 停損單核對失敗: {type(e).__name__}"
+                )
+                result = StopReconciliation(False, ())
+            text = format_stop_reconciliation(result)
+            if text is None:
+                return None
+            name = _STOP_FIELD_NAME if result.ok else _STOP_UNCONFIRMED_NAME
+            return name, text, False
+        except Exception as e:
+            logger.warning(
+                f"[AnalystAgent] uid={uid} 組裝停損欄位失敗: {type(e).__name__}"
+            )
+            return _STOP_UNCONFIRMED_NAME, "⚠️ 停損單核對失敗，請手動確認", False
+
     async def _build_tier2_status_lines(
-        self, uid: int, regime: str, hy_state: HyOasState
-    ) -> list[str]:
-        """組裝帳戶層 Tier 2 狀態與個股槽位行（永不拋例外；任一讀取失敗視為關閉）。
+        self, uid: int, regime: str, hy_state: HyOasState, *, cross_tier: bool = False
+    ) -> tuple[list[str], list[str]]:
+        """回傳（帳戶層 Tier 2、個股槽位與跨層行，主題／板塊行）。
+
+        永不拋例外；任一讀取失敗視為關閉。
 
         各項讀取併行、各自設逾時；HY OAS 尚無任何 FRED 資料日時視為未知。
-        體制 B 且 Tier 2 開放時，前面多一行底倉說明。
+        `cross_tier=True` 或體制 B 時附跨層未保本風險與舊 Tier 1 市值。
         推播引擎另要求近期的收盤 MDD 讀值，故本行顯示開放時，實際進場仍可能被拒。
         """
         try:
@@ -296,6 +424,7 @@ class AnalystAgent(commands.Cog):
             )
             from market_analysis.push_engine.position_tiers import (
                 MAX_STOCK_SLOTS,
+                evaluate_cross_tier_risk,
                 evaluate_tier2_account,
                 format_tier2_account_line,
             )
@@ -305,6 +434,7 @@ class AnalystAgent(commands.Cog):
                 mdd_guard_service,
             )
             from services.account_snapshot import load_account_snapshot
+            from services.stock_correlation_service import load_group_weights
             from services.stock_slot_service import load_slot_counts, load_valued_lots
 
             today = datetime.now(ny_tz).date()
@@ -351,19 +481,35 @@ class AnalystAgent(commands.Cog):
                 )
                 return quote.get("c") if quote else None
 
+            async def _account_and_groups() -> (
+                tuple[AccountSnapshot | None, tuple[GroupWeight, ...] | None]
+            ):
+                account = await _or_none(
+                    "NAV ", load_account_snapshot(self.bot, uid, need_nav=True)
+                )
+                groups = await _or_none(
+                    "主題／板塊權重",
+                    load_group_weights(
+                        uid,
+                        nav=None if account is None else account.nav,
+                        price_of=_price_of,
+                    ),
+                )
+                return account, groups
+
             (
                 mdd_level,
                 valve_status,
                 daily,
                 holdings,
-                account,
+                (account, groups),
                 counts,
             ) = await asyncio.gather(
                 _or_none("MDD 狀態", _mdd_level()),
                 _or_none("逃生閥", _valve_status()),
                 _or_none("當日交易紀錄", _daily()),
                 _or_none("持倉估值", load_valued_lots(uid, _price_of)),
-                _or_none("NAV ", load_account_snapshot(self.bot, uid, need_nav=True)),
+                _account_and_groups(),
                 _or_none("個股槽位", load_slot_counts(uid)),
             )
 
@@ -383,22 +529,30 @@ class AnalystAgent(commands.Cog):
                 holdings,
                 None if account is None else account.nav,
                 regime,
+                cross_tier=cross_tier,
             )
             lines = [tier2_line]
-            if regime == "B" and tier2_line.startswith("Tier 2：開放"):
-                lines.insert(0, _TIER2_REGIME_B_LINE)
 
             slot_line = "個股槽位 未知"
             if counts is not None:
                 slot_line = f"個股槽位 {counts.total}/{MAX_STOCK_SLOTS}"
                 if counts.total >= MAX_STOCK_SLOTS:
                     slot_line += "（已滿，暫停新開個股）"
-            return [*lines, slot_line]
+            lines.append(slot_line)
+            if cross_tier or regime == "B":
+                nav = None if account is None else account.nav
+                lines.extend(
+                    _format_cross_tier_lines(evaluate_cross_tier_risk(holdings, nav))
+                )
+            return lines, _format_group_lines(groups)
         except Exception as e:
             logger.warning(
                 f"[AnalystAgent] uid={uid} 組裝 Tier 2 狀態失敗: {type(e).__name__}"
             )
-            return ["Tier 2：關閉（0%）｜狀態讀取失敗", "個股槽位 未知"]
+            return (
+                ["Tier 2：關閉（0%）｜狀態讀取失敗", "個股槽位 未知"],
+                [_GROUPS_UNAVAILABLE_LINE],
+            )
 
     async def _build_regime_status_field(
         self, uid: int, *, hy_state: HyOasState | None = None
@@ -455,6 +609,11 @@ class AnalystAgent(commands.Cog):
                 hy_oas_tier=resolved_hy_state.effective_tier,
                 hy_oas_hysteresis_locked=resolved_hy_state.hysteresis_locked,
                 hy_oas_available=resolved_hy_state.data_available,
+                buffer=inputs.buffer if inputs else None,
+            )
+            now = datetime.now(ny_tz)
+            decision = await apply_live_regime_state(
+                decision, vts_ratio=inputs.vts_ratio if inputs else None, now=now
             )
 
             entry_profile = REGIME_PROFILE_CONSERVATIVE
@@ -483,20 +642,8 @@ class AnalystAgent(commands.Cog):
                 regime_line = "大盤體制：未知（市場快照缺失，採保守防禦）"
                 switches_line = f"解鎖開關：{format_unlock_switches(None, None)}"
             else:
-                buf_str = (
-                    f"{decision.spx_buffer_pct:+.2f}%"
-                    if decision.spx_buffer_pct is not None
-                    else "--"
-                )
-                zone_note = ""
-                if decision.regime == "B" and decision.regime_b_zone is not None:
-                    zone_note = (
-                        "（淺負）"
-                        if decision.regime_b_zone == "SHALLOW"
-                        else "（深負）"
-                    )
-                regime_line = (
-                    f"大盤體制：體制 {decision.regime}{zone_note}（SPX 緩衝 {buf_str}）"
+                regime_line = _format_regime_line(
+                    decision, await load_regime_state(now)
                 )
                 switches_line = "解鎖開關：" + format_unlock_switches(
                     decision.unlock_aggressive_equity,
@@ -513,20 +660,31 @@ class AnalystAgent(commands.Cog):
             buffer_line = "緩衝分區：< +0.50% 臨界｜+0.50%～+1.00% 保守｜> +1.00% 積極"
             levels = compute_spx_levels_from_flip(inputs.gamma_flip if inputs else None)
             if levels is not None:
-                buffer_line += f"（SPY 分界 ${levels[0]:,.2f}／${levels[1]:,.2f}）"
+                buffer_line += f"（SPY 分界約 ${levels[0]:,.2f}／${levels[1]:,.2f}）"
 
-            value = "\n".join(
+            tier2_lines, group_lines = await self._build_tier2_status_lines(
+                uid,
+                decision.regime,
+                resolved_hy_state,
+                cross_tier=decision.cross_tier_gate,
+            )
+            note = (
+                format_buffer_note(inputs.buffer)
+                if inputs is not None and inputs.buffer is not None
+                else None
+            )
+            value = _join_within_budget(
                 [
+                    *([note] if note else []),
                     *hy_lines,
                     mode_line,
                     regime_line,
-                    *await self._build_tier2_status_lines(
-                        uid, decision.regime, resolved_hy_state
-                    ),
+                    *tier2_lines,
                     switches_line,
                     *await self._build_shared_target_lines(uid),
                     buffer_line,
-                ]
+                ],
+                group_lines,
             )
             return field_name, value, False
         except Exception as e:
@@ -599,7 +757,10 @@ class AnalystAgent(commands.Cog):
             from services.mdd_guard_service import build_mdd_report_field
 
             mdd_field = await build_mdd_report_field(uid)
-            status_field = await self._build_regime_status_field(uid, hy_state=hy_state)
+            stop_field, status_field = await asyncio.gather(
+                self._build_stop_field(uid),
+                self._build_regime_status_field(uid, hy_state=hy_state),
+            )
 
             embed = build_pre_market_briefing_embed(
                 macro_data=macro_data,
@@ -615,7 +776,13 @@ class AnalystAgent(commands.Cog):
                 ),
                 hy_oas_state=hy_state,
             )
-            await notify(self.bot, uid, "briefing_pre_market", embed=embed)
+            pages = (
+                pin_field_to_front([embed], stop_field)
+                if stop_field is not None
+                else [embed]
+            )
+            for page in pages:
+                await notify(self.bot, uid, "briefing_pre_market", embed=page)
 
             # 宏觀逃頂簡報
             try:
@@ -800,7 +967,10 @@ class AnalystAgent(commands.Cog):
                     await build_mdd_report_field(uid),
                 ]
 
-            status_field = await self._build_regime_status_field(uid, hy_state=hy_state)
+            stop_field, status_field = await asyncio.gather(
+                self._build_stop_field(uid),
+                self._build_regime_status_field(uid, hy_state=hy_state),
+            )
             embeds = build_post_market_intelligence_embed(
                 report_lines=report_lines,
                 hedge_analysis=hedge_analysis,
@@ -816,6 +986,8 @@ class AnalystAgent(commands.Cog):
                 ),
                 hy_oas_state=hy_state,
             )
+            if stop_field is not None:
+                embeds = pin_field_to_front(embeds, stop_field)
             await notify_many(self.bot, uid, "briefing_post_market", embeds)
 
     # ──────────────────────────────────────────────────────────────────────────

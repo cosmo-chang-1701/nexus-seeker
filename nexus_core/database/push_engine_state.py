@@ -1528,7 +1528,7 @@ def get_unconsumed_entry_cards(
 def get_ch1_add_on_cards(
     user_id: int, mode: str, symbol: str, after_card_id: int
 ) -> list[EntryCard]:
-    """讀取通道 1 加碼卡（stage >= 2 且 id > after_card_id，含已消化，新到舊）。
+    """讀取 Tier 1 加碼卡（stage >= 2 且 id > after_card_id，含已消化，新到舊）。
 
     讀取失敗一律拋出。
     """

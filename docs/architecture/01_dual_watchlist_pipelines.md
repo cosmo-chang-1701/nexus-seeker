@@ -11,7 +11,7 @@
 ### 1.1 核心哲學
 在多租戶的即時金融量化監控系統中，交易員對自選標的的資訊需求可分為兩大維度：
 1. **高頻率的廣度快照（Breadth Snapshot）**：全體自選股之 Greeks 牆體、最大痛點、Skew 偏斜與主力 UOA 的批次面板。**現已改為按需查詢**：由 `/x` 經 `RadarDataMixin._fetch_sym_radar_data_slow()` 抓取、`build_radar_scan_embed()` 分頁渲染，不再每 15 分鐘主動推播。
-2. **低頻率、高深度的結構掃描與資料管線（Intraday Structure & T+1 Pipeline）**：15 分鐘微觀結構、動態買賣點、1.5 倍 ATR 防洗盤緩衝（Gamma Squeeze SPEAR 攻擊訊號已於 2026-10-17 退役）。個股深度心跳 DM（`v104`）、進場顧問推播（`advisory_entry_signal`，`v106`）及盤中／跌破牆突破 DM（`alpha_wall_break`，`v106`）均已移除；30 分鐘管線（`IntradayScanPipeline`）改為專注於非 green 標的 UOA 快取刷新與 `wall_anchor`／`wall_break_events` 牆突破資料攝取及 T+1 結算，僅將 **T+1 確認突破進場／觀察卡**收斂派發至推播引擎頻道 `push_engine_p1_entry`／`push_engine_p2_watch`（見 [`../microstructure/07_wall_break_verification.md`](../microstructure/07_wall_break_verification.md)）；牆突破另有對齊 15m K 收盤的 :03/:18/:33/:48 快速偵測路徑（`detect_only` 寫庫不推播），沿用盤中掃描快取的評估。自選池即時進場／出場推播則由推播引擎 v2.2 通道 1／2／3／4 承擔（[`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md)）。
+2. **低頻率、高深度的結構掃描與資料管線（Intraday Structure & T+1 Pipeline）**：15 分鐘微觀結構、動態買賣點、1.5 倍 ATR 防洗盤緩衝（Gamma Squeeze SPEAR 攻擊訊號已於 2026-10-17 退役）。個股深度心跳 DM（`v104`）、進場顧問推播（`advisory_entry_signal`，`v106`）及盤中／跌破牆突破 DM（`alpha_wall_break`，`v106`）均已移除；30 分鐘管線（`IntradayScanPipeline`）改為專注於非 green 標的 UOA 快取刷新與 `wall_anchor`／`wall_break_events` 牆突破資料攝取及 T+1 結算，僅將 **T+1 確認突破進場／觀察卡**收斂派發至推播引擎頻道 `push_engine_p1_entry`／`push_engine_p2_watch`（見 [`../microstructure/07_wall_break_verification.md`](../microstructure/07_wall_break_verification.md)）；牆突破另有對齊 15m K 收盤的 :03/:18/:33/:48 快速偵測路徑（`detect_only` 寫庫不推播），沿用盤中掃描快取的評估。自選池即時進場／出場推播則由推播引擎 v2.2 Tier 1／第 0 段探針／RS 龍頭零股／通道 4 承擔（[`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md)）。
 
 重度量化計算與定時迴圈必須物理隔離，否則會阻塞其他盤中任務並因 API 併發過載觸發外部數據源（Finnhub, yfinance）之限流封鎖。因此 30 分鐘管線是獨立的 `asyncio.Task`，不掛在 15 分鐘 `tasks.loop` 之下，並受 `is_memory_safe()`（85% RAM+Swap）閘門約束。
 
@@ -27,7 +27,7 @@
 | **主動推送過濾門檻** | 自選雷達面板與高 IV 自動掃描不推播 | 個股深度心跳、進場顧問與盤中牆突破 DM 皆已移除；非 green 只用來決定是否刷新 UOA 快取；僅 T+1 確認突破進場／觀察卡收斂送出 |
 | **通知控制頻道** | `defense_macro_tail_risk`（VIX 黑天鵝警報）、`alpha_market_signals`（DDP）；雷達與情境事件頻道已移除 | T+1 確認突破卡收斂至推播引擎 `push_engine_p1_entry`／`push_engine_p2_watch`；個股深度心跳（`v104`）、`advisory_entry_signal`（`v106`）、`alpha_wall_break`（`v106`）已退役（key 清單見 [`../platform/03_notification_center.md`](../platform/03_notification_center.md)） |
 | **進階進攻模組** | 無 | 無（Gamma Squeeze 進階進攻引擎已於 2026-10-17 退役） |
-| **統一推播引擎接手** | 無 | 進場顧問推播（`advisory_entry_signal`）已由 `v106` 退役（`/x` 進場檢核頁籤 `symbol_view.py::btn_entry_rules` 仍保留呼叫 `entry_advisor.py::_evaluate_squeeze_long` 與左／做空／Regime 評估器，`evaluate_entry_advice` 為對應協調函式）；自選標的盤中進場／出場推播統一由 `push_engine_ch1.py`／`push_engine_dry_run.py` 執行通道 1／2／3／4 掃描並經 `push_engine_p0_risk`／`push_engine_p1_entry`／`push_engine_p2_watch` 派發（卡片含多頭停損觸價 P0、CC 賣出 P1、通道 4 路徑 C 財報後 PEAD P1、STO 暫定封頂與翻多前哨 P2；每輪先做持倉同步，見 [`11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §3.8.1） |
+| **統一推播引擎接手** | 無 | 進場顧問推播（`advisory_entry_signal`）已由 `v106` 退役（`/x` 進場檢核頁籤 `symbol_view.py::btn_entry_rules` 仍保留呼叫 `entry_advisor.py::_evaluate_squeeze_long` 與左／做空／Regime 評估器，`evaluate_entry_advice` 為對應協調函式）；自選標的盤中進場／出場推播統一由 `push_engine_ch1.py`／`push_engine_dry_run.py` 執行 Tier 1／第 0 段探針／RS 龍頭零股／通道 4 掃描並經 `push_engine_p0_risk`／`push_engine_p1_entry`／`push_engine_p2_watch` 派發（卡片含多頭停損觸價 P0、CC 賣出 P1、通道 4 路徑 C 財報後 PEAD P1、STO 暫定封頂與翻多前哨 P2；每輪先做持倉同步，見 [`11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §3.8.1） |
 
 ---
 
@@ -150,7 +150,7 @@ flowchart TD
 - 個股 30 分鐘深度心跳 DM（`v104`）與進場顧問背景推播（`v106`）皆已移除：`tactical.alert_level != "green"`（例如出現超跌磁吸、需防壓回、突破阻力或負 Gamma 警戒）現在只決定該標的每輪是否刷新一次 UOA 快取（跨使用者共用。注意：`detect_uoa` 會吞下抓取錯誤並回傳空清單，因此抓取失敗時 `uoa_{sym}` 會被空清單覆蓋；只有例外逸出 `detect_uoa` 時才略過寫入），供推播引擎與後續分析取用。
 
 ### 5.4 進場顧問背景推播退役與 `/x` 即時檢核共用邊界
-- **背景推播已退役**：原本掛在 `IntradayScanPipeline` 使用者迴圈內的進場顧問背景獨立派發與其外層總乾跑環境旗標已隨遷移 `v106` 移除，`advisory_entry_signal` 頻道退役；自選標的盤中進出場主動推播統一由推播引擎 v2.2 通道 1／2／3／4（[`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md)）執行。
+- **背景推播已退役**：原本掛在 `IntradayScanPipeline` 使用者迴圈內的進場顧問背景獨立派發與其外層總乾跑環境旗標已隨遷移 `v106` 移除，`advisory_entry_signal` 頻道退役；自選標的盤中進出場主動推播統一由推播引擎 v2.2 Tier 1／第 0 段探針／RS 龍頭零股／通道 4（[`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md)）執行。
 - **`/x` 按需進場檢核保留**：`/x` 終端「🔐 進場鐵律檢核」頁籤（`cogs/unified_terminal/symbol_view.py::btn_entry_rules`）依 `/settings` 的 `trading_strategy` 直接呼叫左側鐵律、做空鐵律或 `classify_dynamic_regime()`，多頭擠壓路徑則呼叫 `market_analysis/intraday_pipeline/entry_advisor.py::_evaluate_squeeze_long()`（同模組另保留協調函式 `evaluate_entry_advice()` 封裝完整三路分派與停損 `compute_reference_stop()`、目標 `resolve_effective_target()`、做空價位 `build_short_entry_levels()`）。此互動檢核**永不觸發任何 DM**；惟當 `ENABLE_REGIME_EVALUATION_LOG` 開啟時，仍會以 `source="SYMBOL_VIEW"` 將前向評估紀錄批次寫入 `regime_evaluation_log`（僅 `/x` 主面板概覽的擠壓顯示不呼叫 `evaluation_recorder`）。
 
 ---
@@ -165,7 +165,7 @@ flowchart TD
 - `nexus_core/cogs/trading/scan.py`
   - `MarketScanCog`: 15 分鐘 DDP 掃描（自動模式前先以 `is_scanner_enabled(uid, "market_macro_ddp")` 預過濾）
 - `nexus_core/cogs/trading/push_engine_ch1.py`、`nexus_core/cogs/trading/push_engine_dry_run.py`
-  - 推播引擎 v2.2 統一自選掃描（通道 1／2／3／4）與追蹤持倉出場派發
+  - 推播引擎 v2.2 統一自選掃描（Tier 1／第 0 段探針／RS 龍頭零股／通道 4）與追蹤持倉出場派發
 - `nexus_core/market_analysis/intraday_pipeline/pipeline.py`
   - `IntradayScanPipeline`: 30 分鐘盤中掃描管線類別與 `_run_loop` 調度狀態機（含 `is_memory_safe()` 閘門）
   - `WallBreakMonitor`（`nexus_core/services/wall_break_service.py`）: 每輪對自選標的偵測 GEX 牆突破／跌破與 T+1 結算；確認突破經 `services/wall_break_entry_service.py` 做進場評估（結算當輪，及 11:30–15:20 ET 的升級重估；`detect_only` 快速路徑只寫庫不結算不推播），收斂派發至 `push_engine_p1_entry`／`push_engine_p2_watch`（盤中 CANDIDATE 與 T+1 跌破 DM 已退役）

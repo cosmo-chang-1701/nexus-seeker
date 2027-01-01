@@ -71,12 +71,12 @@ def test_normal_one_slot_used_p1() -> None:
     assert card.tier == "P1"
     assert "右側第一段 30%" in card.title
     assert "30 股" in card.body_lines[0]
-    for part in ("MDD 等級：正常", "通道 1 槽位 2/2", "BOXX＋現金"):
+    for part in ("MDD 等級：正常", "Tier 1 槽位 2/2", "BOXX＋現金"):
         assert part in card.body_lines[4]
 
 
 def test_slots_full_blocks() -> None:
-    _blocked(_card(ch1_slots_used=2), "資金閘門：通道 1 槽位已滿 2/2")
+    _blocked(_card(ch1_slots_used=2), "資金閘門：Tier 1 槽位已滿 2/2")
 
 
 def test_boxx_floor_blocks_with_suggestion() -> None:
@@ -99,12 +99,12 @@ def test_yellow_downsizes() -> None:
     assert "右側第一段 15%" in card.title
     assert "目標百股 15% = 15 股" in card.body_lines[0]
     assert "MDD 等級：黃燈降檔 首段 15 股・單槽" in card.body_lines[4]
-    assert "通道 1 槽位 1/1" in card.body_lines[4]
+    assert "Tier 1 槽位 1/1" in card.body_lines[4]
 
 
 def test_yellow_single_slot_full() -> None:
     card = _card(stage1=15, mdd_level="YELLOW_COOLDOWN", ch1_slots_used=1)
-    _blocked(card, "通道 1 槽位已滿 1/1")
+    _blocked(card, "Tier 1 槽位已滿 1/1")
     assert "右側 15% 第一段（上限 15 股）" in card.unlock_lines[0]
 
 
@@ -113,7 +113,7 @@ def test_yellow_single_slot_full() -> None:
     [
         ({"mdd_level": "RED_LOCKOUT"}, "MDD 紅燈鎖定：禁止新倉"),
         ({"mdd_level": None}, "MDD 狀態未知（fail-closed）"),
-        ({"ch1_slots_used": None}, "通道 1 槽位數未知（fail-closed）"),
+        ({"ch1_slots_used": None}, "Tier 1 槽位數未知（fail-closed）"),
     ],
 )
 def test_mdd_and_slot_blocks(acc: dict[str, Any], expected: str) -> None:
@@ -200,7 +200,7 @@ async def test_service_no_mdd_row_is_normal_p1(clean_db: None) -> None:
     card = await _service_card()
     assert card.tier == "P1"
     assert "MDD 等級：正常" in card.body_lines[4]
-    assert "通道 1 槽位 1/2" in card.body_lines[4]
+    assert "Tier 1 槽位 1/2" in card.body_lines[4]
 
 
 async def test_service_mdd_failure_fail_closed(clean_db: None) -> None:
@@ -213,14 +213,14 @@ async def test_service_core_holdings_do_not_use_slots(clean_db: None) -> None:
     await _hold("AAA", "BBB", "CCC")
     card = await _service_card()
     assert card.tier == "P1"
-    assert "通道 1 槽位 1/2" in card.body_lines[4]
+    assert "Tier 1 槽位 1/2" in card.body_lines[4]
 
 
 async def test_service_two_held_p1_symbols_block(clean_db: None) -> None:
     await _hold("AAA", "BBB")
     await _sent_p1(1, "AAA")
     await _sent_p1(2, "BBB")
-    _blocked(await _service_card(), "通道 1 槽位已滿 2/2")
+    _blocked(await _service_card(), "Tier 1 槽位已滿 2/2")
 
 
 async def test_service_sold_p1_symbol_frees_slot(clean_db: None) -> None:
@@ -229,7 +229,7 @@ async def test_service_sold_p1_symbol_frees_slot(clean_db: None) -> None:
     await _sent_p1(2, "BBB")
     card = await _service_card()
     assert card.tier == "P1"
-    assert "通道 1 槽位 2/2" in card.body_lines[4]
+    assert "Tier 1 槽位 2/2" in card.body_lines[4]
 
 
 async def test_service_resent_symbol_counted_once(clean_db: None) -> None:
@@ -245,13 +245,13 @@ async def test_service_resent_symbol_counted_once(clean_db: None) -> None:
     await _sent_p1(2, None)
     card = await _service_card()
     assert card.tier == "P1"
-    assert "通道 1 槽位 2/2" in card.body_lines[4]
+    assert "Tier 1 槽位 2/2" in card.body_lines[4]
 
 
 async def test_service_orphan_record_with_holdings_unknown(clean_db: None) -> None:
     await _hold("AAA")
     await _sent_p1(99, None)
-    _blocked(await _service_card(), "通道 1 槽位數未知（fail-closed）")
+    _blocked(await _service_card(), "Tier 1 槽位數未知（fail-closed）")
 
 
 @pytest.mark.parametrize("target", [_SENT, _HELD])
@@ -261,26 +261,26 @@ async def test_service_slot_read_failure_fail_closed(
     await _sent_p1(1, "AAA")
     with patch(target, side_effect=RuntimeError("db")):
         card = await _service_card()
-    _blocked(card, "通道 1 槽位數未知（fail-closed）")
+    _blocked(card, "Tier 1 槽位數未知（fail-closed）")
 
 
-_FIVE = ("AAA", "BBB", "CCC", "DDD", "EEE")
+_FULL = ("AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH")
 
 
-async def test_service_five_counted_holdings_is_p2(clean_db: None) -> None:
-    await _hold(*_FIVE)
+async def test_service_eight_counted_holdings_is_p2(clean_db: None) -> None:
+    await _hold(*_FULL)
     card = await _service_card()
-    _blocked(card, "全帳戶個股已達 5/5 硬頂")
+    _blocked(card, "全帳戶個股已達 8/8 硬頂")
     assert card.funding is None
 
 
-async def test_service_four_counted_holdings_is_p1(clean_db: None) -> None:
-    await _hold(*_FIVE[:4])
+async def test_service_seven_counted_holdings_is_p1(clean_db: None) -> None:
+    await _hold(*_FULL[:7])
     assert (await _service_card()).tier == "P1"
 
 
 async def test_service_buy_and_hold_holding_not_counted(clean_db: None) -> None:
-    await _hold(*_FIVE)
+    await _hold(*_FULL)
     await execute_write_async(
         "UPDATE assets SET buy_and_hold = 1 WHERE user_id = ? AND symbol = ?",
         (_UID, "EEE"),

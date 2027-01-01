@@ -41,6 +41,7 @@ from market_analysis.room_threshold import _ROOM_STOP_ATR_15M_MULTIPLIER
 
 if TYPE_CHECKING:
     from market_analysis.push_engine.router import RegimeDecision
+    from market_analysis.regime_hysteresis import RegimePhase
 
 # ── 顯示文字 ──────────────────────────────────────────────────────────
 LABEL_DATA_DEGRADED: str = "⏸ 觀察名單（數據降級/缺失）"
@@ -100,6 +101,15 @@ def _positive(value: Any) -> Optional[float]:
 
 
 # ── 宏觀狀態 ──────────────────────────────────────────────────────────
+# 需另行標示遲滯狀態的 phase；其餘 phase 沿用 `label`
+_PHASE_HEADS: dict[str, str] = {
+    "A_HALF": "體制 A 縮半區",
+    "AB_ALERT": "體制 A 遲滯警戒態",
+    "B_HOLD": "體制 B（緩衝未達 +0.50%）",
+    "B_PENDING": "體制 B（待收盤確認）",
+}
+
+
 @dataclass(frozen=True)
 class MacroState:
     """大盤 Gamma 體制（SPY 代理 SPX）。spx_buffer_pct 為百分比（+0.85 即 +0.85%）。"""
@@ -121,6 +131,9 @@ class MacroState:
     # 沿用舊快照時的年齡（秒）；None 代表本次即時取得
     stale_age_seconds: Optional[float] = None
     hy_oas_state: Optional[HyOasState] = None
+    # 套用收盤體制狀態後的階段；None 代表未套用或體制未知
+    phase: Optional[RegimePhase] = None
+    hysteresis_alert: bool = False
 
     @property
     def unlock_status_label(self) -> str:
@@ -137,7 +150,7 @@ class MacroState:
         else:
             vts = _finite(self.vts_ratio)
             vts_text = "VTS 未知" if vts is None else f"VTS {vts:.2f}"
-            head = self.label
+            head = self._detail_head()
             text = (
                 f"{head[:-1]}｜{vts_text}）"
                 if head.endswith("）")
@@ -171,14 +184,30 @@ class MacroState:
                 )
         return text
 
+    def _detail_head(self) -> str:
+        """`detail_label` 的開頭：遲滯相關 phase 改用狀態文字並保留緩衝值。"""
+        head = _PHASE_HEADS.get(self.phase or "")
+        if head is None:
+            return self.label
+        buffer = _finite(self.spx_buffer_pct)
+        if buffer is None:
+            return head
+        buffer_text = f"緩衝 {buffer:+.2f}%".replace("-", "−")
+        if head.endswith("）"):
+            return f"{head[:-1]}｜{buffer_text}）"
+        return f"{head}（{buffer_text}）"
+
     @property
     def label(self) -> str:
         if self.regime == "UNKNOWN":
             return "未知"
         head: str = self.regime
-        if self.regime == "B" and self.b_zone is not None:
-            head += " 淺負" if self.b_zone == "SHALLOW" else " 深負"
         buffer = _finite(self.spx_buffer_pct)
+        # 收盤狀態留在 B 而盤中已回到 Flip 上方時，不得標為負緩衝區間
+        if self.phase == "B_HOLD" and buffer is not None and buffer >= 0.0:
+            head += " 留駐"
+        elif self.regime == "B" and self.b_zone is not None:
+            head += " 淺負" if self.b_zone == "SHALLOW" else " 深負"
         if buffer is None:
             return head
         return f"{head}（緩衝 {f'{buffer:+.2f}'.replace('-', '−')}%）"
@@ -199,7 +228,7 @@ def macro_state_from_decision(
     stale_age_seconds: Optional[float] = None,
     hy_oas_state: Optional[HyOasState] = None,
 ) -> MacroState:
-    """路由結果轉為顯示狀態；MDD 未知時通道 1／4 一律不放行，VTS 未知時通道 4 不放行。"""
+    """路由結果轉為顯示狀態；MDD 未知時 Tier 1／通道 4 一律不放行，VTS 未知時通道 4 不放行。"""
     hy_systemic = (
         hy_oas_state is not None and hy_oas_state.effective_tier == TIER_SYSTEMIC
     )
@@ -236,6 +265,8 @@ def macro_state_from_decision(
         unlock_full_cc=decision.unlock_full_cc if cc_open_blocked_known else None,
         stale_age_seconds=stale_age_seconds,
         hy_oas_state=hy_oas_state,
+        phase=decision.phase,
+        hysteresis_alert=decision.hysteresis_alert,
     )
 
 
@@ -252,12 +283,17 @@ def macro_override_active(s: MacroState) -> bool:
 
 
 def macro_allows_priority(s: MacroState) -> bool:
-    """僅即時取得的體制 A 允許優先追蹤（沿用舊快照不給）。
+    """僅即時取得的體制 A 允許優先追蹤（沿用舊快照、遲滯警戒態不給）。
 
     HY OAS 系統性壓力（SYSTEMIC）時一律不給優先追蹤，與 macro_override_active 一致；
     NORMAL／CAUTION／REDUCE 與 hy_oas_state 缺席時維持原行為。
     """
-    return s.regime == "A" and s.stale_age_seconds is None and not _hy_systemic(s)
+    return (
+        s.regime == "A"
+        and not s.hysteresis_alert
+        and s.stale_age_seconds is None
+        and not _hy_systemic(s)
+    )
 
 
 # ── 警示文字 ──────────────────────────────────────────────────────────

@@ -62,8 +62,8 @@ INTRADAY_SCANNERS: tuple[IntradayScannerMeta, ...] = (
     ),
     IntradayScannerMeta(
         key="push_engine",
-        label="🎯 5分推播引擎 (通道1-4/持倉/CC賣出)",
-        description="評估通道 1-4 買賣點、持倉監控與 Covered Call 賣出訊號",
+        label="🎯 5分推播引擎 (Tier 1／第 0 段探針／RS 龍頭零股／通道 4、持倉、CC 賣出)",
+        description="評估 Tier 1／第 0 段探針／RS 龍頭零股／通道 4 買賣點、持倉監控與 Covered Call 賣出訊號",
         schedule="每 5 分鐘",
         default=True,
         uses_edge=True,

@@ -1,4 +1,4 @@
-"""單元測試：乾跑 Cog 的通道 1 評估與 OpEx 歸檔／重估階段。
+"""單元測試：乾跑 Cog 的 Tier 1 評估與 OpEx 歸檔／重估階段。
 
 沿用 `test_push_engine_dry_run` 的 Harness（Cog 端外部依賴），本檔另外 patch 自選清單、
 市場快照、帳戶快照、引擎持倉、財報嚴格查詢與 OpEx 清單；不打任何網路。
@@ -37,6 +37,10 @@ from market_analysis.push_engine.ch1_mechanisms import (
 from market_analysis.push_engine.channel1_right_side import (
     Ch1Inputs,
     evaluate_channel1 as real_evaluate_channel1,
+)
+from market_analysis.push_engine.correlation_caps import (
+    CorrelationRoom,
+    exempt_room,
 )
 from market_analysis.push_engine.common import (
     EntryEvaluation,
@@ -240,6 +244,8 @@ class Ch1Harness:
         self.entry_wall: Optional[EntryWall] = None
         self.entry_wall_calls: list[tuple[str, float]] = []
         self.snapshot_walls: dict[str, Optional[float]] = {}
+        # 主題／板塊額度預設不受限；相關性接線另由 test_entry_correlation_wiring 驗證
+        self.room: CorrelationRoom = exempt_room()
 
     async def _sizing(
         self, symbol: str, trade_date: date, *, need_daily: bool = True
@@ -250,6 +256,11 @@ class Ch1Harness:
         if need_daily:
             return self.sizing_inputs
         return replace(self.sizing_inputs, atr_1d=None, structural_low=None)
+
+    async def _correlation_room(
+        self, user_id: int, symbol: str, *, nav: Optional[float], price_of: Any
+    ) -> CorrelationRoom:
+        return self.room
 
     def _watchlist(self) -> Any:
         if isinstance(self.watchlist, Exception):
@@ -424,7 +435,7 @@ _GREEN_HY = replace(INITIAL_HY_OAS_STATE, last_fred_date=date(2026, 12, 1))
 
 
 def _normal_mdd_view(user_id: int, today: date) -> SimpleNamespace:
-    """前一交易日收盤確認過的正常燈號（通道 2 紅線需要）。"""
+    """前一交易日收盤確認過的正常燈號（第 0 段探針紅線需要）。"""
     return SimpleNamespace(
         state="NORMAL",
         last_dd=-0.01,
@@ -445,6 +456,7 @@ def c(h: Harness) -> Generator[Ch1Harness, None, None]:
         patch(f"{N}.load_account_snapshot", side_effect=env._account),
         patch(f"{N}.load_entry_sizing_inputs", side_effect=env._sizing),
         patch(f"{N}.resolve_user_allocation", side_effect=env._resolve),
+        patch(f"{N}.check_correlation_room", side_effect=env._correlation_room),
         patch(f"{N}.load_rotation_market_context", side_effect=env._market),
         patch(f"{N}.record_target_key", new_callable=AsyncMock),
         patch(f"{N}.record_funding_instruction", new=env.record_funding),
@@ -468,7 +480,7 @@ def c(h: Harness) -> Generator[Ch1Harness, None, None]:
             side_effect=_normal_mdd_view,
         ),
         patch("services.mdd_guard_service.has_eod_reading", return_value=True),
-        # 有觀測日期的真實綠燈；DB 無列時的初始狀態會被通道 2 紅線視為未知
+        # 有觀測日期的真實綠燈；DB 無列時的初始狀態會被第 0 段探針紅線視為未知
         # 換掉最底層的讀取，讓各測試自行模擬的讀取失敗仍能蓋過
         patch("services.hy_oas_service.load_hy_oas_state", return_value=_GREEN_HY),
         patch(f"{N}._t1_p1_symbols", return_value=set()),
@@ -496,7 +508,7 @@ def only_row(c: Ch1Harness) -> dict[str, Any]:
     return rows[0]
 
 
-# ── 通道 1 ───────────────────────────────────────────────────────────
+# ── Tier 1 ───────────────────────────────────────────────────────────
 @pytest.mark.parametrize(
     ("hour", "minute", "runs"),
     [(11, 29, False), (11, 30, True), (15, 19, True), (15, 20, False)],
@@ -1070,7 +1082,7 @@ async def test_opex_reeval_label_meets_normal(c: Ch1Harness) -> None:
     assert payload["meets_normal"] is True
     assert payload["label"] == (
         "OpEx 後重估（影子樣本：假設 UOA 通過）：CallWall $110.00（空間 +10.00%）R/R 3.33（常態門檻 1.50）"
-        "→ 達標，可於 11:30 ET（冬令 00:30／夏令 23:30 UTC+8）後依通道 1 正常評估"
+        "→ 達標，可於 11:30 ET（冬令 00:30／夏令 23:30 UTC+8）後依 Tier 1 正常評估"
     )
 
 
@@ -1529,7 +1541,7 @@ async def test_ch1_live_dispatch_p1_and_p2(c: Ch1Harness) -> None:
 async def test_ch4_runtime_dual_resonance_entry_regime_a_and_deep_b(
     c: Ch1Harness,
 ) -> None:
-    """通道 1 未准入時，通道 4 雙週期反轉共振於體制 A 與體制 B DEEP（VTS <= 1.00）皆能出卡。"""
+    """Tier 1 未准入時，通道 4 雙週期反轉共振於體制 A 與體制 B DEEP（VTS <= 1.00）皆能出卡。"""
     c.non_boxx_equity = 0.0
     c.snapshot_fields = {
         "spot": 100.0,
@@ -1674,7 +1686,7 @@ async def test_ch1_entry_compliance_reports_real_stage0_and_rs_leader_counts(
     row = only_row(c)
     item5 = row["payload"]["card"]["items"][4]
     assert "第 0 段持有 1/1" in item5
-    assert "通道 3 持有 1/1" in item5
+    assert "RS 龍頭零股持有 1/1" in item5
 
 
 async def test_phase_ch1_reuses_tick_regime_decision(c: Ch1Harness) -> None:

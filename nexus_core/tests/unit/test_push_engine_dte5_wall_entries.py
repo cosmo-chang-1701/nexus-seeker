@@ -71,7 +71,7 @@ def _card_text(c_or_cc: Harness) -> str:
     return " ".join([embed.description or ""] + [f.value for f in embed.fields])
 
 
-# ── 通道 1 純函式 ────────────────────────────────────────────────────
+# ── Tier 1 純函式 ────────────────────────────────────────────────────
 
 
 def test_ch1_room_and_rr_use_room_wall_not_near_wall() -> None:
@@ -115,7 +115,7 @@ def test_ch1_needs_room_wall_only_when_other_gates_pass() -> None:
     assert not ch1_needs_room_wall(_inp(), _regime("B"), CH1_NOW)
 
 
-# ── 通道 1 接線 ──────────────────────────────────────────────────────
+# ── Tier 1 接線 ──────────────────────────────────────────────────────
 
 
 async def test_ch1_loads_wall_and_names_basis_on_card(c: Ch1Harness) -> None:

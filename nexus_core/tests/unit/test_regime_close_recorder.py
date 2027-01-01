@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import math
 import sqlite3
-from datetime import date
+from dataclasses import replace
+from datetime import date, datetime
 from typing import Any, Iterator, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,22 +17,30 @@ import market_time
 from database.mdd_guard_state import load_mdd_state
 from database.regime_close_daily import load_regime_closes, save_regime_close
 from database.regime_profile_state import load_profile_state
-from market_analysis.hy_oas_throttle import HY_OAS_UNAVAILABLE_STATE
+from market_analysis import index_microstructure
+from market_analysis.hy_oas_throttle import (
+    HY_OAS_UNAVAILABLE_STATE,
+    INITIAL_HY_OAS_STATE,
+    TIER_CAUTION,
+)
 from market_analysis.index_microstructure import MarketRegimeInputs
 from market_analysis.mdd_guard import DrawdownReading
-from market_analysis.regime_allocation import (
-    RegimeClose,
-    RegimeName,
-    confirm_regime,
-)
+from market_analysis.push_engine.router import RegimeDecision
+from market_analysis.spx_flip_buffer import snapshot_from_prices
+from market_analysis.regime_allocation import RegimeClose, RegimeName
+from market_analysis.regime_hysteresis import replay_regime_state
 from services import downside_risk_service as dsvc
 from services import escape_valve_service
 from services import mdd_guard_service as svc
+from services.single_flight import SingleFlightManager
 
 UID = 7301
 # D0 為週一
 D0, D1 = date(2026, 11, 30), date(2026, 12, 1)
 D2, D3 = date(2026, 12, 2), date(2026, 12, 3)
+# 已取得過 FRED 觀測值的綠燈狀態
+_HY_NORMAL = replace(INITIAL_HY_OAS_STATE, last_fred_date=D0)
+_REAL_INPUTS = index_microstructure.get_market_regime_inputs
 SATURDAY = date(2026, 12, 5)
 
 _INPUTS = "market_analysis.index_microstructure.get_market_regime_inputs"
@@ -62,8 +71,9 @@ def _close(
     buffer: Optional[float] = 2.0,
     vix: Optional[float] = 15.0,
     vts: Optional[float] = 0.9,
+    hy: Optional[str] = None,
 ) -> RegimeClose:
-    return RegimeClose(day, regime, buffer, vix, vts)
+    return RegimeClose(day, regime, buffer, vix, vts, hy)
 
 
 def _rows(until: date = SATURDAY) -> list[RegimeClose]:
@@ -130,13 +140,14 @@ def test_load_propagates_db_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_loaded_rows_work_with_confirm_regime() -> None:
+async def test_loaded_rows_work_with_replay_regime_state() -> None:
     for day, regime in ((D0, "A"), (D1, "A"), (D2, "B"), (D3, "B")):
-        await save_regime_close(_close(day, regime))  # type: ignore[arg-type]
-    confirmed = confirm_regime(
+        buffer = 0.8 if regime == "A" else -0.8
+        await save_regime_close(_close(day, regime, buffer=buffer))  # type: ignore[arg-type]
+    state = replay_regime_state(
         _rows(), latest_expected=D3, is_trading_day=lambda d: d.weekday() < 5
     )
-    assert (confirmed.regime, confirmed.since, confirmed.fresh) == ("B", D3, True)
+    assert (state.regime, state.since, state.status) == ("B", D2, "FRESH")
 
 
 # ---------------------------------------------------------------------------
@@ -166,6 +177,11 @@ def env(db_conn: Any) -> Iterator[Env]:
             dsvc, "get_users_with_positions", side_effect=lambda: list(e.users)
         ),
         patch("services.llm_service.is_memory_safe", return_value=True),
+        patch.object(
+            svc,
+            "refresh_and_evaluate_hy_oas",
+            AsyncMock(return_value=_HY_NORMAL),
+        ),
         patch.object(market_time, "is_nyse_trading_day", lambda d: d.weekday() < 5),
         patch(_INPUTS, e.inputs),
         patch(_UNLOCK, AsyncMock(return_value=True)),
@@ -186,7 +202,7 @@ def _count(db_conn: Any) -> int:
 
 def _assert_one_row_one_observation(env: Env, db_conn: Any) -> None:
     assert _count(db_conn) == 1
-    assert _rows() == [_close(D1, "A", 2.0, 15.0, 0.9)]
+    assert _rows() == [_close(D1, "A", 2.0, 15.0, 0.9, "NORMAL")]
     assert env.inputs.await_count == 1
     assert env.valve.await_count == 1
     assert env.valve_observation().regime == "A"
@@ -211,6 +227,7 @@ async def test_hy_unavailable_still_records(env: Env, db_conn: Any) -> None:
     ):
         await svc.run_mdd_eod_job(_bot(), D1)
     assert _count(db_conn) == 1
+    assert _rows()[0].hy_oas_tier is None
     assert env.inputs.await_count == 1
     assert env.valve.await_count == 1
 
@@ -252,7 +269,7 @@ async def test_failed_observation_is_unknown(env: Env, failure: str) -> None:
             patch.object(svc, "_REGIME_OBSERVATION_TIMEOUT_SECONDS", 0.01),
         ):
             await svc.run_mdd_eod_job(_bot(), D1)
-    assert _rows() == [_close(D1, "UNKNOWN", None, None, None)]
+    assert _rows() == [_close(D1, "UNKNOWN", None, None, None, "NORMAL")]
 
 
 @pytest.mark.asyncio
@@ -345,3 +362,142 @@ async def test_observation_does_not_delay_mdd_card(env: Env) -> None:
     with patch.object(svc, "_eod_reading_sync", return_value=_yellow_reading()):
         await svc.run_mdd_eod_job(_bot(), D1)
     assert order == ["card", "observe"]
+
+
+def _et_ts(hour: int, minute: int, second: int = 0) -> float:
+    return datetime(
+        D1.year, D1.month, D1.day, hour, minute, second, tzinfo=market_time.ny_tz
+    ).timestamp()
+
+
+def _panel_inputs(*panels: tuple[str, float, float]) -> MarketRegimeInputs:
+    """各面板為 (名稱, 現價, 現價時間戳)，Flip 固定 600。"""
+    return replace(
+        _inputs(612.0),
+        panels=tuple(
+            (name, snapshot_from_prices(spot, 600.0, ts, _et_ts(9, 30)))
+            for name, spot, ts in panels
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "spot_ts,regime,buffer",
+    [
+        ((15, 59, 59), "B", -1.0),
+        ((15, 55, 0), "B", -1.0),
+        ((15, 54, 59), "UNKNOWN", None),
+        ((15, 50, 0), "UNKNOWN", None),
+    ],
+)
+async def test_recorder_requires_quote_near_close(
+    env: Env,
+    spot_ts: tuple[int, int, int],
+    regime: str,
+    buffer: Optional[float],
+) -> None:
+    env.inputs.return_value = _panel_inputs(("即時報價", 594.0, _et_ts(*spot_ts)))
+    await svc.run_mdd_eod_job(_bot(), D1)
+    (row,) = _rows()
+    assert row.regime == regime
+    assert row.spx_buffer_pct == (None if buffer is None else pytest.approx(buffer))
+
+
+@pytest.mark.asyncio
+async def test_recorder_ignores_stale_intraday_snapshot(env: Env) -> None:
+    env.inputs.return_value = _panel_inputs(
+        ("即時報價", 606.0, _et_ts(15, 59, 59)),
+        ("GEX 快照", 590.0, _et_ts(15, 50)),
+    )
+    await svc.run_mdd_eod_job(_bot(), D1)
+    (row,) = _rows()
+    assert (row.regime, row.spx_buffer_pct) == ("A", pytest.approx(1.0))
+
+
+@pytest.mark.asyncio
+async def test_recorder_stores_effective_caution_tier(env: Env) -> None:
+    locked = replace(_HY_NORMAL, effective_tier=TIER_CAUTION, hysteresis_locked=True)
+    with patch.object(
+        svc, "refresh_and_evaluate_hy_oas", AsyncMock(return_value=locked)
+    ):
+        await svc.run_mdd_eod_job(_bot(), D1)
+    assert [r.hy_oas_tier for r in _rows()] == ["CAUTION"]
+
+
+@pytest.mark.asyncio
+async def test_recorder_never_observed_hy_is_not_green(env: Env) -> None:
+    with patch.object(
+        svc,
+        "refresh_and_evaluate_hy_oas",
+        AsyncMock(return_value=INITIAL_HY_OAS_STATE),
+    ):
+        await svc.run_mdd_eod_job(_bot(), D1)
+    assert [(r.regime, r.hy_oas_tier) for r in _rows()] == [("A", None)]
+
+
+@pytest.mark.asyncio
+async def test_official_quote_still_takes_part_in_min_after_close(env: Env) -> None:
+    """16:15 的 GEX 快照不得讓 16:00 收盤報價落後出局。"""
+    gex_ts = _et_ts(16, 15, 3)
+    env.inputs.return_value = replace(
+        _inputs(612.0),
+        panels=(
+            ("即時報價", snapshot_from_prices(603.0, 600.0, _et_ts(16, 0), gex_ts)),
+            ("GEX 快照", snapshot_from_prices(612.0, 600.0, gex_ts, gex_ts)),
+        ),
+    )
+    decisions: list[RegimeDecision] = []
+    real_route = svc.route_regime
+
+    def _route(*args: Any, **kwargs: Any) -> RegimeDecision:
+        decisions.append(real_route(*args, **kwargs))
+        return decisions[-1]
+
+    with patch.object(svc, "route_regime", _route):
+        await svc.run_mdd_eod_job(_bot(), D1)
+    (row,) = _rows()
+    assert row.spx_buffer_pct == pytest.approx(0.5)
+    (decision,) = decisions
+    assert decision.buffer_fail_safe_applied is True
+    assert [name for name, _ in decision.panel_buffers] == ["即時報價", "GEX 快照"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chain_at,regime",
+    [((15, 30), "UNKNOWN"), ((15, 58), "B"), (None, "UNKNOWN")],
+)
+async def test_recorder_chain_estimate_needs_data_time(
+    env: Env, chain_at: Optional[tuple[int, int]], regime: str
+) -> None:
+    """報價失敗且無大盤 Flip：期權鏈現價須帶收盤附近的資料時間。"""
+    chain: dict[str, Any] = {"spot": 594.0, "gex_profile": {}}
+    if chain_at is not None:
+        chain["_data_ts"] = _et_ts(*chain_at)
+    env.inputs.side_effect = _REAL_INPUTS
+    index_microstructure.invalidate_market_regime_cache()
+    SingleFlightManager._active_tasks.clear()
+    market = "services.market_data_service"
+    micro = "market_analysis.index_microstructure"
+    with (
+        patch(f"{market}.get_vix_spot_strict", AsyncMock(return_value=15.0)),
+        patch(
+            f"{market}.get_vix_term_structure",
+            AsyncMock(return_value={"vts_ratio": 0.9, "is_valid": True}),
+        ),
+        patch(f"{market}.get_quote", AsyncMock(return_value={})),
+        patch(f"{micro}.fetch_gex_metrics", AsyncMock(return_value={})),
+        patch(f"{micro}.fetch_symbol_gex_metrics", AsyncMock(return_value=chain)),
+        patch(f"{micro}.estimate_macro_spy_gamma_flip", return_value=600.0),
+        patch(
+            f"{micro}.fetch_liquidity_metrics",
+            AsyncMock(return_value={"_is_fallback": True}),
+        ),
+        patch(f"{micro}._load_macro_panel_snapshot", return_value=None),
+    ):
+        await svc.run_mdd_eod_job(_bot(), D1)
+    index_microstructure.invalidate_market_regime_cache()
+    (row,) = _rows()
+    assert row.regime == regime
+    assert row.spx_buffer_pct == (None if regime == "UNKNOWN" else pytest.approx(-1.0))

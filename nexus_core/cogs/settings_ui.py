@@ -440,7 +440,7 @@ SETTINGS_LABELS = {
     ),
     "tactical_buffer": (
         "🛟 戰術緩衝",
-        "手動保留 BOXX 至少 15%（體制 A 保守與體制 B 亦適用）",
+        "戰術緩衝 15%–25%（需宏觀條件成立；僅體制 A 保守與體制 B）",
         None,
     ),
     "formal_single_name_cap": (
@@ -902,7 +902,7 @@ class AccountSettingsView(discord.ui.View):
             f"⚖️ **風險偏好**: `{RISK_APPETITE_DISPLAY.get(ctx.risk_appetite, ctx.risk_appetite)}`",
             f"🧭 **體制風控模式**: {describe_for_settings(self.user_id)}",
             f"🛟 **戰術緩衝**: `{_strict_switch_display(self.user_id, 'tactical_buffer')}`"
-            " *(手動保留 BOXX 至少 15%，體制 A 保守與體制 B 亦適用)*",
+            " *(戰術緩衝 15%–25%，需宏觀條件成立；僅體制 A 保守與體制 B)*",
             "🔓 **正式期單檔上限 33%**: "
             f"`{_strict_switch_display(self.user_id, 'formal_single_name_cap')}`"
             " *(僅積極模式＋HY OAS 綠燈；先確認回撤 ≤16%)*",

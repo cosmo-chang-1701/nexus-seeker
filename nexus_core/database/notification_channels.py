@@ -283,7 +283,7 @@ CHANNELS: tuple[NotificationChannel, ...] = (
     NotificationChannel(
         "push_engine_p1_entry",
         "upside_capture",
-        "🎯 推播引擎 P1 准入買點 (通道 1/2/3/4、T+1 突破與 Long Call 進場)",
+        "🎯 推播引擎 P1 准入買點 (Tier 1／第 0 段探針／RS 龍頭零股／通道 4、T+1 突破與 Long Call 進場)",
         "UPSIDE_CAPTURE",
         "INTRADAY",
         default=True,

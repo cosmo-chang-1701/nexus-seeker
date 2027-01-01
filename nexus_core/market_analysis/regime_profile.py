@@ -75,18 +75,18 @@ class RegimeRiskProfile:
     ch4_macro_keep_min_rolling_30d_mdd: float
     ch4_macro_keep_max_gap_loss_pct_nav: float
     ch4_macro_keep_min_gain_pct: Optional[float]
-    # 體制 A 通道 1
+    # 體制 A Tier 1
     ch1_max_slots: int
     ch1_yellow_slots: int
     ch1_stage_shares: tuple[int, int, int]
     ch1_yellow_stage1_shares: int
     regime_a_max_equity_pct: float
-    # 通道 2 Stage 0
+    # 第 0 段探針
     stage0_max_tickers: int
     stage0_max_total_pct: float
     stage0_max_single_pct: float
     stage0_max_loss_pct_nav: float
-    # 通道 3 相對強勢龍頭
+    # RS 龍頭零股
     rs_max_capital_pct: float
     rs_risk_max_pct: float
     rs_max_loss_pct_nav: float
@@ -145,7 +145,7 @@ REGIME_PROFILE_AGGRESSIVE = RegimeRiskProfile(
     ch4_macro_keep_min_rolling_30d_mdd=-0.035,
     ch4_macro_keep_max_gap_loss_pct_nav=0.75,
     ch4_macro_keep_min_gain_pct=1.5,
-    ch1_max_slots=3,
+    ch1_max_slots=8,
     ch1_yellow_slots=2,
     ch1_stage_shares=(40, 35, 25),
     ch1_yellow_stage1_shares=20,

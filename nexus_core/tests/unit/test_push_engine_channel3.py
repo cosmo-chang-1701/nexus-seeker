@@ -1,4 +1,4 @@
-"""通道 3（RS Leader）評估器單元測試。"""
+"""RS 龍頭零股評估器單元測試。"""
 
 from __future__ import annotations
 
@@ -162,7 +162,7 @@ def test_p2_band_edges() -> None:
     assert _watch(99.99) == "WATCH"
     assert _watch(100.0) == "VETOED"  # 不在下方
     r = evaluate_channel3(_inp(spot=99.0, volume_breakout=False), _regime(), NOW)
-    assert r.priority == "P2" and any("通道 3 P1" in n for n in r.notes)
+    assert r.priority == "P2" and any("RS 龍頭零股 P1" in n for n in r.notes)
 
 
 def test_p2_watch_any_time() -> None:
@@ -271,7 +271,7 @@ def test_non_confirmed_sto_records_never_veto_ch3(
     expected_status: str,
     note_needle: str,
 ) -> None:
-    """四種未升級為 CONFIRMED_HARD_CAP 的 STO 狀態僅附註與標記，不否決通道 3 進場。"""
+    """四種未升級為 CONFIRMED_HARD_CAP 的 STO 狀態僅附註與標記，不否決 RS 龍頭零股進場。"""
     rec = create_intraday_sto_cap(
         "NET", "2026-12-18", 106.0, dte, 1500, 1000, "2026-12-01"
     )

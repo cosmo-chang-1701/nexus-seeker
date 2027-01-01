@@ -131,6 +131,7 @@ class PortfolioHubView(discord.ui.View):
                 manager.get_assets, self.user_id, ContextType.HOLDING
             )
             from cogs.terminal.holdings import (
+                attach_stop_reconciliation,
                 build_holdings_display_rows,
                 load_stock_slot_count,
             )
@@ -139,6 +140,7 @@ class PortfolioHubView(discord.ui.View):
             ctx = await asyncio.to_thread(database.get_full_user_context, self.user_id)
             slot_count = await load_stock_slot_count(self.user_id)
             embed = create_holdings_embed(holdings, ctx.capital, slot_count)
+            await attach_stop_reconciliation(embed, self.user_id)
         except Exception as e:
             await interaction.followup.send(
                 embed=create_error_embed(f"獲取現貨失敗: {e}"), ephemeral=True

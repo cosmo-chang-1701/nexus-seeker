@@ -22,7 +22,7 @@ import logging
 import math
 import sqlite3
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any, Mapping, Optional
 
 import database
@@ -49,6 +49,7 @@ from market_analysis.hy_oas_throttle import (
     HY_OAS_UNAVAILABLE_STATE,
     HyOasState,
     HyOasTier,
+    effective_throttle_tier,
 )
 from market_analysis.mdd_guard import (
     EVENT_RED_RELEASED,
@@ -74,6 +75,7 @@ from market_analysis.mdd_guard import (
 )
 from market_analysis.push_engine.router import route_regime
 from market_analysis.regime_allocation import RegimeClose, RegimeName
+from market_analysis.spx_flip_buffer import resolve_effective_buffer
 from market_analysis.regime_profile import (
     INITIAL_SELECTOR_STATE,
     PROFILE_MODE_AUTO,
@@ -96,6 +98,8 @@ logger = logging.getLogger(__name__)
 _MARKET_CLOSE_HOUR_ET = 16
 # 體制觀測的等待上限；逾時視為未知，避免卡住燈號推播
 _REGIME_OBSERVATION_TIMEOUT_SECONDS = 60.0
+# 收盤觀測接受的現價時間戳：最早為正規盤收盤前 5 分鐘
+_CLOSE_SPOT_TOLERANCE_SECONDS = 300.0
 _GUARD_READ_FAILED_NOTE = (
     "守門參數讀取失敗：本欄暫以基準門檻（較嚴）顯示；參數列毀損時燈號判定亦改用基準門檻"
 )
@@ -291,10 +295,24 @@ async def _refresh_hy_oas_safe() -> HyOasState:
             return HY_OAS_UNAVAILABLE_STATE
 
 
+def _session_close_ts(trading_date: Optional[date]) -> float:
+    """該交易日（None＝最近已收盤日）正規盤收盤時刻的 Unix 秒；非交易日拋出例外。"""
+    day = trading_date or date.fromisoformat(
+        market_time.get_last_completed_trading_date()
+    )
+    _, close = market_time.get_session_bounds_utc(day, day)[day.isoformat()]
+    return (
+        datetime.strptime(close, "%Y-%m-%d %H:%M:%S")
+        .replace(tzinfo=timezone.utc)
+        .timestamp()
+    )
+
+
 async def _fetch_regime_observation(
     *,
     hy_oas_tier: Optional[HyOasTier] = None,
     hy_oas_hysteresis_locked: bool = False,
+    trading_date: Optional[date] = None,
 ) -> _RegimeObservation:
     from market_analysis import index_microstructure, trading_orchestration
 
@@ -310,6 +328,21 @@ async def _fetch_regime_observation(
     except Exception as e:
         logger.warning(f"[MddGuard] 查詢 CC 解鎖狀態失敗，視同被擋: {e}")
         unlock = None
+    # 盤中舊快照不得取代官方收盤；沒有任何夠新的面板時記為未知
+    buffer = None
+    if inputs is not None and inputs.panels:
+        close_ts = await asyncio.to_thread(_session_close_ts, trading_date)
+        panels = {}
+        for name, snap in inputs.panels:
+            if snap.spot_ts is not None:
+                # 收盤後現價即官方收盤：時間戳以收盤為上限，讓收盤報價仍參與取最小值
+                snap = replace(snap, spot_ts=min(snap.spot_ts, close_ts))
+            elif name == index_microstructure.CHAIN_ESTIMATE_PANEL:
+                continue
+            panels[name] = snap
+        buffer = resolve_effective_buffer(
+            panels, min_spot_ts=close_ts - _CLOSE_SPOT_TOLERANCE_SECONDS
+        )
     decision = route_regime(
         inputs.spy_spot if inputs else None,
         inputs.gamma_flip if inputs else None,
@@ -318,6 +351,7 @@ async def _fetch_regime_observation(
         None if unlock is None else (not unlock),
         hy_oas_tier=hy_oas_tier,
         hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
+        buffer=buffer,
     )
     return _RegimeObservation(
         decision.regime,
@@ -333,6 +367,7 @@ async def _observe_regime(
     *,
     hy_oas_tier: Optional[HyOasTier] = None,
     hy_oas_hysteresis_locked: bool = False,
+    trading_date: Optional[date] = None,
 ) -> _RegimeObservation:
     """收盤體制觀測；任何失敗回未知。
 
@@ -344,6 +379,7 @@ async def _observe_regime(
             _fetch_regime_observation(
                 hy_oas_tier=hy_oas_tier,
                 hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
+                trading_date=trading_date,
             ),
             _REGIME_OBSERVATION_TIMEOUT_SECONDS,
         )
@@ -557,7 +593,7 @@ _KNOWN_REGIMES: tuple[RegimeName, ...] = ("A", "B", "C")
 
 
 async def _record_regime_close_safe(
-    trading_date: date, observation: _RegimeObservation
+    trading_date: date, observation: _RegimeObservation, hy_state: HyOasState
 ) -> None:
     """寫入當日收盤體制（觀測不到記為 UNKNOWN）；任何失敗只記 log。"""
     try:
@@ -572,6 +608,12 @@ async def _record_regime_close_safe(
                 observation.spx_buffer_pct,
                 observation.vix,
                 observation.vts_ratio,
+                effective_throttle_tier(
+                    hy_state.effective_tier, hy_state.hysteresis_locked
+                )
+                # 從未取得 FRED 觀測值時，初始狀態的綠燈不算數
+                if hy_state.data_available and hy_state.last_fred_date is not None
+                else None,
             )
         )
     except Exception as e:
@@ -741,8 +783,9 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
             fallback = await _observe_regime(
                 hy_oas_tier=hy_state.effective_tier,
                 hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
+                trading_date=trading_date,
             )
-            await _record_regime_close_safe(trading_date, fallback)
+            await _record_regime_close_safe(trading_date, fallback, hy_state)
             await _run_escape_valve_safe(
                 bot, trading_date, [], [], {}, hy_state, fallback
             )
@@ -812,6 +855,7 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
                             observation = await _observe_regime(
                                 hy_oas_tier=hy_state.effective_tier,
                                 hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
+                                trading_date=trading_date,
                             )
                         user_observation = observation
                     await _update_selector(
@@ -837,8 +881,9 @@ async def run_mdd_eod_job(bot: Any, trading_date: date) -> None:
             observation = await _observe_regime(
                 hy_oas_tier=hy_state.effective_tier,
                 hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
+                trading_date=trading_date,
             )
-        await _record_regime_close_safe(trading_date, observation)
+        await _record_regime_close_safe(trading_date, observation, hy_state)
         await _run_escape_valve_safe(
             bot, trading_date, holders, tracked, contexts, hy_state, observation
         )

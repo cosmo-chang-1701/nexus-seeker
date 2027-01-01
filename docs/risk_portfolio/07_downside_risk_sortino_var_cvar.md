@@ -209,7 +209,7 @@ stateDiagram-v2
 - **T+1..T+3 鎖定與 T+4 解除**：紅燈觸發日為 $T$，鎖定期間為 $T+1$ 至 $T+3$ 個 NYSE 交易日（`red_lockout_until = nth_trading_day_after(T, 3)`）；進入第 $T+4$ 個交易日起查詢函式 `effective_view` 即以唯讀視圖呈現為 `YELLOW_COOLDOWN`（`red_armed = False`），並於 $T+4$ 16:15 ET 收盤評估正式寫庫解除鎖定（`EVENT_RED_RELEASED`）。解除後紅燈暫不武裝（`red_armed = False`），須待後續收盤 $dd > -9.0\%$ 時才重新武裝，或黃燈回撤 $\ge 0$／零部位時直接回歸 `NORMAL`（紅燈武裝依完整 30D 回撤，$dd > -9.0\%$ 才武裝），避免連續在 $-9.0\%$ 以下反覆觸發 3 日清倉鎖定。
 - **零部位視為回到峰值（2026-12，僅影響黃燈）**：「零部位」指除現金等價物（`BOXX`／`BIL`／`SHV`／`SGOV`，即 `CASH_EQUIVALENT_SYMBOLS`）外沒有任何非零部位——現股多頭與空頭（數量 $\ne 0$）與任何未平倉期權都算部位，數量非有限值不算零部位。NAV 快照的 `shares` 符合此條件、且 `open_options` 為否（同一標的的 Delta 淨額可能恰好歸零，故另行記錄是否仍有期權）即為零部位快照；圖中的「黃燈回撤」即下述從零部位快照起算的回撤。黃燈的進入與解除改用「從 30D 窗口內最近一筆零部位快照起算」的回撤（最後一筆就是零部位快照時為 $0$；窗口內沒有零部位快照時即 30D 回撤本身），因此全數出清當日收盤即解除黃燈，之後的盤中判定與重新進場不會以舊峰值重新觸發黃燈。收盤時若沒有當日讀值（例如現金儲備未設定、出清後不再寫列）且燈號為黃燈，改以嚴格持倉讀取判定，規則與紅燈清倉清單相同（未到期且口數非 0 或缺值的期權、數量非 0 或缺值的非現金等價物現股都算部位）；持倉讀取失敗一律**不**視為零部位（fail-closed），黃燈維持。每位使用者各自判定。例外：出清時沒有寫出零部位快照（現金儲備為 0 且未持有現金等價物）時，黃燈雖經持倉讀取解除，重新進場後仍以完整 30D 回撤判定，可能再次觸發黃燈。**紅燈完全不變**：仍以完整 30D 窗口判定，出清當日的虧損照樣可觸發紅燈；以零部位解除黃燈時，若完整 30D 回撤仍在紅燈門檻以下，紅燈維持未武裝，回升至門檻以上才重新武裝。通道 4 的回撤閘門（`_mdd_blocks_ch4`）同樣沿用完整 30D 回撤，出清解除黃燈後仍可能持續阻擋通道 4 新倉，直到舊峰值移出窗口。
 - **參數組**：上圖與本段的數值為基準組；擴張組的進入／再武裝門檻代入 $-10.0\%$／$-14.0\%$（§2.9）。
-- **黃燈與紅燈行為**：黃燈（`[P2]`）將通道 1／T+1 第一段試單由 30 股降為 15 股（慢牛豁免同為 15 股；三段合計一手 100 股）且通道 1 並行槽位由 2 降為 1；紅燈（`[P0]`）附 `BOXX`／`BIL`／`SHV`／`SGOV` 以外的期權與現股清倉清單，建議清倉並將資金轉回 `BOXX`，鎖定期內封鎖所有新倉／加倉／CC 賣出／反向 ETF 買入／移入股票提醒，放行出場資金一律轉 `BOXX`（詳見 [`../platform/03_notification_center.md`](../platform/03_notification_center.md)）。
+- **黃燈與紅燈行為**：黃燈（`[P2]`）將 Tier 1／T+1 第一段試單由 30 股降為 15 股（慢牛豁免同為 15 股；三段合計一手 100 股）且 Tier 1 並行槽位由 2 降為 1；紅燈（`[P0]`）附 `BOXX`／`BIL`／`SHV`／`SGOV` 以外的期權與現股清倉清單，建議清倉並將資金轉回 `BOXX`，鎖定期內封鎖所有新倉／加倉／CC 賣出／反向 ETF 買入／移入股票提醒，放行出場資金一律轉 `BOXX`（詳見 [`../platform/03_notification_center.md`](../platform/03_notification_center.md)）。
 
 **2025 回測現況（2026-09-23 重跑）**：Defensive Sortino 1.45、Aggressive 1.13，皆低於 B&H 1.73，超額報酬 vs 減碼 B&H 分別為 −2.08 / −4.44 pp；唯一在 Sortino 上超越 B&H 的組合是 Aggressive + `PYRAMID_ADD`（1.87，+1.01 pp）。逃頂三級階梯雖使 MDD 與 CVaR95 下降，Sortino 卻降至 0.21（Aggressive），是「以截斷上行換取低回撤」的典型。詳見 [`../strategies/04_dynamic_rollover_state_machine.md`](../strategies/04_dynamic_rollover_state_machine.md) §2.10 與 [`../architecture/05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.12。
 
@@ -235,7 +235,7 @@ stateDiagram-v2
 | `RED_SILENCE_DAYS` | $3$ |
 | `STAGE1_REQUIRED_DAYS_DEFAULT`（僅接受 1–2） | $2$ |
 | `RECOVERY_MIN_SPX_BUFFER_EXCLUSIVE` / `MAX_VTS_INCLUSIVE` | $0.010$ / $1.00$ |
-| BOXX 下限：靜默 / 冷卻 / 第 1 階（🟡 或體制要求） / 第 1 階 | $1.00$ / $0.40$ / $0.20$ / $0.10$ |
+| BOXX 下限：靜默 / 冷卻 / 第 1 階（🟡 或體制要求） / 第 1 階 | $1.00$ / $0.40$ / $0.30$ / $0.30$ |
 
 - **每日順序**：靜默中只倒數（仍記錄 🔴 黏性升級）；跌破 Flip 或 $VTS > 1.00$ 歸零冷卻；緩衝 $> 0.010$、$VTS \le 1.00$、層級 🟡/🟢 且 HY OAS 未創 5 日高三項全成立才加 1；其餘不變。第 1 階僅在緩衝 $> 0$ 且 VTS、層級、30D 回撤與守門參數組皆有值時累計觀察日或解除，任一缺漏則計數不變。
 - **武裝旗標**：逼近與紅燈各觸發一次後解除武裝，回撤回到該門檻之上才重新武裝（守門紅燈鎖定期間紅燈旗標不重新武裝）；`ACTIVE_COOLDOWN` 期間的逼近觸發不重置計數。
@@ -274,7 +274,7 @@ stateDiagram-v2
 | `CVAR_EXPANSION_RATIO` | $1.5$ | 尾部體制轉換倍數（PRE_CALIBRATION） | 同上 |
 | `_FALLBACK_OPTION_DELTA` | $\pm 0.5$ | 舊期權資料缺原始 Delta 時的近似（Call 正、Put 負） | `services/downside_risk_service.py` |
 | `_MIN_LIVE_PRICE_COVERAGE` | $80\%$ | 盤中報酬所需的即時報價權重覆蓋率 | 同上 |
-| `MDD_YELLOW_DD` | $-0.065$ ($-6.5\%$) | 30D 滾動回撤黃燈降檔門檻（第一段 15 股、通道 1 單槽） | `nexus_core/market_analysis/mdd_guard.py` |
+| `MDD_YELLOW_DD` | $-0.065$ ($-6.5\%$) | 30D 滾動回撤黃燈降檔門檻（第一段 15 股、Tier 1 單槽） | `nexus_core/market_analysis/mdd_guard.py` |
 | `MDD_RED_DD` | $-0.090$ ($-9.0\%$) | 30D 滾動回撤紅燈鎖定門檻（需 `red_armed=True`） | `nexus_core/market_analysis/mdd_guard.py` |
 | `REGIME_PROFILE_AGGRESSIVE.mdd_yellow_dd` / `.mdd_red_dd` / `.mdd_design_target_dd` | $-0.100$ / $-0.140$ / $-0.160$ | 擴張組黃燈、紅燈（再武裝）與設計目標；基準組為 $-0.065$ / $-0.090$ / $-0.100$ | `nexus_core/market_analysis/regime_profile.py` |
 | `UPGRADE_DEBOUNCE_EOD_COUNT` | $3$ | 升為擴張組所需的連續交易日收盤數 | `nexus_core/market_analysis/regime_profile.py` |

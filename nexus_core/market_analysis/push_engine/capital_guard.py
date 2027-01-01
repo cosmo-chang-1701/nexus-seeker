@@ -1,7 +1,7 @@
-"""推播引擎資金守門純規則：體制 A 通道 1 槽位與資金上限、體制 B 雙軌合併上限。
+"""推播引擎資金守門純規則：體制 A Tier 1 槽位與資金上限、體制 B 雙軌合併上限。
 
 純函式模組：不做 I/O、不讀資料庫、不呼叫 `now()`。缺值一律 fail-closed，系統只做建議。
-本模組不得匯入通道 2／3 評估器（它們匯入本模組）。
+本模組不得匯入第 0 段探針／RS 龍頭零股評估器（它們匯入本模組）。
 
 單一個股上限（佔 NAV %）一律由呼叫端取自 `entry_sizing.resolve_sizing_limits` 傳入。
 各函式的 `profile` 省略時為基準參數組；模組常數保留為基準值供既有匯入端使用。
@@ -122,7 +122,7 @@ def ch1_limits(
     *,
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> Optional[Ch1Limits]:
-    """依 MDD 狀態回傳通道 1 第 1 段股數與槽位上限；未知狀態回傳 None。"""
+    """依 MDD 狀態回傳 Tier 1 第 1 段股數與槽位上限；未知狀態回傳 None。"""
     if level == "NORMAL":
         return Ch1Limits(profile.ch1_stage_shares[0], profile.ch1_max_slots)
     if level == "YELLOW_COOLDOWN":
@@ -141,7 +141,7 @@ def is_mid_price(price: Optional[float]) -> bool:
 def count_regime_a_slots(
     holdings: Mapping[str, Optional[float]], exclude: Iterable[str] = ()
 ) -> Optional[int]:
-    """計算已占用的通道 1 槽位數（多空皆算）；任一股數缺值或無效則回傳 None。"""
+    """計算已占用的 Tier 1 槽位數（多空皆算）；任一股數缺值或無效則回傳 None。"""
     if any(not _finite(qty) for qty in holdings.values()):
         return None
     skipped = (
@@ -172,7 +172,7 @@ def evaluate_regime_a_capital(
     single_name_cap_pct: Optional[float],
     max_suggested_shares: Optional[int] = None,
 ) -> RegimeACheck:
-    """體制 A 通道 1 建倉資金檢核；蒐集所有阻擋原因。
+    """體制 A Tier 1 建倉資金檢核；蒐集所有阻擋原因。
 
     `fund` 以買進金額（美元）回傳籌資方案；None 或方案被拒一律阻擋。
     `single_name_cap_pct` 為單檔百股上限（佔 NAV %）；缺值或無效（非有限或 ≤ 0）即阻擋。
@@ -199,10 +199,10 @@ def evaluate_regime_a_capital(
     used = slots_used if _non_negative(slots_used) else None
     slots_max = None if limits is None else limits.max_slots
     if used is None:
-        reasons.append("通道 1 槽位數未知（fail-closed）")
+        reasons.append("Tier 1 槽位數未知（fail-closed）")
     elif slots_max is not None and slots_max > 0 and used >= slots_max:
         # slots_max == 0（紅燈）已由「禁止新倉」說明，不再重複報槽位已滿
-        reasons.append(f"通道 1 槽位已滿 {used}/{slots_max}")
+        reasons.append(f"Tier 1 槽位已滿 {used}/{slots_max}")
 
     cap_ok = _positive(single_name_cap_pct)
     if not cap_ok:
@@ -296,7 +296,7 @@ def check_regime_b_cap(
             reasons.append(
                 f"體制 B 雙軌曝險上限：新增後合計 {total:.2f}% 超過 "
                 f"{profile.regime_b_max_total_pct:.0f}%"
-                f"（通道2 {stage0_sum:.2f}%・通道3 {rs_leader_pct:.2f}%・"
+                f"（第 0 段探針 {stage0_sum:.2f}%・RS 龍頭零股 {rs_leader_pct:.2f}%・"
                 f"本筆 {candidate_pct:.2f}%）"
             )
 
@@ -344,7 +344,7 @@ def regime_b_line(
 ) -> str:
     return (
         f"體制 B 雙軌曝險 {total_pct:.1f}% / {profile.regime_b_max_total_pct:.0f}%"
-        f"（通道2: {ch2_count}/{ch2_max}・通道3: {ch3_count}/{ch3_max}）"
+        f"（第 0 段探針: {ch2_count}/{ch2_max}・RS 龍頭零股: {ch3_count}/{ch3_max}）"
     )
 
 
@@ -366,7 +366,7 @@ def can_merge_ch4_into_ch1(
     avg_cost: Optional[float],
     single_name_cap_pct: Optional[float],
 ) -> tuple[bool, tuple[str, ...]]:
-    """評估通道 4 部位是否允許轉正併入通道 1。
+    """評估通道 4 部位是否允許轉正併入 Tier 1。
 
     百股超過單一個股上限（`single_name_cap_pct`，佔 NAV %）嚴禁轉正，上限缺值或無效亦禁止；
     僅於體制 A、W > 0、3D > 0 且現價高於均價時放行。
@@ -375,7 +375,7 @@ def can_merge_ch4_into_ch1(
     spot_ok = _positive(spot)
     nav_ok = _positive(nav)
     if not (spot_ok and nav_ok):
-        reasons.append("現價或總資產（NAV）無效，禁止併入通道 1")
+        reasons.append("現價或總資產（NAV）無效，禁止併入 Tier 1")
     else:
         assert spot is not None and nav is not None
         if (
@@ -384,26 +384,26 @@ def can_merge_ch4_into_ch1(
             and FULL_LOT_SHARES * spot / nav * 100.0 > single_name_cap_pct + CAPITAL_EPS
         ):
             reasons.append(
-                f"單檔百股超過 {single_name_cap_pct:g}% NAV，禁止轉正併入通道 1"
+                f"單檔百股超過 {single_name_cap_pct:g}% NAV，禁止轉正併入 Tier 1"
             )
 
     if not _positive(single_name_cap_pct):
-        reasons.append("單一個股上限參數無效，禁止併入通道 1")
+        reasons.append("單一個股上限參數無效，禁止併入 Tier 1")
 
     if regime != "A":
-        reasons.append(f"目前體制為 {regime}（需為體制 A），禁止併入通道 1")
+        reasons.append(f"目前體制為 {regime}（需為體制 A），禁止併入 Tier 1")
 
     if w is None or not _finite(w) or w <= 0:
-        reasons.append("週線動能（W）未轉正或無效，禁止併入通道 1")
+        reasons.append("週線動能（W）未轉正或無效，禁止併入 Tier 1")
     if d3 is None or not _finite(d3) or d3 <= 0:
-        reasons.append("3 日線動能（3D）未轉正或無效，禁止併入通道 1")
+        reasons.append("3 日線動能（3D）未轉正或無效，禁止併入 Tier 1")
 
     if not _positive(avg_cost):
-        reasons.append("持倉均價無效，禁止併入通道 1")
+        reasons.append("持倉均價無效，禁止併入 Tier 1")
     elif spot_ok:
         assert spot is not None and avg_cost is not None
         if spot <= avg_cost + CAPITAL_EPS:
-            reasons.append("現價未高於持倉均價，禁止併入通道 1")
+            reasons.append("現價未高於持倉均價，禁止併入 Tier 1")
 
     return (not reasons, tuple(reasons))
 
@@ -420,7 +420,7 @@ def available_equity_budget(
 ) -> Optional[float]:
     """依大盤體制計算尚可用的衛星權益預算（美元）；輸入無效或核心部位未知回傳 None。
 
-    核心指數基地（SPY／QQQ）不排擠通道 1／4 衛星額度：體制 A、B 與 HY OAS 實質減碼時，
+    核心指數基地（SPY／QQQ）不排擠 Tier 1／通道 4 衛星額度：體制 A、B 與 HY OAS 實質減碼時，
     衛星曝險一律為非 BOXX 權益扣除 `core_index_equity`（必填，None 表示未知）。
     BOXX 下限由進場籌資（`services.core_rotation_service.fund_entry`／
     `regime_allocation.plan_entry_funding`）把關。

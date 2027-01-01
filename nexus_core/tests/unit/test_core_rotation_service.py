@@ -16,6 +16,7 @@ from database.escape_valve_state import (
     load_escape_valve_state,
     save_escape_valve_state,
 )
+from market_analysis import index_microstructure
 from market_analysis.escape_valve import (
     FAIL_CLOSED_ESCAPE_VALVE_STATE,
     INITIAL_ESCAPE_VALVE_STATE,
@@ -38,6 +39,7 @@ from market_analysis.mdd_guard import (
     MddView,
 )
 from market_analysis.regime_allocation import RegimeClose
+from market_analysis.regime_hysteresis import replay_regime_state, unreadable_state
 from market_analysis.regime_profile import (
     PROFILE_MODE_AUTO,
     PROFILE_MODE_LOCKED,
@@ -45,8 +47,10 @@ from market_analysis.regime_profile import (
 )
 from services import account_snapshot as snapshot_mod
 from services import core_rotation_service as mod
+from services import regime_state_service
 from services.account_snapshot import AccountSnapshot, RotationLeg
 from services.escape_valve_service import EscapeValveBlock
+from services.tactical_buffer_trigger_service import TacticalTrigger
 
 UID = 990077
 TODAY = date(2026, 12, 23)
@@ -58,7 +62,10 @@ def _ts(moment: datetime = NOW) -> int:
     return int(moment.timestamp())
 
 
-def _closes(regime: str, buffer: Optional[float] = 0.8) -> list[RegimeClose]:
+def _closes(regime: str, buffer: Optional[float] = None) -> list[RegimeClose]:
+    """兩個收盤；未給緩衝時體制 B 收在 Flip 下方、其餘在上方。"""
+    if buffer is None:
+        buffer = -0.8 if regime == "B" else 0.8
     return [
         RegimeClose(day, regime, buffer, 15.0, 0.9)  # type: ignore[arg-type]
         for day in (date(2026, 12, 21), LATEST)
@@ -131,6 +138,13 @@ class Sources:
     valve: Any = None
     profile: Any = field(default_factory=lambda: (PROFILE_MODE_AUTO, _profile(), True))
     tactical: Any = False
+    # 開關開啟時預設宏觀條件成立
+    trigger: Any = field(
+        default_factory=lambda: TacticalTrigger(True, ("測試條件",), ())
+    )
+    lots: Any = ()
+    # 即時體制輸入；None 表示讀不到
+    inputs: Any = None
     snapshot: Any = field(default_factory=_snapshot)
 
 
@@ -170,13 +184,40 @@ def src(monkeypatch: pytest.MonkeyPatch) -> Sources:
     async def _profile_inputs(user_id: int) -> Any:
         return _give(sources.profile)
 
+    async def _state(now: Any = None) -> Any:
+        try:
+            closes = _give(sources.closes)
+            c_dates = _give(sources.c_dates)
+        except Exception:
+            return unreadable_state("體制收盤紀錄讀取失敗")
+        return replay_regime_state(
+            closes,
+            latest_expected=date.fromisoformat(
+                market_time.get_last_completed_trading_date(now)
+            ),
+            is_trading_day=market_time.is_nyse_trading_day,
+            intraday_c_dates=c_dates,
+        )
+
+    async def _trigger(now: Any) -> Any:
+        return _give(sources.trigger)
+
+    async def _lots(user_id: int, price_of: Any) -> Any:
+        return _give(sources.lots)
+
+    async def _inputs() -> Any:
+        return _give(sources.inputs)
+
+    monkeypatch.setattr(index_microstructure, "get_market_regime_inputs", _inputs)
+
     async def _snap(bot: Any, user_id: int, **kwargs: Any) -> Any:
         assert kwargs == {"need_rotation_legs": True, "today": TODAY}
         return _give(sources.snapshot)
 
     fakes = {
-        "load_regime_closes": lambda **kw: _give(sources.closes),
-        "load_regime_intraday_c": lambda **kw: _give(sources.c_dates),
+        "load_regime_state": _state,
+        "load_tactical_trigger": _trigger,
+        "load_valued_lots": _lots,
         "load_latest_core_rotation": lambda uid: _give(sources.record),
         "get_effective_mdd_view": _mdd,
         "last_ok_snapshot_date": _ok_snapshot,
@@ -203,10 +244,12 @@ async def _decide(
     *,
     now: datetime = NOW,
     clock: Optional[datetime] = None,
+    vts: Optional[float] = 0.9,
 ) -> mod.CoreRotationDecision:
     market = await mod.load_rotation_market_context(
         live_regime=live, spx_buffer_pct=buffer, now=now
     )
+    market = replace(market, vts_ratio=vts)
     at = clock or now
     return await mod.decide_core_rotation(None, UID, market=market, clock=lambda: at)
 
@@ -296,7 +339,7 @@ async def test_b_confirmed_sells_boxx_and_buys_core(src: Sources) -> None:
     assert ("BOXX", "SELL") in [(s, side) for s, side, _ in orders]
     assert {s for s, side, _ in orders if side == "BUY"} == {"SPY", "QQQ"}
     assert all(isinstance(shares, int) and shares > 0 for _, _, shares in orders)
-    assert decision.target_key == "B|core_first|0"
+    assert decision.target_key == "B|core_first|0|B"
 
 
 async def test_live_c_without_history_targets_thirty_percent(src: Sources) -> None:
@@ -311,51 +354,56 @@ async def test_live_c_without_history_targets_thirty_percent(src: Sources) -> No
 
 async def test_confirmed_a_live_b_holds(src: Sources) -> None:
     src.closes = _closes("A")
-    decision = await _decide("B")
+    decision = await _decide("B", -0.5)
     assert decision.status == "HOLD" and _orders(decision) == []
 
 
-async def test_unconfirmed_live_and_unknown_live(src: Sources) -> None:
+async def test_single_close_confirms_and_stale_or_unknown_holds(
+    src: Sources,
+) -> None:
     src.closes = _closes("B")[1:]
-    assert (await _decide("B")).status == "HOLD"
+    assert (await _decide("B")).status == "READY"
     assert (await _decide("UNKNOWN")).status == "INSUFFICIENT_DATA"
     src.closes = _closes("B")[:1]
     assert (await _decide("B")).status == "INSUFFICIENT_DATA"
 
 
-async def test_unconfirmed_critical_zone_blocks_core_buys(src: Sources) -> None:
-    src.closes = _closes("A", buffer=0.8)
+async def test_half_zone_holds_without_buying_core(src: Sources) -> None:
+    src.closes = _closes("A")
+    src.snapshot = _snapshot(legs=_legs(boxx=200, spy=100, qqq=75))
     decision = await _decide("A", 0.3)
     assert decision.status == "NO_ACTION"
-    assert _core(decision, "BUY") == 0
-    assert any("臨界區尚未確認" in r for r in decision.reasons)
+    assert _orders(decision) == []
 
 
-async def test_aggressive_sells_all_unlocked_core(src: Sources) -> None:
+async def test_aggressive_never_sells_core(src: Sources) -> None:
     src.closes = _closes("A")
     src.profile = (PROFILE_MODE_AUTO, _profile("AGGRESSIVE"), True)
-    src.snapshot = _snapshot(legs=_legs(boxx=0, spy=100, qqq=100))
+    src.snapshot = _snapshot(legs=_legs(boxx=200, spy=100, qqq=75))
     decision = await _decide("A", 1.5)
-    assert _orders(decision) == [("SPY", "SELL", 100), ("QQQ", "SELL", 100)]
+    assert decision.target is not None and decision.target.zone == "AGGRESSIVE"
+    assert _core(decision, "SELL") == 0 and _core(decision, "BUY") > 0
+    # VTS 未知即退回保守
+    unknown = await _decide("A", 1.5, vts=None)
+    assert unknown.target is not None and unknown.target.zone == "CONSERVATIVE"
 
 
 async def test_fully_locked_is_cc_blocked_and_repeat_only_after_sent(
     src: Sources,
 ) -> None:
     src.closes = _closes("A")
-    src.profile = (PROFILE_MODE_AUTO, _profile("AGGRESSIVE"), True)
     src.snapshot = _snapshot(legs=_legs(boxx=0, spy=100, qqq=100, locked=100))
-    decision = await _decide("A", 1.5)
+    decision = await _decide("C", 1.5)
     assert decision.status == "CC_BLOCKED" and _orders(decision) == []
     assert decision.target_key is not None
 
     record = CoreRotationRecord(
-        UID, LATEST, decision.target_key, "A", "SENT", True, None
+        UID, LATEST, decision.target_key, "C", "SENT", True, None
     )
     src.record = record
-    assert (await _decide("A", 1.5)).status == "HOLD"
+    assert (await _decide("C", 1.5)).status == "HOLD"
     src.record = replace(record, status="CLAIMED")
-    assert (await _decide("A", 1.5)).status == "CC_BLOCKED"
+    assert (await _decide("C", 1.5)).status == "CC_BLOCKED"
 
 
 async def test_record_dated_today_holds(src: Sources) -> None:
@@ -501,8 +549,9 @@ async def test_context_uses_real_last_completed_date(
         calls["since"] = since
         return frozenset()
 
-    monkeypatch.setattr(mod, "load_regime_closes", _closes_fake)
-    monkeypatch.setattr(mod, "load_regime_intraday_c", _c_fake)
+    monkeypatch.setattr(regime_state_service, "load_regime_closes", _closes_fake)
+    monkeypatch.setattr(regime_state_service, "load_regime_intraday_c", _c_fake)
+    regime_state_service.clear_regime_state_cache()
     market = await mod.load_rotation_market_context(
         live_regime="B", spx_buffer_pct=0.8, now=NOW
     )
@@ -514,6 +563,7 @@ async def test_context_uses_real_last_completed_date(
         live_regime="B", spx_buffer_pct=0.8, now=NOW.replace(tzinfo=None)
     )
     assert not naive.ok
+    regime_state_service.clear_regime_state_cache()
 
 
 async def test_cancelled_propagates(src: Sources) -> None:
@@ -681,25 +731,24 @@ async def test_ignored_card_direction_change_is_resent(src: Sources) -> None:
 
 async def test_unblocked_card_is_sent_again(src: Sources) -> None:
     src.closes = _closes("A")
-    src.profile = (PROFILE_MODE_AUTO, _profile("AGGRESSIVE"), True)
     src.snapshot = _snapshot(legs=_legs(boxx=0, spy=100, qqq=100, locked=100))
-    blocked = await _decide("A", 1.5)
+    blocked = await _decide("C", 1.5)
     assert blocked.status == "CC_BLOCKED" and blocked.target_key is not None
     record = CoreRotationRecord(
-        UID, LATEST, blocked.target_key, "A", "SENT", True, blocked.plan_json
+        UID, LATEST, blocked.target_key, "C", "SENT", True, blocked.plan_json
     )
     src.record = record
     src.snapshot = _snapshot(legs=_legs(boxx=0, spy=100, qqq=100))
-    assert (await _decide("A", 1.5)).status == "READY"
+    assert (await _decide("C", 1.5)).status == "READY"
 
     # 受阻重複：目標曾改變或紀錄早於確認起日時不抑制
     src.snapshot = _snapshot(legs=_legs(boxx=0, spy=100, qqq=100, locked=100))
-    assert (await _decide("A", 1.5)).status == "HOLD"
+    assert (await _decide("C", 1.5)).status == "HOLD"
     src.record = replace(record, trade_date=date(2026, 12, 18))
-    assert (await _decide("A", 1.5)).status == "CC_BLOCKED"
+    assert (await _decide("C", 1.5)).status == "CC_BLOCKED"
     src.record = record
     market = await mod.load_rotation_market_context(
-        live_regime="A", spx_buffer_pct=1.5, now=NOW
+        live_regime="C", spx_buffer_pct=1.5, now=NOW
     )
     changed = await mod.decide_core_rotation(
         None, UID, market=market, clock=lambda: NOW, target_changed_since=True

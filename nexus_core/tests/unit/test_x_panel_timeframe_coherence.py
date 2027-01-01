@@ -220,8 +220,8 @@ def test_b3_uses_named_pcr_constants() -> None:
 
 def _mp(d: dict[str, Any], nxt: float) -> dict[str, Any]:
     d["month_max_pains"] = [
-        {"expiry": "2026-10-10", "max_pain": 162.5, "distance_pct": 1.0},
-        {"expiry": "2026-10-17", "max_pain": nxt, "distance_pct": -6.0},
+        {"expiry": "2026-10-16", "max_pain": 162.5, "distance_pct": 1.0},
+        {"expiry": "2026-10-23", "max_pain": nxt, "distance_pct": -6.0},
     ]
     return d
 
@@ -229,7 +229,7 @@ def _mp(d: dict[str, Any], nxt: float) -> dict[str, Any]:
 def _fri_close_prior() -> datetime:
     from market_time import ny_tz
 
-    return datetime(2026, 10, 9, 12, 0, tzinfo=ny_tz)  # 10-10 為 DTE 1
+    return datetime(2026, 10, 9, 12, 0, tzinfo=ny_tz)  # 10-16 為 DTE 7
 
 
 def test_b4_shift_overlay() -> None:
@@ -242,11 +242,13 @@ def test_b4_small_gap_no_overlay() -> None:
     assert "重心轉移" not in text
 
 
-def test_b4_front_far_no_overlay() -> None:
-    from market_time import ny_tz
-
-    text = _render(_mp(_spcx(), 150.0), datetime(2026, 10, 7, 12, 0, tzinfo=ny_tz))
-    assert "重心轉移" not in text
+def test_b4_near_dte_endpoint_excluded() -> None:
+    d = _spcx()
+    d["month_max_pains"] = [
+        {"expiry": "2026-10-10", "max_pain": 162.5},  # DTE 1
+        {"expiry": "2026-10-16", "max_pain": 150.0},
+    ]
+    assert "重心轉移" not in _render(d, _fri_close_prior())
 
 
 def test_b4_invalid_middle_row_is_filtered_first() -> None:
@@ -266,23 +268,22 @@ def test_b4_invalid_middle_row_is_filtered_first() -> None:
 
     assert ny_tz  # 與其他案例同一時區來源
     rows = [
-        {"expiry": "2026-10-10", "max_pain": 285.0},
-        {"expiry": "2026-10-12", "max_pain": None},
-        {"expiry": "2026-10-17", "max_pain": 250.0},
+        {"expiry": "2026-10-16", "max_pain": 285.0},
+        {"expiry": "2026-10-19", "max_pain": None},
+        {"expiry": "2026-10-23", "max_pain": 250.0},
     ]
-    # 無效列先濾掉：次檔取 10-17，而非被 None 擋成 no-op
+    # 無效列先濾掉：次檔取 10-23，而非被 None 擋成 no-op
     assert _call(rows) is not None
     # NaN 同樣被濾掉
     nan_rows = [
-        {"expiry": "2026-10-10", "max_pain": float("nan")},
-        {"expiry": "2026-10-17", "max_pain": 250.0},
+        {"expiry": "2026-10-16", "max_pain": float("nan")},
+        {"expiry": "2026-10-23", "max_pain": 250.0},
     ]
-    assert _call(nan_rows) is None  # 只剩一檔，且第一檔 DTE 已超過上限不誤判
-    # 無效的即期痛點被濾掉後，剩下的第一檔 DTE>1 → 不提示
+    assert _call(nan_rows) is None  # 只剩一檔，且不足兩檔不提示
+    # 無效的即期痛點被濾掉後，剩下不足兩檔 → 不提示
     far = [
-        {"expiry": "2026-10-10", "max_pain": None},
-        {"expiry": "2026-10-17", "max_pain": 250.0},
-        {"expiry": "2026-10-24", "max_pain": 200.0},
+        {"expiry": "2026-10-16", "max_pain": None},
+        {"expiry": "2026-10-23", "max_pain": 250.0},
     ]
     assert _call(far) is None
 

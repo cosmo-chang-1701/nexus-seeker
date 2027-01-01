@@ -7,6 +7,8 @@ import discord
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from market_analysis.sentiment.max_pain import select_magnet_pain
+from market_time import ny_tz
 from market_analysis.uoa_telemetry import (
     UOA_DIRECTION_FLIP_TAG,
     UOATradeResult,
@@ -385,6 +387,10 @@ def create_sentiment_scan_embed(
     ):
         mp_strike_str = "N/A"
         is_conv = "⚠️ 數據源缺失"
+    elif select_magnet_pain(max_pain_data, None, datetime.now(ny_tz).date()) is None:
+        # 到期日 DTE 不足或未知：不呈現痛點
+        mp_strike_str = "--"
+        is_conv = "--"
     else:
         mp_strike_str = (
             f"${mp_strike:.2f}"

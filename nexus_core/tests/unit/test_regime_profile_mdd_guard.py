@@ -41,7 +41,7 @@ _RED_FIELD = (
 )
 _YELLOW_DESCRIPTION = (
     "30D 回撤 -6.62% 已觸及 -6.5% 黃燈門檻，進入黃燈降檔冷卻（YELLOW_COOLDOWN）。\n"
-    "通道 1 第一段試單由 30 股降為 15 股（慢牛豁免同為 15 股；三段合計一手 100 股），通道 1 並行槽位由 2 降為 1。\n"
+    "Tier 1 第一段試單由 30 股降為 15 股（慢牛豁免同為 15 股；三段合計一手 100 股），Tier 1 並行槽位由 2 降為 1。\n"
     "解除條件：收盤淨值指數回到 30D 峰值（期間曾出清者自出清日起算）；"
     "收盤時已無 BOXX／BIL／SHV／SGOV 以外的任何部位，也視為回到峰值。\n"
     "本系統僅提供建議，不會自動下單。"
@@ -49,7 +49,7 @@ _YELLOW_DESCRIPTION = (
 _RED_DESCRIPTION = (
     "30D 回撤 -9.21% 已觸及 -9.0% 紅燈門檻，觸發紅燈強制靜默（RED_LOCKOUT）。\n"
     "立即清空 BOXX／BIL／SHV／SGOV 以外的所有部位（先買回／賣出平倉期權，再賣出現股），清倉資金轉回 BOXX。\n"
-    "紅燈鎖定 3 個交易日（至 2026-12-04 收盤），期間封鎖所有新倉推播（通道 1／2／3 與 -3x 買入）。\n"
+    "紅燈鎖定 3 個交易日（至 2026-12-04 收盤），期間封鎖所有新倉推播（Tier 1／第 0 段探針／RS 龍頭零股與 -3x 買入）。\n"
     "第 4 個交易日自動轉入黃燈降檔冷卻（屆時已無 BOXX／BIL／SHV／SGOV 以外的部位則直接解除）；紅燈須待 30D 回撤回升至 -9.0% 以上才重新武裝。\n"
     "本系統僅提供建議，不會自動下單。"
 )
@@ -170,7 +170,7 @@ def test_aggressive_report_field_and_embeds() -> None:
         "核心底倉（SPY／QQQ）減半轉泊 BOXX，通道 4 既有部位立即清倉轉泊 BOXX。" in text
     )
     assert "由 40 股降為 20 股（慢牛豁免同為 20 股；三段合計一手 100 股）" in text
-    assert "槽位由 3 降為 2" in text
+    assert "槽位由 8 降為 2" in text
 
     red = create_mdd_red_embed(
         reading(-0.141), UNTIL, [], field, profile=REGIME_PROFILE_AGGRESSIVE

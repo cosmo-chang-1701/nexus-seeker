@@ -799,7 +799,7 @@ def evaluate_channel4(
     )
     if bridge:
         notes.append(
-            "[高價龍頭跨通道銜接] 屬高價龍頭且具月選 BTO Call（DTE ≥ 14），禁止轉正併入通道 1，維持通道 4 獨立運轉"
+            "[高價龍頭跨通道銜接] 屬高價龍頭且具月選 BTO Call（DTE ≥ 14），禁止轉正併入 Tier 1，維持通道 4 獨立運轉"
         )
     eff_tier = effective_throttle_tier(hy_oas_tier, hy_oas_hysteresis_locked)
     eff_nominal_cap_pct = profile.ch4_max_nominal_pct

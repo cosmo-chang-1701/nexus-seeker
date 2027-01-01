@@ -2002,7 +2002,7 @@ class _LongCallEntry:
             targets = [u for u in users if symbol in pending[u] and u not in sent]
             if not targets:
                 continue
-            # 剩餘時間不足以完整讀完快照就不開始：中斷的讀取會影響通道 1 的 Skew 快取
+            # 剩餘時間不足以完整讀完快照就不開始：中斷的讀取會影響 Tier 1 的 Skew 快取
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining < ENTRY_SNAPSHOT_TIMEOUT_SECONDS:
                 await self._note_time_budget(tick)
@@ -2144,6 +2144,7 @@ class _LongCallEntry:
                 active_trades_today=counters.active_trades_today,
                 cash_scenario=scenario,
                 escape_valve_active=counters.escape_valve_block is not None,
+                hysteresis_alert=regime.hysteresis_alert,
             ),
             guard_profile=guard,
         )
@@ -2290,7 +2291,7 @@ class _LongCallEntry:
         if days_to_earnings <= LONG_CALL_EARNINGS_BLOCK_DAYS:
             raise _NoCard(f"距財報 {days_to_earnings} 日，封鎖")
 
-        # 遠端 PutWall 備援失效線僅供通道 1，這裡不沿用
+        # 遠端 PutWall 備援失效線僅供 Tier 1，這裡不沿用
         line, source = resolve_invalidation(
             snap.stock_gamma_flip,
             None if snap.invalidation_from_put_wall else snap.structure_invalidation,
@@ -2393,7 +2394,7 @@ class _LongCallEntry:
         )
 
     def _drop_empty_skew(self, symbol: str) -> None:
-        """移除缺值的 Skew 快取，避免本階段讓通道 1 或下一輪重試沿用缺值。"""
+        """移除缺值的 Skew 快取，避免本階段讓 Tier 1 或下一輪重試沿用缺值。"""
         cache = self.host._ch1._skew_cache
         entry = cache.get(symbol)
         if entry is not None and entry[1] is None:

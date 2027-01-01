@@ -193,7 +193,7 @@ def evaluate_squeeze_entry(
     effective_vetoes: List[str] = list(hard_vetoes) if hard_vetoes else []
     if is_short_gamma is True:
         effective_vetoes.append(
-            "個股處於負 Gamma（SHORT_GAMMA），嚴禁右側追多，僅限通道 2 左側評估"
+            "個股處於負 Gamma（SHORT_GAMMA），嚴禁右側追多，僅限第 0 段探針左側評估"
         )
     spot_valid = spot is not None and math.isfinite(spot) and spot > 0
     if (

@@ -1,6 +1,6 @@
-"""Tier 2 → Tier 1 升級（通道 1 第 2 段加碼卡）接線測試。
+"""Tier 2 → Tier 1 升級（Tier 1 第 2 段加碼卡）接線測試。
 
-沿用通道 1 加碼測試的 `AddOnEnv`（首批卡、停損、突破事件、65m、MDD）；持倉估值走真實
+沿用 Tier 1 加碼測試的 `AddOnEnv`（首批卡、停損、突破事件、65m、MDD）；持倉估值走真實
 `load_valued_lots`（`assets` 持倉列＋引擎持倉＋首批卡停損＋即時報價）。每個「不出卡」案例
 都與快樂路徑只差一個條件。首批停損 96、均價 100，故報價 104 恰為 +1R。
 """
@@ -53,7 +53,7 @@ T = "cogs.trading.push_engine_tier2"
 TIER2 = PositionTier.TIER2_HTF_PROBE.value
 TIER1 = PositionTier.TIER1_ATTACK.value
 NOTE = "升級 Tier 2 → Tier 1"
-_TIER1_FIVE = ("AAPL", "AMD", "AMZN", "GOOG", "META")
+_TIER1_SEVEN = ("AAPL", "AMD", "AMZN", "CRM", "GOOG", "META", "MSFT")
 _GREEN = replace(INITIAL_HY_OAS_STATE, last_fred_date=date(2026, 12, 1))
 _CARD_KEY = f"push_live_ch1_p1_1_NVDA_2_{WED.isoformat()}"
 
@@ -293,7 +293,7 @@ async def test_stopout_today_blocks(c: Ch1Harness, db_conn: Any) -> None:
 
 
 async def test_regime_b_never_adds(c: Ch1Harness, db_conn: Any) -> None:
-    """體制 B 不執行通道 1，Tier 2 持倉不會收到加碼卡。"""
+    """體制 B 不執行 Tier 1，Tier 2 持倉不會收到加碼卡。"""
     _hold(db_conn, "NVDA")
     c.base.inputs = INPUTS_B
     assert await _drive(c, UpEnv()) == []
@@ -368,12 +368,12 @@ async def test_upgrade_requires_stage_two(
     assert expected in _reasons(c.ch1_rows())
 
 
-# ── Tier 1 已滿：先阻擋、只記錄汰弱順序 ──────────────────────────────
+# ── 全帳戶個股已滿：先阻擋、只記錄汰弱順序 ──────────────────────────────
 async def test_tier1_full_blocks_and_only_logs_ranking(
     c: Ch1Harness, db_conn: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
     _hold(db_conn, "NVDA")
-    for symbol in _TIER1_FIVE:
+    for symbol in _TIER1_SEVEN:
         _hold(db_conn, symbol, 5.0)
     with caplog.at_level(logging.INFO, logger=T):
         (row,) = await _drive(c, UpEnv())
@@ -382,8 +382,8 @@ async def test_tier1_full_blocks_and_only_logs_ranking(
     c.base.mocks["notify"].assert_not_awaited()
     assert row["verdict"] == "INFO"
     text = _reasons([row])
-    assert "Tier 1 已滿 5/5" in text
-    assert f"汰弱優先序: {'、'.join(_TIER1_FIVE)}" in text
+    assert "全帳戶個股已滿 8/8" in text
+    assert f"汰弱優先序: {'、'.join(_TIER1_SEVEN)}" in text
     assert "card" not in row["payload"]
     assert any("汰弱優先序" in r.getMessage() for r in caplog.records)
 
@@ -392,7 +392,7 @@ async def test_tier1_full_blocks_and_only_logs_ranking(
 async def test_regime_a_tier2_holder_gets_breakeven_reminder(
     c: Ch1Harness, db_conn: Any
 ) -> None:
-    """體制 A（通道 1 只在此體制執行）：Tier 2 浮盈達標而停損偏低時出保本提醒。"""
+    """體制 A（Tier 1 只在此體制執行）：Tier 2 浮盈達標而停損偏低時出保本提醒。"""
     _hold(db_conn, "NVDA")
     env = UpEnv()
     env.add_on.orders = [_stop_order(97.0, 30.0)]

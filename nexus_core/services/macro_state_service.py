@@ -6,6 +6,7 @@ import asyncio
 import logging
 import math
 import time
+from dataclasses import replace
 from typing import Literal, Optional
 
 from market_analysis import index_microstructure
@@ -15,12 +16,16 @@ from market_analysis.hy_oas_throttle import (
     HyOasTier,
     resolve_throttle_caps,
 )
-from market_analysis.index_microstructure import MarketRegimeInputs
+from market_analysis.index_microstructure import (
+    CHAIN_ESTIMATE_PANEL,
+    MarketRegimeInputs,
+)
 from market_analysis.push_engine.router import RegimeDecision, route_regime
 from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
     RegimeRiskProfile,
 )
+from market_analysis.spx_flip_buffer import BufferResolution
 from market_analysis.x_guards import (
     UNKNOWN_MACRO,
     MacroState,
@@ -28,6 +33,7 @@ from market_analysis.x_guards import (
 )
 from services import mdd_guard_service, regime_profile_service
 from services.hy_oas_service import get_hy_oas_state
+from services.regime_state_service import apply_live_regime_state
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +63,23 @@ async def _fetch_inputs(timeout_s: float) -> Optional[MarketRegimeInputs]:
         return None
 
 
+def live_buffer(inputs: MarketRegimeInputs) -> Optional[BufferResolution]:
+    """盤中路由用的緩衝。
+
+    唯一來源是不帶資料時間的期權鏈估算時視為缺值（體制未知）：不得當成即時報價。
+    """
+    buffer = inputs.buffer
+    if buffer is None or buffer.source != "SINGLE":
+        return buffer
+    name = buffer.panel_buffers[0][0]
+    if name != CHAIN_ESTIMATE_PANEL:
+        return buffer
+    snap = dict(inputs.panels).get(name)
+    if snap is not None and snap.spot_ts is not None:
+        return buffer
+    return replace(buffer, effective_buffer_pct=None, panel_buffers=(), source="NONE")
+
+
 def _route(
     inputs: MarketRegimeInputs,
     *,
@@ -77,6 +100,7 @@ def _route(
         guard_profile=guard_profile,
         hy_oas_tier=hy_oas_tier,
         hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
+        buffer=live_buffer(inputs),
     )
 
 
@@ -112,10 +136,10 @@ async def _load_mdd(user_id: int) -> tuple[Optional[str], Optional[float]]:
 async def get_shared_macro_state(
     user_id: Optional[int] = None, timeout_s: float = 8.0
 ) -> MacroState:
-    """以大盤體制快照路由體制。
+    """以大盤體制快照路由體制，再套用收盤體制狀態。
 
     即時快照逾時／缺失／例外時沿用 600 秒內的舊快照並標示年齡，否則回未知。
-    未給 user_id 或 MDD 未知時，通道 1／4 一律不放行。
+    未給 user_id 或 MDD 未知時，Tier 1／通道 4 一律不放行。
     """
     global _last_good
     try:
@@ -153,6 +177,7 @@ async def get_shared_macro_state(
             hy_oas_tier=hy_state.effective_tier,
             hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
         )
+        decision = await apply_live_regime_state(decision, vts_ratio=inputs.vts_ratio)
         risk_mode: Optional[Literal["CONSERVATIVE", "AGGRESSIVE"]] = None
         target_pct: Optional[float] = None
         if profile is not None:

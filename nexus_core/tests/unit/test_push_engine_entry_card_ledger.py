@@ -424,6 +424,6 @@ async def test_ch4_prefilter_path_b_unchanged(c: Ch1Harness) -> None:
 def test_et_only_text_carries_utc8() -> None:
     source = inspect.getsource(ch1)
     assert (
-        "達標，可於 11:30 ET（冬令 00:30／夏令 23:30 UTC+8）後依通道 1 正常評估"
+        "達標，可於 11:30 ET（冬令 00:30／夏令 23:30 UTC+8）後依 Tier 1 正常評估"
         in source
     )

@@ -313,7 +313,7 @@ async def test_build_regime_status_field_scenario_a_and_conservative_tier() -> N
     assert "保守模式 MDD ≤ 10.0%" in value
     assert "[保守模式 10.0%]" in value
     assert "積極權益：已解鎖／CC 開倉：封鎖" in value
-    assert "配置目標：BOXX ≥ 0%、其餘 SPY／QQQ 各半" in value.split("\n")
+    assert "配置目標：BOXX 0%–5%、其餘 SPY／QQQ 核心各半" in value.split("\n")
 
 
 @pytest.mark.asyncio
@@ -628,21 +628,19 @@ async def _field_value(
     ("allocation", "expected"),
     [
         (
-            _allocation(stock_first=True),
-            "配置目標：BOXX ≥ 0%、其餘個股優先、SPY／QQQ 出清",
+            _allocation(regime="B", floor=0.2),
+            "配置目標：BOXX 20%–25%、其餘 SPY／QQQ 核心各半",
         ),
         (
-            _allocation(regime="B", floor=0.2),
-            "配置目標：BOXX ≥ 20%、其餘 SPY／QQQ 各半",
+            _allocation(regime="C", floor=0.3),
+            "配置目標：BOXX 30%–35%、其餘 SPY／QQQ 核心各半",
         ),
-        (_allocation(regime="C", floor=0.3), "配置目標：SPY／QQQ 70%、BOXX 30%"),
-        (_allocation(regime="C", floor=0.4), "配置目標：SPY／QQQ 60%、BOXX 40%"),
         (
             _allocation(floor=0.15, allow_buy=False),
-            "配置目標：BOXX ≥ 15%、其餘 SPY／QQQ 各半（暫停買進 SPY／QQQ）",
+            "配置目標：BOXX 15%–20%、其餘 SPY／QQQ 核心各半（暫停買進 SPY／QQQ）",
         ),
     ],
-    ids=["aggressive", "regime_b", "regime_c", "higher_floor", "buy_paused"],
+    ids=["regime_b", "regime_c", "buy_paused"],
 )
 async def test_regime_field_shows_shared_target(
     shared_target: SimpleNamespace, allocation: UserAllocation, expected: str
@@ -740,7 +738,7 @@ async def test_regime_field_has_no_red_line() -> None:
 async def test_regime_field_buffer_zones_with_spy_levels() -> None:
     zones = "緩衝分區：< +0.50% 臨界｜+0.50%～+1.00% 保守｜> +1.00% 積極"
     value = await _field_value()
-    assert f"{zones}（SPY 分界 $603.00／$606.00）" in value.split("\n")
+    assert f"{zones}（SPY 分界約 $603.00／$606.00）" in value.split("\n")
     unknown = await _field_value(gamma_flip=None)
     assert zones in unknown.split("\n")
 
@@ -821,7 +819,7 @@ def _tier2_line(lines: list[str]) -> str:
     return next(line for line in lines if line.startswith("Tier 2："))
 
 
-_REGIME_B_NOTE = "體制 B｜SPY/QQQ 底倉（HY OAS 🟢 開放 Tier 2 ≤ 5%）"
+_REGIME_B_NOTE = "SPY/QQQ 底倉"
 
 
 @pytest.mark.asyncio
@@ -830,14 +828,17 @@ async def test_tier2_lines_follow_regime_line() -> None:
     index = next(i for i, line in enumerate(lines) if line.startswith("大盤體制："))
     assert lines[index + 1].startswith("Tier 2：開放 ≤ 5%")
     assert "只記錄" not in lines[index + 1]
-    assert lines[index + 2] == "個股槽位 0/5"
-    assert _REGIME_B_NOTE not in lines
+    assert lines[index + 2] == "個股槽位 0/8"
+    assert not any(_REGIME_B_NOTE in line for line in lines)
+    assert not any(line.startswith("跨層") for line in lines)
 
 
 @pytest.mark.asyncio
-async def test_tier2_regime_b_open_adds_note() -> None:
+async def test_tier2_regime_b_open_shows_cross_tier_lines() -> None:
     lines = await _tier2_lines(regime="B")
-    assert _REGIME_B_NOTE in lines
+    assert not any(_REGIME_B_NOTE in line for line in lines)
+    assert "跨層 Open Risk 0.00%／1.00%" in lines
+    assert "留存舊 Tier 1 市值 0.0%（上限 40%）" in lines
     assert _tier2_line(lines).startswith("Tier 2：開放")
     assert "只記錄" not in _tier2_line(lines)
 
@@ -871,7 +872,6 @@ async def test_tier2_closed_by_market_state(regime: str, hy_state: HyOasState) -
     line = _tier2_line(lines)
     assert line.startswith("Tier 2：關閉（0%）｜")
     assert line.split("｜", 1)[1] not in ("", "N/A")
-    assert _REGIME_B_NOTE not in lines
 
 
 @pytest.mark.asyncio
@@ -923,7 +923,7 @@ async def test_tier2_single_read_failure_closes_and_keeps_field(
     getattr(tier2_reads, source).side_effect = RuntimeError("boom")
     lines = await _tier2_lines()
     assert _tier2_line(lines).startswith("Tier 2：關閉（0%）｜")
-    assert "個股槽位 0/5" in lines
+    assert "個股槽位 0/8" in lines
     assert any(line.startswith("緩衝分區") for line in lines)
     assert any(line.startswith("配置目標") for line in lines)
 
@@ -969,8 +969,8 @@ async def test_tier2_unpriced_holding_closes(tier2_reads: SimpleNamespace) -> No
 
 @pytest.mark.asyncio
 async def test_slot_line_full(tier2_reads: SimpleNamespace) -> None:
-    tier2_reads.slots.return_value = SlotCounts(3, 2, 0)
-    assert "個股槽位 5/5（已滿，暫停新開個股）" in await _tier2_lines()
+    tier2_reads.slots.return_value = SlotCounts(6, 2, 0)
+    assert "個股槽位 8/8（已滿，暫停新開個股）" in await _tier2_lines()
 
 
 @pytest.mark.asyncio
@@ -1004,7 +1004,7 @@ async def test_tier2_longest_field_within_1024(
     tier2_reads: SimpleNamespace,
     hy_state: HyOasState,
 ) -> None:
-    tier2_reads.slots.return_value = SlotCounts(3, 2, 0)
+    tier2_reads.slots.return_value = SlotCounts(6, 2, 0)
     shared_target.market.return_value = _market(
         confirmed="A", live="B", now=_POST_MARKET, latest_expected=_TODAY
     )
@@ -1014,5 +1014,5 @@ async def test_tier2_longest_field_within_1024(
     with patch("cogs.analyst_agent.load_regime_closes", return_value=[]):
         lines = await _tier2_lines(regime="B", hy_state=hy_state)
     assert _NOT_WRITTEN_LINE in lines
-    assert "個股槽位 5/5（已滿，暫停新開個股）" in lines
+    assert "個股槽位 8/8（已滿，暫停新開個股）" in lines
     assert lines[-1].startswith("緩衝分區")

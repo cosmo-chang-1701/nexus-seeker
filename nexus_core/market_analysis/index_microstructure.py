@@ -15,6 +15,12 @@ from market_analysis.gex_wall_depth import (  # noqa: F401
     thin_wall_threshold,
 )
 from market_analysis.push_engine.sto_cap import is_weekly_pin_noise_sto
+from market_analysis.spx_flip_buffer import (
+    BufferResolution,
+    BufferSnapshot,
+    resolve_effective_buffer,
+    snapshot_from_prices,
+)
 from market_analysis.uoa_telemetry import is_uoa_direction_flipped
 
 from services.background_tasks import spawn_background
@@ -37,7 +43,10 @@ _market_regime_cache_expiry: float = 0.0
 
 @dataclass(frozen=True)
 class MarketRegimeInputs:
-    """最近一次 regime 計算所用的輸入快照（Flip 為通過時效與離群閘門後的值）。"""
+    """最近一次 regime 計算所用的輸入快照（Flip 為通過時效與離群閘門後的值）。
+
+    `buffer` 為跨面板解析後的緩衝；`panels` 為未解析的各面板快照（含時間戳）。
+    """
 
     regime: str
     vix: Optional[float]
@@ -45,9 +54,14 @@ class MarketRegimeInputs:
     spy_spot: Optional[float]
     gamma_flip: Optional[float]
     computed_at: float
+    buffer: Optional[BufferResolution] = None
+    panels: tuple[tuple[str, BufferSnapshot], ...] = ()
 
 
 _market_regime_inputs_value: Optional[MarketRegimeInputs] = None
+
+# 無即時報價而以期權鏈現價估算時的面板名稱；收盤紀錄僅在其帶資料時間時採用
+CHAIN_ESTIMATE_PANEL = "期權鏈估算"
 
 # fetch_core_macro_metrics() 快取：所有現有呼叫端皆非次秒級時效需求 (排程本身即
 # 每 30 分鐘一次，其餘呼叫端僅在 KV 快取為空時才觸發 fallback)，故給予較長 TTL。
@@ -295,6 +309,7 @@ def _record_market_regime_inputs(
     vts_ratio: Optional[float],
     spy_spot: Optional[float],
     gamma_flip: Optional[float],
+    panels: tuple[tuple[str, BufferSnapshot], ...] = (),
 ) -> None:
     global _market_regime_inputs_value
     _market_regime_inputs_value = MarketRegimeInputs(
@@ -304,6 +319,8 @@ def _record_market_regime_inputs(
         spy_spot=spy_spot,
         gamma_flip=gamma_flip,
         computed_at=time.time(),
+        buffer=resolve_effective_buffer(dict(panels)) if panels else None,
+        panels=panels,
     )
 
 
@@ -404,6 +421,26 @@ def _and3(*vals: Optional[bool]) -> Optional[bool]:
     return None
 
 
+def _panel_snapshot(spot: Any, flip: Any, spot_ts: Any, flip_ts: Any) -> BufferSnapshot:
+    """單一面板快照；離群的 Flip 視為缺值。"""
+    if is_macro_gamma_flip_outlier(flip, spot):
+        flip = None
+    return snapshot_from_prices(spot, flip, spot_ts, flip_ts)
+
+
+def _load_macro_panel_snapshot() -> Optional[BufferSnapshot]:
+    """總經面板使用的 KV 現價與 Flip；缺時間戳或逾 GEX 快取時效回 None。"""
+    from database.cache import get_kv_cache_with_updated_at
+
+    spot, spot_at = get_kv_cache_with_updated_at("macro_spy_spot")
+    flip, flip_at = get_kv_cache_with_updated_at("macro_spy_gamma_flip")
+    if spot_at is None or flip_at is None:
+        return None
+    if time.time() - flip_at.timestamp() > MACRO_GEX_STALE_MAX_AGE_SECONDS:
+        return None
+    return _panel_snapshot(spot, flip, spot_at.timestamp(), flip_at.timestamp())
+
+
 async def _compute_market_regime_uncached() -> str:
     """get_market_regime() 的實際運算邏輯 (無快取)，供快取層與 SingleFlight 呼叫。
 
@@ -422,6 +459,9 @@ async def _compute_market_regime_uncached() -> str:
     )
 
     # 1. 大盤 GEX：只採用真實資料或 last-known-good 快取，不採靜態備援值。
+    # 即時抓取的快照不帶時間戳，以發出請求的時刻代替；盤外時段其現價可能是
+    # 更早的成交價，故此值不代表現價的實際成交時間。
+    gex_requested_at = time.time()
     try:
         gex_data = await fetch_gex_metrics(allow_empty=True)
     except Exception as e:
@@ -466,11 +506,14 @@ async def _compute_market_regime_uncached() -> str:
 
     # 4. SPY 現貨價 (quote 優先，退回同一份 GEX 資料內的 spot；皆無則未知)
     spy_spot: Optional[float] = None
+    quote_spot: Optional[float] = None
+    quote_ts: Any = None
     try:
         spy_quote = await get_quote("SPY")
         q_raw = spy_quote.get("c") if spy_quote else None
         if q_raw is not None and float(q_raw) > 0:
-            spy_spot = float(q_raw)
+            spy_spot = quote_spot = float(q_raw)
+            quote_ts = spy_quote.get("t") or None
     except Exception as e:
         logger.warning(f"獲取 SPY 即時報價失敗: {e}")
     if spy_spot is None and isinstance(gex_data, dict):
@@ -483,6 +526,9 @@ async def _compute_market_regime_uncached() -> str:
 
     # 4a. 大盤 GEX 端點與有效快取皆無法取得有效 Flip 時，比照 /market 與 /force_macro_update
     # 改以 SPY 個股期權鏈備援估算（仍須通過下方 4b 合理性閘門）。
+    flip_estimated = False
+    chain_spot: Optional[float] = None
+    chain_ts: Any = None
     if gamma_flip is None:
         try:
             spy_gex = await fetch_symbol_gex_metrics("SPY", force_live=False)
@@ -493,6 +539,9 @@ async def _compute_market_regime_uncached() -> str:
                 )
                 if calc_flip > 0:
                     gamma_flip = calc_flip
+                    flip_estimated = True
+                    chain_spot = spot_calc
+                    chain_ts = spy_gex.get("_data_ts") or None
                     if spy_spot is None:
                         spy_spot = spot_calc
         except Exception as e:
@@ -538,6 +587,55 @@ async def _compute_market_regime_uncached() -> str:
             err_detail = str(e) or type(e).__name__
             logger.warning(f"讀取 macro_ted_spread KV 快取備援失敗: {err_detail}")
 
+    # 6. 各面板的 Flip 緩衝快照（供跨面板取最小值；單一來源失敗只略過該面板）
+    gex_snapshot = gex_data if isinstance(gex_data, dict) else {}
+    gex_ts: Any = (
+        gex_snapshot.get("_cache_timestamp")
+        if gex_snapshot.get("_is_stale_cache")
+        else gex_requested_at
+    )
+    panels: list[tuple[str, BufferSnapshot]] = []
+    if quote_spot is None and flip_estimated:
+        panels.append(
+            (
+                CHAIN_ESTIMATE_PANEL,
+                _panel_snapshot(chain_spot, gamma_flip, chain_ts, None),
+            )
+        )
+    else:
+        panels.append(
+            (
+                "即時報價",
+                _panel_snapshot(
+                    quote_spot,
+                    gamma_flip,
+                    quote_ts,
+                    None if flip_estimated else gex_ts,
+                ),
+            )
+        )
+    if gex_snapshot:
+        panels.append(
+            (
+                "GEX 快照",
+                _panel_snapshot(
+                    gex_snapshot.get("spy_spot"),
+                    gex_snapshot.get("gamma_flip"),
+                    gex_ts,
+                    gex_ts,
+                ),
+            )
+        )
+    try:
+        import asyncio
+
+        macro_panel = await asyncio.to_thread(_load_macro_panel_snapshot)
+        if macro_panel is not None:
+            panels.append(("總經面板", macro_panel))
+    except Exception as e:
+        logger.warning(f"讀取總經面板 GEX 快取失敗: {e}")
+    panel_snapshots = tuple(panels)
+
     below_flip: Optional[bool] = (
         spy_spot < gamma_flip
         if (spy_spot is not None and gamma_flip is not None)
@@ -558,7 +656,12 @@ async def _compute_market_regime_uncached() -> str:
         )
     if liquidity_crisis is True:
         _record_market_regime_inputs(
-            "SYSTEMIC_LIQUIDITY_CRISIS", vix, vts_ratio, spy_spot, gamma_flip
+            "SYSTEMIC_LIQUIDITY_CRISIS",
+            vix,
+            vts_ratio,
+            spy_spot,
+            gamma_flip,
+            panel_snapshots,
         )
         return "SYSTEMIC_LIQUIDITY_CRISIS"
 
@@ -570,19 +673,28 @@ async def _compute_market_regime_uncached() -> str:
     )
     if gamma_critical is True:
         _record_market_regime_inputs(
-            "SHORT_GAMMA_CRITICAL", vix, vts_ratio, spy_spot, gamma_flip
+            "SHORT_GAMMA_CRITICAL",
+            vix,
+            vts_ratio,
+            spy_spot,
+            gamma_flip,
+            panel_snapshots,
         )
         return "SHORT_GAMMA_CRITICAL"
 
     if liquidity_crisis is False and gamma_critical is False:
-        _record_market_regime_inputs("NORMAL", vix, vts_ratio, spy_spot, gamma_flip)
+        _record_market_regime_inputs(
+            "NORMAL", vix, vts_ratio, spy_spot, gamma_flip, panel_snapshots
+        )
         return "NORMAL"
 
     logger.warning(
         "大盤 Regime 無法判定 (資料不足)："
         f"VIX={vix} VTS={vts_ratio} SPY={spy_spot} Flip={gamma_flip} TED={ted_spread}"
     )
-    _record_market_regime_inputs("UNKNOWN", vix, vts_ratio, spy_spot, gamma_flip)
+    _record_market_regime_inputs(
+        "UNKNOWN", vix, vts_ratio, spy_spot, gamma_flip, panel_snapshots
+    )
     return "UNKNOWN"
 
 

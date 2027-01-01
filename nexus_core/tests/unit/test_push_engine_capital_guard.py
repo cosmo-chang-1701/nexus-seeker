@@ -107,7 +107,7 @@ def test_boxx_already_below_floor() -> None:
 
 
 def test_slots_full() -> None:
-    assert _a(slots_used=2).reasons == ("通道 1 槽位已滿 2/2",)
+    assert _a(slots_used=2).reasons == ("Tier 1 槽位已滿 2/2",)
 
 
 def test_full_lot_cap_edge() -> None:
@@ -142,7 +142,7 @@ def test_invalid_cap_blocks_both_guards(bad: Any) -> None:
         d3=0.5,
         avg_cost=190.0,
         single_name_cap_pct=bad,
-    ) == (False, ("單一個股上限參數無效，禁止併入通道 1",))
+    ) == (False, ("單一個股上限參數無效，禁止併入 Tier 1",))
 
 
 @pytest.mark.parametrize(
@@ -164,7 +164,7 @@ def test_merge_uses_given_cap(cap: float, at_cap: float, above: float) -> None:
     assert merge(at_cap) == (True, ())
     assert merge(above) == (
         False,
-        (f"單檔百股超過 {cap:g}% NAV，禁止轉正併入通道 1",),
+        (f"單檔百股超過 {cap:g}% NAV，禁止轉正併入 Tier 1",),
     )
 
 
@@ -180,7 +180,7 @@ def test_yellow_sizing_and_slots() -> None:
     assert r.allowed, r.reasons
     assert r.stage1_shares == 15 and r.buy_shares == 15
     full = _a(mdd_level="YELLOW_COOLDOWN", slots_used=1, buy_shares=None)
-    assert full.reasons == ("通道 1 槽位已滿 1/1",)
+    assert full.reasons == ("Tier 1 槽位已滿 1/1",)
 
 
 def test_red_lockout() -> None:
@@ -224,7 +224,7 @@ def test_no_funding_function_blocks() -> None:
 
 @pytest.mark.parametrize("bad", [None, True, -1])
 def test_unknown_slots(bad: Any) -> None:
-    assert _a(slots_used=bad).reasons == ("通道 1 槽位數未知（fail-closed）",)
+    assert _a(slots_used=bad).reasons == ("Tier 1 槽位數未知（fail-closed）",)
 
 
 @pytest.mark.parametrize("bad", [0, -5, True])
@@ -284,7 +284,7 @@ def test_regime_b_exposure_over() -> None:
     assert not r.allowed
     assert r.reason == (
         "體制 B 雙軌曝險上限：新增後合計 22.01% 超過 22%"
-        "（通道2 12.00%・通道3 0.00%・本筆 10.01%）"
+        "（第 0 段探針 12.00%・RS 龍頭零股 0.00%・本筆 10.01%）"
     )
 
 
@@ -319,7 +319,7 @@ def test_regime_b_reasons_are_separate_and_default_closed() -> None:
 
 def test_regime_b_line() -> None:
     assert regime_b_line(16.0, 1, 2, 1, 1) == (
-        "體制 B 雙軌曝險 16.0% / 22%（通道2: 1/2・通道3: 1/1）"
+        "體制 B 雙軌曝險 16.0% / 22%（第 0 段探針: 1/2・RS 龍頭零股: 1/1）"
     )
 
 

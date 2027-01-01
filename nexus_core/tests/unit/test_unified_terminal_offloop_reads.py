@@ -225,6 +225,11 @@ async def test_macro_overview_kv_fallback_and_cpi_reads_off_event_loop() -> None
             return_value={},
         ),
         patch(
+            "market_analysis.index_microstructure.get_market_regime_inputs",
+            new_callable=AsyncMock,
+            return_value=None,
+        ),
+        patch(
             "services.calendar_service.calendar_service.prefetch_monthly_macro_cache",
             new_callable=AsyncMock,
         ),
@@ -288,6 +293,11 @@ async def test_macro_overview_quote_exception_fallback_reads_off_event_loop() ->
             "market_analysis.index_microstructure.fetch_core_macro_metrics",
             new_callable=AsyncMock,
             return_value={},
+        ),
+        patch(
+            "market_analysis.index_microstructure.get_market_regime_inputs",
+            new_callable=AsyncMock,
+            return_value=None,
         ),
         patch(
             "services.calendar_service.calendar_service.prefetch_monthly_macro_cache",

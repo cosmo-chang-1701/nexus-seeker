@@ -67,9 +67,9 @@ def create_mdd_yellow_embed(
             "黃燈",
             "進入黃燈降檔冷卻（YELLOW_COOLDOWN）",
         ),
-        f"通道 1 第一段試單由 {stage1} 股降為 {yellow_stage1} 股"
+        f"Tier 1 第一段試單由 {stage1} 股降為 {yellow_stage1} 股"
         f"（慢牛豁免同為 {yellow_stage1} 股；"
-        f"三段合計一手 {sum(entry_profile.ch1_stage_shares)} 股），通道 1 並行槽位由 "
+        f"三段合計一手 {sum(entry_profile.ch1_stage_shares)} 股），Tier 1 並行槽位由 "
         f"{entry_profile.ch1_max_slots} 降為 {entry_profile.ch1_yellow_slots}。",
         "解除條件：收盤淨值指數回到 30D 峰值（期間曾出清者自出清日起算）；"
         f"收盤時已無 {KEPT_CASH_EQUIVALENTS_TEXT} 以外的任何部位，也視為回到峰值。",
@@ -105,7 +105,7 @@ def create_mdd_red_embed(
         f"立即清空 {KEPT_CASH_EQUIVALENTS_TEXT} 以外的所有部位"
         "（先買回／賣出平倉期權，再賣出現股），清倉資金轉回 BOXX。",
         f"紅燈鎖定 3 個交易日（至 {lock_until.isoformat()} 收盤），"
-        "期間封鎖所有新倉推播（通道 1／2／3 與 -3x 買入）。",
+        "期間封鎖所有新倉推播（Tier 1／第 0 段探針／RS 龍頭零股與 -3x 買入）。",
         "第 4 個交易日自動轉入黃燈降檔冷卻"
         f"（屆時已無 {KEPT_CASH_EQUIVALENTS_TEXT} 以外的部位則直接解除）；"
         f"紅燈須待 30D 回撤回升至 {red_dd * 100:.1f}% 以上才重新武裝。",

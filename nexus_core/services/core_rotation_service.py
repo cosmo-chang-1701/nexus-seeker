@@ -13,24 +13,28 @@ import math
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from functools import lru_cache
-from typing import Any, Callable, Literal, Optional
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 
 import market_time
 from database.core_rotation_state import (
     CoreRotationRecord,
     load_latest_core_rotation,
-    load_regime_intraday_c,
 )
 from database.escape_valve_state import load_escape_valve_state
-from database.regime_close_daily import load_regime_closes
 from database.user_settings import get_tactical_buffer_strict
 from market_analysis.escape_valve import (
     COOLDOWN_DAYS_HY_OAS_RED,
     INITIAL_ESCAPE_VALVE_STATE,
     STATUS_INACTIVE,
+    STATUS_RECOVERY_STAGE_1,
     resolve_escape_valve_policy,
 )
-from market_analysis.hy_oas_throttle import HyOasState
+from market_analysis.hy_oas_throttle import (
+    HY_OAS_TIERS,
+    TIER_NORMAL,
+    HyOasState,
+    effective_throttle_tier,
+)
 from market_analysis.mdd_guard import (
     STATE_NORMAL,
     STATE_RED,
@@ -42,31 +46,40 @@ from market_analysis.push_engine.clock import (
     FIRST_ROUND_EXECUTION_WINDOW_ET,
     is_within,
 )
+from market_analysis.push_engine.position_tiers import (
+    SLOT_EXCLUDED_SYMBOLS,
+    StockHolding,
+)
 from market_analysis.regime_allocation import (
     BOXX_SYMBOL,
     AllocationTarget,
     ConfirmedRegime,
     EntryFundingPlan,
+    BOXX_UPPER_CONSERVATIVE,
     LegInput,
+    RegimeCPlan,
     RegimeName,
     RotationOrder,
     RotationPlan,
+    Zone,
+    align_regime_c_steps,
     allocation_target_key,
-    confirm_critical_zone,
-    confirm_regime,
     is_ignored_rotation,
     is_repeat_of_blocked_rotation,
     plan_boxx_sweep,
     plan_core_rotation,
     plan_entry_funding,
-    resolve_action_regime,
+    plan_regime_c_trim,
     resolve_allocation_target,
+    resolve_allocation_zone,
     resolve_min_trade_usd,
     rotation_plan_violations,
     sellable_shares,
 )
 from market_analysis.push_engine.router import route_regime
+from market_analysis.regime_hysteresis import RegimeStateSnapshot
 from market_analysis.regime_profile import PROFILE_MODE_AUTO
+from services import market_data_service
 from services.account_snapshot import AccountSnapshot, load_account_snapshot
 from services.core_rotation_target_tracker import (
     FundingLedger,
@@ -84,6 +97,15 @@ from services.mdd_guard_service import (
     last_ok_snapshot_date,
 )
 from services.regime_profile_service import load_effective_inputs
+from services.regime_state_service import load_regime_state
+from services.stock_slot_service import load_valued_lots
+from services.tactical_buffer_trigger_service import (
+    TacticalTrigger,
+    load_tactical_trigger,
+)
+
+if TYPE_CHECKING:
+    from market_analysis.index_microstructure import MarketRegimeInputs
 
 logger = logging.getLogger(__name__)
 
@@ -100,16 +122,23 @@ MDD_MAX_LAG_TRADING_DAYS = 1
 # 超過此日曆天數直接視為過期，避免逐日計數
 _STALE_CALENDAR_DAYS = 14
 _PLAN_JSON_VERSION = 2
-_CLOSES_LIMIT = 400
+# 體制 C 個股估值：全部報價共用的時間預算（秒），須遠小於單一使用者的決策逾時
+_STOCK_QUOTE_BUDGET_SECONDS = 5.0
+# 即時體制輸入（VTS、跨面板緩衝）的讀取逾時（秒）
+_LIVE_INPUTS_TIMEOUT_SECONDS = 5.0
 _LEG_SYMBOLS = (BOXX_SYMBOL, "SPY", "QQQ")
 _PENDING_REASON = "體制尚待收盤確認"
 _FUNDED_REASON = "今日已有資金指令，請先更新持股"
 _LEDGER_FAILED_REASON = "資金指令紀錄讀取失敗"
+_PARK_CORE_HINT = "閒置資金優先停泊 SPY／QQQ 核心底倉（不計入 8 檔個股槽位）"
 
 
 @dataclass(frozen=True)
 class RotationMarketContext:
-    """全體使用者共用的單次市場輸入；`ok=False` 時不得據以行動。"""
+    """全體使用者共用的單次市場輸入；`ok=False` 時不得據以行動。
+
+    `spx_buffer_pct` 為百分點（跨面板最小值）；`vts_ratio` 未知時不得採積極區間。
+    """
 
     ok: bool
     reasons: tuple[str, ...]
@@ -119,6 +148,8 @@ class RotationMarketContext:
     critical_zone: Optional[bool]
     latest_expected: Optional[date]
     now: datetime
+    state: Optional[RegimeStateSnapshot] = None
+    vts_ratio: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -157,13 +188,16 @@ class CoreRotationDecision:
     account: Optional[DecisionAccount] = field(default=None, repr=False)
     previous_trade_date: Optional[date] = None
     protective_only: bool = False
+    hints: tuple[str, ...] = ()
+    regime_c: Optional[RegimeCPlan] = None
 
 
 @dataclass(frozen=True)
 class UserAllocation:
     """單一使用者當下的配置目標（唯讀）；僅 `ok` 時 `target` 可據以動用資金。
 
-    `pending`：已確認 A、即時 B，沿用 A 的下限且不賣核心，`target_key` 為 None。
+    `pending`：收盤體制 A 而盤中跌破遲滯下限，沿用警戒區下限且不賣核心，
+    `target_key` 為 None。
     `today_record`／`funding_ledger` 為取得當下的快照，出卡後須重新取得。
     """
 
@@ -176,6 +210,8 @@ class UserAllocation:
     reasons: tuple[str, ...]
     last_record: Optional[CoreRotationRecord] = None
     funding_ledger: FundingLedger = FundingLedger(read_failed=True)
+    valve_blocked: bool = False
+    event_note: Optional[str] = None
 
     @property
     def ok(self) -> bool:
@@ -303,25 +339,6 @@ def _log_failure(what: str, error: Exception, user_id: Optional[int] = None) -> 
     )
 
 
-def _load_confirmation_sync(
-    latest_expected: date,
-) -> tuple[ConfirmedRegime, Optional[bool]]:
-    closes = load_regime_closes(until=latest_expected, limit=_CLOSES_LIMIT)
-    since = closes[0].trade_date if closes else latest_expected
-    intraday_c = load_regime_intraday_c(since=since)
-    is_trading_day = lru_cache(maxsize=None)(market_time.is_nyse_trading_day)
-    confirmed = confirm_regime(
-        closes,
-        latest_expected=latest_expected,
-        is_trading_day=is_trading_day,
-        intraday_c_dates=intraday_c,
-    )
-    critical = confirm_critical_zone(
-        closes, latest_expected=latest_expected, is_trading_day=is_trading_day
-    )
-    return confirmed, critical
-
-
 def _lag_trading_days(day: date, latest_expected: date) -> int:
     is_trading_day = lru_cache(maxsize=None)(market_time.is_nyse_trading_day)
     return trading_days_between(day, latest_expected, is_trading_day)
@@ -394,22 +411,40 @@ def _is_ignored(
     )
 
 
+async def _load_live_inputs() -> Optional[MarketRegimeInputs]:
+    """目前的即時體制輸入（有快取）；讀不到或逾時回 None。"""
+    try:
+        from market_analysis import index_microstructure
+
+        return await asyncio.wait_for(
+            index_microstructure.get_market_regime_inputs(),
+            timeout=_LIVE_INPUTS_TIMEOUT_SECONDS,
+        )
+    except Exception as e:
+        _log_failure("即時體制輸入讀取", e)
+        return None
+
+
 async def load_rotation_market_context(
     *,
     live_regime: Optional[RegimeName],
     spx_buffer_pct: Optional[float],
     now: datetime,
 ) -> RotationMarketContext:
-    """載入收盤體制確認與臨界區；`now` 須帶時區。任何例外回傳 `ok=False`。"""
+    """載入收盤體制狀態與即時 VTS；`now` 須帶時區。
+
+    讀取失敗回傳 `ok=False`；盤中體制 C 不依賴收盤紀錄，照常放行。
+    即時輸入有跨面板緩衝時取與 `spx_buffer_pct` 的較小值，讓所有呼叫端得到同一區間。
+    """
     try:
         if now.utcoffset() is None:
             raise ValueError("now 缺時區")
         latest_expected = date.fromisoformat(
             market_time.get_last_completed_trading_date(now)
         )
-        confirmed, critical = await asyncio.to_thread(
-            _load_confirmation_sync, latest_expected
-        )
+        state = await load_regime_state(now)
+        if state.status == "UNREADABLE" and live_regime != "C":
+            raise ValueError("體制收盤紀錄無法讀取")
     except Exception as e:
         _log_failure("體制收盤序列讀取", e)
         return RotationMarketContext(
@@ -422,15 +457,27 @@ async def load_rotation_market_context(
             None,
             now,
         )
+    fresh = state.status == "FRESH"
+    inputs = await _load_live_inputs()
+    vts_ratio: Optional[float] = None
+    if inputs is not None:
+        vts_ratio = inputs.vts_ratio
+        effective = (
+            None if inputs.buffer is None else inputs.buffer.effective_buffer_pct
+        )
+        if effective is not None and spx_buffer_pct is not None:
+            spx_buffer_pct = min(spx_buffer_pct, effective)
     return RotationMarketContext(
         True,
         (),
         live_regime,
         spx_buffer_pct,
-        confirmed,
-        critical,
+        ConfirmedRegime(state.regime, state.since, None, fresh),
+        state.phase in ("A_HALF", "AB_ALERT") if fresh else None,
         latest_expected,
         now,
+        state,
+        vts_ratio,
     )
 
 
@@ -440,6 +487,7 @@ class _ValveInputs:
     boxx_floor: Optional[float]
     core_refill: bool
     from_fault: bool
+    recovery: bool = False
 
 
 async def _load_valve(
@@ -479,7 +527,11 @@ async def _load_valve(
         and not state.triggered_by_hy_oas_red
     )
     return _ValveInputs(
-        True, policy.boxx_floor, policy.allow_core_refill_spy_qqq, from_fault
+        True,
+        policy.boxx_floor,
+        policy.allow_core_refill_spy_qqq,
+        from_fault,
+        state is not None and state.status == STATUS_RECOVERY_STAGE_1,
     )
 
 
@@ -510,6 +562,102 @@ async def _load_tactical_buffer(user_id: int) -> Optional[bool]:
 
 def _finite(value: Optional[float]) -> Optional[float]:
     return value if value is not None and math.isfinite(value) else None
+
+
+async def _load_trigger(now: datetime) -> TacticalTrigger:
+    try:
+        return await load_tactical_trigger(now)
+    except Exception as e:
+        _log_failure("戰術緩衝條件讀取", e)
+        return TacticalTrigger(False, (), ("宏觀條件",))
+
+
+def _tactical_note(trigger: TacticalTrigger, applied: bool) -> Optional[str]:
+    """手動開關為開啟時的說明；條件成立但區間不適用時不加註。"""
+    if applied:
+        return "戰術緩衝生效：" + "、".join(trigger.reasons)
+    if trigger.active:
+        return None
+    unknown = f"（無法判定：{'、'.join(trigger.unknown)}）" if trigger.unknown else ""
+    return f"戰術緩衝已開啟，宏觀條件未成立{unknown}"
+
+
+async def _stock_quotes(
+    user_id: int, symbols: tuple[str, ...]
+) -> dict[str, Optional[float]]:
+    """並行取得個股現價，全部共用一個時間預算；逾時或失敗的標的不列入。"""
+    tasks = {
+        symbol: asyncio.ensure_future(market_data_service.get_quote(symbol))
+        for symbol in symbols
+    }
+    if not tasks:
+        return {}
+    try:
+        done, _ = await asyncio.wait(
+            tasks.values(), timeout=_STOCK_QUOTE_BUDGET_SECONDS
+        )
+    finally:
+        for task in tasks.values():
+            task.cancel()
+    prices: dict[str, Optional[float]] = {}
+    for symbol, task in tasks.items():
+        if task not in done or task.cancelled():
+            _log_failure("個股報價讀取", TimeoutError(), user_id)
+            continue
+        error = task.exception()
+        if error is not None:
+            if not isinstance(error, Exception):
+                raise error
+            _log_failure("個股報價讀取", error, user_id)
+            continue
+        quote = task.result()
+        prices[symbol] = quote.get("c") if quote else None
+    return prices
+
+
+async def _stock_exit_value(user_id: int) -> tuple[float, tuple[str, ...]]:
+    """體制 C 應出清的非長期持有個股市值（美元）與說明；估值未知者計 0。"""
+    requested: dict[str, None] = {}
+
+    async def _collect(symbol: str) -> Optional[float]:
+        requested[symbol] = None
+        return None
+
+    lots: Optional[tuple[StockHolding, ...]]
+    try:
+        # 第一次只收集需要報價的標的，並行取價後再估值
+        lots = await load_valued_lots(user_id, _collect)
+        if lots is not None and requested:
+            prices = await _stock_quotes(user_id, tuple(requested))
+
+            async def _price_of(symbol: str) -> Optional[float]:
+                return prices.get(symbol)
+
+            lots = await load_valued_lots(user_id, _price_of)
+    except Exception as e:
+        _log_failure("個股持倉估值", e, user_id)
+        lots = None
+    if lots is None:
+        return 0.0, ("個股持倉估值讀取失敗，出清金額以 0 計",)
+    total = 0.0
+    unknown: set[str] = set()
+    for lot in lots:
+        symbol = lot.symbol.strip().upper()
+        if lot.buy_and_hold or lot.pending_add_on or symbol in SLOT_EXCLUDED_SYMBOLS:
+            continue
+        if lot.quantity is not None and lot.quantity <= 0:
+            continue
+        # 股數未知但有市值者是尚未登記的進場卡，不是持股
+        if lot.quantity is None and lot.market_value is not None:
+            continue
+        value = _finite(lot.market_value)
+        if value is None or value < 0:
+            unknown.add(symbol)
+            continue
+        total += value
+    if not unknown:
+        return total, ()
+    return total, (f"個股估值未知，出清金額以 0 計：{'、'.join(sorted(unknown))}",)
 
 
 def _is_blocked_repeat(
@@ -639,20 +787,39 @@ async def _resolve_target(
         )
         return _not_ok(status, *valve.reasons, regime=action)
 
-    # 逃生閥啟動中或尚待確認一律不採積極模式（不得以個股優先出清核心）
+    # 逃生閥啟動中或尚待確認一律不採積極模式
     entry_aggressive = (
         False
         if valve.blocked or pending
         else await _load_entry_aggressive(user_id, latest_expected)
     )
+    if action == "A" and entry_aggressive is None:
+        return _not_ok("INSUFFICIENT_DATA", "體制 A 進場模式未知", regime=action)
     tactical = await _load_tactical_buffer(user_id)
+    trigger = await _load_trigger(market.now)
 
+    tier = (
+        effective_throttle_tier(hy_state.effective_tier, hy_state.hysteresis_locked)
+        if hy_state.data_available and hy_state.effective_tier in HY_OAS_TIERS
+        else None
+    )
+    zone: Optional[Zone] = (
+        "ALERT"
+        if pending
+        else resolve_allocation_zone(
+            market.state,
+            market.live_regime,
+            market.spx_buffer_pct,
+            entry_aggressive=entry_aggressive,
+            vts=market.vts_ratio,
+            hy_tier=tier,
+            today=today,
+        )
+    )
     target = resolve_allocation_target(
-        regime=action,
-        entry_aggressive=entry_aggressive,
-        spx_buffer_pct=market.spx_buffer_pct,
-        critical_zone=market.critical_zone,
+        zone=zone,
         tactical_buffer=tactical,
+        tactical_active=trigger.active,
         hy_available=hy_state.data_available,
         hy_tier=hy_state.effective_tier,
         hy_hysteresis_locked=hy_state.hysteresis_locked,
@@ -661,16 +828,31 @@ async def _resolve_target(
         valve_boxx_floor=valve.boxx_floor,
         valve_core_refill=valve.core_refill,
         valve_from_fault=valve.from_fault,
+        valve_recovery=valve.recovery,
     )
     if not target.ok:
         return _not_ok("INSUFFICIENT_DATA", *target.reasons, regime=action)
 
-    notes: tuple[str, ...] = ()
+    notes: list[str] = []
     if yellow:
         target = replace(target, allow_core_buy=False)
-        notes = ("MDD 黃燈：暫停買進 SPY／QQQ",)
+        notes.append("MDD 黃燈：暫停買進 SPY／QQQ")
     if pending:
         target = replace(target, allow_core_sell=False)
+    if tactical:
+        note = _tactical_note(
+            trigger,
+            trigger.active
+            and tier == TIER_NORMAL
+            and target.zone in ("CONSERVATIVE", "B"),
+        )
+        if note is not None:
+            notes.append(note)
+    event_note = (
+        None
+        if trigger.tier1_event is None
+        else f"重大總經事件前夕（{trigger.tier1_event}）：僅提醒，不阻擋"
+    )
     return UserAllocation(
         "OK",
         action,
@@ -679,6 +861,8 @@ async def _resolve_target(
         pending,
         None,
         (*notes, *target.reasons),
+        valve_blocked=valve.blocked,
+        event_note=event_note,
     )
 
 
@@ -701,19 +885,30 @@ async def _resolve_allocation(
         return _not_ok("INSUFFICIENT_DATA", *(market.reasons or ("市場資料不可用",)))
 
     live = market.live_regime
-    action = resolve_action_regime(market.confirmed, live)
-    pending = (
-        action is None
-        and live == "B"
-        and market.confirmed.fresh
-        and market.confirmed.regime == "A"
+    zone = resolve_allocation_zone(
+        market.state,
+        live,
+        market.spx_buffer_pct,
+        entry_aggressive=False,
+        vts=None,
+        hy_tier=None,
+        today=market.now.astimezone(market_time.ny_tz).date(),
     )
-    if pending:
-        action = "A"
-    if action is None:
-        if live in ("A", "B") and market.confirmed.fresh:
-            return _not_ok("HOLD", _PENDING_REASON)
+    state = market.state
+    closed_a = (
+        live in ("A", "B")
+        and state is not None
+        and state.status == "FRESH"
+        and state.regime == "A"
+    )
+    buffer = market.spx_buffer_pct
+    # 收盤 A、盤中跌破遲滯下限：不出輪動卡，但個股籌資仍可用
+    pending = zone is None and closed_a and _finite(buffer) is not None
+    if zone is None and not pending:
+        if closed_a:
+            return _not_ok("INSUFFICIENT_DATA", "SPX 與 Gamma Flip 的緩衝未知")
         return _not_ok("INSUFFICIENT_DATA", "即時體制未知或收盤資料過期")
+    action: RegimeName = "C" if zone == "C" else "B" if zone == "B" else "A"
 
     today = market.now.astimezone(market_time.ny_tz).date()
     try:
@@ -776,12 +971,14 @@ async def load_live_market_context(now: datetime) -> RotationMarketContext:
             hy_oas_tier=hy_state.effective_tier,
             hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
             hy_oas_available=hy_state.data_available,
+            buffer=inputs.buffer,
         )
-        return await load_rotation_market_context(
+        market = await load_rotation_market_context(
             live_regime=decision.regime,
             spx_buffer_pct=decision.spx_buffer_pct,
             now=now,
         )
+        return replace(market, vts_ratio=inputs.vts_ratio)
     except Exception as e:
         _log_failure("即時體制輸入讀取", e)
         return RotationMarketContext(
@@ -944,6 +1141,9 @@ async def _decide(
         return _insufficient(
             *allocation.reasons, *notes, "最低行動金額無法計算", regime=action
         )
+    stock_cash, stock_notes = (
+        await _stock_exit_value(user_id) if target.zone == "C" else (0.0, ())
+    )
     plan = plan_core_rotation(
         target,
         nav=nav,
@@ -953,8 +1153,9 @@ async def _decide(
         spy=planner_legs["SPY"],
         qqq=planner_legs["QQQ"],
         min_action_usd=min_action,
+        stock_cash_usd=stock_cash,
     )
-    reasons = (*allocation.reasons, *notes, *plan.reasons)
+    reasons = (*allocation.reasons, *notes, *stock_notes, *plan.reasons)
     if not plan.ok:
         return _insufficient(*reasons, regime=action)
     sweep = plan_boxx_sweep(
@@ -970,6 +1171,26 @@ async def _decide(
         sweep = None
     if protective_only:
         plan = replace(plan, orders=tuple(o for o in plan.orders if o.side == "SELL"))
+        sweep = None
+    regime_c: Optional[RegimeCPlan] = None
+    if target.zone == "C":
+        values = {
+            s: max(0.0, _held_quantities(planner_legs)[s])
+            * float(planner_legs[s].price or 0.0)
+            for s in _LEG_SYMBOLS
+        }
+        regime_c = plan_regime_c_trim(
+            nav,
+            values[BOXX_SYMBOL] + cash,
+            values["SPY"],
+            values["QQQ"],
+            stock_cash,
+            floor=target.boxx_floor,
+        )
+    # 有個股待出清時即使沒有核心指令也須出卡
+    stock_step = regime_c is not None and regime_c.stock_exit_usd > 0
+    if stock_step and sweep is not None:
+        plan = replace(plan, orders=(sweep,))
         sweep = None
     violations = rotation_plan_violations(
         plan if sweep is None else replace(plan, orders=(sweep,)),
@@ -1018,7 +1239,13 @@ async def _decide(
         return _held("同一目標上次已提醒受阻，不重複發送")
 
     status: DecisionStatus = (
-        "READY" if plan.orders else "CC_BLOCKED" if plan.cc_blocked else "NO_ACTION"
+        "READY"
+        if plan.orders
+        else "CC_BLOCKED"
+        if plan.cc_blocked
+        else "READY"
+        if stock_step
+        else "NO_ACTION"
     )
     actionable = status in ("READY", "CC_BLOCKED")
     # 上次受阻、現已解除者須重送，故只比對未受阻的卡片
@@ -1036,6 +1263,36 @@ async def _decide(
         )
     ):
         return _held("同一目標的輪動卡已送出且持股未變，不重複發送")
+
+    if regime_c is not None:
+        regime_c = align_regime_c_steps(
+            regime_c,
+            plan,
+            spy_price=float(planner_legs["SPY"].price or 0.0),
+            qqq_price=float(planner_legs["QQQ"].price or 0.0),
+            allow_core_sell=target.allow_core_sell,
+            allow_core_buy=target.allow_core_buy,
+        )
+
+    hints: list[str] = []
+    buffer = _finite(market.spx_buffer_pct)
+    boxx_leg = legs[BOXX_SYMBOL]
+    # 目標上限與保守區上限取大者（佔 NAV 小數）
+    park_upper = max(BOXX_UPPER_CONSERVATIVE, target.boxx_upper)
+    if (
+        buffer is not None
+        and buffer >= 0.0
+        and action != "C"
+        and not allocation.valve_blocked
+        and target.allow_core_buy
+        and float(boxx_leg.quantity or 0.0) * float(boxx_leg.price or 0.0)
+        > park_upper * nav
+    ):
+        hints.append(_PARK_CORE_HINT)
+    if allocation.event_note is not None and any(
+        o.side == "BUY" and o.symbol != BOXX_SYMBOL for o in plan.orders
+    ):
+        hints.append(allocation.event_note)
 
     return CoreRotationDecision(
         status,
@@ -1056,6 +1313,8 @@ async def _decide(
         ),
         previous_trade_date=None if sent is None else sent.trade_date,
         protective_only=protective_only,
+        hints=tuple(hints),
+        regime_c=regime_c,
     )
 
 

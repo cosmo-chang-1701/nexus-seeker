@@ -104,7 +104,7 @@ async def test_scenario_a_equity_unlocks_while_cc_blocked_by_recession_warning()
         loaded = await wbes._load_entry_profile(1, decision)
     assert loaded == rp.REGIME_PROFILE_AGGRESSIVE
 
-    # 3. 通道 1 第三段加碼只看 unlock_aggressive_equity，不受 CC 封鎖影響
+    # 3. Tier 1 第三段加碼只看 unlock_aggressive_equity，不受 CC 封鎖影響
     stage3 = c1.Ch1Inputs(
         symbol="NVDA",
         spot=112.0,
@@ -271,7 +271,7 @@ def test_scenario_b_aggressive_mdd_9pct_10_2pct_14_1pct() -> None:
         "核心底倉（SPY／QQQ）減半轉泊 BOXX，通道 4 既有部位立即清倉轉泊 BOXX。"
         in y_desc
     )
-    assert "由 40 股降為 20 股" in y_desc and "槽位由 3 降為 2" in y_desc
+    assert "由 40 股降為 20 股" in y_desc and "槽位由 8 降為 2" in y_desc
 
     # (b3) -14.1%：觸發 RED_LOCKOUT（3 個交易日），選擇器退回 CONSERVATIVE，紅燈 embed 含退回保守＋100% BOXX 指引
     t_red = g.evaluate_mdd(

@@ -135,7 +135,7 @@ def ch1_structure_invalidation(
     put_wall: Optional[float],
     atr_1d: Optional[float],
 ) -> Optional[float]:
-    """通道 1 結構失效線：近端正 GEX 支撐優先，否則退用遠端負 GEX PutWall。
+    """Tier 1 結構失效線：近端正 GEX 支撐優先，否則退用遠端負 GEX PutWall。
 
     PutWall 備援需距現價 > 3.0% 且為負 GEX 節點：失效線 = PutWall − 0.25×ATR1D。
     """
@@ -283,7 +283,7 @@ def preview_channel(
 ) -> ChannelPreview:
     """單一通道的幾何試算：不提早返回，能算的全部算出並列出所有未過原因。"""
     is_ch1 = channel == "CH1"
-    label = "通道 1" if is_ch1 else "通道 4"
+    label = "Tier 1" if is_ch1 else "通道 4"
     min_rr = CH1_MIN_RR if is_ch1 else CH4_MIN_RR
     min_room = CH1_MIN_ROOM_PCT if is_ch1 else CH4_MIN_ROOM_PCT
     reasons: list[str] = []
@@ -293,7 +293,7 @@ def preview_channel(
     if _positive(atr_15m) is None:
         reasons.append("ATR15 缺失（fail-closed）")
     if is_ch1 and _finite(invalidation_line) is None:
-        reasons.append("結構失效線缺失（通道 1 fail-closed）")
+        reasons.append("結構失效線缺失（Tier 1 fail-closed）")
 
     stop = channel_stop_geometry(
         channel, spot=spot, atr_15m=atr_15m, invalidation_line=invalidation_line
@@ -347,7 +347,7 @@ def ch1_stage1_momentum_ok(
     d: Optional[float],
     m65: Optional[float],
 ) -> bool:
-    """通道 1 第一段動能：W、3D、D、65m 皆為有限且 > 0。"""
+    """Tier 1 第一段動能：W、3D、D、65m 皆為有限且 > 0。"""
     return all(_positive(v) is not None for v in (w, d3, d, m65))
 
 
@@ -414,7 +414,7 @@ def select_route(
     ch1_momentum_ok: bool,
     ch1_preview: Optional[ChannelPreview],
 ) -> Optional[StopChannel]:
-    """路由：現價須高於 Gamma Flip；體制 A 且通道 1 全過走 CH1，否則允許時走 CH4。"""
+    """路由：現價須高於 Gamma Flip；體制 A 且 Tier 1 全過走 CH1，否則允許時走 CH4。"""
     s = _positive(spot)
     flip = _positive(gamma_flip)
     if s is None or flip is None or not s > flip:

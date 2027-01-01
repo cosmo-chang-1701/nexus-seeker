@@ -33,7 +33,7 @@ _RED = (
     "今日已暫停所有新倉、加碼與 −3x 反向 ETF 買進"
     "（次一交易日 09:30 ET（冬令 22:30／夏令 21:30 UTC+8）開盤重置）"
 )
-_LOCK = "同日停損鎖已啟用：通道 1／2／3／4 新倉與加碼推播暫停，−3x 反向 ETF 買進鎖定"
+_LOCK = "同日停損鎖已啟用：Tier 1／第 0 段探針／RS 龍頭零股／通道 4 新倉與加碼推播暫停，−3x 反向 ETF 買進鎖定"
 _EXIT = "出場、停損預警與排程執行卡照常推送"
 _GONE = (
     "帳上已無此持股：若為已成交的舊委託，請以 /remove_order 刪除，"
@@ -81,7 +81,10 @@ def test_builder_refuses_empty_symbol() -> None:
 
 
 async def test_stop_touch_sends_one_p0_card_per_day(h: Harness) -> None:
-    h.orders = [stop_order()]
+    h.orders = [
+        {**stop_order(), "validity": "GTC_90", "created_at": "2026-11-20 15:00:00"}
+    ]
+    h.holdings[1] = [stock_row("AAPL", 10.0)]
     h.prices["AAPL"] = 99.5
     cog = h.new_cog()
     await cog.run_tick(at(WED, 10, 0))
@@ -96,7 +99,10 @@ async def test_stop_touch_sends_one_p0_card_per_day(h: Harness) -> None:
 
 
 async def test_mark_failure_sends_nothing(h: Harness) -> None:
-    h.orders = [stop_order()]
+    h.orders = [
+        {**stop_order(), "validity": "GTC_90", "created_at": "2026-11-20 15:00:00"}
+    ]
+    h.holdings[1] = [stock_row("AAPL", 10.0)]
     h.prices["AAPL"] = 99.5
     h.mocks["mark_stopout"].side_effect = RuntimeError("write failed")
     await h.new_cog().run_tick(at(WED, 10, 0))
@@ -112,7 +118,10 @@ async def test_buy_side_stop_is_ignored(h: Harness) -> None:
 
 
 async def test_price_just_above_stop_sends_nothing(h: Harness) -> None:
-    h.orders = [stop_order()]
+    h.orders = [
+        {**stop_order(), "validity": "GTC_90", "created_at": "2026-11-20 15:00:00"}
+    ]
+    h.holdings[1] = [stock_row("AAPL", 10.0)]
     h.prices["AAPL"] = 100.01
     await h.new_cog().run_tick(at(WED, 10, 0))
     h.mocks["mark_stopout"].assert_not_called()

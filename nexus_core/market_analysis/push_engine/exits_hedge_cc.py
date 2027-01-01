@@ -20,9 +20,17 @@ from market_analysis.dynamic_rollover.regime_hedge_sizing import (
 )
 from market_analysis.push_engine.common import ExitDecision
 from market_analysis.push_engine.router import compute_spx_buffer_pct
+from market_analysis.regime_allocation import (
+    BOXX_FLOOR_REGIME_C,
+    AllocationTarget,
+    format_allocation_target,
+)
 
 # ── 常數 ─────────────────────────────────────────────────────────────
 _EPS: float = 1e-9
+_REGIME_C_TARGET = AllocationTarget(
+    True, BOXX_FLOOR_REGIME_C, 0.0, True, True, False, (), zone="C"
+)
 
 # −3x ETF 對應的底層標的（計畫 Q11）
 MINUS3X_UNDERLYING: dict[str, str] = {"SQQQ": "QQQ", "SPXU": "SPY", "SOXS": "SOXX"}
@@ -54,13 +62,12 @@ CC_STOP_RESTORE_WARNING: str = (
 )
 _CC_SELL_RED_LINE: str = "下單前必先撤銷該批百股之 STOP MARKET 硬停損單，嚴守一券一用"
 _CC_CORE_RED_LINE: str = "須先平倉／買回該口 Covered Call 釋放現貨，始得賣出該批現股"
-# 體制 C 分派的配置說明：個股不因體制賣出，核心部位只依輪動卡調整
+# 體制 C 分派的配置說明：個股出清與核心減碼依核心輪動卡的兩段式步驟
 _REGIME_C_TARGET_LINE: str = (
-    "核心配置（SPY／QQQ＋BOXX）：BOXX 至少 30%"
-    "（HY OAS 紅燈或逃生閥啟動時更高，以核心輪動卡為準）"
-)
+    "核心配置：" + format_allocation_target("C", _REGIME_C_TARGET)
+) + "（HY OAS 紅燈或逃生閥啟動時更高，以核心輪動卡為準）"
 _REGIME_C_STOCK_LINE: str = (
-    "個股不因大盤體制減碼，沿用既有停損"
+    "非長期持有個股依核心輪動卡「① 出清個股」處理；長期持有部位沿用既有停損"
     "（結構失效者、通道 4、RS 龍頭零股除外；收到出場卡者依該卡執行）"
 )
 _REGIME_C_ROTATION_LINES: tuple[str, ...] = (

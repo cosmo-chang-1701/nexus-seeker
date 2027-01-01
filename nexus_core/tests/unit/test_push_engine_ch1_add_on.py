@@ -1,9 +1,9 @@
-"""通道 1 浮盈加碼卡（第 2／3 段）接線測試：使用真實的 `evaluate_channel1`。"""
+"""Tier 1 浮盈加碼卡（第 2／3 段）接線測試：使用真實的 `evaluate_channel1`。"""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date
@@ -16,6 +16,7 @@ from cogs.trading import push_engine_ch1 as ch1
 from cogs.trading import push_engine_dry_run as mod
 from cogs.trading.push_engine_dry_run import PushEngineDryRunCog
 from database import push_engine_state as push_state
+from database.regime_close_daily import RegimeClose, save_regime_close
 from market_analysis.hy_oas_throttle import (
     INITIAL_HY_OAS_STATE,
     TIER_CAUTION,
@@ -30,6 +31,7 @@ from market_analysis.regime_profile import (
     RegimeRiskProfile,
 )
 from services.pyramid_add_service import M65Hold
+from services.regime_state_service import clear_regime_state_cache
 from tests.unit.test_push_engine_dry_run import (
     INPUTS_A,
     INPUTS_A_WIDE,
@@ -291,6 +293,21 @@ async def test_stage2_end_to_end(c: Ch1Harness) -> None:
     _assert_merged_loss(env, card)
 
 
+@pytest.fixture
+async def prior_close_a(db_conn: Any) -> AsyncIterator[None]:
+    """前一交易日收盤為體制 A：緩衝 +0.2% 的盤中狀態維持 A（不比照體制 B）。"""
+
+    def _clean() -> None:
+        db_conn.execute("DELETE FROM regime_close_daily")
+        db_conn.commit()
+        clear_regime_state_cache()
+
+    _clean()
+    await save_regime_close(RegimeClose(date(2026, 12, 1), "A", 2.0, 18.0, 0.9))
+    yield
+    _clean()
+
+
 @pytest.mark.parametrize(
     ("hy_tier", "aggressive", "buffer_inputs", "shares"),
     [
@@ -300,7 +317,12 @@ async def test_stage2_end_to_end(c: Ch1Harness) -> None:
     ],
 )
 async def test_stage2_sizing_variants(
-    c: Ch1Harness, hy_tier: Any, aggressive: bool, buffer_inputs: Any, shares: int
+    c: Ch1Harness,
+    prior_close_a: None,
+    hy_tier: Any,
+    aggressive: bool,
+    buffer_inputs: Any,
+    shares: int,
 ) -> None:
     c.base.inputs = buffer_inputs
     profile = REGIME_PROFILE_AGGRESSIVE if aggressive else REGIME_PROFILE_CONSERVATIVE

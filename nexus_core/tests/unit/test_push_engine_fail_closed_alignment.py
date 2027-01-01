@@ -1,7 +1,7 @@
 """推播引擎 v2.2 四項 fail-closed 收緊的回歸測試（每條規則獨立一個測試）。
 
 (1) VTS 未知封鎖通道 4 新倉；(2) 附催化劑的進場亦須第一道目標牆 R/R ≥ 1.00x；
-(3) 通道 2 忽略射程外的 20 日 LVN（本項可能放寬，見專屬測試）；
+(3) 第 0 段探針忽略射程外的 20 日 LVN（本項可能放寬，見專屬測試）；
 (4) 任一命名空間記錄的同日多單停損，鎖住所有通道的新倉與加碼。
 """
 
@@ -88,7 +88,7 @@ def test_catalyst_path_rr_at_one_still_enters() -> None:
     assert res.entry_kind == "CH4_DUAL_RESONANCE"
 
 
-# ── (3) 通道 2 LVN 射程 ──────────────────────────────────────────────
+# ── (3) 第 0 段探針 LVN 射程 ──────────────────────────────────────────────
 def _ch2(lvn: Optional[float], **kw: Any) -> EntryEvaluation:
     return evaluate_channel2(
         c2._inputs(lvn_lower_edge=lvn, **kw), c2._regime(), c2._now()

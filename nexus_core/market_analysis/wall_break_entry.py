@@ -19,6 +19,9 @@ from market_analysis.push_engine.capital_guard import (
     is_mid_price,
 )
 from market_analysis.push_engine.card_payload import (
+    buffer_note,
+    correlation_label,
+    correlation_parts,
     entry_reserve_parts,
     funding_sources_text,
 )
@@ -42,6 +45,7 @@ from market_analysis.push_engine.clock import (
     utc8_window_label,
 )
 from market_analysis.push_engine.common import DataQuality, evaluate_common_vetoes
+from market_analysis.push_engine.correlation_caps import CorrelationRoom
 from market_analysis.push_engine.entry_sizing import (
     EntrySizingInputs,
     SizedEntry,
@@ -61,6 +65,7 @@ from market_analysis.push_engine.silence_gate import (
     non_ch4_cap,
 )
 from market_analysis.regime_allocation import EntryFundingPlan
+from market_analysis.regime_hysteresis import REENTRY_BUFFER_PCT
 from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
     RegimeRiskProfile,
@@ -174,6 +179,7 @@ class T1AccountInputs:
     stock_slot: Optional[GateDecision] = None  # None = 未知（fail-closed）
     sizing: Optional[EntrySizingInputs] = None  # None = 股數資料缺值（fail-closed）
     aggressive_formal: bool = False  # 正式期單檔上限開關；讀取失敗亦為 False
+    correlation: Optional[CorrelationRoom] = None  # None = 未知（fail-closed）
 
 
 @dataclass(frozen=True)
@@ -196,6 +202,7 @@ class T1Funding:
     mdd_level: Optional[str] = None
     mid_price: bool = False
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE
+    correlation: Optional[CorrelationRoom] = None
 
 
 @dataclass(frozen=True)
@@ -259,6 +266,26 @@ def _gate(key: GateKey, label: str, lines: Sequence[str], unlock: str) -> T1Gate
 # ---------------------------------------------------------------- 閘門
 
 
+def _regime_block_text(
+    regime: RegimeDecision, buffer: Optional[float]
+) -> tuple[str, str]:
+    """體制未通行時的（原因, 解除條件）。"""
+    buffer_text = f"SPX 緩衝 {_num(buffer, '+.2f', '%')}"
+    if regime.hysteresis_alert:
+        # 緩衝 ≥ 0% 仍在警戒態，代表沿用前一收盤狀態，盤中不解除
+        unlock = (
+            "下次收盤緩衝 ≥ 0%（解除遲滯警戒態）"
+            if buffer is not None and buffer >= -_EPS
+            else "SPX 緩衝回到 ≥ 0%（前一收盤已為遲滯警戒態者，須待下次收盤）"
+        )
+        return f"宏觀體制未通行：遲滯警戒態（{buffer_text}），暫停新開 Tier 1", unlock
+    line = f"宏觀體制未通行：目前體制 {regime.regime}（{buffer_text}，"
+    if regime.phase in ("B", "B_HOLD"):
+        reentry = f"正規盤收盤緩衝 ≥ {REENTRY_BUFFER_PCT:+.2f}%"
+        return f"{line}需{reentry} 才回體制 A）", f"SPX {reentry}（回體制 A）"
+    return f"{line}需體制 A 且緩衝 ≥ 0%）", "SPX 緩衝回到 ≥ 0%（體制 A）"
+
+
 def _gate_regime(regime: RegimeDecision) -> T1Gate:
     buffer = _finite(regime.spx_buffer_pct)
     passed = (
@@ -268,15 +295,14 @@ def _gate_regime(regime: RegimeDecision) -> T1Gate:
         and buffer >= -_EPS
     )
     lines: list[str] = []
+    unlock = "SPX 緩衝回到 ≥ 0%（體制 A）"
     if not passed:
         if regime.regime == "UNKNOWN":
             lines.append("宏觀體制未知（fail-closed）")
         else:
-            lines.append(
-                f"宏觀體制未通行：目前體制 {regime.regime}"
-                f"（SPX 緩衝 {_num(buffer, '+.2f', '%')}，需體制 A 且緩衝 ≥ 0%）"
-            )
-    return _gate("regime", "宏觀體制", lines, "SPX 緩衝回到 ≥ 0%（體制 A）")
+            line, unlock = _regime_block_text(regime, buffer)
+            lines.append(line)
+    return _gate("regime", "宏觀體制", lines, unlock)
 
 
 def _gate_firewall(inp: T1MarketInputs) -> tuple[T1Gate, tuple[str, ...]]:
@@ -535,13 +561,14 @@ def _legacy_stage_shares(account: T1AccountInputs) -> int:
     return account.profile.ch1_stage_shares[0]
 
 
-def _sizing_note(sized: SizedEntry, limits: SizingLimits) -> str:
+def _sizing_note(sized: SizedEntry, limits: SizingLimits, room_label: str) -> str:
     """卡片股數說明：只寫建議股數與以 % NAV 表示的瓶頸，不列其他候選股數。"""
     labels = {
         "legacy": "原通道股數",
         "risk": f"單筆風險 {limits.max_risk_pct:.2f}% NAV",
         "batch": f"首批上限 {limits.batch_cap_pct:.1f}% NAV",
         "single_name": f"單一個股上限 {limits.single_name_cap_pct:.1f}% NAV",
+        "correlation": room_label,
     }
     note = f"建議股數 {sized.shares}（瓶頸：{labels.get(sized.bottleneck or '', _MISSING)}）"
     if limits.halved:
@@ -596,8 +623,11 @@ def _size_t1(decision: T1EntryDecision, account: T1AccountInputs) -> _T1Sizing:
         )
     nav = _positive(account.nav)
     held = _finite(account.symbol_held_qty)
-    if nav is None or held is None:
+    room = account.correlation
+    # 額度未知或不放行的原因由呼叫端列示
+    if nav is None or held is None or room is None or not room.ok:
         return _T1Sizing(cap)
+    room_label = correlation_label(room)
     sized = size_entry(
         legacy_shares=_legacy_stage_shares(account),
         entry=entry,
@@ -605,6 +635,8 @@ def _size_t1(decision: T1EntryDecision, account: T1AccountInputs) -> _T1Sizing:
         nav=nav,
         held_qty=held,
         limits=limits,
+        correlation_remaining_usd=room.remaining_usd,
+        correlation_label=room_label,
     )
     return _T1Sizing(
         cap,
@@ -612,7 +644,7 @@ def _size_t1(decision: T1EntryDecision, account: T1AccountInputs) -> _T1Sizing:
         stop=stop,
         # 高出 15 分 K 停損進位值一分以上，才視為日線停損較緊
         daily_stop=stop > math.ceil(channel_stop * 100.0 - 1e-7) / 100.0 + _EPS,
-        note=_sizing_note(sized, limits),
+        note=_sizing_note(sized, limits, room_label),
         reasons=sized.reasons if sized.shares < 1 else (),
     )
 
@@ -646,6 +678,10 @@ def plan_t1_funding(
         reasons.append("全帳戶個股槽位未知(fail-closed)")
     elif not account.stock_slot.allowed:
         reasons.append(account.stock_slot.reason)
+    if account.correlation is None:
+        reasons.append("主題／板塊額度未知（fail-closed）")
+    elif not account.correlation.ok:
+        reasons.extend(account.correlation.reasons)
     profile = account.profile
     limits = ch1_limits(account.mdd_level, profile=profile)
     if limits is None:
@@ -721,6 +757,7 @@ def plan_t1_funding(
             mdd_level=account.mdd_level,
             mid_price=is_mid_price(limit),
             profile=profile,
+            correlation=account.correlation,
         ),
         (),
     )
@@ -821,7 +858,7 @@ def _p1_body(
         f"{'可用' if shared_trades_today < DAILY_CIRCUIT_BREAKER_MAX_TRADES else '已用'}"
         "｜同日停損鎖：無｜非總經淨空窗"
         f"｜MDD 等級：{mdd_label}"
-        f"｜通道 1 槽位 {funding.slots_used_after}/{funding.slots_max}"
+        f"｜Tier 1 槽位 {funding.slots_used_after}/{funding.slots_max}"
     )
     compliance += "".join(
         f"｜{part}"
@@ -830,6 +867,9 @@ def _p1_body(
             funding.boxx_floor_pct,
             shared_trades_today,
         )
+    )
+    compliance += "".join(
+        f"｜{part}" for part in correlation_parts(funding.correlation)
     )
     if funding.mid_price:
         compliance += "｜中價位效率標的（$150–$265）"
@@ -861,7 +901,7 @@ def _p1_body(
         else f"且 ≥ {CH1_RISK_ATR15_MULT:g}×ATR₁₅ₘ）"
     )
     return (
-        f"1. 標的與階段：{symbol}｜通道 1 右側第一段蓄力試單"
+        f"1. 標的與階段：{symbol}｜Tier 1 右側第一段蓄力試單"
         f"（目標百股 {shares * 100 // T1_FULL_SHARES}% = {shares} 股）",
         f"2. 資金調度指令：{funding_sources_text(funding.plan)}"
         f" → 限價買入 {shares} 股 {symbol} @ {_money(funding.limit_price)}"
@@ -922,6 +962,7 @@ def build_t1_card(
         and shared_trades_today < non_ch4_cap(cash_scenario)
         and has_long_stopout_today is False
     ):
+        note = buffer_note(decision.regime)
         return T1Card(
             tier="P1",
             title=(
@@ -929,6 +970,7 @@ def build_t1_card(
                 f"{funding.target_shares * 100 // T1_FULL_SHARES}%] {symbol}"
             ),
             header_lines=(
+                *(() if note is None else (note,)),
                 time_line,
                 "🚦 判定：🟢 准入買點（體制 A 通行・全閘門通過）",
             ),

@@ -7,13 +7,19 @@
 認領當日紀錄 → 認領單日主動額度 → 記資金指令帳本 → `notify` → 標記已送出。
 確定未送達才退回；`notify` 拋例外或標記失敗時保留全部認領（寧可少發、多計）。
 
+半日市（或呼叫端指定的低量假日）不給轉入核心的股數，順延至次一正常交易日；
+減碼不順延。順延提醒不認領紀錄與額度。體制 C 個股出清步驟不受單日額度與歸集卡
+影響，必要時僅拿掉同卡的非防守指令。
+
 日誌不得含淨值、現金、價格或股數；例外只記類型。
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+from dataclasses import replace
 from datetime import date
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
@@ -36,7 +42,7 @@ from market_analysis.push_engine.card_payload import (
     P0CardPayload,
     ScheduleCardPayload,
 )
-from market_analysis.push_engine.clock import format_utc8
+from market_analysis.push_engine.clock import format_utc8, is_half_day
 from market_analysis.push_engine.silence_gate import (
     DAILY_CIRCUIT_BREAKER_MAX_TRADES,
     SignalRequest,
@@ -44,8 +50,11 @@ from market_analysis.push_engine.silence_gate import (
 from market_analysis.regime_allocation import (
     BOXX_SYMBOL,
     RotationOrder,
+    format_allocation_target,
+    format_batch_note,
     resolve_min_trade_usd,
 )
+from market_analysis.spx_flip_buffer import format_buffer_note
 from services.bounded_cache import BoundedCache
 from services.core_rotation_service import (
     CoreRotationDecision,
@@ -83,6 +92,8 @@ _SYMBOL_ORDER = (BOXX_SYMBOL, *_CORE_SYMBOLS)
 _SWEEP_MEMORY_PREFIX = "core_rotation_sweep_"
 
 _FIRST_CARD_LINE = "首次依新配置規則產生，請先核對持股、現金與淨值"
+_DEFERRED_LINE = "半日市／低量假日：轉入核心順延至次一正常交易日執行"
+_NO_ORDERS_LINE = "今日主動額度已滿或已發歸集卡：本卡不附下單股數"
 
 # DONE：當日此體制桶不再評估；RETRY：下一輪再試；REDECIDE：帳本拒絕，立即重新決策
 _Outcome = Literal["DONE", "RETRY", "REDECIDE"]
@@ -90,6 +101,10 @@ _Outcome = Literal["DONE", "RETRY", "REDECIDE"]
 
 def _rotation_key(user_id: int, trade_date: date) -> str:
     return f"push_live_core_rotation_{user_id}_{trade_date.isoformat()}"
+
+
+def _deferral_key(user_id: int, trade_date: date) -> str:
+    return f"push_live_core_rotation_defer_{user_id}_{trade_date.isoformat()}"
 
 
 def _sweep_key(user_id: int, trade_date: date) -> str:
@@ -117,12 +132,36 @@ def _is_defensive(decision: CoreRotationDecision) -> bool:
     )
 
 
+def _core_conversion(decision: CoreRotationDecision) -> bool:
+    """轉入核心類建議：有核心買單且沒有核心賣單。"""
+    plan = decision.plan
+    if plan is None:
+        return False
+    sides = {o.side for o in plan.orders if o.symbol in _CORE_SYMBOLS}
+    return sides == {"BUY"}
+
+
+def _without_orders(decision: CoreRotationDecision) -> CoreRotationDecision:
+    """拿掉全部股數指令（含紀錄中的指令，之後的卡片才會重新提醒）。"""
+    assert decision.plan is not None
+    plan_json = decision.plan_json
+    if plan_json is not None:
+        data = json.loads(plan_json)
+        data["orders"] = []
+        plan_json = json.dumps(data, allow_nan=False)
+    return replace(
+        decision,
+        plan=replace(decision.plan, orders=(), batch_kind=None),
+        plan_json=plan_json,
+    )
+
+
 def _target_line(decision: CoreRotationDecision) -> str:
     target = decision.target
     if target is None:
         return f"體制 {decision.regime}"
-    core = "SPY／QQQ 0%（個股優先）" if target.stock_first else "SPY／QQQ 各半"
-    return f"體制 {decision.regime}｜目標：BOXX ≥ {target.boxx_floor * 100:g}%、{core}"
+    text = format_allocation_target(target.zone, target)
+    return f"體制 {decision.regime}｜目標：{text}"
 
 
 def _card_lines(
@@ -131,10 +170,30 @@ def _card_lines(
     *,
     is_sweep: bool,
     first: bool,
+    buffer_note: Optional[str] = None,
+    deferred: bool = False,
+    orders_dropped: bool = False,
 ) -> tuple[str, ...]:
-    lines = [_target_line(decision)]
+    lines = [] if buffer_note is None else [buffer_note]
+    lines.append(_target_line(decision))
     if first:
         lines.append(_FIRST_CARD_LINE)
+    if deferred:
+        lines.append(_DEFERRED_LINE)
+    if orders_dropped:
+        lines.append(_NO_ORDERS_LINE)
+    regime_c = decision.regime_c
+    if regime_c is not None and not is_sweep:
+        lines.extend(regime_c.steps)
+    account = decision.account
+    if not is_sweep and not deferred and account is not None:
+        batch = (
+            None
+            if decision.plan is None
+            else format_batch_note(decision.plan, account.nav)
+        )
+        if batch is not None:
+            lines.append(batch)
     for order in sorted(orders, key=lambda o: o.side != "SELL"):
         side = "賣出" if order.side == "SELL" else "買入"
         lines.append(f"{side} {order.symbol} {order.shares:,} 股")
@@ -151,8 +210,9 @@ def _card_lines(
         if not is_sweep:
             lines.append("整次輪動計 1 筆主動交易")
         lines.append("完成後請先更新持股與現金")
-    lines.append("個股不建議賣出")
-    account = decision.account
+    if decision.regime != "C":
+        lines.append("個股不建議賣出")
+    lines.extend(decision.hints)
     if account is not None:
         held = "、".join(
             f"{s} {account.quantities[s]:,.10g} 股 @ {_money(account.prices[s])}"
@@ -173,6 +233,8 @@ class CoreRotationPhase:
 
     def __init__(self, host: PushEngineDryRunCog) -> None:
         self.host = host
+        self._buffer_note: Optional[str] = None
+        self._deferred = False
         # `日期:使用者:體制桶` → 當日已有終局結果
         self._done: BoundedCache = BoundedCache(max_size=512)
         # `日期:使用者` → 已記錄過的資料不足原因
@@ -186,7 +248,12 @@ class CoreRotationPhase:
         self._tasks: set[asyncio.Task[_Outcome]] = set()
 
     async def run(
-        self, tick: _Tick, *, in_execution_window: bool, in_regular_session: bool
+        self,
+        tick: _Tick,
+        *,
+        in_execution_window: bool,
+        in_regular_session: bool,
+        is_low_volume_holiday: bool = False,
     ) -> None:
         regime = tick.regime_decision or await self.host._live_regime(tick)
         is_c = regime.regime == "C"
@@ -196,6 +263,16 @@ class CoreRotationPhase:
         if not users:
             return
         bucket = "C" if is_c else "AB"
+        self._deferred = is_low_volume_holiday or is_half_day(
+            tick.session.session_close_et
+        )
+        # 緩衝用跨面板最小值；不一致時於卡片首行提示
+        resolution = None if tick.inputs is None else tick.inputs.buffer
+        spx_buffer_pct = regime.spx_buffer_pct
+        self._buffer_note = None
+        if resolution is not None:
+            spx_buffer_pct = resolution.effective_buffer_pct
+            self._buffer_note = format_buffer_note(resolution)
         pending = [
             uid for uid in users if f"{tick.date_text}:{uid}:{bucket}" not in self._done
         ]
@@ -207,11 +284,13 @@ class CoreRotationPhase:
             market = await asyncio.wait_for(
                 load_rotation_market_context(
                     live_regime=regime.regime,
-                    spx_buffer_pct=regime.spx_buffer_pct,
+                    spx_buffer_pct=spx_buffer_pct,
                     now=tick.now_et,
                 ),
                 timeout=TOTAL_TIMEOUT_SECONDS,
             )
+            if isinstance(market, RotationMarketContext) and tick.inputs is not None:
+                market = replace(market, vts_ratio=tick.inputs.vts_ratio)
         except Exception as exc:
             logger.warning(
                 "[CoreRotation] 市場輸入載入失敗，下一輪重試: %s", type(exc).__name__
@@ -451,6 +530,9 @@ class CoreRotationPhase:
         self, tick: _Tick, user_id: int, decision: CoreRotationDecision
     ) -> _Outcome:
         host = self.host
+        deferred = self._deferred and _core_conversion(decision)
+        if deferred:
+            decision = _without_orders(decision)
         plan, target_key, regime = decision.plan, decision.target_key, decision.regime
         account = decision.account
         if (
@@ -463,7 +545,10 @@ class CoreRotationPhase:
             return "RETRY"
         orders = plan.orders
         defensive = _is_defensive(decision)
-        urgent = regime == "C" and (defensive or bool(plan.cc_blocked))
+        stock_step = (
+            decision.regime_c is not None and decision.regime_c.stock_exit_usd > 0
+        )
+        urgent = regime == "C" and (defensive or stock_step or bool(plan.cc_blocked))
         channel: NotificationKey = (
             "push_engine_p0_risk" if urgent else "push_engine_p2_watch"
         )
@@ -474,12 +559,19 @@ class CoreRotationPhase:
         core_sell = regime == "C" and (
             defensive or any(symbol in _CORE_SYMBOLS for symbol, _ in plan.cc_blocked)
         )
+        # 個股出清步驟必須送達：歸集卡或額度只能拿掉同卡的非防守指令
+        orders_dropped = False
         if not core_sell:
             swept = await asyncio.to_thread(
                 get_kv_cache_or_raise, _sweep_key(user_id, tick.trade_date)
             )
             if swept or day_key in self._sweep_queued:
-                return "DONE"
+                if not stock_step:
+                    return "DONE"
+                if orders:
+                    decision, orders_dropped = _without_orders(decision), True
+                    plan, orders = decision.plan, ()
+                    assert plan is not None
         request = (
             SignalRequest("P0", "EXIT", symbol=None)
             if regime == "C"
@@ -499,14 +591,23 @@ class CoreRotationPhase:
             )
             return "DONE"
 
-        if not await claim_core_rotation(
-            user_id,
-            tick.trade_date,
-            target_key=target_key,
-            regime=regime,
-            blocked=bool(plan.cc_blocked or plan.short_legs),
-            plan_json=decision.plan_json,
-        ):
+        # 順延卡沒有指令：不認領當日紀錄，同日的體制 C 減碼卡仍可送出
+        if deferred and not stock_step:
+            return await self._send_deferral(tick, user_id, decision, channel, request)
+
+        blocked = bool(plan.cc_blocked or plan.short_legs)
+
+        async def _claim(plan_json: Optional[str]) -> bool:
+            return await claim_core_rotation(
+                user_id,
+                tick.trade_date,
+                target_key=target_key,
+                regime=regime,
+                blocked=blocked,
+                plan_json=plan_json,
+            )
+
+        if not await _claim(decision.plan_json):
             return "DONE"
 
         card_id = _rotation_key(user_id, tick.trade_date)
@@ -526,7 +627,14 @@ class CoreRotationPhase:
                     _warn("認領主動額度", user_id, exc)
                 finally:
                     tick.daily.pop(user_id, None)
-                if not quota and not defensive:
+                if not quota and stock_step and not defensive:
+                    decision, orders_dropped = _without_orders(decision), True
+                    orders = ()
+                    # 紀錄改存不含指令的內容
+                    await release_core_rotation(user_id, tick.trade_date)
+                    if not await _claim(decision.plan_json):
+                        return "DONE"
+                elif not quota and not defensive:
                     if day_key not in self._quota_warned:
                         self._quota_warned[day_key] = True
                         logger.warning(
@@ -551,6 +659,9 @@ class CoreRotationPhase:
                 orders,
                 is_sweep=False,
                 first=decision.previous_trade_date is None,
+                buffer_note=self._buffer_note,
+                deferred=deferred,
+                orders_dropped=orders_dropped,
             )
             footer = format_utc8(tick.now_et)
             embed = (
@@ -601,6 +712,51 @@ class CoreRotationPhase:
         self._rotation_queued[day_key] = True
         await self._mark_sent(tick, user_id)
         return "DONE"
+
+    async def _send_deferral(
+        self,
+        tick: _Tick,
+        user_id: int,
+        decision: CoreRotationDecision,
+        channel: NotificationKey,
+        request: SignalRequest,
+    ) -> _Outcome:
+        """半日市順延提醒：沒有指令，不認領紀錄與額度，僅以自有去重鍵防重送。"""
+        card_id = _deferral_key(user_id, tick.trade_date)
+        if await asyncio.to_thread(get_kv_cache_or_raise, card_id):
+            return "DONE"
+        lines = _card_lines(
+            decision,
+            (),
+            is_sweep=False,
+            first=decision.previous_trade_date is None,
+            buffer_note=self._buffer_note,
+            deferred=True,
+        )
+        embed = build_push_schedule_embed(
+            ScheduleCardPayload("核心輪動指令", lines, format_utc8(tick.now_et))
+        )
+        apply_mode_label(
+            embed, await self.host._mode_label(tick, user_id, request.priority)
+        )
+        await self._record_audit(
+            tick,
+            user_id,
+            decision,
+            (),
+            event_kind=EVENT_CORE_ROTATION,
+            verdict=_VERDICT_WOULD_PUSH,
+            priority=request.priority,
+            reasons=decision.reasons,
+        )
+        try:
+            sent = await notify(
+                self.host.bot, user_id, channel, embed=embed, dedup_key=card_id
+            )
+        except Exception as exc:
+            _warn("順延提醒推播", user_id, exc)
+            return "DONE"
+        return "DONE" if sent else self._not_delivered()
 
     async def _sweep_memory(self, user_id: int) -> Any:
         """上次歸集卡紀錄；無紀錄回 None，毀損回空 dict。讀取失敗拋例外。"""
@@ -712,6 +868,7 @@ class CoreRotationPhase:
                         orders,
                         is_sweep=True,
                         first=decision.previous_trade_date is None and memory is None,
+                        buffer_note=self._buffer_note,
                     ),
                     format_utc8(tick.now_et),
                 )

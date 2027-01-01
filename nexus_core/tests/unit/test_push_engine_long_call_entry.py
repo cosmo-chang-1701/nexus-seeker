@@ -814,7 +814,7 @@ async def test_phase_runs_after_cc_sell(m: Entry) -> None:
     assert order[order.index("_phase_cc_sell") + 1] == "_phase_long_call_entry"
 
 
-# ── Skew 快取：不得把缺值留給通道 1 或下一輪 ──────────────────────
+# ── Skew 快取：不得把缺值留給 Tier 1 或下一輪 ──────────────────────
 def skew_entry(cog: PushEngineDryRunCog, symbol: str = "NVDA") -> Any:
     return cog._ch1._skew_cache.get(symbol)
 

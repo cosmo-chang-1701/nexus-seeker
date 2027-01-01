@@ -1433,3 +1433,11 @@ def test_network_guard_assert_clean_fails_on_recorded_attempt(
     with pytest.raises(AssertionError):
         guard.assert_clean()
     guard.reset()
+
+
+@pytest.fixture(autouse=True)
+def _no_engine_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """引擎緩衝會觸發體制判定的抓取；此檔不測它，一律視為取不到。"""
+    import cogs.unified_terminal.utils as _utils
+
+    monkeypatch.setattr(_utils, "_engine_buffer", AsyncMock(return_value=None))

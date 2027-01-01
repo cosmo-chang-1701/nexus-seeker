@@ -247,11 +247,11 @@ def test_baseline_capital_guard_strings() -> None:
         candidate_stop_loss_pct=0.2,
     ).reasons == (
         "體制 B 雙軌曝險上限：新增後合計 28.00% 超過 22%"
-        "（通道2 12.00%・通道3 10.00%・本筆 6.00%）",
+        "（第 0 段探針 12.00%・RS 龍頭零股 10.00%・本筆 6.00%）",
         "體制 B 停損虧損合計 1.70% NAV 超過 1.4% 上限",
     )
     assert cg.regime_b_line(18.0, 2, 2, 1, 1) == (
-        "體制 B 雙軌曝險 18.0% / 22%（通道2: 2/2・通道3: 1/1）"
+        "體制 B 雙軌曝險 18.0% / 22%（第 0 段探針: 2/2・RS 龍頭零股: 1/1）"
     )
 
 
@@ -279,7 +279,7 @@ def test_baseline_router_and_channel_strings() -> None:
 def test_baseline_channel3_strings() -> None:
     p2_note = (
         "若 11:30 ET（冬令 00:30／夏令 23:30 UTC+8）後放量突破且新 CallWall 上移、"
-        "停損寬度 ≤ 10%，將自動升級為通道 3 P1"
+        "停損寬度 ≤ 10%，將自動升級為 RS 龍頭零股 P1"
     )
     risk_notes = (
         "單檔上限 10% NAV、最多持有 1 檔",
@@ -363,7 +363,7 @@ def test_baseline_silence_gate_strings() -> None:
 
 # ---------- 體制 A：槽位、BOXX 下限、段位 ----------
 def test_expanded_ch1_limits() -> None:
-    assert cg.ch1_limits("NORMAL", profile=AGG) == cg.Ch1Limits(40, 3)
+    assert cg.ch1_limits("NORMAL", profile=AGG) == cg.Ch1Limits(40, 8)
     assert cg.ch1_limits("YELLOW_COOLDOWN", profile=AGG) == cg.Ch1Limits(20, 2)
     assert cg.ch1_limits("RED_LOCKOUT", profile=AGG) == cg.Ch1Limits(0, 0)
     assert cg.ch1_limits(None, profile=AGG) is None
@@ -384,9 +384,9 @@ def test_expanded_regime_a_capital_slots_and_boxx_floor() -> None:
         )
 
     ok = check(AGG, 300.0, 2)
-    assert ok.allowed and ok.buy_shares == 40 and ok.slots_max == 3
+    assert ok.allowed and ok.buy_shares == 40 and ok.slots_max == 8
     assert not check(CON, 300.0, 2).allowed
-    assert not check(AGG, 300.0, 3).allowed
+    assert not check(AGG, 300.0, 8).allowed
     low = check(AGG, 220.0, 0)
     assert low.suggested_max_shares == 20
     assert low.reasons == (
@@ -448,7 +448,7 @@ def test_any_profile_sequence_never_exceeds_one_lot() -> None:
             assert held <= 100
 
 
-# ---------- 通道 2 ----------
+# ---------- 第 0 段探針 ----------
 def test_expanded_stage0_probe_is_not_enlarged() -> None:
     # 否決用停損寬度 7.88%（≤ 8% 上限）；NAV 2 萬 → 單檔 2.5% = 5 股
     wide = _ch2(intraday_low=94.0, upper_target=140.0, nav=20_000.0)
@@ -475,7 +475,7 @@ def test_expanded_stage0_second_ticker_blocked() -> None:
     assert r.reasons == ("第 0 段持有標的已達 1 檔，自動靜音",)
 
 
-# ---------- 通道 3 ----------
+# ---------- RS 龍頭零股 ----------
 @pytest.mark.parametrize(
     ("atr", "shares"),
     [

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 from cogs.embed_builders.wall_break_embeds import create_wall_break_t1_entry_embed
 from market_analysis.hy_oas_throttle import TIER_NORMAL
+from market_analysis.push_engine.correlation_caps import exempt_room
 from market_analysis.push_engine.clock import ET_TZ
 from market_analysis.push_engine.entry_sizing import EntrySizingInputs
 from market_analysis.push_engine.position_tiers import GateDecision
@@ -124,6 +125,7 @@ def account(
         ch1_slots_used=0,
         stock_slot=GateDecision(True, "OK", "槽位可用"),
         sizing=LOOSE_SIZING,
+        correlation=exempt_room(),
     )
     return replace(base, **kw)
 
@@ -162,6 +164,11 @@ def funding_sources(floor: float = 0.40) -> Iterator[None]:
             new=AsyncMock(return_value=ok_allocation(floor)),
         ),
         patch(f"{wes}.record_target_key", new=AsyncMock()),
+        # 主題／板塊額度預設不受限；相關性接線另由 test_entry_correlation_wiring 驗證
+        patch(
+            f"{wes}.check_correlation_room",
+            new=AsyncMock(return_value=exempt_room()),
+        ),
         patch(
             f"{tracker}.record_funding_instruction", new=AsyncMock(return_value=True)
         ),
@@ -618,8 +625,8 @@ def test_stock_slot_unknown_is_p2() -> None:
 
 
 def test_stock_slot_blocked_is_p2_without_funding() -> None:
-    reason = "BLOCKED: 全帳戶個股已達 5/5 硬頂"
+    reason = "BLOCKED: 全帳戶個股已達 8/8 硬頂"
     acc = account(stock_slot=GateDecision(False, "BLOCK_STOCK_SLOT_CAP", reason))
-    assert_funding_p2(acc, "全帳戶個股已達 5/5 硬頂")
+    assert_funding_p2(acc, "全帳戶個股已達 8/8 硬頂")
     funding, reasons = plan_t1_funding(evaluate_t1_entry_gates(inputs()), acc)
     assert funding is None and reason in reasons

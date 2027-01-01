@@ -1,4 +1,4 @@
-"""建議文字須與新資產配置一致（體制 C：個股不因體制賣出；HY OAS：維持 BOXX 下限）。"""
+"""建議文字須與資產配置一致（體制 C：70/30 與兩段式減碼；HY OAS：維持 BOXX 下限）。"""
 
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ def _text(d: RegimeCDispatch) -> str:
     return "\n".join([d.red_line or "", *d.lines])
 
 
-def test_regime_c_card_never_advises_selling_stocks() -> None:
+def test_regime_c_card_defers_stock_sizing_to_rotation_card() -> None:
     for d in _cases():
         text = _text(d)
         for phrase in _SELL_PHRASES:
@@ -90,13 +90,13 @@ def test_regime_c_red_line_requires_cc_close_first(
 def test_regime_c_card_states_70_30() -> None:
     for d in _cases():
         text = _text(d)
-        assert "BOXX 至少 30%" in text
+        assert "70% 核心（SPY 35% / QQQ 35%）+ BOXX 30%" in text
         assert "HY OAS 紅燈或逃生閥啟動時更高，以核心輪動卡為準" in text
         assert "今日已發過輪動卡時，防守輪動最快次一交易日" in text
-        assert "70%" not in text
-    # 體制 C 疊加 HY OAS 紅燈：引擎下限更高且暫停買核心，卡片不得寫死 70/30
+        assert "個股不因大盤體制減碼" not in text
+    # 體制 C 疊加 HY OAS 紅燈：引擎下限更高且暫停買核心
     target = ra.resolve_allocation_target(
-        regime="C",
+        zone="C",
         hy_tier=TIER_SYSTEMIC,
         hy_hysteresis_locked=True,
         hy_available=True,
@@ -106,9 +106,7 @@ def test_regime_c_card_states_70_30() -> None:
         valve_from_fault=False,
         valve_known=True,
         tactical_buffer=False,
-        spx_buffer_pct=-2.0,
-        critical_zone=False,
-        entry_aggressive=False,
+        tactical_active=False,
     )
     assert target.boxx_floor == pytest.approx(0.40)
     assert target.boxx_floor > ra.BOXX_FLOOR_REGIME_C == pytest.approx(0.30)
