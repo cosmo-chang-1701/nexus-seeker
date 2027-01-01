@@ -164,7 +164,7 @@ flowchart TB
 
 | 序號 | 技術規格書檔案 | 核心主題與量化突破 | 關鍵量化門檻與約束 | 核心對應程式碼 |
 |:---|:---|:---|:---|:---|
-| 12 | [`01_tdp_valuation_model.md`](valuation_pricing/01_tdp_valuation_model.md) | TDP 估值三擊與 DDP 雙重折價定價模型 | DDP 戴維斯雙擊 $P = \text{EPS} \times (P/E)$, EPS YoY $\ge 15\%$, 兩級分級與進場狀態鎖、每財季每等級一次, TDP 三重折價共振 | `market_analysis/ddp_inspector.py` |
+| 12 | [`01_tdp_valuation_model.md`](valuation_pricing/01_tdp_valuation_model.md) | TDP 估值三擊與 DDP 雙重折價定價模型 | DDP 戴維斯雙擊 $P = \text{EPS} \times (P/E)$, EPS YoY $\ge 15\%$, 兩級分級與進場狀態鎖、每人每財季每等級一次, TDP 三重折價共振 | `market_analysis/ddp_inspector.py` |
 | 13 | [`02_expected_move_and_max_pain.md`](valuation_pricing/02_expected_move_and_max_pain.md) | 預期波幅 (EM) 與多 DTE 最大痛點重力過濾體系 | ATM Straddle 0.85 經驗因子, $\max(7.0, \text{DTE})$ 分母約束, 痛點最小化損失函數 | `market_analysis/sentiment/iv_metrics.py` |
 | 14 | [`03_skew_pcr_divergence_confluence.md`](valuation_pricing/03_skew_pcr_divergence_confluence.md) | Skew 偏斜與 Volume PCR 瀑布流背離及三重結構性風險合流閘門 | Skew 252 交易日百分位數, Volume PCR $\ge 1.2$ 破位順向殺盤, 三重結構風險合流 | `market_analysis/insights_engine.py` |
 | 15 | [`04_ivr_regime_and_seller_lockout.md`](valuation_pricing/04_ivr_regime_and_seller_lockout.md) | IVR 波動率位階、做市商負 Gamma 賣方禁售與期權策略匹配閘門 | 252 日 IVR 四階矩陣, 期限結構倒掛 $\text{Term Ratio} > 1.05$, 做市商負 Gamma 賣方一票否決 | `market_analysis/ivr_strategy_gate.py` |

@@ -246,9 +246,9 @@ Finnhub 季度 TTM P/E 有效季數不足 8 季（約不足 3 年）時判「資
 
 **掃描記憶**：排程路徑的記憶鍵為「美東日期＋最近完成交易日」，收盤後技術面換日即重新評估。日線缺失或過期、或缺 SPY 資料的降級結果不寫入記憶。
 
-**推播去重**：DDP 以 `ddp_signals(symbol, fiscal_period, tier)` 唯一索引（v121）限制每標的每財季每等級只推播一次，`fiscal_period` 為最新已公布季報日期。等級高低為 `WATCHLIST < ACTIONABLE_LOCKED < ACTIONABLE`；同一財季已有同級或更高級的紀錄時 `record_signal()` 回傳 `False`，因此先推過觀察的標的仍可在轉為可行動時再推一次，反向則不推。`tier` 欄預設 `WATCHLIST`，v121 之前的舊資料視為觀察等級。`/ddp_scan` 與管理員強制掃描只回覆呼叫者，依呼叫者帳戶的狀態鎖降標（§2.2 第 7 節），不寫入 `ddp_signals`、不消耗該財季的推播名額。
+**推播去重**：DDP 以使用者為單位去重，`ddp_sent(user_id, symbol, fiscal_period, tier)`（v124）保證每位使用者每標的每財季每等級最多收到一次，`fiscal_period` 為最新已公布季報日期。等級高低為 `WATCHLIST < ACTIONABLE_LOCKED < ACTIONABLE`；使用者在同一財季已收到同級或更高級時不再發送，因此收過觀察卡的使用者仍會收到可行動卡，反向則不送。**卡片實際入列才記為已送**（頻道關閉、非 leader 或入列失敗不消耗；入列逾時結果不明，視為已送）；送達紀錄讀取失敗時不發送。較晚加入自選或先前被帳戶鎖擋下的使用者，訊號仍成立時照常收到。v124 部署時，既有 `ddp_signals` 紀錄視為已送給當時自選含該標的的使用者，避免重送舊訊號。`ddp_signals(symbol, fiscal_period, tier)`（v121 唯一索引）僅保存訊號歷史，不作為推播閘門。`/ddp_scan` 與管理員強制掃描只回覆呼叫者，依呼叫者帳戶的狀態鎖降標（§2.2 第 7 節），不寫入 `ddp_signals` 與 `ddp_sent`、不消耗任何人的推播名額。
 
-**DDP 是 15 分鐘巡邏（`MarketScanCog`）唯一仍會推播的基本面訊號**（另一類是高 IV 事件風險警告）：廉價期權、NRO 期權掃描執行決策與 Re-hedge 推播已移除。自動掃描先篩出實際可接收者——開啟 `alpha_market_signals`、帳戶資料讀取成功、且符合個人警報模式（`option_alert_mode`：關閉／全部／僅持倉）——再依等級與狀態鎖分流（§2.2 第 7 節）。**某等級沒有任何可接收者時不寫入 `ddp_signals`**，名額不會被消耗，之後有人符合條件時仍可推播；有可接收者時才以 `record_signal()` 搶占該財季該等級名額（回傳 `True` 才推），再對每位接收者依 `ddp_alert_{uid}_{SYMBOL}_{level}_{YYYYMMDD}` 每日去重推送。
+**DDP 是 15 分鐘巡邏（`MarketScanCog`）唯一仍會推播的基本面訊號**（另一類是高 IV 事件風險警告）：廉價期權、NRO 期權掃描執行決策與 Re-hedge 推播已移除。自動掃描先篩出實際可接收者——開啟 `alpha_market_signals`、帳戶資料讀取成功、且符合個人警報模式（`option_alert_mode`：關閉／全部／僅持倉）——再依等級與狀態鎖分流（§2.2 第 7 節）。某等級有可接收者時以 `record_signal()` 寫入訊號歷史，再逐一查 `ddp_sent`，只送給尚未收到同級或更高級者，並依 `ddp_alert_{uid}_{SYMBOL}_{level}_{YYYYMMDD}_{fiscal_period}` 每日去重推送。
 
 ---
 
@@ -272,6 +272,7 @@ if ma20 is None and max_pain is None and volume_poc is None:
   - `nexus_core/market_analysis/ddp_inspector.py`: `DDPInspector.inspect_symbol()`, `DDPInspector.run_scan()`, `DDPInspector.record_signal()`
   - `nexus_core/market_analysis/ddp_rules.py`: `score_ddp()`, `classify_tier()`, `evaluate_technicals()`, `pe_percentile_rank()`
   - `nexus_core/database/migrations/v121_ddp_signal_tier.py`: `ddp_signals.tier` 與唯一索引
+  - `nexus_core/database/migrations/v124_add_ddp_sent.py`、`nexus_core/database/ddp_sent.py`: 逐使用者送達紀錄
 - **DDP 狀態鎖、卡片與分級推播**:
   - `nexus_core/services/ddp_lock_service.py`: `get_ddp_entry_lock()`, `get_account_entry_lock()`
   - `nexus_core/cogs/embed_builders/report_embeds.py`: `create_ddp_embed()`

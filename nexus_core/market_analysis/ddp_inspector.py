@@ -28,7 +28,7 @@ _DOUBLE_BEAT_QUARTERS = 2
 _EXCLUDED_SECTORS = ("Energy", "Basic Materials")
 _FISCAL_QUARTER_RE = re.compile(r"(\d{4})-Q([1-4])")
 
-# 等級高低：已寫入同級或更高級時，同一財季不再寫入
+# 等級高低：同一財季已有同級或更高級時，不再寫入訊號歷史、也不再發送給該使用者
 _TIER_RANK: Dict[str, int] = {
     rules.WATCHLIST: 0,
     rules.ACTIONABLE_LOCKED: 1,
@@ -36,6 +36,11 @@ _TIER_RANK: Dict[str, int] = {
 }
 
 logger = logging.getLogger(__name__)
+
+
+def tier_covered(sent_tiers: set[str], level: str) -> bool:
+    """已送過同級或更高級時回傳 True。"""
+    return any(_TIER_RANK.get(tier, 0) >= _TIER_RANK[level] for tier in sent_tiers)
 
 
 def _finite_number(value: Any) -> Optional[float]:
@@ -543,7 +548,7 @@ class DDPInspector:
     async def record_signal(
         self, report: Dict[str, Any], level: Optional[str] = None
     ) -> bool:
-        """將信號存入資料庫；僅在寫入新列時回傳 True。
+        """將信號存入訊號歷史；僅在寫入新列時回傳 True（不作為推播閘門）。
 
         同一 (symbol, 財季) 已有同級或更高級的列時不寫入
         （WATCHLIST < ACTIONABLE_LOCKED < ACTIONABLE）。
