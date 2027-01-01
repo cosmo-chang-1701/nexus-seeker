@@ -43,6 +43,7 @@ from cogs.embed_builders._core import (
 )
 from cogs.embed_builders._radar_freshness import FIXED_INCOME_SYMBOLS, assess_radar_row
 from market_analysis.macro_signals import SAHM_THRESHOLD
+from market_analysis.fedwatch_labels import cut_label
 from market_analysis.hy_oas_throttle import (
     HY_OAS_TIERS,
     RECOVERY_REQUIRED_DAYS,
@@ -3813,7 +3814,11 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
     fedwatch_prob = macro_data.get("fedwatch_probability")
     fedwatch_details = macro_data.get("fedwatch_details") or {}
     fedwatch_is_fallback = macro_data.get("fedwatch_is_fallback", False)
-    fedwatch_suffix = " \u001b[1;33m[備援]\u001b[0m" if fedwatch_is_fallback else ""
+    fedwatch_suffix = ""
+    if fedwatch_is_fallback:
+        fedwatch_suffix = " \u001b[1;33m[備援]\u001b[0m"
+    elif fedwatch_details.get("carried_over"):
+        fedwatch_suffix = " \u001b[1;33m[沿用]\u001b[0m"
 
     meeting_date = fedwatch_details.get("meeting_date", "")
     meeting_prefix = f"({meeting_date}) " if meeting_date else ""
@@ -3878,7 +3883,12 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
                     or decision == "cut"
                     or (p_c >= 30.0 and p_c > p_h and p_c > p_m)
                 ):
-                    fedwatch_desc = f"\u001b[1;32m{meeting_prefix}降息確立 ({detail_str})\u001b[0m{fedwatch_suffix}"
+                    label = cut_label(
+                        p_c if prob_c is not None else None,
+                        p_m if prob_m is not None else None,
+                    )
+                    label_color = "33" if label == "均衡定價" else "32"
+                    fedwatch_desc = f"\u001b[1;{label_color}m{meeting_prefix}{label} ({detail_str})\u001b[0m{fedwatch_suffix}"
                 elif p_m >= 50.0 or decision == "maintain":
                     fedwatch_desc = f"\u001b[1;33m{meeting_prefix}維持利率 ({detail_str})\u001b[0m{fedwatch_suffix}"
                 else:
@@ -3887,7 +3897,7 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
                 if fw_val > 0.70:
                     fedwatch_desc = f"\u001b[1;31m{meeting_prefix}鷹派高位 ({fw_val * 100:.1f}%)\u001b[0m{fedwatch_suffix}"
                 elif fw_val <= 0.40:
-                    fedwatch_desc = f"\u001b[1;32m{meeting_prefix}降息確立 ({fw_val * 100:.1f}%)\u001b[0m{fedwatch_suffix}"
+                    fedwatch_desc = f"\u001b[1;32m{meeting_prefix}降息傾向 ({fw_val * 100:.1f}%)\u001b[0m{fedwatch_suffix}"
                 else:
                     fedwatch_desc = f"\u001b[1;33m{meeting_prefix}均衡定價 ({fw_val * 100:.1f}%)\u001b[0m{fedwatch_suffix}"
         except (ValueError, TypeError):

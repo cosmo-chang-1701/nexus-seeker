@@ -12,6 +12,7 @@ from typing import Optional
 import discord
 
 from config import get_vix_tier
+from market_analysis.fedwatch_labels import cut_label
 from market_analysis.sentiment_engine import SentimentEngine
 from services.market_data_service import get_vix_term_structure
 
@@ -138,6 +139,7 @@ async def run_fomc_escape_window_analysis(
     prob_h = fedwatch_details.get("prob_hike")
     prob_c = fedwatch_details.get("prob_cut")
     decision = fedwatch_details.get("decision", "")
+    carried = " [沿用]" if fedwatch_details.get("carried_over") else ""
 
     if prob_m is not None or prob_h is not None or prob_c is not None:
         p_m = float(prob_m) if prob_m is not None else 0.0
@@ -180,17 +182,22 @@ async def run_fomc_escape_window_analysis(
             or decision == "hike"
             or (p_h >= 30.0 and p_h > p_c and p_h > p_m)
         ):
-            f1_val = f"\u001b[1;31m🚨 {meeting_prefix}鷹派加息 ({detail_str})\u001b[0m"
+            f1_val = f"\u001b[1;31m🚨 {meeting_prefix}鷹派加息 ({detail_str}){carried}\u001b[0m"
         elif (
             p_c >= 50.0
             or decision == "cut"
             or (p_c >= 30.0 and p_c > p_h and p_c > p_m)
         ):
-            f1_val = f"\u001b[1;32m🟢 {meeting_prefix}降息確立 ({detail_str})\u001b[0m"
+            label = cut_label(
+                p_c if prob_c is not None else None,
+                p_m if prob_m is not None else None,
+            )
+            mark = "\u001b[1;33m🟡" if label == "均衡定價" else "\u001b[1;32m🟢"
+            f1_val = f"{mark} {meeting_prefix}{label} ({detail_str}){carried}\u001b[0m"
         elif p_m >= 50.0 or decision == "maintain":
-            f1_val = f"\u001b[1;33m🟡 {meeting_prefix}維持利率 ({detail_str})\u001b[0m"
+            f1_val = f"\u001b[1;33m🟡 {meeting_prefix}維持利率 ({detail_str}){carried}\u001b[0m"
         else:
-            f1_val = f"\u001b[1;33m🟡 {meeting_prefix}均衡定價 ({detail_str})\u001b[0m"
+            f1_val = f"\u001b[1;33m🟡 {meeting_prefix}均衡定價 ({detail_str}){carried}\u001b[0m"
     elif prob is None:
         f1_val = (
             f"\u001b[1;33m⚪ FedWatch 資料過期（逾 {FEDWATCH_PROB_MAX_AGE_HOURS} 小時），不計分\u001b[0m"
@@ -204,7 +211,7 @@ async def run_fomc_escape_window_analysis(
             )
         elif prob <= 0.40:
             f1_val = (
-                f"\u001b[1;32m🟢 {meeting_prefix}降息確立 ({prob * 100:.1f}%)\u001b[0m"
+                f"\u001b[1;32m🟢 {meeting_prefix}降息傾向 ({prob * 100:.1f}%)\u001b[0m"
             )
         else:
             f1_val = (
