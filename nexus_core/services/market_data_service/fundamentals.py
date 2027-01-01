@@ -36,6 +36,12 @@ from services.market_data_service.caches import (
 
 logger = logging.getLogger(__name__)
 
+# VIX 抓取失敗時的重試冷卻（秒）：全程序最多重試一次，避免 Yahoo 故障時
+# 每個呼叫端都重打已飽和的佇列。
+_VIX_RETRY_COOLDOWN_S = 15.0
+# 上次重試的 time.monotonic() 時間；None 表示尚未重試過。
+_vix_retry_last_at: Optional[float] = None
+
 
 # ---------------------------------------------------------------------------
 # Basic Financials (具備 SQLite 持久化快取)
@@ -602,7 +608,48 @@ async def get_macro_environment() -> Dict[str, Any]:
 
 
 async def _vix_quote_snapshot() -> tuple[Optional[float], Optional[float]]:
-    """以即時 quote 取得 (VIX 現值, 相對昨收變動率)；任一失敗回傳 None。"""
+    """以即時 quote 取得 (VIX 現值, 相對昨收變動率)；失敗時重試一次。
+
+    重試前先清掉 `^VIX` 的報價快取（失敗結果會快取 15 秒），確保是真的重抓。
+    Yahoo 冷卻中、或距上次重試未滿 `_VIX_RETRY_COOLDOWN_S` 秒時不清快取、
+    不重試。仍失敗回傳 (None, None)，由呼叫端 fail-closed。
+    """
+    global _vix_retry_last_at
+    # 延遲從套件頂層 import：理由同 get_macro_environment()。
+    from services.market_data_service import (
+        invalidate_quote_cache,
+        is_yahoo_rate_limited,
+    )
+
+    snapshot = await _vix_quote_attempt()
+    if snapshot[0] is not None:
+        return snapshot
+    if is_yahoo_rate_limited():
+        logger.warning("VIX 抓取失敗：Yahoo 冷卻中，不重試")
+        return snapshot
+
+    now = time.monotonic()
+    if (
+        _vix_retry_last_at is not None
+        and now - _vix_retry_last_at < _VIX_RETRY_COOLDOWN_S
+    ):
+        logger.info("VIX 抓取失敗：重試冷卻中，不重試")
+        return snapshot
+    # 檢查與登記之間沒有 await，併發呼叫端只會有一個取得重試資格。
+    _vix_retry_last_at = now
+
+    logger.warning("VIX 抓取失敗，清除報價快取後重試一次")
+    invalidate_quote_cache("^VIX")
+    snapshot = await _vix_quote_attempt()
+    if snapshot[0] is None:
+        logger.warning("VIX 重試仍失敗，維持未知")
+    else:
+        logger.info(f"VIX 重試成功: {snapshot[0]}")
+    return snapshot
+
+
+async def _vix_quote_attempt() -> tuple[Optional[float], Optional[float]]:
+    """單次嘗試取得並解析 VIX 報價；任一失敗回傳 None。"""
     from services.market_data_service import get_quote
 
     try:
