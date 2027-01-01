@@ -321,7 +321,7 @@ class TerminalCog(commands.Cog):
         target_allocation_pct="超限時再平衡的目標配置百分比 (0-100，需小於等於配置上限，選填)",
         acquired_at="建倉日期 (YYYY-MM-DD)，供動態轉倉引擎估算長/短期資本利得稅率區間；留空則預設為今天 (選填)",
         dynamic_entry_regime="標記此部位是依交易策略「動態調整」引擎的哪個 Regime 建立，供狀態切換引擎 (加碼/停損上移/防禦性平倉) 接管 (選填)",
-        buy_and_hold="長期持有標記:True 不計入全帳戶個股 5 檔上限 (選填)",
+        buy_and_hold="長期持有標記:True 不計入全帳戶個股 8 檔上限 (選填)",
     )
     @app_commands.choices(
         asset_class=[
@@ -369,7 +369,7 @@ class TerminalCog(commands.Cog):
         target_allocation_pct="超限時再平衡的目標配置百分比 (0-100，需小於等於配置上限，選填)",
         acquired_at="建倉日期 (YYYY-MM-DD)，用於回填校正實際開倉日以利長/短期資本利得稅務提醒 (選填)",
         dynamic_entry_regime="事後標記/重新標記此部位是依交易策略「動態調整」引擎的哪個 Regime 建立 (選填)",
-        buy_and_hold="長期持有標記:True 不計入全帳戶個股 5 檔上限 (選填)",
+        buy_and_hold="長期持有標記:True 不計入全帳戶個股 8 檔上限 (選填)",
     )
     @app_commands.choices(
         asset_class=[

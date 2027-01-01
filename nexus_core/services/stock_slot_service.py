@@ -8,14 +8,19 @@ T+1 P1 實推紀錄補上尚未登記的部位（跨日防線）。任一讀取�
 import asyncio
 import logging
 import math
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta
-from typing import Optional
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Optional
 
 import market_time
 from database import push_engine_state as push_state
-from database.holdings import HoldingSlotRow, get_holding_slot_rows_strict
+from database.holdings import (
+    HoldingSlotRow,
+    get_holding_slot_rows_strict,
+    get_user_holdings,
+)
+from database.orders import get_user_active_orders
 from market_analysis.push_engine.position_tiers import (
     CODE_TIER2_UPGRADE_REQUIRED,
     REASON_TIER2_UPGRADE_REQUIRED,
@@ -27,6 +32,7 @@ from market_analysis.push_engine.position_tiers import (
     check_new_stock_slot,
     check_total_stock_slots,
     count_stock_slots,
+    position_open_risk_usd,
 )
 from market_analysis.push_engine.space_exhaustion import (
     EMA8_STREAK_MIN,
@@ -40,6 +46,7 @@ logger = logging.getLogger(__name__)
 _ENTRY_CARD_MODE = push_state.MODE_DRY_RUN
 _ENTRY_CARD_LOOKBACK_DAYS = 4
 _ZERO_QUANTITY_EPS = 1e-9
+_GTC_90_LIFETIME = timedelta(days=90)
 
 _TIER_BY_CODE = {
     "TIER1_ATTACK": PositionTier.TIER1_ATTACK,
@@ -297,7 +304,7 @@ async def check_stock_slot(
     try:
         book = await asyncio.to_thread(_load_book, user_id, _today())
         target = _norm(symbol)
-        # target 本身的待登記紀錄不占槽，否則會讓它以「已占槽位」成為第六檔
+        # target 本身的待登記紀錄不占槽，否則會讓它以「已占槽位」突破硬頂
         lots = _held_lots(book, _GATE_TIER_PRECEDENCE) + [
             lot for lot in _pending_lots(book, merge_tiers=True) if lot.symbol != target
         ]
@@ -328,24 +335,130 @@ async def check_stock_slot(
         return check_total_stock_slots(None, symbol)
 
 
+def _gtc90_live(created_at: object, now_utc: datetime) -> bool:
+    """`created_at`（UTC）是否仍在 GTC_90 的 90 天效期內；缺值或無法解析回 False。"""
+    try:
+        created = datetime.strptime(str(created_at), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return False
+    return now_utc - created.replace(tzinfo=timezone.utc) <= _GTC_90_LIFETIME
+
+
+def _order_stop(
+    orders: Sequence[Mapping[str, Any]],
+    symbol: str,
+    shares: Optional[float],
+    now_utc: datetime,
+) -> Optional[float]:
+    """symbol 恰有一張有效 GTC_90 STOP MARKET 賣單且涵蓋全部持股時回其觸發價。"""
+    if shares is None:
+        return None
+    live = [
+        order
+        for order in orders
+        if _norm(str(order.get("symbol") or "")) == symbol
+        and str(order.get("side") or "").upper() == "SELL"
+        and str(order.get("order_type") or "").upper() == "STOP"
+        and str(order.get("validity") or "").upper() == "GTC_90"
+        and _gtc90_live(order.get("created_at"), now_utc)
+    ]
+    if len(live) != 1:
+        return None
+    quantity = _number(live[0].get("quantity"))
+    if quantity is None or quantity < shares - _ZERO_QUANTITY_EPS:
+        return None
+    return _number(live[0].get("stop_price"))
+
+
+def _number(value: object) -> Optional[float]:
+    """數值型別的有限正數，否則 None。"""
+    return _positive(value) if isinstance(value, (int, float)) else None
+
+
+def _held_shares(rows: Sequence[HoldingSlotRow]) -> dict[str, Optional[float]]:
+    """各標的多頭總股數；任一未平倉列股數未知或非正即為 None。"""
+    totals: dict[str, Optional[float]] = {}
+    for row in rows:
+        if not _is_open(row.quantity):
+            continue
+        symbol = _norm(row.symbol)
+        total = totals.get(symbol, 0.0)
+        shares = _positive(row.quantity)
+        totals[symbol] = None if total is None or shares is None else total + shares
+    return totals
+
+
+def _average_costs(holdings: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+    """各標的登記持股的加權均價；任一列股數或均價缺值、非正即不給。"""
+    sums: dict[str, tuple[float, float]] = {}
+    invalid: set[str] = set()
+    for row in holdings:
+        symbol = _norm(str(row.get("symbol") or ""))
+        quantity = _number(row.get("quantity"))
+        avg_cost = _number(row.get("avg_cost"))
+        if quantity is None or avg_cost is None:
+            invalid.add(symbol)
+            continue
+        shares, cost = sums.get(symbol, (0.0, 0.0))
+        sums[symbol] = (shares + quantity, cost + quantity * avg_cost)
+    return {
+        symbol: cost / shares
+        for symbol, (shares, cost) in sums.items()
+        if symbol not in invalid
+    }
+
+
+def _load_stop_sources(
+    user_id: int,
+) -> tuple[Optional[list[Mapping[str, Any]]], dict[str, float]]:
+    """(實際委託單, 登記均價)。委託單讀取失敗回 None（不等於沒有委託單）。"""
+    orders: Optional[list[Mapping[str, Any]]] = None
+    avg_costs: dict[str, float] = {}
+    try:
+        orders = get_user_active_orders(user_id)
+    except Exception:
+        logger.warning(
+            "停損委託單讀取失敗，視為未知 (user_id=%s)", user_id, exc_info=True
+        )
+    try:
+        avg_costs = _average_costs(get_user_holdings(user_id))
+    except Exception:
+        logger.warning(
+            "持倉均價讀取失敗，視為未知 (user_id=%s)", user_id, exc_info=True
+        )
+    return orders, avg_costs
+
+
 def _value_lot(
     lot: StockHolding,
     price: Optional[float],
     position: Optional[push_state.EnginePosition],
     entry_card: Optional[push_state.EntryCard],
+    order_stop: Optional[float],
+    holding_avg_cost: Optional[float],
+    orders_known: bool,
 ) -> StockHolding:
-    """持倉列估值；引擎只追蹤多頭，非多頭或股數未知者不計風險與 R。"""
+    """持倉列估值；非多頭或股數未知者不計風險與 R。
+
+    停損取引擎停損與實際委託單中較低者（只有其一即用該者），皆無或委託單讀取失敗
+    （`orders_known=False`）則風險未知；均價優先用引擎持倉。浮盈 R 只由引擎持倉推得。
+    """
     quantity = lot.quantity
     if quantity is None:
         return lot
     value = None if price is None else quantity * price
     risk: Optional[float] = None
     unrealized_r: Optional[float] = None
-    if quantity > 0 and position is not None:
-        avg_cost = _positive(position.avg_cost)
-        stop = _positive(position.stop_price)
-        if avg_cost is not None and stop is not None:
-            risk = max(0.0, avg_cost - stop) * quantity
+    if quantity > 0:
+        avg_cost = _positive(position.avg_cost) if position is not None else None
+        engine_stop = _positive(position.stop_price) if position is not None else None
+        stops = [s for s in (engine_stop, order_stop) if s is not None]
+        if stops and orders_known:
+            risk = position_open_risk_usd(
+                avg_cost if avg_cost is not None else holding_avg_cost,
+                min(stops),
+                quantity,
+            )
         first_stop = (
             _positive(entry_card.stop_price) if entry_card is not None else None
         )
@@ -364,7 +477,8 @@ async def load_valued_lots(
 ) -> Optional[tuple[StockHolding, ...]]:
     """持倉與待登記部位的市值、停損風險與浮盈 R；缺要素的欄位為 None。
 
-    任一讀取（含報價呼叫拋出例外）失敗回傳 None。非個股標的與非 Tier 2 的長期持有列不取報價
+    持倉／引擎紀錄任一讀取（含報價呼叫拋出例外）失敗回傳 None；委託單讀取失敗時持股的
+    停損風險一律為 None，均價讀取失敗只影響依賴它者。非個股標的與非 Tier 2 的長期持有列不取報價
     （長期持有的 Tier 2 仍計入 Tier 2 額度與風險，須估值）。
     """
     try:
@@ -379,6 +493,9 @@ async def load_valued_lots(
                 if p.entry_card_id is not None
             ],
         )
+        orders, avg_costs = await asyncio.to_thread(_load_stop_sources, user_id)
+        shares = _held_shares(book.rows)
+        now_utc = datetime.now(timezone.utc)
         prices: dict[str, Optional[float]] = {}
         lots: list[StockHolding] = []
         held = _held_lots(book, _VALUATION_TIER_PRECEDENCE)
@@ -396,7 +513,17 @@ async def load_valued_lots(
             position = book.positions.get(symbol)
             card_id = position.entry_card_id if position is not None else None
             entry_card = entry_cards.get(card_id) if card_id is not None else None
-            lots.append(_value_lot(lot, prices[symbol], position, entry_card))
+            lots.append(
+                _value_lot(
+                    lot,
+                    prices[symbol],
+                    position,
+                    entry_card,
+                    _order_stop(orders or [], symbol, shares.get(symbol), now_utc),
+                    avg_costs.get(symbol),
+                    orders is not None,
+                )
+            )
         return (
             *lots,
             *_add_on_lots(book, held),

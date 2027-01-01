@@ -1,4 +1,4 @@
-"""單元測試：全帳戶個股 5 檔硬頂的非同步檢查 (services.stock_slot_service)。"""
+"""單元測試：全帳戶個股 8 檔硬頂的非同步檢查 (services.stock_slot_service)。"""
 
 import asyncio
 import json
@@ -13,13 +13,16 @@ import market_time
 from cogs.trading import push_engine_ch1, push_engine_dry_run
 from database import push_engine_state as push_state
 from database.connection import execute_write_async
+from database.orders import add_active_order
 from market_analysis.push_engine.position_tiers import (
     CODE_BUY_AND_HOLD_SYMBOL,
     CODE_TIER2_UPGRADE_REQUIRED,
     REASON_BUY_AND_HOLD_SYMBOL,
     REASON_SLOT_CAP,
+    CrossTierRisk,
     PositionTier,
     SlotCounts,
+    evaluate_cross_tier_risk,
     rank_weakest_tier1,
     tier2_remaining_budget,
 )
@@ -37,13 +40,16 @@ _PROBE = PositionTier.STAGE0_PROBE
 
 _USER = 916001
 _OTHER = 916002
-_FIVE = ("AAPL", "AMD", "AMZN", "GOOG", "META")
+_FULL = ("AAPL", "AMD", "AMZN", "GOOG", "META", "MSFT", "CRM", "ORCL")
 
 
 @pytest.fixture(autouse=True)
 def clean_rows(db_conn: Any) -> Any:
     def _clean() -> None:
         db_conn.execute("DELETE FROM assets WHERE user_id IN (?, ?)", (_USER, _OTHER))
+        db_conn.execute(
+            "DELETE FROM active_orders WHERE user_id IN (?, ?)", (_USER, _OTHER)
+        )
         db_conn.execute(
             "DELETE FROM push_engine_entry_cards WHERE user_id IN (?, ?)",
             (_USER, _OTHER),
@@ -174,8 +180,8 @@ async def test_no_holdings_allows() -> None:
     assert (await check_stock_slot(_USER, "NVDA")).allowed
 
 
-async def test_five_unmarked_stocks_block_new_symbol(db_conn: Any) -> None:
-    for symbol in _FIVE:
+async def test_eight_unmarked_stocks_block_new_symbol(db_conn: Any) -> None:
+    for symbol in _FULL:
         _add(db_conn, symbol)
     decision = await check_stock_slot(_USER, "NVDA")
     assert not decision.allowed
@@ -183,23 +189,23 @@ async def test_five_unmarked_stocks_block_new_symbol(db_conn: Any) -> None:
 
 
 async def test_marked_stock_frees_a_slot(db_conn: Any) -> None:
-    for symbol in _FIVE[:4]:
+    for symbol in _FULL[:7]:
         _add(db_conn, symbol)
-    _add(db_conn, _FIVE[4], buy_and_hold=1)
+    _add(db_conn, _FULL[7], buy_and_hold=1)
     assert (await check_stock_slot(_USER, "NVDA")).allowed
 
 
 async def test_excluded_symbols_do_not_count(db_conn: Any) -> None:
-    for symbol in (*_FIVE[:4], "SPY", "QQQ", "BOXX", "TQQQ"):
+    for symbol in (*_FULL[:7], "SPY", "QQQ", "BOXX", "TQQQ"):
         _add(db_conn, symbol)
     await _card("SPY")
     assert (await check_stock_slot(_USER, "NVDA")).allowed
 
 
 async def test_malformed_metadata_counts_as_held(db_conn: Any) -> None:
-    for symbol in _FIVE[:4]:
+    for symbol in _FULL[:7]:
         _add(db_conn, symbol)
-    _add(db_conn, _FIVE[4], metadata="not-json")
+    _add(db_conn, _FULL[7], metadata="not-json")
     assert (await check_stock_slot(_USER, "NVDA")).reason == REASON_SLOT_CAP
 
 
@@ -214,14 +220,14 @@ async def test_held_buy_and_hold_symbol_blocked_with_free_slots(
 
 
 async def test_other_user_has_no_effect(db_conn: Any) -> None:
-    for symbol in _FIVE:
+    for symbol in _FULL:
         _add(db_conn, symbol, user_id=_OTHER)
     await _card("TSM", user_id=_OTHER)
     assert (await check_stock_slot(_USER, "NVDA")).allowed
 
 
 async def test_unconsumed_card_occupies_slot(db_conn: Any) -> None:
-    for symbol in _FIVE[:4]:
+    for symbol in _FULL[:7]:
         _add(db_conn, symbol)
     await _card("TSM")
     assert (await check_stock_slot(_USER, "NVDA")).reason == REASON_SLOT_CAP
@@ -229,7 +235,7 @@ async def test_unconsumed_card_occupies_slot(db_conn: Any) -> None:
 
 
 async def test_card_for_zero_quantity_row_occupies_slot(db_conn: Any) -> None:
-    for symbol in _FIVE[:4]:
+    for symbol in _FULL[:7]:
         _add(db_conn, symbol)
     _add(db_conn, "TSM", metadata=json.dumps({"quantity": 0}))
     await _card("TSM")
@@ -237,14 +243,14 @@ async def test_card_for_zero_quantity_row_occupies_slot(db_conn: Any) -> None:
 
 
 async def test_card_for_held_symbol_is_not_double_counted(db_conn: Any) -> None:
-    for symbol in _FIVE[:4]:
+    for symbol in _FULL[:7]:
         _add(db_conn, symbol)
-    await _card(_FIVE[0])
+    await _card(_FULL[0])
     assert (await check_stock_slot(_USER, "NVDA")).allowed
 
 
 async def test_consumed_card_does_not_count(db_conn: Any) -> None:
-    for symbol in _FIVE[:4]:
+    for symbol in _FULL[:7]:
         _add(db_conn, symbol)
     await _card("TSM")
     await execute_write_async(
@@ -255,8 +261,8 @@ async def test_consumed_card_does_not_count(db_conn: Any) -> None:
     assert (await check_stock_slot(_USER, "NVDA")).allowed
 
 
-async def test_own_card_cannot_become_sixth_stock(db_conn: Any) -> None:
-    for symbol in _FIVE:
+async def test_own_card_cannot_become_ninth_stock(db_conn: Any) -> None:
+    for symbol in _FULL:
         _add(db_conn, symbol)
     await _card("TSM")
     decision = await check_stock_slot(_USER, " tsm ")
@@ -265,7 +271,7 @@ async def test_own_card_cannot_become_sixth_stock(db_conn: Any) -> None:
 
 
 async def test_unmirrored_t1_send_occupies_slot(db_conn: Any) -> None:
-    for symbol in _FIVE[:4]:
+    for symbol in _FULL[:7]:
         _add(db_conn, symbol)
     _send(db_conn, "TSM")
     assert (await check_stock_slot(_USER, "NVDA")).reason == REASON_SLOT_CAP
@@ -273,7 +279,7 @@ async def test_unmirrored_t1_send_occupies_slot(db_conn: Any) -> None:
 
 
 async def test_mirrored_consumed_t1_send_does_not_count(db_conn: Any) -> None:
-    for symbol in _FIVE[:4]:
+    for symbol in _FULL[:7]:
         _add(db_conn, symbol)
     _send(db_conn, "TSM")
     await _card("TSM")
@@ -299,7 +305,7 @@ def test_entry_card_mode_matches_engine() -> None:
 
 @pytest.mark.parametrize(("days_ago", "allowed"), [(4, False), (5, True)])
 async def test_card_lookback_window(db_conn: Any, days_ago: int, allowed: bool) -> None:
-    for symbol in _FIVE[:4]:
+    for symbol in _FULL[:7]:
         _add(db_conn, symbol)
     await _card("TSM", days_ago=days_ago)
     assert (await check_stock_slot(_USER, "NVDA")).allowed is allowed
@@ -330,17 +336,17 @@ async def test_cancellation_is_not_swallowed() -> None:
 
 
 @pytest.mark.parametrize("tier", [_TIER1, _TIER2, _PROBE])
-async def test_sixth_name_blocked_for_every_tier(
+async def test_ninth_name_blocked_for_every_tier(
     db_conn: Any, tier: PositionTier
 ) -> None:
-    for symbol in _FIVE:
+    for symbol in _FULL:
         _add(db_conn, symbol)
-    await _position(_FIVE[3], tier="TIER2_HTF_PROBE")
-    await _position(_FIVE[4], tier="STAGE0_B")
-    assert await load_slot_counts(_USER) == SlotCounts(tier1=3, tier2=1, probe=1)
+    await _position(_FULL[6], tier="TIER2_HTF_PROBE")
+    await _position(_FULL[7], tier="STAGE0_B")
+    assert await load_slot_counts(_USER) == SlotCounts(tier1=6, tier2=1, probe=1)
     decision = await check_stock_slot(_USER, "NVDA", tier)
     assert not decision.allowed
-    assert "5/5" in decision.reason
+    assert "8/8" in decision.reason
 
 
 @pytest.mark.parametrize("held", [True, False])
@@ -490,7 +496,10 @@ async def test_mixed_card_tiers_keep_own_tier_when_valued() -> None:
         (_PROBE, 100.0),
         (_TIER1, 2000.0),
     }
-    assert tier2_remaining_budget(lots, 100_000.0, "B") == 100_000.0 * 0.05 - 2100.0
+    # 舊 Tier 1 市值不占 Tier 2 名目額度，改由跨層市值門檻計算
+    assert tier2_remaining_budget(lots, 100_000.0, "B") == 100_000.0 * 0.05
+    cross = evaluate_cross_tier_risk(lots, 100_000.0)
+    assert cross.legacy_tier1_mv_pct == pytest.approx(0.021)
     # 進場檢查仍取受限最多者：探針槽位視為已占用
     assert not (await check_stock_slot(_USER, "NVDA", _PROBE)).allowed
 
@@ -632,3 +641,142 @@ async def test_weakness_flags_require_latest_completed_eval(db_conn: Any) -> Non
         decision = await check_stock_slot(_USER, "NVDA")
     assert lots is not None and decision.allowed
     assert all(lot.space_exhausted is None for lot in lots)
+
+
+# ── 停損來源：引擎停損與實際委託單 ───────────────────────────────────
+def _stop(
+    symbol: str,
+    stop_price: float,
+    quantity: float = 10,
+    validity: str = "GTC_90",
+    order_type: str = "STOP",
+    side: str = "SELL",
+) -> int:
+    return add_active_order(
+        _USER,
+        symbol,
+        quantity,
+        order_type,
+        validity,
+        side=side,
+        stop_price=stop_price,
+    )
+
+
+def _held(db_conn: Any, symbol: str = "TSM") -> None:
+    _add(db_conn, symbol, metadata=json.dumps({"quantity": 10, "avg_cost": 100.0}))
+
+
+async def _open_risk() -> float | None:
+    async def _quote(_symbol: str) -> float:
+        return 110.0
+
+    lots = await load_valued_lots(_USER, _quote)
+    assert lots is not None
+    (lot,) = lots
+    return lot.open_risk
+
+
+async def test_manual_holding_risk_from_single_covering_stop(db_conn: Any) -> None:
+    _held(db_conn)
+    assert await _open_risk() is None
+    _stop("TSM", 95.0)
+    assert await _open_risk() == pytest.approx(50.0)
+
+
+async def test_locked_stop_has_zero_risk(db_conn: Any) -> None:
+    _held(db_conn)
+    _stop("TSM", 100.2)
+    assert await _open_risk() == 0.0
+
+
+@pytest.mark.parametrize(
+    "orders",
+    [
+        [{"quantity": 9}],
+        [{}, {}],
+        [{"validity": "DAY"}],
+        [{"order_type": "STOP_LIMIT"}],
+        [{"side": "BUY"}],
+        [{"stop_price": 0.0}],
+    ],
+    ids=["partial", "two", "day", "stop-limit", "buy", "no-price"],
+)
+async def test_unqualified_orders_leave_risk_unknown(
+    db_conn: Any, orders: list[dict[str, Any]]
+) -> None:
+    _held(db_conn)
+    for order in orders:
+        _stop("TSM", **{"stop_price": 95.0, **order})
+    assert await _open_risk() is None
+
+
+async def test_expired_gtc_order_is_ignored(db_conn: Any) -> None:
+    _held(db_conn)
+    order_id = _stop("TSM", 95.0)
+    await execute_write_async(
+        "UPDATE active_orders SET created_at = datetime('now', '-91 days') "
+        "WHERE id = ?",
+        (order_id,),
+    )
+    assert await _open_risk() is None
+
+
+@pytest.mark.parametrize(("order_stop", "risk"), [(90.0, 100.0), (97.0, 50.0)])
+async def test_lower_of_engine_and_order_stop_wins(
+    db_conn: Any, order_stop: float, risk: float
+) -> None:
+    _held(db_conn)
+    await _position("TSM", stop_price=95.0)
+    _stop("TSM", order_stop)
+    assert await _open_risk() == pytest.approx(risk)
+
+
+async def test_unqualified_orders_keep_engine_risk(db_conn: Any) -> None:
+    _held(db_conn)
+    await _position("TSM", stop_price=95.0)
+    _stop("TSM", 90.0, quantity=5)
+    _stop("TSM", 90.0, quantity=5)
+    assert await _open_risk() == pytest.approx(50.0)
+
+
+async def test_order_read_failure_is_not_no_order(db_conn: Any) -> None:
+    """委託單讀取失敗：即使有引擎停損，風險也是未知並擋下跨層門檻；估值不整批失敗。"""
+    _held(db_conn)
+    _stop("TSM", 95.0)
+    boom = patch.object(
+        stock_slot_service,
+        "get_user_active_orders",
+        side_effect=sqlite3.OperationalError("boom"),
+    )
+    with boom:
+        assert await _open_risk() is None
+
+    await _position("TSM", stop_price=95.0)
+
+    async def _cross() -> CrossTierRisk:
+        async def _quote(_symbol: str) -> float:
+            return 110.0
+
+        lots = await load_valued_lots(_USER, _quote)
+        assert lots is not None
+        return evaluate_cross_tier_risk(lots, 100_000.0)
+
+    assert (await _cross()).ok
+    with boom:
+        assert await _open_risk() is None
+        blocked = await _cross()
+    assert not blocked.ok
+    assert blocked.reasons == ("未保本風險未知",)
+    assert blocked.remaining_usd is None
+
+
+async def test_average_cost_read_failure_leaves_manual_risk_unknown(
+    db_conn: Any,
+) -> None:
+    _held(db_conn)
+    _stop("TSM", 95.0)
+    with patch.object(
+        stock_slot_service, "get_user_holdings", side_effect=ValueError("bad json")
+    ):
+        assert await _open_risk() is None

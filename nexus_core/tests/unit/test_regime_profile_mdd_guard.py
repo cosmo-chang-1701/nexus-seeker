@@ -170,7 +170,7 @@ def test_aggressive_report_field_and_embeds() -> None:
         "核心底倉（SPY／QQQ）減半轉泊 BOXX，通道 4 既有部位立即清倉轉泊 BOXX。" in text
     )
     assert "由 40 股降為 20 股（慢牛豁免同為 20 股；三段合計一手 100 股）" in text
-    assert "槽位由 3 降為 2" in text
+    assert "槽位由 8 降為 2" in text
 
     red = create_mdd_red_embed(
         reading(-0.141), UNTIL, [], field, profile=REGIME_PROFILE_AGGRESSIVE

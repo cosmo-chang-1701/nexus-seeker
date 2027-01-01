@@ -363,7 +363,7 @@ def test_baseline_silence_gate_strings() -> None:
 
 # ---------- 體制 A：槽位、BOXX 下限、段位 ----------
 def test_expanded_ch1_limits() -> None:
-    assert cg.ch1_limits("NORMAL", profile=AGG) == cg.Ch1Limits(40, 3)
+    assert cg.ch1_limits("NORMAL", profile=AGG) == cg.Ch1Limits(40, 8)
     assert cg.ch1_limits("YELLOW_COOLDOWN", profile=AGG) == cg.Ch1Limits(20, 2)
     assert cg.ch1_limits("RED_LOCKOUT", profile=AGG) == cg.Ch1Limits(0, 0)
     assert cg.ch1_limits(None, profile=AGG) is None
@@ -384,9 +384,9 @@ def test_expanded_regime_a_capital_slots_and_boxx_floor() -> None:
         )
 
     ok = check(AGG, 300.0, 2)
-    assert ok.allowed and ok.buy_shares == 40 and ok.slots_max == 3
+    assert ok.allowed and ok.buy_shares == 40 and ok.slots_max == 8
     assert not check(CON, 300.0, 2).allowed
-    assert not check(AGG, 300.0, 3).allowed
+    assert not check(AGG, 300.0, 8).allowed
     low = check(AGG, 220.0, 0)
     assert low.suggested_max_shares == 20
     assert low.reasons == (

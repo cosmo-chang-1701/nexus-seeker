@@ -53,7 +53,7 @@ T = "cogs.trading.push_engine_tier2"
 TIER2 = PositionTier.TIER2_HTF_PROBE.value
 TIER1 = PositionTier.TIER1_ATTACK.value
 NOTE = "升級 Tier 2 → Tier 1"
-_TIER1_FIVE = ("AAPL", "AMD", "AMZN", "GOOG", "META")
+_TIER1_SEVEN = ("AAPL", "AMD", "AMZN", "CRM", "GOOG", "META", "MSFT")
 _GREEN = replace(INITIAL_HY_OAS_STATE, last_fred_date=date(2026, 12, 1))
 _CARD_KEY = f"push_live_ch1_p1_1_NVDA_2_{WED.isoformat()}"
 
@@ -368,12 +368,12 @@ async def test_upgrade_requires_stage_two(
     assert expected in _reasons(c.ch1_rows())
 
 
-# ── Tier 1 已滿：先阻擋、只記錄汰弱順序 ──────────────────────────────
+# ── 全帳戶個股已滿：先阻擋、只記錄汰弱順序 ──────────────────────────────
 async def test_tier1_full_blocks_and_only_logs_ranking(
     c: Ch1Harness, db_conn: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
     _hold(db_conn, "NVDA")
-    for symbol in _TIER1_FIVE:
+    for symbol in _TIER1_SEVEN:
         _hold(db_conn, symbol, 5.0)
     with caplog.at_level(logging.INFO, logger=T):
         (row,) = await _drive(c, UpEnv())
@@ -382,8 +382,8 @@ async def test_tier1_full_blocks_and_only_logs_ranking(
     c.base.mocks["notify"].assert_not_awaited()
     assert row["verdict"] == "INFO"
     text = _reasons([row])
-    assert "Tier 1 已滿 5/5" in text
-    assert f"汰弱優先序: {'、'.join(_TIER1_FIVE)}" in text
+    assert "全帳戶個股已滿 8/8" in text
+    assert f"汰弱優先序: {'、'.join(_TIER1_SEVEN)}" in text
     assert "card" not in row["payload"]
     assert any("汰弱優先序" in r.getMessage() for r in caplog.records)
 

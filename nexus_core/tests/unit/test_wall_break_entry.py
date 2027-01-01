@@ -618,8 +618,8 @@ def test_stock_slot_unknown_is_p2() -> None:
 
 
 def test_stock_slot_blocked_is_p2_without_funding() -> None:
-    reason = "BLOCKED: 全帳戶個股已達 5/5 硬頂"
+    reason = "BLOCKED: 全帳戶個股已達 8/8 硬頂"
     acc = account(stock_slot=GateDecision(False, "BLOCK_STOCK_SLOT_CAP", reason))
-    assert_funding_p2(acc, "全帳戶個股已達 5/5 硬頂")
+    assert_funding_p2(acc, "全帳戶個股已達 8/8 硬頂")
     funding, reasons = plan_t1_funding(evaluate_t1_entry_gates(inputs()), acc)
     assert funding is None and reason in reasons

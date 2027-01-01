@@ -119,14 +119,13 @@ def test_slot_counting_dedup_exclusions_and_signed_quantity() -> None:
 
 
 @pytest.mark.parametrize("tier", [T1, T2, PROBE])
-def test_five_slot_cap_blocks_every_new_symbol(tier: PositionTier) -> None:
+def test_eight_slot_cap_blocks_every_new_symbol(tier: PositionTier) -> None:
     holdings = (
-        holding("A"),
-        holding("B"),
-        holding("C"),
+        *(holding(s) for s in "ABCFGH"),
         holding("D", T2),
         holding("E", PROBE),
     )
+    assert check_new_stock_slot(holdings[1:], "NEW", T1).allowed
     decision = check_new_stock_slot(holdings, "NEW", tier)
     assert not decision.allowed
     assert decision.reason == REASON_SLOT_CAP
@@ -144,24 +143,22 @@ def test_sub_limits_and_unknown_holdings() -> None:
     )
 
 
-def test_regime_b_legacy_tier1_over_budget_reports_percentage() -> None:
+def test_regime_b_legacy_tier1_value_not_charged_to_tier2_budget() -> None:
     legacy = tuple(holding(s, value=3_100.0) for s in ("A", "B", "C", "D"))
     decision = evaluate_tier2_gate(gate_inputs(holdings=legacy))
-    assert not decision.allowed
-    assert decision.tier2_max_nav_pct == 0.0
-    assert decision.reason == (
-        "BLOCKED: 體制 B 既有個股總市值 12.4% 已超 Tier 2 5.0% 上限，不新開 Tier 2"
-    )
+    assert decision.allowed
+    assert decision.tier2_max_nav_pct == 0.05
 
 
-def test_budget_regime_difference() -> None:
-    legacy = (holding("A", value=2_000.0),)
+def test_budget_counts_tier2_only_in_both_regimes() -> None:
+    legacy = (holding("A", value=5_000.0),)
     assert evaluate_tier2_gate(gate_inputs(holdings=legacy)).allowed
-    assert tier2_remaining_budget(legacy, NAV, "B") == pytest.approx(3_000.0)
+    assert tier2_remaining_budget(legacy, NAV, "B") == pytest.approx(5_000.0)
     assert tier2_remaining_budget(legacy, NAV, "A") == pytest.approx(5_000.0)
     assert tier2_remaining_budget(legacy, NAV, "C") == 0.0
-    full = (holding("A", value=5_000.0),)
+    full = (holding("A", T2, value=5_000.0),)
     assert tier2_remaining_budget(full, NAV, "B") == 0.0
+    assert evaluate_tier2_gate(gate_inputs(holdings=full)).code == "BLOCK_TIER2_BUDGET"
 
 
 @pytest.mark.parametrize("value", [None, math.nan, True, 0.0])
@@ -366,11 +363,22 @@ def test_upgrade_with_full_tier1_lists_weakest_in_layers() -> None:
         holding("EXH", unrealized_r=3.0, space_exhausted=True),
         holding("NONE", unrealized_r=None),
         holding("HIGH", unrealized_r=1.0),
+        holding("MID1", unrealized_r=1.2),
+        holding("MID2", unrealized_r=1.3),
     )
     holdings = (*tier1, holding("UP", T2, unrealized_r=1.5))
     decision = evaluate_tier2_upgrade(upgrade_inputs(holdings=holdings))
     assert decision.code == "BLOCK_TIER1_FULL"
-    assert decision.weakest_tier1 == ("EXH", "EMA", "NONE", "LOW", "HIGH")
+    assert "全帳戶個股已滿 8/8" in decision.reason
+    assert decision.weakest_tier1 == (
+        "EXH",
+        "EMA",
+        "NONE",
+        "LOW",
+        "HIGH",
+        "MID1",
+        "MID2",
+    )
     assert rank_weakest_tier1(holdings) == decision.weakest_tier1
     assert apply_tier2_upgrade(holdings, decision) == holdings
 
@@ -389,9 +397,7 @@ def test_status_text() -> None:
     assert "體制 B 禁止加碼" in text
 
 
-@pytest.mark.parametrize(
-    "tier,regime", [(T1, "B"), (T2, "B"), (T2, "A")], ids=["t1-b", "t2-b", "t2-a"]
-)
+@pytest.mark.parametrize("tier,regime", [(T2, "B"), (T2, "A")], ids=["t2-b", "t2-a"])
 def test_probe_lot_of_charged_symbol_counts_toward_budget(
     tier: PositionTier, regime: str
 ) -> None:
@@ -417,7 +423,7 @@ def test_regime_a_keeps_tier2_lot_of_tier1_symbol_charged() -> None:
 @pytest.mark.parametrize(
     "holdings,code",
     [
-        (tuple(holding(s) for s in "ABCDE"), "BLOCK_STOCK_SLOT_CAP"),
+        (tuple(holding(s) for s in "ABCDEFGH"), "BLOCK_STOCK_SLOT_CAP"),
         ((holding("A", T2), holding("B", T2)), "BLOCK_TIER2_SLOT_CAP"),
     ],
 )
@@ -460,7 +466,7 @@ def test_upgrade_releases_tier2_slot_and_budget() -> None:
 )
 def test_excluded_etfs_do_not_count(symbol: str) -> None:
     assert count_stock_slots((holding(symbol),)) == SlotCounts(0, 0, 0)
-    full = tuple(holding(s) for s in "ABCDE")
+    full = tuple(holding(s) for s in "ABCDEFGH")
     assert check_total_stock_slots(full, symbol).allowed
     assert check_new_stock_slot(full, symbol, T1).allowed
 
@@ -471,16 +477,16 @@ def test_unlisted_symbols_count(symbol: str) -> None:
 
 
 def test_buy_and_hold_frees_a_slot() -> None:
-    five = tuple(holding(s) for s in "ABCDE")
-    assert check_total_stock_slots(five, "NEW").code == CODE_SLOT_CAP
-    assert check_total_stock_slots(five, " a ").allowed
-    marked = (holding("A", buy_and_hold=True), *five[1:])
+    full = tuple(holding(s) for s in "ABCDEFGH")
+    assert check_total_stock_slots(full, "NEW").code == CODE_SLOT_CAP
+    assert check_total_stock_slots(full, " a ").allowed
+    marked = (holding("A", buy_and_hold=True), *full[1:])
     assert check_total_stock_slots(marked, "NEW").allowed
     assert check_new_stock_slot(marked, "NEW", T1).allowed
-    assert count_stock_slots(marked) == SlotCounts(4, 0, 0)
+    assert count_stock_slots(marked) == SlotCounts(7, 0, 0)
     assert "A" not in rank_weakest_tier1(marked)
     mixed = (*marked, holding("A"))
-    assert count_stock_slots(mixed) == SlotCounts(5, 0, 0)
+    assert count_stock_slots(mixed) == SlotCounts(8, 0, 0)
     assert check_total_stock_slots(mixed, "NEW").code == CODE_SLOT_CAP
 
 
@@ -532,12 +538,12 @@ def test_only_tier2_buy_and_hold_lots_charge_tier2_budget(tier: PositionTier) ->
 
 
 @pytest.mark.parametrize("value", [12_000.0, None])
-def test_buy_and_hold_does_not_zero_regime_b_budget(value: Optional[float]) -> None:
+def test_buy_and_hold_does_not_block_regime_b(value: Optional[float]) -> None:
     holdings = (
         holding("HODL", value=value, buy_and_hold=True),
         holding("A", value=2_000.0),
     )
-    assert tier2_remaining_budget(holdings, NAV, "B") == pytest.approx(3_000.0)
+    assert tier2_remaining_budget(holdings, NAV, "B") == pytest.approx(5_000.0)
     assert evaluate_tier2_gate(gate_inputs(holdings=holdings)).allowed
     own = evaluate_tier2_gate(gate_inputs(holdings=holdings, symbol="HODL"))
     assert own.code == "BLOCK_ALREADY_HELD"
@@ -596,8 +602,9 @@ def test_account_line_open() -> None:
         ((), None, "NAV 缺失"),
         ((), math.nan, "NAV 缺失"),
         ((holding("A", value=None),), NAV, "市值缺失"),
-        ((holding("A", value=5_000.0),), NAV, "總市值 5.0%"),
-        (tuple(holding(s) for s in "ABCDE"), NAV, "5/5"),
+        ((holding("A", T2, value=5_000.0),), NAV, "名目額度已用罄"),
+        ((holding("A", value=45_000.0),), NAV, "超過 40% 上限"),
+        (tuple(holding(s) for s in "ABCDEFGH"), NAV, "8/8"),
         ((holding("A", T2), holding("B", T2)), NAV, "2/2"),
         ((holding("A", T2, open_risk=None),), NAV, "風險缺值"),
         ((holding("A", T2, open_risk=450.0),), NAV, "風險額度已用罄"),
@@ -609,6 +616,7 @@ def test_account_line_open() -> None:
         "nav-nan",
         "value",
         "budget",
+        "legacy-mv",
         "slots",
         "tier2",
         "risk-none",

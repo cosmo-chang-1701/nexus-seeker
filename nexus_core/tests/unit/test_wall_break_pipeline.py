@@ -776,12 +776,12 @@ async def test_t1_notify_exception_keeps_funding_ledger() -> None:
     assert _quota_used() == 1 and _sent_rows() == [(1, "P1")]
 
 
-async def test_upgrade_with_five_stock_holdings_is_p2_without_funding_record() -> None:
+async def test_upgrade_with_eight_stock_holdings_is_p2_without_funding_record() -> None:
     now = _at(12, 10)
     clean = "DELETE FROM assets WHERE user_id = ?"
     await execute_write_async(clean, (7,))
     try:
-        for symbol in ("AAA", "BBB", "CCC", "DDD", "EEE"):
+        for symbol in ("AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH"):
             await execute_write_async(
                 "INSERT INTO assets (user_id, symbol, context_type, metadata) "
                 "VALUES (?, ?, 'HOLDING', ?)",
@@ -797,7 +797,7 @@ async def test_upgrade_with_five_stock_holdings_is_p2_without_funding_record() -
         await execute_write_async(clean, (7,))
     assert sent.await_count == 1
     assert _last(sent)[0][2] == "push_engine_p2_watch"
-    assert "全帳戶個股已達 5/5 硬頂" in _embed_text(sent)
+    assert "全帳戶個股已達 8/8 硬頂" in _embed_text(sent)
     record.assert_not_awaited()
     assert all(tier != "P1" for _, tier in _sent_rows())
 
