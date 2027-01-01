@@ -1,0 +1,253 @@
+"""只有月選的標的可取得 30 天內最近到期的 Max Pain；失敗結果不污染其他到期日列。全程離線。"""
+
+import sqlite3
+import tempfile
+from datetime import date, timedelta
+from typing import Any, Dict, Iterator, List, Optional
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pandas as pd
+import pytest
+
+import config
+from database.core import run_migrations
+from database.market_cache import get_market_cache, save_market_cache
+from market_analysis.sentiment import max_pain as mp
+from market_time import ny_tz
+from services.single_flight import SingleFlightManager
+
+# 固定「今日」：2027-03-08（週一），當週五 3/12 為正常交易日。
+_TODAY = date(2027, 3, 8)
+_NEAR = "2027-03-12"
+_OTHER = "2027-03-19"
+
+
+def _day(offset: int) -> str:
+    return (_TODAY + timedelta(days=offset)).isoformat()
+
+
+@pytest.mark.parametrize(
+    ("expiries", "expected"),
+    [
+        ([_day(15)], (_day(15), True)),
+        ([_day(30)], (_day(30), True)),
+        ([_day(30), _day(22)], (_day(22), True)),
+        ([_day(31)], (None, False)),
+        ([_day(14), _day(22)], (_day(14), True)),
+        ([_NEAR, _day(22)], (_NEAR, False)),
+    ],
+)
+def test_pick_default_expiry(
+    expiries: List[str], expected: tuple[Optional[str], bool]
+) -> None:
+    assert mp._pick_default_expiry(expiries, _TODAY) == expected
+
+
+@pytest.fixture
+def temp_db() -> Iterator[None]:
+    tf = tempfile.NamedTemporaryFile(suffix=".db")
+    orig_db = config.DB_NAME
+    try:
+        config.DB_NAME = tf.name
+        run_migrations()
+        yield
+    finally:
+        config.DB_NAME = orig_db
+        tf.close()
+
+
+@pytest.fixture
+def env(temp_db: None) -> Iterator[MagicMock]:
+    """固定現價 100、隔離 IV／預期區間；回傳背景清快取的 mock。"""
+    SingleFlightManager._active_tasks.clear()
+    with (
+        patch("database.market_cache._today_ny", return_value=_TODAY),
+        patch.object(
+            mp.market_data_service, "get_quote", AsyncMock(return_value={"c": 100.0})
+        ),
+        patch.object(
+            mp,
+            "fetch_and_calculate_iv_metrics",
+            AsyncMock(return_value=None),
+        ),
+        patch.object(
+            mp.IVContext,
+            "get_expected_move",
+            AsyncMock(
+                return_value={"expected_move_lower": 90, "expected_move_upper": 110}
+            ),
+        ),
+        patch.object(mp, "_trigger_background_cache_clear") as clear,
+    ):
+        yield clear
+    SingleFlightManager._active_tasks.clear()
+
+
+async def _seed(symbol: str, expiry: str, max_pain: float) -> Dict[str, Any]:
+    """寫入一列超過 6 小時 TTL 的健康快取列並回傳其內容。"""
+    assert await save_market_cache(
+        symbol, max_pain, 95.0, 105.0, reference_spot_price=100.0, expiry=expiry
+    )
+    conn = sqlite3.connect(config.DB_NAME)
+    try:
+        conn.execute(
+            "UPDATE market_cache SET updated_at = '2020-01-01 00:00:00' "
+            "WHERE symbol = ? AND expiry = ?",
+            (symbol, expiry),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return _row(symbol, expiry)
+
+
+def _row(symbol: str, expiry: str) -> Dict[str, Any]:
+    row = get_market_cache(symbol, expiry)
+    assert row is not None
+    return row
+
+
+async def _run(
+    symbol: str, raw: Dict[str, Any], expiry: Optional[str] = None
+) -> Dict[str, Any]:
+    with patch.object(mp, "_calculate_max_pain_raw", AsyncMock(return_value=raw)):
+        return await mp.get_unified_max_pain(symbol, expiry)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"error": "No expiries"},
+        {"error": "No chain data", "expiry": _OTHER},
+    ],
+)
+async def test_other_expiry_failure_leaves_near_row_untouched(
+    env: MagicMock, raw: Dict[str, Any]
+) -> None:
+    before = await _seed("AAA", _NEAR, 100.0)
+
+    res = await _run("AAA", raw)
+
+    assert _row("AAA", _NEAR) == before
+    assert res["fallback_source"] == "SQLite"
+    assert res["is_stale"] is True
+    assert res["is_degraded"] is True
+    assert res["expiry"] == _NEAR
+    assert res["max_pain"] == 100.0
+    assert get_market_cache("AAA", "WEEKLY") is None
+    assert get_market_cache("AAA", _OTHER) is None
+
+
+@pytest.mark.asyncio
+async def test_other_expiry_breaker_does_not_clear_cache(env: MagicMock) -> None:
+    before = await _seed("AAB", _NEAR, 200.0)
+
+    res = await _run("AAB", {"error": "No expiries"})
+
+    assert res["circuit_breaker_triggered"] is True
+    assert res["max_pain"] is None
+    env.assert_not_called()
+    assert _row("AAB", _NEAR) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [True, False])
+async def test_same_expiry_failure_writes_degraded_flags(
+    env: MagicMock, explicit: bool
+) -> None:
+    await _seed("AAC", _NEAR, 100.0)
+    raw: Dict[str, Any] = {"error": "No chain data"}
+    if not explicit:
+        raw["expiry"] = _NEAR
+
+    res = await _run("AAC", raw, _NEAR if explicit else None)
+
+    row = _row("AAC", _NEAR)
+    assert res["max_pain"] == 100.0
+    assert row["max_pain"] == 100.0
+    assert row["is_stale"] == 1
+    assert row["is_degraded"] == 1
+
+
+@pytest.mark.asyncio
+async def test_zero_max_pain_row_is_not_a_fallback(env: MagicMock) -> None:
+    before = await _seed("AAD", _NEAR, 0.0)
+
+    res = await _run("AAD", {"error": "No expiries"})
+
+    assert res["max_pain"] is None
+    assert res["fallback_source"] is None
+    assert res["circuit_breaker_triggered"] is False
+    env.assert_not_called()
+    assert _row("AAD", _NEAR) == before
+    assert _row("AAD", "WEEKLY")["max_pain"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_failure_without_cache_writes_weekly_row(env: MagicMock) -> None:
+    res = await _run("AAE", {"error": "No expiries"})
+
+    assert res["max_pain"] is None
+    assert _row("AAE", "WEEKLY")["max_pain"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_cooldown_hit_on_failure_row_returns_no_pain(env: MagicMock) -> None:
+    raw = AsyncMock(return_value={"error": "No chain data", "expiry": _NEAR})
+    with patch.object(mp, "_calculate_max_pain_raw", raw):
+        await mp.get_unified_max_pain("AAG")
+        res = await mp.get_unified_max_pain("AAG")
+
+    assert res["max_pain"] is None
+    assert res["is_converging"] is False
+    assert res["circuit_breaker_triggered"] is False
+    assert raw.await_count == 1
+
+
+def _chain(open_interest: float, strikes: int = 1) -> MagicMock:
+    chain = MagicMock()
+    # 只有首檔帶 OI：檔數多時觸發 Insufficient_OI 分支
+    chain.calls = pd.DataFrame(
+        {
+            "strike": [100.0 + i for i in range(strikes)],
+            "openInterest": [open_interest] + [0.0] * (strikes - 1),
+            "volume": [1.0] * strikes,
+        }
+    )
+    chain.puts = chain.calls.copy()
+    return chain
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chain", [None, _chain(1.0), _chain(500.0, strikes=20), RuntimeError("boom")]
+)
+async def test_raw_errors_carry_selected_expiry(chain: Any) -> None:
+    today = mp.datetime.now(ny_tz).date()
+    expiry = (today + timedelta(days=20)).isoformat()
+    getter = AsyncMock(
+        side_effect=chain if isinstance(chain, Exception) else None,
+        return_value=None if isinstance(chain, Exception) else chain,
+    )
+    with (
+        patch.object(
+            mp.market_data_service, "get_quote", AsyncMock(return_value={"c": 100.0})
+        ),
+        patch.object(
+            mp.market_data_service,
+            "get_all_option_expiries",
+            AsyncMock(return_value=[expiry]),
+        ),
+        patch.object(mp.market_data_service, "get_option_chain", getter),
+        patch.object(
+            mp.market_data_service, "get_stock_splits", AsyncMock(return_value=None)
+        ),
+        patch("database.cache.get_kv_cache", lambda *a, **k: None),
+    ):
+        res = await mp._calculate_max_pain_raw("AAF")
+
+    assert "error" in res
+    assert res["expiry"] == expiry
+    if isinstance(chain, MagicMock) and len(chain.calls) > 1:
+        assert res["data_status"] == "Insufficient_OI"
