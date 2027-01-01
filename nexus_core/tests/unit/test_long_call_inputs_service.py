@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from collections.abc import Iterator
 from datetime import date, timedelta
@@ -354,3 +355,61 @@ def test_resolve_invalidation(
     flip: Any, structure: Any, spot: Any, expected: tuple[Any, Any]
 ) -> None:
     assert svc.resolve_invalidation(flip, structure, spot) == expected
+
+
+_MID = {"source": "MID", "bid": 4.0, "ask": 6.0, "mid": 5.0}
+_SNAP = {"source": "MID", "bid": 6.0, "ask": 8.0, "mid": 7.0}
+_NONE = {"source": "MISSING"}
+
+
+async def _mark_with(*outcomes: Any, budget: float = 5.0) -> tuple[Any, list[bool]]:
+    """依序回放各次報價；"hang" 代表不回應。回傳（現值, 各次 force_live）。"""
+    calls: list[bool] = []
+    replies = list(outcomes)
+
+    async def _quote(*_: Any, force_live: bool = False) -> Any:
+        calls.append(force_live)
+        reply = replies.pop(0)
+        if reply == "hang":
+            await asyncio.sleep(60)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    with patch(f"{MOD}.get_option_chain_quote", _quote):
+        mark = await svc.load_contract_mark("ABC", TODAY, 100.0, 10.0, budget)
+    return mark, calls
+
+
+@pytest.mark.asyncio
+async def test_contract_mark_uses_live_quote_without_fallback() -> None:
+    assert await _mark_with(_MID) == (5.0, [True])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live", [_NONE, RuntimeError("edge")])
+async def test_contract_mark_falls_back_when_live_unusable(live: Any) -> None:
+    assert await _mark_with(live, _SNAP) == (7.0, [True, False])
+
+
+@pytest.mark.asyncio
+async def test_contract_mark_live_timeout_leaves_room_for_fallback() -> None:
+    assert await _mark_with("hang", _SNAP, budget=0.2) == (7.0, [True, False])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [_NONE, "hang"])
+async def test_contract_mark_absent_only_when_both_fail(fallback: Any) -> None:
+    assert await _mark_with(_NONE, fallback, budget=0.2) == (None, [True, False])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "live",
+    [
+        {"source": "ASK_HALF", "bid": 0.0, "ask": 9.0, "mid": 4.5},
+        {"source": "MID", "bid": 6.0, "ask": 4.0, "mid": 5.0},
+    ],
+)
+async def test_contract_mark_answered_live_quote_never_falls_back(live: Any) -> None:
+    assert await _mark_with(live, _SNAP) == (None, [True])

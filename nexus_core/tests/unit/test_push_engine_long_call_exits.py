@@ -160,7 +160,27 @@ def m(h: Harness) -> Generator[Market, None, None]:
 
     h.mocks["schedule"].side_effect = _schedule
     h.mocks["quote"].side_effect = market.quote
+
+    def _open_before(
+        mode: str, kind: str, before: str
+    ) -> list[push_state.ScheduledAction]:
+        open_statuses = (
+            push_state.ACTION_STATUS_PENDING,
+            push_state.ACTION_STATUS_REMINDED,
+        )
+        return sorted(
+            (
+                a
+                for a in h.actions.values()
+                if a.action_kind == kind
+                and a.status in open_statuses
+                and a.execute_trade_date < before
+            ),
+            key=lambda a: (a.execute_trade_date, a.id),
+        )
+
     patches = [
+        patch(f"{L}.push_state.get_open_actions_before", side_effect=_open_before),
         patch(f"{L}.get_trade_positions_strict", side_effect=market.read_rows),
         patch(f"{L}.load_contract_mark", side_effect=market.contract_mark),
         patch(f"{L}.fetch_symbol_gex_metrics", side_effect=market.gex),
@@ -524,7 +544,7 @@ async def test_action_unchanged_and_retried_when_unknown(m: Market) -> None:
     assert m.h.actions[1].status == "EXECUTED"
 
 
-async def test_missed_execution_window_resends_daily(m: Market) -> None:
+async def test_missed_execution_window_resends_then_reminds_daily(m: Market) -> None:
     await seed_card()
     m.mark = 5.0
     cog = m.h.new_cog()
@@ -532,15 +552,231 @@ async def test_missed_execution_window_resends_daily(m: Market) -> None:
     m.mark = 10.0  # 規則不再觸發，僅剩逾期排程
     await m.tick(cog, FRI, 11, 0)
     await m.tick(cog, FRI, 11, 5)
-    overdue = [t for t in m.dms(P0) if "逾期未處理" in t]
-    assert len(overdue) == 1
+    assert len(cards(m, "逾期未處理")) == 1 and cards(m, UNCLOSED) == []
+    assert m.h.actions[1].status == "EXECUTED"
     await m.tick(cog, MON, 11, 0)
-    assert len([t for t in m.dms(P0) if "逾期未處理" in t]) == 2
-    m.rows = []
-    await m.tick(cog, date(2026, 12, 8), 11, 0)
+    assert len(cards(m, "逾期未處理")) == 1 and len(cards(m, UNCLOSED)) == 1
+
+
+async def test_unsent_action_cancelled_after_two_absent_reads(m: Market) -> None:
+    await seed_card()
+    m.mark = 5.0
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    m.mark, m.rows = 10.0, []
+    await m.tick(cog, FRI, 11, 0)
     assert m.h.actions[1].status == "PENDING"  # 單次讀不到不取消
-    await m.tick(cog, date(2026, 12, 8), 11, 5)
+    await m.tick(cog, FRI, 11, 5)
     assert m.h.actions[1].status == "CANCELLED"
+
+
+# ── 頻道關閉：排程平倉不記為完成，重開後補發 ─────────────────────────
+UNCLOSED = "部位仍在登記中"
+
+
+def cards(m: Market, needle: str) -> list[str]:
+    # 逾期卡同樣含「部位仍在登記中」，以指示句區分每日提醒
+    if needle == UNCLOSED:
+        needle = "已送出全數平倉指示"
+    return [t for t in m.dms(P0) if needle in t]
+
+
+def channel(enabled: bool) -> Any:
+    return patch(
+        "cogs.trading.push_engine_dry_run.is_channel_enabled",
+        new=AsyncMock(return_value=enabled),
+    )
+
+
+async def test_channel_off_keeps_schedule_open_until_reenabled(m: Market) -> None:
+    await seed_card()
+    m.mark = 5.0
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    m.mark = 10.0
+    sent = len(m.dms())
+    later = date(2027, 2, 1)  # 超過舊的 30 日回看
+    with channel(False):
+        await m.tick(cog, THU, 9, 57)
+        await m.tick(cog, THU, 10, 2)
+        await m.tick(cog, THU, 11, 0)
+        await m.tick(cog, FRI, 11, 0)
+        assert len(m.dms()) == sent
+        assert m.h.actions[1].status == "PENDING"
+        assert states()[0].close_all_sent_date is None
+    await m.tick(m.h.new_cog(), later, 11, 0)  # 重啟後仍在
+    (card,) = cards(m, "逾期未處理")
+    assert "2026-12-03" in card
+    assert m.h.actions[1].status == "EXECUTED"
+    assert states()[0].close_all_sent_date == later.isoformat()
+
+
+# ── 平倉指示送達後，部位仍登記時每日提醒 ─────────────────────────────
+async def delivered_execution(m: Market) -> PushEngineDryRunCog:
+    await seed_card()
+    m.mark = 5.0
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    assert states()[0].close_all_sent_date is None  # 排程版卡片不起算
+    m.mark = 10.0
+    await m.tick(cog, THU, 10, 2)
+    assert states()[0].close_all_sent_date == THU.isoformat()
+    await m.tick(cog, THU, 11, 0)
+    assert cards(m, UNCLOSED) == []  # 送達當日不重複
+    return cog
+
+
+async def test_unclosed_card_once_per_day_until_removed(m: Market) -> None:
+    cog = await delivered_execution(m)
+    for minute in (32, 37):
+        await m.tick(cog, FRI, 9, minute)
+    await m.tick(cog, FRI, 11, 0)
+    (card,) = cards(m, UNCLOSED)
+    assert "硬停損" in card and THU.isoformat() in card and "/remove_trade" in card
+    cog = m.h.new_cog()  # 重啟不重發、次日照發
+    await m.tick(cog, FRI, 11, 30)
+    assert len(cards(m, UNCLOSED)) == 1
+    await m.tick(cog, date(2027, 2, 1), 11, 0)  # 不受回看限制
+    assert len(cards(m, UNCLOSED)) == 2
+    saved, m.rows = m.rows, []
+    await m.tick(cog, date(2027, 2, 2), 11, 0)  # 單次讀不到不清除
+    assert len(cards(m, UNCLOSED)) == 2
+    m.rows = saved
+    await m.tick(cog, date(2027, 2, 2), 11, 30)
+    assert len(cards(m, UNCLOSED)) == 3
+    m.rows = []
+    await m.tick(cog, date(2027, 2, 3), 11, 0)
+    await m.tick(cog, date(2027, 2, 3), 11, 5)
+    assert states() == []
+    m.rows = saved  # 重新登記：重置
+    await m.tick(cog, date(2027, 2, 4), 11, 0)
+    await m.tick(cog, date(2027, 2, 5), 11, 0)
+    assert len(cards(m, UNCLOSED)) == 3
+    assert states()[0].close_all_sent_date is None
+
+
+async def test_unclosed_card_waits_for_channel_and_keeps_short_warning(
+    m: Market,
+) -> None:
+    cog = await delivered_execution(m)
+    m.rows = [row(), row(strike=130.0, qty=-1)]
+    sent = len(m.dms())
+    with channel(False):
+        await m.tick(cog, FRI, 11, 0)
+    assert len(m.dms()) == sent
+    await m.tick(cog, MON, 11, 0)
+    (card,) = cards(m, UNCLOSED)
+    assert "請先平掉賣出 Call" in card
+
+
+async def test_immediate_close_starts_reminder_without_same_day_duplicate(
+    m: Market,
+) -> None:
+    await seed_card()
+    m.mark = 21.0  # 全數止盈（即時）
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    assert states()[0].close_all_sent_date == WED.isoformat()
+    await m.tick(cog, THU, 11, 0)  # 規則仍成立：只發出場卡
+    assert len(m.dms(P0)) == 2 and cards(m, UNCLOSED) == []
+    m.mark = 10.0
+    await m.tick(cog, FRI, 11, 0)
+    assert len(cards(m, UNCLOSED)) == 1
+
+
+async def test_partial_profit_does_not_start_reminder(m: Market) -> None:
+    await seed_card()
+    m.mark = 16.0
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    m.mark = 10.0
+    await m.tick(cog, THU, 11, 0)
+    assert states()[0].close_all_sent_date is None and cards(m, UNCLOSED) == []
+
+
+async def test_record_failure_keeps_action_open(m: Market) -> None:
+    await seed_card()
+    m.mark = 5.0
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    with patch.object(lcs, "record_close_all_sent", side_effect=RuntimeError("db")):
+        await m.tick(cog, THU, 10, 2)
+    assert m.h.actions[1].status == "REMINDED"
+    sent = len(m.dms(P0))
+    await m.tick(cog, THU, 10, 7)
+    assert m.h.actions[1].status == "EXECUTED" and len(m.dms(P0)) == sent
+    assert states()[0].close_all_sent_date == THU.isoformat()
+
+
+# ── 部位移除即取消排程：重新登記不得沿用舊指示 ──────────────────────
+async def remove_then_reregister(m: Market, via_verify: bool) -> None:
+    await seed_card()
+    m.mark = 5.0
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)  # 排程版卡片：次日執行
+    assert action_rows(m) == [("2026-12-03", "PENDING")]
+    m.mark, m.rows = 10.0, []
+    if via_verify:
+        await m.verify(cog)
+    else:
+        await m.tick(cog, WED, 11, 5)
+        await m.tick(cog, WED, 11, 10)
+    assert action_rows(m) == [("2026-12-03", "CANCELLED")] and states() == []
+    m.rows = [row()]
+    hour, minute = (16, 27) if via_verify else (11, 15)
+    await m.tick(cog, WED, hour, minute, 30)
+    sent = len(m.dms(P0))
+    for day, hour, minute in ((THU, 9, 57), (THU, 10, 2), (THU, 11, 0), (FRI, 11, 0)):
+        await m.tick(cog, day, hour, minute)
+    assert len(m.dms(P0)) == sent
+    (state,) = states()
+    assert (state.source, state.close_all_sent_date) == ("OBSERVED", None)
+
+
+@pytest.mark.parametrize("via_verify", [False, True])
+async def test_removal_cancels_schedule_before_reregistration(
+    m: Market, via_verify: bool
+) -> None:
+    await remove_then_reregister(m, via_verify)
+
+
+async def test_cancel_failure_keeps_state_open_until_retried(m: Market) -> None:
+    await seed_card()
+    m.mark = 5.0
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    m.mark, m.rows = 10.0, []
+    await m.tick(cog, WED, 11, 5)
+    with patch.object(
+        push_state, "get_open_actions_before", side_effect=RuntimeError("db")
+    ):
+        await m.tick(cog, WED, 11, 10)
+    assert len(states()) == 1 and action_rows(m) == [("2026-12-03", "PENDING")]
+    await m.tick(cog, WED, 11, 15)
+    assert states() == [] and action_rows(m) == [("2026-12-03", "CANCELLED")]
+
+
+async def test_action_matching_observed_row_finishes_without_reminder(
+    m: Market,
+) -> None:
+    m.h.actions[99] = push_state.ScheduledAction(
+        99,
+        1,
+        CODE,
+        push_state.ACTION_LONG_CALL_CLOSE,
+        None,
+        WED.isoformat(),
+        THU.isoformat(),
+        push_state.ACTION_STATUS_PENDING,
+    )
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)  # 建立 OBSERVED 列
+    await m.tick(cog, THU, 10, 2)
+    assert m.h.actions[99].status == "EXECUTED"
+    sent = len(m.dms(P0))
+    await m.tick(cog, FRI, 11, 0)
+    await m.tick(cog, MON, 11, 0)
+    assert len(m.dms(P0)) == sent and states()[0].close_all_sent_date is None
 
 
 # ── 盤後彙整 ─────────────────────────────────────────────────────────

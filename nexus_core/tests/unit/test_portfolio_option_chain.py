@@ -143,7 +143,9 @@ async def test_get_option_chain_mid_iv_uses_centralized_option_chain() -> None:
         assert iv == pytest.approx(0.3)
         assert bid == pytest.approx(4.9)
         assert ask == pytest.approx(5.1)
-        mock_chain.assert_awaited_once_with("AAPL", "2026-07-20", prune_pct=None)
+        mock_chain.assert_awaited_once_with(
+            "AAPL", "2026-07-20", prune_pct=None, force_live=False
+        )
 
     with patch(
         "market_analysis.portfolio.get_option_chain",
@@ -184,3 +186,16 @@ async def test_get_option_chain_quote_normalises_opt_type(
 
     assert quote["mid"] == pytest.approx(expected_mid)
     assert quote["source"] == expected_source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kwargs,expected", [({}, False), ({"force_live": True}, True)])
+async def test_get_option_chain_quote_force_live_passthrough(
+    kwargs: dict, expected: bool
+) -> None:
+    chain = AsyncMock(return_value=None)
+    with patch("market_analysis.portfolio.get_option_chain", chain):
+        await get_option_chain_quote("AAPL", "2026-07-20", 150.0, "call", **kwargs)
+    chain.assert_awaited_once_with(
+        "AAPL", "2026-07-20", prune_pct=None, force_live=expected
+    )

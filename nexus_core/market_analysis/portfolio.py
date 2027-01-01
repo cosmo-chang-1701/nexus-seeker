@@ -711,12 +711,13 @@ async def refresh_portfolio_greeks(
 
 
 async def get_option_chain_quote(
-    symbol: Any, expiry: Any, strike: Any, opt_type: Any
+    symbol: Any, expiry: Any, strike: Any, opt_type: Any, force_live: bool = False
 ) -> Dict[str, Any]:
     """回傳單一合約報價 `{mid, iv, bid, ask, source}`。
 
     source 為 "MID" | "ASK_HALF" | "MISSING"（見 resolve_option_mid）；找不到
     合約、opt_type 非 call／put（不分大小寫）或例外時 mid=0.0、source="MISSING"。
+    force_live=True 時略過 Edge Snapshot 與 60 秒快取（見 get_option_chain）。
     """
     missing: Dict[str, Any] = {
         "mid": 0.0,
@@ -729,7 +730,9 @@ async def get_option_chain_quote(
     if side not in ("call", "put"):
         return missing
     try:
-        opt_chain = await get_option_chain(symbol, expiry, prune_pct=None)
+        opt_chain = await get_option_chain(
+            symbol, expiry, prune_pct=None, force_live=force_live
+        )
         if opt_chain is None:
             return missing
         chain = opt_chain.calls if side == "call" else opt_chain.puts

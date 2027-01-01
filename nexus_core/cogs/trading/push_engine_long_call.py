@@ -18,6 +18,11 @@
 - 今日已排定平倉且首輪執行窗未結束時，不另發排程類出場卡、也不再排程。
 - 未確認送達的平倉決策保留到當日結束前逐輪重送（不因下一輪規則不再成立而消失），
   直到送達、頻道關閉或確認部位已不在；盤後仍送不出的即時 `CLOSE_ALL` 改排次一交易日。
+- 排程平倉只有確認送達才改狀態：P0 頻道關閉時列維持未結案，逾期補發不設回看上限，
+  重開後送出。
+- 全數平倉指示（即時出場卡、排程執行卡、逾期補發卡）送達後記於狀態列；部位仍登記時，
+  次一交易日起每日一張 P0，直到結案（連續兩次確認不存在）。同日已有其他全數平倉卡不重複。
+- 持倉合約報價先即時抓取，失敗才回退一般路徑（可讀 Edge Snapshot）。
 - `run_exits` 僅正規交易時段，每合約約 30 分鐘評估一次，未確認送達者下一輪重試；盤中
   沒有 RTH 收盤價，結構失效僅在 `run_verify`（收盤後驗證視窗）判定。
 - 市場資料載入有單一項目與整階段時限；缺值一律為 None，不補 0。
@@ -152,10 +157,10 @@ TICK_SPACING = timedelta(minutes=5)
 TICK_LOAD_BUDGET_SECONDS: float = 90.0
 LOAD_TIMEOUT_SECONDS: float = 20.0
 MAX_PAIN_MAX_AGE_SECONDS: float = 4 * 3600
-# 逾期排程回看日曆天數（仍持有者每日補發）
-OVERDUE_LOOKBACK_DAYS = 30
 # 連續幾次成功同步確認部位不存在才結案
 ABSENT_SYNCS_TO_CLOSE = 2
+# 查詢未結案排程時涵蓋任何執行日
+_ANY_DATE = "9999-12-31"
 EVENT_LONG_CALL_ENTRY = "LONG_CALL_ENTRY"
 # 進場：每輪最多評估的標的數、整階段時限、單一快照時限（不短於快照自身的預算）
 ENTRY_MAX_SYMBOLS_PER_TICK = 8
@@ -322,6 +327,7 @@ class LongCallPhase:
             await self._run_overdue(tick, snapshot)
         except Exception:
             logger.exception("[LongCall] 逾期排程處理失敗")
+        await self._run_unclosed(tick, snapshot, enabled)
 
     async def run_verify(self, tick: _Tick) -> None:
         """收盤後驗證：呼叫端保證位於盤後驗證視窗內。"""
@@ -336,7 +342,10 @@ class LongCallPhase:
         action: push_state.ScheduledAction,
         stage: LongCallActionStage,
     ) -> bool:
-        """排程平倉的提醒／執行卡；回傳 False 代表尚未處理完成、視窗內須重試。"""
+        """排程平倉的提醒／執行卡；回傳 False 代表尚未處理完成、視窗內須重試。
+
+        只有確認送達才改排程狀態：頻道關閉時不送卡、列維持未結案，重開後補發。
+        """
         reminder = stage == "REMINDER"
         done_status = (
             push_state.ACTION_STATUS_REMINDED
@@ -370,6 +379,8 @@ class LongCallPhase:
                     return False
                 await self._cancel(tick, action)
                 return True
+            if not await self._p0_enabled(action.user_id):
+                return False
             card = build_long_call_action_card(
                 stage=stage,
                 contract=action.symbol,
@@ -393,6 +404,13 @@ class LongCallPhase:
                 event_kind=EVENT_LONG_CALL_ACTION,
             ):
                 return False
+            try:
+                if not await self.host._was_delivered(key):
+                    return False
+            except Exception:
+                return False
+        if not reminder and not await self._note_action_close_all(tick, action):
+            return False
         await push_state.update_action_status(action.id, done_status)
         return True
 
@@ -493,13 +511,13 @@ class LongCallPhase:
                     claimed.add(candidates[0])
                     await self._attribute(row, positions[candidates[0]], unconverted)
             elif row.contract not in positions:
-                await self._note_absent(grouping, row)
+                await self._note_absent(tick, grouping, row)
 
         for row in opened:
             if row.contract in positions:
                 self._absent.pop(row.id, None)
             else:
-                await self._note_absent(grouping, row)
+                await self._note_absent(tick, grouping, row)
 
         for code, position in positions.items():
             if code in open_codes or code in claimed:
@@ -551,7 +569,7 @@ class LongCallPhase:
             return True
 
     async def _note_absent(
-        self, grouping: LongCallGrouping, row: LongCallState
+        self, tick: _Tick, grouping: LongCallGrouping, row: LongCallState
     ) -> None:
         if not _absence_known(grouping, row.user_id, row.underlying):
             self._absent.pop(row.id, None)
@@ -561,11 +579,27 @@ class LongCallPhase:
             self._absent[row.id] = count
             return
         try:
+            # 先取消排程再結案：取消失敗時列保持未結案，下一輪重試
+            await self._cancel_open_actions(tick, row.user_id, row.contract)
             await long_call_state.close_long_call(row.id)
         except Exception as exc:
             logger.warning(f"[LongCall] 結案 {row.contract} 失敗: {exc}")
             return
         self._absent.pop(row.id, None)
+
+    async def _cancel_open_actions(
+        self, tick: _Tick, user_id: int, contract: str
+    ) -> None:
+        """取消該合約所有未結案排程（含今日與未來），避免套到重新登記的部位。"""
+        actions = await asyncio.to_thread(
+            push_state.get_open_actions_before,
+            MODE,
+            push_state.ACTION_LONG_CALL_CLOSE,
+            _ANY_DATE,
+        )
+        for action in actions:
+            if action.user_id == user_id and action.symbol == contract:
+                await self._cancel(tick, action)
 
     # ── 評估 ─────────────────────────────────────────────────────────
     def _is_due(self, tick: _Tick, key: tuple[int, str]) -> bool:
@@ -652,10 +686,18 @@ class LongCallPhase:
             if tick.quote_dates.get(symbol) == tick.trade_date
             else None
         )
+        # 內層時限略短於 _guarded，讓快照回退先於外層逾時結束
+        mark_budget = 0.95 * min(
+            deadline - asyncio.get_running_loop().time(), LOAD_TIMEOUT_SECONDS
+        )
         mark = await self._guarded(
             f"{symbol} 合約報價",
             lambda: load_contract_mark(
-                symbol, position.expiry, position.strike, position.entry_premium
+                symbol,
+                position.expiry,
+                position.strike,
+                position.entry_premium,
+                mark_budget,
             ),
             deadline,
         )
@@ -937,6 +979,22 @@ class LongCallPhase:
                         _schedule_window(tick.now_et),
                     )
                 return "UNDELIVERED"
+        if (
+            decision.action == "CLOSE_ALL"
+            and not decision.schedule_next_first_round
+            and state.close_all_sent_date is None
+        ):
+            try:
+                # 只認即時版送達；排程版由排程執行卡起算
+                if await self.host._was_delivered(
+                    now_key
+                ) and not await self._record_close_all(
+                    state, tick.date_text, "\n".join(decision.reasons)
+                ):
+                    return "UNDELIVERED"
+            except Exception as exc:
+                logger.warning(f"[LongCall] 確認 {code} 平倉卡送達失敗: {exc}")
+                return "UNDELIVERED"
         if decision.action == "CLOSE_HALF" and state.partial_notified_date is None:
             try:
                 # 頻道關閉時兩者皆為 False：不記分批日
@@ -1088,24 +1146,205 @@ class LongCallPhase:
         )
         return await self.host._settle_send(user_id, key, gate, notif_channel, priority)
 
+    # ── 全數平倉指示送達後 ───────────────────────────────────────────
+    async def _p0_enabled(self, user_id: int) -> bool:
+        """P0 頻道是否開啟；讀取失敗視為不可送（保留待辦、下一輪重試）。"""
+        from cogs.trading import push_engine_dry_run as host_mod
+
+        try:
+            return bool(
+                await host_mod.is_channel_enabled(user_id, "push_engine_p0_risk")
+            )
+        except Exception as exc:
+            logger.warning(f"[LongCall] 讀取使用者 {user_id} 頻道開關失敗: {exc}")
+            return False
+
+    async def _record_close_all(
+        self, state: LongCallState, trade_date: str, reason: str
+    ) -> bool:
+        """只記本模組部位（`CARD`）；無卡部位不起算每日提醒，視為完成。"""
+        if state.source != long_call_state.SOURCE_CARD:
+            return True
+        try:
+            await long_call_state.record_close_all_sent(state.id, trade_date, reason)
+        except Exception as exc:
+            logger.warning(f"[LongCall] 記錄平倉指示送達失敗，下一輪重試: {exc}")
+            return False
+        return True
+
+    async def _note_action_close_all(
+        self, tick: _Tick, action: push_state.ScheduledAction
+    ) -> bool:
+        """排程執行卡送達後記錄；找不到狀態列或讀寫失敗回 False（排程列保持未結案）。"""
+        try:
+            rows = await asyncio.to_thread(
+                long_call_state.get_open_long_calls, action.user_id, MODE
+            )
+        except Exception as exc:
+            logger.warning(f"[LongCall] 讀取狀態表失敗，下一輪重試: {exc}")
+            return False
+        matches = [r for r in rows if r.contract == action.symbol]
+        if not matches:
+            logger.warning(f"[LongCall] {action.symbol} 查無狀態列，排程暫不結案")
+            return False
+        for row in matches:
+            if not await self._record_close_all(
+                row, tick.date_text, action.reason or ""
+            ):
+                return False
+        return True
+
+    async def _close_card_today(
+        self, tick: _Tick, user_id: int, contract: str
+    ) -> Optional[bool]:
+        """今日是否已送達（或首輪窗內仍將送達）全數平倉卡；讀取失敗回 None。"""
+        pending = await self._todays_close_open(tick, user_id, contract)
+        if pending is None or pending:
+            return pending
+        day = tick.date_text
+        tail = f"{user_id}_{contract}"
+        keys = [
+            f"push_live_long_call_exit_{tail}_CLOSE_ALL_SCHED_{day}",
+            f"push_live_long_call_exit_{tail}_CLOSE_ALL_NOW_{day}",
+            f"push_live_long_call_overdue_{tail}_{day}",
+            f"push_live_long_call_unclosed_{tail}_{day}",
+        ]
+        statuses = (
+            push_state.ACTION_STATUS_PENDING,
+            push_state.ACTION_STATUS_REMINDED,
+            push_state.ACTION_STATUS_EXECUTED,
+            push_state.ACTION_STATUS_CANCELLED,
+        )
+        try:
+            actions = await asyncio.to_thread(
+                push_state.get_actions_for_date, MODE, day, statuses
+            )
+            keys.extend(
+                f"push_live_long_call_execution_{user_id}_{a.id}_{day}"
+                for a in actions
+                if a.user_id == user_id
+                and a.symbol == contract
+                and a.action_kind == push_state.ACTION_LONG_CALL_CLOSE
+            )
+            for key in keys:
+                if await self.host._was_delivered(key):
+                    return True
+        except Exception as exc:
+            logger.warning(f"[LongCall] 無法確認今日平倉卡，下一輪重試: {exc}")
+            return None
+        return False
+
+    async def _run_unclosed(
+        self, tick: _Tick, snapshot: _Snapshot, enabled: set[int]
+    ) -> None:
+        """平倉指示已送達、部位仍登記：每交易日一張 P0，直到移除登記。"""
+        if snapshot.states is None:
+            return
+        for user_id, book in snapshot.grouping.books.items():
+            if user_id not in enabled:
+                continue
+            for position in book.positions:
+                state = snapshot.state_for(user_id, _code(position))
+                if (
+                    state is None
+                    or state.source != long_call_state.SOURCE_CARD
+                    or state.close_all_sent_date is None
+                ):
+                    continue
+                # 送達當日不重複
+                if state.close_all_sent_date >= tick.date_text:
+                    continue
+                try:
+                    await self._send_unclosed(
+                        tick,
+                        user_id,
+                        position,
+                        state,
+                        position.symbol in book.short_call_symbols,
+                    )
+                except Exception:
+                    logger.exception(
+                        f"[LongCall] 使用者 {user_id} {_code(position)} 未平倉提醒失敗"
+                    )
+
+    async def _send_unclosed(
+        self,
+        tick: _Tick,
+        user_id: int,
+        position: LongCallPosition,
+        state: LongCallState,
+        has_short: bool,
+    ) -> None:
+        code = _code(position)
+        # 本日出場評估尚未輪到者先等，避免與隨後的出場卡重複
+        attempted: Optional[datetime] = self._attempted.get((user_id, code))
+        if attempted is None or attempted.date() != tick.trade_date:
+            return
+        held = self._undelivered.get((user_id, code))
+        if held is not None and held.decision.action == "CLOSE_ALL":
+            return
+        if not await self._p0_enabled(user_id):
+            return
+        if await self._close_card_today(tick, user_id, code) is not False:
+            return
+        decision = LongCallExitDecision(
+            "CLOSE_ALL",
+            position.contracts,
+            (
+                f"{state.close_all_sent_date} 已送出全數平倉指示，部位仍在登記中",
+                "請平倉；成交後以 /remove_trade 移除登記即停止本每日提醒",
+                *(state.close_all_reason or "").splitlines(),
+            ),
+            False,
+        )
+        await self._send_p0_exit(
+            tick,
+            user_id,
+            position,
+            decision,
+            f"push_live_long_call_unclosed_{user_id}_{code}_{tick.date_text}",
+            has_short,
+        )
+
+    async def _send_p0_exit(
+        self,
+        tick: _Tick,
+        user_id: int,
+        position: LongCallPosition,
+        decision: LongCallExitDecision,
+        key: str,
+        has_short: bool,
+    ) -> bool:
+        card = build_long_call_exit_card(
+            decision,
+            contract=_code(position),
+            generated_at=tick.now_et,
+            has_short_call=has_short,
+        )
+        assert isinstance(card, P0CardPayload)
+        return await self._send(
+            tick,
+            user_id,
+            position.symbol,
+            key,
+            priority="P0",
+            kind="EXIT",
+            notif_channel="push_engine_p0_risk",
+            embed=build_push_p0_embed(card),
+            payload=card.to_dict(),
+            reasons=decision.reasons,
+            event_kind=EVENT_LONG_CALL_EXIT,
+        )
+
     # ── 逾期排程 ─────────────────────────────────────────────────────
     async def _run_overdue(self, tick: _Tick, snapshot: _Snapshot) -> None:
-        def _read() -> list[push_state.ScheduledAction]:
-            statuses = (
-                push_state.ACTION_STATUS_PENDING,
-                push_state.ACTION_STATUS_REMINDED,
-            )
-            found: list[push_state.ScheduledAction] = []
-            for back in range(1, OVERDUE_LOOKBACK_DAYS + 1):
-                day = (tick.trade_date - timedelta(days=back)).isoformat()
-                found.extend(
-                    a
-                    for a in push_state.get_actions_for_date(MODE, day, statuses)
-                    if a.action_kind == push_state.ACTION_LONG_CALL_CLOSE
-                )
-            return found
-
-        actions = await asyncio.to_thread(_read)
+        # 不設回看上限：頻道關閉期間累積的排程，重開後仍須補發
+        actions = await asyncio.to_thread(
+            push_state.get_open_actions_before,
+            MODE,
+            push_state.ACTION_LONG_CALL_CLOSE,
+            tick.date_text,
+        )
         if not actions:
             return
         grouped: dict[tuple[int, str], list[push_state.ScheduledAction]] = {}
@@ -1142,44 +1381,39 @@ class LongCallPhase:
                 await self._cancel(tick, action)
             return
         self._overdue_absent.pop((user_id, code), None)
-        # 今日的全數平倉 P0 已送達即涵蓋本次補發
-        for suffix in ("SCHED", "NOW"):
-            exit_key = f"push_live_long_call_exit_{user_id}_{code}_CLOSE_ALL_{suffix}_{tick.date_text}"
-            if await self.host._was_delivered(exit_key):
-                return
-        key = f"push_live_long_call_overdue_{user_id}_{code}_{tick.date_text}"
-        if await self.host._was_delivered(key):
-            return
         latest = max(actions, key=lambda a: a.execute_trade_date)
-        decision = LongCallExitDecision(
-            "CLOSE_ALL",
-            position.contracts,
-            (
-                f"逾期未處理：原訂 {latest.execute_trade_date} 首輪窗平倉，部位仍在登記中",
-                *(latest.reason or "").splitlines(),
-            ),
-            False,
-        )
-        card = build_long_call_exit_card(
-            decision,
-            contract=code,
-            generated_at=tick.now_et,
-            has_short_call=has_short,
-        )
-        assert isinstance(card, P0CardPayload)
-        await self._send(
-            tick,
-            user_id,
-            position.symbol,
-            key,
-            priority="P0",
-            kind="EXIT",
-            notif_channel="push_engine_p0_risk",
-            embed=build_push_p0_embed(card),
-            payload=card.to_dict(),
-            reasons=decision.reasons,
-            event_kind=EVENT_LONG_CALL_EXIT,
-        )
+        key = f"push_live_long_call_overdue_{user_id}_{code}_{tick.date_text}"
+        if not await self.host._was_delivered(key):
+            if not await self._p0_enabled(user_id):
+                return
+            # 今日已有全數平倉卡（或首輪窗仍將送達）即涵蓋本次補發
+            if await self._close_card_today(tick, user_id, code) is not False:
+                return
+            decision = LongCallExitDecision(
+                "CLOSE_ALL",
+                position.contracts,
+                (
+                    f"逾期未處理：原訂 {latest.execute_trade_date} 首輪窗平倉，部位仍在登記中",
+                    *(latest.reason or "").splitlines(),
+                ),
+                False,
+            )
+            if not await self._send_p0_exit(
+                tick, user_id, position, decision, key, has_short
+            ):
+                return
+            if not await self.host._was_delivered(key):
+                return
+        # 送達後改由每日未平倉提醒接手；狀態未知時排程保持未結案、明日再補發
+        state = snapshot.state_for(user_id, code)
+        if state is None or not await self._record_close_all(
+            state, tick.date_text, latest.reason or ""
+        ):
+            return
+        for action in actions:
+            await push_state.update_action_status(
+                action.id, push_state.ACTION_STATUS_EXECUTED
+            )
 
     async def _cancel(self, tick: _Tick, action: push_state.ScheduledAction) -> None:
         """部位確定已不在：取消排程並記錄。"""
