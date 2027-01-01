@@ -11,7 +11,7 @@ import math
 import numbers
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Optional
 
@@ -43,6 +43,9 @@ _STOPPED_OUT_NOTE = (
 )
 _STOPPED_OUT_HEADLINE = "今日已記錄停損觸價，停損保護狀態待確認"
 
+# 只出現在「停損單須全部撤銷」警示的字樣
+_CANCEL_ALL_PHRASES: tuple[str, ...] = ("請立即撤單", "請撤銷停損單", "一張都不保留")
+
 _STOP_ORDER_TYPES: frozenset[str] = frozenset(
     {"STOP", "STOP_LIMIT", "TRAILING_STOP_USD", "TRAILING_STOP_PCT"}
 )
@@ -64,7 +67,9 @@ class StopAuditKind(str, Enum):
     PROTECTED = "PROTECTED"
     NOT_REQUIRED = "NOT_REQUIRED"
     MISSING = "MISSING"
-    WRONG_QUANTITY = "WRONG_QUANTITY"
+    OVER_QUANTITY = "OVER_QUANTITY"
+    UNDER_QUANTITY = "UNDER_QUANTITY"
+    ORPHAN = "ORPHAN"
     MULTIPLE_ORDERS = "MULTIPLE_ORDERS"
     WRONG_TYPE = "WRONG_TYPE"
     BELOW_FLOOR = "BELOW_FLOOR"
@@ -77,11 +82,35 @@ class StopAuditResult:
 
     `required_shares` 為應受停損單保護的整股數，無法推得時為 None；
     `unprotected_fraction` 為無法掛單的零股（/add_order 僅接受整股）。
+    `held_shares`、`ordered_shares`、`covered_shares`（Covered Call 備兌）單位皆為股，
+    無法推得時為 None；`order_count` 為仍可能有效的停損類賣單張數。
     """
 
     kind: StopAuditKind
     required_shares: Optional[float]
     unprotected_fraction: float = 0.0
+    held_shares: Optional[float] = None
+    ordered_shares: Optional[float] = None
+    covered_shares: float = 0.0
+    order_count: int = 0
+
+
+# 停損單股數一致性異常；長期持有部位的 MISSING 僅屬 P2，其餘一律 P0
+P0_STOP_KINDS: frozenset[StopAuditKind] = frozenset(
+    {
+        StopAuditKind.OVER_QUANTITY,
+        StopAuditKind.UNDER_QUANTITY,
+        StopAuditKind.MULTIPLE_ORDERS,
+        StopAuditKind.ORPHAN,
+    }
+)
+_ANOMALY_TEXT: dict[StopAuditKind, tuple[str, str]] = {
+    StopAuditKind.OVER_QUANTITY: ("超掛", "賣出超過持股，有開裸空或拒單風險"),
+    StopAuditKind.UNDER_QUANTITY: ("少掛", "部位裸露"),
+    StopAuditKind.MISSING: ("漏掛", "部位裸露"),
+    StopAuditKind.MULTIPLE_ORDERS: ("重複單", "違反單券一用"),
+    StopAuditKind.ORPHAN: ("殘留單", "請立即撤單"),
+}
 
 
 def _finite(value: object) -> Optional[float]:
@@ -152,6 +181,55 @@ def _split_shares(value: float) -> tuple[float, float]:
     return whole, fraction if fraction > QUANTITY_TOLERANCE else 0.0
 
 
+def short_call_contracts(rows: object, trade_date: date) -> Optional[dict[str, float]]:
+    """各標的未到期的賣出 Call 口數；任何無法解析的列回 None（整體未知）。"""
+    if not isinstance(rows, (list, tuple)):
+        return None
+    result: dict[str, float] = {}
+    for row in rows:
+        try:
+            symbol = str(row[1] or "").upper()
+            opt_type = str(row[2] or "").lower()
+            expiry_raw = row[4]
+            quantity = float(row[6])
+        except (IndexError, TypeError, KeyError, ValueError):
+            return None
+        if opt_type != "call":
+            continue
+        if not symbol or not math.isfinite(quantity):
+            return None
+        if quantity >= 0:
+            continue
+        try:
+            # 已到期而未歸檔的列不再備兌任何股數
+            if date.fromisoformat(str(expiry_raw)[:10]) < trade_date:
+                continue
+        except ValueError:
+            pass
+        result[symbol] = result.get(symbol, 0.0) - quantity
+    return result
+
+
+def contract_count(
+    contracts: Optional[Mapping[str, float]], symbol: str
+) -> Optional[int]:
+    """未到期賣出 Call 口數；口數表未知或非整數口回 None（應保護股數無法確認）。"""
+    if contracts is None:
+        return None
+    value = contracts.get(symbol, 0.0)
+    return int(value) if value.is_integer() else None
+
+
+def stop_sell_symbols(orders: Sequence[Mapping[str, Any]]) -> set[str]:
+    """委託中帶有停損類賣單（side 非明確 BUY）的標的。"""
+    return {
+        str(order.get("symbol") or "").strip().upper()
+        for order in orders
+        if str(order.get("order_type") or "").upper() in _STOP_ORDER_TYPES
+        and str(order.get("side") or "").strip().upper() != "BUY"
+    } - {""}
+
+
 def audit_overnight_stop(
     symbol: str,
     shares: Optional[float],
@@ -163,34 +241,42 @@ def audit_overnight_stop(
 ) -> StopAuditResult:
     """稽核隔夜是否恰有一張數量正確、未失效的 STOP MARKET (GTC_90) 賣單。
 
-    `orders` 可混有其他標的，本函式自行過濾。
-    應保護股數 = floor(持股 − 100 × 賣出 Call 口數)，零股另記；不足一股回 `NOT_REQUIRED`。
+    `orders` 可混有其他標的，本函式自行過濾。空頭部位（持股 < 0）不適用。
+    應保護股數 = floor(持股 − 100 × 賣出 Call 口數)，零股另記、不要求掛單。
     停損類委託只有 side 明確為 BUY 才忽略，方向空白或不明視為可能有效。
-    有效單之外若還有任何未確定失效的停損類賣單，回 `MULTIPLE_ORDERS`。
+    依序判定：重複單（有效單之外若還有任何未確定失效的停損類賣單亦屬之）、
+    殘留單（持股 0）、超掛（含無須保護卻仍掛單）、漏掛、少掛。
     有效單恰一張時，停損價須為有限正值（否則 `UNKNOWN`），且不得低於 `price_floor`。
     """
     held = _finite(shares)
     if held is None:
         return StopAuditResult(StopAuditKind.UNKNOWN, None)
-    if held <= QUANTITY_TOLERANCE:
-        return StopAuditResult(StopAuditKind.NOT_REQUIRED, 0.0)
-    contracts = _finite(short_call_contracts)
-    if contracts is None or contracts < 0 or not contracts.is_integer():
-        return StopAuditResult(StopAuditKind.UNKNOWN, None)
-    required, fraction = _split_shares(held - SHARES_PER_CALL_CONTRACT * contracts)
-    if required <= 0:
-        return StopAuditResult(StopAuditKind.NOT_REQUIRED, 0.0, fraction)
+    if held < -QUANTITY_TOLERANCE:
+        return StopAuditResult(StopAuditKind.NOT_REQUIRED, 0.0, held_shares=held)
+    holding = held > QUANTITY_TOLERANCE
+    required, fraction, covered = 0.0, 0.0, 0.0
+    if holding:
+        contracts = _finite(short_call_contracts)
+        if contracts is None or contracts < 0 or not contracts.is_integer():
+            return StopAuditResult(StopAuditKind.UNKNOWN, None, held_shares=held)
+        covered = SHARES_PER_CALL_CONTRACT * contracts
+        required, fraction = _split_shares(held - covered)
+
+    ordered: Optional[float] = None
+    order_count = 0
 
     def result(kind: StopAuditKind) -> StopAuditResult:
-        return StopAuditResult(kind, required, fraction)
+        return StopAuditResult(
+            kind, required, fraction, held, ordered, covered, order_count
+        )
 
     target = symbol.strip().upper()
     if not target or orders is None:
         return result(StopAuditKind.UNKNOWN)
 
     live: list[Mapping[str, Any]] = []
+    other_active: list[Mapping[str, Any]] = []
     has_other_stop = False
-    has_active_other = False
     for order in orders:
         if not isinstance(order, Mapping):
             return result(StopAuditKind.UNKNOWN)
@@ -213,11 +299,25 @@ def audit_overnight_stop(
         else:
             has_other_stop = True
             if not _is_clearly_dead(order.get("created_at"), now_utc):
-                has_active_other = True
+                other_active.append(order)
 
-    if len(live) > 1 or (live and has_active_other):
+    active = live + other_active
+    order_count = len(active)
+    quantities = [_finite(order.get("quantity")) for order in active]
+    if all(q is not None for q in quantities):
+        ordered = sum(q for q in quantities if q is not None)
+
+    if len(live) > 1 or (live and other_active):
         return result(StopAuditKind.MULTIPLE_ORDERS)
+    if not holding:
+        return result(StopAuditKind.ORPHAN if active else StopAuditKind.NOT_REQUIRED)
+    if required <= 0:
+        return result(
+            StopAuditKind.OVER_QUANTITY if active else StopAuditKind.NOT_REQUIRED
+        )
     if not live:
+        # 非有效停損單不計入委託股數
+        ordered, order_count = 0.0, 0
         return result(
             StopAuditKind.WRONG_TYPE if has_other_stop else StopAuditKind.MISSING
         )
@@ -226,8 +326,12 @@ def audit_overnight_stop(
     stop = _price(live[0].get("stop_price"))
     if quantity is None or stop is None:
         return result(StopAuditKind.UNKNOWN)
-    if abs(quantity - required) > QUANTITY_TOLERANCE:
-        return result(StopAuditKind.WRONG_QUANTITY)
+    if quantity <= QUANTITY_TOLERANCE:
+        return result(StopAuditKind.MISSING)
+    if quantity - required > QUANTITY_TOLERANCE:
+        return result(StopAuditKind.OVER_QUANTITY)
+    if required - quantity > QUANTITY_TOLERANCE:
+        return result(StopAuditKind.UNDER_QUANTITY)
     if price_floor is not None:
         floor = _price(price_floor)
         if floor is None:
@@ -235,6 +339,61 @@ def audit_overnight_stop(
         if stop < floor - PRICE_TOLERANCE:
             return result(StopAuditKind.BELOW_FLOOR)
     return result(StopAuditKind.PROTECTED)
+
+
+def anomaly_kind(result: StopAuditResult) -> Optional[StopAuditKind]:
+    """股數一致性異常類別；非有效停損單視為漏掛。非異常（含無法確認）回 None。"""
+    if result.kind is StopAuditKind.WRONG_TYPE:
+        return StopAuditKind.MISSING
+    return result.kind if result.kind in _ANOMALY_TEXT else None
+
+
+def _cancel_all_text(held_shares: Optional[float]) -> str:
+    """無股數需要保護（`held_shares` 單位：股）時的全部撤單指示。"""
+    if held_shares is not None and held_shares <= QUANTITY_TOLERANCE:
+        reason = "持倉 0 股"
+    else:
+        reason = "持股已全數由 Covered Call 備兌或不足一股"
+    return f"{reason}，請撤銷該標的全部停損單（一張都不保留）"
+
+
+def stop_anomaly_line(
+    symbol: str,
+    kind: StopAuditKind,
+    held_shares: float,
+    required_shares: float,
+    ordered_shares: Optional[float],
+    *,
+    covered_shares: float = 0.0,
+    order_count: int = 0,
+    long_term: bool = False,
+) -> str:
+    """單一異常的摘要行（股數單位：股；差異 = 委託 − 應掛）。"""
+    label, risk = _ANOMALY_TEXT[kind]
+    priority = "P2" if long_term and kind not in P0_STOP_KINDS else "P0"
+    if kind is StopAuditKind.MULTIPLE_ORDERS:
+        label = f"{label}：{order_count} 張｜"
+        if required_shares <= QUANTITY_TOLERANCE:
+            risk = f"{risk}，{_cancel_all_text(held_shares)}"
+    else:
+        label = f"{label}："
+    required = f"應掛 {_number_text(required_shares)} 股"
+    if covered_shares > 0:
+        required += f"（已扣除備兌 {_number_text(covered_shares)} 股）"
+    value = _finite(ordered_shares)
+    if value is None:
+        ordered = "委託股數無法讀取"
+    else:
+        diff = value - required_shares
+        sign = "+" if diff > QUANTITY_TOLERANCE else ""
+        diff_text = (
+            "0" if abs(diff) <= QUANTITY_TOLERANCE else sign + _number_text(diff)
+        )
+        ordered = f"委託 {_number_text(value)} 股（差 {diff_text}）"
+    return (
+        f"[{priority}] {symbol}｜{label}持倉 {_number_text(held_shares)} 股／"
+        f"{required}／{ordered}｜{risk}"
+    )
 
 
 def rehang_price_floor(
@@ -378,7 +537,9 @@ def build_gap_data_missing_notice(symbol: str) -> tuple[str, ...]:
 
 _AUDIT_HEADLINES: dict[StopAuditKind, str] = {
     StopAuditKind.MISSING: "找不到停損賣單",
-    StopAuditKind.WRONG_QUANTITY: "停損單股數與應保護股數不符",
+    StopAuditKind.OVER_QUANTITY: "停損單股數超過應保護股數",
+    StopAuditKind.UNDER_QUANTITY: "停損單股數少於應保護股數",
+    StopAuditKind.ORPHAN: "持倉為 0 但仍有停損單",
     StopAuditKind.MULTIPLE_ORDERS: "同時存在多張停損單",
     StopAuditKind.WRONG_TYPE: "只有當日、已逾期、非市價型或買賣方向不明的停損單，無法保護隔夜部位",
     StopAuditKind.BELOW_FLOOR: "停損價低於下限",
@@ -395,6 +556,8 @@ def build_overnight_audit_alert(
 ) -> tuple[str, ...]:
     """隔夜停損稽核警示；`PROTECTED` 與 `NOT_REQUIRED` 回傳空 tuple。
 
+    殘留單與無須保護卻仍掛單者只要求撤單，不給掛回指示。
+
     `stopped_out`（當日已記錄停損觸價且未重新掛單）時，登記單即使相符也要警示。
     """
     if result.kind is StopAuditKind.NOT_REQUIRED:
@@ -404,6 +567,22 @@ def build_overnight_audit_alert(
         headline = _STOPPED_OUT_HEADLINE
     if headline is None:
         return ()
+    if result.kind is StopAuditKind.ORPHAN:
+        return (
+            f"{symbol} 隔夜停損稽核：{_AUDIT_HEADLINES[result.kind]}",
+            "請立即撤單，並以 /remove_order 刪除系統登記的委託單",
+        )
+    if result.kind is StopAuditKind.MULTIPLE_ORDERS and result.required_shares == 0:
+        return (
+            f"{symbol} 隔夜停損稽核：{headline}",
+            f"{_cancel_all_text(result.held_shares)}，"
+            "並以 /remove_order 刪除系統登記的委託單",
+        )
+    if result.kind is StopAuditKind.OVER_QUANTITY and result.required_shares == 0:
+        return (
+            f"{symbol} 隔夜停損稽核：{headline}",
+            "持股已全數由 Covered Call 備兌或不足一股，請撤銷停損單",
+        )
     return (
         f"{symbol} 隔夜停損稽核：{headline}",
         *((_STOPPED_OUT_NOTE,) if stopped_out else ()),
@@ -433,6 +612,7 @@ def merge_overnight_audit_alerts(
     """把多檔 `(標的, 單檔警示)` 合併成一張卡的行；共用指示只列一次。
 
     超出 `max_chars` 的標的不逐檔展開，但一律列出代號，不得省略。
+    共用的「僅保留一張」指示須排除停損單應全部撤銷的標的。
     """
     lines: list[str] = []
     overflow: list[str] = []
@@ -451,9 +631,15 @@ def merge_overnight_audit_alerts(
             f"{'、'.join(overflow)}"
         )
     if lines:
-        lines.extend(
-            note
-            for note in (_BELOW_PRICE_NOTE, _KEEP_ONE_NOTE)
-            if any(note in alert for _, alert in alerts)
-        )
+        cancel_all = [
+            symbol
+            for symbol, alert in alerts
+            if any(p in text for text in alert for p in _CANCEL_ALL_PHRASES)
+        ]
+        for note in (_BELOW_PRICE_NOTE, _KEEP_ONE_NOTE):
+            if not any(note in alert for _, alert in alerts):
+                continue
+            if note == _KEEP_ONE_NOTE and cancel_all:
+                note += f"（{'、'.join(cancel_all)} 除外：停損單須全部撤銷）"
+            lines.append(note)
     return tuple(lines)

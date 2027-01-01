@@ -379,7 +379,10 @@ async def test_share_reduction_then_rehang(h: Harness, m: Market) -> None:
     cog = h.new_cog()
     await tick(cog, m, at(WED, 10, 2, 30))
     text = card(h, AUDIT)
-    assert "停損單股數與應保護股數不符" in text and "應保護股數 60 股" in text
+    body = text.split("\n", 1)[1]
+    assert body.split("\n")[1].startswith("• [P0] NVDA｜超掛：持倉 60 股")
+    assert "委託 100 股（差 +40）" in text
+    assert "停損單股數超過應保護股數" in text and "應保護股數 60 股" in text
 
     h.mocks["notify"].reset_mock()
     h.delivered.clear()
@@ -465,6 +468,82 @@ async def test_row_resolves_when_shares_are_gone(h: Harness, m: Market) -> None:
     await tick(h.new_cog(), m, at(WED, 10, 2, 30))
     assert keys(h) == []
     assert state_of() is None
+
+
+@pytest.mark.parametrize(
+    ("trade_date", "remaining"), [("2026-12-01", None), (D, "DETECTED")]
+)
+async def test_excluded_washout_row_is_retired_only_from_prior_days(
+    h: Harness, m: Market, trade_date: str, remaining: Optional[str]
+) -> None:
+    h.holdings[1] = [stock_row("NVDA", 100.0)]
+    h.orders = []
+    await gap_stop_state.save_detected(1, MODE, "SPY", trade_date, 95.0, 90.0)
+    await gap_stop_state.save_detected(1, MODE, "NVDA", "2026-12-01", 95.0, 90.0)
+    await tick(h.new_cog(), m, at(WED, 10, 2, 30))
+    assert keys(h) == [AUDIT]
+    text = card(h, AUDIT)
+    assert "SPY" not in text
+    assert "NVDA" in text and "（跳空洗盤追蹤中）" in text
+    assert state_of("SPY") == remaining
+    assert state_of("NVDA") == "DETECTED"
+
+
+async def test_failed_washout_retirement_does_not_abort_the_audit(
+    h: Harness, m: Market
+) -> None:
+    h.holdings[1] = [stock_row("NVDA", 100.0)]
+    h.orders = []
+    for symbol in ("QQQ", "SPY"):
+        await gap_stop_state.save_detected(1, MODE, symbol, "2026-12-01", 95.0, 90.0)
+    with patch.object(
+        gap_stop_state, "set_washout_state", side_effect=RuntimeError("db")
+    ) as write:
+        await tick(h.new_cog(), m, at(WED, 10, 2, 30))
+    assert [c.args[2] for c in write.await_args_list] == ["QQQ", "SPY"]
+    assert "NVDA" in card(h, AUDIT)
+
+
+async def test_anomaly_summary_overflow_lists_every_symbol(
+    h: Harness, m: Market
+) -> None:
+    symbols = [f"S{i:02d}" for i in range(40)]
+    h.holdings[1] = [stock_row(symbol, 10.0) for symbol in symbols]
+    h.orders = []
+    await tick(h.new_cog(), m, at(WED, 10, 2, 30))
+    text = card(h, AUDIT)
+    listed = next(line for line in text.split("\n") if "檔停損異常：" in line)
+    detailed = [s for s in symbols if f"[P0] {s}｜" in text]
+    assert 0 < len(detailed) < len(symbols)
+    assert listed.split("：", 1)[1].split("、") == symbols[len(detailed) :]
+    assert "…" not in text
+
+
+@pytest.mark.parametrize("symbol", ["NVDA", "SPY", "QQQ", "BOXX"])
+async def test_orphan_order_without_holding(h: Harness, m: Market, symbol: str) -> None:
+    h.holdings[1] = []
+    h.orders = [order(symbol)]
+    await tick(h.new_cog(), m, at(WED, 10, 2, 30))
+    if symbol != "NVDA":
+        assert keys(h) == []
+        return
+    text = card(h, AUDIT)
+    assert "[P0] NVDA｜殘留單：持倉 0 股" in text and "掛回單一張" not in text
+
+
+async def test_long_term_wrong_quantity_is_p0_but_missing_stays_p2(
+    h: Harness, m: Market
+) -> None:
+    h.holdings[1] = [stock_row("NVDA", 60.0), stock_row("MSFT", 10.0)]
+    h.orders = [order(qty=100.0)]
+    m.slots = [
+        HoldingSlotRow("NVDA", 60.0, True),
+        HoldingSlotRow("MSFT", 10.0, True),
+    ]
+    await tick(h.new_cog(), m, at(WED, 10, 2, 30))
+    urgent, hold = card(h, AUDIT), card(h, HOLD)
+    assert "[P0] NVDA｜超掛" in urgent and "MSFT" not in urgent
+    assert "[P2] MSFT｜漏掛" in hold and "NVDA" not in hold
 
 
 # ── 觸價後的重掛指引 ─────────────────────────────────────────────────
@@ -663,6 +742,22 @@ async def test_post_close_minus3x_says_finish_the_exit(h: Harness, m: Market) ->
     text = card(h, VERIFY)
     assert "清倉尚未完成" in text and "請先完成出清" in text
     assert "掛回單一張" not in text and "請僅保留一張停損單" not in text
+
+
+@pytest.mark.parametrize("leftover", [True, False])
+async def test_post_close_minus3x_leftover_stop_asks_to_cancel(
+    h: Harness, m: Market, leftover: bool
+) -> None:
+    h.holdings[1] = []
+    h.orders = [order("SQQQ")] if leftover else []
+    h.add_action(1, symbol="SQQQ", kind=push_state.ACTION_MINUS3X_LIQUIDATE)
+    await tick(h.new_cog(), m, at(WED, 16, 17, 30))
+    if not leftover:
+        assert keys(h) == []
+        return
+    text = card(h, VERIFY)
+    assert "SQQQ 隔夜停損稽核：持倉為 0 但仍有停損單" in text and "請立即撤單" in text
+    assert "清倉尚未完成" not in text and "仍登記持股" not in text
 
 
 # ── 保護狀態凍結與備兌口數 ───────────────────────────────────────────

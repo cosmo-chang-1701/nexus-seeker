@@ -81,7 +81,10 @@ def test_builder_refuses_empty_symbol() -> None:
 
 
 async def test_stop_touch_sends_one_p0_card_per_day(h: Harness) -> None:
-    h.orders = [stop_order()]
+    h.orders = [
+        {**stop_order(), "validity": "GTC_90", "created_at": "2026-11-20 15:00:00"}
+    ]
+    h.holdings[1] = [stock_row("AAPL", 10.0)]
     h.prices["AAPL"] = 99.5
     cog = h.new_cog()
     await cog.run_tick(at(WED, 10, 0))
@@ -96,7 +99,10 @@ async def test_stop_touch_sends_one_p0_card_per_day(h: Harness) -> None:
 
 
 async def test_mark_failure_sends_nothing(h: Harness) -> None:
-    h.orders = [stop_order()]
+    h.orders = [
+        {**stop_order(), "validity": "GTC_90", "created_at": "2026-11-20 15:00:00"}
+    ]
+    h.holdings[1] = [stock_row("AAPL", 10.0)]
     h.prices["AAPL"] = 99.5
     h.mocks["mark_stopout"].side_effect = RuntimeError("write failed")
     await h.new_cog().run_tick(at(WED, 10, 0))
@@ -112,7 +118,10 @@ async def test_buy_side_stop_is_ignored(h: Harness) -> None:
 
 
 async def test_price_just_above_stop_sends_nothing(h: Harness) -> None:
-    h.orders = [stop_order()]
+    h.orders = [
+        {**stop_order(), "validity": "GTC_90", "created_at": "2026-11-20 15:00:00"}
+    ]
+    h.holdings[1] = [stock_row("AAPL", 10.0)]
     h.prices["AAPL"] = 100.01
     await h.new_cog().run_tick(at(WED, 10, 0))
     h.mocks["mark_stopout"].assert_not_called()

@@ -19,7 +19,7 @@ import logging
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Optional
 
 from cogs.embed_builders.push_engine_embeds import (
@@ -41,9 +41,11 @@ from market_analysis.push_engine.clock import (
 from market_analysis.push_engine.exits_positions import tier2_cc_lines
 from market_analysis.push_engine.gap_stop import (
     FirstBodyKind,
+    P0_STOP_KINDS,
     GapWashoutKind,
     StopAuditKind,
     StopAuditResult,
+    anomaly_kind,
     audit_overnight_stop,
     build_gap_data_missing_notice,
     build_gap_withdraw_notice,
@@ -52,9 +54,13 @@ from market_analysis.push_engine.gap_stop import (
     build_pending_rehang_notice,
     build_unfinished_exit_alert,
     confirm_first_15m_body,
+    contract_count,
     detect_gap_washout,
     merge_overnight_audit_alerts,
     rehang_price_floor,
+    short_call_contracts,
+    stop_anomaly_line,
+    stop_sell_symbols,
 )
 from market_analysis.push_engine.position_tiers import SLOT_EXCLUDED_SYMBOLS
 from market_analysis.push_engine.silence_gate import SignalRequest
@@ -78,6 +84,8 @@ TICK_SPACING = timedelta(minutes=5)
 GAP_QUOTE_MAX_AGE = timedelta(minutes=15)
 # 合併稽核卡逐檔內容的字數上限（超出者只列代號）
 AUDIT_CARD_MAX_CHARS = 3200
+# 稽核卡股數異常摘要的字數上限（超出者只列代號）
+AUDIT_SUMMARY_MAX_CHARS = 1600
 
 EVENT_GAP = "GAP_WASHOUT"
 EVENT_STOP_AUDIT = "OVERNIGHT_STOP"
@@ -155,54 +163,16 @@ def freeze_washout_protection(
     return replace(plan, upserts=tuple(upserts), new_ch4_meta=tuple(metas))
 
 
-def short_call_contracts(rows: object, trade_date: date) -> Optional[dict[str, float]]:
-    """各標的未到期的賣出 Call 口數；任何無法解析的列回 None（整體未知）。"""
-    if not isinstance(rows, (list, tuple)):
-        return None
-    result: dict[str, float] = {}
-    for row in rows:
-        try:
-            symbol = str(row[1] or "").upper()
-            opt_type = str(row[2] or "").lower()
-            expiry_raw = row[4]
-            quantity = float(row[6])
-        except (IndexError, TypeError, KeyError, ValueError):
-            return None
-        if opt_type != "call":
-            continue
-        if not symbol or not math.isfinite(quantity):
-            return None
-        if quantity >= 0:
-            continue
-        try:
-            # 已到期而未歸檔的列不再備兌任何股數
-            if date.fromisoformat(str(expiry_raw)[:10]) < trade_date:
-                continue
-        except ValueError:
-            pass
-        result[symbol] = result.get(symbol, 0.0) - quantity
-    return result
-
-
-def _contract_count(
-    contracts: Optional[Mapping[str, float]], symbol: str
-) -> Optional[int]:
-    """未到期賣出 Call 口數；口數表未知或非整數口回 None（應保護股數無法確認）。"""
-    if contracts is None:
-        return None
-    value = contracts.get(symbol, 0.0)
-    return int(value) if value.is_integer() else None
-
-
 def _universe(
-    held: Mapping[str, float], washouts: Mapping[str, gap_state.GapWashout]
+    held: Mapping[str, float],
+    washouts: Mapping[str, gap_state.GapWashout],
+    orders: Sequence[Mapping[str, Any]],
 ) -> set[str]:
-    """隔夜稽核對象：持有中的個股加上未結案追蹤列。"""
-    return {
-        symbol
-        for symbol, quantity in held.items()
-        if symbol not in SLOT_EXCLUDED_SYMBOLS and not quantity <= 0
-    } | set(washouts)
+    """隔夜稽核對象：持股、有停損賣單的標的與未結案追蹤列，扣除排除清單。"""
+    held_symbols = {s for s, quantity in held.items() if not quantity <= 0}
+    return (
+        held_symbols | stop_sell_symbols(orders) | set(washouts)
+    ) - SLOT_EXCLUDED_SYMBOLS
 
 
 def _finite(value: object) -> Optional[float]:
@@ -744,7 +714,7 @@ class GapStopPhase:
         result = audit_overnight_stop(
             symbol,
             quantity,
-            _contract_count(contracts, symbol),
+            contract_count(contracts, symbol),
             orders,
             tick.now_et.astimezone(timezone.utc),
         )
@@ -807,7 +777,7 @@ class GapStopPhase:
             result = audit_overnight_stop(
                 symbol,
                 shares,
-                _contract_count(contracts, symbol),
+                contract_count(contracts, symbol),
                 orders,
                 now_utc,
                 # 下限只對洗盤追蹤中的標的生效，其餘僅供卡片顯示
@@ -815,6 +785,8 @@ class GapStopPhase:
             )
             stopped_out = (
                 result.kind is not StopAuditKind.NOT_REQUIRED
+                # 已無持股者只需撤單，不給掛回指引
+                and not shares <= 0
                 and await self._unreplaced_stopout(tick, user_id, symbol, orders)
             )
             audited.append(
@@ -853,12 +825,79 @@ class GapStopPhase:
                 user_id, MODE, item.symbol, gap_state.STATE_RESOLVED
             )
 
+    async def _retire_excluded_washouts(
+        self,
+        tick: _Tick,
+        user_id: int,
+        washouts: Mapping[str, gap_state.GapWashout],
+    ) -> None:
+        """排除清單標的不稽核：前日遺留的追蹤列直接結案。"""
+        for symbol, washout in washouts.items():
+            if symbol not in SLOT_EXCLUDED_SYMBOLS:
+                continue
+            if washout.trade_date == tick.date_text:
+                continue
+            try:
+                await gap_state.set_washout_state(
+                    user_id, MODE, symbol, gap_state.STATE_RESOLVED
+                )
+            except Exception:
+                logger.exception(f"[GapStop] 使用者 {user_id} {symbol} 追蹤列結案失敗")
+
+    @staticmethod
+    def _summary_lines(
+        items: Sequence[_Audited], long_term: set[str]
+    ) -> tuple[str, ...]:
+        """股數異常摘要（置於稽核卡最前）；排除清單標的不列。
+
+        超出 `AUDIT_SUMMARY_MAX_CHARS` 的標的只列代號。
+        """
+        lines: list[str] = []
+        overflow: list[str] = []
+        used = 0
+        for item in items:
+            result = item.result
+            kind = anomaly_kind(result)
+            if (
+                kind is None
+                or item.symbol in SLOT_EXCLUDED_SYMBOLS
+                or result.held_shares is None
+                or result.required_shares is None
+            ):
+                continue
+            line = stop_anomaly_line(
+                item.symbol,
+                kind,
+                result.held_shares,
+                result.required_shares,
+                result.ordered_shares,
+                covered_shares=result.covered_shares,
+                order_count=result.order_count,
+                long_term=item.washout is None and item.symbol in long_term,
+            )
+            if item.stopped_out:
+                line += "（今日已記錄停損觸價，請先確認成交）"
+            if overflow or used + len(line) + 3 > AUDIT_SUMMARY_MAX_CHARS:
+                overflow.append(item.symbol)
+                continue
+            lines.append(line)
+            used += len(line) + 3
+        if overflow:
+            lines.append(f"另有 {len(overflow)} 檔停損異常：{'、'.join(overflow)}")
+        return tuple(lines)
+
     @staticmethod
     def _alert_lines(
-        items: Sequence[_Audited], deadline: Optional[str] = None
+        items: Sequence[_Audited],
+        deadline: Optional[str] = None,
+        max_chars: int = AUDIT_CARD_MAX_CHARS,
     ) -> tuple[str, ...]:
         alerts: list[tuple[str, Sequence[str]]] = []
         for item in items:
+            # 排除清單標的出清後的殘單不另出卡；收盤後複查的 −3x 除外（須撤單）
+            if item.symbol in SLOT_EXCLUDED_SYMBOLS and item.shares <= 0:
+                if deadline is None or item.symbol not in MINUS3X_ETF_SYMBOLS:
+                    continue
             if deadline is None:
                 alert = build_overnight_audit_alert(
                     item.symbol,
@@ -876,13 +915,28 @@ class GapStopPhase:
                 )
             if not alert:
                 continue
-            # `deadline` 只在收盤後複查傳入：−3x 仍持有時先完成出清
-            if deadline is not None and item.symbol in MINUS3X_ETF_SYMBOLS:
+            # `deadline` 只在收盤後複查傳入：−3x 仍持有（含股數不明）時先完成出清；
+            # 已無持股的殘單維持撤單指示
+            if (
+                deadline is not None
+                and item.symbol in MINUS3X_ETF_SYMBOLS
+                and not item.shares <= 0
+            ):
                 alert = build_unfinished_exit_alert(item.symbol)
             if item.washout is not None:
                 alert = (f"{alert[0]}（跳空洗盤追蹤中）", *alert[1:])
             alerts.append((item.symbol, alert))
-        return merge_overnight_audit_alerts(alerts, AUDIT_CARD_MAX_CHARS)
+        return merge_overnight_audit_alerts(alerts, max_chars)
+
+    def _card_lines(
+        self,
+        items: Sequence[_Audited],
+        long_term: set[str],
+        deadline: Optional[str],
+    ) -> tuple[str, ...]:
+        summary = self._summary_lines(items, long_term)
+        budget = AUDIT_CARD_MAX_CHARS - sum(len(line) + 3 for line in summary)
+        return summary + self._alert_lines(items, deadline, budget)
 
     async def _audit_user(
         self,
@@ -905,8 +959,9 @@ class GapStopPhase:
             if last_tick and await self._send_unreadable(tick, user_id, key):
                 self._done[done_key] = _UNREADABLE
             return
+        await self._retire_excluded_washouts(tick, user_id, washouts)
         # 出清清單讀不到時不排除任何標的
-        symbols = _universe(held, washouts) - (
+        symbols = _universe(held, washouts, orders) - (
             await self._exit_symbols(tick, user_id) or set()
         )
         if not symbols:
@@ -956,12 +1011,16 @@ class GapStopPhase:
         deadline: Optional[str] = None,
     ) -> bool:
         """P0 合併卡加長期持有部位的 P2 清單；回傳是否兩者皆已結案。"""
-        urgent = [
-            a for a in audited if a.washout is not None or a.symbol not in long_term
+        holds = [
+            a
+            for a in audited
+            if a.washout is None
+            and a.symbol in long_term
+            and a.result.kind not in P0_STOP_KINDS
         ]
-        holds = [a for a in audited if a.washout is None and a.symbol in long_term]
+        urgent = [a for a in audited if a not in holds]
         settled = True
-        lines = self._alert_lines(urgent, deadline)
+        lines = self._card_lines(urgent, long_term, deadline)
         if lines:
             settled = await self._send(
                 tick,
@@ -973,7 +1032,7 @@ class GapStopPhase:
                 lines=lines,
                 event_kind=EVENT_STOP_AUDIT,
             )
-        hold_lines = self._alert_lines(holds, deadline)
+        hold_lines = self._card_lines(holds, long_term, deadline)
         if hold_lines:
             settled = (
                 await self._send(
@@ -1020,7 +1079,7 @@ class GapStopPhase:
             washouts = await self._washouts(user_id)
             # 10:00 稽核未完成者，收盤後稽核完整持股
             full = not await self._audit_settled(tick, user_id)
-            symbols = set(washouts) | exit_symbols
+            symbols = (set(washouts) - SLOT_EXCLUDED_SYMBOLS) | exit_symbols
             if not full and not symbols:
                 self._done[done_key] = True
                 return
@@ -1031,8 +1090,9 @@ class GapStopPhase:
             if last_tick and await self._send_unreadable(tick, user_id, key):
                 self._done[done_key] = True
             return
+        await self._retire_excluded_washouts(tick, user_id, washouts)
         if full:
-            symbols |= _universe(held, washouts)
+            symbols |= _universe(held, washouts, orders)
         if not symbols:
             self._done[done_key] = True
             return
