@@ -38,6 +38,10 @@ from market_analysis.push_engine.channel1_right_side import (
     Ch1Inputs,
     evaluate_channel1 as real_evaluate_channel1,
 )
+from market_analysis.push_engine.correlation_caps import (
+    CorrelationRoom,
+    exempt_room,
+)
 from market_analysis.push_engine.common import (
     EntryEvaluation,
     EntryStatus,
@@ -240,6 +244,8 @@ class Ch1Harness:
         self.entry_wall: Optional[EntryWall] = None
         self.entry_wall_calls: list[tuple[str, float]] = []
         self.snapshot_walls: dict[str, Optional[float]] = {}
+        # 主題／板塊額度預設不受限；相關性接線另由 test_entry_correlation_wiring 驗證
+        self.room: CorrelationRoom = exempt_room()
 
     async def _sizing(
         self, symbol: str, trade_date: date, *, need_daily: bool = True
@@ -250,6 +256,11 @@ class Ch1Harness:
         if need_daily:
             return self.sizing_inputs
         return replace(self.sizing_inputs, atr_1d=None, structural_low=None)
+
+    async def _correlation_room(
+        self, user_id: int, symbol: str, *, nav: Optional[float], price_of: Any
+    ) -> CorrelationRoom:
+        return self.room
 
     def _watchlist(self) -> Any:
         if isinstance(self.watchlist, Exception):
@@ -445,6 +456,7 @@ def c(h: Harness) -> Generator[Ch1Harness, None, None]:
         patch(f"{N}.load_account_snapshot", side_effect=env._account),
         patch(f"{N}.load_entry_sizing_inputs", side_effect=env._sizing),
         patch(f"{N}.resolve_user_allocation", side_effect=env._resolve),
+        patch(f"{N}.check_correlation_room", side_effect=env._correlation_room),
         patch(f"{N}.load_rotation_market_context", side_effect=env._market),
         patch(f"{N}.record_target_key", new_callable=AsyncMock),
         patch(f"{N}.record_funding_instruction", new=env.record_funding),

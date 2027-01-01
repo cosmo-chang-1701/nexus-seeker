@@ -35,8 +35,11 @@
   由宿主 Cog 判定並於單輪內快取）；影子評估使用同一組。
 - 進場卡籌資：BOXX 下限取自共用配置目標，依序動用現金、下限以上的 BOXX、未鎖定的
   SPY／QQQ；送卡前記同日資金帳本，未送達即撤銷。配置或籌資未知一律不出卡。
-- 個股槽位：四個通道送進場卡前（記資金帳本之前）一律經 `check_stock_slot`（全帳戶 5 檔硬頂、
+- 個股槽位：四個通道送進場卡前（記資金帳本之前）一律經 `check_stock_slot`（全帳戶 8 檔硬頂、
   長期持有標的不另開倉）；持倉讀取失敗即不出卡。出場卡不受此限。
+- 主題／板塊額度：所有個股進場與加碼卡定股前經 `check_correlation_room`（每輪每使用者每標的
+  查一次），送卡前不用快取再驗一次；查詢失敗、逾時或額度不足即不出卡。
+- 體制 A→B 遲滯警戒態：不開通道 1 新倉、不做任何金字塔加碼。
 - 浮盈加碼（第 2／3 段）：實際持股不為 0 時，僅引擎部位（有通道 1 首批進場卡）經
   `pyramid_gate.evaluate_add_on_gate` 放行後才評估；閘門輸入任一讀取失敗或逾時即拒絕。
   持股標的的非 ENTRY 結果只寫 INFO（不出 P2、不做影子評估、不評估通道 4）。送卡前再讀一次
@@ -97,6 +100,8 @@ from market_analysis.push_engine.card_payload import (
     build_p1_card,
     build_p2_card,
     build_preflip_watch_card,
+    correlation_label,
+    label_p1_buffer_note,
     label_p1_wall_basis,
     label_p2_wall_basis,
 )
@@ -160,6 +165,10 @@ from market_analysis.push_engine.common import (
     EntryEvaluation,
     max_loss_pct_of_nav,
     risk_reward_ratio,
+)
+from market_analysis.push_engine.correlation_caps import (
+    CorrelationRoom,
+    blocked_room,
 )
 from market_analysis.push_engine.entry_sizing import (
     EntrySizingInputs,
@@ -247,6 +256,8 @@ from services.push_engine_position_sync import (
     next_trading_day,
 )
 from services.pyramid_add_service import load_m65_hold
+from services.regime_state_service import apply_live_regime_state
+from services.stock_correlation_service import check_correlation_room
 from services.stock_slot_service import check_stock_slot, has_pending_card
 from services.wall_break_entry_service import funding_orders, ledger_quantities
 
@@ -291,6 +302,9 @@ CH2_MAX_SYMBOLS_PER_TICK = 12
 _SUPPORT_TOUCH_MAX_DIST_PCT = 1.5
 CH1_SNAPSHOT_TIMEOUT_SECONDS = 30.0
 CH1_ACCOUNT_TIMEOUT_SECONDS = 15.0
+ALERT_BLOCK_REASON = "A→B 遲滯警戒態，暫停新開 Tier 1 與加碼"
+# 送出前再驗額度時的金額容差（美元）
+_ROOM_USD_EPS = 1e-6
 # 加碼判定可接受的回撤讀值落後交易日數（同核心輪動），與日曆日硬上限
 MDD_MAX_LAG_TRADING_DAYS = 1
 MDD_STALE_CALENDAR_DAYS = 14
@@ -809,6 +823,8 @@ class _Sizing:
     reasons: tuple[str, ...]
     # 三取小的各候選股數，僅供診斷紀錄（不上卡）
     candidates: Mapping[str, int] = field(default_factory=dict)
+    # 定股用的主題／板塊額度（不含本單），供卡片合規行
+    room: Optional[CorrelationRoom] = None
 
 
 @dataclass(frozen=True)
@@ -1084,6 +1100,10 @@ async def _check_add_on(
     任何加碼在該標的有待執行清倉排程或排程讀取失敗時一律拒絕。Tier 2 部位在其他條件
     全部成立後，另須通過升級判定才放行（`upgrade=True`，其中已含清倉排程檢查）。
     """
+    if regime.hysteresis_alert:
+        return None, (ALERT_BLOCK_REASON,)
+    if not regime.allow_channel1:
+        return None, ("目前體制未開放通道 1，不加碼",)
     position = next((p for p in positions if p.symbol.upper() == symbol), None)
     if position is None or position.entry_card_id is None:
         return None, (
@@ -1150,6 +1170,7 @@ def _sizing_card_note(
     *,
     add_on_total: Optional[float] = None,
     stop: Optional[float] = None,
+    room_label: str = "",
 ) -> str:
     """卡片股數說明：只寫建議股數與以 % NAV 表示的瓶頸，不列其他候選股數。
 
@@ -1161,6 +1182,7 @@ def _sizing_card_note(
         "risk": f"單筆風險 {limits.max_risk_pct:.2f}% NAV",
         "batch": f"{batch_label} {limits.batch_cap_pct:.1f}% NAV",
         "single_name": f"單一個股上限 {limits.single_name_cap_pct:.1f}% NAV",
+        "correlation": room_label,
     }
     bottleneck = labels.get(sized.bottleneck or "", _MISSING)
     note = f"建議股數 {sized.shares}（瓶頸：{bottleneck}）"
@@ -1218,14 +1240,20 @@ def _sized_evaluation(
     limits: SizingLimits,
     inputs: EntrySizingInputs,
     add_on: Optional[_AddOn] = None,
+    *,
+    room: CorrelationRoom,
 ) -> _Sizing:
-    """以三取小股數與最終停損改寫評估結果；任一值缺漏即不出卡。
+    """以取小股數與最終停損改寫評估結果；任一值缺漏即不出卡。
 
     `add_on` 有值時，已登記停損是最終停損的下限，且停損距進場價至少 1%。
+    `room` 為主題／板塊額度；`ok=False` 不出卡。
     """
 
+    def _refuse_all(reasons: tuple[str, ...]) -> _Sizing:
+        return _Sizing(limits, None, reasons)
+
     def _refuse(reason: str) -> _Sizing:
-        return _Sizing(limits, None, (reason,))
+        return _refuse_all((reason,))
 
     entry = evaluation.entry_price
     channel_stop = evaluation.stop_price
@@ -1260,8 +1288,11 @@ def _sized_evaluation(
         )
     if add_on is not None and stop > entry * (1.0 - MIN_STOP_DISTANCE_PCT) + 1e-9:
         return _refuse("合併停損距進場價不足 1%（fail-closed）")
+    if not room.ok:
+        return _refuse_all(room.reasons)
     nav = account.nav
     price = max(spot, entry)
+    room_label = correlation_label(room)
     sized = size_entry(
         legacy_shares=legacy_shares,
         entry=price,
@@ -1269,6 +1300,8 @@ def _sized_evaluation(
         nav=nav,
         held_qty=account.held_qty.get(evaluation.symbol),
         limits=limits,
+        correlation_remaining_usd=room.remaining_usd,
+        correlation_label=room_label,
     )
     if sized.shares < 1 or nav is None:
         return _Sizing(
@@ -1303,6 +1336,7 @@ def _sized_evaluation(
         limits,
         add_on_total=None if add_on is None else add_on.held_qty + sized.shares,
         stop=stop,
+        room_label=room_label,
     )
     return _Sizing(
         limits,
@@ -1327,6 +1361,7 @@ def _sized_evaluation(
         ),
         (),
         sized.candidates,
+        room,
     )
 
 
@@ -1375,6 +1410,10 @@ class Ch1DryRunPhases:
         self._reeval_cursor: tuple[str, str] = ("", "")
         # 本輪的配置市場輸入：(tick, 內容)，換輪即重新載入
         self._market: Optional[tuple[_Tick, RotationMarketContext]] = None
+        # 本輪的主題／板塊額度：(tick, (使用者, 標的) → 結果)，換輪即清空
+        self._rooms: Optional[tuple[_Tick, dict[tuple[int, str], CorrelationRoom]]] = (
+            None
+        )
 
     async def _market_context(self, tick: _Tick) -> RotationMarketContext:
         """全體使用者共用的配置市場輸入，每輪最多載入一次。"""
@@ -1388,6 +1427,39 @@ class Ch1DryRunPhases:
             )
             self._market = (tick, context)
         return self._market[1]
+
+    async def _correlation_room(
+        self,
+        tick: _Tick,
+        user_id: int,
+        symbol: str,
+        nav: Optional[float],
+        *,
+        fresh: bool = False,
+    ) -> CorrelationRoom:
+        """主題／板塊剩餘額度；本輪快取，`fresh=True` 一律重查。逾時即不放行。"""
+        if self._rooms is None or self._rooms[0] is not tick:
+            self._rooms = (tick, {})
+        cache = self._rooms[1]
+        key = (user_id, symbol.upper())
+        if not fresh and key in cache:
+            return cache[key]
+
+        async def _price(held: str) -> Optional[float]:
+            return await self.host._last_price(tick, held)
+
+        try:
+            room = await asyncio.wait_for(
+                check_correlation_room(user_id, symbol, nav=nav, price_of=_price),
+                timeout=CH1_ACCOUNT_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"[PushEngineDryRun] 使用者 {user_id} 的 {symbol} 主題／板塊額度讀取逾時（fail-closed）"
+            )
+            room = blocked_room("主題／板塊額度讀取逾時（fail-closed）")
+        cache[key] = room
+        return room
 
     async def _entry_funding(
         self,
@@ -1475,9 +1547,36 @@ class Ch1DryRunPhases:
         )
         if limits is None:
             return _Sizing(None, None, ("部位上限無法解析（fail-closed）",))
+        room = await self._correlation_room(tick, user_id, symbol, account.nav)
+        if not room.ok:
+            return _Sizing(None, None, room.reasons)
         return _sized_evaluation(
-            evaluation, legacy_shares, spot, account, limits, inputs, add_on
+            evaluation,
+            legacy_shares,
+            spot,
+            account,
+            limits,
+            inputs,
+            add_on,
+            room=room,
         )
+
+    async def _room_refusal(
+        self,
+        tick: _Tick,
+        user_id: int,
+        symbol: str,
+        nav: Optional[float],
+        notional: float,
+    ) -> tuple[str, ...]:
+        """送卡前重查主題／板塊額度（同輪先送出的卡已計入）；空 tuple 代表放行。"""
+        room = await self._correlation_room(tick, user_id, symbol, nav, fresh=True)
+        if not room.ok:
+            return room.reasons
+        remaining = room.remaining_usd
+        if remaining is None or notional <= remaining + _ROOM_USD_EPS:
+            return ()
+        return (f"{correlation_label(room)}不足，送出前再驗未通過",)
 
     async def _send_entry_card(
         self,
@@ -1488,6 +1587,7 @@ class Ch1DryRunPhases:
         plan: EntryFundingPlan,
         buy_shares: int,
         *,
+        price: float,
         event_kind: str,
         channel: str,
         reasons: tuple[str, ...],
@@ -1499,10 +1599,14 @@ class Ch1DryRunPhases:
         tier: PositionTier = PositionTier.TIER1_ATTACK,
         is_upgrade: bool = False,
     ) -> Optional[GateDecision]:
-        """過個股槽位檢查後先記資金指令帳本再送卡；卡片未送達即撤銷。回傳 None 代表未送卡。"""
+        """過個股槽位與主題／板塊額度檢查後先記資金指令帳本再送卡；卡片未送達即撤銷。
+
+        `price` 為定股用的每股價格。回傳 None 代表未送卡。
+        """
         symbol = request.symbol
         assert symbol is not None  # 進場卡一定帶標的
         refusal: Optional[str] = None
+        room_refusal: tuple[str, ...] = ()
         # 新倉與加碼都檢查；已計入槽位的標的本就放行
         slot = await check_stock_slot(user_id, symbol, tier, is_upgrade=is_upgrade)
         if slot.allowed and tier != PositionTier.TIER1_ATTACK:
@@ -1519,6 +1623,10 @@ class Ch1DryRunPhases:
             leg.card_id == dedup_key for leg in funding.allocation.funding_ledger.legs
         ):
             refusal = "本卡今日已發出資金指令，不重複出卡"
+        elif room_refusal := await self._room_refusal(
+            tick, user_id, symbol, funding.account.nav, buy_shares * price
+        ):
+            pass
         elif not await record_funding_instruction(
             user_id,
             tick.trade_date,
@@ -1527,12 +1635,12 @@ class Ch1DryRunPhases:
             ledger_quantities(funding.account),
         ):
             refusal = "資金指令無法記錄（他卡指令尚未反映或寫入失敗），不出卡"
-        if refusal is not None:
+        if refusal is not None or room_refusal:
             await self._info_channel(
                 tick,
                 user_id,
                 symbol,
-                (refusal,),
+                room_refusal if refusal is None else (refusal,),
                 diag,
                 event_kind=event_kind,
                 channel=channel,
@@ -1613,15 +1721,23 @@ class Ch1DryRunPhases:
                 hy_oas_tier=hy.effective_tier,
                 hy_oas_hysteresis_locked=hy.hysteresis_locked,
                 hy_oas_available=hy.data_available,
+                buffer=inputs.buffer if inputs else None,
+            )
+            regime = await apply_live_regime_state(
+                regime,
+                vts_ratio=inputs.vts_ratio if inputs else None,
+                now=tick.now_et,
             )
             tick.regime_decision = regime
         tick.regime = regime.regime
 
         if in_tail and not regime.allow_channel2:
             return
-        if in_confirm and not (
+        entry_open = (
             regime.allow_channel1 or regime.allow_channel3 or regime.allow_channel4
-        ):
+        )
+        # 跨層閘門下通道 1／3／4 全關時仍須評估 Tier 2
+        if in_confirm and not (entry_open or regime.cross_tier_gate):
             return
 
         try:
@@ -1696,7 +1812,7 @@ class Ch1DryRunPhases:
             except Exception:
                 logger.exception(f"[PushEngineDryRun] {symbol} 確認期快照讀取失敗")
         ranked = rank_ch1_candidates(candidates)
-        for score in ranked:
+        for score in ranked if entry_open else ():
             symbol = score.symbol
             try:
                 await self._emit_preflip_cards(
@@ -2957,12 +3073,14 @@ class Ch1DryRunPhases:
                     boxx_floor_pct=funding.boxx_floor_pct,
                     mid_price=check.mid_price,
                     hy_oas_state=hy,
+                    correlation=sizing.room,
                 ),
                 nav=float("nan") if account.nav is None else account.nav,
                 is_add_on=stage >= 2,
                 profile=card_profile,
             )
             card = label_p1_wall_basis(card, wall_basis)
+            card = label_p1_buffer_note(card, tick.regime_decision)
         except CardRefused as exc:
             await self._info(tick, user_id, symbol, (str(exc),), diag)
             return
@@ -2998,6 +3116,7 @@ class Ch1DryRunPhases:
             funding,
             plan,
             target,
+            price=max(spot, evaluation.entry_price or spot),
             event_kind=EVENT_CH1,
             channel="CH1",
             reasons=evaluation.notes,
@@ -3482,6 +3601,7 @@ class Ch1DryRunPhases:
                     reserve_after_pct=plan.reserve_pct_after,
                     boxx_floor_pct=funding.boxx_floor_pct,
                     hy_oas_state=hy,
+                    correlation=sizing.room,
                 ),
                 nav=float("nan") if account.nav is None else account.nav,
                 is_add_on=False,
@@ -3493,6 +3613,7 @@ class Ch1DryRunPhases:
             card = label_p1_wall_basis(
                 card, None if entry_wall is None else entry_wall.basis
             )
+            card = label_p1_buffer_note(card, regime)
         except CardRefused as exc:
             logger.warning(
                 f"[PushEngineDryRun] {symbol} 通道 4 P1 卡片被拒絕（fail-closed）: {exc}"
@@ -3509,6 +3630,7 @@ class Ch1DryRunPhases:
             funding,
             plan,
             ch4_eval.target_shares,
+            price=max(spot, ch4_eval.entry_price or spot),
             event_kind=EVENT_CH4,
             channel="CH4",
             reasons=ch4_eval.notes,
@@ -3841,11 +3963,13 @@ class Ch1DryRunPhases:
                     hy_oas_state=hy,
                     reserve_after_pct=plan.reserve_pct_after,
                     boxx_floor_pct=funding.boxx_floor_pct,
+                    correlation=sizing.room,
                 ),
                 nav=nav_val,
                 is_add_on=False,
                 profile=profile,
             )
+            card = label_p1_buffer_note(card, tick.regime_decision)
         except CardRefused as exc:
             await self._info_channel(
                 tick,
@@ -3865,6 +3989,7 @@ class Ch1DryRunPhases:
             funding,
             plan,
             evaluation.target_shares,
+            price=max(spot, evaluation.entry_price or spot),
             event_kind=EVENT_CH2,
             channel="STAGE0",
             reasons=evaluation.notes or evaluation.reasons,
@@ -4250,11 +4375,13 @@ class Ch1DryRunPhases:
                     hy_oas_state=hy,
                     reserve_after_pct=plan.reserve_pct_after,
                     boxx_floor_pct=funding.boxx_floor_pct,
+                    correlation=sizing.room,
                 ),
                 nav=nav_val,
                 is_add_on=False,
                 profile=profile,
             )
+            card = label_p1_buffer_note(card, tick.regime_decision)
         except CardRefused as exc:
             await self._info_channel(
                 tick,
@@ -4274,6 +4401,7 @@ class Ch1DryRunPhases:
             funding,
             plan,
             evaluation.target_shares,
+            price=max(spot, evaluation.entry_price or spot),
             event_kind=EVENT_CH3,
             channel="RS_LEADER",
             reasons=evaluation.notes or evaluation.reasons,

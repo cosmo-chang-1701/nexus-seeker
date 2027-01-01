@@ -38,6 +38,10 @@ from market_analysis.push_engine.clock import (
     utc8_window_label,
 )
 from market_analysis.push_engine.common import momentum_from_matrix
+from market_analysis.push_engine.correlation_caps import (
+    CorrelationRoom,
+    blocked_room,
+)
 from market_analysis.push_engine.entry_sizing import EntrySizingInputs
 from market_analysis.push_engine.router import (
     RegimeDecision,
@@ -82,7 +86,10 @@ from services.core_rotation_target_tracker import record_target_key
 from services.dte5_wall_service import load_entry_call_wall
 from services.entry_sizing_service import load_entry_sizing_inputs
 from services.hy_oas_service import get_hy_oas_state
+from services.market_data_service import get_quote
 from services.push_engine_ch1_inputs import load_ch1_market_snapshot
+from services.regime_state_service import apply_live_regime_state
+from services.stock_correlation_service import check_correlation_room
 from services.stock_slot_service import check_stock_slot
 
 logger = logging.getLogger(__name__)
@@ -122,12 +129,13 @@ async def _load_hy_oas_safe(sym: str) -> HyOasState:
         return HY_OAS_UNAVAILABLE_STATE
 
 
-async def _load_regime(sym: str) -> RegimeDecision:
+async def _load_regime(sym: str, now_et: Optional[datetime] = None) -> RegimeDecision:
+    """盤中路由結果套用收盤體制狀態；任何失敗回傳未知體制。"""
     hy_state = await _load_hy_oas_safe(sym)
     try:
         inputs = await index_microstructure.get_market_regime_inputs()
         if inputs is not None:
-            return route_regime(
+            decision = route_regime(
                 inputs.spy_spot,
                 inputs.gamma_flip,
                 inputs.vix,
@@ -136,6 +144,10 @@ async def _load_regime(sym: str) -> RegimeDecision:
                 hy_oas_tier=hy_state.effective_tier,
                 hy_oas_hysteresis_locked=hy_state.hysteresis_locked,
                 hy_oas_available=hy_state.data_available,
+                buffer=getattr(inputs, "buffer", None),
+            )
+            return await apply_live_regime_state(
+                decision, vts_ratio=inputs.vts_ratio, now=now_et
             )
     except Exception as e:
         logger.warning(f"[{sym}] T+1 體制輸入讀取失敗: {e}")
@@ -322,7 +334,7 @@ async def evaluate_t1_market(
     today = to_et(now_et).date()
     spot = _positive(evaluation.metrics.current_price)
     call_wall = _positive(symbol_gex.get("call_wall"))
-    regime = await _load_regime(sym)
+    regime = await _load_regime(sym, now_et)
     momentum_w, momentum_3d = await _load_momentum(sym)
     session = await _load_session(sym, today)
     macro_events, calendar_known = await _load_macro(sym, today)
@@ -477,6 +489,25 @@ async def _load_aggressive_formal(user_id: int) -> bool:
         return False
 
 
+async def _quote_price(symbol: str) -> Optional[float]:
+    quote = await get_quote(symbol)
+    return _positive(quote.get("c")) if isinstance(quote, dict) else None
+
+
+async def _load_correlation(
+    user_id: int, sym: str, nav: Optional[float]
+) -> CorrelationRoom:
+    """主題／板塊剩餘額度；逾時即不放行。"""
+    try:
+        return await asyncio.wait_for(
+            check_correlation_room(user_id, sym, nav=nav, price_of=_quote_price),
+            timeout=T1_SIZING_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        logger.warning(f"[{sym}] T+1 主題／板塊額度讀取逾時 (UID: {user_id})")
+        return blocked_room("主題／板塊額度讀取逾時（fail-closed）")
+
+
 def funding_orders(
     symbol: str, plan: EntryFundingPlan, buy_shares: int
 ) -> tuple[RotationOrder, ...]:
@@ -559,6 +590,7 @@ async def build_t1_user_card_with_account(
             loaded_account, fund, floor_pct = await _load_funding(
                 bot, user_id, sym, now_et, loaded_account
             )
+            correlation = await _load_correlation(user_id, sym, loaded_account.nav)
             inputs = T1AccountInputs(
                 nav=loaded_account.nav,
                 symbol_held_qty=loaded_account.held_qty.get(sym.upper()),
@@ -571,6 +603,7 @@ async def build_t1_user_card_with_account(
                 stock_slot=await check_stock_slot(user_id, sym),
                 sizing=await _load_sizing(sym, to_et(now_et).date()),
                 aggressive_formal=await _load_aggressive_formal(user_id),
+                correlation=correlation,
             )
             funding, funding_reasons = plan_t1_funding(decision, inputs)
             sized_shares = t1_sized_shares(decision, inputs)

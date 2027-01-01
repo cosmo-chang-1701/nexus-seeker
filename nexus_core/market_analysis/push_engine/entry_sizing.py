@@ -47,6 +47,7 @@ _CANDIDATE_LABELS: dict[str, str] = {
     "risk": "單筆風險",
     "batch": "首批上限",
     "single_name": "單一個股上限",
+    "correlation": "主題／板塊剩餘額度",
 }
 
 
@@ -209,10 +210,13 @@ def size_entry(
     nav: Optional[float],
     held_qty: Optional[float],
     limits: Optional[SizingLimits],
+    correlation_remaining_usd: Optional[float] = None,
+    correlation_label: str = "",
 ) -> SizedEntry:
-    """股數取原通道股數、單筆風險、首批上限、單一個股剩餘額度四者最小。
+    """股數取原通道股數、單筆風險、首批上限、單一個股剩餘額度與主題／板塊剩餘額度最小者。
 
-    任一輸入缺值或無效即回傳 0 股並附原因。
+    `correlation_remaining_usd`（美元）為 None 代表不適用（豁免標的）；非有限值或負值為 0 股。
+    `correlation_label` 為其瓶頸說明。其他任一輸入缺值或無效即回傳 0 股並附原因。
     """
     if limits is None:
         return _unsized("部位上限無法解析（fail-closed）")
@@ -242,11 +246,18 @@ def size_entry(
         )
         / entry,
     }
+    labels = dict(_CANDIDATE_LABELS)
+    if correlation_label:
+        labels["correlation"] = correlation_label
+    if correlation_remaining_usd is not None:
+        room = correlation_remaining_usd
+        raws["correlation"] = room / entry if _positive(room) else 0.0
+
     candidates: dict[str, int] = {}
     for key, raw in raws.items():
         floored = _floor_shares(raw)
         if floored is None:
-            return _unsized(f"{_CANDIDATE_LABELS[key]}股數無法計算（fail-closed）")
+            return _unsized(f"{labels[key]}股數無法計算（fail-closed）")
         candidates[key] = floored
 
     bottleneck = min(candidates, key=lambda k: candidates[k])
@@ -255,17 +266,11 @@ def size_entry(
     reasons: tuple[str, ...] = ()
     if shares < 1:
         reasons = tuple(
-            f"{_CANDIDATE_LABELS[k]}不足 1 股"
-            for k, count in candidates.items()
-            if count < 1
+            f"{labels[k]}不足 1 股" for k, count in candidates.items() if count < 1
         )
 
-    listed = "／".join(
-        f"{_CANDIDATE_LABELS[k]} {count}" for k, count in candidates.items()
-    )
-    note = (
-        f"建議股數 {shares}（{listed} 取最小；瓶頸：{_CANDIDATE_LABELS[bottleneck]}）"
-    )
+    listed = "／".join(f"{labels[k]} {count}" for k, count in candidates.items())
+    note = f"建議股數 {shares}（{listed} 取最小；瓶頸：{labels[bottleneck]}）"
     if limits.halved:
         note += f"；半額：{'、'.join(limits.halve_reasons)}"
     return SizedEntry(

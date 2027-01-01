@@ -187,21 +187,19 @@ async def test_tier2_card_sent_in_regime_a_and_b(t: T2, regime: str) -> None:
     assert "體制 B 禁止加碼" in items[4]
 
 
-@pytest.mark.parametrize(
-    ("regime", "expected"),
-    [
-        ("A", "Tier 2 名目已用 0.0%／剩餘 5.0%"),
-        ("B", "Tier 2 額度已用（含既有 Tier 1） 0.0%／剩餘 5.0%"),
-    ],
-)
-async def test_used_budget_label_follows_regime(
-    t: T2, regime: str, expected: str
+@pytest.mark.parametrize("regime", ["A", "B"])
+async def test_used_budget_excludes_tier1_and_cross_tier_line_follows_regime(
+    t: T2, regime: str
 ) -> None:
     if regime == "B":
         t.c.base.inputs = INPUTS_B
     t.holdings = (_lot("AAPL", PositionTier.TIER1_ATTACK, value=4000.0),)
     await _tick(t)
-    assert expected in t.rows()[0]["payload"]["card"]["items"][4]
+    item5 = t.rows()[0]["payload"]["card"]["items"][4]
+    assert "Tier 2 名目已用 0.0%／剩餘 5.0%" in item5
+    assert "個股槽位 1/8" in item5
+    assert ("跨層 Open Risk" in item5) is (regime == "B")
+    assert ("留存舊 Tier 1 市值 4.0%（上限 40%）" in item5) is (regime == "B")
 
 
 async def test_breakout_subtype_uses_breakout_cap(t: T2) -> None:

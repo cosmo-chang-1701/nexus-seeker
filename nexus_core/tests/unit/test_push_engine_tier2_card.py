@@ -17,8 +17,10 @@ from market_analysis.push_engine.card_payload import (
     P1CardPayload,
     Tier2Compliance,
     build_p1_card,
+    correlation_parts,
 )
 from market_analysis.push_engine.common import EntryEvaluation, EntryKind
+from market_analysis.push_engine.correlation_caps import CorrelationRoom
 from market_analysis.regime_allocation import EntryFundingPlan
 
 NOW = datetime(2026, 12, 2, 12, 0, tzinfo=ZoneInfo("America/New_York"))
@@ -68,7 +70,9 @@ def _evaluation(kind: EntryKind, **over: Any) -> EntryEvaluation:
 
 
 def _card(
-    evaluation: EntryEvaluation, tier2: Optional[Tier2Compliance] = None
+    evaluation: EntryEvaluation,
+    tier2: Optional[Tier2Compliance] = None,
+    correlation: Optional[CorrelationRoom] = None,
 ) -> P1CardPayload:
     plan = EntryFundingPlan(True, 3000.0, (), 0.0, 40.0, 40.0, (), ())
     return build_p1_card(
@@ -85,6 +89,7 @@ def _card(
             cash_scenario="A",
             ch4_reserve_available=True,
             tier2=_tier2() if tier2 is None else tier2,
+            correlation=correlation,
         ),
         nav=100000.0,
         is_add_on=False,
@@ -122,28 +127,53 @@ def test_tier2_card_items(kind: EntryKind, label: str) -> None:
     assert item6 == "現價 $100.00 / 停損價 $97.00 / 21 EMA $98.50"
 
 
-@pytest.mark.parametrize(
-    ("includes_tier1", "expected", "absent"),
-    [
-        (False, "Tier 2 名目已用 1.0%／剩餘 4.0%", "含既有 Tier 1"),
-        (True, "Tier 2 額度已用（含既有 Tier 1） 1.0%／剩餘 4.0%", "名目已用"),
-    ],
-    ids=["regime_a", "regime_b"],
-)
-def test_used_budget_label_by_regime(
-    includes_tier1: bool, expected: str, absent: str
-) -> None:
+@pytest.mark.parametrize("cross_tier", [False, True], ids=["normal", "cross_tier"])
+def test_slot_line_by_cross_tier(cross_tier: bool) -> None:
     card = _card(
-        _evaluation("TIER2_PULLBACK"), _tier2(used_includes_tier1=includes_tier1)
+        _evaluation("TIER2_PULLBACK"),
+        _tier2(
+            stock_slots=3,
+            cross_tier=cross_tier,
+            cross_tier_risk_pct=0.85,
+            legacy_tier1_mv_pct=10.0,
+        ),
     )
-    assert expected in card.items[4]
-    assert absent not in card.items[4]
+    item5 = card.items[4]
+    assert "Tier 2 名目已用 1.0%／剩餘 4.0%" in item5
+    assert "個股槽位 3/8" in item5 and "/5" not in item5
+    extra = "｜跨層 Open Risk 0.85%／1.00%｜留存舊 Tier 1 市值 10.0%（上限 40%）"
+    assert (extra in item5) is cross_tier
+    assert ("跨層" in item5) is cross_tier
 
 
 def test_tier2_embed_is_not_truncated() -> None:
-    card = _card(_evaluation("TIER2_BREAKOUT"))
+    room = CorrelationRoom(
+        ok=True,
+        reasons=(),
+        remaining_usd=12000.0,
+        theme="Semiconductors",
+        theme_count=2,
+        theme_pct=0.38,
+        sector="Technology",
+        sector_pct=0.63,
+    )
+    card = _card(
+        _evaluation("TIER2_BREAKOUT"),
+        _tier2(
+            stock_slots=8,
+            cross_tier=True,
+            cross_tier_risk_pct=0.85,
+            legacy_tier1_mv_pct=40.0,
+        ),
+        room,
+    )
     embed = build_push_p1_embed(card)
     assert [field.value for field in embed.fields] == list(card.items)
+    item5 = embed.fields[4].value or ""
+    assert "個股槽位 8/8｜跨層 Open Risk 0.85%／1.00%" in item5
+    for part in correlation_parts(room):
+        assert part in item5
+    assert correlation_parts(room)
 
 
 def test_macro_exempt_flag_only_when_used() -> None:

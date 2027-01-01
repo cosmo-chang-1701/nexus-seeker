@@ -5,6 +5,7 @@
 
 行為說明：
 - 僅體制 A／B、HY OAS 🟢（未鎖定且有 FRED 觀測）時讀取資料；缺擠壓矩陣或訊號不成立不寫日誌。
+- 體制 B 或 A→B 遲滯警戒態套用跨層未保本風險門檻；股數另受主題／板塊剩餘額度限制。
 - 任一缺值、讀取失敗或逾時一律不出卡。逾時只涵蓋送卡前的評估，送卡流程不取消
   （避免 DM 已送出卻沒寫帳本）。
 - 每位使用者每輪最多送出 1 張 Tier 2 卡；狀態留在本物件內。
@@ -18,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timezone
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -43,6 +44,8 @@ from market_analysis.push_engine.card_payload import (
     P1CardPayload,
     Tier2Compliance,
     build_p1_card,
+    correlation_label,
+    label_p1_buffer_note,
 )
 from market_analysis.push_engine.ch1_mechanisms import PinNoiseResult
 from market_analysis.push_engine.common import (
@@ -62,6 +65,7 @@ from market_analysis.push_engine.position_tiers import (
     Tier2UpgradeInputs,
     compute_tier2_stop,
     count_stock_slots,
+    evaluate_cross_tier_risk,
     evaluate_tier2_gate,
     evaluate_tier2_upgrade,
     htf_positive_periods,
@@ -104,6 +108,8 @@ TIER2_MIN_STOP_WIDTH_PCT = 2.0
 # 近端到期佔比只看 DTE ≤ 2
 _NEAR_DTE_MAX = 2
 _CENT_EPS = 1e-7
+# 無條件捨去股數前的浮點容差
+_SHARE_EPS = 1e-7
 # 升級前最近收盤日線須不低於此 EMA
 _UPGRADE_EMA_SPAN = 8
 
@@ -507,6 +513,7 @@ class Tier2EntryPhase:
             prepared.funding,
             prepared.plan,
             evaluation.target_shares,
+            price=setup.spot,
             event_kind=EVENT_TIER2,
             channel=_LEDGER_CHANNEL,
             reasons=evaluation.reasons,
@@ -560,6 +567,8 @@ class Tier2EntryPhase:
         blackout = tier2_blackout(events, tick.now_et.astimezone(timezone.utc), known)
         near_dte_share = _near_dte_share(setup.pin)
         vwap = snap.session_vwap
+        # 閘門與風險額度共用同一旗標：遲滯警戒態或體制 B 套用跨層門檻
+        cross_tier = regime.cross_tier_gate or regime.regime == "B"
         gate_inputs = Tier2GateInputs(
             symbol=symbol,
             holdings=holdings,
@@ -582,6 +591,7 @@ class Tier2EntryPhase:
             near_dte_share=near_dte_share,
             below_vwap=None if vwap is None else spot < vwap,
             m15_momentum=snap.momentum.m15,
+            cross_tier_gate=cross_tier,
         )
         decision: Tier2GateDecision = evaluate_tier2_gate(gate_inputs)
         if not decision.allowed or blackout is None or nav is None:
@@ -589,9 +599,13 @@ class Tier2EntryPhase:
                 decision.reason if not decision.allowed else "總經日曆或 NAV 未知"
             )
             return None
-        remaining_risk = tier2_remaining_risk(holdings, nav)
+        remaining_risk = tier2_remaining_risk(holdings, nav, cross_tier=cross_tier)
         if not remaining_risk > 0:
             await _refuse("Tier 2 剩餘風險額度為 0 或既有風險未知（fail-closed）")
+            return None
+        room = await self.phases._correlation_room(tick, user_id, symbol, nav)
+        if not room.ok:
+            await _refuse(*room.reasons)
             return None
 
         stop = _tier2_stop(spot, signal.atr_1d, setup.structural_low)
@@ -612,6 +626,22 @@ class Tier2EntryPhase:
         if size.shares < 1 or counts is None:
             await _refuse(size.reason or "可買股數不足 1 股（fail-closed）")
             return None
+        room_flags: tuple[str, ...] = ()
+        if room.remaining_usd is not None:
+            room_shares = math.floor(room.remaining_usd / spot + _SHARE_EPS)
+            if room_shares < size.shares:
+                label = correlation_label(room)
+                if room_shares < 1:
+                    await _refuse(f"{label}不足 1 股")
+                    return None
+                scale = room_shares / size.shares
+                size = replace(
+                    size,
+                    shares=room_shares,
+                    notional=size.notional * scale,
+                    risk=size.risk * scale,
+                )
+                room_flags = (f"股數受{label}限制",)
         plan = funding.plan(size.shares * spot)
         if not plan.ok:
             await _refuse(*plan.reasons)
@@ -662,6 +692,9 @@ class Tier2EntryPhase:
         total_pct = TIER2_TOTAL_MAX_PCT * 100.0
         risk_cap_pct = TIER2_TOTAL_RISK_PCT * 100.0
         remaining_pct = remaining_notional / nav * 100.0
+        # 開放風險列只計 Tier 2 自身，不受跨層額度收斂影響
+        tier2_risk_left = tier2_remaining_risk(holdings, nav)
+        cross = evaluate_cross_tier_risk(holdings, nav) if cross_tier else None
         compliance = ComplianceSnapshot(
             is_odd_lot=True,
             active_trades_today=counters.active_trades_today,
@@ -681,13 +714,25 @@ class Tier2EntryPhase:
                 remaining_pct=remaining_pct,
                 names=counts.tier2,
                 max_names=MAX_TIER2_SLOTS,
-                open_risk_pct=max(0.0, risk_cap_pct - remaining_risk / nav * 100.0),
+                open_risk_pct=max(0.0, risk_cap_pct - tier2_risk_left / nav * 100.0),
                 max_risk_pct=risk_cap_pct,
                 positive_periods=htf_positive_periods(gate_inputs),
                 warnings=decision.warnings,
-                flags=decision.flags,
-                used_includes_tier1=regime.regime == "B",
+                flags=(*decision.flags, *room_flags),
+                stock_slots=counts.total,
+                cross_tier=cross_tier,
+                cross_tier_risk_pct=(
+                    None
+                    if cross is None or cross.total_pct is None
+                    else cross.total_pct * 100.0
+                ),
+                legacy_tier1_mv_pct=(
+                    None
+                    if cross is None or cross.legacy_tier1_mv_pct is None
+                    else cross.legacy_tier1_mv_pct * 100.0
+                ),
             ),
+            correlation=room,
         )
         try:
             card = build_p1_card(
@@ -698,6 +743,7 @@ class Tier2EntryPhase:
                 nav=nav,
                 is_add_on=False,
             )
+            card = label_p1_buffer_note(card, regime)
         except CardRefused as exc:
             await _refuse(str(exc))
             return None
