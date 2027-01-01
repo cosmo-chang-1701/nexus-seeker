@@ -2144,6 +2144,7 @@ class _LongCallEntry:
                 active_trades_today=counters.active_trades_today,
                 cash_scenario=scenario,
                 escape_valve_active=counters.escape_valve_block is not None,
+                hysteresis_alert=regime.hysteresis_alert,
             ),
             guard_profile=guard,
         )

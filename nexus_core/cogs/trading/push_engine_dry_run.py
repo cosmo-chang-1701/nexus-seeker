@@ -225,6 +225,7 @@ from market_analysis.push_engine.router import (
     RegimeDecision,
     route_regime,
 )
+from market_analysis.spx_flip_buffer import BufferResolution, format_buffer_note
 from market_analysis.regime_profile import (
     PROFILE_MODE_AUTO,
     REASON_BUFFER_LOW,
@@ -277,9 +278,15 @@ from services.dte5_wall_service import load_entry_call_wall
 from services.hy_oas_service import get_hy_oas_state
 from services.intraday_scanner_gate import filter_scanner_users
 from services.llm_service import is_memory_safe
+from services.macro_state_service import live_buffer
 from services.market_data_service.quote import get_quote
 from services.notification_dispatcher import is_channel_enabled, notify
+from services.regime_state_service import (
+    apply_live_regime_state,
+    load_regime_state,
+)
 from services.tier2_inputs_service import load_tier2_daily_bars
+from ui.panel_renderer import truncate_with_boundary
 
 logger = logging.getLogger(__name__)
 
@@ -701,6 +708,8 @@ class _Tick:
     rs_leader_reserved: dict[int, tuple[str, float]] = field(default_factory=dict)
     regime_b_stop_loss_reserved: dict[int, list[float]] = field(default_factory=dict)
     regime_decision: Optional[RegimeDecision] = None
+    # 本輪套用收盤狀態後的盤中路由結果（收盤狀態每輪只載入一次）
+    live_decision: Optional[RegimeDecision] = None
     gex_calls: dict[str, Optional[float]] = field(default_factory=dict)
     ch4_force_liquidated: set[tuple[int, str]] = field(default_factory=set)
     # 體制參數組：每位使用者每輪最多讀一次；守門值 None 代表讀取失敗
@@ -772,6 +781,39 @@ def _live_ch4_positions(
             and not (p.shares is not None and p.shares <= 0)
         ),
         key=lambda p: p.symbol,
+    )
+
+
+def _route_intraday(
+    inputs: Optional[MarketRegimeInputs],
+    unlock: Optional[bool],
+    hy: HyOasState,
+) -> RegimeDecision:
+    """盤中路由（尚未套用收盤狀態）；緩衝採跨面板解析值。"""
+    return route_regime(
+        inputs.spy_spot if inputs else None,
+        inputs.gamma_flip if inputs else None,
+        inputs.vix if inputs else None,
+        inputs.vts_ratio if inputs else None,
+        None if unlock is None else (not unlock),
+        hy_oas_tier=hy.effective_tier,
+        hy_oas_hysteresis_locked=hy.hysteresis_locked,
+        hy_oas_available=hy.data_available,
+        buffer=live_buffer(inputs) if inputs else None,
+    )
+
+
+def _buffer_note(decision: Optional[RegimeDecision]) -> Optional[str]:
+    """各面板緩衝不一致而採最小值時的首行註記；否則 None。"""
+    if decision is None:
+        return None
+    return format_buffer_note(
+        BufferResolution(
+            decision.spx_buffer_pct,
+            decision.buffer_fail_safe_applied,
+            decision.panel_buffers,
+            "MIN",
+        )
     )
 
 
@@ -1151,19 +1193,16 @@ class PushEngineDryRunCog(commands.Cog):
         return tick.hy_oas_state or HY_OAS_UNAVAILABLE_STATE
 
     async def _live_regime(self, tick: _Tick) -> RegimeDecision:
-        inputs = await self._regime_inputs(tick)
-        unlock = await self._unlock_allowed(tick.now_et)
-        hy = await self._hy_oas_state(tick)
-        return route_regime(
-            inputs.spy_spot if inputs else None,
-            inputs.gamma_flip if inputs else None,
-            inputs.vix if inputs else None,
-            inputs.vts_ratio if inputs else None,
-            None if unlock is None else (not unlock),
-            hy_oas_tier=hy.effective_tier,
-            hy_oas_hysteresis_locked=hy.hysteresis_locked,
-            hy_oas_available=hy.data_available,
-        )
+        if tick.live_decision is None:
+            inputs = await self._regime_inputs(tick)
+            unlock = await self._unlock_allowed(tick.now_et)
+            hy = await self._hy_oas_state(tick)
+            tick.live_decision = await apply_live_regime_state(
+                _route_intraday(inputs, unlock, hy),
+                vts_ratio=inputs.vts_ratio if inputs else None,
+                now=tick.now_et,
+            )
+        return tick.live_decision
 
     async def _entry_profile(
         self, tick: _Tick, user_id: int, regime: Optional[RegimeDecision] = None
@@ -1643,7 +1682,17 @@ class PushEngineDryRunCog(commands.Cog):
         notif_channel: Optional[NotificationKey] = None,
         dedup_key: Optional[str] = None,
         on_sent: Optional[Callable[[], Awaitable[None]]] = None,
+        note_decision: Optional[RegimeDecision] = None,
     ) -> GateDecision:
+        # 體制相關卡片傳入 note_decision：面板緩衝不一致時，註記置於首行
+        note = _buffer_note(note_decision)
+        if note is not None:
+            reasons = (note, *reasons)
+            payload = {**payload, "buffer_note": note}
+            if embed is not None:
+                embed.description = truncate_with_boundary(
+                    f"{note}\n{embed.description or ''}", 4000
+                )
         has_live_dm = embed is not None and notif_channel is not None
         decision = await self._gate(
             tick, user_id, request, commit_cooldown=not has_live_dm
@@ -2034,18 +2083,14 @@ class PushEngineDryRunCog(commands.Cog):
             return
         inputs = await self._regime_inputs(tick)
         unlock = await self._unlock_allowed(tick.now_et)
-        cc_open_blocked: Optional[bool] = None if unlock is None else (not unlock)
         hy = await self._hy_oas_state(tick)
-        decision = route_regime(
-            inputs.spy_spot if inputs else None,
-            inputs.gamma_flip if inputs else None,
-            inputs.vix if inputs else None,
-            inputs.vts_ratio if inputs else None,
-            cc_open_blocked,
-            hy_oas_tier=hy.effective_tier,
-            hy_oas_hysteresis_locked=hy.hysteresis_locked,
-            hy_oas_available=hy.data_available,
-        )
+        if tick.live_decision is None:
+            tick.live_decision = await apply_live_regime_state(
+                _route_intraday(inputs, unlock, hy),
+                vts_ratio=inputs.vts_ratio if inputs else None,
+                now=tick.now_et,
+            )
+        decision = tick.live_decision
         tick.regime = decision.regime
         tick.regime_decision = decision
         current = (
@@ -2095,12 +2140,13 @@ class PushEngineDryRunCog(commands.Cog):
                 return
             # 未確認送達不擋 REGIME 列與其他出場；不記完成，之後的 tick 由上面的補派重試
             self._regime_c_dispatched_date = None if undelivered else tick.date_text
+        note = _buffer_note(decision)
         await self._record(
             tick,
             user_id=None,
             event_kind=EVENT_REGIME,
             verdict=VERDICT_INFO,
-            reasons=decision.reasons,
+            reasons=decision.reasons if note is None else (note, *decision.reasons),
             priority=None,
             payload=self._regime_payload(decision, inputs, hy),
         )
@@ -2238,7 +2284,13 @@ class PushEngineDryRunCog(commands.Cog):
             await save_kv_cache(key, None)
 
     async def _send_plus2x_grace_reminder(
-        self, tick: _Tick, user_id: int, symbol: str, reasons: tuple[str, ...]
+        self,
+        tick: _Tick,
+        user_id: int,
+        symbol: str,
+        reasons: tuple[str, ...],
+        *,
+        note_decision: Optional[RegimeDecision] = None,
     ) -> None:
         """寬限日的提醒卡（不含賣出指示）；未確認送達時下一輪重送。"""
         seen_key = f"grace:{tick.date_text}:{user_id}:{symbol}"
@@ -2263,9 +2315,20 @@ class PushEngineDryRunCog(commands.Cog):
             notif_channel="push_engine_p0_risk",
             dedup_key=dedup_key,
             on_sent=self._mark_handed_off(dedup_key),
+            note_decision=note_decision,
         )
         if await self._settle_p0_send(user_id, dedup_key, gate):
             self._plus2x_exit_seen[seen_key] = True
+
+    async def _unconfirmed_b_hold(self, tick: _Tick, decision: RegimeDecision) -> bool:
+        """B_HOLD 是否沒有收盤紀錄佐證（無紀錄／過期／讀取失敗），不得單獨作為賣出理由。
+
+        以正面佐證判定：套用時讀取失敗、此處重讀得到 FRESH 體制 A 也視為未佐證。
+        """
+        if decision.phase != "B_HOLD":
+            return False
+        state = await load_regime_state(tick.now_et)
+        return not (state.status == "FRESH" and state.regime != "A")
 
     async def _dispatch_plus2x_exit_all(
         self,
@@ -2297,6 +2360,7 @@ class PushEngineDryRunCog(commands.Cog):
             and _finite(vts_ratio) is not None
             and _finite(decision.spx_buffer_pct) is not None
         )
+        unconfirmed_hold: Optional[bool] = None  # 持有 +2x 時才查
         for user_id in users:
             try:
                 quantities = await asyncio.to_thread(
@@ -2341,10 +2405,13 @@ class PushEngineDryRunCog(commands.Cog):
                 if not mode_loaded:
                     mode_loaded = True
                     conservative = await self._plus2x_conservative_mode(user_id)
+                if unconfirmed_hold is None:
+                    unconfirmed_hold = await self._unconfirmed_b_hold(tick, decision)
                 plus2x_dec = evaluate_plus2x_exit(
                     sym,
                     None,
-                    regime=decision.regime,
+                    # 未佐證的 B_HOLD 回到盤中體制 A；其他出場條件照常
+                    regime="A" if unconfirmed_hold else decision.regime,
                     spx_buffer_pct=decision.spx_buffer_pct,
                     vts_ratio=vts_ratio,
                     hy_oas_tier=hy.effective_tier if hy_active else None,
@@ -2363,7 +2430,11 @@ class PushEngineDryRunCog(commands.Cog):
                     )
                     if step == "REMIND":
                         await self._send_plus2x_grace_reminder(
-                            tick, user_id, sym, plus2x_dec.reasons
+                            tick,
+                            user_id,
+                            sym,
+                            plus2x_dec.reasons,
+                            note_decision=decision,
                         )
                     if step != "EXIT":
                         continue
@@ -2415,6 +2486,7 @@ class PushEngineDryRunCog(commands.Cog):
                     notif_channel="push_engine_p0_risk",
                     dedup_key=dedup_key,
                     on_sent=self._mark_handed_off(dedup_key),
+                    note_decision=decision,
                 )
                 # 未確認送達不記已送：下一個盤中 tick 重送
                 if await self._settle_p0_send(user_id, dedup_key, gate):
@@ -2431,6 +2503,13 @@ class PushEngineDryRunCog(commands.Cog):
             "unlock_aggressive_equity": decision.unlock_aggressive_equity,
             "unlock_full_cc": decision.unlock_full_cc,
             "spx_buffer_pct": _json_safe(decision.spx_buffer_pct),
+            "phase": decision.phase,
+            "hysteresis_alert": decision.hysteresis_alert,
+            "effective_buffer_pct": _json_safe(decision.spx_buffer_pct),
+            "panel_buffers": {
+                name: _json_safe(value) for name, value in decision.panel_buffers
+            },
+            "buffer_fail_safe_applied": decision.buffer_fail_safe_applied,
             "spot": _json_safe(inputs.spy_spot) if inputs else None,
             "gamma_flip": _json_safe(inputs.gamma_flip) if inputs else None,
             "vix": _json_safe(inputs.vix) if inputs else None,
@@ -2626,6 +2705,7 @@ class PushEngineDryRunCog(commands.Cog):
             notif_channel=None if handed_off else "push_engine_p0_risk",
             dedup_key=dedup_key,
             on_sent=self._mark_handed_off(dedup_key),
+            note_decision=tick.regime_decision,
         )
         return handed_off or await self._settle_p0_send(user_id, dedup_key, gate)
 
@@ -3115,6 +3195,7 @@ class PushEngineDryRunCog(commands.Cog):
         *,
         profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
         guard_profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
+        note_decision: Optional[RegimeDecision] = None,
     ) -> _Ch4EmitStatus:
         seen_key = f"{tick.date_text}:{user_id}:{symbol}:{decision.action}"
         if self._ch4_exit_seen.get(seen_key):
@@ -3176,6 +3257,7 @@ class PushEngineDryRunCog(commands.Cog):
             notif_channel="push_engine_p0_risk",
             dedup_key=dedup_key,
             on_sent=self._mark_handed_off(dedup_key),
+            note_decision=note_decision,
         )
         if not await self._settle_p0_send(user_id, dedup_key, gate):
             return "NOT_DELIVERED"
@@ -3276,7 +3358,14 @@ class PushEngineDryRunCog(commands.Cog):
         if liq_decision.should_act:
             # NOT_DELIVERED 不需另外處理：未設已送記號，下一個盤中 tick 即重送
             await self._emit_ch4_p0_once(
-                tick, user_id, symbol, liq_decision, guard_profile=guard
+                tick,
+                user_id,
+                symbol,
+                liq_decision,
+                guard_profile=guard,
+                note_decision=(
+                    regime_decision if regime_decision.regime == "C" else None
+                ),
             )
             tick.ch4_force_liquidated.add((user_id, symbol))
             return
@@ -3713,6 +3802,7 @@ class PushEngineDryRunCog(commands.Cog):
         *,
         dedup_key: str,
         extra_reasons: tuple[str, ...] = (),
+        note_decision: Optional[RegimeDecision] = None,
     ) -> _Ch4EmitStatus:
         seen_key = f"{tick.date_text}:{user_id}:{symbol}:{channel}:{decision.action}"
         if self._pos_exit_seen.get(seen_key):
@@ -3764,6 +3854,7 @@ class PushEngineDryRunCog(commands.Cog):
             notif_channel="push_engine_p0_risk",
             dedup_key=dedup_key,
             on_sent=self._mark_handed_off(dedup_key),
+            note_decision=note_decision,
         )
         if not await self._settle_p0_send(user_id, dedup_key, gate):
             return "NOT_DELIVERED"
@@ -3807,6 +3898,7 @@ class PushEngineDryRunCog(commands.Cog):
                     pos.channel,
                     exit_dec,
                     dedup_key=f"push_live_pos_exit_{user_id}_{symbol}_REGIME_C_{tick.date_text}",
+                    note_decision=regime_decision,
                 )
 
     @staticmethod
