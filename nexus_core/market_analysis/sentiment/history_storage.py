@@ -353,6 +353,9 @@ def get_last_stored_iv_with_date(
             try:
                 stored_date = date.fromisoformat(date_str)
             except ValueError:
+                logger.warning(
+                    f"[{symbol}] 已存 IV 的資料日期格式錯誤，視為無值：{row[1]!r}"
+                )
                 return None
             if stored_date < date.fromisoformat(earliest):
                 return None

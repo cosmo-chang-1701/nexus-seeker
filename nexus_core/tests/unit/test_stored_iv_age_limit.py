@@ -1,6 +1,7 @@
 """已存 IV 的年齡上限、資料日期揭露，以及 IV Rank 母體只計即時 IV。"""
 
 import contextlib
+import logging
 import sqlite3
 from collections.abc import Iterator
 from datetime import datetime, timedelta
@@ -156,12 +157,18 @@ def test_unlimited_age_reads_old_value_and_invalid_value_is_absent() -> None:
 
 
 @pytest.mark.parametrize("bad_date", ["<MagicMock", "not-a-date", "2026/03/09", ""])
-def test_malformed_date_is_absent(bad_date: str) -> None:
+def test_malformed_date_is_absent(
+    bad_date: str, caplog: pytest.LogCaptureFixture
+) -> None:
     symbol = "AGE_BAD_DATE"
     _write_rows(symbol, {bad_date: 0.33})
 
     assert history_storage.get_last_stored_iv(symbol) is None
     assert history_storage.get_last_stored_iv_with_date(symbol) is None
+
+    messages = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    expected = f"[{symbol}] 已存 IV 的資料日期格式錯誤，視為無值：{bad_date!r}"
+    assert messages == [expected, expected]
 
 
 @pytest.mark.asyncio

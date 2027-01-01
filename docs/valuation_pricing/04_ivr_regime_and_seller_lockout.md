@@ -29,13 +29,12 @@
 ### 2.1 IV Rank 與 IV Percentile 數學定義
 採集標的資產在最近 252 個 NYSE 交易日（1 年，排除週末與國定假日）的歷史隱含波動率觀測樣本序列，加上今日即時值（無即時值時的處理見下）：
 $$\mathcal{V}_{252} = \{\sigma_1, \sigma_2, \dots, \sigma_{252}\}$$
-樣本來源為 `historical_iv`，**只收盤中寫入的即時 IV**（`LIVE_IV`，期權鏈加權 IV）；盤後／週末不再以「今天」日期寫入前值搬運（`STORED_IV`）或已實現波動率代理（`HV_PROXY`）——前者製造重複樣本，後者因波動率風險溢酬恆正而使 $\sigma_{\min}$ 虛低、IVR 虛高。樣本不足 60 筆時 IVR／IVP 為未知（`None`）。
+樣本來源為 `historical_iv`，**只收盤中寫入的即時 IV**（`LIVE_IV`，期權鏈加權 IV）；盤後／週末不再以「今天」日期寫入前值搬運（`STORED_IV`）或已實現波動率代理（`HV_PROXY`）——前者製造重複樣本，後者因波動率風險溢酬恆正而使 $\sigma_{\min}$ 虛低、IVR 虛高。樣本不足 60 筆時 IVR／IVP 為未知（`None`）。即時 IV 如何由期權鏈算出、缺值如何處理，見 [§5.x 即時 IV 的缺值處理](#5x-即時-iv-的缺值處理)。
 
 **今日值只認即時 IV**：現值來源為 `LIVE_IV` 時，今日樣本即 $\sigma_{\text{curr}}$；來源為 `STORED_IV`／`HV_PROXY`（含事件加載後的值）時，$\sigma_{\text{curr}}$ 仍用於計算 Rank／Percentile，但不進入母體，也不計入 `iv_history_count`。此時若今天是交易日且 `historical_iv` 已有今天的列（例如收盤後，該表只存 `LIVE_IV`），以該列作為今日樣本。現值可能落在母體區間之外，Rank／Percentile 一律夾在 $[0, 100]$；母體為空時兩者為未知。
 
 **已存 IV 的年齡上限**：降級讀取已存 IV 時，資料日期早於「5 個 NYSE 交易日前」即視為無值（`STORED_IV_MAX_AGE_TRADING_DAYS = 5`，PRE_CALIBRATION），改走 `HV_PROXY`，無足夠日線則 `UNAVAILABLE`；值非有限或 $\le 0$ 同樣視為無值。來源為 `STORED_IV` 時，`IVMetrics.stored_iv_date` 記錄該值的資料日期（其他來源為 `None`，不新增畫面文字）。
 
-**即時 IV 的缺值處理**：期權鏈加權 IV 取最近到期日、現價 $\pm 20\%$ 內合約，權重為 $(\text{OI} + \text{Vol} + 1) / (d\% + 1)$。OI／成交量缺值（`None`、NaN、inf）或為負時以 0 計；IV 或履約價缺值、非有限或未過門檻（IV $> 0.01$、履約價 $> 0$）的合約剔除。第一檔到期日無期權鏈或無有效合約時改試下一檔（最多兩檔）；只有算出有限正值才標記 `LIVE_IV` 與 `current_iv_expiry`／`current_iv_dte`。兩檔皆不可用時走降級來源，並記一筆含標的與原因（`無到期日`／`無期權鏈`／`無有效合約`）的 WARNING；已確認無期權標的的「無到期日」僅記 DEBUG。
 $$\sigma_{\min} = \min(\mathcal{V}_{252}), \quad \sigma_{\max} = \max(\mathcal{V}_{252})$$
 
 #### 1. IV Rank (IVR) 公式
@@ -122,6 +121,7 @@ flowchart TD
 | `iv_rank_normal_bound` | `70.0\%` | 正常波動 (Normal Tier) 上界 | `nexus_core/market_analysis/sentiment/iv_metrics.py` |
 | `iv_rank_high_bound` | `90.0\%` | 高波動 (High Tier) 上界 | `nexus_core/market_analysis/sentiment/iv_metrics.py` |
 | `bubble_iv_defense_cap` | `80.0\%` | 進入波動率泡沫防禦、禁止單腿買方的上限門檻 | `nexus_core/cogs/embed_builders/market_embeds.py` |
+| `STORED_IV_MAX_AGE_TRADING_DAYS` | `5`（NYSE 交易日，PRE_CALIBRATION） | 降級讀取已存 IV 的年齡上限，超過即視為無值（例外見 §5.x 已存 IV 超齡與非即時值的母體規則） | `nexus_core/market_analysis/sentiment/history_storage.py` |
 
 ---
 
@@ -176,6 +176,10 @@ migration v088（v1.14.1）清空 `historical_iv` 後，IVR 需累積 `min_histo
 - **超齡後備**：依序為 `HV_PROXY`（近一月日線至少 20 筆）、`UNAVAILABLE`。
 - **不限齡的兩個例外**：(1) `historical_iv` 寫入自癒，超齡若改走 HV 會把已實現波動率寫進 IV 母體；(2) Covered Call 的 Delta 估算，HV 偏低會讓 $\Delta < 0.15$ 門檻放寬。
 - **母體**：非 `LIVE_IV` 的現值不計入母體與樣本數；收盤後計入 DB 今日列（僅交易日）。近 20 日均值 `iv_hist_mean_20d` 永遠不含今天。
+
+### 5.x 即時 IV 的缺值處理
+
+期權鏈加權 IV 取最近到期日、現價 $\pm 20\%$ 內合約，權重為 $(\text{OI} + \text{Vol} + 1) / (d\% + 1)$。OI／成交量缺值（`None`、NaN、inf）或為負時以 0 計；IV 或履約價缺值、非有限或未過門檻（IV $> 0.01$、履約價 $> 0$）的合約剔除。第一檔到期日無期權鏈或無有效合約時改試下一檔（最多兩檔）；只有算出有限正值才標記 `LIVE_IV` 與 `current_iv_expiry`／`current_iv_dte`。兩檔皆不可用時走降級來源，並記一筆含標的與原因（`無到期日`／`無期權鏈`／`無有效合約`）的 WARNING；已確認無期權標的的「無到期日」僅記 DEBUG。
 
 ### 5.3 廉價選擇權（波動率優勢）偵測器的 IV 來源與 fail-closed（2026-10-21）
 
