@@ -3,6 +3,7 @@
 供雷達 embed 的 🕓／🌙 標示與更新按鈕共用同一套判定。
 """
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -71,7 +72,11 @@ def _source_note(source: StaleSource) -> str:
         return f"{source.label} {source.reason}"
     if source.degraded:
         return f"{source.label} 降級"
-    suffix = format_cache_age_suffix(source.age_seconds)
+    age = source.age_seconds
+    if age is not None and age >= 0:
+        # 此處只呈現已逾時的來源：進位到整分鐘，避免印成門檻值本身
+        age = math.ceil(age / 60) * 60
+    suffix = format_cache_age_suffix(age)
     # suffix 形如「 (更新於N分鐘前)」；年齡不明時為空字串
     _, marker, tail = suffix.partition("更新於")
     age_text = tail.rstrip(")") if marker else "時間不明"

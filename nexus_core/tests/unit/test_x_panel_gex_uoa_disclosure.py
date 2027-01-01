@@ -163,7 +163,7 @@ def test_subhour_stale_gex_shows_minutes_in_title() -> None:
 
 def test_format_cache_age_suffix_threshold_and_wording() -> None:
     assert format_cache_age_suffix(1800.0, 1800.0) == " (更新於30分鐘前)"
-    assert format_cache_age_suffix(1800.1, 1800.0) == (" [快取逾時，更新於30分鐘前]")
+    assert format_cache_age_suffix(1800.1, 1800.0) == (" [快取逾時，更新於31分鐘前]")
 
 
 @pytest.mark.parametrize(

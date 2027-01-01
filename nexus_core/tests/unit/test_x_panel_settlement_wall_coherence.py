@@ -258,7 +258,7 @@ def test_oi_pcr_cached_value_rendered() -> None:
         }
     )
     text = _plain(_embed_text(d))
-    assert "OI PCR 0.85 (偏多，快取)" in text
+    assert "OI PCR 0.85 (偏多，快取 2h)" in text
 
 
 def test_oi_pcr_without_cache_still_missing() -> None:

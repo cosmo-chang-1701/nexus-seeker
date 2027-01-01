@@ -35,6 +35,7 @@ from market_analysis.room_threshold import (
     resolve_atr_15m,
 )
 from market_analysis.ivr_strategy_gate import is_selling_locked_by_ivr
+from market_analysis.sentiment.history_storage import _MIN_PERCENTILE_SAMPLES
 from market_analysis.sentiment.max_pain import (
     _EXPIRY_SETTLE_HOUR_ET,
     SETTLEMENT_GRAVITY_MAX_DTE,
@@ -2413,17 +2414,27 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
 
     # 情緒結構
     skew_txt = f"Skew {skew_val:.2f}%" if skew_val is not None else "Skew --%"
-    skew_pct_txt = (
-        f"({skew_percentile:.0f}%)" if skew_percentile is not None else "(--%)"
-    )
+    skew_pct_txt = "(--%)"
+    if skew_percentile is not None:
+        skew_pct_txt = f"({skew_percentile:.0f}%)"
+    elif skew_val is not None:
+        samples = int(_to_float_or_none(data.get("skew_sample_size")) or 0)
+        if samples >= _MIN_PERCENTILE_SAMPLES:
+            # 筆數已達門檻仍無分位：跨日樣本不足
+            skew_pct_txt = "(樣本累積中)"
+        elif samples > 0:
+            skew_pct_txt = f"(樣本 {samples}/{_MIN_PERCENTILE_SAMPLES})"
     oi_raw = pcr_dict.get("oi_pcr", pcr_dict.get("pcr")) if pcr_dict else None
     oi_val = _to_float_or_none(oi_raw)
-    oi_cached_used = False
+    oi_cached_note = ""
     if oi_val is None or oi_val == 0.0:
         cached = _to_float_or_none(pcr_dict.get("oi_pcr_cached")) if pcr_dict else None
         if cached is not None and cached > 0:
             oi_val = cached
-            oi_cached_used = True
+            oi_cached_note = "，快取"
+            cached_age = _to_float_or_none(pcr_dict.get("oi_pcr_cached_age_seconds"))
+            if cached_age is not None and cached_age >= 0:
+                oi_cached_note += f" {max(1, round(cached_age / 3600))}h"
         else:
             oi_val = None
     if oi_val is None:
@@ -2434,9 +2445,7 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
             if oi_val < OI_PCR_BULL_MAX
             else ("防禦" if oi_val > OI_PCR_DEFENSE_MIN else "中性")
         )
-        oi_txt = (
-            f"OI PCR {oi_val:.2f} ({state_word}{'，快取' if oi_cached_used else ''})"
-        )
+        oi_txt = f"OI PCR {oi_val:.2f} ({state_word}{oi_cached_note})"
     sentiment_parts = [f"{skew_txt} {skew_pct_txt}", oi_txt]
     if vol_pcr_valid is not None:
         sentiment_parts.append(f"Vol PCR {vol_pcr_valid:.2f}")
@@ -2451,7 +2460,13 @@ def create_tactical_symbol_embed(data: Dict[str, Any]) -> discord.Embed:
         sentiment_parts.append("⚠️ 結構背離")
     elif skew_percentile is None or pcr_for_div is None or pcr_for_div <= 0.0:
         # 缺資料時上面的背離分支全數跳過，不得讓它看起來像「同步」
-        sentiment_parts.append("背離未判定")
+        missing: List[str] = []
+        if skew_percentile is None:
+            missing.append("Skew 分位")
+        if pcr_for_div is None or pcr_for_div <= 0.0:
+            missing.append("Vol PCR")
+        gap = "、".join(missing)
+        sentiment_parts.append(f"背離未判定（缺 {gap}）")
     risk_rows.append((f"情緒結構: {'｜'.join(sentiment_parts)}", []))
 
     # 估值（DDP／TDP 啟動時才印）

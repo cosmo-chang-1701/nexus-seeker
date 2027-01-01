@@ -925,7 +925,7 @@ def test_build_matrix_detail_reports_insufficient_bars() -> None:
     matrix, reasons = _build_matrix_detail(df, None, None, now, {})
     weekly, _ = resample_weekly(df, now.date())
 
-    assert reasons["W"] == f"K 棒不足 {len(weekly)}/40"
+    assert reasons["W"] == f"週線不足 40 週（現 {len(weekly)} 週，可能為新上市）"
     assert "D" in matrix and "D" not in reasons
     assert "3D" not in matrix and "3D" not in reasons
 

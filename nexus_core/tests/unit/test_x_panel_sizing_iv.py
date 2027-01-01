@@ -129,7 +129,7 @@ def test_iv_field_shows_accumulation_hv_and_em_label() -> None:
 
 
 def test_ddp_reason_and_skew_samples_displayed() -> None:
-    """DDP 未啟動時不印估值行（收進折疊列）；Skew 分位缺值以 --% 呈現。"""
+    """DDP 未啟動時不印估值行（收進折疊列）；Skew 分位缺值顯示樣本累積筆數。"""
     data = {
         "symbol": "SPCX",
         "price": 168.19,
@@ -142,7 +142,7 @@ def test_ddp_reason_and_skew_samples_displayed() -> None:
     text = _text(create_tactical_symbol_embed(data))
     assert "估值:" not in text
     assert "DDP估值" in text.split("欄位已折疊")[1]
-    assert "Skew -1.17% (--%)" in text
+    assert "Skew -1.17% (樣本 1/20)" in text
 
 
 def test_squeeze_matrix_and_entry_block_rendered() -> None:

@@ -75,7 +75,7 @@ def test_non_rth_row_keeps_premarket_behaviour(
 ) -> None:
     row = _stale_gex_row(
         iv_kind,
-        gex_missing=False,
+        gex_missing=True,
         uoa_fetch_failed=True,
         uoa_unpolled=True,
         **extra,

@@ -124,11 +124,11 @@ UOA_ATM_BAND_PCT = 0.025
 UOA_DEEP_ITM_MIN_DELTA = 0.80
 
 # 方向判定防護（docs/microstructure/04）：資料源只有「末筆成交＋當下報價快照」，
-# 把全日累積量歸給末筆一筆的方向，對過時成交與窄價差無判別力。
+# 把全日累積量歸給末筆一筆的方向，末筆偏離報價或價差過窄時無判別力。
 UOA_MIN_TICK = 0.01
 UOA_UNINFORMATIVE_SPREAD_TICKS = 2  # 價差 ≤ 2 tick：末筆在 Bid 或 Ask 只是擲硬幣
 UOA_STALE_PRINT_SPREAD_FRAC = (
-    0.25  # 末筆超出 NBBO 多於 max(1 tick, 0.25×價差) 視為過時成交
+    0.25  # 末筆超出 NBBO 多於 max(1 tick, 0.25×價差) 視為末筆偏離報價
 )
 
 
@@ -160,13 +160,13 @@ def check_uoa_moneyness(
 
 
 def assess_direction_confidence(trade_price: float, bid: float, ask: float) -> str:
-    """回傳空字串＝可判方向；否則回傳繁中原因（'過時成交'／'價差過窄'）。"""
+    """回傳空字串＝可判方向；否則回傳繁中原因（'末筆偏離報價'／'價差過窄'）。"""
     if bid <= 0 or ask <= 0 or ask < bid:
         return ""  # 無報價時維持既有行為
     spread = ask - bid
     tol = max(UOA_MIN_TICK, UOA_STALE_PRINT_SPREAD_FRAC * spread)
     if trade_price < bid - tol - 1e-9 or trade_price > ask + tol + 1e-9:
-        return "過時成交"
+        return "末筆偏離報價"
     if spread <= UOA_UNINFORMATIVE_SPREAD_TICKS * UOA_MIN_TICK + 1e-9:
         return "價差過窄"
     return ""
@@ -197,7 +197,7 @@ def classify_uoa_trade(
         trade.trade_price, trade.bid_price, trade.ask_price
     )
 
-    # 方向無判別力（過時成交／窄價差）：沿用 MIDPOINT 字串，下游一律視為非方向性
+    # 方向無判別力（末筆偏離報價／窄價差）：沿用 MIDPOINT 字串，下游一律視為非方向性
     if direction_note:
         action = "⚖️ MIDPOINT (Cross)"
     # 規則 A (🟢 買入開倉 / Ask Side)
@@ -389,7 +389,7 @@ def classify_uoa_trade(
     elif direction_note:
         intent = (
             f"❔ {ticker_tag}{strike_str} {opt_type_upper} 單日累積 {volume_str} 口"
-            f" (DTE={dte}, OI={oi_str})，方向未定（{direction_note}：末筆成交對當下報價無判別力）"
+            f" (DTE={dte}, OI={oi_str})，方向未定（{direction_note}，無法判別買賣方）"
         )
     else:  # ⚖️ MIDPOINT (Cross)
         intent = (

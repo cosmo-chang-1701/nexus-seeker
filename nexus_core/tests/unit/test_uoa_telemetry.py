@@ -331,8 +331,8 @@ def test_ratio_str_rounds_instead_of_truncating(
 @pytest.mark.parametrize(
     "price,bid,ask,expected",
     [
-        (9.5, 9.75, 10.15, "過時成交"),
-        (3.76, 3.65, 3.70, "過時成交"),
+        (9.5, 9.75, 10.15, "末筆偏離報價"),
+        (3.76, 3.65, 3.70, "末筆偏離報價"),
         (1.91, 1.90, 1.91, "價差過窄"),
         (12.50, 12.00, 12.45, ""),
         (5.0, 0.0, 5.1, ""),
@@ -362,8 +362,8 @@ def test_classify_uoa_trade_stale_print_is_direction_unknown() -> None:
         trade, reference_date="2026-10-07", current_price=168.19
     )
     assert result.action.startswith("⚖️ MIDPOINT")
-    assert result.direction_note == "過時成交"
-    assert "方向未定" in result.intent
+    assert result.direction_note == "末筆偏離報價"
+    assert "方向未定（末筆偏離報價，無法判別買賣方）" in result.intent
 
 
 def test_classify_uoa_trade_ratio_below_one_marks_open_close_unknown() -> None:
