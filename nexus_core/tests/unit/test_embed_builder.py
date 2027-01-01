@@ -858,7 +858,8 @@ def test_create_max_pain_embed_with_short_dte_guidance() -> None:
             "is_converging": False,
         },
     )
-    assert any(field.name == "🚀 執行建議" for field in embed.fields)
+    assert not any(field.name == "🚀 執行建議" for field in embed.fields)
+    assert "獲利鎖定" not in (get_embed_text(embed) or "")
 
 
 def test_create_system_health_embed() -> None:
@@ -1396,7 +1397,11 @@ def test_build_radar_scan_embed_with_none_skew_and_extreme_distance() -> None:
         {
             "symbol": "TEST",
             "quote": {"c": 120.0, "dp": 2.0},
-            "max_pain": {"max_pain": 100.0, "distance_pct": 20.0},
+            "max_pain": {
+                "max_pain": 100.0,
+                "distance_pct": 20.0,
+                "expiry": "2099-01-02",
+            },
             "skew": None,
             "skew_percentile": None,
             "radar_cache": None,

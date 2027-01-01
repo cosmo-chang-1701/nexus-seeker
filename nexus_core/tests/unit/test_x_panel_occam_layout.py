@@ -219,7 +219,7 @@ def test_christmas_week_expiry_is_not_monthly() -> None:
 
 
 def test_expiry_classification_across_christmas() -> None:
-    now = datetime(2026, 12, 21, 11, 0, tzinfo=ny_tz)
+    now = datetime(2026, 12, 18, 11, 0, tzinfo=ny_tz)
     d = net_data(
         month_max_pains=[
             {"expiry": "2026-12-24", "max_pain": 300.0},
@@ -341,7 +341,7 @@ def test_all_percentages_use_quote_price_when_it_differs_from_gex_spot() -> None
     assert "前日 VWAP $333.49 (-0.30%)" in text
     assert "最大磁鐵 (-1.35%" in text  # (330 − 334.5) / 334.5
     assert "CallWall (+4.63%" in text
-    assert "$310.00 (-7.32%)" in text
+    assert "$295.00 (-11.81%)" in text  # 12-04（DTE 2）不列
     assert seen == [334.50]
 
 
@@ -351,7 +351,7 @@ def test_index_converted_spot_is_the_only_denominator() -> None:
         symbol="SPY",
         quote={"c": spot, "pc": spot, "t": int(NOW.timestamp())},
         session_vwap=737.0,
-        month_max_pains=[{"expiry": "2026-12-04", "max_pain": 720.0}],
+        month_max_pains=[{"expiry": "2026-12-11", "max_pain": 720.0}],
         gex_profile_data={
             "spot": 737.80,
             "net_gex": 5e8,

@@ -15,6 +15,8 @@ from cogs.embed_builders._ansi_utils import _render_aligned_table
 from cogs.embed_builders._embed_helpers import _safe_embed_field_value
 from cogs.embed_builders._core import NexusEmbed
 from database.market_cache import get_market_cache
+from market_analysis.sentiment.max_pain import select_magnet_pain
+from market_time import ny_tz
 
 
 def _classify_watchlist_cache_tag(
@@ -43,7 +45,7 @@ def _format_watchlist_price_info(symbol: str) -> str:
     """讀取 `market_cache`（純本地 SQLite 快取，零額外網路呼叫）並格式化為
     「快取價 (MP偏離% 標籤)」摘要。
 
-    近月列不存在時退回最新列，只顯示其參考價（該列非近月，不附 MP 偏離與標籤）；
+    痛點僅在該列到期日 DTE 合格時呈現。近月列不存在時退回最新列，只顯示其參考價（該列非近月，不附 MP 偏離與標籤）；
     沒有可用參考價時回傳降級提示。"""
     cache = get_market_cache(symbol, near_term=True)
     if not cache:
@@ -56,7 +58,9 @@ def _format_watchlist_price_info(symbol: str) -> str:
         return "-- (尚未預熱)"
 
     spot = float(cache["reference_spot_price"])
-    max_pain = float(cache.get("max_pain") or 0.0)
+    # 到期日 DTE 不足或未知的痛點不呈現
+    magnet = select_magnet_pain(cache, None, datetime.now(ny_tz).date())
+    max_pain = magnet["max_pain"] if magnet else 0.0
     em_lower = cache.get("expected_move_lower")
     em_lower_f = float(em_lower) if em_lower is not None else None
 

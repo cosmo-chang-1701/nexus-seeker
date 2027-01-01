@@ -14,6 +14,14 @@ from datetime import date
 from typing import Any, Optional
 
 from cogs.embed_builders._x_track_gate import ChannelRouteGate
+from market_analysis.hy_oas_throttle import (
+    TIER_CAUTION,
+    TIER_NORMAL,
+    HyOasTier,
+    effective_throttle_tier,
+)
+from market_analysis.mdd_guard import STATE_NORMAL
+from market_analysis.push_engine.channel2_stage0 import STAGE0_MAX_VTS_RATIO
 from market_analysis.push_engine.common import (
     CH4_MAX_ACTIVE,
     MAX_PAIN_PREMIUM_EPS,
@@ -46,6 +54,102 @@ from market_analysis.x_guards import MacroState
 _WALL_MATCH_TOL: float = 1e-6
 _TEXT_MDD_UNKNOWN: str = "通道路由未啟用：MDD 資料不足"
 _TEXT_STO_READ_FAILED: str = "STO 封頂讀取失敗"
+_CMP_EPS: float = 1e-9
+
+# 第 0 段 B 提示門檻（僅呈現，不開啟交易）
+STAGE0B_MAX_DEV_20D_PCT: float = 12.0  # 百分點
+STAGE0B_MIN_RVOL_15M: float = 1.5  # 倍
+STAGE0B_MIN_RR: float = 0.60  # 倍
+_STAGE0B_HY_TIERS: tuple[HyOasTier, ...] = (TIER_NORMAL, TIER_CAUTION)
+
+
+@dataclass(frozen=True)
+class Stage0bContext:
+    """第 0 段 B 提示的預取資料；None 表示未知或缺值。"""
+
+    # DTE≥5 CallWall 價位
+    entry_call_wall: Optional[float] = None
+    valve_blocked: Optional[bool] = None
+    mdd_level: Optional[str] = None
+
+
+def build_stage0b_hint(
+    *,
+    spot: Optional[float],
+    low_20d: Optional[float],
+    momentum_65m: Optional[float],
+    rvol_15m: Optional[float],
+    rr: Optional[float],
+    regime: Optional[str],
+    vts_ratio: Optional[float],
+    hy_oas_tier: Optional[HyOasTier],
+    valve_blocked: Optional[bool],
+    mdd_level: Optional[str],
+) -> str:
+    """第 0 段 B 單行檢查。
+
+    20D 乖離為百分點（8.3 代表 +8.3%）；量比、R/R、VTS 為倍數。缺值或非有限值
+    顯示 N/A 且不算通過；任一關閉紅線成立或狀態未知皆標示第 0 段已關閉。
+    """
+    s, low = _positive(spot), _positive(low_20d)
+    dev = None if s is None or low is None else (s / low - 1.0) * 100.0
+    m65 = _finite(momentum_65m)
+    rvol = _finite(rvol_15m)
+    if rvol is not None and rvol < 0:
+        rvol = None
+    ratio = _finite(rr)
+
+    checks = (
+        (
+            "20D乖離",
+            None if dev is None else f"{dev:+.1f}%",
+            dev is not None and dev <= STAGE0B_MAX_DEV_20D_PCT + _CMP_EPS,
+            f"≤+{STAGE0B_MAX_DEV_20D_PCT:.0f}%",
+        ),
+        (
+            "65m",
+            None if m65 is None else f"{m65:.2f}",
+            m65 is not None and m65 > 0,
+            ">0",
+        ),
+        (
+            "15m量比",
+            None if rvol is None else f"{rvol:.1f}x",
+            rvol is not None and rvol >= STAGE0B_MIN_RVOL_15M - _CMP_EPS,
+            f"≥{STAGE0B_MIN_RVOL_15M:.1f}x",
+        ),
+        (
+            "R/R",
+            None if ratio is None else f"{ratio:.2f}x",
+            ratio is not None and ratio >= STAGE0B_MIN_RR - _CMP_EPS,
+            f"≥{STAGE0B_MIN_RR:.2f}x",
+        ),
+    )
+
+    vts = _positive(vts_ratio)
+    known_regime = regime if regime in ("A", "B", "C") else None
+    closed = (
+        known_regime == "C"
+        or (vts is not None and vts > STAGE0_MAX_VTS_RATIO)
+        or (hy_oas_tier is not None and hy_oas_tier not in _STAGE0B_HY_TIERS)
+        or valve_blocked is True
+        or (mdd_level is not None and mdd_level != STATE_NORMAL)
+    )
+    unknown = any(
+        v is None for v in (known_regime, vts, hy_oas_tier, valve_blocked, mdd_level)
+    )
+    if closed or unknown:
+        verdict = "[第 0 段已關閉]" + ("（狀態未知）" if unknown else "")
+    elif all(ok for _, _, ok, _ in checks):
+        verdict = "符合候選"
+    else:
+        verdict = "未達標"
+
+    body = "｜".join(
+        f"{name} {value or 'N/A'} ({'✅' if ok else '❌'} {rule})"
+        for name, value, ok, rule in checks
+    )
+    return f"🐟 第 0 段 B 檢查：{body} → {verdict}"
 
 
 @dataclass(frozen=True)
@@ -301,6 +405,8 @@ def build_channel_route(
     ch4_active_ticker: Optional[str] = None,
     low_20d: Optional[float] = None,
     max_pain_expiry: Optional[date] = None,
+    rvol_15m: Optional[float] = None,
+    stage0b: Optional[Stage0bContext] = None,
 ) -> Optional[XChannelRoute]:
     """回傳路由結果；負 Gamma、未站上 Flip 或體制不放行時回 None。
 
@@ -442,6 +548,47 @@ def build_channel_route(
     if ex_main:
         main_line += f"｜{ex_main}"
 
+    stage0b_line: Optional[str] = None
+    if (
+        stage0b is not None
+        and channel == "CH4"
+        and (
+            gate.rr is None
+            or gate.rr < gate.rr_min - _CMP_EPS
+            or (gate.room_pct is not None and gate.room_pct < gate.room_min - _CMP_EPS)
+        )
+    ):
+        hy = macro.hy_oas_state
+        # 風險距離沿用通道 4 停損；封頂讀取失敗時天花板不可信
+        stage0b_rr = (
+            first_wall_rr(
+                s,
+                risk,
+                effective_ceiling(stage0b.entry_call_wall, sto_records, s, as_of=today),
+            )
+            if sto_records_ok
+            else None
+        )
+        stage0b_line = build_stage0b_hint(
+            spot=s,
+            low_20d=low_20d,
+            momentum_65m=m65,
+            rvol_15m=rvol_15m,
+            rr=stage0b_rr,
+            regime=macro.regime,
+            vts_ratio=macro.vts_ratio,
+            # 與推播路徑同義：尚無 FRED 觀測視為未知，綠燈但遲滯鎖定視為減碼
+            hy_oas_tier=(
+                effective_throttle_tier(hy.effective_tier, hy.hysteresis_locked)
+                if hy is not None
+                and hy.data_available
+                and hy.last_fred_date is not None
+                else None
+            ),
+            valve_blocked=stage0b.valve_blocked,
+            mdd_level=stage0b.mdd_level,
+        )
+
     room_text = "--" if gate.room_pct is None else f"{gate.room_pct:+.2f}%"
     details = [
         f"大盤體制: {macro.detail_label}",
@@ -456,6 +603,7 @@ def build_channel_route(
         _stop_line(preview, s, atr, invalidation),
         f"首牆 R/R {_rr_text(gate.rr)}（天花板 {_money(preview.ceiling)}｜空間 "
         f"{room_text}｜門檻 ≥ {gate.rr_min:.2f}x／≥ {gate.room_min:.1f}%）",
+        *([] if stage0b_line is None else [stage0b_line]),
         ex_line,
         *([] if mp_line is None else [mp_line]),
         (

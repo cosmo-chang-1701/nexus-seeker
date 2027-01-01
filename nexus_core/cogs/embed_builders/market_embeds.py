@@ -14,6 +14,7 @@
 
 import discord
 import math
+import re
 
 from collections.abc import Mapping
 from datetime import date, datetime, time as dt_time, timezone
@@ -788,16 +789,25 @@ def _format_pre_flip_watch(results: List[Dict[str, Any]]) -> Optional[str]:
     return "\n".join(lines)
 
 
+_PAIN_DEVIATION_CLAUSE = re.compile(
+    r"雖然股價距離 Max Pain 有 [^，]*的偏差，但|，股價距離 Max Pain 有 [^，；]*的偏差"
+)
+
+
+def _strip_unqualified_pain(insight: str) -> str:
+    """無合格痛點時刪去痛點偏離子句，其餘風險指引保留。"""
+    return _PAIN_DEVIATION_CLAUSE.sub("", insight)
+
+
 def _format_event_max_pain_cell(
     r: Dict[str, Any],
     price_val: float,
-    max_pain_strike: float,
     mp_data: Any,
     month_max_pains: list[Any],
     cb_triggered: bool,
     is_fixed_income: bool,
 ) -> str:
-    """組合「財報倒數 / 週五痛點偏離」單元格。"""
+    """組合「財報倒數 / 磁吸痛點偏離」單元格。"""
     hours = _to_float_or_none(r.get("earnings_tte_hours"))
     dte_er = _to_float_or_none(r.get("dte_er"))
     if hours is not None and hours >= 0:
@@ -830,35 +840,11 @@ def _format_event_max_pain_cell(
 
     mp_val: Optional[float] = None
     if not is_fixed_income and price_val > 0 and not cb_triggered:
-        best_dte: Optional[int] = None
-        for entry in month_max_pains:
-            if not isinstance(entry, dict):
-                continue
-            exp_str = entry.get("expiry")
-            cand_mp = _to_float_or_none(entry.get("max_pain"))
-            if not exp_str or cand_mp is None or cand_mp <= 0:
-                continue
-            try:
-                exp_dt = datetime.strptime(str(exp_str)[:10], "%Y-%m-%d").date()
-                dte = market_time.days_to_expiry_et(exp_dt)
-            except Exception:
-                continue
-            if 0 <= dte <= 7 and (best_dte is None or dte < best_dte):
-                best_dte = dte
-                mp_val = cand_mp
-
-        if mp_val is None and max_pain_strike > 0:
-            mp_exp = mp_data.get("expiry") if isinstance(mp_data, dict) else None
-            if isinstance(mp_exp, str) and len(mp_exp) >= 10:
-                try:
-                    exp_dt = datetime.strptime(mp_exp[:10], "%Y-%m-%d").date()
-                    dte = market_time.days_to_expiry_et(exp_dt)
-                    if 0 <= dte <= 7:
-                        mp_val = max_pain_strike
-                except Exception:
-                    mp_val = max_pain_strike
-            else:
-                mp_val = max_pain_strike
+        # 只採 DTE 合格的痛點；沒有時顯示缺值，不退回當週
+        magnet = select_magnet_pain(
+            mp_data, month_max_pains, datetime.now(market_time.ny_tz).date()
+        )
+        mp_val = magnet["max_pain"] if magnet else None
 
     if mp_val is not None and mp_val > 0 and price_val > 0:
         mp_dev = (price_val - mp_val) / mp_val * 100.0
@@ -925,22 +911,9 @@ def create_max_pain_embed(symbol: str, data: Dict[str, Any]) -> discord.Embed:
         ),
     )
 
-    if not cb_triggered and not mp_missing:
-        if data.get("is_converging"):
-            embed.description = "🎯 **價格正向最大痛點收斂中** (預期結算日波動縮小)"
-
-        expiry = data.get("expiry")
-        if isinstance(expiry, str):
-            try:
-                dte = market_time.days_to_expiry_et(expiry)
-                if dte <= 3:
-                    embed.add_field(
-                        name="🚀 執行建議",
-                        value="⚠️ **DTE < 3 且接近最大痛點**\n建議提升 **獲利鎖定 (Profit Lock)** 優先級，規避結算震盪。",
-                        inline=False,
-                    )
-            except ValueError:
-                pass
+    magnet = select_magnet_pain(data, None, datetime.now(market_time.ny_tz).date())
+    if magnet is not None and data.get("is_converging"):
+        embed.description = "🎯 **價格正向最大痛點收斂中** (預期結算日波動縮小)"
 
     embed.set_footer(text="Execution Automation")
     return embed
@@ -1937,7 +1910,7 @@ def build_radar_scan_embed(
                 # iv_rank_val 上游一律為 0~100 百分點 (IVMetrics 已 clamp)；
                 # 舊的 `> 1.0 才除 100` 啟發式會把 IVR 0.9% 當成 90%。
                 iv_rank=iv_rank_val / 100.0 if iv_rank_val is not None else 0.0,
-                max_pain_deviation_pct=dist_pct / 100.0,
+                max_pain_deviation_pct=(magnet_dist if mp_magnet else dist_pct) / 100.0,
                 can_trade_spreads=ctx_db.can_trade_spreads,
                 cash_reserve_protection=ctx_db.cash_reserve_protection,
                 expected_move_lower=em_low if em_weekly > 0 and em_low > 0 else None,
@@ -1958,6 +1931,12 @@ def build_radar_scan_embed(
             override_dmp, override_status, suggestion = (
                 InsightsEngine.generate_cro_insight(risk_ctx)
             )
+            # 沒有 DTE 合格的痛點時，不呈現任何「痛點區間」判讀
+            if mp_magnet is None:
+                if override_dmp == "[底牆測試 / 痛點區間]":
+                    override_dmp = None
+                if override_status == "價格接近最大痛點，維持震盪":
+                    override_status = None
 
             if override_dmp:
                 if override_status:
@@ -2054,8 +2033,8 @@ def build_radar_scan_embed(
             is_priority_one = is_skew_exempt and macro_allows_priority(effective_macro)
 
             # 穿透式 UOA 與偏離度聯動判定：當偏離度顯著時 (例如 |dist_pct| > 10%)
-            # 磁吸痛點偏離夠大才用它（可作磁吸判讀）；否則主痛點偏離夠大時仍須呼叫，
-            # 以免底牆危機等風險警示隨磁吸痛點一起消失（此時不作磁吸判讀）。
+            # 磁吸痛點偏離夠大才用它（可作磁吸判讀）；否則主痛點偏離夠大時仍須呼叫
+            # 以保留風險指引（以主痛點判定防禦方向），但刪去痛點子句。
             insight_uses_magnet = mp_magnet is not None and abs(magnet_dist) > 10.0
             insight_mp = magnet_strike if insight_uses_magnet else max_pain_strike
             has_mp_insight = insight_uses_magnet or (
@@ -2113,6 +2092,8 @@ def build_radar_scan_embed(
                     ),
                     sym,
                 )
+                if not insight_uses_magnet:
+                    insight_str = _strip_unqualified_pain(insight_str)
                 if insight_str:
                     insights.append(insight_str)
 
@@ -2900,7 +2881,6 @@ def build_radar_scan_embed(
             event_mp_str = _format_event_max_pain_cell(
                 r,
                 price_val,
-                max_pain_strike,
                 mp_data,
                 month_max_pains,
                 cb_triggered,
@@ -2910,7 +2890,7 @@ def build_radar_scan_embed(
 
             # 標的異常與偏離度視覺強連動標示 (⚠️ 快速識別)
             is_high_risk_or_anomaly = (
-                abs(dist_pct) > 10.0
+                abs(magnet_dist) > 10.0
                 or is_neg_gamma
                 or (bool(radar_cache.get("is_divergence")) and not is_skew_exempt)
                 or (bool(radar_cache.get("is_skew_extreme")) and not is_skew_exempt)
