@@ -15,7 +15,6 @@ from collections.abc import Awaitable
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, TypeVar
 
-import config
 import database
 import discord
 from database.regime_close_daily import load_regime_closes
@@ -271,11 +270,7 @@ class AnalystAgent(commands.Cog):
                     )
 
             lines.append(_format_allocation_line(allocation))
-            lines.append(
-                "輪動卡：由推播引擎發送"
-                if config.CORE_ROTATION_CARDS_ENABLED
-                else "輪動卡已暫停"
-            )
+            lines.append("輪動卡：由推播引擎發送")
             return lines
         except Exception as e:
             logger.warning(
@@ -388,7 +383,7 @@ class AnalystAgent(commands.Cog):
                 holdings,
                 None if account is None else account.nav,
                 regime,
-                cards_enabled=config.TIER2_ENTRY_CARDS_ENABLED,
+                cards_enabled=True,
             )
             lines = [tier2_line]
             if regime == "B" and tier2_line.startswith("Tier 2：開放"):

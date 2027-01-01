@@ -10,7 +10,6 @@ from dataclasses import replace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
-import config
 import pytest
 from cogs.trading import push_engine_core_rotation as core
 from cogs.trading import push_engine_dry_run as mod
@@ -56,7 +55,6 @@ async def s(
     await _clean()
     h.user_ids = [UID]
     h.bot.queue_dm = AsyncMock()
-    monkeypatch.setattr(config, "CORE_ROTATION_CARDS_ENABLED", True)
     monkeypatch.setattr(core, "notify", real_notify)
     yield h
     await _clean()
@@ -328,14 +326,16 @@ async def test_intraday_c_recorded_once(h: Harness) -> None:  # noqa: F811
     h.mocks["save_c"].assert_awaited_once_with(WED)
 
 
-async def test_intraday_c_recorded_when_cards_disabled(
+async def test_intraday_c_recorded_when_channels_disabled(
     s: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(config, "CORE_ROTATION_CARDS_ENABLED", False)
+    monkeypatch.setattr(core, "is_channel_enabled", AsyncMock(return_value=False))
     s.inputs = INPUTS_C
+    s.mocks["decide"].return_value = _decision("C", _C_SELL)
     await s.new_cog().run_tick(at(WED, 11, 0))
     s.mocks["save_c"].assert_awaited_once_with(WED)
-    s.mocks["decide"].assert_not_awaited()
+    s.mocks["decide"].assert_awaited()
+    assert load_latest_core_rotation(UID) is None
     assert _dms(s) == []
 
 

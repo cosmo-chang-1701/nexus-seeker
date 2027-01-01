@@ -255,7 +255,7 @@ CHANNELS: tuple[NotificationChannel, ...] = (
     NotificationChannel(
         "push_engine_p0_risk",
         "left_tail",
-        "🚨 推播引擎 P0 風控出場 (體制 C／−3x 清倉／通道 4 強平與保本鎖)",
+        "🚨 推播引擎 P0 風控出場 (體制 C／−3x 清倉／通道 4 強平與保本鎖／Long Call 出場)",
         "LEFT_TAIL",
         "INTRADAY",
         default=True,
@@ -283,7 +283,7 @@ CHANNELS: tuple[NotificationChannel, ...] = (
     NotificationChannel(
         "push_engine_p1_entry",
         "upside_capture",
-        "🎯 推播引擎 P1 准入買點 (通道 1/2/3/4 與 T+1 突破進場)",
+        "🎯 推播引擎 P1 准入買點 (通道 1/2/3/4、T+1 突破與 Long Call 進場)",
         "UPSIDE_CAPTURE",
         "INTRADAY",
         default=True,
@@ -339,7 +339,7 @@ CHANNELS: tuple[NotificationChannel, ...] = (
     NotificationChannel(
         "push_engine_p2_watch",
         "intel_intraday",
-        "🔭 推播引擎 P2 觀察與排程 (回踩／釘住／T+1／BOXX)",
+        "🔭 推播引擎 P2 觀察與排程 (回踩／釘住／T+1／BOXX／Long Call 提醒)",
         "INTEL",
         "INTRADAY",
         default=True,

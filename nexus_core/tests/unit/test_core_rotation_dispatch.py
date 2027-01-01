@@ -10,7 +10,6 @@ from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import AsyncMock, patch
 
-import config
 import pytest
 from cogs.trading import push_engine_core_rotation as mod
 from cogs.trading.push_engine_core_rotation import CoreRotationPhase
@@ -181,7 +180,6 @@ async def env(
     async def _enabled(user_id: int, channel: str) -> bool:
         return e.enabled
 
-    monkeypatch.setattr(config, "CORE_ROTATION_CARDS_ENABLED", True)
     monkeypatch.setattr(mod, "decide_core_rotation", e.decide)
     monkeypatch.setattr(mod, "load_rotation_market_context", e.market)
     monkeypatch.setattr(mod, "notify", e.notify)
@@ -404,17 +402,14 @@ async def test_sweep_not_delivered_releases_ledger(env: Env) -> None:
     assert await _ledger() == []
 
 
-async def test_kill_switch_sends_nothing(
-    env: Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(config, "CORE_ROTATION_CARDS_ENABLED", False)
-    await env.run()
-    env.decide.assert_not_called()
-    env.notify.assert_not_called()
-
-
-async def test_channel_off_claims_nothing(env: Env) -> None:
+@pytest.mark.parametrize(
+    "decision",
+    [_decision(), _decision("C", (RotationOrder("SPY", "SELL", 7),)), _sweep()],
+    ids=["rotation", "defense", "sweep"],
+)
+async def test_channel_off_claims_nothing(env: Env, decision: Any) -> None:
     env.enabled = False
+    env.decide.return_value = decision
     await env.run()
     env.claim.assert_not_called()
     env.notify.assert_not_called()

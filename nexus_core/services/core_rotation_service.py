@@ -15,7 +15,6 @@ from datetime import date, datetime
 from functools import lru_cache
 from typing import Any, Callable, Literal, Optional
 
-import config
 import market_time
 from database.core_rotation_state import (
     CoreRotationRecord,
@@ -858,8 +857,6 @@ def fund_entry(
 
     legs = _without_pending_sells(legs, pending_sell_shares(ledger, quantities))
 
-    if not config.CORE_ROTATION_CARDS_ENABLED:
-        target = replace(target, allow_core_sell=False)
     return plan_entry_funding(
         target,
         nav=nav,

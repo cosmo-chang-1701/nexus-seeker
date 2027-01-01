@@ -17,14 +17,16 @@ from unittest.mock import AsyncMock, patch
 import market_time
 import pytest
 
-import config
 from cogs.trading import push_engine_ch1 as ch1
 from cogs.trading import push_engine_tier2 as tier2
+import database
 from database import push_engine_state as push_state
 from market_analysis.hy_oas_throttle import INITIAL_HY_OAS_STATE
 from market_analysis.push_engine.entry_sizing import EntrySizingInputs
 from market_analysis.push_engine.position_tiers import PositionTier, StockHolding
+from services import core_rotation_target_tracker as tracker
 from services import stock_slot_service
+from services.notification_dispatcher import notify as real_notify
 from tests.unit.test_push_engine_ch2_ch3_wiring import _ch2_snapshot
 from tests.unit.test_push_engine_dry_run import INPUTS_B, at, h
 from tests.unit.test_push_engine_dry_run_ch1 import (
@@ -44,6 +46,9 @@ T = "cogs.trading.push_engine_tier2"
 DATE_TEXT = "2026-12-02"
 PENDING_REASON = "已有待登記進場卡"
 _REAL_RECORD_CARD = push_state.record_entry_card
+_REAL_CLAIM = push_state.claim_active_trade
+_REAL_RELEASE = push_state.release_active_trade
+_REAL_DAILY_STATE = push_state.get_daily_state
 NAV = 100000.0
 
 
@@ -125,7 +130,6 @@ def t(c: Ch1Harness) -> Generator[T2, None, None]:
         patch(f"{T}.load_tier2_daily_bars", side_effect=env.load_bars),
         patch(f"{T}.load_entry_sizing_inputs", side_effect=env.load_sizing),
         patch(f"{T}.load_valued_lots", side_effect=env.load_lots),
-        patch.object(config, "TIER2_ENTRY_CARDS_ENABLED", True),
     ]
     for p in patches:
         p.start()
@@ -612,13 +616,44 @@ async def test_structural_low_at_or_above_spot_blocks(t: T2) -> None:
 
 
 # ── 開關與帳本 ───────────────────────────────────────────────────────
-async def test_flag_off_only_logs(t: T2) -> None:
-    with patch.object(config, "TIER2_ENTRY_CARDS_ENABLED", False):
+async def test_channel_off_sends_nothing_and_holds_nothing(t: T2, db_conn: Any) -> None:
+    """P1 頻道關閉：走真實的資金帳本、換倉額度與 `notify()`，事後不得留下任何認領。"""
+
+    def _clean() -> None:
+        db_conn.execute("DELETE FROM push_engine_daily_state WHERE user_id = 1")
+        db_conn.execute(
+            "DELETE FROM kv_cache WHERE key LIKE 'push_live_tier2_%' "
+            "OR key LIKE 'core_rotation_funding_%'"
+        )
+        db_conn.commit()
+
+    _clean()
+    mocks = t.c.base.mocks
+    t.c.record_funding.side_effect = tracker.record_funding_instruction
+    t.c.release_funding.side_effect = tracker.release_funding_instruction
+    mocks["claim"].side_effect = _REAL_CLAIM
+    mocks["release"].side_effect = _REAL_RELEASE
+    mocks["notify"].side_effect = real_notify
+    t.c.base.bot.queue_dm = AsyncMock()
+    with patch(
+        "services.notification_dispatcher.is_channel_enabled",
+        new=AsyncMock(return_value=False),
+    ):
         await _tick(t)
-    _assert_no_tier2(t)
-    t.c.base.mocks["notify"].assert_not_awaited()
-    (row,) = t.rows()
-    assert row["verdict"] == "INFO"
+
+    t.c.base.bot.queue_dm.assert_not_awaited()
+    t.c.record_entry_card.assert_not_awaited()
+    # 送卡前曾認領，未送達後全數撤銷
+    t.c.record_funding.assert_awaited_once()
+    t.c.release_funding.assert_awaited_once()
+    mocks["claim"].assert_awaited_once()
+    mocks["release"].assert_awaited_once()
+    state = _REAL_DAILY_STATE(1, push_state.MODE_DRY_RUN, DATE_TEXT)
+    assert state.active_trades_today == 0
+    ledger = await tracker.load_funding_ledger(1, WED)
+    assert not ledger.read_failed and ledger.legs == ()
+    assert not database.get_kv_cache(_key())
+    _clean()
 
 
 @pytest.mark.parametrize(("failures", "errors"), [(1, 0), (2, 1)])

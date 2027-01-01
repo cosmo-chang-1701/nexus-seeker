@@ -249,7 +249,7 @@ $$
 - **進場卡帳本**：P1 卡送達後寫一列 `push_engine_entry_cards`（`source = T1_P1`、通道 1 第 1 段），含進場限價、**停損價、股數**、突破當下的 edge 新 Call Wall 與原突破牆；寫入失敗只記警告。通道 1 的浮盈加碼判定讀取此列作為首批卡（[`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.27）；缺停損或股數的列（持倉同步自 `wall_break_t1_sent` 鏡像者）不會放行加碼。
 - 每日去重鍵：P1 為 `push_live_t1_p1_{uid}_{SYM}_{YYYYMMDD}`；`FUND` 觀察卡（升級、撞上限或確認期內全閘門通過結算）為 `push_live_t1_fund_{uid}_{SYM}_{YYYYMMDD}`；其餘結算 P2 為 `push_live_t1_p2_{uid}_{SYM}_{YYYYMMDD}`（日期皆為事件日；統一納管於 `database/cache.py` 之 `push_live_` 每日清理白名單）。
 - `DispatchRecord`：P1 為 `ENTRY`／`TRUE_BREAKOUT_T1_P1`／`WALL_BREAK_T1_P1`（`exposure_ratio` 取自標題的 N%／100）；P2 為 `INFO`／`TRUE_BREAKOUT_T1_P2`／`WALL_BREAK_T1_P2`。
-- `WALL_BREAK_ALERT_ENABLED` 關閉時只蒐集資料，不認領、不推播；使用者同時關閉 `push_engine_p1_entry` 與 `push_engine_p2_watch` 時同樣不認領（僅開啟其一者，對應等級才推送，另一等級在寫入前擋下且不認領）。
+- 推播與否只由 `/notif_settings` 控制（無環境變數開關），資料蒐集一律執行；使用者同時關閉 `push_engine_p1_entry` 與 `push_engine_p2_watch` 時同樣不認領（僅開啟其一者，對應等級才推送，另一等級在寫入前擋下且不認領）。
 - **MDD 紅燈鎖定攔截**：`pipeline.py` 在進入認領前檢查 `mdd_guard_service.is_red_lockout_active(user_id)`；處於紅燈鎖定（含讀取失敗 fail-closed）時，T+1 卡片（P1 與 P2）皆不推播且不認領，避免消耗 `wall_break_t1_sent`。
 
 ---
@@ -282,7 +282,6 @@ $$
 | 逾期清掃年限 | 7 個日曆日 | 03:00 ET 維護：事件日早於此仍未結算者標 `EXPIRED` | `nexus_core/cogs/trading/scheduler.py`、`nexus_core/database/wall_break.py` |
 | `wall_anchor` 保留期 | 14 日 | 03:00 ET 維護 `purge_stale_wall_break()` | `nexus_core/database/wall_break.py` |
 | `wall_break_events`／`wall_break_t1_sent` 保留期 | 180 日 | 同上 | `nexus_core/database/wall_break.py` |
-| `WALL_BREAK_ALERT_ENABLED` | 預設 `true` | 環境變數；關閉時僅執行資料蒐集（略過 `_check_live_stop_touches` 與 T+1 卡片推播） | `nexus_core/config.py` |
 | `WALL_BREAK_FAST_PASS_ENABLED` | 預設 `true` | 環境變數；僅關閉 :03/:18/:33/:48 快速偵測，深度掃描偵測不受影響 | `nexus_core/config.py` |
 | `_WALL_BREAK_FAST_SLOT_MINUTES` | `(3, 18, 33, 48)` | 快速偵測時槽（15m K 收盤後約 3 分鐘；偵測延遲由 10–25 分鐘降至約 3 分鐘；收盤後 16:03／半日市 13:03 另補跑一輪以涵蓋收盤棒） | `nexus_core/market_analysis/intraday_pipeline/pipeline.py` |
 | `_FAST_EVAL_MAX_AGE_SECONDS` | `2400` (40 分鐘) | 快速路徑可用的深度評估快取最大年齡 | `nexus_core/market_analysis/intraday_pipeline/pipeline.py` |
@@ -313,7 +312,7 @@ $$
 - 逾期未結算（事件日後第一個 NYSE 交易日之外才輪到結算）的 CLOSE_BEYOND 事件寫入 `t1_verdict = 'EXPIRED'`，只紀錄、不推播；超過 7 個日曆日仍未被掃描結算者由 03:00 ET 逾期清掃同樣寫成 `EXPIRED`（§2.6）。日後任何校準必須排除 EXPIRED 列；`wall-break-report`（[`../architecture/05_calibration_harness_and_forward_collection.md`](../architecture/05_calibration_harness_and_forward_collection.md) §5.21）只在 T+1 階段排除 `EXPIRED` 與未結算列（其盤中觀測照常採用）。
 - 突破方向 T+1 進場卡的去重鍵（`push_live_t1_*`）與持久去重表 `wall_break_t1_sent` 見 §3.3.6；`DispatchRecord` 紀錄為 `ENTRY`／`TRUE_BREAKOUT_T1_P1`／`WALL_BREAK_T1_P1` 與 `INFO`／`TRUE_BREAKOUT_T1_P2`／`WALL_BREAK_T1_P2`。
 - 通知頻道收斂至 `push_engine_p1_entry`（P1 進場卡）與 `push_engine_p2_watch`（P2／FUND 觀察卡），由 `/notif_settings` 管控。原獨立頻道 `alpha_wall_break` 已於遷移 `v106_retire_legacy_watchlist_channels.py` 退役（歷史遷移 `v097` 仍維持凍結快照不改動）。
-- 熔斷開關 `WALL_BREAK_ALERT_ENABLED`（預設 `true`）為 `false` 時，僅執行 `active_monitor.process_symbol`（牆錨點、突破／跌破事件偵測與 T+1 結算記錄）；`pipeline.py` 會在之後直接返回，略過 `_check_live_stop_touches` 與所有 T+1 卡片推播（兩者皆受 `WALL_BREAK_ALERT_ENABLED` 閘控）。
+- 牆突破卡片沒有環境變數開關：`active_monitor.process_symbol`（牆錨點、突破／跌破事件偵測與 T+1 結算記錄）與 `_check_live_stop_touches` 一律執行，T+1 卡片是否推播只由 `/notif_settings` 的 `push_engine_p1_entry`／`push_engine_p2_watch` 控制。
 
 ### 5.4 未實作項目（如實揭露）
 

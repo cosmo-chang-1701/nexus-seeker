@@ -17,7 +17,6 @@ import logging
 from datetime import date
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
-import config
 from cogs.embed_builders.push_engine_embeds import (
     apply_mode_label,
     build_push_p0_embed,
@@ -189,8 +188,6 @@ class CoreRotationPhase:
     async def run(
         self, tick: _Tick, *, in_execution_window: bool, in_regular_session: bool
     ) -> None:
-        if not config.CORE_ROTATION_CARDS_ENABLED:
-            return
         regime = tick.regime_decision or await self.host._live_regime(tick)
         is_c = regime.regime == "C"
         if not (in_regular_session if is_c else in_execution_window):
