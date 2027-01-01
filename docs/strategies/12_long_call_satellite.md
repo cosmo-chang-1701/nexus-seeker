@@ -192,6 +192,8 @@ flowchart TD
     Aggregate -- "全數正常" --> HoldAct(["HOLD（續抱）"])
     Source -- 否 --> P2(["每日一張 P2 提醒，不排程"])
     Source -- 是 --> NextWin{"schedule_next_first_round？"}
+    FirstRound -- "執行卡確認送達" --> Daily
+    Immediate -- "CLOSE_ALL 確認送達" --> Daily(["部位仍登記：次一交易日起<br/>每日一張 P0，直到移除登記"])
     NextWin -- True --> FirstRound["當日 P0，並排入次一交易日<br/>LONG_CALL_CLOSE（10:00–10:15 ET）"]
     NextWin -- False --> Immediate["即時 P0"]
 ```
@@ -217,8 +219,10 @@ flowchart TD
 
 - **出場範圍（使用者定案）**：本模組出卡的部位（`source = CARD`）發 P0，硬停損與結構失效另排次一交易日首輪窗；其他已登記的非避險 Long Call（`source = OBSERVED`）只發每日 P2 提醒，不排程、不記分批。狀態表讀取失敗時一律走 P2 提醒。
 - **部位歸屬**：待登記期內登記同標的 Long Call（即使到期日或履約價不同）歸屬該卡並沿用失效線；超過待登記期才登記者視為無卡部位。連續 `ABSENT_SYNCS_TO_CLOSE` = 2 次成功同步確認不存在才結案。
+- **出場報價**：持倉合約標記價先以 `force_live=True` 抓即時期權鏈；僅在例外、逾時或報價缺失（`MISSING`）時回退原路徑（`force_live=False`，可讀上限 30 分鐘的 edge 快照）。兩次合計受單一項目時限與整階段時限約束，即時嘗試最多用掉 60%；即時報價有回應但單邊（未達硬停損線）或買賣價交叉時視為缺值，不以舊快照覆蓋。進場選約路徑不變。
 - **評估節奏**：盤中每合約約 `EVAL_INTERVAL` = 30 分鐘一次，整階段 `TICK_LOAD_BUDGET_SECONDS` = 90 秒、單一項目 `LOAD_TIMEOUT_SECONDS` = 20 秒；Max Pain 快取上限 `MAX_PAIN_MAX_AGE_SECONDS` = 4 小時。
-- **重送與補發**：未確認送達的平倉決策當日內逐輪重送；盤後仍送不出的即時 `CLOSE_ALL` 改排次一交易日。排程平倉逾期、部位仍在登記中且排程仍為 `PENDING`／`REMINDED`（執行卡未確認送達）時，每日補發一次 P0（回看 `OVERDUE_LOOKBACK_DAYS` = 30 日曆天）。執行卡一經送達（或 P0 頻道關閉）排程即記為 `EXECUTED`，之後不再因部位未平而追蹤催辦；排定的執行卡送出前查無部位則取消排程。
+- **重送與補發**：未確認送達的平倉決策當日內逐輪重送；盤後仍送不出的即時 `CLOSE_ALL` 改排次一交易日。排程平倉（`LONG_CALL_CLOSE`）只有確認送達才改狀態：`push_engine_p0_risk` 頻道關閉時不送卡、排程列維持 `PENDING`／`REMINDED`，重開後補發。逾期（執行日早於今日、部位仍在登記中）者每日嘗試補發 P0，**不設回看天數上限**；排定的執行卡送出前查無部位則取消排程。狀態列因連續確認不存在而結案時（盤中同步與盤後驗證皆然），先取消該合約所有未結案排程（含今日與未來），取消失敗則不結案、下一輪重試，避免舊指示套到重新登記的部位。
+- **平倉指示後的每日提醒（使用者定案）**：只有本模組部位（`source = CARD`）的全數平倉指示（即時出場卡、排程執行卡、逾期補發卡）確認送達後，記於狀態列（`close_all_sent_date`／`close_all_reason`，保留首次）。同一合約仍在登記中時，自次一交易日起每個交易日於正規時段發一張 P0「部位仍在登記中」（附送出日與原因），直到以 `/remove_trade` 移除登記（連續 2 次成功同步確認不存在即結案；單次讀不到只略過、不清除）。重新登記建立新狀態列，提醒歸零。排程版出場卡（「請於次一交易日執行」）與分批止盈不起算；對應到 `OBSERVED` 列的排程送達後直接記為 `EXECUTED`，不起算。同一合約同日已送出其他全數平倉卡、或首輪窗內仍有今日排程時不另發。本日出場評估尚未輪到該合約時先等下一輪。
 - **無法判定**：盤中 `UNKNOWN` 不推播。盤後驗證最後一輪仍缺權利金報價、收盤價、失效線或 DTE 的合約，彙整成每人每日一張 P2；部位讀取失敗時同樣通知已知有部位的使用者。只缺 CallWall 或 Max Pain 不列入。
 - **賣出 Call 警示**：同標的登記有賣出 Call 時，出場卡提示先平賣出 Call。
 
@@ -318,16 +322,19 @@ flowchart TD
 | **現金情境非通道 4 上限差異** | `long_call_gate.py` 共用 `silence_gate.py` 之 `CASH_SCENARIO_NON_CH4_CAP`（`A: 1`、`B: 2`）與 `DAILY_CIRCUIT_BREAKER_MAX_TRADES = 3`（**已在 gate leaf 實作**）。接線端另要求現金情境必須為 B。差別在於 `silence_gate.py` 對 `cash_scenario=None` 按情境 A 放行，而 Long Call 閘門對 `cash_scenario` 缺值採 fail-closed 直接封鎖。 | `nexus_core/market_analysis/push_engine/silence_gate.py`、`long_call_gate.py` |
 | **MDD 門檻與額度隨 `guard_profile` 連動** | `long_call_gate.py` 依 `guard_profile` 決定兩件事：(1) `_mdd_blocks` 採用 `guard_profile.mdd_yellow_dd`（基準版 `-6.5%`／擴張版 `-10.0%`）；(2) `caps_for_tier` 僅在 `FULL` 且為擴張版（跑贏大盤積極模式）時給予 `2.0% / 3.0% / 2 檔`，保守模式或 `HALF` 一律為 `1.0% / 1.5% / 1 檔`。 | `nexus_core/market_analysis/regime_profile.py`、`long_call_gate.py` |
 | **Max Pain 30% 斷路與「痛點嚴重過熱」** | 斷路器觸發（以及降級、過期快取）時接線端把 Max Pain 視為缺值：進場不出卡；持倉中該規則只標「不可判定」，不壓制其他已觸發規則（見 [預期波幅與最大痛點規格](../valuation_pricing/02_expected_move_and_max_pain.md) §5.1.1）。 | `nexus_core/cogs/trading/push_engine_long_call.py`、`long_call_exits.py` |
-| **持倉資料與狀態表** | 部位讀自 `assets` 表 `context_type = 'TRADE'`（`get_trade_positions_strict`）；出卡與部位狀態（含失效線、分批日）另存 `push_engine_long_call_state`（遷移 `v122`）。 | `nexus_core/database/portfolio.py`、`long_call_state.py` |
+| **持倉資料與狀態表** | 部位讀自 `assets` 表 `context_type = 'TRADE'`（`get_trade_positions_strict`）；出卡與部位狀態（含失效線、分批日）另存 `push_engine_long_call_state`（遷移 `v122`；平倉指示送達日與原因為 `v123`）。 | `nexus_core/database/portfolio.py`、`long_call_state.py` |
 
 ### 5.4 限制
 
 **出場範圍限制**
 
-- 推播引擎盤中掃描開關關閉時沒有任何出場卡（含盤後驗證、排程提醒／執行與逾期補發）。
-- 關閉 `push_engine_p0_risk` 頻道會丟掉本模組部位的所有出場卡（含硬停損）：不列入重送、不改走 P2，排程仍照記 `EXECUTED`。
+- 推播引擎盤中掃描開關關閉時沒有任何出場卡（含盤後驗證、排程提醒／執行、逾期補發與每日未平倉提醒）。
+- `push_engine_p0_risk` 頻道關閉期間收不到任何 P0。排程平倉與平倉指示後的每日提醒在重開後補上；但**即時出場卡與排程版出場卡本身不重送**：盤中停損等須條件在重開後仍成立才會再發，且因即時卡從未送達，也不會起算每日提醒。
 - 關閉 `push_engine_p2_watch` 頻道會丟掉無卡部位的每日提醒與出場無法判定彙整。
-- 出場判定使用的合約標記價同樣可能取自上限 30 分鐘的 edge 快照，加上盤中約 30 分鐘的評估節奏，硬停損與止盈最多可能晚約 1 小時才反映。
+- 出場標記價優先取即時資料，但盤中仍約每 30 分鐘才評估一次，硬停損與止盈最多約晚一個評估週期；即時抓取失敗而回退 edge 快照時，該次價格另可能落後至多 30 分鐘（卡片不標示來源）。兩者皆失敗，或即時報價單邊／交叉時，該輪沒有標記價，以權利金為準的規則不可判定。
+- 每日提醒只針對收過全數平倉指示的本模組部位；無卡部位只有 P2 提醒。移除登記後若在兩次成功同步之前又登記回同一合約，視為同一部位、提醒不歸零。
+- 送達紀錄寫入失敗時當日逐輪重試；若期間重啟且規則不再成立，即時出場卡的紀錄可能補不回，該次不會起算每日提醒（排程列則保持未結案、照常補發）。
+- 每日提醒之後，當日若有規則新觸發，仍會另發出場卡。
 - 出場規則不看財報日，跨財報持倉不會因此收到任何卡片。
 - 只涵蓋已登記的 `CALL` 部位：未登記的部位看不到；避險類別、Put 不在範圍；賣出 Call 只作警示。
 - 無卡部位（含超過待登記期才登記者）沒有失效線且不補算，結構失效規則不可判定，只收 P2 提醒，並且持有期間每日都會列在盤後的無法判定彙整 P2。
@@ -364,5 +371,5 @@ flowchart TD
 - `nexus_core/cogs/trading/push_engine_long_call.py`：`LongCallPhase`（`run_entry()`、`run_exits()`、`run_verify()`、`deliver_action()`）進出場接線。
 - `nexus_core/services/long_call_inputs_service.py`：`group_long_calls()`、`resolve_invalidation()`、`classify_overhead_swamp()`、`load_entry_candidates()`、`load_contract_mark()`、`load_ivr()`、`load_daily_momentum_pair()`。
 - `nexus_core/market_analysis/push_engine/long_call_cards.py`：進場、出場、排程與無法判定彙整卡。
-- `nexus_core/database/long_call_state.py`、`nexus_core/database/migrations/v122_add_push_engine_long_call_state.py`：狀態表。
+- `nexus_core/database/long_call_state.py`、`nexus_core/database/migrations/v122_add_push_engine_long_call_state.py`、`v123_add_long_call_close_all_sent.py`：狀態表。
 - `nexus_core/tests/unit/test_push_engine_long_call_entry.py`、`test_push_engine_long_call_exits.py`、`test_long_call_cards.py`、`test_long_call_inputs_service.py`、`test_long_call_state.py`。

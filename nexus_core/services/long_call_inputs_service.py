@@ -222,35 +222,76 @@ async def load_entry_candidates(
 
 
 # ── 單一合約現值 ─────────────────────────────────────────────────────────
+# 即時報價最多用掉總時限的比例，其餘留給快照回退
+_LIVE_MARK_BUDGET_SHARE: float = 0.6
+MARK_BUDGET_SECONDS: float = 20.0
+
+
 async def load_contract_mark(
-    symbol: str, expiry: date, strike: float, entry_premium: Optional[float]
+    symbol: str,
+    expiry: date,
+    strike: float,
+    entry_premium: Optional[float],
+    budget_seconds: float = MARK_BUDGET_SECONDS,
 ) -> Optional[float]:
     """持倉 Call 的現值。
 
     只收雙邊報價的 MID；沒有 MID 時，僅當以 ask 換算的損益已達硬停損線才回 ask
     （ask 是上緣，連它都虧到停損即可確定），其餘回 None。
+
+    先抓即時報價；僅在例外、逾時或報價缺失（MISSING）時回退一般路徑（可讀 Edge
+    Snapshot），兩次合計不超過 `budget_seconds`。即時報價有回應但單邊或交叉時，以它
+    為準（可能回 None），不用舊快照覆蓋。
     """
     target = _positive(strike)
     if target is None:
         return None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + budget_seconds
+    for force_live, timeout_share in ((True, _LIVE_MARK_BUDGET_SHARE), (False, 1.0)):
+        try:
+            answered, mark = await asyncio.wait_for(
+                _quote_mark(symbol, expiry, target, entry_premium, force_live),
+                timeout=(deadline - loop.time()) * timeout_share,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(f"[{symbol}] Long Call 合約報價逾時 (live={force_live})")
+            continue
+        if answered:
+            return mark
+    return None
+
+
+async def _quote_mark(
+    symbol: str,
+    expiry: date,
+    strike: float,
+    entry_premium: Optional[float],
+    force_live: bool,
+) -> tuple[bool, Optional[float]]:
+    """回傳（是否取得報價, 現值）；例外或 MISSING 視為未取得。"""
     try:
-        quote = await get_option_chain_quote(symbol, expiry.isoformat(), target, "call")
+        quote = await get_option_chain_quote(
+            symbol, expiry.isoformat(), strike, "call", force_live=force_live
+        )
         source = quote.get("source")
         bid = _finite(quote.get("bid"))
         ask = _positive(quote.get("ask"))
         mid = _positive(quote.get("mid"))
     except Exception as exc:
         logger.warning(f"[{symbol}] Long Call 合約報價讀取失敗: {exc}")
-        return None
+        return False, None
+    if source == "MISSING":
+        return False, None
     if source == "MID":
         # 買賣價交叉屬報價異常，兩邊都不可信
         if bid is None or ask is None or ask < bid:
-            return None
-        return mid
+            return True, None
+        return True, mid
     pnl = premium_pnl_pct(entry_premium, ask)
     if pnl is not None and pnl <= LONG_CALL_HARD_STOP_PCT:
-        return ask
-    return None
+        return True, ask
+    return True, None
 
 
 # ── 持倉分組 ─────────────────────────────────────────────────────────────

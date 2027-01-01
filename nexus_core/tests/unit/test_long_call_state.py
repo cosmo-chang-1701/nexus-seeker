@@ -16,6 +16,7 @@ from database import core
 from database import long_call_state as lcs
 from database import push_engine_state
 from database.migrations import v122_add_push_engine_long_call_state as mig
+from database.migrations import v123_add_long_call_close_all_sent as mig123
 from database.portfolio import get_trade_positions_strict
 
 _TABLE = "push_engine_long_call_state"
@@ -29,6 +30,7 @@ def db(tmp_path: Path) -> Iterator[str]:
     path = str(tmp_path / "long_call.db")
     conn = sqlite3.connect(path)
     conn.executescript(mig.sql)
+    conn.executescript(mig123.sql)
     conn.close()
     with patch.object(config, "DB_NAME", path):
         yield path
@@ -96,7 +98,7 @@ def test_upgrade_from_v121_through_runner(tmp_path: Path) -> None:
         try:
             assert conn.execute(
                 "SELECT MAX(version) FROM schema_versions"
-            ).fetchone() == (122,)
+            ).fetchone() == (max(m["version"] for m in core.get_migrations()),)
         finally:
             conn.close()
 
@@ -312,3 +314,39 @@ def test_strict_positions_category(
 
 def test_long_call_close_action_constant() -> None:
     assert push_engine_state.ACTION_LONG_CALL_CLOSE == "LONG_CALL_CLOSE"
+
+
+@pytest.mark.asyncio
+async def test_close_all_sent_recorded_once_and_not_on_closed(db: str) -> None:
+    assert mig123.version == 123
+    assert [m["version"] for m in core.get_migrations()].count(123) == 1
+    assert await _add_card()
+    row = _only()
+    assert (row.close_all_sent_date, row.close_all_reason) == (None, None)
+    assert await lcs.record_close_all_sent(row.id, "2027-01-04", "硬停損") == 1
+    assert await lcs.record_close_all_sent(row.id, "2027-01-05", "其他") == 0
+    row = _only()
+    assert (row.close_all_sent_date, row.close_all_reason) == ("2027-01-04", "硬停損")
+    await lcs.close_long_call(row.id)
+    assert await lcs.record_close_all_sent(row.id, "2027-01-06", "x") == 0
+
+
+def test_v123_is_atomic() -> None:
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.executescript(mig.sql)
+        broken = mig123.sql.replace("close_all_reason", "close_all_sent_date")
+        with pytest.raises(sqlite3.OperationalError):
+            conn.executescript(broken)
+        conn.rollback()
+        columns = {
+            r[1] for r in conn.execute("PRAGMA table_info(push_engine_long_call_state)")
+        }
+        assert "close_all_sent_date" not in columns
+        conn.executescript(mig123.sql)
+        columns = {
+            r[1] for r in conn.execute("PRAGMA table_info(push_engine_long_call_state)")
+        }
+        assert {"close_all_sent_date", "close_all_reason"} <= columns
+    finally:
+        conn.close()
