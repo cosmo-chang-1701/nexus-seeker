@@ -845,13 +845,14 @@ class SymbolDeepDiveMixin:
                     retry_tokens = []
                     retry_macro = False
             else:
+                retry_tokens = []
                 retry_macro = False
 
             macro_retry_task = None
             if retry_macro:
-                # 首輪失敗結果仍在報價快取中；佇列已排空，清掉才是真的重抓
-                # （不受共用層的重試冷卻限制）。
-                market_data_service.invalidate_quote_cache("^VIX")
+                # 首輪失敗結果仍在報價快取中；佇列已排空，清掉失敗結果才是真的重抓
+                # （不受共用層的重試冷卻限制）。期間別人寫入的成功報價保留。
+                market_data_service.drop_failed_quote_cache("^VIX")
                 macro_retry_task = _spawn(market_data_service.get_macro_environment())
 
             if retry_tokens:

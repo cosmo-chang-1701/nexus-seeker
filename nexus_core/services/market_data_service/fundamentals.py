@@ -610,14 +610,15 @@ async def get_macro_environment() -> Dict[str, Any]:
 async def _vix_quote_snapshot() -> tuple[Optional[float], Optional[float]]:
     """以即時 quote 取得 (VIX 現值, 相對昨收變動率)；失敗時重試一次。
 
-    重試前先清掉 `^VIX` 的報價快取（失敗結果會快取 15 秒），確保是真的重抓。
+    重試前先清掉 `^VIX` 的失敗報價快取（失敗結果會快取 15 秒），確保是真的重抓；
+    期間若其他呼叫端已寫入成功報價則保留並直接採用。
     Yahoo 冷卻中、或距上次重試未滿 `_VIX_RETRY_COOLDOWN_S` 秒時不清快取、
     不重試。仍失敗回傳 (None, None)，由呼叫端 fail-closed。
     """
     global _vix_retry_last_at
     # 延遲從套件頂層 import：理由同 get_macro_environment()。
     from services.market_data_service import (
-        invalidate_quote_cache,
+        drop_failed_quote_cache,
         is_yahoo_rate_limited,
     )
 
@@ -638,8 +639,8 @@ async def _vix_quote_snapshot() -> tuple[Optional[float], Optional[float]]:
     # 檢查與登記之間沒有 await，併發呼叫端只會有一個取得重試資格。
     _vix_retry_last_at = now
 
-    logger.warning("VIX 抓取失敗，清除報價快取後重試一次")
-    invalidate_quote_cache("^VIX")
+    logger.warning("VIX 抓取失敗，清除失敗的報價快取後重試一次")
+    drop_failed_quote_cache("^VIX")
     snapshot = await _vix_quote_attempt()
     if snapshot[0] is None:
         logger.warning("VIX 重試仍失敗，維持未知")
