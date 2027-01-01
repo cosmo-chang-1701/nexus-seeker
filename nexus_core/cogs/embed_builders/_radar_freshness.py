@@ -86,6 +86,9 @@ def assess_radar_row(
     ``suppress_off_session_gex``：列明確帶 ``is_rth=False``（且非盤前良性過期）時，
     不列 GEX 快取逾時／缺失來源；收盤快照不合格（``gex_rth_snapshot_ok=False``）時
     仍列出，與戰術欄一致。UOA 與 MP 不受影響。更新按鈕的判定傳 False。
+
+    列帶 ``is_rth=True`` 時不採 IV 快取的盤前旗標：盤前預熱的快取在盤中 IV 降級時
+    不會被覆寫，旗標可能殘留。缺鍵、None 或 False 時沿用旗標。
     """
     iv_metrics: Any = r.get("iv_metrics")
     is_premarket = False
@@ -94,6 +97,8 @@ def assess_radar_row(
             is_premarket = bool(iv_metrics.is_premarket)
         elif isinstance(iv_metrics, dict):
             is_premarket = bool(iv_metrics.get("is_premarket", False))
+    if r.get("is_rth") is True:
+        is_premarket = False
 
     # 盤前列維持原本的 🌙 呈現；其餘明確非 RTH（盤後）不標示 GEX
     suppress_gex = (
