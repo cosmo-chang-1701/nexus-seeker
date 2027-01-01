@@ -61,7 +61,11 @@ def _only() -> lcs.LongCallState:
 def _count(path: str) -> int:
     conn = sqlite3.connect(path)
     try:
-        return int(conn.execute(f"SELECT COUNT(*) FROM {_TABLE}").fetchone()[0])
+        return int(
+            conn.execute("SELECT COUNT(*) FROM push_engine_long_call_state").fetchone()[
+                0
+            ]
+        )
     finally:
         conn.close()
 
