@@ -225,6 +225,8 @@ async def test_command_add_holding_sets_acquired_at(
     """新建持倉時應自動記錄今日為建倉日期，供動態轉倉引擎稅務提醒粗估使用。"""
     from datetime import datetime
 
+    from market_time import ny_tz
+
     bot = MagicMock()
     cog = TerminalCog(bot)
 
@@ -240,7 +242,7 @@ async def test_command_add_holding_sets_acquired_at(
 
     holdings = get_user_holdings(mock_interaction.user.id)
     msft = next(h for h in holdings if h["symbol"] == "MSFT")
-    assert msft["acquired_at"] == datetime.now().strftime("%Y-%m-%d")
+    assert msft["acquired_at"] == datetime.now(ny_tz).strftime("%Y-%m-%d")
 
 
 @pytest.mark.asyncio

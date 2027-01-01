@@ -13,6 +13,7 @@ from market_analysis.push_engine.gap_stop import (
     GapWashoutKind,
     StopAuditKind,
     StopAuditResult,
+    anomaly_kind,
     audit_overnight_stop,
     build_gap_data_missing_notice,
     build_gap_withdraw_notice,
@@ -21,7 +22,9 @@ from market_analysis.push_engine.gap_stop import (
     build_pending_rehang_notice,
     confirm_first_15m_body,
     detect_gap_washout,
+    merge_overnight_audit_alerts,
     rehang_price_floor,
+    stop_anomaly_line,
 )
 
 NOW = datetime(2026, 12, 30, 15, 0, 0, tzinfo=timezone.utc)
@@ -51,6 +54,10 @@ def _audit(
     return audit_overnight_stop(
         "NVDA", shares, contracts, orders, NOW, price_floor=price_floor
     )
+
+
+def _core(result: StopAuditResult) -> tuple[StopAuditKind, Optional[float], float]:
+    return result.kind, result.required_shares, result.unprotected_fraction
 
 
 def test_gap_below_trigger_allows_withdraw() -> None:
@@ -84,30 +91,34 @@ def test_body_missing_data(bad: Optional[float]) -> None:
 
 
 def test_single_matching_stop_is_protected() -> None:
-    assert _audit([_order()]) == StopAuditResult(StopAuditKind.PROTECTED, 100.0)
+    assert _core(_audit([_order()])) == (StopAuditKind.PROTECTED, 100.0, 0.0)
 
 
 def test_quantity_tolerance() -> None:
     assert _audit([_order(quantity=100.0 + 1e-9)]).kind is StopAuditKind.PROTECTED
-    assert _audit([_order(quantity=100.01)]).kind is StopAuditKind.WRONG_QUANTITY
+    assert _audit([_order(quantity=100.01)]).kind is StopAuditKind.OVER_QUANTITY
+    assert _audit([_order(quantity=99.99)]).kind is StopAuditKind.UNDER_QUANTITY
 
 
 def test_rehang_after_share_reduction() -> None:
     old = _audit([_order(quantity=100.0)], shares=60.0)
-    assert old == StopAuditResult(StopAuditKind.WRONG_QUANTITY, 60.0)
+    assert _core(old) == (StopAuditKind.OVER_QUANTITY, 60.0, 0.0)
+    assert (old.held_shares, old.ordered_shares) == (60.0, 100.0)
     new = _audit([_order(quantity=60.0)], shares=60.0)
-    assert new == StopAuditResult(StopAuditKind.PROTECTED, 60.0)
+    assert _core(new) == (StopAuditKind.PROTECTED, 60.0, 0.0)
 
 
 def test_covered_call_lots_are_excluded() -> None:
     partial = _audit([_order(quantity=50.0)], shares=250.0, contracts=2)
-    assert partial == StopAuditResult(StopAuditKind.PROTECTED, 50.0)
+    assert _core(partial) == (StopAuditKind.PROTECTED, 50.0, 0.0)
     covered = _audit([], shares=200.0, contracts=2)
-    assert covered == StopAuditResult(StopAuditKind.NOT_REQUIRED, 0.0)
+    assert _core(covered) == (StopAuditKind.NOT_REQUIRED, 0.0, 0.0)
 
 
 def test_no_shares_not_required() -> None:
-    assert _audit(None, shares=0.0, contracts=None).kind is StopAuditKind.NOT_REQUIRED
+    assert _audit([], shares=0.0, contracts=None).kind is StopAuditKind.NOT_REQUIRED
+    # 委託讀不到時不得斷定沒有殘留單
+    assert _audit(None, shares=0.0, contracts=None).kind is StopAuditKind.UNKNOWN
 
 
 @pytest.mark.parametrize(
@@ -304,7 +315,7 @@ def test_audit_alert_silent_when_fine(kind: StopAuditKind) -> None:
 
 def test_covered_call_shares_are_labelled() -> None:
     result = _audit([], shares=250.0, contracts=2)
-    assert result == StopAuditResult(StopAuditKind.MISSING, 50.0)
+    assert _core(result) == (StopAuditKind.MISSING, 50.0, 0.0)
     text = "\n".join(build_overnight_audit_alert("NVDA", result, 90.0))
     assert "應保護股數 50 股（最新總股數扣除 Covered Call 備兌股數）" in text
     assert "最新總股數 50 股" not in text
@@ -325,9 +336,9 @@ def test_cc_deduct_note_and_unfilled_wording() -> None:
 
 def test_fractional_shares_are_floored() -> None:
     result = _audit([_order(quantity=10.0)], shares=10.5)
-    assert result == StopAuditResult(StopAuditKind.PROTECTED, 10.0, 0.5)
+    assert _core(result) == (StopAuditKind.PROTECTED, 10.0, 0.5)
     tiny = _audit([], shares=0.5)
-    assert tiny == StopAuditResult(StopAuditKind.NOT_REQUIRED, 0.0, 0.5)
+    assert _core(tiny) == (StopAuditKind.NOT_REQUIRED, 0.0, 0.5)
     missing = _audit([], shares=10.5)
     alert = "\n".join(build_overnight_audit_alert("NVDA", missing, None))
     assert "應保護股數 10 股" in alert
@@ -351,3 +362,133 @@ def test_unknown_side_stop_counts_as_possibly_live(side: Optional[str]) -> None:
     assert extra.kind is StopAuditKind.MULTIPLE_ORDERS
     assert _audit([_order(side=side)]).kind is StopAuditKind.WRONG_TYPE
     assert _audit([_order(), _order(side="BUY")]).kind is StopAuditKind.PROTECTED
+
+
+@pytest.mark.parametrize(
+    ("shares", "contracts", "quantities", "kind"),
+    [
+        (60.0, 0, [60.0], StopAuditKind.PROTECTED),
+        (60.0, 0, [100.0], StopAuditKind.OVER_QUANTITY),
+        (60.0, 0, [40.0], StopAuditKind.UNDER_QUANTITY),
+        (60.0, 0, [], StopAuditKind.MISSING),
+        (60.0, 0, [30.0, 30.0], StopAuditKind.MULTIPLE_ORDERS),
+        (0.0, 0, [100.0], StopAuditKind.ORPHAN),
+        (0.0, 0, [50.0, 50.0], StopAuditKind.MULTIPLE_ORDERS),
+        (200.0, 1, [100.0], StopAuditKind.PROTECTED),
+        (200.0, 1, [200.0], StopAuditKind.OVER_QUANTITY),
+        (200.0, 2, [100.0], StopAuditKind.OVER_QUANTITY),
+        (-100.0, 0, [100.0], StopAuditKind.NOT_REQUIRED),
+    ],
+)
+def test_quantity_anomaly_classification(
+    shares: float, contracts: int, quantities: list[float], kind: StopAuditKind
+) -> None:
+    orders = [_order(quantity=q) for q in quantities]
+    assert _audit(orders, shares=shares, contracts=contracts).kind is kind
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"order_type": "LIMIT"}, {"created_at": "2026-01-01 00:00:00"}],
+)
+def test_expired_or_limit_order_is_not_a_stop(overrides: dict[str, Any]) -> None:
+    order = _order(**overrides)
+    missing = _audit([order])
+    assert anomaly_kind(missing) is StopAuditKind.MISSING
+    assert missing.ordered_shares == 0.0
+    assert _audit([order], shares=0.0).kind is StopAuditKind.NOT_REQUIRED
+
+
+def test_anomaly_line_wording() -> None:
+    line = stop_anomaly_line("NVDA", StopAuditKind.OVER_QUANTITY, 60.0, 60.0, 100.0)
+    assert line == (
+        "[P0] NVDA｜超掛：持倉 60 股／應掛 60 股／委託 100 股（差 +40）"
+        "｜賣出超過持股，有開裸空或拒單風險"
+    )
+    covered = stop_anomaly_line(
+        "NVDA",
+        StopAuditKind.UNDER_QUANTITY,
+        200.0,
+        100.0,
+        40.0,
+        covered_shares=100.0,
+    )
+    assert "（已扣除備兌 100 股）" in covered and "（差 -60）" in covered
+    dup = stop_anomaly_line(
+        "NVDA", StopAuditKind.MULTIPLE_ORDERS, 60.0, 60.0, 60.0, order_count=2
+    )
+    assert "重複單：2 張" in dup and "違反單券一用" in dup
+    assert stop_anomaly_line(
+        "NVDA", StopAuditKind.MISSING, 60.0, 60.0, 0.0, long_term=True
+    ).startswith("[P2]")
+    assert stop_anomaly_line(
+        "NVDA", StopAuditKind.UNDER_QUANTITY, 60.0, 60.0, 10.0, long_term=True
+    ).startswith("[P0]")
+
+
+def test_orphan_alert_asks_to_cancel_only() -> None:
+    text = "\n".join(
+        build_overnight_audit_alert("NVDA", _audit([_order()], shares=0.0), None)
+    )
+    assert "請立即撤單" in text
+    assert "掛回" not in text
+
+
+@pytest.mark.parametrize(
+    ("shares", "contracts", "reason"),
+    [
+        (0.0, 0, "持倉 0 股，"),
+        (200.0, 2, "持股已全數由 Covered Call 備兌或不足一股，"),
+    ],
+)
+def test_multiple_orders_with_nothing_to_protect_cancels_all(
+    shares: float, contracts: int, reason: str
+) -> None:
+    orders = [_order(quantity=50.0), _order(quantity=50.0)]
+    result = _audit(orders, shares=shares, contracts=contracts)
+    assert result.kind is StopAuditKind.MULTIPLE_ORDERS
+    assert result.required_shares == 0.0
+    instruction = f"{reason}請撤銷該標的全部停損單（一張都不保留）"
+    alert = "\n".join(build_overnight_audit_alert("NVDA", result, None))
+    assert instruction in alert
+    assert "僅保留" not in alert and "掛回" not in alert
+    line = stop_anomaly_line(
+        "NVDA", result.kind, shares, 0.0, result.ordered_shares, order_count=2
+    )
+    assert "重複單：2 張" in line and instruction in line
+
+
+def test_multiple_orders_with_shares_to_protect_still_keeps_one() -> None:
+    orders = [_order(quantity=30.0), _order(quantity=30.0)]
+    result = _audit(orders, shares=60.0)
+    assert result.kind is StopAuditKind.MULTIPLE_ORDERS
+    alert = "\n".join(build_overnight_audit_alert("NVDA", result, None))
+    assert "請僅保留一張停損單" in alert and "全部停損單" not in alert
+    line = stop_anomaly_line(
+        "NVDA", result.kind, 60.0, 60.0, result.ordered_shares, order_count=2
+    )
+    assert "全部停損單" not in line
+
+
+@pytest.mark.parametrize(
+    ("shares", "contracts", "quantities"),
+    [
+        (0.0, 0, [100.0]),
+        (0.0, 0, [50.0, 50.0]),
+        (200.0, 2, [100.0]),
+        (200.0, 2, [50.0, 50.0]),
+    ],
+)
+def test_shared_keep_one_note_excludes_cancel_all_symbols(
+    shares: float, contracts: int, quantities: list[float]
+) -> None:
+    under = _audit([_order(quantity=40.0)])
+    keep = ("NVDA", build_overnight_audit_alert("NVDA", under, None))
+    orders = [_order(quantity=q) for q in quantities]
+    cancel = _audit(orders, shares=shares, contracts=contracts)
+    other = ("AMD", build_overnight_audit_alert("AMD", cancel, None))
+    footer = merge_overnight_audit_alerts([keep, other], 3200)[-1]
+    assert footer.startswith("請僅保留一張停損單")
+    assert footer.endswith("（AMD 除外：停損單須全部撤銷）")
+    alone = merge_overnight_audit_alerts([keep], 3200)[-1]
+    assert alone.startswith("請僅保留一張停損單") and "除外" not in alone
