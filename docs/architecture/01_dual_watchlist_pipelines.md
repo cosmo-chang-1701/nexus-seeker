@@ -23,7 +23,7 @@
 | **排程調度機制** | 盤中時鐘嚴格對齊（`:00`, `:15`, `:30`, `:45`）<br/>透過 `discord.ext.tasks.loop` | 獨立 `asyncio.Task` 背景常駐迴圈，<br/>每輪結束後睡至下一個 `:10`／`:40` ET 時槽（`_seconds_until_next_slot`，最少 60 秒，且相鄰兩輪開始間隔至少 20 分鐘）；另有 `:03`／`:18`／`:33`／`:48` 的牆突破快速偵測路徑 |
 | **記憶體閘門** | `is_memory_safe()`，超過 85% 整輪略過 | `is_memory_safe()`，超過 85% 整輪略過，並睡至下一個 `:10`／`:40` 時槽再試 |
 | **排程開關與抓價前過濾** | `should_skip_scanner_cycle("market_macro_ddp")` 全員關閉時略過總經／DDP 掃描（RTH 仍執行 `_sync_edge_watchlist()`）；DDP 掃描前先以 `is_scanner_enabled(uid, "market_macro_ddp")` 預過濾收件人與標的，無人可收之標的直接跳過 `run_ddp_scan` | `filter_scanner_users(..., "intraday_watchlist_pipeline")` 過濾啟用使用者（主迴圈與 `:03/:18/:33/:48` 快速偵測路徑皆同，無人啟用即略過）；以每輪共用的 `cycle_evals` 對跨使用者重疊之自選標的僅呼叫一次 `evaluate_watchlist_symbol()` |
-| **自選標的相關工作** | edge 自選同步 `_sync_edge_watchlist()`（以 `filter_edge_sync_users()` 過濾開啟 4 項 `EDGE_DEPENDENT_SCANNER_KEYS` 任一者之使用者；未設 `TUNNEL_URL` 或無人啟用時不做任何事）；DDP 掃描（`MarketScanCog`，每標的每財季每等級一次；自選高 IV 自動掃描已移除） | `evaluate_watchlist_symbol()`（跨使用者去重共用） $\to$ 非 green 標的每輪刷新一次 UOA 快取（`uoa_refreshed` 跨使用者去重，寫入 `uoa_{SYM}` 與 `uoa_history`）；評估結果供牆突破資料攝取與 T+1 結算使用 |
+| **自選標的相關工作** | edge 自選同步 `_sync_edge_watchlist()`（以 `filter_edge_sync_users()` 過濾開啟 4 項 `EDGE_DEPENDENT_SCANNER_KEYS` 任一者之使用者；未設 `TUNNEL_URL` 或無人啟用時不做任何事）；DDP 掃描（`MarketScanCog`，每位使用者每標的每財季每等級一次；自選高 IV 自動掃描已移除） | `evaluate_watchlist_symbol()`（跨使用者去重共用） $\to$ 非 green 標的每輪刷新一次 UOA 快取（`uoa_refreshed` 跨使用者去重，寫入 `uoa_{SYM}` 與 `uoa_history`）；評估結果供牆突破資料攝取與 T+1 結算使用 |
 | **主動推送過濾門檻** | 自選雷達面板與高 IV 自動掃描不推播 | 個股深度心跳、進場顧問與盤中牆突破 DM 皆已移除；非 green 只用來決定是否刷新 UOA 快取；僅 T+1 確認突破進場／觀察卡收斂送出 |
 | **通知控制頻道** | `defense_macro_tail_risk`（VIX 黑天鵝警報）、`alpha_market_signals`（DDP）；雷達與情境事件頻道已移除 | T+1 確認突破卡收斂至推播引擎 `push_engine_p1_entry`／`push_engine_p2_watch`；個股深度心跳（`v104`）、`advisory_entry_signal`（`v106`）、`alpha_wall_break`（`v106`）已退役（key 清單見 [`../platform/03_notification_center.md`](../platform/03_notification_center.md)） |
 | **進階進攻模組** | 無 | 無（Gamma Squeeze 進階進攻引擎已於 2026-10-17 退役） |
@@ -76,7 +76,7 @@ flowchart TD
         P1_Gate -- 是 --> P1_EdgeOnly["RTH 仍執行 _sync_edge_watchlist()<br/>後結束本輪"] --> P1_End
         P1_Gate -- 否 --> Macro["第 1 步：總經快取 (SPX/VIX/US10Y/WTI/VTS)<br/>與 VIX 黑天鵝警報 (filter_scanner_users)"]
         Macro --> EdgeSync["第 2 步：_sync_edge_watchlist()<br/>(依 filter_edge_sync_users 過濾；未設 TUNNEL_URL 略過)"]
-        EdgeSync --> DDPScan["第 3 步：MarketScanCog DDP（每財季每等級一次）<br/>（先依 is_scanner_enabled 預過濾；高 IV 自動掃描已移除）"]
+        EdgeSync --> DDPScan["第 3 步：MarketScanCog DDP（每位使用者每財季每等級一次）<br/>（先依 is_scanner_enabled 預過濾；高 IV 自動掃描已移除）"]
     end
 
     subgraph Pipeline2 ["管線二：30 分鐘盤中結構掃描 (UOA 與牆突破)"]
