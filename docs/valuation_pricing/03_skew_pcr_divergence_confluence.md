@@ -97,7 +97,7 @@ $$\text{Status Label} = \text{🚫 偽突破 (嚴禁單腿看多)}$$
    $$C_{\text{skew}} \iff \text{Skew Percentile} \ge 98.0$$
 2. **命題二：多 DTE 痛點強下行引力 ($C_{\text{gravity}}$)**
    $$C_{\text{gravity}} \iff \text{mp\_gravity\_strong\_down} == \text{True}$$
-   即存在 $0 \le \text{DTE} \le 1$ 且 $\text{dev} > +8.0\%$，或存在 $1 < \text{DTE} \le 14$ 且 $\text{dev} > +10.0\%$。
+   即存在 $5 \le \text{DTE} \le 14$（下限 `MAGNET_MIN_DTE`）且 $\text{dev} > +10.0\%$ 的痛點；$\text{DTE} < 5$ 不列入。
 3. **命題三：主力買盤真空 ($C_{\text{vacuum}}$)**
    在過去一個交易日內檢測到的所有 UOA 異常訂單集合 $\mathcal{U}$ 中，不存在任何期限大於等於一週的實質多頭主力建倉單：
    $$C_{\text{vacuum}} \iff \neg \exists u \in \mathcal{U} \;\text{s.t.}\; \left( \text{DTE}(u) \ge 7 \;\land\; \big((\text{Action} = \text{BTO} \land \text{Type} = \text{CALL}) \lor (\text{Action} = \text{STO} \land \text{Type} = \text{PUT})\big) \right)$$
@@ -126,7 +126,7 @@ flowchart TD
     subgraph 三重結構性風險合流評估
         CheckConfluence --> Gate1{條件 1: Skew Percentile >= 98.0%?}
         Gate1 -- 否 --> NormalSkewCheck
-        Gate1 -- 是 --> Gate2{"條件 2: mp_gravity_strong_down 是否成立?<br/>末日偏離>8% 或 次週偏離>10%"}
+        Gate1 -- 是 --> Gate2{"條件 2: mp_gravity_strong_down 是否成立?<br/>DTE 5–14 正偏離 > 10%"}
         Gate2 -- 否 --> NormalSkewCheck
         Gate2 -- 是 --> Gate3{"條件 3: 是否完全不存在<br/>DTE >= 7 的 BTO Call 或 STO Put?"}
         Gate3 -- 是 (機構真空) --> TriggerTriple["🚨 三重結構性風險合流<br/>避險背離+痛點引力+機構真空<br/>輸出: 嚴禁抄底"]
@@ -256,11 +256,11 @@ elif (
 **阻擋條件**（任一成立即 ⏸ 觀察名單，原因以「｜」並列；下列 1–8 當僅命中動能／事件／資料條件時，順序維持動能、事件、資料。9–11 為與雷達共用的防護規則，實作於 `market_analysis/x_guards.py`，原因順序為數據降級、宏觀排在最前，STO 排在 VWAP 之後）：
 1. **W／3D 動能轉弱**：在週線（W）與 3 日線（3D）上，`momentum_value < 0` 才算轉弱（正值但遞減〔DarkBlue〕只顯示在動能欄，**不阻擋**）。兩者皆負 → `W/3D 動能轉弱`，只有一個 → `W 動能轉弱` 或 `3D 動能轉弱`；矩陣沒有負值但現貨擠壓判定的 `reason` 以「⏸️ 多頭前提不成立」開頭 → `現貨多頭前提不成立`。
    - **通道 4 路由豁免**（第 12 點）：路由到通道 4 時，本項改由通道 4 動能路徑判定。路徑 A 或 B 任一通過 → W／3D 與多頭前提皆不阻擋；兩者皆未過 → 改列 `通道 4 路徑 A／B 未過（{未滿足條件}）`。
-2. **個股負 Gamma 降級（`SHORT_GAMMA`）**：當個股 `net_gex < 0`，或 `spot > 0`、`gamma_flip > 0` 且 `spot < gamma_flip` 時觸發 → `負 Gamma（嚴禁右側追多，僅限通道 2 左側試單）`（降級為僅限通道 2 左側試單，禁止輸出 `✅ 追蹤名單`／`🥇 優先追蹤`／`🟢 可進場`）。同步地，`watchlist_embeds.py` 之 Gamma 體制標籤亦優先檢查 `effective_c_val < gamma_flip_val`（兩者皆 $> 0$）：只要現價低於 Gamma Flip，即使全鏈 `net_gex > 50,000` 亦分類為 `🔴 SHORT_GAMMA (低於 Gamma Flip，助漲助跌)`，不得顯示 `🟢 LONG_GAMMA`。
+2. **個股負 Gamma 降級（`SHORT_GAMMA`）**：當個股 `net_gex < 0`，或 `spot > 0`、`gamma_flip > 0` 且 `spot < gamma_flip` 時觸發 → `負 Gamma（嚴禁右側追多，僅限第 0 段探針左側試單）`（降級為僅限第 0 段探針左側試單，禁止輸出 `✅ 追蹤名單`／`🥇 優先追蹤`／`🟢 可進場`）。同步地，`watchlist_embeds.py` 之 Gamma 體制標籤亦優先檢查 `effective_c_val < gamma_flip_val`（兩者皆 $> 0$）：只要現價低於 Gamma Flip，即使全鏈 `net_gex > 50,000` 亦分類為 `🔴 SHORT_GAMMA (低於 Gamma Flip，助漲助跌)`，不得顯示 `🟢 LONG_GAMMA`。
 3. **盤中 15m 動能轉負**：盤中（`intraday=True`）且 `matrix["15m"].momentum_value < 0` → `15m 動能轉負`。
 4. **盤中現價低於當日 Session VWAP**：盤中（`intraday=True`）、`spot > 0`、當日 `session_vwap > 0`（僅採 `session_vwap_date is None` 或等於紐約當日 `today_ny` 者，排除前日 VWAP）且 `spot < session_vwap` → `現價低於 VWAP（待尾盤站回 VWAP 評估）`。
 5. **大額非避險 Put BTO 賣壓**：UOA 清單存在 `type == "PUT"`、`"BTO"` in `action`、`not level_breached`、`"Whale_Hedge"` not in `intent` 且 `volume >= HEAVY_PUT_BTO_MIN_VOLUME`（`5000`）之合約 → `大額 Put BTO 賣壓`。
-6. **擠壓停損過寬**：擠壓判定為 `ENTRY` 或 `VETOED`、$0 < \text{stop} < \text{spot}$ 且停損寬度 $> \text{STOP\_WIDTH\_MAX\_PCT}$（`8.0%`）→ `停損過寬 {pct:.1f}% > 8.0%`。此為**沒有通道路由**時的行為；有路由時改用通道停損與通道上限（通道 1 `8.0%`／通道 4 `8.5%`），日線結構停損不再參與本項（第 12 點）。
+6. **擠壓停損過寬**：擠壓判定為 `ENTRY` 或 `VETOED`、$0 < \text{stop} < \text{spot}$ 且停損寬度 $> \text{STOP\_WIDTH\_MAX\_PCT}$（`8.0%`）→ `停損過寬 {pct:.1f}% > 8.0%`。此為**沒有通道路由**時的行為；有路由時改用通道停損與通道上限（Tier 1 `8.0%`／通道 4 `8.5%`），日線結構停損不再參與本項（第 12 點）。
 7. **高衝擊事件臨近**：非財報事件的窗口 `GATE_EVENT_WINDOW_HOURS = 60.0`（PRE_CALIBRATION，2.5 天；取 60h 而非 48h，使非農 2.2 天前也阻擋）。關鍵事件集合：非農、CPI、FOMC（利率決議；會議紀要與記者會不計）、ISM、PCE、財報（尚未公布者；財報改走下方分級，不用 60h 窗）；小非農（ADP）、JOLTs、失業率、密大**不阻擋**。同一事件名稱只取最近一筆，依剩餘時間升冪輸出，例 `ISM 1.2d／非農 2.2d`；窗口外（如非農 80 小時）不阻擋。
 8. **期權資料降級或關鍵欄位缺失**：**IV 抓取失敗只停開新單腿期權、不阻擋現貨判定**：IV 來源為 `UNAVAILABLE` 或未知、`HV_PROXY`、盤中 `STORED_IV`（實際抓取失敗），或累積期以外的 IVR 缺失，一律**不列入阻擋原因**、不影響 `blocked` 與標籤，只在判定行尾附 `｜ℹ️ IV 抓取失敗：僅停開新單腿期權，現貨不受影響`（多項同時成立只印一次）。其餘阻擋項依序判定，命中即回傳單一原因：非盤中 `STORED_IV` 且未忽略快取 → `期權快取（上次盤中 IV）`；`GEX 沿用舊快照`；Vol PCR 缺失 → `關鍵欄位缺失（Vol PCR）`。`config.X_IGNORE_OPTION_CACHE`（環境變數 `X_IGNORE_OPTION_CACHE`，預設 `true`；純函式 `TrackGateInput.ignore_option_cache` 預設 `False`，由 /x 呼叫端帶入）開啟時，非盤中的 STORED_IV **不列入阻擋原因**、不影響標籤，改在判定行尾附 `｜ℹ️ 期權快取`，並**續查**下述 GEX 沿用舊快照與 Vol PCR 缺失（盤外 Vol PCR 封盤，仍列 `關鍵欄位缺失（Vol PCR）`）。盤中 STORED_IV（實際抓取失敗）不受旗標影響，一律附 IV 抓取失敗徽章；推播引擎閘門完全不讀此旗標。兩個徽章可同時出現（IV 抓取失敗在前）。GEX 沿用舊快照僅在第 9 點未列出任何 GEX 原因時列出。盤前 Volume PCR 視為封盤（呼叫端非盤中一律傳 `volume_pcr=None`），因此盤前 IV 為 STORED_IV 的標的仍維持 ⏸（旗標關閉時原因為「期權快取（上次盤中 IV）」，開啟時為「關鍵欄位缺失（Vol PCR）」加徽章）。**保護性對沖豁免**：停開僅限新的方向性／收租單腿期權；`/x` 一鍵對沖仍建議 Protective Put、「🎭 輿情社群」仍保留保護性賣權／保護性頭寸指引，IV 抓取失敗時只加註 `IV 資料缺失，權利金可能偏貴`（輿情指引中的單腿 Call 子句改為停開，見 [`04_ivr_regime_and_seller_lockout.md`](04_ivr_regime_and_seller_lockout.md) §5.5）。
    - **IVR 累積期不阻擋**：`iv_rank is None` 且 `0 < iv_history_count < iv_history_required` 時視為樣本累積中，只在 ℹ️ 折疊列顯示 `IVR (38/60)`，**不**列為阻擋、也不附 IV 抓取失敗徽章（常數 `IVR_ACCUMULATION_BLOCKS = False`，PRE_CALIBRATION）。10/01 母體重建後每檔僅 37–43／60 筆，若照字面把「IVR 缺失」當阻擋，所有標的會一律 ⏸；只有累積期以外的缺失（抓取失敗）才視為 IV 抓取失敗（附第 8 點徽章，不阻擋）。
@@ -272,16 +272,16 @@ elif (
    - 面板既有的破位／停損警示列不移除、不改寫。
 10. **宏觀負 Gamma 覆寫**：`services/macro_state_service.get_shared_macro_state()` 以大盤體制輸入快照走推播引擎的 `route_regime()`（A／B 淺負／B 深負／C／未知）。僅體制 C 或 B 深負（緩衝 $< -1.0\%$）阻擋 → `宏觀負 Gamma（B 深負（緩衝 −1.32%））`。快照缺失、逾時（8 秒）或例外時先沿用最近一次可路由出體制的快照（年齡 $\le 600$ 秒，`MACRO_STATE_LAST_GOOD_MAX_AGE_SECONDS`，PRE_CALIBRATION）；沒有或已超齡才為「未知」：不覆寫，但也不給 🥇。沿用舊快照時覆寫規則照常、但不給 🥇（`macro_allows_priority()` 要求即時的體制 A）。
     - **`MacroState` 附帶欄位**：`vix`、`vts_ratio`、`allow_channel1`、`allow_channel4`、`ch4_reduced_sizing`、`risk_mode`（`CONSERVATIVE`／`AGGRESSIVE`）、`mdd_design_target_pct`（7.5／12.0）、`stale_age_seconds`。
-    - **MDD／參數組路由**：帶 `user_id` 時以 `mdd_guard_service.get_effective_mdd_view()`（燈號、30 日滾動回撤）與 `regime_profile_service.get_guard_profile()` 路由，輸入與實盤通道 4 相同。fail-closed：未帶 `user_id`、MDD 讀取失敗或回撤缺值時通道 1／4 一律不放行；VTS 未知時通道 4 不放行；參數組讀取失敗時以基準版路由、不顯示風險模式。
+    - **MDD／參數組路由**：帶 `user_id` 時以 `mdd_guard_service.get_effective_mdd_view()`（燈號、30 日滾動回撤）與 `regime_profile_service.get_guard_profile()` 路由，輸入與實盤通道 4 相同。fail-closed：未帶 `user_id`、MDD 讀取失敗或回撤缺值時 Tier 1／通道 4 一律不放行；VTS 未知時通道 4 不放行；參數組讀取失敗時以基準版路由、不顯示風險模式。
     - **顯示**：`label` 只含體制與緩衝（/x 閘門原因使用，字數預算緊）；`detail_label` 另加 VTS、風險模式與快照年齡，例 `B 淺負（緩衝 −0.61%｜VTS 0.94）｜保守 MDD ≤ 10.0%`，VTS 缺值顯示 `VTS 未知`，沿用舊快照時附 `（{n} 分鐘前快照）`。
     - 批次雷達在掃描起跑時即抓取體制；掃描結束時若結果為未知或沿用舊快照，再取一次。
 11. **STO 物理封頂**：只有 `CONFIRMED_HARD_CAP`（兩階段驗證通過）且履約價高於現價才阻擋 → `⛔ STO 物理封頂 $X`；`confirmed_cap_strike(..., as_of=紐約當日)` 忽略到期日早於當日的紀錄（到期當日仍計入）；`WEEKLY_PIN_NOISE`、`INTRAWEEK_PRESSURE`、`PROVISIONAL_CAP_WARNING`、`PENDING_NEXT_DAY_OI` 不阻擋。紀錄由推播引擎的 STO 驗證寫入，從不受任何日誌開關控制；讀表失敗時 ℹ️ 折疊列註記 `STO 狀態未知`（不阻擋；沒有紀錄不代表沒有封頂）。
-12. **通道路由（與推播引擎同一公式）**：`cogs/embed_builders/_x_channel_route.py::build_channel_route()`（純函式）呼叫 `market_analysis/push_engine/entry_geometry.py`。條件：現價高於個股 Gamma Flip、Net GEX 非負，且體制放行。體制 A 且通道 1 第一段動能（W／3D／D／65m 皆 $>0$）與幾何全過 → 通道 1；否則 `allow_channel4` 為真 → 通道 4；其餘不路由（第 1、6 項維持原行為）。
-    - **停損**：通道 1 為 $\max(2.5\times ATR_{15m},\ 2.0\%\times S,\ S-L)$、上限 8.0%，結構失效線 $L$ 取現價下方 2.0% 內正 GEX 支撐 $K-0.5\times ATR_{15m}$，否則遠端負 GEX PutWall $-0.25\times ATR_{1D}$；通道 4 為 $\max(1.5\times ATR_{15m},\ 2.5\%\times S,\ S-L)$、上限 8.5%。`ATR15m` 只用真實值，不以日線折算備援。
+12. **通道路由（與推播引擎同一公式）**：`cogs/embed_builders/_x_channel_route.py::build_channel_route()`（純函式）呼叫 `market_analysis/push_engine/entry_geometry.py`。條件：現價高於個股 Gamma Flip、Net GEX 非負，且體制放行。體制 A 且 Tier 1 第一段動能（W／3D／D／65m 皆 $>0$）與幾何全過 → Tier 1；否則 `allow_channel4` 為真 → 通道 4；其餘不路由（第 1、6 項維持原行為）。
+    - **停損**：Tier 1 為 $\max(2.5\times ATR_{15m},\ 2.0\%\times S,\ S-L)$、上限 8.0%，結構失效線 $L$ 取現價下方 2.0% 內正 GEX 支撐 $K-0.5\times ATR_{15m}$，否則遠端負 GEX PutWall $-0.25\times ATR_{1D}$；通道 4 為 $\max(1.5\times ATR_{15m},\ 2.5\%\times S,\ S-L)$、上限 8.5%。`ATR15m` 只用真實值，不以日線折算備援。
     - **通道 4 動能路徑**：路徑 A（D $>0$、15m $>0$、現價 $\ge$ 當日 VWAP，/x 不要求催化劑）或路徑 B（65m $>0$、15m $>0$、現價 $\ge$ VWAP）。盤外沿用最近常規時段 VWAP，且須知道其日期，否則路徑未過。
     - **新增阻擋原因**：首牆 R/R 低於通道下限（CH1 1.50x／CH4 1.00x）或空間不足（CH1 1.5%／CH4 2.0%）→ `通道 4 首牆 R/R 0.26x < 1.00x／空間 0.66% < 2.0%`。首牆為 $\min(\text{CallWall},\ \text{CONFIRMED\_HARD\_CAP})$；R/R 無法計算、或 STO 封頂紀錄讀取失敗一律阻擋。
-    - **通道 4 Max Pain 否決**（與實盤共同否決同一函式與常數）：痛點取進場到期日（`select_dte5_expiries` 第一個，DTE ≥ 5）的月內痛點列，不是面板頭條 Max Pain；沒有該到期日的值即視為缺失。以現價為分母的正偏離 $(S-MP)/S$ 超過 $18\%$（現價 $\le$ 20 日低點 $\times 1.12$ 時為 $22\%$；低點缺值用 $18\%$，見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.9）→ `Max Pain 正乖離 …`；資料降級 → `資料否決：Max Pain 資料降級`；缺值、非有限值或 $\le 0$ → `資料否決：Max Pain 缺失`。結果同列於頁籤路由明細；通道 1 不在此檢查。停損寬度以量化前原始距離判定（與實盤一致）。
-    - **呈現**：主面板風控欄多一行 `通道 N 停損: $x (−y%)｜首牆 R/R z`；「現貨擠壓」欄與「🔐 進場檢核」頁籤改用通道停損與上限重算（[`../strategies/10_multi_timeframe_squeeze_entry.md`](../strategies/10_multi_timeframe_squeeze_entry.md) §2.5）。頁籤另有「🧭 通道路由檢核」欄：體制（沿用舊快照時附分鐘數）、通道 1 結果、動能路徑、停損公式各項、首牆與剔週選 R/R。體制 A／B 但 MDD 未知時顯示 `通道路由未啟用：MDD 資料不足`。
+    - **通道 4 Max Pain 否決**（與實盤共同否決同一函式與常數）：痛點取進場到期日（`select_dte5_expiries` 第一個，DTE ≥ 5）的月內痛點列，不是面板頭條 Max Pain；沒有該到期日的值即視為缺失。以現價為分母的正偏離 $(S-MP)/S$ 超過 $18\%$（現價 $\le$ 20 日低點 $\times 1.12$ 時為 $22\%$；低點缺值用 $18\%$，見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.9）→ `Max Pain 正乖離 …`；資料降級 → `資料否決：Max Pain 資料降級`；缺值、非有限值或 $\le 0$ → `資料否決：Max Pain 缺失`。結果同列於頁籤路由明細；Tier 1 不在此檢查。停損寬度以量化前原始距離判定（與實盤一致）。
+    - **呈現**：主面板風控欄多一行 `通道 N 停損: $x (−y%)｜首牆 R/R z`；「現貨擠壓」欄與「🔐 進場檢核」頁籤改用通道停損與上限重算（[`../strategies/10_multi_timeframe_squeeze_entry.md`](../strategies/10_multi_timeframe_squeeze_entry.md) §2.5）。頁籤另有「🧭 通道路由檢核」欄：體制（沿用舊快照時附分鐘數）、Tier 1 結果、動能路徑、停損公式各項、首牆與剔週選 R/R。體制 A／B 但 MDD 未知時顯示 `通道路由未啟用：MDD 資料不足`。
     - **剔週選 CallWall**：直接讀 edge `pin_noise`（`ex_weekly_ready` 為真且該牆高於現價才顯示；GEX 來源無此鍵時讀 edge 背景快取、不觸發爬蟲），R/R 同樣受已確認硬封頂限制。CallWall 的 DTE≤2 佔比 $\ge 50\%$ 時併入主面板行；資料日期非今日會註記；無資料顯示 `剔週選 CallWall：無資料`。只供顯示，不改實盤閘門。
 
 **財報分級**（`earnings_tier()`）：$0 \le h \le 72$ → 阻擋原因 `🚨 財報地雷鎖 (E:{h}h)`；$72 < h \le 240$ → 不阻擋，僅在情緒行「事件警示」附 `⚠️ 財報前夕避險期 (E:{d}d｜防範機構 Put 壓盤)`；其他不顯示分級。

@@ -183,7 +183,8 @@ if spot_price > 0 and abs(max_pain - spot_price) / spot_price > 0.30:
 
 ### 5.2a 近到期痛點不作磁吸判讀 (Near-Expiry Magnet Mute)
 $\text{DTE} < 5$ 的 Max Pain 不產生磁吸警示、磁吸標籤或磁吸操作建議（挑選規則見 §2.3）：
-- 批次雷達與高階磁吸過濾只採 `select_magnet_pain()` 的結果；沒有合格痛點時過濾器判為不符。
+- 批次雷達與高階磁吸過濾只採 `select_magnet_pain()` 的結果；沒有合格痛點時過濾器判為不符。雷達的痛點欄顯示缺值、不判「痛點區間」，高風險標示以磁吸偏離判定。
+- `/max_pain` 的「價格正向最大痛點收斂中」與自選清單、情緒掃描的收斂標籤僅在痛點合格時顯示（否則 `--`）；`/x` 的痛點列只列合格痛點。
 - `compute_realtime_insights(data, magnet_available=False)` 預設不可用：只陳述偏差百分比，不寫磁吸效應或拉回壓力，也不給以磁吸為理由的操作建議。
 - `get_scenario_guidance(..., magnet_available=False)` 偏離超過門檻時僅陳述痛點價位。
 - `/x` 已移除結算日引力／結算日風險短註。
@@ -191,7 +192,7 @@ $\text{DTE} < 5$ 的 Max Pain 不產生磁吸警示、磁吸標籤或磁吸操�
 **個股週一／週三到期**：Nasdaq／MIAX 自 2026-01-26 起對合格個股（含 MU 等大型股）掛牌週一、週三到期，`get_all_option_expiries()` 不做星期過濾是正確行為；DTE ≤ 7 的非週五到期標為「期中特約/末日週線」。
 
 ### 5.2b 結算後重心轉移提示（僅 /x）
-第一檔未結算痛點（DTE $\le$ `SETTLEMENT_GRAVITY_MAX_DTE`，未結算判定：DTE<0 跳過、到期當日 16:00 ET 後視為已結算）與其後一檔痛點的差距 $|MP_{next} - MP_{front}| / \text{Spot} \ge$ `_MP_SHIFT_MIN_PCT`（$3\%$，PRE_CALIBRATION／僅呈現）時，📌 體制結論句尾追加 `結算後重心轉移` 短註（2026-12 起不再有獨立的「結算價操作指引」段落，原 `重心轉移：前檔 $痛點 → 次檔 $痛點 (±x%)，結算後釘住失效` 長句已移除；短註不附兩檔價位；📌 句列的是最近週選與最近月線痛點，不保證就是本節比較的前檔與次檔，見 §5.7）；無效痛點（缺值、NaN、$\le 0$）先濾除再取前兩檔。不影響評級與 Kelly。
+磁吸合格（$\text{DTE} \ge$ `MAGNET_MIN_DTE` = 5）的月內痛點依到期日排序，前兩檔的差距 $|MP_{2} - MP_{1}| / \text{Spot} \ge$ `_MP_SHIFT_MIN_PCT`（$3\%$，PRE_CALIBRATION／僅呈現）時，📌 體制結論句尾追加 `結算後重心轉移` 短註（不附兩檔價位；📌 句列的是最近週選與最近月線痛點，不保證就是本節比較的兩檔，見 §5.7）；合格痛點不足兩檔時不提示。無效痛點（缺值、NaN、$\le 0$）不列入。不影響評級與 Kelly。
 
 ### 5.3 買賣價差過大與零成交量防護 (Wide Bid-Ask Spread Guard)
 若 ATM 期權無有效成交價且未提供 Bid/Ask 報價（`call_mid <= 0` 且 `put_mid <= 0`），系統自動跳過 Straddle 計算，平滑切換至 BSM 公式與歷史波動率降級管線，確保不拋出未捕捉異常。
@@ -249,7 +250,7 @@ $$\text{Spread\%} = \frac{\text{target} - \text{spot}}{\text{spot}} \times 100$$
 
 1. **到期日**：`entry_max_pain_expiry()` 取 `select_dte5_expiries` 的第一個到期日（日曆 DTE $\in [5, 45]$）。週一至週五都不使用只剩 DTE $< 5$ 的本週到期日。
 2. **缺值**：沒有合格到期日、該到期日算不出痛點、或 30% 斷路時一律否決，不退回更近的到期日。`_calculate_max_pain_raw` 對超過 30 天的到期日不計算痛點，因此只有月選的標的在下一個月選超過 30 天的那幾天會被否決。
-3. **偏離口徑**：通道 1、第 0 段與通道 4 用現價分母 $(S - MP) / S$；通道 1／第 0 段上限 15%，通道 4 路徑 A／B 上限 18%，現價 $\le$ 20 日低點 $\times 1.12$ 時為 22%（低點缺值用 18%）；通道 3 仍用 $(S - MP) / MP \le 25\%$。完整定義見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.9。
+3. **偏離口徑**：Tier 1、第 0 段與通道 4 用現價分母 $(S - MP) / S$；Tier 1／第 0 段上限 15%，通道 4 路徑 A／B 上限 18%，現價 $\le$ 20 日低點 $\times 1.12$ 時為 22%（低點缺值用 18%）；RS 龍頭零股仍用 $(S - MP) / MP \le 25\%$。完整定義見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.9。
 4. **/x**：通道路由的 Max Pain 否決自月內痛點列（`month_max_pains`）取同一到期日，套用同一 20 日低點上限，列降級（`is_degraded` 或 `is_stale`）即否決；路由明細顯示該值與到期日。面板頭條 Max Pain、月內痛點列與磁吸判讀（§1.3、§5.2a）的到期日規則不變。
 
 ## 6. 核心程式碼檔案路徑關聯

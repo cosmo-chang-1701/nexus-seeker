@@ -95,7 +95,7 @@ $$
 
 刻意不用 15m/5m 的擠壓區間：日內區間對 B&H 部位過窄，會被日內雜訊洗掉。
 
-**`/x` 的通道路由覆寫**：上式日線結構停損只在**沒有通道路由**時適用，`/x` 標示為 `日線結構參考停損`（提醒它不是通道硬停損）。當標的路由到通道 1／4（[`../valuation_pricing/03_skew_pcr_divergence_confluence.md`](../valuation_pricing/03_skew_pcr_divergence_confluence.md) §5.6 第 12 點）時，`/x` 的「現貨擠壓」欄、「🔐 進場檢核」頁籤與 🚦 閘門改用通道停損與通道寬度上限（8.0%／8.5%）：`apply_channel_stop()` 以 `evaluate_squeeze_entry(stop_override=…, use_reference_stop=False)` 重算，日線停損不再顯示也不否決；通道停損無法計算時否決（fail-closed）。等級、觸發、動能條件與部位比例不變；加碼、回測與前向紀錄不傳覆寫值，行為不變。
+**`/x` 的通道路由覆寫**：上式日線結構停損只在**沒有通道路由**時適用，`/x` 標示為 `日線結構參考停損`（提醒它不是通道硬停損）。當標的路由到 Tier 1／通道 4（[`../valuation_pricing/03_skew_pcr_divergence_confluence.md`](../valuation_pricing/03_skew_pcr_divergence_confluence.md) §5.6 第 12 點）時，`/x` 的「現貨擠壓」欄、「🔐 進場檢核」頁籤與 🚦 閘門改用通道停損與通道寬度上限（8.0%／8.5%）：`apply_channel_stop()` 以 `evaluate_squeeze_entry(stop_override=…, use_reference_stop=False)` 重算，日線停損不再顯示也不否決；通道停損無法計算時否決（fail-closed）。等級、觸發、動能條件與部位比例不變；加碼、回測與前向紀錄不傳覆寫值，行為不變。
 
 ### 2.6 加碼條件二～四（`dynamic_rollover/pyramid_add.py`）
 
@@ -198,7 +198,7 @@ flowchart TD
 
 - **fail-closed**：D 缺資料、參考停損算不出來、記憶體超過 85%（`is_memory_safe()`）時一律不給建議／不加碼。
 - **否決**（`squeeze_entry/vetoes.py` 與 `rules.py`）：財報緩衝期、大盤 `SHORT_GAMMA_CRITICAL`／`SYSTEMIC_LIQUIDITY_CRISIS`／`UNKNOWN`（沿用左側／做空共用的條件五），以及 VIX 期限結構 $\ge 1.10$ 深度倒掛；於 `evaluate_squeeze_entry()` 另設三項結構與風控硬否決（成立即回傳 `STATUS_VETOED`）：
-  1. **個股負 Gamma（`is_short_gamma=True`）**：嚴禁右側追多，僅限通道 2 左側評估。
+  1. **個股負 Gamma（`is_short_gamma=True`）**：嚴禁右側追多，僅限第 0 段探針左側評估。
   2. **低於當日 Session VWAP（`spot < session_vwap`）**：淘汰右側追多訊號。
   3. **停損寬度超限（`MAX_STOP_WIDTH_PCT = 8.0%`）**：當 $0 < \text{stop} < \text{spot}$ 且 $(\text{spot} - \text{stop}) / \text{spot} \times 100 > 8.0\%$ 時淘汰訊號，防止深停損標的（例如 `-26.97%`）進入建議建倉。
 - **不需要期權資料**：雷達（GEX）缺失時擠壓路徑照常評估，否則期權流動性差的小型股永遠收不到建議；左側與做空仍需要雷達。
