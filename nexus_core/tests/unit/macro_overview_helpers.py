@@ -23,6 +23,11 @@ async def run_macro_overview(
         patch("services.market_data_service.get_quote", side_effect=_quote),
         patch("cogs.unified_terminal.utils._macro_overview_cache", {}),
         patch(
+            "market_analysis.index_microstructure.get_market_regime_inputs",
+            new_callable=AsyncMock,
+            return_value=None,
+        ),
+        patch(
             "market_analysis.index_microstructure.fetch_gex_metrics",
             new_callable=AsyncMock,
             return_value={},

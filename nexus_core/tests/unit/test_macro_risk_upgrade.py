@@ -3234,6 +3234,14 @@ def _no_credit_spread_network(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@pytest.fixture(autouse=True)
+def _no_engine_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """引擎緩衝會觸發體制判定的抓取；此檔不測它，一律視為取不到。"""
+    import cogs.unified_terminal.utils as _utils
+
+    monkeypatch.setattr(_utils, "_engine_buffer", AsyncMock(return_value=None))
+
+
 @pytest.mark.asyncio
 async def test_get_market_regime_falls_back_to_spy_chain_when_macro_gex_empty() -> None:
     """大盤 GEX 端點與快取皆無有效 Flip 時，get_market_regime() 應退回 SPY 個股鏈估算。"""

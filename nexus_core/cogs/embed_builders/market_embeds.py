@@ -63,6 +63,7 @@ from market_analysis.index_microstructure import (
     estimate_symbol_gamma_flip,
     is_deep_breakdown_triple_lock,
 )
+from market_analysis.spx_flip_buffer import BufferResolution, format_buffer_note
 from market_analysis.insight_generator import compute_realtime_insights
 from market_analysis.insights_engine import (
     InsightsEngine,
@@ -3175,15 +3176,51 @@ def _opt_float(value: Any) -> Optional[float]:
     return f if math.isfinite(f) else None
 
 
+# 併入置頂欄位後單一 embed 的字數與欄位數上限
+_PINNED_TOTAL_MAX_CHARS = 5800
+_PINNED_MAX_FIELDS = 25
+
+
+def pin_field_to_front(
+    embeds: list[discord.Embed], field: tuple[str, str, bool]
+) -> list[discord.Embed]:
+    """欄位置於第一頁第一欄；第一頁放不下時另起一頁置頂。"""
+    name, value, inline = field
+    first = embeds[0] if embeds else None
+    if (
+        first is not None
+        and len(first.fields) < _PINNED_MAX_FIELDS
+        and len(first) + len(name) + len(value) <= _PINNED_TOTAL_MAX_CHARS
+    ):
+        first.insert_field_at(0, name=name, value=value, inline=inline)
+        return embeds
+    page = NexusEmbed(title=name)
+    page.add_field(name=name, value=value, inline=inline)
+    return [page, *embeds]
+
+
+def _engine_buffer_resolution(
+    macro_data: Dict[str, Any],
+) -> Optional[BufferResolution]:
+    """`engine_buffer` 有有效值時回傳。"""
+    value = macro_data.get("engine_buffer")
+    if not isinstance(value, BufferResolution):
+        return None
+    return None if _opt_float(value.effective_buffer_pct) is None else value
+
+
 def _spy_flip_buffer_pct(
     macro_data: Dict[str, Any], gex_is_expired: bool
 ) -> Optional[float]:
-    """SPY 現價相對 SPY Gamma Flip 的緩衝（%），與 short_gamma_critical 閘門同基準。
+    """SPY 現價相對 SPY Gamma Flip 的緩衝（%）。
 
-    任一缺值、非正值或 GEX 快取過期時回傳 None（維持原顯示）。
+    優先採引擎的跨面板解析值；取不到時以面板自身價格計算。後者任一缺值、非正值或 GEX 快取過期時回傳 None（維持原顯示）。
     """
     if gex_is_expired:
         return None
+    engine = _engine_buffer_resolution(macro_data)
+    if engine is not None:
+        return engine.effective_buffer_pct
     spot = _opt_float(macro_data.get("spy_spot"))
     flip = _opt_float(macro_data.get("spy_gamma_flip"))
     if spot is None or flip is None or spot <= 0 or flip <= 0:
@@ -3633,7 +3670,15 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
     _flip_for_zone = (
         None if gex_is_expired else _opt_float(macro_data.get("spy_gamma_flip"))
     )
-    _flip_zone = classify_gamma_flip_zone(_spot_for_zone, _flip_for_zone)
+    _engine = None if gex_is_expired else _engine_buffer_resolution(macro_data)
+    # 分區須與顯示的緩衝同源（以 Flip=100 換算同一百分比）
+    _engine_pct = None if _engine is None else _engine.effective_buffer_pct
+    _lock_spot, _lock_flip = (
+        (_spot_for_zone, _flip_for_zone)
+        if _engine_pct is None
+        else (100.0 + _engine_pct, 100.0)
+    )
+    _flip_zone = classify_gamma_flip_zone(_lock_spot, _lock_flip)
     _vix_for_lock = _opt_float(macro_data.get("vix"))
     _vts_for_lock = (
         None
@@ -3642,7 +3687,7 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
     )
     _triple_lock = (not gex_is_expired) and (
         is_deep_breakdown_triple_lock(
-            _vix_for_lock, _vts_for_lock, _spot_for_zone, _flip_for_zone
+            _vix_for_lock, _vts_for_lock, _lock_spot, _lock_flip
         )
         or bool(macro_data.get("deep_breakdown_triple_lock", False))
     )
@@ -3723,6 +3768,7 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
         buf_note = (
             f"低於 Flip {approx}{flip_buf:+.2f}% > 1.0% 且 "
             if flip_buf is not None
+            and (_engine is None or _flip_zone == "DEEP_BREAKDOWN")
             else ""
         )
         short_gamma_desc = f"🚨 CRITICAL｜深層破位三重硬鎖（{buf_note}VIX ≥ 22.0、VTS > 1.00，網格步長 1.5x 已生效）"
@@ -3969,11 +4015,13 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
         if (us10y is not None and float(us10y) > 0)
         else "\u001b[1;31m獲取數據失敗\u001b[0m"
     )
+    source_tag = "，單一來源" if "engine_buffer" in macro_data and not _engine else ""
     flip_val_str = (
         f"\u001b[1;35m{float(gamma_flip_line):,.2f}\u001b[0m{gex_suffix}"
         + (
-            f" (SPY Flip ${spy_flip_px:,.2f}，緩衝 {approx}{flip_buf:+.2f}%)"
-            if flip_buf is not None and not _spy_ratio_suspect(macro_data)
+            f" (SPY Flip ${spy_flip_px:,.2f}，緩衝 {approx}{flip_buf:+.2f}%{source_tag})"
+            if flip_buf is not None
+            and (_engine is not None or not _spy_ratio_suspect(macro_data))
             else ""
         )
         if (gamma_flip_line is not None and float(gamma_flip_line) > 0)
@@ -3987,6 +4035,10 @@ def build_market_macro_overview_embed(macro_data: dict) -> discord.Embed:
         f" ├─ 10年期美債收益率 (US10Y): {us10y_val_str}",
         f" └─ 零 Gamma 翻轉線 (GEX Flip): {flip_val_str}",
     ]
+    buffer_note = None if _engine is None else format_buffer_note(_engine)
+    if buffer_note:
+        core_lines[-1] = core_lines[-1].replace(" └─ ", " ├─ ", 1)
+        core_lines.append(f" └─ {buffer_note}")
     core_panel = "```ansi\n" + "\n".join(core_lines) + "\n```"
 
     raw_credit = macro_data.get("credit_spreads")

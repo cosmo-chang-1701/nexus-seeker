@@ -5,6 +5,7 @@ import logging
 import math
 import re
 import time
+from market_analysis.spx_flip_buffer import BufferResolution
 from market_analysis.sentiment.skew_taxonomy import (
     POLYMARKET_BEARISH_PCT,
     POLYMARKET_BULLISH_PCT,
@@ -17,6 +18,8 @@ from services.market_data_service import BoundedCache
 from services.polymarket_service import parse_odds
 
 logger = logging.getLogger(__name__)
+
+_ENGINE_BUFFER_TIMEOUT_SECONDS = 10.0
 
 # 值為 (寫入時的 time.monotonic(), result_data)
 _macro_overview_cache = BoundedCache(max_size=10)
@@ -68,6 +71,20 @@ def _resolve_spx_spy_ratio(kv_getter: Any) -> float:
     except (TypeError, ValueError):
         pass
     return 10.0
+
+
+async def _engine_buffer() -> BufferResolution | None:
+    """引擎體制輸入的緩衝解析結果；任何失敗或逾時回 None。"""
+    try:
+        from market_analysis.index_microstructure import get_market_regime_inputs
+
+        inputs = await asyncio.wait_for(
+            get_market_regime_inputs(), timeout=_ENGINE_BUFFER_TIMEOUT_SECONDS
+        )
+        return None if inputs is None else inputs.buffer
+    except Exception as e:
+        logger.warning(f"取得引擎緩衝失敗，面板沿用自身計算: {type(e).__name__}")
+        return None
 
 
 async def get_macro_overview_data(user_id: int) -> dict[str, Any]:
@@ -632,11 +649,14 @@ async def get_macro_overview_data(user_id: int) -> dict[str, Any]:
     )
 
     # 信用利差僅供面板呈現；任何失敗都不得影響 /market
-    try:
-        credit_spreads: dict[str, Any] = await get_credit_spreads()
-    except Exception as e:
-        logger.warning(f"信用利差取得失敗，面板顯示失敗標記: {e!r}")
-        credit_spreads = {"hy": None, "ig": None}
+    async def _credit() -> dict[str, Any]:
+        try:
+            return await get_credit_spreads()
+        except Exception as e:
+            logger.warning(f"信用利差取得失敗，面板顯示失敗標記: {e!r}")
+            return {"hy": None, "ig": None}
+
+    credit_spreads, engine_buffer = await asyncio.gather(_credit(), _engine_buffer())
 
     # HY OAS 三段式曝險降速器狀態推進；任何失敗皆降級為 None，不影響 /market
     hy_oas_state = None
@@ -659,6 +679,8 @@ async def get_macro_overview_data(user_id: int) -> dict[str, Any]:
         "rrp": rrp,
         "fed_balance": fed_balance,
         "credit_spreads": credit_spreads,
+        # 與引擎同源的跨面板緩衝；None 代表取不到，面板沿用自身計算
+        "engine_buffer": engine_buffer,
         "hy_oas_state": hy_oas_state,
         "ted_spread": ted_spread,
         "ted_cache_age_seconds": ted_cache_age,

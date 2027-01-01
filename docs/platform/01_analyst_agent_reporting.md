@@ -79,6 +79,18 @@ Analyst Agent 是與「Watchlist 30 分鐘深度掃描」（見 [`../architectur
    - **板塊輪動聚焦矩陣**：將 11 大廣義市場板塊分組為 `🔥 領漲板塊 (Top Inflows)` 與 `❄️ 領跌板塊 (Top Outflows)`，優化行動裝置可讀性。
    - **30D 滾動回撤守門欄位（16:15 ET 收盤後，UTC+8 冬令 05:15／夏令 04:15）**：`dispatch_post_market_intelligence()` 在未發生結算失敗（`not report_failed`）時，將 `build_mdd_report_field(uid)` 附加於 `downside_fields` 末端，輸出與盤前簡報同構的 **`🛡️ 30D 滾動回撤守門`** 欄位（含 `30D 回撤`、`30D 峰值淨值`、`距 -6.5% 黃燈安全空間`、`距 -9.0% 紅燈安全空間`、`目前 MDD 等級`與`資料日期`；定義見 [`../risk_portfolio/07_downside_risk_sortino_var_cvar.md`](../risk_portfolio/07_downside_risk_sortino_var_cvar.md) §2.9）。
 
+### 4.1 盤前／盤後戰報的體制、曝險與停損摘要
+
+`dispatch_pre_market_briefing()` 與 `dispatch_post_market_intelligence()` 共用下列欄位；只呈現引擎的判定，不另行計算。
+
+- **停損單核對（置頂）**：`load_stop_reconciliation()`／`format_stop_reconciliation()`，固定為第一個欄位。無異常不顯示；讀取失敗或逾時顯示「無法確認」。盤前與盤後第一頁放不下時皆透過 `pin_field_to_front()` 另起一頁置頂。
+- **體制與遲滯狀態**：以 `MarketRegimeInputs.buffer` 路由後套用 `apply_live_regime_state()`，格式為 `大盤體制：體制 A 遲滯警戒態｜有效緩衝 -0.20%｜連續收在 Flip 下方 1 日`（收盤紀錄非最新時天數顯示「未知」）。各面板緩衝不一致時，欄位第一行為採最小值的註記。SPY 分界價位由最新 Flip 推算並標「約」。
+- **Tier 2 與個股槽位**：帳戶層 Tier 2 狀態與 `個股槽位 X/8`。遲滯警戒態或跨層閘門生效時（含體制 B），另列 `跨層 Open Risk x.xx%／1.00%` 與 `留存舊 Tier 1 市值 xx.x%（上限 40%）`；讀不到時顯示「未知（暫停新開 Tier 2）」。
+- **主題／板塊**：權重前 3 大主題與前 2 大板塊；超過上限者標示「漂移超限，鎖定新開與加碼，不需減碼」。讀取失敗顯示「主題／板塊資料暫不可用」。欄位超過長度上限時僅由尾端捨棄這幾行。
+- **配置目標**：文字取自 `regime_allocation.format_allocation_target()`。
+
+`/market` 總經面板的 SPY Flip 緩衝同樣採 `MarketRegimeInputs.buffer`（含最小值註記）；取不到時沿用面板自身價格計算並標「單一來源」。
+
 ## 5. 核心程式碼檔案路徑關聯
 
 - `nexus_core/cogs/analyst_agent.py`：`pre_market_loop`, `post_market_loop`, `dispatch_pre_market_briefing()`, `run_premarket_earnings`（孤兒路徑薄包裝）
