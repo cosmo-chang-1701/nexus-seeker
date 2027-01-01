@@ -404,13 +404,13 @@ def test_regime_a_ch1_pass_routes_to_channel_1() -> None:
     assert route.stop_cap_pct == 8.0
     # max(2.5×0.96, 2%×149.02) = 2.98
     assert route.stop_price == pytest.approx(149.02 - 2.9804)
-    assert route.main_line.startswith("通道 1 停損: $146.04")
+    assert route.main_line.startswith("Tier 1 停損: $146.04")
 
 
 def test_regime_a_ch1_fail_falls_back_to_channel_4() -> None:
     route = _build(macro=MACRO_A)
     assert route is not None and route.channel == "CH4"
-    assert any(line.startswith("通道 1: 未過") for line in route.detail_lines)
+    assert any(line.startswith("Tier 1: 未過") for line in route.detail_lines)
 
 
 @pytest.mark.parametrize(

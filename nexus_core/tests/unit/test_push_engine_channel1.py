@@ -1,4 +1,4 @@
-"""通道 1（右側三段式建倉）評估器單元測試。"""
+"""Tier 1（右側三段式建倉）評估器單元測試。"""
 
 from __future__ import annotations
 

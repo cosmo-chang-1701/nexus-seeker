@@ -858,7 +858,7 @@ def _p1_body(
         f"{'可用' if shared_trades_today < DAILY_CIRCUIT_BREAKER_MAX_TRADES else '已用'}"
         "｜同日停損鎖：無｜非總經淨空窗"
         f"｜MDD 等級：{mdd_label}"
-        f"｜通道 1 槽位 {funding.slots_used_after}/{funding.slots_max}"
+        f"｜Tier 1 槽位 {funding.slots_used_after}/{funding.slots_max}"
     )
     compliance += "".join(
         f"｜{part}"
@@ -901,7 +901,7 @@ def _p1_body(
         else f"且 ≥ {CH1_RISK_ATR15_MULT:g}×ATR₁₅ₘ）"
     )
     return (
-        f"1. 標的與階段：{symbol}｜通道 1 右側第一段蓄力試單"
+        f"1. 標的與階段：{symbol}｜Tier 1 右側第一段蓄力試單"
         f"（目標百股 {shares * 100 // T1_FULL_SHARES}% = {shares} 股）",
         f"2. 資金調度指令：{funding_sources_text(funding.plan)}"
         f" → 限價買入 {shares} 股 {symbol} @ {_money(funding.limit_price)}"

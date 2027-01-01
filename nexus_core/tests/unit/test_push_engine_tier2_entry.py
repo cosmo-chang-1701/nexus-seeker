@@ -1,6 +1,6 @@
 """單元測試：推播引擎 Tier 2 進場卡接線（push_engine_tier2）。
 
-沿用通道 1 的 `Ch1Harness`；本檔另外 patch 日線、ATR／結構低點與持倉估值。每個「單獨不出卡」
+沿用 Tier 1 的 `Ch1Harness`；本檔另外 patch 日線、ATR／結構低點與持倉估值。每個「單獨不出卡」
 案例都與快樂路徑只差一個條件。快照一律用預設值（`atr_1d=None`），ATR 來自股數資料載入器。
 """
 
@@ -227,7 +227,7 @@ async def test_tail_window_does_not_evaluate_tier2(t: T2) -> None:
     assert t.rows() == []
 
 
-# ── 與通道 1 的順序與額度 ─────────────────────────────────────────────
+# ── 與 Tier 1 的順序與額度 ─────────────────────────────────────────────
 def _ch1_entry_for(symbol: str) -> Callable[..., Any]:
     def _evaluate(inputs: Any, regime: Any, now: datetime) -> Any:
         if inputs.symbol == symbol:
@@ -533,7 +533,7 @@ async def _hang(*args: Any, **kwargs: Any) -> Any:
 )
 async def test_any_timeout_blocks(t: T2, target: str) -> None:
     async def _account_hang(*args: Any, **kwargs: Any) -> Any:
-        # 只卡住 Tier 2 的籌資快照（通道 1 的首次快照不需 NAV）
+        # 只卡住 Tier 2 的籌資快照（Tier 1 的首次快照不需 NAV）
         if kwargs.get("need_nav"):
             await asyncio.sleep(30)
         return await t.c._account(*args, **kwargs)
@@ -541,7 +541,7 @@ async def test_any_timeout_blocks(t: T2, target: str) -> None:
     calls = 0
 
     async def _second_call_hangs(symbol: str) -> None:
-        # 財報查詢通道 1 先呼叫且沒有逾時保護，只卡住 Tier 2 的第二次呼叫
+        # 財報查詢 Tier 1 先呼叫且沒有逾時保護，只卡住 Tier 2 的第二次呼叫
         nonlocal calls
         calls += 1
         if calls > 1:

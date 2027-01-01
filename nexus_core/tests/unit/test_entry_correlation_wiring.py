@@ -294,7 +294,7 @@ def test_size_entry_invalid_room_is_zero_shares(remaining: float) -> None:
     assert sized.reasons == (f"{THEME_LABEL}不足 1 股",)
 
 
-# ── 四個通道 ─────────────────────────────────────────────────────────
+# ── 四個進場來源 ─────────────────────────────────────────────────────────
 @pytest.mark.parametrize("channel", ["CH1", "STAGE0", "RS_LEADER", "CH4"])
 @pytest.mark.parametrize("restricted", [True, False], ids=["restricted", "free"])
 async def test_channel_shares_compressed_by_theme(
@@ -448,7 +448,7 @@ async def test_alert_blocks_add_on(c: Ch1Harness, phase: str, sent: bool) -> Non
     ("over", "reason"),
     [
         ({"hysteresis_alert": True}, ch1.ALERT_BLOCK_REASON),
-        ({"allow_channel1": False}, "目前體制未開放通道 1，不加碼"),
+        ({"allow_channel1": False}, "目前體制未開放 Tier 1，不加碼"),
     ],
 )
 async def test_check_add_on_refuses_explicitly(
@@ -667,7 +667,7 @@ async def test_ch1_fallback_route_applies_close_state_and_buffer(
     c: Ch1Harness, close: str
 ) -> None:
     c.base.inputs = _buffered_inputs()
-    # 停掉會先填入 `tick.regime_decision` 的階段，讓通道 1 走備援路由
+    # 停掉會先填入 `tick.regime_decision` 的階段，讓 Tier 1 走備援路由
     with (
         patch.object(mod.PushEngineDryRunCog, "_phase_regime", new=AsyncMock()),
         patch.object(mod.PushEngineDryRunCog, "_phase_core_rotation", new=AsyncMock()),

@@ -117,7 +117,7 @@ def test_p1_spec_examples_exact() -> None:
     assert items[3] == "R/R = 2.15 : 1 ｜ 單筆最大止損 $775.50 (0.81%)"
     assert items[4] == (
         "零股禁開 CC / 禁開 -3x ｜ 熔斷 1/3 ｜ 情境 未知 ｜ 通道 4 保留額度：未知 ｜ 同日停損鎖：False ｜ 第 0 段持有 0/1 ｜ "
-        "通道 3 持有 0/1 ｜ Max Pain 乖離 +19.4% (≤25% PASS)"
+        "RS 龍頭零股持有 0/1 ｜ Max Pain 乖離 +19.4% (≤25% PASS)"
     )
     assert (
         items[5] == "現價 $201.50 / 原突破牆 $200 / 新頂牆 $235 ｜ 尾盤防守線鎖定 $200"
@@ -876,7 +876,7 @@ def test_p1_rs_leader_without_stage_omits_stage_and_never_renders_undetermined()
     None
 ):
     card = _p1(stage=None, channel="RS_LEADER")
-    assert card.items[0] == "BE｜通道 3｜P1｜買入 47 股"
+    assert card.items[0] == "BE｜RS 龍頭零股｜P1｜買入 47 股"
     assert "階段未定" not in "\n".join(card.items)
 
 

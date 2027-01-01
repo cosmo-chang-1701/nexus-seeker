@@ -184,7 +184,7 @@ def _position_reasons(inputs: AddOnInputs) -> list[str]:
     """部位本身的拒絕原因（`breakeven_ready` 與 `allowed` 共用）。"""
     reasons: list[str] = []
     if inputs.channel != ADD_ON_CHANNEL:
-        reasons.append("非通道 1 部位")
+        reasons.append("非 Tier 1 部位")
     stage = inputs.stage
     if not _is_stage(stage, ADD_ON_STAGES):
         reasons.append("目前段數不可加碼")

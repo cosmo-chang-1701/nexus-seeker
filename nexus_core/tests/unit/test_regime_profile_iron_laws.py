@@ -117,7 +117,7 @@ def test_ch4_never_merges_into_ch1_without_gain(
         single_name_cap_pct=15.0,
     )
     assert allowed is False
-    assert reasons == ("現價未高於持倉均價，禁止併入通道 1",)
+    assert reasons == ("現價未高於持倉均價，禁止併入 Tier 1",)
 
 
 # ---------- 鐵律：時段、每日熔斷、停損後不反手 ----------

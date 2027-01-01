@@ -853,7 +853,7 @@ def test_tsla_negative_gamma_and_intraday_overrides_block_x_panel() -> None:
     desc = e.description or ""
     full = _all(e)
     assert "⏸ 觀察名單" in desc
-    assert "負 Gamma（嚴禁右側追多，僅限通道 2 左側試單）" in desc
+    assert "負 Gamma（嚴禁右側追多，僅限第 0 段探針左側試單）" in desc
     assert "15m 動能轉負" in desc
     assert "現價低於 VWAP（待尾盤站回 VWAP 評估）" in desc
     assert "大額 Put BTO 賣壓" in desc

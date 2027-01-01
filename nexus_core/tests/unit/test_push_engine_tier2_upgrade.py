@@ -1,6 +1,6 @@
-"""Tier 2 → Tier 1 升級（通道 1 第 2 段加碼卡）接線測試。
+"""Tier 2 → Tier 1 升級（Tier 1 第 2 段加碼卡）接線測試。
 
-沿用通道 1 加碼測試的 `AddOnEnv`（首批卡、停損、突破事件、65m、MDD）；持倉估值走真實
+沿用 Tier 1 加碼測試的 `AddOnEnv`（首批卡、停損、突破事件、65m、MDD）；持倉估值走真實
 `load_valued_lots`（`assets` 持倉列＋引擎持倉＋首批卡停損＋即時報價）。每個「不出卡」案例
 都與快樂路徑只差一個條件。首批停損 96、均價 100，故報價 104 恰為 +1R。
 """
@@ -293,7 +293,7 @@ async def test_stopout_today_blocks(c: Ch1Harness, db_conn: Any) -> None:
 
 
 async def test_regime_b_never_adds(c: Ch1Harness, db_conn: Any) -> None:
-    """體制 B 不執行通道 1，Tier 2 持倉不會收到加碼卡。"""
+    """體制 B 不執行 Tier 1，Tier 2 持倉不會收到加碼卡。"""
     _hold(db_conn, "NVDA")
     c.base.inputs = INPUTS_B
     assert await _drive(c, UpEnv()) == []
@@ -392,7 +392,7 @@ async def test_tier1_full_blocks_and_only_logs_ranking(
 async def test_regime_a_tier2_holder_gets_breakeven_reminder(
     c: Ch1Harness, db_conn: Any
 ) -> None:
-    """體制 A（通道 1 只在此體制執行）：Tier 2 浮盈達標而停損偏低時出保本提醒。"""
+    """體制 A（Tier 1 只在此體制執行）：Tier 2 浮盈達標而停損偏低時出保本提醒。"""
     _hold(db_conn, "NVDA")
     env = UpEnv()
     env.add_on.orders = [_stop_order(97.0, 30.0)]

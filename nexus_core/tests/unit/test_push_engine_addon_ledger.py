@@ -1,4 +1,4 @@
-"""加碼卡帳本：層級保留與通道 1 加碼卡讀取。"""
+"""加碼卡帳本：層級保留與 Tier 1 加碼卡讀取。"""
 
 from __future__ import annotations
 

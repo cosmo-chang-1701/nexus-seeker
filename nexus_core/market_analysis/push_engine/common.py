@@ -69,9 +69,9 @@ CH4_PATH_A_CONSERVATIVE_BREAKEVEN_PCT: float = 3.0
 CH4_PATH_C_BREAKEVEN_PCT: float = 2.5
 
 _CHANNEL_LABEL: dict[str, str] = {
-    "CH1": "通道 1",
+    "CH1": "Tier 1",
     "STAGE0": "第 0 段 A（超跌反轉｜軌道 2A）",
-    "RS_LEADER": "通道 3",
+    "RS_LEADER": "RS 龍頭零股",
     "CH4": "通道 4",
 }
 

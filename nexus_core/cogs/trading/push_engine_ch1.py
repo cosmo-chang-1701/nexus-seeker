@@ -1,9 +1,9 @@
-"""推播引擎 v2.2：通道 1／通道 4 盤中自選評估、OpEx 週末歸檔與下週重估。
+"""推播引擎 v2.2：Tier 1／通道 4 盤中自選評估、OpEx 週末歸檔與下週重估。
 
 由 `PushEngineDryRunCog` 建立並呼叫；即時私訊派發、日誌、冷卻與靜默防火牆
 全部經由宿主 Cog 的 `_gate_and_record` 依 `/notif_settings` 頻道開關執行；
 本模組自己的寫入只有 OpEx 重估清單與 STO 盤中初檢狀態
-（通道 1 評估的市場快照另會經 `calculate_skew` 寫入 Skew 歷史樣本）。
+（Tier 1 評估的市場快照另會經 `calculate_skew` 寫入 Skew 歷史樣本）。
 
 行為說明：
 - CH1 只在正規交易時段內的確認期（11:30–15:20 ET）評估自選池；同一標的至少間隔
@@ -17,7 +17,7 @@
   Skew 每檔每 30 分鐘（`SKEW_REFRESH_INTERVAL`，與評估間隔脫鉤）至多即時計算一次（每次計算都寫入 `sentiment_history`），快速重估沿用
   同日上次完整評估的百分位與來源，無值即缺值。
 - 本輪到期標的先全部載入快照，再依動態評分（含中價位加分）由高到低評估。
-- 通道 1 槽位 = 曾對該使用者送出 T+1 P1 准入卡且目前仍持有的標的，另加本輪已放行
+- Tier 1 槽位 = 曾對該使用者送出 T+1 P1 准入卡且目前仍持有的標的，另加本輪已放行
   的乾跑進場；任一讀取失敗或股數未知即阻擋。已知限制：T+1 推送紀錄與事件保留
   180 天，逾期後該部位不再佔槽。
 - 已知缺口：UOA 掃單階梯、STO 上限、CallWall 向上重錨定沒有執行期來源，一律以缺值或
@@ -39,8 +39,8 @@
   長期持有標的不另開倉）；持倉讀取失敗即不出卡。出場卡不受此限。
 - 主題／板塊額度：所有個股進場與加碼卡定股前經 `check_correlation_room`（每輪每使用者每標的
   查一次），送卡前不用快取再驗一次；查詢失敗、逾時或額度不足即不出卡。
-- 體制 A→B 遲滯警戒態：不開通道 1 新倉、不做任何金字塔加碼。
-- 浮盈加碼（第 2／3 段）：實際持股不為 0 時，僅引擎部位（有通道 1 首批進場卡）經
+- 體制 A→B 遲滯警戒態：不開 Tier 1 新倉、不做任何金字塔加碼。
+- 浮盈加碼（第 2／3 段）：實際持股不為 0 時，僅引擎部位（有 Tier 1 首批進場卡）經
   `pyramid_gate.evaluate_add_on_gate` 放行後才評估；閘門輸入任一讀取失敗或逾時即拒絕。
   持股標的的非 ENTRY 結果只寫 INFO（不出 P2、不做影子評估、不評估通道 4）。送卡前再讀一次
   MDD（須為正常）與持股數（須與閘門一致）；停損不低於已登記停損且距進場價至少 1%。
@@ -51,9 +51,9 @@
 - 保本停損提醒：加碼被拒但 `AddOnGate.breakeven_ready` 時出一張 P2 保護建議卡（每持倉每段一張，
   送達才記錄）；只需帳本、委託讀取成功與日線 ATR，不依賴 MDD 或 65m；任一讀取失敗即不出卡。
 - 進場股數與停損：四個通道在原有檢核與原股數籌資都通過後，一律經 `_size_entry_card`
-  （`entry_sizing.py` 三取小＋日線停損，通道 2 沿用自身停損）。股數不高於原通道股數、停損不低於
+  （`entry_sizing.py` 三取小＋日線停損，第 0 段探針沿用自身停損）。股數不高於原通道股數、停損不低於
   原通道停損；任一輸入缺值即不出卡。卡片、籌資帳本、進場卡帳本與同輪預留共用同一組數值。
-- Tier 2 進場卡（`push_engine_tier2.py`）：通道 1／3／4 對本輪全部標的評估完後，才以同一排序
+- Tier 2 進場卡（`push_engine_tier2.py`）：Tier 1／RS 龍頭零股／通道 4 對本輪全部標的評估完後，才以同一排序
   再跑一輪；非 Tier 1 的進場卡在標的已有待登記進場卡時一律不送。
 """
 
@@ -278,13 +278,15 @@ EVENT_OPEX_REEVAL = "OPEX_REEVAL"
 VERDICT_INFO = "INFO"
 NODE_OPEX_ARCHIVE = "OPEX_ARCHIVE"
 CH3_NEW_ENTRIES_ENABLED = False
-"""通道 3（RS Leader）是否開新倉。
+"""RS 龍頭零股是否開新倉。
 
-2026-12-28 使用者決定：體制 B 下通道 3 不開新倉。關閉時評估器照跑，原本會是 ENTRY／WATCH 者只寫一列 INFO：不送 P1／P2
+2026-12-28 使用者決定：體制 B 下 RS 龍頭零股不開新倉。關閉時評估器照跑，原本會是 ENTRY／WATCH 者只寫一列 INFO：不送 P1／P2
 卡、不寫進場卡帳本、不佔交易額度、不記籌資指令、不預約槽位。既有 RS_LEADER 持倉的
 出場與停損不受影響。
 """
-_CH3_DISABLED_REASON = "通道 3 新倉已停用（使用者決定：體制 B 下通道 3 不開新倉）"
+_CH3_DISABLED_REASON = (
+    "RS 龍頭零股新倉已停用（使用者決定：體制 B 下 RS 龍頭零股不開新倉）"
+)
 
 CH1_EVAL_INTERVAL = timedelta(minutes=15)
 CH1_MAX_SYMBOLS_PER_TICK = 12
@@ -308,7 +310,7 @@ _ROOM_USD_EPS = 1e-6
 # 加碼判定可接受的回撤讀值落後交易日數（同核心輪動），與日曆日硬上限
 MDD_MAX_LAG_TRADING_DAYS = 1
 MDD_STALE_CALENDAR_DAYS = 14
-# 日線停損的最小寬度（%）：通道 1／3 與通道 4；通道 2 沿用自身停損
+# 日線停損的最小寬度（%）：Tier 1／RS 龍頭零股與通道 4；第 0 段探針沿用自身停損
 SIZING_MIN_STOP_WIDTH_PCT = 2.0
 SIZING_CH4_MIN_STOP_WIDTH_PCT = 2.5
 # 評估器文字中的通道層級上限（本筆實際上限可能更緊）
@@ -548,7 +550,7 @@ def _price_near_level(
 
 
 def _extract_sto_put_strikes(raw_uoa: Any) -> list[float]:
-    """自 `uoa_{SYM}` 唯讀萃取 STO Put 牆履約價清單（供通道 2 支撐觸及判斷）。"""
+    """自 `uoa_{SYM}` 唯讀萃取 STO Put 牆履約價清單（供第 0 段探針支撐觸及判斷）。"""
     strikes: list[float] = []
     for entry in _extract_sto_candidates(raw_uoa):
         if is_uoa_direction_flipped(entry):
@@ -1103,14 +1105,14 @@ async def _check_add_on(
     if regime.hysteresis_alert:
         return None, (ALERT_BLOCK_REASON,)
     if not regime.allow_channel1:
-        return None, ("目前體制未開放通道 1，不加碼",)
+        return None, ("目前體制未開放 Tier 1，不加碼",)
     position = next((p for p in positions if p.symbol.upper() == symbol), None)
     if position is None or position.entry_card_id is None:
         return None, (
             "已持有實際部位，但無引擎進場卡（可能為手動買入），不發加碼卡（fail-closed）",
         )
     if position.channel != ADD_ON_CHANNEL:
-        return None, ("非通道 1 部位，不發加碼卡",)
+        return None, ("非 Tier 1 部位，不發加碼卡",)
     if position.stage not in ADD_ON_STAGES:
         return None, ("目前段數不可加碼",)
     try:
@@ -1381,7 +1383,7 @@ def _sized_ch4_card_profile(
 
 
 class Ch1DryRunPhases:
-    """通道 1／2／3／4 盤中自選評估與 OpEx 重估的乾跑階段。"""
+    """Tier 1／第 0 段探針／RS 龍頭零股／通道 4 盤中自選評估與 OpEx 重估的乾跑階段。"""
 
     def __init__(self, host: PushEngineDryRunCog) -> None:
         # 延遲匯入：Tier 2 模組在載入時會匯入本模組
@@ -1698,7 +1700,7 @@ class Ch1DryRunPhases:
         cache[key] = result
         return result
 
-    # ── 通道 1／2／3／4 盤中自選掃描 ────────────────────────────────────
+    # ── Tier 1／第 0 段探針／RS 龍頭零股／通道 4 盤中自選掃描 ────────────────────────────────────
     async def phase_ch1(self, tick: _Tick) -> None:
         if not self.host._in_regular_session(tick):
             return
@@ -1736,7 +1738,7 @@ class Ch1DryRunPhases:
         entry_open = (
             regime.allow_channel1 or regime.allow_channel3 or regime.allow_channel4
         )
-        # 跨層閘門下通道 1／3／4 全關時仍須評估 Tier 2
+        # 跨層閘門下 Tier 1／RS 龍頭零股／通道 4 全關時仍須評估 Tier 2
         if in_confirm and not (entry_open or regime.cross_tier_gate):
             return
 
@@ -1841,7 +1843,7 @@ class Ch1DryRunPhases:
                     )
             except Exception:
                 logger.exception(f"[PushEngineDryRun] {symbol} 確認期評估失敗")
-        # Tier 2 排在通道 1／3／4 之後：全部標的評估完才開始，額度先給既有通道
+        # Tier 2 排在 Tier 1／RS 龍頭零股／通道 4 之後：全部標的評估完才開始，額度先給既有通道
         for score in ranked:
             symbol = score.symbol
             try:
@@ -2104,7 +2106,10 @@ class Ch1DryRunPhases:
                 breakout_wall=None,
                 new_call_wall=None,
                 reasons=(),
-                notes=(rec.reason, "確認為硬封頂後將納入通道 1／3／4 上檔空間"),
+                notes=(
+                    rec.reason,
+                    "確認為硬封頂後將納入 Tier 1／RS 龍頭零股／通道 4 上檔空間",
+                ),
                 watch_kind="STO_PROVISIONAL_CAP",
                 sto_cap_status="PROVISIONAL_CAP_WARNING",
                 sto_cap_strike=rec.strike,
@@ -3315,7 +3320,7 @@ class Ch1DryRunPhases:
         profile: RegimeRiskProfile,
         account: Optional[AccountSnapshot] = None,
     ) -> None:
-        """通道 1 未准入時，依通道 4 雙週期反轉共振或日線動能（路徑 A）評估自選標的並派發 P1 進場卡。
+        """Tier 1 未准入時，依通道 4 雙週期反轉共振或日線動能（路徑 A）評估自選標的並派發 P1 進場卡。
 
         現價高於 $450 時先評估路徑 C（財報後 PEAD 零股）；其 ENTRY 取代 A/B，否則照舊評估 A/B。
         """
@@ -3420,7 +3425,7 @@ class Ch1DryRunPhases:
             stock_gamma_flip=snap.stock_gamma_flip,
             # 牆位以外的閘門全過才填入 DTE>=5 CallWall（不用近月牆）
             call_wall=None,
-            # 遠端 PutWall 備援僅屬通道 1，通道 4 只認近端正 GEX 失效線
+            # 遠端 PutWall 備援僅屬 Tier 1，通道 4 只認近端正 GEX 失效線
             near_pos_gex_invalidation_line=(
                 None if snap.invalidation_from_put_wall else snap.structure_invalidation
             ),
@@ -3650,7 +3655,7 @@ class Ch1DryRunPhases:
             ),
         )
 
-    # ── 通道 2（尾盤第 0 段試單）──────────────────────────────────────
+    # ── 尾盤第 0 段探針──────────────────────────────────────
     async def _ch2_symbol(
         self,
         tick: _Tick,
@@ -3783,7 +3788,7 @@ class Ch1DryRunPhases:
                 tick,
                 user_id,
                 symbol,
-                ("已持有實際部位，通道 2 禁止重複建倉或攤平",),
+                ("已持有實際部位，第 0 段探針禁止重複建倉或攤平",),
                 base,
                 event_kind=EVENT_CH2,
                 channel="STAGE0",
@@ -4029,7 +4034,7 @@ class Ch1DryRunPhases:
                     loss_pct
                 )
 
-    # ── 通道 3（RS Leader）＋ 體制 B 下通道 4 接手 ────────────────────
+    # ── RS 龍頭零股＋ 體制 B 下通道 4 接手 ────────────────────
     async def _ch3_symbol(
         self,
         tick: _Tick,
@@ -4157,7 +4162,7 @@ class Ch1DryRunPhases:
                 tick,
                 user_id,
                 symbol,
-                ("已持有實際部位，略過通道 3 評估",),
+                ("已持有實際部位，略過 RS 龍頭零股評估",),
                 base,
                 event_kind=EVENT_CH3,
                 channel="RS_LEADER",
@@ -4223,7 +4228,7 @@ class Ch1DryRunPhases:
                     channel="RS_LEADER",
                 )
                 # ENTRY 照舊不往下走。單一標的的流程與停用前相同；但因不再預約槽位，同輪
-                # 其他符合通道 3 的標的不再轉為 BLOCKED，故也不會往下評估通道 4
+                # 其他符合 RS 龍頭零股的標的不再轉為 BLOCKED，故也不會往下評估通道 4
                 if evaluation.status == "ENTRY":
                     return
             elif evaluation.status == "ENTRY":
@@ -4611,7 +4616,7 @@ class Ch1DryRunPhases:
         room_text = _MISSING if room is None else f"{room:+.2f}%"
         rr_text = _MISSING if rr is None else f"{rr:.2f}"
         verdict_text = (
-            "達標，可於 11:30 ET（冬令 00:30／夏令 23:30 UTC+8）後依通道 1 正常評估"
+            "達標，可於 11:30 ET（冬令 00:30／夏令 23:30 UTC+8）後依 Tier 1 正常評估"
             if meets
             else "仍未達標"
         )

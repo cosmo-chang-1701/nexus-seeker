@@ -1,4 +1,4 @@
-"""單元測試：T+1 准入卡、乾跑通道 1 與乾跑通道 4 守護使用目前生效的體制參數組。"""
+"""單元測試：T+1 准入卡、乾跑 Tier 1 與乾跑通道 4 守護使用目前生效的體制參數組。"""
 
 from __future__ import annotations
 
@@ -137,7 +137,7 @@ _BASELINE_LINE = (
     "｜熔斷 0/3｜情境 A｜通道 4 保留額度：可用"
     "｜同日停損鎖：無｜非總經淨空窗"
     "｜MDD 等級：正常"
-    "｜通道 1 槽位 1/2"
+    "｜Tier 1 槽位 1/2"
     "｜BOXX＋現金 74.7%（下限 ≥ 40%）｜整組計 1 筆主動交易"
 )
 
@@ -163,7 +163,7 @@ async def test_t1_aggressive_state_regime_a_unlocked() -> None:
     assert card.tier == "P1"
     assert "目標百股 40% = 40 股" in card.body_lines[0]
     line = _compliance(card)
-    assert "通道 1 槽位 1/8" in line
+    assert "Tier 1 槽位 1/8" in line
     assert "下限 ≥ 20%" in line
 
 
@@ -201,7 +201,7 @@ async def test_t1_aggressive_state_regime_b_is_baseline() -> None:
 
 
 # ════════════════════════════════════════════════════════════════════
-# 乾跑通道 1
+# 乾跑 Tier 1
 # ════════════════════════════════════════════════════════════════════
 @contextmanager
 def _ch1_env(c: Ch1Harness, profiles: list[RegimeRiskProfile]) -> Iterator[None]:
@@ -239,7 +239,7 @@ async def test_ch1_aggressive_profile_reaches_evaluator_and_card(
     sel.load_state.assert_called_once_with(1)
     card = c.ch1_rows()[0]["payload"]["card"]
     assert "買入 40 股" in card["items"][0]
-    assert "通道 1 槽位 1/8" in card["items"][4]
+    assert "Tier 1 槽位 1/8" in card["items"][4]
     # 下限取自配置目標，與參數組無關
     assert "下限 ≥ 0%" in card["items"][4]
 

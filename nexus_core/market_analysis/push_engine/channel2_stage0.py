@@ -1,4 +1,4 @@
-"""推播引擎通道 2：第 0 段 A 超跌反轉探針（軌道 2A；僅體制 B、15:20–15:40 ET）。
+"""推播引擎第 0 段探針 A：超跌反轉（軌道 2A；僅體制 B、15:20–15:40 ET）。
 
 純函式模組：不做 I/O、不讀資料庫、不呼叫 `now()`，時間由呼叫端傳入。
 與 `dynamic_rollover/left_side_entry.py` 的左側閘門為不同規則集，互不影響。
@@ -71,7 +71,7 @@ _CMP_EPS: float = 1e-9
 
 @dataclass(frozen=True)
 class Ch2Inputs:
-    """通道 2 評估輸入。active_stage0 為 (代號, 資金佔 NAV %) 的現有第 0 段持倉。"""
+    """第 0 段探針評估輸入。active_stage0 為 (代號, 資金佔 NAV %) 的現有第 0 段持倉。"""
 
     symbol: str
     spot: float
@@ -171,15 +171,15 @@ def evaluate_channel2(
     *,
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> EntryEvaluation:
-    """評估通道 2 第 0 段試單：先擋（BLOCKED），再否決（VETOED），最後算股數與停損。
+    """評估第 0 段探針試單：先擋（BLOCKED），再否決（VETOED），最後算股數與停損。
 
     基準組與擴張組的第 0 段上限相同（1 檔、2.5% NAV、0.20% 停損虧損），探針不放大。
     """
     blocked: list[str] = []
     if not is_within(now, TAIL_WINDOW_ET):
-        blocked.append("非通道 2 進場時窗（15:20–15:40 ET）")
+        blocked.append("非第 0 段探針進場時窗（15:20–15:40 ET）")
     if not regime.allow_channel2:
-        blocked.append(f"體制 {regime.regime} 不開放通道 2（僅體制 B）")
+        blocked.append(f"體制 {regime.regime} 不開放第 0 段探針（僅體制 B）")
     held = {sym for sym, _ in inputs.active_stage0}
     if inputs.symbol in held:
         blocked.append("已持有第 0 段部位，禁止攤平")

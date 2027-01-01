@@ -122,7 +122,13 @@ def test_tier2_card_items(kind: EntryKind, label: str) -> None:
         "體制 B 禁止加碼",
     ):
         assert text in item5
-    for text in ("Max Pain", "通道 1 槽位", "第 0 段持有", "通道 3 持有", "可評估 CC"):
+    for text in (
+        "Max Pain",
+        "Tier 1 槽位",
+        "第 0 段持有",
+        "RS 龍頭零股持有",
+        "可評估 CC",
+    ):
         assert text not in item5
     assert item6 == "現價 $100.00 / 停損價 $97.00 / 21 EMA $98.50"
 

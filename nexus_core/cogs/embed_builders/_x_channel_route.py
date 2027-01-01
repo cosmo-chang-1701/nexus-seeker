@@ -1,4 +1,4 @@
-"""/x 通道路由：以推播引擎同一套公式把正 Gamma 個股分流到通道 1 或通道 4。
+"""/x 通道路由：以推播引擎同一套公式把正 Gamma 個股分流到 Tier 1 或通道 4。
 
 純函式 leaf 模組：不做 I/O、不讀 DB／網路／時鐘（today 由呼叫端傳入）。
 公式與常數一律來自 `market_analysis.push_engine.entry_geometry`。
@@ -223,7 +223,7 @@ def mdd_unknown_note(macro: MacroState, mdd_known: Optional[bool]) -> Optional[s
     """體制 A／B 且因 MDD 未知而未路由時的提示；其餘回 None。
 
     `mdd_known` 為 None（呼叫端未提供）時僅體制 A 可由旗標推定：路由器在體制 A
-    恆開放通道 1，兩旗標皆 False 只可能是 MDD 未知。
+    恆開放 Tier 1，兩旗標皆 False 只可能是 MDD 未知。
     """
     if macro.regime not in ("A", "B") or macro.allow_channel1 or macro.allow_channel4:
         return None
@@ -424,7 +424,7 @@ def build_channel_route(
     m_d, m65 = _momentum(matrix, "D"), _momentum(matrix, "65m")
     m15 = _momentum(matrix, "15m")
 
-    ch1_line = "通道 1: 未評估（體制非 A 或未放行）"
+    ch1_line = "Tier 1: 未評估（體制非 A 或未放行）"
     ch1: Optional[ChannelPreview] = None
     ch1_momentum = False
     ch1_invalidation: Optional[float] = None
@@ -447,7 +447,7 @@ def build_channel_route(
             failed.insert(0, "W／3D／D／65m 動能未全數 > 0")
         if not sto_records_ok:
             failed.append(_TEXT_STO_READ_FAILED)
-        ch1_line = f"通道 1: 未過（{'；'.join(failed)}）" if failed else "通道 1: 通過"
+        ch1_line = f"Tier 1: 未過（{'；'.join(failed)}）" if failed else "Tier 1: 通過"
 
     channel = select_route(
         regime=macro.regime,
@@ -455,7 +455,7 @@ def build_channel_route(
         allow_channel4=macro.allow_channel4,
         spot=s,
         gamma_flip=gamma_flip,
-        # 封頂紀錄讀不到時不得以通道 1 放行
+        # 封頂紀錄讀不到時不得以 Tier 1 放行
         ch1_momentum_ok=ch1_momentum and sto_records_ok,
         ch1_preview=ch1,
     )

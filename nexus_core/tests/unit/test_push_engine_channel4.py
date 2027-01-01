@@ -3,7 +3,7 @@
 涵蓋五大驗收情境與所有邊界／fail-closed 條件：
 1. TSLA：日線擠壓「⚪ 解除」且 W／3D < 0 豁免進場。
 2. PLTR／NET／ARM：STO 短週期雜訊與盤中暫定警示不阻擋進場；兩階段確認後才成硬封頂。
-3. PANW／NET：VWAP 硬鎖、高價龍頭 `[高價龍頭跨通道銜接]` 排序加權與嚴禁併入通道 1。
+3. PANW／NET：VWAP 硬鎖、高價龍頭 `[高價龍頭跨通道銜接]` 排序加權與嚴禁併入 Tier 1。
 4. 體制 B 深／淺分區、Ch2+Ch3 22% 壓縮通道 4 至 ≤ 3%、體制 C 與 MDD 阻擋。
 5. MU 與 CBRS 精確 $0.01 Tick 停損與股數算術、> 8.5% 放棄與總經黑窗縮窗豁免。
 """
@@ -331,7 +331,7 @@ def test_acceptance_scenario_3_panw_net_vwap_bridge_and_merge_ban() -> None:
     assert ranked[1].high_price_bridge is False
     assert ranked[1].high_price_bridge_bonus == 0.0
 
-    # PANW 即使 W > 0 與 3D > 0 且獲利，仍嚴禁併入通道 1
+    # PANW 即使 W > 0 與 3D > 0 且獲利，仍嚴禁併入 Tier 1
     can_merge, merge_reasons = can_merge_ch4_into_ch1(
         spot=460.0,
         nav=nav,

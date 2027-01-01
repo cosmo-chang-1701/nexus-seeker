@@ -288,7 +288,7 @@ def test_tsla_negative_gamma_intraday_15m_vwap_and_put_bto_block() -> None:
     )
     assert v.blocked
     assert v.label == "⏸ 觀察名單（現價低於 VWAP）"
-    assert "負 Gamma（嚴禁右側追多，僅限通道 2 左側試單）" in v.reasons
+    assert "負 Gamma（嚴禁右側追多，僅限第 0 段探針左側試單）" in v.reasons
     assert "15m 動能轉負" in v.reasons
     assert "現價低於 VWAP（待尾盤站回 VWAP 評估）" in v.reasons
     assert "大額 Put BTO 賣壓" in v.reasons
@@ -300,7 +300,7 @@ def test_below_gamma_flip_alone_blocks_even_with_positive_net_gex() -> None:
         _inp(spot=367.73, net_gex=500_000.0, gamma_flip=370.0, priority_basis=BASIS)
     )
     assert v.blocked
-    assert "負 Gamma（嚴禁右側追多，僅限通道 2 左側試單）" in v.reasons
+    assert "負 Gamma（嚴禁右側追多，僅限第 0 段探針左側試單）" in v.reasons
 
 
 def test_intraday_only_checks_15m_and_vwap() -> None:

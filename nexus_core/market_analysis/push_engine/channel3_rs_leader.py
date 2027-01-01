@@ -1,4 +1,4 @@
-"""推播引擎通道 3：獨立強勢股小倉突擊（RS Leader），僅體制 B、11:30–15:20 ET。
+"""推播引擎 RS 龍頭零股：獨立強勢股小倉突擊（RS Leader），僅體制 B、11:30–15:20 ET。
 
 純函式模組：不做 I/O、不讀資料庫、不呼叫 `now()`；時間由呼叫端傳入。
 「逼近觀察」（P2 WATCH）可於任何時間由純評估器產生；實際推播延後至輸入轉接層。
@@ -55,7 +55,7 @@ _INFO_STO_LABELS: dict[str, tuple[int, str]] = {
 def _p2_note(profile: RegimeRiskProfile) -> str:
     return (
         "若 11:30 ET（冬令 00:30／夏令 23:30 UTC+8）後放量突破且新 CallWall 上移、"
-        f"停損寬度 ≤ {profile.rs_risk_max_pct:g}%，將自動升級為通道 3 P1"
+        f"停損寬度 ≤ {profile.rs_risk_max_pct:g}%，將自動升級為 RS 龍頭零股 P1"
     )
 
 
@@ -72,7 +72,7 @@ _RISK_NOTES: tuple[str, ...] = _risk_notes(REGIME_PROFILE_CONSERVATIVE)
 
 @dataclass(frozen=True)
 class Ch3Inputs:
-    """通道 3 評估輸入。"""
+    """RS 龍頭零股評估輸入。"""
 
     symbol: str
     spot: float
@@ -207,14 +207,14 @@ def evaluate_channel3(
     *,
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> EntryEvaluation:
-    """評估通道 3 進場；回傳 ENTRY／WATCH／VETOED／BLOCKED。
+    """評估 RS 龍頭零股進場；回傳 ENTRY／WATCH／VETOED／BLOCKED。
 
     擴張組 15% 資金 × 7.5% 最寬停損 = 1.125% > 1.1% NAV，故停損寬度 > 7.33% 時
     虧損上限綁定（股數由虧損上限決定），其下由資金上限綁定。
     """
     if not regime.allow_channel3:
         return _result(
-            inputs, "BLOCKED", (f"體制 {regime.regime} 不開放通道 3（僅體制 B）",)
+            inputs, "BLOCKED", (f"體制 {regime.regime} 不開放 RS 龍頭零股（僅體制 B）",)
         )
     active = inputs.rs_leader_active_ticker
     if active is not None:
@@ -306,7 +306,7 @@ def evaluate_channel3(
         return _result(
             inputs,
             "BLOCKED",
-            ("不在通道 3 進場時窗（11:30–15:20 ET）",),
+            ("不在 RS 龍頭零股進場時窗（11:30–15:20 ET）",),
             notes=sto_notes_t,
             sto_cap_status=sto_cap_status,
             sto_cap_strike=sto_cap_strike,
@@ -509,7 +509,7 @@ def evaluate_channel3(
         max_pain_premium_pct=veto.max_pain_premium_pct,
         breakout_wall=cw,
         new_call_wall=new_cw,
-        reasons=("通道 3 三道鎖皆過：放量突破原 CallWall 且新 CallWall 上移",),
+        reasons=("RS 龍頭零股三道鎖皆過：放量突破原 CallWall 且新 CallWall 上移",),
         notes=_risk_notes(profile) + all_notes,
         risk_basis=f"max({RS_RISK_ATR15_MULT:.1f}×ATR15, {RS_RISK_MIN_PCT:.1f}%×現價)",
         sto_cap_status=sto_cap_status,

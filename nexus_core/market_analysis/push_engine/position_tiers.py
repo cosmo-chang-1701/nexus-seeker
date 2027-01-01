@@ -767,9 +767,9 @@ def compute_tier2_stop(
     *,
     min_width_pct: Optional[float] = None,
 ) -> Optional[float]:
-    """初始停損（封頂 -8.5%）；較緊的通道 1 停損優先。輸入缺值或無效回傳 None。
+    """初始停損（封頂 -8.5%）；較緊的 Tier 1 停損優先。輸入缺值或無效回傳 None。
 
-    `min_width_pct` 為日線停損的最小寬度（百分點，2.0 = 2%），不套用於通道 1 停損；
+    `min_width_pct` 為日線停損的最小寬度（百分點，2.0 = 2%），不套用於 Tier 1 停損；
     非正值或超過 -8.5% 封頂回傳 None。
     """
     if not (_positive(entry_price) and _positive(atr_1d) and _positive(structural_low)):

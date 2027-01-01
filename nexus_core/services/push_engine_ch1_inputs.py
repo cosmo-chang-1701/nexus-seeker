@@ -115,7 +115,7 @@ class Ch1MarketSnapshot:
     weekly_rsi: Optional[float] = None
     lvn_lower_edge: Optional[float] = None
     sma_60: Optional[float] = None
-    # 失效線來自遠端負 GEX PutWall 備援（僅通道 1 使用，通道 4 不得沿用）
+    # 失效線來自遠端負 GEX PutWall 備援（僅 Tier 1 使用，通道 4 不得沿用）
     invalidation_from_put_wall: bool = False
     touched_support: bool = False
     support_label: Optional[str] = None
@@ -298,7 +298,7 @@ def _structure_invalidation(
     put_wall: Optional[float] = None,
     atr_1d: Optional[float] = None,
 ) -> Optional[float]:
-    """通道 1 結構失效線；ATR15 缺失時一律 None（不得退用 PutWall 備援）。"""
+    """Tier 1 結構失效線；ATR15 缺失時一律 None（不得退用 PutWall 備援）。"""
     if _positive(atr_15m) is None:
         return None
     return ch1_structure_invalidation(

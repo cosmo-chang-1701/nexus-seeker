@@ -418,7 +418,7 @@ def _read_p1_symbols(user_id: int) -> list[Optional[str]]:
 
 
 def _count_slots_sync(user_id: int, sym: str) -> Optional[int]:
-    """通道 1 槽位：收過 P1 准入卡「且」目前仍持有的標的數；無法判定回傳 None。"""
+    """Tier 1 槽位：收過 P1 准入卡「且」目前仍持有的標的數；無法判定回傳 None。"""
     sent = _read_p1_symbols(user_id)
     if not sent:
         return 0
@@ -437,7 +437,7 @@ async def _load_ch1_slots(user_id: int, sym: str) -> Optional[int]:
     try:
         return await asyncio.to_thread(_count_slots_sync, user_id, sym.upper())
     except Exception as e:
-        logger.warning(f"[{sym}] T+1 通道 1 槽位讀取失敗 (UID: {user_id}): {e}")
+        logger.warning(f"[{sym}] T+1 Tier 1 槽位讀取失敗 (UID: {user_id}): {e}")
         return None
 
 
