@@ -3,6 +3,7 @@
 import contextlib
 import logging
 from collections.abc import Iterator
+from datetime import date, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,6 +12,7 @@ import pytest
 
 from market_analysis.sentiment.cache import _iv_cache
 from market_analysis.sentiment.iv_metrics import fetch_and_calculate_iv_metrics
+from market_time import ny_tz
 
 _IVM = "market_analysis.sentiment.iv_metrics"
 _NAN = float("nan")
@@ -33,7 +35,10 @@ def _env(
     """盤中環境：固定現價與各到期日期權鏈；回傳 save_historical_iv 的 mock。"""
 
     async def _chain(symbol: str, expiry: str, *a: Any, **k: Any) -> Any:
-        return chains.get(expiry)
+        chain = chains.get(expiry)
+        if isinstance(chain, Exception):
+            raise chain
+        return chain
 
     save_iv = AsyncMock()
     mds = f"{_IVM}.market_data_service"
@@ -114,6 +119,23 @@ async def test_missing_oi_volume_counted_as_zero() -> None:
 
 
 @pytest.mark.asyncio
+async def test_negative_and_infinite_oi_volume_counted_as_zero() -> None:
+    chain = _chain_of(
+        [
+            _row(iv=0.2, oi=-50.0, volume=9.0),
+            _row(iv=0.4, oi=29.0, volume=_INF),
+            _row(iv=0.6, oi=_INF, volume=-3.0),
+            _row(iv=0.8, oi=-_INF, volume=-_INF),
+        ]
+    )
+    with _env([_FIRST], {_FIRST: chain}):
+        result = await fetch_and_calculate_iv_metrics("NEGOI")
+    assert result.iv_source == "LIVE_IV"
+    expected = (0.2 * 10 + 0.4 * 30 + 0.6 * 1 + 0.8 * 1) / 42
+    assert result.current_iv == pytest.approx(expected)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("field", ["iv", "strike"])
 @pytest.mark.parametrize("bad", [None, _NAN, _INF, pd.NA])
 async def test_bad_row_is_skipped(field: str, bad: Any) -> None:
@@ -138,6 +160,8 @@ async def test_second_expiry_used_when_first_has_no_valid_contract(bad: Any) -> 
     assert result.iv_source == "LIVE_IV"
     assert result.current_iv == pytest.approx(0.35)
     assert result.current_iv_expiry == _SECOND
+    expected_dte = (date.fromisoformat(_SECOND) - datetime.now(ny_tz).date()).days
+    assert result.current_iv_dte == expected_dte
 
 
 @pytest.mark.asyncio
@@ -158,6 +182,25 @@ async def test_both_invalid_falls_back_without_expiry_label(
     messages = _miss_warnings(caplog)
     assert len(messages) == 1
     assert "BOTHBAD" in messages[0] and "無有效合約" in messages[0]
+
+
+@pytest.mark.asyncio
+async def test_chain_fetch_error_falls_back_with_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    chains = {_FIRST: RuntimeError("期權鏈抓取失敗")}
+    with _env([_FIRST], chains) as save_iv:
+        result = await fetch_and_calculate_iv_metrics("CHAINERR")
+    assert result.iv_source == "STORED_IV"
+    assert result.current_iv_expiry is None
+    assert result.current_iv_dte is None
+    save_iv.assert_not_called()
+    assert any(
+        r.levelno == logging.WARNING
+        and "CHAINERR" in r.getMessage()
+        and "期權鏈抓取失敗" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 @pytest.mark.asyncio

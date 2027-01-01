@@ -68,7 +68,7 @@ async def test_recommend_covered_calls_reads_off_event_loop(
         patch(
             f"{_MODULE}.SentimentEngine.get_last_stored_iv",
             side_effect=_record_thread(calls, "iv", 0.30),
-        ),
+        ) as mock_iv,
         patch(
             f"{_MODULE}.get_quote",
             new_callable=AsyncMock,
@@ -81,6 +81,9 @@ async def test_recommend_covered_calls_reads_off_event_loop(
         ),
     ):
         result = await recommend_covered_calls(1, "aapl")
+
+    # Delta 估算不限齡：改用偏低的 HV 會放寬門檻
+    mock_iv.assert_called_once_with("AAPL", max_age_trading_days=None)
 
     assert set(calls) == {"holdings", "covered", "orders", "iv"}
     assert loop_thread not in calls.values(), f"仍有讀取在 event loop 執行緒: {calls}"
@@ -226,7 +229,7 @@ async def test_filter_cc_recovery_reads_stored_iv_off_event_loop() -> None:
         patch(
             f"{_MODULE}.SentimentEngine.get_last_stored_iv",
             side_effect=_record_thread(calls, "iv", 0.30),
-        ),
+        ) as mock_iv,
         patch(
             f"{_MODULE}.get_all_option_expiries",
             new_callable=AsyncMock,
@@ -236,6 +239,7 @@ async def test_filter_cc_recovery_reads_stored_iv_off_event_loop() -> None:
         result = await filter_cc_recovery_targets("aapl")
 
     assert result is None
+    mock_iv.assert_called_once_with("AAPL", max_age_trading_days=None)
     mock_expiries.assert_awaited_once_with("AAPL")
     assert set(calls) == {"iv"}
     assert loop_thread not in calls.values(), f"仍有讀取在 event loop 執行緒: {calls}"
