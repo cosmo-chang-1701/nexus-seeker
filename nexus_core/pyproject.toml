@@ -33,7 +33,7 @@ dependencies = [
     "pytest-mock>=3.17.0",
     "pytest-cov>=7.1.0",
     "pytest-xdist>=3.8.0",
-    "mypy>=2.4.0",
+    "mypy==2.4.0",  # 須與 .pre-commit-config.yaml 的 mirrors-mypy rev 一起升版
 ]
 
 [tool.setuptools.packages.find]
