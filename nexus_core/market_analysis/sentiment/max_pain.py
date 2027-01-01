@@ -344,7 +344,9 @@ async def get_unified_max_pain(
 
     max_cache_age_s 不為 None 時：完全略過 SQLite market_cache 命中路徑（其 updated_at
     是寫入當下時間，會低估快照衍生資料的真實年齡），改以 kv 內記錄的 data_as_of 判斷
-    年齡，超過上限即重算。唯一例外是重算失敗時讀取目標到期日列，僅用來沿用斷路旗標。回傳 dict 一律帶 data_as_of（資料真實時間 epoch，未知為 None）。
+    年齡，超過上限即重算。唯一例外是重算失敗時讀取目標到期日列，僅用來決定寫回方式
+    （沿用斷路旗標，或保留健康列不寫回），其值不回傳給呼叫端。
+    回傳 dict 一律帶 data_as_of（資料真實時間 epoch，未知為 None）。
     """
     from database import get_market_cache, save_market_cache
     from services.single_flight import SingleFlightManager
@@ -369,7 +371,8 @@ async def get_unified_max_pain(
 
     # 未指定到期日時取預設到期日的快取列，不得取「最新寫入列」（可能是遠月）。
     # 指定年齡上限時此處不讀 market_cache（其 updated_at 是寫入當下時間，不代表資料真實時間）；
-    # 僅重算失敗時另讀目標到期日列，且只用來沿用斷路旗標。
+    # 重算失敗且沒有可用後備值時另讀（重讀）目標到期日列，
+    # 且只用來決定寫回方式（沿用斷路旗標，或保留健康列），不當作後備值。
     cache_data: Optional[Dict[str, Any]]
     if max_cache_age_s is not None:
         cache_data = None
@@ -516,7 +519,7 @@ async def get_unified_max_pain(
         is_stale = 0
         fallback_source = None
         data_as_of: Optional[float] = None
-        # 回退列屬於其他到期日時只回傳、不寫回，避免污染該列
+        # 回退列屬於其他到期日、或目標列仍是健康值時只回傳、不寫回，避免污染該列
         persist = True
 
         if mp_res and isinstance(mp_res, dict) and "error" not in mp_res:
@@ -537,12 +540,6 @@ async def get_unified_max_pain(
                 mp_res.get("expiry") if isinstance(mp_res, dict) else None
             )
             expiry = target_expiry
-            # 指定年齡上限時未載入快取列；僅為沿用斷路旗標而讀取目標到期日列
-            breaker_row = cache_data
-            if max_cache_age_s is not None and target_expiry is not None:
-                breaker_row = await asyncio.to_thread(
-                    get_market_cache, symbol, target_expiry
-                )
             cached_mp = cache_data.get("max_pain") if cache_data else None
             # 失敗紀錄列存 0.0，不得當作後備痛點
             if (
@@ -567,19 +564,33 @@ async def get_unified_max_pain(
                 logger.info(
                     f"[{symbol}] 即時計算失敗，降級回退至 SQLite 舊快取最大痛點: ${max_pain}"
                 )
-            elif (
-                breaker_row
-                and breaker_row.get("circuit_breaker_triggered")
-                and target_expiry is not None
-                and breaker_row.get("expiry") == target_expiry
-            ):
-                # 同一到期日已斷路：保留旗標，避免讀取端退回快照舊痛點。
-                # 一併標記 stale，讓呼叫端知道本次重算失敗。
-                circuit_breaker_triggered = 1
-                is_stale = 1
-                logger.info(
-                    f"[{symbol}] 即時計算失敗，保留 {target_expiry} 的 Max Pain 斷路狀態"
+            elif target_expiry is not None:
+                # 沒有後備值：重讀實際會寫入的目標列。不得沿用抓取前讀到的 cache_data，
+                # 期間併發呼叫（如指定年齡上限者）可能已寫入健康值。
+                # 沒有目標時寫入 WEEKLY 列，不需比對。
+                target_row = await asyncio.to_thread(
+                    get_market_cache, symbol, target_expiry
                 )
+                if target_row and target_row.get("expiry") == target_expiry:
+                    target_mp = target_row.get("max_pain")
+                    if target_row.get("circuit_breaker_triggered"):
+                        # 同一到期日已斷路：保留旗標，避免讀取端退回快照舊痛點。
+                        # 一併標記 stale，讓呼叫端知道本次重算失敗。
+                        circuit_breaker_triggered = 1
+                        is_stale = 1
+                        logger.info(
+                            f"[{symbol}] 即時計算失敗，保留 {target_expiry} 的 Max Pain 斷路狀態"
+                        )
+                    elif (
+                        isinstance(target_mp, (int, float))
+                        and math.isfinite(target_mp)
+                        and target_mp > 0
+                    ):
+                        # 目標列是健康值：不得以 0.0 失敗紀錄覆寫；舊值也不回傳給呼叫端
+                        persist = False
+                        logger.info(
+                            f"[{symbol}] 即時計算失敗，保留 {target_expiry} 的既有 Max Pain 快取列"
+                        )
 
         # 5. 偏離度異常防禦 (30% Circuit Breaker 自癒)
         breaker_deviation_pct: Optional[float] = None

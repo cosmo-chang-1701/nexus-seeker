@@ -420,3 +420,85 @@ async def test_breaker_kept_not_borrowed_from_other_expiry_with_age_limit(
     assert res["max_pain"] is None
     assert res["expiry"] == _NEAR
     assert _row("BKH", _OTHER) == before
+
+
+@pytest.mark.asyncio
+async def test_keep_healthy_row_when_age_limit_recalc_fails(env: MagicMock) -> None:
+    before = await _seed("KHA", _NEAR, 100.0)
+    raw = AsyncMock(return_value={"error": "No chain data"})
+    with patch.object(mp, "_calculate_max_pain_raw", raw):
+        res = await mp.get_unified_max_pain("KHA", _NEAR, max_cache_age_s=600.0)
+
+    assert _row("KHA", _NEAR) == before
+    assert res["max_pain"] is None
+    assert res["fallback_source"] is None
+    assert res["expiry"] == _NEAR
+
+
+@pytest.mark.asyncio
+async def test_keep_healthy_target_row_when_near_row_unusable(
+    env: MagicMock,
+) -> None:
+    await _seed("KHB", _NEAR, 0.0)
+    before = await _seed("KHB", _OTHER, 100.0)
+
+    res = await _run("KHB", {"error": "No chain data", "expiry": _OTHER})
+
+    assert _row("KHB", _OTHER) == before
+    assert res["max_pain"] is None
+    assert res["fallback_source"] is None
+    assert res["expiry"] == _OTHER
+
+
+@pytest.mark.asyncio
+async def test_keep_healthy_breaker_flag_on_differing_target_row(
+    env: MagicMock,
+) -> None:
+    near_before = await _seed("KHC", _NEAR, 0.0)
+    await _seed_breaker("KHC", _OTHER)
+
+    res = await _run("KHC", {"error": "No chain data", "expiry": _OTHER})
+
+    row = _row("KHC", _OTHER)
+    assert row["circuit_breaker_triggered"] == 1
+    assert row["is_stale"] == 1
+    assert res["circuit_breaker_triggered"] is True
+    assert res["max_pain"] is None
+    assert _row("KHC", _NEAR) == near_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seeded", [False, True])
+async def test_keep_healthy_does_not_block_failure_row(
+    env: MagicMock, seeded: bool
+) -> None:
+    if seeded:
+        await _seed("KHD", _NEAR, 0.0)
+    raw = AsyncMock(return_value={"error": "No chain data"})
+    with patch.object(mp, "_calculate_max_pain_raw", raw):
+        res = await mp.get_unified_max_pain("KHD", _NEAR, max_cache_age_s=600.0)
+
+    row = _row("KHD", _NEAR)
+    assert res["max_pain"] is None
+    assert row["max_pain"] == 0.0
+    assert row["updated_at"] != "2020-01-01 00:00:00"
+
+
+@pytest.mark.asyncio
+async def test_keep_healthy_row_written_while_calculation_in_flight(
+    env: MagicMock,
+) -> None:
+    await _seed("KHE", _NEAR, 0.0)
+    written: Dict[str, Any] = {}
+
+    async def _fail_after_concurrent_write(*a: Any, **k: Any) -> Dict[str, Any]:
+        written.update(await _seed("KHE", _NEAR, 100.0))
+        return {"error": "No chain data"}
+
+    raw = AsyncMock(side_effect=_fail_after_concurrent_write)
+    with patch.object(mp, "_calculate_max_pain_raw", raw):
+        res = await mp.get_unified_max_pain("KHE", _NEAR)
+
+    assert _row("KHE", _NEAR) == written
+    assert res["max_pain"] is None
+    assert res["fallback_source"] is None
