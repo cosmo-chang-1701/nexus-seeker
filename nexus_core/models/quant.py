@@ -145,3 +145,5 @@ class IVMetrics(BaseModel):
     current_iv_dte: int | None = None
     term_near_expiry: str | None = None
     term_far_expiry: str | None = None
+    # iv_source 為 STORED_IV 時，該已存 IV 的資料日期（ISO）；其他來源為 None。
+    stored_iv_date: str | None = None

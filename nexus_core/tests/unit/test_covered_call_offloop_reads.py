@@ -39,7 +39,7 @@ def unlocked() -> Iterator[AsyncMock]:
 
 
 def _record_thread(calls: dict[str, int], name: str, result: Any) -> Callable[..., Any]:
-    def _side_effect(*_args: Any) -> Any:
+    def _side_effect(*_args: Any, **_kwargs: Any) -> Any:
         calls[name] = threading.get_ident()
         return result
 

@@ -251,7 +251,10 @@ async def recommend_covered_calls(
         return None
 
     # 取得波動率 (IV 優先，儲存之歷史 IV 次之，最後以 30天 HV 代理)
-    stored_iv = await asyncio.to_thread(SentimentEngine.get_last_stored_iv, symbol)
+    # Delta 估算不限齡：改用 HV（偏低）會讓 Δ<0.15 門檻放寬
+    stored_iv = await asyncio.to_thread(
+        SentimentEngine.get_last_stored_iv, symbol, max_age_trading_days=None
+    )
     if stored_iv and stored_iv > 0.01:
         fallback_iv = stored_iv
     else:
@@ -394,7 +397,10 @@ async def filter_cc_recovery_targets(symbol: str) -> Optional[Dict[str, Any]]:
         return None
 
     # 2. 獲取波動率 (IV 優先，儲存之歷史 IV 次之，最後以 30天 HV 代理)
-    stored_iv = await asyncio.to_thread(SentimentEngine.get_last_stored_iv, symbol)
+    # Delta 估算不限齡：改用 HV（偏低）會讓 Δ<0.15 門檻放寬
+    stored_iv = await asyncio.to_thread(
+        SentimentEngine.get_last_stored_iv, symbol, max_age_trading_days=None
+    )
     if stored_iv and stored_iv > 0.01:
         fallback_iv = stored_iv
     else:

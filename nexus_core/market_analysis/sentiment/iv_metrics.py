@@ -1,5 +1,9 @@
 from typing import Any
-from .history_storage import get_last_stored_iv, save_historical_iv
+from .history_storage import (
+    get_last_stored_iv,
+    get_last_stored_iv_with_date,
+    save_historical_iv,
+)
 import logging
 import numpy as np
 import sqlite3  # noqa: F401
@@ -498,6 +502,7 @@ async def fetch_and_calculate_iv_metrics(
         is_market_active = is_market_open()
         current_iv_expiry: str | None = None
         current_iv_dte: int | None = None
+        stored_iv_date: str | None = None
         _expiries_memo: list[list[str]] = []
 
         async def _option_expiries() -> list[str]:
@@ -599,10 +604,12 @@ async def fetch_and_calculate_iv_metrics(
 
         # B. Fallback path
         if not current_iv or math.isnan(current_iv) or current_iv <= 0:
-            last_db_iv = get_last_stored_iv(symbol)
+            last_db_iv = await asyncio.to_thread(get_last_stored_iv, symbol)
             if last_db_iv and not math.isnan(last_db_iv) and last_db_iv > 0:
                 current_iv = last_db_iv
                 iv_source = "STORED_IV"
+                stored = await asyncio.to_thread(get_last_stored_iv_with_date, symbol)
+                stored_iv_date = stored[1] if stored else None
             else:
                 df_temp = await market_data_service.get_history_df(symbol, period="1mo")
                 if not df_temp.empty and len(df_temp) >= 20:
@@ -743,13 +750,15 @@ async def fetch_and_calculate_iv_metrics(
 
         # 4. 取得 DB 歷史 IV：窗口為「最近 252 個交易日」(含今天)，而非 252
         # 列資料 (舊版 LIMIT 252 會把週末/假日重複列算進樣本數)。非交易日的
-        # 殘留列一律排除。
+        # 殘留列一律排除。今天的列與過往分開保存：db_ivs 不含今天。
         db_ivs = {}
+        db_today_iv: float | None = None
         try:
             from database.connection import get_read_connection
             import market_time as _mt
 
             window_dates = set(_mt.get_recent_trading_dates(252))
+            today_is_trading = today_str in window_dates
             window_dates.discard(today_str)
             start_date = min(window_dates) if window_dates else today_str
             conn = get_read_connection()
@@ -757,7 +766,7 @@ async def fetch_and_calculate_iv_metrics(
                 cursor = conn.cursor()
                 cursor.execute(
                     "SELECT date, iv FROM historical_iv WHERE symbol = ? "
-                    "AND date >= ? AND date < ? ORDER BY date DESC",
+                    "AND date >= ? AND date <= ? ORDER BY date DESC",
                     (symbol, start_date, today_str),
                 )
                 db_rows = cursor.fetchall()
@@ -768,6 +777,11 @@ async def fetch_and_calculate_iv_metrics(
                 for row in db_rows
                 if str(row[0])[:10] in window_dates and row[1] is not None
             }
+            if today_is_trading:
+                db_today_iv = next(
+                    (row[1] for row in db_rows if str(row[0])[:10] == today_str),
+                    None,
+                )
         except Exception as e:
             logger.error(f"讀取資料庫歷史 IV 失敗: {e}")
 
@@ -789,14 +803,19 @@ async def fetch_and_calculate_iv_metrics(
         # 嚴格隔離 HV 與 IV：禁止將已實現歷史波動率 (HV) 混入隱含波動率 (IV) 窗口中。
         # 由於 VRP (Variance Risk Premium) 恆正，HV 常態顯著小於 IV，混入會使 low_iv 虛低，
         # 人為放大 IV Rank 達 20%~40%。純以 DB 歷史 IV 計算，若歷史樣本不足 60 天則標註為 None。
+        # 今日值只認即時 IV：STORED_IV / HV_PROXY (可能已事件加載) 不得進入母體；
+        # 非即時時改採 DB 今天的列 (historical_iv 只存 LIVE_IV，例如收盤後)。
         history_map = dict(db_ivs)
-        history_map[today_str] = current_iv
+        if iv_source == "LIVE_IV":
+            history_map[today_str] = current_iv
+        elif db_today_iv is not None:
+            history_map[today_str] = db_today_iv
         pure_iv_values = list(history_map.values())
 
         iv_rank: float | None = None
         iv_percentile: float | None = None
 
-        if len(pure_iv_values) >= min_history_records:
+        if pure_iv_values and len(pure_iv_values) >= min_history_records:
             low_iv = min(pure_iv_values)
             high_iv = max(pure_iv_values)
             if high_iv > low_iv:
@@ -925,6 +944,7 @@ async def fetch_and_calculate_iv_metrics(
             iv_hist_mean_20d=iv_hist_mean_20d,
             current_iv_expiry=current_iv_expiry,
             current_iv_dte=current_iv_dte,
+            stored_iv_date=stored_iv_date,
             term_near_expiry=term_near_expiry,
             term_far_expiry=term_far_expiry,
         )

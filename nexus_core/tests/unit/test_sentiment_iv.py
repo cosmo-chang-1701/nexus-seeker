@@ -63,14 +63,15 @@ async def test_save_and_get_last_stored_iv() -> None:
     conn.commit()
 
     # Save a record
-    await SentimentEngine.save_historical_iv(symbol, 0.45, "2026-05-20")
+    older_day, newer_day = market_time.get_recent_trading_dates(2)
+    await SentimentEngine.save_historical_iv(symbol, 0.45, older_day)
 
     # Retrieve last stored IV
     last_iv = SentimentEngine.get_last_stored_iv(symbol)
     assert last_iv == pytest.approx(0.45)
 
     # Save a newer record and verify retrieve gets the newest one
-    await SentimentEngine.save_historical_iv(symbol, 0.50, "2026-05-21")
+    await SentimentEngine.save_historical_iv(symbol, 0.50, newer_day)
     last_iv = SentimentEngine.get_last_stored_iv(symbol)
     assert last_iv == pytest.approx(0.50)
 
@@ -230,7 +231,9 @@ async def test_fetch_and_calculate_iv_metrics_fallback_db() -> None:
     cursor = conn.cursor()
     cursor.execute("DELETE FROM historical_iv WHERE symbol = ?", (symbol,))
     conn.commit()
-    await SentimentEngine.save_historical_iv(symbol, 0.28, "2026-05-20")
+    await SentimentEngine.save_historical_iv(
+        symbol, 0.28, market_time.get_recent_trading_dates(2)[0]
+    )
 
     with patch(
         "services.market_data_service.get_quote", new_callable=AsyncMock
