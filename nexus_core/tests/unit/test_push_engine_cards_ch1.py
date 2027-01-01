@@ -1,4 +1,4 @@
-"""通道 1 三機制（慢牛豁免、回踩切入、即期釘住）的 P1／P2 卡片測試。"""
+"""Tier 1 三機制（慢牛豁免、回踩切入、即期釘住）的 P1／P2 卡片測試。"""
 
 from __future__ import annotations
 
@@ -170,7 +170,7 @@ def test_p1_pin_unknown_inline() -> None:
 
 def test_p1_standard_unchanged() -> None:
     card = _p1()
-    assert card.items[0] == "BE｜通道 1｜第 1 段｜P1｜買入 30 股"
+    assert card.items[0] == "BE｜Tier 1｜第 1 段｜P1｜買入 30 股"
     assert card.items[4].endswith("(≤15% PASS) ｜ MDD 等級：缺值")
     assert card.items[5] == "現價 $100.00 / 原突破牆 缺值 / 新頂牆 $106"
 
@@ -179,7 +179,7 @@ def test_p2_retest_ambush_lines() -> None:
     card = build_p2_card(_watch(watch_kind="RETEST_AMBUSH", retest=_plan()), NOW)
     assert card.title == "[P2 回踩埋伏預熱] BE"
     assert card.lines == (
-        "BE｜通道 1｜第 1 段｜回踩埋伏預熱（不追高）",
+        "BE｜Tier 1｜第 1 段｜回踩埋伏預熱（不追高）",
         "回踩建議限價區 $97.50–$100.00（預估 R/R 3.62，門檻 1.20）",
         "預估回踩後距新 CallWall $106 空間 +7.34%",
         "支撐失效線 $97.10（跌破即取消埋伏）",
@@ -220,7 +220,7 @@ def test_p2_pin_noise_lines() -> None:
     card = build_p2_card(_watch(watch_kind="PIN_NOISE", pin_noise=_pin()), NOW)
     assert card.title == "[P2 即期週選釘住觀察] BE"
     assert card.lines == (
-        "BE｜通道 1｜第 1 段｜即期週選釘住觀察（阻擋追高）",
+        "BE｜Tier 1｜第 1 段｜即期週選釘住觀察（阻擋追高）",
         "當週即期 CallWall $101（DTE 0｜OI 佔比 62.0%｜GEX 佔比 缺值）",
         "剔除週選後月線真實 CallWall $108（空間 +8.00%｜目標月線 2026-12-18）",
         "週五即期釘住雜訊 → 已列入下週一 OpEx 後重估",
@@ -295,7 +295,7 @@ def test_ch1_p2_sto_provisional_cap_card() -> None:
     )
     assert card.title == "[P2 盤中 STO 暫時壓制警示] BE"
     text = _text(card)
-    assert "通道 1" in text
+    assert "Tier 1" in text
     assert "PROVISIONAL_CAP_WARNING" in text
     assert "$112" in text
 

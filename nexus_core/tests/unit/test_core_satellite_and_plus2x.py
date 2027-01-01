@@ -61,7 +61,7 @@ def _ch4_inputs(**overrides: Any) -> Any:
 
 
 def test_scenario_c_core_spy_qqq_does_not_crowd_out_ch1_or_ch4() -> None:
-    # 體制 A 核心 SPY／QQQ 不佔用通道 1 槽位
+    # 體制 A 核心 SPY／QQQ 不佔用 Tier 1 槽位
     assert count_regime_a_slots({"SPY": 100.0, "QQQ": 50.0, "BOXX": 300.0}) == 0
     assert count_regime_a_slots({"SPY": 100.0, "NVDA": 30.0}) == 1
 

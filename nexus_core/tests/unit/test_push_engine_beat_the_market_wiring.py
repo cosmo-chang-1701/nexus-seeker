@@ -109,13 +109,13 @@ async def test_scenario_a_aggressive_equity_unlocked_while_cc_blocked(
             event_kind=mod.EVENT_EXIT,
             reasons=("情境 a 測試",),
             payload={},
-            embed=NexusEmbed(title="通道 1 進場"),
+            embed=NexusEmbed(title="Tier 1 進場"),
             notif_channel="push_engine_p1_entry",
             dedup_key="push_live_test_scenario_a_p1",
         )
 
     embed = h.mocks["notify"].await_args.kwargs["embed"]
-    assert embed.title == "[積極模式 16.0%] 通道 1 進場"
+    assert embed.title == "[積極模式 16.0%] Tier 1 進場"
     assert "積極權益：已解鎖／CC 開倉：封鎖" in (embed.description or "")
 
 

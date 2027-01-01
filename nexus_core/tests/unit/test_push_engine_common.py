@@ -212,7 +212,7 @@ def test_max_pain_thresholds(channel: Channel, mp_pct: float, vetoed: bool) -> N
 
 def test_max_pain_reason_text() -> None:
     _, reasons = _veto("CH1", spot=100.0, max_pain=80.6)
-    assert reasons == ("Max Pain 正乖離 +19.4%（通道 1 上限 15.0%）",)
+    assert reasons == ("Max Pain 正乖離 +19.4%（Tier 1 上限 15.0%）",)
 
 
 def test_max_pain_missing_and_degraded() -> None:

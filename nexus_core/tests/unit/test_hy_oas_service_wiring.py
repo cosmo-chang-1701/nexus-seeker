@@ -445,7 +445,7 @@ async def test_macro_state_service_hy_oas_tiers_clamping_and_fallback() -> None:
         assert "HY OAS 🟠 實質減碼（恢復 3/5 日）" in st_red.detail_label
         assert xg.macro_override_active(st_red) is False
 
-        # SYSTEMIC：全面封鎖通道 1/4 並觸發 macro_override_active
+        # SYSTEMIC：全面封鎖 Tier 1／通道 4 並觸發 macro_override_active
         with patch.object(
             macro_state_service,
             "get_hy_oas_state",

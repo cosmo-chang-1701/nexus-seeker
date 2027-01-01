@@ -1,7 +1,7 @@
 """推播引擎 v2.2：Tier 2（高時間框架探針）進場卡與升級判定。
 
-由 `Ch1DryRunPhases` 建立，在確認期（11:30–15:20 ET）通道 1／3／4 對本輪**全部**標的評估完
-之後，才以第二個迴圈逐檔評估；推播與寫入沿用通道 1 的籌資、槽位與帳本流程。
+由 `Ch1DryRunPhases` 建立，在確認期（11:30–15:20 ET）Tier 1／RS 龍頭零股／通道 4 對本輪**全部**標的評估完
+之後，才以第二個迴圈逐檔評估；推播與寫入沿用 Tier 1 的籌資、槽位與帳本流程。
 
 行為說明：
 - 僅體制 A／B、HY OAS 🟢（未鎖定且有 FRED 觀測）時讀取資料；缺擠壓矩陣或訊號不成立不寫日誌。
@@ -10,8 +10,8 @@
   （避免 DM 已送出卻沒寫帳本）。
 - 每位使用者每輪最多送出 1 張 Tier 2 卡；狀態留在本物件內。
 - 出卡與否只受 `/notif_settings` 的 `push_engine_p1_entry` 控制；未送達即撤銷資金指令與換倉額度。
-- `check_tier2_upgrade`：既有 Tier 2 持倉走通道 1 第二段加碼前的升級鎖（浮盈 ≥ +1R、體制 A
-  積極模式、帳戶閘門、Tier 1 未滿、未排定清倉、最近收盤未破 8 EMA）；通道 1 只在體制 A 執行。
+- `check_tier2_upgrade`：既有 Tier 2 持倉走 Tier 1 第二段加碼前的升級鎖（浮盈 ≥ +1R、體制 A
+  積極模式、帳戶閘門、Tier 1 未滿、未排定清倉、最近收盤未破 8 EMA）；Tier 1 只在體制 A 執行。
 """
 
 from __future__ import annotations
@@ -100,7 +100,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 EVENT_TIER2 = "TIER2_ENTRY"
-# 帳本與日誌沿用通道 1（不新增資料庫通道值）；`TIER2` 只用於靜默防火牆與冷卻鍵
+# 帳本與日誌沿用 Tier 1（不新增資料庫通道值）；`TIER2` 只用於靜默防火牆與冷卻鍵
 _LEDGER_CHANNEL = push_state.CHANNEL_CH1
 _LEDGER_STAGE = 1
 # 日線停損最小寬度（百分點）
@@ -331,7 +331,7 @@ class _Prepared:
 
 
 class Tier2EntryPhase:
-    """Tier 2 進場評估（持有宿主 Cog 與通道 1 階段物件以共用籌資與送卡流程）。"""
+    """Tier 2 進場評估（持有宿主 Cog 與 Tier 1 階段物件以共用籌資與送卡流程）。"""
 
     def __init__(self, host: PushEngineDryRunCog, phases: Ch1DryRunPhases) -> None:
         self.host = host

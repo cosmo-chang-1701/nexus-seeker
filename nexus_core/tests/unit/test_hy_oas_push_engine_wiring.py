@@ -5,8 +5,8 @@
 - `CAUTION`+ 持有 `QLD`／`SSO` 時之 `+2x ETF` 退出警報與 `push_live_` 去重；
 - 通道 4 盤中保本保護（`CAUTION`／`REDUCE` 不清倉保本贏家，體制 C／MDD 照常強平）
   與盤後 `T+3` 收斂／移動止盈；
-- `SYSTEMIC` 全面封鎖通道 1／2／3／4（含路徑 C）新倉；
-- 通道 1／2／3／4 與 CC 賣出 P1 卡片合規行正確渲染 HY OAS 節流狀態。
+- `SYSTEMIC` 全面封鎖 Tier 1／第 0 段探針／RS 龍頭零股／通道 4（含路徑 C）新倉；
+- Tier 1／第 0 段探針／RS 龍頭零股／通道 4 與 CC 賣出 P1 卡片合規行正確渲染 HY OAS 節流狀態。
 """
 
 from __future__ import annotations
@@ -429,11 +429,11 @@ async def test_ch4_verify_converges_unprotected_to_t3_and_keeps_winner_trailing(
     assert "T+3" in " ".join(trailing[0]["payload"]["lines"])
 
 
-# ── 7. SYSTEMIC 全面封鎖通道 1／2／3／4 新倉 ───────────────────────────
+# ── 7. SYSTEMIC 全面封鎖 Tier 1／第 0 段探針／RS 龍頭零股／通道 4 新倉 ───────────────────────────
 
 
 async def test_systemic_blocks_ch1_ch3_ch4_and_ch2_entries(c: Ch1Harness) -> None:
-    """SYSTEMIC 下 phase_ch1 不開任何通道 1／2／3／4（含路徑 C）新倉。"""
+    """SYSTEMIC 下 phase_ch1 不開任何 Tier 1／第 0 段探針／RS 龍頭零股／通道 4（含路徑 C）新倉。"""
     c.base.inputs = INPUTS_A_WIDE
     c.snapshot_fields = {
         "spot": 500.0,

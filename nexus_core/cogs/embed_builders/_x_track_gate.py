@@ -175,7 +175,7 @@ class ChannelRouteGate:
 
     @property
     def label(self) -> str:
-        return "通道 1" if self.channel == "CH1" else "通道 4"
+        return "Tier 1" if self.channel == "CH1" else "通道 4"
 
 
 @dataclass(frozen=True)
@@ -279,7 +279,7 @@ def _short_gamma_reason(inp: TrackGateInput) -> Optional[str]:
         and spot < flip
     )
     if (net_gex is not None and net_gex < 0.0) or below_flip:
-        return "負 Gamma（嚴禁右側追多，僅限通道 2 左側試單）"
+        return "負 Gamma（嚴禁右側追多，僅限第 0 段探針左側試單）"
     return None
 
 

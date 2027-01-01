@@ -157,7 +157,7 @@ def test_bad_inputs_fail_closed(bad: Optional[float]) -> None:
 def test_bad_invalidation_line(bad: Optional[float]) -> None:
     ch1 = _preview("CH1", invalidation_line=bad)
     assert ch1.stop is None and ch1.passed_geometry is False
-    assert "結構失效線缺失（通道 1 fail-closed）" in ch1.reasons
+    assert "結構失效線缺失（Tier 1 fail-closed）" in ch1.reasons
     ch4 = _preview("CH4", invalidation_line=bad)
     assert ch4.stop is not None and ch4.stop.basis == "MIN_PCT"
 

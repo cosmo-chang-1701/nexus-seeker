@@ -270,7 +270,7 @@ def test_router_hy_oas_overlay_reduce_and_systemic() -> None:
     )
     assert a_red_vts_none.allow_channel4 is False
 
-    # SYSTEMIC：封鎖通道 1/2/3/4、關閉積極權益、標記 suspected_regime_c=True，保留原體制標籤
+    # SYSTEMIC：封鎖 Tier 1／第 0 段探針／RS 龍頭零股／通道 4、關閉積極權益、標記 suspected_regime_c=True，保留原體制標籤
     sys_a = route_regime(_spot(2.0), FLIP, 15.0, 0.90, False, hy_oas_tier=TIER_SYSTEMIC)
     assert sys_a.regime == "A"
     assert sys_a.allow_channel1 is False
@@ -636,7 +636,7 @@ def test_x_guards_macro_state_hy_oas_badge_and_systemic_override() -> None:
     assert "恢復 3/5 日" in m_reduce.detail_label
     assert xg.macro_override_active(m_reduce) is False
 
-    # SYSTEMIC 覆寫 macro_override_active 為 True 並封鎖通道 1/4
+    # SYSTEMIC 覆寫 macro_override_active 為 True 並封鎖 Tier 1／通道 4
     s_sys = _hy_state(TIER_SYSTEMIC, locked=True, recovery_days=0)
     m_sys = xg.macro_state_from_decision(
         dec_a,

@@ -1,4 +1,4 @@
-"""單元測試：通道 1 乾跑的評分順序、槽位／資金守門、MDD 降檔與紅燈鎖接線。"""
+"""單元測試：Tier 1 乾跑的評分順序、槽位／資金守門、MDD 降檔與紅燈鎖接線。"""
 
 from __future__ import annotations
 
@@ -131,7 +131,7 @@ async def test_second_slot_would_push(c: Ch1Harness, w: Wiring) -> None:
     assert row["verdict"] == "WOULD_PUSH"
     assert row["priority"] == "P1"
     assert "MDD 等級：正常" in item5(row)
-    assert "通道 1 槽位 2/2" in item5(row)
+    assert "Tier 1 槽位 2/2" in item5(row)
     assert "BOXX＋現金 " in item5(row)
 
 
@@ -141,14 +141,14 @@ async def test_holdings_not_admitted_by_t1_do_not_use_slots(
     w.holdings = {"AAPL": 500.0, "MSFT": 500.0, "TSLA": None}
     row = await one(c)
     assert row["verdict"] == "WOULD_PUSH"
-    assert "通道 1 槽位 1/2" in item5(row)
+    assert "Tier 1 槽位 1/2" in item5(row)
 
 
 async def test_two_held_slots_full(c: Ch1Harness, w: Wiring) -> None:
     w.hold("AMD", "TSM")
     row = await one(c)
     assert row["verdict"] == "INFO"
-    assert row["reasons"] == ["通道 1 槽位已滿 2/2"]
+    assert row["reasons"] == ["Tier 1 槽位已滿 2/2"]
 
 
 async def test_boxx_floor_blocks(c: Ch1Harness, w: Wiring) -> None:
@@ -171,8 +171,8 @@ async def test_third_entry_in_same_tick_blocked(c: Ch1Harness, w: Wiring) -> Non
     await run(c, WED, 11, 45)
     rows = c.ch1_rows()
     assert [r["verdict"] for r in rows] == ["WOULD_PUSH", "WOULD_PUSH", "INFO"]
-    assert "通道 1 槽位 2/2" in item5(rows[1])
-    assert rows[2]["reasons"] == ["通道 1 槽位已滿 2/2"]
+    assert "Tier 1 槽位 2/2" in item5(rows[1])
+    assert rows[2]["reasons"] == ["Tier 1 槽位已滿 2/2"]
 
 
 async def test_yellow_buys_15_single_slot_slow_bull(c: Ch1Harness, w: Wiring) -> None:
@@ -183,7 +183,7 @@ async def test_yellow_buys_15_single_slot_slow_bull(c: Ch1Harness, w: Wiring) ->
     assert "買入 15 股" in items[0]
     assert "右側第一段慢牛豁免建倉（15 股）" in items[0]
     assert "MDD 等級：黃燈降檔 首段 15 股・單槽" in items[4]
-    assert "通道 1 槽位 1/1" in items[4]
+    assert "Tier 1 槽位 1/1" in items[4]
 
 
 async def test_red_lockout_builds_no_card(c: Ch1Harness, w: Wiring) -> None:
@@ -227,7 +227,7 @@ async def test_slot_count_unknown_blocks(
     else:
         row = await one(c)
     assert row["verdict"] == "INFO"
-    assert row["reasons"] == ["通道 1 槽位數未知（fail-closed）"]
+    assert row["reasons"] == ["Tier 1 槽位數未知（fail-closed）"]
 
 
 async def test_daily_counters_red_lockout_and_failure_fallback(
@@ -283,7 +283,7 @@ def test_regime_b_line_on_channel_2_and_3(channel: str) -> None:
         True, 0, False, 1, 1, regime_b_total_pct=22.0, ch2_count=1, ch3_count=1
     )
     text = _compliance_line(compliance, channel=channel, premium_pct=0.0)
-    assert "體制 B 雙軌曝險 22.0% / 22%（通道2: 1/1・通道3: 1/1）" in text
+    assert "體制 B 雙軌曝險 22.0% / 22%（第 0 段探針: 1/1・RS 龍頭零股: 1/1）" in text
 
 
 def test_t1_symbol_query_filters_user_and_tier_and_rejects_orphans() -> None:

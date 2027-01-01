@@ -228,7 +228,7 @@ def macro_state_from_decision(
     stale_age_seconds: Optional[float] = None,
     hy_oas_state: Optional[HyOasState] = None,
 ) -> MacroState:
-    """路由結果轉為顯示狀態；MDD 未知時通道 1／4 一律不放行，VTS 未知時通道 4 不放行。"""
+    """路由結果轉為顯示狀態；MDD 未知時 Tier 1／通道 4 一律不放行，VTS 未知時通道 4 不放行。"""
     hy_systemic = (
         hy_oas_state is not None and hy_oas_state.effective_tier == TIER_SYSTEMIC
     )

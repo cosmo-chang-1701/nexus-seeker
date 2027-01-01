@@ -105,9 +105,9 @@ _EPS: float = 1e-9
 CH4_MAX_STOP_WIDTH_PCT: float = CH4_STOP_MAX_PCT
 
 _CHANNEL_LABEL: dict[str, str] = {
-    "CH1": "通道 1",
+    "CH1": "Tier 1",
     "STAGE0": "第 0 段 A（超跌反轉｜軌道 2A）",
-    "RS_LEADER": "通道 3",
+    "RS_LEADER": "RS 龍頭零股",
     "CH4": f"通道 4（<= {CH4_MAX_NOMINAL_PCT:.1f}%／T+3）",
 }
 # 進場子型態在 P1 合規行附加的標籤
@@ -281,7 +281,7 @@ class ComplianceSnapshot:
     cash_scenario: Optional[str] = None
     ch4_reserve_available: Optional[bool] = None
     hy_oas_state: Optional[HyOasState] = None
-    # 有值代表 Tier 2 進場卡（附「體制 B 禁止加碼」，不列第 0 段與通道 3 持有數）
+    # 有值代表 Tier 2 進場卡（附「體制 B 禁止加碼」，不列第 0 段與 RS 龍頭零股持有數）
     tier2: Optional[Tier2Compliance] = None
     # 主題／板塊現有權重（不含本單）；None 或豁免標的不列
     correlation: Optional[CorrelationRoom] = None
@@ -485,7 +485,7 @@ def _compliance_line(
         parts.append(
             f"第 0 段持有 {compliance.stage0_count}/{profile.stage0_max_tickers}"
         )
-        parts.append(f"通道 3 持有 {compliance.rs_leader_count}/{RS_MAX_ACTIVE}")
+        parts.append(f"RS 龍頭零股持有 {compliance.rs_leader_count}/{RS_MAX_ACTIVE}")
     else:
         parts.extend(_tier2_parts(tier2))
     parts.extend(correlation_parts(compliance.correlation))
@@ -511,7 +511,7 @@ def _compliance_line(
         parts.append(f"MDD 等級：{label}")
         used, slots_max = compliance.ch1_slots_used, compliance.ch1_slots_max
         if used is not None and slots_max is not None:
-            parts.append(f"通道 1 槽位 {used}/{slots_max}")
+            parts.append(f"Tier 1 槽位 {used}/{slots_max}")
         if compliance.mid_price:
             parts.append(f"中價位效率標的（${MID_PRICE_MIN:.0f}–${MID_PRICE_MAX:.0f}）")
     total = compliance.regime_b_total_pct
@@ -530,8 +530,8 @@ def _compliance_line(
         else:
             parts.append(
                 f"體制 B 雙軌曝險 {total:.1f}% / {profile.regime_b_max_total_pct:.0f}%"
-                f"（通道2: {ch2}/{profile.stage0_max_tickers}"
-                f"・通道3: {ch3}/{RS_MAX_ACTIVE}）"
+                f"（第 0 段探針: {ch2}/{profile.stage0_max_tickers}"
+                f"・RS 龍頭零股: {ch3}/{RS_MAX_ACTIVE}）"
             )
     if (
         compliance.hy_oas_state is not None
@@ -669,7 +669,7 @@ def _build_tier2_card(
     compliance: ComplianceSnapshot,
     nav: float,
 ) -> P1CardPayload:
-    """Tier 2 版面：不以末日牆計停利、不列 Max Pain 與通道 1 槽位。"""
+    """Tier 2 版面：不以末日牆計停利、不列 Max Pain 與 Tier 1 槽位。"""
     ema_21 = evaluation.ema_21
     if compliance.tier2 is None or not _valid_positive_price(ema_21):
         raise CardRefused("Tier 2 額度資訊或 21 EMA 缺失，拒絕出卡")
@@ -942,7 +942,7 @@ def label_p1_wall_basis(
 def label_p2_wall_basis(
     card: P2CardPayload, wall_basis: Optional[str]
 ) -> P2CardPayload:
-    """在通道 1 P2 觀察卡註明目標牆基準；回踩埋伏的「新 CallWall」改標 DTE≥5。"""
+    """在 Tier 1 P2 觀察卡註明目標牆基準；回踩埋伏的「新 CallWall」改標 DTE≥5。"""
     if wall_basis is None:
         return card
     lines = tuple(
@@ -1033,9 +1033,7 @@ _STOPOUT_RED_LINE: str = (
     "今日已暫停所有新倉、加碼與 −3x 反向 ETF 買進"
     "（次一交易日 09:30 ET（冬令 22:30／夏令 21:30 UTC+8）開盤重置）"
 )
-_STOPOUT_LOCK_LINE: str = (
-    "同日停損鎖已啟用：通道 1／2／3／4 新倉與加碼推播暫停，−3x 反向 ETF 買進鎖定"
-)
+_STOPOUT_LOCK_LINE: str = "同日停損鎖已啟用：Tier 1／第 0 段探針／RS 龍頭零股／通道 4 新倉與加碼推播暫停，−3x 反向 ETF 買進鎖定"
 _STOPOUT_EXIT_LINE: str = "出場、停損預警與排程執行卡照常推送"
 _STOPOUT_HOLDING_GONE_LINE: str = (
     "帳上已無此持股：若為已成交的舊委託，請以 /remove_order 刪除，"
@@ -1130,7 +1128,7 @@ def _retest_ambush_lines(
     if plan.rr < plan.threshold - _EPS:
         raise CardRefused("回踩預估 R/R 低於門檻，拒絕出卡")
     return (
-        f"{symbol}｜通道 1｜{stage_text}｜回踩埋伏預熱（不追高）",
+        f"{symbol}｜Tier 1｜{stage_text}｜回踩埋伏預熱（不追高）",
         f"回踩建議限價區 {_money(plan.floor)}–{_money(plan.prev_call_wall)}"
         f"（預估 R/R {plan.rr:.2f}，門檻 {plan.threshold:.2f}）",
         f"預估回踩後距新 CallWall {_wall(plan.current_call_wall)} "
@@ -1149,7 +1147,7 @@ def _pin_noise_lines(
         MISSING_TEXT if pin.monthly_expiry is None else pin.monthly_expiry.isoformat()
     )
     return (
-        f"{symbol}｜通道 1｜{stage_text}｜即期週選釘住觀察（阻擋追高）",
+        f"{symbol}｜Tier 1｜{stage_text}｜即期週選釘住觀察（阻擋追高）",
         f"當週即期 CallWall {_wall(pin.weekly_call_wall)}（DTE {dte}｜"
         f"OI 佔比 {_share_pct(pin.weekly_oi_share)}｜"
         f"GEX 佔比 {_share_pct(pin.weekly_gex_share)}）",

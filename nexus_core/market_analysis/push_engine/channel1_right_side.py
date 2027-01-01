@@ -1,4 +1,4 @@
-"""通道 1（右側三段式建倉，僅體制 A）純函式評估器。
+"""Tier 1（右側三段式建倉，僅體制 A）純函式評估器。
 
 不做 I/O、不讀系統時間；`now` 由呼叫端傳入。本模組獨立於既有擠壓進場路徑，
 不改動任何既有閘門。段位由 `held_stage` 決定：None／0 → 第一段（0 段持股補齊至 30 股）、
@@ -73,7 +73,7 @@ _INFO_STO_LABELS: dict[str, tuple[int, str]] = {
 
 @dataclass(frozen=True)
 class Ch1Inputs:
-    """通道 1 評估輸入；價位缺失以 None 表示（fail-closed）。"""
+    """Tier 1 評估輸入；價位缺失以 None 表示（fail-closed）。"""
 
     symbol: str
     spot: float
@@ -360,7 +360,7 @@ def evaluate_channel1(
     strict_mode: bool = False,
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
 ) -> EntryEvaluation:
-    """評估通道 1 進場。
+    """評估 Tier 1 進場。
 
     回傳 BLOCKED（體制／時窗）、VETOED（鎖）、WATCH（回踩預熱／釘住雜訊）或 ENTRY。
     """
@@ -401,7 +401,7 @@ def _evaluate(
             _result(
                 i,
                 "BLOCKED",
-                [f"通道 1 僅限體制 A（目前 {regime.regime}）"],
+                [f"Tier 1 僅限體制 A（目前 {regime.regime}）"],
                 [],
                 pin_noise=pin,
             ),
@@ -412,7 +412,7 @@ def _evaluate(
             _result(
                 i,
                 "BLOCKED",
-                ["不在通道 1 進場時窗（11:30–15:20 ET）"],
+                ["不在 Tier 1 進場時窗（11:30–15:20 ET）"],
                 [],
                 pin_noise=pin,
             ),
@@ -423,7 +423,7 @@ def _evaluate(
     if stage is None:
         return (
             _result(
-                i, "BLOCKED", ["已滿倉／段位無效，通道 1 不再加碼"], [], pin_noise=pin
+                i, "BLOCKED", ["已滿倉／段位無效，Tier 1 不再加碼"], [], pin_noise=pin
             ),
             False,
         )

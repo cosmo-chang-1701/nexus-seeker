@@ -33,8 +33,8 @@
   已入列，保留認領（寧可多算）。P2 觀察卡與出場（−3x 清倉、通道 4
   時間停損）不占額度；`mark_long_stopout` 亦不增加計數。
 - 總經日曆以嚴格讀取取得；讀取失敗一律「空事件＋日曆未知」交給防火牆，非白名單
-  訊號（通道 1）因此 fail-closed。
-- 通道 1 評估與 OpEx 歸檔／重估見 `cogs/trading/push_engine_ch1.py`。
+  訊號（Tier 1）因此 fail-closed。
+- Tier 1 評估與 OpEx 歸檔／重估見 `cogs/trading/push_engine_ch1.py`。
 - 當日乾跑日誌讀取失敗（或筆數達 `LOG_SCAN_LIMIT`，視為讀取不完整）時不當成「沒有紀錄」：
   體制階段整輪中止（不分派、不寫 REGIME 列、不更新記憶體）；
   只會多寫 INFO 列的去重（STATE／逾期／資料無效）則改為跳過寫入（寧可少寫、不重複）。
@@ -701,7 +701,7 @@ class _Tick:
     daily: dict[int, DailyCounters] = field(default_factory=dict)
     # 現金情境（A／B）：通道掃描載入帳戶後寫入；缺值一律按 A
     cash_scenarios: dict[int, CashScenario] = field(default_factory=dict)
-    # 本輪已放行的通道 1 第 1 段乾跑進場數（佔槽位）
+    # 本輪已放行的 Tier 1 第 1 段乾跑進場數（佔槽位）
     ch1_slots_reserved: dict[int, int] = field(default_factory=dict)
     # 本輪已放行的體制 B 乾跑進場保留額度（第 0 段、RS Leader 與預估停損佔 NAV %）
     stage0_reserved: dict[int, list[tuple[str, float]]] = field(default_factory=dict)
@@ -1099,7 +1099,7 @@ class PushEngineDryRunCog(commands.Cog):
     async def _phase_gap_stop(self, tick: _Tick) -> None:
         await self._gap_stop.run(tick)
 
-    # ── 通道 1 與 OpEx（實作在 push_engine_ch1）──────────────────────
+    # ── Tier 1 與 OpEx（實作在 push_engine_ch1）──────────────────────
     async def _phase_ch1(self, tick: _Tick) -> None:
         await self._ch1.phase_ch1(tick)
 

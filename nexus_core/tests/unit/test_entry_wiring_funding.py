@@ -1,4 +1,4 @@
-"""單元測試：個股進場卡（通道 1–4 與 T+1）的共用下限、籌資與同日資金帳本接線。"""
+"""單元測試：個股進場卡（Tier 1–4 與 T+1）的共用下限、籌資與同日資金帳本接線。"""
 
 from __future__ import annotations
 
@@ -262,7 +262,7 @@ async def test_ch4_entry_refused_without_funding(c: Ch1Harness) -> None:
 
 @pytest.mark.usefixtures("ch3_enabled")
 async def test_ch2_ch3_use_fund_entry(c: Ch1Harness, notify: AsyncMock) -> None:
-    """通道 2／3：籌資被拒寫 INFO 不出卡；成立時卡片與帳本使用同一份方案。"""
+    """第 0 段探針／RS 龍頭零股：籌資被拒寫 INFO 不出卡；成立時卡片與帳本使用同一份方案。"""
     c.base.inputs = INPUTS_B
     c.watchlist = [(1, "NVDA", True)]
     for event, build, hour, minute, funded in (

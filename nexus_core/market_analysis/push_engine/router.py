@@ -214,7 +214,7 @@ def _apply_hy_oas_overlay(
         unlock_eq = False
         suspected_c = True
         reasons.append(
-            f"{hy_label}：全面封鎖通道 1／2／3／4 新倉並進入全域防禦（高度疑似體制 C 風險）"
+            f"{hy_label}：全面封鎖 Tier 1／第 0 段探針／RS 龍頭零股／通道 4 新倉並進入全域防禦（高度疑似體制 C 風險）"
         )
 
     return replace(
@@ -339,7 +339,7 @@ def _route_by_prices(
                     f"體制 C：緩衝 {buf_txt} 低於 {REGIME_C_MAX_BUFFER_PCT:+.1f}%，"
                     f"VIX {float(vix or 0.0):.2f} ≥ {REGIME_C_MIN_VIX:.1f}，"
                     f"VTS {float(vts_ratio or 0.0):.3f} > {REGIME_C_MIN_VTS_EXCLUSIVE:.2f}；"
-                    "封鎖通道 1／2／3／4，不建議任何 −3x 反向 ETF",
+                    "封鎖 Tier 1／第 0 段探針／RS 龍頭零股／通道 4，不建議任何 −3x 反向 ETF",
                 ),
                 allow_channel4=False,
                 regime_b_zone=None,
@@ -391,7 +391,7 @@ def _route_by_prices(
             eq_txt = "緩衝未超過積極權益門檻，未解鎖積極權益"
         reasons_a: list[str] = [
             f"體制 A：緩衝 {buf_txt} ≥ {REGIME_A_MIN_BUFFER_PCT:.1f}%，"
-            f"僅開放通道 1；{cc_txt}；{eq_txt}"
+            f"僅開放 Tier 1；{cc_txt}；{eq_txt}"
         ]
         if vts_blocked:
             reasons_a.append(_vts_block_reason(vts_ratio))
@@ -428,7 +428,7 @@ def _route_by_prices(
 
     reasons_b: list[str] = [
         f"體制 B：緩衝 {buf_txt} 位於 Flip 下方但未達體制 C；"
-        "開放通道 2／3，封鎖通道 1 與 −3x，僅允許 −1x（PSQ／SH）"
+        "開放第 0 段探針／RS 龍頭零股，封鎖 Tier 1 與 −3x，僅允許 −1x（PSQ／SH）"
     ]
     if zone == "DEEP":
         if vts_blocked:

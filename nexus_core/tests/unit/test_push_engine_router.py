@@ -192,7 +192,7 @@ def test_ch4_regime_routing_shallow_vs_deep_and_mdd() -> None:
     assert CH4_MDD_CLOSE_THRESHOLD == -0.065
     assert CH4_MDD_RED_THRESHOLD == -0.09
 
-    # 體制 A：MDD 健康時放行通道 4；MDD <= -6.5% 或黃／紅燈時封鎖通道 4（通道 1 不受影響）
+    # 體制 A：MDD 健康時放行通道 4；MDD <= -6.5% 或黃／紅燈時封鎖通道 4（Tier 1 不受影響）
     a_ok = route_regime(
         _spot(1.0), FLIP, 15.0, 0.9, False, rolling_30d_mdd=-0.0649, mdd_level="NORMAL"
     )

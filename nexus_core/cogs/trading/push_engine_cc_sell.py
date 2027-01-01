@@ -58,7 +58,7 @@ logger = logging.getLogger(__name__)
 MODE = push_state.MODE_DRY_RUN
 EVENT_CC_SELL = "CC_SELL"
 CC_SELL_EVAL_INTERVAL = timedelta(minutes=30)
-# tick 時間戳的抖動不得讓到期標的整整延後一個 tick（與通道 1 相同的容差）
+# tick 時間戳的抖動不得讓到期標的整整延後一個 tick（與 Tier 1 相同的容差）
 EVAL_DUE_SLACK = timedelta(seconds=60)
 _MIN_SHARES = 100.0
 _CHAIN_PRUNE_PCT = 0.2

@@ -1,4 +1,4 @@
-"""使用者指定的兩條放寬准入：通道 4 日線動能（路徑 A）與通道 1 遠端負 GEX PutWall 失效線。
+"""使用者指定的兩條放寬准入：通道 4 日線動能（路徑 A）與 Tier 1 遠端負 GEX PutWall 失效線。
 
 缺值、NaN 或讀不到的輸入一律不得准入；其他鎖維持原樣。
 """
@@ -194,7 +194,7 @@ async def test_live_prefilter_blocks_missing_momentum(
 
 
 async def test_live_ch4_ignores_far_put_wall_line(c: Ch1Harness) -> None:
-    """通道 1 的 PutWall 備援線（停損寬度 10%）不得成為通道 4 的停損依據。"""
+    """Tier 1 的 PutWall 備援線（停損寬度 10%）不得成為通道 4 的停損依據。"""
     c.snapshot_fields = {
         **_live_fields(),
         "structure_invalidation": 90.0,
@@ -205,7 +205,7 @@ async def test_live_ch4_ignores_far_put_wall_line(c: Ch1Harness) -> None:
     assert rows[0]["channel"] == "CH4"
 
 
-# ── 通道 1 遠端負 GEX PutWall 失效線 ──────────────────────────────────
+# ── Tier 1 遠端負 GEX PutWall 失效線 ──────────────────────────────────
 # 現價 101；預設 GEX 的正向支撐移除，只留 PutWall 節點
 def _wall_gex(wall: float, gex: float = -1.0e6) -> dict[str, Any]:
     return _gex(put_wall=wall, gex_profile={str(wall): gex, "110": 4.0e6})

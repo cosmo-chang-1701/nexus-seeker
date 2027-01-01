@@ -1,4 +1,4 @@
-"""單元測試：推播引擎 v2.2 通道 2／通道 3 自選掃描、合規風控與出場規則接線。"""
+"""單元測試：推播引擎 v2.2 第 0 段探針／RS 龍頭零股自選掃描、合規風控與出場規則接線。"""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ __all__ = ["c", "h"]
 
 @pytest.fixture
 def ch3_enabled() -> Any:
-    """通道 3 新倉預設停用；需要出卡的測試以此開啟。"""
+    """RS 龍頭零股新倉預設停用；需要出卡的測試以此開啟。"""
     with patch.object(ch1, "CH3_NEW_ENTRIES_ENABLED", True):
         yield
 
@@ -117,7 +117,7 @@ def _ch3_watch_snapshot(
     return snapshot(symbol, now_et, **base)
 
 
-# ── 通道 2：尾盤 15:20–15:40 ET 掃描與體制 B 風控 ────────────────────────
+# ── 第 0 段探針：尾盤 15:20–15:40 ET 掃描與體制 B 風控 ────────────────────────
 async def test_ch2_tail_window_dispatches_p1_and_not_starved_by_ch1_throttle(
     c: Ch1Harness,
 ) -> None:
@@ -251,7 +251,7 @@ async def test_ch2_regime_b_stop_loss_fail_closed_and_intra_tick_reservation(
     assert c.base.mocks["notify"].await_count == 1
 
 
-# ── 通道 2：探針 A 紅線、停損與卡片文字 ─────────────────────────────────
+# ── 第 0 段探針：探針 A 紅線、停損與卡片文字 ─────────────────────────────────
 async def _run_ch2(c: Ch1Harness, **fields: Any) -> dict[str, Any]:
     c.base.inputs = fields.pop("inputs", INPUTS_B)
     c.watchlist = [(1, "NVDA", True)]
@@ -282,7 +282,7 @@ async def test_ch2_card_uses_capped_stop_and_recomputed_rr(c: Ch1Harness) -> Non
     assert items[3].startswith("R/R = 3.65 : 1")
     assert "停損價 $90.71" in items[5]
     assert "第 0 段持有 0/1" in items[4]
-    assert "通道2: 1/1" in items[4]
+    assert "第 0 段探針: 1/1" in items[4]
 
 
 @pytest.mark.parametrize(
@@ -393,7 +393,7 @@ async def test_ch2_held_probe_blocks_second_probe(c: Ch1Harness) -> None:
     _assert_ch2_refused(c, row, "第 0 段持有標的已達 1 檔")
 
 
-# ── 通道 3：確認期 11:30–15:20 ET 掃描（P1／P2／同輪預留）────────────────
+# ── RS 龍頭零股：確認期 11:30–15:20 ET 掃描（P1／P2／同輪預留）────────────────
 @pytest.mark.usefixtures("ch3_enabled")
 async def test_ch3_entry_watch_and_intra_tick_reservation(c: Ch1Harness) -> None:
     c.base.inputs = INPUTS_B
@@ -431,7 +431,7 @@ async def test_ch3_entry_watch_and_intra_tick_reservation(c: Ch1Harness) -> None
     assert p2_call.kwargs["dedup_key"] == "push_live_ch3_p2_1_TSM_2026-12-02"
 
 
-# ── 通道 3 新倉停用（預設）───────────────────────────────────────────
+# ── RS 龍頭零股新倉停用（預設）───────────────────────────────────────────
 def _allow_ch4_in_b() -> Any:
     return replace(
         route_regime(

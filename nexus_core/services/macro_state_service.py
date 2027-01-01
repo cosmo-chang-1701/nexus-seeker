@@ -139,7 +139,7 @@ async def get_shared_macro_state(
     """以大盤體制快照路由體制，再套用收盤體制狀態。
 
     即時快照逾時／缺失／例外時沿用 600 秒內的舊快照並標示年齡，否則回未知。
-    未給 user_id 或 MDD 未知時，通道 1／4 一律不放行。
+    未給 user_id 或 MDD 未知時，Tier 1／通道 4 一律不放行。
     """
     global _last_good
     try:

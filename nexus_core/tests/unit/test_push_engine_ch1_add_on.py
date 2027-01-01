@@ -1,4 +1,4 @@
-"""通道 1 浮盈加碼卡（第 2／3 段）接線測試：使用真實的 `evaluate_channel1`。"""
+"""Tier 1 浮盈加碼卡（第 2／3 段）接線測試：使用真實的 `evaluate_channel1`。"""
 
 from __future__ import annotations
 
