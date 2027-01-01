@@ -32,10 +32,12 @@ from market_analysis.index_microstructure import (
     is_deep_breakdown_triple_lock,
 )
 from market_analysis.mdd_guard import MDD_RED_DD, MDD_YELLOW_DD
+from market_analysis.regime_hysteresis import RegimePhase
 from market_analysis.regime_profile import (
     REGIME_PROFILE_CONSERVATIVE,
     RegimeRiskProfile,
 )
+from market_analysis.spx_flip_buffer import BufferResolution
 
 # ── 門檻（皆沿用既有常數，不重複寫數字）──────────────────────────────
 REGIME_C_MAX_BUFFER_PCT: float = -GAMMA_FLIP_DEEP_BREACH_PCT
@@ -48,6 +50,8 @@ CH4_MDD_CLOSE_THRESHOLD: float = MDD_YELLOW_DD
 CH4_MDD_RED_THRESHOLD: float = MDD_RED_DD
 _EPS: float = 1e-9
 HY_OAS_UNAVAILABLE_LABEL: str = "HY OAS 資料不可用（保守處理）"
+# 以解析後緩衝反推等值現價時，Flip 缺值所用的參考值
+_REFERENCE_FLIP: float = 100.0
 
 
 Regime = Literal["A", "B", "C", "UNKNOWN"]
@@ -74,6 +78,11 @@ class RegimeDecision:
     unlock_aggressive_equity: bool = False
     hy_oas_tier: Optional[HyOasTier] = None
     suspected_regime_c: bool = False
+    phase: Optional[RegimePhase] = None
+    hysteresis_alert: bool = False
+    cross_tier_gate: bool = False
+    buffer_fail_safe_applied: bool = False
+    panel_buffers: tuple[tuple[str, float], ...] = ()
 
 
 def compute_spx_buffer_pct(
@@ -222,6 +231,18 @@ def _apply_hy_oas_overlay(
     )
 
 
+def _prices_for_buffer(
+    buffer_pct: Optional[float], gamma_flip: Optional[float]
+) -> tuple[Optional[float], Optional[float]]:
+    """解析後緩衝（百分點）對應的等值（現價, Flip）；緩衝缺值回 (None, None)。"""
+    if buffer_pct is None or not _is_known(buffer_pct):
+        return None, None
+    flip = _REFERENCE_FLIP
+    if gamma_flip is not None and compute_spx_buffer_pct(gamma_flip, gamma_flip) == 0:
+        flip = float(gamma_flip)
+    return flip * (1.0 + buffer_pct / 100.0), flip
+
+
 def route_regime(
     spot: Optional[float],
     gamma_flip: Optional[float],
@@ -235,6 +256,7 @@ def route_regime(
     hy_oas_tier: Optional[HyOasTier] = None,
     hy_oas_hysteresis_locked: bool = False,
     hy_oas_available: bool = True,
+    buffer: Optional[BufferResolution] = None,
 ) -> RegimeDecision:
     """依 SPX（SPY 代理）相對 Gamma Flip 的緩衝與 VIX／VTS 路由體制。
 
@@ -242,7 +264,51 @@ def route_regime(
     體制 A 與體制 B 淺負在 VTS ≤ 1.00 且 MDD 健康時允許通道 4 全額零股新倉（VTS 未知視同封鎖）；
     體制 B 深負在未觸發體制 C、VTS ≤ 1.00 且 MDD 健康時開放減半零股額度（ch4_reduced_sizing=True）；
     任一區若 VTS > 1.00（期限倒掛）或 30 日 MDD ≤ guard 黃燈線／黃紅燈，皆封鎖通道 4 新倉。
+
+    給定 `buffer`（跨面板解析結果）時，所有緩衝判斷改用其有效值，`spot` 不採用；
+    有效值缺值視為體制未知。
     """
+    if buffer is not None:
+        spot, gamma_flip = _prices_for_buffer(buffer.effective_buffer_pct, gamma_flip)
+    decision = _route_by_prices(
+        spot,
+        gamma_flip,
+        vix,
+        vts_ratio,
+        cc_open_blocked,
+        rolling_30d_mdd=rolling_30d_mdd,
+        mdd_level=mdd_level,
+        guard_profile=guard_profile,
+        hy_oas_tier=hy_oas_tier,
+        hy_oas_hysteresis_locked=hy_oas_hysteresis_locked,
+        hy_oas_available=hy_oas_available,
+    )
+    if buffer is None:
+        return decision
+    return replace(
+        decision,
+        spx_buffer_pct=(
+            None if decision.spx_buffer_pct is None else buffer.effective_buffer_pct
+        ),
+        buffer_fail_safe_applied=buffer.fail_safe_applied,
+        panel_buffers=buffer.panel_buffers,
+    )
+
+
+def _route_by_prices(
+    spot: Optional[float],
+    gamma_flip: Optional[float],
+    vix: Optional[float],
+    vts_ratio: Optional[float],
+    cc_open_blocked: Optional[bool],
+    *,
+    rolling_30d_mdd: Optional[float],
+    mdd_level: Optional[str],
+    guard_profile: RegimeRiskProfile,
+    hy_oas_tier: Optional[HyOasTier],
+    hy_oas_hysteresis_locked: bool,
+    hy_oas_available: bool,
+) -> RegimeDecision:
     buffer = compute_spx_buffer_pct(spot, gamma_flip)
     if buffer is None:
         return _apply_hy_oas_overlay(
