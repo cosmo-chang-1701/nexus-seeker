@@ -348,6 +348,23 @@ def invalidate_quote_cache(symbol: str) -> None:
     _quote_cache.pop(f"{clean}__ext", None)
 
 
+def drop_failed_quote_cache(symbol: str) -> None:
+    """只移除單一標的的失敗報價快取 (值為空或 `c` ≤ 0)；有效報價保留。
+
+    供重抓前使用：避免清掉其他呼叫端在期間剛寫入的成功報價。
+    """
+    from services.market_data_service._core import _sanitize_ticker
+
+    clean = _sanitize_ticker(symbol)
+    for key in (clean, f"{clean}__ext"):
+        entry = _quote_cache.get(key)
+        if entry is None:
+            continue
+        quote = entry[0]
+        if not quote or (quote.get("c") or 0) <= 0:
+            _quote_cache.pop(key, None)
+
+
 def clear_profile_cache() -> None:
     _profile_cache.clear()
     logger.info("Clarified profile cache")

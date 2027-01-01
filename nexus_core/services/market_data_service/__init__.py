@@ -91,6 +91,7 @@ from .caches import (  # noqa: F401,E402
     clear_quote_cache,
     clear_sma_cache,
     clear_valid_symbol_cache,
+    drop_failed_quote_cache,
     history_cache_expiry,
     invalidate_quote_cache,
     run_garbage_collection,

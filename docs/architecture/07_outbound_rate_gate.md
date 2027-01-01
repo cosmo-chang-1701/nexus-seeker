@@ -129,7 +129,7 @@ Finnhub 429：`trip(retry_after)`；互動請求直接外拋，背景請求**離
 | 具名常數 | 數值 / 類型 | 物理意義與約束說明 |
 |---|---|---|
 | `GateFailureKind` | `Literal["cooldown", "timeout", "queue_full", "busy"]` | 閘門失敗記錄器的失敗類型；`record_gate_failures()` 開範圍、`note_gate_failure(source, kind)` 寫入、`GateFailureRecorder.kinds()`／`primary_kind()` 查詢；純觀測、範圍外 no-op、不改變限流行為 |
-| `Lane` | `Literal["interactive", "background"]` | 通道由 ContextVar `_is_interactive_request` 決定；`mark_interactive_request()`／`@interactive` 標記 `/x` 指令入口 |
+| `Lane` | `Literal["interactive", "background"]` | 通道由 ContextVar `_is_interactive_request` 決定；`mark_interactive_request()`／`@interactive` 標記 `/x` 指令入口；`mark_background_request()` 供互動指令內衍生、使用者不需等待結果的背景任務改走背景通道（目前由雷達逾期 UOA 重抓採用） |
 | `_WAIT_SAMPLES_MAX` | `2048` (int) | 排隊等待樣本上限（有上限的 deque），用於計算每小時摘要的 p95 |
 | `api_budget._WINDOW_SECONDS` | `3600` (int) | 每小時配額摘要窗口；摘要同時輸出各來源的排隊 p95／最大值、逾時、滿載與冷卻次數 |
 | leaf 模組約束 | — | `rate_gate` 不 import 任何 service、不寫 DB、不開背景 task（`test_rate_gate_is_a_leaf_module` 強制） |
@@ -161,7 +161,7 @@ LLM 用戶端另設 `AsyncOpenAI(timeout=120.0, max_retries=0)`：逾時由 SDK 
 - **`/x` 缺欄標示與補抓、分段啟動**（`symbol_deep_dive._fetch_single_symbol_data_raw`）：整個抓取包在 `x_scope_chain_sharing()` 與 `record_gate_failures()` 內，範圍於函式內進入（SingleFlight flight task 與「🔄 即時整理」各自取得新範圍）。
   - **分段啟動**：第一批（到期日、SPY、總經、報價、擠壓、日線、GEX、ATR15m、VWAP、15m K、催化劑、Polymarket、DDP）先跑；待關鍵任務（報價、到期日、日線，皆受 Yahoo 閘門管轄；GEX 為 Playwright 抓取不經閘門，不列入）完成，或等滿 `_X_STAGE2_MAX_DELAY_S`（6.0 秒，僅關鍵任務過慢時才多等）後，才啟動第二批（Skew、PCR、UOA、Max Pain、IV、月內 Max Pain、Volume Profile）。等待迴圈結束前，第一批任一任務失敗（含非關鍵者）立刻收尾並拋出原例外，第二批不啟動；若非關鍵任務（如 Polymarket、DDP）在關鍵任務完成或逾時之後才失敗，第二批已啟動，原例外仍經 gather 外拋且兄弟任務會收尾。到期日例外沿用既有語意被吞掉。
   - **缺欄標示**：子任務內部多半把閘門例外吞成空值，因此以逐欄失敗記錄器歸因。可歸因欄位只限 Yahoo 相依欄位（IV、UOA、MP、月內MP、Skew、PCR、VP、日線、ATR15m、VWAP、15m K、到期日）；欄位為空時取自身記錄器 `primary_kind("yahoo")`，無則在 Yahoo 冷卻中標 `cooldown`，再無則取整次 /x 的記錄器（涵蓋 SingleFlight 共乘者，失敗只記在發起者的 context）。UOA 只有抓取失敗才算缺欄，空清單代表沒有異常活動。結果寫入 `fetch_gaps`（欄位代號 → `cooldown`／`timeout`／`queue_full`／`busy`），僅供面板呈現，不進 `data_degraded_reasons` 或任何閘門。
-  - **自動補抓一次**：gather 完成後，缺欄中失敗類型屬 `timeout`／`queue_full`／`busy` 者，在 yahoo 互動佇列深度為 0 時（以 `_GAP_RETRY_POLL_S = 0.5` 輪詢，最多 `_GAP_RETRY_DRAIN_MAX_WAIT_S = 10.0` 秒）並行重跑一次；冷卻中不補，沒排空就不補並保留原標示，補抓例外不外拋（記 warning、視為仍缺）。沒有缺欄時不呼叫 `get_gate`、不 sleep。
+  - **自動補抓一次**：gather 完成後，缺欄中失敗類型屬 `timeout`／`queue_full`／`busy` 者，在 yahoo 互動佇列深度為 0 時（以 `_GAP_RETRY_POLL_S = 0.5` 輪詢，最多 `_GAP_RETRY_DRAIN_MAX_WAIT_S = 10.0` 秒）並行重跑一次；總經 VIX 未知時也走同一段排空與補抓（重跑 `get_macro_environment()`，呼叫前只清 `^VIX` 的失敗報價快取，VIX 不寫入 `fetch_gaps`）。Yahoo 冷卻中一律不補（缺欄與 VIX 皆然），沒排空就不補並保留原標示，補抓例外不外拋（記 warning、視為仍缺）。沒有可補抓的缺欄且 VIX 已知時不呼叫 `get_gate`、不 sleep。
   - **已知取捨**：「佇列排空」只看目前 event loop 的 yahoo 互動佇列深度，不含滑動窗口用盡；多標的批次時另一檔的請求可能使佇列一直不空而不補抓。
 - **測試輔助**：`rate_gate.reset_for_tests()` 清空所有閘門、冷卻與統計；`tests/conftest.py` 以 autouse fixture 於每個測試前後呼叫。測試以 `rate_gate._clock` 假時鐘搭配手動 `pump()` 驅動時間相關案例。
 

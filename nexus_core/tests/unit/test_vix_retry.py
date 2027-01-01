@@ -11,12 +11,19 @@ import pytest
 from market_analysis.risk_engine import build_macro_context, optimize_position_risk
 from services import market_data_service
 from services.market_data_service import fundamentals
-from services.market_data_service.caches import _quote_cache, invalidate_quote_cache
+from services.market_data_service.caches import (
+    _quote_cache,
+    drop_failed_quote_cache,
+    invalidate_quote_cache,
+)
 from tests.unit.network_guard import NetworkGuard
 from tests.unit.test_symbol_deep_dive_sibling_cancel import (
     _DD,
     _MARKET,
     _MODULE,
+    _Blocker,
+    _drain,
+    _leftover,
     _patched,
 )
 
@@ -159,6 +166,43 @@ async def test_rate_limited_does_not_retry(monkeypatch: pytest.MonkeyPatch) -> N
     assert "^VIX" in _quote_cache
 
 
+@pytest.mark.parametrize(
+    ("cached", "kept"), [({}, False), ({"c": 0.0}, False), (_OK_QUOTE, True)]
+)
+def test_drop_failed_quote_cache_keeps_valid_quotes(
+    cached: dict[str, float], kept: bool
+) -> None:
+    for key in ("^VIX", "^VIX__ext"):
+        _quote_cache[key] = (cached, time.time() + 15)
+
+    drop_failed_quote_cache("^VIX")
+
+    assert ("^VIX" in _quote_cache) is kept
+    assert ("^VIX__ext" in _quote_cache) is kept
+
+
+@pytest.mark.asyncio
+async def test_retry_adopts_quote_cached_by_others(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """首次嘗試失敗後、重試前別人寫入成功值：直接採用，不再打底層。"""
+    yf = _yf(monkeypatch, {})
+    real_attempt = fundamentals._vix_quote_attempt
+    written: list[bool] = []
+
+    async def _attempt() -> tuple[float | None, float | None]:
+        result = await real_attempt()
+        if not written:
+            written.append(True)
+            _quote_cache["^VIX"] = (_OK_QUOTE, time.time() + 15)
+        return result
+
+    monkeypatch.setattr(fundamentals, "_vix_quote_attempt", _attempt)
+
+    assert await fundamentals.get_vix_spot_strict() == 21.0
+    assert yf.await_count == 1
+
+
 # ------------------------------------------------------------------------ /x 補抓
 
 _FIRST = {"vix": None, "oil": 70.0, "vix_change": None}
@@ -257,3 +301,63 @@ async def test_x_no_refill_when_queue_never_drains(
 
     assert raw["macro_raw"] == _FIRST
     assert macro.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_x_refill_adopts_quote_cached_by_others(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """首輪失敗後、/x 補抓前別人寫入成功值：補抓直接採用，不再打底層。"""
+    yf = _yf(monkeypatch, {}, {})
+    real_get_quote = market_data_service.get_quote
+
+    def _depth(*args: Any) -> int:
+        _quote_cache["^VIX"] = (_OK_QUOTE, time.time() + 15)
+        return 0
+
+    gate = MagicMock()
+    gate.queue_depth.side_effect = _depth
+    monkeypatch.setattr(f"{_MODULE}.get_gate", MagicMock(return_value=gate))
+
+    async def _quote(symbol: str, *args: Any, **kwargs: Any) -> Any:
+        if symbol == "^VIX":
+            return await real_get_quote(symbol, *args, **kwargs)
+        return {"c": 120.0}
+
+    with _patched(
+        macro=market_data_service.get_macro_environment,
+        quote=_quote,
+        squeeze=AsyncMock(return_value=None),
+    ):
+        async with asyncio.timeout(_TIMEOUT_S):
+            raw = await _DD()._fetch_single_symbol_data_raw("NVDA")
+
+    assert yf.await_count == 2
+    assert raw["macro_raw"]["vix"] == 21.0
+
+
+@pytest.mark.asyncio
+async def test_x_cancel_during_vix_refill_leaves_no_tasks() -> None:
+    blocker = _Blocker()
+    calls: list[int] = []
+
+    async def _macro(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 1:
+            return _FIRST
+        return await blocker()
+
+    before = asyncio.all_tasks()
+    try:
+        with _patched(macro=_macro, squeeze=AsyncMock(return_value=None)):
+            outer = asyncio.create_task(_DD()._fetch_single_symbol_data_raw("NVDA"))
+            async with asyncio.timeout(_TIMEOUT_S):
+                await blocker.started.wait()
+            outer.cancel()
+            done, _ = await asyncio.wait({outer}, timeout=_TIMEOUT_S)
+
+            assert outer in done and outer.cancelled()
+            assert blocker.cancelled
+            assert not _leftover(before), f"仍有殘留任務: {_leftover(before)}"
+    finally:
+        await _drain(before)

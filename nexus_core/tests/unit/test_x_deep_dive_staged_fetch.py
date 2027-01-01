@@ -484,6 +484,24 @@ async def test_cooldown_flag_marks_unattributed_empty_fields_and_skips_retry() -
 
 
 @pytest.mark.asyncio
+async def test_no_retry_for_retryable_gap_when_cooldown_at_retry_time() -> None:
+    """缺欄類型可補抓，但補抓判斷時 Yahoo 在冷卻中：不補抓、不碰 get_gate。"""
+    calls: list[int] = []
+    skew = _gap_once("timeout", {"skew": 2.0}, calls)
+    gate_getter = MagicMock(side_effect=AssertionError("冷卻中不得呼叫 get_gate"))
+    with (
+        patch(f"{_MARKET}.is_yahoo_rate_limited", MagicMock(return_value=True)),
+        patch(f"{_MODULE}.get_gate", gate_getter),
+        _patched(**_mocks(skew=skew)),
+    ):
+        raw = await _fetch()
+
+    assert calls == [1]
+    assert raw["fetch_gaps"] == {"Skew": "timeout"}
+    gate_getter.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_no_retry_when_queue_not_drained() -> None:
     calls: list[int] = []
     skew = _gap_once("timeout", {"skew": 2.0}, calls)
