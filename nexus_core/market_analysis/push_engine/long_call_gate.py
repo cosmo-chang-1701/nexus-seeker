@@ -166,6 +166,8 @@ class LongCallMarketInputs:
     fail-closed（比 silence_gate 的「None 當 A」更嚴）。Long Call 開倉歸非通道 4
     額度，判定比照 silence_gate（熔斷與 non_ch4_cap 兩道）。
 
+    hysteresis_alert：體制 A 遲滯警戒態，為真時額度一律 HALF。
+
     hy_state：HY OAS 節流閥狀態快照。escape_valve_active：極端防禦逃生閥是否限制
     新倉（呼叫端由 `get_escape_valve_entry_block` 換算：None → False，其餘含讀取
     失敗 → True）；僅 False 放行。
@@ -181,6 +183,7 @@ class LongCallMarketInputs:
     active_trades_today: Optional[int] = None
     cash_scenario: Optional[str] = None  # "A" | "B"
     escape_valve_active: Optional[bool] = None
+    hysteresis_alert: bool = False
 
 
 @dataclass(frozen=True)
@@ -249,7 +252,7 @@ def evaluate_long_call_market_gate(
 ) -> LongCallGateResult:
     """市況閘門：收集所有紅線理由（不短路）。
 
-    無任何理由才給額度：HY OAS 🟢 依體制給 FULL／HALF；🟡 一律 HALF。
+    無任何理由才給額度：HY OAS 🟢 依體制給 FULL／HALF；🟡 與遲滯警戒態一律 HALF。
     """
     reasons: list[str] = []
     regime = inputs.regime
@@ -310,7 +313,8 @@ def evaluate_long_call_market_gate(
         pname = REGIME_PROFILE_CONSERVATIVE.name
     if reasons:
         return LongCallGateResult("CLOSED", tuple(reasons), hy, None, pname)
-    tier: Tier = "FULL" if regime == "A" and hy == TIER_NORMAL else "HALF"
+    full = regime == "A" and hy == TIER_NORMAL and not inputs.hysteresis_alert
+    tier: Tier = "FULL" if full else "HALF"
     return LongCallGateResult(tier, (), hy, caps_for_tier(tier, guard_profile), pname)
 
 
