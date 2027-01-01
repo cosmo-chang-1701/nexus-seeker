@@ -578,7 +578,7 @@ def test_account_gate_closed_matches_symbol_gate(changes: dict[str, Any]) -> Non
     assert not decision.allowed
     full = evaluate_tier2_gate(gate_inputs(**changes))
     assert (decision.code, decision.reason) == (full.code, full.reason)
-    line = format_tier2_account_line(decision, (), NAV, "B", cards_enabled=True)
+    line = format_tier2_account_line(decision, (), NAV, "B")
     assert line == f"Tier 2：關閉（0%）｜{decision.reason}"
 
 
@@ -586,10 +586,7 @@ def test_account_line_open() -> None:
     holdings = (holding("A", T2, value=2_000.0),)
     text = "Tier 2：開放 ≤ 5%（已用 2.0%／剩餘 3.0%｜1/2 檔）"
     args = (account(), holdings, NAV, "B")
-    assert format_tier2_account_line(*args, cards_enabled=True) == text
-    assert format_tier2_account_line(*args, cards_enabled=False) == (
-        f"{text}（只記錄，未發卡）"
-    )
+    assert format_tier2_account_line(*args) == text
 
 
 @pytest.mark.parametrize(
@@ -624,10 +621,9 @@ def test_account_line_closed(
     nav: Optional[float],
     expected: str,
 ) -> None:
-    line = format_tier2_account_line(account(), holdings, nav, "B", cards_enabled=False)
+    line = format_tier2_account_line(account(), holdings, nav, "B")
     assert line.startswith("Tier 2：關閉（0%）｜")
     assert expected in line
-    assert "只記錄" not in line
 
 
 def test_stop_min_width() -> None:

@@ -147,7 +147,7 @@ _MACRO_TOP_ESCAPE_PUT_DTE_MAX: int = 60  # 建議 DTE 上限：避開近月 Thet
 # 刻意分開命名而不合併重用：後兩者是「候選標的」進場確認條件的一部分，本組常數
 # 是「既有持倉」本身的到期日分級門檻，語意不同，數值恰好相同純屬巧合。
 _HOLDING_DTE_LOCKOUT_THRESHOLD: int = 7  # dte < 此值時，TP 輪動目標的轉倉
-# 與 Scenario 3 Euphoria 分支的「開立全新 Bear Call Spread」判定一律封鎖 (末日
+# 與 Scenario 3 Euphoria 分支的「開立全新空頭 Call 部位」判定一律封鎖 (末日
 # 流動性雜訊，不適合用於驅動新開倉/轉倉決策)；既有部位的雙軌停損監控不受影響。
 _HOLDING_DTE_FORCED_SETTLEMENT_THRESHOLD: int = 1  # dte <= 此值時，無論停損是否
 # 觸發，一律強制結算保護 (LIQUIDATE 100%，轉倉至同標的次月主力合約)，取代舊版
@@ -320,7 +320,7 @@ _LEFT_ENTRY_VTS_BACKWARDATION_RATIO: float = (
 # 條件六：Candidate 自身 Theta 磨底防禦
 _LEFT_ENTRY_CANDIDATE_MIN_DTE: int = 21  # 嚴禁 0~7 DTE 合約，左側需承受底部震盪整理期
 _LEFT_ENTRY_IVR_SPREAD_THRESHOLD: float = (
-    50.0  # IVR > 此值強制改 Bull Call Spread/Short Put，避免恐慌插針時高買隱波
+    50.0  # IVR > 此值期權觀望（不買單腿 Call），避免恐慌插針時高買隱波
 )
 
 # --- 動態調整 4 態 Regime Classifier (regime_classifier.py::classify_dynamic_regime) 具名常數 ---
@@ -382,7 +382,7 @@ _TRANSITION_PATH1_VWAP_VOLUME_MULT: float = (
 # 站上 Gamma Flip，做空要求實體陰線收盤跌破 Gamma Flip。
 #
 # ⚠️ 本系統在此之前**完全沒有空頭方向的進場路徑**。左側 (LEFT_SIDE) 雖然技術定義
-# 與原右側相反，本質仍是做多（Put Wall 底牆接刀、向上回歸空間、Bull Call Spread）。
+# 與原右側相反，本質仍是做多（Put Wall 底牆接刀、向上回歸空間）。
 # 新增本組常數等同新增一個方向性風險完全相反的子系統，上線前請留意風險揭露段落。
 #
 # 條件一：結構性放量破位確認
@@ -407,7 +407,7 @@ _SHORT_ENTRY_CANDIDATE_MIN_DTE: int = (
     14  # 嚴禁 0~14 DTE 合約：破位後常有劇烈反抽，需承受回測前高的震盪期
 )
 _SHORT_ENTRY_IVR_SPREAD_THRESHOLD: float = (
-    50.0  # IVR > 此值改建議 Bear Call Spread (改當賣方)，避免恐慌高隱波下買 Long Put
+    50.0  # IVR > 此值期權觀望（不買 Long Put、嚴禁裸賣 Call），避免恐慌高隱波下買方
 )
 
 # --- SHORT_ENTRY 情境 (short_entry_deployment.py / short_entry_sizing.py) 具名常數 ---

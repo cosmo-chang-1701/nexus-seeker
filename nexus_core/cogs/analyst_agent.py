@@ -383,7 +383,6 @@ class AnalystAgent(commands.Cog):
                 holdings,
                 None if account is None else account.nav,
                 regime,
-                cards_enabled=True,
             )
             lines = [tier2_line]
             if regime == "B" and tier2_line.startswith("Tier 2：開放"):
