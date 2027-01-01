@@ -27,9 +27,13 @@
 ## 2. 數學模型與量化推導
 
 ### 2.1 IV Rank 與 IV Percentile 數學定義
-採集標的資產在最近 252 個 NYSE 交易日（1 年，排除週末與國定假日）的歷史隱含波動率觀測樣本序列，加上今日即時值：
+採集標的資產在最近 252 個 NYSE 交易日（1 年，排除週末與國定假日）的歷史隱含波動率觀測樣本序列，加上今日即時值（無即時值時的處理見下）：
 $$\mathcal{V}_{252} = \{\sigma_1, \sigma_2, \dots, \sigma_{252}\}$$
 樣本來源為 `historical_iv`，**只收盤中寫入的即時 IV**（`LIVE_IV`，期權鏈加權 IV）；盤後／週末不再以「今天」日期寫入前值搬運（`STORED_IV`）或已實現波動率代理（`HV_PROXY`）——前者製造重複樣本，後者因波動率風險溢酬恆正而使 $\sigma_{\min}$ 虛低、IVR 虛高。樣本不足 60 筆時 IVR／IVP 為未知（`None`）。
+
+**今日值只認即時 IV**：現值來源為 `LIVE_IV` 時，今日樣本即 $\sigma_{\text{curr}}$；來源為 `STORED_IV`／`HV_PROXY`（含事件加載後的值）時，$\sigma_{\text{curr}}$ 仍用於計算 Rank／Percentile，但不進入母體，也不計入 `iv_history_count`。此時若今天是交易日且 `historical_iv` 已有今天的列（例如收盤後，該表只存 `LIVE_IV`），以該列作為今日樣本。現值可能落在母體區間之外，Rank／Percentile 一律夾在 $[0, 100]$；母體為空時兩者為未知。
+
+**已存 IV 的年齡上限**：降級讀取已存 IV 時，資料日期早於「5 個 NYSE 交易日前」即視為無值（`STORED_IV_MAX_AGE_TRADING_DAYS = 5`，PRE_CALIBRATION），改走 `HV_PROXY`，無足夠日線則 `UNAVAILABLE`；值非有限或 $\le 0$ 同樣視為無值。來源為 `STORED_IV` 時，`IVMetrics.stored_iv_date` 記錄該值的資料日期（其他來源為 `None`，不新增畫面文字）。
 
 **即時 IV 的缺值處理**：期權鏈加權 IV 取最近到期日、現價 $\pm 20\%$ 內合約，權重為 $(\text{OI} + \text{Vol} + 1) / (d\% + 1)$。OI／成交量缺值（`None`、NaN、inf）或為負時以 0 計；IV 或履約價缺值、非有限或未過門檻（IV $> 0.01$、履約價 $> 0$）的合約剔除。第一檔到期日無期權鏈或無有效合約時改試下一檔（最多兩檔）；只有算出有限正值才標記 `LIVE_IV` 與 `current_iv_expiry`／`current_iv_dte`。兩檔皆不可用時走降級來源，並記一筆含標的與原因（`無到期日`／`無期權鏈`／`無有效合約`）的 WARNING；已確認無期權標的的「無到期日」僅記 DEBUG。
 $$\sigma_{\min} = \min(\mathcal{V}_{252}), \quad \sigma_{\max} = \max(\mathcal{V}_{252})$$
@@ -166,6 +170,12 @@ else:
 migration v088（v1.14.1）清空 `historical_iv` 後，IVR 需累積 `min_history_records`（60）個交易日。`IVMetrics` 新增 `iv_history_count`／`iv_history_required`，/x 在 IVR 缺失時顯示「樣本累積中 N/60 日，10/01 母體重建」（v088 為一次性清空，並非每季重置）。`historical_iv` 只在盤中算出 LIVE_IV 時寫入，非持倉／自選標的僅在有人查詢的日子累積；若 10/01 起的交易日數減已累積筆數 ≥ 3，則補註「，非每日取樣」，提示樣本落後於日曆日數（不改 IVR 計算與閘門）。另提供 `hv_20`（20 日已實現波動率）與 IV/HV20 比值作過渡期參考，**僅供呈現，嚴禁混入 IVR 母體，也不接任何閘門**。臨近總經事件的狀態文字只有 `event_loading_applied` 為真才寫「1.4x 事件加載」，LIVE_IV 寫「即時 IV 已含事件定價」。1.4x 事件加載只套用於 `STORED_IV`／`HV_PROXY` 且非跨式反推（`iv_scale_corrected` 為假）的值；跨式反推 IV（`straddle_implied_iv`）已內含事件定價，永不加載，由 `_should_apply_event_loading` 統一判定。
 
 **IV 標示 tenor 與代理值揭露（僅 /x，不改 `current_iv`／`historical_iv` 定義）**（本段的值行標籤與「套用事件加載時不算 IV/HV20」為 2026-12 前呈現；現行 IV 行格式見 §5.4）：`IVMetrics` 新增 `current_iv_expiry`／`current_iv_dte`（LIVE_IV 取樣的最近到期）與 `term_near_expiry`／`term_far_expiry`（期限結構比值所用到期日，皆有預設值，舊快取可還原）。LIVE_IV 標為「最近到期 MM-DD (DTE n) ±20% OI 加權」，`current_iv_dte` ≤ 2 附「近到期取樣，可能失真」（近到期 OI 加權 IV 不只可能偏高，也可能遠低於實際，例：GOOGL 8.6% vs 7 日跨式 32.4%）；`current_iv_dte` ≤ 2，或 `current_iv` 與 `straddle_implied_iv` 較大者 ≥ 較小者 2 倍（`_IV_STRADDLE_DIVERGENCE_RATIO = 2.0`，PRE_CALIBRATION／僅呈現）時，值行標「與跨式背離」（DTE > 2 的情形），IVR 累積期參考行改列「跨式 IV/HV20」（以 `straddle_implied_iv` 計算，不用 `current_iv`）。`current_iv`、IVR 與 4 倍尺度修正（`_IV_STRADDLE_SCALE_MISMATCH`）不變；期限結構標示「近 MM-DD／遠 MM-DD 比」。（2026-12 起已改，見 §5.4）HV_PROXY／STORED_IV 套用 1.4x 時舊版值行寫「原值 ×1.4 事件加載 = 結果」；**HV 代理或套用事件加載時不算 IV/HV20**（值由 HV 推得或被 ×1.4 加載，比值失去意義），改列「跨式 IV/HV20」供參考；STORED_IV 無加載時照常顯示。尺度修正（`iv_scale_corrected`）後 `current_iv_expiry`／`dte` 與跨式同源，值行標「跨式反推 MM-DD (DTE n)」。盤中 HV_PROXY 標「30D 歷史實現波動率代理」，不稱 OI 加權 IV。「極端高波」只認市場隱含 IV：DTE ≥ 5（`_EXTREME_VOL_MIN_DTE`）的跨式 IV，或 DTE ≥ 5 的 LIVE_IV；HV 代理與快取值不構成理由，IVR 未知時文末註明「IVR 累積中，無歷史分位」。
+
+### 5.x 已存 IV 超齡與非即時值的母體規則
+- **上限**：已存 IV 超過 5 個交易日即不可用（見 §2.1），雷達的降級讀取同受此限。
+- **超齡後備**：依序為 `HV_PROXY`（近一月日線至少 20 筆）、`UNAVAILABLE`。
+- **不限齡的兩個例外**：(1) `historical_iv` 寫入自癒，超齡若改走 HV 會把已實現波動率寫進 IV 母體；(2) Covered Call 的 Delta 估算，HV 偏低會讓 $\Delta < 0.15$ 門檻放寬。
+- **母體**：非 `LIVE_IV` 的現值不計入母體與樣本數；收盤後計入 DB 今日列（僅交易日）。近 20 日均值 `iv_hist_mean_20d` 永遠不含今天。
 
 ### 5.3 廉價選擇權（波動率優勢）偵測器的 IV 來源與 fail-closed（2026-10-21）
 

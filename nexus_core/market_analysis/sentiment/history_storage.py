@@ -2,7 +2,9 @@ from typing import Any
 import logging
 import sqlite3  # noqa: F401
 import asyncio
+import math
 from dataclasses import dataclass
+from datetime import date
 from typing import Optional
 
 
@@ -306,24 +308,73 @@ def get_indicator_percentile(
     return percentile
 
 
-def get_last_stored_iv(symbol: str) -> Optional[float]:
-    """從資料庫中取得最後一次記錄的 IV。"""
+# 已存 IV 的可用年齡上限（交易日）。PRE_CALIBRATION：超過此年齡的值已無法代表
+# 現況，呼叫端應改走降級來源。
+STORED_IV_MAX_AGE_TRADING_DAYS = 5
+
+
+def get_last_stored_iv_with_date(
+    symbol: str,
+    *,
+    max_age_trading_days: Optional[int] = STORED_IV_MAX_AGE_TRADING_DAYS,
+) -> Optional[tuple[float, str]]:
+    """取得最後一次記錄的 IV 與其資料日期（ISO）。
+
+    `max_age_trading_days=None` 代表不限齡。查無資料、超齡、值非有限或不大於 0、
+    查詢失敗時回傳 None。
+    """
     try:
         from database.connection import get_read_connection
 
         conn = get_read_connection()
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT iv FROM historical_iv WHERE symbol = ? ORDER BY date DESC LIMIT 1",
-            (symbol,),
-        )
-        row = cursor.fetchone()
-        conn.close()
-        if row:
-            return row[0]  # type: ignore
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT iv, date FROM historical_iv WHERE symbol = ? "
+                "ORDER BY date DESC LIMIT 1",
+                (symbol,),
+            )
+            row = cursor.fetchone()
+        finally:
+            conn.close()
+        if not row or row[0] is None:
+            return None
+
+        iv = float(row[0])
+        if not math.isfinite(iv) or iv <= 0:
+            return None
+
+        date_str = str(row[1])[:10]
+        if max_age_trading_days is not None:
+            from market_time import get_recent_trading_dates
+
+            earliest = get_recent_trading_dates(max_age_trading_days + 1)[0]
+            # 先解析成日期再比較：格式錯誤的資料日期視為無值
+            try:
+                stored_date = date.fromisoformat(date_str)
+            except ValueError:
+                return None
+            if stored_date < date.fromisoformat(earliest):
+                return None
+        return iv, date_str
     except Exception as e:
         logger.error(f"取得資料庫最後 IV 失敗: {e}")
     return None
+
+
+def get_last_stored_iv(
+    symbol: str,
+    *,
+    max_age_trading_days: Optional[int] = STORED_IV_MAX_AGE_TRADING_DAYS,
+) -> Optional[float]:
+    """從資料庫中取得最後一次記錄的 IV；超過年齡上限（交易日）回傳 None。
+
+    `max_age_trading_days=None` 代表不限齡。
+    """
+    stored = get_last_stored_iv_with_date(
+        symbol, max_age_trading_days=max_age_trading_days
+    )
+    return stored[0] if stored else None
 
 
 def get_last_stored_sentiment_with_age(
@@ -408,7 +459,6 @@ async def _resolve_iv_for_storage(symbol: str, iv: Any) -> Optional[float]:
     `_process_task`，那筆請求期間**全程序所有 `execute_write_async` 一起卡住**
     （head-of-line blocking）。這裡先解析完，worker 只需要收一筆純 SQL 寫入。
     """
-    import math
 
     def _invalid(v: Any) -> bool:
         return v is None or (isinstance(v, float) and math.isnan(v))
@@ -420,8 +470,11 @@ async def _resolve_iv_for_storage(symbol: str, iv: Any) -> Optional[float]:
         f"[{symbol}] save_historical_iv 收到無效 IV ({iv})，啟動自癒 fallback。"
     )
 
-    # Fallback 1: 前一交易日收盤 IV（沿用本模組既有的讀取函式）
-    last_iv = await asyncio.to_thread(get_last_stored_iv, symbol)
+    # Fallback 1: 前一交易日收盤 IV（沿用本模組既有的讀取函式）。
+    # 寫入自癒不限齡：超齡改走 HV 會把已實現波動率寫進 historical_iv。
+    last_iv = await asyncio.to_thread(
+        get_last_stored_iv, symbol, max_age_trading_days=None
+    )
     if not _invalid(last_iv):
         logger.info(f"[{symbol}] Fallback 1: 沿用前一交易日收盤 IV ({last_iv})。")
         return float(last_iv)  # type: ignore[arg-type]
