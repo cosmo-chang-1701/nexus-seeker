@@ -17,8 +17,13 @@ from unittest.mock import AsyncMock, patch
 import pandas as pd
 import pytest
 from cogs.trading import push_engine_cc_sell as cc_mod
-from cogs.trading.push_engine_dry_run import PushEngineDryRunCog, _Tick
+from cogs.trading.push_engine_dry_run import (
+    PushEngineDryRunCog,
+    _Tick,
+    late_exit_marker_key,
+)
 from database import push_engine_state as push_state
+from database.cache import save_kv_cache
 from market_analysis.push_engine.silence_gate import SessionContext
 from market_analysis.regime_profile import (
     REGIME_PROFILE_AGGRESSIVE,
@@ -549,3 +554,20 @@ async def test_unreadable_schedule_skips_the_user_this_round(cc: CcEnv) -> None:
     assert not cc.notify_calls()
     await run_at(cc, cog, 12, 5)
     assert len(cc.notify_calls()) == 1
+
+
+async def test_open_late_exit_row_suppresses_cc_card(cc: CcEnv) -> None:
+    cc.base.add_action(
+        1,
+        symbol=SYMBOL,
+        kind=push_state.ACTION_CH4_TIME_STOP,
+        execute=WED - timedelta(days=1),
+    )
+    await run_at(cc, cc.base.new_cog())
+    assert not cc.notify_calls()
+
+
+async def test_late_exit_card_sent_today_suppresses_cc_card(cc: CcEnv) -> None:
+    assert await save_kv_cache(late_exit_marker_key(1, SYMBOL, WED.isoformat()), True)
+    await run_at(cc, cc.base.new_cog())
+    assert not cc.notify_calls()

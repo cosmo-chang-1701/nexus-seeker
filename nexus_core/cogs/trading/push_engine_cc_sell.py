@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from cogs.embed_builders.push_engine_embeds import build_push_p1_embed
 from database import push_engine_state as push_state
+from database.cache import get_kv_cache_or_raise
 from market_analysis.greeks import calculate_greeks
 from market_analysis.push_engine.card_payload import (
     CardRefused,
@@ -187,7 +188,21 @@ class CcSellPhase:
         ]
         if not targets:
             return
-        # 今日排定全數出清（破底／時間停損）的標的不賣 CC；讀取失敗本輪略過該使用者
+        # 今日排定全數出清（破底／時間停損）、仍有逾期未結案出場排程，或今日送過逾期
+        # 出場卡的標的不賣 CC（兩張照做會變成裸賣）；讀取失敗本輪略過該使用者
+        exit_kinds = (
+            push_state.ACTION_BREAKDOWN_EXECUTE,
+            push_state.ACTION_CH4_TIME_STOP,
+        )
+
+        def _overdue() -> list[push_state.ScheduledAction]:
+            found: list[push_state.ScheduledAction] = []
+            for kind in exit_kinds:
+                found.extend(
+                    push_state.get_open_actions_before(MODE, kind, tick.date_text)
+                )
+            return found
+
         try:
             actions = await asyncio.to_thread(
                 push_state.get_actions_for_date,
@@ -199,6 +214,15 @@ class CcSellPhase:
                     push_state.ACTION_STATUS_EXECUTED,
                 ),
             )
+            actions = [*actions, *await asyncio.to_thread(_overdue)]
+            late_sent = {
+                p.symbol.upper()
+                for p in targets
+                if await asyncio.to_thread(
+                    get_kv_cache_or_raise,
+                    host_mod.late_exit_marker_key(user_id, p.symbol, tick.date_text),
+                )
+            }
         except Exception as exc:
             self._log_failure(
                 f"{tick.date_text}:{user_id}:actions",
@@ -209,13 +233,8 @@ class CcSellPhase:
         exiting = {
             a.symbol.upper()
             for a in actions
-            if a.user_id == user_id
-            and a.action_kind
-            in (
-                push_state.ACTION_BREAKDOWN_EXECUTE,
-                push_state.ACTION_CH4_TIME_STOP,
-            )
-        }
+            if a.user_id == user_id and a.action_kind in exit_kinds
+        } | late_sent
         targets = [p for p in targets if p.symbol.upper() not in exiting]
         if not targets:
             return

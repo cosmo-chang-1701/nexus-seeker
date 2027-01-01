@@ -18,6 +18,8 @@
 - 今日已排定平倉且首輪執行窗未結束時，不另發排程類出場卡、也不再排程。
 - 未確認送達的平倉決策保留到當日結束前逐輪重送（不因下一輪規則不再成立而消失），
   直到送達、頻道關閉或確認部位已不在；盤後仍送不出的即時 `CLOSE_ALL` 改排次一交易日。
+- 排定的執行卡送出前查無部位，須在不同輪次連續 2 次確認不存在才取消排程；未確認前保持
+  未結案、逐輪重試（合約重新出現即送卡；過了執行窗由逾期補發接手）。讀取失敗不計。
 - 排程平倉只有確認送達才改狀態：P0 頻道關閉時列維持未結案，逾期補發不設回看上限，
   重開後送出。
 - 全數平倉指示（即時出場卡、排程執行卡、逾期補發卡）送達後記於狀態列；部位仍登記時，
@@ -281,6 +283,10 @@ class LongCallPhase:
         self._held_absent: dict[tuple[int, str], int] = {}
         # 逾期排程：(使用者, 合約) → 連續確認部位不存在的次數
         self._overdue_absent: dict[tuple[int, str], int] = {}
+        # 今日排程執行：(使用者, 合約) → (連續確認不存在的次數, 上次計數的輪次時刻)
+        self._scheduled_absent: dict[tuple[int, str], tuple[int, datetime]] = {}
+        # 未送達的減半決策：連續讀到口數減少的次數
+        self._held_reduced: dict[tuple[int, str], int] = {}
         self._entry = _LongCallEntry(self)
 
     # ── 公開入口 ─────────────────────────────────────────────────────
@@ -369,7 +375,9 @@ class LongCallPhase:
                 logger.warning(f"[LongCall] 讀取部位失敗，排程動作暫不處理: {exc}")
                 return False
             held, position, has_short = _lookup(grouping, action.user_id, action.symbol)
+            absent_key = (action.user_id, action.symbol)
             if held is None:
+                self._scheduled_absent.pop(absent_key, None)
                 logger.warning(f"[LongCall] 無法確認 {action.symbol} 是否仍登記")
                 return False
             if position is None:
@@ -377,8 +385,18 @@ class LongCallPhase:
                 if reminder:
                     logger.info(f"[LongCall] {action.symbol} 目前未登記，略過提醒")
                     return False
+                # 單次讀不到不取消；同一輪內的重試不重複計數
+                count, counted_at = self._scheduled_absent.get(absent_key, (0, None))
+                if counted_at != tick.now_et:
+                    count += 1
+                    self._scheduled_absent[absent_key] = (count, tick.now_et)
+                if count < ABSENT_SYNCS_TO_CLOSE:
+                    logger.info(f"[LongCall] {action.symbol} 目前未登記，下一輪再確認")
+                    return False
                 await self._cancel(tick, action)
+                self._scheduled_absent.pop(absent_key, None)
                 return True
+            self._scheduled_absent.pop(absent_key, None)
             if not await self._p0_enabled(action.user_id):
                 return False
             card = build_long_call_action_card(
@@ -426,12 +444,25 @@ class LongCallPhase:
         if grouping.orphan_rows:
             logger.warning("[LongCall] 有無法辨識使用者的部位列，本輪不結案任何部位")
         self._remember(grouping)
+        self._reset_absence(grouping)
         states: Optional[dict[tuple[int, str], LongCallState]] = None
         try:
             states = await self._sync_states(tick, grouping)
         except Exception as exc:
             logger.warning(f"[LongCall] 讀取狀態表失敗，下一輪重試: {exc}")
         return _Snapshot(grouping, states)
+
+    def _reset_absence(self, grouping: LongCallGrouping) -> None:
+        """任何一次讀到部位都中斷「連續讀不到」的計數。"""
+        for user_id, book in grouping.books.items():
+            for position in book.positions:
+                key = (user_id, _code(position))
+                self._held_absent.pop(key, None)
+                self._overdue_absent.pop(key, None)
+                self._scheduled_absent.pop(key, None)
+                held = self._undelivered.get(key)
+                if held is not None and position.contracts >= held.position.contracts:
+                    self._held_reduced.pop(key, None)
 
     def _remember(self, grouping: LongCallGrouping) -> None:
         if not grouping.orphan_rows:
@@ -861,11 +892,19 @@ class LongCallPhase:
         decision = held.decision
         if decision.action == "CLOSE_HALF":
             # 口數已減少或已記分批：使用者已處理過，不再建議平一半
-            if position.contracts < held.position.contracts or (
-                state is not None and state.partial_notified_date is not None
-            ):
+            if state is not None and state.partial_notified_date is not None:
                 del self._undelivered[key]
                 return
+            if position.contracts < held.position.contracts:
+                # 單次讀到口數減少不放棄（可能正在刪除後重新登記），該輪也不送
+                count = self._held_reduced.get(key, 0) + 1
+                if count < ABSENT_SYNCS_TO_CLOSE:
+                    self._held_reduced[key] = count
+                    return
+                self._held_reduced.pop(key, None)
+                del self._undelivered[key]
+                return
+            self._held_reduced.pop(key, None)
             to_close = position.contracts // 2
         else:
             to_close = position.contracts

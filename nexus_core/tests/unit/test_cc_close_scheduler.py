@@ -168,9 +168,27 @@ async def test_closed_position_is_cancelled(env: Env) -> None:
     env.db.commit()
 
     await env.cog.run_tick(at(FRI, 10, 0))
+    await env.cog.run_tick(at(FRI, 10, 0))  # 同一輪不重複計數
+    assert env.statuses() == ["PENDING"]
+    await env.cog.run_tick(at(FRI, 10, 1))
 
     env.notify.assert_not_awaited()
     assert env.statuses() == ["CANCELLED"]
+
+
+@pytest.mark.parametrize("minute", [55, 0], ids=["reminder", "execution"])
+async def test_single_absent_read_then_reappears_sends(env: Env, minute: int) -> None:
+    hour = 9 if minute == 55 else 10
+    env.add()
+    await env.cog.run_tick(at(THU, 16, 15))
+    env.db.execute("DELETE FROM assets")
+    env.db.commit()
+    await env.cog.run_tick(at(FRI, hour, minute))
+    env.add()
+    await env.cog.run_tick(at(FRI, hour, minute + 1))
+
+    assert env.notify.await_count == 1
+    assert env.statuses() == ["REMINDED" if minute == 55 else "EXECUTED"]
 
 
 async def test_missing_quantity_at_send_is_not_held(env: Env) -> None:
@@ -180,6 +198,7 @@ async def test_missing_quantity_at_send_is_not_held(env: Env) -> None:
     env.add(quantity=...)
 
     await env.cog.run_tick(at(FRI, 9, 55))
+    await env.cog.run_tick(at(FRI, 9, 56))
 
     env.notify.assert_not_awaited()
     assert env.statuses() == ["CANCELLED"]

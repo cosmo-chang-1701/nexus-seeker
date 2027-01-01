@@ -96,7 +96,7 @@ from cogs.trading.push_engine_gap_stop import (
     GapStopPhase,
     freeze_washout_protection,
 )
-from cogs.trading.push_engine_long_call import LongCallPhase
+from cogs.trading.push_engine_long_call import ABSENT_SYNCS_TO_CLOSE, LongCallPhase
 from cogs.trading.push_engine_profit_space import ProfitSpacePhase
 from database import gap_stop_state
 from database import push_engine_state as push_state
@@ -297,6 +297,17 @@ EXECUTION_WINDOW_END = GRACE + timedelta(minutes=5)  # 10:00 起算至 10:20（�
 TAIL_WINDOW = timedelta(minutes=15)
 VERIFY_WINDOW = timedelta(minutes=15)
 OVERDUE_LOOKBACK_DAYS = 7
+# 執行前須確認仍持有的排程種類
+_HOLDING_CHECKED_KINDS: tuple[str, ...] = (
+    push_state.ACTION_MINUS3X_LIQUIDATE,
+    push_state.ACTION_CH4_TIME_STOP,
+    push_state.ACTION_BREAKDOWN_EXECUTE,
+)
+# 逾期仍可在執行窗內補送的出場排程種類，與其回看天數（日曆日）
+_RETRIED_EXIT_KINDS: tuple[str, ...] = (
+    push_state.ACTION_CH4_TIME_STOP,
+    push_state.ACTION_BREAKDOWN_EXECUTE,
+)
 _GTC_90_LIFETIME = timedelta(days=90)
 
 NODE_REMINDER = "REMINDER"
@@ -533,6 +544,11 @@ def _quantity(row: dict[str, Any]) -> float:
     """
     value = _finite(row.get("quantity"))
     return float("nan") if value is None else value
+
+
+def late_exit_marker_key(user_id: int, symbol: str, date_text: str) -> str:
+    """當日送出（或嘗試送出）逾期出場卡的 kv 記號。"""
+    return f"push_live_late_exit_{user_id}_{symbol.upper()}_{date_text}"
 
 
 def _read_holdings_strict(user_id: int) -> list[dict[str, Any]]:
@@ -782,6 +798,8 @@ class PushEngineDryRunCog(commands.Cog):
         self._leader_tick_seen = False
         self._leader_catchup_task: Optional[asyncio.Task[None]] = None
         self._overdue_seen: BoundedCache = BoundedCache(max_size=256)
+        # 排程 id → (連續確認不持有的次數, 上次計數的輪次時刻)
+        self._absent_holding: dict[int, tuple[int, datetime]] = {}
         self._unattributed_seen: BoundedCache = BoundedCache(max_size=512)
         self._cc_unlock: Optional[tuple[datetime, Optional[bool]]] = None
         self._ch1 = Ch1DryRunPhases(self)
@@ -2739,12 +2757,19 @@ class PushEngineDryRunCog(commands.Cog):
         return True
 
     async def _action_card_for(
-        self, tick: _Tick, action: push_state.ScheduledAction, label: str
+        self,
+        tick: _Tick,
+        action: push_state.ScheduledAction,
+        label: str,
+        *,
+        overdue: bool = False,
     ) -> P0CardPayload:
         cc_flag: Optional[bool] = None
         if action.action_kind in _CC_ACTION_KINDS:
             cc_flag = await self._live_cc_flag(action.user_id, action.symbol)
-        return self._action_card_payload(tick, action, label, cc_flag=cc_flag)
+        return self._action_card_payload(
+            tick, action, label, cc_flag=cc_flag, overdue=overdue
+        )
 
     @staticmethod
     def _action_card_payload(
@@ -2753,6 +2778,7 @@ class PushEngineDryRunCog(commands.Cog):
         label: str,
         *,
         cc_flag: Optional[bool] = None,
+        overdue: bool = False,
     ) -> P0CardPayload:
         """全數出清類動作依 `cc_flag`（登記現況；None 走條件句）重組備兌提醒。"""
         stored = action.reason
@@ -2761,6 +2787,11 @@ class PushEngineDryRunCog(commands.Cog):
             stored = strip_cc_reason(stored)
             cc_lines = tier2_cc_lines(cc_flag)
         reasons = [
+            *(
+                (f"逾期未處理：原訂 {action.execute_trade_date} 首輪窗執行",)
+                if overdue
+                else ()
+            ),
             *cc_lines,
             f"排程動作 {action.action_kind}（建立於 {action.created_trade_date}）",
         ]
@@ -2772,7 +2803,7 @@ class PushEngineDryRunCog(commands.Cog):
             priority="P0",
             should_act=True,
             reasons=tuple(reasons),
-            notes=(_REMINDER_DEADLINE_NOTE,),
+            notes=() if overdue else (_REMINDER_DEADLINE_NOTE,),
         )
         return build_p0_card(decision, tick.now_et)
 
@@ -2793,10 +2824,12 @@ class PushEngineDryRunCog(commands.Cog):
             tick.date_text,
             (push_state.ACTION_STATUS_PENDING, push_state.ACTION_STATUS_REMINDED),
         )
+        overdue, overdue_ok = await self._overdue_exit_actions(tick)
+        failures = 0 if overdue_ok else 1
+        actions = [*actions, *overdue]
         enabled_uids = set(
             await filter_scanner_users([a.user_id for a in actions], "push_engine")
         )
-        failures = 0
         skipped_disabled = False
         for action in actions:
             if action.user_id not in enabled_uids:
@@ -2827,19 +2860,28 @@ class PushEngineDryRunCog(commands.Cog):
     async def _execute_action(
         self, tick: _Tick, action: push_state.ScheduledAction
     ) -> bool:
-        """執行一筆排程動作；回傳 False 代表卡片未確認送達、視窗內須重試。"""
+        """執行一筆排程動作；回傳 False 代表尚未處理完成、須重試。
+
+        單次讀不到持股不取消：須在不同輪次連續 `ABSENT_SYNCS_TO_CLOSE` 次確認。
+        """
         if action.action_kind == push_state.ACTION_LONG_CALL_CLOSE:
             return await self._long_call.deliver_action(tick, action, "EXECUTE")
-        if action.action_kind in (
-            push_state.ACTION_MINUS3X_LIQUIDATE,
-            push_state.ACTION_CH4_TIME_STOP,
-            push_state.ACTION_BREAKDOWN_EXECUTE,
-        ):
+        if action.action_kind in _HOLDING_CHECKED_KINDS:
             held = await self._still_held(action.user_id, action.symbol)
             if held is None:
                 # 持倉未知：不動排程狀態，留待下一個 tick（寬限內）重試
+                self._absent_holding.pop(action.id, None)
                 raise RuntimeError(f"無法確認 {action.symbol} 是否仍持有")
-            if held is False:
+            if held is True:
+                self._absent_holding.pop(action.id, None)
+            else:
+                count, counted_at = self._absent_holding.get(action.id, (0, None))
+                if counted_at != tick.now_et:
+                    count += 1
+                    self._absent_holding[action.id] = (count, tick.now_et)
+                if count < ABSENT_SYNCS_TO_CLOSE:
+                    return False
+                self._absent_holding.pop(action.id, None)
                 # CANCELLED 後同鍵無法重排（UNIQUE 不含 status），視為已處理
                 await push_state.update_action_status(
                     action.id, push_state.ACTION_STATUS_CANCELLED
@@ -2854,6 +2896,8 @@ class PushEngineDryRunCog(commands.Cog):
                     priority="P0",
                 )
                 return True
+        if action.action_kind in _RETRIED_EXIT_KINDS:
+            return await self._deliver_exit_close(tick, action)
         reason = f"排程動作 {action.action_kind} 執行"
         if action.action_kind != push_state.ACTION_MINUS3X_LIQUIDATE:
             return await self._deliver_action_card(
@@ -2879,6 +2923,166 @@ class PushEngineDryRunCog(commands.Cog):
                 reason=reason,
                 dedup_key=None,
             )
+        return True
+
+    async def _overdue_exit_actions(
+        self, tick: _Tick
+    ) -> tuple[list[push_state.ScheduledAction], bool]:
+        """執行日已過仍未結案、本輪執行窗須續辦的 CH4 時間停損／破底出場排程。
+
+        超過 `OVERDUE_LOOKBACK_DAYS` 個日曆日者，以及同使用者同標的（兩種類合併看）已有
+        較新排程或同日以後已執行者，不推播直接取消（避免永久擋下升級，也避免重複出場卡）。
+        第二個回傳值 False 代表讀取或取消失敗，須重試。
+        """
+
+        def _read() -> list[push_state.ScheduledAction]:
+            found: list[push_state.ScheduledAction] = []
+            for kind in _RETRIED_EXIT_KINDS:
+                found.extend(
+                    push_state.get_open_actions_before(MODE, kind, tick.date_text)
+                )
+            return found
+
+        def _read_recent() -> list[push_state.ScheduledAction]:
+            found: list[push_state.ScheduledAction] = []
+            for back in range(OVERDUE_LOOKBACK_DAYS + 1):
+                day = (tick.trade_date - timedelta(days=back)).isoformat()
+                found.extend(
+                    push_state.get_actions_for_date(
+                        MODE,
+                        day,
+                        (
+                            push_state.ACTION_STATUS_PENDING,
+                            push_state.ACTION_STATUS_REMINDED,
+                            push_state.ACTION_STATUS_EXECUTED,
+                        ),
+                    )
+                )
+            return found
+
+        try:
+            past = await asyncio.to_thread(_read)
+            recent = await asyncio.to_thread(_read_recent)
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] 讀取逾期出場排程失敗: {exc}")
+            return [], False
+
+        def _rank(action: push_state.ScheduledAction) -> tuple[str, bool, int]:
+            # 同一執行日以已執行者為最新：兄弟列不得再出第二張全數出清卡
+            done = action.status == push_state.ACTION_STATUS_EXECUTED
+            return (action.execute_trade_date, done, action.id)
+
+        newest: dict[tuple[int, str], tuple[str, bool, int]] = {}
+        for action in (*past, *recent):
+            if action.action_kind in _RETRIED_EXIT_KINDS:
+                key = (action.user_id, action.symbol.upper())
+                newest[key] = max(_rank(action), newest.get(key, _rank(action)))
+        cutoff = (tick.trade_date - timedelta(days=OVERDUE_LOOKBACK_DAYS)).isoformat()
+        result: list[push_state.ScheduledAction] = []
+        ok = True
+        for action in past:
+            if action.execute_trade_date < cutoff:
+                reason = f"逾期超過 {OVERDUE_LOOKBACK_DAYS} 個日曆日"
+            elif _rank(action) < newest[(action.user_id, action.symbol.upper())]:
+                reason = "已由較新的出場排程取代"
+            else:
+                result.append(action)
+                continue
+            try:
+                await self._cancel_exit_action(tick, action, reason)
+            except Exception:
+                ok = False
+                logger.exception(
+                    f"[PushEngineDryRun] 取消逾期排程 {action.id} 失敗，下一輪重試"
+                )
+        return result, ok
+
+    async def _cancel_exit_action(
+        self, tick: _Tick, action: push_state.ScheduledAction, reason: str
+    ) -> None:
+        """取消排程並寫稽核列（不推播）。"""
+        # CANCELLED 後同鍵無法重排（UNIQUE 不含 status），視為已處理
+        await push_state.update_action_status(
+            action.id, push_state.ACTION_STATUS_CANCELLED
+        )
+        await self._record(
+            tick,
+            user_id=action.user_id,
+            event_kind=EVENT_EXECUTION,
+            verdict=VERDICT_INFO,
+            reasons=(f"{action.symbol} {reason}，取消排程的清倉動作",),
+            symbol=action.symbol,
+            priority="P0",
+        )
+
+    async def _lot_acquired_date(self, user_id: int, symbol: str) -> Optional[date]:
+        """目前持倉的建倉日（缺 `acquired_at` 用列建立時間）；讀不到回 None。"""
+        try:
+            rows = await asyncio.to_thread(_read_holdings_strict, user_id)
+        except Exception as exc:
+            logger.warning(f"[PushEngineDryRun] 讀取使用者 {user_id} 持倉失敗: {exc}")
+            return None
+        for row in rows:
+            if str(row.get("symbol") or "").upper() == symbol.upper():
+                return _parse_acquired_date(
+                    row.get("acquired_at")
+                ) or _parse_acquired_date(row.get("created_at"))
+        return None
+
+    async def _deliver_exit_close(
+        self, tick: _Tick, action: push_state.ScheduledAction
+    ) -> bool:
+        """CH4 時間停損／破底出場的執行卡；只有確認送達才記 `EXECUTED`。
+
+        執行日已過者為逾期補發：須仍是原批次持倉。去重鍵固定用原執行日，跨日不重送。
+        """
+        late = action.execute_trade_date < tick.date_text
+        key = (
+            f"push_live_action_execution_{action.user_id}_{action.id}_"
+            f"{action.execute_trade_date}"
+        )
+        try:
+            delivered = await self._was_delivered(key)
+        except _LogUnavailable:
+            return False
+        if not delivered:
+            if late:
+                acquired = await self._lot_acquired_date(action.user_id, action.symbol)
+                if acquired is None:
+                    return False  # 無法確認批次：不送、不取消
+                if acquired.isoformat() > action.created_trade_date:
+                    await self._cancel_exit_action(
+                        tick, action, "已非排程當時的持倉批次"
+                    )
+                    return True
+                # 先記下「今日有逾期出場卡」供 CC 賣出排除；寫不進去本輪不送
+                marker = late_exit_marker_key(
+                    action.user_id, action.symbol, tick.date_text
+                )
+                if not await save_kv_cache(marker, True):
+                    return False
+            decision = await self._send_action_card(
+                tick,
+                action,
+                card_obj=await self._action_card_for(
+                    tick, action, "逾期補發" if late else "排程執行", overdue=late
+                ),
+                kind="SCHEDULED_EXECUTION",
+                event_kind=EVENT_EXECUTION,
+                reason=f"排程動作 {action.action_kind} 執行",
+                dedup_key=key,
+            )
+            if not await self._settle_p0_send(action.user_id, key, decision):
+                return False
+            # 頻道關閉或被防火牆擋下時 `_settle_p0_send` 亦回 True：仍須確認送達
+            try:
+                if not await self._was_delivered(key):
+                    return False
+            except _LogUnavailable:
+                return False
+        await push_state.update_action_status(
+            action.id, push_state.ACTION_STATUS_EXECUTED
+        )
         return True
 
     # ── 第 5 項：尾盤核心與收盤後驗證的 −3x／通道 4／STO 評估 ───────────────

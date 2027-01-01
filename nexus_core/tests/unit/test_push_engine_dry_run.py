@@ -142,6 +142,17 @@ class Harness:
             if a.execute_trade_date == day and a.status in statuses
         ]
 
+    def _open_before(
+        self, mode: str, kind: str, before: str
+    ) -> list[push_state.ScheduledAction]:
+        return [
+            a
+            for a in sorted(self.actions.values(), key=lambda a: a.id)
+            if a.action_kind == kind
+            and a.execute_trade_date < before
+            and a.status in ("PENDING", "REMINDED")
+        ]
+
     async def _update_status(self, action_id: int, status: str) -> int:
         old = self.actions.get(action_id)
         if old is None:
@@ -388,10 +399,14 @@ def h() -> Generator[Harness, None, None]:
     ]
     # 去重鍵讀取放在最後啟動（不影響上面的索引）
     kv_patch = patch(f"{M}.get_kv_cache_or_raise", side_effect=harness._kv_get)
+    overdue_patch = patch.object(
+        push_state, "get_open_actions_before", side_effect=harness._open_before
+    )
     started: list[Any] = []
     try:
         started = [p.start() for p in patches]
         kv_patch.start()
+        overdue_patch.start()
         notify = started[-1]
 
         def _deliver(*args: Any, **kwargs: Any) -> Any:
@@ -421,6 +436,7 @@ def h() -> Generator[Harness, None, None]:
         }
         yield harness
     finally:
+        overdue_patch.stop()
         kv_patch.stop()
         for p in reversed(patches[: len(started)]):
             p.stop()
@@ -905,7 +921,10 @@ async def test_scheduled_exits_never_consume_circuit_breaker(h: Harness) -> None
 async def test_execution_cancels_when_position_gone(h: Harness) -> None:
     h.add_action(1)
     h.holdings[1] = []  # 已不再持有
-    await h.new_cog().run_tick(at(WED, 10, 0, 1))
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 10, 0, 1))
+    assert h.actions[1].status == push_state.ACTION_STATUS_REMINDED  # 單次不取消
+    await cog.run_tick(at(WED, 10, 5, 1))
     assert h.actions[1].status == push_state.ACTION_STATUS_CANCELLED
     row = h.log_entries("EXECUTION")[0]
     assert row["verdict"] == "INFO"
@@ -1713,6 +1732,7 @@ def test_module_writes_only_through_push_engine_state_writers() -> None:
         "has_long_stopout_any_mode",
         "get_cooldown",
         "get_actions_for_date",
+        "get_open_actions_before",
         "get_dry_run_log",
         "get_engine_positions",
         "get_active_sto_caps",
@@ -2807,6 +2827,7 @@ async def test_ch4_t3_post_close_schedules_and_still_held_cancels(
     await cog.run_tick(at(mon, 9, 55))
     assert len(h.log_entries("REMINDER")) == 1
     await cog.run_tick(at(mon, 10, 0))
+    await cog.run_tick(at(mon, 10, 5))
     assert h.actions[101].status == push_state.ACTION_STATUS_CANCELLED
     exec_rows = h.log_entries("EXECUTION")
     assert len(exec_rows) == 1
@@ -3598,3 +3619,171 @@ async def test_undelivered_regime_c_card_is_sent_once_after_restart(
     await cog.run_tick(at(WED, 11, 10))
     await h.new_cog().run_tick(at(WED, 11, 15))
     h.mocks["notify"].assert_awaited_once()
+
+
+# ── 清倉排程：單次讀不到持股不取消 ───────────────────────────────────
+def _ch4_action(h: Harness, **kwargs: Any) -> None:
+    h.add_action(1, symbol="NVDA", kind=push_state.ACTION_CH4_TIME_STOP, **kwargs)
+
+
+def _executions(h: Harness) -> int:
+    return sum(
+        "排程執行" in call.kwargs["embed"].title + call.kwargs["embed"].description
+        for call in h.mocks["notify"].await_args_list
+    )
+
+
+async def test_absent_once_then_reappears_sends_card(h: Harness) -> None:
+    _ch4_action(h)
+    h.holdings[1] = []
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 10, 0, 1))
+    assert h.actions[1].status == push_state.ACTION_STATUS_REMINDED
+    h.holdings[1] = [stock_row("NVDA", 10.0)]
+    await cog.run_tick(at(WED, 10, 5, 1))
+    assert h.actions[1].status == push_state.ACTION_STATUS_EXECUTED
+    assert _executions(h) == 1
+
+
+async def test_absent_retries_within_one_tick_count_once(h: Harness) -> None:
+    _ch4_action(h)
+    h.holdings[1] = []
+    cog = h.new_cog()
+    for _ in range(3):
+        await cog.run_tick(at(WED, 10, 0, 1))
+    assert h.actions[1].status == push_state.ACTION_STATUS_REMINDED
+
+
+async def test_holding_read_failure_never_counts_as_absent(h: Harness) -> None:
+    _ch4_action(h)
+    h.holdings[1] = []
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 10, 0, 1))
+    h.holdings[1] = RuntimeError("db")
+    await cog.run_tick(at(WED, 10, 5, 1))
+    assert h.actions[1].status == push_state.ACTION_STATUS_REMINDED
+
+
+LATE = "逾期未處理：原訂 2026-12-02"
+THU_ = date(2026, 12, 3)
+
+
+def _texts(h: Harness) -> list[str]:
+    return [
+        call.kwargs["embed"].title + call.kwargs["embed"].description
+        for call in h.mocks["notify"].await_args_list
+    ]
+
+
+def _late_cards(h: Harness) -> list[str]:
+    return [t for t in _texts(h) if LATE in t]
+
+
+async def _run(h: Harness, cog: Any, day: date, *minutes: int) -> None:
+    for minute in minutes:
+        await cog.run_tick(at(day, 10, minute))
+
+
+def _lot(acquired: str = "2026-11-01") -> dict[str, Any]:
+    return {**stock_row("NVDA", 10.0), "acquired_at": acquired}
+
+
+async def test_unconfirmed_row_is_resent_only_in_next_execution_window(
+    h: Harness,
+) -> None:
+    _ch4_action(h)
+    h.holdings[1] = []
+    cog = h.new_cog()
+    await cog.run_tick(at(WED, 10, 15))
+    h.holdings[1] = [_lot()]
+    await cog.run_tick(at(WED, 10, 30))
+    await cog.run_tick(at(THU_, 9, 30))
+    await cog.run_tick(at(THU_, 11, 0))
+    assert h.actions[1].status == push_state.ACTION_STATUS_PENDING
+    assert _late_cards(h) == []
+    await _run(h, h.new_cog(), THU_, 0, 5)
+    assert h.actions[1].status == push_state.ACTION_STATUS_EXECUTED
+    (card,) = _late_cards(h)
+    assert "今日 10:00" not in card
+
+
+async def test_channel_off_keeps_row_open_then_sends_late_card(h: Harness) -> None:
+    _ch4_action(h)
+    h.holdings[1] = [_lot()]
+    cog = h.new_cog()
+    notify = h.mocks["notify"]
+    notify.return_value = False  # 比照正式 notify：頻道關閉回 False、不寫去重鍵
+    with patch(f"{M}.is_channel_enabled", new=AsyncMock(return_value=False)):
+        await _run(h, cog, WED, 0, 5)
+    assert h.actions[1].status == push_state.ACTION_STATUS_REMINDED
+    notify.return_value = True
+    notify.reset_mock()
+    await _run(h, cog, THU_, 0, 5)
+    assert h.actions[1].status == push_state.ACTION_STATUS_EXECUTED
+    assert len(_late_cards(h)) == 1
+
+
+@pytest.mark.parametrize("holding", [[], [_lot("2026-12-03")]], ids=["gone", "new-lot"])
+async def test_late_row_cancelled_without_card(h: Harness, holding: Any) -> None:
+    _ch4_action(h)
+    h.holdings[1] = holding
+    await _run(h, h.new_cog(), THU_, 0, 5)
+    assert h.actions[1].status == push_state.ACTION_STATUS_CANCELLED
+    assert _late_cards(h) == []
+
+
+async def test_delivered_card_is_not_repeated_on_later_day(h: Harness) -> None:
+    _ch4_action(h)
+    h.holdings[1] = [_lot()]
+    h.delivered.add("push_live_action_execution_1_1_2026-12-02")
+    await _run(h, h.new_cog(), THU_, 0)
+    assert h.actions[1].status == push_state.ACTION_STATUS_EXECUTED
+    assert _late_cards(h) == []
+
+
+@pytest.mark.parametrize("newer", [False, True], ids=["too-old", "superseded"])
+async def test_old_or_superseded_row_closed_without_card(
+    h: Harness, newer: bool
+) -> None:
+    _ch4_action(h, execute=WED if newer else date(2026, 11, 20))
+    if newer:
+        h.add_action(
+            2, symbol="NVDA", kind=push_state.ACTION_BREAKDOWN_EXECUTE, execute=THU_
+        )
+    h.holdings[1] = [_lot()]
+    await _run(h, h.new_cog(), THU_, 0)
+    assert h.actions[1].status == push_state.ACTION_STATUS_CANCELLED
+    assert _late_cards(h) == []
+
+
+@pytest.mark.parametrize("executed_id", [1, 2], ids=["older-id", "newer-id"])
+async def test_executed_sibling_on_same_date_blocks_second_card(
+    h: Harness, executed_id: int
+) -> None:
+    for action_id, kind in (
+        (1, push_state.ACTION_CH4_TIME_STOP),
+        (2, push_state.ACTION_BREAKDOWN_EXECUTE),
+    ):
+        status = (
+            push_state.ACTION_STATUS_EXECUTED
+            if action_id == executed_id
+            else push_state.ACTION_STATUS_PENDING
+        )
+        h.add_action(action_id, symbol="NVDA", kind=kind, status=status)
+    h.holdings[1] = [_lot()]
+    await _run(h, h.new_cog(), THU_, 0)
+    assert h.actions[3 - executed_id].status == push_state.ACTION_STATUS_CANCELLED
+    assert _late_cards(h) == []
+
+
+async def test_one_failed_cancel_does_not_stop_other_executions(h: Harness) -> None:
+    _ch4_action(h, execute=date(2026, 11, 20))
+    h.add_action(2, symbol="AAPL", kind=push_state.ACTION_CH4_TIME_STOP, execute=THU_)
+    h.holdings[1] = [_lot(), stock_row("AAPL", 10.0)]
+    cog = h.new_cog()
+    with patch.object(
+        cog, "_cancel_exit_action", new=AsyncMock(side_effect=RuntimeError("db"))
+    ):
+        await _run(h, cog, THU_, 0)
+    assert h.actions[2].status == push_state.ACTION_STATUS_EXECUTED
+    assert h.actions[1].status == push_state.ACTION_STATUS_PENDING

@@ -372,11 +372,13 @@ async def test_disabled_channel_settles_without_looping(h: Harness, case: Case) 
     with patch(f"{M}.is_channel_enabled", new=AsyncMock(return_value=False)):
         for now in case.ticks:
             await cog.run_tick(now)
+    if case.name == "execution":
+        # 出場執行卡沒送出就不結案：窗內逐輪重試
+        assert h.actions[1].status == push_state.ACTION_STATUS_REMINDED
+        return
     assert len(_calls(h, case.key)) == 1
     if case.name == "reminder":
         assert h.actions[1].status == push_state.ACTION_STATUS_REMINDED
-    elif case.name == "execution":
-        assert h.actions[1].status == push_state.ACTION_STATUS_EXECUTED
     elif case.is_open is not _no_row:
         assert not await case.is_open(h, cog, case.ticks[2])
 
