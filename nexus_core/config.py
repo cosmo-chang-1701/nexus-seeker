@@ -136,25 +136,10 @@ X_IGNORE_OPTION_CACHE = (
     get_env_or_secret("X_IGNORE_OPTION_CACHE", "true").lower() == "true"
 )
 
-# GEX 牆突破／跌破推播開關 (預設開啟)：只關閉推播，錨點與事件的資料蒐集照常進行。
-WALL_BREAK_ALERT_ENABLED = (
-    get_env_or_secret("WALL_BREAK_ALERT_ENABLED", "true").lower() == "true"
-)
-
 # GEX 牆突破快速偵測開關 (預設開啟)：與 15m K 收盤對齊 (:03/:18/:33/:48 ET) 的
 # 輕量路徑，獨立於深度心跳；關閉後仍由 :10/:40 深度心跳偵測，判定門檻不變。
 WALL_BREAK_FAST_PASS_ENABLED = (
     get_env_or_secret("WALL_BREAK_FAST_PASS_ENABLED", "true").lower() == "true"
-)
-
-# 核心輪動卡總開關 (預設開啟)：關閉時停發新輪動卡，進場資金也不得賣出核心部位。
-CORE_ROTATION_CARDS_ENABLED = (
-    get_env_or_secret("CORE_ROTATION_CARDS_ENABLED", "true").lower() == "true"
-)
-
-# Tier 2 進場卡緊急關閉開關 (預設開啟)：關閉時不出卡、不記資金指令、不佔交易額度。
-TIER2_ENTRY_CARDS_ENABLED = (
-    get_env_or_secret("TIER2_ENTRY_CARDS_ENABLED", "true").lower() == "true"
 )
 
 # 基本面分析管線 (Fundamental Event Pipeline) 核心開關與前向乾跑標記

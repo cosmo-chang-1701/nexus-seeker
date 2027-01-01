@@ -8,7 +8,7 @@
 - 任一缺值、讀取失敗或逾時一律不出卡。逾時只涵蓋送卡前的評估，送卡流程不取消
   （避免 DM 已送出卻沒寫帳本）。
 - 每位使用者每輪最多送出 1 張 Tier 2 卡；狀態留在本物件內。
-- `config.TIER2_ENTRY_CARDS_ENABLED` 為緊急關閉開關：關閉時不出卡、不記資金指令、不佔額度。
+- 出卡與否只受 `/notif_settings` 的 `push_engine_p1_entry` 控制；未送達即撤銷資金指令與換倉額度。
 - `check_tier2_upgrade`：既有 Tier 2 持倉走通道 1 第二段加碼前的升級鎖（浮盈 ≥ +1R、體制 A
   積極模式、帳戶閘門、Tier 1 未滿、未排定清倉、最近收盤未破 8 EMA）；通道 1 只在體制 A 執行。
 """
@@ -22,7 +22,6 @@ from dataclasses import dataclass
 from datetime import date, timezone
 from typing import TYPE_CHECKING, Any, Optional
 
-import config
 from cogs.embed_builders.push_engine_embeds import build_push_p1_embed
 from cogs.trading.push_engine_ch1 import (
     CH1_ACCOUNT_TIMEOUT_SECONDS,
@@ -478,16 +477,6 @@ class Tier2EntryPhase:
             return
         if prepared is None:
             return
-        if not config.TIER2_ENTRY_CARDS_ENABLED:
-            await self._info(
-                tick,
-                user_id,
-                symbol,
-                ("Tier 2 進場卡開關關閉，不出卡",),
-                prepared.diag,
-            )
-            return
-
         evaluation = prepared.evaluation
         record = self.phases._entry_card_recorder(
             tick,

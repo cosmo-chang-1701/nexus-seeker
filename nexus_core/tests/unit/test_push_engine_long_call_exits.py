@@ -1,0 +1,849 @@
+"""Long Call 出場接線：同步、各規則推播、重送、排程、逾期與 fail-closed。
+
+沿用 `test_push_engine_dry_run` 的 Harness；狀態表用測試資料庫的真實讀寫，部位列與
+市場資料以替身提供。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Generator
+from datetime import date, datetime
+from types import SimpleNamespace
+from typing import Any, Optional
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from cogs.trading.push_engine_dry_run import PushEngineDryRunCog
+from database import long_call_state as lcs
+from database import push_engine_state as push_state
+from tests.unit.test_push_engine_dry_run import WED, Harness, at, h
+
+__all__ = ["h"]
+
+L = "cogs.trading.push_engine_long_call"
+MODE = push_state.MODE_DRY_RUN
+THU = date(2026, 12, 3)
+FRI = date(2026, 12, 4)
+MON = date(2026, 12, 7)
+EXPIRY = "2027-03-19"
+CODE = "NVDA 2027-03-19 C100"
+P0 = "push_engine_p0_risk"
+P2 = "push_engine_p2_watch"
+
+
+def row(
+    symbol: str = "NVDA",
+    strike: Any = 100.0,
+    qty: Any = 2,
+    premium: Any = 10.0,
+    expiry: str = EXPIRY,
+    opt_type: str = "CALL",
+    user_id: int = 1,
+    category: str = "SPECULATIVE",
+) -> dict[str, Any]:
+    return {
+        "id": 1,
+        "user_id": user_id,
+        "symbol": symbol,
+        "opt_type": opt_type,
+        "strike": strike,
+        "expiry": expiry,
+        "entry_price": premium,
+        "quantity": qty,
+        "category": category,
+    }
+
+
+class Market:
+    """部位列與市場資料替身。預設值下沒有任何出場規則成立。"""
+
+    def __init__(self, harness: Harness) -> None:
+        self.h = harness
+        self.rows: Any = [row()]
+        self.mark: Optional[float] = 10.0
+        self.spot: float = 100.0
+        self.quote_day: Optional[date] = None
+        self.wall: Optional[float] = 150.0
+        self.max_pain: Optional[float] = 100.0
+        self.momentum: Optional[float] = 1.0
+        self.now = at(WED, 11, 0)
+
+    def read_rows(self) -> list[dict[str, Any]]:
+        if isinstance(self.rows, Exception):
+            raise self.rows
+        return list(self.rows)
+
+    async def quote(self, symbol: str) -> dict[str, float]:
+        day = self.quote_day or self.now.date()
+        return {
+            "c": self.spot,
+            "t": datetime.combine(day, self.now.timetz()).timestamp(),
+        }
+
+    async def contract_mark(self, *_: Any) -> Optional[float]:
+        return self.mark
+
+    async def gex(self, symbol: str) -> dict[str, Any]:
+        return {} if self.wall is None else {"call_wall": self.wall}
+
+    async def pain(self, symbol: str, **_: Any) -> dict[str, Any]:
+        return {
+            "max_pain": self.max_pain,
+            "is_degraded": False,
+            "circuit_breaker_triggered": False,
+            "is_stale": False,
+        }
+
+    async def momentum_pair(self, *_: Any) -> Any:
+        return SimpleNamespace(d=self.momentum, d_prev=None)
+
+    async def tick(
+        self, cog: PushEngineDryRunCog, day: date, hour: int, minute: int, sec: int = 0
+    ) -> None:
+        self.now = at(day, hour, minute, sec)
+        await cog.run_tick(self.now)
+
+    async def verify(self, cog: PushEngineDryRunCog, day: date = WED) -> None:
+        for minute in (17, 22, 27):
+            await self.tick(cog, day, 16, minute, 30)
+
+    # ── 觀察 ──
+    def dms(self, channel: Optional[str] = None) -> list[str]:
+        texts = []
+        for call in self.h.mocks["notify"].await_args_list:
+            if channel is not None and call.args[2] != channel:
+                continue
+            embed = call.kwargs["embed"]
+            texts.append(f"{embed.title}\n{embed.description}")
+        return texts
+
+    def schedules(self) -> list[tuple[str, str, str]]:
+        return [
+            (c.args[2], c.args[3], c.args[6])
+            for c in self.h.mocks["schedule"].call_args_list
+        ]
+
+
+@pytest.fixture
+def m(h: Harness) -> Generator[Market, None, None]:
+    market = Market(h)
+    next_id = [0]
+
+    async def _schedule(
+        user_id: int,
+        mode: str,
+        symbol: str,
+        kind: str,
+        reason: Optional[str],
+        created: str,
+        execute: str,
+    ) -> bool:
+        if any(
+            (a.user_id, a.symbol, a.action_kind, a.execute_trade_date)
+            == (user_id, symbol, kind, execute)
+            for a in h.actions.values()
+        ):
+            return False
+        next_id[0] += 1
+        h.actions[next_id[0]] = push_state.ScheduledAction(
+            next_id[0],
+            user_id,
+            symbol,
+            kind,
+            reason,
+            created,
+            execute,
+            push_state.ACTION_STATUS_PENDING,
+        )
+        return True
+
+    h.mocks["schedule"].side_effect = _schedule
+    h.mocks["quote"].side_effect = market.quote
+    patches = [
+        patch(f"{L}.get_trade_positions_strict", side_effect=market.read_rows),
+        patch(f"{L}.load_contract_mark", side_effect=market.contract_mark),
+        patch(f"{L}.fetch_symbol_gex_metrics", side_effect=market.gex),
+        patch(f"{L}.get_unified_max_pain", side_effect=market.pain),
+        patch(f"{L}.load_daily_momentum_pair", side_effect=market.momentum_pair),
+        patch(
+            f"{L}.market_data_service.get_all_option_expiries",
+            new=AsyncMock(return_value=["2026-12-11", "2026-12-18"]),
+        ),
+    ]
+    for p in patches:
+        p.start()
+    try:
+        yield market
+    finally:
+        for p in reversed(patches):
+            p.stop()
+
+
+async def seed_card(
+    strike: float = 100.0, sent: str = "2026-12-01", line: float = 90.0
+) -> None:
+    assert await lcs.add_pending_card(
+        1,
+        MODE,
+        f"NVDA {EXPIRY} C{strike:g}",
+        "NVDA",
+        EXPIRY,
+        strike,
+        sent_trade_date=sent,
+        card_contracts=2,
+        card_premium=10.0,
+        invalidation_line=line,
+        line_source="FLIP",
+    )
+
+
+def states() -> list[lcs.LongCallState]:
+    return lcs.get_open_long_calls(1, MODE)
+
+
+# ── 各規則觸發 ───────────────────────────────────────────────────────
+@pytest.mark.parametrize(
+    "setup,needle,scheduled",
+    [
+        ({"mark": 5.0}, "硬停損", True),
+        ({"rows": [row(expiry="2026-12-18")]}, "時間停損：剩餘 DTE", False),
+        ({"rows": [row(expiry="2026-12-28")], "momentum": -1.0}, "軟時間停損", False),
+        ({"mark": 16.0}, "分批止盈", False),
+        ({"mark": 21.0}, "全數止盈", False),
+        ({"wall": 100.0}, "CallWall", False),
+        ({"max_pain": 80.0}, "Max Pain 過熱", False),
+    ],
+)
+async def test_each_rule_sends_p0_for_card_position(
+    m: Market, setup: dict[str, Any], needle: str, scheduled: bool
+) -> None:
+    for key, value in setup.items():
+        setattr(m, key, value)
+    expiry = m.rows[0]["expiry"]
+    assert await lcs.add_pending_card(
+        1,
+        MODE,
+        f"NVDA {expiry} C100",
+        "NVDA",
+        expiry,
+        100.0,
+        sent_trade_date="2026-12-01",
+        card_contracts=2,
+        card_premium=10.0,
+        invalidation_line=90.0,
+        line_source="FLIP",
+    )
+    await m.tick(m.h.new_cog(), WED, 11, 0)
+    (text,) = m.dms(P0)
+    assert "P0 Long Call 出場" in text and needle in text
+    assert bool(m.schedules()) is scheduled
+    if scheduled:
+        assert m.schedules() == [
+            (f"NVDA {expiry} C100", push_state.ACTION_LONG_CALL_CLOSE, "2026-12-03")
+        ]
+
+
+async def test_structure_break_only_on_post_close_verify(m: Market) -> None:
+    await seed_card()
+    m.spot = 85.0
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    assert m.dms() == [] and m.schedules() == []  # 盤中 UNKNOWN 不推播
+    await m.verify(cog)
+    (text,) = m.dms(P0)
+    assert "結構失效" in text
+    (action,) = m.h.actions.values()  # 三輪驗證只排一次、只發一張
+    assert (action.symbol, action.action_kind, action.execute_trade_date) == (
+        CODE,
+        push_state.ACTION_LONG_CALL_CLOSE,
+        "2026-12-03",
+    )
+
+
+async def test_stale_quote_is_not_a_close_price(m: Market) -> None:
+    await seed_card()
+    m.spot, m.quote_day = 85.0, date(2026, 12, 1)
+    await m.verify(m.h.new_cog())
+    assert m.dms(P0) == [] and m.schedules() == []
+    (notice,) = m.dms(P2)
+    assert "收盤價" in notice
+
+
+# ── 重送與隔日 ───────────────────────────────────────────────────────
+async def test_retry_until_delivered_then_next_day_again(m: Market) -> None:
+    await seed_card()
+    m.mark = 21.0
+    notify = m.h.mocks["notify"]
+    notify.return_value = False
+    cog = m.h.new_cog()
+    with patch(
+        "cogs.trading.push_engine_dry_run.is_channel_enabled",
+        new=AsyncMock(return_value=True),
+    ):
+        await m.tick(cog, WED, 11, 0)
+        await m.tick(cog, WED, 11, 5)  # 未送達：下一輪即重試
+        assert notify.await_count == 2
+        notify.return_value = True
+        await m.tick(cog, WED, 11, 10)
+        await m.tick(cog, WED, 11, 45)
+        assert notify.await_count == 3  # 送達後不重送
+        await m.tick(cog, THU, 11, 0)
+        assert notify.await_count == 4  # 隔日仍持有再發
+
+
+async def test_exits_ignore_all_entry_locks(m: Market) -> None:
+    await seed_card()
+    m.mark = 21.0
+    m.h.stopout = True
+    block = SimpleNamespace(reason="逃生閥啟動")
+    with (
+        patch("services.mdd_guard_service.is_red_lockout_active", return_value=True),
+        patch(
+            "services.escape_valve_service.get_escape_valve_entry_block",
+            new=AsyncMock(return_value=block),
+        ),
+    ):
+        await m.tick(m.h.new_cog(), WED, 9, 35)
+    assert len([t for t in m.dms(P0) if "Long Call 出場" in t]) == 1
+
+
+async def test_evaluation_throttled_to_30_minutes(m: Market) -> None:
+    await seed_card()
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    m.mark = 21.0
+    await m.tick(cog, WED, 11, 10)
+    assert m.dms() == []
+    await m.tick(cog, WED, 11, 30)
+    assert len(m.dms(P0)) == 1
+
+
+# ── 分批 ─────────────────────────────────────────────────────────────
+async def test_partial_recorded_only_after_delivery(m: Market) -> None:
+    await seed_card()
+    m.mark = 16.0
+    notify = m.h.mocks["notify"]
+    notify.return_value = False
+    cog = m.h.new_cog()
+    with patch(
+        "cogs.trading.push_engine_dry_run.is_channel_enabled",
+        new=AsyncMock(return_value=True),
+    ):
+        await m.tick(cog, WED, 11, 0)
+        assert states()[0].partial_notified_date is None
+        notify.return_value = True
+        await m.tick(cog, WED, 11, 5)
+    assert states()[0].partial_notified_date == WED.isoformat()
+    sent = notify.await_count
+    await m.tick(cog, THU, 11, 0)
+    assert notify.await_count == sent  # 已分批不再建議
+
+
+async def test_partial_not_recorded_when_channel_off(m: Market) -> None:
+    await seed_card()
+    m.mark = 16.0
+    m.h.mocks["notify"].return_value = False
+    with patch(
+        "cogs.trading.push_engine_dry_run.is_channel_enabled",
+        new=AsyncMock(return_value=False),
+    ):
+        await m.tick(m.h.new_cog(), WED, 11, 0)
+    assert states()[0].partial_notified_date is None
+
+
+async def test_reduced_contracts_count_as_partial_taken(m: Market) -> None:
+    await seed_card()
+    m.rows = [row(qty=4)]
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    m.rows, m.mark = [row(qty=2)], 16.0
+    await m.tick(cog, WED, 11, 30)
+    assert m.dms() == []
+
+
+# ── 舊部位／狀態同步 ─────────────────────────────────────────────────
+async def test_observed_position_gets_daily_p2_only(m: Market) -> None:
+    m.mark = 5.0
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    await m.tick(cog, WED, 11, 30)
+    assert m.dms(P0) == [] and m.schedules() == []
+    (text,) = m.dms(P2)
+    assert "出場提醒" in text
+    (state,) = states()
+    assert state.source == "OBSERVED" and state.invalidation_line is None
+    await m.tick(cog, THU, 11, 0)
+    assert len(m.dms(P2)) == 2
+
+
+async def test_hedge_call_is_ignored(m: Market) -> None:
+    m.rows, m.mark = [row(category="HEDGE")], 5.0
+    await m.tick(m.h.new_cog(), WED, 11, 0)
+    assert m.dms() == [] and states() == []
+
+
+async def test_pending_card_takes_different_strike_and_keeps_line(m: Market) -> None:
+    await seed_card(strike=110.0, line=91.0)
+    m.rows = [row(strike=100.0)]
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    (state,) = states()
+    assert (state.status, state.contract, state.strike) == ("OPEN", CODE, 100.0)
+    assert state.invalidation_line == 91.0 and state.initial_contracts == 2
+    await m.tick(cog, THU, 11, 0)
+    assert states()[0].invalidation_line == 91.0
+
+
+async def test_pending_outside_window_is_not_attributed(m: Market) -> None:
+    await seed_card(strike=110.0, sent="2026-11-27")
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    assert {s.source for s in states()} == {"CARD", "OBSERVED"}
+    await m.tick(cog, WED, 11, 5)  # 第 2 次確認不存在才結案
+    assert [s.source for s in states()] == ["OBSERVED"]
+
+
+async def test_pending_inside_window_stays(m: Market) -> None:
+    await seed_card(sent=WED.isoformat())
+    m.rows = []
+    cog = m.h.new_cog()
+    for minute in (0, 5, 10):
+        await m.tick(cog, WED, 11, minute)
+    assert [s.status for s in states()] == ["PENDING"]
+
+
+async def test_mark_open_failure_keeps_line_and_card_path(m: Market) -> None:
+    await seed_card(strike=110.0)
+    m.mark = 21.0
+    with patch.object(lcs, "mark_open", side_effect=RuntimeError("db")):
+        await m.tick(m.h.new_cog(), WED, 11, 0)
+    assert len(m.dms(P0)) == 1
+    assert [s.status for s in states()] == ["PENDING"]  # 不另建 OBSERVED
+
+
+async def test_close_needs_two_successful_syncs(m: Market) -> None:
+    await seed_card()
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    m.rows = []
+    await m.tick(cog, WED, 11, 5)
+    m.rows = RuntimeError("db")
+    await m.tick(cog, WED, 11, 10)
+    assert len(states()) == 1
+    m.rows = []
+    await m.tick(cog, WED, 11, 15)
+    assert states() == []
+
+
+async def test_unparsed_row_is_not_absence(m: Market) -> None:
+    await seed_card()
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    m.rows = [row(premium=None)]
+    for minute in (5, 10, 15):
+        await m.tick(cog, WED, 11, minute)
+    assert len(states()) == 1
+
+
+# ── 讀取失敗 ─────────────────────────────────────────────────────────
+async def test_position_read_failure_keeps_data_and_notifies(m: Market) -> None:
+    await seed_card()
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    await push_state.schedule_action(
+        1,
+        MODE,
+        CODE,
+        push_state.ACTION_LONG_CALL_CLOSE,
+        "硬停損",
+        "2026-12-01",
+        WED.isoformat(),
+    )
+    m.rows = RuntimeError("db")
+    await m.tick(cog, WED, 10, 2)
+    assert [a.status for a in m.h.actions.values()] == ["PENDING"]
+    await m.tick(cog, WED, 16, 17, 30)
+    assert m.dms(P2) == []  # 非最後一輪只記警告
+    await m.tick(cog, WED, 16, 27, 30)
+    (notice,) = m.dms(P2)
+    assert CODE in notice and "讀取失敗" in notice
+    assert len(states()) == 1
+
+
+async def test_state_read_failure_still_reminds(m: Market) -> None:
+    await seed_card()
+    m.mark = 5.0
+    with patch.object(lcs, "get_open_long_calls", side_effect=RuntimeError("db")):
+        await m.tick(m.h.new_cog(), WED, 11, 0)
+    assert m.dms(P0) == []
+    assert len(m.dms(P2)) == 1
+
+
+# ── 排程提醒／執行／逾期 ─────────────────────────────────────────────
+async def test_reminder_and_execution_cards(m: Market) -> None:
+    await seed_card()
+    m.mark = 5.0
+    m.rows = [row(), row(strike=120.0, qty=-1)]
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    assert "有賣出 Call" in m.dms(P0)[0]
+    await m.tick(cog, THU, 9, 57)
+    assert m.h.actions[1].status == "REMINDED"
+    reminder = [t for t in m.dms(P0) if "排程提醒" in t]
+    assert len(reminder) == 1 and "有賣出 Call" in reminder[0]
+    await m.tick(cog, THU, 10, 2)
+    assert m.h.actions[1].status == "EXECUTED"
+    assert len([t for t in m.dms(P0) if "排程執行" in t]) == 1
+
+
+async def test_action_cancelled_when_position_gone(m: Market) -> None:
+    await seed_card()
+    m.mark = 5.0
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    m.rows = []
+    await m.tick(cog, THU, 9, 57)
+    assert m.h.actions[1].status == "PENDING"  # 提醒階段不取消
+    assert not [t for t in m.dms(P0) if "排程提醒" in t]
+    await m.tick(cog, THU, 10, 2)
+    assert m.h.actions[1].status == "CANCELLED"
+    assert not [t for t in m.dms(P0) if "排程執行" in t]
+
+
+async def test_action_unchanged_and_retried_when_unknown(m: Market) -> None:
+    await seed_card()
+    m.mark = 5.0
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    m.rows = RuntimeError("db")
+    await m.tick(cog, THU, 10, 2)
+    assert m.h.actions[1].status == "PENDING"
+    m.rows = [row()]
+    await m.tick(cog, THU, 10, 7)
+    assert m.h.actions[1].status == "EXECUTED"
+
+
+async def test_missed_execution_window_resends_daily(m: Market) -> None:
+    await seed_card()
+    m.mark = 5.0
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    m.mark = 10.0  # 規則不再觸發，僅剩逾期排程
+    await m.tick(cog, FRI, 11, 0)
+    await m.tick(cog, FRI, 11, 5)
+    overdue = [t for t in m.dms(P0) if "逾期未處理" in t]
+    assert len(overdue) == 1
+    await m.tick(cog, MON, 11, 0)
+    assert len([t for t in m.dms(P0) if "逾期未處理" in t]) == 2
+    m.rows = []
+    await m.tick(cog, date(2026, 12, 8), 11, 0)
+    assert m.h.actions[1].status == "PENDING"  # 單次讀不到不取消
+    await m.tick(cog, date(2026, 12, 8), 11, 5)
+    assert m.h.actions[1].status == "CANCELLED"
+
+
+# ── 盤後彙整 ─────────────────────────────────────────────────────────
+async def test_notice_lists_missing_inputs_once(m: Market) -> None:
+    m.mark = None
+    cog = m.h.new_cog()
+    await m.verify(cog)
+    (notice,) = m.dms(P2)
+    assert "權利金報價" in notice and "失效線" in notice and CODE in notice
+
+
+async def test_notice_skips_wall_and_max_pain_only_gaps(m: Market) -> None:
+    await seed_card()
+    m.wall, m.max_pain = None, None
+    await m.verify(m.h.new_cog())
+    assert m.dms() == []
+
+
+async def test_undelivered_immediate_close_is_scheduled_once(m: Market) -> None:
+    await seed_card()
+    m.mark = 21.0
+    m.h.mocks["notify"].return_value = False
+    with patch(
+        "cogs.trading.push_engine_dry_run.is_channel_enabled",
+        new=AsyncMock(return_value=True),
+    ):
+        cog = m.h.new_cog()
+        await m.tick(cog, WED, 16, 17, 30)  # 第一輪驗證即排程
+        assert action_rows(m) == [("2026-12-03", "PENDING")]
+        await m.tick(cog, WED, 16, 22, 30)
+    assert action_rows(m) == [("2026-12-03", "PENDING")]
+
+
+async def test_schedule_failure_still_sends_and_retries(m: Market) -> None:
+    await seed_card()
+    m.mark = 5.0
+    ok = m.h.mocks["schedule"].side_effect
+    m.h.mocks["schedule"].side_effect = RuntimeError("db")
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    assert len(m.dms(P0)) == 1 and m.h.actions == {}
+    m.h.mocks["schedule"].side_effect = ok
+    await m.tick(cog, WED, 11, 5)
+    assert len(m.h.actions) == 1 and len(m.dms(P0)) == 1
+
+
+async def test_phase_runs_right_after_execution(m: Market) -> None:
+    order: list[str] = []
+    cog = m.h.new_cog()
+
+    def _spy(name: str) -> Any:
+        async def _run(tick: Any) -> None:
+            order.append(name)
+
+        return _run
+
+    for name in [n for n in dir(cog) if n.startswith("_phase_")]:
+        setattr(cog, name, _spy(name))
+    await m.tick(cog, WED, 10, 2)
+    index = order.index("_phase_long_call_exits")
+    assert order[index - 1] == "_phase_execution"
+
+
+# ── 排程執行日不重複排程 ─────────────────────────────────────────────
+def action_rows(m: Market) -> list[tuple[str, str]]:
+    return [(a.execute_trade_date, a.status) for a in m.h.actions.values()]
+
+
+async def test_execution_day_sequence_has_no_next_day_card(m: Market) -> None:
+    await seed_card()
+    m.mark = 5.0
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    assert len(m.dms(P0)) == 1
+    assert action_rows(m) == [("2026-12-03", "PENDING")]
+    await m.tick(cog, THU, 9, 32)
+    assert len(m.dms(P0)) == 1
+    assert action_rows(m) == [("2026-12-03", "PENDING")]
+    await m.tick(cog, THU, 9, 57)
+    await m.tick(cog, THU, 10, 2)
+    await m.tick(cog, THU, 10, 7)
+    texts = m.dms(P0)
+    assert len(texts) == 3
+    assert "Long Call 出場" in texts[0]
+    assert "[排程提醒]" in texts[1] and "[排程執行]" in texts[2]
+    assert action_rows(m) == [("2026-12-03", "EXECUTED")]
+    await m.tick(cog, THU, 10, 22)  # 窗結束仍持有：再發並排次日
+    assert len(m.dms(P0)) == 4 and "Long Call 出場" in m.dms(P0)[3]
+    assert action_rows(m) == [
+        ("2026-12-03", "EXECUTED"),
+        ("2026-12-04", "PENDING"),
+    ]
+
+
+async def test_schedule_read_failure_is_not_no_schedule(m: Market) -> None:
+    await seed_card()
+    m.mark = 5.0
+    cog = m.h.new_cog()
+    with patch.object(
+        push_state, "get_actions_for_date", side_effect=RuntimeError("db")
+    ):
+        await m.tick(cog, WED, 9, 35)
+    assert m.dms() == [] and m.h.actions == {}
+    await m.tick(cog, WED, 9, 40)
+    assert len(m.dms(P0)) == 1 and len(m.h.actions) == 1
+
+
+async def test_cancelled_row_is_revived_when_rule_fires_again(m: Market) -> None:
+    await seed_card()
+    m.mark = 5.0
+    m.h.actions[99] = push_state.ScheduledAction(
+        99,
+        1,
+        CODE,
+        push_state.ACTION_LONG_CALL_CLOSE,
+        None,
+        WED.isoformat(),
+        THU.isoformat(),
+        push_state.ACTION_STATUS_CANCELLED,
+    )
+    await m.tick(m.h.new_cog(), WED, 11, 0)
+    assert action_rows(m) == [("2026-12-03", "PENDING")]
+
+
+# ── 未送達的決策保留重送 ─────────────────────────────────────────────
+def channel_on() -> Any:
+    return patch(
+        "cogs.trading.push_engine_dry_run.is_channel_enabled",
+        new=AsyncMock(return_value=True),
+    )
+
+
+@pytest.mark.parametrize("mark,needle", [(10.0, "CallWall"), (16.0, "分批止盈")])
+async def test_undelivered_survives_unknown(
+    m: Market, mark: float, needle: str
+) -> None:
+    await seed_card()
+    m.mark = mark
+    if needle == "CallWall":
+        m.wall = 100.0
+    notify = m.h.mocks["notify"]
+    notify.return_value = False
+    cog = m.h.new_cog()
+    with channel_on():
+        await m.tick(cog, WED, 11, 0)
+        m.mark, m.wall = None, None  # 下一輪 UNKNOWN
+        await m.tick(cog, WED, 11, 5)
+        assert notify.await_count == 2
+        notify.return_value = True
+        await m.tick(cog, WED, 11, 10)
+        await m.tick(cog, WED, 11, 15)
+    assert notify.await_count == 3
+    assert needle in m.dms(P0)[-1]
+    if needle == "分批止盈":
+        assert states()[0].partial_notified_date == WED.isoformat()
+
+
+async def test_undelivered_survives_hold(m: Market) -> None:
+    await seed_card()
+    m.wall = 100.0
+    notify = m.h.mocks["notify"]
+    notify.return_value = False
+    cog = m.h.new_cog()
+    with channel_on():
+        await m.tick(cog, WED, 16, 17, 30)
+        m.wall = 150.0  # 全部資料齊全且無觸發：HOLD
+        notify.return_value = True
+        await m.tick(cog, WED, 16, 22, 30)
+        await m.tick(cog, WED, 16, 27, 30)
+    assert notify.await_count == 2
+    assert "CallWall" in m.dms(P0)[-1]
+    # 第一輪未送達即已排次日，不等最後一輪
+    assert action_rows(m) == [("2026-12-03", "PENDING")]
+
+
+async def test_undelivered_resent_when_positions_unreadable(m: Market) -> None:
+    await seed_card()
+    m.mark = 21.0
+    notify = m.h.mocks["notify"]
+    notify.return_value = False
+    cog = m.h.new_cog()
+    with channel_on():
+        await m.tick(cog, WED, 11, 0)
+        m.rows = RuntimeError("db")
+        notify.return_value = True
+        await m.tick(cog, WED, 11, 5)
+    assert notify.await_count == 2
+
+
+@pytest.mark.parametrize("ending", ["gone", "channel_off", "next_day"])
+async def test_undelivered_dropped(m: Market, ending: str) -> None:
+    await seed_card()
+    m.mark = 21.0
+    notify = m.h.mocks["notify"]
+    notify.return_value = False
+    cog = m.h.new_cog()
+    with channel_on():
+        await m.tick(cog, WED, 11, 0)
+    m.mark = 10.0
+    enabled = ending != "channel_off"
+    with patch(
+        "cogs.trading.push_engine_dry_run.is_channel_enabled",
+        new=AsyncMock(return_value=enabled),
+    ):
+        if ending == "gone":
+            m.rows = []
+        day = THU if ending == "next_day" else WED
+        await m.tick(cog, day, 11, 5)
+        sent = notify.await_count
+        await m.tick(cog, day, 11, 10)
+    assert notify.await_count == sent == (2 if ending == "channel_off" else 1)
+
+
+async def test_state_unknown_is_not_marked_evaluated(m: Market) -> None:
+    await seed_card()
+    m.mark = 5.0
+    cog = m.h.new_cog()
+    with patch.object(lcs, "get_open_long_calls", side_effect=RuntimeError("db")):
+        await m.tick(cog, WED, 11, 0)
+    await m.tick(cog, WED, 11, 5)
+    assert len(m.dms(P2)) == 1 and len(m.dms(P0)) == 1
+
+
+async def test_unavailable_call_wall_is_logged(
+    m: Market, caplog: pytest.LogCaptureFixture
+) -> None:
+    await seed_card()
+    m.wall = None
+    with caplog.at_level("WARNING"):
+        await m.tick(m.h.new_cog(), WED, 11, 0)
+    assert "CallWall 不可用" in caplog.text
+
+
+# ── NaN 與多使用者 ───────────────────────────────────────────────────
+async def test_nan_mark_triggers_nothing_and_is_reported(m: Market) -> None:
+    await seed_card()
+    m.mark = float("nan")
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    assert m.dms() == [] and m.schedules() == []
+    await m.verify(cog)
+    (notice,) = m.dms(P2)
+    assert "權利金報價" in notice and m.dms(P0) == []
+
+
+def recipients(m: Market) -> list[tuple[int, str]]:
+    return [(c.args[1], c.args[2]) for c in m.h.mocks["notify"].await_args_list]
+
+
+async def test_users_are_isolated(m: Market) -> None:
+    await seed_card()  # 只有使用者 1 有卡
+    m.mark = 5.0
+    m.rows = [row(), row(user_id=2), row(user_id=2, strike=120.0, qty=-1)]
+    cog = m.h.new_cog()
+    await m.tick(cog, WED, 11, 0)
+    assert recipients(m) == [(1, P0), (2, P2)]
+    one, two = (
+        c.kwargs["embed"].description for c in m.h.mocks["notify"].await_args_list
+    )
+    assert "有賣出 Call" not in one and "有賣出 Call" in two
+    assert [a.user_id for a in m.h.actions.values()] == [1]
+    # 使用者 2 的部位與壞列不影響使用者 1 的結案判定
+    m.rows = [row(user_id=2), row(user_id=2, premium=None)]
+    await m.tick(cog, WED, 11, 5)
+    await m.tick(cog, WED, 11, 10)
+    assert states() == []
+    assert len(lcs.get_open_long_calls(2, MODE)) == 1
+
+
+async def test_one_users_failed_delivery_does_not_block_another(m: Market) -> None:
+    await seed_card()
+    m.mark = 21.0
+    m.rows = [row(), row(user_id=2)]
+    notify = m.h.mocks["notify"]
+    base = notify.side_effect
+    failing = {1}
+
+    def _deliver(*args: Any, **kwargs: Any) -> Any:
+        if args[1] in failing:
+            return False
+        return base(*args, **kwargs)
+
+    notify.side_effect = _deliver
+    cog = m.h.new_cog()
+    with channel_on():
+        await m.tick(cog, WED, 11, 0)
+        failing.clear()
+        await m.tick(cog, WED, 11, 5)
+    assert recipients(m) == [(1, P0), (2, P2), (1, P0)]
+
+
+async def test_single_absent_read_keeps_undelivered_card(m: Market) -> None:
+    await seed_card()
+    m.mark = 21.0
+    notify = m.h.mocks["notify"]
+    notify.return_value = False
+    cog = m.h.new_cog()
+    with channel_on():
+        await m.tick(cog, WED, 11, 0)
+        m.rows, m.mark = [], 10.0
+        notify.return_value = True
+        await m.tick(cog, WED, 11, 5)
+        assert notify.await_count == 1
+        m.rows = [row()]
+        await m.tick(cog, WED, 11, 10)
+    assert notify.await_count == 2

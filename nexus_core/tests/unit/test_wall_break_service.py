@@ -694,7 +694,7 @@ async def test_symbol_evaluated_once_for_n_users() -> None:
     ev = make_eval()
     with env(intraday=df) as e, patch(
         "services.notification_dispatcher.notify", new=sent
-    ), patch("config.WALL_BREAK_ALERT_ENABLED", True):
+    ):
         for uid in (1, 2, 3):
             await pipe._dispatch_wall_break_alerts(uid, "NVDA", ev)
     assert e.calls["15m"] == 1

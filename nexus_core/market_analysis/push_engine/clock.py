@@ -29,6 +29,8 @@ FIRST_ROUND_EXECUTION_WINDOW_ET = EtWindow(
     time(10, 0), time(10, 15), "首輪例行限價執行期"
 )
 MOMENTUM_GAP_WINDOW_ET = EtWindow(time(10, 15), time(11, 30), "動能缺口期")
+# Long Call P1 新倉進場窗：落在動能缺口期內，靜默防火牆僅對該通道開例外
+LONG_CALL_ENTRY_ET_WINDOW = EtWindow(time(10, 45), time(11, 15), "Long Call 進場窗")
 CONFIRMATION_WINDOW_ET = EtWindow(time(11, 30), time(15, 20), "確認期")
 TAIL_WINDOW_ET = EtWindow(time(15, 20), time(15, 40), "尾盤期")
 

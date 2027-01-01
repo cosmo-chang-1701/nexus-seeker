@@ -5,7 +5,7 @@
 核心輪動卡與 BOXX 歸集卡由 `cogs/trading/push_engine_core_rotation.py` 單一派發（每位使用者
 一次決策只出其中一張）：體制 A／B 在 10:00 執行視窗、體制 C 在正規盤任一輪；排在出場階段之後、
 進場掃描之前，讓 P0 出場先行、進場看得到當日輪動紀錄與資金指令帳本。同一階段先記錄盤中體制 C
-日期（寫入失敗不影響出卡；`CORE_ROTATION_CARDS_ENABLED` 關閉時仍照常記錄）。
+日期（寫入失敗不影響出卡；使用者關閉輪動卡通知頻道時仍照常記錄）。
 每個決策都經過靜默防火牆，即時私訊透過 `services.notification_dispatcher.notify()`
 依使用者 `/notif_settings` 頻道開關派發；決策連同卡片內容一律寫入
 `push_engine_dry_run_log`（保留 90 天）。日誌列只代表決策過，不代表已送達：出場類去重
@@ -96,6 +96,7 @@ from cogs.trading.push_engine_gap_stop import (
     GapStopPhase,
     freeze_washout_protection,
 )
+from cogs.trading.push_engine_long_call import LongCallPhase
 from cogs.trading.push_engine_profit_space import ProfitSpacePhase
 from database import gap_stop_state
 from database import push_engine_state as push_state
@@ -787,6 +788,7 @@ class PushEngineDryRunCog(commands.Cog):
         self._cc_sell = CcSellPhase(self)
         self._profit_space = ProfitSpacePhase(self)
         self._gap_stop = GapStopPhase(self)
+        self._long_call = LongCallPhase(self)
         # (日期, 使用者, 標的) → 本日出場檢核結論：True＝已評估且不出場；False＝出場或處置。
         # 未寫入＝尚未評估完成，部分停利建議須等待
         self._tier1_ema_clear: BoundedCache = BoundedCache(max_size=1024)
@@ -896,12 +898,14 @@ class PushEngineDryRunCog(commands.Cog):
                 self._phase_ch4,
                 self._phase_reminder,
                 self._phase_execution,
+                self._phase_long_call_exits,
                 self._phase_tail,
                 self._phase_verify,
                 # 排在出場之後、進場之前：進場要看得到當日輪動紀錄與資金帳本
                 self._phase_core_rotation,
                 self._phase_ch1,
                 self._phase_cc_sell,
+                self._phase_long_call_entry,
                 self._phase_opex_archive,
                 self._phase_opex_reeval,
             )
@@ -1041,6 +1045,13 @@ class PushEngineDryRunCog(commands.Cog):
 
     async def _phase_cc_sell(self, tick: _Tick) -> None:
         await self._cc_sell.run(tick)
+
+    # ── Long Call 進出場（實作在 push_engine_long_call）──────────────
+    async def _phase_long_call_exits(self, tick: _Tick) -> None:
+        await self._long_call.run_exits(tick)
+
+    async def _phase_long_call_entry(self, tick: _Tick) -> None:
+        await self._long_call.run_entry(tick)
 
     async def _phase_opex_archive(self, tick: _Tick) -> None:
         await self._ch1.phase_opex_archive(tick)
@@ -2647,6 +2658,11 @@ class PushEngineDryRunCog(commands.Cog):
                             reason=f"排程動作 {action.action_kind} 預執行提醒",
                             dedup_key=None,
                         )
+                elif action.action_kind == push_state.ACTION_LONG_CALL_CLOSE:
+                    if not await self._long_call.deliver_action(
+                        tick, action, "REMINDER"
+                    ):
+                        failures += 1
                 elif not await self._deliver_action_card(
                     tick,
                     action,
@@ -2812,6 +2828,8 @@ class PushEngineDryRunCog(commands.Cog):
         self, tick: _Tick, action: push_state.ScheduledAction
     ) -> bool:
         """執行一筆排程動作；回傳 False 代表卡片未確認送達、視窗內須重試。"""
+        if action.action_kind == push_state.ACTION_LONG_CALL_CLOSE:
+            return await self._long_call.deliver_action(tick, action, "EXECUTE")
         if action.action_kind in (
             push_state.ACTION_MINUS3X_LIQUIDATE,
             push_state.ACTION_CH4_TIME_STOP,
@@ -3476,6 +3494,7 @@ class PushEngineDryRunCog(commands.Cog):
             await self._ch4_verify_node(tick)
             await self._pos_verify_node(tick)
             await self._sto_post_close_node(tick)
+            await self._long_call.run_verify(tick)
             # 排在所有出場檢核之後
             await self._profit_space.run(tick)
 

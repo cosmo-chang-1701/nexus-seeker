@@ -29,7 +29,7 @@ from market_analysis.hy_oas_throttle import (
     effective_throttle_tier,
     tier_badge,
 )
-from market_analysis.push_engine.clock import to_et
+from market_analysis.push_engine.clock import LONG_CALL_ENTRY_ET_WINDOW, to_et
 from market_analysis.push_engine.silence_gate import (
     CASH_SCENARIO_NON_CH4_CAP,
     DAILY_CIRCUIT_BREAKER_MAX_TRADES,
@@ -84,8 +84,12 @@ LONG_CALL_WALL_MIN_ROOM_PCT: float = (
 )
 
 # ── 進場窗（PRE_CALIBRATION D-S6-4，待使用者決策）──────────────────────
-# 與 clock.MOMENTUM_GAP_WINDOW_ET（10:15–11:30）重疊；靜默防火牆不在本 leaf 處理。
-LONG_CALL_ENTRY_WINDOW_ET: tuple[time, time] = (time(10, 45), time(11, 15))
+# 時間值以 clock.LONG_CALL_ENTRY_ET_WINDOW 為單一來源；與動能缺口期（10:15–11:30）
+# 重疊，靜默防火牆的通道例外在 silence_gate 處理，不在本 leaf。
+LONG_CALL_ENTRY_WINDOW_ET: tuple[time, time] = (
+    LONG_CALL_ENTRY_ET_WINDOW.start,
+    LONG_CALL_ENTRY_ET_WINDOW.end,
+)
 
 Tier = Literal["FULL", "HALF", "CLOSED"]
 

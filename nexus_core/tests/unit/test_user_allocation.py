@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any, Optional
 
-import config
 import pytest
 from database.connection import execute_write_async
 from database.core_rotation_state import CoreRotationRecord
@@ -187,17 +186,6 @@ async def test_fund_entry_unreadable_record_refused(src: Sources) -> None:
         src.record = CoreRotationRecord(UID, TODAY, "k", "B", "CLAIMED", False, raw)
         plan = _fund(await _allocation(), _account(), 1_000.0)
         assert not plan.ok and plan.reasons == ("今日輪動紀錄無法解析",)
-
-
-async def test_kill_switch_stops_core_sale_funding(
-    src: Sources, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    allocation = await _allocation()
-    assert _fund(allocation, _account(), 50_000.0).ok
-    monkeypatch.setattr(config, "CORE_ROTATION_CARDS_ENABLED", False)
-    assert not _fund(allocation, _account(), 50_000.0).ok
-    plan = _fund(allocation, _account(), 25_000.0)
-    assert plan.ok and _sells(plan) == [("BOXX", 150)]
 
 
 # ---------------------------------------------------------------------------

@@ -30,6 +30,7 @@ from database.push_engine_state import (
     mark_long_stopout,
 )
 from database.wall_break import claim_t1_send, has_t1_sent
+from services import core_rotation_target_tracker as tracker
 from market_analysis.intraday_pipeline import IntradayScanPipeline
 from market_analysis.wall_break import (
     GateResult,
@@ -119,11 +120,9 @@ def _last(m: AsyncMock) -> Any:
     return call.args, call.kwargs
 
 
-async def _run(pipe: Any, uid: int = 7, enabled: bool = True) -> AsyncMock:
+async def _run(pipe: Any, uid: int = 7) -> AsyncMock:
     sent = AsyncMock(return_value=True)
-    with patch("services.notification_dispatcher.notify", new=sent), patch(
-        "config.WALL_BREAK_ALERT_ENABLED", enabled
-    ):
+    with patch("services.notification_dispatcher.notify", new=sent):
         await pipe._dispatch_wall_break_alerts(uid, "nvda", _eval())
     return sent
 
@@ -156,14 +155,18 @@ async def test_t1_fake_and_undetermined_not_pushed() -> None:
     sent.assert_not_called()
 
 
-async def test_kill_switch_collects_but_no_push() -> None:
-    row, ev, res = _t1("CANDIDATE", 500.0, 400.0)
-    pipe, process = _pipe(
-        WallBreakOutcome(intraday=[_result("CANDIDATE")], t1=[(row, ev, res)])
-    )
-    sent = await _run(pipe, enabled=False)
+async def test_channels_off_collects_but_no_push() -> None:
+    now = _at(11, 40)
+    # 同一份結算結果在頻道開啟時會推播（見下方 T+1 接線測試）
+    outcome = _settle(now)
+    outcome.intraday = [_result("CANDIDATE")]
+    pipe, process = _pipe(outcome)
+    sent, load = await _push(outcome, now, channel=False, pipe=pipe)
     process.assert_awaited_once()
     sent.assert_not_called()
+    load.assert_not_called()
+    assert _sent_rows() == []
+    await _assert_nothing_held()
 
 
 async def test_monitor_exception_is_swallowed() -> None:
@@ -263,8 +266,9 @@ async def _push(
     sent: Optional[AsyncMock] = None,
     channel: bool | dict[str, bool] = True,
     symbol: str = "nvda",
+    pipe: Any = None,
 ) -> tuple[AsyncMock, AsyncMock]:
-    pipe, _ = _pipe(outcome)
+    pipe = pipe or _pipe(outcome)[0]
     sent = sent or AsyncMock(return_value=True)
     load = AsyncMock(return_value=account or _account())
 
@@ -276,9 +280,7 @@ async def _push(
     with patch("services.notification_dispatcher.notify", new=sent), patch(
         "services.notification_dispatcher.is_channel_enabled",
         side_effect=_channel_enabled,
-    ), patch("config.WALL_BREAK_ALERT_ENABLED", True), patch(
-        "market_analysis.intraday_pipeline.pipeline.datetime"
-    ) as clock, patch(
+    ), patch("market_analysis.intraday_pipeline.pipeline.datetime") as clock, patch(
         "services.wall_break_entry_service.load_account_snapshot", new=load
     ):
         clock.now.return_value = now
@@ -484,6 +486,23 @@ async def test_channel_disabled_does_not_claim() -> None:
     sent.assert_not_called()
     load.assert_not_called()
     assert _sent_rows() == []
+    await _assert_nothing_held()
+
+
+async def test_channel_disabled_upgrade_holds_nothing() -> None:
+    now = _at(12, 10)
+    sent, _ = await _push(_upgrade(now), now, channel=False)
+    sent.assert_not_called()
+    assert _sent_rows() == []
+    await _assert_nothing_held()
+
+
+async def _assert_nothing_held() -> None:
+    """未送出的 T+1 卡不得留下換倉額度或資金指令。"""
+    assert _quota_used() == 0
+    # autouse 的 `funding_sources` 以替身取代記帳函式，故以呼叫次數驗證
+    record: Any = tracker.record_funding_instruction
+    record.assert_not_awaited()
 
 
 async def test_p1_disabled_skips_p1_without_claim() -> None:
@@ -494,6 +513,7 @@ async def test_p1_disabled_skips_p1_without_claim() -> None:
     )
     sent.assert_not_called()
     assert _sent_rows() == []
+    await _assert_nothing_held()
 
 
 async def test_p2_disabled_skips_p2_without_claim() -> None:
@@ -504,6 +524,7 @@ async def test_p2_disabled_skips_p2_without_claim() -> None:
     )
     sent.assert_not_called()
     assert _sent_rows() == []
+    await _assert_nothing_held()
 
 
 async def test_p2_disabled_skips_cap_downgrade_to_fund_without_claim() -> None:
@@ -517,6 +538,7 @@ async def test_p2_disabled_skips_cap_downgrade_to_fund_without_claim() -> None:
         )
     sent.assert_not_called()
     assert (1, "FUND") not in _sent_rows()
+    await _assert_nothing_held()
 
 
 async def test_notify_exception_is_swallowed_and_next_still_sent() -> None:
