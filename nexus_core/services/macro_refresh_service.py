@@ -368,15 +368,27 @@ async def refresh_macro_data(
     # 4. FedWatch（失敗時不拋例外，以回傳值表示是否成功寫入）
     try:
         fedwatch_ok = await calendar_service.update_fedwatch_probability()
-        result.steps.append(
-            RefreshStep(STEP_FEDWATCH, True, "最新利率定價已寫入資料庫")
-            if fedwatch_ok
-            else RefreshStep(
-                STEP_FEDWATCH,
-                False,
-                "無法取得有效利率定價（爬取失敗或數據未通過合理性檢查），沿用備援快取",
+        if fedwatch_ok:
+            result.steps.append(
+                RefreshStep(STEP_FEDWATCH, True, "最新利率定價已寫入資料庫")
             )
-        )
+        else:
+            prob, _, details, _ = await asyncio.to_thread(
+                calendar_service.get_latest_fedwatch_info
+            )
+            if prob is None:
+                carry_note = "目前無可用定價"
+            elif details.get("carried_over"):
+                carry_note = "沿用上次定價（12 小時內）"
+            else:
+                carry_note = "沿用備援快取"
+            result.steps.append(
+                RefreshStep(
+                    STEP_FEDWATCH,
+                    False,
+                    f"無法取得有效利率定價（爬取失敗或數據未通過合理性檢查），{carry_note}",
+                )
+            )
     except Exception as e:
         logger.warning(f"強制刷新 FedWatch 失敗: {e}")
         result.steps.append(RefreshStep(STEP_FEDWATCH, False, f"發生例外：{e}"))

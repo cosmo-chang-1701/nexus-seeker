@@ -138,6 +138,18 @@ def _is_static_fedwatch_fallback(raw_details: Any) -> bool:
         return False
 
 
+def _has_zq_breakdown(
+    data: dict[str, Any], source: str, side: str, side_pct: float
+) -> bool:
+    """ZQ 定價是否附有與單邊機率 `prob_{side}` 吻合的 1碼／2碼+ 拆解（`side` 為 cut／hike）。"""
+    if "ZQ" not in source or side_pct > 100.0:
+        return False
+    breakdown = float(data.get(f"prob_{side}_25") or 0.0) + float(
+        data.get(f"prob_{side}_50") or 0.0
+    )
+    return abs(breakdown - side_pct) <= 0.2
+
+
 class CalendarService:
     """
     Service for monitoring major economic events (CPI, FOMC) and equity earnings.
@@ -759,14 +771,19 @@ class CalendarService:
                         # (見 macro.py 的 `prob = max(0.05, (50.0 - prob_cut/2.0)/100.0)`)，
                         # 即使 prob_cut 已飽和到 100.0 也不會觸發 `prob <= 0.01`，因此需要
                         # 額外對 prob_cut/prob_hike 做對稱檢查。但飽和到接近 100% 本身不一定是
-                        # bug——ZQ 期貨階梯算式在 `ladder_saturated=True` 時已附帶
-                        # prob_cut_25/50（或 prob_hike_25/50）拆解說明其幅度分佈，是合理的
-                        # 高信心定價。只有「沒有拆解中繼資料」卻仍飽和時，才是舊版單一
-                        # 步階 clamp 那種失真的假精確度徵兆，需要攔截轉為備援模式。
-                        is_explained_saturation = ladder_saturated
-                        suspicious_saturation = (
-                            prob_cut >= 99.0 or prob_hike >= 99.0
-                        ) and not is_explained_saturation
+                        # bug：跨過整碼時 edge 會帶 `ladder_saturated=True`；未跨整碼的
+                        # 99.x% ZQ 定價則帶有與之吻合的 prob_{side}_25/50 拆解，兩者皆是
+                        # 合理的高信心定價。只有「沒有拆解中繼資料」（或來源非 ZQ）卻仍
+                        # 飽和時，才是失真的假精確度徵兆，需要攔截轉為備援模式。
+                        suspicious_saturation = any(
+                            side_pct >= 99.0
+                            and not ladder_saturated
+                            and not _has_zq_breakdown(data, source, side, side_pct)
+                            for side, side_pct in (
+                                ("cut", prob_cut),
+                                ("hike", prob_hike),
+                            )
+                        )
 
                         if prob >= 0.99 or prob <= 0.01 or suspicious_saturation:
                             logger.warning(
@@ -914,6 +931,10 @@ class CalendarService:
     ) -> tuple[Optional[float], bool, dict[str, Any], bool]:
         """讀取最新 FedWatch 概率，回傳 `(prob, is_fallback, details, is_stale)`。
 
+        更新失敗（旗標為 1）但 kv 明細仍是與 `prob` 一致的真實定價時，原樣回傳
+        明細並加上 `carried_over=True`（沿用），`is_fallback` 回傳 False；否則由
+        `prob` 反推備援明細。
+
         過期時 `prob=None, is_stale=True, details={}`：不反推備援明細，避免把過期數字
         包裝成看似有效的三桶機率。
         """
@@ -925,7 +946,7 @@ class CalendarService:
             return None, is_fallback, {}, is_stale
         raw_details = get_kv_cache("macro_fedwatch_details")
         details: dict[str, Any] = {}
-        if raw_details and not is_fallback:
+        if raw_details:
             try:
                 if isinstance(raw_details, dict):
                     details = raw_details
@@ -933,6 +954,20 @@ class CalendarService:
                     details = json.loads(str(raw_details))
             except Exception:
                 details = {}
+
+        if is_fallback and isinstance(details, dict):
+            source = str(details.get("source") or "")
+            try:
+                detail_prob = float(details.get("probability", math.nan))
+            except (TypeError, ValueError):
+                detail_prob = math.nan
+            if (
+                source
+                and source != "fallback"
+                and math.isfinite(detail_prob)
+                and abs(detail_prob - prob) < 1e-6
+            ):
+                return prob, False, {**details, "carried_over": True}, False
 
         if not details or is_fallback:
             # 備援明細：以 edge 端壓縮公式 prob = (50 + (加息 - 降息) / 2) / 100
@@ -953,9 +988,8 @@ class CalendarService:
                 decision = "maintain"
             details = {
                 "probability": prob,
-                "meeting_date": details.get("meeting_date", "")
-                if isinstance(details, dict)
-                else "",
+                # 備援時明細與本次數字對不上，會議日期一併不採用
+                "meeting_date": "",
                 # 備援時無從得知現行目標區間，留空而非寫死過時的數字
                 "current_target": "",
                 "prob_maintain": p_maintain,
