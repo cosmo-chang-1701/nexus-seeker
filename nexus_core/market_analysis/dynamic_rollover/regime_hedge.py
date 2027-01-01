@@ -58,6 +58,11 @@ _CORE_HEDGE_PRIORITY_NOTE: str = (
     "≥100 股核心持倉：個股不因大盤體制減碼（結構失效者除外），"
     "資金依體制配置目標；可評估「個股單腳 Protective Put」"
 )
+# 體制 C（深層破位三重鎖）的核心部位說明，與核心輪動卡的兩段式步驟一致
+_REGIME_C_CORE_NOTE: str = (
+    "體制 C：非長期持有個股依核心輪動卡「① 出清個股」處理，配置目標 "
+    "70% 核心（SPY 35% / QQQ 35%）+ BOXX 30%；可評估「個股單腳 Protective Put」"
+)
 
 
 def _frozen_tier2_notes(notes: tuple[str, ...]) -> tuple[str, ...]:
@@ -227,6 +232,7 @@ async def evaluate_regime_hedge_impl(
     from market_analysis.index_microstructure import (
         get_market_regime,
         get_market_regime_inputs,
+        is_deep_breakdown_triple_lock,
     )
 
     resolved_hy_oas = await _resolve_hy_oas_state(hy_oas_state)
@@ -552,17 +558,22 @@ async def evaluate_regime_hedge_impl(
             )
             if not plan.legs and not plan.liquidate_symbols:
                 return []
+            is_regime_c = regime_inputs is not None and is_deep_breakdown_triple_lock(
+                getattr(regime_inputs, "vix", None),
+                getattr(regime_inputs, "vts_ratio", None),
+                getattr(regime_inputs, "spy_spot", None),
+                getattr(regime_inputs, "gamma_flip", None),
+            )
+            core_note = (
+                _REGIME_C_CORE_NOTE if is_regime_c else _CORE_HEDGE_PRIORITY_NOTE
+            )
             sizing_note = plan.core_hedge_priority_note
             notes = _frozen_tier2_notes(plan.notes)
             if sizing_note is not None:
-                notes = tuple(
-                    _CORE_HEDGE_PRIORITY_NOTE if n == sizing_note else n for n in notes
-                )
+                notes = tuple(core_note if n == sizing_note else n for n in notes)
             plan = replace(
                 plan,
-                core_hedge_priority_note=(
-                    None if sizing_note is None else _CORE_HEDGE_PRIORITY_NOTE
-                ),
+                core_hedge_priority_note=(None if sizing_note is None else core_note),
                 notes=notes,
             )
             tier = 2
@@ -576,6 +587,11 @@ async def evaluate_regime_hedge_impl(
                 if plan.liquidate_symbols
                 else "第二級：個股不因大盤體制減碼，資金依體制配置目標（不新增 −3x 反向 ETF）"
             )
+            if is_regime_c and not plan.liquidate_symbols:
+                strategy = (
+                    "第二級（體制 C）：非長期持有個股依核心輪動卡出清，"
+                    "資金依 70/30 配置目標（不新增 −3x 反向 ETF）"
+                )
 
     if committed > 0:
         # 被 GTC 買單承諾的現金等價物必須留在 BOXX 目標內，避免使用者誤賣。

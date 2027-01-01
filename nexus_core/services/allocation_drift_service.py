@@ -5,7 +5,8 @@
 之後呼叫：對 `target_equity_pct ≥ 0` 的使用者比較實際股票占比與目標，偏離 ≥ 5 pp 時經
 `risk_allocation_drift` 頻道推播；第一天超標一次、之後仍超標則每個新月份的第一次執行再推。
 固定比例、不擇時：總經狀態只顯示於註記。
-固定目標與當下的體制配置衝突（差距超過 5 pp）或體制配置未知時，體制配置優先：
+固定目標落在體制配置股票區間（1 − BOXX 上限～1 − BOXX 下限）之外超過 5 pp，
+或體制配置未知時，體制配置優先：
 對開啟 `push_engine` 掃描的使用者靜音本提醒，狀態不推進，衝突解除後補送。
 """
 
@@ -50,7 +51,7 @@ __all__ = ["run_allocation_drift_job"]
 
 logger = logging.getLogger(__name__)
 
-# 固定目標與體制配置股票比例（1 − BOXX 下限）相差超過此百分點即視為衝突
+# 固定目標超出體制配置股票區間此百分點以上即視為衝突
 _CONFLICT_PP = 5.0
 
 
@@ -113,8 +114,10 @@ async def _conflicts_with_allocation(
         allocation = await resolve_user_allocation(uid, market=await market.get())
         if not allocation.ok or allocation.target is None:
             return True
-        equity_pct = (1.0 - allocation.target.boxx_floor) * 100.0
-        return abs(target - equity_pct) > _CONFLICT_PP + 1e-9
+        low = (1.0 - allocation.target.boxx_upper) * 100.0
+        high = (1.0 - allocation.target.boxx_floor) * 100.0
+        margin = _CONFLICT_PP + 1e-9
+        return target < low - margin or target > high + margin
     except Exception as e:
         logger.warning(
             f"[AllocationDrift] uid={uid} 配置衝突判定失敗: {type(e).__name__}"

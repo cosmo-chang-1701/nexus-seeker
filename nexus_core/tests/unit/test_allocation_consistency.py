@@ -57,15 +57,13 @@ class Scenario:
 
 SCENARIOS = {
     "a_conservative": Scenario("A", "A", 0.0, "BUY"),
-    "a_aggressive": Scenario(
-        "A", "A", 0.0, "SELL", buffer=1.5, aggressive=True, holds_core=True
-    ),
+    "a_aggressive": Scenario("A", "A", 0.0, "BUY", buffer=1.5, aggressive=True),
     "b": Scenario("B", "B", 0.0, "BUY"),
     "c": Scenario("C", "C", 0.30, "SELL", holds_core=True),
     "hy_orange": Scenario("B", "B", 0.20, "BUY", tier=TIER_REDUCE),
     "hy_red": Scenario("B", "B", 0.40, "SELL", tier=TIER_SYSTEMIC, holds_core=True),
     "tactical_buffer": Scenario("B", "B", 0.15, "BUY", tactical=True),
-    "a_to_b_pending": Scenario("A", "B", 0.0, "NONE", holds_core=True),
+    "a_to_b_pending": Scenario("A", "B", 0.15, "NONE", buffer=-0.5, holds_core=True),
 }
 
 
@@ -80,11 +78,12 @@ def _arrange(src: Sources, s: Scenario) -> None:
 
 
 async def _market(s: Scenario) -> mod.RotationMarketContext:
-    return await mod.load_rotation_market_context(
+    market = await mod.load_rotation_market_context(
         live_regime=s.live,  # type: ignore[arg-type]
         spx_buffer_pct=s.buffer,
         now=NOW,
     )
+    return replace(market, vts_ratio=0.9)
 
 
 async def _decide(market: mod.RotationMarketContext) -> mod.CoreRotationDecision:
@@ -166,7 +165,8 @@ async def test_all_consumers_share_floor_and_direction(
 
     equity = (1.0 - s.floor) * 100.0
     assert await _muted(monkeypatch, market, equity) is False
-    assert await _muted(monkeypatch, market, equity - 10.0) is True
+    below = (1.0 - funded.boxx_upper) * 100.0 - 10.0
+    assert await _muted(monkeypatch, market, below) is True
 
     flags = "／".join(format_hy_oas_action_flags(src.hy[0]))
     flag_floor = _FLOOR_TEXT.search(flags)

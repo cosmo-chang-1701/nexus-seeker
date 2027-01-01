@@ -60,14 +60,18 @@ async def test_pending_a_to_b_uses_confirmed_floor_without_core_sell(
     src.closes = base._closes("A")
     src.profile = (mod.PROFILE_MODE_AUTO, base._profile("AGGRESSIVE"), True)
     src.tactical = True
-    allocation = await _allocation("B", -0.2)
+    allocation = await _allocation("B", -0.5)
     assert allocation.ok and allocation.pending and allocation.regime == "A"
     assert allocation.target is not None
     assert allocation.target.boxx_floor == 0.15
     assert not allocation.target.stock_first
     assert not allocation.target.allow_core_sell
     assert allocation.target_key is None
-    decision = await base._decide("B", -0.2)
+    # 籌資不被拒絕，且不賣核心
+    funded = _fund(allocation, _account(), 5_000.0)
+    assert funded.ok
+    assert not any(symbol in ("SPY", "QQQ") for symbol, _ in _sells(funded))
+    decision = await base._decide("B", -0.5)
     assert decision.status == "HOLD" and decision.target_key is None
     assert decision.plan is None
     await tracker.record_target_key(UID, TODAY, decision.target_key)
@@ -351,7 +355,10 @@ async def test_regime_c_sell_subtracts_ordered_shares(src: Sources) -> None:
     orders = base._orders(decision)
     assert {side for _, side, _ in orders} == {"SELL"}
     sold = {symbol: shares for symbol, _, shares in orders}
-    assert sold["SPY"] <= 10 < dict((s, n) for s, _, n in base._orders(free))["SPY"]
+    unrecorded = {symbol: shares for symbol, _, shares in base._orders(free)}
+    # 賣後兩腿相等：SPY 扣掉已指令股數後低於目標水位，缺口由 QQQ 補
+    assert unrecorded["SPY"] > 0
+    assert "SPY" not in sold and sold["QQQ"] > unrecorded["QQQ"]
 
 
 async def test_regime_c_locked_shares_never_oversold(src: Sources) -> None:

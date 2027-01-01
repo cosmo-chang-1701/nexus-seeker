@@ -1,4 +1,6 @@
-"""體制確認、BOXX 下限、SPY／QQQ／BOXX 整股輪動單與進場資金調度的純函式（葉模組，尚未接線）。
+"""BOXX 目標水位、分批轉入、SPY／QQQ／BOXX 整股輪動單與進場資金調度的純函式（葉模組）。
+
+本模組是所有 BOXX 水位常數與配置說明文字的唯一來源。
 
 不做任何 I/O、不讀寫資料庫、不讀取系統時鐘，也不含任何時間窗；
 交易日判定由呼叫端以 `is_trading_day` 傳入。
@@ -7,20 +9,19 @@
 `push_engine.router.compute_spx_buffer_pct` 相同）；其餘比例一律為小數
 （`0.15` = 15%）。
 
-缺值（`None`／非有限值／`bool`）一律 fail-closed：不確認、不產生指令。
-本模組只會產生 SPY／QQQ／BOXX 指令，永遠不建議賣出個股。
+缺值（`None`／非有限值／`bool`）一律 fail-closed：不動作、不產生指令。
+股數指令只限 SPY／QQQ／BOXX；體制 C 另以金額列出應出清的非長期持有個股。
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from datetime import date, timedelta
+from dataclasses import dataclass, replace
+from datetime import date
 from typing import (
+    TYPE_CHECKING,
     AbstractSet,
     Any,
-    Callable,
-    Iterable,
     Literal,
     Mapping,
     Optional,
@@ -37,29 +38,44 @@ from market_analysis.hy_oas_throttle import (
     effective_throttle_tier,
 )
 
+if TYPE_CHECKING:
+    from market_analysis.regime_hysteresis import RegimeStateSnapshot
+
 RegimeName = Literal["A", "B", "C", "UNKNOWN"]
-FlipBufferZone = Literal["UNKNOWN", "CRITICAL", "CONSERVATIVE", "AGGRESSIVE"]
+Zone = Literal["CONSERVATIVE", "HALF", "ALERT", "B", "AGGRESSIVE", "C"]
+BatchKind = Literal["STANDARD", "TAIL", "DEDRAG", "RECOVERY"]
 OrderSide = Literal["BUY", "SELL"]
 
 # 核心指數（須與 push_engine.capital_guard.CORE_BASE_INDEX_SYMBOLS 一致，由測試鎖定）
 CORE_SYMBOLS: tuple[str, str] = ("SPY", "QQQ")
 BOXX_SYMBOL = "BOXX"
 
-CONFIRM_CLOSES = 2
-
-# SPX 相對 Gamma Flip 緩衝（百分比）
+# SPX 相對 Gamma Flip 緩衝（百分點）
 CRITICAL_BUFFER_PCT = 0.50
 AGGRESSIVE_BUFFER_PCT = 1.00
 AGGRESSIVE_MAX_VTS = 1.00
 
-# BOXX 下限與容忍帶（小數）
+# BOXX 下限與上限（占淨值小數）
 BOXX_FLOOR_NONE = 0.0
+BOXX_UPPER_CONSERVATIVE = 0.05
 BOXX_FLOOR_BUFFER = 0.15
+BOXX_UPPER_BUFFER = 0.25
 BOXX_FLOOR_HY_THROTTLE = 0.20
 BOXX_FLOOR_REGIME_C = 0.30
 BOXX_FLOOR_HY_SYSTEMIC = 0.40
-TOLERANCE_ZERO_FLOOR = 0.10
-TOLERANCE_WITH_FLOOR = 0.05
+
+# 去拖累例外：BOXX 占淨值超過此值（小數，不含）才放行
+DEDRAG_TRIGGER_PCT = 0.30
+# 分批占可轉額度的比例（小數）
+BATCH_MIN_RATIO = 0.33
+BATCH_MAX_RATIO = 0.50
+DEDRAG_BATCH_RATIO = 1 / 3
+# 第 1 階恢復單日批次的下限（占淨值小數）
+RECOVERY_BATCH_NAV_PCT = 0.10
+
+# 體制 C 核心總占比（占淨值小數）與兩腿均分比例
+CORE_TARGET_REGIME_C = 0.70
+CORE_LEG_SPLIT = 0.50
 
 DEFAULT_MIN_TRADE_USD = 500.0
 # 整份輪動單的最低行動金額占淨值比例（小數）
@@ -92,7 +108,12 @@ class ConfirmedRegime:
 
 @dataclass(frozen=True)
 class AllocationTarget:
-    """配置目標。`ok=False` 時不得買賣核心。"""
+    """配置目標。`ok=False` 時不得買賣核心。比例一律為占淨值小數。
+
+    `boxx_tolerance` 為上限減下限。`hard_floor` 是不足時須賣核心補足的部分
+    （None 代表整個 `boxx_floor` 皆是）；其餘下限只能以閒置現金補。
+    `stock_first` 恆為 False。`recovery` 為逃生閥第 1 階恢復。
+    """
 
     ok: bool
     boxx_floor: float
@@ -101,6 +122,13 @@ class AllocationTarget:
     allow_core_sell: bool
     stock_first: bool
     reasons: tuple[str, ...]
+    zone: Optional[Zone] = None
+    hard_floor: Optional[float] = None
+    recovery: bool = False
+
+    @property
+    def boxx_upper(self) -> float:
+        return self.boxx_floor + self.boxx_tolerance
 
 
 @dataclass(frozen=True)
@@ -124,7 +152,9 @@ class RotationOrder:
 class RotationPlan:
     """`cc_blocked` 為（代號，因 CC 鎖定而無法賣出的股數）。
 
-    `short_legs` 為因空頭部位而不產生指令的核心代號。
+    `short_legs` 為因空頭部位而不產生指令的核心代號。分批轉入核心時，
+    `convertible_usd` 為可轉額度、`batch_min_usd`～`batch_usd` 為建議範圍，
+    指令取上限。
     """
 
     ok: bool
@@ -132,6 +162,22 @@ class RotationPlan:
     cc_blocked: tuple[tuple[str, int], ...]
     reasons: tuple[str, ...]
     short_legs: tuple[str, ...] = ()
+    convertible_usd: float = 0.0
+    batch_usd: float = 0.0
+    batch_min_usd: float = 0.0
+    batch_kind: Optional[BatchKind] = None
+
+
+@dataclass(frozen=True)
+class RegimeCPlan:
+    """體制 C 兩段式減碼（美元）：先出清個股，不足部分才等值減碼核心。"""
+
+    stock_exit_usd: float
+    shortfall_usd: float
+    sell_spy_usd: float
+    sell_qqq_usd: float
+    top_up_core_usd: float
+    steps: tuple[str, ...]
 
 
 def _finite(value: Any) -> Optional[float]:
@@ -146,173 +192,55 @@ def _floor_shares(value: float) -> int:
 
 
 # ---------------------------------------------------------------------------
-# 體制確認
+# 區間判定
 # ---------------------------------------------------------------------------
 
 
-def _has_trading_day_between(
-    after: date, before: date, is_trading_day: Callable[[date], bool]
-) -> bool:
-    """`after` 與 `before`（皆不含）之間是否有交易日。"""
-    day = after + timedelta(days=1)
-    while day < before:
-        if is_trading_day(day):
-            return True
-        day += timedelta(days=1)
-    return False
-
-
-def _index_closes(
-    closes: Iterable[RegimeClose],
-    latest_expected: date,
-    is_trading_day: Callable[[date], bool],
-) -> Optional[dict[date, RegimeClose]]:
-    """依日期索引有效收盤列；同日重複回傳 None。"""
-    rows: dict[date, RegimeClose] = {}
-    for row in closes:
-        if row.trade_date > latest_expected or not is_trading_day(row.trade_date):
-            continue
-        if row.trade_date in rows:
-            return None
-        rows[row.trade_date] = row
-    return rows
-
-
-def confirm_regime(
-    closes: Sequence[RegimeClose],
-    *,
-    latest_expected: date,
-    is_trading_day: Callable[[date], bool],
-    intraday_c_dates: Iterable[date] = (),
-) -> ConfirmedRegime:
-    """C 當天確認；A／B 需相鄰 2 個交易日收盤相同。
-
-    晚於 `latest_expected` 的 `intraday_c_dates` 視為當日盤中 C，當天維持 C。
-    """
-    rows = _index_closes(closes, latest_expected, is_trading_day)
-    if rows is None:
-        return ConfirmedRegime(None, None, None, False)
-    c_dates = {d for d in intraday_c_dates if is_trading_day(d)}
-    history = sorted(set(rows) | {d for d in c_dates if d <= latest_expected})
-
-    confirmed: Optional[RegimeName] = None
-    since: Optional[date] = None
-    pending: Optional[RegimeName] = None
-    previous: Optional[date] = None
-    latest_known = False
-    for day in history:
-        if previous is not None and _has_trading_day_between(
-            previous, day, is_trading_day
-        ):
-            pending = None
-        regime: RegimeName = "C" if day in c_dates else rows[day].regime
-        if regime == "C":
-            if confirmed != "C":
-                confirmed, since = "C", day
-            pending = None
-        elif regime in ("A", "B"):
-            if regime == confirmed:
-                pending = None
-            elif regime == pending:
-                confirmed, since, pending = regime, day, None
-            else:
-                pending = regime
-        else:
-            pending = None
-        if day == latest_expected:
-            latest_known = regime in ("A", "B", "C")
-        previous = day
-
-    if previous is not None and _has_trading_day_between(
-        previous, latest_expected + timedelta(days=1), is_trading_day
-    ):
-        pending = None
-
-    current_c = sorted(d for d in c_dates if d > latest_expected)
-    if current_c:
-        if confirmed != "C":
-            confirmed, since = "C", current_c[0]
-        pending = None
-        latest_known = True
-    return ConfirmedRegime(confirmed, since, pending, latest_known)
-
-
-def confirm_critical_zone(
-    closes: Sequence[RegimeClose],
-    *,
-    latest_expected: date,
-    is_trading_day: Callable[[date], bool],
-) -> Optional[bool]:
-    """臨界區（緩衝 < +0.50%）進出皆需相鄰 2 個交易日收盤確認。
-
-    尚未確認過，或 `latest_expected` 沒有有效緩衝時回傳 None。
-    """
-    rows = _index_closes(closes, latest_expected, is_trading_day)
-    if rows is None:
-        return None
-    latest = rows.get(latest_expected)
-    if latest is None or _finite(latest.spx_buffer_pct) is None:
-        return None
-
-    confirmed: Optional[bool] = None
-    pending: Optional[bool] = None
-    previous: Optional[date] = None
-    for day in sorted(rows):
-        if previous is not None and _has_trading_day_between(
-            previous, day, is_trading_day
-        ):
-            pending = None
-        previous = day
-        buffer = _finite(rows[day].spx_buffer_pct)
-        if buffer is None:
-            pending = None
-            continue
-        critical = buffer < CRITICAL_BUFFER_PCT - _EPS
-        if critical == confirmed:
-            pending = None
-        elif critical == pending:
-            confirmed, pending = critical, None
-        else:
-            pending = critical
-    return confirmed
-
-
-def resolve_action_regime(
-    confirmed: ConfirmedRegime, live_regime: Optional[RegimeName]
-) -> Optional[RegimeName]:
-    """決定可據以行動的體制；None 代表不動作。"""
-    if live_regime == "C":
-        return "C"
-    if live_regime not in ("A", "B"):
-        return None
-    if not confirmed.fresh or confirmed.regime not in ("A", "B", "C"):
-        return None
-    # 已確認 A 但盤中轉 B：不得再以體制 A 臨界區賣核心，等 B 確認
-    if confirmed.regime == "A" and live_regime == "B":
-        return None
-    return confirmed.regime
-
-
-# ---------------------------------------------------------------------------
-# Gamma Flip 緩衝
-# ---------------------------------------------------------------------------
-
-
-def classify_spx_flip_buffer(
+def resolve_allocation_zone(
+    state: Optional["RegimeStateSnapshot"],
+    live_regime: Optional[RegimeName],
     buffer_pct: Optional[float],
     *,
+    entry_aggressive: Optional[bool],
     vts: Optional[float],
     hy_tier: Optional[HyOasTier],
-) -> FlipBufferZone:
-    """依緩衝百分比分區；`hy_tier` 為生效層級。"""
+    today: Optional[date] = None,
+) -> Optional[Zone]:
+    """由收盤體制狀態與盤中輸入決定配置區間；None 代表不出輪動卡。
+
+    `buffer_pct` 為百分點（跨面板最小值）、`hy_tier` 為生效層級。狀態的 C 只在
+    `as_of` 不早於 `today`（美東日期）時算當日 C，否則視為前日 C、次日按 B。
+    """
+    # 延後匯入：`regime_hysteresis` 依賴本模組
+    from market_analysis.regime_hysteresis import DOWNGRADE_BUFFER_PCT
+
+    if live_regime == "C":
+        return "C"
+    fresh = state is not None and state.status == "FRESH"
+    if (
+        state is not None
+        and fresh
+        and state.regime == "C"
+        and (today is None or state.as_of is None or state.as_of >= today)
+    ):
+        return "C"
+    if state is None or not fresh or live_regime not in ("A", "B"):
+        return None
+    if state.regime in ("B", "C") or state.prev_regime == "C":
+        return "B"
+    if state.regime != "A":
+        return None
     buffer = _finite(buffer_pct)
-    if buffer is None:
-        return "UNKNOWN"
+    if buffer is None or buffer < DOWNGRADE_BUFFER_PCT - _EPS:
+        return None
+    if state.phase == "AB_ALERT" or buffer < -_EPS:
+        return "ALERT"
     if buffer < CRITICAL_BUFFER_PCT - _EPS:
-        return "CRITICAL"
+        return "HALF"
     vts_value = _finite(vts)
     if (
-        buffer > AGGRESSIVE_BUFFER_PCT + _EPS
+        entry_aggressive is True
+        and buffer > AGGRESSIVE_BUFFER_PCT + _EPS
         and vts_value is not None
         and vts_value <= AGGRESSIVE_MAX_VTS
         and hy_tier == TIER_NORMAL
@@ -341,14 +269,23 @@ def compute_spx_levels_from_flip(
 # 配置目標
 # ---------------------------------------------------------------------------
 
+# 區間 → (軟下限, 上限)；硬下限另由體制 C、HY OAS 與逃生閥決定
+_ZONE_BANDS: dict[str, tuple[float, float]] = {
+    "CONSERVATIVE": (BOXX_FLOOR_NONE, BOXX_UPPER_CONSERVATIVE),
+    "HALF": (BOXX_FLOOR_BUFFER, BOXX_UPPER_BUFFER),
+    "ALERT": (BOXX_FLOOR_BUFFER, BOXX_UPPER_BUFFER),
+    "B": (BOXX_FLOOR_NONE, BOXX_FLOOR_NONE),
+    "AGGRESSIVE": (BOXX_FLOOR_NONE, BOXX_FLOOR_NONE),
+    "C": (BOXX_FLOOR_NONE, BOXX_FLOOR_REGIME_C),
+}
+_BUFFER_ZONES = ("CONSERVATIVE", "B")
+
 
 def resolve_allocation_target(
     *,
-    regime: Optional[RegimeName],
-    entry_aggressive: Optional[bool],
-    spx_buffer_pct: Optional[float],
-    critical_zone: Optional[bool],
+    zone: Optional[Zone],
     tactical_buffer: Optional[bool],
+    tactical_active: bool,
     hy_available: bool,
     hy_tier: Optional[HyOasTier],
     hy_hysteresis_locked: bool,
@@ -357,14 +294,15 @@ def resolve_allocation_target(
     valve_boxx_floor: Optional[float],
     valve_core_refill: bool,
     valve_from_fault: bool,
+    valve_recovery: bool = False,
 ) -> AllocationTarget:
-    """決定 BOXX 下限與核心可否買賣；任何必要輸入未知即拒絕。
+    """決定 BOXX 上下限與核心可否買賣；任何必要輸入未知即拒絕。
 
-    `critical_zone` 取自 `confirm_critical_zone`，僅作用於體制 A 保守模式。
-    臨界區尚未確認但即時緩衝 < +0.50% 時，暫停買進核心。
+    逃生閥與 HY OAS 的下限優先於區間表，取較高者。戰術緩衝須同時滿足手動開關、
+    宏觀條件成立（`tactical_active`）、HY NORMAL 與保守／體制 B 區間。
     """
     reasons: list[str] = []
-    if regime not in ("A", "B", "C"):
+    if zone not in _ZONE_BANDS:
         reasons.append("體制未知或尚未確認")
     if hy_available is not True or hy_tier not in HY_OAS_TIERS:
         reasons.append("HY OAS 資料不可用")
@@ -377,76 +315,108 @@ def resolve_allocation_target(
         reasons.append("逃生閥啟動中，但 BOXX 下限無效")
     if not isinstance(tactical_buffer, bool):
         reasons.append("戰術緩衝設定未知")
-    if regime == "A":
-        if _finite(spx_buffer_pct) is None:
-            reasons.append("SPX 與 Gamma Flip 的緩衝未知")
-        if not isinstance(critical_zone, bool):
-            reasons.append("臨界區狀態尚未確認")
-        if not isinstance(entry_aggressive, bool):
-            reasons.append("體制 A 進場模式未知")
-    if reasons:
+    if reasons or zone is None:
         return AllocationTarget(
-            False,
-            BOXX_FLOOR_NONE,
-            TOLERANCE_ZERO_FLOOR,
-            False,
-            False,
-            False,
-            tuple(reasons),
+            False, BOXX_FLOOR_NONE, 0.0, False, False, False, tuple(reasons)
         )
 
     tier = effective_throttle_tier(hy_tier, hy_hysteresis_locked)
-    aggressive = regime == "A" and entry_aggressive is True and tier == TIER_NORMAL
+    if zone == "AGGRESSIVE" and (tier != TIER_NORMAL or valve_blocked):
+        zone = "CONSERVATIVE"
+    soft, upper = _ZONE_BANDS[zone]
+    if (
+        tactical_buffer
+        and tactical_active is True
+        and zone in _BUFFER_ZONES
+        and tier == TIER_NORMAL
+    ):
+        soft, upper = BOXX_FLOOR_BUFFER, BOXX_UPPER_BUFFER
 
-    floors = [BOXX_FLOOR_NONE]
-    if regime == "C":
-        floors.append(BOXX_FLOOR_REGIME_C)
-    if tactical_buffer:
-        floors.append(BOXX_FLOOR_BUFFER)
-    if regime == "A" and not aggressive and critical_zone:
-        floors.append(BOXX_FLOOR_BUFFER)
+    hard = BOXX_FLOOR_NONE
+    if zone == "C":
+        hard = BOXX_FLOOR_REGIME_C
     if tier in (TIER_CAUTION, TIER_REDUCE):
-        floors.append(BOXX_FLOOR_HY_THROTTLE)
+        hard = max(hard, BOXX_FLOOR_HY_THROTTLE)
     if tier == TIER_SYSTEMIC:
-        floors.append(BOXX_FLOOR_HY_SYSTEMIC)
+        hard = max(hard, BOXX_FLOOR_HY_SYSTEMIC)
     if valve_blocked and valve_floor is not None:
-        floors.append(valve_floor)
-    floor = max(floors)
+        hard = max(hard, valve_floor)
+    floor = max(soft, hard)
+    upper = max(upper, floor)
 
     fault = valve_from_fault is not False
-    buffer = _finite(spx_buffer_pct)
-    # 與 `confirm_critical_zone` 相同的邊界判定
-    unconfirmed_critical = (
-        regime == "A"
-        and not aggressive
-        and critical_zone is False
-        and buffer is not None
-        and buffer < CRITICAL_BUFFER_PCT - _EPS
-    )
-    if unconfirmed_critical:
-        reasons.append("SPX 緩衝低於 +0.50%、臨界區尚未確認，暫停買進 SPY／QQQ")
     allow_buy = not (
-        aggressive
-        or unconfirmed_critical
-        or fault
+        fault
         or tier == TIER_SYSTEMIC
         or (valve_blocked and valve_core_refill is not True)
     )
     return AllocationTarget(
         ok=True,
         boxx_floor=floor,
-        boxx_tolerance=TOLERANCE_ZERO_FLOOR if floor <= 0 else TOLERANCE_WITH_FLOOR,
+        boxx_tolerance=round(upper - floor, 6),
         allow_core_buy=allow_buy,
         allow_core_sell=not fault,
-        stock_first=aggressive,
-        reasons=tuple(reasons),
+        stock_first=False,
+        reasons=(),
+        zone=zone,
+        hard_floor=hard,
+        recovery=bool(valve_blocked and valve_recovery),
     )
 
 
 def allocation_target_key(regime: RegimeName, target: AllocationTarget) -> str:
-    """目標的穩定識別字串：體制、個股或核心優先、BOXX 下限整數百分比。"""
+    """目標的穩定識別字串：體制、優先序、BOXX 下限整數百分比、區間代碼。"""
     priority = "stock_first" if target.stock_first else "core_first"
-    return f"{regime}|{priority}|{round(target.boxx_floor * 100)}"
+    return f"{regime}|{priority}|{round(target.boxx_floor * 100)}|{target.zone or '-'}"
+
+
+def format_allocation_target(zone: Optional[Zone], target: AllocationTarget) -> str:
+    """配置目標的唯一說明文字（輪動卡、體制說明與狀態摘要共用）。"""
+    floor = round(target.boxx_floor * 100)
+    upper = round(target.boxx_upper * 100)
+    if floor >= 100:
+        return "BOXX 100%（清倉靜默）"
+    if zone == "C" and floor >= round(BOXX_FLOOR_HY_SYSTEMIC * 100):
+        return f"等比減碼核心 10%〔SPY 5% / QQQ 5%〕補至 BOXX ≥ {floor}%"
+    if floor == upper and floor > 0:
+        core = 100 - floor
+        leg = f"{core * CORE_LEG_SPLIT:g}%"
+        head = (
+            f"{core}% 核心"
+            if floor == round(BOXX_FLOOR_REGIME_C * 100)
+            else f"核心上限 {core}%"
+        )
+        return f"{head}（SPY {leg} / QQQ {leg}）+ BOXX {floor}%"
+    if zone == "AGGRESSIVE":
+        return "BOXX 0%、閒置資金分批停泊 SPY／QQQ 核心（個股進場由核心籌資）"
+    if upper == 0:
+        return "BOXX 0%、閒置資金分批轉入 SPY／QQQ 核心各半"
+    if zone in ("HALF", "ALERT"):
+        hard = target.hard_floor
+        soft = hard is not None and hard < target.boxx_floor
+        note = "下限不賣核心補足" if soft else "不加碼核心"
+        return f"BOXX {floor}%–{upper}%（{note}）"
+    return f"BOXX {floor}%–{upper}%、其餘 SPY／QQQ 核心各半"
+
+
+def format_batch_note(plan: "RotationPlan", nav: float) -> Optional[str]:
+    """分批轉入核心的建議範圍（占淨值百分比）；沒有批次回 None。"""
+    nav_value = _finite(nav)
+    if plan.batch_kind is None or nav_value is None or nav_value <= 0:
+        return None
+    low = plan.batch_min_usd / nav_value * 100
+    high = plan.batch_usd / nav_value * 100
+    total = plan.convertible_usd / nav_value * 100
+    if plan.batch_kind == "STANDARD":
+        return (
+            f"分批轉入：建議範圍 {low:.1f}%–{high:.1f}% NAV"
+            f"（可轉 {total:.1f}%），指令取上限"
+        )
+    if plan.batch_kind == "TAIL":
+        return f"尾數一次轉完：{high:.1f}% NAV"
+    if plan.batch_kind == "DEDRAG":
+        return f"核心去拖累：單日上限 {high:.1f}% NAV（可轉 {total:.1f}% 的三分之一）"
+    return f"第 1 階恢復補回：本次 {high:.1f}% NAV（可轉 {total:.1f}%）"
 
 
 # ---------------------------------------------------------------------------
@@ -659,6 +629,158 @@ def _core_buys(
     return buys
 
 
+def _equalized_sells(values: Sequence[float], gap: float) -> list[float]:
+    """兩腿各應賣出的金額：賣後兩腿相等；較小腿低於目標時不賣，由另一腿補足。"""
+    level = (sum(values) - gap) / len(values)
+    return [min(max(value - level, 0.0), value, gap) for value in values]
+
+
+def plan_regime_c_trim(
+    nav: Optional[float],
+    idle: Optional[float],
+    spy: Optional[float],
+    qqq: Optional[float],
+    cash_from_stocks: Optional[float],
+    *,
+    floor: float = BOXX_FLOOR_REGIME_C,
+) -> Optional[RegimeCPlan]:
+    """體制 C 兩段式減碼；金額皆為美元，任一輸入無效回傳 None。
+
+    `idle` 為 BOXX 市值加現金（含擔保現金）、`spy`／`qqq` 為多頭市值、
+    `cash_from_stocks` 為應出清個股市值；`floor` 為占淨值小數。
+    """
+    nav_value = _finite(nav)
+    idle_value = _finite(idle)
+    spy_value = _finite(spy)
+    qqq_value = _finite(qqq)
+    stocks = _finite(cash_from_stocks)
+    floor_value = _finite(floor)
+    if (
+        nav_value is None
+        or nav_value <= 0
+        or idle_value is None
+        or idle_value < 0
+        or spy_value is None
+        or qqq_value is None
+        or stocks is None
+        or stocks < 0
+        or floor_value is None
+        or not 0.0 <= floor_value <= 1.0
+    ):
+        return None
+    spare = idle_value + stocks - floor_value * nav_value
+    shortfall = max(0.0, -spare)
+    if shortfall <= _FUNDING_DUST_USD:
+        shortfall = 0.0
+    sell_spy, sell_qqq = 0.0, 0.0
+    if shortfall > 0:
+        sell_spy, sell_qqq = _equalized_sells(
+            [max(0.0, spy_value), max(0.0, qqq_value)], shortfall
+        )
+    top_up = max(0.0, spare) if shortfall == 0 else 0.0
+
+    if stocks > 0:
+        steps = [
+            f"① 出清個股約 ${stocks:,.0f}（占淨值 {stocks / nav_value:.1%}）",
+        ]
+    else:
+        steps = ["① 出清個股：無可出清的非長期持有個股"]
+    if shortfall > 0:
+        steps.append(
+            f"② 減碼 SPY／QQQ（限首輪限價窗執行）：SPY 約 ${sell_spy:,.0f}、"
+            f"QQQ 約 ${sell_qqq:,.0f}"
+        )
+    else:
+        steps.append("② 減碼 SPY／QQQ：不需減碼（限首輪限價窗執行）")
+        if top_up > _FUNDING_DUST_USD and stocks > 0:
+            steps.append(
+                f"出清款入帳後超額約 ${top_up:,.0f} 補回核心；未入帳前不產生買單"
+            )
+    return RegimeCPlan(stocks, shortfall, sell_spy, sell_qqq, top_up, tuple(steps))
+
+
+def align_regime_c_steps(
+    trim: RegimeCPlan,
+    plan: RotationPlan,
+    *,
+    spy_price: float,
+    qqq_price: float,
+    allow_core_sell: bool,
+    allow_core_buy: bool,
+) -> RegimeCPlan:
+    """讓步驟 ② 與實際指令一致；回傳值的 `sell_*_usd` 為指令金額（美元）。
+
+    缺口存在但沒有核心賣單時只說明原因，不給金額。
+    """
+    if trim.shortfall_usd <= 0:
+        # 不得買核心時不提「補回核心」
+        return trim if allow_core_buy else replace(trim, steps=trim.steps[:2])
+    prices = {"SPY": spy_price, "QQQ": qqq_price}
+    amounts = {symbol: 0.0 for symbol in CORE_SYMBOLS}
+    for order in plan.orders:
+        if order.side == "SELL" and order.symbol in amounts:
+            amounts[order.symbol] += order.shares * prices[order.symbol]
+    sells = "、".join(f"{s} 約 ${v:,.0f}" for s, v in amounts.items() if v > 0)
+    if not allow_core_sell:
+        step = "② 減碼 SPY／QQQ：目前不允許賣出核心部位，缺口未補足"
+    elif sells:
+        step = f"② 減碼 SPY／QQQ（限首輪限價窗執行）：{sells}"
+    elif any(symbol in CORE_SYMBOLS for symbol, _ in plan.cc_blocked):
+        step = "② 減碼 SPY／QQQ：可賣股數受 CC 鎖定，本卡無核心賣單"
+    else:
+        step = (
+            "② 減碼 SPY／QQQ：本次無可執行的核心賣單"
+            "（低於最低行動金額或可賣股數不足）"
+        )
+    return replace(
+        trim,
+        sell_spy_usd=amounts["SPY"],
+        sell_qqq_usd=amounts["QQQ"],
+        steps=(trim.steps[0], step),
+    )
+
+
+def _batch(
+    target: AllocationTarget,
+    *,
+    nav: float,
+    boxx_value: float,
+    water: float,
+    idle: float,
+    min_action: float,
+) -> tuple[float, float, float, Optional[BatchKind]]:
+    """回傳（可轉額度，本次批次，建議下緣，批次種類）；美元。"""
+    upper = target.boxx_upper
+    kind: BatchKind = "STANDARD"
+    if target.zone in ("HALF", "ALERT") and not target.recovery:
+        # HOLD：僅 BOXX 超過去拖累門檻時放行
+        if boxx_value / nav <= DEDRAG_TRIGGER_PCT + _EPS:
+            return 0.0, 0.0, 0.0, None
+        kind = "DEDRAG"
+        upper = max(BOXX_UPPER_BUFFER, target.boxx_floor)
+    elif target.recovery:
+        kind = "RECOVERY"
+    convertible = min(idle, max(0.0, water - upper * nav))
+    if convertible <= _FUNDING_DUST_USD:
+        return 0.0, 0.0, 0.0, None
+    if kind == "DEDRAG":
+        batch = low = convertible * DEDRAG_BATCH_RATIO
+    elif kind == "RECOVERY":
+        batch = low = min(
+            convertible,
+            max(RECOVERY_BATCH_NAV_PCT * nav, BATCH_MAX_RATIO * convertible),
+        )
+    else:
+        batch = BATCH_MAX_RATIO * convertible
+        low = BATCH_MIN_RATIO * convertible
+        if batch < min_action <= convertible:
+            batch = low = convertible
+            kind = "TAIL"
+    if batch < min_action:
+        return convertible, 0.0, 0.0, None
+    return convertible, batch, low, kind
+
+
 def plan_core_rotation(
     target: AllocationTarget,
     *,
@@ -670,13 +792,14 @@ def plan_core_rotation(
     qqq: LegInput,
     min_trade_usd: float = DEFAULT_MIN_TRADE_USD,
     min_action_usd: Optional[float] = None,
+    stock_cash_usd: float = 0.0,
 ) -> RotationPlan:
     """依配置目標產生整股指令；任何必要輸入無效即整份拒絕。
 
-    `stock_first`（體制 A 積極）時核心目標為 0，賣出款保留現金，僅補足 BOXX 下限。
-    `min_trade_usd` 為單筆下限；`min_action_usd` 比對整份缺口或整份閒置預算
-    （非各腿），積極模式出清核心不受其限制。
-    `locked_cash` 為賣出 Put 的擔保現金：計入 BOXX 下限，但永遠不得用於買進。
+    只有硬下限不足才賣核心（兩腿賣後相等）；超過上限的閒置資金分批轉入核心。
+    `min_trade_usd` 為單筆下限；`min_action_usd` 比對整份缺口或整份批次。
+    `locked_cash` 為賣出 Put 的擔保現金：計入 BOXX 水位，但永遠不得用於買進。
+    `stock_cash_usd` 為體制 C 待出清個股款，只用來抵減核心減碼、不產生買單。
     """
     if not target.ok:
         return _refused("配置目標不可用：" + "；".join(target.reasons))
@@ -695,6 +818,9 @@ def plan_core_rotation(
     min_action = 0.0 if min_action_usd is None else _finite(min_action_usd)
     if min_action is None or min_action < 0:
         return _refused("最低行動金額無效")
+    stock_cash = _finite(stock_cash_usd)
+    if stock_cash is None or stock_cash < 0:
+        return _refused("個股出清金額無效")
     boxx_leg = _parse_leg(boxx, (BOXX_SYMBOL,))
     spy_leg = _parse_leg(spy, ("SPY",))
     qqq_leg = _parse_leg(qqq, ("QQQ",))
@@ -714,53 +840,32 @@ def plan_core_rotation(
             long_legs.append(leg)
     has_short_leg = len(long_legs) < len(CORE_SYMBOLS)
 
-    floor_value = target.boxx_floor * nav_value
-    # 擔保現金已補足的部分，BOXX 不必重複持有
-    boxx_needed = max(0.0, floor_value - locked)
-    above_band = (
-        boxx_leg.value / nav_value
-        > boxx_needed / nav_value + target.boxx_tolerance + _EPS
-    )
-    shortfall = floor_value - (boxx_leg.value + cash + locked)
+    hard = target.boxx_floor if target.hard_floor is None else target.hard_floor
+    idle = boxx_leg.value + cash
+    water = idle + locked
+    shortfall = hard * nav_value - water - stock_cash
+    convertible, batch, batch_low, kind = 0.0, 0.0, 0.0, None
 
-    if target.stock_first:
-        proceeds = 0.0
-        if target.allow_core_sell:
-            wanted = {leg.symbol: _floor_shares(leg.quantity) for leg in long_legs}
-            proceeds = _sell_core(
-                long_legs, wanted, min_trade, orders, blocked, reasons
-            )
-        need = boxx_needed - boxx_leg.value
-        # 沒有出清核心時，單純補 BOXX 仍受整份最低行動金額限制
-        if need > 0 and (proceeds > 0 or need >= min_action):
-            _buy_boxx(boxx_leg, min(need, cash + proceeds), min_trade, orders)
-        elif above_band and target.allow_core_sell:
-            want = min(
-                _floor_shares(-need / boxx_leg.price),
-                _floor_shares(boxx_leg.quantity),
-            )
-            shares = min(want, boxx_leg.sellable)
-            if want > shares:
-                reasons.append(_locked_reason(boxx_leg, want - shares))
-            if shares > 0 and shares * boxx_leg.price >= min_trade:
-                orders.append(RotationOrder(BOXX_SYMBOL, "SELL", shares))
-    elif shortfall > _EPS and shortfall >= max(min_trade, min_action):
+    if shortfall > _EPS and shortfall >= max(min_trade, min_action):
         proceeds = 0.0
         capacity = 0.0
         if target.allow_core_sell:
-            total = sum(leg.value for leg in long_legs)
             # 另一腿為空頭時，本腿至多承擔一半缺口
-            amount = shortfall / 2 if has_short_leg else shortfall
-            if total > 0:
-                wanted = {
-                    leg.symbol: _floor_shares(amount * leg.value / total / leg.price)
-                    for leg in long_legs
-                }
-                proceeds = _sell_core(
-                    long_legs, wanted, min_trade, orders, blocked, reasons
-                )
+            if has_short_leg:
+                amounts = [min(shortfall / 2, leg.value) for leg in long_legs]
+            elif long_legs:
+                amounts = _equalized_sells([leg.value for leg in long_legs], shortfall)
+            else:
+                amounts = []
+            wanted = {
+                leg.symbol: _floor_shares(amount / leg.price)
+                for leg, amount in zip(long_legs, amounts)
+            }
+            proceeds = _sell_core(
+                long_legs, wanted, min_trade, orders, blocked, reasons
+            )
             capacity = sum(
-                min(leg.sellable * leg.price, amount)
+                min(leg.sellable * leg.price, shortfall / 2)
                 if has_short_leg
                 else leg.sellable * leg.price
                 for leg in long_legs
@@ -771,11 +876,19 @@ def plan_core_rotation(
             reasons.append("可賣出的核心部位不足，無法達到 BOXX 下限")
         _buy_boxx(boxx_leg, cash + proceeds, min_trade, orders)
     elif target.allow_core_buy:
-        cash_usable = max(0.0, min(cash, -shortfall))
+        convertible, batch, batch_low, kind = _batch(
+            target,
+            nav=nav_value,
+            boxx_value=boxx_leg.value,
+            water=water,
+            idle=idle,
+            min_action=min_action,
+        )
+        cash_usable = min(cash, batch)
         boxx_max = 0
-        if above_band:
+        if batch - cash_usable > _EPS:
             want = min(
-                _floor_shares((boxx_leg.value - boxx_needed) / boxx_leg.price),
+                _floor_shares((batch - cash_usable) / boxx_leg.price),
                 _floor_shares(boxx_leg.quantity),
             )
             boxx_max = min(want, boxx_leg.sellable)
@@ -797,9 +910,21 @@ def plan_core_rotation(
         if boxx_shares > 0:
             orders.append(RotationOrder(BOXX_SYMBOL, "SELL", boxx_shares))
         orders.extend(RotationOrder(leg.symbol, "BUY", shares) for leg, shares in buys)
+        if not buys:
+            convertible, batch, batch_low, kind = 0.0, 0.0, 0.0, None
 
     short_legs = tuple(leg.symbol for leg in (spy_leg, qqq_leg) if leg.quantity < 0)
-    return RotationPlan(True, tuple(orders), tuple(blocked), tuple(reasons), short_legs)
+    return RotationPlan(
+        True,
+        tuple(orders),
+        tuple(blocked),
+        tuple(reasons),
+        short_legs,
+        convertible,
+        batch,
+        batch_low,
+        kind,
+    )
 
 
 def plan_boxx_sweep(
@@ -959,6 +1084,8 @@ def plan_entry_funding(
 ) -> EntryFundingPlan:
     """依序以現金、BOXX 下限以上部分、未鎖定的 SPY／QQQ 籌措買進款。
 
+    硬下限不足即拒絕；僅軟下限不足時不動用現金與 BOXX，改由核心籌資。
+
     無法籌足全額即整份拒絕，不回傳部分方案。`locked_cash` 為賣出 Put 的
     擔保現金：計入 BOXX 下限，但永遠不得動用。籌資單不受最低交易金額限制。
     尚缺 0.005 美元以下視為浮點誤差，不為此多賣一股，也不因此拒絕。
@@ -994,11 +1121,13 @@ def plan_entry_funding(
     if boxx_leg.quantity < 0:
         return _funding_refused(["BOXX 持倉為負數"])
 
+    hard = floor if target.hard_floor is None else _finite(target.hard_floor)
+    if hard is None or not 0.0 <= hard <= 1.0:
+        return _funding_refused(["BOXX 下限無效"])
     reserve = boxx_leg.value + cash + locked
-    excess = reserve - floor * nav_value
-    if -excess >= min_trade:
+    if hard * nav_value - reserve >= min_trade:
         return _funding_refused(["BOXX 低於下限，須先完成核心輪動"])
-    excess = max(0.0, excess)
+    excess = max(0.0, reserve - floor * nav_value)
 
     cash_usd = min(cash, buy, excess)
     rest = buy - cash_usd

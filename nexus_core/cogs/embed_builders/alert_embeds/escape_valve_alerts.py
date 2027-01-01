@@ -51,7 +51,7 @@ _CARDS: dict[str, tuple[str, str, discord.Color]] = {
     ),
     EVENT_ENTER_STAGE_1: (
         "🟡 逃生閥進入第 1 階恢復",
-        "冷卻條件已達成，進入恢復觀察。",
+        "冷卻條件已達成，進入恢復觀察；核心回補以標頭的配置目標為上限。",
         discord.Color.gold(),
     ),
     EVENT_P0_REVERT: (
