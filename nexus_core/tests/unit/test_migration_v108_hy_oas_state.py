@@ -278,7 +278,7 @@ async def test_dao_roundtrip_and_sanitization(db_conn: Any) -> None:
             None,
             None,
             None,
-            123,
+            124,
         ),
     ],
 )

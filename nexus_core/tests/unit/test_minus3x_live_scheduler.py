@@ -7,7 +7,7 @@ import json
 import math
 from collections.abc import Generator
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -636,6 +636,9 @@ async def test_execution_cancelled_when_known_not_held(env: Env, quantity: Any) 
         env.hold(symbol="NVDA", quantity=5.0)  # 使用者存在，但沒有 SQQQ 列
 
     await env.cog.run_tick(EXEC)
+    await env.cog.run_tick(EXEC)  # 同一輪不重複計數
+    assert env.statuses() == ["PENDING"]
+    await env.cog.run_tick(at(FRI, 10, 1))
 
     assert env.statuses() == ["CANCELLED"]
     env.notify.assert_not_awaited()
@@ -797,9 +800,24 @@ async def test_overdue_known_not_held_cancels_silently(env: Env) -> None:
     env.hold(symbol="NVDA", quantity=1.0)
 
     await env.cog.run_tick(at(FRI, 10, 30))
+    assert env.statuses() == ["PENDING"]
+    await env.cog.run_tick(at(FRI, 10, 31))
 
     assert env.statuses() == ["CANCELLED"]
     env.notify.assert_not_awaited()
+
+
+@pytest.mark.parametrize("when", [EXEC, at(FRI, 10, 30)], ids=["exec", "overdue"])
+async def test_single_absent_read_then_reappears_sends(
+    env: Env, when: datetime
+) -> None:
+    await env.seed()
+    await env.cog.run_tick(when)
+    env.hold()
+    await env.cog.run_tick(when + timedelta(minutes=1))
+
+    assert env.statuses() == ["EXECUTED"]
+    assert len(env.keys()) == 1
 
 
 async def test_overdue_from_earlier_day(env: Env) -> None:

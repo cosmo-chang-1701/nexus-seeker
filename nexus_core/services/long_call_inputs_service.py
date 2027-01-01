@@ -221,6 +221,28 @@ async def load_entry_candidates(
     return tuple(candidates)
 
 
+async def load_live_candidate(
+    symbol: str, spot: float, today: date, expiry: date, strike: float
+) -> Optional[LongCallCandidate]:
+    """出卡前的即時報價：略過 Edge Snapshot 與 60 秒快取；讀取失敗或找不到合約回 None。"""
+    try:
+        chain = await market_data_service.get_option_chain(
+            symbol, expiry.isoformat(), prune_pct=None, force_live=True
+        )
+        if chain is None:
+            return None
+        rows = await asyncio.to_thread(
+            _chain_candidates, chain.calls, expiry, (expiry - today).days, spot
+        )
+    except Exception as exc:
+        logger.warning(f"[{symbol}] Long Call 即時報價讀取失敗: {exc}")
+        return None
+    for candidate in rows or []:
+        if abs(candidate.strike - strike) < 0.01:
+            return candidate
+    return None
+
+
 # ── 單一合約現值 ─────────────────────────────────────────────────────────
 # 即時報價最多用掉總時限的比例，其餘留給快照回退
 _LIVE_MARK_BUDGET_SHARE: float = 0.6

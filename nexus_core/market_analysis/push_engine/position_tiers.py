@@ -497,8 +497,6 @@ def format_tier2_account_line(
     holdings: Optional[Sequence[StockHolding]],
     nav: Optional[float],
     regime: Optional[str],
-    *,
-    cards_enabled: bool,
 ) -> str:
     """帳戶層 Tier 2 狀態單行文字；閘門放行但持倉、NAV、名目／風險額度或槽位不足時仍顯示關閉。"""
 
@@ -530,12 +528,11 @@ def format_tier2_account_line(
         return closed(
             f"BLOCKED: Tier 2 {TIER2_TOTAL_RISK_PCT * 100:.2f}% 風險額度已用罄"
         )
-    line = (
+    return (
         f"Tier 2：開放 ≤ {TIER2_TOTAL_MAX_PCT * 100:g}%"
         f"（已用 {used / nav * 100:.1f}%／剩餘 {remaining / nav * 100:.1f}%"
         f"｜{counts.tier2}/{MAX_TIER2_SLOTS} 檔）"
     )
-    return line if cards_enabled else f"{line}（只記錄，未發卡）"
 
 
 def htf_positive_periods(inputs: Tier2GateInputs) -> tuple[str, ...]:

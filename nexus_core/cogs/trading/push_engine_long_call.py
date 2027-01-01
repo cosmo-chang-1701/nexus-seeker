@@ -5,7 +5,8 @@
 
 進場（`run_entry`）：只在進場窗 [10:45, 11:15) ET 對自選標的評估，任何輸入缺值、過期或
 讀取失敗一律不出卡；現金情境 A 或未知不出卡。先寫 `PENDING` 列（凍結失效線）再送卡，
-確定未送出才刪除該列。
+確定未送出才刪除該列。送卡前以即時報價（不讀快照）重查入選合約，並以即時報價重跑
+所有與權利金相關的檢查；即時報價缺失或單邊不出卡、本日進場窗內可重試。
 
 出場行為說明：
 - 部位以 `get_trade_positions_strict` ＋ `group_long_calls` 取得（避險部位不算）。任一
@@ -18,8 +19,12 @@
 - 今日已排定平倉且首輪執行窗未結束時，不另發排程類出場卡、也不再排程。
 - 未確認送達的平倉決策保留到當日結束前逐輪重送（不因下一輪規則不再成立而消失），
   直到送達、頻道關閉或確認部位已不在；盤後仍送不出的即時 `CLOSE_ALL` 改排次一交易日。
+- 排定的執行卡送出前查無部位，須在不同輪次連續 2 次確認不存在才取消排程；未確認前保持
+  未結案、逐輪重試（合約重新出現即送卡；過了執行窗由逾期補發接手）。讀取失敗不計。
 - 排程平倉只有確認送達才改狀態：P0 頻道關閉時列維持未結案，逾期補發不設回看上限，
   重開後送出。
+- `CARD` 部位的全數平倉出場卡因 P0 頻道關閉未送出時記於狀態列（跨重啟）；重開後由
+  正規時段的出場階段補發，附原觸發時間與原因；部位確認移除即隨結案取消。
 - 全數平倉指示（即時出場卡、排程執行卡、逾期補發卡）送達後記於狀態列；部位仍登記時，
   次一交易日起每日一張 P0，直到結案（連續兩次確認不存在）。同日已有其他全數平倉卡不重複。
 - 持倉合約報價先即時抓取，失敗才回退一般路徑（可讀 Edge Snapshot）。
@@ -73,6 +78,7 @@ from market_analysis.push_engine.cc_close_schedule import (
 from market_analysis.push_engine.clock import (
     ET_TZ,
     EXECUTION_ET,
+    format_utc8,
     is_half_day,
     post_close_scan_time,
 )
@@ -84,6 +90,7 @@ from market_analysis.push_engine.long_call_cards import (
     build_long_call_entry_card,
     build_long_call_exit_card,
     build_long_call_notice_card,
+    without_schedule_wording,
 )
 from market_analysis.push_engine.long_call_contract_screen import (
     LongCallCandidate,
@@ -133,6 +140,7 @@ from services.long_call_inputs_service import (
     load_daily_momentum_pair,
     load_entry_candidates,
     load_ivr,
+    load_live_candidate,
     resolve_invalidation,
 )
 
@@ -202,6 +210,8 @@ class _Held:
     state: Optional[LongCallState]
     decision: LongCallExitDecision
     has_short: bool
+    # 本決策首次觸發時刻（重送與同級重評沿用）
+    triggered_at: datetime
 
 
 def _rank(decision: LongCallExitDecision) -> tuple[int, bool]:
@@ -213,6 +223,10 @@ def _rank(decision: LongCallExitDecision) -> tuple[int, bool]:
 
 def _code(position: LongCallPosition) -> str:
     return cc_action_symbol(position.symbol, position.expiry, position.strike)
+
+
+def _deferred_key(user_id: int, contract: str, day: str) -> str:
+    return f"push_live_long_call_deferred_{user_id}_{contract}_{day}"
 
 
 def _positive(value: object) -> Optional[float]:
@@ -281,6 +295,10 @@ class LongCallPhase:
         self._held_absent: dict[tuple[int, str], int] = {}
         # 逾期排程：(使用者, 合約) → 連續確認部位不存在的次數
         self._overdue_absent: dict[tuple[int, str], int] = {}
+        # 今日排程執行：(使用者, 合約) → (連續確認不存在的次數, 上次計數的輪次時刻)
+        self._scheduled_absent: dict[tuple[int, str], tuple[int, datetime]] = {}
+        # 未送達的減半決策：連續讀到口數減少的次數
+        self._held_reduced: dict[tuple[int, str], int] = {}
         self._entry = _LongCallEntry(self)
 
     # ── 公開入口 ─────────────────────────────────────────────────────
@@ -299,6 +317,8 @@ class LongCallPhase:
             return
         books = snapshot.grouping.books
         enabled = await self._enabled(list(books))
+        # 先補發：其後同日的出場卡以補發鍵去重
+        await self._run_deferred(tick, snapshot, enabled)
         due: list[tuple[datetime, int, str, LongCallBook, LongCallPosition]] = []
         oldest = datetime.min.replace(tzinfo=ET_TZ)
         for user_id, book in books.items():
@@ -369,7 +389,9 @@ class LongCallPhase:
                 logger.warning(f"[LongCall] 讀取部位失敗，排程動作暫不處理: {exc}")
                 return False
             held, position, has_short = _lookup(grouping, action.user_id, action.symbol)
+            absent_key = (action.user_id, action.symbol)
             if held is None:
+                self._scheduled_absent.pop(absent_key, None)
                 logger.warning(f"[LongCall] 無法確認 {action.symbol} 是否仍登記")
                 return False
             if position is None:
@@ -377,8 +399,18 @@ class LongCallPhase:
                 if reminder:
                     logger.info(f"[LongCall] {action.symbol} 目前未登記，略過提醒")
                     return False
+                # 單次讀不到不取消；同一輪內的重試不重複計數
+                count, counted_at = self._scheduled_absent.get(absent_key, (0, None))
+                if counted_at != tick.now_et:
+                    count += 1
+                    self._scheduled_absent[absent_key] = (count, tick.now_et)
+                if count < ABSENT_SYNCS_TO_CLOSE:
+                    logger.info(f"[LongCall] {action.symbol} 目前未登記，下一輪再確認")
+                    return False
                 await self._cancel(tick, action)
+                self._scheduled_absent.pop(absent_key, None)
                 return True
+            self._scheduled_absent.pop(absent_key, None)
             if not await self._p0_enabled(action.user_id):
                 return False
             card = build_long_call_action_card(
@@ -426,12 +458,25 @@ class LongCallPhase:
         if grouping.orphan_rows:
             logger.warning("[LongCall] 有無法辨識使用者的部位列，本輪不結案任何部位")
         self._remember(grouping)
+        self._reset_absence(grouping)
         states: Optional[dict[tuple[int, str], LongCallState]] = None
         try:
             states = await self._sync_states(tick, grouping)
         except Exception as exc:
             logger.warning(f"[LongCall] 讀取狀態表失敗，下一輪重試: {exc}")
         return _Snapshot(grouping, states)
+
+    def _reset_absence(self, grouping: LongCallGrouping) -> None:
+        """任何一次讀到部位都中斷「連續讀不到」的計數。"""
+        for user_id, book in grouping.books.items():
+            for position in book.positions:
+                key = (user_id, _code(position))
+                self._held_absent.pop(key, None)
+                self._overdue_absent.pop(key, None)
+                self._scheduled_absent.pop(key, None)
+                held = self._undelivered.get(key)
+                if held is not None and position.contracts >= held.position.contracts:
+                    self._held_reduced.pop(key, None)
 
     def _remember(self, grouping: LongCallGrouping) -> None:
         if not grouping.orphan_rows:
@@ -784,12 +829,22 @@ class LongCallPhase:
             return "SETTLED"
         key = (user_id, _code(position))
         self._dispatched.add(key)
-        held = _Held(tick.trade_date, position, state, decision, has_short)
+        previous_held = self._undelivered.get(key)
+        triggered_at = (
+            previous_held.triggered_at
+            if previous_held is not None
+            and previous_held.trade_date == tick.trade_date
+            and _rank(previous_held.decision) == _rank(decision)
+            else tick.now_et
+        )
+        held = _Held(
+            tick.trade_date, position, state, decision, has_short, triggered_at
+        )
         outcome: _Outcome
         try:
             if state is not None and state.source == long_call_state.SOURCE_CARD:
                 outcome = await self._send_exit(
-                    tick, user_id, position, state, decision, has_short
+                    tick, user_id, position, state, decision, has_short, triggered_at
                 )
             elif await self._send_remind(tick, user_id, position, decision, has_short):
                 outcome = "SETTLED"
@@ -861,11 +916,19 @@ class LongCallPhase:
         decision = held.decision
         if decision.action == "CLOSE_HALF":
             # 口數已減少或已記分批：使用者已處理過，不再建議平一半
-            if position.contracts < held.position.contracts or (
-                state is not None and state.partial_notified_date is not None
-            ):
+            if state is not None and state.partial_notified_date is not None:
                 del self._undelivered[key]
                 return
+            if position.contracts < held.position.contracts:
+                # 單次讀到口數減少不放棄（可能正在刪除後重新登記），該輪也不送
+                count = self._held_reduced.get(key, 0) + 1
+                if count < ABSENT_SYNCS_TO_CLOSE:
+                    self._held_reduced[key] = count
+                    return
+                self._held_reduced.pop(key, None)
+                del self._undelivered[key]
+                return
+            self._held_reduced.pop(key, None)
             to_close = position.contracts // 2
         else:
             to_close = position.contracts
@@ -918,9 +981,18 @@ class LongCallPhase:
         state: LongCallState,
         decision: LongCallExitDecision,
         has_short: bool,
+        triggered_at: datetime,
     ) -> _Outcome:
         """本模組部位：（必要時排程）＋P0；CLOSE_HALF 確認送達後記分批日。"""
         code = _code(position)
+        # 今日的補發全數平倉卡涵蓋其後任何出場卡與排程（含分批止盈）
+        try:
+            if await self.host._was_delivered(
+                _deferred_key(user_id, code, tick.date_text)
+            ):
+                return "SETTLED"
+        except Exception:
+            return "UNDELIVERED"
         window: Optional[tuple[datetime, datetime]] = None
         scheduled_ok = True
         if decision.schedule_next_first_round:
@@ -979,6 +1051,10 @@ class LongCallPhase:
                         _schedule_window(tick.now_et),
                     )
                 return "UNDELIVERED"
+            if not await self._keep_if_channel_off(
+                tick, user_id, state, decision, key, triggered_at
+            ):
+                return "UNDELIVERED"
         if (
             decision.action == "CLOSE_ALL"
             and not decision.schedule_next_first_round
@@ -1008,6 +1084,46 @@ class LongCallPhase:
                 logger.warning(f"[LongCall] 記錄 {code} 分批日失敗: {exc}")
                 return "UNDELIVERED"
         return "SETTLED" if scheduled_ok else "UNDELIVERED"
+
+    async def _keep_if_channel_off(
+        self,
+        tick: _Tick,
+        user_id: int,
+        state: LongCallState,
+        decision: LongCallExitDecision,
+        key: str,
+        triggered_at: datetime,
+    ) -> bool:
+        """送卡流程結束但未送達時，頻道關閉的全數平倉卡記為待補發。
+
+        回傳 False 代表尚未妥善處理（開關或去重鍵不可讀、寫入失敗），須重試。
+        """
+        if (
+            decision.action != "CLOSE_ALL"
+            or state.source != long_call_state.SOURCE_CARD
+            or state.close_all_sent_date is not None
+        ):
+            return True
+        try:
+            if await self.host._was_delivered(key):
+                return True
+        except Exception:
+            return False
+        enabled = await self._p0_switch(user_id)
+        # 開著卻未送達：開關剛重開或被閘門擋下，留待重送
+        if enabled is not False:
+            return False
+        try:
+            await long_call_state.record_close_all_pending(
+                state.id,
+                triggered_at.isoformat(),
+                "\n".join(decision.reasons),
+                decision.schedule_next_first_round,
+            )
+        except Exception as exc:
+            logger.warning(f"[LongCall] 記錄待補發平倉卡失敗，下一輪重試: {exc}")
+            return False
+        return True
 
     async def _schedule(
         self,
@@ -1149,6 +1265,10 @@ class LongCallPhase:
     # ── 全數平倉指示送達後 ───────────────────────────────────────────
     async def _p0_enabled(self, user_id: int) -> bool:
         """P0 頻道是否開啟；讀取失敗視為不可送（保留待辦、下一輪重試）。"""
+        return await self._p0_switch(user_id) is True
+
+    async def _p0_switch(self, user_id: int) -> Optional[bool]:
+        """P0 頻道開關；讀取失敗回 None。"""
         from cogs.trading import push_engine_dry_run as host_mod
 
         try:
@@ -1157,7 +1277,7 @@ class LongCallPhase:
             )
         except Exception as exc:
             logger.warning(f"[LongCall] 讀取使用者 {user_id} 頻道開關失敗: {exc}")
-            return False
+            return None
 
     async def _record_close_all(
         self, state: LongCallState, trade_date: str, reason: str
@@ -1201,6 +1321,12 @@ class LongCallPhase:
         pending = await self._todays_close_open(tick, user_id, contract)
         if pending is None or pending:
             return pending
+        return await self._close_card_sent(tick, user_id, contract)
+
+    async def _close_card_sent(
+        self, tick: _Tick, user_id: int, contract: str
+    ) -> Optional[bool]:
+        """今日是否已送達任一全數平倉卡；讀取失敗回 None。"""
         day = tick.date_text
         tail = f"{user_id}_{contract}"
         keys = [
@@ -1208,6 +1334,7 @@ class LongCallPhase:
             f"push_live_long_call_exit_{tail}_CLOSE_ALL_NOW_{day}",
             f"push_live_long_call_overdue_{tail}_{day}",
             f"push_live_long_call_unclosed_{tail}_{day}",
+            _deferred_key(user_id, contract, day),
         ]
         statuses = (
             push_state.ACTION_STATUS_PENDING,
@@ -1314,11 +1441,13 @@ class LongCallPhase:
         decision: LongCallExitDecision,
         key: str,
         has_short: bool,
+        window: Optional[tuple[datetime, datetime]] = None,
     ) -> bool:
         card = build_long_call_exit_card(
             decision,
             contract=_code(position),
             generated_at=tick.now_et,
+            schedule_window=window,
             has_short_call=has_short,
         )
         assert isinstance(card, P0CardPayload)
@@ -1335,6 +1464,108 @@ class LongCallPhase:
             reasons=decision.reasons,
             event_kind=EVENT_LONG_CALL_EXIT,
         )
+
+    # ── 頻道關閉期間未送出的全數平倉卡 ──────────────────────────────
+    async def _run_deferred(
+        self, tick: _Tick, snapshot: _Snapshot, enabled: set[int]
+    ) -> None:
+        """同一 `CARD` 部位仍登記時補發；任何讀取失敗都不改變紀錄。"""
+        if snapshot.states is None:
+            return
+        for user_id, book in snapshot.grouping.books.items():
+            if user_id not in enabled:
+                continue
+            for position in book.positions:
+                state = snapshot.state_for(user_id, _code(position))
+                if (
+                    state is None
+                    or state.source != long_call_state.SOURCE_CARD
+                    or state.close_all_pending_at is None
+                    or state.close_all_sent_date is not None
+                ):
+                    continue
+                try:
+                    await self._send_deferred(
+                        tick,
+                        user_id,
+                        position,
+                        state,
+                        state.close_all_pending_at,
+                        position.symbol in book.short_call_symbols,
+                    )
+                except Exception:
+                    logger.exception(
+                        f"[LongCall] 使用者 {user_id} {_code(position)} 平倉卡補發失敗"
+                    )
+
+    async def _send_deferred(
+        self,
+        tick: _Tick,
+        user_id: int,
+        position: LongCallPosition,
+        state: LongCallState,
+        triggered_at: str,
+        has_short: bool,
+    ) -> None:
+        code = _code(position)
+        if not await self._p0_enabled(user_id):
+            return
+        # 今日排程的首輪窗未結束：由排程卡涵蓋
+        if await self._todays_close_open(tick, user_id, code) is not False:
+            return
+        sent = await self._close_card_sent(tick, user_id, code)
+        if sent is None:
+            return
+        reason = state.close_all_pending_reason or ""
+        key = _deferred_key(user_id, code, tick.date_text)
+        triggered = datetime.fromisoformat(triggered_at)
+        # 「次一交易日」只在觸發當日仍成立；之後一律即時執行
+        next_round = (
+            state.close_all_pending_next_round and triggered.date() == tick.trade_date
+        )
+        overdue = state.close_all_pending_next_round and not next_round
+        if not sent:
+            lines = reason.splitlines()
+            if overdue:
+                lines = [
+                    "原排程已逾期，請立即全數平倉，不會再發排程執行卡",
+                    *(without_schedule_wording(line) for line in lines),
+                ]
+            window = _schedule_window(tick.now_et) if next_round else None
+            decision = LongCallExitDecision(
+                "CLOSE_ALL",
+                position.contracts,
+                (
+                    f"補發：{format_utc8(triggered)} 觸發，當時 P0 通知頻道關閉",
+                    *lines,
+                ),
+                next_round,
+            )
+            if not await self._send_p0_exit(
+                tick, user_id, position, decision, key, has_short, window
+            ):
+                return
+            if not await self.host._was_delivered(key):
+                return
+        # 已到期的排程由本卡涵蓋；卡上寫明不再發執行卡者連未來排程一併結案。
+        # 先結案排程，失敗時保留紀錄下一輪重試
+        before = (
+            _ANY_DATE
+            if overdue and await self.host._was_delivered(key)
+            else (tick.trade_date + timedelta(days=1)).isoformat()
+        )
+        due = await asyncio.to_thread(
+            push_state.get_open_actions_before,
+            MODE,
+            push_state.ACTION_LONG_CALL_CLOSE,
+            before,
+        )
+        for action in due:
+            if action.user_id == user_id and action.symbol == code:
+                await push_state.update_action_status(
+                    action.id, push_state.ACTION_STATUS_EXECUTED
+                )
+        await self._record_close_all(state, tick.date_text, reason)
 
     # ── 逾期排程 ─────────────────────────────────────────────────────
     async def _run_overdue(self, tick: _Tick, snapshot: _Snapshot) -> None:
@@ -1984,7 +2215,7 @@ class _LongCallEntry:
         for user_id in targets:
             try:
                 await self._user_symbol(
-                    tick, user_id, users[user_id], symbol, market, sent
+                    tick, user_id, users[user_id], symbol, market, sent, deadline
                 )
             except _NoCard as refusal:
                 await self._settle(tick, user_id, symbol, refusal)
@@ -2177,20 +2408,18 @@ class _LongCallEntry:
         symbol: str,
         market: _EntryMarket,
         sent: set[int],
+        deadline: float,
     ) -> None:
-        screen = screen_long_call_candidates(
-            market.candidates,
-            tick.trade_date,
-            user.per_trade_cap,
-            nav=user.nav,
-            allow_deep_otm_exception=False,
-            dte5_call_wall=market.entry_wall,
-            has_overhead_neg_gamma_swamp=market.has_swamp,
-            neg_gamma_swamp_strike=market.swamp_strike,
-        )
-        pick = screen.best
-        if pick is None:
+        chosen = self._pick(tick, user, market, market.candidates)
+        if chosen is None:
             raise _NoCard("無合格合約（DTE、Delta、履約價上限、報價或單筆上限）")
+        # 快照只用來選約；出卡的限價、口數與額度一律以即時報價重算
+        live, quoted_at = await self._live_quote(
+            tick, symbol, market, chosen.candidate, deadline
+        )
+        pick = self._pick(tick, user, market, (live,))
+        if pick is None:
+            raise _NoCard("即時報價未通過合約篩選（Delta、報價或單筆上限）", retry=True)
         budget = evaluate_long_call_budget(
             user.caps,
             user.nav,
@@ -2200,7 +2429,7 @@ class _LongCallEntry:
             pick.premium_total_usd,
         )
         if not budget.allowed:
-            raise _NoCard("合約權利金超出剩餘的 Long Call 額度")
+            raise _NoCard("合約權利金超出剩餘的 Long Call 額度", retry=True)
         self._simulate_exit(market, pick)
 
         if market.swamp_strike is not None and market.swamp_strike < market.entry_wall:
@@ -2217,10 +2446,53 @@ class _LongCallEntry:
                 line_source=_LINE_SOURCE_LABEL[market.line_source],
                 ceiling=ceiling,
                 ceiling_basis=ceiling_basis,
+                quoted_at=quoted_at,
             )
         except CardRefused as exc:
             raise _NoCard(f"進場卡拒絕組裝：{exc}") from exc
         await self._send_entry(tick, user_id, symbol, market, pick, card, sent)
+
+    def _pick(
+        self,
+        tick: _Tick,
+        user: _EntryUser,
+        market: _EntryMarket,
+        candidates: tuple[LongCallCandidate, ...],
+    ) -> Optional[LongCallPick]:
+        return screen_long_call_candidates(
+            candidates,
+            tick.trade_date,
+            user.per_trade_cap,
+            nav=user.nav,
+            allow_deep_otm_exception=False,
+            dte5_call_wall=market.entry_wall,
+            has_overhead_neg_gamma_swamp=market.has_swamp,
+            neg_gamma_swamp_strike=market.swamp_strike,
+        ).best
+
+    async def _live_quote(
+        self,
+        tick: _Tick,
+        symbol: str,
+        market: _EntryMarket,
+        candidate: LongCallCandidate,
+        deadline: float,
+    ) -> tuple[LongCallCandidate, datetime]:
+        """入選合約的即時雙邊報價與抓取時間；缺失或單邊一律不出卡（可重試）。"""
+        live = await self.phase._guarded(
+            f"{symbol} 即時合約報價",
+            lambda: load_live_candidate(
+                symbol,
+                market.spot,
+                tick.trade_date,
+                candidate.expiry,
+                candidate.strike,
+            ),
+            deadline,
+        )
+        if live is None or _positive(live.bid) is None or _positive(live.ask) is None:
+            raise _load_failure("即時合約報價缺失或單邊", deadline)
+        return live, _clock_now()
 
     def _simulate_exit(self, market: _EntryMarket, pick: LongCallPick) -> None:
         """以候選合約模擬持倉跑出場規則；不是 HOLD（含 CLOSE_*）即不出卡。"""
@@ -2246,7 +2518,7 @@ class _LongCallEntry:
         if decision.action == "UNKNOWN":
             raise _NoCard("模擬持倉的出場規則無法判定，不出卡", retry=True)
         if decision.action != "HOLD":
-            raise _NoCard("模擬持倉即觸發出場規則，不出卡")
+            raise _NoCard("模擬持倉即觸發出場規則，不出卡", retry=True)
 
     async def _send_entry(
         self,

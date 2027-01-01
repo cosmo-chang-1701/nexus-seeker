@@ -349,7 +349,7 @@ $$
 - 觸發時回傳 `LIQUIDATE_MINUS3X`、優先級 P0，`schedule_next_day = True`，notes 首項為「次日 09:55 ET 重推提醒，10:00 ET 開盤穩定後無條件全數清倉轉回 BOXX」；五項條件皆未成立時回傳 `HOLD`、priority 為 `"NONE"`（不動作的決定一律以 `"NONE"` 表示，不是 P0／P1／P2）。
 - **LIVE 實推（由 `/notif_settings` 之 `push_engine_p0_risk` 控制，`cogs/trading/minus3x_live_scheduler.py`）**：本節判定由 `Minus3xLiveSchedulerCog` 在尾盤核心（收盤前 30 分起 15 分鐘）與收盤後 15 分（起 15 分鐘）兩個視窗（半日市為 12:30／13:15）執行（無環境變數旗標，只要為 leader、通過 `is_memory_safe()` 且為 NYSE 交易日即運作）。逐項行為如下：
   - **持倉判定**：股數取自 `get_holding_quantities_strict`。**缺值、NaN、非數值為未知**（不當成 0）；**股數為負是空頭部位，不是多頭持有**，與已知為 0 相同——靜默略過，不排程、不送缺失卡（本規則只清倉多頭 −3x）。
-  - **觸發**：觸發者排入次一交易日的 LIVE `MINUS3X_LIQUIDATE` 並推一張 P0 卡（`dedup_key` 去重）。排程寫入成功但推播失敗時，同日仍在 `PENDING` 的列會在下一輪（視窗內）補推；`notify()` 以去重鍵冪等，不會重複。盤後視窗因股數未知、評估輸入缺失或卡片被拒而改走缺失卡路徑，或當日漏跑補送遇到尚無明確結果的標的時，若當日已有清倉排程且該列仍 `PENDING`、執行日未到，則不送缺失卡，改以原去重鍵補推 P0 卡（`push_live_minus3x_p0_`）；執行日當天起不補推（由 09:55 提醒接手）。次日 09:55 ET 推提醒，10:00 ET 起（寬限至 10:20 ET）重新確認仍持有後推執行卡（清倉屬出場，不占每日熔斷額度）。
+  - **觸發**：觸發者排入次一交易日的 LIVE `MINUS3X_LIQUIDATE` 並推一張 P0 卡（`dedup_key` 去重）。排程寫入成功但推播失敗時，同日仍在 `PENDING` 的列會在下一輪（視窗內）補推；`notify()` 以去重鍵冪等，不會重複。盤後視窗因股數未知、評估輸入缺失或卡片被拒而改走缺失卡路徑，或當日漏跑補送遇到尚無明確結果的標的時，若當日已有清倉排程且該列仍 `PENDING`、執行日未到，則不送缺失卡，改以原去重鍵補推 P0 卡（`push_live_minus3x_p0_`）；執行日當天起不補推（由 09:55 提醒接手）。次日 09:55 ET 推提醒，10:00 ET 起（寬限至 10:20 ET）重新確認仍持有後推執行卡（清倉屬出場，不占每日熔斷額度）。執行與逾期階段查無持股時，須在不同輪次（每分鐘一輪）連續 2 次確認才標 `CANCELLED`；寬限內未確認者由同日逾期階段接續查核。
   - **逾期**：寬限後仍未處理、且執行日在回看窗（7 個日曆日）內者，於 **09:55 ET 之後**推一張逾期卡（09:55 之前不推）；執行日早於回看窗的殘留列不再推播，逐筆標 `CANCELLED` 並記 log——每一筆未結案列最終都會走到終態（確定已不持有者亦為 `CANCELLED`）。
   - **無效資料（D16）**：上段「無效資料不判定、不觸發」在 LIVE 的對應處置：持有 −3x 卻股數未知或評估輸入缺失而無法判定時，**不排程、不推清倉**，改在盤後視窗推一張「資料缺失，無法判定 −3x 出場」說明卡（每使用者／標的／日一張，非清倉建議；尾盤視窗只靜默重試）。當日已有清倉排程的標的不送缺失卡，避免與清倉卡矛盾；排程讀取失敗時下一輪重試。
   - **漏跑補送（不得靜默）**：完成旗標與逐「使用者／標的」結果存於永久 kv 鍵 `minus3x_live_state`（刻意不用 `push_live_` 前綴：該前綴的去重旗標 3 日後即被清理，跨週末或連假會遺失）。(1) 當日收盤後 30 分仍未完成者，下一個合格 tick 補送；(2) 每個交易日 **09:55 ET 之後**的第一個合格 tick 檢查**前一個 NYSE 交易日**是否完成，未完成則對仍持有（或股數未知）且該日尚無明確結果的 −3x 標的補送缺失卡，涵蓋跨午夜停機、週末與連假；只回看前一交易日，連續多日停機時只對前一交易日送卡。只回看到「首次啟用日」（第一個合格 tick 記錄於狀態內），啟用之前的日子不算漏跑。
@@ -457,7 +457,9 @@ $$
 - **+2x ETF 退出卡**：出場條件為體制 B／C、VTS > 1.00、SPX 緩衝 < 0%、生效風控模式為保守、HY OAS 黃燈以上（含遲滯鎖定）任一成立；結案後才記為已送，否則下一個盤中 tick 重送（限出場條件仍成立且仍持有時）。HY OAS 以外的條件在部位首次檢核即違規時，當日只發一則不含賣出指示的寬限提醒卡（去重鍵 `push_live_plus2x_grace_{user_id}_{symbol}_{date}`，未確認送達同樣重送），下一個交易日起仍違規才發退出卡。完整判定見 [`04_dynamic_rollover_state_machine.md`](04_dynamic_rollover_state_machine.md) §2.13。
 - **體制 C 分派卡**：任一使用者未結案時，當日分派不記為完成，體制仍為 C 的後續盤中 tick 只補派未交付者；`REGIME` 列、+2x ETF 退出卡與 RS 龍頭出場照常，不等本卡送達。已交付（含持久鍵未寫成功）者只寫稽核列、不重送。
 - **通道 4 移動止盈卡**：未結案時盤後節點 `CH4_POST_CLOSE_VERIFY` 不標記完成、於既有視窗內重試（當日日誌不可用、或重試時資料暫缺亦同）。
-- 提醒／執行卡**送出後才改排程狀態**（`REMINDED`／`EXECUTED`）；送出前先查去重鍵，已交付者只改狀態。未交付時狀態不變、該節點於既有視窗內重試；視窗結束後該列停在 `PENDING`／`REMINDED`，之後只由 `_phase_overdue` 記錄逾期（`OVERDUE_ACTION` 與 WARNING），**不再補送**。例外：`LONG_CALL_CLOSE` 只有確認送達才改狀態（頻道關閉時不改），停在 `PENDING`／`REMINDED` 且部位仍在登記中時，由 `_phase_long_call_exits` 每日嘗試補發 P0（不設回看上限，送達後改 `EXECUTED`，§2.31）。
+- 提醒／執行卡**送出後才改排程狀態**（`REMINDED`／`EXECUTED`）；送出前先查去重鍵，已交付者只改狀態。未交付時狀態不變、該節點於既有視窗內重試；視窗結束後該列停在 `PENDING`／`REMINDED`，之後只由 `_phase_overdue` 記錄逾期（`OVERDUE_ACTION` 與 WARNING），**不再補送**（`CH4_TIME_STOP`／`BREAKDOWN_EXECUTE` 除外，見下項）。例外：`LONG_CALL_CLOSE` 只有確認送達才改狀態（頻道關閉時不改），停在 `PENDING`／`REMINDED` 且部位仍在登記中時，由 `_phase_long_call_exits` 每日嘗試補發 P0（不設回看上限，送達後改 `EXECUTED`，§2.31）。
+- **清倉排程不因單次讀不到持股而取消**：`MINUS3X_LIQUIDATE`／`CH4_TIME_STOP`／`BREAKDOWN_EXECUTE` 執行前確認持股，須在不同輪次連續 2 次確認不持有才標 `CANCELLED`（同一輪重試不重複計數；讀取失敗或股數無效不算）。本引擎的 `MINUS3X_LIQUIDATE` 執行只寫稽核列、不推卡；實推見 §2.13。
+- **CH4 時間停損／破底出場的跨日續辦**：執行卡只有確認送達才記 `EXECUTED`（P0 頻道關閉時不改狀態）。仍未結案者，只在之後交易日的既有執行窗（10:00–10:20 ET）續辦，最多回看 `OVERDUE_LOOKBACK_DAYS` = 7 個日曆日。逾期卡標明原訂執行日、不含「今日 10:00」附註，且僅在仍持有原批次時送出（`acquired_at`，缺值用持倉列建立時間，晚於排程建立日即取消；兩者皆不可讀則保持未結案）；確認不持有即取消、不送卡。去重鍵固定用原執行日。超過 7 個日曆日者不送卡直接 `CANCELLED`，不再擋下升級。取代規則跨 `CH4_TIME_STOP` 與 `BREAKDOWN_EXECUTE` 合併判定：同使用者同標的若有執行日較新的任一類排程（含已 `EXECUTED`），或同一執行日已有任一類 `EXECUTED`，舊列（及同日的兄弟列）不送卡直接 `CANCELLED`；同一執行日兩類皆未結案時只續辦較晚建立的一筆。仍有逾期未結案出場排程、或當日送過逾期出場卡（kv `push_live_late_exit_{user_id}_{symbol}_{date}`）的標的，不出 CC 賣出卡（§2.15）。
 - 排程列已存在不再代表「已通知」：盤後破底與通道 4 時間停損照樣送卡，是否送過只看上述判定。
 - **不重複全數出清**：持倉當日 21 EMA 出場卡（Tier 1 或 Tier 2）已交付後，不再重送破底 P0。
 - **例外**：日線 21 EMA 出場卡（Tier 1 與 Tier 2）在頻道關閉時不結案，視窗內重試，期間重新開啟即補送。
@@ -523,7 +525,8 @@ $$
 - **次交易日排程引擎（`cc_close_schedule.py` + LIVE `CcCloseSchedulerCog`）**：`cogs/trading/cc_close_scheduler.py` 每分鐘執行，於收盤前 10 分（常規 15:50 ET）預掃一次、收盤後 15 分（常規 16:15 ET，缺 `MID` 報價或讀取失敗時每分鐘重試至 20:00 ET）掃描所有短 Call 部位，符合上述三條件任一者寫入 `push_engine_scheduled_actions`（`MODE_LIVE`、`ACTION_CC_CLOSE`）。次一交易日兩次重核仍為短部位後經 `trim_covered_call` 推播：
   - **09:55–10:00 ET**（冬令 22:55–23:00／夏令 21:55–22:00 UTC+8）：推播 `[P0 預告]`（`PRE_EXECUTION_REMINDER`）；
   - **10:00–10:15 ET**（冬令 23:00–23:15／夏令 22:00–22:15 UTC+8）：推播 `[P0 執行]`（`SCHEDULED_EXECUTION`，附上述重掛 `STOP MARKET` 紅字）；
-  - **10:15 ET 起**：未完成者標記 `CANCELLED`（`EXPIRED` 階段）；同一階段也把執行日早於今日、仍 `PENDING`／`REMINDED` 的殘留列（臨時休市、整日停機）標記 `CANCELLED`、不推播，即最晚在下一個交易日的逾期階段收尾。
+  - **持倉查無**：預告與執行兩時段內，須在不同輪次連續 2 次讀不到短部位才標 `CANCELLED`；時段內重新讀到即照常推播。部位讀取失敗不計。
+  - **10:15 ET 起**：未完成者（含尚未確認者）標記 `CANCELLED`（`EXPIRED` 階段）；同一階段也把執行日早於今日、仍 `PENDING`／`REMINDED` 的殘留列（臨時休市、整日停機）標記 `CANCELLED`、不推播，即最晚在下一個交易日的逾期階段收尾。
   - **單一不重複訊號（去重）**：同使用者同合約（以 `get_latest_action` 讀前次排程）在 `CC_CLOSE_REPUSH_TRADING_DAYS = 5` 個交易日內，除非出現前次沒有的**觸發種類**（`PROFIT`／`DTE`／`EARNINGS`／`EXPIRY`；只比種類、不比內嵌數字的原因字串，多批次取聯集）就不再排程；仍重排的情形為：無前次紀錄、前次已 `CANCELLED`、前次為過去日期卻仍 `PENDING`／`REMINDED`（從未送達）、前次內容無法解析（fail-safe 放行並記錄警告）、或距前次已滿 5 個交易日。`EXPIRY`（執行日 DTE ≤ `CC_CLOSE_EXPIRY_MAX_DTE = 2`）不受重推窗限制，每日都排。前次紀錄讀取失敗則整輪略過、下一分鐘重試（不當成「無前次」）。
   - **同日併入**：通過上述重排判定、但當日已排過同一合約時（例如 15:50 預掃已寫入、盤後掃描出現新觸發種類），不另開列，而是併入當日建立、執行日相同且仍 `PENDING` 的那一列：觸發種類取聯集，原因行每類條件（獲利／DTE／距財報）只留一行並取最新數字，口數取本次值。例外：本次掃描沒有獲利行時，沿用既有獲利行與其對應的獲利百分比與平倉中價。併入時讀取失敗，該次掃描不算完成、下一分鐘重試；既有內容無法解析則不改寫。
   - **頻道與 leader**：送出前與更新狀態前都重新確認 leader（非 leader 不改狀態）；`trim_covered_call` 頻道關閉時該排程標記 `CANCELLED`、不推播；`notify()` 回 `False`（例如重啟前已送過、去重鍵已存在）時狀態仍照常前進。
@@ -1361,10 +1364,11 @@ $$
 - **靜默防火牆例外**：`channel = LONG_CALL_CHANNEL`（`"LONG_CALL"`）、P1、`NEW_POSITION`、且在 `clock.LONG_CALL_ENTRY_ET_WINDOW` 內，四項同時成立才略過「動能斷層期」理由；其餘阻擋理由照常。該通道的 `NEW_POSITION` 在窗外一律禁止（任何優先級）。
 - **額度占用**：進場卡是 P1 `NEW_POSITION`，送出前認領當日主動交易額度（非通道 4 上限），`notify()` 確定未送出時退回。只有現金情境 B 出卡。
 - **頻道**：進場 `push_engine_p1_entry`；本模組部位出場、排程提醒／執行、逾期補發與平倉指示後的每日未平倉提醒 `push_engine_p0_risk`（訊號種類 `EXIT`／`PRE_EXECUTION_REMINDER`／`SCHEDULED_EXECUTION`）；無卡部位提醒與無法判定彙整 `push_engine_p2_watch`。
-- **去重鍵**：`push_live_long_call_entry_{user_id}_{symbol}_{date}`、`push_live_long_call_exit_{user_id}_{contract}_{action}_SCHED_{date}`／`_NOW_{date}`、`push_live_long_call_remind_{user_id}_{contract}_{action}_{date}`、`push_live_long_call_reminder_{user_id}_{action_id}_{date}`、`push_live_long_call_execution_{user_id}_{action_id}_{date}`、`push_live_long_call_overdue_{user_id}_{contract}_{date}`、`push_live_long_call_unclosed_{user_id}_{contract}_{date}`、`push_live_long_call_notice_{user_id}_{date}`。
+- **去重鍵**：`push_live_long_call_entry_{user_id}_{symbol}_{date}`、`push_live_long_call_exit_{user_id}_{contract}_{action}_SCHED_{date}`／`_NOW_{date}`、`push_live_long_call_remind_{user_id}_{contract}_{action}_{date}`、`push_live_long_call_reminder_{user_id}_{action_id}_{date}`、`push_live_long_call_execution_{user_id}_{action_id}_{date}`、`push_live_long_call_overdue_{user_id}_{contract}_{date}`、`push_live_long_call_unclosed_{user_id}_{contract}_{date}`、`push_live_long_call_deferred_{user_id}_{contract}_{date}`（頻道關閉後的補發卡）、`push_live_long_call_notice_{user_id}_{date}`。
 - **排程動作**：`ACTION_LONG_CALL_CLOSE`（`LONG_CALL_CLOSE`）寫入 `push_engine_scheduled_actions`，提醒與執行沿用既有首輪窗節點；頻道關閉時不送卡、不改狀態，該節點於視窗內重試，之後由逾期補發接手。
+- **頻道關閉的全數平倉出場卡**：本模組部位（`CARD`）的出場卡因 `push_engine_p0_risk` 關閉未送出時記於狀態列（跨重啟），重開後由 `_phase_long_call_exits` 在正規時段補發一次；細節見 [Long Call 衛星模組](12_long_call_satellite.md) §3.4。
 - **持倉報價**：出場評估的合約標記價先即時抓取（`force_live=True`），僅例外、逾時或 `MISSING` 時回退一般路徑（可讀 edge 快照），兩次共用同一時限。
-- **狀態表**：`push_engine_long_call_state`（遷移 `v122`；`v123` 加 `close_all_sent_date`／`close_all_reason`），`source` 為 `CARD`／`OBSERVED`，`status` 為 `PENDING`／`OPEN`／`CLOSED`；未結案列對（`user_id`, `mode`, `contract`）唯一，`mode` 使用 `DRY_RUN`。
+- **狀態表**：`push_engine_long_call_state`（遷移 `v122`；`v123` 加 `close_all_sent_date`／`close_all_reason`；`v125` 加 `close_all_pending_at`／`close_all_pending_reason`／`close_all_pending_next_round`），`source` 為 `CARD`／`OBSERVED`，`status` 為 `PENDING`／`OPEN`／`CLOSED`；未結案列對（`user_id`, `mode`, `contract`）唯一，`mode` 使用 `DRY_RUN`。
 
 ---
 
@@ -1476,7 +1480,7 @@ flowchart TD
 | `push_engine_ch4_meta` | (user_id, mode, symbol) | 通道 4 持倉中繼資料：`stop_price`、`breakeven_locked`、`high_price_bridge`、`catalyst_summary`（遷移 v103，§2.23） |
 | `push_engine_entry_cards` | UNIQUE (user_id, mode, symbol, channel, stage, sent_trade_date) | P1 進場卡帳本：`channel`（CH1／STAGE0／RS_LEADER／CH4）、`stage`、`ch4_path`、`source`（`ENGINE_P1`｜`T1_P1`）、進場價、停損價、股數、進場時 Call／Put 牆、突破牆、進場低點、`consumed_at`（遷移 v107，§3.8.1）；加碼判定以 `entry_card_id` 讀首批卡、以 `get_ch1_add_on_cards` 讀其後的第 2／3 段卡（§2.27） |
 | `push_engine_gap_washout` | (user_id, mode, symbol) | 盤前跳空洗盤追蹤：`trade_date`、`trigger_price`、`premarket_price`、`state`（`DETECTED`／`EXIT_ADVISED`／`PENDING_REHANG`／`RESOLVED`）、`updated_at`（遷移 v120，讀寫於 `database/gap_stop_state.py`，§2.30） |
-| `push_engine_long_call_state` | 未結案列 UNIQUE (user_id, mode, contract) | Long Call 出卡與持倉狀態、凍結失效線、分批日、平倉指示送達紀錄（遷移 v122／v123，讀寫於 `database/long_call_state.py`，§2.31） |
+| `push_engine_long_call_state` | 未結案列 UNIQUE (user_id, mode, contract) | Long Call 出卡與持倉狀態、凍結失效線、分批日、平倉指示送達與待補發紀錄（遷移 v122／v123／v125，讀寫於 `database/long_call_state.py`，§2.31） |
 
 **惰性每日重置**：呼叫端傳入 ET 的 `session_date`。讀取時若存列的 `trade_date` 與 `session_date` 不同，回傳 0／False；寫入以 UPSERT 同步重置另一欄位（`claim_active_trade`／`increment_active_trades` 跨日重置計數為 1 並清除停損旗標；`release_active_trade` 只扣當日列且不低於 0；`mark_long_stopout` 跨日重置計數為 0）。沒有定時重置工作。
 
@@ -2232,7 +2236,7 @@ flowchart TD
 - `nexus_core/market_analysis/regime_profile.py`：`RegimeRiskProfile`、`select_regime_profile()`、`effective_entry_profile()`、`guard_profile_of()`（雙模式參數組與選擇器狀態機，測試 `nexus_core/tests/unit/test_regime_profile.py`、`test_regime_profile_iron_laws.py`）。
 - `nexus_core/services/regime_profile_service.py`、`nexus_core/database/regime_profile_state.py`、`nexus_core/database/migrations/v105_add_regime_profile.py`：生效參數組唯讀服務、狀態表讀寫與遷移（收盤寫入在 `services/mdd_guard_service.py`）。
 - `nexus_core/market_analysis/rsi_reentry.py`：既有的 `WEEKLY_RSI_OVERSOLD`（通道 2 鎖 1 沿用）。
-- `nexus_core/cogs/trading/push_engine_long_call.py`、`nexus_core/database/long_call_state.py`、`nexus_core/database/migrations/v122_add_push_engine_long_call_state.py`、`v123_add_long_call_close_all_sent.py`：Long Call 進出場接線與狀態表（§2.31）。
+- `nexus_core/cogs/trading/push_engine_long_call.py`、`nexus_core/database/long_call_state.py`、`nexus_core/database/migrations/v122_add_push_engine_long_call_state.py`、`v123_add_long_call_close_all_sent.py`、`v125_add_long_call_close_all_pending.py`：Long Call 進出場接線與狀態表（§2.31）。
 - `nexus_core/database/push_engine_state.py`：每日計數、持倉、CC 旗標、冷卻、排程動作、乾跑日誌、OpEx 重估、STO 封頂驗證與通道 4 中繼資料的 CRUD。
 - `nexus_core/database/migrations/v100_add_push_engine_state.py`：v100 遷移，建立六張狀態表與索引。
 - `nexus_core/market_analysis/index_microstructure.py`：既有的深層破位常數與 `is_deep_breakdown_triple_lock()`、`compute_gamma_flip_breach_pct()`。

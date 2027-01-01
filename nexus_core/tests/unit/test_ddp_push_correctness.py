@@ -241,25 +241,106 @@ def _scan_patches() -> Any:
     )
 
 
+async def _auto_scan(cog: Any, queued: Any = True) -> List[int]:
+    """跑一輪自動掃描，回傳被呼叫 notify 的 uid。"""
+    p1, p2, p3, p4, p5 = _scan_patches()
+    kwargs: Dict[str, Any] = (
+        {"side_effect": queued}
+        if isinstance(queued, BaseException)
+        else {"return_value": queued}
+    )
+    with p1, p2, p3, p4, p5, patch(
+        "cogs.trading.scan.notify", new_callable=AsyncMock, **kwargs
+    ) as m_notify, patch.object(
+        cog, "_should_send_alert", new_callable=AsyncMock, return_value=True
+    ):
+        await cog._run_market_scan_logic(is_auto=True)
+    return [c.args[1] for c in m_notify.await_args_list]
+
+
 @pytest.mark.asyncio
-async def test_auto_scan_pushes_only_new_fiscal_period() -> None:
-    for is_new, expected in ((True, 2), (False, 0)):
-        cog = _scan_cog([_REPORT], record_result=is_new)
-        p1, p2, p3, p4, p5 = _scan_patches()
-        with p1, p2, p3, p4, p5, patch(
-            "cogs.trading.scan.notify", new_callable=AsyncMock
-        ) as m_notify, patch.object(
-            cog, "_should_send_alert", new_callable=AsyncMock, return_value=True
-        ):
-            await cog._run_market_scan_logic(is_auto=True)
-        ddp_calls = [
-            c
-            for c in m_notify.await_args_list
-            if c.args[2] == "alpha_market_signals"
-            and str(c.kwargs.get("dedup_key", "")).startswith("ddp_alert_")
-        ]
-        assert len(ddp_calls) == expected
-        cog.trading_service.ddp_inspector.record_signal.assert_awaited_once()
+async def test_auto_scan_sends_once_per_user_regardless_of_history() -> None:
+    # 訊號歷史已存在（record_signal 回 False）不影響逐使用者推播
+    cog = _scan_cog([_REPORT], record_result=False)
+    assert await _auto_scan(cog) == [1, 2]
+    assert await _auto_scan(cog) == []
+    next_period = _scan_cog([{**_REPORT, "fiscal_period": "2026-10-25"}])
+    assert await _auto_scan(next_period) == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_late_user_still_receives() -> None:
+    from database import ddp_sent
+
+    await ddp_sent.mark_sent(1, "AAA", "2026-07-26", "WATCHLIST")
+    assert await _auto_scan(_scan_cog([_REPORT])) == [2]
+
+
+@pytest.mark.asyncio
+async def test_not_queued_does_not_consume() -> None:
+    cog = _scan_cog([_REPORT])
+    assert await _auto_scan(cog, queued=False) == [1, 2]
+    assert await _auto_scan(cog) == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_enqueue_timeout_counts_as_sent() -> None:
+    cog = _scan_cog([_REPORT])
+    assert await _auto_scan(cog, queued=TimeoutError()) == [1, 2]
+    assert await _auto_scan(cog) == []
+
+
+@pytest.mark.asyncio
+async def test_sent_read_failure_does_not_send() -> None:
+    cog = _scan_cog([_REPORT])
+    with patch(
+        "cogs.trading.scan.ddp_sent.get_sent_tiers", side_effect=RuntimeError("db")
+    ):
+        assert await _auto_scan(cog) == []
+
+
+@pytest.mark.asyncio
+async def test_existing_dedup_flag_backfills_sent_record() -> None:
+    from database import ddp_sent
+
+    cog = _scan_cog([_REPORT])
+    with patch("cogs.trading.scan.database.get_kv_cache", return_value=True) as m_flag:
+        assert await _auto_scan(cog, queued=False) == [1, 2]
+    assert m_flag.call_args.args[0].endswith("_2026-07-26")
+    assert ddp_sent.get_sent_tiers(1, "AAA", "2026-07-26") == {"WATCHLIST"}
+    assert await _auto_scan(cog) == []
+
+
+@pytest.mark.asyncio
+async def test_mark_sent_failure_remembered_in_process() -> None:
+    cog = _scan_cog([_REPORT])
+    with patch(
+        "cogs.trading.scan.ddp_sent.mark_sent",
+        new_callable=AsyncMock,
+        side_effect=RuntimeError("db"),
+    ):
+        assert await _auto_scan(cog) == [1, 2]
+        assert await _auto_scan(cog) == []
+
+
+@pytest.mark.asyncio
+async def test_push_error_continues_with_next_user() -> None:
+    from database import ddp_sent
+
+    cog = _scan_cog([_REPORT])
+    assert await _auto_scan(cog, queued=RuntimeError("boom")) == [1, 2]
+    assert ddp_sent.get_sent_tiers(1, "AAA", "2026-07-26") == set()
+    assert await _auto_scan(cog) == [1, 2]
+
+
+def test_tier_covered_ordering() -> None:
+    from market_analysis.ddp_inspector import tier_covered
+
+    assert not tier_covered(set(), "WATCHLIST")
+    assert not tier_covered({"WATCHLIST"}, "ACTIONABLE_LOCKED")
+    assert not tier_covered({"ACTIONABLE_LOCKED"}, "ACTIONABLE")
+    assert tier_covered({"ACTIONABLE"}, "ACTIONABLE_LOCKED")
+    assert tier_covered({"ACTIONABLE_LOCKED"}, "WATCHLIST")
 
 
 @pytest.mark.asyncio

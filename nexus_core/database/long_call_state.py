@@ -56,6 +56,10 @@ class LongCallState:
     # 全數平倉指示首次確認送達日與原因（部位仍登記時每日提醒；結案即失效）
     close_all_sent_date: Optional[str] = None
     close_all_reason: Optional[str] = None
+    # 全數平倉卡因 P0 頻道關閉未送出：原觸發時間（ISO）、原因、是否排次日首輪窗
+    close_all_pending_at: Optional[str] = None
+    close_all_pending_reason: Optional[str] = None
+    close_all_pending_next_round: bool = False
 
 
 def _price(value: float, name: str) -> float:
@@ -106,7 +110,8 @@ def get_open_long_calls(user_id: Optional[int], mode: str) -> list[LongCallState
         "SELECT id, user_id, mode, contract, underlying, expiry, strike, source, "
         "status, sent_trade_date, card_contracts, card_premium, invalidation_line, "
         "line_source, initial_contracts, partial_notified_date, created_at, "
-        "updated_at, close_all_sent_date, close_all_reason "
+        "updated_at, close_all_sent_date, close_all_reason, close_all_pending_at, "
+        "close_all_pending_reason, close_all_pending_next_round "
         "FROM push_engine_long_call_state "
         "WHERE mode = ? AND status != ? AND (? IS NULL OR user_id = ?) ORDER BY id"
     )
@@ -137,6 +142,9 @@ def get_open_long_calls(user_id: Optional[int], mode: str) -> list[LongCallState
             updated_at=str(row[17]),
             close_all_sent_date=_opt_str(row[18]),
             close_all_reason=_opt_str(row[19]),
+            close_all_pending_at=_opt_str(row[20]),
+            close_all_pending_reason=_opt_str(row[21]),
+            close_all_pending_next_round=bool(row[22]),
         )
         for row in rows
     ]
@@ -276,12 +284,41 @@ async def record_partial_notified(state_id: int, trade_date: str) -> int:
 
 
 async def record_close_all_sent(state_id: int, trade_date: str, reason: str) -> int:
-    """記錄全數平倉指示首次送達日與原因（僅未結案且尚未記錄者）；回傳影響筆數。"""
+    """記錄全數平倉指示首次送達日與原因（僅未結案且尚未記錄者）；回傳影響筆數。
+
+    同一語句清除待補發紀錄：任何全數平倉指示送達即涵蓋。
+    """
     return await execute_write_rowcount_async(
         "UPDATE push_engine_long_call_state SET close_all_sent_date = ?, "
-        "close_all_reason = ?, updated_at = CURRENT_TIMESTAMP "
+        "close_all_reason = ?, close_all_pending_at = NULL, "
+        "close_all_pending_reason = NULL, close_all_pending_next_round = NULL, "
+        "updated_at = CURRENT_TIMESTAMP "
         "WHERE id = ? AND status != ? AND close_all_sent_date IS NULL",
         (_iso_date(trade_date, "trade_date"), reason, state_id, STATUS_CLOSED),
+    )
+
+
+async def record_close_all_pending(
+    state_id: int, triggered_at: str, reason: str, next_round: bool
+) -> int:
+    """記錄因頻道關閉而未送出的全數平倉卡（保留首次觸發）；回傳影響筆數。
+
+    僅限本模組出卡（`CARD`）、未結案、尚未送達任何全數平倉指示的列。
+    """
+    return await execute_write_rowcount_async(
+        "UPDATE push_engine_long_call_state SET close_all_pending_at = ?, "
+        "close_all_pending_reason = ?, close_all_pending_next_round = ?, "
+        "updated_at = CURRENT_TIMESTAMP "
+        "WHERE id = ? AND source = ? AND status != ? "
+        "AND close_all_pending_at IS NULL AND close_all_sent_date IS NULL",
+        (
+            _text(triggered_at, "triggered_at"),
+            reason,
+            int(next_round),
+            state_id,
+            SOURCE_CARD,
+            STATUS_CLOSED,
+        ),
     )
 
 

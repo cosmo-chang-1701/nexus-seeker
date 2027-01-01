@@ -31,6 +31,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Literal, Optional
 
 import market_time
+from cogs.trading.push_engine_long_call import ABSENT_SYNCS_TO_CLOSE
 from cogs.embed_builders.alert_embeds.cc_close_alerts import (
     create_cc_close_execution_embed,
     create_cc_close_reminder_embed,
@@ -359,6 +360,9 @@ class CcCloseSchedulerCog(commands.Cog):
         self.bot = bot
         self._scanned_date: Optional[date] = None
         self._prescanned_date: Optional[date] = None
+        self._tick_at: Optional[datetime] = None
+        # 排程 id → (連續讀不到持倉的次數, 上次計數的 tick 時刻)
+        self._absent: dict[int, tuple[int, Optional[datetime]]] = {}
         # 盤後掃描最後一次仍缺報價的 (日期, 合約清單)，供 20:00 記 warning
         self._unquoted: Optional[tuple[date, list[str]]] = None
         self.cc_close_task.start()
@@ -382,6 +386,7 @@ class CcCloseSchedulerCog(commands.Cog):
         if not getattr(self.bot, "_is_leader_instance", False):
             return
         now_et = to_et(now)
+        self._tick_at = now_et
         today = now_et.date()
         if not await asyncio.to_thread(market_time.is_nyse_trading_day, today):
             return
@@ -730,8 +735,16 @@ class CcCloseSchedulerCog(commands.Cog):
             return
         held = _held_contracts(rows, action.user_id, payload)
         if held <= 0:
-            await update_action_status(action.id, ACTION_STATUS_CANCELLED)
+            # 單次讀不到不取消（可能正在刪除後重新登記）；未確認者由本時段內下一分鐘重查
+            count, counted_at = self._absent.get(action.id, (0, None))
+            if counted_at != self._tick_at:
+                count += 1
+                self._absent[action.id] = (count, self._tick_at)
+            if count >= ABSENT_SYNCS_TO_CLOSE:
+                self._absent.pop(action.id, None)
+                await update_action_status(action.id, ACTION_STATUS_CANCELLED)
             return
+        self._absent.pop(action.id, None)
         contracts = min(payload.contracts, held)
 
         if kind == "REMINDER":

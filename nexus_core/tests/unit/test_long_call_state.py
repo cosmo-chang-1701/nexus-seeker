@@ -17,6 +17,7 @@ from database import long_call_state as lcs
 from database import push_engine_state
 from database.migrations import v122_add_push_engine_long_call_state as mig
 from database.migrations import v123_add_long_call_close_all_sent as mig123
+from database.migrations import v125_add_long_call_close_all_pending as mig125
 from database.portfolio import get_trade_positions_strict
 
 _TABLE = "push_engine_long_call_state"
@@ -31,6 +32,7 @@ def db(tmp_path: Path) -> Iterator[str]:
     conn = sqlite3.connect(path)
     conn.executescript(mig.sql)
     conn.executescript(mig123.sql)
+    conn.executescript(mig125.sql)
     conn.close()
     with patch.object(config, "DB_NAME", path):
         yield path
@@ -348,5 +350,40 @@ def test_v123_is_atomic() -> None:
             r[1] for r in conn.execute("PRAGMA table_info(push_engine_long_call_state)")
         }
         assert {"close_all_sent_date", "close_all_reason"} <= columns
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_close_all_pending_keeps_first_and_cleared_by_sent(db: str) -> None:
+    assert mig125.version == 125
+    assert [m["version"] for m in core.get_migrations()].count(125) == 1
+    assert await _add_card()
+    state_id = _only().id
+    first = "2027-01-04T11:00:00-05:00"
+    assert await lcs.record_close_all_pending(state_id, first, "硬停損", True) == 1
+    assert await lcs.record_close_all_pending(state_id, "x", "其他", False) == 0
+    row = _only()
+    assert (row.close_all_pending_at, row.close_all_pending_reason) == (first, "硬停損")
+    assert row.close_all_pending_next_round is True
+    assert await lcs.record_close_all_sent(state_id, "2027-01-05", "硬停損") == 1
+    assert _only().close_all_pending_at is None
+    assert await lcs.record_close_all_pending(state_id, first, "硬停損", True) == 0
+
+
+def test_v125_is_atomic() -> None:
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.executescript(mig.sql)
+        broken = mig125.sql.replace(
+            "close_all_pending_next_round", "close_all_pending_at"
+        )
+        with pytest.raises(sqlite3.OperationalError):
+            conn.executescript(broken)
+        conn.rollback()
+        columns = {
+            r[1] for r in conn.execute("PRAGMA table_info(push_engine_long_call_state)")
+        }
+        assert "close_all_pending_at" not in columns
     finally:
         conn.close()

@@ -35,8 +35,8 @@ class TradingStrategyMode(str, Enum):
 
     ⚠️ SHORT_SIDE 是本系統唯一的空頭方向進場路徑。左側 (LEFT_SIDE) 儘管技術定義
     與右側相反，本質仍是**做多**——逆勢均值回歸、做市商 Put Wall 底牆接刀，條件三
-    算的是「向上」回歸空間，條件六在高 IVR 時建議的是 Bull Call Spread / Short
-    Put。不要把左側誤讀為做空。
+    算的是「向上」回歸空間，條件六在高 IVR 時一律期權觀望（不建議多腿價差）。
+    不要把左側誤讀為做空。
 
     新增 enum 值不需要 migration：user_settings.trading_strategy 是
     TEXT DEFAULT 'RIGHT_SIDE'，無 CHECK 約束 (見 v068_add_trading_strategy.py)。"""
