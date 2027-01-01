@@ -4,6 +4,7 @@ import sqlite3  # noqa: F401
 import asyncio
 import math
 from dataclasses import dataclass
+from datetime import date
 from typing import Optional
 
 
@@ -348,7 +349,12 @@ def get_last_stored_iv_with_date(
             from market_time import get_recent_trading_dates
 
             earliest = get_recent_trading_dates(max_age_trading_days + 1)[0]
-            if date_str < earliest:
+            # 先解析成日期再比較：格式錯誤的資料日期視為無值
+            try:
+                stored_date = date.fromisoformat(date_str)
+            except ValueError:
+                return None
+            if stored_date < date.fromisoformat(earliest):
                 return None
         return iv, date_str
     except Exception as e:

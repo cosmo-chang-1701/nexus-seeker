@@ -155,6 +155,15 @@ def test_unlimited_age_reads_old_value_and_invalid_value_is_absent() -> None:
     assert history_storage.get_last_stored_iv(symbol, max_age_trading_days=None) is None
 
 
+@pytest.mark.parametrize("bad_date", ["<MagicMock", "not-a-date", "2026/03/09", ""])
+def test_malformed_date_is_absent(bad_date: str) -> None:
+    symbol = "AGE_BAD_DATE"
+    _write_rows(symbol, {bad_date: 0.33})
+
+    assert history_storage.get_last_stored_iv(symbol) is None
+    assert history_storage.get_last_stored_iv_with_date(symbol) is None
+
+
 @pytest.mark.asyncio
 async def test_storage_self_healing_has_no_age_limit() -> None:
     symbol = "AGE_HEAL"
