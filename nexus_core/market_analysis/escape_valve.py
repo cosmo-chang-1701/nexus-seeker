@@ -24,6 +24,12 @@ from market_analysis.hy_oas_throttle import (
     HyOasTier,
 )
 from market_analysis.mdd_guard import MDD_EPS
+from market_analysis.regime_allocation import (
+    BOXX_FLOOR_HY_SYSTEMIC,
+    BOXX_FLOOR_REGIME_C,
+    AllocationTarget,
+    format_allocation_target,
+)
 from market_analysis.regime_profile import ProfileName
 
 EscapeValveStatus = Literal["INACTIVE", "ACTIVE_COOLDOWN", "RECOVERY_STAGE_1"]
@@ -58,9 +64,9 @@ MAX_VTS_INCLUSIVE = 1.00
 
 # BOXX 下限（可用權益上限 = 1 − BOXX 下限）
 BOXX_FLOOR_SILENCE = 1.00
-BOXX_FLOOR_COOLDOWN = 0.40
-BOXX_FLOOR_STAGE1_CAUTION = 0.20
-BOXX_FLOOR_STAGE1 = 0.10
+BOXX_FLOOR_COOLDOWN = BOXX_FLOOR_HY_SYSTEMIC
+BOXX_FLOOR_STAGE1_CAUTION = BOXX_FLOOR_REGIME_C
+BOXX_FLOOR_STAGE1 = BOXX_FLOOR_REGIME_C
 
 REBOUND_INVALID = "INVALID_BOUNCE"
 
@@ -393,8 +399,13 @@ def resolve_escape_valve_policy(
             and buffer is not None
             and buffer >= 0.0
         )
+        # HY 系統性紅燈時仍維持冷卻下限
+        target_text = format_allocation_target(
+            None,
+            AllocationTarget(True, floor, 0.0, refill, True, False, ()),
+        )
         header = (
-            f"[逃生閥第 1 階恢復｜BOXX ≥ {round(floor * 100)}%・觀察 "
+            f"[逃生閥第 1 階恢復｜{target_text}・觀察 "
             f"{state.stage1_hold_days}/{stage1_required_days} 日・僅首輪窗補回 SPY/QQQ]"
         )
     else:

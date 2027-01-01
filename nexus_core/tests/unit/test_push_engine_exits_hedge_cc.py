@@ -205,7 +205,7 @@ def test_core_hedge_has_no_minus3x() -> None:
     d = dispatch_regime_c([_h("A", 100), _h("B", 5)], False)
     assert d.branch == "CORE_HEDGE" and not d.minus3x_allowed
     assert d.minus3x_band_pct is None
-    assert "BOXX 至少 30%" in d.lines[0]
+    assert "70% 核心（SPY 35% / QQQ 35%）+ BOXX 30%" in d.lines[0]
     assert any("Protective Put" in line for line in d.lines)
     assert d.red_line is None
 

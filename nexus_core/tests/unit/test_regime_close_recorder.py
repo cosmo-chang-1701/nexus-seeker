@@ -27,11 +27,8 @@ from market_analysis.index_microstructure import MarketRegimeInputs
 from market_analysis.mdd_guard import DrawdownReading
 from market_analysis.push_engine.router import RegimeDecision
 from market_analysis.spx_flip_buffer import snapshot_from_prices
-from market_analysis.regime_allocation import (
-    RegimeClose,
-    RegimeName,
-    confirm_regime,
-)
+from market_analysis.regime_allocation import RegimeClose, RegimeName
+from market_analysis.regime_hysteresis import replay_regime_state
 from services import downside_risk_service as dsvc
 from services import escape_valve_service
 from services import mdd_guard_service as svc
@@ -143,13 +140,14 @@ def test_load_propagates_db_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_loaded_rows_work_with_confirm_regime() -> None:
+async def test_loaded_rows_work_with_replay_regime_state() -> None:
     for day, regime in ((D0, "A"), (D1, "A"), (D2, "B"), (D3, "B")):
-        await save_regime_close(_close(day, regime))  # type: ignore[arg-type]
-    confirmed = confirm_regime(
+        buffer = 0.8 if regime == "A" else -0.8
+        await save_regime_close(_close(day, regime, buffer=buffer))  # type: ignore[arg-type]
+    state = replay_regime_state(
         _rows(), latest_expected=D3, is_trading_day=lambda d: d.weekday() < 5
     )
-    assert (confirmed.regime, confirmed.since, confirmed.fresh) == ("B", D3, True)
+    assert (state.regime, state.since, state.status) == ("B", D2, "FRESH")
 
 
 # ---------------------------------------------------------------------------

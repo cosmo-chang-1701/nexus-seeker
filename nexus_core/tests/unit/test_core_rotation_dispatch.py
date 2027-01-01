@@ -79,7 +79,7 @@ def _decision(
     key: str = "K1",
     boxx: float = 10.0,
 ) -> CoreRotationDecision:
-    target = AllocationTarget(True, 0.3, 0.05, True, True, False, ())
+    target = AllocationTarget(True, 0.3, 0.0, True, True, False, ())
     plan = RotationPlan(True, orders, cc_blocked, (), short_legs)
     return CoreRotationDecision(
         status,  # type: ignore[arg-type]
@@ -602,16 +602,17 @@ async def test_card_lists_orders_cc_and_gap(env: Env) -> None:
     await env.run("C")
     text = env.text()
     for part in (
-        "目標：BOXX ≥ 30%、SPY／QQQ 各半",
+        "目標：70% 核心（SPY 35% / QQQ 35%）+ BOXX 30%",
         "QQQ 有 100 股",
         "請先平倉 CC",
         "擔保金缺口 $1,500.00",
         "淨值 $200,000.00",
         "原因甲",
         "整次輪動計 1 筆主動交易",
-        "個股不建議賣出",
     ):
         assert part in text
+    # 體制 C 卡由個股出清步驟取代「不建議賣出」
+    assert "個股不建議賣出" not in text
     assert text.index("賣出 SPY 7 股") < text.index("買入 BOXX 30 股")
     assert "首次依新配置規則" not in text
 

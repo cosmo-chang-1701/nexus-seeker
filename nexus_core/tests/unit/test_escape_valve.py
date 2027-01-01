@@ -254,7 +254,7 @@ def test_stage1_transition_and_first_limit_window_enforcement() -> None:
 
     inside = _policy(state, in_first_limit_window=True)
     assert inside.allow_core_refill_spy_qqq
-    assert (inside.boxx_floor, inside.available_equity_cap) == (0.10, 0.90)
+    assert (inside.boxx_floor, inside.available_equity_cap) == (0.30, 0.70)
     assert not _policy(state).allow_core_refill_spy_qqq
     assert not any(
         (
@@ -265,11 +265,12 @@ def test_stage1_transition_and_first_limit_window_enforcement() -> None:
         )
     )
     assert inside.header_prefix == (
-        "[逃生閥第 1 階恢復｜BOXX ≥ 10%・觀察 0/2 日・僅首輪窗補回 SPY/QQQ]"
+        "[逃生閥第 1 階恢復｜70% 核心（SPY 35% / QQQ 35%）+ BOXX 30%"
+        "・觀察 0/2 日・僅首輪窗補回 SPY/QQQ]"
     )
     for tier, forced in (("CAUTION", False), (None, False), ("NORMAL", True)):
         policy = _policy(state, hy_tier=tier, regime_requires_forced=forced)
-        assert (policy.boxx_floor, policy.available_equity_cap) == (0.20, 0.80)
+        assert (policy.boxx_floor, policy.available_equity_cap) == (0.30, 0.70)
     # 讀不到層級／緩衝時不得補回核心
     assert not _policy(
         state, hy_tier=None, in_first_limit_window=True
