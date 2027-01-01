@@ -344,7 +344,7 @@ async def get_unified_max_pain(
 
     max_cache_age_s 不為 None 時：完全略過 SQLite market_cache 命中路徑（其 updated_at
     是寫入當下時間，會低估快照衍生資料的真實年齡），改以 kv 內記錄的 data_as_of 判斷
-    年齡，超過上限即重算。回傳 dict 一律帶 data_as_of（資料真實時間 epoch，未知為 None）。
+    年齡，超過上限即重算。唯一例外是重算失敗時讀取目標到期日列，僅用來沿用斷路旗標。回傳 dict 一律帶 data_as_of（資料真實時間 epoch，未知為 None）。
     """
     from database import get_market_cache, save_market_cache
     from services.single_flight import SingleFlightManager
@@ -368,7 +368,8 @@ async def get_unified_max_pain(
     import sys
 
     # 未指定到期日時取預設到期日的快取列，不得取「最新寫入列」（可能是遠月）。
-    # 指定年齡上限時完全不讀 market_cache（其 updated_at 是寫入當下時間，不代表資料真實時間）。
+    # 指定年齡上限時此處不讀 market_cache（其 updated_at 是寫入當下時間，不代表資料真實時間）；
+    # 僅重算失敗時另讀目標到期日列，且只用來沿用斷路旗標。
     cache_data: Optional[Dict[str, Any]]
     if max_cache_age_s is not None:
         cache_data = None
@@ -395,8 +396,18 @@ async def get_unified_max_pain(
         ref_price = cache_data.get("reference_spot_price")
         is_stale_flag = cache_data.get("is_stale", 0)
 
-        # 若快取未被標記 stale 且有參考股價
-        if is_stale_flag == 0 and ref_price and ref_price > 0 and spot_price > 0:
+        # 斷路後重算失敗的列帶 stale，仍須受 30 秒冷卻保護（僅冷卻期內命中）
+        is_breaker_stale = bool(is_stale_flag) and bool(
+            cache_data.get("circuit_breaker_triggered", 0)
+        )
+
+        # 若快取未被標記 stale（或屬斷路 stale 列）且有參考股價
+        if (
+            (is_stale_flag == 0 or is_breaker_stale)
+            and ref_price
+            and ref_price > 0
+            and spot_price > 0
+        ):
             cached_mp = cache_data.get("max_pain")
             cb_triggered = cache_data.get("circuit_breaker_triggered", 0)
             is_mp_valid = (
@@ -457,7 +468,8 @@ async def get_unified_max_pain(
             "current_price": spot_price,
             "distance_pct": round(dist_pct, 2),
             "is_converging": abs(dist_pct) < 2.0 if max_pain is not None else False,
-            "is_stale": False,
+            # 只有斷路 stale 列能帶著 stale 命中快取
+            "is_stale": bool(cache_data.get("is_stale", 0)),
             "calculation_mode": cache_data.get("calculation_mode", "OI"),
             "is_degraded": bool(cache_data.get("is_degraded", 0)),
             "circuit_breaker_triggered": cb_triggered,
@@ -525,6 +537,12 @@ async def get_unified_max_pain(
                 mp_res.get("expiry") if isinstance(mp_res, dict) else None
             )
             expiry = target_expiry
+            # 指定年齡上限時未載入快取列；僅為沿用斷路旗標而讀取目標到期日列
+            breaker_row = cache_data
+            if max_cache_age_s is not None and target_expiry is not None:
+                breaker_row = await asyncio.to_thread(
+                    get_market_cache, symbol, target_expiry
+                )
             cached_mp = cache_data.get("max_pain") if cache_data else None
             # 失敗紀錄列存 0.0，不得當作後備痛點
             if (
@@ -548,6 +566,19 @@ async def get_unified_max_pain(
                     expiry = row_expiry
                 logger.info(
                     f"[{symbol}] 即時計算失敗，降級回退至 SQLite 舊快取最大痛點: ${max_pain}"
+                )
+            elif (
+                breaker_row
+                and breaker_row.get("circuit_breaker_triggered")
+                and target_expiry is not None
+                and breaker_row.get("expiry") == target_expiry
+            ):
+                # 同一到期日已斷路：保留旗標，避免讀取端退回快照舊痛點。
+                # 一併標記 stale，讓呼叫端知道本次重算失敗。
+                circuit_breaker_triggered = 1
+                is_stale = 1
+                logger.info(
+                    f"[{symbol}] 即時計算失敗，保留 {target_expiry} 的 Max Pain 斷路狀態"
                 )
 
         # 5. 偏離度異常防禦 (30% Circuit Breaker 自癒)

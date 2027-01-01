@@ -307,6 +307,10 @@ class BatchScanMixin:
                     if isinstance(mp_data, dict)
                     else 0.0
                 )
+                # 斷路時痛點為 None、distance_pct 為 0.0，須另看旗標視為極端偏離
+                mp_breaker = isinstance(mp_data, dict) and bool(
+                    mp_data.get("circuit_breaker_triggered")
+                )
                 if (
                     (
                         put_wall_val > 0
@@ -314,6 +318,7 @@ class BatchScanMixin:
                         and current_price < put_wall_val
                     )
                     or net_gex_val < 0
+                    or mp_breaker
                     or abs(dist) > max_pain_threshold
                 ):
                     passed = False

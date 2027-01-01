@@ -101,6 +101,33 @@ async def _seed(symbol: str, expiry: str, max_pain: float) -> Dict[str, Any]:
     return _row(symbol, expiry)
 
 
+async def _seed_breaker(
+    symbol: str, expiry: str, age_seconds: Optional[int] = None
+) -> Dict[str, Any]:
+    """寫入一列斷路快取列；age_seconds 為 None 時視為早已超過 TTL。"""
+    assert await save_market_cache(
+        symbol,
+        0.0,
+        95.0,
+        105.0,
+        reference_spot_price=100.0,
+        circuit_breaker_triggered=1,
+        expiry=expiry,
+    )
+    modifier = f"-{age_seconds} seconds" if age_seconds is not None else "-1 years"
+    conn = sqlite3.connect(config.DB_NAME)
+    try:
+        conn.execute(
+            "UPDATE market_cache SET updated_at = datetime('now', ?) "
+            "WHERE symbol = ? AND expiry = ?",
+            (modifier, symbol, expiry),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return _row(symbol, expiry)
+
+
 def _row(symbol: str, expiry: str) -> Dict[str, Any]:
     row = get_market_cache(symbol, expiry)
     assert row is not None
@@ -251,3 +278,145 @@ async def test_raw_errors_carry_selected_expiry(chain: Any) -> None:
     assert res["expiry"] == expiry
     if isinstance(chain, MagicMock) and len(chain.calls) > 1:
         assert res["data_status"] == "Insufficient_OI"
+
+
+def _assert_breaker_kept(res: Dict[str, Any], symbol: str) -> None:
+    row = _row(symbol, _NEAR)
+    assert res["max_pain"] is None
+    assert res["circuit_breaker_triggered"] is True
+    assert res["is_stale"] is True
+    assert res["fallback_source"] is None
+    assert res["breaker_deviation_pct"] is None
+    assert res["expiry"] == _NEAR
+    assert row["circuit_breaker_triggered"] == 1
+    assert row["is_stale"] == 1
+    assert row["max_pain"] == 0.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [True, False])
+async def test_breaker_kept_on_same_expiry_failure(
+    env: MagicMock, explicit: bool
+) -> None:
+    await _seed_breaker("BKA", _NEAR)
+    raw: Dict[str, Any] = {"error": "No chain data"}
+    if not explicit:
+        raw["expiry"] = _NEAR
+
+    res = await _run("BKA", raw, _NEAR if explicit else None)
+
+    _assert_breaker_kept(res, "BKA")
+    env.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"error": "No expiries"},
+        {"error": "No chain data", "expiry": _OTHER},
+    ],
+)
+async def test_breaker_kept_row_untouched_for_other_or_no_target(
+    env: MagicMock, raw: Dict[str, Any]
+) -> None:
+    before = await _seed_breaker("BKB", _NEAR)
+
+    res = await _run("BKB", raw)
+
+    assert _row("BKB", _NEAR) == before
+    assert res["max_pain"] is None
+    assert res["circuit_breaker_triggered"] is False
+
+
+@pytest.mark.asyncio
+async def test_breaker_kept_flag_cleared_by_successful_recalc(env: MagicMock) -> None:
+    await _seed_breaker("BKC", _NEAR)
+    await _run("BKC", {"error": "No chain data"}, _NEAR)
+    # 越過 30 秒冷卻
+    conn = sqlite3.connect(config.DB_NAME)
+    try:
+        conn.execute("UPDATE market_cache SET updated_at = '2020-01-01 00:00:00'")
+        conn.commit()
+    finally:
+        conn.close()
+
+    res = await _run("BKC", {"max_pain": 101.0, "expiry": _NEAR}, _NEAR)
+
+    row = _row("BKC", _NEAR)
+    assert res["max_pain"] == 101.0
+    assert res["circuit_breaker_triggered"] is False
+    assert res["is_stale"] is False
+    assert row["max_pain"] == 101.0
+    assert row["circuit_breaker_triggered"] == 0
+    assert row["is_stale"] == 0
+
+
+@pytest.mark.asyncio
+async def test_breaker_kept_across_consecutive_failures(env: MagicMock) -> None:
+    await _seed_breaker("BKD", _NEAR)
+    raw = AsyncMock(return_value={"error": "No chain data"})
+    with patch.object(mp, "_calculate_max_pain_raw", raw):
+        await mp.get_unified_max_pain("BKD", _NEAR)
+        res = await mp.get_unified_max_pain("BKD", _NEAR, force_refresh=True)
+
+    assert raw.await_count == 2
+    _assert_breaker_kept(res, "BKD")
+
+
+@pytest.mark.asyncio
+async def test_breaker_kept_cooldown_hit_does_not_recalculate(env: MagicMock) -> None:
+    raw = AsyncMock(return_value={"error": "No chain data"})
+    await _seed_breaker("BKE", _NEAR)
+    with patch.object(mp, "_calculate_max_pain_raw", raw):
+        await mp.get_unified_max_pain("BKE", _NEAR)
+        res = await mp.get_unified_max_pain("BKE", _NEAR)
+
+    assert raw.await_count == 1
+    assert res["max_pain"] is None
+    assert res["is_stale"] is True
+    assert res["circuit_breaker_triggered"] is True
+
+
+@pytest.mark.asyncio
+async def test_breaker_kept_stale_row_recalculates_after_cooldown(
+    env: MagicMock,
+) -> None:
+    await _seed_breaker("BKF", _NEAR, age_seconds=31)
+    conn = sqlite3.connect(config.DB_NAME)
+    try:
+        conn.execute("UPDATE market_cache SET is_stale = 1 WHERE symbol = 'BKF'")
+        conn.commit()
+    finally:
+        conn.close()
+    raw = AsyncMock(return_value={"error": "No chain data"})
+    with patch.object(mp, "_calculate_max_pain_raw", raw):
+        res = await mp.get_unified_max_pain("BKF", _NEAR)
+
+    assert raw.await_count == 1
+    _assert_breaker_kept(res, "BKF")
+
+
+@pytest.mark.asyncio
+async def test_breaker_kept_when_age_limit_skips_cache_read(env: MagicMock) -> None:
+    await _seed_breaker("BKG", _NEAR)
+    raw = AsyncMock(return_value={"error": "No chain data"})
+    with patch.object(mp, "_calculate_max_pain_raw", raw):
+        res = await mp.get_unified_max_pain("BKG", _NEAR, max_cache_age_s=600.0)
+
+    _assert_breaker_kept(res, "BKG")
+
+
+@pytest.mark.asyncio
+async def test_breaker_kept_not_borrowed_from_other_expiry_with_age_limit(
+    env: MagicMock,
+) -> None:
+    before = await _seed_breaker("BKH", _OTHER)
+    raw = AsyncMock(return_value={"error": "No chain data"})
+    with patch.object(mp, "_calculate_max_pain_raw", raw):
+        res = await mp.get_unified_max_pain("BKH", _NEAR, max_cache_age_s=600.0)
+
+    assert res["circuit_breaker_triggered"] is False
+    assert res["max_pain"] is None
+    assert res["expiry"] == _NEAR
+    assert _row("BKH", _OTHER) == before
