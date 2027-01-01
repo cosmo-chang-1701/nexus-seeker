@@ -168,7 +168,7 @@ core 端 DTE ≥ 5 的 GEX 以每 1% 價格變動計（$\Gamma \times \text{OI} 
 
 - `nexus_core/market_analysis/index_microstructure.py`：
   - 核心常量：`GEX_THIN_WALL_THRESHOLD`、`GEX_WALL_MIN_DEPTH_RATIO`、`thin_wall_threshold()`（`nexus_core/market_analysis/gex_wall_depth.py`，stdlib 葉模組，`index_microstructure.py` 重新匯出）
-  - 有效性檢驗：`is_gex_wall_effective()`（第 546–551 行）
+  - 有效性檢驗：獨立的 `is_gex_wall_effective()` 已移除（無呼叫端）；底牆是否為薄牆由 `classify_gex_wall()` 的 `min_effective_gex` 參數判定（低於者回傳 `THIN_SUPPORT_WALL`），門檻由呼叫端以 `thin_wall_threshold(ADV)` 計算
   - 負 Gamma 泥淖搜索：`find_overhead_negative_gex_swamp()`（第 553–576 行）
   - 下方正 GEX 深度計算：`calculate_positive_gex_depth_below()`（第 578–595 行）
   - 牆體意圖分類：`classify_gex_wall()`（第 597–626 行）

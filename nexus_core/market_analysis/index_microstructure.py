@@ -1387,16 +1387,6 @@ async def fetch_symbol_gex_metrics(symbol: str, force_live: bool = False) -> dic
     )
 
 
-def is_gex_wall_effective(
-    wall_gex: float,
-    threshold: Optional[float] = None,
-    adv_dollar_20d: Optional[float] = None,
-) -> bool:
-    """判定 GEX 牆體是否具備實質做市商深度（非單薄紙牆）。"""
-    limit = threshold if threshold is not None else thin_wall_threshold(adv_dollar_20d)
-    return abs(wall_gex) >= limit
-
-
 def find_overhead_negative_gex_swamp(
     gex_profile: dict, spot: float, min_negative_threshold: float = -5_000_000.0
 ) -> tuple[float, float]:
