@@ -31,6 +31,15 @@ _IV_STRADDLE_SCALE_MISMATCH = 4.0
 _IV_DEGRADED_CACHE_TTL: float = 60.0
 
 
+def _finite_float(value: Any, default: float = 0.0) -> float:
+    """任意值轉為有限 float；None、NaN、inf、pd.NA 或無法轉換時回傳 default。"""
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return result if math.isfinite(result) else default
+
+
 class IVContext:
     """Centralized Expected Move context builder shared by UI surfaces."""
 
@@ -520,21 +529,27 @@ async def fetch_and_calculate_iv_metrics(
                     if iso_expiries
                     else expirations
                 )
+                # 即時 IV 不可用的原因（依出現順序、不重複），供迴圈後一次記錄
+                miss_reasons: list[str] = [] if candidates else ["無到期日"]
                 # 第一檔取不到有效合約時，再試下一檔一次
                 for expiry in candidates[:2]:
                     chain = await market_data_service.get_option_chain(
                         symbol, expiry, prune_pct=0.20, force_live=force_refresh
                     )
                     if not chain:
+                        if "無期權鏈" not in miss_reasons:
+                            miss_reasons.append("無期權鏈")
                         continue
                     all_options: list[tuple[float, float]] = []
                     for df in [chain.calls, chain.puts]:
                         if df is not None and not df.empty:
                             for _, row in df.iterrows():
-                                iv_val = float(row.get("impliedVolatility", 0.0))
-                                strike_val = float(row.get("strike", 0.0))
-                                oi = float(row.get("openInterest", 0.0))
-                                vol = float(row.get("volume", 0.0))
+                                # 缺值或非有限的 IV／履約價歸 0，由下方門檻剔除；
+                                # 缺值、非有限或負的 OI／量以 0 計
+                                iv_val = _finite_float(row.get("impliedVolatility"))
+                                strike_val = _finite_float(row.get("strike"))
+                                oi = max(0.0, _finite_float(row.get("openInterest")))
+                                vol = max(0.0, _finite_float(row.get("volume")))
                                 if iv_val > 0.01 and strike_val > 0.0:
                                     distance_pct = (
                                         abs(strike_val - spot_price) / spot_price
@@ -544,10 +559,17 @@ async def fetch_and_calculate_iv_metrics(
                                             distance_pct * 100.0 + 1.0
                                         )
                                         all_options.append((iv_val, weight))
-                    if not all_options:
-                        continue
                     total_weight = sum(w for _, w in all_options)
-                    current_iv = sum(iv * w for iv, w in all_options) / total_weight
+                    chain_iv = (
+                        sum(iv * w for iv, w in all_options) / total_weight
+                        if total_weight > 0
+                        else 0.0
+                    )
+                    if not (math.isfinite(chain_iv) and chain_iv > 0):
+                        if "無有效合約" not in miss_reasons:
+                            miss_reasons.append("無有效合約")
+                        continue
+                    current_iv = chain_iv
                     iv_source = "LIVE_IV"
                     current_iv_expiry = expiry
                     try:
@@ -558,6 +580,18 @@ async def fetch_and_calculate_iv_metrics(
                     except ValueError:
                         current_iv_dte = None
                     break
+                if iv_source != "LIVE_IV":
+                    message = (
+                        f"[{symbol}] 即時 IV 不可用，原因：{'、'.join(miss_reasons)}"
+                    )
+                    # 已確認無期權的標的屬預期狀況，不以警告干擾
+                    if (
+                        miss_reasons == ["無到期日"]
+                        and market_data_service.is_confirmed_no_options(symbol) is True
+                    ):
+                        logger.debug(message)
+                    else:
+                        logger.warning(message)
             except Exception as opt_err:
                 logger.warning(
                     f"[{symbol}] VIX-style weighted IV calculation failed: {opt_err}"
