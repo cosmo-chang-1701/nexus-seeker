@@ -13,7 +13,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any, Literal, Optional, TypeGuard
+from typing import TYPE_CHECKING, Any, Literal, Optional, TypeGuard
 
 from market_analysis.hy_oas_throttle import (
     RECOVERY_REQUIRED_DAYS,
@@ -34,6 +34,13 @@ from market_analysis.push_engine.ch1_mechanisms import PinNoiseResult, RetestPla
 from market_analysis.push_engine.channel3_rs_leader import RS_MAX_ACTIVE
 from market_analysis.push_engine.channel4_catalyst_rebound import Ch4Evaluation
 from market_analysis.push_engine.clock import format_utc8
+from market_analysis.push_engine.correlation_caps import (
+    MAX_SUBSECTOR_STOCKS,
+    SECTOR_MAX_PCT,
+    SUBSECTOR_MAX_PCT,
+    CorrelationRoom,
+    display_name,
+)
 from market_analysis.push_engine.entry_geometry import PreFlipHit
 from market_analysis.push_engine.exits_positions import (
     CH4_ACTION_TRAILING_STOP,
@@ -56,6 +63,11 @@ from market_analysis.push_engine.common import (
     gap_shock_loss_pct_of_nav,
     max_loss_pct_of_nav,
 )
+from market_analysis.push_engine.position_tiers import (
+    CROSS_TIER_OPEN_RISK_MAX_PCT,
+    LEGACY_TIER1_MV_MAX_PCT,
+    MAX_STOCK_SLOTS,
+)
 from market_analysis.push_engine.silence_gate import (
     DAILY_CIRCUIT_BREAKER_MAX_TRADES,
 )
@@ -65,6 +77,10 @@ from market_analysis.regime_profile import (
     RegimeRiskProfile,
     yellow_level_label,
 )
+from market_analysis.spx_flip_buffer import BufferResolution, format_buffer_note
+
+if TYPE_CHECKING:
+    from market_analysis.push_engine.router import RegimeDecision
 
 # 成交後掛硬停損的時限（秒）
 STOP_PLACEMENT_SECONDS: int = 30
@@ -235,8 +251,12 @@ class Tier2Compliance:
     positive_periods: tuple[str, ...]
     warnings: tuple[str, ...] = ()
     flags: tuple[str, ...] = ()
-    # 體制 B 的已用額度另含既有 Tier 1 市值，標籤須註明
-    used_includes_tier1: bool = False
+    # 全帳戶個股槽位（不含本單）
+    stock_slots: Optional[int] = None
+    # 體制 B／遲滯警戒態：另列跨層未保本風險與留存舊 Tier 1 市值（皆為百分點，None 為未知）
+    cross_tier: bool = False
+    cross_tier_risk_pct: Optional[float] = None
+    legacy_tier1_mv_pct: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -263,19 +283,93 @@ class ComplianceSnapshot:
     hy_oas_state: Optional[HyOasState] = None
     # 有值代表 Tier 2 進場卡（附「體制 B 禁止加碼」，不列第 0 段與通道 3 持有數）
     tier2: Optional[Tier2Compliance] = None
+    # 主題／板塊現有權重（不含本單）；None 或豁免標的不列
+    correlation: Optional[CorrelationRoom] = None
+
+
+def correlation_parts(room: Optional[CorrelationRoom]) -> list[str]:
+    """合規行的細分主題與板塊現有權重；無分類（含豁免標的）回傳空清單。"""
+    if room is None or room.theme is None or room.sector is None:
+        return []
+
+    def pct(value: Optional[float]) -> str:
+        if value is None or not math.isfinite(value):
+            return MISSING_TEXT
+        return f"{value * 100:.1f}%"
+
+    return [
+        f"細分主題 {display_name(room.theme)} {room.theme_count}/{MAX_SUBSECTOR_STOCKS}"
+        f" 檔・{pct(room.theme_pct)}／{SUBSECTOR_MAX_PCT * 100:g}%"
+        f"｜板塊 {display_name(room.sector)} {pct(room.sector_pct)}"
+        f"／{SECTOR_MAX_PCT * 100:g}%"
+    ]
+
+
+def correlation_label(room: CorrelationRoom) -> str:
+    """主題／板塊額度中較緊一側的瓶頸名稱。"""
+    theme_pct, sector_pct = room.theme_pct, room.sector_pct
+    if (
+        theme_pct is not None
+        and sector_pct is not None
+        and SECTOR_MAX_PCT - sector_pct < SUBSECTOR_MAX_PCT - theme_pct
+    ):
+        return "GICS 大板塊剩餘額度"
+    return "細分主題剩餘額度"
+
+
+def buffer_note(decision: Optional[RegimeDecision]) -> Optional[str]:
+    """各面板緩衝不一致而採最小值時的提示文字；否則 None。"""
+    if decision is None or not decision.buffer_fail_safe_applied:
+        return None
+    return format_buffer_note(
+        BufferResolution(
+            decision.spx_buffer_pct, True, decision.panel_buffers, source="MIN"
+        )
+    )
+
+
+def label_p1_buffer_note(
+    card: P1CardPayload, decision: Optional[RegimeDecision]
+) -> P1CardPayload:
+    """把緩衝不一致提示放在進場卡首行（已含則不重複）。"""
+    note = buffer_note(decision)
+    if note is None or (card.red_line is not None and note in card.red_line):
+        return card
+    red_line = note if card.red_line is None else f"{note}｜{card.red_line}"
+    return replace(card, red_line=red_line)
+
+
+def _tier2_slot_part(tier2: Tier2Compliance) -> Optional[str]:
+    if tier2.stock_slots is None:
+        return None
+    text = f"個股槽位 {tier2.stock_slots}/{MAX_STOCK_SLOTS}"
+    if not tier2.cross_tier:
+        return text
+
+    def pct(value: Optional[float], spec: str) -> str:
+        if value is None or not math.isfinite(value):
+            return MISSING_TEXT
+        return f"{format(value, spec)}%"
+
+    return (
+        f"{text}｜跨層 Open Risk {pct(tier2.cross_tier_risk_pct, '.2f')}"
+        f"／{CROSS_TIER_OPEN_RISK_MAX_PCT * 100:.2f}%"
+        f"｜留存舊 Tier 1 市值 {pct(tier2.legacy_tier1_mv_pct, '.1f')}"
+        f"（上限 {LEGACY_TIER1_MV_MAX_PCT * 100:g}%）"
+    )
 
 
 def _tier2_parts(tier2: Tier2Compliance) -> list[str]:
-    used_label = (
-        "額度已用（含既有 Tier 1）" if tier2.used_includes_tier1 else "名目已用"
-    )
     parts = [
-        f"Tier 2 {used_label} {tier2.used_pct:.1f}%／剩餘 {tier2.remaining_pct:.1f}%"
+        f"Tier 2 名目已用 {tier2.used_pct:.1f}%／剩餘 {tier2.remaining_pct:.1f}%"
         "（不含本單）",
         f"Tier 2 現有 {tier2.names}/{tier2.max_names} 檔",
         f"Tier 2 開放風險 {tier2.open_risk_pct:.2f}%／{tier2.max_risk_pct:.2f}%",
         f"正向週期 {'／'.join(tier2.positive_periods) or MISSING_TEXT}",
     ]
+    slot_part = _tier2_slot_part(tier2)
+    if slot_part is not None:
+        parts.append(slot_part)
     parts.extend(_clean(text) for text in (*tier2.warnings, *tier2.flags))
     parts.append(TIER2_NO_PYRAMID_NOTE)
     return parts
@@ -394,6 +488,7 @@ def _compliance_line(
         parts.append(f"通道 3 持有 {compliance.rs_leader_count}/{RS_MAX_ACTIVE}")
     else:
         parts.extend(_tier2_parts(tier2))
+    parts.extend(correlation_parts(compliance.correlation))
     if channel == "CH4":
         parts.append(f"通道 4 持有 {compliance.ch4_count}/{CH4_MAX_ACTIVE}")
         limit = CH4_MAX_PAIN_MAX_DEVIATION_PCT if limit_pct is None else limit_pct
