@@ -9,7 +9,7 @@
 ### 1.1 退役原因與架構收斂
 
 1. **職責重複與雜訊分散**：每使用者自訂目標價的 15 分鐘價量警報屬於自訂門檻提醒，與做市商 GEX 結構、體制路由及風控資金守門脫節，導致自選標的通知同時分散於多條獨立管線。
-2. **統一收斂至推播引擎 v2.2**：通道 1／2／3／4 的盤中自選掃描、GEX 牆突破 T+1 確認與持倉風控已整合至統一推播引擎（[`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md)），並以 `push_engine_p0_risk`、`push_engine_p1_entry`、`push_engine_p2_watch` 三個頻道集中控管，故透過遷移 `v106_retire_legacy_watchlist_channels.py` 退役 `alpha_price_volume_watch` 並拆除專屬排程與指令。
+2. **統一收斂至推播引擎 v2.2**：Tier 1／第 0 段探針／RS 龍頭零股／通道 4 的盤中自選掃描、GEX 牆突破 T+1 確認與持倉風控已整合至統一推播引擎（[`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md)），並以 `push_engine_p0_risk`、`push_engine_p1_entry`、`push_engine_p2_watch` 三個頻道集中控管，故透過遷移 `v106_retire_legacy_watchlist_channels.py` 退役 `alpha_price_volume_watch` 並拆除專屬排程與指令。
 
 ### 1.2 保留與已移除項目
 
