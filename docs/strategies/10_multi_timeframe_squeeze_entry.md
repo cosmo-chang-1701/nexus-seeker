@@ -166,7 +166,7 @@ flowchart TD
 | `GREEN_DOT_LOOKBACK` | W 2、3D/D/65m/15m 3、5m 6 | Green Dot 解除後仍有效的根數（5m 6 根 = 30 分鐘，涵蓋深度掃描間隔） | `squeeze_entry/timeframes.py` |
 | `TURBO_LOOKBACK` | 15m 2、5m 6（其餘預設 1） | Turbo 翻回淺藍後仍有效的根數（≥ 30 分鐘深度掃描間隔） | `squeeze_entry/timeframes.py` |
 | `MISSING_FETCH_FAILED` | `抓取失敗` | `/x` 缺列原因：該列的來源 K 線抓取回空（僅呈現） | `squeeze_entry/timeframes.py` |
-| `_MIN_CONFIRMED_BARS` | 40 | 缺列原因「K 棒不足 n/40」的分母（對齊 `analyze_psq` 的最少根數；僅呈現） | `squeeze_entry/timeframes.py` |
+| `_MIN_CONFIRMED_BARS` | 40 | 缺列原因「K 棒不足 n/40」與「週線不足 40 週」的最少根數（對齊 `analyze_psq` 的最少根數；僅呈現） | `squeeze_entry/timeframes.py` |
 | `_EMPTY_FRAME_RETRY_DELAY_SECONDS` | 1.5 | 空資料重抓一次前的等待秒數 | `squeeze_entry/timeframes.py` |
 | `TIER_SIZE_PCT` | T1 1.0／T2 1.5／T3 2.5 | 建議部位（占總資產 %） | `squeeze_entry/rules.py` |
 | `MAX_STOP_WIDTH_PCT` | 8.0 | 停損寬度上限（%）：超過即淘汰右側訊號並於 `/x` 與推播降為觀察名單 | `squeeze_entry/rules.py` |
@@ -202,7 +202,7 @@ flowchart TD
   2. **低於當日 Session VWAP（`spot < session_vwap`）**：淘汰右側追多訊號。
   3. **停損寬度超限（`MAX_STOP_WIDTH_PCT = 8.0%`）**：當 $0 < \text{stop} < \text{spot}$ 且 $(\text{spot} - \text{stop}) / \text{spot} \times 100 > 8.0\%$ 時淘汰訊號，防止深停損標的（例如 `-26.97%`）進入建議建倉。
 - **不需要期權資料**：雷達（GEX）缺失時擠壓路徑照常評估，否則期權流動性差的小型股永遠收不到建議；左側與做空仍需要雷達。
-- **新上市股**：上市未滿 40 週時週線不足、W 缺席（`/x` 的 W 列顯示「K 棒不足 n/40」），略過 W 條件（使用者 2026-10-04 決定）；D 缺資料仍 fail-closed。
+- **新上市股**：上市未滿 40 週時週線不足、W 缺席（`/x` 的 W 列顯示「週線不足 40 週（現 n 週，可能為新上市）」；週線不足也可能來自資料缺漏，故不斷言為新上市），略過 W 條件（使用者 2026-10-04 決定）；D 缺資料仍 fail-closed。
 - **刻意偏離原計畫的兩處**：
   1. **不套用 VIX 倉位乘數**（建倉與加碼皆然，使用者 2026-10-04 決定）。`get_vix_sizing_multiplier(vix, "DIRECTIONAL_LONG")` 走的是賣方階梯，VIX < 15 時乘數為 0，會讓平靜行情（擠壓最常出現的時候）所有建議變成 0%、加碼股數恆為 0。VIX 階梯只保留作顯示。
   2. **進場顧問不套用 `max_satellite_budget_pct`**：判定以 `(strategy:symbol, 15m bar)` 跨使用者共用快取，與使用者無關；部位上限只在加碼（條件七）套用。
@@ -212,7 +212,7 @@ flowchart TD
 
 ### 5.x /x 面板顯示（2026-10-07）
 
-`/x` 的 D 列維持日線即時值（含今日成型中 K 棒，盤中成型時 D 列時間標「（盤中成型中）」），日線 Green Dot 回看窗改用 `GREEN_DOT_LOOKBACK["D"]`（3 根，先前誤用 1 根）。（2026-12 奧卡姆版面：原「日線即時」擠壓強度／方向狀態／轉弱三行、Green Dot 獨立行與資料時間行已刪除，資訊併入下方矩陣與欄名；欄名格式為 `🌊 多時間框架動能 (週線 RSI x｜⚠️ 短線轉弱：…)`，由 `_x_momentum.render_momentum_field_name()` 組成。）矩陣含 W／3D／D／65m／15m／5m（`evaluate_symbol()` 的 `PsqMatrix`，只用已收盤 K 棒；成型中等級與已收盤不同時才附註；缺列顯示原因，共三種：`—（抓取失敗）`（來源 K 線抓取回空）、`—（K 棒不足 n/40）`（已收盤 K 棒少於 40 根）、`—（資料不足）`（原因不明，如 NYSE 交易日序號計算失敗導致 3D 缺席）；六列全缺時不列出矩陣），判定顯示在「🛡️ 執行與風控」欄位（2026-12 起已無 Target Lock 欄位）：非 `ENTRY` 一律單行 `現貨擠壓: {⚪ 無訊號|🟡 觀察|⛔ 否決|— 資料不足}（{原因}）`（狀態為無訊號且全局閘門有動能阻擋原因時用該原因，否則用判定 `reason` 去掉前綴）；只有 `ENTRY` 才展開 `現貨擠壓: 🟢 可進場 T{n} → 建議部位 x%`（T1 1%／T2 1.5%／T3 2.5%）及子行參考停損、日內衝突、觸發條件與壓力警示。**全局判定阻擋時**（`🚦 判定` 為 ⏸ 觀察名單，`verdict.blocked`，見 [`../valuation_pricing/03_skew_pcr_divergence_confluence.md`](../valuation_pricing/03_skew_pcr_divergence_confluence.md) §5.6），`ENTRY` 主行改為 `現貨擠壓: ⏸ 進場訊號 T{n} → 部位上限 x%（全局判定：觀察名單）`（T 缺失時只有「⏸ 進場訊號」，`⚠封頂` 標籤原樣保留於部位之後）；子行與推播獨立邏輯不變（但 `evaluate_squeeze_entry()` 本身對負 Gamma、低於 VWAP 與停損 $> 8.0\%$ 已直接回傳 `STATUS_VETOED`）。「🔐 進場檢核」頁籤與推播卡片（`create_squeeze_entry_embed()`）亦會同步檢核停損寬度：當進場價與停損價皆為正且 `stop_loss < entry_price` 時，若停損距離 $> 8.0\%$（`MAX_STOP_WIDTH_PCT`），即使 `status == "ENTRY"` 亦改為 `discord.Color.dark_magenta()` 與 `⏸ 觀察名單（停損超寬淘汰）`、`建議部位` 改為 `部位上限`，並於參考停損註記尾端附加 `⚠ 停損超寬（-x.xx% > 8.0%）`（仍保留「（D 擠壓區間低點與 20SMA 較低者 − 0.5×ATR₁D）」原句）；若僅由 `gate_note` 阻擋而停損未超寬，則改為 `⏸ 進場訊號（全局判定：觀察名單）`、`建議部位` 改為 `部位上限`，左側／做空鐵律全數通過改為 `⏸ 全數通過（全局判定：觀察名單）`；逐條件的通過標記不變。主面板互動查詢（`symbol_deep_dive.py`）**不**呼叫 `evaluation_recorder`，不寫 DB；唯有「🔐 進場檢核」頁籤（`symbol_view.py::btn_entry_rules`）會於 `ENABLE_REGIME_EVALUATION_LOG` 開啟時以 `source="SYMBOL_VIEW"` 記錄前向評估，且同樣不派發 DM。
+`/x` 的 D 列維持日線即時值（含今日成型中 K 棒，盤中成型時 D 列時間標「（盤中成型中）」），日線 Green Dot 回看窗改用 `GREEN_DOT_LOOKBACK["D"]`（3 根，先前誤用 1 根）。（2026-12 奧卡姆版面：原「日線即時」擠壓強度／方向狀態／轉弱三行、Green Dot 獨立行與資料時間行已刪除，資訊併入下方矩陣與欄名；欄名格式為 `🌊 多時間框架動能 (週線 RSI x｜⚠️ 短線轉弱：…)`，由 `_x_momentum.render_momentum_field_name()` 組成。）矩陣含 W／3D／D／65m／15m／5m（`evaluate_symbol()` 的 `PsqMatrix`，只用已收盤 K 棒；成型中等級與已收盤不同時才附註；缺列顯示原因，共四種：`—（抓取失敗）`（來源 K 線抓取回空）、`—（週線不足 40 週（現 n 週，可能為新上市））`（僅 W 列；已收盤週線少於 40 根）、`—（K 棒不足 n/40）`（其他時間框架已收盤 K 棒少於 40 根）、`—（資料不足）`（原因不明，如 NYSE 交易日序號計算失敗導致 3D 缺席）；六列全缺時不列出矩陣），判定顯示在「🛡️ 執行與風控」欄位（2026-12 起已無 Target Lock 欄位）：非 `ENTRY` 一律單行 `現貨擠壓: {⚪ 無訊號|🟡 觀察|⛔ 否決|— 資料不足}（{原因}）`（狀態為無訊號且全局閘門有動能阻擋原因時用該原因，否則用判定 `reason` 去掉前綴）；只有 `ENTRY` 才展開 `現貨擠壓: 🟢 可進場 T{n} → 建議部位 x%`（T1 1%／T2 1.5%／T3 2.5%）及子行參考停損、日內衝突、觸發條件與壓力警示。**全局判定阻擋時**（`🚦 判定` 為 ⏸ 觀察名單，`verdict.blocked`，見 [`../valuation_pricing/03_skew_pcr_divergence_confluence.md`](../valuation_pricing/03_skew_pcr_divergence_confluence.md) §5.6），`ENTRY` 主行改為 `現貨擠壓: ⏸ 進場訊號 T{n} → 部位上限 x%（全局判定：觀察名單）`（T 缺失時只有「⏸ 進場訊號」，`⚠封頂` 標籤原樣保留於部位之後）；子行與推播獨立邏輯不變（但 `evaluate_squeeze_entry()` 本身對負 Gamma、低於 VWAP 與停損 $> 8.0\%$ 已直接回傳 `STATUS_VETOED`）。「🔐 進場檢核」頁籤與推播卡片（`create_squeeze_entry_embed()`）亦會同步檢核停損寬度：當進場價與停損價皆為正且 `stop_loss < entry_price` 時，若停損距離 $> 8.0\%$（`MAX_STOP_WIDTH_PCT`），即使 `status == "ENTRY"` 亦改為 `discord.Color.dark_magenta()` 與 `⏸ 觀察名單（停損超寬淘汰）`、`建議部位` 改為 `部位上限`，並於參考停損註記尾端附加 `⚠ 停損超寬（-x.xx% > 8.0%）`（仍保留「（D 擠壓區間低點與 20SMA 較低者 − 0.5×ATR₁D）」原句）；若僅由 `gate_note` 阻擋而停損未超寬，則改為 `⏸ 進場訊號（全局判定：觀察名單）`、`建議部位` 改為 `部位上限`，左側／做空鐵律全數通過改為 `⏸ 全數通過（全局判定：觀察名單）`；逐條件的通過標記不變。主面板互動查詢（`symbol_deep_dive.py`）**不**呼叫 `evaluation_recorder`，不寫 DB；唯有「🔐 進場檢核」頁籤（`symbol_view.py::btn_entry_rules`）會於 `ENABLE_REGIME_EVALUATION_LOG` 開啟時以 `source="SYMBOL_VIEW"` 記錄前向評估，且同樣不派發 DM。
 
 ### 5.y 日內交叉檢核與前向紀錄（僅呈現，判定不動）
 

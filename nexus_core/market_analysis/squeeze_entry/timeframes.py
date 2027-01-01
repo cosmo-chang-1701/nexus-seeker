@@ -336,7 +336,14 @@ def _build_matrix_detail(
         if st:
             matrix[tf] = st
         elif 0 < len(confirmed) < _MIN_CONFIRMED_BARS:
-            reasons[tf] = f"K 棒不足 {len(confirmed)}/{_MIN_CONFIRMED_BARS}"
+            if tf == "W":
+                # 日線抓 2 年，週線不足通常代表上市時間短（也可能是資料缺漏）
+                reasons[tf] = (
+                    f"週線不足 {_MIN_CONFIRMED_BARS} 週"
+                    f"（現 {len(confirmed)} 週，可能為新上市）"
+                )
+            else:
+                reasons[tf] = f"K 棒不足 {len(confirmed)}/{_MIN_CONFIRMED_BARS}"
 
     if df_daily is not None and not df_daily.empty:
         d_conf, _ = split_daily_confirmed(df_daily, today)
