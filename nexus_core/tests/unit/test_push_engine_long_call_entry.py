@@ -92,6 +92,8 @@ class Entry:
         self.momentum = MomentumPair(-0.5, -1.0)
         self.wall = EntryWall("OK", 120.0, (date(2026, 12, 11),))
         self.candidates: Any = (candidate(),)
+        # "SAME" 代表即時報價與快照選約相同
+        self.live: Any = "SAME"
         self.max_pain: dict[str, Any] = {
             "max_pain": 100.0,
             "is_degraded": False,
@@ -184,6 +186,17 @@ class Entry:
 
     async def load_candidates(self, *_: Any) -> Any:
         return self.candidates
+
+    async def load_live(
+        self, symbol: str, spot: float, today: date, expiry: date, strike: float
+    ) -> Optional[LongCallCandidate]:
+        if self.live != "SAME":
+            value: Optional[LongCallCandidate] = self.live
+            return value
+        return next(
+            (c for c in self.candidates if c.expiry == expiry and c.strike == strike),
+            None,
+        )
 
     async def pain(self, symbol: str, **_: Any) -> dict[str, Any]:
         return dict(self.max_pain)
@@ -297,6 +310,7 @@ def m(h: Harness) -> Generator[Entry, None, None]:
         patch(f"{L}.load_daily_momentum_pair", side_effect=entry.load_momentum),
         patch(f"{L}.load_entry_call_wall", side_effect=entry.load_wall),
         patch(f"{L}.load_entry_candidates", side_effect=entry.load_candidates),
+        patch(f"{L}.load_live_candidate", side_effect=entry.load_live),
         patch(f"{L}.get_unified_max_pain", side_effect=entry.pain),
         patch(
             f"{L}.market_data_service.get_all_option_expiries",
@@ -897,4 +911,45 @@ async def test_one_users_send_failure_does_not_block_another(m: Entry) -> None:
     with patch.object(lcs, "add_pending_card", side_effect=_add):
         await m.run()
     assert states(1) == [] and len(states(2)) == 1
+    assert len(m.dms()) == 1
+
+
+# ── 出卡前的即時報價 ─────────────────────────────────────────────────
+async def test_card_uses_live_quote_and_shows_quote_time(m: Entry) -> None:
+    m.live = candidate(bid=8.8, ask=9.0)
+    await m.run()
+    (text,) = m.dms()
+    assert "限價 $9.00" in text and "即時報價時間" in text
+    assert states()[0].card_premium == 9.0
+
+
+@pytest.mark.parametrize(
+    "live",
+    [
+        None,
+        candidate(bid=None),
+        candidate(bid=0.0),
+        candidate(ask=None),
+        candidate(bid=8.0, ask=7.0),
+        candidate(delta=0.2),
+        candidate(bid=20.0, ask=21.0),  # 超過單筆上限
+    ],
+)
+async def test_bad_live_quote_means_no_card_and_retries(
+    m: Entry, live: Optional[LongCallCandidate]
+) -> None:
+    m.live = live
+    cog = await m.run()
+    assert_no_card(m)
+    m.live = "SAME"
+    await m.tick(cog, 10, 52)
+    assert len(m.dms()) == 1
+
+
+async def test_live_quote_triggering_exit_rule_is_retryable(m: Entry) -> None:
+    m.live = candidate(bid=1.0, ask=8.0)  # 以 mid 估值即觸發硬停損
+    cog = await m.run()
+    assert_no_card(m)
+    m.live = "SAME"
+    await m.tick(cog, 10, 52)
     assert len(m.dms()) == 1

@@ -57,6 +57,11 @@ _NOTE_MARKERS: tuple[str, ...] = ("無法判定", "不分批", "不觸發")
 _SCHEDULED_WORDING = re.compile("排入次(?:一交易)?日首輪窗")
 
 
+def without_schedule_wording(reason: str) -> str:
+    """排程已逾期時，把理由中的「排入次日首輪窗」改為「立即」。"""
+    return _SCHEDULED_WORDING.sub("立即", reason)
+
+
 def _positive(value: object) -> TypeGuard[float]:
     return (
         isinstance(value, (int, float))
@@ -131,10 +136,12 @@ def build_long_call_entry_card(
     line_source: str,
     ceiling: float,
     ceiling_basis: str,
+    quoted_at: datetime,
 ) -> P1CardPayload:
     """組裝第 1 批 Long Call 進場卡（P1 固定 6 項）。
 
-    `line_source` 與 `ceiling_basis` 為可直接顯示的繁體中文來源說明。
+    `line_source` 與 `ceiling_basis` 為可直接顯示的繁體中文來源說明；`quoted_at` 為
+    `pick` 所用即時報價的抓取時間。
 
     Raises:
         CardRefused: 標的或來源說明為空、口數非正、任一價格／金額／NAV 無效。
@@ -187,7 +194,8 @@ def build_long_call_entry_card(
     item5 = f"僅限單腿 Call｜{QUOTA_NOTE}\n{REGISTRATION_NOTE}"
     item6 = (
         f"bid {bid_text}／ask ${ask:,.2f}｜Delta {delta_text}｜DTE {pick.dte}\n"
-        f"履約價上限 ${ceiling:,.2f}（依據：{basis}）｜以限價單掛單，勿用市價單"
+        f"履約價上限 ${ceiling:,.2f}（依據：{basis}）｜以限價單掛單，勿用市價單\n"
+        f"即時報價時間 {format_utc8(quoted_at)}"
     )
     return P1CardPayload(
         title=f"[P1 Long Call 進場] {sym}",

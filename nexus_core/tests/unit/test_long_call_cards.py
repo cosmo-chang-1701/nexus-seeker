@@ -62,6 +62,7 @@ def _entry(
         line_source="Gamma Flip",
         ceiling=160.0,
         ceiling_basis="DTE≥5 CallWall",
+        quoted_at=NOW,
     )
 
 
