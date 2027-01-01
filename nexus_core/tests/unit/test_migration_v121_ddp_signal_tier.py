@@ -103,7 +103,7 @@ def test_upgrade_from_v120_through_runner(tmp_path: Path) -> None:
 
             assert conn.execute(
                 "SELECT MAX(version) FROM schema_versions"
-            ).fetchone() == (124,)
+            ).fetchone() == (125,)
             _assert_migrated(conn)
         finally:
             conn.close()
