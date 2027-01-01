@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-import config
 from cogs.analyst_agent import AnalystAgent
 from cogs.embed_builders.order_embeds.post_market_intelligence import (
     build_post_market_intelligence_embed,
@@ -747,16 +746,6 @@ async def test_regime_field_buffer_zones_with_spy_levels() -> None:
 
 
 @pytest.mark.asyncio
-async def test_regime_field_kill_switch_text(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(config, "CORE_ROTATION_CARDS_ENABLED", False)
-    lines = (await _field_value()).split("\n")
-    assert "輪動卡已暫停" in lines
-    assert "輪動卡：由推播引擎發送" not in lines
-
-
-@pytest.mark.asyncio
 async def test_regime_field_within_1024(shared_target: SimpleNamespace) -> None:
     hy_state = HyOasState(
         effective_tier=TIER_SYSTEMIC,
@@ -836,10 +825,7 @@ _REGIME_B_NOTE = "體制 B｜SPY/QQQ 底倉（HY OAS 🟢 開放 Tier 2 ≤ 5%�
 
 
 @pytest.mark.asyncio
-async def test_tier2_lines_follow_regime_line(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(config, "TIER2_ENTRY_CARDS_ENABLED", True)
+async def test_tier2_lines_follow_regime_line() -> None:
     lines = await _tier2_lines()
     index = next(i for i, line in enumerate(lines) if line.startswith("大盤體制："))
     assert lines[index + 1].startswith("Tier 2：開放 ≤ 5%")
@@ -849,14 +835,11 @@ async def test_tier2_lines_follow_regime_line(
 
 
 @pytest.mark.asyncio
-async def test_tier2_regime_b_open_adds_note_and_flag_off_is_record_only(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(config, "TIER2_ENTRY_CARDS_ENABLED", False)
+async def test_tier2_regime_b_open_adds_note() -> None:
     lines = await _tier2_lines(regime="B")
     assert _REGIME_B_NOTE in lines
     assert _tier2_line(lines).startswith("Tier 2：開放")
-    assert _tier2_line(lines).endswith("（只記錄，未發卡）")
+    assert "只記錄" not in _tier2_line(lines)
 
 
 @pytest.mark.asyncio
@@ -1019,10 +1002,8 @@ async def test_slot_line_unknown(tier2_reads: SimpleNamespace, failure: str) -> 
 async def test_tier2_longest_field_within_1024(
     shared_target: SimpleNamespace,
     tier2_reads: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
     hy_state: HyOasState,
 ) -> None:
-    monkeypatch.setattr(config, "TIER2_ENTRY_CARDS_ENABLED", False)
     tier2_reads.slots.return_value = SlotCounts(3, 2, 0)
     shared_target.market.return_value = _market(
         confirmed="A", live="B", now=_POST_MARKET, latest_expected=_TODAY

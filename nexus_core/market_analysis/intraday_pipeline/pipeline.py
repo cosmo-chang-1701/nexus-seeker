@@ -293,13 +293,11 @@ class IntradayScanPipeline:
     ) -> None:
         """GEX 牆突破／跌破偵測與 T+1 突破推播（通道 push_engine_p1_entry／push_engine_p2_watch）。
 
-        資料蒐集（錨點、事件、T+1 結算）一律執行，即使推播開關關閉——事件表是
+        資料蒐集（錨點、事件、T+1 結算）一律執行，即使使用者關閉通知頻道——事件表是
         前向蒐集紀錄。盤中 CANDIDATE 與 T+1 跌破／FAKE／UNDETERMINED 僅記錄不推播，
         僅 T+1 CONFIRMED 突破依閘門結果推播 P1／P2。任何失敗只記錄警告。
         """
         try:
-            import config
-
             active_monitor = monitor or self._wall_break_monitor
             watchers = (
                 list(watcher_user_ids) if watcher_user_ids is not None else [user_id]
@@ -307,8 +305,6 @@ class IntradayScanPipeline:
             outcome = await active_monitor.process_symbol(
                 ticker, watchlist_eval, watcher_user_ids=watchers
             )
-            if not config.WALL_BREAK_ALERT_ENABLED:
-                return
             sym = ticker.upper()
             now_et = datetime.now(ny_tz)
             stopout_check_failed = await self._check_live_stop_touches(

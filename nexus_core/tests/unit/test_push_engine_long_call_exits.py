@@ -292,13 +292,12 @@ async def test_retry_until_delivered_then_next_day_again(m: Market) -> None:
         assert notify.await_count == 4  # 隔日仍持有再發
 
 
-async def test_exits_ignore_entry_flag_and_all_locks(m: Market) -> None:
+async def test_exits_ignore_all_entry_locks(m: Market) -> None:
     await seed_card()
     m.mark = 21.0
     m.h.stopout = True
     block = SimpleNamespace(reason="逃生閥啟動")
     with (
-        patch("config.LONG_CALL_ENTRY_CARDS_ENABLED", False),
         patch("services.mdd_guard_service.is_red_lockout_active", return_value=True),
         patch(
             "services.escape_valve_service.get_escape_valve_entry_block",

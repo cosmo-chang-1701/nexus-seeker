@@ -865,7 +865,7 @@ $$
 #### Tier 2 事件豁免與早晚報狀態行
 
 - **靜默防火牆豁免**：`SignalRequest.exempt_events` 僅對 `channel = "TIER2"` 的 P1 `NEW_POSITION` 生效，可豁免的事件詞限 `PCE`、`CPI`，且僅在事件前 4 小時（`TIER2_EXEMPT_PRE_HOURS`）至事件後 30 分（黑窗結束）之間；利率決策類一律不豁免，同一事件名稱另含未豁免的總經詞（如非農）也不豁免。Tier 2 閘門（`silence_gate.tier2_blackout`）與靜默防火牆共用同一判定，並把命中的字面詞填入 `exempt_events`。
-- **早晚報體制欄位**：在體制行之後列出帳戶層 Tier 2 狀態與 `個股槽位 X/5`。Tier 2 行的開放／關閉由 `format_tier2_account_line` 決定（閘門放行但持倉、NAV、名目或風險額度、槽位不足或缺值仍顯示 `關閉（0%）` 並附原因）；`TIER2_ENTRY_CARDS_ENABLED`（緊急開關，預設 `true`）關閉時，開放狀態附註 `（只記錄，未發卡）`。槽位讀取失敗顯示 `個股槽位 未知`，達 5 檔附 `（已滿，暫停新開個股）`。進場端另要求近期收盤 MDD 讀值，故此行顯示開放仍可能被拒。
+- **早晚報體制欄位**：在體制行之後列出帳戶層 Tier 2 狀態與 `個股槽位 X/5`。Tier 2 行的開放／關閉由 `format_tier2_account_line` 決定（閘門放行但持倉、NAV、名目或風險額度、槽位不足或缺值仍顯示 `關閉（0%）` 並附原因）（此行不反映 `/notif_settings` 的頻道開關）。槽位讀取失敗顯示 `個股槽位 未知`，達 5 檔附 `（已滿，暫停新開個股）`。進場端另要求近期收盤 MDD 讀值，故此行顯示開放仍可能被拒。
   - 體制 B 且 Tier 2 開放時，在大盤體制行之後、Tier 2 行之前另加一行 `體制 B｜SPY/QQQ 底倉（HY OAS 🟢 開放 Tier 2 ≤ 5%）`；大盤體制行不被取代。
   - 兩行口徑不同：`個股槽位 X/5` 的 X 只計已登記持倉；Tier 2 行另計入待登記的進場卡。
   - `Tier 2：關閉（0%）｜狀態讀取失敗` 僅在整個區塊建構失敗時出現；單一讀取失敗顯示各自的原因（如 `NAV 缺失或無效`）。
@@ -929,7 +929,7 @@ $$
 - 每位使用者每輪最多 1 張 Tier 2 卡；P1 `NEW_POSITION` 占用當日主動交易額度（非通道 4 上限）與資金指令帳本，經靜默防火牆（冷卻鍵通道 `TIER2`）派發至 `push_engine_p1_entry`，去重鍵 `push_live_tier2_p1_{user_id}_{symbol}_{date}`。
 - 進場卡帳本與日誌沿用通道 `CH1`、第 1 段，層級 `TIER2_HTF_PROBE`（不新增通道值）；帳本寫入失敗重試一次，仍失敗記 ERROR（缺帳本列會使持股不套用 Tier 2 的 8／21 EMA 退場並被當成 Tier 1）。
 - 卡片標題 `[P1 准入買點]`，不以末日牆計停利、R/R 標示不適用；列停損、21 EMA、Tier 2 已用／剩餘名目、檔數與開放風險、正向週期、`DTE <= 2`／VWAP／15m 註記、「Tier 2 禁開 CC / 禁開 -3x」與「體制 B 禁止加碼」，並要求次一交易日前登記持股。體制 B 的已用額度標示為「含既有 Tier 1」。
-- `TIER2_ENTRY_CARDS_ENABLED`（預設 `true`）為緊急開關：關閉時只記 `INFO`，不出卡、不記資金指令、不占額度。此開關**只管進場卡**，不影響升級加碼卡。
+- 進場卡是否推播只由 `/notif_settings` 的 `push_engine_p1_entry` 控制（無環境變數開關）：頻道關閉時不發送，送卡前認領的換倉額度與資金指令隨即撤銷。
 
 #### 升級 Tier 1（接線）
 
@@ -993,7 +993,7 @@ Tier 2 持倉走通道 1 第 2 段浮盈加碼（§2.27），除升級判定外�
 - 容忍帶：下限 0% 時 10%，否則 5%。
 - 禁止買核心：積極模式、逃生閥資料故障、HY 系統性，或逃生閥啟動中且未允許回補核心。
 - 臨界區未確認暫停買核心：體制 A 非積極模式、臨界區確認值為否、但即時緩衝 $< +0.50\%$ 時，現金與 BOXX 皆不轉入 SPY／QQQ；下限與可否賣出不變（賣出仍需 2 個收盤確認）。
-- 禁止賣核心：僅逃生閥資料故障（另見 A→B 待確認與總開關關閉）。
+- 禁止賣核心：僅逃生閥資料故障（另見 A→B 待確認）。
 - 積極模式為「個股優先」：核心目標 0。
 - MDD 黃燈另外禁止買核心（下限與可否賣出不變）。
 
@@ -1058,7 +1058,6 @@ Tier 2 持倉走通道 1 第 2 段浮盈加碼（§2.27），除升級判定外�
 - 低於下限的缺口達整份最低行動金額時拒絕進場，須先完成核心輪動。
 - 鎖定股數未知的部位一律不賣；資金不足時整筆拒絕，不產生部分計畫。
 - 另外拒絕：配置目標不可用、帳本有未反映指令或讀取失敗、今日輪動卡尚未反映在持股。
-- 總開關關閉時不得賣出 SPY／QQQ 籌資。
 - 整組指令（含多檔賣出與買進）算 1 筆單日主動交易。
 
 #### 派發階段（`push_engine_core_rotation.py::CoreRotationPhase`）
@@ -1078,9 +1077,9 @@ Tier 2 持倉走通道 1 第 2 段浮盈加碼（§2.27），除升級判定外�
 
 **資料不足時使用者看到什麼**：不發任何輪動卡或歸集卡，也不發「資料不足」通知，只記 log（同日同原因一次）；盤前／盤後簡報顯示「配置目標：資料不足（原因）」，個股進場卡因籌資方案被拒而不出准入指令。
 
-#### 總開關
+#### 通知開關
 
-`CORE_ROTATION_CARDS_ENABLED`（`config.py`，環境變數或 secret，預設開啟）。關閉時停發新的輪動卡（**含體制 C 防守卡**）與歸集卡、進場籌資不得賣出核心部位，簡報顯示「輪動卡已暫停」；盤中體制 C 日期仍照常記錄。此值在 `config.py` 匯入時讀取，變更後須重新啟動服務才生效。
+輪動卡沒有環境變數開關，只由 `/notif_settings` 控制：輪動卡走 `push_engine_p2_watch`（體制 C 防守走 `push_engine_p0_risk`），歸集卡走 `push_engine_p2_watch`。頻道關閉時不發卡、不認領主動額度、不記資金指令；盤中體制 C 日期仍照常記錄。進場籌資是否可賣出核心部位不受頻道開關影響。
 
 限制：yfinance 備援報價的時間戳是查詢時間，年齡檢查無法辨識備援回傳的舊價。
 
@@ -1827,7 +1826,6 @@ flowchart TD
 | `STAGE0_MAX_VTS_RATIO` | 1.0 | VTS 紅線；嚴格大於或未知即封鎖 | `nexus_core/market_analysis/push_engine/channel2_stage0.py` |
 | `CASH_SCENARIO_B_MIN_FREE_PCT` | 6.0 | 現金情境 B 所需可用現金（% NAV） | `nexus_core/market_analysis/push_engine/silence_gate.py` |
 | `TIER2_EXEMPT_PRE_HOURS` | 4.0 | Tier 2 PCE／CPI 豁免起點（事件前小時；止於事件後 30 分） | `nexus_core/market_analysis/push_engine/silence_gate.py` |
-| `TIER2_ENTRY_CARDS_ENABLED` | `true` | Tier 2 進場卡緊急開關（不影響升級加碼卡） | `nexus_core/config.py` |
 | `TIER2_BREAKOUT_SINGLE_PCT`／`TIER2_PULLBACK_SINGLE_PCT` | 0.015／0.030 | Tier 2 單檔名目上限（佔 NAV 小數） | `nexus_core/market_analysis/push_engine/position_tiers.py` |
 | `TIER2_TOTAL_MAX_PCT` | 0.050 | Tier 2 合計名目上限 | `nexus_core/market_analysis/push_engine/position_tiers.py` |
 | `TIER2_SINGLE_RISK_PCT`／`TIER2_TOTAL_RISK_PCT` | 0.0025／0.0045 | Tier 2 單筆／合計風險上限 | `nexus_core/market_analysis/push_engine/position_tiers.py` |

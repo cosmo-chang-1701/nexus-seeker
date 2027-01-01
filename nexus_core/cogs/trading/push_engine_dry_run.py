@@ -5,7 +5,7 @@
 核心輪動卡與 BOXX 歸集卡由 `cogs/trading/push_engine_core_rotation.py` 單一派發（每位使用者
 一次決策只出其中一張）：體制 A／B 在 10:00 執行視窗、體制 C 在正規盤任一輪；排在出場階段之後、
 進場掃描之前，讓 P0 出場先行、進場看得到當日輪動紀錄與資金指令帳本。同一階段先記錄盤中體制 C
-日期（寫入失敗不影響出卡；`CORE_ROTATION_CARDS_ENABLED` 關閉時仍照常記錄）。
+日期（寫入失敗不影響出卡；使用者關閉輪動卡通知頻道時仍照常記錄）。
 每個決策都經過靜默防火牆，即時私訊透過 `services.notification_dispatcher.notify()`
 依使用者 `/notif_settings` 頻道開關派發；決策連同卡片內容一律寫入
 `push_engine_dry_run_log`（保留 90 天）。日誌列只代表決策過，不代表已送達：出場類去重
