@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from typing import Any
 from click.testing import CliRunner
 from unittest.mock import patch, AsyncMock
@@ -190,3 +191,76 @@ def test_cli_force_macro_update_reports_partial_failure() -> None:
         assert "CPI 偏差值 更新失敗" in result.output
         assert "2 項失敗、1 項成功" in result.output
         assert "全部成功" not in result.output
+
+
+def test_cli_sys_settings_calls_upsert_user_config() -> None:
+    """sys settings 應呼叫 database.upsert_user_config 更新用戶設定"""
+    user_ctx = SimpleNamespace(capital=50000.0, risk_limit=2.5, option_alert_mode=2)
+    with patch("database.init_db"), patch(
+        "database.upsert_user_config", return_value=True
+    ) as mock_upsert, patch("database.get_full_user_context", return_value=user_ctx):
+        runner = CliRunner()
+        result = runner.invoke(
+            cli,
+            [
+                "--user-id",
+                "123",
+                "sys",
+                "settings",
+                "--capital",
+                "50000",
+                "--risk-limit",
+                "2.5",
+                "--alert-mode",
+                "2",
+            ],
+        )
+        assert result.exit_code == 0
+        mock_upsert.assert_called_once_with(
+            123, capital=50000.0, risk_limit=2.5, option_alert_mode=2
+        )
+        assert "帳戶設定已更新" in result.output
+        assert "$50,000" in result.output
+        assert "2.5%" in result.output
+
+
+def test_cli_watch_remove_calls_delete_watchlist_symbol() -> None:
+    """watch remove 應呼叫 delete_watchlist_symbol 並將標的轉為大寫"""
+    with patch("database.init_db"), patch(
+        "database.watchlist.delete_watchlist_symbol", return_value=True
+    ) as mock_delete:
+        runner = CliRunner()
+        result = runner.invoke(cli, ["--user-id", "123", "watch", "remove", "aapl"])
+        assert result.exit_code == 0
+        mock_delete.assert_called_once_with(123, "AAPL")
+        assert "已移除 AAPL" in result.output
+
+
+def test_cli_market_skew_prints_percentile() -> None:
+    """mkt skew 應顯示 skew_percentile 而非原始 skew 值"""
+    with patch("database.init_db"), patch(
+        "market_analysis.sentiment_engine.SentimentEngine.calculate_skew",
+        new_callable=AsyncMock,
+        return_value={"skew": 4.2, "skew_percentile": 78.5, "state": "左偏"},
+    ):
+        runner = CliRunner()
+        result = runner.invoke(cli, ["mkt", "skew", "aapl"])
+        assert result.exit_code == 0
+        assert "Skew 分位點: 78.5%" in result.output
+        assert "4.2%" not in result.output
+        assert "左偏" in result.output
+
+
+def test_cli_market_skew_handles_none_percentile() -> None:
+    """mkt skew 在 skew_percentile 為 None 時應顯示「資料不足」"""
+    with patch("database.init_db"), patch(
+        "market_analysis.sentiment_engine.SentimentEngine.calculate_skew",
+        new_callable=AsyncMock,
+        return_value={"skew": 4.2, "skew_percentile": None, "state": "數據不足"},
+    ):
+        runner = CliRunner()
+        result = runner.invoke(cli, ["mkt", "skew", "aapl"])
+        assert result.exit_code == 0
+        assert "Skew 分位點: 資料不足" in result.output
+        assert "4.2%" not in result.output
+        assert "None" not in result.output
