@@ -223,7 +223,7 @@ curl -s -o /dev/null -w "%{http_code}\n" \
 
 ## 5. 環境變數完整參考
 
-`nexus_core/config.py` 透過 `get_env_or_secret()` 讀取設定：優先讀環境變數，若無則嘗試讀取 Docker Secret `/run/secrets/<KEY>`。在正式環境（Docker Swarm，`deploy.yml`）中，設定由 GitHub repository secrets 注入為 Swarm secrets，**不讀取 `.env`**。
+`nexus_core/config.py` 透過 `get_env_or_secret()` 讀取設定：優先讀環境變數，若無則嘗試讀取 Docker Secret `/run/secrets/<KEY>`。在正式環境（Docker Swarm，`deploy.yml`）中，設定由 GitHub repository secrets 注入為 Swarm secrets，**不讀取 `.env`**。另須注意：在正式環境（`.github/workflows/deploy.yml:140-144`）中，`ENABLE_ALPACA_STREAM`、`ENABLE_OPTIONS_ROLLOVER_INGESTION` 與 `OPTIONS_ROLLOVER_DRY_RUN` 是透過 GitHub repository variables（`vars.*`）注入，而非 Swarm secrets。
 
 ### 5.1 `nexus_core/.env` 核心設定
 

@@ -109,9 +109,11 @@ flowchart TB
     Valuation_Pricing_Layer -->|"TDP 折價 / 痛點重力 / IVR 策略閘門"| S01
     Microstructure_Layer -->|"Net GEX / 實體牆約束 / UOA 大單"| S01
 
-    S01 --> S02
+    S01 --> S10
+    S01 --> S11
     S01 --> S03
-    S02 --> S04
+    S10 --> S04
+    S11 --> S04
     S03 --> S04
     S04 --> S05
 
