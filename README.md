@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="assets/hero.png" alt="Nexus Seeker" width="140" />
-</p>
-
 <h1 align="center">🌌 Nexus Seeker</h1>
 
 <p align="center">
