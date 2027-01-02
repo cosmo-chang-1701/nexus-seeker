@@ -126,7 +126,7 @@ def settings(ctx: Any, capital: Any, risk_limit: Any, alert_mode: Any):  # type:
         if alert_mode is not None:
             kwargs["option_alert_mode"] = alert_mode
 
-        database.update_user_settings(uid, **kwargs)  # type: ignore
+        database.upsert_user_config(uid, **kwargs)
         rprint("[bold green]✅ 帳戶設定已更新。[/bold green]")
 
     u_ctx = database.get_full_user_context(uid)
@@ -186,9 +186,9 @@ def watch_list(ctx: Any):  # type: ignore
 @click.pass_context
 def watch_remove(ctx: Any, symbol: Any):  # type: ignore
     """從觀察清單移除標的"""
-    from database.watchlist import remove_watchlist_symbol  # type: ignore
+    from database.watchlist import delete_watchlist_symbol
 
-    remove_watchlist_symbol(ctx.obj["user_id"], symbol.upper())
+    delete_watchlist_symbol(ctx.obj["user_id"], symbol.upper())
     rprint(f"[bold red]🗑️ 已移除 {symbol.upper()}。[/bold red]")
 
 
@@ -377,9 +377,11 @@ def market_skew(ctx: Any, symbol: Any) -> None:
     async def _run() -> None:
         with console.status(f"正在分析 {symbol.upper()} 情緒..."):
             res = await SentimentEngine.calculate_skew(symbol.upper())
+        skew_pct = res["skew_percentile"]
+        skew_pct_display = "資料不足" if skew_pct is None else f"{skew_pct}%"
         rprint(
             Panel(
-                f"Skew 分位點: {res['skew']}%\n狀態: {res['state']}",
+                f"Skew 分位點: {skew_pct_display}\n狀態: {res['state']}",
                 title=f"📐 {symbol.upper()} Skew Analysis",
             )
         )
