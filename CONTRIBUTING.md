@@ -46,12 +46,13 @@
 
 ## Pull Request 流程 (PR Process)
 1. Fork 本專案並建立您的特性分支。
-2. 確保您的程式碼遵守 `docs/development_guide.md` 中的所有架構規範（如 Embed 集中化、不直接修改 Schema 等）。
+2. 確保您的程式碼遵守 `docs/architecture/04_engineering_standards.md` 與 `AGENTS.md` 中的所有架構規範（如 Embed 集中化、不直接修改 Schema 等）。
 3. 發起 PR，並清楚描述您的修改動機、受影響的模組以及測試結果。
 4. 等待 GitHub Actions (CI) 通過並由維護者審核。
 
 ## 開發文件 (Documentation)
 開始撰寫程式碼前，請務必先閱讀以下架構文件：
-- [系統架構](docs/architecture.md)
-- [量化策略與風控邏輯](docs/quant_strategy.md)
-- [開發與排版規範](docs/development_guide.md)
+- [技術規格書全景導讀](docs/README.md)
+- [量化系統工程規範](docs/architecture/04_engineering_standards.md)
+- [雙服務架構與降級代理](docs/architecture/03_dual_service_and_proxy.md)
+- [AI 與貢獻者架構守則](AGENTS.md)
