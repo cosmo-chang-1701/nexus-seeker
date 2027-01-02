@@ -568,6 +568,7 @@ async def test_command_sys_health(mock_interaction: Any):  # type: ignore
     cog = TerminalCog(bot)
 
     with (
+        patch("config.DISCORD_ADMIN_USER_ID", mock_interaction.user.id),
         patch("psutil.virtual_memory") as mock_mem,
         patch("psutil.disk_usage") as mock_disk,
         patch("psutil.cpu_percent") as mock_cpu,
@@ -690,9 +691,9 @@ async def test_all_commands_structure(
     assert mock_interaction.followup.send.called
     mock_interaction.followup.send.reset_mock()
 
-    with patch("psutil.virtual_memory") as mem, patch(
-        "psutil.disk_usage"
-    ) as disk, patch("psutil.cpu_percent") as cpu:
+    with patch("config.DISCORD_ADMIN_USER_ID", mock_interaction.user.id), patch(
+        "psutil.virtual_memory"
+    ) as mem, patch("psutil.disk_usage") as disk, patch("psutil.cpu_percent") as cpu:
         mem.return_value.percent = 40.0
         mem.return_value.available = 1024 * 1024 * 1024
         disk.return_value.percent = 30.0
