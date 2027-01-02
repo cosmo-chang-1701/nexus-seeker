@@ -3,7 +3,7 @@ database.py
 
 nexus_edge_scraper 的本地 SQLite 快取層。此服務原本純粹是請求驅動、無任何
 持久化狀態；本模組讓 scheduler.py 能把定期輪詢到的 GEX / Option Chain
-快照寫入本地磁碟，並讓 local_api.py 的新讀取端點能毫秒級回應
+快照寫入本地磁碟，並讓 local_api/ 的新讀取端點能毫秒級回應
 nexus_core 的查詢，不必每次都重新即時抓取。
 
 刻意維持最單純的 sqlite3 + CREATE TABLE IF NOT EXISTS 寫法，不套用
@@ -24,7 +24,7 @@ DB_PATH = os.environ.get(
 
 
 # scheduler.py 以 MAX_CONCURRENCY 並行、每個標的兩次 asyncio.to_thread 寫入
-# （GEX 快照 + Option Chain 快照），local_api.py 的讀取端點又同時在讀同一個檔。
+# （GEX 快照 + Option Chain 快照），local_api/ 的讀取端點又同時在讀同一個檔。
 # 這個 DB 先前完全沒有啟用 WAL，仍是 rollback-journal 模式——該模式下讀取會阻塞
 # 寫入，是 `database is locked` 的典型成因。busy_timeout 與 connect(timeout=)
 # 等價，這裡顯式設定以便與 nexus_core 的連線層寫法一致。

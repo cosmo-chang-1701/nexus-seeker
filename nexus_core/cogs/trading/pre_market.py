@@ -1,7 +1,7 @@
 """
 cogs/trading/pre_market.py
 
-盤前財報風險警報 (09:00 ET) 及盤前預熱邏輯。
+盤前預熱排程 (08:45 ET) 及快取預熱邏輯（僅負責預熱；09:00 ET 盤前財報簡報於 cogs/analyst_agent.py 執行）。
 """
 
 from typing import Any
