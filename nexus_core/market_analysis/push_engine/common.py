@@ -29,6 +29,7 @@ EntryKind = Literal[
     "CH4_PEAD",
     "TIER2_BREAKOUT",
     "TIER2_PULLBACK",
+    "IPO_LIGHT_EVENT",
 ]
 Ch4Path = Literal["A", "B", "C"]
 WatchKind = Literal["RETEST_AMBUSH", "PIN_NOISE", "STO_PROVISIONAL_CAP"]
