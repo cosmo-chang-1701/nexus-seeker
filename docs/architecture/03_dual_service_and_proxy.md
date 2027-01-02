@@ -15,7 +15,7 @@ Nexus Seeker 確立了**「雙服務微服務解耦（Dual-Service Microservices
 
 | 服務模組 | 運行環境與技術棧 | 核心職責與邊界約束 | 外部連線暴露方式 |
 | :--- | :--- | :--- | :--- |
-| **`nexus_core`** | Python 3.12, `discord.py`, SQLite | 運行主 Discord Bot、Slash 指令互動、量化風險與 Greeks 運算引擎、九大動態轉倉狀態機、持久化私訊佇列（`queue_dm`） | 不對公網開放任何傳入端口；透過 Client 連線 Discord Gateway 與 Tunnel |
+| **`nexus_core`** | Python 3.12, `discord.py`, SQLite | 運行主 Discord Bot、Slash 指令互動、量化風險與 Greeks 運算引擎、精簡版動態轉倉狀態機（B&H 優先，見 [`strategies/04`](../strategies/04_dynamic_rollover_state_machine.md)）、持久化私訊佇列（`queue_dm`） | 不對公網開放任何傳入端口；透過 Client 連線 Discord Gateway 與 Tunnel |
 | **`nexus_edge_scraper`** | FastAPI, Playwright (Chromium) | 爬取動態渲染網頁（CME FedWatch、TradingView 總經日曆）、執行 SEC EDGAR 結構化段落擷取、作為 Yahoo Finance 代理節點 | 透過 Cloudflare Tunnel (`TUNNEL_URL`) 對外暴露；所有端點須通過 `X-Edge-Token` 與 Cloudflare Access 雙層驗證（見 §5.4），Tunnel 本身不提供驗證 |
 
 ---
@@ -23,7 +23,7 @@ Nexus Seeker 確立了**「雙服務微服務解耦（Dual-Service Microservices
 ## 2. 數學模型與量化推導
 
 ### 2.1 三階式降級代理管線之延遲與高可用性推導
-在抓取選擇權到期日清單（`get_option_expiries`）與完整期權鏈（`_fetch_option_chain_raw`）時，系統實施嚴格的三階式降級代理機制：
+在抓取選擇權到期日清單（`get_all_option_expiries`）與完整期權鏈（`_fetch_option_chain_raw`）時，系統實施嚴格的三階式降級代理機制：
 
 設：
 - **第 1 階（Edge Snapshot 快照）**：成功率 $P_1$，響應延遲 $T_1 \approx 2\text{ms}$（本地 SQLite 毫秒級讀取）。
@@ -192,7 +192,7 @@ flowchart TD
 | `EDGE_API_TOKEN`（core 端） | 環境變數；未設定則不送 `X-Edge-Token` | `edge_auth_headers()` 將其注入每個 edge 請求；core 與 edge 須為同一值 | `nexus_core/services/edge_auth.py`、`nexus_core/config.py` |
 | `X-Edge-Token` | HTTP 請求標頭 | edge 每個路由的 `require_edge_token` 依賴所驗證的應用層權杖 | `nexus_edge_scraper/local_api/auth.py` |
 | `CF_ACCESS_CLIENT_ID` ／ `CF_ACCESS_CLIENT_SECRET` | 環境變數；必須兩者同時設定 | core 以 `CF-Access-Client-Id`／`CF-Access-Client-Secret` 標頭通過 Cloudflare Access service token；缺一則不送 | `nexus_core/services/edge_auth.py`、`nexus_core/config.py` |
-| `MAX_RETRY_COUNT` | `1` 次 (`_retry_once`) | 外部請求失敗時的快速重試次數（避免阻塞過久） | `nexus_core/services/market_data_service/_utils.py` |
+| `_retry_once` | `delay = 0.75s`（重試 1 次） | 單層暫時性故障重試 1 次（對限流／忙碌不重試，避免加重 429 或阻塞過久） | `nexus_core/services/market_data_service/options.py:86` |
 | `PRIORITY_SYNC_INTERVAL` | 15 分鐘（隨盤中巡邏同步） | 持倉標的 Priority 清單同步頻率（`_sync_edge_watchlist`，依 `filter_edge_sync_users` 過濾；未設 `TUNNEL_URL` 或無人啟用不同步） | `nexus_core/cogs/trading/scheduler.py` |
 | `EDGE_DEPENDENT_SCANNER_KEYS` | `frozenset`（4 項） | 依賴 edge 快取／代理的盤中掃描器集合：`market_macro_ddp`、`intraday_watchlist_pipeline`、`portfolio_risk_monitor`、`push_engine` | `nexus_core/database/intraday_scanner_registry.py` |
 | `GEX_HISTORY_ENABLED` | `true`（環境變數） | 是否寫入 GEX 快照歷史 | `nexus_edge_scraper/database.py` |
@@ -243,14 +243,14 @@ flowchart TD
 - edge 回 401／403 時，core 記為 ERROR（同類訊息節流 600 秒），且與既有行為相同降級。由於降級目標是資料中心 IP 直連（常被封鎖），此 ERROR 紀錄是判斷「token 不一致」的主要線索。
 - AST 不變式測試 `nexus_core/tests/unit/test_edge_auth_centralization.py` 強制每個 edge 呼叫點都經由上述 helper，新增呼叫點若漏掉標頭會使測試失敗。
 
-**部署順序**：必須先設定 core、再設定 edge，最後才啟用 Cloudflare Access；反向會使 core 收到 401／403 而退回直連。詳細步驟、驗證方法與回滾順序見 [README 第 5 節](../../README.md)。
+**部署順序**：必須先設定 core、再設定 edge，最後才啟用 Cloudflare Access；反向會使 core 收到 401／403 而退回直連。詳細步驟、驗證方法與回滾順序見 [部署與維運指南 — 邊緣存取控制與 Cloudflare Access](../guides/01_deployment_and_operations.md#4-邊緣存取控制與-cloudflare-access-維運手冊)。
 
 ---
 
 ## 6. 核心程式碼檔案路徑關聯
 
 - `nexus_core/services/market_data_service/options.py`
-  - `get_option_expiries`: 支援三階降級代理之期權到期日獲取
+  - `get_all_option_expiries`: 支援三階降級代理之期權到期日獲取
   - `_fetch_option_chain_raw`: 三階式期權鏈抓取核心邏輯與 `force_live` 旁路實作
 - `nexus_core/services/edge_cache_client.py`
   - `get_cached_option_chain`: 讀取 Edge 背景寫入之 SQLite 期權鏈快照
