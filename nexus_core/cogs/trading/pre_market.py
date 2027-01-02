@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 class PreMarketCog(commands.Cog):
-    """盤前財報警報排程與預熱邏輯。"""
+    """盤前預熱與量化快取計算排程邏輯（08:45 ET；09:00 ET 簡報由 Analyst Agent 負責）。"""
 
     def __init__(self, bot: Any) -> None:
         self.bot = bot

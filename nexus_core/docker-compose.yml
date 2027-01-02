@@ -6,6 +6,7 @@ services:
     stop_grace_period: 1m
     mem_limit: 850m
     volumes:
+      # 本機 Compose 使用 nexus_data（正式環境 Swarm deploy.yml 使用 nexus-data，勿隨意更名以免本機既有資料庫失效）
       - nexus_data:/app/data
       - .:/app
     environment:
