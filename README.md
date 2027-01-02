@@ -3,7 +3,7 @@
 <p align="center">
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white" alt="Python 3.12" /></a>
   <a href="docs/guides/01_deployment_and_operations.md"><img src="https://img.shields.io/badge/Docker-Ready-2496ED?logo=docker&logoColor=white" alt="Docker Ready" /></a>
-  <a href="docs/README.md"><img src="https://img.shields.io/badge/Version-v1.21.0-6E56CF" alt="Version v1.21.0" /></a>
+  <a href="docs/README.md"><img src="https://img.shields.io/badge/Version-v1.21.1-6E56CF" alt="Version v1.21.1" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License MIT" /></a>
 </p>
 
