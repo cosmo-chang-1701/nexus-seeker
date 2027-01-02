@@ -19,6 +19,7 @@ async def test_sys_health_uses_builder(mock_interaction: Any):  # type: ignore
     embed = object()
 
     with (
+        patch("config.DISCORD_ADMIN_USER_ID", mock_interaction.user.id),
         patch("psutil.virtual_memory") as mock_mem,
         patch("psutil.disk_usage") as mock_disk,
         patch("psutil.cpu_percent", return_value=10.0),
@@ -43,6 +44,46 @@ async def test_sys_health_uses_builder(mock_interaction: Any):  # type: ignore
     assert kwargs["poly_cache_size"] == 1
     assert kwargs["orderbook_size"] == 2
     mock_interaction.followup.send.assert_called_once_with(embed=embed, ephemeral=True)
+
+
+@pytest.mark.asyncio
+async def test_sys_health_rejects_unauthorized_user(mock_interaction: Any) -> None:
+    bot = MagicMock()
+    cog = TerminalCog(bot)
+
+    with (
+        patch("config.DISCORD_ADMIN_USER_ID", mock_interaction.user.id + 1),
+        patch("cogs.terminal.system.create_system_health_embed") as mock_builder,
+    ):
+        await cog.sys_health.callback(cog, mock_interaction)  # type: ignore
+
+    mock_interaction.response.send_message.assert_awaited_once()
+    send_kwargs = mock_interaction.response.send_message.call_args.kwargs
+    assert send_kwargs["ephemeral"] is True
+    assert "權限不足" in send_kwargs["embed"].description
+    mock_interaction.response.defer.assert_not_awaited()
+    mock_builder.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_sys_health_fails_closed_when_admin_unset(
+    mock_interaction: Any,
+) -> None:
+    bot = MagicMock()
+    cog = TerminalCog(bot)
+
+    with (
+        patch("config.DISCORD_ADMIN_USER_ID", 0),
+        patch("cogs.terminal.system.create_system_health_embed") as mock_builder,
+    ):
+        await cog.sys_health.callback(cog, mock_interaction)  # type: ignore
+
+    mock_interaction.response.send_message.assert_awaited_once()
+    send_kwargs = mock_interaction.response.send_message.call_args.kwargs
+    assert send_kwargs["ephemeral"] is True
+    assert "權限不足" in send_kwargs["embed"].description
+    mock_interaction.response.defer.assert_not_awaited()
+    mock_builder.assert_not_called()
 
 
 @pytest.mark.asyncio

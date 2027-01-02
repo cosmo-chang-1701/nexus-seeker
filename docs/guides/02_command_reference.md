@@ -131,7 +131,7 @@
 
 | 指令 | 權限狀態 | 說明 | 定義位置 |
 | :--- | :--- | :--- | :--- |
-| `/sys_health` | **未檢查 `DISCORD_ADMIN_USER_ID`** | 描述標示為 `[Hidden]`，用於檢查主節點與邊緣節點之系統資源、記憶體健康度與快取狀態（輸出為 `ephemeral=True`）。**注意**：實作 `sys_health_impl`（`cogs/terminal/system.py:10`）目前未驗證呼叫者是否為 `DISCORD_ADMIN_USER_ID`。 | `cogs/terminal/cog.py:478` |
+| `/sys_health` | **已強制檢查 `DISCORD_ADMIN_USER_ID`（未設定／`0` 時 fail-closed）** | 描述標示為 `[Hidden]`，用於檢查主節點與邊緣節點之系統資源、記憶體健康度與快取狀態（輸出為 `ephemeral=True`）。實作 `sys_health_impl`（`cogs/terminal/system.py:14`）於執行 `defer` 前驗證 `DISCORD_ADMIN_USER_ID`（未設定或為 `0` 時預設拒絕），非管理員將直接回傳 `ephemeral=True` 權限錯誤。 | `cogs/terminal/cog.py:478` |
 | `/poly_status` | 未檢查 `DISCORD_ADMIN_USER_ID` | `[開發者]` 查看 Polymarket WebSocket 連線狀態。 | `cogs/intelligence.py:84` |
 | `/test_risk_ui` | 未檢查 `DISCORD_ADMIN_USER_ID` | `[開發者]` 以模擬資料（LMND）渲染高風險掃描視覺成果。 | `cogs/intelligence.py:99` |
 

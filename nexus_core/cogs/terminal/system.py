@@ -1,19 +1,38 @@
 """系統資源狀態與記憶體健康度診斷指令邏輯。"""
 
+import logging
 from typing import Any
 
 import discord
 
-from cogs.embed_builder import create_system_health_embed
+import config
+from cogs.embed_builder import create_error_embed, create_system_health_embed
+
+logger = logging.getLogger(__name__)
 
 
 async def sys_health_impl(bot: Any, interaction: discord.Interaction) -> Any:
+    admin_id = getattr(config, "DISCORD_ADMIN_USER_ID", 0)
+    if not admin_id or interaction.user.id != admin_id:
+        await interaction.response.send_message(
+            embed=create_error_embed(
+                "權限不足：此指令僅限管理員使用。", title="權限錯誤"
+            ),
+            ephemeral=True,
+        )
+        logger.warning(
+            "Unauthorized sys_health attempt by %s (%s) (admin_configured=%s)",
+            interaction.user.name,
+            interaction.user.id,
+            bool(admin_id),
+        )
+        return
+
     await interaction.response.defer(ephemeral=True)
     import psutil
     import os
     import httpx
     from services import market_data_service
-    import config
     from services.edge_auth import edge_client_kwargs
 
     # 1. 取得主節點 (Droplet) 系統資源
