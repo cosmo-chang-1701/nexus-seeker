@@ -1386,11 +1386,13 @@ class Ch1DryRunPhases:
     """Tier 1／第 0 段探針／RS 龍頭零股／通道 4 盤中自選評估與 OpEx 重估的乾跑階段。"""
 
     def __init__(self, host: PushEngineDryRunCog) -> None:
-        # 延遲匯入：Tier 2 模組在載入時會匯入本模組
+        # 延遲匯入：Tier 2 與新股輕倉模組在載入時會匯入本模組
+        from cogs.trading.push_engine_ipo_event import IpoLightEventPhase
         from cogs.trading.push_engine_tier2 import Tier2EntryPhase
 
         self.host = host
         self._tier2 = Tier2EntryPhase(host, self)
+        self._ipo_event = IpoLightEventPhase(host, self)
         self._last_eval: BoundedCache = BoundedCache(max_size=256)
         self._last_eval_ch2: BoundedCache = BoundedCache(max_size=256)
         self._first_trading_day_cache: BoundedCache = BoundedCache(max_size=16)
@@ -1852,6 +1854,17 @@ class Ch1DryRunPhases:
                 )
             except Exception:
                 logger.exception(f"[PushEngineDryRun] {symbol} Tier 2 評估失敗")
+        # 新股輕倉事件例外排在既有通道與 Tier 2 之後；前置快速篩選確保一般股票零額外查詢
+        for score in ranked:
+            symbol = score.symbol
+            try:
+                await self._ipo_event.evaluate_symbol(
+                    tick, symbol, sorted(watchers[symbol]), regime, snapshots[symbol]
+                )
+            except Exception:
+                logger.exception(
+                    f"[PushEngineDryRun] {symbol} 新股輕倉事件例外評估失敗"
+                )
 
     def _reset_preflip(self, day: date) -> None:
         if day != self._preflip_day:

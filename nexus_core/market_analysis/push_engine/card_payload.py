@@ -46,6 +46,10 @@ from market_analysis.push_engine.exits_positions import (
     CH4_ACTION_TRAILING_STOP,
     Ch4TrailingStopResult,
 )
+from market_analysis.push_engine.ipo_light_event import (
+    IPO_MAX_NOMINAL_PCT_NAV,
+    IPO_MAX_RISK_PCT_NAV,
+)
 from market_analysis.push_engine.common import (
     CH4_ACTION_BREAKEVEN_LOCK,
     CH4_ACTION_LIQUIDATE,
@@ -116,6 +120,7 @@ _ENTRY_KIND_TAG: dict[str, str] = {
     "RETEST": "回踩切入",
     "CH4_DUAL_RESONANCE": "短線雙週期反轉共振",
     "CH4_PEAD": "財報後 PEAD 零股（路徑 C）",
+    "IPO_LIGHT_EVENT": "新股輕倉事件例外",
 }
 # 通道 4 路徑 A 沿用 CH4_DUAL_RESONANCE 型態，但卡片須標示實際准入路徑
 _CH4_PATH_A_TAG: str = "日線動能（路徑 A）"
@@ -464,6 +469,7 @@ def _compliance_line(
     premium_pct: Optional[float],
     profile: RegimeRiskProfile = REGIME_PROFILE_CONSERVATIVE,
     limit_pct: Optional[float] = None,
+    exempt_max_pain: bool = False,
 ) -> str:
     parts: list[str] = []
     tier2 = compliance.tier2
@@ -489,7 +495,7 @@ def _compliance_line(
     else:
         parts.extend(_tier2_parts(tier2))
     parts.extend(correlation_parts(compliance.correlation))
-    if channel == "CH4":
+    if channel == "CH4" and not exempt_max_pain:
         parts.append(f"通道 4 持有 {compliance.ch4_count}/{CH4_MAX_ACTIVE}")
         limit = CH4_MAX_PAIN_MAX_DEVIATION_PCT if limit_pct is None else limit_pct
         if premium_pct is None or not math.isfinite(premium_pct):
@@ -497,7 +503,11 @@ def _compliance_line(
         else:
             verdict = "PASS" if premium_pct <= limit + MAX_PAIN_PREMIUM_EPS else "FAIL"
             parts.append(f"Max Pain 偏離 {premium_pct:+.1f}% (≤{limit:.0f}% {verdict})")
-    elif channel is not None and channel in MAX_PAIN_MAX_PREMIUM_PCT:
+    elif (
+        channel is not None
+        and channel in MAX_PAIN_MAX_PREMIUM_PCT
+        and not exempt_max_pain
+    ):
         limit = MAX_PAIN_MAX_PREMIUM_PCT[channel] if limit_pct is None else limit_pct
         if premium_pct is None or not math.isfinite(premium_pct):
             parts.append(f"Max Pain 乖離 {MISSING_TEXT}（≤{limit:.0f}% 無法判定）")
@@ -584,6 +594,11 @@ def entry_reserve_parts(
 def _p1_stage_text(
     entry_kind: Optional[EntryKind], stage: Optional[int], stage1_shares: int = 30
 ) -> str:
+    if entry_kind == "IPO_LIGHT_EVENT":
+        return (
+            f"新股輕倉事件例外（名目 ≤ {IPO_MAX_NOMINAL_PCT_NAV:.1f}% NAV"
+            f"／風險 ≤ {IPO_MAX_RISK_PCT_NAV:.2f}% NAV）"
+        )
     if entry_kind == "SLOW_BULL_EXEMPT":
         if stage != 1:
             raise CardRefused("慢牛豁免僅適用於第 1 段，拒絕出卡")
@@ -736,6 +751,7 @@ def build_p1_card(
 
     symbol = evaluation.symbol
     is_ch4 = evaluation.channel == "CH4"
+    is_ipo_event = evaluation.entry_kind == "IPO_LIGHT_EVENT"
     if is_ch4 and evaluation.ch4_reduced_sizing:
         eff_nominal = min(profile.ch4_max_nominal_pct, CH4_DEEP_B_MAX_NOMINAL_PCT)
         channel_label = (
@@ -822,6 +838,10 @@ def build_p1_card(
         raise CardRefused(
             "慢牛豁免 P1 必須顯示最大止損佔總資產比例，總資產未知，拒絕出卡"
         )
+    if loss_pct is None and is_ipo_event:
+        raise CardRefused(
+            "新股輕倉事件例外 P1 必須顯示最大止損佔總資產比例，總資產未知，拒絕出卡"
+        )
     pct_text = MISSING_TEXT if loss_pct is None else f"{loss_pct:.2f}%"
     rr = evaluation.rr
     rr_text = (
@@ -844,6 +864,11 @@ def build_p1_card(
             f" ｜ −{CH4_GAP_SHOCK_PCT:.0f}% 跳空損失 {_money(gap_notional * CH4_GAP_SHOCK_PCT / 100.0)}"
             f"（{gap_text} NAV）"
         )
+    elif is_ipo_event:
+        item4 = (
+            f"{rr_text} ｜ 單筆最大止損 {_money(loss_usd)} "
+            f"({pct_text}，上限 <= {IPO_MAX_RISK_PCT_NAV:.2f}% NAV)"
+        )
     else:
         item4 = f"{rr_text} ｜ 單筆最大止損 {_money(loss_usd)} ({pct_text})"
 
@@ -856,6 +881,7 @@ def build_p1_card(
         premium_pct=evaluation.max_pain_premium_pct,
         profile=profile,
         limit_pct=evaluation.max_pain_limit_pct,
+        exempt_max_pain=is_ipo_event,
     )
     tag = _ENTRY_KIND_TAG.get(evaluation.entry_kind or "")
     if isinstance(evaluation, Ch4Evaluation) and evaluation.momentum_path_a:
@@ -871,7 +897,7 @@ def build_p1_card(
         if deadline:
             item5 += f" ｜ 總經尾盤淨空截止 {_clean(deadline)}"
 
-    if is_ch4:
+    if is_ch4 or is_ipo_event:
         micro = [
             f"現價 {_money(entry)}",
             f"Session VWAP {_money(evaluation.session_vwap)}",

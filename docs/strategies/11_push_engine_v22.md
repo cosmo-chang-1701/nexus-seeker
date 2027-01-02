@@ -1465,6 +1465,31 @@ $$
 
 ---
 
+### 2.32 新股輕倉事件例外（`ipo_light_event.py`、`push_engine_ipo_event.py`）
+
+專為上市未滿 60 個交易日的大型／超大型新股（非 ETF、市值 ≥ $10B）提供獨立的輕倉事件例外路徑，避免標準 `W / 3D / D` 動能閘門將缺乏長週期歷史的新股無條件擋下；既有 `channel1_right_side.py` 與 `squeeze_entry/rules.py` 的標準閘門完全不放寬。
+
+- **資格條件（任一不符或缺失即 fail-closed）**：
+  - 上市交易日數：`1 <= listing_trading_days < 60`（從交易日往回計算 NYSE 交易日，達 `IPO_MAX_LISTING_TRADING_DAYS = 60` 即提早短路中止）。
+  - 市值：`marketCapitalization >= 10,000.0` 百萬美元（即 USD $10B，直接沿用 Finnhub `company_profile2` 既有快取）。
+  - 排除 ETF 與 `SLOT_EXCLUDED_SYMBOLS`；不要求 `Max Pain`（新股期權鏈常缺乏穩定 Max Pain）。
+- **體制與時窗閘門**：
+  - 僅限體制 A 且 `allow_channel1 == True`（`AB_ALERT` 遲滯警戒態一律阻擋），且位於確認期視窗（`11:30–15:20 ET`）。
+  - 要求 MDD 等級已知且非 `RED_LOCKOUT`、HY OAS 可用且非 `TIER_SYSTEMIC`、財報非 0–2 日內隔離、資料非快取且 GEX 年齡 ≤ 30 分鐘、15 分 K 微觀資料可用。
+- **四項進場準則（明確忽略 `W / 3D / D`）**：
+  1. `65m` 擠壓動能有限且 `> 0`。
+  2. 現價站穩 `Session VWAP`（`spot >= session_vwap`）。
+  3. 有效上檔壓力牆（`effective_ceiling(DTE≥5 CallWall, 確認 STO 硬封頂)`）上方空間 `>= 2.0%`。
+  4. 當日已收盤 15 分 K 棒同時段 RVOL `>= 1.5x`。
+- **停損幾何與雙重上限倉位公式**：
+  - 盤中 15m ATR 硬停損：`raw_dist = max(2.5 × ATR15, spot × 2.0%)`，`stop_price = ceil((spot - raw_dist) × 100) / 100`；若停損寬度 `> 8.0%` 或 `stop_price <= 0` 或 `stop_price >= spot`，一律 fail-closed。
+  - 股數取小：`shares = floor(min(NAV × 1.5% / spot, NAV × 0.15% / (spot - stop_price), correlation_remaining_usd / spot))`；須滿足 `shares >= 1`、名目曝險 `<= 1.5% NAV` 且單筆最大止損 `<= 0.15% NAV`。
+- **效能與帳本**：
+  - 確認期先執行無 I/O 快速前置篩選（體制 A 且允許 Tier 1、`W` 缺失、`65m > 0`、`spot >= session_vwap`）；牆位以外條件全數通過才呼叫 `load_entry_call_wall`，且同一標的於多使用者迴圈內最多載入一次。
+  - 重用 `Ch1DryRunPhases._send_entry_card` 與 `_entry_card_recorder`（`CHANNEL_CH1`、`stage = 1`、`TIER1_ATTACK`），去重鍵為 `push_live_ipo_event_p1_{user_id}_{symbol}_{date}`，無須資料庫遷移。
+
+---
+
 ## 3. 決策邏輯與狀態機 / 流程圖
 
 ### 3.1 第二層：體制路由器
@@ -2075,6 +2100,11 @@ flowchart TD
 | `USER_TIMEOUT_SECONDS`／`TOTAL_TIMEOUT_SECONDS` | `15.0`／`60.0` | 輪動決策單一使用者／整段逾時（秒）（§2.26） | `nexus_core/cogs/trading/push_engine_core_rotation.py` |
 | `_REFLECTED_RATIO`／`_FUNDING_RETENTION_DAYS` | `0.95`／`3` | 資金指令視為已反映的成交比例、帳本保留天數（§2.26） | `nexus_core/services/core_rotation_target_tracker.py` |
 | `_CONFLICT_PP` | `5.0` | 固定目標股票比例與體制配置衝突的靜音門檻（百分點） | `nexus_core/services/allocation_drift_service.py` |
+| `IPO_MAX_LISTING_TRADING_DAYS` | `60` | 新股輕倉事件例外上市交易日上限（不含，即 1–59 日）（§2.32） | `nexus_core/market_analysis/push_engine/ipo_light_event.py` |
+| `IPO_MIN_MARKET_CAP_MILLIONS_USD` | `10,000.0` | 新股輕倉事件例外最低市值（百萬美元，即 $10B）（§2.32） | `nexus_core/market_analysis/push_engine/ipo_light_event.py` |
+| `IPO_MAX_NOMINAL_PCT_NAV`／`IPO_MAX_RISK_PCT_NAV` | `1.5`／`0.15` | 新股輕倉事件例外單筆名目上限／最大止損風險上限（% NAV）（§2.32） | `nexus_core/market_analysis/push_engine/ipo_light_event.py` |
+| `IPO_MIN_CALL_WALL_ROOM_PCT`／`IPO_MIN_RVOL_15M` | `2.0`／`1.5` | 新股輕倉事件例外上檔壓力牆最小空間（%）／15m 同時段 RVOL 下限（§2.32） | `nexus_core/market_analysis/push_engine/ipo_light_event.py` |
+| `IPO_STOP_ATR15_MULT`／`IPO_STOP_MIN_PCT`／`IPO_STOP_MAX_PCT` | `2.5`／`2.0`／`8.0` | 新股盤中停損 ATR15 倍數／最小寬度／最大寬度（%）（§2.32） | `nexus_core/market_analysis/push_engine/ipo_light_event.py` |
 
 ### 體制參數組欄位（`RegimeRiskProfile`）
 
@@ -2345,3 +2375,6 @@ flowchart TD
 - `nexus_core/database/push_engine_state.py`：每日計數、持倉、CC 旗標、冷卻、排程動作、乾跑日誌、OpEx 重估、STO 封頂驗證與通道 4 中繼資料的 CRUD。
 - `nexus_core/database/migrations/v100_add_push_engine_state.py`：v100 遷移，建立六張狀態表與索引。
 - `nexus_core/market_analysis/index_microstructure.py`：既有的深層破位常數與 `is_deep_breakdown_triple_lock()`、`compute_gamma_flip_breach_pct()`。
+- `nexus_core/market_analysis/push_engine/ipo_light_event.py`：`count_listing_trading_days()`、`compute_ipo_stop()`、`size_ipo_light_order()`、`ipo_needs_room_wall()`、`evaluate_ipo_light_event()`（§2.32 新股輕倉事件例外純函式評估器；測試 `nexus_core/tests/unit/test_ipo_light_event.py`）。
+- `nexus_core/services/ipo_event_inputs_service.py`：`load_ipo_profile_meta()`、`load_ipo_rvol_15m()`（§2.32 唯讀輸入載入層；測試 `nexus_core/tests/unit/test_ipo_event_inputs_service.py`）。
+- `nexus_core/cogs/trading/push_engine_ipo_event.py`：`IpoLightEventPhase`（§2.32 確認期評估與推播接線；測試 `nexus_core/tests/unit/test_push_engine_ipo_event.py`）。
