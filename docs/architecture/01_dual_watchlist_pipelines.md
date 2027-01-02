@@ -1,6 +1,6 @@
 # 雙自選標的心跳管線架構與排程隔離規格書
 
-> **現況（v1.14.0 → v1.20.5 演進）**：原「15 分鐘雷達批次心跳」的**推播已移除**——`cogs/trading/heartbeat.py`（`heartbeat_watchlist` 雷達 DM）與它衍生的市場情境事件（`market_analysis/scenario_classifier.py`，`intel_market_scenario`）皆已下線，兩個通知頻道由遷移 `v087` 清除。15 分鐘盤中巡邏本身仍在，但只負責總經快取、VIX 黑天鵝警報、edge 自選同步與 **DDP 掃描**（`alpha_market_signals`；自選高 IV 自動推播、NRO 期權掃描、廉價期權與 Re-hedge 推播已移除；見 [`../platform/08_scheduled_jobs_and_background_pipelines.md`](../platform/08_scheduled_jobs_and_background_pipelines.md)）。**30 分鐘盤中掃描管線（`IntradayScanPipeline`）**現僅負責刷新 UOA 快取與執行 GEX 牆突破／跌破資料攝取及 T+1 結算——個股深度心跳推播（`v104`）、進場顧問獨立推播（`advisory_entry_signal`，`v106`）與盤中／跌破牆突破 DM（`alpha_wall_break`，`v106`）均已退役；T+1 確認突破進場／觀察卡收斂派發至統一推播引擎頻道（`push_engine_p1_entry`／`push_engine_p2_watch`），而自選標的進出場主動推播統一由**推播引擎 v2.2（`push_engine_ch1.py`／`push_engine_dry_run.py`）**負責（見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md)）。雷達面板與進場檢核仍可於 `/x` 按需手動查詢。檔名沿用舊稱以維持連結穩定。
+> **現況（v1.14.0 → v1.21.0 演進）**：原「15 分鐘雷達批次心跳」的**推播已移除**——`cogs/trading/heartbeat.py`（`heartbeat_watchlist` 雷達 DM）與它衍生的市場情境事件（`market_analysis/scenario_classifier.py`，`intel_market_scenario`）皆已下線，兩個通知頻道由遷移 `v087` 清除。15 分鐘盤中巡邏本身仍在，但只負責總經快取、VIX 黑天鵝警報、edge 自選同步與 **DDP 掃描**（`alpha_market_signals`；自選高 IV 自動推播、NRO 期權掃描、廉價期權與 Re-hedge 推播已移除；見 [`../platform/08_scheduled_jobs_and_background_pipelines.md`](../platform/08_scheduled_jobs_and_background_pipelines.md)）。**30 分鐘盤中掃描管線（`IntradayScanPipeline`）**現僅負責刷新 UOA 快取與執行 GEX 牆突破／跌破資料攝取及 T+1 結算——個股深度心跳推播（`v104`）、進場顧問獨立推播（`advisory_entry_signal`，`v106`）與盤中／跌破牆突破 DM（`alpha_wall_break`，`v106`）均已退役；T+1 確認突破進場／觀察卡收斂派發至統一推播引擎頻道（`push_engine_p1_entry`／`push_engine_p2_watch`），而自選標的進出場主動推播統一由**推播引擎 v2.2（`push_engine_ch1.py`／`push_engine_dry_run.py`）**負責（見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md)）。雷達面板與進場檢核仍可於 `/x` 按需手動查詢。近期另新增兩項能力：(a) `/x` 批次雷達第一頁標頭的**細分主題漲幅共振警示**（`nexus_core/market_analysis/theme_resonance.py`，於 `cogs/unified_terminal/batch_scan.py:487` 計算、由 `cogs/embed_builders/market_embeds.py:3045` 置入第一頁：同一細分主題至少 3 檔非 ETF 個股當日漲幅 > 3.0%，最多顯示 3 個主題／每主題 5 檔）；(b) 推播引擎 v2.2 **新股輕倉事件例外**（`IpoLightEventPhase`，`cogs/trading/push_engine_ipo_event.py`，見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.32）。檔名沿用舊稱以維持連結穩定。
 >
 > **賣 Put 禁令**：`/x` 個股面板的「賣 Put (16Δ)」列與 `/scan` 的 `STO_PUT` 卡片，在負 Gamma、GEX 未知、IVR 未知或 > 80、財報 14 日內時一律禁賣且不給合約／口數（見 [`../valuation_pricing/04_ivr_regime_and_seller_lockout.md`](../valuation_pricing/04_ivr_regime_and_seller_lockout.md) §5.6）。
 
@@ -57,7 +57,7 @@ $$\text{Phase} = \begin{cases}
 \text{Phase C (尾盤結算與做市商對沖)} & t_{\text{close}} - 60 \text{ 分鐘} \le t_{\text{now}} \le t_{\text{close}} \\
 \text{Closed (閉市待機)} & \text{其他時段}
 \end{cases}$$
-當 $\text{Phase} = \text{Closed}$ 時，管線自動進入 600 秒休眠循環（`pipeline.py:963`）。深度掃描本身不以固定 30 分鐘間隔執行：每輪結束後睡至下一個 `:10`／`:40` ET 時槽（見 §1.2）。
+當 $\text{Phase} = \text{Closed}$ 時，管線自動進入 600 秒休眠循環（`pipeline.py:834`；非 Leader 待機為 `pipeline.py:789`）。深度掃描本身不以固定 30 分鐘間隔執行：每輪結束後睡至下一個 `:10`／`:40` ET 時槽（見 §1.2）。
 
 ---
 
@@ -110,11 +110,12 @@ flowchart TD
 
 | 常數名稱 | 數值 / 門檻 | 物理約束與代碼意涵 | 程式碼檔案路徑 |
 | :--- | :--- | :--- | :--- |
-| `RADAR_CHUNK_SIZE` | `10` 檔 / 頁 | 雷達批次掃描 Embed 每頁封裝上限（防 4096 溢位；目前僅 `/x` 使用） | `nexus_core/cogs/embed_builders/market_embeds.py:401` |
-| `_PIPELINE_SLOT_MINUTES` | `(10, 40)`（每小時 :10／:40 ET） | 深度掃描的時槽對齊點；每輪結束（或因記憶體閘門略過）後經 `_seconds_until_next_slot` 睡至下一個時槽 | `nexus_core/market_analysis/intraday_pipeline/pipeline.py:39` |
-| `_WALL_BREAK_FAST_SLOT_MINUTES` | `(3, 18, 33, 48)`（每小時 :03／:18／:33／:48 ET） | GEX 牆突破快速偵測的時槽，沿用深度掃描快取的評估（`detect_only` 寫庫不推播） | `nexus_core/market_analysis/intraday_pipeline/pipeline.py:43` |
-| `_MIN_SLOT_SLEEP_SECONDS` / `_MIN_SCAN_GAP_SECONDS` | `60.0` 秒 / `20 × 60` 秒 | 時槽睡眠下限（避免同一分鐘重複執行）；相鄰兩輪掃描開始時間的最小間隔（避免開盤／重啟後首輪不在時槽上而背靠背重複抓取與評估） | `nexus_core/market_analysis/intraday_pipeline/pipeline.py:49`、`:55` |
-| 休市／非 Leader 待機（字面值） | `600` 秒 (10 分鐘) | 休市時於 `_run_loop` 內 `asyncio.sleep(600)`；非 Leader 實例同為 600 秒探測 | `nexus_core/market_analysis/intraday_pipeline/pipeline.py` |
+| `chunk_size`（區域變數） | `10` 檔 / 頁 | `build_radar_scan_embed()` 內雷達批次掃描 Embed 每頁封裝上限（防 4096 溢位；目前僅 `/x` 使用） | `nexus_core/cogs/embed_builders/market_embeds.py:1523` |
+| `_PIPELINE_SLOT_MINUTES` | `(10, 40)`（每小時 :10／:40 ET） | 深度掃描的時槽對齊點；每輪結束（或因記憶體閘門略過）後經 `_seconds_until_next_slot` 睡至下一個時槽 | `nexus_core/market_analysis/intraday_pipeline/pipeline.py:41` |
+| `_WALL_BREAK_FAST_SLOT_MINUTES` | `(3, 18, 33, 48)`（每小時 :03／:18／:33／:48 ET） | GEX 牆突破快速偵測的時槽，沿用深度掃描快取的評估（`detect_only` 寫庫不推播） | `nexus_core/market_analysis/intraday_pipeline/pipeline.py:45` |
+| `_MIN_SLOT_SLEEP_SECONDS` / `_MIN_SCAN_GAP_SECONDS` | `60.0` 秒 / `20 × 60` 秒 | 時槽睡眠下限（避免同一分鐘重複執行）；相鄰兩輪掃描開始時間的最小間隔（避免開盤／重啟後首輪不在時槽上而背靠背重複抓取與評估） | `nexus_core/market_analysis/intraday_pipeline/pipeline.py:51`、`:57` |
+| 休市／非 Leader 待機（字面值） | `600` 秒 (10 分鐘) | 休市時於 `_run_loop` 內 `asyncio.sleep(600)`（`:834`）；非 Leader 實例同為 600 秒探測（`:789`） | `nexus_core/market_analysis/intraday_pipeline/pipeline.py:789`、`:834` |
+| `THEME_RESONANCE_MIN_STOCKS` / `THEME_RESONANCE_MIN_GAIN_PCT` | `3` 檔 / `3.0` % | `/x` 批次雷達第一頁標頭主題共振警示門檻（同細分主題非 ETF 個股當日漲幅嚴格大於 3.0%，最多顯示 3 主題／每主題 5 檔） | `nexus_core/market_analysis/theme_resonance.py` |
 | `MEMORY_SAFETY_THRESHOLD` | `85.0` % (RAM+Swap) | 30 分鐘深度掃描與 15 分鐘巡邏的記憶體閘門；超過即整輪略過 | `nexus_core/services/llm_service.py:27` |
 | `ANTI_WASHOUT_ATR_MULT` | `1.50` (1.5x) | 自選標的深度掃描的買賣點 ATR 緩衝（**與持倉停損無關**，見下方消歧義） | `nexus_core/market_analysis/signal_calculator.py` |
 | `NOTIF_CHANNEL_RADAR`（已移除） | `"heartbeat_watchlist"` / `"intel_market_scenario"` | 15 分鐘雷達與情境事件的舊通知開關；推播來源已下線，migration `v087` 刪除殘留設定列 | `nexus_core/database/migrations/v087_remove_watchlist_radar_channels.py` |
@@ -164,8 +165,8 @@ flowchart TD
   - 盤中排程開關門控輔助（`should_skip_scanner_cycle`、`filter_scanner_users`、`is_scanner_enabled`、`filter_edge_sync_users`）與 10 項 `IntradayScannerKey`／`EDGE_DEPENDENT_SCANNER_KEYS` 註冊表
 - `nexus_core/cogs/trading/scan.py`
   - `MarketScanCog`: 15 分鐘 DDP 掃描（自動模式前先以 `is_scanner_enabled(uid, "market_macro_ddp")` 預過濾）
-- `nexus_core/cogs/trading/push_engine_ch1.py`、`nexus_core/cogs/trading/push_engine_dry_run.py`
-  - 推播引擎 v2.2 統一自選掃描（Tier 1／第 0 段探針／RS 龍頭零股／通道 4）與追蹤持倉出場派發
+- `nexus_core/cogs/trading/push_engine_ch1.py`、`nexus_core/cogs/trading/push_engine_dry_run.py`、`nexus_core/cogs/trading/push_engine_ipo_event.py`
+  - 推播引擎 v2.2 統一自選掃描（Tier 1／第 0 段探針／RS 龍頭零股／通道 4／新股輕倉事件例外 `IpoLightEventPhase`）與追蹤持倉出場派發
 - `nexus_core/market_analysis/intraday_pipeline/pipeline.py`
   - `IntradayScanPipeline`: 30 分鐘盤中掃描管線類別與 `_run_loop` 調度狀態機（含 `is_memory_safe()` 閘門）
   - `WallBreakMonitor`（`nexus_core/services/wall_break_service.py`）: 每輪對自選標的偵測 GEX 牆突破／跌破與 T+1 結算；確認突破經 `services/wall_break_entry_service.py` 做進場評估（結算當輪，及 11:30–15:20 ET 的升級重估；`detect_only` 快速路徑只寫庫不結算不推播），收斂派發至 `push_engine_p1_entry`／`push_engine_p2_watch`（盤中 CANDIDATE 與 T+1 跌破 DM 已退役）
@@ -178,4 +179,6 @@ flowchart TD
 - `nexus_core/market_analysis/signal_calculator.py`
   - `calculate_dynamic_trading_signals`: 動態買賣點與 1.5x ATR 防洗盤緩衝停損計算
 - `nexus_core/cogs/embed_builders/market_embeds.py`
-  - `build_radar_scan_embed`: 雷達 10 檔分頁 Embed 建構器（目前僅 `/x` 手動查詢使用）
+  - `build_radar_scan_embed`: 雷達 10 檔分頁 Embed 建構器（目前僅 `/x` 手動查詢使用；第 1 頁標頭插入主題共振警示行）
+- `nexus_core/market_analysis/theme_resonance.py`、`nexus_core/cogs/unified_terminal/batch_scan.py`
+  - 細分主題漲幅共振純函式偵測模組與 `/x` 批次雷達整合點（`batch_scan.py:487` 呼叫 `_compute_theme_resonance_line()`，於 `market_embeds.py:3045` 寫入第 1 頁標頭）

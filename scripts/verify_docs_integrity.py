@@ -10,7 +10,7 @@ Verification Batteries:
 3. [SECTIONS] 6-part specification structure (Headers, LaTeX math, Mermaid diagrams,
    named constants table, and valid repository source code paths).
 4. [LANGUAGE] 100% Traditional Chinese purity (zero tolerance for Simplified Chinese).
-5. [SEPARATION] Separation from root README.md (no Docker commands, .env tables, slash command lists).
+5. [SEPARATION] Separation from operational guides (no Docker commands, .env tables, slash command lists outside docs/guides/; optional minimalist root README.md guard via --check-root-readme).
 6. [LINKS] Internal markdown link and anchor integrity (no broken relative links or dead anchors).
 7. [INDEX] Master index coverage (docs/README.md references all 46 specification documents).
 
@@ -398,7 +398,10 @@ def _is_allowed_traditional_compound(line: str, char_idx: int, ch: str) -> bool:
     return False
 
 
-# Regex patterns for separation from root README.md
+# Subdirectory under docs/ exempted from separation checks for operational guides
+GUIDE_DOCS_SUBDIR: str = "guides"
+
+# Regex patterns for separation from root README.md / operational guides
 ROOT_README_SEPARATION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "Docker compose runtime command",
@@ -422,6 +425,18 @@ ROOT_README_SEPARATION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "Getting-started slash command list header",
         re.compile(r"^###\s+常用指令與操作", re.MULTILINE),
+    ),
+]
+
+# Additional patterns disallowed in root README.md when --check-root-readme is enabled
+MINIMALIST_ROOT_README_FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    *ROOT_README_SEPARATION_PATTERNS,
+    (
+        "Technical section heading in minimalist root README.md",
+        re.compile(
+            r"^##\s+(?:[^\n]*?(?:快速上手|環境變數|指令一覽|開發與測試|專案結構|系統架構))",
+            re.MULTILINE,
+        ),
     ),
 ]
 
@@ -529,10 +544,16 @@ def strip_code_fences(content: str) -> str:
 class DocsVerifier:
     """Coordinates and runs all documentation integrity checks."""
 
-    def __init__(self, repo_root: Path, verbose: bool = False) -> None:
+    def __init__(
+        self,
+        repo_root: Path,
+        verbose: bool = False,
+        check_root_readme: bool = False,
+    ) -> None:
         self.repo_root: Path = repo_root.resolve()
         self.docs_dir: Path = self.repo_root / "docs"
         self.verbose: bool = verbose
+        self.check_root_readme: bool = check_root_readme
 
     def run_all(self) -> list[BatteryResult]:
         """Executes all 7 verification batteries and returns their results."""
@@ -828,42 +849,85 @@ class DocsVerifier:
 
         return result
 
-    # 5. Separation from root README Battery
+    # 5. Separation from operational guides (and optional minimalist root README guard)
     def battery_readme_separation(self) -> BatteryResult:
+        description: str = (
+            "Separation from operational guides "
+            f"(no Docker commands, .env tables, slash command lists outside docs/{GUIDE_DOCS_SUBDIR}/)"
+        )
+        if self.check_root_readme:
+            description += "; root README.md minimalist guard enabled"
+
         result: BatteryResult = BatteryResult(
             category="SEPARATION",
-            description="Separation from root README.md (no Docker commands, .env tables, slash command lists)",
+            description=description,
         )
 
+        guides_dir: Path = (self.docs_dir / GUIDE_DOCS_SUBDIR).resolve()
         all_md_files: list[Path] = self._get_all_docs_md_files()
         for md_path in all_md_files:
+            # Operational guides under docs/guides/ are permitted to hold setup/Docker/.env docs
+            if md_path.resolve().is_relative_to(guides_dir):
+                continue
+
             result.total_checks += 1
             rel_display: str = str(md_path.relative_to(self.repo_root))
             content: str = md_path.read_text(encoding="utf-8")
-            file_has_error: bool = False
-
-            # Test each forbidden pattern
-            for pattern_desc, pattern in ROOT_README_SEPARATION_PATTERNS:
-                match = pattern.search(content)
-                if match:
-                    # Calculate line number
-                    line_num: int = content[: match.start()].count("\n") + 1
-                    matched_snippet: str = match.group(0).splitlines()[0]
-                    result.failures.append(
-                        CheckFailure(
-                            category="SEPARATION",
-                            target=rel_display,
-                            message=f"Forbidden root README content detected ({pattern_desc})",
-                            line_num=line_num,
-                            snippet=matched_snippet,
-                        )
-                    )
-                    file_has_error = True
-
-            if not file_has_error:
+            violations: list[CheckFailure] = self._find_separation_violations(
+                rel_display=rel_display,
+                content=content,
+                patterns=ROOT_README_SEPARATION_PATTERNS,
+                message_prefix="Forbidden root README content detected",
+            )
+            if violations:
+                result.failures.extend(violations)
+            else:
                 result.passed_checks += 1
 
+        if self.check_root_readme:
+            root_readme_path: Path = self.repo_root / "README.md"
+            if root_readme_path.is_file():
+                result.total_checks += 1
+                readme_content: str = root_readme_path.read_text(encoding="utf-8")
+                readme_violations: list[CheckFailure] = (
+                    self._find_separation_violations(
+                        rel_display="README.md",
+                        content=readme_content,
+                        patterns=MINIMALIST_ROOT_README_FORBIDDEN_PATTERNS,
+                        message_prefix="Forbidden bloated root README content detected",
+                    )
+                )
+                if readme_violations:
+                    result.failures.extend(readme_violations)
+                else:
+                    result.passed_checks += 1
+
         return result
+
+    def _find_separation_violations(
+        self,
+        rel_display: str,
+        content: str,
+        patterns: list[tuple[str, re.Pattern[str]]],
+        message_prefix: str,
+    ) -> list[CheckFailure]:
+        """Scans content against separation regex patterns and returns structured failures."""
+        violations: list[CheckFailure] = []
+        for pattern_desc, pattern in patterns:
+            match = pattern.search(content)
+            if match:
+                line_num: int = content[: match.start()].count("\n") + 1
+                matched_snippet: str = match.group(0).splitlines()[0]
+                violations.append(
+                    CheckFailure(
+                        category="SEPARATION",
+                        target=rel_display,
+                        message=f"{message_prefix} ({pattern_desc})",
+                        line_num=line_num,
+                        snippet=matched_snippet,
+                    )
+                )
+        return violations
 
     # 6. Link Integrity Battery
     def battery_link_integrity(self) -> BatteryResult:
@@ -1170,7 +1234,7 @@ def run_self_tests() -> int:
         dummy_py.parent.mkdir(parents=True)
         dummy_py.write_text("# Test module\n", encoding="utf-8")
 
-        # 2. Populate all 36 specification documents + README with compliant content
+        # 2. Populate all 46 specification documents + README with compliant content
         compliant_content_template: str = """# Specification Test Document
 
 ## 1. 核心哲學與適用市場環境
@@ -1264,6 +1328,62 @@ graph TD
         ), "Link integrity battery failed to detect dead file link"
         test_spec.write_text(original_text, encoding="utf-8")
 
+        # 3e. Operational guide under docs/guides/ is exempt from separation,
+        #     but still audited by language purity and link integrity batteries.
+        guides_dir: Path = temp_docs / GUIDE_DOCS_SUBDIR
+        guides_dir.mkdir(parents=True, exist_ok=True)
+        guide_file: Path = guides_dir / "01_deployment_and_operations.md"
+        guide_file.write_text(
+            "# 部署與維運指南\n\n"
+            "```bash\n"
+            "docker compose up -d\n"
+            "```\n\n"
+            "| 變數名稱 | 必填 | 說明 |\n"
+            "|---|---|---|\n"
+            "| `DISCORD_TOKEN` | 是 | Discord 機器人權杖 |\n",
+            encoding="utf-8",
+        )
+        guide_sep_res = verifier.battery_readme_separation()
+        assert guide_sep_res.passed, f"Separation battery should exempt docs/guides/, got: {guide_sep_res.failures}"
+        assert (
+            verifier.battery_language_purity().passed
+        ), "Language purity battery failed on compliant Traditional Chinese guide"
+        assert (
+            verifier.battery_link_integrity().passed
+        ), "Link integrity battery failed on compliant guide"
+        guide_file.write_text(
+            "# 部署與維運指南\n\n[無效連結](missing_guide.md)\n", encoding="utf-8"
+        )
+        assert (
+            not verifier.battery_link_integrity().passed
+        ), "Link integrity battery failed to detect broken link in docs/guides/"
+        guide_file.unlink()
+
+        # 3f. Opt-in --check-root-readme minimalist guard
+        root_readme: Path = temp_root / "README.md"
+        strict_verifier = DocsVerifier(repo_root=temp_root, check_root_readme=True)
+
+        root_readme.write_text(
+            "# Nexus Seeker\n\n```bash\ndocker compose up -d\n```\n",
+            encoding="utf-8",
+        )
+        assert not strict_verifier.battery_readme_separation().passed, "Separation battery failed to detect docker compose command in root README.md"
+
+        root_readme.write_text(
+            "# Nexus Seeker\n\n## 🚀 快速上手\n",
+            encoding="utf-8",
+        )
+        assert not strict_verifier.battery_readme_separation().passed, "Separation battery failed to detect technical section heading in root README.md"
+
+        root_readme.write_text(
+            "# Nexus Seeker\n\n極簡量化研究平台簡介。\n",
+            encoding="utf-8",
+        )
+        assert (
+            strict_verifier.battery_readme_separation().passed
+        ), "Separation battery failed on clean minimalist root README.md"
+        root_readme.unlink()
+
         print("✅ All DocsVerifier self-tests passed successfully!")
         return 0
 
@@ -1290,6 +1410,11 @@ def main() -> int:
         help="Print verbose failure diagnostics and context snippets",
     )
     parser.add_argument(
+        "--check-root-readme",
+        action="store_true",
+        help="Also enforce minimalist root README.md guard in Battery 5 (SEPARATION)",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help="Execute internal harness self-tests against mock compliant and non-compliant docs",
@@ -1300,7 +1425,11 @@ def main() -> int:
         return run_self_tests()
 
     start_time: float = time.time()
-    verifier = DocsVerifier(repo_root=args.repo_root, verbose=args.verbose)
+    verifier = DocsVerifier(
+        repo_root=args.repo_root,
+        verbose=args.verbose,
+        check_root_readme=args.check_root_readme,
+    )
     results: list[BatteryResult] = verifier.run_all()
     duration: float = time.time() - start_time
 

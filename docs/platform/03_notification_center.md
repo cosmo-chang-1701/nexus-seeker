@@ -11,9 +11,19 @@
 ### 2.1 核心帳戶設定（`/settings`）
 追蹤高階財務參數，存於 `user_settings` 表：
 
-- `capital`（總資本，必須 `> 0`）
+- `capital`（總資金）：**已改為自動計算**，無法透過 `/settings` 手動配置（不在 `SETTINGS_LABELS` 中；於面板顯示為「自動計算」，參數化呼叫帶入 `capital` 時 `cogs/terminal/settings.py` 會回傳錯誤「總資金已改為自動計算，無法手動配置。」）
 - `risk_limit`（基礎風險百分比限制，範圍 `1.0` 至 `50.0`）
-- `enable_vtr`、`monthly_expense`、`tax_reserve_rate`、`cash_reserve`（`enable_psq_watchlist` 已自 `/settings` 互動面板標籤清單與 `/settings` 指令參數中移除，PSQ 戰情推播早已退役並改由擠壓進場顧問接手，僅保留 `user_settings` 資料表欄位維持 schema 向後相容）
+- `enable_vtr`、`monthly_expense`、`tax_reserve_rate`（`0.0` 至 `1.0`）、`cash_reserve`（`>= 0`）（`enable_psq_watchlist` 已自 `/settings` 互動面板標籤清單與 `/settings` 指令參數中移除，PSQ 戰情推播早已退役並改由擠壓進場顧問接手，僅保留 `user_settings` 資料表欄位維持 schema 向後相容）
+- 提領跑道與帳戶權限／風控開關（皆登錄於 `SETTINGS_LABELS`）：
+  - `withdrawal_amount`（每次提領額，USD、基準月購買力；`>= 0`，`0` 表示不啟用提領跑道）
+  - `withdrawal_anchor_month`（提領基準月，格式 `YYYY-MM`，作為通膨調整基準）
+  - `withdrawal_months`（每年提領月份，以逗號分隔，例如 `1,7`）
+  - `can_trade_spreads`（期權 Spread 權限，布林開關）
+  - `cash_reserve_protection`（備用金防護，布林開關，控制備用金與新資金動用率風控防禦）
+  - `enable_macro_top_escape_defense`（宏觀逃頂前瞻防禦，布林開關；逃頂評分達 WATCH 以上時推播 SPY 保護性 Put 建議，不調整持倉）
+  - `risk_appetite`（風險偏好，透過 `RiskAppetiteSelectView` 選擇防禦／進攻，控制 TP1 減碼比例與衛星預算上限；現貨多頭為顧問告知；與 `regime_profile_mode` 無關）
+  - `target_equity_pct`（目標股票比例 %，輸入 `0`–`100`，`-1` 表示關閉；用於配置偏離提醒）
+  - `formal_single_name_cap`（正式期單檔上限 33%，布林開關；僅積極模式且 HY OAS 綠燈時適用，開啟前須先確認回撤在 16% 以內）
 - **盤中背景掃描排程子面板（`🛰️ 盤中背景掃描排程`）**：在 `/settings` 主選單選擇「盤中背景掃描排程」（`intraday_scanners`）開啟互動子面板 `IntradayScannersSelectView`（`cogs/settings_ui.py`），可多選開啟／關閉或一鍵「🟢 全部開啟」／「🔴 全部關閉」10 項盤中背景掃描排程（`IntradayScannerKey`，預設皆為開啟 `True`；摘要透過 `format_intraday_scanners_summary()` 顯示於 `/settings` 主面板）。設定持久化於獨立的 key-value 資料表 `user_intraday_scanner_settings`（複合主鍵 `(user_id, scanner_key)`，遷移 `v109`），註冊表為 `database/intraday_scanner_registry.py`（10 項：`market_macro_ddp`、`intraday_watchlist_pipeline`、`portfolio_risk_monitor`、`push_engine`、`cc_close_scheduler`、`minus3x_live_scheduler`、`order_telemetry`、`vtr_monitor`、`hedge_monitor`、`wti_oil_monitor`），並由 `database/intraday_scanners.py` 提供 60 秒 TTL 快取 CRUD（寫入後立即失效）與 `services/intraday_scanner_gate.py` 統一執行排程門控。
   - **與 `/notif_settings` 之關注點區隔**：`/settings` 的盤中背景掃描開關直接控制**是否為該使用者執行背景掃描、風險運算與外部 API／Edge 抓取**（當所有註冊使用者皆關閉某排程時，排程直接早停跳過整輪，零網路請求）；而 `/notif_settings` 的通知頻道開關僅控制**是否向該使用者派發 Discord DM**（背景監控、持倉／VTR 狀態或策略計算仍照常執行，除非對應的盤中掃描開關亦已關閉）。此外，`vtr_monitor` 排程對個別使用者的虛擬持倉管理亦同時受 `enable_vtr` 與 `vtr_monitor` 雙重把關（`GhostTrader._is_trade_user_enabled`）。
 - `trading_strategy`（`RIGHT_SIDE` / `LEFT_SIDE` / `SHORT_SIDE` / `DYNAMIC`，遷移 `v068`，預設 `RIGHT_SIDE`）——詳見 [`../strategies/01_regime_routing_matrix.md`](../strategies/01_regime_routing_matrix.md)。這是第一個既非布林開關、也非自由文字數值欄位的設定，因此 `AccountSettingsView.on_select_callback()` 新增了**第三分支**：一個固定 4 選項的 `TradingStrategySelectView`，直接寫入資料庫並導回父視圖，不經過 Modal（仿照 `ui/watchlist_tags.py` 的 Select 子類作法）。
@@ -44,7 +54,7 @@
 | | | `push_engine_p0_risk` | 🚨 推播引擎 P0 風控出場（`INTRADAY`、`preset_immune`）：承載體制 C 分派（`push_live_regime_c_`）、盤前跳空洗盤暫撤指引與首根 15 分 K 手動出場／缺資料警示（`push_live_gap_washout_`、`push_live_gap_confirm_`）、合併隔夜停損單稽核與收盤後複查（`push_live_overnight_stop_`、`push_live_overnight_stop_verify_`；見 [`11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.30）、追蹤持倉（`CH1`／`STAGE0`／`RS_LEADER`）尾盤確認與體制 C／第 0 段時間停損／破底出場及 Tier 1（`CH1`／`RS_LEADER`／`CH4`）／Tier 2 日線 21 EMA 全數出清（`push_live_pos_exit_`）、通道 4 強制清倉／保本卡（依進場路徑 +2.5%／+3.0%，每個持倉只送一張）／總經前夕尾盤平倉（`push_live_ch4_p0_`）與 T+3 時間停損（`push_live_ch4_timestop_`）、**多頭停損觸價卡「多頭停損觸價（防雙巴鎖）」（`push_live_stopout_`）與停損鎖由其他路徑寫入時的通用鎖卡（`push_live_stopout_any_`）**、排程預執行提醒／執行卡（`push_live_action_reminder_`、`push_live_action_execution_`；追蹤持倉、通道 4、排程提醒／執行卡、體制 C 分派卡與 +2x ETF（QLD／SSO）退出卡確認交付後才結案、未交付於節點視窗內或下一個盤中 tick 重試、頻道關閉即結案（Tier 1／Tier 2 21 EMA 出場除外），見 [`11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.14）、+2x ETF 出場寬限提醒卡（`push_live_plus2x_grace_`，不含賣出指示、未交付於下一個盤中 tick 重試，見 [`04_dynamic_rollover_state_machine.md`](../strategies/04_dynamic_rollover_state_machine.md) §2.13），以及 `Minus3xLiveSchedulerCog` −3x 無條件清倉 P0／提醒／執行／逾期／資料缺失說明卡（`push_live_minus3x_*`）；無環境變數開關，由 `/notif_settings` 單一控制（開啟時舊版 `REGIME_HEDGE` 於存在未結案 LIVE 清倉排程時略過體制避險；見 [`11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §5.5）。另承載 Long Call 本模組部位的出場卡（`push_live_long_call_exit_`）、排程提醒／執行卡（`push_live_long_call_reminder_`／`push_live_long_call_execution_`）與逾期補發（`push_live_long_call_overdue_`），見 [`../strategies/12_long_call_satellite.md`](../strategies/12_long_call_satellite.md) |
 | 🚀 上行捕捉 | `UPSIDE_CAPTURE` | `entry_pyramid_add` | `PYRAMID_ADD`、`TRANSITION_ENGINE`（停損上推）、`CORE_DEPLOYMENT` |
 | | | `alpha_short_entry` | `SHORT_ENTRY` 做空進場（校準中，歸雜訊；另受 `SHORT_ENTRY_DRY_RUN` 控制） |
-| | | `push_engine_p1_entry` | 🎯 推播引擎 P1 准入買點（`INTRADAY`、預設開啟）：承載 Tier 1 右側建倉（`push_live_ch1_p1_`，含引擎部位的第 2／3 段浮盈加碼卡，放行條件見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.27）、Tier 2 高時間框架探針進場卡（`push_live_tier2_p1_`，見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.25）、第 0 段探針第 0 段尾盤試單（`push_live_ch2_p1_`）、RS 龍頭零股 RS Leader（`push_live_ch3_p1_`；RS 龍頭零股新倉停用中、不發送，見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.12）、通道 4 戰術零股（路徑 A／B `CH4_DUAL_RESONANCE` 與財報後 PEAD 路徑 C `CH4_PEAD`，`push_live_ch4_p1_`）、**Covered Call 賣出卡（`[P1 CC 賣出]`，`push_live_cc_sell_`，僅確認期 11:30–15:20 ET）**及收斂後之 T+1 確認突破進場卡（`push_live_t1_p1_`）。每張實際送出的 P1 進場卡於送達後記入進場卡帳本，供持倉同步歸因。另承載 Long Call 第 1 批進場卡（`push_live_long_call_entry_`；沒有獨立開關，關閉本頻道會一併關掉，且該標的當日定案，見 [`../strategies/12_long_call_satellite.md`](../strategies/12_long_call_satellite.md)） |
+| | | `push_engine_p1_entry` | 🎯 推播引擎 P1 准入買點（`INTRADAY`、預設開啟）：承載 Tier 1 右側建倉（`push_live_ch1_p1_`，含引擎部位的第 2／3 段浮盈加碼卡，放行條件見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.27）、新股輕倉事件例外 P1 進場卡（`push_live_ipo_event_p1_`，見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.32）、Tier 2 高時間框架探針進場卡（`push_live_tier2_p1_`，見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.25）、第 0 段探針第 0 段尾盤試單（`push_live_ch2_p1_`）、RS 龍頭零股 RS Leader（`push_live_ch3_p1_`；RS 龍頭零股新倉停用中、不發送，見 [`../strategies/11_push_engine_v22.md`](../strategies/11_push_engine_v22.md) §2.12）、通道 4 戰術零股（路徑 A／B `CH4_DUAL_RESONANCE` 與財報後 PEAD 路徑 C `CH4_PEAD`，`push_live_ch4_p1_`）、**Covered Call 賣出卡（`[P1 CC 賣出]`，`push_live_cc_sell_`，僅確認期 11:30–15:20 ET）**及收斂後之 T+1 確認突破進場卡（`push_live_t1_p1_`）。每張實際送出的 P1 進場卡於送達後記入進場卡帳本，供持倉同步歸因。另承載 Long Call 第 1 批進場卡（`push_live_long_call_entry_`；沒有獨立開關，關閉本頻道會一併關掉，且該標的當日定案，見 [`../strategies/12_long_call_satellite.md`](../strategies/12_long_call_satellite.md)） |
 | ✂️ 上行削減 | `UPSIDE_TRIM` | `defense_option_rollover` | TP1–TP3 分批、衛星再平衡、動態保本（`SL_TRAILING_BREAKEVEN`） |
 | | | `trim_covered_call` | Covered Call 解套、CC Overlay、`COVERED_CALL_PROFIT_LOCK`（現僅管理 CSP：權利金衰減 ≥ 50% 局部 BTC、≥ 80% 全額 BTC；短 CALL 的 50% 全額平倉分支已退役，由下列排程單一訊號涵蓋，見 [`../strategies/04_dynamic_rollover_state_machine.md`](../strategies/04_dynamic_rollover_state_machine.md)）、以及 **Covered Call 次交易日平倉排程**（`CcCloseSchedulerCog`：獲利 ≥ 50%／DTE ≤ 14／距財報 ≤ 48 小時任一成立時，推播次交易日 09:55 ET 預告與 10:00–10:15 ET 執行卡，去重前綴 `cc_close_`：`cc_close_remind_`／`cc_close_exec_`） |
 | | | `trim_profit_lock` | DITM 深價內期權獲利鎖定 |
@@ -109,7 +119,7 @@
   - `tests/unit/test_notification_dispatch_centralization.py` 以 AST 強制：`queue_dm(` 只能出現在 `bot.py`、dispatcher 與管理員專用的 `services/memory_manager.py`；傳入頻道參數的字串字面值必須是註冊表 key（拼錯的 key 會被 `is_notification_enabled` 當成未知 key 回傳 True，等於無聲繞過開關）。`test_kv_cache_dedup_whitelist.py` 亦掃描 `dedup_key=` 引數。
 - **每使用者設定快取**：`get_user_notification_settings()`／`is_notification_enabled()` 讀取每使用者的整份設定快取（寫入完成後立即失效，TTL 60 秒涵蓋藍綠部署期間其他程序的寫入）。熱路徑以「使用者 × 標的」為單位查詢開關時不再每次開 SQLite 連線；`get_notification_settings_many()` 以單一 `IN (...)` 查詢預熱多位使用者。
 - **Polymarket 參數分離**：非布林帳戶設定（`polymarket_threshold`、`polymarket_use_llm`、`polymarket_slippage`）乾淨地放在 `/settings`（`AccountSettingsView`），讓 `/notif_settings` 保持純粹、專注於通知頻道。
-- **100% 向後相容別名引擎**：使用舊版鍵值（如 `hb_options_structure`、`ddp_alert`、`profit_lock_alert`、`wti_oil_alert`、`oil_alert`、`defense_portfolio_risk`）查詢或更新時，會透過 `LEGACY_KEY_ALIASES` 透明解析至新的鍵值。
+- **100% 向後相容別名引擎**：使用舊版鍵值（如 `ddp_alert`、`profit_lock_alert`、`wti_oil_alert`、`oil_alert`、`defense_portfolio_risk`）查詢或更新時，會透過 `LEGACY_KEY_ALIASES` 透明解析至新的鍵值。
 
 #### 2.2.6 30D MDD 紅燈鎖定期間的推播攔截／放行矩陣
 
@@ -152,7 +162,7 @@
 
 - **布林開關與切換**：選擇布林設定（如 `enable_vtr` 或通知開關）會立即在 SQLite 中翻轉狀態，觸發 `.refresh_items()` 重新生成選項（含狀態表情符號：`🟢` 為開、`🔴` 為關），並編輯目前訊息以更新 embed；選擇 `intraday_scanners` 則進入 `IntradayScannersSelectView` 子面板（Row 0 為 10 選 `min_values=0` 多選 Select，Row 1 為「🟢 全部開啟」、「🔴 全部關閉」與「⬅️ 返回帳戶設定」按鈕，以 `set_user_intraday_scanner_settings_bulk()`／`set_all_user_intraday_scanner_settings()` 單一原子交易寫入並更新面板）。
 - **動態文字輸入 Modal**：選擇數值欄位會觸發 Discord Modal 彈窗（`AccountSettingsModal`）。
-  - **前端驗證與清理**：Modal 的 `on_submit()` 執行嚴格驗證，例如數值邊界檢查、`capital > 0` 驗證、使用者輸入清理。
+  - **前端驗證與清理**：Modal 的 `on_submit()` 執行嚴格驗證，例如數值邊界檢查（`risk_limit` `1.0–50.0`、`tax_reserve_rate` `0.0–1.0`、`withdrawal_amount >= 0` 等）與使用者輸入清理。
   - **視圖刷新**：驗證與持久化成功後，Modal 動態觸發父視圖重繪，即時刷新儀表板，不額外發送訊息區塊。
 
 ## 4. 整合測試相容性設計
@@ -173,7 +183,7 @@ self.update_settings._callback = compat_callback
 
 - cogs、views、modals 皆不直接建構 `discord.Embed` 物件。
 - 展示層完全集中於 `cogs/embed_builders/`（`embed_builder.py` 僅作為向後相容 shim）：
-  - `create_account_settings_embed(details_list: list[str]) -> discord.Embed`
+  - `create_account_settings_embed(basic_settings: list, runway_settings: list) -> discord.Embed`
   - `create_notification_settings_embed(module_fields: list[tuple[str, str]]) -> discord.Embed`
 
 ## 6. 核心程式碼檔案路徑關聯
