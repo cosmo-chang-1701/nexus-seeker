@@ -1470,6 +1470,7 @@ def build_radar_scan_embed(
     *,
     market_regime: Optional[str] = None,
     macro_state: Optional[MacroState] = None,
+    theme_resonance_line: Optional[str] = None,
 ) -> List[discord.Embed]:
     """
     建構持倉/掛單/期權標的的批次掃描量化與情緒彙總 Embed 列表。
@@ -3040,6 +3041,11 @@ def build_radar_scan_embed(
             )
         if page_has_uoa:
             desc_lines.append(f"ℹ️ UOA：{UOA_INTRADAY_REF_HINT}")
+        # 主題共振警示僅置於第 1 頁標頭，須在洞察預算計算前寫入 description
+        if page_idx == 0 and theme_resonance_line is not None:
+            stripped_resonance = theme_resonance_line.strip()
+            if stripped_resonance:
+                desc_lines.append(stripped_resonance)
         embed.description = "\n".join(desc_lines)
 
         # 獨立風控圖例與指標指引欄位 (避免擠佔表格 codeblock 字元數)

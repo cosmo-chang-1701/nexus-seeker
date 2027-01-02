@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Optional
@@ -9,9 +10,18 @@ from typing import TYPE_CHECKING, Any, Optional
 import discord
 
 from market_analysis.sentiment.max_pain import select_magnet_pain
+from market_analysis.theme_resonance import (
+    THEME_RESONANCE_MIN_STOCKS,
+    ThemeResonanceRow,
+    detect_theme_resonance,
+    extract_radar_change_pct,
+    extract_surging_symbols,
+    format_theme_resonance_line,
+)
 from market_analysis.x_guards import UOA_MAX_AGE_SECONDS, MacroState
 from market_time import ny_tz
 from services import macro_state_service, market_data_service
+from services.stock_classification_service import load_classifications
 
 from cogs.embed_builder import create_error_embed, build_radar_scan_embed
 from .batch_scan_view import BatchScanPaginatedView
@@ -75,6 +85,43 @@ def _log_scan_quality(scope: str, total: int, failed: int, results: list[dict]) 
         )
     except Exception as e:
         logger.warning(f"雷達掃描資料品質統計失敗: {e}")
+
+
+async def _compute_theme_resonance_line(
+    filtered_results: Sequence[dict[str, Any]],
+) -> Optional[str]:
+    """預篩漲幅達標標的後才查詢分類，偵測細分主題共振並回傳單行警示。"""
+    surging_symbols = extract_surging_symbols(filtered_results)
+    if len(surging_symbols) < THEME_RESONANCE_MIN_STOCKS:
+        return None
+
+    try:
+        classifications = await load_classifications(surging_symbols)
+    except Exception as e:
+        logger.warning("主題共振分類查詢失敗，略過共振警示: %s", type(e).__name__)
+        return None
+
+    surging_set = set(surging_symbols)
+    rows: list[ThemeResonanceRow] = []
+    for r in filtered_results:
+        raw_sym = r.get("symbol")
+        if not isinstance(raw_sym, str):
+            continue
+        sym = raw_sym.strip().upper()
+        if sym not in surging_set:
+            continue
+        info = classifications.get(sym)
+        rows.append(
+            ThemeResonanceRow(
+                symbol=sym,
+                change_pct=extract_radar_change_pct(r),
+                theme=info.theme if info is not None else None,
+                is_etf=info.is_etf if info is not None else False,
+            )
+        )
+
+    hits = detect_theme_resonance(rows)
+    return format_theme_resonance_line(hits)
 
 
 @dataclass
@@ -436,6 +483,9 @@ class BatchScanMixin:
         if macro.regime == "UNKNOWN" or macro.stale_age_seconds is not None:
             macro = await macro_state_service.get_shared_macro_state(user_id)
 
+        # 主題共振分類查詢含非同步 I/O，須在進入 to_thread 前完成
+        theme_resonance_line = await _compute_theme_resonance_line(filtered_results)
+
         # 內含同步 SQLite 讀取（掛單、KV 快取、使用者情境），移至背景執行緒以免阻塞事件迴圈
         embeds = await asyncio.to_thread(
             build_radar_scan_embed,
@@ -443,6 +493,7 @@ class BatchScanMixin:
             scan_value,
             user_id,
             macro_state=macro,
+            theme_resonance_line=theme_resonance_line,
         )
         if not isinstance(embeds, list):
             embeds = [embeds]
